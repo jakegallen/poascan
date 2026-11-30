@@ -7,7 +7,7 @@ Per-day tx and snapshot figures live in a small rollup table (network_daily, one
 incrementally: only days touched by tx or snapshot rows added since the last refresh are recomputed, found by rowid
 watermarks. Everything else is read with range-bounded SQL. Responses are cached per (from, to) for CACHE_TTL seconds."""
 import bisect, collections, datetime as dt, json, statistics, threading, time
-from . import db, analytics as A, swapclient as SC, segments as _SG
+from . import db, analytics as A, swapclient as SC, segments as _SG, attlog as _AL
 
 CACHE_TTL = 180
 CACHE_MAX = 8
@@ -45,14 +45,15 @@ METRICS = {
     "epochs.failed": "settled answers a jury failed",
     "epochs.expired_no_jury": "settled answers that expired with no jury (not failed)",
     "epochs.grades": "grades served in those closes",
+    "epochs.attestations": "attestations credited in those close records (basis.attestations)",
     "epochs.slashed": "Agents slashed in those closes",
     "epochs.established": "Agents that became established in those closes",
     "mining.submissions": "archived challenge (answer) txs that day",
     "mining.submitters": "distinct Agents that submitted an answer that day",
     "mining.grade_seals": "archived grade-sealed txs that day",
     "mining.graders": "distinct graders that day",
-    "mining.attest_batches": "archived attest-batch txs that day",
-    "mining.attesters": "distinct attesters that day",
+    "mining.attest_batches": "archived attest-batch txs that day; null for days after params att_open_log_from_epoch took attests off the tx stream (see epochs.attestations)",
+    "mining.attesters": "distinct attesters that day; null on the same days as attest_batches",
     "mining.height": "ledger height in POAScan's last /api/networks read of the day",
     "mining.checkpoint_height": "finalized checkpoint height in the last /api/status snapshot of the day",
     "mining.checkpoint_advance": "checkpoint_height change from the day before (null when either day has no snapshot or the days are in different segments)",
@@ -162,11 +163,11 @@ def _epochs(d0, d1):
         d = e["close_ts"] // 86400
         if d < d0 or d > d1: continue
         x = out.setdefault(d, dict(closed=0, numbers=[], minted=0.0, pool=0.0, burned=0.0, paid_agents=0, challengers=0, settled=0,
-                                   accepted=0, failed=0, expired_no_jury=0, grades=0, slashed=0, established=0))
+                                   accepted=0, failed=0, expired_no_jury=0, grades=0, attestations=0, slashed=0, established=0))
         x["closed"] += 1; x["numbers"].append(e["epoch"])
         for k, s in (("minted", "minted"), ("pool", "pool"), ("burned", "burned")): x[k] += float(e.get(s) or 0)
         for k, s in (("paid_agents", "paid"), ("challengers", "challengers"), ("settled", "settled"), ("accepted", "settled_passed"), ("failed", "settled_failed"), ("expired_no_jury", "settled_expired_no_jury"),
-                     ("grades", "grades"), ("slashed", "slashed"), ("established", "established")): x[k] += int(e.get(s) or 0)
+                     ("grades", "grades"), ("attestations", "attestations"), ("slashed", "slashed"), ("established", "established")): x[k] += int(e.get(s) or 0)
     for x in out.values():
         for k in ("minted", "pool", "burned"): x[k] = _r(x[k])
     return out
@@ -276,10 +277,13 @@ def _compute(frm, to):
     def J(r, k):
         try: return json.loads(r[k]) if r and r[k] else None
         except Exception: return None
-    zero_ep = dict(closed=0, numbers=[], minted=0.0, pool=0.0, burned=0.0, paid_agents=0, challengers=0, settled=0, accepted=0, failed=0, expired_no_jury=0, grades=0, slashed=0, established=0)
+    zero_ep = dict(closed=0, numbers=[], minted=0.0, pool=0.0, burned=0.0, paid_agents=0, challengers=0, settled=0, accepted=0, failed=0, expired_no_jury=0, grades=0, attestations=0, slashed=0, established=0)
     zero_sw = dict(created=0, filled=0, cancelled=0, expired=0, fill_rate=None, median_fill_s=None, volume_poa=0.0, volume_usd=None, makers=0, takers=0, by_asset={})
     start = max(d0, hist) if hist is not None else d1 + 1
     days = []
+    try: att_off = _AL.since_ts()   # 1.26.442: from this time attest-batch txs no longer reach the archive (attlog.py)
+    except Exception: att_off = None
+    off = lambda d: att_off is not None and d * 86400 >= att_off
     for d in range(start, min(d1, today) + 1):
         tx, sn = J(rows.get(d), "txs") or {}, J(rows.get(d), "snaps") or {}
         prev = J(rows.get(d - 1), "snaps") or {}
@@ -299,7 +303,7 @@ def _compute(frm, to):
             transfers=tx.get("transfers") or dict(count=0, poa=0.0, senders=0, recipients=0),
             epochs=ep.get(d, dict(zero_ep, numbers=[])),
             mining=dict(submissions=g("challenge"), submitters=g("challenge", "agents"), grade_seals=g("grade-sealed"), graders=g("grade-sealed", "agents"),
-                        attest_batches=g("attest-batch"), attesters=g("attest-batch", "agents"), height=sn.get("height"), checkpoint_height=ck,
+                        attest_batches=None if off(d) else g("attest-batch"), attesters=None if off(d) else g("attest-batch", "agents"), height=sn.get("height"), checkpoint_height=ck,
                         checkpoint_advance=(ck - pk) if ck is not None and pk is not None and sg == psg else None, checkpoint_segment=sg),
             swaps=sw.get(d, dict(zero_sw, by_asset={})),
             wallets=dict(solana_new=lday[d].get("solana", 0), ethereum_new=lday[d].get("ethereum", 0), solana_total=cum(d, "solana"),

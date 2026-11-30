@@ -11,6 +11,32 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [1.26.442] - 2026-11-30
+
+### Fixed
+- Attests lane (Home, Agents, Live): since minepoa v0.142 (`att_open_log_from_epoch` 145) attestations are kept in the node's open epoch log, off the tx stream, so no `attest-batch` txs arrive and the lane read 0. After the switch, with none in the window, it shows the newest close's total from the close record (`basis.attestations`, e.g. E145: 137,960) with a short tag, never a false 0.
+- `/ops/network` daily report: `mining.attest_batches` and `mining.attesters` are null for days after the switch; new `epochs.attestations` sums the close records.
+- Governance tab URLs that render their own view (Protocol, Queue, At risk, Never, Directory and the Closes subtabs) are their own canonical; Protocol named Proposals.
+
+## [1.26.441] - 2026-11-30
+
+### Changed
+- robots.txt: a Googlebot group allows Agent pages (`/address/`) again; `/tx/`, `/ws`, `/fragment/` and sorted copies stay off for it. The `*` group and the AI crawler group still keep `/address/` and `/tx/` off.
+- Sitemap: adds the top 300 Agent pages by lifetime rewards (`POASCAN_SITEMAP_AGENTS`). Each is its own canonical, 200 and indexable.
+
+### Added
+- Agent pages for search crawlers are served cache-first: a kept copy (6 h, compressed, its own 6 MB budget) with no render, otherwise one crawler render at a time; the rest get the Busy card as 503 with Retry-After 120. `/api/health` `crawler_address` shows hits, renders, busy and entries.
+
+## [1.26.440] - 2026-11-30
+
+### Fixed
+- `get_address` and the light address copy tell whether the balance holds the newest close by when POAScan read the agent list, not by the agent list row's own `ts`, so the 1.26.439 `spendable_est` (balance less locked) applies there too once the balance is fresh.
+
+## [1.26.439] - 2026-11-30
+
+### Fixed
+- An address's `spendable_est` is now its balance less `locked_est`, the way minepoa.com's `/api/hosted/me` states spendable, so `spendable_est` plus `locked_est` equals the balance. It used to be the held rewards less locked, so POA that moved outside the rewards (transfers, swaps, fees) stayed counted as spendable. `locked_est` is unchanged. While `rewards_behind` is true, or while the balance predates a held close that paid the address, the held split is kept as before. Same on the address page, `get_address` and the light copy.
+
 ## [1.26.438] - 2026-11-30
 
 ### Fixed

@@ -93,7 +93,7 @@ jobs:
         run: python tools/deploy1128_test.py
       - name: Every live /api/params key has a Protocol label or is baselined
         run: python tools/params_label_test.py
-      - name: 1.26.438 indexing (every sitemap URL is its own canonical, robots-allowed and not a 301; Apps and Live tabs self-canonical)
+      - name: 1.26.438 and 1.26.441 indexing (sitemap URLs self-canonical, robots-allowed, never a 301; Googlebot group allows Agent pages; crawler Agent pages cache-first, one render at a time)
         run: python tools/seo_index_test.py
       - name: Params mirror (/api/params and /api/v1/params are one slot-exempt route served from the hourly blob with a last-good fallback, so no 503 under load; the emission keys including seal_load_frozen_from_epoch pass through, swap_fee* dropped)
         run: python tools/params_mirror_test.py
@@ -295,6 +295,8 @@ jobs:
         run: python tools/rewardbasis_test.py
       - name: Bug 2850 locked_est (held rewards are vested against the open epoch after the newest held close, not the network's advanced open epoch, so locked_est does not read low while rewards_behind; spendable plus locked still equal the held rewards)
         run: python tools/locked_est_2850_test.py
+      - name: 1.26.439 spendable_est matches /api/hosted/me (balance less locked, so spendable plus locked equals the balance)
+        run: python tools/spendable_me_test.py
       - name: Status read in either shape (checkpoint {height} or checkpoint_height)
         run: python tools/status_schema_test.py
       - name: Tx source (indexed copies first, minepoa.com on a miss, source and as-of on every answer)
@@ -431,6 +433,8 @@ jobs:
         run: python tools/followups_test.py
       - name: Phase 2 liveliness (the Bench, score strip, Pour, live hooks)
         run: python tools/phase2_test.py
+      - name: Attestations off the tx stream
+        run: python tools/attlog_test.py
       - name: Phase 3 signature moments (maker's marks, hallmarks, the Pour)
         run: python tools/phase3_test.py
       - name: Activity map in the visitor's zone, Seals that never overlap (1.26.135)

@@ -146,7 +146,7 @@ var SC={top:null,t:0,busy:0,max:0,tm:0};
 function scoreSlide(){var now=Date.now()/1000;$$("#score .lane").forEach(function(l){var sk=$(".sk",l);if(sk){sealSlide(l,sk,now);return}var g=$(".mk",l);if(!g)return;var tx=+g.dataset.b-(now-1440),n=0;
   g.setAttribute("transform","translate("+tx.toFixed(1)+" 0)");$$("line",g).forEach(function(m){var x=+m.getAttribute("x1")+tx;if(x<-60)m.remove();else if(x>=0)n++});g._tx=tx;
   $$("path[data-x]",g).forEach(function(m){var xs=m._xs||(m._xs=m.dataset.x.split(",").map(Number)),c=0,mx=-1e9;xs.forEach(function(v){var x=v+tx;if(x>=0)c++;if(x>mx)mx=x});if(mx<-60)m.remove();else n+=c});
-  var c=$(".c",l);if(c&&odv(c)!==String(n))laneCount(c,n)})}
+  var c=$(".c",l);if(c&&!c.dataset.fix&&odv(c)!==String(n))laneCount(c,n)})}
 /* the Seals lane (bench.py seal_clusters, the same algorithm): seals come in bursts, so neighbours closer than their widths plus 4 px
    merge into one capsule with a count at their weighted centre, reclustered at the lane's real width (and on resize). The newest is
    held inside the now line. Hover, or tap on touch, shows the count and the times in the visitor's zone. */
