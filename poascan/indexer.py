@@ -1,6 +1,6 @@
 """Polite poller for public minepoa.com endpoints. Read-only GETs only; never uses keys."""
 import collections, hashlib, json, os, random, re, shutil, tempfile, threading, time, urllib.request, urllib.error, glob, logging, zlib
-from . import db, strain as _ST, segments as _SG, fastindex as _FX
+from . import db, strain as _ST, segments as _SG, fastindex as _FX, nodewarm as _NW
 
 BASE = os.environ.get("POA_BASE", "https://minepoa.com")
 UA = "POAScan-indexer/1.0 (+https://poascan.io; read-only)"
@@ -184,6 +184,7 @@ def fetch(path, timeout=60, endpoint=None, cond=False, soft=False, gate=None, ep
                 count_bytes(ep, GATE_WIRE_BYTES); _probe(ep, True, t0, "304"); count(ep, 304)
                 db.write("INSERT INTO fetch_log(endpoint,last_ok,fails,next_at,err) VALUES(?,?,0,0,NULL) "
                          "ON CONFLICT(endpoint) DO UPDATE SET last_ok=excluded.last_ok, fails=0, next_at=0, run401=0", (ep, now))
+                _NW.clear(path)
                 return NOT_MODIFIED   # leaving the with block closes the connection before the body is read
             et = r.headers.get("ETag"); lm = r.headers.get("Last-Modified")
             streamed = _read_closes(r, r.headers.get("Content-Encoding"), epoch_sink) if path == "/api/epochs" else None
@@ -210,7 +211,7 @@ def fetch(path, timeout=60, endpoint=None, cond=False, soft=False, gate=None, ep
         if hit:
             _ST.record(path, hit, retry=NOTICE_RETRY_S); _probe(ep, False, t0, "notice"); count(ep, "notice")
             raise Notice("upstream notice instead of data: " + ";".join(hit["signals"])[:120], NOTICE_RETRY_S)
-        _probe(ep, True, t0, "200"); count(ep, 200); _ST.clear(path); _sheds.pop(ep, None)
+        _probe(ep, True, t0, "200"); count(ep, 200); _ST.clear(path); _NW.clear(path); _sheds.pop(ep, None)
         if cond:
             if et: _etags[path] = et
             else: _etags.pop(path, None)
@@ -226,6 +227,7 @@ def fetch(path, timeout=60, endpoint=None, cond=False, soft=False, gate=None, ep
             _probe(ep, True, t0, "304")
             db.write("INSERT INTO fetch_log(endpoint,last_ok,fails,next_at,err) VALUES(?,?,0,0,NULL) "
                      "ON CONFLICT(endpoint) DO UPDATE SET last_ok=excluded.last_ok, fails=0, next_at=0, run401=0", (ep, now))
+            _NW.clear(path)
             return NOT_MODIFIED
         retry = retry_after(e.headers.get("Retry-After"))
         body = None
@@ -250,6 +252,12 @@ def fetch(path, timeout=60, endpoint=None, cond=False, soft=False, gate=None, ep
             _probe(ep, False, t0, "503 shed")
             run = _shed_note(ep, path, msg, retry)
             if run < SHED_RUN: raise Shed("HTTP 503 shed: " + msg, retry)
+        warm = _NW.parse(body) if e.code == 503 and isinstance(body, dict) and not halt else None
+        if warm:
+            _NW.record(path, warm, now, retry)
+            _probe(ep, False, t0, "503 warming")
+            _fail(ep, "HTTP 503 warming", retry)
+            raise Busy("HTTP 503", retry)
         _probe(ep, False, t0, str(e.code))
         if e.code == 429: _hold[0] = max(_hold[0], time.time() + min(RETRY_AFTER_MAX_S, retry or BACKOFF_BASE_S))
         _fail(ep, f"HTTP {e.code}" + (" halted" if halt else ""), retry)

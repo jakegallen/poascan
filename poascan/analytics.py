@@ -1155,16 +1155,18 @@ def freshness():
     node_lag = bool(st.get("stale")) and (node_age or 0) >= LAG_NODE_S
     moved = cp_moved(); cp_age = int(now - moved) if moved else None
     cp_lag = cp_age is not None and cp_age >= LAG_CP_S
-    from . import maint as M
+    from . import maint as M, nodewarm as NW
     up = M.state()["active"]
-    if not live or now - live > LIVE_S: state, why = "stale", "No fresh read from minepoa.com"
+    nw = NW.public(now)
+    if nw: state, why = "warming", NW.reason_text(nw)
+    elif not live or now - live > LIVE_S: state, why = "stale", "No fresh read from minepoa.com"
     elif node_lag: state, why = "lag", f"minepoa node data {node_age // 60}m old"
     elif up: state, why = "up", ("Network upgrade: " + M.state()["headline"]) if M.recovery()["moved"] else "Network upgrade: hosted mining paused, finalized height parked on purpose"
     elif cp_lag: state, why = "lag", f"Finalized height unchanged {cp_age // 3600}h"
     elif (fd := feeds())["state"] == "Partial": state, why = "partial", "Chain live. Not OK: " + ", ".join(fd["core_not_ok"])
     else: state, why = "live", "Live"
-    return dict(state=state, label={"live": "Live", "partial": "Partial", "lag": "Lagging", "stale": "Stale", "up": "Upgrading"}[state], why=why,
-                href="/upgrade" if state == "up" else "/live", maintenance=up,
+    return dict(state=state, label={"live": "Live", "partial": "Partial", "lag": "Lagging", "stale": "Stale", "up": "Upgrading", "warming": "Node warming"}[state], why=why,
+                href="/upgrade" if state == "up" else "/live?tab=feeds" if state == "warming" else "/live", maintenance=up,
                 fetched_at=live, node_age_s=node_age, node_stale=node_lag, checkpoint_moved=moved, checkpoint_age_s=cp_age, checkpoint_stalled=cp_lag and not up, tx_feed_down=tx_down)
 
 # ---- per-feed state: one source for Network > Health, /api/health and the header pill (1.26.94)
@@ -1302,8 +1304,10 @@ def feeds():
     bad = [f["label"] for f in out if f["state"] not in ("OK", "Retired", PAUSED_UPSTREAM)]   # Retired is terminal-healthy; Paused upstream is an explained, data-safe upstream pause, not a POAScan fault
     from . import routehealth as RH   # 1.26.220: the headline follows the core routes (mining, grading); the rest are listed
     rts = RH.routes(out, now); head, ok, core_bad, deg = RH.headline(chain, rts, out)
-    return dict(state=head, chain=chain, feeds=out, not_ok=bad, ok=ok, routes=rts, core=list(RH.CORE), core_basis=RH.CORE_BASIS,
-                core_not_ok=core_bad, degraded=deg)
+    fd = dict(state=head, chain=chain, feeds=out, not_ok=bad, ok=ok, routes=rts, core=list(RH.CORE), core_basis=RH.CORE_BASIS,
+              core_not_ok=core_bad, degraded=deg)
+    from . import nodewarm as NW
+    return NW.apply_feeds(fd, now)
 
 def anchors_latest(n=20, segment=None):
     """Newest anchors first, current segment first (heights restart at a genesis cut); segment= keeps one segment."""
