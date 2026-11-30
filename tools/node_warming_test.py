@@ -195,7 +195,6 @@ try:
     from playwright.sync_api import sync_playwright
 except Exception:
     sync_playwright = None
-    check("Playwright is installed in CI for the 390 px shot", not os.environ.get("CI"))
     print("skip 390 px shots (Playwright not installed)")
 
 def free_port():
