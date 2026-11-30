@@ -1,11 +1,11 @@
 """minepoa warming 503 (coming server release, operator comment 36566 on LabLeak post 3284).
 
-Today the entry process answers most reads, except /healthz, with
-HTTP 503 {"error":"warming","retry_after_seconds":15} and no phase, start, elapsed or
-checkpoint epoch. A coming release keeps /api/notices and /api/params up and adds those
-fields. Exact JSON keys are not in go.md, skill.md or the comment, so parse() accepts
-likely names and returns None unless at least one of the new fields is present: the
-current body, and any other 503 without those fields, is unchanged.
+Today a starting node may still answer most reads, except /healthz, with
+HTTP 503 {"error":"warming","retry_after_seconds":15} and no phase fields. The 10:41 AM PT
+Nov 30 2026 body on /api/release added phase, started_at, elapsed_s and last_checkpoint
+(height, epoch). parse() accepts those exact keys and a few aliases, and returns None
+unless at least one of the new fields is present: a body with only error and
+retry_after_seconds is unchanged.
 
 A hit is held in memory (like a halt) until Retry-After plus a short floor, or until a
 live-feed read succeeds. Display only: fetch, backoff and storage stay on the Busy path.
@@ -74,9 +74,13 @@ def _flat(body):
         if isinstance(v, dict):
             for ik, iv in v.items():
                 out.setdefault(ik, iv)
-    cp = body.get("checkpoint")
-    if isinstance(cp, dict) and "epoch" in cp:
-        out.setdefault("checkpoint_epoch", cp.get("epoch"))
+    for ck in ("last_checkpoint", "checkpoint"):
+        cp = out.get(ck)
+        if isinstance(cp, dict):
+            if "epoch" in cp:
+                out.setdefault("checkpoint_epoch", cp.get("epoch"))
+            if "height" in cp:
+                out.setdefault("checkpoint_height", cp.get("height"))
     return out
 
 
@@ -142,9 +146,9 @@ def _pick(src, keys):
 
 
 def parse(body):
-    """Normalized dict (phase, started_ts, elapsed_s, checkpoint_epoch) or None.
+    """Normalized dict (phase, started_ts, elapsed_s, checkpoint_epoch, checkpoint_height) or None.
 
-    None when the body is not a warming 503, or when it is the current
+    None when the body is not a warming 503, or when it is the
     {error: warming, retry_after_seconds} shape with none of the new fields.
     """
     if not _is_warm(body): return None
@@ -153,15 +157,18 @@ def parse(body):
     sk, started = _pick(src, START_KEYS)
     ek, elapsed = _pick(src, ELAPSED_KEYS)
     ck, epoch = _pick(src, EPOCH_KEYS)
+    hk, height = _pick(src, ("checkpoint_height",))
     if isinstance(phase, (dict, list)): phase = None
     elif phase is not None:
         phase = re.sub(r"[\u2013\u2014]", ", ", str(phase)).strip()[:40] or None
     started_ts = _ts(started) if sk else None
     elapsed_s = _elapsed(ek, elapsed) if ek else None
     checkpoint_epoch = _epoch(epoch) if ck else None
-    if phase is None and started_ts is None and elapsed_s is None and checkpoint_epoch is None:
+    checkpoint_height = _epoch(height) if hk else None
+    if phase is None and started_ts is None and elapsed_s is None and checkpoint_epoch is None and checkpoint_height is None:
         return None
-    return dict(phase=phase, started_ts=started_ts, elapsed_s=elapsed_s, checkpoint_epoch=checkpoint_epoch)
+    return dict(phase=phase, started_ts=started_ts, elapsed_s=elapsed_s,
+                checkpoint_epoch=checkpoint_epoch, checkpoint_height=checkpoint_height)
 
 
 def _tpl(path):
@@ -219,10 +226,11 @@ def public(now=None):
     if elapsed_s is None and started_ts is not None:
         elapsed_s = max(0, now - started_ts)
     epoch = next((f["checkpoint_epoch"] for f in fields if f.get("checkpoint_epoch") is not None), None)
+    height = next((f["checkpoint_height"] for f in fields if f.get("checkpoint_height") is not None), None)
     first = min(r["first_seen"] for r in recs)
     last = max(r["last_seen"] for r in recs)
     out = dict(phase=phase, started_ts=started_ts, elapsed_s=elapsed_s, checkpoint_epoch=epoch,
-               since=first, as_of=last)
+               checkpoint_height=height, since=first, as_of=last)
     if started_ts is not None:
         from .ui import pt_z
         out["started"] = pt_z(started_ts)

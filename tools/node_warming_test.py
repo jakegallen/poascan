@@ -1,10 +1,10 @@
 """Node warming status (minepoa's coming warming 503 fields).
 
-Today (operator comment 36566, LabLeak post 3284; not yet in go.md or skill.md) a starting
-node answers most reads with HTTP 503 {"error":"warming","retry_after_seconds":15}. A coming
-release adds phase, start time, elapsed and last checkpoint epoch. Exact JSON keys were not
-published, so parse() accepts likely names. Without those fields, display is unchanged: a
-plain or current warming 503 is still Down, not Node warming.
+A starting node answers most reads with HTTP 503 {"error":"warming","retry_after_seconds":15}.
+The 10:41 AM PT Nov 30 2026 body on /api/release also carried phase, started_at, elapsed_s
+and last_checkpoint height/epoch. parse() accepts those exact keys and a few aliases.
+Without those fields, display is unchanged: a plain or field-less warming 503 is still
+Down, not Node warming.
 
 When the new fields are present, /api/health, the header pill and the Health page show
 Node warming (a degraded-but-expected state, not Down) with phase, started (PT and UTC),
@@ -29,12 +29,18 @@ PAUSED = {"error": "This endpoint is temporarily paused. Your balances, landed a
           "notice": {"severity": "info", "msg": "Hardening the epochs surface; it returns instantly while paused."}}
 CANON = {"error": "warming", "retry_after_seconds": 15, "phase": "index", "started_at": START_ISO,
          "elapsed_s": 1080, "checkpoint_epoch": 144}
+# Exact body from https://minepoa.com/api/release at 10:41 AM PT Nov 30, 2026.
+LIVE_START_TS = calendar.timegm((2026, 11, 30, 18, 35, 11))
+LIVE = {"error": "warming", "retry_after_seconds": 15, "phase": "replaying",
+        "started_at": "2026-11-30T18:35:11.781Z", "elapsed_s": 396,
+        "last_checkpoint": {"height": 2118125, "epoch": 146}}
 ALT = {"error": "warming", "warmup_phase": "catch-up", "start_time": START_TS, "elapsed_ms": 1080000,
        "last_checkpoint_epoch": 144}
 NEST = {"error": "warming", "warmup": {"phase": "load", "started_ts": START_TS, "elapsed": 90},
         "checkpoint": {"epoch": 143}}
 PHASE_ONLY = {"error": "warming", "phase": "index"}
-BODIES = {"current": CURRENT, "plain": PLAIN, "paused": PAUSED, "canon": CANON, "alt": ALT, "nest": NEST, "phase": PHASE_ONLY}
+BODIES = {"current": CURRENT, "plain": PLAIN, "paused": PAUSED, "canon": CANON, "live": LIVE,
+          "alt": ALT, "nest": NEST, "phase": PHASE_ONLY}
 MODE = ["canon"]
 
 class Fake(BaseHTTPRequestHandler):
@@ -64,6 +70,10 @@ check("a non-dict is not warming", NW.parse(None) is None and NW.parse("warming"
 c = NW.parse(CANON)
 check("canonical keys: phase, started, elapsed, epoch", c and c["phase"] == "index" and c["started_ts"] == START_TS
       and c["elapsed_s"] == 1080 and c["checkpoint_epoch"] == 144)
+lv = NW.parse(LIVE)
+check("live 10:41 AM PT keys: phase, started_at, elapsed_s, last_checkpoint height/epoch",
+      lv and lv["phase"] == "replaying" and lv["started_ts"] == LIVE_START_TS
+      and lv["elapsed_s"] == 396 and lv["checkpoint_epoch"] == 146 and lv["checkpoint_height"] == 2118125)
 a = NW.parse(ALT)
 check("alternate keys (warmup_phase, start_time, elapsed_ms, last_checkpoint_epoch)", a and a["phase"] == "catch-up"
       and a["started_ts"] == START_TS and a["elapsed_s"] == 1080 and a["checkpoint_epoch"] == 144)
@@ -101,6 +111,13 @@ r = db.q1("SELECT err, next_at, last_err FROM fetch_log WHERE endpoint='/api/sta
 check("canonical warming 503 raises Busy (storage and backoff unchanged)", type(e).__name__ == "Busy")
 check("logged HTTP 503 warming, not halted", r and r["err"] == "HTTP 503 warming")
 check("held as Node warming after the fetch", NW.active() and NW.public()["phase"] == "index")
+
+e = hit("live")
+r = db.q1("SELECT err FROM fetch_log WHERE endpoint='/api/status'")
+pub = NW.public()
+check("live 10:41 AM PT body raises Busy and is held as Node warming", type(e).__name__ == "Busy"
+      and r and r["err"] == "HTTP 503 warming" and pub and pub["phase"] == "replaying"
+      and pub.get("checkpoint_epoch") == 146 and pub.get("checkpoint_height") == 2118125)
 
 e = hit("current")
 r = db.q1("SELECT err FROM fetch_log WHERE endpoint='/api/status'")
