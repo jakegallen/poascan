@@ -8,8 +8,8 @@ from . import segments as SG
 from . import fastindex as _FX
 from . import db, analytics as A, agents as G, indexer as I, swapclient as SC, views3 as V3, views4 as V4, records as RR, links as LK
 
-VERSION = "1.26.439"  # API, MCP server, server.json and agent card share this version
-RELEASED_TS = "2026-11-30T16:38:00Z"   # when VERSION shipped (UTC); /upgrade Details "Release" row shows it in the reader's time plus UTC; tools/stamp_release.py sets it at ship time (stamped at deploy)
+VERSION = "1.26.441"  # API, MCP server, server.json and agent card share this version
+RELEASED_TS = "2026-11-30T17:52:00Z"   # when VERSION shipped (UTC); /upgrade Details "Release" row shows it in the reader's time plus UTC; tools/stamp_release.py sets it at ship time (stamped at deploy)
 # 1.26.201: a fixed one line summary went stale between releases; /upgrade now links the changelog instead
 RELEASE_LINE = "Changelog"
 CHANGELOG_URL = "https://github.com/jakegallen/poascan/blob/main/CHANGELOG.md"
@@ -210,7 +210,7 @@ def t_address(args):
     p = G.profile(a); inv = db.q1("SELECT COUNT(*) AS n FROM accounts WHERE invited_by=?", (a,))["n"]
     from . import strain as _ST
     _rbs = __import__("poascan.rewardbasis", fromlist=["x"]).basis(acc["balance"] if acc else None, sum(rb.values()) - _CC.applied(a), acc["last_seen"] if acc else None, a, rb)
-    sp = A.spendable_of(acc["balance"] if acc else None, sp, lk, _rbs["behind"], (acc["api_ts"] or acc["last_seen"]) if acc else None, rb)   # 1.26.439: balance less locked, as /api/hosted/me
+    sp = A.spendable_of(acc["balance"] if acc else None, sp, lk, _rbs["behind"], acc["last_seen"] if acc else None, rb)   # 1.26.439: balance less locked, as /api/hosted/me
     out = dict(address=a, balance=acc["balance"] if acc else None, balance_as_of=acc["api_ts"] if acc else None,
                 balance_stale=bool(_ST.for_endpoint("/api/agents")) or bool(acc and (acc["last_seen"] or 0) < (SG.BY_N[SG.CURRENT].get("start_ts") or 0)),
                 balance_as_of_checkpoint=None, balance_segment=SG.of_ts(acc["last_seen"]) if acc and acc["last_seen"] else None,

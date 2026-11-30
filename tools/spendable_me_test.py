@@ -53,4 +53,11 @@ sp2, lk2 = A.vest_split(rb2, A.open_gkey())
 check("helper: balance older than a close that paid it keeps the held split", A.spendable_of(BAL, sp2, lk2, False, NOW - 300, rb2) == sp2)
 check("helper: a close that did not pay it does not hold the fix back", abs(A.spendable_of(BAL, sp2, lk2, False, NOW - 300, {SG.gkey(6, seg): 1000000.0}) - (BAL - lk2)) < 1e-6)
 check("helper: a balance read after that close is used", abs(A.spendable_of(BAL, sp2, lk2, False, NOW, rb2) - (BAL - lk2)) < 1e-6)
+# The agent list row's api_ts is the Agent's own ts, not when POAScan read the balance (last_seen): a fresh read after
+# the close is used even when api_ts is older than the close (MCP and the light copy).
+db.write("UPDATE accounts SET api_ts=?, last_seen=? WHERE addr=?", (NOW - 9000, NOW, a)); A._cache.clear()
+m = AG.t_address({"address": a, "tx_limit": 0})
+check("MCP: balance read after the close (last_seen) is used though api_ts is older", abs(m["spendable_est"] + m["locked_est"] - m["balance"]) < 1e-3)
+lt = AL.payload(a)
+check("light: balance read after the close (last_seen) is used though api_ts is older", abs(lt["spendable_est"] + lt["locked_est"] - float(lt["balance"])) < 1e-3)
 print("FAILED: %d" % len(fails) if fails else "all ok"); sys.exit(1 if fails else 0)
