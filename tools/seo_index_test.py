@@ -1,4 +1,4 @@
-"""GSC page indexing (1.26.438; Googlebot Agent pages 1.26.440): every sitemap URL is its own canonical, carries no noindex and is not a moved (301) route;
+"""GSC page indexing (1.26.438; Googlebot Agent pages 1.26.441): every sitemap URL is its own canonical, carries no noindex and is not a moved (301) route;
 Apps and Live tabs are self-canonical; internal links on /about do not point at a 301. No network.
 Usage: python3 tools/seo_index_test.py"""
 import os, sys, tempfile
@@ -28,7 +28,7 @@ from poascan import views as V
 src = open(V.__file__).read()
 check("/about links Check my wallet at its home, not the /wallet 301", 'href="/wallet"' not in src)
 
-# ---- 1.26.440: Googlebot may crawl Agent pages; everyone else stays off /address/; /tx/ stays off for all
+# ---- 1.26.441: Googlebot may crawl Agent pages; everyone else stays off /address/; /tx/ stays off for all
 import re as _re
 def _groups(txt):
     """[(agents, [(allow, pattern)])] in Google's reading of robots.txt."""

@@ -647,7 +647,7 @@ PAGE_LIMITED = re.compile(r"^/(address|tx)/[^/]+$")
 # ones); the strict patterns keep malformed addresses, swap offers, /ops and every other 404 on no-store.
 CACHEABLE_404 = re.compile(r"^/(?:tx/[0-9a-fA-F]{64}|address/poa1[1-9A-HJ-NP-Za-km-z]{20,60})$")
 _fci_seen = [False]
-# 1.26.440: Agent pages for search crawlers (Googlebot may crawl /address/ again). A small LRU of rendered copies, its own
+# 1.26.441: Agent pages for search crawlers (Googlebot may crawl /address/ again). A small LRU of rendered copies, its own
 # byte budget so it never evicts visitor pages, one crawler render at a time, and a long Retry-After when that one is busy.
 CRAWL_ADDR_MAX = max(1, int(os.environ.get("POASCAN_CRAWL_ADDR_MAX", "1")))
 CRAWL_ADDR_TTL = int(os.environ.get("POASCAN_CRAWL_ADDR_TTL", str(6 * 3600)))
@@ -686,7 +686,7 @@ def crawl_addr_stats():
 # API/MCP instead of scraping. Real enforcement is at the Cloudflare edge; this is the polite layer.
 _RB = ("Allow: /api\nAllow: /mcp\nAllow: /openapi.json\nAllow: /llms.txt\nAllow: /.well-known/\nAllow: /\n"
        "Disallow: /ws\nDisallow: /fragment/\nDisallow: /*sort=\nDisallow: /address/\nDisallow: /tx/\nCrawl-delay: 10\n")
-# 1.26.440 (Jake, Nov 30): Googlebot may crawl Agent pages (/address/) again; /tx/ stays off for it. Google reads only its
+# 1.26.441 (Jake, Nov 30): Googlebot may crawl Agent pages (/address/) again; /tx/ stays off for it. Google reads only its
 # own group, so the group repeats every other rule. Googlebot ignores Crawl-delay: the server caps it instead (CRAWL_ADDR_*).
 _RB_G = _RB.replace("Disallow: /address/\n", "").replace("Allow: /\n", "Allow: /\nAllow: /address/\n")
 ROBOTS = ("User-agent: Googlebot\n" + _RB_G + "\n" + "User-agent: *\n" + _RB + "\n" + "".join(f"User-agent: {b}\n" for b in AI_BOTS)
@@ -846,18 +846,18 @@ def moved(path, qs):
 V.ROUTES = STATIC_ROUTES
 _SITEMAP = [0, ""]
 # 1.26.316: the sitemap lists only robots-allowed, indexable URLs (static routes and every epoch close).
-# 1.26.440: plus a capped list of top Agent pages, which the Googlebot group allows. /tx/ stays out.
+# 1.26.441: plus a capped list of top Agent pages, which the Googlebot group allows. /tx/ stays out.
 
 def sitemap_blocked(path, googlebot=False):
     """True when robots.txt would keep a crawler off this path or query (Disallow: /ws, /fragment/, /address/, /tx/, /*sort=).
-    googlebot=True reads the Googlebot group, which allows /address/ (1.26.440)."""
+    googlebot=True reads the Googlebot group, which allows /address/ (1.26.441)."""
     route, _, query = (path or "").partition("?")
     if route == "/ws" or route.startswith("/ws/"): return True
     if route.startswith("/fragment/") or route.startswith("/tx/"): return True
     if route.startswith("/address/") and not googlebot: return True
     return "sort=" in query
 
-SITEMAP_AGENTS = int(os.environ.get("POASCAN_SITEMAP_AGENTS", "300"))   # 1.26.440: top Agents by lifetime rewards, capped for render cost
+SITEMAP_AGENTS = int(os.environ.get("POASCAN_SITEMAP_AGENTS", "300"))   # 1.26.441: top Agents by lifetime rewards, capped for render cost
 def sitemap_agents(n=None):
     """The capped Agent list for the sitemap: poa1 addresses with the largest lifetime reward sums (archive only, no upstream read)."""
     n = SITEMAP_AGENTS if n is None else n
@@ -873,7 +873,7 @@ def sitemap():
     last = day(max([r["close_ts"] or 0 for r in ep] or [0]) or None)
     urls = [(base + p, last) for p in STATIC_ROUTES if not sitemap_blocked(p)]
     urls += [(f"{base}/epoch/{r['epoch']}", day(r["close_ts"])) for r in ep]
-    urls += [(f"{base}/address/{a}", last) for a in sitemap_agents()]   # 1.26.440: Googlebot may crawl these (its robots group)
+    urls += [(f"{base}/address/{a}", last) for a in sitemap_agents()]   # 1.26.441: Googlebot may crawl these (its robots group)
     urls = [(u, d) for u, d in urls if not sitemap_blocked(u[len(base):] if u.startswith(base) else u, googlebot=True)]
     # 1.26.438: every listed URL is its own canonical (no tab URL that names another page as canonical, no redirect)
     body = "".join(f"<url><loc>{E(u)}</loc><lastmod>{d}</lastmod></url>" for u, d in urls)
@@ -1476,7 +1476,7 @@ class H(BaseHTTPRequestHandler):
         except Exception:
             return None
     def _crawler_address(self, fn, path):
-        """1.26.440: a search crawler on an Agent page. Googlebot ignores Crawl-delay, so the cap is here: a copy kept for
+        """1.26.441: a search crawler on an Agent page. Googlebot ignores Crawl-delay, so the cap is here: a copy kept for
         CRAWL_ADDR_TTL serves with no slot; otherwise at most CRAWL_ADDR_MAX renders run at once (the crawler render reads
         the archive only, never upstream) and the rest get the Busy card as 503 with Retry-After, never a pile-up."""
         h = crawl_addr_get(path)
@@ -1570,7 +1570,7 @@ class H(BaseHTTPRequestHandler):
         if self._is_address_light_path(): return self._address_gated(fn)   # 1.26.319: get_address / /api/address light copy when no heavy slot
         path = self._path_only()
         if getattr(self, "command", "GET") == "GET" and path.startswith("/address/") and self._is_search_crawler():
-            return self._crawler_address(fn, path)   # 1.26.440: cache-first, one render at a time, else Busy with Retry-After
+            return self._crawler_address(fn, path)   # 1.26.441: cache-first, one render at a time, else Busy with Retry-After
         if getattr(self, "command", "GET") == "GET" and PAGE_LIMITED.match(path) and self.page_limited(): return   # R2 (1.26.280): reject an over-limit /address or /tx client here, before it can take a heavy slot or a cache render
         if self._html_hit(): return fn()   # fresh, a pinned visitor page at any age, or a usable cheap copy: no slot
         if HC.ENABLED:
@@ -2002,7 +2002,7 @@ class H(BaseHTTPRequestHandler):
                 if html[0] == 404 and CACHEABLE_404.match(path):
                     return self.send(html[0], html[1], extra={"Cache-Control": "public, max-age=60, s-maxage=300"})
                 return self.send(*html)
-            if crawler and path.startswith("/address/") and isinstance(html, str): crawl_addr_put(path, html)   # 1.26.440
+            if crawler and path.startswith("/address/") and isinstance(html, str): crawl_addr_put(path, html)   # 1.26.441
             return self.send(200, html)
         except BrokenPipeError:
             pass

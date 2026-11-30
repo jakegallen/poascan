@@ -11,7 +11,7 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
-## [1.26.440] - 2026-11-30
+## [1.26.441] - 2026-11-30
 
 ### Changed
 - robots.txt: a Googlebot group allows Agent pages (`/address/`) again; `/tx/`, `/ws`, `/fragment/` and sorted copies stay off for it. The `*` group and the AI crawler group still keep `/address/` and `/tx/` off.
@@ -19,6 +19,11 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ### Added
 - Agent pages for search crawlers are served cache-first: a kept copy (6 h, compressed, its own 6 MB budget) with no render, otherwise one crawler render at a time; the rest get the Busy card as 503 with Retry-After 120. `/api/health` `crawler_address` shows hits, renders, busy and entries.
+
+## [1.26.440] - 2026-11-30
+
+### Fixed
+- `get_address` and the light address copy tell whether the balance holds the newest close by when POAScan read the agent list, not by the agent list row's own `ts`, so the 1.26.439 `spendable_est` (balance less locked) applies there too once the balance is fresh.
 
 ## [1.26.439] - 2026-11-30
 
