@@ -20,6 +20,11 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 ### Added
 - Agent pages for search crawlers are served cache-first: a kept copy (6 h, compressed, its own 6 MB budget) with no render, otherwise one crawler render at a time; the rest get the Busy card as 503 with Retry-After 120. `/api/health` `crawler_address` shows hits, renders, busy and entries.
 
+## [1.26.439] - 2026-11-30
+
+### Fixed
+- An address's `spendable_est` is now its balance less `locked_est`, the way minepoa.com's `/api/hosted/me` states spendable, so `spendable_est` plus `locked_est` equals the balance. It used to be the held rewards less locked, so POA that moved outside the rewards (transfers, swaps, fees) stayed counted as spendable. `locked_est` is unchanged. While `rewards_behind` is true, or while the balance predates a held close that paid the address, the held split is kept as before. Same on the address page, `get_address` and the light copy.
+
 ## [1.26.438] - 2026-11-30
 
 ### Fixed
