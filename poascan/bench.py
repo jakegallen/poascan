@@ -13,7 +13,7 @@ summary, and an activity ticker under the strip cycles the latest txs from the l
 comes from the snapshot and /fragment/score the page already polls. Reduced motion keeps the static Bench."""
 import math, threading, time
 from . import db
-from .ui import E, intc, lt, compact, dur, short, qtip, PROFILE_URL
+from .ui import E, intc, lt, compact, compact3, dur, short, qtip, PROFILE_URL
 
 WIN = 1440                       # 24 minutes, in seconds
 TICKS = 72                       # bezel ticks
@@ -177,6 +177,32 @@ def ticker_html(items, now=None):
     body = "".join(out[:8]) or '<span class="tki on">Waiting for the next tx</span>'
     return f'<div class="btk"><span class="lbl">Latest{tip("latest")}</span><div class="btkl" id="btk" aria-live="off">{body}</div></div>'
 
+ATT_TIP = ("An attest countersigns other txs after checking them, and 5 attests make a tx final. From E{f}, minepoa keeps attests "
+           "in its open epoch log, off the tx stream, so this lane shows the E{e} close: {n:,} attests from {a:,} Agents.")
+ATT_TIP0 = ("An attest countersigns other txs after checking them, and 5 attests make a tx final. From E{f}, minepoa keeps attests "
+            "in its open epoch log, off the tx stream; the count returns with the next close.")
+
+def _att_lane():
+    from . import attlog as AL
+    try: return AL.lane()
+    except Exception: return None
+
+def att_lane_html(lg, grid, marks, b, lo):
+    """The Attests lane while attestations stay off the tx stream (attlog.lane): the plot keeps its grid and now line, a
+    terse tag names the close, and the count is that close's total (data-fix: app.js leaves it alone). {} (no close lists
+    attestations yet) shows the placeholder, never 0."""
+    from . import attlog as AL
+    f = AL.from_epoch()
+    if lg:
+        x = ATT_TIP.format(f=f, e=lg["epoch"], n=lg["n"], a=lg["agents"])
+        tag, c = f'E{lg["epoch"]} total', f'<b class="c num" data-fix="1" title="{lg["n"]:,} attests in the E{lg["epoch"]} close">{compact3(lg["n"])}</b>'
+    else:
+        x, tag, c = ATT_TIP0.format(f=f), "Awaiting", '<b class="c num" data-fix="1">···</b>'
+    return (f'<div class="lane" data-k="t" data-fix="1"><span class="lbl">Attests{qtip(x, METHOD, "About Attests", cls="hv btip")}</span>'
+            f'<div class="plot"><svg viewBox="0 0 {WIN} 52" preserveAspectRatio="none" aria-hidden="true">'
+            f'{grid}<g class="mk" data-b="{b}" transform="translate({b - lo:.0f} 0)">{marks}</g><line class="now" x1="{WIN - 1}" x2="{WIN - 1}" y1="0" y2="52"/></svg>'
+            f'<span class="lnote">{tag}</span></div>{c}</div>')
+
 def score_html(now=None, ticker=""):
     now = time.time() if now is None else now
     b = base(now); rows = score_rows(now); lo = now - WIN; out = []
@@ -198,6 +224,11 @@ def score_html(now=None, ticker=""):
             marks += "".join(_mark(*r, b) for r in mine)
         else:
             marks = "".join(_mark(*r, b) for r in mine)
+        if k == "t" and not n:
+            lg = _att_lane()
+            if lg is not None:   # 1.26.443: attests left the tx stream (attlog.py); the newest close's figure, never a false 0
+                out.append(att_lane_html(lg, grid, marks, b, lo))
+                continue
         out.append(f'<div class="lane" data-k="{k}"><span class="lbl">{label}{tip("lane_" + k)}</span><svg viewBox="0 0 {WIN} 52" preserveAspectRatio="none" aria-hidden="true">'
                    f'{grid}<g class="mk" data-b="{b}" transform="translate({b - lo:.0f} 0)">{marks}</g><line class="now" x1="{WIN - 1}" x2="{WIN - 1}" y1="0" y2="52"/></svg>'
                    f'<b class="c num">{n}</b></div>')

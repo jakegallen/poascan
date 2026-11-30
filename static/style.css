@@ -1064,6 +1064,7 @@ td a.mono{display:inline-block;min-width:24px}
 /* the Seals lane: clusters as HTML over the lane's SVG (bench.py seal_layer), so pills stay round and counts stay crisp */
 .score{position:relative}
 .lane .plot{position:relative;height:52px;min-width:0;overflow:hidden}
+.lane .lnote{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);font:500 11px/1 var(--mono);color:var(--mute);white-space:nowrap;pointer-events:none}
 .sk{position:absolute;inset:0;pointer-events:none}
 .sm{position:absolute;top:50%;box-sizing:border-box;height:16px;padding:0 6px;transform:translate(-50%,-50%);border-radius:var(--r-pill);background:var(--verd);
  color:var(--ink-0);font:500 10px/16px var(--mono);font-style:normal;font-variant-numeric:tabular-nums;text-align:center;white-space:nowrap;
