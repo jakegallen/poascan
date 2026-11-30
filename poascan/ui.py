@@ -501,6 +501,21 @@ def _ztime(ts, fmt="%H:%MZ"):
     iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(ts)))
     return f'<time data-upts="{int(ts)}" datetime="{iso}">{time.strftime(fmt, time.gmtime(int(ts)))}</time>'
 
+def _pt_offset(ts):
+    """Hours from UTC to US Pacific at ts (-7 in daylight time, -8 otherwise). US rule, no tz database needed in the image:
+    daylight time from the second Sunday of March 10:00 UTC to the first Sunday of November 09:00 UTC."""
+    import calendar as _c
+    y = time.gmtime(ts).tm_year
+    def sunday(month, n):
+        first = _c.weekday(y, month, 1); return 1 + (6 - first) % 7 + 7 * (n - 1)
+    start = _c.timegm((y, 3, sunday(3, 2), 10, 0, 0)); end = _c.timegm((y, 11, sunday(11, 1), 9, 0, 0))
+    return -7 if start <= ts < end else -8
+
+def pt_z(ts):
+    """'Nov 13, 8:56 PM PT (04:56Z)': the date and time in PT, then UTC (1.26.438, header status reasons)."""
+    ts = int(ts); p = time.gmtime(ts + _pt_offset(ts) * 3600)
+    return f'{time.strftime("%b", p)} {p.tm_mday}, {(p.tm_hour % 12) or 12}:{p.tm_min:02d} {"AM" if p.tm_hour < 12 else "PM"} PT ({time.strftime("%H:%MZ", time.gmtime(ts))})'
+
 def _route_lines():
     """[(text, html)] for the header status note, [] when no route is Halted or Down."""
     try:
@@ -511,7 +526,7 @@ def _route_lines():
     for r in rs:
         w = "degraded" if r.get("covered_by") else "halted" if r["state"] == "halted" else "down"   # 1.26.201: covered by the fast index
         t = r["since_ts"]
-        out.append((f'{r["label"]} {w} since {time.strftime("%b %-d, %H:%MZ", time.gmtime(t))}.' if t else f'{r["label"]} {w}.',   # 1.26.438: the date too ("since Nov 14, 04:56Z")
+        out.append((f'{r["label"]} {w} since {pt_z(t)}.' if t else f'{r["label"]} {w}.',   # 1.26.438: date and PT too ("since Nov 13, 8:56 PM PT (04:56Z)")
                     f'{E(r["label"])} {w} since {_ztime(t, "%b %-d, %H:%MZ")}.' if t else f'{E(r["label"])} {w}.'))
     if out and d.get("as_of_ts"):
         a = d["as_of_ts"]; out.append((f'Probes as of {time.strftime("%H:%MZ", time.gmtime(a))}.', f'Probes as of {_ztime(a)}.'))

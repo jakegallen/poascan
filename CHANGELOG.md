@@ -17,7 +17,7 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 - Search indexing: the Apps tabs (ATP-20, ATP-721, Art, Games) and the Live tabs (MCP, Spec, Feeds) are each their own canonical URL. They all named the bare `/apps` or `/live` as canonical, so Google folded them into Posts and REST while the sitemap listed them.
 - The sitemap no longer lists `/apps?tab=posts` (the same page as `/apps`). Every sitemap URL is now its own canonical, robots-allowed and never a 301 (`tools/seo_index_test.py`).
 - `/about` links Check my wallet at `/start?tab=check`, not the `/wallet` 301.
-- `/api/v1/summary` `pill.reasons`: a halted or down route names the date with the time, e.g. "Joining halted since Nov 14, 04:56Z".
+- `/api/v1/summary` `pill.reasons`: a halted or down route names the date and time in PT and UTC, e.g. "Joining halted since Nov 13, 8:56 PM PT (04:56Z)".
 
 ### Added
 - Protocol label "Open records" for `att_open_log_from_epoch` (minepoa v0.142: from this epoch attestation records live only in the open epoch log plus unpacked seals).

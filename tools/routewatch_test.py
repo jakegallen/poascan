@@ -115,7 +115,10 @@ check("og: Routes halted", OG._upgrade()[1] == "Routes halted" and "Upgrade comp
 p = U.status_pill(dict(state="live", label="Live", why="Live", fetched_at=NOW))
 check("header: Live turns Partial", p["state"] == "partial" and p["label"] == "Partial")
 check("header: one line per halted route with its start time", any(x.startswith("Tx lookup halted since ") for x in p["reasons"]) and any(x.startswith("Swap writes down since ") for x in p["reasons"]))
-check("header (1.26.438): a since time carries its date (since Nov 14, 04:56Z)", any(re.match(r"Tx lookup halted since [A-Z][a-z]{2} \d{1,2}, \d\d:\d\dZ\.$", x) for x in p["reasons"]))
+check("header (1.26.438): a since time carries its date, PT and UTC (since Nov 13, 8:56 PM PT (04:56Z))", any(re.match(r"Tx lookup halted since [A-Z][a-z]{2} \d{1,2}, \d{1,2}:\d\d [AP]M PT \(\d\d:\d\dZ\)\.$", x) for x in p["reasons"]))
+check("pt_z: Nov 14 04:56Z is Nov 13, 8:56 PM PT; summer is PDT -7", U.pt_z(1794632160) == "Nov 13, 8:56 PM PT (04:56Z)" and U.pt_z(1783933200) == "Jul 13, 2:00 AM PT (09:00Z)"
+      and U.pt_z(1794160800) == "Nov 8, 10:00 AM PT (18:00Z)" and U.pt_z(1793616000) == "Nov 2, 2:40 AM PT (10:40Z)"
+      and U.pt_z(1793523540) == "Nov 1, 1:59 AM PT (08:59Z)" and U.pt_z(1793523600) == "Nov 1, 1:00 AM PT (09:00Z)")
 check("header (1.26.300 checklist): Tx lookup Halted row, the read time in HH:MMZ without script, no since times",
       "<span>Tx lookup</span><b>Halted</b>" in p["pop"] and re.search(r'Updated <time data-upts="\d+" datetime="[^"]+Z">\d\d:\d\dZ</time>', p["pop"]) is not None and "since" not in p["pop"])
 
