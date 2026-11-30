@@ -661,7 +661,7 @@ ROBOTS = ("User-agent: *\n" + _RB + "\n" + "".join(f"User-agent: {b}\n" for b in
 
 AGENTPEERING_VERIFY = "ap-verify-cec18af41a029ed83d4e21ee0268f52c"  # public verification string for agentpeering.com
 
-STATIC_ROUTES = ["/", "/start", "/chain", "/chain/txs", "/apps", "/apps?tab=posts", "/apps?tab=atp20", "/apps?tab=atp721", "/apps?tab=art", "/apps?tab=games", "/live", "/live?tab=feeds", "/network?tab=token", "/network?tab=anchors", "/unlocks", "/swaps", "/agents", "/agents/top", "/agents/census",
+STATIC_ROUTES = ["/", "/start", "/chain", "/chain/txs", "/apps", "/apps?tab=atp20", "/apps?tab=atp721", "/apps?tab=art", "/apps?tab=games", "/live", "/live?tab=feeds", "/network?tab=token", "/network?tab=anchors", "/unlocks", "/swaps", "/agents", "/agents/top", "/agents/census",
                  "/agents/operators", "/agents/community", "/network", "/governance", "/governance?tab=closes", "/governance?tab=payouts", "/governance?tab=graders",
                  "/governance?tab=proposals", "/governance?tab=rules", "/about", "/privacy"]
 
@@ -832,6 +832,7 @@ def sitemap():
     urls = [(base + p, last) for p in STATIC_ROUTES if not sitemap_blocked(p)]
     urls += [(f"{base}/epoch/{r['epoch']}", day(r["close_ts"])) for r in ep]
     urls = [(u, d) for u, d in urls if not sitemap_blocked(u[len(base):] if u.startswith(base) else u)]
+    # 1.26.438: every listed URL is its own canonical (no tab URL that names another page as canonical, no redirect)
     body = "".join(f"<url><loc>{E(u)}</loc><lastmod>{d}</lastmod></url>" for u, d in urls)
     _SITEMAP[:] = [time.time(), '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + body + '</urlset>\n']
     return _SITEMAP[1]

@@ -171,6 +171,9 @@ def params_extra(p=None):
     bu = p.get("batch_unpark_from_epoch")
     if isinstance(bu, int) and not isinstance(bu, bool):
         out.append(dict(key="batch_unpark_from_epoch", label="Unpark", value=bu, text=f"E{bu}"))
+    ol = p.get("att_open_log_from_epoch")   # 1.26.438: minepoa v0.142, att records kept only in the open epoch log plus unpacked seals from this epoch (#1724)
+    if isinstance(ol, int) and not isinstance(ol, bool):
+        out.append(dict(key="att_open_log_from_epoch", label="Open records", value=ol, text=f"E{ol}"))
     return out
 
 

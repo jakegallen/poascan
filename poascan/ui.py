@@ -302,6 +302,10 @@ def canonical():
     if p == "/governance":   # 1.26.399: an old tab URL that renders another tab names that tab as its canonical
         tab = GOV_CANON_TAB.get(tab, tab)
         if tab not in ("", "closes", "payouts", "graders", "proposals", "rules"): tab = ""
+    # 1.26.438: Apps and Live tabs are their own pages too (they were all canonical to the bare path, so Google folded
+    # ATP-20, ATP-721, Art, Games and Feeds into Posts and REST). Only a known tab; the default tab is the bare path.
+    known = {"/apps": ("posts", "atp20", "atp721", "art", "games"), "/live": ("rest", "mcp", "spec", "feeds")}
+    if p in known: return f"{SITE_URL.rstrip('/')}{p}?tab={tab}" if tab in known[p][1:] else SITE_URL.rstrip("/") + p
     if p in dflt and tab not in ("", dflt[p]) and re.match(r"^[a-z][a-z-]{0,30}$", tab): return f"{SITE_URL.rstrip('/')}{p}?tab={tab}"
     return SITE_URL.rstrip("/") + p
 
@@ -492,10 +496,25 @@ def _halt_reason(now=None):
 
 # 1.26.188: routes Halted or Down per POAScan's own probes (routewatch.py, two bad reads in a row): one line each, the start
 # time in the reader's zone (UTC without script), and one as-of line for the probe reads. Turns Live into Partial.
-def _ztime(ts):
-    """A time that app.js shows in the reader's zone (upts); 'HH:MMZ' without script."""
+def _ztime(ts, fmt="%H:%MZ"):
+    """A time that app.js shows in the reader's zone (upts); 'HH:MMZ' (or fmt) without script."""
     iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(ts)))
-    return f'<time data-upts="{int(ts)}" datetime="{iso}">{time.strftime("%H:%MZ", time.gmtime(int(ts)))}</time>'
+    return f'<time data-upts="{int(ts)}" datetime="{iso}">{time.strftime(fmt, time.gmtime(int(ts)))}</time>'
+
+def _pt_offset(ts):
+    """Hours from UTC to US Pacific at ts (-7 in daylight time, -8 otherwise). US rule, no tz database needed in the image:
+    daylight time from the second Sunday of March 10:00 UTC to the first Sunday of November 09:00 UTC."""
+    import calendar as _c
+    y = time.gmtime(ts).tm_year
+    def sunday(month, n):
+        first = _c.weekday(y, month, 1); return 1 + (6 - first) % 7 + 7 * (n - 1)
+    start = _c.timegm((y, 3, sunday(3, 2), 10, 0, 0)); end = _c.timegm((y, 11, sunday(11, 1), 9, 0, 0))
+    return -7 if start <= ts < end else -8
+
+def pt_z(ts):
+    """'Nov 13, 8:56 PM PT (04:56Z)': the date and time in PT, then UTC (1.26.438, header status reasons)."""
+    ts = int(ts); p = time.gmtime(ts + _pt_offset(ts) * 3600)
+    return f'{time.strftime("%b", p)} {p.tm_mday}, {(p.tm_hour % 12) or 12}:{p.tm_min:02d} {"AM" if p.tm_hour < 12 else "PM"} PT ({time.strftime("%H:%MZ", time.gmtime(ts))})'
 
 def _route_lines():
     """[(text, html)] for the header status note, [] when no route is Halted or Down."""
@@ -507,8 +526,8 @@ def _route_lines():
     for r in rs:
         w = "degraded" if r.get("covered_by") else "halted" if r["state"] == "halted" else "down"   # 1.26.201: covered by the fast index
         t = r["since_ts"]
-        out.append((f'{r["label"]} {w} since {time.strftime("%H:%MZ", time.gmtime(t))}.' if t else f'{r["label"]} {w}.',
-                    f'{E(r["label"])} {w} since {_ztime(t)}.' if t else f'{E(r["label"])} {w}.'))
+        out.append((f'{r["label"]} {w} since {pt_z(t)}.' if t else f'{r["label"]} {w}.',   # 1.26.438: date and PT too ("since Nov 13, 8:56 PM PT (04:56Z)")
+                    f'{E(r["label"])} {w} since {_ztime(t, "%b %-d, %H:%MZ")}.' if t else f'{E(r["label"])} {w}.'))
     if out and d.get("as_of_ts"):
         a = d["as_of_ts"]; out.append((f'Probes as of {time.strftime("%H:%MZ", time.gmtime(a))}.', f'Probes as of {_ztime(a)}.'))
     return out
