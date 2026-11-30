@@ -11,6 +11,11 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [1.26.440] - 2026-11-30
+
+### Fixed
+- `get_address` and the light address copy tell whether the balance holds the newest close by when POAScan read the agent list, not by the agent list row's own `ts`, so the 1.26.439 `spendable_est` (balance less locked) applies there too once the balance is fresh.
+
 ## [1.26.439] - 2026-11-30
 
 ### Fixed
