@@ -856,14 +856,23 @@ def vest_split(rb, n=None, vest=None):
         return early + sp, lk
     return vesting_split(c, n, vest)
 
-def spendable_of(bal, sp, lk, behind=False):
+def spendable_of(bal, sp, lk, behind=False, bal_at=None, rb=None):
     """1.26.439: one address's spendable_est as minepoa's /api/hosted/me states it: balance less locked.
     vest_split gives spendable as the held rewards less locked, so POA that moved outside the rewards (transfers in or out,
     swap escrow, fees) went uncounted: a transfer is spendable at once and leaves from the spendable part, so spendable
     plus locked read above or below the balance by that net amount. Locked is unchanged (the vesting schedule); spendable
     is the rest of the balance, so spendable + locked = balance. While the close records are behind the balance
-    (rewards_behind) the held split is kept as it stands, never re-split against a balance that holds a newer close."""
+    (rewards_behind) the held split is kept as it stands, never re-split against a balance that holds a newer close.
+    The other way round too: when the balance (read at bal_at) predates a held close that paid this address (rb), the
+    balance does not hold that close yet, so the held split is kept until a newer balance is read."""
     if bal is None or lk is None or behind: return sp
+    if bal_at and rb:
+        try:
+            t = int(bal_at)
+            paid = lambda g: float(rb.get(g) or rb.get(str(g)) or 0) > 0
+            if any(int(e.get("ts") or 0) > t and paid(S.gkey(int(e.get("epoch", 0)), S.CURRENT)) for e in segment_closes(S.CURRENT)):
+                return sp
+        except (TypeError, ValueError): return sp
     try: b = float(bal)
     except (TypeError, ValueError): return sp
     return max(0.0, b - float(lk))

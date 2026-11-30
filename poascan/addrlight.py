@@ -99,7 +99,7 @@ def payload(addr, reason="cache"):
             if bal is not None:   # 1.26.439: balance less locked, as /api/hosted/me; local data only
                 try:
                     from . import rewardbasis as _RB
-                    sp = A.spendable_of(bal, sp, lk, _RB.basis(float(bal), rsum - _CC.applied(a), as_of if isinstance(as_of, int) else None, a, rb)["behind"])
+                    sp = A.spendable_of(bal, sp, lk, _RB.basis(float(bal), rsum - _CC.applied(a), as_of if isinstance(as_of, int) else None, a, rb)["behind"], as_of, rb)
                 except Exception: pass   # keep the held split
             sp, lk = round(sp, 6), round(lk, 6)
             vest_src = "close_records"

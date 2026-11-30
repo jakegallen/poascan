@@ -747,7 +747,7 @@ def address(a):
     from . import rewardbasis as RB
     cca = _CC.applied(a); rnet = rsum - cca   # 1.26.261: ballot 2464 burned cca from locked at E44, so the balance is that much under the reward sum
     rbs = RB.basis(bal, rnet, bb.get("as_of"), a, rb); rtag = RB.tag_text(rbs)   # 1.26.216: the balance is ahead of the held close records
-    sp = A.spendable_of(bal, sp, lk, rbs["behind"])   # 1.26.439: balance less locked, as /api/hosted/me
+    sp = A.spendable_of(bal, sp, lk, rbs["behind"], bb.get("as_of"), rb)   # 1.26.439: balance less locked, as /api/hosted/me
     if rtag: vest_note += f" <b>Balance is ahead of these figures by {full(rbs['balance_ahead_by'])} POA</b>: {E(rbs['reason'])}. Shown as of the close they stand at, not re-split."
     elif bal is not None and abs(bal - rnet) > 0.01: vest_note += f" <b>Balance differs from reward sum{' less the carry correction' if cca else ''} by {full(bal - rnet)} POA</b> (transfers or swaps; those are spendable immediately), so the split may be off."
     if cca: vest_note += f" Ballot 2464 burned {full(cca)} POA of this Agent's locked at the E{_CC.CLOSE} close; spendable did not change."

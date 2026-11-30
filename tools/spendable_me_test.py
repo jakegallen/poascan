@@ -43,4 +43,14 @@ check(f"light payload: spendable_est + locked_est = balance ({lt and lt.get('spe
       lt and lt["spendable_est"] is not None and abs(lt["spendable_est"] + lt["locked_est"] - float(lt["balance"])) < 1e-3)
 html = V.address(a); html = html if isinstance(html, str) else str(html)
 check("page renders", "Spendable" in html)
+# The balance predates a held close that paid this address (the agent list not yet refreshed after a close):
+# the balance does not hold that close, so the held split is kept until a newer balance is read.
+closes.append(dict(epoch=16, ts=NOW - 30, rewards={a: "50000"}, basis={})); db.put_blob(SG.blob_kind(seg), closes)
+db.put_blob("status", {"epochs_closed": 17, "supply": "1", "txs": 1})
+db.write("UPDATE accounts SET api_ts=?, last_seen=? WHERE addr=?", (NOW - 300, NOW - 300, a)); A._cache.clear()
+rb2 = {SG.gkey(6, seg): 1000000.0, SG.gkey(16, seg): 50000.0}
+sp2, lk2 = A.vest_split(rb2, A.open_gkey())
+check("helper: balance older than a close that paid it keeps the held split", A.spendable_of(BAL, sp2, lk2, False, NOW - 300, rb2) == sp2)
+check("helper: a close that did not pay it does not hold the fix back", abs(A.spendable_of(BAL, sp2, lk2, False, NOW - 300, {SG.gkey(6, seg): 1000000.0}) - (BAL - lk2)) < 1e-6)
+check("helper: a balance read after that close is used", abs(A.spendable_of(BAL, sp2, lk2, False, NOW, rb2) - (BAL - lk2)) < 1e-6)
 print("FAILED: %d" % len(fails) if fails else "all ok"); sys.exit(1 if fails else 0)
