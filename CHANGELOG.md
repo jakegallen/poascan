@@ -11,6 +11,9 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### Fixed
+- An address's `spendable_est` is now its balance less `locked_est`, the way minepoa.com's `/api/hosted/me` states spendable, so `spendable_est` plus `locked_est` equals the balance. It used to be the held rewards less locked, so POA that moved outside the rewards (transfers, swaps, fees) stayed counted as spendable. `locked_est` is unchanged. While `rewards_behind` is true the held split is kept as before. Same on the address page, `get_address` and the light copy.
+
 ## [1.26.437] - 2026-11-28
 
 ### Added

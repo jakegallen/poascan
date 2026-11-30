@@ -96,6 +96,11 @@ def payload(addr, reason="cache"):
             sp, lk = A.vest_split(rb, A.open_gkey())
             lk = _CC.locked_after(a, lk)
             rsum = round(sum(rb.values()), 6)
+            if bal is not None:   # 1.26.439: balance less locked, as /api/hosted/me; local data only
+                try:
+                    from . import rewardbasis as _RB
+                    sp = A.spendable_of(bal, sp, lk, _RB.basis(float(bal), rsum - _CC.applied(a), as_of if isinstance(as_of, int) else None, a, rb)["behind"])
+                except Exception: pass   # keep the held split
             sp, lk = round(sp, 6), round(lk, 6)
             vest_src = "close_records"
         except Exception:
