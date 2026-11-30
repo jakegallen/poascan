@@ -115,6 +115,7 @@ check("og: Routes halted", OG._upgrade()[1] == "Routes halted" and "Upgrade comp
 p = U.status_pill(dict(state="live", label="Live", why="Live", fetched_at=NOW))
 check("header: Live turns Partial", p["state"] == "partial" and p["label"] == "Partial")
 check("header: one line per halted route with its start time", any(x.startswith("Tx lookup halted since ") for x in p["reasons"]) and any(x.startswith("Swap writes down since ") for x in p["reasons"]))
+check("header (1.26.438): a since time carries its date (since Nov 14, 04:56Z)", any(re.match(r"Tx lookup halted since [A-Z][a-z]{2} \d{1,2}, \d\d:\d\dZ\.$", x) for x in p["reasons"]))
 check("header (1.26.300 checklist): Tx lookup Halted row, the read time in HH:MMZ without script, no since times",
       "<span>Tx lookup</span><b>Halted</b>" in p["pop"] and re.search(r'Updated <time data-upts="\d+" datetime="[^"]+Z">\d\d:\d\dZ</time>', p["pop"]) is not None and "since" not in p["pop"])
 
