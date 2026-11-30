@@ -179,7 +179,7 @@ def _feed_rows():
     from . import views2 as V2
     fd = A.feeds(); g = {k: [] for k, _, _ in GROUP}
     def put(label, state, tip):
-        st = {"OK": "ok", "Down": "down", "Stale": "down"}.get(state, "degraded" if state in ("Degraded", "Partial", "degraded") else state if state in g else "other")
+        st = {"OK": "ok", "Down": "down", "Stale": "down"}.get(state, "degraded" if state in ("Degraded", "Partial", "degraded", "Node warming", "Wait", "warming", "Warming") else state if state in g else "other")
         if seen().new(label): g[st].append(f'<li><span title="{E(tip)}">{E(label)}</span></li>')
     for r in fd.get("routes") or []: put(r["label"], r["state"].capitalize() if r["state"] != "unknown" else "other", f'{r["label"]}: {r["detail"]}')
     for f in fd["feeds"]:
@@ -204,9 +204,23 @@ def _V2():
     from . import views2
     return views2
 
+def _warming_head():
+    """One Health headline plus the phase/start/elapsed/epoch line, or empty when the node is not warming."""
+    from . import nodewarm as NW
+    from .ui import E
+    nw = NW.public()
+    if not nw: return ""
+    why = NW.reason_text(nw)
+    line = f'<p class="fdnw">{E(why)}</p>' if why else ""
+    return (f'<div class="fdh nwhead"><span class="lbl">Health</span>'
+            f'<span class="tag warn" data-health="Node warming">Node warming</span>'
+            f'<span class="lbl">Chain</span><span class="tag warn">Wait</span></div>{line}')
+
+
 def health_body(view=""):
     from . import views2 as V2
     sd = V2.status_data(); now = time.time()
+    head = _warming_head()
     if view == "details":
         d = [f'<div class="kit-sec"><span class="lbl">Freshness</span>{V2.freshness_html()}</div>']
         try: d.append(f'<div class="kit-sec"><span class="lbl">Reconciliation</span>{V2.recon_card()}</div>')
@@ -219,8 +233,8 @@ def health_body(view=""):
         d.append(f'<div class="kit-sec"><span class="lbl">Endpoints</span>{tb}</div>')
         d.append(KIT.split('<span class="lbl">Finality lag · 24h</span>' + lagc, '<span class="lbl">Latency p50 · hourly</span>' + latc))
         d.append(KIT.split('<span class="lbl">Uptime · daily UTC</span>' + V2.uptime_chart_html(), '<span class="lbl">Last 7d</span>' + V2.uptime_table_html()))   # the uptime history stays on Health
-        return "".join(d)
-    return KIT.split(_feed_rows(), _incidents(sd, now))
+        return head + "".join(d)
+    return head + KIT.split(_feed_rows(), _incidents(sd, now))
 
 def _joins(rng):
     """Joins per hour (24h, 7d) or per day (30d, All) from the join memos in the archive: the same series as /api/v1/agents/hourly."""

@@ -346,7 +346,7 @@ def status_page(title="Network upgrade"):
     from . import views
     return views.page(title, upgrade_body(), "/network")
 
-FEED_TAG = {"OK": "ok", "Partial": "warn", "Degraded": "warn", "Down": "bad", "Live": "ok", "Stalled": "warn", "Stale": "bad", "Retired": "", "Paused upstream": "warn"}
+FEED_TAG = {"OK": "ok", "Partial": "warn", "Degraded": "warn", "Down": "bad", "Live": "ok", "Stalled": "warn", "Stale": "bad", "Retired": "", "Paused upstream": "warn", "Node warming": "warn", "Wait": "warn"}
 
 def feeds_html(fd=None):
     """Health headline, chain state and one row per feed (OK, Degraded or Down, last OK), from A.feeds() like /api/health."""
@@ -358,10 +358,16 @@ def feeds_html(fd=None):
         return f' <span class="dim small" title="{E(f.get("upstream_notice") or "")}">balances safe</span>' if f.get("paused_upstream") else ""
     li = "".join(f'<li data-feed="{E(f["label"])}"><b>{E(f["label"])}</b><span class="tag {FEED_TAG[f["state"]]}">{f["state"]}</span>{_stale(f)}{_paused(f)}'
                  f'<span class="fdt">{rel(f["last_ok"]) if f["last_ok"] else "never"}</span></li>' for f in fd["feeds"])
+    nw = fd.get("node_warming")
+    nwl = f'<p class="fdnw">{E((nw and (nw.get("reason") or "")) or "")}</p>' if nw and (nw.get("reason") or "") else ""
+    if nw and not nwl:
+        from . import nodewarm as _NW
+        rt = _NW.reason_text(nw)
+        nwl = f'<p class="fdnw">{E(rt)}</p>' if rt else ""
     head = (f'<div class="fdh"><span class="lbl">Health</span><span class="tag {FEED_TAG[fd["state"]]}" data-health="{fd["state"]}">{fd["state"]}</span>'
-            f'<span class="lbl">Chain</span><span class="tag {FEED_TAG[fd["chain"]]}">{fd["chain"]}</span></div>')
+            f'<span class="lbl">Chain</span><span class="tag {FEED_TAG[fd["chain"]]}">{fd["chain"]}</span></div>' + nwl)
     # 1.26.220: the six routes the headline is built from; Core ones (mining, grading) decide OK vs Partial
-    RT = {"ok": ("ok", "OK"), "degraded": ("warn", "Degraded"), "down": ("bad", "Down"), "unknown": ("", "No read")}
+    RT = {"ok": ("ok", "OK"), "degraded": ("warn", "Degraded"), "down": ("bad", "Down"), "unknown": ("", "No read"), "warming": ("warn", "Wait")}
     rli = "".join(f'<li data-rh="{E(r["id"])}"><b>{E(r["label"])}</b><span class="rtg"><span class="tag {RT[r["state"]][0]}" title="{E(r["detail"])}">{RT[r["state"]][1]}</span>'
                   + ('<span class="tag" title="Decides OK vs Partial (/about#health-core)">Core</span>' if r["core"] else "") + '</span>'
                   + f'<span class="fdt" title="{E(r["detail"])}">{E(r["detail"])}</span></li>' for r in fd.get("routes") or [])
@@ -383,11 +389,13 @@ def _route_strip(rid, label, now):
 def routes_html(d=None):
     """1.26.188: Health, Routes: each watched route Open, Halted or Down (since when) or No read, from POAScan's existing probes
     (routewatch.py: two bad reads in a row turn it, two good reads clear it; Joining opens on one HTTP 200 and a timeout does not keep an older halt). As of the newest read; a route read over 2 h ago is Stale."""
-    from . import routewatch as RW
-    d = d or RW.state(); now = time.time()
+    from . import routewatch as RW, nodewarm as _NW
+    d = d or RW.state(); now = time.time(); warming = bool(_NW.public(now))
     def row(r):
         st = r["state"]; cov = bool(r.get("covered_by"))
-        tag = f'<span class="tag {"warn" if cov else ROUTE_TAG2[st]}"' + (f' title="{E("minepoa.com " + ("halted" if st == "halted" else "down") + "; tx pages load from the fast index")}"' if cov else "") + f'>{r["word"]}</span>'
+        word = "Wait" if warming and st in ("halted", "down") else r["word"]
+        tone = "warn" if warming and st in ("halted", "down") else ("warn" if cov else ROUTE_TAG2[st])
+        tag = f'<span class="tag {tone}"' + (f' title="{E("minepoa.com " + ("halted" if st == "halted" else "down") + "; tx pages load from the fast index")}"' if cov and not warming else "") + f'>{word}</span>'
         why = r.get("stale_reason") or (f'Last read {_ago(now - r["as_of_ts"])} ago' if r.get("as_of_ts") else "")
         sf = flag("Stale", why) if r["stale"] else ""
         since = f'since {lt(r["since_ts"])}' if st in ("halted", "down") and r["since_ts"] else '<span class="na">···</span>'
@@ -395,7 +403,7 @@ def routes_html(d=None):
         return (f'<li data-route="{E(r["id"])}" data-st="{st}"><b>{E(r["label"])}</b><span class="rtg">{tag}{sf}</span><span class="fdt">{since}{dr}</span>'
                 f'{_route_strip(r["id"], r["label"], now)}</li>')
     n = len([r for r in d["routes"] if r["state"] in ("halted", "down")])
-    head = (f'<div class="fdh"><span class="lbl">Halted</span><span class="tag {"bad" if n else "ok"}" data-halted="{n}">{n}</span>'
+    head = (f'<div class="fdh"><span class="lbl">{"Wait" if warming else "Halted"}</span><span class="tag {"warn" if warming else "bad" if n else "ok"}" data-halted="{n}">{n}</span>'
             + (f'<span class="lbl">As of</span>{lt(d["as_of_ts"])}' if d.get("as_of_ts") else "") + '</div>')
     return card("Routes", head + f'<ul class="feeds rtes" aria-label="Routes">{"".join(row(r) for r in d["routes"])}</ul>',
                 '<a class="more" href="/api/v1/routes">API →</a>', id="routes")

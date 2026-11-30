@@ -536,6 +536,13 @@ def status_pill(f):
     """The header pill from analytics.freshness(): state, label, why, href, reasons and the note's HTML (pop)."""
     state, label, why = f["state"], f["label"], f.get("why") or ""
     reasons = []
+    if state == "warming":
+        line = why if why.endswith(".") else (why + "." if why else "")
+        if line: reasons.append(line)
+        links = [("/live?tab=feeds", "Health")]
+        ts = f.get("fetched_at")
+        pop = _pill_pop(label, None, ts, links, ts, state, line or None, ())
+        return dict(state=state, label=label, why=why or "Node warming", href=f.get("href") or "/live?tab=feeds", reasons=reasons, pop=pop)
     # 1.26.220: Partial only for a core route (mining, grading: routehealth.py), the same rule as /api/health. Every other
     # route or feed that is not ok gets its own line and leaves the dot as it is.
     if state == "partial" and why.startswith("Chain live. Not OK: "):
@@ -597,7 +604,7 @@ PILL_NAMES = {"Status": "Chain", "Tx list": "Transactions", "Address lookup": "A
               "Swap writes": "Swap writes", "Networks": "Networks", "Notices": "Notices", "Epochs": "Epochs", "Close records": "Close records",
               "Agents": "Agents", "Anchors": "Anchors"}
 PILL_WORD = {"ok": ("OK", "ok"), "degraded": ("Slow", "warn"), "stalled": ("Slow", "warn"), "stale": ("Slow", "warn"), "paused upstream": ("Paused", "warn"),
-             "paused": ("Paused", "warn"), "down": ("Down", "bad"), "halted": ("Halted", "bad")}
+             "paused": ("Paused", "warn"), "down": ("Down", "bad"), "halted": ("Halted", "bad"), "warming": ("Wait", "warn"), "wait": ("Wait", "warn")}
 
 def _age(ts):
     if not ts: return ""
@@ -614,7 +621,7 @@ def _pill_rows(fdx, state="live", halted=()):
         if not w: return   # Retired and unknown states are left to Health
         seen.add(name); out.append((name, w[0], w[1]))
     for h in sorted(halted): add(PILL_NAMES.get(h, h), "halted")   # a halt outranks the route's own state
-    add("Chain", "down" if state == "stale" else "stalled" if state == "lag" or fdx.get("chain") != "Live" else "ok")
+    add("Chain", "warming" if state == "warming" else "down" if state == "stale" else "stalled" if state == "lag" or fdx.get("chain") != "Live" else "ok")
     for r in fdx.get("routes") or []:
         if r.get("core"): add({"Mining": "Mining", "Grading": "Grading"}.get(r["label"], r["label"]), r["state"])
     for r in fdx.get("routes") or []:
