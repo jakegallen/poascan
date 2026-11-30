@@ -42,12 +42,12 @@ check("no Plus1 in /about, llms.txt, OpenAPI, /api, MCP or any page source", "pl
 # ---- sitemap and robots
 st, sm = get("/sitemap.xml")
 locs = re.findall(r"<loc>([^<]+)</loc>", sm)
-blocked = [u for u in locs if SV.sitemap_blocked(u.replace("https://poascan.io", ""))]
-check("sitemap: no robots.txt-disallowed URLs (/address/, /tx/, sort=, /fragment/, /ws)", not blocked and "/address/" not in sm and "/tx/" not in sm and "sort=" not in sm)
+blocked = [u for u in locs if SV.sitemap_blocked(u.replace("https://poascan.io", ""), googlebot=True)]
+check("sitemap: no URL the Googlebot group disallows (/tx/, sort=, /fragment/, /ws); Agent pages allowed since 1.26.440", not blocked and "/tx/" not in sm and "sort=" not in sm)
 check("sitemap: static routes and epoch closes are listed", st == 200 and "https://poascan.io/chain" in locs and "https://poascan.io/start" in locs and any("/epoch/" in u for u in locs))
 check("sitemap_blocked: /address and sort= are blocked, /chain is not", SV.sitemap_blocked("/address/poa1abc") and SV.sitemap_blocked("/chain/txs?sort=epoch") and not SV.sitemap_blocked("/chain"))
 st, rb = get("/robots.txt")
-check("robots.txt: Crawl-delay and no sorted copies in both groups", rb.count("Crawl-delay: 10") == 2 and rb.count("Disallow: /*sort=") == 2 and "Sitemap: https://poascan.io/sitemap.xml" in rb)
+check("robots.txt: Crawl-delay and no sorted copies in all three groups (Googlebot, *, AI bots)", rb.count("Crawl-delay: 10") == 3 and rb.count("Disallow: /*sort=") == 3 and "Sitemap: https://poascan.io/sitemap.xml" in rb)
 
 # ---- /upgrade release line, health 503 doc
 st, up = get("/upgrade")

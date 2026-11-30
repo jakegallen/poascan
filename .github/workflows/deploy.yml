@@ -93,7 +93,7 @@ jobs:
         run: python tools/deploy1128_test.py
       - name: Every live /api/params key has a Protocol label or is baselined
         run: python tools/params_label_test.py
-      - name: 1.26.438 indexing (every sitemap URL is its own canonical, robots-allowed and not a 301; Apps and Live tabs self-canonical)
+      - name: 1.26.438 and 1.26.440 indexing (sitemap URLs self-canonical, robots-allowed, never a 301; Googlebot group allows Agent pages; crawler Agent pages cache-first, one render at a time)
         run: python tools/seo_index_test.py
       - name: Params mirror (/api/params and /api/v1/params are one slot-exempt route served from the hourly blob with a last-good fallback, so no 503 under load; the emission keys including seal_load_frozen_from_epoch pass through, swap_fee* dropped)
         run: python tools/params_mirror_test.py
