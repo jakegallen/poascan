@@ -17,7 +17,7 @@ db.init()
 srv = open(os.path.join(ROOT, "poascan", "server.py")).read()
 
 # ---- 4c: per-minute open / halted / down from route_checks ----
-now = int(time.time()); m0 = (now // 60) * 60
+m0 = (int(time.time()) // 60) * 60; now = m0 + 30  # mid-minute so now-2 stays in the current bucket
 seed = [
     (now, "hosted_mining", "200", 10, 1),       # current minute: open
     (now - 1, "hosted_mining", "503", 11, 0),   # current minute: halted (503 with halt text)
