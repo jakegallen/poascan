@@ -1,5 +1,5 @@
 """POASCAN HTTP server: pages, read-only JSON/CSV API, static files. Python stdlib only."""
-import json, hashlib, os, re, csv, io, gzip, time, logging, mimetypes, signal, threading, traceback, urllib.parse
+import json, hashlib, os, re, csv, collections, zlib, io, gzip, time, logging, mimetypes, signal, threading, traceback, urllib.parse
 from html import escape as E
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from . import guard as GD
@@ -144,7 +144,7 @@ def api(path, qs):
         return dict(ok=fd["ok"], state=fd["state"], chain=fd["chain"], core=fd["core"], core_basis=fd["core_basis"], core_not_ok=fd["core_not_ok"], degraded=fd["degraded"],
                     routes=fd["routes"], feeds=fd["feeds"], swap_route=_HO.swap_route(), route_halts=_RW.state(), load_1h=dict(total_bytes=sum(load.values()), by_endpoint=load,
                     txlist_every_s=_IX._txlist_every[0], txlist_reads_1h=_IX.txlist_events_1h()), tx_reads=_IX.shed_state(), address_reads=dict(agent_list=V._roster_skips[0], read_path=V._roster_skips[1], agent_list_fresh_s=V.ROSTER_FRESH_S), started=STARTED, commit=COMMIT, live_last_ok=h["live_last_ok"], node_as_of=st.get("as_of"), node_stale=st.get("stale"),
-                    txs_indexed=A.tx_counts()["n"], jobs=h["jobs"], loops=_IX.loop_state(), census=G.census_clock(), endpoints=h["endpoints"], fast_index=FX.public_state(), page_cache=HC.state(), boot=boot_state()), False
+                    txs_indexed=A.tx_counts()["n"], jobs=h["jobs"], loops=_IX.loop_state(), census=G.census_clock(), endpoints=h["endpoints"], fast_index=FX.public_state(), page_cache=HC.state(), crawler_address=crawl_addr_stats(), boot=boot_state()), False
     if path == "/api/routes":   # 1.26.188: route halts from POAScan's existing probes (routewatch.py)
         from . import routewatch as _RW
         return _RW.public(), False
@@ -647,6 +647,35 @@ PAGE_LIMITED = re.compile(r"^/(address|tx)/[^/]+$")
 # ones); the strict patterns keep malformed addresses, swap offers, /ops and every other 404 on no-store.
 CACHEABLE_404 = re.compile(r"^/(?:tx/[0-9a-fA-F]{64}|address/poa1[1-9A-HJ-NP-Za-km-z]{20,60})$")
 _fci_seen = [False]
+# 1.26.441: Agent pages for search crawlers (Googlebot may crawl /address/ again). A small LRU of rendered copies, its own
+# byte budget so it never evicts visitor pages, one crawler render at a time, and a long Retry-After when that one is busy.
+CRAWL_ADDR_MAX = max(1, int(os.environ.get("POASCAN_CRAWL_ADDR_MAX", "1")))
+CRAWL_ADDR_TTL = int(os.environ.get("POASCAN_CRAWL_ADDR_TTL", str(6 * 3600)))
+CRAWL_ADDR_BYTES = int(os.environ.get("POASCAN_CRAWL_ADDR_BYTES", str(6 * 1024 * 1024)))
+CRAWL_ADDR_RETRY = 120
+CRAWL_ADDR_SEM = threading.BoundedSemaphore(CRAWL_ADDR_MAX)
+CRAWL_ADDR_STATS = {"hit": 0, "render": 0, "busy": 0, "stored": 0, "evict": 0}
+_crawl_addr = collections.OrderedDict(); _crawl_addr_bytes = [0]; _crawl_addr_lock = threading.Lock()
+def crawl_addr_get(path, now=None):
+    now = now or time.time()
+    with _crawl_addr_lock:
+        e = _crawl_addr.get(path)
+        if not e: return None
+        if now - e[0] > CRAWL_ADDR_TTL:
+            _crawl_addr_bytes[0] -= len(e[1]); del _crawl_addr[path]; return None
+        _crawl_addr.move_to_end(path); z = e[1]
+    return zlib.decompress(z).decode("utf-8")
+def crawl_addr_put(path, html, now=None):
+    z = zlib.compress(html.encode("utf-8"), 6); n = len(z)   # an Agent page is about 200 KB of HTML, about 10x smaller kept compressed
+    if n > CRAWL_ADDR_BYTES // 8: return
+    with _crawl_addr_lock:
+        old = _crawl_addr.pop(path, None)
+        if old: _crawl_addr_bytes[0] -= len(old[1])
+        _crawl_addr[path] = (now or time.time(), z); _crawl_addr_bytes[0] += n; CRAWL_ADDR_STATS["stored"] += 1
+        while _crawl_addr_bytes[0] > CRAWL_ADDR_BYTES and _crawl_addr:
+            _, e = _crawl_addr.popitem(last=False); _crawl_addr_bytes[0] -= len(e[1]); CRAWL_ADDR_STATS["evict"] += 1
+def crawl_addr_stats():
+    with _crawl_addr_lock: return dict(CRAWL_ADDR_STATS, entries=len(_crawl_addr), bytes=_crawl_addr_bytes[0], max_renders=CRAWL_ADDR_MAX)
 # 1.26.201: Crawl-delay 5 s in every group, and sorted copies of a table (?sort=, ?esort=) are not crawled (bots were 76k page views a day; Bing, Yandex and several AI crawlers honour it)
 # The AI crawler group additionally stays off the heavy per-entity HTML pages (/address/, /tx/): those are
 # what flooded the box, and the same data is available over the API (openapi.json, llms.txt, /mcp), which the
@@ -657,7 +686,10 @@ _fci_seen = [False]
 # API/MCP instead of scraping. Real enforcement is at the Cloudflare edge; this is the polite layer.
 _RB = ("Allow: /api\nAllow: /mcp\nAllow: /openapi.json\nAllow: /llms.txt\nAllow: /.well-known/\nAllow: /\n"
        "Disallow: /ws\nDisallow: /fragment/\nDisallow: /*sort=\nDisallow: /address/\nDisallow: /tx/\nCrawl-delay: 10\n")
-ROBOTS = ("User-agent: *\n" + _RB + "\n" + "".join(f"User-agent: {b}\n" for b in AI_BOTS)
+# 1.26.441 (Jake, Nov 30): Googlebot may crawl Agent pages (/address/) again; /tx/ stays off for it. Google reads only its
+# own group, so the group repeats every other rule. Googlebot ignores Crawl-delay: the server caps it instead (CRAWL_ADDR_*).
+_RB_G = _RB.replace("Disallow: /address/\n", "").replace("Allow: /\n", "Allow: /\nAllow: /address/\n")
+ROBOTS = ("User-agent: Googlebot\n" + _RB_G + "\n" + "User-agent: *\n" + _RB + "\n" + "".join(f"User-agent: {b}\n" for b in AI_BOTS)
           + _RB + "\nSitemap: https://poascan.io/sitemap.xml\n")
 
 AGENTPEERING_VERIFY = "ap-verify-cec18af41a029ed83d4e21ee0268f52c"  # public verification string for agentpeering.com
@@ -814,16 +846,25 @@ def moved(path, qs):
 V.ROUTES = STATIC_ROUTES
 _SITEMAP = [0, ""]
 # 1.26.316: the sitemap lists only robots-allowed, indexable URLs (static routes and every epoch close).
-# /address/ and /tx/ stay Disallowed in robots.txt because those pages are heavy and scrapers hit them, so they
-# must not appear in the sitemap. A future change to make Agent profiles indexable would allow /address/ in
-# robots.txt first, then add a capped list here.
+# 1.26.441: plus a capped list of top Agent pages, which the Googlebot group allows. /tx/ stays out.
 
-def sitemap_blocked(path):
-    """True when robots.txt would keep a crawler off this path or query (Disallow: /ws, /fragment/, /address/, /tx/, /*sort=)."""
+def sitemap_blocked(path, googlebot=False):
+    """True when robots.txt would keep a crawler off this path or query (Disallow: /ws, /fragment/, /address/, /tx/, /*sort=).
+    googlebot=True reads the Googlebot group, which allows /address/ (1.26.441)."""
     route, _, query = (path or "").partition("?")
     if route == "/ws" or route.startswith("/ws/"): return True
-    if route.startswith("/fragment/") or route.startswith("/address/") or route.startswith("/tx/"): return True
+    if route.startswith("/fragment/") or route.startswith("/tx/"): return True
+    if route.startswith("/address/") and not googlebot: return True
     return "sort=" in query
+
+SITEMAP_AGENTS = int(os.environ.get("POASCAN_SITEMAP_AGENTS", "300"))   # 1.26.441: top Agents by lifetime rewards, capped for render cost
+def sitemap_agents(n=None):
+    """The capped Agent list for the sitemap: poa1 addresses with the largest lifetime reward sums (archive only, no upstream read)."""
+    n = SITEMAP_AGENTS if n is None else n
+    try: rb = A.rewards_by_addr()
+    except Exception: return []
+    rows = sorted(((sum(v.values()), a) for a, v in rb.items() if V.ADDR_RX.match(a or "")), reverse=True)
+    return [a for t, a in rows[:max(0, n)] if t > 0]
 
 def sitemap():
     """Static routes and every epoch close. Rebuilt at most every 10 min. Never lists a robots.txt-disallowed URL."""
@@ -832,7 +873,8 @@ def sitemap():
     last = day(max([r["close_ts"] or 0 for r in ep] or [0]) or None)
     urls = [(base + p, last) for p in STATIC_ROUTES if not sitemap_blocked(p)]
     urls += [(f"{base}/epoch/{r['epoch']}", day(r["close_ts"])) for r in ep]
-    urls = [(u, d) for u, d in urls if not sitemap_blocked(u[len(base):] if u.startswith(base) else u)]
+    urls += [(f"{base}/address/{a}", last) for a in sitemap_agents()]   # 1.26.441: Googlebot may crawl these (its robots group)
+    urls = [(u, d) for u, d in urls if not sitemap_blocked(u[len(base):] if u.startswith(base) else u, googlebot=True)]
     # 1.26.438: every listed URL is its own canonical (no tab URL that names another page as canonical, no redirect)
     body = "".join(f"<url><loc>{E(u)}</loc><lastmod>{d}</lastmod></url>" for u, d in urls)
     _SITEMAP[:] = [time.time(), '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + body + '</urlset>\n']
@@ -1433,6 +1475,21 @@ class H(BaseHTTPRequestHandler):
             return CIP.limiter_key(ip) if ip else None
         except Exception:
             return None
+    def _crawler_address(self, fn, path):
+        """1.26.441: a search crawler on an Agent page. Googlebot ignores Crawl-delay, so the cap is here: a copy kept for
+        CRAWL_ADDR_TTL serves with no slot; otherwise at most CRAWL_ADDR_MAX renders run at once (the crawler render reads
+        the archive only, never upstream) and the rest get the Busy card as 503 with Retry-After, never a pile-up."""
+        h = crawl_addr_get(path)
+        if h is not None:
+            CRAWL_ADDR_STATS["hit"] += 1
+            return self.send(200, h, extra={"Cache-Control": PAGE_CACHE, "X-POAScan-Copy": "crawler"})
+        if self._html_hit(): return fn()
+        if not CRAWL_ADDR_SEM.acquire(blocking=False):
+            CRAWL_ADDR_STATS["busy"] += 1; GD.note_shed("addr_html", "bot")
+            return self.send(503, BUSY_HTML, extra={"Retry-After": str(CRAWL_ADDR_RETRY), "Cache-Control": "no-store"})
+        CRAWL_ADDR_STATS["render"] += 1
+        try: return self._scrape_gated(fn)
+        finally: CRAWL_ADDR_SEM.release()
     def _scrape_gated(self, fn):
         """One heavy slot, and only SCRAPE_MAX of these at once. Past the cap, shed without taking a worker. R2: a client
         already at its per-IP heavy cap sheds here too, before the scrape and heavy semaphores."""
@@ -1512,6 +1569,8 @@ class H(BaseHTTPRequestHandler):
         if self._is_health() or self._is_free() or self._mcp_light() or self._is_snapshot() or self._is_moved() or self._chart_ready() or self._is_swap_status() or self._is_params() or self._is_doc_ready() or self._txs_micro_hit(): return fn()
         if self._is_address_light_path(): return self._address_gated(fn)   # 1.26.319: get_address / /api/address light copy when no heavy slot
         path = self._path_only()
+        if getattr(self, "command", "GET") == "GET" and path.startswith("/address/") and self._is_search_crawler():
+            return self._crawler_address(fn, path)   # 1.26.441: cache-first, one render at a time, else Busy with Retry-After
         if getattr(self, "command", "GET") == "GET" and PAGE_LIMITED.match(path) and self.page_limited(): return   # R2 (1.26.280): reject an over-limit /address or /tx client here, before it can take a heavy slot or a cache render
         if self._html_hit(): return fn()   # fresh, a pinned visitor page at any age, or a usable cheap copy: no slot
         if HC.ENABLED:
@@ -1943,6 +2002,7 @@ class H(BaseHTTPRequestHandler):
                 if html[0] == 404 and CACHEABLE_404.match(path):
                     return self.send(html[0], html[1], extra={"Cache-Control": "public, max-age=60, s-maxage=300"})
                 return self.send(*html)
+            if crawler and path.startswith("/address/") and isinstance(html, str): crawl_addr_put(path, html)   # 1.26.441
             return self.send(200, html)
         except BrokenPipeError:
             pass

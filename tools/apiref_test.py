@@ -46,7 +46,7 @@ def main():
         ai = rob.split("User-agent: GPTBot", 1)[-1]
         check("robots: AI crawlers are pointed at the API and kept off /address/ and /tx/",
               "Allow: /api" in ai and "Disallow: /address/" in ai and "Disallow: /tx/" in ai)
-        default = rob.split("User-agent: GPTBot", 1)[0]
+        default = rob.split("User-agent: *", 1)[1].split("User-agent: GPTBot", 1)[0]   # 1.26.441: the * group (Googlebot has its own above it)
         check("robots: the default (all-crawler) group is also kept off /address/ and /tx/ (crawl-storm guard) and allows /mcp + /api",
               "Disallow: /address/" in default and "Disallow: /tx/" in default and "Allow: /mcp" in default and "Allow: /api" in default)
     finally:

@@ -11,6 +11,15 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [1.26.441] - 2026-11-30
+
+### Changed
+- robots.txt: a Googlebot group allows Agent pages (`/address/`) again; `/tx/`, `/ws`, `/fragment/` and sorted copies stay off for it. The `*` group and the AI crawler group still keep `/address/` and `/tx/` off.
+- Sitemap: adds the top 300 Agent pages by lifetime rewards (`POASCAN_SITEMAP_AGENTS`). Each is its own canonical, 200 and indexable.
+
+### Added
+- Agent pages for search crawlers are served cache-first: a kept copy (6 h, compressed, its own 6 MB budget) with no render, otherwise one crawler render at a time; the rest get the Busy card as 503 with Retry-After 120. `/api/health` `crawler_address` shows hits, renders, busy and entries.
+
 ## [1.26.440] - 2026-11-30
 
 ### Fixed
