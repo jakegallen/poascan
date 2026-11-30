@@ -1,4 +1,4 @@
-"""1.26.443: attestation counts once attest-batch txs leave the tx stream.
+"""1.26.442: attestation counts once attest-batch txs leave the tx stream.
 
 minepoa v0.142 (#1724 piece 1, params att_open_log_from_epoch) keeps attestation records, from that epoch on, only in the
 node's open epoch log plus the seals each close unpacks. client/poa.mjs reads that log from the node's own ledger directory

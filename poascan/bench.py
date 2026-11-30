@@ -226,7 +226,7 @@ def score_html(now=None, ticker=""):
             marks = "".join(_mark(*r, b) for r in mine)
         if k == "t" and not n:
             lg = _att_lane()
-            if lg is not None:   # 1.26.443: attests left the tx stream (attlog.py); the newest close's figure, never a false 0
+            if lg is not None:   # 1.26.442: attests left the tx stream (attlog.py); the newest close's figure, never a false 0
                 out.append(att_lane_html(lg, grid, marks, b, lo))
                 continue
         out.append(f'<div class="lane" data-k="{k}"><span class="lbl">{label}{tip("lane_" + k)}</span><svg viewBox="0 0 {WIN} 52" preserveAspectRatio="none" aria-hidden="true">'

@@ -81,7 +81,7 @@ check(f"every minepoa.com API link is nofollow ({len(links)})", links and all("n
 
 # ---- canonical and descriptions
 st, body, _ = get("/governance?tab=at-risk")
-check("governance at-risk tab is an alias of Standing: its canonical is the bare page", 'rel="canonical" href="https://poascan.io/governance"' in body)
+check("governance at-risk tab renders its own Standing filter: it is its own canonical (1.26.442)", 'rel="canonical" href="https://poascan.io/governance?tab=at-risk"' in body)
 st, body, _ = get("/governance")
 check("governance overview canonical is the bare path", 'rel="canonical" href="https://poascan.io/governance"' in body)
 st, body, _ = get("/network?tab=anchors")

@@ -1,4 +1,4 @@
-"""1.26.443 attestations off the tx stream (poascan/attlog.py, minepoa v0.142 params att_open_log_from_epoch).
+"""1.26.442 attestations off the tx stream (poascan/attlog.py, minepoa v0.142 params att_open_log_from_epoch).
 * attlog: the param is read as an int only; active from that epoch; since_ts is the close before it; last_close and lane
   take the newest close that lists attestations; lane is None before the switch and {} when no close lists any.
 * Bench lane (Home, Agents, Live): after the switch with no attest-batch txs in the window, the Attests lane shows the newest

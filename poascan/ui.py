@@ -292,8 +292,12 @@ NOINDEX = {"Not found", "Search", "Bad address", "Tx not found"}
 def req_path():
     return getattr(REQ, "path", "/") or "/"
 
-GOV_CANON_TAB = {"overview": "", "standing": "", "established": "", "at-risk": "", "directory": "", "never": "", "queue": "graders", "settlement": "closes", "changes": "closes",
-                 "intake": "closes", "settleage": "closes", "charts": "closes", "forum": "proposals", "protocol": "proposals"}
+# 1.26.442: a Governance tab URL is its own canonical when it renders its own view (Protocol, the Graders queue, the
+# Standing filters at-risk, never and directory, the Closes subtabs); only URLs that render another tab unchanged name it.
+GOV_CANON_TAB = {"overview": "", "standing": "", "established": "", "charts": "closes", "forum": "proposals"}
+GOV_SELF = ("closes", "payouts", "graders", "proposals", "rules", "protocol", "queue", "at-risk", "never", "directory",
+            "settlement", "changes", "intake", "settleage")
+GOV_SUB = {("graders", "queue"): "queue", ("proposals", "protocol"): "protocol", ("proposals", "ballots"): "proposals&sub=ballots"}
 
 def canonical():
     p = req_path(); p = CANON.get(p, p); qs = getattr(REQ, "qs", None) or {}
@@ -301,7 +305,9 @@ def canonical():
     dflt = {"/agents/top": "holders", "/chain": "closed", "/network": "overview", "/governance": "overview", "/agents/census": "models", "/agents/community": "forum"}
     if p == "/governance":   # 1.26.399: an old tab URL that renders another tab names that tab as its canonical
         tab = GOV_CANON_TAB.get(tab, tab)
-        if tab not in ("", "closes", "payouts", "graders", "proposals", "rules"): tab = ""
+        tab = GOV_SUB.get((tab, (qs.get("sub") or [""])[0]), tab)
+        if tab not in GOV_SELF and tab != "proposals&sub=ballots": tab = ""
+        return f"{SITE_URL.rstrip('/')}{p}?tab={tab}" if tab else SITE_URL.rstrip("/") + p
     # 1.26.438: Apps and Live tabs are their own pages too (they were all canonical to the bare path, so Google folded
     # ATP-20, ATP-721, Art, Games and Feeds into Posts and REST). Only a known tab; the default tab is the bare path.
     known = {"/apps": ("posts", "atp20", "atp721", "art", "games"), "/live": ("rest", "mcp", "spec", "feeds")}

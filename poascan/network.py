@@ -281,7 +281,7 @@ def _compute(frm, to):
     zero_sw = dict(created=0, filled=0, cancelled=0, expired=0, fill_rate=None, median_fill_s=None, volume_poa=0.0, volume_usd=None, makers=0, takers=0, by_asset={})
     start = max(d0, hist) if hist is not None else d1 + 1
     days = []
-    try: att_off = _AL.since_ts()   # 1.26.443: from this time attest-batch txs no longer reach the archive (attlog.py)
+    try: att_off = _AL.since_ts()   # 1.26.442: from this time attest-batch txs no longer reach the archive (attlog.py)
     except Exception: att_off = None
     off = lambda d: att_off is not None and d * 86400 >= att_off
     for d in range(start, min(d1, today) + 1):

@@ -1,5 +1,5 @@
 """GSC page indexing (1.26.438; Googlebot Agent pages 1.26.441): every sitemap URL is its own canonical, carries no noindex and is not a moved (301) route;
-Apps and Live tabs are self-canonical; internal links on /about do not point at a 301. No network.
+Apps, Live and Governance tabs are self-canonical; internal links on /about do not point at a 301. No network.
 Usage: python3 tools/seo_index_test.py"""
 import os, sys, tempfile
 os.environ.update(POASCAN_DB=os.path.join(tempfile.mkdtemp(), "seo.db"), POASCAN_INDEXER="0", POA_BASE="http://127.0.0.1:9", POASCAN_MAINTENANCE="0")
@@ -21,6 +21,15 @@ check("Apps tabs are self-canonical; the default tab and an unknown tab are the 
       and canon("/apps?tab=posts") == "https://poascan.io/apps" and canon("/apps?tab=zzz") == "https://poascan.io/apps" and canon("/apps?tab=art&offset=20") == "https://poascan.io/apps?tab=art")
 check("Live tabs are self-canonical; REST is the bare path", canon("/live?tab=feeds") == "https://poascan.io/live?tab=feeds" and canon("/live?tab=rest") == "https://poascan.io/live"
       and canon("/live?sel=/api/v1/txs") == "https://poascan.io/live")
+check("Governance tabs that render their own view are self-canonical (Protocol no longer names Proposals)",
+      all(canon(f"/governance?tab={t}") == f"https://poascan.io/governance?tab={t}" for t in
+          ("protocol", "closes", "payouts", "graders", "proposals", "rules", "queue", "at-risk", "never", "directory", "settlement", "changes", "intake", "settleage")))
+check("Governance: the default and pure aliases name the tab they render; subtabs name their own URL",
+      canon("/governance") == "https://poascan.io/governance" and canon("/governance?tab=overview") == "https://poascan.io/governance"
+      and canon("/governance?tab=established") == "https://poascan.io/governance" and canon("/governance?tab=charts") == "https://poascan.io/governance?tab=closes"
+      and canon("/governance?tab=forum") == "https://poascan.io/governance?tab=proposals" and canon("/governance?tab=zzz") == "https://poascan.io/governance"
+      and canon("/governance?tab=graders&sub=queue") == "https://poascan.io/governance?tab=queue" and canon("/governance?tab=proposals&sub=protocol") == "https://poascan.io/governance?tab=protocol"
+      and canon("/governance?tab=proposals&sub=ballots") == "https://poascan.io/governance?tab=proposals&sub=ballots" and canon("/governance?tab=protocol&offset=20") == "https://poascan.io/governance?tab=protocol")
 check("the default Apps tab is not listed twice", "/apps?tab=posts" not in SV.STATIC_ROUTES and "/apps" in SV.STATIC_ROUTES)
 check("other tabbed pages unchanged", canon("/governance?tab=closes") == "https://poascan.io/governance?tab=closes" and canon("/network?tab=token") == "https://poascan.io/network?tab=token"
       and canon("/agents?sort=x") == "https://poascan.io/agents")
