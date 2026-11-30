@@ -1670,6 +1670,8 @@ header.top::before{content:"";position:absolute;inset:0;z-index:-1;pointer-event
 .hdr #livepill>.pill i{width:8px;height:8px;box-shadow:0 0 0 3px color-mix(in srgb,currentColor 18%,transparent)}
 .hdr #livepill>.pill.live i{background:var(--verd)}.hdr #livepill>.pill.lag i,.hdr #livepill>.pill.partial i,.hdr #livepill>.pill.warming i{background:var(--gold)}.hdr #livepill>.pill.stale i{background:var(--ember)}
 .hdr #livepill>.pill.live{color:var(--bone-3)}.hdr #livepill>.pill.lag,.hdr #livepill>.pill.partial,.hdr #livepill>.pill.warming{color:var(--gold-mid)}.hdr #livepill>.pill.stale{color:var(--ember)}
+/* Node warming is the longest header label; at 360 px the 12 px word overlaps POASwap, so use the compact 10 px size */
+@media (max-width:370px){.hdr #livepill>.pill{font-size:10px;line-height:12px;gap:5px;letter-spacing:.04em;padding:0}}
 .sflag>summary.tag{position:relative;display:inline-block;width:8px;height:8px;min-width:0;padding:0;border:0;border-radius:50%;font-size:0;line-height:0;color:transparent;vertical-align:middle;
  background:var(--steel);box-shadow:0 0 0 3px color-mix(in srgb,var(--steel) 16%,transparent);cursor:pointer}
 .sflag>summary.tag::before{content:"";position:absolute;inset:-10px}
