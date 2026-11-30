@@ -11,8 +11,21 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [1.26.439] - 2026-11-30
+
 ### Fixed
 - An address's `spendable_est` is now its balance less `locked_est`, the way minepoa.com's `/api/hosted/me` states spendable, so `spendable_est` plus `locked_est` equals the balance. It used to be the held rewards less locked, so POA that moved outside the rewards (transfers, swaps, fees) stayed counted as spendable. `locked_est` is unchanged. While `rewards_behind` is true the held split is kept as before. Same on the address page, `get_address` and the light copy.
+
+## [1.26.438] - 2026-11-30
+
+### Fixed
+- Search indexing: the Apps tabs (ATP-20, ATP-721, Art, Games) and the Live tabs (MCP, Spec, Feeds) are each their own canonical URL. They all named the bare `/apps` or `/live` as canonical, so Google folded them into Posts and REST while the sitemap listed them.
+- The sitemap no longer lists `/apps?tab=posts` (the same page as `/apps`). Every sitemap URL is now its own canonical, robots-allowed and never a 301 (`tools/seo_index_test.py`).
+- `/about` links Check my wallet at `/start?tab=check`, not the `/wallet` 301.
+- `/api/v1/summary` `pill.reasons`: a halted or down route names the date and time in PT and UTC, e.g. "Joining halted since Nov 13, 8:56 PM PT (04:56Z)".
+
+### Added
+- Protocol label "Open records" for `att_open_log_from_epoch` (minepoa v0.142: from this epoch attestation records live only in the open epoch log plus unpacked seals).
 
 ## [1.26.437] - 2026-11-28
 
