@@ -431,6 +431,8 @@ jobs:
         run: python tools/followups_test.py
       - name: Phase 2 liveliness (the Bench, score strip, Pour, live hooks)
         run: python tools/phase2_test.py
+      - name: Attestations off the tx stream
+        run: python tools/attlog_test.py
       - name: Phase 3 signature moments (maker's marks, hallmarks, the Pour)
         run: python tools/phase3_test.py
       - name: Activity map in the visitor's zone, Seals that never overlap (1.26.135)

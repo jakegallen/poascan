@@ -11,6 +11,13 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [1.26.442] - 2026-11-30
+
+### Fixed
+- Attests lane (Home, Agents, Live): since minepoa v0.142 (`att_open_log_from_epoch` 145) attestations are kept in the node's open epoch log, off the tx stream, so no `attest-batch` txs arrive and the lane read 0. After the switch, with none in the window, it shows the newest close's total from the close record (`basis.attestations`, e.g. E145: 137,960) with a short tag, never a false 0.
+- `/ops/network` daily report: `mining.attest_batches` and `mining.attesters` are null for days after the switch; new `epochs.attestations` sums the close records.
+- Governance tab URLs that render their own view (Protocol, Queue, At risk, Never, Directory and the Closes subtabs) are their own canonical; Protocol named Proposals.
+
 ## [1.26.441] - 2026-11-30
 
 ### Changed

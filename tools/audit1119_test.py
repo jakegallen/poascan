@@ -61,9 +61,9 @@ check("epochs table: no status column when every close is Finalized", "FINALIZED
 t = V.epochs_table(rows, qs={}, base="/chain", pend=[dict(epoch=3, close_ts=now)])
 check("epochs table: the status column returns while a record is pending", "RECORD PENDING" in t and ">Status<" in t)
 check("Network Charts opens on Answers, not the flat Joins line", NH.DEFAULT_METRIC == "answers")
-UI.REQ.path = "/governance"; UI.REQ.qs = {"tab": ["at-risk"]}
-check("canonical: an old Governance tab URL names the tab it renders", UI.canonical().endswith("/governance"))
-UI.REQ.qs = {"tab": ["settleage"]}; check("canonical: settleage is Closes", UI.canonical().endswith("/governance?tab=closes"))
+UI.REQ.path = "/governance"; UI.REQ.qs = {"tab": ["established"]}
+check("canonical: an old Governance tab URL that renders Standing unchanged names it (1.26.442)", UI.canonical().endswith("/governance"))
+UI.REQ.qs = {"tab": ["settleage"]}; check("canonical: settleage renders its own Closes view, so it is its own (1.26.442)", UI.canonical().endswith("/governance?tab=settleage"))
 UI.REQ.qs = {"tab": ["nonsense"]}; check("canonical: an unknown tab is the bare page", UI.canonical().endswith("/governance"))
 UI.REQ.qs = {"tab": ["payouts"]}; check("canonical: a real tab is its own", UI.canonical().endswith("/governance?tab=payouts"))
 from poascan import server as S
