@@ -11,6 +11,11 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [1.26.443] - 2026-11-30
+
+### Added
+- Node warming status: when minepoa returns a warming 503 with phase, started_at, elapsed_s and last_checkpoint fields, /api/health, the header pill and the Health page show Node warming (not Live or an outage), with started in PT plus UTC, elapsed and checkpoint epoch. A field-less warming 503 is unchanged.
+
 ## [1.26.442] - 2026-11-30
 
 ### Fixed

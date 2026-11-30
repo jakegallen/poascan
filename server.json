@@ -8,7 +8,7 @@
     "url": "https://github.com/jakegallen/poascan",
     "source": "github"
   },
-  "version": "1.26.442",
+  "version": "1.26.443",
   "remotes": [
     {
       "type": "streamable-http",
