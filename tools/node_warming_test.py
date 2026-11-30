@@ -189,7 +189,7 @@ check("source files have no em or en dash", not re.search(r"[\u2013\u2014]",
       + open(__file__, encoding="utf-8").read()))
 
 # ---- 390 px screenshot of the Health page and the pill, from a fixture warming state ----
-SHOT_DIR = "/workspace/shots-node-warming"
+SHOT_DIR = "/workspace/shots-node-warming" if os.path.isdir("/workspace") and os.access("/workspace", os.W_OK) else os.path.join(tempfile.gettempdir(), "shots-node-warming")
 os.makedirs(SHOT_DIR, exist_ok=True)
 try:
     from playwright.sync_api import sync_playwright
