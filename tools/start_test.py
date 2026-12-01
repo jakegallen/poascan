@@ -325,7 +325,7 @@ _am = _J.ask_modal()
 check("Ask modal qualifies go.md and does not endorse a key in a URL",
       "Checked against" in _am and 'href="https://minepoa.com/go.md"' in _am and ">go.md</a>" in _am
       and "Never put a key in a URL." in _am and "?key=" not in _am and "token=" not in _am
-      and not any(c in _am for c in ("—", "–")))
+      and not any(c in _am for c in ("\u2014", "\u2013")))
 check("beacon ids used by /start are on the /ops/e allowlist", all(i in PR.ids() for i in ("start.app", "start.appreg", "start.copy", "start.copyreg", "start.regshow", "mcp-poa.add")))
 
 
