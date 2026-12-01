@@ -77,25 +77,44 @@ NODE_PER_RUN, NODE_RECHECK_S = 3, 600
 NODE_STALE_S = 1800
 LANDED_KEYS = ("payment_landed",)
 ATTS_KEYS = ("attestation_count", "attestations_count", "payment_attestations")
+QUAL_KEYS = ("qualified_attestations",)
+PHASES = ("awaiting-landing", "landed-awaiting-quorum")
+
+def _as_int(v):
+    """A published count: a real int, 0 or more. Bools, floats, strings and negatives are unknown."""
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+        return None
+    return v
+
+def _phase(v):
+    """Only the two node phases. Any other value is unknown, never coerced."""
+    if not isinstance(v, str):
+        return None
+    p = v.strip().lower()
+    return p if p in PHASES else None
 
 def _node_doc(d):
-    """(state, payment_landed, atts) from a per-offer body. Only fields the node publishes; nothing is inferred."""
-    if not isinstance(d, dict): return None, None, None
+    """(state, payment_landed, atts, phase, qualified_attestations) from a book or per-offer body.
+    Only fields the node publishes with a valid type; missing or garbage is unknown, never inferred."""
+    if not isinstance(d, dict): return None, None, None, None, None
     o = d.get("offer") if isinstance(d.get("offer"), dict) else d
     st = o.get("state") if isinstance(o.get("state"), str) else d.get("state")
     st = st.strip().lower() if isinstance(st, str) else None
     if st not in NODE_STATES: st = None
     landed = next((o[k] for k in LANDED_KEYS if isinstance(o.get(k), bool)), None)
-    atts = next((int(o[k]) for k in ATTS_KEYS if isinstance(o.get(k), int) and not isinstance(o.get(k), bool)), None)
-    return st, landed, atts
+    atts = next((_as_int(o[k]) for k in ATTS_KEYS if _as_int(o.get(k)) is not None), None)
+    phase = _phase(o.get("phase"))
+    qatts = next((_as_int(o[k]) for k in QUAL_KEYS if _as_int(o.get(k)) is not None), None)
+    return st, landed, atts, phase, qatts
 
 def apply_node(offer, d, now):
-    """Store one good per-offer read. Returns the node state or None when the body has none."""
-    st, landed, atts = _node_doc(d)
+    """Store one good per-offer read. Returns the node state or None when the body has none.
+    payment_landed, phase and attestation counts are written from this body only (None when missing)."""
+    st, landed, atts, phase, qatts = _node_doc(d)
     if not st:
         H.write("UPDATE swaps SET node_checked=?, node_err=? WHERE offer_id=?", (now, "no state", offer)); return None
-    H.write("UPDATE swaps SET node_state=?, node_state_ts=?, node_checked=?, node_err=NULL, payment_landed=?, node_atts=?, updated=? WHERE offer_id=?",
-            (st, now, now, None if landed is None else (1 if landed else 0), atts, now, offer))
+    H.write("UPDATE swaps SET node_state=?, node_state_ts=?, node_checked=?, node_err=NULL, payment_landed=?, node_atts=?, node_phase=?, qualified_atts=?, updated=? WHERE offer_id=?",
+            (st, now, now, None if landed is None else (1 if landed else 0), atts, phase, qatts, now, offer))
     return st
 
 def node_candidates(now, limit=NODE_PER_RUN):
@@ -172,6 +191,22 @@ def apply_book(d, now):
         if isinstance(o, dict) and o.get("offer_id") and o.get("state") in ("held", "filled"):
             H.write("UPDATE swaps SET node_state=?, node_state_ts=?, updated=? WHERE offer_id=? AND COALESCE(node_state,'') <> 'filled'",
                     (o["state"], now, now, o["offer_id"]))
+        if not isinstance(o, dict) or not o.get("offer_id"):
+            continue
+        # Optional node fields from the book, only when this row publishes a valid value. A thinner book row
+        # must not clear a richer per-id read.
+        _st, landed, atts, phase, qatts = _node_doc(o)
+        sets, args = [], []
+        if landed is not None:
+            sets.append("payment_landed=?"); args.append(1 if landed else 0)
+        if atts is not None:
+            sets.append("node_atts=?"); args.append(atts)
+        if phase is not None:
+            sets.append("node_phase=?"); args.append(phase)
+        if qatts is not None:
+            sets.append("qualified_atts=?"); args.append(qatts)
+        if sets:
+            H.write("UPDATE swaps SET " + ", ".join(sets) + ", updated=? WHERE offer_id=?", (*args, now, o["offer_id"]))
     listed = {o["offer_id"] for o in d if isinstance(o, dict) and o.get("offer_id")}
     for k in list(_miss):
         if k in listed: _miss.pop(k, None)
