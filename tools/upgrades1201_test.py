@@ -114,8 +114,8 @@ def offer(oid, **k):
 H1, F1, R1 = "1" * 64, "2" * 64, "3" * 64
 check("_book_status: held is its own state", IX._book_status(NOW + 60, NOW, "held") == "held" and IX._book_status(NOW - 60, NOW, "held") == "held")
 check("node body parsing: state only, payment fields only when published",
-      IX._node_doc({"state": "held"}) == ("held", None, None)
-      and IX._node_doc({"offer": {"state": "filled", "payment_landed": True, "attestation_count": 3}}) == ("filled", True, 3)
+      IX._node_doc({"state": "held"}) == ("held", None, None, None, None)
+      and IX._node_doc({"offer": {"state": "filled", "payment_landed": True, "attestation_count": 3}}) == ("filled", True, 3, None, None)
       and IX._node_doc({"state": "weird"})[0] is None)
 offer(H1, status="filled", fill_txid="a" * 64, fill_ts=NOW - 100, taker="poa1taker" + "y" * 30)
 offer(F1, status="filled", fill_txid="b" * 64, fill_ts=NOW - 200, taker="poa1taker" + "y" * 30)

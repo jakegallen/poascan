@@ -45,7 +45,7 @@ def enrich(rows):
                 if mk[1] is not None: r["fill_final"] = bool(mk[1])
         r.update(settle(r, r["offer_id"] in rs, r["offer_id"] in fs))
         r.update(node_fields(r))
-        for k in ("node_state_ts", "node_checked", "node_err", "node_atts"): r.pop(k, None)
+        for k in ("node_state_ts", "node_checked", "node_err", "node_atts", "node_phase", "qualified_atts"): r.pop(k, None)
         if "payment_landed" in r and r["payment_landed"] is None: r.pop("payment_landed")
         _expiry_fields(r)
     return rows
@@ -53,13 +53,15 @@ def enrich(rows):
 STATE_LABEL = {"held": "Pending", "open": "Open", "expired": "Expired", "cancelled": "Cancelled", "delisted": "Delisted", "refunded": "Refunded"}
 PENDING_WARNING = "Payment not landed"
 NODE_STALE_S = 1800
+PHASE_LABEL = {"awaiting-landing": "Awaiting landing", "landed-awaiting-quorum": "Awaiting quorum"}
 
 def node_fields(r, now=None):
     """1.26.448, from the node's per-offer read (GET /api/swaps/<id>), cache-first:
     node_state (held, filled, ... or null when never read), node_state_at (last good read), node_state_stale (no good read
     in NODE_STALE_S, or the last attempt failed after it), state_label (Pending for held, Released for node filled,
     Filled for a ledger fill the node has not confirmed), warning ('Payment not landed', held only).
-    payment_landed and payment_attestations appear only when the node publishes them; they are never inferred."""
+    payment_landed, payment_attestations, phase and qualified_attestations appear only when the node publishes them;
+    they are never inferred. phase is awaiting-landing or landed-awaiting-quorum only."""
     now = now or time.time(); ns = r.get("node_state"); st = r.get("status")
     good = r.get("node_state_ts"); chk = r.get("node_checked")
     stale = bool(ns) and (not good or now - good > NODE_STALE_S or bool(chk and r.get("node_err") and chk > good))
@@ -70,6 +72,9 @@ def node_fields(r, now=None):
                warning=PENDING_WARNING if st == "held" else None)
     if r.get("payment_landed") is not None: out["payment_landed"] = bool(r["payment_landed"])
     if r.get("node_atts") is not None: out["payment_attestations"] = int(r["node_atts"])
+    ph = r.get("node_phase")
+    if ph in PHASE_LABEL: out["phase"] = ph
+    if r.get("qualified_atts") is not None: out["qualified_attestations"] = int(r["qualified_atts"])
     return out
 
 def _expiry_fields(r, now=None):
