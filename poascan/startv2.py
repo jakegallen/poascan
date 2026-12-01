@@ -19,7 +19,8 @@ def _apps():
         co = c.get("connector") or {}
         out.append(dict(id=c["id"], name=c["name"], tier=c["tier"], kind=c["kind"], open=c["open"], pre=c["pre"],
                         logo=BRAND.get(c["name"], ""), note=c.get("note") or "", cset=co.get("settings_url") or "",
-                        cfill=bool(co.get("prefills_url")), where=co.get("where") or "", cnote=S.CON_NOTE.get(c["id"], "")))
+                        cfill=bool(co.get("prefills_url")), where=co.get("where") or "", cnote=S.CON_NOTE.get(c["id"], ""),
+                        copy_open=bool(c.get("copy_open"))))
     return out
 
 GLYPH_CODE = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4.5 6.5 8 3 11.5M8 12h5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>'

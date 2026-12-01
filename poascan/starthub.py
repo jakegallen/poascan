@@ -52,15 +52,15 @@ def _last_join():
     except Exception: return None
 
 def _state_tags():
-    """Why the numbers may be flat: the direct HTTP route halt and the MCP path stay separate (maint.join_pow_route, join_state_api). Nothing while joining is open."""
+    """Why the numbers may be flat: the MCP pill follows the live join pause (join-pow halt or a paused join state). Nothing while joining is open."""
     try:
         from . import maint
         halt = maint.join_halt(); st = maint.join_state_api()
     except Exception: return ""
     tags = []
-    if halt: tags.append(f'<span class="tag warn" title="Direct HTTP join is halted. MCP join is a separate path.">Direct halted {lt(halt["since_ts"], "d")}</span>')
+    if halt: tags.append(f'<span class="tag warn" title="Direct HTTP join is halted.">Direct halted {lt(halt["since_ts"], "d")}</span>')
     elif st != "open": tags.append('<span class="tag warn">Paused</span>')
-    if tags and st == "open": tags.append('<span class="tag ok">MCP open</span>')
+    if tags: tags.append('<span class="tag warn" title="MCP joins are paused.">MCP paused</span>')
     return f'<div class="ststate">{"".join(tags)}</div>' if tags else ""
 
 def _span_s(s):

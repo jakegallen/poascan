@@ -21,7 +21,7 @@ SH._last_join = lambda: now - 4 * day - 3600
 maint.join_halt = lambda: dict(since_ts=now - 4 * day, as_of_ts=now)
 maint.join_state_api = lambda: "open"
 h = SH.live_panel()
-check("halted: a Direct halted tag with the since date and an MCP open tag", "Direct halted" in h and "MCP open" in h and re.search(r'class="ststate"', h) is not None)
+check("halted: a Direct halted tag with the since date and an MCP paused tag", "Direct halted" in h and "MCP paused" in h and "MCP open" not in h and "separate path" not in h and 'class="tag ok"' not in h and re.search(r'class="ststate"', h) is not None)
 check("halted: Joined today becomes Last join with the age", "Last join" in h and "Joined today" not in h and "4.0d" in h)
 check("halted: 240 joiners all older than the median wait and none passed is a real 0%", ">0%<" in h)
 young = [[(now - 86400) // 3600 * 3600 + i * 3600, 30] for i in range(8)]
@@ -38,7 +38,9 @@ maint.join_halt = lambda: None
 h = SH.live_panel()
 check("open: no state tags, Joined today shown, Pass rate a real percent over eligible joiners", "ststate" not in h and "Joined today" in h and "Last join" not in h and re.search(r">\d+%<", h) is not None)
 maint.join_halt = lambda: None; maint.join_state_api = lambda: "paused"
-check("paused: a Paused tag", ">Paused<" in SH.live_panel())
+_paused = SH.live_panel()
+check("paused: a Paused tag", ">Paused<" in _paused)
+check("paused: MCP follows the join pause", "MCP paused" in _paused and "MCP open" not in _paused and "separate path" not in _paused)
 check("span: minutes, hours, days", SH._span_s(300) == "5m" and SH._span_s(7200) == "2h" and SH._span_s(3 * day) == "3.0d")
 SH.joiners = lambda days=30: None
 check("no joiners data: panel still renders with placeholders", "Pass rate" in SH.live_panel())
