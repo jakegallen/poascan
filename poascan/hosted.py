@@ -193,6 +193,17 @@ def write_job(now=None, get=None, force=False):
                                     **({"slow_since": old.get("slow_since") or now} if http is None else {}))
     db.put_blob(BLOB, dict(hb, routes=routes))
 
+def boot_write(now=None, get=None):
+    """1.26.451: one swap-offer write check when the write thread starts, if the stored read is missing or older than
+    WRITE_SLOW (a restart otherwise waits for the stored next_at, up to WRITE_SLOW, and swap_route goes stale). One
+    request at most; the stored next_at then paces the thread as before. True when it probed."""
+    if not ON: return False
+    now = int(now or time.time()); prev = db.get_blob(WRITE_BLOB)[0] or {}
+    t = prev.get("checked_at")
+    if t and now - t <= WRITE_SLOW: return False
+    write_job(now=now, get=get, force=True)
+    return True
+
 # ---- 1.26.201: grade route read, always on (the upgrade-time route check above stopped at its completion) ----
 # One keyless GET of /api/hosted/grade about every GRADE_EVERY s (plus or minus GRADE_JITTER), WRITE_SLOW after
 # WRITE_SAME identical answers. No key, no query string, no body, no auth header: it can never grade anything. The halt

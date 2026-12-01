@@ -351,6 +351,8 @@ jobs:
         run: python tools/domains451_test.py
       - name: Client address without the proxy header is the socket peer; X-Forwarded-For only from trusted hops (1.26.451)
         run: python tools/clientip451_test.py
+      - name: Swap write check starts with the listener, one boot probe when the read is missing or old; swaps/status write_stale and join_stale (1.26.451)
+        run: python tools/bootwrite451_test.py
       - name: Join prompt history and the /start box (hashes recomputed from git, every box line backed by the prompt, /api/v1/prompts/join/history)
         run: python tools/prompthist_test.py
       - name: swap cutover test

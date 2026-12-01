@@ -1548,8 +1548,25 @@ def repair_join_labels():
     if fix: db.write("INSERT OR REPLACE INTO labels VALUES(?,?,?,?,?)", list(fix.values()), many=True)
     return len(fix)
 
+_writes_started = [False]
+
+def _writes_loop(jobs):
+    """indexer-writes: one boot write check when the stored read is missing or old (hosted.boot_write), then the jobs."""
+    try: __import__("poascan.hosted", fromlist=["x"]).boot_write()
+    except Exception as e: log.warning("boot write check: %s", type(e).__name__)
+    supervised(jobs=jobs)
+
+def start_writes():
+    """1.26.451: the write probe thread starts before the boot backfills (they took about 12 min), so swap_route is fresh
+    soon after a deploy. Idempotent."""
+    if _writes_started[0]: return
+    _writes_started[0] = True
+    writes = [j for j in JOBS if j[0] in WRITE_JOBS]
+    threading.Thread(target=_writes_loop, args=(writes,), daemon=True, name="indexer-writes").start()
+
 def start(seed_dir=None):
     db.init()
+    start_writes()
     try: __import__("poascan.kin", fromlist=["x"]).sync()   # kin claims from the archive (clears them when no claim post is set)
     except Exception as e: log.warning("kin sync: %s", type(e).__name__)
     try:
@@ -1570,11 +1587,9 @@ def start(seed_dir=None):
     try: seed(seed_dir)
     except Exception as e: log.exception("seed failed: %s", e)
     fast = [j for j in JOBS if j[0] in FAST]
-    writes = [j for j in JOBS if j[0] in WRITE_JOBS]
     slow = [j for j in JOBS if j[0] not in FAST and j[0] not in WRITE_JOBS]
     from . import swapflag as _SF; _SF.start()   # the shared swap flag, read only, its own thread (never on the minepoa budget)
     threading.Thread(target=supervised, kwargs=dict(jobs=fast), daemon=True, name="indexer-fast").start()
-    threading.Thread(target=supervised, kwargs=dict(jobs=writes), daemon=True, name="indexer-writes").start()
     th = threading.Thread(target=supervised, kwargs=dict(jobs=slow), daemon=True, name="indexer"); th.start()
     _FX.start()   # the fast index sync, its own thread and budget (no-op without FAST_INDEX_URL)
     return th

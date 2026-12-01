@@ -2222,6 +2222,7 @@ def main():
     st = __import__("threading").Thread(target=srv.serve_forever, daemon=True, name="serve"); st.start()
     BOOT["serving_ts"] = time.time(); ph["to_listen"] = round(BOOT["serving_ts"] - STARTED, 2)
     log.info("POASCAN listening on %s:%s (%.1fs after start)", host, port, ph["to_listen"])
+    if indexer: I.start_writes()   # 1.26.451: the swap write check thread starts with the listener, not after the boot backfills
     timed("txs_micro", warm_txs_micro)
     if indexer:
         timed("indexer_start", lambda: I.start(os.environ.get("POASCAN_SEED_DIR")))
