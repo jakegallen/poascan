@@ -123,8 +123,9 @@ check(f"every state x read x age x basis: display == label.lower() == state word
 check("no display value outside open, paused, down, unknown", set(HO.SWAP_DISPLAY.values()) == {"open", "paused", "down", "unknown"} and set(HO.SWAP_DISPLAY) == set(HO.SWAP_LABEL))
 check("label is display capitalised for every state", all(HO.SWAP_LABEL[k] == HO.SWAP_DISPLAY[k].capitalize() for k in HO.SWAP_DISPLAY))
 from poascan.swap import hoststatus as HS
-check(f"one freshness constant ({HO.WRITE_STALE_S}s = WRITE_SLOW {HO.WRITE_SLOW} + jitter {HO.WRITE_JITTER} + tick {HO.WRITE_GRACE}), shared with swaps/status",
-      HO.WRITE_STALE_S == HO.WRITE_SLOW + HO.WRITE_JITTER + HO.WRITE_GRACE == HS.STALE_AFTER_S == 1920 and HO.WRITE_STALE_S < 2 * HO.WRITE_SLOW)
+check(f"one freshness constant ({HO.WRITE_STALE_S}s), shared with swaps/status, at least 1.5x the longest gap (WRITE_SLOW {HO.WRITE_SLOW} + jitter {HO.WRITE_JITTER}; 1.26.451)",
+      HO.WRITE_STALE_S == HS.STALE_AFTER_S == 1920 and HO.WRITE_SLOW == 1200 and HO.WRITE_STALE_S >= 1.5 * (HO.WRITE_SLOW + HO.WRITE_JITTER)
+      and HO.WRITE_SLOW + HO.WRITE_JITTER + HO.WRITE_GRACE < HO.WRITE_STALE_S and HO.GRADE_SLOW == 1800)
 # the live case of Oct 27: Down since 14:22Z, read at 15:43:58Z, served at 16:15Z (31 min): inside the slow cadence, not stale
 probe(boom, t=int(time.time()) - 1870); r = HO.swap_route()
 check(f"timeout 31 min old (inside the cadence): stale false, display unknown, not down ({r['display']})", r["stale"] is False and r["display"] == "unknown" and r["state"] == "unknown")

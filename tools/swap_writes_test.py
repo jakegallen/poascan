@@ -45,7 +45,7 @@ HO.write_job(now=T + 60, get=g(503, halt)); check("no second probe before next_a
 nx = db.get_blob(HO.WRITE_BLOB)[0]["next_at"]; check("next probe in 10 min with jitter", 540 <= nx - T <= 660)
 t = T
 for _ in range(3): t = db.get_blob(HO.WRITE_BLOB)[0]["next_at"]; HO.write_job(now=t, get=g(503, halt))
-nx = db.get_blob(HO.WRITE_BLOB)[0]["next_at"]; check("backs off to 30 min after repeated identical results", 1740 <= nx - t <= 1860)
+nx = db.get_blob(HO.WRITE_BLOB)[0]["next_at"]; check("backs off to 20 min after repeated identical results (1.26.451)", 1140 <= nx - t <= 1260)
 t = nx; HO.write_job(now=t, get=g(401, b'{"error":"missing key"}')); w, ok = HO.writes(t + 1); nx = db.get_blob(HO.WRITE_BLOB)[0]["next_at"]
 check("open on 401: writable, back to 10 min", w["swap_offer"]["state"] == "open" and ok is True and 540 <= nx - t <= 660 and HO.current(t + 1)["swap_offer"]["state"] == "open")
 def boom(): raise TimeoutError("timed out")

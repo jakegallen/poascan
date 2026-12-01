@@ -36,6 +36,18 @@ HO.ON = False
 check("probe switched off: no boot probe", HO.boot_write(now=now + 9999, get=get) is False and len(calls) == 2)
 HO.ON = True
 
+# ---- 1.26.451 margin: the steady backoff never reaches the stale cutoff ----
+import random as _r
+HO.ON = True; db.put_blob(HO.WRITE_BLOB, {}); t = now; gaps = []
+for i in range(12):
+    HO.write_job(now=t, get=get, force=True); n = db.get_blob(HO.WRITE_BLOB)[0]["next_at"]; gaps.append(n - t); t = n
+check(f"write probe gaps: 600 +-60 at first, then 1200 +-60 ({sorted(set(g // 60 * 60 for g in gaps))})",
+      all(540 <= g <= 660 for g in gaps[:2]) and all(1140 <= g <= 1260 for g in gaps[2:]))
+check("the longest gap plus the 60 s tick stays well under the 1920 s cutoff (>= 1.5x margin)",
+      max(gaps) + 60 < HO.WRITE_STALE_S and HO.WRITE_STALE_S >= 1.5 * max(gaps) and HO.WRITE_STALE_S == 1920)
+ok_all = all(HO.swap_route(t0 + g + 60)["stale"] is False for t0, g in [(now, max(gaps))] for _ in [db.put_blob(HO.WRITE_BLOB, dict(db.get_blob(HO.WRITE_BLOB)[0], checked_at=now))])
+check("a steady open read is still fresh at the next due time plus the tick", ok_all)
+
 # ---- the thread starts with the listener ----
 started = []
 import threading

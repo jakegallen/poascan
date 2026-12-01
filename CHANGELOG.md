@@ -23,7 +23,8 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 ### Changed
 - Ask your agent: Perplexity is copy-first. It copies the prompt and opens https://www.perplexity.ai/ with no ?q=, so nothing auto-runs. Join prompt text unchanged.
 - Apps pages never wait on the AC1 art backfill: the art listing serves the last copy while one background rebuild runs, and the backfill assembles only new or dropped works (a full pass every 6 h). A listing or work assembled across an invalidate is never kept as current.
-- The swap write check thread starts with the listener instead of after the boot backfills, and checks once at boot when the stored read is missing or older than 30 minutes. One request at most; the schedule is unchanged.
+- The swap write check thread starts with the listener instead of after the boot backfills, and checks once at boot when the stored read is missing or older than 20 minutes. One request at most.
+- Swap write check margin: an unchanged read backs off to 20 minutes (was 30), so the steady gap stays well inside the 1920 s freshness cutoff (at least 1.5x). The 1800 s backoff plus jitter and the tick sat right at the cutoff, and an open route read unknown for minutes. About one more request an hour. The grade route read is unchanged.
 - Client address: without the proxy header the socket address is used, never a sent X-Forwarded-For. POASCAN_TRUSTED_PROXY_HOPS (default 0) reads X-Forwarded-For that many hops from the right. The Fly and Cloudflare path is unchanged.
 - 390 px: 24 px touch areas for short table links and footer links.
 - Empty states share one look, and every empty line ends with a period. Source notes on the network facts cards use the note style.
