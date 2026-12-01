@@ -176,7 +176,7 @@ def apply_node(offer, d, now):
     st, landed, atts, fatts, phase, qatts = _node_doc(d)
     if not st:
         H.write("UPDATE swaps SET node_checked=?, node_err=? WHERE offer_id=?", (now, "no state", offer)); return None
-    H.write("UPDATE swaps SET node_state=?, node_state_ts=?, node_checked=?, node_err=NULL, payment_landed=?, node_atts=?, fill_atts=?, node_phase=?, qualified_atts=?, updated=? WHERE offer_id=?",
+    H.write("UPDATE swaps SET node_state=?, node_state_ts=?, node_checked=?, node_err=NULL, payment_landed=?, node_atts=?, node_fill_atts=?, node_phase=?, qualified_atts=?, updated=? WHERE offer_id=?",
             (st, now, now, None if landed is None else (1 if landed else 0), atts, _fill_store(fatts), phase, qatts, now, offer))
     return st
 
@@ -265,7 +265,7 @@ def apply_book(d, now):
         if atts is not None:
             sets.append("node_atts=?"); args.append(atts)
         if fatts is not None:
-            sets.append("fill_atts=?"); args.append(_fill_store(fatts))
+            sets.append("node_fill_atts=?"); args.append(_fill_store(fatts))
         if phase is not None:
             sets.append("node_phase=?"); args.append(phase)
         if qatts is not None:

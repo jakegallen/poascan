@@ -45,7 +45,7 @@ def enrich(rows):
                 if mk[1] is not None: r["fill_final"] = bool(mk[1])
         r.update(settle(r, r["offer_id"] in rs, r["offer_id"] in fs))
         r.update(node_fields(r))
-        for k in ("node_state_ts", "node_checked", "node_err", "node_atts", "node_phase", "qualified_atts", "fill_atts"): r.pop(k, None)
+        for k in ("node_state_ts", "node_checked", "node_err", "node_atts", "node_phase", "qualified_atts", "node_fill_atts"): r.pop(k, None)
         if "payment_landed" in r and r["payment_landed"] is None: r.pop("payment_landed")
         _expiry_fields(r)
     return rows
@@ -79,7 +79,7 @@ def node_fields(r, now=None):
                warning=warn)
     if landed is not None: out["payment_landed"] = landed
     if r.get("node_atts") is not None: out["payment_attestations"] = int(r["node_atts"])
-    fatts = IX._fill_load(r.get("fill_atts"))
+    fatts = IX._fill_load(r.get("node_fill_atts"))
     if fatts is not None: out["fill_attestations"] = fatts
     ph = r.get("node_phase")
     if ph in PHASE_LABEL: out["phase"] = ph

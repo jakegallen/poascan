@@ -89,24 +89,24 @@ check("garbage fill_attestations is unknown",
 
 # ---- per-id ingest ----
 IX.apply_node(H1, {"state": "held", "payment_landed": False, "payment_attestations": 2, "fill_attestations": 1}, NOW)
-row = db.q1("SELECT node_state, payment_landed, node_atts, fill_atts, node_phase, qualified_atts FROM swaps WHERE offer_id=?", (H1,))
+row = db.q1("SELECT node_state, payment_landed, node_atts, node_fill_atts, node_phase, qualified_atts FROM swaps WHERE offer_id=?", (H1,))
 check("apply_node stores published new fields",
       row["node_state"] == "held" and row["payment_landed"] == 0 and row["node_atts"] == 2
-      and row["fill_atts"] == "1" and row["node_phase"] is None and row["qualified_atts"] is None)
+      and row["node_fill_atts"] == "1" and row["node_phase"] is None and row["qualified_atts"] is None)
 api = enrich_one(H1)
 check("API includes the new fields only when stored",
       api["payment_landed"] is False and api["payment_attestations"] == 2 and api["fill_attestations"] == 1
       and "phase" not in api and "qualified_attestations" not in api
       and api["state_label"] == "Pending" and api["warning"] == "Payment not landed" and api["money_moved"] is None)
 check("internal columns stay out of the API",
-      not any(k in api for k in ("node_phase", "qualified_atts", "node_atts", "fill_atts", "node_checked", "node_err", "node_state_ts")))
+      not any(k in api for k in ("node_phase", "qualified_atts", "node_atts", "node_fill_atts", "node_checked", "node_err", "node_state_ts")))
 
 IX.apply_node(H1, {"state": "held"}, NOW + 1)
 api_clear = enrich_one(H1)
 check("a later per-id body without the fields leaves them unknown, not 0 or false",
       "phase" not in api_clear and "qualified_attestations" not in api_clear and "payment_landed" not in api_clear
       and "payment_attestations" not in api_clear and "fill_attestations" not in api_clear
-      and db.q1("SELECT node_phase, qualified_atts, payment_landed, fill_atts FROM swaps WHERE offer_id=?", (H1,))["payment_landed"] is None)
+      and db.q1("SELECT node_phase, qualified_atts, payment_landed, node_fill_atts FROM swaps WHERE offer_id=?", (H1,))["payment_landed"] is None)
 
 IX.apply_node(H1, {"state": "held", "phase": "nope", "qualified_attestations": "2", "payment_landed": "false", "fill_attestations": "1"}, NOW + 2)
 api_bad = enrich_one(H1)
@@ -118,25 +118,25 @@ check("garbage on a per-id body is not stored",
 IX.apply_node(H1, {"state": "held", "payment_landed": True, "payment_attestations": 4, "fill_attestations": [{"id": "f1", "payment_attestations": 4}]}, NOW + 3)
 IX.apply_book([{"offer_id": H1, "maker": "poa1maker" + "x" * 30, "poa_locked": 1000, "want": {"chain": "solana", "asset": "SOL", "amount": 0.5, "to": "So1"},
                 "expires_ts": NOW + 3600, "state": "held", "fee": {"fee_bp": 100}}], NOW + 4)
-row = db.q1("SELECT node_atts, fill_atts, payment_landed FROM swaps WHERE offer_id=?", (H1,))
+row = db.q1("SELECT node_atts, node_fill_atts, payment_landed FROM swaps WHERE offer_id=?", (H1,))
 api_list = enrich_one(H1)
 check("a thinner book row does not clear a richer per-id read",
-      row["node_atts"] == 4 and row["payment_landed"] == 1 and row["fill_atts"] == '[{"id":"f1","payment_attestations":4}]'
+      row["node_atts"] == 4 and row["payment_landed"] == 1 and row["node_fill_atts"] == '[{"id":"f1","payment_attestations":4}]'
       and api_list["fill_attestations"] == [{"id": "f1", "payment_attestations": 4}])
 
 IX.apply_book([{"offer_id": H1, "maker": "poa1maker" + "x" * 30, "poa_locked": 1000, "want": {"chain": "solana", "asset": "SOL", "amount": 0.5, "to": "So1"},
                 "expires_ts": NOW + 3600, "state": "held", "fee": {"fee_bp": 100},
                 "payment_landed": False, "payment_attestations": 1, "fill_attestations": 1}], NOW + 5)
-row = db.q1("SELECT node_atts, fill_atts, payment_landed FROM swaps WHERE offer_id=?", (H1,))
+row = db.q1("SELECT node_atts, node_fill_atts, payment_landed FROM swaps WHERE offer_id=?", (H1,))
 check("the book stores published new fields",
-      row["node_atts"] == 1 and row["fill_atts"] == "1" and row["payment_landed"] == 0)
+      row["node_atts"] == 1 and row["node_fill_atts"] == "1" and row["payment_landed"] == 0)
 
 IX.apply_book([{"offer_id": H2, "maker": "poa1maker" + "x" * 30, "poa_locked": 1000, "want": {"chain": "solana", "asset": "SOL", "amount": 0.5, "to": "So1"},
                 "expires_ts": NOW + 3600, "state": "open", "fee": {"fee_bp": 100},
                 "payment_attestations": 8, "fill_attestations": 2}], NOW + 6)
-row = db.q1("SELECT node_atts, fill_atts, status, payment_landed FROM swaps WHERE offer_id=?", (H2,))
+row = db.q1("SELECT node_atts, node_fill_atts, status, payment_landed FROM swaps WHERE offer_id=?", (H2,))
 check("optional fields are read from an open book row too, and a missing payment_landed stays unknown",
-      row["node_atts"] == 8 and row["fill_atts"] == "2" and row["status"] == "open" and row["payment_landed"] is None)
+      row["node_atts"] == 8 and row["node_fill_atts"] == "2" and row["status"] == "open" and row["payment_landed"] is None)
 
 # dropped-name fallback still works on a book row
 IX.apply_book([{"offer_id": H2, "maker": "poa1maker" + "x" * 30, "poa_locked": 1000, "want": {"chain": "solana", "asset": "SOL", "amount": 0.5, "to": "So1"},
