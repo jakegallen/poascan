@@ -347,6 +347,8 @@ jobs:
         run: python tools/perf451_test.py
       - name: Agent profile Swaps tab (offers made or taken, node state labels, 20 a page with Next, absent with no offer; 1.26.451)
         run: python tools/profile451_test.py
+      - name: Domains owner leaderboard and name transfers (counts, names, from, to and time only; no amounts; 20 a page with Next; 1.26.451)
+        run: python tools/domains451_test.py
       - name: Join prompt history and the /start box (hashes recomputed from git, every box line backed by the prompt, /api/v1/prompts/join/history)
         run: python tools/prompthist_test.py
       - name: swap cutover test

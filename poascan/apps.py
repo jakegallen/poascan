@@ -841,10 +841,12 @@ def _domains_head(names):
     return f'<div class="app-feat-slot">{_app_card(DOMAINS_APP, names, st, asof, feat=True)}</div>'
 
 
-def _dom_url(off=0, name="", owner=""):
+def _dom_url(off=0, name="", owner="", view=""):
     """Domains tab links: lookup (?name=) and owner (?owner=) views keep their query through Next."""
     from urllib.parse import quote
     bits = ["tab=domains"]
+    if view:
+        bits.append("view=" + view)
     if name:
         bits.append("name=" + quote(name, safe=""))
     if owner:
@@ -913,9 +915,43 @@ def _dom_owner(names, owner, off):
     return f'<h2 class="dom-h">Owned</h2><div class="dom-feed">{bits}</div>{pg}'
 
 
+def _dom_views(cur):
+    """1.26.451: Recent mints or the owner leaderboard."""
+    return ('<nav class="chips dom-views" aria-label="Domains views">'
+            + "".join(f'<a class="chip{" on" if k == cur else ""}" href="{_dom_url(view=k if k != "recent" else "")}"'
+                      + (' aria-current="page"' if k == cur else "") + f'>{lab}</a>'
+                      for k, lab in (("recent", "Latest"), ("owners", "Owners"), ("transfers", "Transfers"))) + "</nav>")
+
+
+def _dom_transfers(names, off):
+    """1.26.451: name transfers from the registry history (name, from, to, when; no amounts), 20 a page with Next."""
+    from . import domains as DM
+    rows, total, off2 = DM.transfers(PAGE, off)
+    if not rows:
+        return '<div class="app-empty"><p class="na">None yet.</p></div>'
+    body = table(["Name", "From", "To", "When"], [[
+        f'<a class="dom-name" href="{E(r["url"])}" target="_blank" rel="noopener noreferrer">{E(r["name"])}<span class="dom-tld">.POA</span></a>',
+        agent(r["frm"], names=names), agent(r["to"], names=names), _minted_when(r.get("ts")) or "···"] for r in rows],
+        cls="wrapt", pri=[0, 2, 3])
+    return body + pager(total, off2, lambda o: _dom_url(o, view="transfers"))
+
+
+def _dom_owners(names, off):
+    """1.26.451: Agents by .POA names held (directory cache, counts only), 20 a page with Next."""
+    from . import domains as DM
+    rows, total, off2 = DM.top_owners(PAGE, off)
+    if not rows:
+        return '<div class="app-empty"><p class="na">No names.</p></div>'
+    body = table(["#", "Agent", "Names"], [[str(r["rank"]), agent(r["owner"], names=names),
+                                           f'<a class="num" href="{_dom_url(owner=r["owner"])}">{r["names"]:,}</a>'] for r in rows],
+                 cls="wrapt", pri=[0, 1, 2])
+    return body + pager(total, off2, lambda o: _dom_url(o, view="owners"))
+
+
 def _domains_list(names, qs=None):
     from . import domains as DM
     off = _off(qs)
+    view = ((qs or {}).get("view") or [""])[0]
     raw_name = ((qs or {}).get("name") or [""])[0][:80]
     raw_owner = ((qs or {}).get("owner") or [""])[0].strip()
     owner = raw_owner if re.fullmatch(r"poa1[1-9A-HJ-NP-Za-km-z]{20,60}", raw_owner) else ""
@@ -925,6 +961,10 @@ def _domains_list(names, qs=None):
         return f'<div class="dom-store">{head}{find}{_dom_lookup(names, raw_name, off)}</div>'
     if owner:
         return f'<div class="dom-store">{head}{find}{_dom_owner(names, owner, off)}</div>'
+    if view == "owners":
+        return f'<div class="dom-store">{head}{find}{_dom_views("owners")}{_dom_owners(names, off)}</div>'
+    if view == "transfers":
+        return f'<div class="dom-store">{head}{find}{_dom_views("transfers")}{_dom_transfers(names, off)}</div>'
     rows, total, off, snap = DM.page(LIMIT, off)
     howto = _mint_card("domains")
     stale = ""
@@ -932,11 +972,11 @@ def _domains_list(names, qs=None):
         stale = '<p class="pnote dom-stale">Showing a saved copy.</p>'
     if not rows:
         body = '<div class="app-empty"><p class="na">No recent mints in the saved feed yet.</p></div>'
-        return f'<div class="dom-store">{head}{find}{howto}{stale}{body}</div>'
+        return f'<div class="dom-store">{head}{find}{howto}{stale}{_dom_views("recent")}{body}</div>'
     bits = [_dom_row(it, names, i) for i, it in enumerate(rows)]
     pg = pager(total, off, lambda o: _list_url("domains", o))
     return (
-        f'<div class="dom-store">{head}{find}{howto}{stale}'
+        f'<div class="dom-store">{head}{find}{howto}{stale}{_dom_views("recent")}'
         f'<h2 class="dom-h">Recently minted</h2>'
         f'<div class="dom-feed">{"".join(bits)}</div>{pg}</div>'
     )

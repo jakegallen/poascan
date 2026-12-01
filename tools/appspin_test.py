@@ -97,6 +97,10 @@ try:
     ok(len(disco) == 1, f"works() reuses the listed snapshot ({len(disco)} discover calls)")
     R.invalidate()
     R.works()
+    import time as _t   # 1.26.451: the next read serves the previous listing and rebuilds once in the background
+    for _ in range(100):
+        if not R._rebuilding[0] and len(disco) == 2: break
+        _t.sleep(0.02)
     ok(len(disco) == 2, "invalidate drops the listing so the next read rebuilds it")
 finally:
     R.discover_cids = real_discover
