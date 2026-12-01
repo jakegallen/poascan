@@ -52,7 +52,7 @@ for _ in range(100):
     if not R._rebuilding[0]: break
     time.sleep(0.05)
 check(f"an invalidate during a background rebuild gets one more pass, then a current listing ({len(calls) - n0} assemblies)",
-      R._listed[0] is not None and len(calls) - n0 >= 2 * len(CIDS) - 1)
+      R._listed[0] is not None and len(calls) - n0 == len(CIDS) + 1 and all(c in R._cache for c in CIDS))
 
 print("PASS" if not fails else f"FAIL {len(fails)}: {fails}")
 sys.exit(1 if fails else 0)

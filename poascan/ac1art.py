@@ -498,6 +498,11 @@ def _describe(cid, assembled=None, via=None, gif=None, still=None, reason=None, 
     )
 
 
+def _keep(cid, out, g0):
+    with _lock:
+        if _gen[0] == g0: _cache[cid] = out
+
+
 def work(cid, force=False):
     """Assemble, verify, and describe one work by AC1 id. Cache-first. Local txs or a hash-checked static raster.
     1.26.451: a cached work is read under the short _lock only; an assembly runs under _blk (one at a time), so a page
@@ -515,6 +520,7 @@ def work(cid, force=False):
     with _blk:
         if not force and cid in _cache:
             return _public(_cache[cid])
+        g0 = _gen[0]   # an invalidate() during this assembly means its memos may be stale: return it, do not keep it
         assembled = None
         try:
             assembled = assemble(cid)
@@ -527,7 +533,7 @@ def work(cid, force=False):
                 out = _describe(cid, assembled, reason="digest_mismatch", ok=False)
                 out["joined_sha"] = assembled["joined_sha"]
                 out["file_sha"] = assembled["file_sha"]
-                _cache[cid] = out
+                _keep(cid, out, g0)
                 return _public(out)
             stored = None
             try:
@@ -543,7 +549,7 @@ def work(cid, force=False):
                 if st:
                     gif, still, via = st["gif"], st["still"], "archive"
             out = _describe(cid, assembled, via=via, gif=gif, still=still, ok=True)
-            _cache[cid] = out
+            _keep(cid, out, g0)
             return _public(out)
         # No complete archive memo set: serve a committed raster only if its digest still matches.
         if known:
@@ -551,10 +557,10 @@ def work(cid, force=False):
             if st:
                 out = _describe(cid, via="static", gif=st["gif"], still=st["still"],
                                 reason="static_hash_ok", ok=True)
-                _cache[cid] = out
+                _keep(cid, out, g0)
                 return _public(out)
         out = _describe(cid, assembled, reason=(assembled or {}).get("reason") or "unverified", ok=False)
-        _cache[cid] = out
+        _keep(cid, out, g0)
         return _public(out)
 
 
