@@ -16,9 +16,17 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 ### Added
 - Page store on /data: rendered Agent, tx and close pages are checkpointed every 2 minutes (and at shutdown) to their own SQLite file beside the database and reloaded at boot. For 30 minutes after a restart a stored copy is served at once (X-POAScan-Copy: restored, no-store) while a visitor hit refreshes it in the background, one render at a time and never from the homepage reserve. The shed path serves a stored copy before the Busy card. Bounded by rows (6,000), compressed bytes (48 MB), age (1 h) and a share of the memory cap at boot. DISK_SCHEMA in every row: a bump drops older rows. Only shared public pages are written (visitor copy, no crawler copy, no query except page, offset and tab); never /api, /ops, /wallet or anything per user. Counts at /api/health page_cache.disk.
 - Crawler limits on heavy page misses: a crawler's request for a tx, Agent, close or table page that is not in the page cache spends a token per client (IP or IPv6 /64 plus crawler name) and per declared crawler name across its IPs, and over either gets a cheap 429 with Retry-After before any slot or render. Costlier for the first minutes after boot. People in a browser and agents fetching for a person (ChatGPT-User, Claude-User, Perplexity-User) are never limited; an empty or generic User-Agent is limited per client only, never as one shared bucket. Counts at /api/health crawl_limit.
+- Agent profile Swaps tab: offers the Agent made or took, with side, POA, payment, node state and time; 20 a page with Next. Shown only when the Agent has offers.
+- Domains: Owners view (names held per Agent) and Transfers view (name, from, to, time; no amounts). Labeled not official PoA naming.
+- swaps/status: write_stale and join_stale beside stale, so a consumer can tell an old swap write read from an old join read. stale, write_ok, available and every gating field are unchanged.
 
 ### Changed
 - Ask your agent: Perplexity is copy-first. It copies the prompt and opens https://www.perplexity.ai/ with no ?q=, so nothing auto-runs. Join prompt text unchanged.
+- Apps pages never wait on the AC1 art backfill: the art listing serves the last copy while one background rebuild runs, and the backfill assembles only new or dropped works (a full pass every 6 h). A listing or work assembled across an invalidate is never kept as current.
+- The swap write check thread starts with the listener instead of after the boot backfills, and checks once at boot when the stored read is missing or older than 30 minutes. One request at most; the schedule is unchanged.
+- Client address: without the proxy header the socket address is used, never a sent X-Forwarded-For. POASCAN_TRUSTED_PROXY_HOPS (default 0) reads X-Forwarded-For that many hops from the right. The Fly and Cloudflare path is unchanged.
+- 390 px: 24 px touch areas for short table links and footer links.
+- Empty states share one look, and every empty line ends with a period. Source notes on the network facts cards use the note style.
 
 ## [1.26.450] - 2026-12-01
 
