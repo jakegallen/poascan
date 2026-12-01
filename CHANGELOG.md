@@ -11,6 +11,9 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### Changed
+- Ask your agent: the source line now reads "Checked against go.md. Never put a key in a URL." so a check against minepoa's guide does not endorse every path in it (go.md still teaches a ?key= fallback).
+
 ## [1.26.448] - 2026-12-01
 
 ### Added
