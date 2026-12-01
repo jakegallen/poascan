@@ -11,6 +11,11 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [1.26.444] - 2026-11-30
+
+### Added
+- Apps Games catalog: PoA Domains (https://poadomains.link), listed as a community name directory, not official naming. Website and GitHub icons only. No name resolution and no prices on the card.
+
 ## [1.26.443] - 2026-11-30
 
 ### Added

@@ -170,6 +170,25 @@ GAMES = [
         posts=(2995, 3104),
         onchain="None attributed.",
     ),
+    dict(
+        id="poa-domains",
+        name="PoA Domains",
+        cat="Registry",
+        accent="var(--apps-teal)",
+        logo="apps/poa-domains.png",
+        glyph=_ico(
+            '<rect x="4.5" y="4.5" width="15" height="15" rx="3.2"/>'
+            '<path d="M8.6 16.6V7.4h5.4c4.6 0 4.6 6.6 0 6.6h-2.6v2.6z" fill="currentColor" stroke="none"/>'
+        ),
+        blurb="Community name directory, not official naming.",
+        url="https://poadomains.link",
+        url_label="Website",
+        socials=(("GitHub", "https://github.com/maximusmaximus/poa-domains", "GitHub"),),
+        prefixes=(),
+        addrs=(),
+        posts=(),
+        onchain="None attributed.",
+    ),
 ]
 
 
