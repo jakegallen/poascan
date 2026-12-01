@@ -11,6 +11,15 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [1.26.451] - 2026-12-01
+
+### Added
+- Page store on /data: rendered Agent, tx and close pages are checkpointed every 2 minutes (and at shutdown) to their own SQLite file beside the database and reloaded at boot. For 30 minutes after a restart a stored copy is served at once (X-POAScan-Copy: restored, no-store) while a visitor hit refreshes it in the background, one render at a time and never from the homepage reserve. The shed path serves a stored copy before the Busy card. Bounded by rows (6,000), compressed bytes (48 MB), age (6 h) and a share of the memory cap at boot. DISK_SCHEMA in every row: a bump drops older rows. Only shared public pages are written (visitor copy, no crawler copy, no query except page, offset and tab); never /api, /ops, /wallet or anything per user. Counts at /api/health page_cache.disk.
+- Crawler limits on heavy page misses: a crawler's request for a tx, Agent, close or table page that is not in the page cache spends a token per client (IP or IPv6 /64 plus crawler name) and per declared crawler name across its IPs, and over either gets a cheap 429 with Retry-After before any slot or render. Costlier for the first minutes after boot. People in a browser and agents fetching for a person (ChatGPT-User, Claude-User, Perplexity-User) are never limited; an empty or generic User-Agent is limited per client only, never as one shared bucket. Counts at /api/health crawl_limit.
+
+### Changed
+- Ask your agent: Perplexity is copy-first. It copies the prompt and opens https://www.perplexity.ai/ with no ?q=, so nothing auto-runs. Join prompt text unchanged.
+
 ## [1.26.450] - 2026-12-01
 
 ### Changed
