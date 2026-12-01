@@ -76,8 +76,10 @@ NODE_STATES = ("open", "held", "filled", "expired", "cancelled", "refunded")
 NODE_PER_RUN, NODE_RECHECK_S = 3, 600
 NODE_STALE_S = 1800
 LANDED_KEYS = ("payment_landed",)
-ATTS_KEYS = ("attestation_count", "attestations_count", "payment_attestations")
+# New names first. attestation_count and attestations_count are earlier aliases. qualified_attestations is the dropped name, used only when payment_attestations is absent.
+ATTS_KEYS = ("payment_attestations", "attestation_count", "attestations_count")
 QUAL_KEYS = ("qualified_attestations",)
+FILL_KEYS = ("fill_attestations",)
 PHASES = ("awaiting-landing", "landed-awaiting-quorum")
 
 def _as_int(v):
@@ -87,34 +89,95 @@ def _as_int(v):
     return v
 
 def _phase(v):
-    """Only the two node phases. Any other value is unknown, never coerced."""
+    """Only the two earlier node phases, kept as a fallback. Any other value is unknown, never coerced."""
     if not isinstance(v, str):
         return None
     p = v.strip().lower()
     return p if p in PHASES else None
 
+def _fill_atts(v):
+    """Published fill_attestations: a non-negative int, or a list of counts or objects with id and/or
+    payment_attestations. Missing or garbage is unknown. A list is not reduced to a count."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int) and v >= 0:
+        return v
+    if not isinstance(v, list):
+        return None
+    out = []
+    for item in v:
+        if isinstance(item, bool):
+            return None
+        if isinstance(item, int) and item >= 0:
+            out.append(item); continue
+        if not isinstance(item, dict):
+            return None
+        rec = {}
+        if "id" in item and isinstance(item["id"], (str, int)) and not isinstance(item["id"], bool):
+            rec["id"] = item["id"]
+        if "payment_attestations" in item:
+            n = _as_int(item["payment_attestations"])
+            if n is None and item["payment_attestations"] is not None:
+                return None
+            if n is not None:
+                rec["payment_attestations"] = n
+        if not rec:
+            return None
+        out.append(rec)
+    return out
+
+def _fill_store(v):
+    """SQLite form of fill_attestations: an int as text, a list as JSON, else NULL."""
+    if v is None:
+        return None
+    if isinstance(v, int) and not isinstance(v, bool):
+        return str(v)
+    return json.dumps(v, separators=(",", ":"))
+
+def _fill_load(v):
+    """Inverse of _fill_store. Unknown or garbage is None."""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v if v >= 0 else None
+    if not isinstance(v, str) or not v:
+        return None
+    if v.isdigit():
+        return int(v)
+    try:
+        d = json.loads(v)
+    except Exception:
+        return None
+    return _fill_atts(d) if not isinstance(d, int) else (_as_int(d))
+
 def _node_doc(d):
-    """(state, payment_landed, atts, phase, qualified_attestations) from a book or per-offer body.
-    Only fields the node publishes with a valid type; missing or garbage is unknown, never inferred."""
-    if not isinstance(d, dict): return None, None, None, None, None
+    """(state, payment_landed, payment_attestations, fill_attestations, phase, qualified_attestations)
+    from a book or per-offer body. New names first, then the dropped phase and qualified_attestations
+    if still present. Only valid types; missing or garbage is unknown, never inferred (a missing
+    payment_landed is never false)."""
+    if not isinstance(d, dict): return None, None, None, None, None, None
     o = d.get("offer") if isinstance(d.get("offer"), dict) else d
     st = o.get("state") if isinstance(o.get("state"), str) else d.get("state")
     st = st.strip().lower() if isinstance(st, str) else None
     if st not in NODE_STATES: st = None
     landed = next((o[k] for k in LANDED_KEYS if isinstance(o.get(k), bool)), None)
     atts = next((_as_int(o[k]) for k in ATTS_KEYS if _as_int(o.get(k)) is not None), None)
+    fatts = next((x for k in FILL_KEYS if (x := _fill_atts(o.get(k))) is not None), None)
     phase = _phase(o.get("phase"))
     qatts = next((_as_int(o[k]) for k in QUAL_KEYS if _as_int(o.get(k)) is not None), None)
-    return st, landed, atts, phase, qatts
+    if atts is None:
+        atts = qatts
+    return st, landed, atts, fatts, phase, qatts
 
 def apply_node(offer, d, now):
     """Store one good per-offer read. Returns the node state or None when the body has none.
-    payment_landed, phase and attestation counts are written from this body only (None when missing)."""
-    st, landed, atts, phase, qatts = _node_doc(d)
+    payment_landed, payment_attestations, fill_attestations, and the older phase and
+    qualified_attestations, are written from this body only (None when missing)."""
+    st, landed, atts, fatts, phase, qatts = _node_doc(d)
     if not st:
         H.write("UPDATE swaps SET node_checked=?, node_err=? WHERE offer_id=?", (now, "no state", offer)); return None
-    H.write("UPDATE swaps SET node_state=?, node_state_ts=?, node_checked=?, node_err=NULL, payment_landed=?, node_atts=?, node_phase=?, qualified_atts=?, updated=? WHERE offer_id=?",
-            (st, now, now, None if landed is None else (1 if landed else 0), atts, phase, qatts, now, offer))
+    H.write("UPDATE swaps SET node_state=?, node_state_ts=?, node_checked=?, node_err=NULL, payment_landed=?, node_atts=?, node_fill_atts=?, node_phase=?, qualified_atts=?, updated=? WHERE offer_id=?",
+            (st, now, now, None if landed is None else (1 if landed else 0), atts, _fill_store(fatts), phase, qatts, now, offer))
     return st
 
 def node_candidates(now, limit=NODE_PER_RUN):
@@ -195,12 +258,14 @@ def apply_book(d, now):
             continue
         # Optional node fields from the book, only when this row publishes a valid value. A thinner book row
         # must not clear a richer per-id read.
-        _st, landed, atts, phase, qatts = _node_doc(o)
+        _st, landed, atts, fatts, phase, qatts = _node_doc(o)
         sets, args = [], []
         if landed is not None:
             sets.append("payment_landed=?"); args.append(1 if landed else 0)
         if atts is not None:
             sets.append("node_atts=?"); args.append(atts)
+        if fatts is not None:
+            sets.append("node_fill_atts=?"); args.append(_fill_store(fatts))
         if phase is not None:
             sets.append("node_phase=?"); args.append(phase)
         if qatts is not None:

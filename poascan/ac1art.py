@@ -61,7 +61,10 @@ _gen = [0]   # bumped by invalidate(); a rebuild that started before it never pu
 # when a new memo for it lands, so a run now assembles only new or dropped works; every work is reassembled at most
 # every FULL_EVERY_S as a safety net.
 FULL_EVERY_S = int(os.environ.get("POASCAN_AC1_FULL_S", str(6 * 3600)))
-_last_full = [0.0]
+_last_full = [time.time()]   # 1.26.452: the boot pass assembles only what is not cached (all of it, once); full passes start FULL_EVERY_S later
+LISTING_BLOB = "ac1art_listing"   # 1.26.452: the last listing, so a cold boot serves it instead of assembling on a request
+_blob_tried = [False]
+_bf_running = [False]
 stats = dict(stale_served=0, rebuilds=0)
 
 
@@ -596,10 +599,25 @@ def works():
         if _listed[0] is not None:
             return list(_listed[0])
         prev = _prev[0]
+    if prev is None and not _blob_tried[0]:   # 1.26.452: a cold boot reads the stored listing once
+        _blob_tried[0] = True
+        try:
+            got = db.get_blob(LISTING_BLOB)[0]
+            if isinstance(got, list):
+                with _lock:
+                    if _prev[0] is None: _prev[0] = got
+                    prev = _prev[0]
+        except Exception: pass
     if prev is not None:   # 1.26.451: the last listing now, a single background rebuild (every Apps tab reads this)
         stats["stale_served"] += 1
         _rebuild_bg()
         return list(prev)
+    # 1.26.452: nothing to serve yet while the backfill or a rebuild runs (a Dec 1 boot had /apps renders holding heavy
+    # slots behind the boot pass): an empty listing now, never an assembly on a request thread. Otherwise build once.
+    if _bf_running[0] or _rebuilding[0]:
+        stats["cold_empty"] = stats.get("cold_empty", 0) + 1
+        _rebuild_bg()
+        return []
     return _rebuild()
 
 
@@ -615,6 +633,8 @@ def _rebuild(force=False):
         if g == _gen[0]: _listed[0] = list(rows)
         _prev[0] = list(rows)
     stats["rebuilds"] += 1
+    try: db.put_blob(LISTING_BLOB, rows)
+    except Exception: pass
     return list(rows)
 
 
@@ -667,10 +687,14 @@ def backfill():
     full = time.time() - _last_full[0] >= FULL_EVERY_S   # ingest already drops a work when a new memo for it lands
     if full: _last_full[0] = time.time()
     n = 0
-    for cid in discover_cids():
-        row = work(cid, force=full)
-        if row.get("ok"):
-            n += 1
+    _bf_running[0] = True
+    try:
+        for cid in discover_cids():
+            row = work(cid, force=full)
+            if row.get("ok"):
+                n += 1
+    finally:
+        _bf_running[0] = False
     _rebuild()
     return n
 

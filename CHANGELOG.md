@@ -11,6 +11,12 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [1.26.452] - 2026-12-01
+
+### Changed
+- Swaps: read the node's `payment_landed`, `payment_attestations` and `fill_attestations` when published (new names first). The earlier `phase` and `qualified_attestations` names are still read if a body carries them. Missing or invalid values stay unknown and are left out; a missing `payment_landed` is never treated as false. A Pending row with `payment_landed` true shows Landed and drops the Payment not landed warning. The attestation count prefers `payment_attestations`, then `qualified_attestations`, then a `fill_attestations` integer. Volume and price rules are unchanged.
+- Apps at boot: the AC1 art listing is stored after each rebuild and served on the next boot; while the boot pass runs and nothing is stored yet, Apps pages get an empty art listing at once instead of assembling on a request thread (on the 1.26.451 boot, /apps renders held heavy slots behind the boot pass). The boot pass assembles each work once (no forced full pass at boot).
+
 ## [1.26.451] - 2026-12-01
 
 ### Added
