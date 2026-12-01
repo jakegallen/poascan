@@ -101,7 +101,7 @@ try:
     for _ in range(100):
         if not R._rebuilding[0] and len(disco) == 2: break
         _t.sleep(0.02)
-    ok(len(disco) == 2, "invalidate drops the listing so the next read rebuilds it")
+    ok(len(disco) == 2, f"invalidate drops the listing so the next read rebuilds it ({len(disco)})")
 finally:
     R.discover_cids = real_discover
 

@@ -47,5 +47,12 @@ for _ in range(80):
     time.sleep(0.05)
 check(f"five concurrent stale reads start one rebuild, not five ({len(calls) - 7} assemblies)", len(calls) - 7 <= 2 * len(CIDS))
 
+n0 = len(calls); R.invalidate(); R.works(); time.sleep(0.1); R.invalidate()   # a new memo lands while the rebuild runs
+for _ in range(100):
+    if not R._rebuilding[0]: break
+    time.sleep(0.05)
+check(f"an invalidate during a background rebuild gets one more pass, then a current listing ({len(calls) - n0} assemblies)",
+      R._listed[0] is not None and len(calls) - n0 >= 2 * len(CIDS) - 1)
+
 print("PASS" if not fails else f"FAIL {len(fails)}: {fails}")
 sys.exit(1 if fails else 0)

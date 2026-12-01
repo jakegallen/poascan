@@ -56,6 +56,7 @@ _cache = {}
 _listed = [None]
 _prev = [None]   # 1.26.451: the last complete listing, served while a rebuild runs in the background
 _rebuilding = [False]
+_gen = [0]   # bumped by invalidate(); a rebuild that started before it never publishes as current
 # 1.26.451: the 5-minute job reassembled every work each run (minutes of the one core). ingest() already drops a work
 # when a new memo for it lands, so a run now assembles only new or dropped works; every work is reassembled at most
 # every FULL_EVERY_S as a safety net.
@@ -597,6 +598,7 @@ def works():
 
 
 def _rebuild(force=False):
+    with _lock: g = _gen[0]
     rows = []
     for cid in discover_cids():
         row = work(cid, force=force)
@@ -604,7 +606,8 @@ def _rebuild(force=False):
             rows.append(row)
     rows.sort(key=lambda r: (int(r.get("seal_ts") or 0) or 10**12, r.get("id") or ""))
     with _lock:
-        _listed[0] = list(rows); _prev[0] = list(rows)
+        if g == _gen[0]: _listed[0] = list(rows)
+        _prev[0] = list(rows)
     stats["rebuilds"] += 1
     return list(rows)
 
@@ -614,7 +617,11 @@ def _rebuild_bg():
         if _rebuilding[0]: return
         _rebuilding[0] = True
     def run():
-        try: _rebuild()
+        try:
+            for _ in range(3):   # an invalidate() during the rebuild means one more pass, so the newest memos are listed
+                _rebuild()
+                with _lock:
+                    if _listed[0] is not None: break
         except Exception: pass
         finally:
             with _lock: _rebuilding[0] = False
@@ -630,6 +637,7 @@ def invalidate(cids=None):
             for c in cids:
                 _cache.pop((c or "").lower(), None)
         _listed[0] = None
+        _gen[0] += 1
 
 
 def ingest(rows, source=""):
