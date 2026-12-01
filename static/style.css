@@ -2416,3 +2416,7 @@ table.erows{width:100%;border-collapse:collapse}table.erows td{padding:0}
  table td>a:not([class])::after{content:"";position:absolute;inset:-2px -6px;min-width:24px}
  .foot a{min-width:24px;text-align:center}
 }
+
+/* 1.26.451: one empty state look. A lone p.na line matches .empty and .naBox; source notes use .note */
+p.na{margin:0;padding:var(--s5) var(--s4);text-align:center;color:var(--bone-3);font-size:var(--t13)}
+.app-empty p.na{padding:0}

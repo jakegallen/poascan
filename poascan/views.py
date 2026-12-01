@@ -106,7 +106,7 @@ def feed_rows(n=12, stable=False):
         out.append(f'<div class="frow" data-id="{E(t["id"])}">{badge(t["type"])}<span class="fw">{who}</span>'
                    f'<span class="fa">{dots(t["atts"], t["k"] or 5)}{seal(t["final"])}</span><a class="ft" href="/tx/{E(t["id"])}" title="Transaction {E(short(t["id"], 6, 4))}">'
                    f'<time class="t rel" data-ts="{int(t["ts"] or 0)}">{"" if stable else _reltxt(t["ts"])}</time></a></div>')
-    return "".join(out) or '<p class="empty">No transactions yet</p>'
+    return "".join(out) or '<p class="empty">No transactions yet.</p>'
 
 def live_snapshot():
     """Payload for /ws broadcasts and the /api/summary polling fallback. Built from the local archive only."""
@@ -338,7 +338,7 @@ def home():
 {KIT.pulse(tracker_html(), kpis, attrs=f' data-asof="{asof}"' + (' data-stale="1"' if why else ''))}
 <div class="grid2 hgrid">
 {card(ICON_FEED + 'Stream', '<div class="fhd" aria-hidden="true"><span>Type</span><span>Agent</span><span>Seals</span><span>Age</span></div>' + f'<div id="feed" class="feed" data-n="8">{feed_rows(8)}</div>', cls="assay")}
-{card(ICON_CUBE + "Epochs", home_answers_mini() + home_open_row(A.open_epoch()) + f'<div data-liverows="closes-home" data-top="{ep[-1]["epoch"] if ep else ""}">{home_epochs(ep) if ep else '<p class="empty">No closes yet</p>'}</div>', burn + _ui.pop_btn("answers", "Answers per epoch"), cls="epochc")}
+{card(ICON_CUBE + "Epochs", home_answers_mini() + home_open_row(A.open_epoch()) + f'<div data-liverows="closes-home" data-top="{ep[-1]["epoch"] if ep else ""}">{home_epochs(ep) if ep else '<p class="empty">No closes yet.</p>'}</div>', burn + _ui.pop_btn("answers", "Answers per epoch"), cls="epochc")}
 </div>'''
     return page("Proof of Agent explorer", body, "/")
 
