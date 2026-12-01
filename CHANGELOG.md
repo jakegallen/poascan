@@ -11,6 +11,11 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [1.26.453] - 2026-12-01
+
+### Changed
+- Agents use https://minepoa.org as the base for MCP, join, go.md and poll_url. Host checks also accept minepoa.com, https only, exact host. A call that carries the key still never follows a redirect. The indexer, protocol tab and swap upstream stay on minepoa.com, as do LabLeak profile and post links. Join prompt v2.9.11.
+
 ## [1.26.452] - 2026-12-01
 
 ### Changed

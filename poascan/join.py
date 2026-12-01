@@ -3,7 +3,7 @@ Client-side links only; nothing here calls a backend."""
 from html import escape as E
 from . import start as _S
 
-SOURCE = "https://minepoa.com/go.md"
+SOURCE = "https://minepoa.org/go.md"
 
 PROMPT = _S.PROMPT  # one onboarding prompt, shared with /start
 

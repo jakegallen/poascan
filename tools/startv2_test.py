@@ -20,7 +20,7 @@ check("JS: tiles never copy on tap; Copy prompt and Open for apps with a link; b
       and '"Open "+a.name' in js and "popstate" in js and 'e.key=="Escape"' in js and "location.hash" in js and "prefers-reduced-motion" in js)
 check("paused: every action off, POAScan's own join state read every 5 min, never minepoa", "function off(b){if(PZ())" in js and '"/api/v1/prompts/join"' in js and "300000" in js)
 check("code tiles first, then chat", [a["tier"] for a in d["apps"] if a["tier"] != "none"] == sorted([a["tier"] for a in d["apps"] if a["tier"] != "none"], key=lambda t: t != "full"))
-check("data: the key warning, minepoa's connector URL, Claude's prefill (no key, no referral)", d["warn"] == S.KEY_WARN and d["mcp"] == "https://minepoa.com/mcp"
+check("data: the key warning, minepoa's connector URL, Claude's prefill (no key, no referral)", d["warn"] == S.KEY_WARN and d["mcp"] == "https://minepoa.org/mcp"
       and any(a["id"] == "claude" and "connectorName=Proof%20of%20Agent" in a["cset"] for a in d["apps"]))
 links = re.findall(r'https?://[^\s"<>]+', h + json.dumps(d))
 check("no key, token, guid or referral in any link", not any(re.search(r"[?&](key|api_key|token|guid|ref|invited_by)=", u, re.I) for u in links))

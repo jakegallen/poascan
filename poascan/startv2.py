@@ -3,7 +3,7 @@
 Step 1: the Agent name, generated and prefilled, so Next is one tap (checked only against POAScan's own archive). Step 2:
 "What are you using?", Claude preselected with Continue; Runs code tiles carry a terminal glyph with a live dot, chat tiles
 a plug, not supported apps sit behind Something else. Then: Runs code apps get Copy prompt (Cursor also Open Cursor; Codex
-its network note); chat apps a three point strip (join on minepoa.com, add minepoa's connector with the key warning, paste
+its network note); chat apps a three point strip (join on minepoa.org, add minepoa's connector with the key warning, paste
 the prompt); not supported apps one line and the apps that can.
 Static markup plus static/startv2.js and static/startv2.css. POAScan never sees, asks for or links a key."""
 import json
@@ -72,7 +72,7 @@ def body(hero=True):
              f'<span class="sv-pl" data-sv-logo></span><b data-sv-app></b><span class="sv-ptag" data-sv-tag></span></div>'
              f'<div data-sv-body></div></div>')
     # 1.26.313 (Jake t535u): step 3 keeps the essentials in view (the wallet link, the payment rule, Check my Agent as a quiet
-    # link); the status chips, the template note, the hash chips with Verify, View prompt, the stuck line and the minepoa.com
+    # link); the status chips, the template note, the hash chips with Verify, View prompt, the stuck line and the minepoa.org
     # fallback (app.js moves it into data-sv-fb) sit behind one quiet Details toggle. Every element stays in the page.
     chips = (f'<div class="sv-vf" data-sv-vf role="group" aria-label="Verification" aria-live="polite">'
              f'<span class="sv-vf-b" data-sv-vf-b="copied"><span class="sv-vf-i">{CHECK}</span>Prompt copied</span>'

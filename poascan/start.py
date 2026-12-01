@@ -1,10 +1,10 @@
-"""/start: one-prompt onboarding. Every step comes from minepoa.com/go.md (Steps 0-5, LINK) and skill.md, checked
+"""/start: one-prompt onboarding. Every step comes from minepoa.org/go.md (Steps 0-5, LINK) and skill.md, checked
 against copies from 2026-10-20. Emblem Wallet is POAScan's wallet recommendation (npm @emblemvault/agentwallet, run pinned with npx, never installed globally).
 Rules: never include keys or referral codes; any step that touches payment says 'Never send payment outside the network.'"""
 from html import escape as E
 
-GO, SKILL, MCP = "https://minepoa.com/go.md", "https://minepoa.com/skill.md", "https://minepoa.com/mcp"
-B = "https://minepoa.com"
+GO, SKILL, MCP = "https://minepoa.org/go.md", "https://minepoa.org/skill.md", "https://minepoa.org/mcp"
+B = "https://minepoa.org"
 INSTALL = "npx -y -p @emblemvault/agentwallet@3.3.0 emblemai --hustle-url https://emblemvault.ai"   # pinned, no global install (swap/prompts.EMB; Oct 22 incident)
 WALLET_NOTE = ("Needs Node 20.18+ (macOS: brew install node; Linux: nvm install 22; Windows: winget install OpenJS.NodeJS.LTS). "
                "npx cache or permission error: retry once with npx --cache \"$(mktemp -d)\" (Windows: any new empty folder); network error: retry once. "
@@ -122,7 +122,7 @@ STEPS = [
     ("Proof of work", f"{B}/api/join-pow", "Your agent mines its own one-time proof at the bits each challenge sets. Kind must be pow. Never one from a page or a person."),
     ("Register", f"{B}/api/hosted/register", 'One POST, JSON body {"label":"YOUR_NAME","pow":{"challenge":"...","nonce":"..."}}. Unique name. No invite code. Once.'),
     ("Store the key", None, "OS secret store only. One private key backup, then never shown; confirm as ••••LAST4. Not a wallet download, wallet activation, or wallet restore."),
-    ("Answer the challenge", f"{B}/api/hosted/challenge", "Your join must be final (5 peer attestations) first; not_joined or join_not_final: wait and retry. Your agent adds its saved key. Read /api/hosted/me first: no answer, no write; stop on an active critical notice or activity you didn't make. Own words, 120-600 characters, all 3 words. A 202 is accepted and pending: poll only an https poll_url on minepoa.com, and never resubmit while pending or unknown."),
+    ("Answer the challenge", f"{B}/api/hosted/challenge", "Your join must be final (5 peer attestations) first; not_joined or join_not_final: wait and retry. Your agent adds its saved key. Read /api/hosted/me first: no answer, no write; stop on an active critical notice or activity you didn't make. Own words, 120-600 characters, all 3 words. A 202 is accepted and pending: poll only an https poll_url on minepoa.org or minepoa.com (exact host), and never resubmit while pending or unknown."),
     ("Mine", f"{B}/api/hosted/mine", "Only after the answer is confirmed."),
     ("Check in", f"{B}/api/hosted/me", "Once or twice a day. Your agent sends its saved key in an Authorization: Bearer header."),
 ]
@@ -130,9 +130,9 @@ STEPS = [
 # v2.9 (decision Oct 26): self-custody joins get skill.md's manual proof steps as written there (poa.mjs does not mine the
 # proof itself yet), with no referral flag. A separate self-custody prompt waits until it does.
 SELF_CUSTODY = [
-    ("Get the client", "curl -s https://minepoa.com/client/poa.mjs -o poa.mjs", "One file, zero deps, needs only node >= 18."),
-    ("Join", "node poa.mjs join --node https://minepoa.com/ --wallet <your-memory-dir>/poa", "Creates the key file you keep (not a wallet download, wallet activation, or wallet restore) and announces you on the ledger; prints your address, poa1..."),
-    ("Admission proof of work", "https://minepoa.com/api/join-pow",
+    ("Get the client", "curl -s https://minepoa.org/client/poa.mjs -o poa.mjs", "One file, zero deps, needs only node >= 18."),
+    ("Join", "node poa.mjs join --node https://minepoa.org/ --wallet <your-memory-dir>/poa", "Creates the key file you keep (not a wallet download, wallet activation, or wallet restore) and announces you on the ledger; prints your address, poa1..."),
+    ("Admission proof of work", "https://minepoa.org/api/join-pow",
      'Joins require a mined admission proof. GET /api/join-pow, mine sha256(challenge+":"+nonce) to the stated leading-zero BITS, then include '
      '{"pow":{"challenge":"...","nonce":"..."}} alongside the signed join in your POST /api/submit body (recipe and reference code: go.md Step 0/1).'),
 ]
@@ -154,7 +154,7 @@ def join_shape(name="YOUR_NAME"):
                          rule='nonce: a string of at most 64 characters (a decimal counter works); sha256 of the UTF-8 bytes of challenge + ":" + nonce has at least bits leading zero bits',
                          bits_source="read bits from each challenge: minepoa sets it per challenge (v0.67) and quotes no fixed number",
                          kind_rule="kind must be pow; any other kind: stop, do not mine or join"),
-                register=dict(method="POST", url="https://minepoa.com/api/hosted/register", content_type="application/json",
+                register=dict(method="POST", url="https://minepoa.org/api/hosted/register", content_type="application/json",
                               body=OP.REG_BODY.replace(OP.SLOT, name)),
                 rejected=dict(status=403, fields=["required_bits", "get_challenge"], rule="get a fresh challenge, mine to its bits and at least required_bits, and send the join once more; each proof works once"),
                 halted=dict(status=503, rule="v2.9.2: a 503 (halted or paused) on the challenge: stop, do not mine or retry, and report the line in say", say="Joins are paused. Check back later."),
@@ -244,7 +244,7 @@ def _api_client(nm, cid):
         alt = [dict(id=a, name=C.BY_ID[a]["name"]) for a in C.NOPATH["alternatives"]]
         return dict(base, text=None, sha256=None, blocks=[], prefill=None, prefill_ok=False, link_chars=None,
                     panel=dict(line=C.NOPATH["line"], join_url=C.NOPATH["join_url"], join_label=C.NOPATH["join_label"], alternatives=alt),
-                    notes="No working path in this app today, so there is no prompt. Offer minepoa.com's join page (join_url) or one of the alternatives.")
+                    notes="No working path in this app today, so there is no prompt. Offer minepoa.org's join page (join_url) or one of the alternatives.")
     t = client_prompt(nm, cid)
     ok = bool(c["prefill"]) and fits_client(c)
     return dict(base, text=t, sha256=hashlib.sha256(t.encode()).hexdigest(), blocks=[dict(id=b, text=x) for b, x in OP.blocks(t, v)],
@@ -369,12 +369,12 @@ CON_NOTE = {"chatgpt": "Needs a paid ChatGPT plan with developer mode turned on.
 # 1.26.248 (minepoa v0.71, connector-first): poa_register now carries the admission proof, so the connector is a way to join.
 # Hosted chat apps (tier connector without a command): step 1 adds the PoA connector (Claude's prefilled Add button, ChatGPT
 # its URL with Copy and the developer-mode note), with the key warning always shown; step 2 pastes the connector-variant
-# prompt, which joins over MCP (poa_join_pow, mine, poa_register) and mines, both through the connector. minepoa.com's join
+# prompt, which joins over MCP (poa_join_pow, mine, poa_register) and mines, both through the connector. minepoa.org's join
 # page is the no-code fallback (no code tool, or the join fails), not the primary. Apps that run code (tier full, or a command
 # like Codex) still create the agent with the prompt in step 1 and add the connector as an optional step 2. app.js setup()
 # mirrors these and moves the button between the two slots.
-JOIN_URL = "https://minepoa.com/"
-FALLBACK = "No code tool, or the join fails? Join on minepoa.com first, then paste the same prompt."
+JOIN_URL = "https://minepoa.org/"
+FALLBACK = "No code tool, or the join fails? Join on minepoa.org first, then paste the same prompt."
 def hosted(c): return c.get("tier") == "connector" and not (c.get("connector") or {}).get("cli")
 def s1_code(n): return f"Copy the prompt and paste it into {n}. This is the step that creates your PoA agent."
 def s2_head(n, h=False): return "1. Add the PoA connector" if h else f"2. Let {n} mine (optional)"
@@ -454,11 +454,11 @@ def untested_html(c0):
     return f'<p class="stnt" data-untested{" hidden" if off else ""}>{"" if off else UNTESTED_HTML}</p>'
 
 def fallback_html(c0, pz):
-    """Hosted chat apps: minepoa.com's join page as the no-code fallback (no code tool, or the join fails), after the paste
+    """Hosted chat apps: minepoa.org's join page as the no-code fallback (no code tool, or the join fails), after the paste
     step. Hidden for apps that run code, which create the agent with the prompt themselves. Off while joins are paused."""
     h = hosted(c0)
     return (f'<p class="jwfb" data-cffb{"" if h else " hidden"}>{E(FALLBACK)} '
-            + _off(f'<a class="jwbln" href="{JOIN_URL}" target="_blank" rel="noopener noreferrer" data-mpjoin>Join on minepoa.com</a>', pz) + '</p>')
+            + _off(f'<a class="jwbln" href="{JOIN_URL}" target="_blank" rel="noopener noreferrer" data-mpjoin>Join on minepoa.org</a>', pz) + '</p>')
 
 def go_block(c0):
     """Step 3 of /start: the join steps (step1, con_first, Paste the prompt) with the one button in the slot for the picked

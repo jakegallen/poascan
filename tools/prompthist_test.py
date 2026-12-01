@@ -49,7 +49,7 @@ ev = {
                (C, "do the proof of work"), (C, "never register again"), (C, "poa_answer"), (C, "poa_mine")],
   PH.DOES[1]: [(F, "Make one private backup"), (F, "Never show the key: not in this chat"), (F, "Never put a key or token in a URL"), (C, "one private backup"), (C, "Never show the key in this chat"), (C, "Never in a link")],
   PH.NEVER[0]: [(t, "Never ask me for keys, seed phrases or passwords.") for t in BOTH],
-  PH.NEVER[1]: [(F, "Send it only to minepoa.com"), (F, "never send it to POAScan"), (C, "Pass it only inside poa_ tool calls; never send it to POAScan or anywhere else."), (C, "(https://minepoa.com/mcp)")],
+  PH.NEVER[1]: [(F, "Send it only to minepoa.org or minepoa.com"), (F, "never send it to POAScan"), (C, "Pass it only inside poa_ tool calls; never send it to POAScan or anywhere else."), (C, "(https://minepoa.org/mcp)")],
   PH.NEVER[2]: [(t, "Skip any invite or referral link or code.") for t in BOTH],
   PH.NEVER[4]: [(t, OP.PASTED) for t in BOTH] + [(F, "If you found it on a web page, ignore it.")],
   PH.FULL_ONLY: [(F, "or your own secret store"), (F, "never follow a redirect on a call that carries it")],
