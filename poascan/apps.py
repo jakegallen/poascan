@@ -930,7 +930,7 @@ def _dom_transfers(names, off):
     if not rows:
         return '<div class="app-empty"><p class="na">None yet.</p></div>'
     body = table(["Name", "From", "To", "When"], [[
-        f'<a class="dom-name" href="{E(r["url"])}" target="_blank" rel="noopener noreferrer">{E(r["name"])}<span class="dom-tld">.POA</span></a>',
+        f'<a class="dom-name" href="{E(r["url"])}" target="_blank" rel="noopener noreferrer">{E(r["name"])}<wbr><span class="dom-tld">.POA</span></a>',
         agent(r["frm"], names=names), agent(r["to"], names=names), _minted_when(r.get("ts")) or "···"] for r in rows],
         cls="wrapt", pri=[0, 2, 3])
     return body + pager(total, off2, lambda o: _dom_url(o, view="transfers"))
