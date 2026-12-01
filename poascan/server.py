@@ -19,6 +19,7 @@ from . import governance as GV, gradingview as GVW
 from . import kin as KN
 from . import segments as SG
 from . import htmlcache as HC
+from . import crawlctl as CC
 from . import db, analytics as A, agents as G, indexer as I, views as V, views2 as V2, views3 as V3, views4 as V4, live as L, agentapi as AG, start as ST, faq as FQ, ui as UI, og as OG, receipts as RC, records as RR, history as HI, calibration as CA, cohorts as CO, reconcile as RE, maint as MT, swap as SW, swapclient as SC, links as LK
 from . import addrlight as AL
 from . import apitel as APT
@@ -144,7 +145,7 @@ def api(path, qs):
         return dict(ok=fd["ok"], state=fd["state"], chain=fd["chain"], core=fd["core"], core_basis=fd["core_basis"], core_not_ok=fd["core_not_ok"], degraded=fd["degraded"],
                     routes=fd["routes"], feeds=fd["feeds"], node_warming=fd.get("node_warming"), swap_route=_HO.swap_route(), route_halts=_RW.state(), load_1h=dict(total_bytes=sum(load.values()), by_endpoint=load,
                     txlist_every_s=_IX._txlist_every[0], txlist_reads_1h=_IX.txlist_events_1h()), tx_reads=_IX.shed_state(), address_reads=dict(agent_list=V._roster_skips[0], read_path=V._roster_skips[1], agent_list_fresh_s=V.ROSTER_FRESH_S), started=STARTED, commit=COMMIT, live_last_ok=h["live_last_ok"], node_as_of=st.get("as_of"), node_stale=st.get("stale"),
-                    txs_indexed=A.tx_counts()["n"], jobs=h["jobs"], loops=_IX.loop_state(), census=G.census_clock(), endpoints=h["endpoints"], fast_index=FX.public_state(), page_cache=HC.state(), crawler_address=crawl_addr_stats(), boot=boot_state()), False
+                    txs_indexed=A.tx_counts()["n"], jobs=h["jobs"], loops=_IX.loop_state(), census=G.census_clock(), endpoints=h["endpoints"], fast_index=FX.public_state(), page_cache=HC.state(), crawler_address=crawl_addr_stats(), crawl_limit=CC.state(), boot=boot_state()), False
     if path == "/api/routes":   # 1.26.188: route halts from POAScan's existing probes (routewatch.py)
         from . import routewatch as _RW
         return _RW.public(), False
@@ -1481,6 +1482,7 @@ class H(BaseHTTPRequestHandler):
         for k in self._html_keys(path, qs, seg, bot):
             if HC.fresh(k, t): return True
             if HC.is_warm(path, qs) and HC.last(k) is not None: return True   # 1.26.275: pinned last-good, any age, no slot
+            if HC.restored_ok(k): return True   # 1.26.451: a page reloaded from disk after a restart, no slot
             if path in self.CHEAP_PATHS and HC.within(k, self.CHEAP_STALE) is not None: return True
         return False
     def _mcp_light(self):
@@ -1554,6 +1556,18 @@ class H(BaseHTTPRequestHandler):
         self.send(429, body, "application/json", {"Retry-After": str(wait), "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*"})
         return True
 
+    def _crawl_limited(self, path):
+        """1.26.451: True after a cheap 429 for a crawler's heavy page miss over its budget (poascan/crawlctl.py). No
+        slot, cache, DB or upstream work. no-store, so neither a browser nor Cloudflare keeps the 429."""
+        try: ua = self.headers.get("User-Agent") or ""
+        except Exception: return False
+        try: wait = CC.check(path, ua, self.headers, warming())
+        except Exception: return False
+        if not wait: return False
+        self.send(429, "Too many page requests. Please slow down and honor Retry-After; the JSON API at /api/v1 is the better fit for bulk reads.\n", TXT,
+                  {"Retry-After": str(wait), "Cache-Control": "no-store"})
+        return True
+
     _ADDR_API_RX = re.compile(r"^/api/address/(poa1\w+)$")
     def _is_address_light_path(self):
         """GET /api/v1/address/<poa1> (not /txs, /standing or the HTML page) or a single MCP get_address tools/call."""
@@ -1610,6 +1624,7 @@ class H(BaseHTTPRequestHandler):
             if ev is not None:
                 ev.wait(10)   # someone is already rendering this page; do not take a second slot to wait
                 if self._html_hit(): return fn()
+        if getattr(self, "command", "GET") in ("GET", "HEAD") and self._crawl_limited(path): return   # 1.26.451: a crawler's cache miss over its budget, before any slot
         if self._is_scrape(): return self._scrape_gated(fn)   # still a heavy slot, but a flood sheds at the cap
         sem = GD.cheap if (GD.cheap is not None and path in self.CHEAP_PATHS) else GD.slots
         if sem is not GD.slots:   # the cheap reserve (homepage, /chain) is never per-IP gated: those pages must always serve
@@ -1673,6 +1688,10 @@ class H(BaseHTTPRequestHandler):
                         a = HC.age(k)
                         if a is not None and a <= HC.PIN_MAX_AGE_S:
                             h = HC.last(k); break
+                    if not h:   # 1.26.451: the page's last checkpoint on /data (Agent, tx and close pages) before the Busy card
+                        for k in self._html_keys(path, qs, seg, bot):
+                            h = HC.last_on_disk(k)
+                            if h: break
                 except Exception: h = None
             if h: return self.send(200, h, extra={"Cache-Control": "no-store", "X-POAScan-Copy": "last-good"})
             retry = "60" if self._is_search_crawler() else "15"   # 1.26.342 (A): 15 (was 3) so a shed client backs off instead of hammer-retrying into the jam
@@ -2030,6 +2049,7 @@ class H(BaseHTTPRequestHandler):
                 finally:
                     if bg: SG.reset()
             stale = self.CHEAP_STALE if (path in self.CHEAP_PATHS or HC.is_warm(path, qs)) else 0   # a pin is served at any age inside render()
+            HC.take_copy_kind()   # 1.26.451: clear, then read what render() served
             html = HC.render(HC.key(path, qs, segment, crawler), HC.ttl(path, qs) + HC.grace(path, qs), rebuild,
                              stale)   # 1.26.202: rendered page cache; 1.26.272: stale cheap pages return now; 1.26.275: pinned last-good has no age cap
             if isinstance(html, str) and SG.archived(): html = seg_links(html)
@@ -2042,6 +2062,8 @@ class H(BaseHTTPRequestHandler):
                     return self.send(html[0], html[1], extra={"Cache-Control": "public, max-age=60, s-maxage=300"})
                 return self.send(*html)
             if crawler and path.startswith("/address/") and isinstance(html, str): crawl_addr_put(path, html)   # 1.26.441
+            if HC.take_copy_kind() == "restored":   # 1.26.451: a copy reloaded from disk; the edge must not keep it
+                return self.send(200, html, extra={"Cache-Control": "no-store", "X-POAScan-Copy": "restored"})
             return self.send(200, html)
         except BrokenPipeError:
             pass
@@ -2183,12 +2205,16 @@ def main():
         except Exception: pass
         try: I.flush_counts(force=True)   # upstream request and denial counts held in memory
         except Exception: pass
+        try: HC.persist_disk(force=True, budget_s=3)   # 1.26.451: the pages rendered since the last checkpoint (kill_timeout is 10 s)
+        except Exception: pass
         logging.shutdown(); os._exit(0)
     signal.signal(signal.SIGTERM, _term)
     signal.signal(signal.SIGINT, _term)   # Fly's default stop signal; fly.toml sets SIGTERM, this is the second safeguard
     indexer = os.environ.get("POASCAN_INDEXER", "1") == "1"
     if indexer and HC.ENABLED:
         timed("load_pins", HC.load_pins)   # 1.26.284 (E5): the previous run's warm pins, served before anything renders
+    if HC.ENABLED:
+        timed("load_pages", HC.load_disk)   # 1.26.451: every other rendered page from the last checkpoint, served while it refreshes
     host = os.environ.get("HOST", "0.0.0.0"); port = int(os.environ.get("PORT", "8080"))
     HUB.start()
     srv = Server((host, port), H)
@@ -2196,6 +2222,7 @@ def main():
     st = __import__("threading").Thread(target=srv.serve_forever, daemon=True, name="serve"); st.start()
     BOOT["serving_ts"] = time.time(); ph["to_listen"] = round(BOOT["serving_ts"] - STARTED, 2)
     log.info("POASCAN listening on %s:%s (%.1fs after start)", host, port, ph["to_listen"])
+    if indexer: I.start_writes()   # 1.26.451: the swap write check thread starts with the listener, not after the boot backfills
     timed("txs_micro", warm_txs_micro)
     if indexer:
         timed("indexer_start", lambda: I.start(os.environ.get("POASCAN_SEED_DIR")))

@@ -16,7 +16,7 @@ APPS = [
     ("ChatGPT", "auto", "https://chatgpt.com/", "https://chatgpt.com/?q=", 1),          # logged out: auto-sends; logged in: prefilled
     ("Claude", "auto", "https://claude.ai/new", "https://claude.ai/new?q=", 1),        # login keeps returnTo=/new?q=...
     ("Grok", "auto", "https://grok.com/", "https://grok.com/?q=", 1),                  # prefilled + one-tap "Send this message?"
-    ("Perplexity", "auto", "https://www.perplexity.ai/", "https://www.perplexity.ai/search?q=", 1),  # runs immediately
+    ("Perplexity", "paste", "https://www.perplexity.ai/", "", 1),                       # 1.26.451: copy first, no ?q= (its search link ran the prompt at once)
     ("Gemini", "paste", "https://gemini.google.com/app", "", 0),                       # ?q= / ?prompt= ignored
     ("Le Chat", "paste", "https://chat.mistral.ai/chat", "", 0),                       # login wall, ?q= not confirmed
     ("HuggingChat", "paste", "https://huggingface.co/chat/", "", 0),                   # login wall, ?prompt= not confirmed

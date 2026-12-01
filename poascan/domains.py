@@ -8,7 +8,7 @@ even though they never had a Registered receipt. Recently minted stays Registere
 Cache-first. Short timeouts. No prices, escrow, or payment fields are kept. The Games
 catalog does not list this app; the Apps Domains tab does. Not part of /api/health core.
 """
-import json, logging, os, threading, time, urllib.error, urllib.parse, urllib.request
+import json, logging, os, re, threading, time, urllib.error, urllib.parse, urllib.request
 from html import escape as E
 
 log = logging.getLogger("poascan")
@@ -50,7 +50,9 @@ _state = dict(items=[], fetched_at=0, ok_at=0, error=None, sequence=0, next_url=
               holders_names=set(), holders_owners=set(), holders_ok=0, holders_error=None)
 _started = [False]
 # Directory from /v1/state: name -> dict(name, owner, rights, ts). No prices, escrow, checkout or balances.
-_dir = dict(names={}, owners={}, sequence=0, ok_at=0, fetched_at=0, error=None)
+_dir = dict(names={}, owners={}, transfers=[], sequence=0, ok_at=0, fetched_at=0, error=None)
+TRANSFERS_KEEP = 2000   # 1.26.451: newest name transfers kept from /v1/state history (name, from, to, time only; never an amount)
+_ADDR = re.compile(r"^poa1[1-9A-HJ-NP-Za-km-z]{20,60}$")
 _resolved = {}             # name -> (stored_at, row or None)
 _resolve_calls = []        # monotonic times of recent upstream resolve calls
 
@@ -213,7 +215,7 @@ def reset():
     with _lock:
         _state.update(items=[], fetched_at=0, ok_at=0, error=None, sequence=0, next_url=None,
                       holders_names=set(), holders_owners=set(), holders_ok=0, holders_error=None)
-        _dir.update(names={}, owners={}, sequence=0, ok_at=0, fetched_at=0, error=None)
+        _dir.update(names={}, owners={}, transfers=[], sequence=0, ok_at=0, fetched_at=0, error=None)
         _resolved.clear()
         del _resolve_calls[:]
 
@@ -255,6 +257,7 @@ def ingest_state(payload):
     names = st.get("names") if isinstance(st.get("names"), dict) else {}
     deeds = st.get("deeds") if isinstance(st.get("deeds"), dict) else {}
     last = {}
+    xfers = []
     hist = payload.get("history")
     if isinstance(hist, list):
         for h in hist:
@@ -267,6 +270,12 @@ def ingest_state(payload):
                 t = 0
             if isinstance(n, str) and t > last.get(n, 0):
                 last[n] = t
+            if h.get("action") == "transfer" and isinstance(n, str) and n.strip() and "WITHHELD" not in n.upper():
+                fr, to = str(h.get("actor") or ""), str(h.get("recipient") or "")
+                if _ADDR.match(fr) and _ADDR.match(to) and fr != to:
+                    xfers.append(dict(name=n.strip()[:NAME_MAX], frm=fr, to=to, ts=t))
+    xfers.sort(key=lambda x: (-x["ts"], x["name"]))
+    xfers = xfers[:TRANSFERS_KEEP]
     rows, owners = {}, {}
     for key, nv in names.items():
         if not isinstance(nv, dict):
@@ -288,7 +297,7 @@ def ingest_state(payload):
         if seq and seq < int(_dir.get("sequence") or 0):
             _dir["fetched_at"] = now
             return len(_dir["names"])   # never step back to an older registry copy
-        _dir.update(names=rows, owners=owners, sequence=seq, ok_at=now, fetched_at=now, error=None)
+        _dir.update(names=rows, owners=owners, transfers=xfers, sequence=seq, ok_at=now, fetched_at=now, error=None)
     return len(rows)
 
 
@@ -325,6 +334,32 @@ def search(q="", owner="", limit=20, offset=0):
     if total and off >= total:
         off = (total - 1) // lim * lim
     return rows[off:off + lim], total, off
+
+
+def transfers(limit=20, offset=0):
+    """1.26.451: name transfers from the registry history, newest first: name, from, to, time (never an amount)."""
+    with _lock:
+        rows = [dict(r, url=_name_url(r["name"])) for r in _dir.get("transfers") or []]
+    total = len(rows)
+    lim = max(1, min(200, int(limit or 20)))
+    off = max(0, int(offset or 0))
+    if total and off >= total:
+        off = (total - 1) // lim * lim
+    return rows[off:off + lim], total, off
+
+
+def top_owners(limit=20, offset=0):
+    """1.26.451: owners by names held in the directory cache (most first, then address A to Z). Counts only."""
+    with _lock:
+        rows = [(o, len([n for n in v if n in _dir["names"]])) for o, v in _dir["owners"].items()]
+    rows = [r for r in rows if r[1] > 0]
+    rows.sort(key=lambda r: (-r[1], r[0]))
+    total = len(rows)
+    lim = max(1, min(200, int(limit or 20)))
+    off = max(0, int(offset or 0))
+    if total and off >= total:
+        off = (total - 1) // lim * lim
+    return [dict(owner=o, names=n, rank=off + i + 1) for i, (o, n) in enumerate(rows[off:off + lim])], total, off
 
 
 def _resolve_budget():

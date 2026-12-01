@@ -343,6 +343,18 @@ jobs:
         run: python tools/startv2_test.py
       - name: /start Perplexity copy-first and MCP pill follows the join pause (1.26.450)
         run: python tools/start450_test.py
+      - name: Persistent page store, crawler limits on heavy page misses, Ask your agent Perplexity copy-first (1.26.451)
+        run: python tools/release451_test.py
+      - name: AC1 art listing never waits on the backfill or a cold reassembly; backfill assembles only new or dropped works between full passes (1.26.451)
+        run: python tools/perf451_test.py
+      - name: Agent profile Swaps tab (offers made or taken, node state labels, 20 a page with Next, absent with no offer; 1.26.451)
+        run: python tools/profile451_test.py
+      - name: Domains owner leaderboard and name transfers (counts, names, from, to and time only; no amounts; 20 a page with Next; 1.26.451)
+        run: python tools/domains451_test.py
+      - name: Client address without the proxy header is the socket peer; X-Forwarded-For only from trusted hops (1.26.451)
+        run: python tools/clientip451_test.py
+      - name: Swap write check starts with the listener, one boot probe when the read is missing or old; swaps/status write_stale and join_stale (1.26.451)
+        run: python tools/bootwrite451_test.py
       - name: Join prompt history and the /start box (hashes recomputed from git, every box line backed by the prompt, /api/v1/prompts/join/history)
         run: python tools/prompthist_test.py
       - name: swap cutover test

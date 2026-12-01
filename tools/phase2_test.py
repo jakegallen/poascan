@@ -30,7 +30,7 @@ check("bench: a final answer is bright, attests sized by atts", 'class="ma f"' i
 check("summary field stays small: no strip in tracker(score=False)", 'class="score"' not in V.tracker_html(score=False) and V.tracker_html(score=False).endswith("</div></div>"))
 p = BN.pour_html(dict(epoch=11, pool=1e9, minted=1.7e8, burned=8.3e8, burn_pct=83.0))
 check("pour: pool, minted and burned split, burn share", "1.00B" in p and 'style="width:17.00%"' in p and "170.00M" in p and "830.00M" in p and "83.0%" in p and 'aria-label="Minted 17.0%, burned 83.0%"' in p)
-check("pour: one empty state line when there is no close", BN.pour_html(None) == '<p class="empty">No closes yet</p>')
+check("pour: one empty state line when there is no close", BN.pour_html(None) == '<p class="empty">No closes yet.</p>')
 hm = V.home()
 check("home 1.26.380: the Heartbeat card (ring, strip, headline row), the Epochs panel and live tables; no Pour card", 'id="tracker" class="card benchc hpulse"' in hm and "pourc" not in hm and 'class="stats four kpis"' in hm
       and 'data-liverows="closes-home"' in hm and 'id="feed"' in hm and "Active Agents" in hm and "Replies today" in hm)

@@ -6,7 +6,7 @@ only after that check. Verified rasters are written to a local cache and listed 
 the Art tab automatically. This module never fetches a remote image and never emits
 SVG. Incomplete or failed seals are skipped.
 """
-import base64, hashlib, os, re, threading
+import base64, hashlib, os, re, threading, time
 from . import db
 
 CID_RE = re.compile(r"^[0-9a-f]{8,32}$")
@@ -51,8 +51,18 @@ OFFICIAL_NOTE = ("Unofficial assembly of an AC1 multipart memo from this archive
                  "A raster is shown only when the joined bytes match the on-chain seal.")
 
 _lock = threading.Lock()
+_blk = threading.Lock()   # 1.26.451: one assembly at a time; never held by a reader of _cache or _listed
 _cache = {}
 _listed = [None]
+_prev = [None]   # 1.26.451: the last complete listing, served while a rebuild runs in the background
+_rebuilding = [False]
+_gen = [0]   # bumped by invalidate(); a rebuild that started before it never publishes as current
+# 1.26.451: the 5-minute job reassembled every work each run (minutes of the one core). ingest() already drops a work
+# when a new memo for it lands, so a run now assembles only new or dropped works; every work is reassembled at most
+# every FULL_EVERY_S as a safety net.
+FULL_EVERY_S = int(os.environ.get("POASCAN_AC1_FULL_S", str(6 * 3600)))
+_last_full = [0.0]
+stats = dict(stale_served=0, rebuilds=0)
 
 
 def parse_ac1_art(memo):
@@ -488,15 +498,29 @@ def _describe(cid, assembled=None, via=None, gif=None, still=None, reason=None, 
     )
 
 
-def work(cid):
-    """Assemble, verify, and describe one work by AC1 id. Cache-first. Local txs or a hash-checked static raster."""
+def _keep(cid, out, g0):
+    with _lock:
+        if _gen[0] == g0: _cache[cid] = out
+
+
+def work(cid, force=False):
+    """Assemble, verify, and describe one work by AC1 id. Cache-first. Local txs or a hash-checked static raster.
+    1.26.451: a cached work is read under the short _lock only; an assembly runs under _blk (one at a time), so a page
+    reading works never waits behind the 5-minute backfill. force (backfill) reassembles and replaces the cached row in
+    one assignment, so readers keep the previous row until the new one is ready."""
     cid = (cid or "").lower()
     if not CID_RE.fullmatch(cid):
         return dict(ok=False, official=OFFICIAL, official_note=OFFICIAL_NOTE, reason="bad_id", id=cid)
     known = KNOWN.get(cid)
-    with _lock:
-        if cid in _cache:
+    if not force:
+        with _lock:
+            hit = _cache.get(cid)
+        if hit is not None:
+            return _public(hit)
+    with _blk:
+        if not force and cid in _cache:
             return _public(_cache[cid])
+        g0 = _gen[0]   # an invalidate() during this assembly means its memos may be stale: return it, do not keep it
         assembled = None
         try:
             assembled = assemble(cid)
@@ -509,7 +533,7 @@ def work(cid):
                 out = _describe(cid, assembled, reason="digest_mismatch", ok=False)
                 out["joined_sha"] = assembled["joined_sha"]
                 out["file_sha"] = assembled["file_sha"]
-                _cache[cid] = out
+                _keep(cid, out, g0)
                 return _public(out)
             stored = None
             try:
@@ -525,7 +549,7 @@ def work(cid):
                 if st:
                     gif, still, via = st["gif"], st["still"], "archive"
             out = _describe(cid, assembled, via=via, gif=gif, still=still, ok=True)
-            _cache[cid] = out
+            _keep(cid, out, g0)
             return _public(out)
         # No complete archive memo set: serve a committed raster only if its digest still matches.
         if known:
@@ -533,10 +557,10 @@ def work(cid):
             if st:
                 out = _describe(cid, via="static", gif=st["gif"], still=st["still"],
                                 reason="static_hash_ok", ok=True)
-                _cache[cid] = out
+                _keep(cid, out, g0)
                 return _public(out)
         out = _describe(cid, assembled, reason=(assembled or {}).get("reason") or "unverified", ok=False)
-        _cache[cid] = out
+        _keep(cid, out, g0)
         return _public(out)
 
 
@@ -571,15 +595,43 @@ def works():
     with _lock:
         if _listed[0] is not None:
             return list(_listed[0])
+        prev = _prev[0]
+    if prev is not None:   # 1.26.451: the last listing now, a single background rebuild (every Apps tab reads this)
+        stats["stale_served"] += 1
+        _rebuild_bg()
+        return list(prev)
+    return _rebuild()
+
+
+def _rebuild(force=False):
+    with _lock: g = _gen[0]
     rows = []
     for cid in discover_cids():
-        row = work(cid)
+        row = work(cid, force=force)
         if row.get("ok") and (row.get("gif") or row.get("still")):
             rows.append(row)
     rows.sort(key=lambda r: (int(r.get("seal_ts") or 0) or 10**12, r.get("id") or ""))
     with _lock:
-        _listed[0] = list(rows)
+        if g == _gen[0]: _listed[0] = list(rows)
+        _prev[0] = list(rows)
+    stats["rebuilds"] += 1
     return list(rows)
+
+
+def _rebuild_bg():
+    with _lock:
+        if _rebuilding[0]: return
+        _rebuilding[0] = True
+    def run():
+        try:
+            for _ in range(3):   # an invalidate() during the rebuild means one more pass, so the newest memos are listed
+                _rebuild()
+                with _lock:
+                    if _listed[0] is not None: break
+        except Exception: pass
+        finally:
+            with _lock: _rebuilding[0] = False
+    threading.Thread(target=run, daemon=True, name="ac1rebuild").start()
 
 
 def invalidate(cids=None):
@@ -591,6 +643,7 @@ def invalidate(cids=None):
             for c in cids:
                 _cache.pop((c or "").lower(), None)
         _listed[0] = None
+        _gen[0] += 1
 
 
 def ingest(rows, source=""):
@@ -608,13 +661,17 @@ def ingest(rows, source=""):
 
 
 def backfill():
-    """Reassemble every sealed AC1 work from transfer memos already in txs. Local only."""
-    invalidate()
+    """Reassemble every sealed AC1 work from transfer memos already in txs. Local only. 1.26.451: each work is replaced
+    in place (no clear first), and the listing is published at the end, so pages keep the previous copy meanwhile
+    (before this, every Apps tab waited on the global lock while this job reassembled every work)."""
+    full = time.time() - _last_full[0] >= FULL_EVERY_S   # ingest already drops a work when a new memo for it lands
+    if full: _last_full[0] = time.time()
     n = 0
     for cid in discover_cids():
-        row = work(cid)
+        row = work(cid, force=full)
         if row.get("ok"):
             n += 1
+    _rebuild()
     return n
 
 

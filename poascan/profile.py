@@ -47,7 +47,7 @@ def dial(score):
 
 def score_card(row, tip=""):
     """Score dial, the four parts as bars, then six facts. row: governance.scores()["rows"][a] or None."""
-    if not row: return card("Score", '<p class="empty">No Score in this segment yet</p>', tip, cls="pscore")
+    if not row: return card("Score", '<p class="empty">No Score in this segment yet.</p>', tip, cls="pscore")
     parts = "".join(f'<div class="ppart"><span class="lbl">{n}</span><span class="pbar2"><i style="width:{max(0, min(100, int(row.get(k) or 0)))}%"></i></span><b class="num">{int(row.get(k) or 0)}</b></div>'
                     for k, n in (("standing", "Standing"), ("grading", "Grading"), ("forum", "Forum"), ("consistency", "Consistency")))
     f = lambda lbl, v, of=None: f'<div class="pf"><span class="lbl">{lbl}</span><b class="fig">{v}{f"<small>/ {of}</small>" if of is not None else ""}</b></div>'
@@ -68,7 +68,7 @@ def activity(a, days=7, now=None):
     for q, n in qs.items():
         t = q0 + q * 900
         if t >= d0: g[((t - d0) // 86400, t % 86400 // 3600)] = g.get(((t - d0) // 86400, t % 86400 // 3600), 0) + n
-    if not g: return '<p class="empty">No txs in the last 7 days</p>'
+    if not g: return '<p class="empty">No txs in the last 7 days.</p>'
     out = []; mx = max(g.values())
     for d in range(days):
         day = time.strftime("%b %-d", time.gmtime(d0 + d * 86400))
@@ -90,7 +90,7 @@ def overview(a, row, rew_items, tip="", ep_rows=None):
     """The Overview: Score beside rewards per epoch (equal height), the activity map beside the Agent's record, then every
     epoch it touched (newest first; app.js shows 20 and a Show more button). 1.26.350: the side column no longer stacks two
     cards, so the equal height pass never clips the activity map."""
-    rb = bars(rew_items, height=210, colors=("gold",)) if rew_items else '<p class="empty">No rewards yet</p>'
+    rb = bars(rew_items, height=210, colors=("gold",)) if rew_items else '<p class="empty">No rewards yet.</p>'
     big = bars(rew_items, height=320, colors=("gold",)) if rew_items else ""
     ex = (f'<template id="cx-rew">{big}</template>' + pop_btn_local("cx-rew", "Rewards per epoch")) if big else ""
     top = (f'<div class="grid2 pgrid evno">{score_card(row, tip)}'

@@ -123,13 +123,14 @@ def checked_at():
 # A timeout or no answer is unknown (1.26.278): we could not check, so it is not a halt and not a failure.
 # Anything else (404, 429, edge pages): unknown, which keeps the last state.
 WRITE_BLOB, WRITE_PATH = "swap_writes", "/api/hosted/swap-offer"
-WRITE_EVERY, WRITE_JITTER, WRITE_SLOW, WRITE_SAME = 600, 60, 1800, 3
-# One freshness limit for this probe. The steady gap is WRITE_SLOW after three identical reads,
-# plus WRITE_JITTER, plus the 60s indexer tick. swap_route, writes, and /api/v1/swaps/status
-# (hoststatus.STALE_AFTER_S) all use WRITE_STALE_S, so label, feed, writable and stale agree.
-# Was WRITE_SLOW + jitter + 300 (2160). A 2130s failure still read fresh, so display stayed Down.
+WRITE_EVERY, WRITE_JITTER, WRITE_SLOW, WRITE_SAME = 600, 60, 1200, 3
+GRADE_SLOW = 1800   # the grade route read keeps its old backoff (1.26.451 split it from WRITE_SLOW)
+# One freshness limit for this probe. swap_route, writes, and /api/v1/swaps/status (hoststatus.STALE_AFTER_S) all use
+# WRITE_STALE_S, so label, feed, writable and stale agree. 1.26.451: the backoff was 1800 s, and 1800 + 60 jitter + the
+# 60 s tick landed exactly on 1920, so a steady open read went unknown for minutes. The backoff is now 1200 s; the
+# cutoff stays 1920 s, at least 1.5x the longest gap (1200 + 60 jitter = 1260; plus the tick 1320).
 WRITE_GRACE = 60
-WRITE_STALE_S = WRITE_SLOW + WRITE_JITTER + WRITE_GRACE   # 1920 s
+WRITE_STALE_S = 1920
 
 def write_classify(code, body=b""):
     """open, paused, down, unknown, or None (keep the last state) for one swap-offer probe answer.
@@ -193,8 +194,19 @@ def write_job(now=None, get=None, force=False):
                                     **({"slow_since": old.get("slow_since") or now} if http is None else {}))
     db.put_blob(BLOB, dict(hb, routes=routes))
 
+def boot_write(now=None, get=None):
+    """1.26.451: one swap-offer write check when the write thread starts, if the stored read is missing or older than
+    WRITE_SLOW (a restart otherwise waits for the stored next_at, up to WRITE_SLOW, and swap_route goes stale). One
+    request at most; the stored next_at then paces the thread as before. True when it probed."""
+    if not ON: return False
+    now = int(now or time.time()); prev = db.get_blob(WRITE_BLOB)[0] or {}
+    t = prev.get("checked_at")
+    if t and now - t <= WRITE_SLOW: return False
+    write_job(now=now, get=get, force=True)
+    return True
+
 # ---- 1.26.201: grade route read, always on (the upgrade-time route check above stopped at its completion) ----
-# One keyless GET of /api/hosted/grade about every GRADE_EVERY s (plus or minus GRADE_JITTER), WRITE_SLOW after
+# One keyless GET of /api/hosted/grade about every GRADE_EVERY s (plus or minus GRADE_JITTER), GRADE_SLOW after
 # WRITE_SAME identical answers. No key, no query string, no body, no auth header: it can never grade anything. The halt
 # answer (503 with the halt text) is paused, the app's own JSON 4xx (auth or method) is open, any other 5xx or no answer
 # marks the route slow (a failing read for routewatch). 404, 429 and edge pages are unknown and keep the last state.
@@ -233,7 +245,7 @@ def grade_job(now=None, get=None, force=False):
     record(now, GRADE_PATH, str(int(http)) if http is not None else "timeout", t0, st is not None)
     same = st is not None and prev.get("state") == st and prev.get("http") == http
     streak = (prev.get("streak") or 1) + 1 if same else 1
-    wait = (WRITE_SLOW if streak >= WRITE_SAME and not fail else GRADE_EVERY) + random.randint(-GRADE_JITTER, GRADE_JITTER)
+    wait = (GRADE_SLOW if streak >= WRITE_SAME and not fail else GRADE_EVERY) + random.randint(-GRADE_JITTER, GRADE_JITTER)
     db.put_blob(GRADE_BLOB, dict(state=st or prev.get("state"), http=http if st else prev.get("http"), tried=now, tried_http=http, streak=streak if st else prev.get("streak"),
                                  checked_at=now if st else prev.get("checked_at"), next_at=now + wait))
     hb = db.get_blob(BLOB)[0] or {}; routes = dict(hb.get("routes") or {}); old = routes.get("grading") or {}

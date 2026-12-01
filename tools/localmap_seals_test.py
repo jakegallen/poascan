@@ -40,7 +40,7 @@ check("map: data-q holds every tx in 15 minute UTC slots from a day before the f
       and all(slots[q] == sum(1 for t in stamps if (t - q0) // 900 == q) for q in slots))
 ov = PF.overview(A, None, [])
 check("map: the card header names the zone in a span app.js relabels, UTC by default", 'Txs by hour · <span class="phz">UTC</span>' in ov)
-check("map: no txs is one empty line", PF.activity("poa1" + "Z" * 38, now=now) == '<p class="empty">No txs in the last 7 days</p>')
+check("map: no txs is one empty line", PF.activity("poa1" + "Z" * 38, now=now) == '<p class="empty">No txs in the last 7 days.</p>')
 check("map: app.js rebuilds it in the visitor's zone, relabels it and runs with the other local times",
       "function pheat(root)" in js and "function lt(root){pheat(root);" in js and '$(".phz",c)' in js and "tzn()||\"local\"" in js and '" UTC"' not in js[js.index("function pheat"):js.index("/* a dated UTC")])
 check("map: server and client share the five steps", all(PF.step(n, mx) == (0 if not n else (1 + min(3, int(4 * (n - 1) / mx)) if mx > 1 else 4)) for mx in (1, 2, 9, 40) for n in range(mx + 1))
