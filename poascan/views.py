@@ -776,7 +776,7 @@ def address(a):
     qs = getattr(REQ, "qs", {}) or {}
     typ = qs.get("type", [""])[0] or ""
     tab = qs.get("tab", [""])[0] or ("txs" if typ else "overview")
-    tab = tab if tab in ("overview", "timeline", "rewards", "txs", "grading", "governance", "atp20") else "overview"
+    tab = tab if tab in ("overview", "timeline", "rewards", "txs", "grading", "governance", "atp20", "swaps") else "overview"
     warn = '<p class="note warn">Live lookup failed · archived data</p>' if err else ""
     nmx = nm.get(a) or p["forum_name"]
     head = (PF.head(a, nmx, addr_meta(a, bal, p), PF.tags(est, (srow or {}).get("level"), cen, a), X.usd_src()) +
@@ -787,6 +787,9 @@ def address(a):
     n20 = _atp20_count(a)   # 1.26.435: the ATP-20 tab only when this address holds a tick
     if n20: tabs.append(("atp20", "ATP-20", n20))
     elif tab == "atp20": tab = "overview"
+    nsw = _swap_count(a)   # 1.26.451: the Swaps tab only when this address made or took an offer
+    if nsw: tabs.append(("swaps", "Swaps", nsw))
+    elif tab == "swaps": tab = "overview"
     nav = '<nav class="chips atabs scroll" aria-label="Address sections">' + "".join(
         f'<a href="/address/{E(a)}{"" if k == "overview" else "?tab=" + k}" class="chip {"on" if k == tab else ""}"{" aria-current=\"page\"" if k == tab else ""}>{n}{f" <small>{c:,}</small>" if c else ""}</a>'
         for k, n, c in tabs) + f'<a href="/start?tab=check&amp;address={E(a)}" class="chip ecchip">Earn check</a></nav>'
@@ -811,6 +814,7 @@ def address(a):
         from . import governance as GV
         main = GV.agent_tab(a, qs)
     elif tab == "atp20": main = atp20_card(a, n20, qs)
+    elif tab == "swaps": main = swaps_card(a, nsw, qs)
     else:
         itree, n_inv = V3.invite_tree(a); rl = RC.for_address(a, 50)
         rcpt = card(f"Answers · {len(rl)}", RC.list_html(rl), f'<a class="more" href="/api/v1/receipts?address={E(a)}">API →</a>') if rl else ""
@@ -840,6 +844,42 @@ def _atp20_count(a):
         return _T.address_count(a)
     except Exception:
         return 0   # never break the address page on a replay read
+
+def _swap_count(a):
+    try:
+        import importlib
+        return importlib.import_module("poascan.swap.store").addr_count(a)
+    except Exception:
+        return 0   # never break the address page on a swap read
+
+def swaps_card(a, total, qs):
+    """1.26.451: every offer this address made or took (local swap index, no upstream read), newest first, 20 a page with
+    Next. State uses the node labels (Pending with Payment not landed, Released, Filled, Open, Expired, Cancelled)."""
+    import importlib
+    _SS = importlib.import_module("poascan.swap.store"); _SA = importlib.import_module("poascan.swap.api")   # swap/__init__ exports a function named api
+    from .govhub import pager, PAGE
+    from . import apps as _AP
+    off = _AP._off(qs)
+    if total and off >= total: off = (total - 1) // PAGE * PAGE
+    try:
+        rows = _SS.addr_rows(a, PAGE, off)
+    except Exception:
+        rows = []
+    out = []
+    for r in rows:
+        nf = _SA.node_fields(r)
+        lab = nf.get("state_label") or "···"
+        cls = "warn" if r.get("status") == "held" else ("ok" if r.get("status") == "filled" else "")
+        st = f'<span class="tag {cls}">{E(lab)}</span>' + (f' <span class="tag warn">{E(nf["warning"])}</span>' if nf.get("warning") else "")
+        side = "Maker" if r.get("maker") == a else "Taker"
+        want = f'<span class="num">{plain(r["want"], 6)}</span> <span class="unit">{E((r.get("asset") or "").upper())}</span>' if r.get("want") is not None else "···"
+        tx = r.get("fill_txid") or r.get("cancel_txid")
+        when = rel(r.get("fill_ts") or r.get("cancel_ts") or r.get("created_ts") or r.get("last_open_seen"))
+        if tx: when = f'<a href="/tx/{E(tx)}">{when}</a>'
+        out.append([side, poa(r.get("poa")) if r.get("poa") is not None else "···", want, st, when])
+    body = table(["Side", "POA", "For", "State", "When"], out, cls="wrapt", pri=[0, 1, 3], usd=(1,)) if out else na("No offers yet.")
+    pg = pager(total, off, lambda o: f"/address/{E(a)}?tab=swaps" + (f"&amp;offset={o}" if o else ""))
+    return card("Offers", body + pg, X.usd_toggle(), id="swaps")
 
 def atp20_card(a, total, qs):
     """Every ATP-20 tick this address holds (unofficial memo replay, archive only), A to Z, 20 a page with Next."""
