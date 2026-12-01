@@ -197,7 +197,8 @@ check(f"1.26.345 per-client caps (C): kind follows each client's own cap; claude
       and all(S.cap_for(i) == 8500 for i in ("claude", "chatgpt", "perplexity")) and S.cap_for("grok") == 8000 and S.cap_for("cursor") == 8000
       and all(S.cap_for(i) <= S.URL_MAX_HARD for i in S.CLIENT_MAX))
 check("each raised client one-clicks at a 32-char name with its link under its cap (Grok's HTTP 431 keeps it copy-and-open; cursor too)",
-      all(_K[i] == "auto" and 8000 <= LL[i] < S.cap_for(i) for i in ("claude", "chatgpt", "perplexity"))
+      all(_K[i] == "auto" and 8000 <= LL[i] < S.cap_for(i) for i in ("claude", "chatgpt"))
+      and _K["perplexity"] == "paste" and CR.BY_ID["perplexity"]["prefill"] == ""
       and _K["grok"] == "paste" and _K["cursor"] == "paste")
 check("the canonical prompt's Join modal links also fit (fits())", all(S.fits(n, p) for n, k, b, p in J.APPS if p) if J.APPS and len(J.APPS[0]) == 4 else True)
 _old = S.URL_MAX; _oldc = S.CLIENT_MAX; S.URL_MAX = 100; S.CLIENT_MAX = {}; t2, r2 = S.chats(); S.URL_MAX = _old; S.CLIENT_MAX = _oldc

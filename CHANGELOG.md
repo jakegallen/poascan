@@ -11,6 +11,12 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [1.26.450] - 2026-12-01
+
+### Changed
+- /start: Perplexity is copy-first. The step copies the prompt and opens https://www.perplexity.ai/ with no ?q=, so nothing auto-runs. The button reads Copy and open Perplexity Pro. Paused still disables it. Other apps are unchanged.
+- Start: the MCP pill follows the live join pause. While join-pow is halted or joining is paused, it reads MCP paused (not green MCP open). Tooltips no longer say MCP is a separate open path. When joins reopen, the open state returns.
+
 ## [1.26.449] - 2026-12-01
 
 ### Added

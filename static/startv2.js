@@ -71,7 +71,7 @@ function chatPanel(a){var f=D.createDocumentFragment(),ol=el("ol","sv-tml");
  if(a.cnote)c1.push(el("p","sv-note",esc(a.cnote)));
  c1.push(el("p","sv-warn",esc(J.warn)));
  var s1=step(1,"Add the PoA connector",c1);s1.classList.add("now");
- var pb=bigBtn(a.pre?"Copy and open "+a.name:"Copy prompt",a.pre?openUrl(a):null,"sv-sm");pb.insertAdjacentHTML("afterbegin",CP);
+ var pb=bigBtn((a.pre||a.copy_open)?"Copy and open "+a.name:"Copy prompt",(a.pre||a.copy_open)?openUrl(a):null,"sv-sm");pb.insertAdjacentHTML("afterbegin",CP);
  pb.addEventListener("click",function(e){if(pb.dataset.pz){e.preventDefault();return}if(copy(text(a))){if(!a.pre)flash(pb,TOUCH?"Copied":"Copied. Paste with "+KEY);mark(s2);copied()}});
  var s2=step(2,"Paste the prompt",[pb]);
  f.appendChild(ol);
