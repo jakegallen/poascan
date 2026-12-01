@@ -319,8 +319,13 @@ check("1.26.86: the /start All steps list (also MCP, llms.txt and the HowTo data
       and not any(v and ("key=" in v or "KEY" in v or "?label" in v) for t, v, n in S.STEPS)
       and "Your agent adds its saved key." in S.STEPS[3][2] and "saved key in an Authorization: Bearer header" in S.STEPS[5][2]
       and not any(v and " + " in v for t, v, n in S.STEPS) and S.data()["notice"] == OP.NOTICE)
-check("1.26.86: the Join dialog is gone; the Ask modal lists its apps and says the agent fills SAVED_KEY", not hasattr(_J, "modal_full") and not hasattr(_J, "modal_inner")
-      and not hasattr(_J, "CODERS") and "Claude" in re.findall(r'data-app="([^"]+)"', _J.ask_modal()) and "Your agent sends SAVED_KEY from its own secret store, in a header only; you never paste a key." in _J.ask_modal())
+check("1.26.86: the Join dialog is gone; the Ask modal lists its apps", not hasattr(_J, "modal_full") and not hasattr(_J, "modal_inner")
+      and not hasattr(_J, "CODERS") and "Claude" in re.findall(r'data-app="([^"]+)"', _J.ask_modal()))
+_am = _J.ask_modal()
+check("Ask modal qualifies go.md and does not endorse a key in a URL",
+      "Checked against" in _am and 'href="https://minepoa.com/go.md"' in _am and ">go.md</a>" in _am
+      and "Never put a key in a URL." in _am and "?key=" not in _am and "token=" not in _am
+      and not any(c in _am for c in ("\u2014", "\u2013")))
 check("beacon ids used by /start are on the /ops/e allowlist", all(i in PR.ids() for i in ("start.app", "start.appreg", "start.copy", "start.copyreg", "start.regshow", "mcp-poa.add")))
 
 

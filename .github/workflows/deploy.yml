@@ -117,6 +117,8 @@ jobs:
         run: python tools/domains_test.py
       - name: Dec 1 upgrades (Domains lookup and directory, names on the owner page; swap held is Pending with Payment not landed, Released only on node filled, held out of price and volume; pay_kind from post 3554; /start pause on a join-pow halt; /wallet keeps the address; missing routes 404 under load)
         run: python tools/upgrades1201_test.py
+      - name: Swap phase and qualified_attestations (read only when the node publishes them; missing or garbage stays unknown; Pending view labels; no volume or price change)
+        run: python tools/swap_phase_test.py
       - name: Apps tab snapshots (pinned stale copies, no request-path art backfill)
         run: python tools/appspin_test.py
       - name: Earn check (/help Start earning, /api/v1/earn, MCP get_earn_check; verdict, its record and checklist from public payloads; forum counts only, never text; no key, never submits)

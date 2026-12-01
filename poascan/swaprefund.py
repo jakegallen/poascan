@@ -6,6 +6,7 @@ from .ui import E, addr_link, intc, poa, table, utc, na, card, flag, rel
 # Set to the close-record field name when a public close names refunds. None: show the empty state, never invent rows.
 CLOSE_FIELD = None
 PAGE = 20
+PHASE_LABEL = {"awaiting-landing": "Awaiting landing", "landed-awaiting-quorum": "Awaiting quorum"}
 
 def swap_v2_state(p=None, now=None):
     """'Shipped, not active' until /api/params carries swap_v2_from_ts. Never reports the feature as on before that key exists.
@@ -67,11 +68,19 @@ def fee_text(p=None):
 def state_html(o):
     """1.26.448: one state cell for a swap offer row (from /api/v1/swaps fields, nothing inferred). Pending (node held)
     carries the one warning, Payment not landed. Released only when the node says filled. A node read older than its
-    stale window gets a Stale tag."""
+    stale window gets a Stale tag. On Pending, a published phase shows as Awaiting landing or Awaiting quorum, and a
+    published qualified_attestations count shows, only when present."""
     lab = o.get("state_label") or (o.get("status") or "").capitalize() or "···"
     out = f'<span class="swst swst-{E(o.get("status") or "")}">{E(lab)}</span>'
     if o.get("warning"):
         out += f' <span class="tag warn">{E(o["warning"])}</span>'
+    if (o.get("status") == "held" or o.get("state_label") == "Pending"):
+        pl = PHASE_LABEL.get(o.get("phase")) if isinstance(o.get("phase"), str) else None
+        if pl:
+            out += f' <span class="tag">{E(pl)}</span>'
+        qa = o.get("qualified_attestations")
+        if isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0:
+            out += f' <span class="tag">{E("1 attestation" if qa == 1 else str(qa) + " attestations")}</span>'
     if o.get("node_state_stale"):
         out += " " + flag("Stale", "Last node read " + (o.get("node_state_at") or "unknown") + ". Showing a saved copy.")
     return out
