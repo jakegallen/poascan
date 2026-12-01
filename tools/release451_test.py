@@ -35,6 +35,7 @@ w = HC.persist_disk(force=True)
 c = sqlite3.connect(HC._disk_path()); rows = c.execute("SELECT k, schema FROM pages").fetchall(); c.close()
 check(f"checkpoint writes the 40 eligible pages and nothing else ({w}, {len(rows)})", w == 40 and len(rows) == 40
       and all("/tx/" in k for k, _ in rows) and all(s == HC.DISK_SCHEMA for _, s in rows))
+check("restored copies are at most 1 h old by default", HC.DISK_MAX_AGE_S == 3600)
 check("checkpoint is in its own file beside the database, not poascan.db", HC._disk_path() == os.path.join(tmp, "htmlcache.db"))
 check("a second checkpoint with nothing new writes nothing", HC.persist_disk(force=True) == 0)
 
