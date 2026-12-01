@@ -24,7 +24,7 @@ ok(CIP.of({"Fly-Client-IP": CF6, "CF-Connecting-IP": "2001:db8::1"}) == "2001:db
 ok(CIP.of({"Fly-Client-IP": OTHER, "CF-Connecting-IP": "198.51.100.4"}) == OTHER, "direct to Fly: a sent CF-Connecting-IP is ignored")
 ok(CIP.of({"Fly-Client-IP": CF4, "CF-Connecting-IP": "not-an-ip"}) == CF4 and CIP.of({"Fly-Client-IP": CF4}) == CF4, "a bad or missing CF header from an edge: the edge, as before")
 ok(CIP.of({"Fly-Client-IP": OTHER}) == OTHER, "without Cloudflare: Fly-Client-IP exactly as before")
-ok(CIP.of({"X-Forwarded-For": "192.0.2.1, 10.0.0.1"}, "127.0.0.1") == "192.0.2.1" and CIP.of({}, "127.0.0.1") == "127.0.0.1", "local runs: the old fallback")
+ok(CIP.of({"X-Forwarded-For": "192.0.2.1, 10.0.0.1"}, "127.0.0.1") == "127.0.0.1" and CIP.of({}, "127.0.0.1") == "127.0.0.1", "local runs: the socket peer, never a sent X-Forwarded-For (1.26.451)")
 ok(CIP.proxied({"CF-Connecting-IP": "198.51.100.4"}) is None and CIP.proxied({"Fly-Client-IP": CF4, "CF-Connecting-IP": "198.51.100.4"}) == "198.51.100.4", "socket cap and page limit key: None without Fly-Client-IP, the visitor through Cloudflare")
 ok(live.PING_EVERY < 100 and live.PING_EVERY <= 60, f"live feed pings every {live.PING_EVERY:g} s, inside Cloudflare's 100 s idle cut")
 from poascan import server as S
