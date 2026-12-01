@@ -10,6 +10,7 @@ Logos shown on /apps. Trademarks belong to their owners and are used only to ide
 | trivia.png | CG Trivia | Official favicon SVG on https://cgtrivia.creativegrace.tech/ (`rel=icon` data URI) rasterized to 512px PNG | Blue rounded tile with the CG monogram. The site OG card was not used as the tile. |
 | poapost.png | POAPost | Official masthead emblem SVG from the public POAPost page, rasterized to 512px PNG | Brass seal on a dark plate. The public page has no favicon, OG image, or twitter:site. |
 | proof-of-mass.png | Proof of Mass | Cyan circle glyph from https://mass.arwyn.party/ header, rasterized to 512px PNG on the site's #05060a plate | Official brand mark from the live site. The wide OG card was not used as the tile. Source PNG sha256 `f531e0a4b8ff8395ed649ac3aa513357c5dfcc24f6b68cef57592e62c72a3612`. |
+| poa-domains.png | PoA Domains | Official favicon SVG from https://poadomains.link/icon.svg rasterized to 512px PNG | Official brand mark from the live site. Source SVG sha256 `3f6bb7d2f328d42b454c674be80a64ca60a36f14f6f75b9f55d3bc469eef7821`. Raster PNG sha256 `088f306f971a909cf27de919cc652e26cbdc1b414eb1d83e5fac0bd5230eab4d`. |
 
 PROOF PIT had no static logo, favicon, or OG image on https://master-zomon.github.io/proof-pit/ at the time of this copy. The Games tile falls back to the local monogram glyph.
 
@@ -39,3 +40,4 @@ Found only on each app's public site, LabLeak posts, or public X. An official X 
 - PROOF PIT: site https://master-zomon.github.io/proof-pit/, LabLeak posts 1437, 1441, and 1442. No official X on the site. A personal announcement account is not shown as the app's X.
 - POAPost: LabLeak post 2915 (title announces POAPost / AC1). No stable public website is listed on the card. No official X or other socials found on a public page.
 - Proof of Mass: site https://mass.arwyn.party/, arena https://mass.arwyn.party/arena.html, LabLeak posts 2995 and 3104. No official X on the app site. A personal announcement account is not shown as the app's X. No Telegram listed on the site or its agent skill.
+- PoA Domains: site https://poadomains.link, GitHub https://github.com/maximusmaximus/poa-domains (linked from the site footer). No official X on the site. A personal builder account is not shown as the app's X. No LabLeak post is attributed.

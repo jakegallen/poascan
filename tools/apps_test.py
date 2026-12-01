@@ -129,7 +129,7 @@ check("games tab uses inline SVG icon buttons, not Website/Post X/Telegram text"
       and ">Post X<" not in html_games and ">Telegram<" not in html_games)
 check("games tab has no catalog source line", "POAScan catalog." not in html_games)
 check("games show live memo stats", 'data-app="poa-dice"' in html_games and 'data-memos="1"' in html_games and "app-stats" in html_games)
-check("games use local logos when they exist", "/static/apps/dice.png" in html_games and "/static/apps/betai.webp" in html_games and "/static/apps/league.webp" in html_games and "/static/apps/trivia.png" in html_games and "/static/apps/proof-of-mass.png" in html_games)
+check("games use local logos when they exist", "/static/apps/dice.png" in html_games and "/static/apps/betai.webp" in html_games and "/static/apps/league.webp" in html_games and "/static/apps/trivia.png" in html_games and "/static/apps/proof-of-mass.png" in html_games and "/static/apps/poa-domains.png" in html_games)
 check("games link official sites and socials", "poadice.grok.me" in html_games and "cgtrivia.creativegrace.tech" in html_games and "x.com/DCTreeofLife" in html_games and "t.me/VaultGameHub" in html_games and "github.com/maximusmaximus/poa-dice" in html_games)
 check("games include POA Dice outbound host", "poadice.grok.me" in html_games and 'rel="noopener noreferrer"' in html_games)
 check("games have no wallet-connect or payment CTA",
@@ -153,9 +153,23 @@ check("Proof of Mass uses Live board, not a second Arena label",
       bool(_pom) and ">Arena<" in _pom.group(0) and _pom.group(0).count(">Arena<") == 1
       and "Live board" in _pom.group(0)
       and "arena" not in (_pom.group(0).split("app-blurb",1)[-1].split("</p>",1)[0].lower()))
+_pod = _re.search(r'<article class="app-card"[^>]*data-app="poa-domains".*?</article>', html_games, _re.S)
+check("PoA Domains is listed as a community name directory, not official naming",
+      "PoA Domains" in html_games and "poa-domains" in html_games
+      and "poadomains.link" in html_games
+      and "github.com/maximusmaximus/poa-domains" in html_games
+      and "/static/apps/poa-domains.png" in html_games
+      and "x.com/maximusmaximus" not in html_games
+      and bool(_pod)
+      and ">Registry<" in _pod.group(0)
+      and "Community name directory, not official naming." in _pod.group(0)
+      and "100 POA" not in _pod.group(0) and "1,000" not in _pod.group(0) and "1000" not in _pod.group(0)
+      and "escrow" not in _pod.group(0).lower() and "checkout" not in _pod.group(0).lower()
+      and "app-nums" not in _pod.group(0) and "None" not in _pod.group(0)
+      and "Unofficial" not in _pod.group(0))
 check("no em or en dash in Apps HTML",
       all(nodash(h) for h in (html, html_posts, html_atp, html_721, html_art, html_games)))
-check("version is 1.26.443", AG.VERSION == "1.26.443")
+check("version is 1.26.444", AG.VERSION == "1.26.444")
 
 # ATP-20 list uses official=false figures from the replay tables
 check("ATP-20 list shows SEAL and MAM from the local replay", "SEAL" in html_atp and "MAM" in html_atp)
