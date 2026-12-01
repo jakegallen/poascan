@@ -128,6 +128,11 @@ check("Ask your agent: ChatGPT, Claude and Grok links unchanged",
 check("Ask your agent: Perplexity stays in the top row", 'data-app="Perplexity"' in apps.split("data-more")[0])
 check("Ask your agent markup has no em or en dash", nodash(J.ask_modal()))
 
+# ---- 390 px pass: touch targets
+css = open(os.path.join(ROOT, "static", "style.css"), encoding="utf-8").read()
+check("touch: short table links and footer links get a 24 px hit area on coarse pointers only",
+      "@media (pointer:coarse){\n table td>a:not([class]){position:relative}" in css and "min-width:24px" in css.split("1.26.451 (390 px pass)")[1])
+
 # ---- live server: restart-to-warm with a checkpoint on disk
 def free_port():
     s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
