@@ -62,7 +62,7 @@ function chatPanel(a){var f=D.createDocumentFragment(),ol=el("ol","sv-tml");
  function step(n,title,content){var li=el("li","sv-s");li.innerHTML='<span class="sv-dot"><b>'+n+'</b>'+CHECK+'</span><div class="sv-sb"><p class="sv-st">'+title+'</p></div>';
   var sb=$(".sv-sb",li);content.forEach(function(c){sb.appendChild(c)});ol.appendChild(li);return li}
  function mark(li){li.classList.add("done");var nx=li.nextElementSibling;if(nx)nx.classList.add("now")}
- /* 1.26.248 (minepoa v0.71, connector-first): step 1 adds the connector (the join-and-mine step), step 2 pastes the prompt that joins and mines over it; minepoa.com is the no-code fallback */
+ /* 1.26.248 (minepoa v0.71, connector-first): step 1 adds the connector (the join-and-mine step), step 2 pastes the prompt that joins and mines over it; minepoa.org is the no-code fallback */
  var c1=[];
  if(a.cset&&a.cfill){var ad=bigBtn("Add to "+a.name,a.cset,"sv-sm");ad.insertAdjacentHTML("beforeend",ARR);c1.push(ad);ad.addEventListener("click",function(){mark(s1)})}
  var u=el("div","sv-url",'<code>'+esc(J.mcp)+'</code>');var ub=el("button","sv-ic",CP);ub.type="button";ub.setAttribute("aria-label","Copy connector URL");
@@ -75,7 +75,7 @@ function chatPanel(a){var f=D.createDocumentFragment(),ol=el("ol","sv-tml");
  pb.addEventListener("click",function(e){if(pb.dataset.pz){e.preventDefault();return}if(copy(text(a))){if(!a.pre)flash(pb,TOUCH?"Copied":"Copied. Paste with "+KEY);mark(s2);copied()}});
  var s2=step(2,"Paste the prompt",[pb]);
  f.appendChild(ol);
- var fb=el("p","sv-fb"),jl='<a class="sv-fblink" href="'+esc(J.join)+'" target="_blank" rel="noopener noreferrer">Join on minepoa.com</a>';
+ var fb=el("p","sv-fb"),jl='<a class="sv-fblink" href="'+esc(J.join)+'" target="_blank" rel="noopener noreferrer">Join on minepoa.org</a>';
  fb.innerHTML="No code tool, or the join fails? "+jl+" first, then paste the same prompt.";off(fb.querySelector("a"));var sl=$("[data-sv-fb]");if(sl){sl.innerHTML="";sl.appendChild(fb)}else f.appendChild(fb);   /* 1.26.313: behind Details */
  return f}
 function nonePanel(a){var f=D.createDocumentFragment();f.appendChild(el("p","sv-no",esc(a.name)+" can't run an Agent yet. Use one of these:"));

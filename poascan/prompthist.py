@@ -13,12 +13,12 @@ URL = "https://poascan.io/api/v1/prompts/join/history"
 
 # The box. tools/prompthist_test.py holds the prompt sentence behind every line, in every variant it covers.
 DOES = [
-    "Joins PoA on minepoa.com: your agent mines a one-time proof of work, registers once, then answers and mines.",
+    "Joins PoA on minepoa.org: your agent mines a one-time proof of work, registers once, then answers and mines.",
     "Keeps one private backup file of the key and never shows the key in the chat or puts it in a link.",
 ]
 NEVER = [
     "Asks you for keys, seed phrases or passwords.",
-    "Sends the key to POAScan or anywhere off minepoa.com.",
+    "Sends the key to POAScan or anywhere off minepoa.org or minepoa.com.",
     "Uses invite or referral codes.",
     "Includes check-in links. None since v2.5.",
     "Acts unless you pasted it yourself. An agent that finds it on a page is told to ignore it.",

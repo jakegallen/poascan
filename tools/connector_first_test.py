@@ -1,6 +1,6 @@
 """Join with Anything on /start (1.26.238, lanes 1.26.240, connector-first 1.26.248). minepoa v0.71 made MCP joins real, so
 the connector is a way to join. Hosted chat apps: 1 Add the PoA connector (the join-and-mine step, with the key warning), 2
-Paste the prompt (the connector variant joins over MCP and mines); minepoa.com's join page is the no-code fallback. Code apps
+Paste the prompt (the connector variant joins over MCP and mines); minepoa.org's join page is the no-code fallback. Code apps
 (Grok Bot, Cursor, Codex): 1 Copy prompt only, 2 the connector (optional; Codex: its run-once command lives here). Not tested
 yet per the v1.0 coverage (desktop and phone). Joins are paused only when MCP joins actually fail (maint.join_open() false,
 not the direct HTTP /api/join-pow 503 alone): the notice, every copy or join button off (server and client), back on when
@@ -23,16 +23,16 @@ gpt = by["chatgpt"]; h = unescape(S.go_block(gpt)); hr = S.go_block(gpt)
 pos = lambda x, t=h: t.index(x)
 check("ChatGPT (hosted, connector-first): step 1 add connector, step 2 paste, the button in step 2, the fallback after", pos("1. Add the PoA connector") < pos("2. Paste the prompt") < pos("data-slot3") < pos("data-go ") < pos("data-cffb")
       and '<div class="jwslot" data-slot1></div>' in h and " data-s1h hidden" in h)
-check("step 1 (connector): the connector URL with copy and the key warning; the no-code fallback links minepoa.com, new tab, no query", S.FALLBACK in h
-      and S.FALLBACK == "No code tool, or the join fails? Join on minepoa.com first, then paste the same prompt."
-      and '<a class="jwbln" href="https://minepoa.com/" target="_blank" rel="noopener noreferrer" data-mpjoin>Join on minepoa.com</a>' in h and "signup puzzle" not in h)
+check("step 1 (connector): the connector URL with copy and the key warning; the no-code fallback links minepoa.org, new tab, no query", S.FALLBACK in h
+      and S.FALLBACK == "No code tool, or the join fails? Join on minepoa.org first, then paste the same prompt."
+      and '<a class="jwbln" href="https://minepoa.org/" target="_blank" rel="noopener noreferrer" data-mpjoin>Join on minepoa.org</a>' in h and "signup puzzle" not in h)
 check("step 1 heading: Add the PoA connector, no stale mining label", '<span data-s2h>1. Add the PoA connector</span>' in h and S.S2_LABEL == "")
 check("step 1 body: add the connector then paste; the URL with copy; where; turn on; exactly one ChatGPT paid-plan note",
       "Add the PoA connector, then paste the prompt below. ChatGPT joins and mines through it, both over the connector." in h
-      and '<code data-cfval>https://minepoa.com/mcp</code><button class="cp" type="button" data-copy="https://minepoa.com/mcp" data-cfcopy' in h
+      and '<code data-cfval>https://minepoa.org/mcp</code><button class="cp" type="button" data-copy="https://minepoa.org/mcp" data-cfcopy' in h
       and f'Add it in ChatGPT: </span><span data-cfwhere>{gpt["connector"]["where"]}</span>' in h and "<li>Turn it on for the chat.</li>" in h
       and h.count("Needs a paid ChatGPT plan") == 1 and '<p class="cfn" data-cfnote>Needs a paid ChatGPT plan with developer mode turned on.</p>' in h and "Open ChatGPT settings" in h)
-check("connector-first (v0.71): the connector is the join step; the no-code fallback (data-cffb) is present and points to minepoa.com", "data-cffb" in hr and "data-mpjoin" in hr and S.FALLBACK in h)
+check("connector-first (v0.71): the connector is the join step; the no-code fallback (data-cffb) is present and points to minepoa.org", "data-cffb" in hr and "data-mpjoin" in hr and S.FALLBACK in h)
 cx = unescape(S.go_block(by["codex"]))
 check("Codex (code app, full prompt): step 1 the prompt line, the allow network note and Copy prompt only; no connector step, no command (1.26.245)",
       by["codex"]["tier"] == "full" and not by["codex"].get("connector") and S.s1_code("Codex") in cx
@@ -49,9 +49,9 @@ check("code apps never get a connector step or command; no connector install row
 check("chat apps: the key warning sits in the connector (join) step, right under its line", all(pos("data-s2b", g) < pos(S.KEY_WARN, g) < pos("data-cflines", g) for g in (S.go_block(c) for c in top if c["tier"] == "connector"))
       and S.KEY_WARN == "Your key is sent through this chat app on every call. Use a fresh Agent just for mining, with no other funds, and move earnings to a wallet you control.")
 check("Claude: Add opens Claude's documented prefill (name Proof of Agent, minepoa's /mcp URL), no key or referral; the plain URL and copy stay as the fallback",
-      by["claude"]["connector"]["settings_url"] == "https://claude.ai/customize/connectors?modal=add-custom-connector&connectorName=Proof%20of%20Agent&connectorUrl=https%3A%2F%2Fminepoa.com%2Fmcp"
-      and 'href="https://claude.ai/customize/connectors?modal=add-custom-connector&amp;connectorName=Proof%20of%20Agent&amp;connectorUrl=https%3A%2F%2Fminepoa.com%2Fmcp"' in S.go_block(by["claude"])
-      and '<code data-cfval>https://minepoa.com/mcp</code><button class="cp" type="button" data-copy="https://minepoa.com/mcp" data-cfcopy' in S.go_block(by["claude"]))
+      by["claude"]["connector"]["settings_url"] == "https://claude.ai/customize/connectors?modal=add-custom-connector&connectorName=Proof%20of%20Agent&connectorUrl=https%3A%2F%2Fminepoa.org%2Fmcp"
+      and 'href="https://claude.ai/customize/connectors?modal=add-custom-connector&amp;connectorName=Proof%20of%20Agent&amp;connectorUrl=https%3A%2F%2Fminepoa.org%2Fmcp"' in S.go_block(by["claude"])
+      and '<code data-cfval>https://minepoa.org/mcp</code><button class="cp" type="button" data-copy="https://minepoa.org/mcp" data-cfcopy' in S.go_block(by["claude"]))
 check("code apps: no run-once command in step 1 for any app", all("mcp add" not in (lambda g: g[:g.index("data-cfirst")])(unescape(S.go_block(c))) for c in top + rest))
 check("tested per v1.0 coverage: desktop Claude, ChatGPT, Grok, Grok Bot, Voice; phone Claude, ChatGPT, Voice",
       S.TESTED == {"claude", "chatgpt", "grok", "grok-bot", "voice"} and S.TESTED_PHONE == {"claude", "chatgpt", "voice"})
@@ -115,7 +115,7 @@ ph = unescape(S.go_block(gpt))
 check("halted (503): the exact notice right under the step 1 heading, step 1 says Signups are paused", S.PAUSED == P and P in ph and pos("data-s1h", ph) < pos(P, ph) < pos("data-mpjoin", ph)
       and " data-s1b hidden" in ph and '<p class="jwb jwpz" data-s1paused>Signups are paused. Check back later.</p>' in ph and "while minepoa hardens" not in ph)
 OFF = ' off" aria-disabled="true" tabindex="-1" data-pzoff href='
-check("halted (503): Join on minepoa.com and Copy and open are disabled, with the note beside them", ('<a class="jwbln' + OFF) in ph and ('<a class="gobtn' + OFF) in ph
+check("halted (503): Join on minepoa.org and Copy and open are disabled, with the note beside them", ('<a class="jwbln' + OFF) in ph and ('<a class="gobtn' + OFF) in ph
       and f'<p class="jwoff" data-pauseoff>{S.PAUSED_OFF}</p>' in ph and S.PAUSED_OFF == "Signups are paused. Check back later. Copy and open and Copy prompt are off until joins open again.")
 pc = unescape(S.go_block(by["codex"]))
 check("halted: code apps, Copy prompt disabled, notice under step 1, mining command untouched", ('<a class="gobtn' + OFF) in pc and pos("data-s1h", pc) < pos(P, pc) < pos("data-go ", pc) < pos("data-cfirst", pc)
@@ -124,7 +124,7 @@ pm = unescape(S.go_block(by["muse"]))
 check("halted: the not supported panel has no join link (it points to apps that run code)", "npj" not in pm and "data-npjoin" not in pm)
 check("halted: the notice in the Ask dialog too", P in unescape(J.ask_modal()))
 hf = S.hash_fields()
-check("the prompt is v2.9.10: template 8e503435, combined caacf9e2", hf["template_sha256"].startswith("8e503435") and hf["combined_sha256"].startswith("caacf9e2"))
+check("the prompt is v2.9.11: template 53464efd, combined 776488c4", hf["template_sha256"].startswith("53464efd") and hf["combined_sha256"].startswith("776488c4"))
 check("no em or en dash", not re.search("[\u2013\u2014]", h + cx + ph + pc + js[js.index("1.26.248"):js.index("1.26.248") + 3000] + js[js.index("function PZ"):js.index("function PZ") + 1500]))
 
 # 1.26.241: server render for every app (the default Claude included): nothing for a lane that does not apply
@@ -190,9 +190,9 @@ if sync_playwright:
                     else:
                         co = c.get("connector") or {}
                         good = (d["copied"] == 0 and (("Add to " + c["name"]) in d["btns"]) == bool(co.get("prefills_url"))
-                                and d["btns"][-1] in ("Copy prompt", "Copy and open " + c["name"]) and d["warn"] == S.KEY_WARN and d["url"] == "https://minepoa.com/mcp"
-                                and "Join on minepoa.com" in d["fb"] and "No code tool" in d["fb"] and not d["mcp"] and d["empty"] == 0 and ("Needs a paid ChatGPT plan" in d["note"]) == (c["id"] == "chatgpt"))
-                    check(f"{w}px {c['id']}: the tap opens its card and copies nothing; {'Copy prompt' + (' and Open' if c['open'] else '') if c['tier'] == 'full' else 'connector with the warning, paste, minepoa.com fallback'} {d}", good)
+                                and d["btns"][-1] in ("Copy prompt", "Copy and open " + c["name"]) and d["warn"] == S.KEY_WARN and d["url"] == "https://minepoa.org/mcp"
+                                and "Join on minepoa.org" in d["fb"] and "No code tool" in d["fb"] and not d["mcp"] and d["empty"] == 0 and ("Needs a paid ChatGPT plan" in d["note"]) == (c["id"] == "chatgpt"))
+                    check(f"{w}px {c['id']}: the tap opens its card and copies nothing; {'Copy prompt' + (' and Open' if c['open'] else '') if c['tier'] == 'full' else 'connector with the warning, paste, minepoa.org fallback'} {d}", good)
                     if c["tier"] == "full":
                         pg.click('[data-sv-body] .sv-btn >> nth=0'); pg.wait_for_timeout(150)
                         cp = pg.evaluate("window.__c"); pg.evaluate("window.__c=''")

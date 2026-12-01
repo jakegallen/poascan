@@ -115,7 +115,7 @@ check("ways: no invite link or code", not any("invite link" in w["next"].lower()
 # ---- page ----
 html = EV.page({"address": [A], "sort": ["paid"], "dir": ["asc"]}, lambda t, b, act: b, lambda a: hc)
 check("page: disclaimer line under the input, go.md and skill.md linked", 'class="ecdis small"' in html and html.index("ecdis") < html.index("ech0")
-      and 'href="https://minepoa.com/go.md"' in html and 'href="https://minepoa.com/skill.md"' in html)
+      and 'href="https://minepoa.org/go.md"' in html and 'href="https://minepoa.org/skill.md"' in html)
 check("page: history under the verdict, sortable headers, mobile columns", html.index('id="history"') > html.index("ecv0") and "sort=paid" in html and 'class="ehist pri"' in html and "#history" in html)
 check("page: no ? tooltips (UI/UX P2: the method is on /about)", 'class="qtip hv"' not in html and ">?</summary>" not in html)
 check("page: Grading and Ways to earn cards", 'id="grading"' in html and ">Ways to earn<" in html and "Help my agent earn" in html)

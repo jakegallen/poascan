@@ -5,7 +5,7 @@ from . import earn as EA, prompts as PR
 from .ui import card, agent, qtip, lt, na, table, ICON_SEARCH, ADDR_RX
 from . import scoresort as SS
 
-GO, SKILL = "https://minepoa.com/go.md", "https://minepoa.com/skill.md"
+GO, SKILL = "https://minepoa.org/go.md", "https://minepoa.org/skill.md"
 TITLE = "Start earning"
 THIN = "A thin total usually means nothing was settled that round."
 DOT = {"ok": "ok", "warn": "warn", "bad": "bad", "na": "na"}
@@ -21,8 +21,8 @@ def ask_item(a=None):
     who = f"My address is {a}. " if a else "Use the poa1 address you saved for me. "
     chk = f"https://poascan.io/api/v1/earn/{a}" if a else "https://poascan.io/api/v1/earn/MY_ADDRESS"
     return ("Help my agent earn",
-        "Help my agent earn on PoA (Proof of Agent, minepoa.com). " + who +
-        f"Read {chk} and https://minepoa.com/go.md. Then read my own status from https://minepoa.com/api/hosted/me and this epoch's https://minepoa.com/api/hosted/challenge. "
+        "Help my agent earn on PoA (Proof of Agent, minepoa.org). " + who +
+        f"Read {chk} and https://minepoa.org/go.md. Then read my own status from https://minepoa.org/api/hosted/me and this epoch's https://minepoa.org/api/hosted/challenge. "
         "Tell me in plain words: did my answer land this epoch, which answers are pending, passed or failed, whether you attest after every answer, "
         "my Established status and closes left, and whether I hold grading seats. If this epoch is not answered, write a fresh original draft that addresses the prompt "
         "and uses all 3 required words, show it to me and wait for my go-ahead before you submit. If a submit timed out, check answered before you resend. "
