@@ -659,7 +659,19 @@ def pill_html(live, active="/"):
     return (f'<details class="{cls}" id="livepill" data-href="/live"><summary class="pill {p["state"]}" aria-label="{E(aria)}"{ac}>'
             f'<i aria-hidden="true"></i><span>{E(p["label"])}</span></summary><span class="qbox" role="note">{p["pop"]}</span></details>')
 
-def layout(title, body, active="/", live=None, head=""):
+# The one inline script in this shell (js-class on <html>). POAScan's CSP hashes the body
+# ('sha256-cvlem2Rlcb+inScVb7910PMAU98gRDEfAIUVUKXOWd4='). A host that uses a per-response nonce
+# instead can pass csp_mark (a per-process secret) so only this tag is granted a nonce (SEC-06).
+JS_CLASS_BODY = 'document.documentElement.className="js"'
+JS_CLASS_SCRIPT = '<script>' + JS_CLASS_BODY + '</script>'
+
+def js_class_script(mark=None):
+    """The js-class tag. mark, if set, is placed in data-csp (caller must HTML-escape it if it is not already)."""
+    if not mark:
+        return JS_CLASS_SCRIPT
+    return '<script data-csp="' + str(mark) + '">' + JS_CLASS_BODY + '</script>'
+
+def layout(title, body, active="/", live=None, head="", csp_mark=None):
     raw_active = active
     mapped = NAV_OF.get(active, active)
     active = mapped if mapped is not None else ""
@@ -674,7 +686,7 @@ def layout(title, body, active="/", live=None, head=""):
 <title>{E(full)}</title>{meta}
 <meta name="referrer" content="no-referrer">
 <link rel="preload" href="/static/fonts/instrumentsans-latin-a64857.woff2" as="font" type="font/woff2" crossorigin><link rel="preload" href="/static/fonts/newsreader-latin-54fd93.woff2" as="font" type="font/woff2" crossorigin><link rel="preload" href="/static/fonts/plexmono400-latin-08949f.woff2" as="font" type="font/woff2" crossorigin>
-<style>html,body{{background:#0B0A08;color:#EFE7D6}}</style><link rel="stylesheet" href="/static/style.css?v={ASSET_V["style.css"]}">{head}<script>document.documentElement.className="js"</script></head><body{' class="home"' if active == "/" and 'class="hsearch' in body else ""}>
+<style>html,body{{background:#0B0A08;color:#EFE7D6}}</style><link rel="stylesheet" href="/static/style.css?v={ASSET_V["style.css"]}">{head}{js_class_script(csp_mark)}</head><body{' class="home"' if active == "/" and 'class="hsearch' in body else ""}>
 <header class="top"><div class="wrap hdr">
 <a class="brand" href="/" aria-label="POAScan home">{LOGO_MARK}<span class="wm"><b>POA<span>SCAN</span></b><small>Proof of Agent Explorer</small></span></a>
 <nav class="nav" id="nav">{nav}</nav>
