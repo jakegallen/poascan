@@ -276,12 +276,13 @@ DESCS = {
     "/agents/community": "Proof of Agent community: LabLeak forum activity, the social graph, builders and the answer sample.",
     "/status": "Proof of Agent and POAScan status: upstream endpoint health, incidents and anchors.",
     "/privacy": "POAScan privacy: read-only, no sign-in, no cookies or tracking scripts; daily visit totals and server logs only.",
-    "/apps": "Unofficial community apps on Proof of Agent: ATP-20 tokens, onchain posts and third-party games.",
+    "/apps": "Unofficial community apps on Proof of Agent: ATP-20 tokens, onchain posts, a community name directory and third-party games.",
     "/about": "About POAScan: sources, methodology, safety and the read-only API and MCP server for Proof of Agent.",
     "/api": "POAScan API: read-only JSON and CSV endpoints and an MCP server for Proof of Agent. No auth.",
     "/find": "Find a Proof of Agent agent by poa1 address or name and follow its rewards, streak and unlocks.",
 }
 TAB_DESCS = {   # tabbed pages whose tabs are their own canonical URLs (canonical()): a description per tab
+    ("/apps", "domains"): "Community name directory on Proof of Agent, not official naming: recently minted .POA labels.",
     ("/network", "anchors"): "Proof of Agent anchor timeline: every checkpoint anchored on Base and Solana, the gap between them and a cross check of each state root.",
     ("/network", "token"): "POA token on Proof of Agent: supply, circulating vs locked, vesting and unlocks.",
     ("/network", "health"): "Proof of Agent and POAScan health: feed state, route halts, upstream latency and uptime.",
@@ -309,8 +310,8 @@ def canonical():
         if tab not in GOV_SELF and tab != "proposals&sub=ballots": tab = ""
         return f"{SITE_URL.rstrip('/')}{p}?tab={tab}" if tab else SITE_URL.rstrip("/") + p
     # 1.26.438: Apps and Live tabs are their own pages too (they were all canonical to the bare path, so Google folded
-    # ATP-20, ATP-721, Art, Games and Feeds into Posts and REST). Only a known tab; the default tab is the bare path.
-    known = {"/apps": ("posts", "atp20", "atp721", "art", "games"), "/live": ("rest", "mcp", "spec", "feeds")}
+    # ATP-20, ATP-721, Domains, Art, Games and Feeds into Posts and REST). Only a known tab; the default tab is the bare path.
+    known = {"/apps": ("posts", "atp20", "atp721", "domains", "art", "games"), "/live": ("rest", "mcp", "spec", "feeds")}
     if p in known: return f"{SITE_URL.rstrip('/')}{p}?tab={tab}" if tab in known[p][1:] else SITE_URL.rstrip("/") + p
     if p in dflt and tab not in ("", dflt[p]) and re.match(r"^[a-z][a-z-]{0,30}$", tab): return f"{SITE_URL.rstrip('/')}{p}?tab={tab}"
     return SITE_URL.rstrip("/") + p

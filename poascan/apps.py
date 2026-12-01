@@ -30,7 +30,7 @@ MAGIC_SITE = "https://magicagent.tech"
 # (t729u: "Use anyway"); there is no public domain yet. Allowlist this URL only.
 POAPOST_SITE = "https://build-edc433c7fbe8e4520eca2d8f.emblem.build/pub/main/poapost/"
 
-TABS = [("posts", "Posts"), ("atp20", "ATP-20"), ("atp721", "ATP-721"), ("art", "Art"), ("games", "Games")]
+TABS = [("posts", "Posts"), ("atp20", "ATP-20"), ("atp721", "ATP-721"), ("domains", "Domains"), ("art", "Art"), ("games", "Games")]
 TAB_SET = {k for k, _ in TABS}
 DEFAULT_TAB = "posts"
 LIMIT = PAGE
@@ -170,25 +170,6 @@ GAMES = [
         posts=(2995, 3104),
         onchain="None attributed.",
     ),
-    dict(
-        id="poa-domains",
-        name="PoA Domains",
-        cat="Registry",
-        accent="var(--apps-teal)",
-        logo="apps/poa-domains.png",
-        glyph=_ico(
-            '<rect x="4.5" y="4.5" width="15" height="15" rx="3.2"/>'
-            '<path d="M8.6 16.6V7.4h5.4c4.6 0 4.6 6.6 0 6.6h-2.6v2.6z" fill="currentColor" stroke="none"/>'
-        ),
-        blurb="Community name directory, not official naming.",
-        url="https://poadomains.link",
-        url_label="Website",
-        socials=(("GitHub", "https://github.com/maximusmaximus/poa-domains", "GitHub"),),
-        prefixes=(),
-        addrs=(),
-        posts=(),
-        onchain="None attributed.",
-    ),
 ]
 
 
@@ -283,6 +264,27 @@ GAMES_APP = dict(
     prefixes=(),
     addrs=(),
     posts=(),
+)
+
+
+DOMAINS_APP = dict(
+    id="poa-domains",
+    name="PoA Domains",
+    cat="Registry",
+    accent="var(--apps-teal)",
+    logo="apps/poa-domains.png",
+    glyph=_ico(
+        '<rect x="4.5" y="4.5" width="15" height="15" rx="3.2"/>'
+        '<path d="M8.6 16.6V7.4h5.4c4.6 0 4.6 6.6 0 6.6h-2.6v2.6z" fill="currentColor" stroke="none"/>'
+    ),
+    blurb="Community name directory, not official naming.",
+    url="https://poadomains.link",
+    url_label="Website",
+    socials=(("GitHub", "https://github.com/maximusmaximus/poa-domains", "GitHub"),),
+    prefixes=(),
+    addrs=(),
+    posts=(),
+    onchain="None attributed.",
 )
 
 
@@ -620,7 +622,7 @@ def _icon_link(url, kind, label, tag=""):
 
 
 def _source(tab):
-    if tab in ("games", "posts"):
+    if tab in ("games", "posts", "domains"):
         return ""
     return '<p class="pnote apps-src">POAScan decoder. Unofficial.</p>'
 
@@ -805,6 +807,75 @@ def _bar_toolbar(total_writes):
         f'<p class="apps-tip-head"><i class="app-pulse" aria-hidden="true"></i>{head_txt}</p>'
         f'<p class="apps-tip-copy">{E(DISCLAIMER)}</p>'
         f'</div></details>'
+    )
+
+
+
+def _pt_title(ts):
+    """Mint time in America/Los_Angeles, labeled PT, for a tooltip."""
+    try:
+        from zoneinfo import ZoneInfo
+        d = dt.datetime.fromtimestamp(int(ts), ZoneInfo("America/Los_Angeles"))
+    except (TypeError, ValueError, OSError, OverflowError):
+        return ""
+    hour = d.strftime("%I").lstrip("0") or "0"
+    return f"{d.strftime('%b')} {d.day}, {hour}:{d.strftime('%M %p')} PT"
+
+
+def _minted_when(ts):
+    if not ts:
+        return '<span class="na">···</span>'
+    title = _pt_title(ts)
+    from .ui import rel
+    html = rel(int(ts))
+    if title:
+        html = html.replace("<time ", f'<time title="{E(title)}" ', 1)
+    return html
+
+
+def _domains_head():
+    g = DOMAINS_APP
+    links = "".join(_links(g))
+    return (
+        f'<div class="app-feat-slot"><article class="app-card feat" data-app="{E(g["id"])}" '
+        f'style="--app:{E(g["accent"])}">'
+        f'{_logo(g)}'
+        f'<div class="app-body">'
+        f'<div class="app-meta"><span class="app-cat">{E(g["cat"])}</span></div>'
+        f'<h2 class="app-name">{E(g["name"])}</h2>'
+        f'<p class="app-blurb">{E(g["blurb"])}</p>'
+        f'<p class="app-ref">{links}</p>'
+        f'</div></article></div>'
+    )
+
+
+def _domains_list(names, qs=None):
+    from . import domains as DM
+    off = _off(qs)
+    rows, total, off, snap = DM.page(LIMIT, off)
+    head = _domains_head()
+    stale = ""
+    if snap.get("ok_at") and snap.get("stale"):
+        stale = '<p class="pnote dom-stale">Showing a saved copy.</p>'
+    if not rows:
+        body = '<div class="app-empty"><p class="na">No recent mints in the saved feed yet.</p></div>'
+        return f'<div class="dom-store">{head}{stale}{body}</div>'
+    bits = []
+    for i, it in enumerate(rows):
+        label = E(it["name"]) + '<span class="dom-tld">.POA</span>'
+        href = it.get("url") or ""
+        nam = (f'<a class="dom-name" href="{E(href)}" target="_blank" rel="noopener noreferrer">{label}</a>'
+               if href else f'<span class="dom-name">{label}</span>')
+        who = agent(it.get("owner"), names=names)
+        bits.append(
+            f'<article class="dom-row" style="--i:{i}">'
+            f'{nam}<div class="dom-meta">{who}{_minted_when(it.get("ts"))}</div></article>'
+        )
+    pg = pager(total, off, lambda o: _list_url("domains", o))
+    return (
+        f'<div class="dom-store">{head}{stale}'
+        f'<h2 class="dom-h">Recently minted</h2>'
+        f'<div class="dom-feed">{"".join(bits)}</div>{pg}</div>'
     )
 
 
@@ -1785,6 +1856,9 @@ def page_html(qs=None):
     if tab == "games":
         body = _games_list(names, bundle)
         title = "Apps, games"
+    elif tab == "domains":
+        body = _domains_list(names, qs)
+        title = "Apps, domains"
     elif tab == "atp20":
         body = _atp20_list(names, tick, qs, cat_stats=st20)
         title = "Apps, " + tick if tick else "Apps, ATP-20"
@@ -2083,6 +2157,18 @@ def http(path, qs):
             if k not in ("limit",):
                 raise ValueError("unknown parameter")
         return dict(official=False, official_note=R.OFFICIAL_NOTE, coverage=R.coverage(), art=art_items())
+    if path == "/api/apps/domains":
+        from . import domains as DM
+        for k in (qs or {}):
+            if k not in ("limit", "offset"):
+                raise ValueError("unknown parameter")
+        lim = (qs.get("limit") or [""])[0].strip()
+        off = (qs.get("offset") or [""])[0].strip()
+        if lim and not re.fullmatch(r"-?[0-9]+", lim):
+            raise ValueError("limit must be an integer from 1 to 200")
+        if off and not re.fullmatch(r"-?[0-9]+", off):
+            raise ValueError("offset must be a non-negative integer")
+        return DM.public_json(limit=int(lim) if lim else 20, offset=int(off) if off else 0)
     if path == "/api/apps/feed":
         for k in (qs or {}):
             if k not in ("type", "cursor", "limit"):

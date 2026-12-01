@@ -34,7 +34,7 @@ for t in tabs:
     ok(HC.is_warm("/apps", qs), f"tab {t} is kept as a pinned page")
 ok(HC.is_warm("/apps", {}), "the bare page is pinned")
 ok("/apps?tab=posts" in HC.WARM and "/apps?tab=games" in HC.WARM
-   and "/apps?tab=atp20" in HC.WARM and "/apps?tab=art" in HC.WARM,
+   and "/apps?tab=atp20" in HC.WARM and "/apps?tab=domains" in HC.WARM and "/apps?tab=art" in HC.WARM,
    "every Apps tab is on the warm list")
 ok(HC.grace("/apps", {"tab": ["art"]}) == HC.WARM_GRACE
    and HC.grace("/apps", {"tab": ["posts"]}) == HC.WARM_GRACE,
@@ -112,7 +112,7 @@ ok("/apps/memo-img/" in src and "AP.memo_raster" in src and src.count('startswit
    "memo image route is slot-free and uses memo_raster")
 ok("img-src 'self' data:" in SV.CSP, "CSP allows data images; the memo route is still same-origin")
 
-ok(AG.VERSION == "1.26.444", "version is 1.26.444")
+ok(AG.VERSION == "1.26.445", "version is 1.26.445")
 cl = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "CHANGELOG.md"), encoding="utf-8").read()
 block = cl.split("## [1.26.415]")[1].split("## [")[0] if "## [1.26.415]" in cl else ""
 ok("## [1.26.415]" in cl and "Busy" in block and "warmer" in block,
