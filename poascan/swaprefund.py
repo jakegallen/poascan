@@ -1,7 +1,7 @@
 """Read-only auto-refund view (1.26.409). Rows come from a named field on close records once that field exists.
 CLOSE_FIELD stays unset until the field is named on a public close; this module does not guess it. Cap 20."""
 from . import analytics as A
-from .ui import E, addr_link, intc, poa, table, utc, na, card, flag
+from .ui import E, addr_link, intc, poa, table, utc, na, card, flag, rel
 
 # Set to the close-record field name when a public close names refunds. None: show the empty state, never invent rows.
 CLOSE_FIELD = None
@@ -64,7 +64,45 @@ def fee_text(p=None):
     if bp % 100 == 0: return f"{bp // 100}%"
     return f"{bp / 100:g}%"
 
-def page_html():
+def state_html(o):
+    """1.26.448: one state cell for a swap offer row (from /api/v1/swaps fields, nothing inferred). Pending (node held)
+    carries the one warning, Payment not landed. Released only when the node says filled. A node read older than its
+    stale window gets a Stale tag."""
+    lab = o.get("state_label") or (o.get("status") or "").capitalize() or "···"
+    out = f'<span class="swst swst-{E(o.get("status") or "")}">{E(lab)}</span>'
+    if o.get("warning"):
+        out += f' <span class="tag warn">{E(o["warning"])}</span>'
+    if o.get("node_state_stale"):
+        out += " " + flag("Stale", "Last node read " + (o.get("node_state_at") or "unknown") + ". Showing a saved copy.")
+    return out
+
+def fills(offset=0):
+    """Offers with a fill: Pending (node held) first, then fills newest first. 20 a page."""
+    from . import swapclient as SC
+    rows = [r for r in (SC.offers() or []) if r.get("status") in ("held", "filled")]
+    rows.sort(key=lambda r: (r.get("status") != "held", -int(r.get("fill_ts") or r.get("created_ts") or 0)))
+    total = len(rows); off = max(0, int(offset or 0))
+    if total and off >= total: off = (total - 1) // PAGE * PAGE
+    return rows[off:off + PAGE], total, off
+
+def fills_card(offset=0, names=None):
+    from .govhub import pager
+    rows, total, off = fills(offset)
+    if not rows:
+        return card("Fills", na("No fills yet."), id="fills")
+    def offer(r):
+        o = r.get("offer_id") or ""
+        return f'<a class="mono" href="/tx/{E(o)}">{E(o[:10])}</a>' if o else "···"
+    def when(r):
+        t = r.get("fill_ts") or r.get("created_ts")
+        return rel(int(t)) if t else "···"
+    body = table(["Offer", "Maker", "POA", "State", "When"],
+                 [[offer(r), addr_link(r.get("maker"), names, (6, 4)) if r.get("maker") else "···",
+                   poa(r["poa"]) if r.get("poa") is not None else "···", state_html(r), when(r)] for r in rows], cls="wrapt")
+    pg = pager(total, off, lambda o: "/swaps" + (f"?offset={o}" if o else "") + "#fills")
+    return card("Fills", body + pg, id="fills")
+
+def page_html(qs=None):
     """/swaps explorer body: fee, swap v2 state, auto-refund rows or the empty state. Trading stays on POASwap."""
     p = A.params()
     v2 = swap_v2_state(p)
@@ -96,8 +134,12 @@ def page_html():
                      [[offer(r), maker(r), poa(r["amount"]) if r.get("amount") is not None else "···",
                        intc(r["close_height"]) if r.get("close_height") is not None else "···", tx(r)]
                       for r in rows], cls="wrapt")
-    return head + card("Refunds", body)
+    try:
+        off = max(0, int(((qs or {}).get("offset") or ["0"])[0]))
+    except (TypeError, ValueError):
+        off = 0
+    return head + fills_card(off, names) + card("Refunds", body)
 
-def page():
+def page(qs=None):
     from . import views as V
-    return V.page("Swaps", '<div class="sechead"><h1>Swaps</h1></div>' + page_html(), "/network")
+    return V.page("Swaps", '<div class="sechead"><h1>Swaps</h1></div>' + page_html(qs), "/network")

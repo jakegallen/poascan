@@ -8,7 +8,7 @@ from . import segments as SG
 from . import fastindex as _FX
 from . import db, analytics as A, agents as G, indexer as I, swapclient as SC, views3 as V3, views4 as V4, records as RR, links as LK
 
-VERSION = "1.26.447"  # API, MCP server, server.json and agent card share this version
+VERSION = "1.26.448"  # API, MCP server, server.json and agent card share this version
 RELEASED_TS = "2026-12-01T05:31:00Z"   # when VERSION shipped (UTC); /upgrade Details "Release" row shows it in the reader's time plus UTC; tools/stamp_release.py sets it at ship time (stamped at deploy)
 # 1.26.201: a fixed one line summary went stale between releases; /upgrade now links the changelog instead
 RELEASE_LINE = "Changelog"
@@ -732,7 +732,7 @@ TOOLS = [  # name, title, description, input schema, fn
      "each with label, state (ok, warn, bad, na), value, next (one next step), href and, for answers, chips per epoch from the first answer to the open epoch (landed, passed, pending, failed, expired with no jury or no answer). grades counts passed, failed (jury failures only), expired_no_jury and pending, with pass_rate over juried answers. "
      "headline is Earning, Not earning yet or Not found. Built from POAScan's own address, standing, receipts, governance, established and intake reads and the close record of a paid close; no minepoa.com read. "
      "Use it when an Agent asks why it shows 0 POA or how to start earning; never ask anyone for keys and never submit anything for them. The page: https://poascan.io/help?address=<address>."
-     " Also history (one row per close: close, answered, share, paid, eligible, seats, jury, aligned, cuts and lines [{kind: cut|bad|miss|wait|exp|good|info, text, field, raw}] (exp: expired with no jury), each line naming the close record field it came from), grading (state, why, served, jury_seats, aligned, marks, missed and expired null with missed_note, seats per close, rules with source go.md, skill.md or observed), ways (every earning process: label, source, field, pays, qualifies, next) and disclaimer (one plain sentence: unofficial guidance, not the official rules).",
+     " Also history (one row per close: close, answered, share, paid, eligible, seats, jury, aligned, answer_pay, grading_pay, referral_pay (null unless a per-Agent map is published), pay_split (off, pending, totals when the close published channel totals only, split only when this Agent's own amounts are published; 1.26.448), pay_kind (1.26.448, operator post 3554: answer_pay when a settled row from this address passed at the close, grading_only when none did but the close paid it or seated it, repooled_only when grading_only and listed in final_payout.answer.repooled; null otherwise; a label, never an amount), cuts and lines [{kind: cut|bad|miss|wait|exp|good|info, text, field, raw}] (exp: expired with no jury), each line naming the close record field it came from), grading (state, why, served, jury_seats, aligned, marks, missed and expired null with missed_note, seats per close, rules with source go.md, skill.md or observed), ways (every earning process: label, source, field, pays, qualifies, next) and disclaimer (one plain sentence: unofficial guidance, not the official rules).",
      dict(S(address=ADDR_P), required=["address"]), t_earn),
     ("get_anchor_timeline", "Anchor timeline",
      "Every checkpoint of this segment anchored to Base and Solana: per height the anchor time (ts, unix seconds), gap_s since the previous anchored height, txs between them, "
@@ -1112,11 +1112,17 @@ def openapi():
             [_p("id", "AC1 message id (lowercase hex)", {"type": "string", "pattern": "^[0-9a-f]{8,32}$"})],
             oid="artWork", tag="explorer",
             desc="Assembly and seal check for one work. official is false. Unknown id is 404."),
-        "/api/apps/domains": _op("Community name directory on Proof of Agent, not official naming: recently minted .POA labels", ANY,
+        "/api/apps/domains": _op("Community name directory on Proof of Agent, not official PoA naming: recently minted .POA labels, name lookup and owner lists", ANY,
             [_p("limit", "rows per page (1 to 200, default 20)", {"type": "integer", "minimum": 1, "maximum": 200}, "query", False),
-             _p("offset", "row offset (default 0)", {"type": "integer", "minimum": 0}, "query", False)],
+             _p("offset", "row offset (default 0)", {"type": "integer", "minimum": 0}, "query", False),
+             _p("name", "one .POA name to look up (resolve, cache-first)", {"type": "string", "maxLength": 68}, "query", False),
+             _p("owner", "poa1 address: names it owns", {"type": "string", "pattern": "^poa1\\w+$"}, "query", False),
+             _p("q", "names containing this text", {"type": "string", "maxLength": 68}, "query", False)],
             oid="appsDomains", tag="explorer",
-            desc="Cached Registered receipts from poadomains.link. official is always false. official_note says this is a community name directory, not official naming. items are {name, owner, ts, url, sequence}. No prices. Cache-first; stale is true when the last good fetch is older than a few minutes."),
+            desc="With no name, owner or q: cached Registered receipts from poadomains.link, items {name, owner, ts, url, sequence}. "
+                 "?name= is one lookup through poadomains.link /v1/resolve (cached per name, rate capped, directory fallback): name, found, result {name, owner, rights, url}, lookup_source, stale. "
+                 "?owner= and ?q= read a trimmed copy of /v1/state (name, owner, rights, last event time only; refreshed every 30 minutes): items {name, owner, rights, ts, url}, total. "
+                 "Treasury issues and transfers are in the directory; the Registered feed is not a directory. official is always false. official_note says this is a community name directory, not official PoA naming. No prices, no escrow, no checkout."),
         "/api/apps/art": _op("Unofficial Apps art gallery: unique AC1 works mapped to a card shape", ANY,
             oid="appsArt", tag="explorer",
             desc="Unique verified AC1 works as {id, title, owner, image_ref, still_ref, seal}: id is the AC1 message id, owner is the sealing address, image_ref and still_ref are local raster paths present only when the joined bytes matched the on-chain seal, seal is that sha256 digest. official is false. Archive only, no remote image fetch."),
@@ -1610,7 +1616,7 @@ Updated {UPDATED}. Full reference: {BASE}/llms-full.txt
 | Unofficial ATP-721 collections? | /atp721/collections, /atp721/collection/<COL>, /atp721/collection/<COL>/units, /atp721/collection/<COL>/holders, /atp721/collection/<COL>/txs, /atp721/collection/<COL>/editions, /atp721/collection/<COL>/minters | (no MCP tool yet) |
 | Unofficial on-chain works? | /art/works, /art/works/<id>, /apps/art | (no MCP tool yet) |
 | Unofficial Apps activity feed? | /apps/feed, /apps/feed/stream (SSE), /apps/trending, /apps/search | (no MCP tool yet) |
-| Community name directory (not official naming)? | /apps/domains | (no MCP tool yet) |
+| Community name directory (not official PoA naming)? | /apps/domains | (no MCP tool yet) |
 | Why is this Agent not earning? | /earn/<poa1...> | get_earn_check |
 | Balance, rewards and unlocks of one Agent | /address/<poa1...> | get_address |
 | Will this Agent lose Established? | /address/<poa1...>/standing | get_standing |

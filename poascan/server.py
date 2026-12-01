@@ -83,7 +83,7 @@ def qint(qs, k, default, lo, hi):
 TXS_MAX, OFFSET_MAX = 1000, 10_000   # 1.26.280: a 10M OFFSET makes SQLite walk every skipped row (a cheap DoS); 10k is plenty for the API and deep paging uses the keyset cursor (/api/v1/address/<a>/txs?cursor=)
 TYPE_RX = re.compile(r"^[a-z][a-z-]{0,30}$")   # 1.26.280: tx type is a lowercase-hyphen token (e.g. grade-sealed); reject junk before it reaches the query (the value is already a bound parameter, so this is input hygiene, not injection defence)
 
-SWAP_STATUSES = ("open", "filled", "cancelled", "expired", "delisted", "refunded")
+SWAP_STATUSES = ("open", "held", "filled", "cancelled", "expired", "delisted", "refunded")
 def swap_filter(rows, qs):
     """/api/v1/swaps?status=a,b (live is an alias of open) and include_expired=1 (adds expired offers to a status
     filter). Without status the default list already holds every offer, expired ones included, so include_expired
@@ -571,7 +571,7 @@ def page(path, qs):
     if path == "/agents/top": return AH.top_page(qs.get("tab", [""])[0], qs)
     if path == "/swaps":
         from . import swaprefund as SR
-        return SR.page()
+        return SR.page(qs)
     if path == "/unlocks": return V.page("Unlocks", '<div class="sechead"><h1>Unlocks</h1></div>' + V3.unlock_section(), "/token")
     if path == "/upgrade": return V2.status_page("Network upgrade")
     if path == "/chain": return V.epochs_page(qs)
@@ -623,6 +623,10 @@ BUSY_HTML = ('<!doctype html><html lang="en"><head><meta charset="utf-8"><meta n
              '.d:before{content:"";width:8px;height:8px;border-radius:50%;background:#FFB000}a{color:#FFB000;text-decoration:none;font:600 11px system-ui;letter-spacing:.12em}'
              'p{margin:18px 0 0}</style></head><body><div class="c"><div class="l">POA<b>SCAN</b></div><h1>Busy</h1>'
              '<span class="d">Reloading</span><p><a href="/api">API</a></p></div></body></html>')
+# 1.26.448: a missing route is a real 404, never the Busy card. Unknown paths are told apart with no slot and no DB read
+# (known_route below); under load they get this small page instead of a 503, so a bad link does not look like an outage.
+NOTFOUND_LIGHT_HTML = (BUSY_HTML.replace('<meta http-equiv="refresh" content="6">', "").replace("<title>Busy · POAScan</title>", "<title>Not found · POAScan</title>")
+                       .replace("<h1>Busy</h1>", "<h1>Not found</h1>").replace('<span class="d">Reloading</span>', "").replace('<a href="/api">API</a>', '<a href="/">Home</a>'))
 # 1.26.437: the same card during the first minutes after a restart, while caches warm. Same size and rules as Busy.
 WARM_HTML = BUSY_HTML.replace("<title>Busy · POAScan</title>", "<title>Warming up · POAScan</title>").replace("<h1>Busy</h1>", "<h1>Warming up</h1>").replace("Reloading", "Back in a moment")
 WARMUP_S = int(os.environ.get("POASCAN_WARMUP_S", "600"))   # a shed in this window after the server starts listening says Warming up
@@ -699,7 +703,7 @@ STATIC_ROUTES = ["/", "/start", "/chain", "/chain/txs", "/apps", "/apps?tab=atp2
                  "/governance?tab=proposals", "/governance?tab=rules", "/about", "/privacy"]
 
 # Batch 3 merged pages into tabs. Every old URL keeps working: 301 to its new home (query strings that still mean something are kept).
-MOVED = {"/grading": "/chain?tab=grading", "/growth": "/network?tab=charts", "/status": "/live",
+MOVED = {"/grading": "/chain?tab=grading", "/growth": "/network?tab=charts", "/status": "/live", "/health": "/live?tab=feeds",
          "/forum": "/agents/community", "/community": "/agents/community", "/agents/social": "/agents/community?tab=social",
          "/agents/builders": "/agents/community?tab=builders", "/agents/answers": "/agents/community?tab=answers",
          "/agents/leaderboard": "/agents/top?tab=ai", "/agents/journey": "/agents/census?tab=journey", "/at-risk": "/governance?tab=at-risk",
@@ -832,10 +836,34 @@ def keep_query(target, qs):
 # 1.26.399: /help (Start earning) and /wallet (Check my wallet) moved into Start: Earn and Check. A poa1 address in the query is kept (POASwap links /wallet?address=...).
 MOVED_START = ("/help", "/wallet")
 def start_move(path, qs):
-    a = ((qs or {}).get("address") or [""])[0].strip()
+    # 1.26.448: an agent following a prompt can paste the address with a trailing period or in angle brackets
+    # (POASwap's prompt says "open https://poascan.io/wallet?address=MY_POA1."). Trim those before the check, so the
+    # Check view gets the poa1. A value that is still not a poa1 address is never echoed.
+    a = ((qs or {}).get("address") or (qs or {}).get("addr") or [""])[0].strip().strip("<>\"'").rstrip(".,;:!?)").strip()
     ok = bool(WB.ADDR_RX.match(a))
     if path == "/help": return f"/start?tab=check&address={a}" if ok else "/start?tab=earn"
     return f"/start?tab=check&address={a}" if ok else "/start?tab=check"
+# 1.26.448: route table for the slot-free 404. A segment in PREFIX_SEGS takes sub-paths (/address/<a>, /api/...); every
+# other known route is one exact path. A miss here only skips the heavy slot (the request still routes normally), and the
+# light 404 is used only when no slot is free, so a route missing from this table is never wrongly answered 404 at rest.
+PREFIX_SEGS = frozenset({"address", "tx", "epoch", "agents", "api", "apps", "art", "chain", "fragment", "mcp", "og", "ops", "static",
+                         "mark", "hallmark", ".well-known", "j", "swap", "offer", "ws"})
+EXACT_ROUTES = frozenset({"/", "/index.html", "/about", "/privacy", "/start", "/join", "/onboarding", "/governance", "/swaps", "/unlocks",
+                          "/upgrade", "/network", "/live", "/search", "/find", "/mining", "/healthz", "/robots.txt", "/sitemap.xml",
+                          "/llms.txt", "/llms-full.txt", "/openapi.json", "/openapi-gpt.json", "/security.txt", "/site.webmanifest",
+                          "/favicon.ico", "/favicon.svg", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png", "/BingSiteAuth.xml",
+                          "/assignments", "/established", "/epochs", "/blocks", "/txs", "/transactions", "/token"})
+def known_route(path):
+    p = (path or "/").split("?")[0].rstrip("/") or "/"
+    if p in EXACT_ROUTES or p in MOVED or p in MOVED_Q or p in MOVED_START or p in OFFSITE: return True
+    if p.lstrip("/").split("/")[0] in PREFIX_SEGS: return True
+    try:
+        if p == f"/{AG.INDEXNOW_KEY}.txt": return True
+        gf = V.SITE_VERIFY.get("google_file")
+        if gf and p == "/" + gf: return True
+    except Exception: return True
+    return any(r.split("?")[0] == p for r in STATIC_ROUTES)
+
 def moved(path, qs):
     if path in MOVED_START: return start_move(path, qs)
     if path == "/find":
@@ -1569,6 +1597,8 @@ class H(BaseHTTPRequestHandler):
         if self._is_health() or self._is_free() or self._mcp_light() or self._is_snapshot() or self._is_moved() or self._chart_ready() or self._is_swap_status() or self._is_params() or self._is_doc_ready() or self._txs_micro_hit(): return fn()
         if self._is_address_light_path(): return self._address_gated(fn)   # 1.26.319: get_address / /api/address light copy when no heavy slot
         path = self._path_only()
+        if getattr(self, "command", "GET") in ("GET", "HEAD") and not known_route(path):
+            return self._unknown_gated(fn)   # 1.26.448: a missing route is a 404, never Busy
         if getattr(self, "command", "GET") == "GET" and path.startswith("/address/") and self._is_search_crawler():
             return self._crawler_address(fn, path)   # 1.26.441: cache-first, one render at a time, else Busy with Retry-After
         if getattr(self, "command", "GET") == "GET" and PAGE_LIMITED.match(path) and self.page_limited(): return   # R2 (1.26.280): reject an over-limit /address or /tx client here, before it can take a heavy slot or a cache render
@@ -1599,6 +1629,15 @@ class H(BaseHTTPRequestHandler):
             GD.ip_heavy_release(ipk)
         if self._html_hit(): return fn()   # a copy landed while we waited
         return self._shed()
+    def _unknown_gated(self, fn):
+        """1.26.448: a path no route serves. With a free slot it routes as before (the normal 404 page); with none, the
+        light 404 card, never a 503."""
+        if GD.slots.acquire(blocking=False):
+            try: return fn()
+            finally:
+                try: GD.slots.release()
+                except ValueError: pass
+        return self.send(404, NOTFOUND_LIGHT_HTML, extra={"Cache-Control": "no-store"})
     def _html_shed_ok(self):
         """A GET for a human page (not the API, MCP, a fragment, ops, static or a data file)."""
         if getattr(self, "command", "GET") != "GET": return False

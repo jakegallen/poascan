@@ -1,5 +1,10 @@
 """PoA Domains mint feed (1.26.445): one background poller for poadomains.link /v1/activity.
 
+1.26.448: a name directory from a trimmed /v1/state copy (name, owner, rights, last event time only,
+refreshed every 30 minutes with a bounded read), and a single-name lookup through /v1/resolve (cached per
+name, rate capped). Treasury issues and transfers are in the directory, so names issued by the treasury show
+even though they never had a Registered receipt. Recently minted stays Registered only.
+
 Cache-first. Short timeouts. No prices, escrow, or payment fields are kept. The Games
 catalog does not list this app; the Apps Domains tab does. Not part of /api/health core.
 """
@@ -15,6 +20,21 @@ HOLDERS = "https://maximusmaximus.github.io/poa-domains/registry/holders.json"
 HOLDERS_HOST = "maximusmaximus.github.io"
 HOLDERS_PATH = "/poa-domains/registry/holders.json"
 UA = "POAScan-domains/1.0 (+https://poascan.io; read-only)"
+STATE = "https://poadomains.link/v1/state"
+STATE_PATH = "/v1/state"
+RESOLVE = "https://poadomains.link/v1/resolve"
+RESOLVE_PATH = "/v1/resolve"
+STATE_POLL_S = 1800        # the state document is about 6 MB; 30 minutes keeps poadomains.link load light
+STATE_TIMEOUT_S = 25
+STATE_MAX_BYTES = 24 * 1024 * 1024
+STATE_STALE_AFTER_S = 2 * 3600
+RESOLVE_TIMEOUT_S = 4
+RESOLVE_TTL_S = 600
+RESOLVE_MISS_TTL_S = 120
+RESOLVE_PER_MIN = 20       # upstream /v1/resolve calls per minute, all visitors together
+RESOLVE_KEEP = 500
+NAME_MAX = 64
+OFFICIAL_NOTE = "Community name directory, not official PoA naming."
 POLL_S = 90
 HOLDERS_POLL_S = 600
 TIMEOUT_S = 5
@@ -29,6 +49,10 @@ _lock = threading.Lock()
 _state = dict(items=[], fetched_at=0, ok_at=0, error=None, sequence=0, next_url=None,
               holders_names=set(), holders_owners=set(), holders_ok=0, holders_error=None)
 _started = [False]
+# Directory from /v1/state: name -> dict(name, owner, rights, ts). No prices, escrow, checkout or balances.
+_dir = dict(names={}, owners={}, sequence=0, ok_at=0, fetched_at=0, error=None)
+_resolved = {}             # name -> (stored_at, row or None)
+_resolve_calls = []        # monotonic times of recent upstream resolve calls
 
 
 def _allow(url):
@@ -45,6 +69,25 @@ def _allow_holders(url):
     except ValueError:
         return False
     return u.scheme == "https" and u.netloc == HOLDERS_HOST and u.path == HOLDERS_PATH
+
+
+def _allow_state(url):
+    try:
+        u = urllib.parse.urlparse(url)
+    except ValueError:
+        return False
+    return u.scheme == "https" and u.netloc == HOST and u.path == STATE_PATH and not u.query
+
+
+def _allow_resolve(url):
+    try:
+        u = urllib.parse.urlparse(url)
+    except ValueError:
+        return False
+    if not (u.scheme == "https" and u.netloc == HOST and u.path == RESOLVE_PATH):
+        return False
+    q = urllib.parse.parse_qs(u.query)
+    return list(q) == ["name"] and len(q["name"]) == 1
 
 
 def _list_url(since_seq=None, since_ms=None, limit=LIMIT):
@@ -170,6 +213,183 @@ def reset():
     with _lock:
         _state.update(items=[], fetched_at=0, ok_at=0, error=None, sequence=0, next_url=None,
                       holders_names=set(), holders_owners=set(), holders_ok=0, holders_error=None)
+        _dir.update(names={}, owners={}, sequence=0, ok_at=0, fetched_at=0, error=None)
+        _resolved.clear()
+        del _resolve_calls[:]
+
+
+# ---- directory (trimmed /v1/state) and lookup (/v1/resolve) ----
+
+def clean_name(raw):
+    """A lookup name as typed: trimmed, lowercased, a trailing .poa dropped. '' when it cannot be a name."""
+    n = str(raw or "").strip()
+    if n.lower().endswith(".poa"):
+        n = n[:-4]
+    n = n.strip().lower()
+    if not n or len(n) > NAME_MAX or any(c in n for c in "/?#&=%\\ \t\r\n<>\"'"):
+        return ""
+    if any(ord(c) < 32 for c in n):
+        return ""
+    return n
+
+
+def _row(name, deed, ts=0):
+    if not isinstance(deed, dict):
+        return None
+    owner = str(deed.get("owner") or "").strip()
+    if not name or not owner or deed.get("retired") or "WITHHELD" in name.upper():
+        return None
+    rights = deed.get("rights") if isinstance(deed.get("rights"), dict) else {}
+    kind = str(rights.get("kind") or "").strip().lower() or "unknown"
+    return dict(name=name, owner=owner, rights=kind, ts=int(ts or 0), url=_name_url(name))
+
+
+def ingest_state(payload):
+    """Trim a /v1/state document to {name, owner, rights, ts} rows and swap it in. Prices, escrow, checkout,
+    balances, credits, offers and bids are never read. Returns the number of names kept."""
+    if not isinstance(payload, dict):
+        raise ValueError("state payload must be an object")
+    st = payload.get("state")
+    if not isinstance(st, dict):
+        raise ValueError("state payload has no state object")
+    names = st.get("names") if isinstance(st.get("names"), dict) else {}
+    deeds = st.get("deeds") if isinstance(st.get("deeds"), dict) else {}
+    last = {}
+    hist = payload.get("history")
+    if isinstance(hist, list):
+        for h in hist:
+            if not isinstance(h, dict):
+                continue
+            n = h.get("name")
+            try:
+                t = int(h.get("time") or 0)
+            except (TypeError, ValueError):
+                t = 0
+            if isinstance(n, str) and t > last.get(n, 0):
+                last[n] = t
+    rows, owners = {}, {}
+    for key, nv in names.items():
+        if not isinstance(nv, dict):
+            continue
+        name = str(nv.get("name") or key or "").strip()
+        r = _row(name, deeds.get(nv.get("activeId") or ""), last.get(name, 0))
+        if not r:
+            continue
+        rows[name] = r
+        owners.setdefault(r["owner"], []).append(name)
+    for v in owners.values():
+        v.sort()
+    try:
+        seq = int(st.get("sequence") or 0)
+    except (TypeError, ValueError):
+        seq = 0
+    now = time.time()
+    with _lock:
+        if seq and seq < int(_dir.get("sequence") or 0):
+            _dir["fetched_at"] = now
+            return len(_dir["names"])   # never step back to an older registry copy
+        _dir.update(names=rows, owners=owners, sequence=seq, ok_at=now, fetched_at=now, error=None)
+    return len(rows)
+
+
+def directory_snapshot():
+    with _lock:
+        ok_at = float(_dir.get("ok_at") or 0)
+        return dict(n=len(_dir["names"]), owners=len(_dir["owners"]), sequence=int(_dir.get("sequence") or 0),
+                    ok_at=ok_at, error=_dir.get("error"),
+                    stale=bool(ok_at and (time.time() - ok_at) > STATE_STALE_AFTER_S))
+
+
+def names_for(owner):
+    """Names this address owns in the directory cache, sorted. Empty when unknown or not loaded."""
+    owner = str(owner or "").strip()
+    with _lock:
+        return [dict(_dir["names"][n]) for n in _dir["owners"].get(owner, []) if n in _dir["names"]]
+
+
+def search(q="", owner="", limit=20, offset=0):
+    """Directory rows: by owner, or names containing q (exact match first), else every name A to Z."""
+    q = clean_name(q) if q else ""
+    owner = str(owner or "").strip()
+    with _lock:
+        if owner:
+            rows = [dict(_dir["names"][n]) for n in _dir["owners"].get(owner, []) if n in _dir["names"]]
+        elif q:
+            rows = [dict(r) for n, r in _dir["names"].items() if q in n]
+            rows.sort(key=lambda r: (r["name"] != q, not r["name"].startswith(q), len(r["name"]), r["name"]))
+        else:
+            rows = [dict(_dir["names"][n]) for n in sorted(_dir["names"])]
+    total = len(rows)
+    lim = max(1, min(200, int(limit or 20)))
+    off = max(0, int(offset or 0))
+    if total and off >= total:
+        off = (total - 1) // lim * lim
+    return rows[off:off + lim], total, off
+
+
+def _resolve_budget():
+    now = time.monotonic()
+    with _lock:
+        while _resolve_calls and now - _resolve_calls[0] > 60:
+            _resolve_calls.pop(0)
+        if len(_resolve_calls) >= RESOLVE_PER_MIN:
+            return False
+        _resolve_calls.append(now)
+        return True
+
+
+def _resolve_doc(doc, name):
+    if not isinstance(doc, dict):
+        return None
+    deed = doc.get("deed")
+    if not isinstance(deed, dict):
+        return None
+    got = str(doc.get("name") or deed.get("name") or "").strip()
+    if got.lower() != name:
+        return None
+    return _row(got, deed, 0)
+
+
+def lookup(raw):
+    """One name. Returns dict(name, found, row, source, stale). source is resolve, directory or none.
+    Cache-first: a recent resolve answer, then a live /v1/resolve inside the rate cap, then the directory."""
+    name = clean_name(raw)
+    if not name:
+        return dict(name="", found=False, row=None, source="none", stale=False)
+    now = time.time()
+    with _lock:
+        hit = _resolved.get(name)
+        d_row = _dir["names"].get(name)
+        d_ok = float(_dir.get("ok_at") or 0)
+    if hit and now - hit[0] < (RESOLVE_TTL_S if hit[1] else RESOLVE_MISS_TTL_S):
+        return dict(name=name, found=bool(hit[1]), row=dict(hit[1]) if hit[1] else None, source="resolve", stale=False)
+    if _resolve_budget():
+        url = RESOLVE + "?" + urllib.parse.urlencode({"name": name})
+        try:
+            doc = _fetch(url, allow=_allow_resolve, kind="resolve", timeout=RESOLVE_TIMEOUT_S)
+            row = _resolve_doc(doc, name)
+            if row and d_row and d_row.get("ts"):
+                row["ts"] = d_row["ts"]
+            with _lock:
+                if len(_resolved) >= RESOLVE_KEEP:
+                    for k in sorted(_resolved, key=lambda k: _resolved[k][0])[:RESOLVE_KEEP // 4]:
+                        _resolved.pop(k, None)
+                _resolved[name] = (now, row)
+            return dict(name=name, found=bool(row), row=dict(row) if row else None, source="resolve", stale=False)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                with _lock:
+                    _resolved[name] = (now, None)
+                return dict(name=name, found=False, row=None, source="resolve", stale=False)
+            log.warning("domains resolve failed: HTTP %s", e.code)
+        except Exception as e:
+            log.warning("domains resolve failed: %s", type(e).__name__)
+    if hit:
+        return dict(name=name, found=bool(hit[1]), row=dict(hit[1]) if hit[1] else None, source="resolve", stale=True)
+    stale = bool(not d_ok or now - d_ok > STATE_STALE_AFTER_S)
+    if d_row:
+        return dict(name=name, found=True, row=dict(d_row), source="directory", stale=stale)
+    return dict(name=name, found=False, row=None, source="directory" if d_ok else "none", stale=stale or not d_ok)
 
 
 def snapshot():
@@ -219,6 +439,8 @@ def stats():
     so a stale mirror still picks up newer Registered names. Last is the newest cached mint.
     Without a holders snapshot, memos and agents stay 0 so the card does not show a short activity window as a total."""
     with _lock:
+        d_n, d_o = len(_dir["names"]), len(_dir["owners"])
+        have_dir = bool(_dir.get("ok_at")) and d_n > 0
         have = bool(_state.get("holders_ok"))
         names = set(_state.get("holders_names") or ())
         owners = set(_state.get("holders_owners") or ())
@@ -230,6 +452,8 @@ def stats():
             if it.get("owner"):
                 owners.add(it["owner"])
     last = int(items[0]["ts"]) if items and items[0].get("ts") else 0
+    if have_dir:   # 1.26.448: the live registry copy is the authority; the holders mirror ran 1,199 sequences behind
+        return dict(memos=d_n, agents=d_o, last=last, series=[])
     return dict(memos=len(names) if have else 0, agents=len(owners) if have else 0, last=last, series=[])
 
 
@@ -244,11 +468,13 @@ def page(limit=20, offset=0):
     return items[off:off + lim], total, off, snap
 
 
-def public_json(limit=20, offset=0):
+def public_json(limit=20, offset=0, name="", owner="", q=""):
+    if name or owner or q:
+        return directory_json(limit=limit, offset=offset, name=name, owner=owner, q=q)
     rows, total, off, snap = page(limit, offset)
     return dict(
         official=False,
-        official_note="Community name directory, not official naming.",
+        official_note=OFFICIAL_NOTE,
         source="poadomains.link",
         fetched_at=int(snap["ok_at"] or 0) or None,
         stale=bool(snap["stale"]),
@@ -261,13 +487,52 @@ def public_json(limit=20, offset=0):
     )
 
 
-def _fetch(url, allow=_allow, kind="activity"):
+def directory_json(limit=20, offset=0, name="", owner="", q=""):
+    """?name= is one lookup (resolve, cache-first). ?owner= and ?q= read the trimmed /v1/state directory."""
+    d = directory_snapshot()
+    out = dict(official=False, official_note=OFFICIAL_NOTE, source="poadomains.link",
+               directory=dict(names=d["n"], owners=d["owners"], sequence=d["sequence"] or None,
+                              fetched_at=int(d["ok_at"]) or None, stale=d["stale"]))
+    if name:
+        lk = lookup(name)
+        r = lk["row"]
+        out.update(name=lk["name"] or None, found=lk["found"], lookup_source=lk["source"], stale=lk["stale"],
+                   result=(dict(name=r["name"], owner=r["owner"], rights=r["rights"], url=r["url"]) if r else None))
+        return out
+    rows, total, off = search(q=q, owner=owner, limit=limit, offset=offset)
+    out.update(owner=owner or None, q=clean_name(q) or None, total=total, limit=limit, offset=off, stale=d["stale"],
+               items=[dict(name=r["name"], owner=r["owner"], rights=r["rights"], ts=r.get("ts") or 0, url=r["url"])
+                      for r in rows])
+    return out
+
+
+def _fetch(url, allow=_allow, kind="activity", timeout=TIMEOUT_S, max_bytes=None):
     if not allow(url):
         raise ValueError("blocked %s URL" % kind)
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r:
-        raw = r.read()
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        if max_bytes:
+            raw = r.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                raise ValueError("%s document too large" % kind)
+        else:
+            raw = r.read()
     return json.loads(raw.decode("utf-8"))
+
+
+def poll_state():
+    """One /v1/state read, trimmed on ingest. The cache is kept on failure. Returns the name count or None."""
+    try:
+        payload = _fetch(STATE, allow=_allow_state, kind="state", timeout=STATE_TIMEOUT_S, max_bytes=STATE_MAX_BYTES)
+        n = ingest_state(payload)
+        del payload
+        return n
+    except Exception as e:
+        log.warning("domains state poll failed: %s", type(e).__name__)
+        with _lock:
+            _dir["fetched_at"] = time.time()
+            _dir["error"] = type(e).__name__
+        return None
 
 
 def poll(force_full=False):
@@ -306,14 +571,20 @@ def _loop():
     # First pass immediately so a fresh boot is not empty for a full interval.
     poll(force_full=True)
     poll_holders()
+    poll_state()
     waited = 0
+    state_waited = 0
     while True:
         time.sleep(POLL_S)
         poll()
         waited += POLL_S
+        state_waited += POLL_S
         if waited >= HOLDERS_POLL_S:
             waited = 0
             poll_holders()
+        if state_waited >= STATE_POLL_S:
+            state_waited = 0
+            poll_state()
 
 
 def start():

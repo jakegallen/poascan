@@ -202,8 +202,10 @@ def get(path):
 for path in ("/healthz", "/static/style.css", "/static/fonts/instrumentsans-latin-a64857.woff2", "/favicon.ico"):
     c, b = get(path)
     ok(c == 200 and b, f"GET {path} is 200 while heavy slots are held ({c})")
-c, _ = get("/no-such-heavy-page")
+c, _ = get("/address/poa1" + "Q" * 40)
 ok(c == 503, f"an uncached page is still 503 while heavy slots are held ({c})")
+c, _ = get("/no-such-heavy-page")
+ok(c == 404, f"1.26.448: a missing route is a light 404, not the Busy page, while heavy slots are held ({c})")
 srv.shutdown()
 
 ok(not any(chr(0x2013) in l or chr(0x2014) in l for l in open(__file__, encoding="utf-8")), "no em or en dash in this test")

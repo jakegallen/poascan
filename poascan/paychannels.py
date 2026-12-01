@@ -284,8 +284,44 @@ def row_fields(epoch, rec=None, reports=None, segment=None, p=None):
                 referral_pay=ch["referral_pay"], pay_split=ch["state"])
 
 def for_addr(epoch, addr, rec=None, reports=None, segment=None, p=None):
-    """Per-Agent channel amounts. Close-level totals are not used as this Agent's split."""
+    """Per-Agent channel amounts. Close-level totals are not used as this Agent's split.
+
+    1.26.448: state is split only when this Agent's own amounts are published (a per-Agent map names it). When the close
+    published channel totals only, state is totals (was split before, which read as if this Agent's split were known).
+    off and pending are unchanged. pay_kind is the operator 3554 label from the same record (see pay_kind())."""
     ch = for_close(epoch, rec=rec, reports=reports, segment=segment, p=p)
     row = (ch["by_addr"] or {}).get(addr) or {}
+    mine = any(row.get(k) is not None for k in ("answer_pay", "grading_pay", "referral_pay"))
+    state = ch["state"]
+    if state == "split" and not mine:
+        state = "totals"
     return dict(answer_pay=row.get("answer_pay"), grading_pay=row.get("grading_pay"),
-                referral_pay=row.get("referral_pay"), state=ch["state"])
+                referral_pay=row.get("referral_pay"), state=state, pay_kind=pay_kind(rec, addr))
+
+# 1.26.448: operator post 3554 (Nov 30) labels each close for an Agent. answer_pay: one of its rows settled passed at
+# this close. grading_only: none did, but the close paid it or it served grading seats. repooled_only (EmBot 36879): a
+# grading_only close where the Agent is listed in final_payout.answer.repooled, which can pay an author with no passed
+# row. A label only: capped and repooled are W-floor lists, never read as pay amounts.
+PAY_KINDS = ("answer_pay", "grading_only", "repooled_only")
+PAY_KIND_LABEL = {"answer_pay": "Answer pay", "grading_only": "Grading only", "repooled_only": "Repooled only"}
+
+def _listed(obj, addr):
+    if isinstance(obj, dict): return addr in obj
+    if isinstance(obj, (list, tuple, set)): return addr in obj
+    return False
+
+def pay_kind(rec, addr):
+    """answer_pay, grading_only, repooled_only, or None when the close neither paid this Agent nor seated it."""
+    if not isinstance(rec, dict) or not addr: return None
+    b = rec.get("basis") if isinstance(rec.get("basis"), dict) else {}
+    for x in b.get("settled") or []:
+        if isinstance(x, dict) and x.get("from") == addr and x.get("passed") is True:
+            return "answer_pay"
+    paid = _listed(rec.get("rewards") or {}, addr)
+    served = _listed(b.get("graders_served") or {}, addr)
+    if not (paid or served): return None
+    fp = b.get("final_payout") if isinstance(b.get("final_payout"), dict) else (rec.get("final_payout") if isinstance(rec.get("final_payout"), dict) else {})
+    ans = fp.get("answer") if isinstance(fp.get("answer"), dict) else {}
+    if _listed(ans.get("repooled"), addr):
+        return "repooled_only"
+    return "grading_only"

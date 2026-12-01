@@ -38,7 +38,7 @@ RETRY_AFTER_MAX_S = 6 * 3600                                   # a Retry-After b
 FEED_EPS = ("/api/explorer/txs", "/api/status", "/api/networks", "/api/swaps")
 # Hard allowlist: the indexer can only ever call these read-only paths.
 ALLOWED = re.compile(r"^/(chain/[a-z0-9][a-z0-9\-]{0,63}/api/tx/[0-9a-f]{64}|api/(status|networks|txs|explorer/txs|explorer/grading|explorer/tx/[0-9a-f]{64}|tx/[0-9a-f]{64}|explorer/address/poa1[1-9A-HJ-NP-Za-km-z]+|assignments/poa1[1-9A-HJ-NP-Za-km-z]+|"
-                     r"epochs(?:/[0-9]+)?|agents|anchors|params|release|notices|ballots|chains|links|swaps|join-pow|network-facts|established/poa1[1-9A-HJ-NP-Za-km-z]+|established|close-report|settled|expiry-schedule)|lableak/api/(communities|posts|posts/\d+))(\?[\w=&.\-]*)?$")
+                     r"epochs(?:/[0-9]+)?|agents|anchors|params|release|notices|ballots|chains|links|swaps|swaps/[0-9a-f]{64}|join-pow|network-facts|established/poa1[1-9A-HJ-NP-Za-km-z]+|established|close-report|settled|expiry-schedule)|lableak/api/(communities|posts|posts/\d+))(\?[\w=&.\-]*)?$")
 
 class Busy(Exception):
     def __init__(self, msg, retry=None):

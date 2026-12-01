@@ -23,8 +23,8 @@ check("state=open stays open before expiry",
       IX._book_status(SOON, NOW, "open") == "open")
 check("state=open is expired once expires_ts has passed",
       IX._book_status(PAST, NOW, "open") == "expired")
-check("state=held follows expires_ts (open before expiry)",
-      IX._book_status(SOON, NOW, "held") == "open")
+check("state=held is its own state (1.26.448: never open or expired)",
+      IX._book_status(SOON, NOW, "held") == "held")
 check("a row with no state field uses expires_ts only",
       IX._book_status(SOON, NOW) == "open" and IX._book_status(PAST, NOW) == "expired" and IX._book_status(SOON, NOW, None) == "open")
 check("no expires_ts and no state is open",

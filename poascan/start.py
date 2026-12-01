@@ -388,9 +388,13 @@ def paused():
     # 1.26.247 (minepoa v0.71): a 503 on GET /api/join-pow alone is not a blanket pause (MCP joins work).
     # 1.26.276: a live HTTP 200 clears the signup notice and turns copy and join buttons back on, even if an
     # older halt or a tracker pause is still sitting there. Fail open (not paused) on any read error.
+    # 1.26.448 (Dec 1 onboarding audit, Jake approved): minepoa's join-pow 503 now says "New joins are temporarily
+    # paused. Existing accounts keep working.", so a latched halt on that route pauses the /start Join wizard too
+    # (Signups are paused, Copy and Open in off). One HTTP 200 still clears it at once (http_join_open, and the page JS).
     from . import maint as M
     try:
         if M.http_join_open(): return False
+        if M.join_halt(): return True
         return not M.join_open()
     except Exception: return False
 OFF = ' class="off" aria-disabled="true" tabindex="-1" data-pzoff'
@@ -477,7 +481,7 @@ PAUSED = "New PoA signups are paused. Check back later. Existing balances and pe
 
 def join_halt_html():
     """A terse paused state, only when paused() is true. A live HTTP 200 from GET /api/join-pow clears it
-    (1.26.276). A 503 on that one route does not show it while MCP joins are open (1.26.247). Nothing is read per page view."""
+    (1.26.276). 1.26.448: a latched 503 halt on that route shows it (the route now says new joins are paused). Nothing is read per page view."""
     try:
         if not paused(): return ""
     except Exception:

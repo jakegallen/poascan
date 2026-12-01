@@ -44,8 +44,33 @@ def enrich(rows):
                 if mk[0] is not None: r["fill_atts"] = int(mk[0])
                 if mk[1] is not None: r["fill_final"] = bool(mk[1])
         r.update(settle(r, r["offer_id"] in rs, r["offer_id"] in fs))
+        r.update(node_fields(r))
+        for k in ("node_state_ts", "node_checked", "node_err", "node_atts"): r.pop(k, None)
+        if "payment_landed" in r and r["payment_landed"] is None: r.pop("payment_landed")
         _expiry_fields(r)
     return rows
+
+STATE_LABEL = {"held": "Pending", "open": "Open", "expired": "Expired", "cancelled": "Cancelled", "delisted": "Delisted", "refunded": "Refunded"}
+PENDING_WARNING = "Payment not landed"
+NODE_STALE_S = 1800
+
+def node_fields(r, now=None):
+    """1.26.448, from the node's per-offer read (GET /api/swaps/<id>), cache-first:
+    node_state (held, filled, ... or null when never read), node_state_at (last good read), node_state_stale (no good read
+    in NODE_STALE_S, or the last attempt failed after it), state_label (Pending for held, Released for node filled,
+    Filled for a ledger fill the node has not confirmed), warning ('Payment not landed', held only).
+    payment_landed and payment_attestations appear only when the node publishes them; they are never inferred."""
+    now = now or time.time(); ns = r.get("node_state"); st = r.get("status")
+    good = r.get("node_state_ts"); chk = r.get("node_checked")
+    stale = bool(ns) and (not good or now - good > NODE_STALE_S or bool(chk and r.get("node_err") and chk > good))
+    if st == "held": label = "Pending"
+    elif st == "filled": label = "Released" if ns == "filled" else "Filled"
+    else: label = STATE_LABEL.get(st, (st or "").capitalize() or None)
+    out = dict(node_state=ns or None, node_state_at=_iso(good) if good else None, node_state_stale=stale, state_label=label,
+               warning=PENDING_WARNING if st == "held" else None)
+    if r.get("payment_landed") is not None: out["payment_landed"] = bool(r["payment_landed"])
+    if r.get("node_atts") is not None: out["payment_attestations"] = int(r["node_atts"])
+    return out
 
 def _expiry_fields(r, now=None):
     """1.26.201, additive and only where they apply: expired_at (ISO UTC) when the offer reached expires_ts with no
@@ -75,7 +100,11 @@ def settle(r, signed, submitted=False):
         if r.get("poa") and r.get("fee_bp") is not None:
             out["taker_credit"] = round(r["poa"] - round(r["poa"] * r["fee_bp"] / 10000, 6), 6)
         out["taker_credit_at"] = _iso(r.get("fill_ts")); out["taker_credit_txid"] = r["fill_txid"]
-    out["money_moved"] = True if r.get("status") == "filled" and r.get("fill_txid") else (None if submitted else False)
+    # 1.26.448: true only when the node says filled (released). A final ledger fill or a signed receipt alone is not
+    # proof: a held fill waits on the external payment with the maker's escrow locked. Unknown (null) until the node answers.
+    if r.get("node_state") == "filled": out["money_moved"] = True
+    elif r.get("status") in ("filled", "held") or submitted: out["money_moved"] = None
+    else: out["money_moved"] = False
     if r.get("status") == "cancelled" and r.get("cancel_txid"):
         out["refund_txid"] = r["cancel_txid"]; out["refund_at"] = _iso(r.get("cancel_ts"))
     if r.get("status") == "refunded" and r.get("refund_basis"):

@@ -133,7 +133,7 @@ check("E76 split can come from the stored close report when the record has none"
 # ---- per-agent: close totals are not the Agent's split
 row = P.for_addr(76, A2, rec=e76s, p=p76)
 check("an Agent with no by_addr row gets nulls, not the close totals",
-      row["answer_pay"] is None and row["grading_pay"] is None and row["state"] == "split")
+      row["answer_pay"] is None and row["grading_pay"] is None and row["state"] == "totals")   # 1.26.448: totals, not split
 row = P.for_addr(76, A1, rec=e76s, p=p76)
 check("an Agent with a by_addr row gets those amounts",
       row["answer_pay"] == 70.0 and row["grading_pay"] == 0.0)

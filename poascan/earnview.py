@@ -116,6 +116,12 @@ def _lines(ls, kinds):
         f'<li class="{KIND[x["kind"]]}"><span class="ecd" aria-hidden="true"></span>{E(x["text"])} '
         + qtip(f'{x["field"]}: {x["raw"]}', EA.METHOD, "Record field", "hv") + "</li>" for x in out) + "</ul>"
 
+def _kind_tag(k):
+    """1.26.448: the operator 3554 label for this close (Answer pay, Grading only, Repooled only), or nothing."""
+    from . import paychannels as _PCH
+    lab = _PCH.PAY_KIND_LABEL.get(k or "")
+    return f' <span class="tag pk pk-{E(k)}">{E(lab)}</span>' if lab else ""
+
 def history(d, qs, a):
     """The per close history: share, paid and every reason from the close record, sortable by its headers."""
     h = d.get("history") or []
@@ -131,7 +137,7 @@ def history(d, qs, a):
     tr = [[f'<a href="/epoch/{r["close"]}">E{r["close"]}</a>',
            '<span class="tag ok">Yes</span>' if r["answered"] else '<span class="tag bad">No</span>',
            EA._poa(r["share"]) if r["share"] is not None else '<span class="na">···</span>',
-           EA._poa(r["paid"]) if r["paid"] is not None else '<span class="na">···</span>',
+           (EA._poa(r["paid"]) if r["paid"] is not None else '<span class="na">···</span>') + _kind_tag(r.get("pay_kind")),
            (EA._poa(r["answer_pay"]) if r.get("answer_pay") is not None else ('<span class="na" title="Split pending">···</span>' if r.get("pay_split") == "pending" else '<span class="na">···</span>')),
            (EA._poa(r["grading_pay"]) if r.get("grading_pay") is not None else ('<span class="na" title="Split pending">···</span>' if r.get("pay_split") == "pending" else '<span class="na">···</span>')),
            _lines(r["lines"], ("cut", "bad", "miss", "wait", "exp")), _lines(r["lines"], ("good", "info"))] for r in rows]

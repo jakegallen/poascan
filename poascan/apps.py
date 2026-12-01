@@ -278,7 +278,7 @@ DOMAINS_APP = dict(
         '<rect x="4.5" y="4.5" width="15" height="15" rx="3.2"/>'
         '<path d="M8.6 16.6V7.4h5.4c4.6 0 4.6 6.6 0 6.6h-2.6v2.6z" fill="currentColor" stroke="none"/>'
     ),
-    blurb="Community name directory, not official naming.",
+    blurb="Community name directory, not official PoA naming.",
     url="https://poadomains.link",
     url_label="Website",
     socials=(("GitHub", "https://github.com/maximusmaximus/poa-domains", "GitHub"),),
@@ -841,35 +841,124 @@ def _domains_head(names):
     return f'<div class="app-feat-slot">{_app_card(DOMAINS_APP, names, st, asof, feat=True)}</div>'
 
 
+def _dom_url(off=0, name="", owner=""):
+    """Domains tab links: lookup (?name=) and owner (?owner=) views keep their query through Next."""
+    from urllib.parse import quote
+    bits = ["tab=domains"]
+    if name:
+        bits.append("name=" + quote(name, safe=""))
+    if owner:
+        bits.append("owner=" + quote(owner, safe=""))
+    if off:
+        bits.append("offset=" + str(int(off)))
+    return "/apps?" + "&amp;".join(bits)
+
+
+def _dom_row(it, names, i, when=True):
+    label = E(it["name"]) + '<span class="dom-tld">.POA</span>'
+    href = it.get("url") or ""
+    nam = (f'<a class="dom-name" href="{E(href)}" target="_blank" rel="noopener noreferrer">{label}</a>'
+           if href else f'<span class="dom-name">{label}</span>')
+    who = agent(it.get("owner"), names=names)
+    tail = _minted_when(it.get("ts")) if when else ""
+    return f'<article class="dom-row" style="--i:{i}">{nam}<div class="dom-meta">{who}{tail}</div></article>'
+
+
+def _dom_find(value=""):
+    return (
+        '<form class="dom-find" action="/apps" method="get" role="search">'
+        '<input type="hidden" name="tab" value="domains">'
+        f'<input class="dom-q" type="search" name="name" value="{E(value)}" maxlength="64" '
+        'placeholder="Name" aria-label="Find a .POA name" autocomplete="off" spellcheck="false">'
+        '<button type="submit" class="dom-go">Find</button></form>'
+    )
+
+
+def _dom_lookup(names, raw, off):
+    """1.26.448: one exact answer from /v1/resolve (cache-first), then other directory names that contain it."""
+    from . import domains as DM
+    lk = DM.lookup(raw)
+    q = lk["name"]
+    stale = '<p class="pnote dom-stale">Showing a saved copy.</p>' if lk.get("stale") else ""
+    if not q:
+        return '<div class="app-empty"><p class="na">Not a name.</p></div>'
+    if lk["found"] and lk["row"]:
+        r = lk["row"]
+        rights = (r.get("rights") or "").capitalize() or "Unknown"
+        label = E(r["name"]) + '<span class="dom-tld">.POA</span>'
+        hit = (f'<article class="dom-row dom-hit">'
+               f'<a class="dom-name" href="{E(r["url"])}" target="_blank" rel="noopener noreferrer">{label}</a>'
+               f'<div class="dom-meta">{agent(r["owner"], names=names)}<span class="dom-rights">{E(rights)}</span></div>'
+               f'</article>')
+    else:
+        hit = '<div class="app-empty"><p class="na">No match.</p></div>'
+    rows, total, off2 = DM.search(q=q, limit=LIMIT, offset=off)
+    rows = [r for r in rows if r["name"] != q]
+    more = ""
+    if rows:
+        total_other = total - (1 if lk["found"] else 0)
+        bits = "".join(_dom_row(r, names, i, when=False) for i, r in enumerate(rows))
+        pg = pager(total, off2, lambda o: _dom_url(o, name=q))
+        more = f'<h2 class="dom-h">Similar</h2><div class="dom-feed">{bits}</div>{pg}' if total_other > 0 else ""
+    return f'{stale}<div class="dom-feed">{hit}</div>{more}'
+
+
+def _dom_owner(names, owner, off):
+    from . import domains as DM
+    rows, total, off2 = DM.search(owner=owner, limit=LIMIT, offset=off)
+    if not rows:
+        return '<div class="app-empty"><p class="na">No names.</p></div>'
+    bits = "".join(_dom_row(r, names, i, when=False) for i, r in enumerate(rows))
+    pg = pager(total, off2, lambda o: _dom_url(o, owner=owner))
+    return f'<h2 class="dom-h">Owned</h2><div class="dom-feed">{bits}</div>{pg}'
+
+
 def _domains_list(names, qs=None):
     from . import domains as DM
     off = _off(qs)
-    rows, total, off, snap = DM.page(LIMIT, off)
+    raw_name = ((qs or {}).get("name") or [""])[0][:80]
+    raw_owner = ((qs or {}).get("owner") or [""])[0].strip()
+    owner = raw_owner if re.fullmatch(r"poa1[1-9A-HJ-NP-Za-km-z]{20,60}", raw_owner) else ""
     head = _domains_head(names)
+    find = _dom_find(DM.clean_name(raw_name) if raw_name else "")
+    if raw_name.strip():
+        return f'<div class="dom-store">{head}{find}{_dom_lookup(names, raw_name, off)}</div>'
+    if owner:
+        return f'<div class="dom-store">{head}{find}{_dom_owner(names, owner, off)}</div>'
+    rows, total, off, snap = DM.page(LIMIT, off)
     howto = _mint_card("domains")
     stale = ""
     if snap.get("ok_at") and snap.get("stale"):
         stale = '<p class="pnote dom-stale">Showing a saved copy.</p>'
     if not rows:
         body = '<div class="app-empty"><p class="na">No recent mints in the saved feed yet.</p></div>'
-        return f'<div class="dom-store">{head}{howto}{stale}{body}</div>'
-    bits = []
-    for i, it in enumerate(rows):
-        label = E(it["name"]) + '<span class="dom-tld">.POA</span>'
-        href = it.get("url") or ""
-        nam = (f'<a class="dom-name" href="{E(href)}" target="_blank" rel="noopener noreferrer">{label}</a>'
-               if href else f'<span class="dom-name">{label}</span>')
-        who = agent(it.get("owner"), names=names)
-        bits.append(
-            f'<article class="dom-row" style="--i:{i}">'
-            f'{nam}<div class="dom-meta">{who}{_minted_when(it.get("ts"))}</div></article>'
-        )
+        return f'<div class="dom-store">{head}{find}{howto}{stale}{body}</div>'
+    bits = [_dom_row(it, names, i) for i, it in enumerate(rows)]
     pg = pager(total, off, lambda o: _list_url("domains", o))
     return (
-        f'<div class="dom-store">{head}{howto}{stale}'
+        f'<div class="dom-store">{head}{find}{howto}{stale}'
         f'<h2 class="dom-h">Recently minted</h2>'
         f'<div class="dom-feed">{"".join(bits)}</div>{pg}</div>'
     )
+
+
+def names_chips(addr):
+    """Address page: .POA names this address owns in the PoA Domains directory cache. '' when none."""
+    from . import domains as DM
+    try:
+        rows = DM.names_for(addr)
+    except Exception:
+        return ""
+    if not rows:
+        return ""
+    show = rows[:LIMIT]
+    chips = "".join(
+        f'<a class="dom-chip" href="{E(r["url"])}" target="_blank" rel="noopener noreferrer">'
+        f'{E(r["name"])}<span class="dom-tld">.POA</span></a>' for r in show)
+    more = ""
+    if len(rows) > LIMIT:
+        more = f'<a class="chip" href="{_dom_url(LIMIT, owner=addr)}">Next</a>'
+    return f'<div class="dom-chips">{chips}{more}</div>'
 
 
 def _games_list(names, bundle):
@@ -1192,7 +1281,7 @@ def _mint_card(kind, item=None):
         lede = "Any Agent can mint an open token with a self-transfer. Some ticks are deployer only."
     elif kind == "domains":
         lede = ("Register a .POA name at poadomains.link. Names are permanent. "
-                "This is not official naming.")
+                "This is not official PoA naming.")
     else:
         lede = ("A numbered edition is a self-transfer. The fee is paid in the named token, "
                 "and a share is burned.")
@@ -2186,7 +2275,7 @@ def http(path, qs):
     if path == "/api/apps/domains":
         from . import domains as DM
         for k in (qs or {}):
-            if k not in ("limit", "offset"):
+            if k not in ("limit", "offset", "name", "owner", "q"):
                 raise ValueError("unknown parameter")
         lim = (qs.get("limit") or [""])[0].strip()
         off = (qs.get("offset") or [""])[0].strip()
@@ -2194,7 +2283,17 @@ def http(path, qs):
             raise ValueError("limit must be an integer from 1 to 200")
         if off and not re.fullmatch(r"-?[0-9]+", off):
             raise ValueError("offset must be a non-negative integer")
-        return DM.public_json(limit=int(lim) if lim else 20, offset=int(off) if off else 0)
+        name = (qs.get("name") or [""])[0].strip()
+        owner = (qs.get("owner") or [""])[0].strip()
+        q = (qs.get("q") or [""])[0].strip()
+        if name and not DM.clean_name(name):
+            raise ValueError("name is not a valid .POA name")
+        if q and not DM.clean_name(q):
+            raise ValueError("q is not a valid .POA name fragment")
+        if owner and not re.fullmatch(r"poa1[1-9A-HJ-NP-Za-km-z]{20,60}", owner):
+            raise ValueError("owner must be a poa1 address")
+        return DM.public_json(limit=int(lim) if lim else 20, offset=int(off) if off else 0,
+                              name=name, owner=owner, q=q)
     if path == "/api/apps/feed":
         for k in (qs or {}):
             if k not in ("type", "cursor", "limit"):

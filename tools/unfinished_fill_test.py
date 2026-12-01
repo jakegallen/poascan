@@ -35,7 +35,10 @@ def fresh(): SA._rc.clear()
 e = SC.offer(EXP)
 check("de1ddefb: expired, fill b994976f not final, money_moved null", e["offer"]["status"] == "expired" and e["offer"]["money_moved"] is None
       and any(x["txid"] == FILL and not x["final"] for x in e["events"]))
-check("filled cb83e695: money_moved true", SC.offer(FIL)["offer"]["money_moved"] is True)
+# 1.26.448: a final fill is not proof the escrow released; money_moved is true only once the node says filled.
+check("filled cb83e695, node state unknown: money_moved null", SC.offer(FIL)["offer"]["money_moved"] is None)
+db.write("UPDATE swaps SET node_state='filled', node_state_ts=?, node_checked=? WHERE offer_id=?", (int(time.time()), int(time.time()), FIL)); fresh()
+check("filled cb83e695, node says filled: money_moved true, Released", SC.offer(FIL)["offer"]["money_moved"] is True and SC.offer(FIL)["offer"]["state_label"] == "Released")
 check("cancelled c4e566fa (no fill tx): money_moved false", SC.offer(CAN)["offer"]["money_moved"] is False)
 rows = {r["offer_id"]: r for r in SC.offers()}
 check("list carries money_moved on every row, same as the offer route", all("money_moved" in r for r in rows.values())
@@ -48,7 +51,7 @@ o2 = dict(FX["offers"][0]["swap"], offer_id="a" * 64, status="open", expires_ts=
 check("open offer with no fill: false", SC.offer("a" * 64)["offer"]["money_moved"] is False)
 put(o2, [dict(txid="b" * 64, kind="swap-fill", addr="poa1x", ts=int(time.time()), final=False, body={})]); fresh()
 check("open offer with a fill landing: null", SC.offer("a" * 64)["offer"]["money_moved"] is None)
-check("settle(): filled stays true even beside a pending fill", SA.settle(dict(status="filled", fill_txid="t", fill_ts=1, poa=1.0, fee_bp=100), False, True)["money_moved"] is True)
+check("settle(): node filled stays true even beside a pending fill", SA.settle(dict(status="filled", node_state="filled", fill_txid="t", fill_ts=1, poa=1.0, fee_bp=100), False, True)["money_moved"] is True)
 
 # docs
 blob = json.dumps(AA.openapi()); llms = AA.llms_txt()

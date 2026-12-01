@@ -68,7 +68,8 @@ def tx_rows(b, nm=None):
         out.append(("To", addr_link(o["maker"], nm, (48, 0)) + ' <span class="dim small">maker</span>'))
         out.append(("Amount", f'<span class="num">{plain(o["poa"], 6)}</span> <span class="unit">POA</span> for <span class="num">{plain(o["want"], 6)}</span> <span class="unit">{asset}</span>'
                     + (f' <span class="dim small">· taker gets {plain(net, 6)} POA after the {fee * 100:g}% fee</span>' if net else "")))
-        out.append(("Offer", f'{net_logo(ch)}<b>POA / {asset}</b> <span class="dim small">{E(o["status"])}</span>'
+        from .swaprefund import state_html   # 1.26.448: Pending (node held) with Payment not landed, Released when the node says filled
+        out.append(("Offer", f'{net_logo(ch)}<b>POA / {asset}</b> {state_html(o)}'
                     f'<div class="mono wrap small">{E(oid)}</div>'))
     elif oid:
         out.append(("Offer", f'<span class="mono wrap">{E(oid)}</span>'))

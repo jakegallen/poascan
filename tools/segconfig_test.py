@@ -99,7 +99,7 @@ if out:
     check("swaps: refunded has no refund txid and no money moved", out["st0"]["refund_txid"] is None and out["st0"]["money_moved"] is False and out["st0"]["refund_at"] == rb.get("at"))
     l4 = out["l4"]
     check("swaps: balance-shown fill reads filled with its evidence", l4["fill_txid"].startswith("b994976f") and l4["taker"].startswith("poa1BNtY") and l4["fill_basis"] == "balances" and l4["fill_final_ledger"] is False)
-    check("swaps: balance-shown fill credits the taker", out["st3"]["taker_credit"] == 3960.0 and out["st3"]["money_moved"] is True)
+    check("swaps: balance-shown fill credits the taker; money_moved waits for the node to say filled (1.26.448)", out["st3"]["taker_credit"] == 3960.0 and out["st3"]["money_moved"] is None)
 
 # ---- 5. carried supply baseline: last read less excluded closes, cross checked by the checkpoint read plus carried closes ----
 h = BASE["segments"][0]["cut_height"]
