@@ -19,8 +19,26 @@ R.discover_cids = lambda: list(CIDS)
 R.assemble = slow_assemble
 R.KNOWN.clear() if isinstance(R.KNOWN, dict) else None
 
+R._blob_tried[0] = True   # no stored listing in this temp database path either way
+R._bf_running[0] = True   # as at boot: the backfill is running
 t = time.time(); first = R.works(); cold = time.time() - t
-check(f"cold listing builds once ({cold:.2f}s, {len(calls)} assemblies)", len(calls) == 3)
+R._bf_running[0] = False
+check(f"1.26.452: a cold read during the boot backfill never assembles on the request thread ({cold*1000:.0f} ms, empty)", cold < 0.05 and first == [])
+for _ in range(100):
+    if not R._rebuilding[0]: break
+    time.sleep(0.05)
+first = R.works()
+check(f"cold listing builds once in the background ({len(calls)} assemblies)", len(calls) == 3)
+blob = db.get_blob(R.LISTING_BLOB)[0]
+check("the listing is stored for the next boot", isinstance(blob, list))
+R._prev[0] = None; R._listed[0] = None; R._blob_tried[0] = False; db.put_blob(R.LISTING_BLOB, [{"id": "stored"}])
+t = time.time(); got = R.works(); dt = time.time() - t
+check(f"next boot: the stored listing is served at once ({dt*1000:.0f} ms)", got == [{"id": "stored"}] and dt < 0.05)
+for _ in range(100):
+    if not R._rebuilding[0]: break
+    time.sleep(0.05)
+first = R.works()
+R._last_full[0] = 0.0   # make the next backfill a full pass
 t = time.time(); R.works(); check("warm listing is instant", time.time() - t < 0.05)
 
 bf = threading.Thread(target=R.backfill); bf.start(); time.sleep(0.1)
