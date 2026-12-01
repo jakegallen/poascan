@@ -11,8 +11,13 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [1.26.449] - 2026-12-01
+
 ### Added
-- Swaps: when the node publishes `phase` (`awaiting-landing` or `landed-awaiting-quorum`) or `qualified_attestations`, they are stored and shown on a Pending offer (Awaiting landing or Awaiting quorum, and the attestation count) and included in `/api/v1/swaps` rows. Missing or invalid values stay unknown and are left out, never inferred as false or 0. Volume and price rules are unchanged. Review only until the fields are live on the node and Jake approves a merge.
+- Swaps: when the node publishes `phase` (`awaiting-landing` or `landed-awaiting-quorum`) or `qualified_attestations`, they are stored and shown on a Pending offer (Awaiting landing or Awaiting quorum, and the attestation count) and included in `/api/v1/swaps` rows. Missing or invalid values stay unknown and are left out, never inferred as false or 0. Volume and price rules are unchanged.
+
+### Changed
+- Ask your agent: the source line now reads "Checked against go.md. Never put a key in a URL." so a check against minepoa's guide does not endorse every path in it (go.md still teaches a ?key= fallback).
 
 ## [1.26.448] - 2026-12-01
 
