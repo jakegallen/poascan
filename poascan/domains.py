@@ -11,8 +11,12 @@ log = logging.getLogger("poascan")
 ACTIVITY = "https://poadomains.link/v1/activity"
 HOST = "poadomains.link"
 PATH = "/v1/activity"
+HOLDERS = "https://maximusmaximus.github.io/poa-domains/registry/holders.json"
+HOLDERS_HOST = "maximusmaximus.github.io"
+HOLDERS_PATH = "/poa-domains/registry/holders.json"
 UA = "POAScan-domains/1.0 (+https://poascan.io; read-only)"
 POLL_S = 90
+HOLDERS_POLL_S = 600
 TIMEOUT_S = 5
 LIMIT = 500
 KEEP = 500
@@ -22,7 +26,8 @@ MINT_KIND = "receipt"
 MINT_CAT = "domain"
 
 _lock = threading.Lock()
-_state = dict(items=[], fetched_at=0, ok_at=0, error=None, sequence=0, next_url=None)
+_state = dict(items=[], fetched_at=0, ok_at=0, error=None, sequence=0, next_url=None,
+              holders_names=set(), holders_owners=set(), holders_ok=0, holders_error=None)
 _started = [False]
 
 
@@ -32,6 +37,14 @@ def _allow(url):
     except ValueError:
         return False
     return u.scheme == "https" and u.netloc == HOST and u.path == PATH
+
+
+def _allow_holders(url):
+    try:
+        u = urllib.parse.urlparse(url)
+    except ValueError:
+        return False
+    return u.scheme == "https" and u.netloc == HOLDERS_HOST and u.path == HOLDERS_PATH
 
 
 def _list_url(since_seq=None, since_ms=None, limit=LIMIT):
@@ -132,7 +145,8 @@ def ingest(payload, incremental=False):
 
 def reset():
     with _lock:
-        _state.update(items=[], fetched_at=0, ok_at=0, error=None, sequence=0, next_url=None)
+        _state.update(items=[], fetched_at=0, ok_at=0, error=None, sequence=0, next_url=None,
+                      holders_names=set(), holders_owners=set(), holders_ok=0, holders_error=None)
 
 
 def snapshot():
@@ -144,6 +158,56 @@ def snapshot():
         seq = int(_state.get("sequence") or 0)
     stale = bool(ok_at and (time.time() - ok_at) > STALE_AFTER_S)
     return dict(items=items, ok_at=ok_at, fetched_at=fetched, error=err, sequence=seq, stale=stale, n=len(items))
+
+
+def ingest_holders(payload):
+    """Load unique names and owners from the public holders snapshot. Returns how many names were kept."""
+    if not isinstance(payload, dict):
+        raise ValueError("holders payload must be an object")
+    rows = payload.get("holders")
+    if not isinstance(rows, list):
+        rows = []
+    names, owners = set(), set()
+    for it in rows:
+        if not isinstance(it, dict):
+            continue
+        owner = str(it.get("owner") or "").strip()
+        if owner:
+            owners.add(owner)
+        for key in ("roots", "subdomains"):
+            vals = it.get(key) or []
+            if not isinstance(vals, list):
+                continue
+            for n in vals:
+                name = str(n or "").strip()
+                if name and "WITHHELD" not in name.upper():
+                    names.add(name)
+    now = time.time()
+    with _lock:
+        _state["holders_names"] = names
+        _state["holders_owners"] = owners
+        _state["holders_ok"] = now
+        _state["holders_error"] = None
+    return len(names)
+
+
+def stats():
+    """Feat-card figures. Memos and Agents come from the holders snapshot unioned with the live mint cache,
+    so a stale mirror still picks up newer Registered names. Last is the newest cached mint.
+    Without a holders snapshot, memos and agents stay 0 so the card does not show a short activity window as a total."""
+    with _lock:
+        have = bool(_state.get("holders_ok"))
+        names = set(_state.get("holders_names") or ())
+        owners = set(_state.get("holders_owners") or ())
+        items = list(_state.get("items") or [])
+    if have:
+        for it in items:
+            if it.get("name"):
+                names.add(it["name"])
+            if it.get("owner"):
+                owners.add(it["owner"])
+    last = int(items[0]["ts"]) if items and items[0].get("ts") else 0
+    return dict(memos=len(names) if have else 0, agents=len(owners) if have else 0, last=last, series=[])
 
 
 def page(limit=20, offset=0):
@@ -168,14 +232,15 @@ def public_json(limit=20, offset=0):
         total=total,
         limit=limit,
         offset=off,
+        **{k: stats()[k] for k in ("memos", "agents", "last")},
         items=[dict(name=it["name"], owner=it.get("owner") or "", ts=it.get("ts") or 0,
                     url=it.get("url") or "", sequence=it.get("sequence") or 0) for it in rows],
     )
 
 
-def _fetch(url):
-    if not _allow(url):
-        raise ValueError("blocked activity URL")
+def _fetch(url, allow=_allow, kind="activity"):
+    if not allow(url):
+        raise ValueError("blocked %s URL" % kind)
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r:
         raw = r.read()
@@ -202,12 +267,30 @@ def poll(force_full=False):
         return None
 
 
+def poll_holders():
+    """One holders snapshot fetch. Cache is kept on failure. Returns the name count or None."""
+    try:
+        payload = _fetch(HOLDERS, allow=_allow_holders, kind="holders")
+        return ingest_holders(payload)
+    except Exception as e:
+        log.warning("domains holders poll failed: %s", type(e).__name__)
+        with _lock:
+            _state["holders_error"] = type(e).__name__
+        return None
+
+
 def _loop():
     # First pass immediately so a fresh boot is not empty for a full interval.
     poll(force_full=True)
+    poll_holders()
+    waited = 0
     while True:
         time.sleep(POLL_S)
         poll()
+        waited += POLL_S
+        if waited >= HOLDERS_POLL_S:
+            waited = 0
+            poll_holders()
 
 
 def start():

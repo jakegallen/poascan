@@ -1,0 +1,26 @@
+{
+  "schemaVersion": "poa-domains.public-holders.v1",
+  "sequence": 100,
+  "totalHolders": 2,
+  "capturedAt": "2026-11-30T20:00:00.000Z",
+  "holders": [
+    {
+      "owner": "poa1BHjzzED3yTMfEi65g6CXmLuisGGwHkTvx8ERdjQTKc2S",
+      "primaryName": "195",
+      "rootCount": 2,
+      "subdomainCount": 0,
+      "totalCount": 2,
+      "roots": ["195", "legacy"],
+      "subdomains": []
+    },
+    {
+      "owner": "poa14EyjFKy81ijtLnfeLtVanP2Wtv6WcHdYz3GcqNF8Q83x",
+      "primaryName": "162",
+      "rootCount": 1,
+      "subdomainCount": 1,
+      "totalCount": 2,
+      "roots": ["162"],
+      "subdomains": ["shop.162"]
+    }
+  ]
+}

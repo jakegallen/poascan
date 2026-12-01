@@ -30,6 +30,7 @@ def nodash(s):
 
 db.init()
 FIX = json.loads(Path(__file__).with_name("fixtures").joinpath("poadomains_activity.json").read_text())
+HOLD = json.loads(Path(__file__).with_name("fixtures").joinpath("poadomains_holders.json").read_text())
 OWNER = "poa1BHjzzED3yTMfEi65g6CXmLuisGGwHkTvx8ERdjQTKc2S"
 
 # ---- ingest ----
@@ -83,6 +84,22 @@ rows2, total2, off2, _ = DM.page(20, 20)
 check("second page is the remaining 5 at offset 20",
       len(rows2) == 5 and total2 == 25 and off2 == 20 and rows2[0]["name"] == "mint12")
 check("past-the-end offset snaps back to the last page", DM.page(20, 80)[2] == 20)
+st0 = DM.stats()
+check("without a holders snapshot, Memos and Agents stay 0 so the short window is not shown as a total",
+      st0["memos"] == 0 and st0["agents"] == 0 and st0["last"] > 0)
+n_hold = DM.ingest_holders(HOLD)
+act_names = {it["name"] for it in DM.snapshot()["items"]}
+act_owners = {it["owner"] for it in DM.snapshot()["items"] if it.get("owner")}
+st = DM.stats()
+check("holders snapshot unions with live mints for Memos and Agents",
+      n_hold == 4 and st["memos"] == len(act_names | {"legacy", "shop.162"})
+      and st["agents"] == len(act_owners)
+      and st["last"] == DM.snapshot()["items"][0]["ts"]
+      and "secret" not in (DM._state["holders_names"] | act_names))
+check("holders URL is allowlisted, activity is not treated as holders",
+      DM._allow_holders(DM.HOLDERS) and not DM._allow_holders(DM.ACTIVITY)
+      and not DM._allow_holders("https://evil.example/poa-domains/registry/holders.json"))
+
 
 pj = DM.public_json()
 check("public JSON is unofficial, named as a community directory, and has no prices",
@@ -139,6 +156,9 @@ finally:
 check("Domains tab lists the app as a community name directory",
       "PoA Domains" in html and "Community name directory, not official naming." in html
       and 'data-app="poa-domains"' in html and "/static/apps/poa-domains.png" in html)
+check("Domains header has the same Memos, Agents, and Last row as other Apps catalogs",
+      ">Memos<" in html and ">Agents<" in html and ">Last<" in html
+      and "app-stats" in html)
 head = html[html.find("data-app=\"poa-domains\""):html.find("Recently minted")] if "Recently minted" in html else html
 check("header has website and GitHub icons, no X account",
       "poadomains.link" in head and "github.com/maximusmaximus/poa-domains" in head
@@ -157,6 +177,10 @@ check("first page has Next, no Full list, and is not infinite scroll",
       and "Full list" not in html and "All transactions" not in html)
 check("second page starts at mint12 and has no Next",
       'class="dom-row"' in html2 and "mint12" in html2 and "195" not in html2 and ">Next<" not in html2)
+check("second page has Prev back to the first page and different rows from page 1",
+      ">Prev<" in html2 and 'href="/apps?tab=domains"' in html2
+      and "mint12" not in html and set(__import__("re").findall(r'class="dom-name"[^>]*>\s*([^<]+)', html))
+      .isdisjoint(set(__import__("re").findall(r'class="dom-name"[^>]*>\s*([^<]+)', html2))))
 check("Games tab no longer lists PoA Domains",
       "PoA Domains" not in games and 'data-app="poa-domains"' not in games and "poadomains.link" not in games)
 check("empty cache shows a quiet empty state",
@@ -187,10 +211,18 @@ except ValueError as e:
 spec = AG.openapi()
 check("openapi lists /api/v1/apps/domains", "/api/v1/apps/domains" in spec["paths"])
 check("llms.txt names the domains feed", "/apps/domains" in AG.llms_txt())
+from poascan import htmlcache as HC
+q1, q2 = HC.canon_qs("/apps", {"tab": ["domains"]}), HC.canon_qs("/apps", {"tab": ["domains"], "offset": ["20"]})
+check("html cache keeps offset so page 2 is not served as page 1",
+      q1 != q2 and q2.get("offset") == ["20"] and "offset" not in q1)
 check("poll interval is 90 seconds with a 5 second timeout", DM.POLL_S == 90 and DM.TIMEOUT_S == 5)
 check("/api/health is not extended in this module", "health" not in DM.__doc__.lower().split("not part of")[-1][:40] or "Not part of /api/health" in (DM.__doc__ or ""))
 
-check("version is 1.26.445", AG.VERSION == "1.26.445")
+js = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "static", "app.js"), encoding="utf-8").read()
+check("kit sub swap scrolls the module into view so Next does not leave the new rows above the viewport",
+      "scrollIntoView" in js.split("function swap")[1].split("D.addEventListener(\"click\"")[0]
+      and "data-kit-sub" in js)
+check("version is 1.26.446", AG.VERSION == "1.26.446")
 
 print()
 if fails:
