@@ -8,10 +8,10 @@ Freshness follows the probe that produced each row, not the pin's build time.
 The pin is rebuilt every 20s. A pin older than PIN_STALE_S (300s) is a dead refresher:
 the whole copy is UNKNOWN, so it cannot keep serving open.
 stale_after_s is hosted.WRITE_STALE_S (1920s): the swap-offer probe's steady gap.
-That probe runs every 600s, plus or minus 60s, and every 1800s plus or minus 60s after
+That probe runs every 600s, plus or minus 60s, and every 1200s plus or minus 60s after
 three identical reads. The indexer-writes thread notices the stored next_at on its 60s tick,
 so a slow-loop pass cannot age the read past WRITE_STALE_S.
-1800 + 60 + 60 = 1920. The same constant ages swap_route, so a read cannot be Down on
+1200 + 60 + 60 = 1320, so 1920 is at least 1.5x the longest gap (1.26.451; the 1800 s backoff sat right at 1920). The same constant ages swap_route, so a read cannot be Down on
 one surface and unknown on another. A 300s cutoff would mark that healthy probe UNKNOWN
 for most of each cycle. Join-pow and
 notices refresh every 300s, so those rows go UNKNOWN after JOIN_STALE_S (420s).
@@ -147,6 +147,7 @@ def render(facts, extra, built_at, now):
         join, writes = _blank_join(), _blank_writes()
         write_ok = False
         probe_stale = True
+        join_old = write_old = True
     else:
         jr, jr_old = _row(facts["join_route"]["kind"], facts["join_route"]["ts"], now, JOIN_STALE_S)
         jr["name"] = "joining"
@@ -170,11 +171,15 @@ def render(facts, extra, built_at, now):
         wst, was, wag = _agg(list(routes.values()))
         writes = dict(state=wst, as_of=was, age_s=wag, routes=routes)
         probe_stale = jr_old or nt_old or mt_old or sw_old
+        join_old, write_old = bool(jr_old or nt_old or mt_old), bool(sw_old)
         write_ok = wst == "OK" and not pin_stale and not sw_old
     if pin_stale:
         join, writes = _force_unknown(join), _force_unknown(writes)
         write_ok = False
     stale = pin_stale or probe_stale
+    # 1.26.451: which side is stale, so a consumer can tell an old swap write read from an old join read. Additive;
+    # stale above keeps its meaning (either side, or a dead pin or no facts). A row never read is UNKNOWN, not stale.
+    write_stale, join_stale = bool(pin_stale or write_old), bool(pin_stale or join_old)
     flag = (facts or {}).get("flag_status")
     # 1.26.314 (POASwap): swaps are available when the order placement read is open and fresh (write_ok already needs a
     # fresh pin and a fresh write row) and POASwap has not paused them. A stale join route or notices read is a join fact,
@@ -192,7 +197,7 @@ def render(facts, extra, built_at, now):
     else:
         message = None
     body = dict(extra or {})
-    body.update(as_of=_iso(built_at), age_s=age, stale=bool(stale), stale_after_s=STALE_AFTER_S,
+    body.update(as_of=_iso(built_at), age_s=age, stale=bool(stale), write_stale=write_stale, join_stale=join_stale, stale_after_s=STALE_AFTER_S,
                 available=available, write_ok=bool(write_ok), join=join, swap_writes=writes,
                 gate={"mining": "do not use this endpoint", "join": "join.state", "swap_write": "write_ok"})
     if available:

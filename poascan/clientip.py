@@ -1,10 +1,11 @@
 """The visitor's IP (1.26.241). Fly's proxy puts the address that connected to it in Fly-Client-IP. Behind Cloudflare that
 address is a Cloudflare edge, and Cloudflare names the visitor in CF-Connecting-IP. That header is believed only when
 Fly-Client-IP is inside Cloudflare's published ranges (bundled below, never fetched at run time), so a client that talks
-to Fly directly cannot pick its own address by sending the header. Without Fly-Client-IP (local runs) the old fallback
-applies. Used in memory only, as before: rate limits, the per IP socket cap, the daily unique estimate and the country count.
+to Fly directly cannot pick its own address by sending the header. Without Fly-Client-IP (local runs) the socket
+peer is used; X-Forwarded-For only with POASCAN_TRUSTED_PROXY_HOPS set (1.26.451). Used in memory only, as before: rate limits, the per IP socket cap, the daily unique estimate and the country count.
 Ranges from https://www.cloudflare.com/ips-v4 and /ips-v6 (checked 2026-10-30); check with tools/cloudflare_test.py --print."""
 import ipaddress
+import os
 
 CF_V4 = ("173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18", "108.162.192.0/18",
          "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
@@ -31,16 +32,29 @@ def is_internal(s):
     if a is None: return True
     return a.is_loopback or a.is_private or a.is_link_local
 
+def _hops():
+    try: return max(0, int(os.environ.get("POASCAN_TRUSTED_PROXY_HOPS", "0") or 0))
+    except ValueError: return 0
+
+TRUSTED_PROXY_HOPS = _hops()   # proxies in front of the server that append to X-Forwarded-For (0: believe none of it)
+
 def of(headers, peer=None):
     """The client key for a request: CF-Connecting-IP when Fly-Client-IP is a Cloudflare edge and the header is a valid
-    address, else Fly-Client-IP, else the first X-Forwarded-For hop or the socket peer (local runs only; Fly always sets it)."""
+    address, else Fly-Client-IP. Without Fly-Client-IP (local runs) the socket peer, since the left of X-Forwarded-For is
+    whatever the client sent. With TRUSTED_PROXY_HOPS = n > 0 the entry n places from the right of X-Forwarded-For is used
+    (each trusted proxy appends the address it saw), when it is a valid address."""
     fci = (headers.get("Fly-Client-IP") or "").strip()
     if fci:
         if is_cloudflare(fci):
             cf = (headers.get("CF-Connecting-IP") or "").strip()
             if _addr(cf): return str(_addr(cf))
         return fci
-    return (headers.get("X-Forwarded-For") or "").split(",")[0].strip() or peer
+    if TRUSTED_PROXY_HOPS > 0:
+        hops = [h.strip() for h in (headers.get("X-Forwarded-For") or "").split(",") if h.strip()]
+        if len(hops) >= TRUSTED_PROXY_HOPS:
+            a = _addr(hops[-TRUSTED_PROXY_HOPS])
+            if a: return str(a)
+    return peer
 
 def proxied(headers):
     """Only the Fly header, Cloudflare aware: None without Fly-Client-IP (callers that skip local runs)."""

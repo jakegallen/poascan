@@ -2391,6 +2391,8 @@ table.erows{width:100%;border-collapse:collapse}table.erows td{padding:0}
 .dom-tld{font-weight:500;color:var(--mute);letter-spacing:.04em}
 .dom-meta{display:flex;align-items:center;gap:var(--s3);min-width:0;margin-left:auto}
 .dom-meta .t{color:var(--mute);white-space:nowrap}
+.dom-views{margin:var(--s3) 18px 0}
+.wrapt td .dom-name{overflow-wrap:break-word}
 .dom-find{display:flex;align-items:center;gap:var(--s2);margin:var(--s3) 18px 0;max-width:520px;height:44px;border:1px solid var(--line2);border-radius:var(--r-lg);background:var(--inset);transition:border-color var(--fast),box-shadow var(--fast)}
 .dom-find:focus-within{border-color:var(--gold-focus);box-shadow:0 0 0 3px color-mix(in srgb,var(--gold) 12%,transparent)}
 .dom-q{flex:1;min-width:0;height:100%;background:none;border:0;outline:none;color:var(--txt);font:400 var(--t14) var(--ui);padding:0 14px}
@@ -2403,9 +2405,20 @@ table.erows{width:100%;border-collapse:collapse}table.erows td{padding:0}
 .dom-chip{display:inline-flex;align-items:baseline;border:1px solid var(--line2);border-radius:var(--r-pill);padding:4px 12px;min-height:32px;font:600 var(--t14)/1.6 var(--ui);color:var(--hi);text-decoration:none}
 .dom-chip:hover{color:var(--gold-hi)}
 @media (max-width:420px){
-  .dom-feed,.dom-h,.dom-stale,.dom-find{margin-left:var(--s3);margin-right:var(--s3)}
+  .dom-feed,.dom-h,.dom-stale,.dom-find,.dom-views{margin-left:var(--s3);margin-right:var(--s3)}
   .dom-row{padding:var(--s3)}
   .dom-meta{width:100%;margin-left:0;justify-content:space-between}
 }
 .swst{font-weight:600;color:var(--bone-1)}
 .swst-held{color:var(--amber)}
+/* 1.26.451 (390 px pass): touch targets. Short table links (E9, #1) and the footer's shortest link were under 24 px
+   wide; a transparent hit area grows them on touch screens without moving any text. */
+@media (pointer:coarse){
+ table td>a:not([class]){position:relative}
+ table td>a:not([class])::after{content:"";position:absolute;inset:-2px -6px;min-width:24px}
+ .foot a{min-width:24px;text-align:center}
+}
+
+/* 1.26.451: one empty state look. A lone p.na line matches .empty and .naBox; source notes use .note */
+p.na{margin:0;padding:var(--s5) var(--s4);text-align:center;color:var(--bone-3);font-size:var(--t13)}
+.app-empty p.na{padding:0}

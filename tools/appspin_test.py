@@ -97,7 +97,11 @@ try:
     ok(len(disco) == 1, f"works() reuses the listed snapshot ({len(disco)} discover calls)")
     R.invalidate()
     R.works()
-    ok(len(disco) == 2, "invalidate drops the listing so the next read rebuilds it")
+    import time as _t   # 1.26.451: the next read serves the previous listing and rebuilds once in the background
+    for _ in range(100):
+        if not R._rebuilding[0] and len(disco) == 2: break
+        _t.sleep(0.02)
+    ok(len(disco) == 2, f"invalidate drops the listing so the next read rebuilds it ({len(disco)})")
 finally:
     R.discover_cids = real_discover
 
@@ -112,7 +116,7 @@ ok("/apps/memo-img/" in src and "AP.memo_raster" in src and src.count('startswit
    "memo image route is slot-free and uses memo_raster")
 ok("img-src 'self' data:" in SV.CSP, "CSP allows data images; the memo route is still same-origin")
 
-ok(AG.VERSION == "1.26.450", "version is 1.26.450")
+ok(AG.VERSION == "1.26.451", "version is 1.26.451")
 cl = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "CHANGELOG.md"), encoding="utf-8").read()
 block = cl.split("## [1.26.415]")[1].split("## [")[0] if "## [1.26.415]" in cl else ""
 ok("## [1.26.415]" in cl and "Busy" in block and "warmer" in block,

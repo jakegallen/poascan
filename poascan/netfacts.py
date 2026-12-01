@@ -578,7 +578,7 @@ def render_card(now=None):
         return f'<div class="kv"><span>{E(label)}</span><div>{val} {tag}</div></div>'
 
     note = ("" if facts is not None else
-            '<p class="na">Authoritative source unavailable; showing POAScan\'s derived values. The cross check needs a '
+            '<p class="note">Authoritative source unavailable; showing POAScan\'s derived values. The cross check needs a '
             '/api/network-facts read.</p>')
     head = f'<div class="kv"><span>Integrity</span><div>{_badge(cc)}</div></div>'
     hashes = hash_kv("engine", "Engine hash") + hash_kv("params", "Params hash")
@@ -691,7 +691,7 @@ def render_close_card(now=None):
             + row("Effective graders (n_eff)", cc["n_eff"], tip="Herfindahl effective grader count; low means a few graders cast most grades")
             + row("Top grader share", f'{round(100 * cc["top_grader_share"])}%' if cc["top_grader_share"] is not None else None, tip="Share of this close's grades cast by the single busiest grader"))
     if not cc["available"]:
-        body += ('<p class="na">Authoritative source unavailable; showing POAScan\'s derived close stats. The cross check '
+        body += ('<p class="note">Authoritative source unavailable; showing POAScan\'s derived close stats. The cross check '
                  'needs a /api/close-report read.</p>')
     extra = '<span class="na small" title="Read /api/close-report and /api/settled hourly">authoritative</span>'
     return card("Last close · authoritative", body, extra)
@@ -769,7 +769,7 @@ def render_expiry_card(now=None):
     from .ui import card, flag, table, E
     sched = expiry_schedule(now); cc = expiry_crosscheck(now)
     if not sched["available"]:
-        body = ('<p class="na">Authoritative source unavailable; POAScan shows its derived expiry horizon on Governance, '
+        body = ('<p class="note">Authoritative source unavailable; POAScan shows its derived expiry horizon on Governance, '
                 'Queue. The forward curve needs a /api/expiry-schedule read.</p>')
         return card("Expiry schedule · authoritative", body, '<span class="na small">authoritative</span>')
     tone, word = _EXPIRY_VERDICT[cc["verdict"]]

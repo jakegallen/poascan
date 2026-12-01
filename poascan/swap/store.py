@@ -49,6 +49,15 @@ def effective(r, now=None):
 def swaps_all():
     now = time.time()
     return [effective(r, now) for r in H.q("SELECT * FROM swaps ORDER BY COALESCE(fill_ts, cancel_ts, created_ts, last_open_seen) DESC")]
+def addr_count(a):
+    """1.26.451: offers this address made or took (the address page Swaps tab)."""
+    r = H.q1("SELECT COUNT(*) AS n FROM swaps WHERE maker=? OR taker=?", (a, a))
+    return int(r["n"]) if r else 0
+def addr_rows(a, limit=20, offset=0):
+    """1.26.451: those offers, newest first, with the read-time status (effective)."""
+    now = time.time()
+    return [effective(r, now) for r in H.q("SELECT * FROM swaps WHERE maker=? OR taker=? ORDER BY COALESCE(fill_ts, cancel_ts, created_ts, last_open_seen) DESC, offer_id LIMIT ? OFFSET ?",
+                                          (a, a, int(limit), int(offset)))]
 def offer(oid):
     r = H.q1("SELECT * FROM swaps WHERE offer_id=?", (oid,)) if oid else None
     return effective(r) if r else None

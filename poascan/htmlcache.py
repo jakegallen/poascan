@@ -93,7 +93,7 @@ CANON_QS = {"/": (), "/index.html": (), "/start": ("tab", "address"), "/join": (
             "/agents/top": ("tab", "sort", "dir"), "/agents/census": ("tab",), "/agents/community": ("tab",),
             "/governance": ("tab", "sort", "dir", "filter", "level", "page", "range", "close", "state", "kind", "need",
                             "carry", "csort", "cdir", "asort", "adir", "apage", "offset", "sub"),
-            "/apps": ("tab", "tick", "col", "offset", "sort", "dir", "name", "owner")}
+            "/apps": ("tab", "tick", "col", "offset", "sort", "dir", "name", "owner", "view")}
 # 1.26.280: valid tab values per path, registered from the owning modules (server.py) so there is no import cycle and no
 # drift. An unknown tab renders the default page (the views coerce it), so it is dropped from the key too: ?tab=random1,
 # ?tab=random2 ... all collapse onto the default copy instead of each forcing its own render.
@@ -107,7 +107,7 @@ _c, _bytes, _inflight, _lock = {}, [0], {}, threading.Lock()
 _pin = {}   # 1.26.275: warmed visitor pages, outside the 24 MB FIFO, replaced only by a finished render
 _close_due = [False]
 _wake = threading.Event()
-stats = dict(hit=0, miss=0, wait=0, warm=0, evict=0, warm_direct=0)
+stats = dict(hit=0, miss=0, wait=0, warm=0, evict=0, warm_direct=0, restored_hit=0)
 # 1.26.x: per-warm-path reliability (poascan's OWN render, not an upstream probe). ok/fail counts, the last successful
 # render time (for last_warm_age_s) and its duration in ms. _warm_ms is a bounded recent sample for self-render p50/p95.
 warm_paths = {}
@@ -422,8 +422,10 @@ def put(k, html, now=None):
             return
         _pin.pop(k, None)
         _c[k] = (ts, html, n); _bytes[0] += n   # insertion order is age order: a put moves its key to the end
+        _restored.discard(k)   # 1.26.451: a fresh render replaces a copy reloaded from disk
+        if disk_ok(k): _dirty.add(k)
         while _bytes[0] > MAX_BYTES and _c:
-            k0 = next(iter(_c)); _bytes[0] -= _c.pop(k0)[2]; stats["evict"] += 1
+            k0 = next(iter(_c)); _bytes[0] -= _c.pop(k0)[2]; stats["evict"] += 1; _restored.discard(k0); _dirty.discard(k0)
 
 def _background():
     try:
@@ -439,13 +441,15 @@ def _reserve():
     except Exception:
         return None
 
-def _refresh(k, fn):
+def _refresh(k, fn, sem=None):
     """Render k once in the background. No-op when a render is already in flight or the cheap reserve is full,
-    so a visitor is never blocked and a flood of stale reads does not start a thread each."""
+    so a visitor is never blocked and a flood of stale reads does not start a thread each. 1.26.451: sem overrides the
+    cheap reserve (a restored disk copy refreshes on its own one-at-a-time semaphore, so it never takes the homepage reserve)."""
     with _lock:
         if k in _inflight: return
         ev = _inflight[k] = threading.Event()
-    sem = _reserve(); got = sem is None
+    if sem is None: sem = _reserve()
+    got = sem is None
     if sem is not None:
         got = sem.acquire(blocking=False)
         if not got:
@@ -478,6 +482,13 @@ def render(k, t, fn, stale=0):
         _drop_key(k)
     h = get(k, t)
     if h is not None: return h
+    if restored_ok(k):   # 1.26.451: a page reloaded from disk after a restart is served now and refreshed in the background
+        old = last(k)
+        if old is not None:
+            with _lock: stats["hit"] += 1; stats["restored_hit"] += 1
+            _note_copy("restored")
+            if not k[3]: _refresh(k, fn, _restore_sem)   # a crawler hit never starts a render
+            return old
     if stale or _pinned_key(k):
         old = last(k) if _pinned_key(k) else within(k, stale)   # a pin is served at any age, except a Protocol tab older than the API
         if old is not None:
@@ -523,6 +534,7 @@ def state():
     base["warm_paths"] = wp
     # poascan's OWN warm-render latency (distinct from the upstream minepoa probe p50/p95 on /api/status.endpoints)
     base["self_render_ms"] = dict(p50=_pctl(ms, 0.5), p95=_pctl(ms, 0.95), n=len(ms))
+    base["disk"] = disk_state()   # 1.26.451
     return base
 
 def warm_once(render_path, seg=lambda: None, force=False):
@@ -639,6 +651,219 @@ def load_pins():
     if loaded: log.info("htmlcache: reloaded %d persisted pins%s", loaded, " (another build: expired)" if foreign else "")
     return loaded
 
+# 1.26.451: persistent page store. The pins above cover the warmed pages, but every other rendered page (an Agent,
+# a tx, a close) lived only in the 24 MB FIFO, so each deploy or guard restart threw away thousands of copies and the
+# first visitors and crawlers after it rendered them cold on the one core (p95 about 2 minutes; on Dec 1 1.26.448 was
+# Busy for about 30 minutes). Those copies are now checkpointed to their own small SQLite file on the /data volume
+# (not poascan.db, so a write never waits on the indexer's lock) and reloaded at boot into the FIFO. For
+# RESTORE_WINDOW_S after boot a reloaded copy is served at once, tagged X-POAScan-Copy: restored, and a visitor hit
+# refreshes it in the background one render at a time (its own semaphore, never the homepage reserve; a crawler hit
+# never starts a render). Bounded: rows, compressed bytes, age and the in-memory share loaded at boot. Only shared,
+# public page keys are written: a visitor key (no crawler copy), no query except a few short paging keys, and only the
+# public id routes below. Nothing per-user, no API body, no /ops, no /wallet. DISK_SCHEMA is part of every row: bump it
+# when a page change means an older copy must never be shown, and the next boot drops every older row.
+DISK_ENABLED = os.environ.get("POASCAN_HTML_DISK", "1") == "1"
+DISK_SCHEMA = 1
+DISK_EVERY = int(os.environ.get("POASCAN_HTML_DISK_EVERY", "120"))   # checkpoint at most this often (seconds)
+DISK_MAX_ROWS = int(os.environ.get("POASCAN_HTML_DISK_ROWS", "6000"))
+DISK_MAX_BYTES = int(os.environ.get("POASCAN_HTML_DISK_BYTES", str(48 * 1024 * 1024)))   # compressed bytes on disk
+DISK_MAX_AGE_S = int(os.environ.get("POASCAN_HTML_DISK_MAX_AGE_S", "3600"))   # never reload or serve an older copy (a restored balance is at most 1 h old)
+DISK_LOAD_FRAC = 0.75   # reloaded copies fill at most this share of MAX_BYTES, so fresh renders still have room
+RESTORE_WINDOW_S = int(os.environ.get("POASCAN_RESTORE_WINDOW_S", "1800"))
+DISK_RX = re.compile(r"^/(?:tx/[0-9a-fA-F]{64}|address/poa1[1-9A-HJ-NP-Za-km-z]{20,60}|epoch/\d{1,7})$")
+DISK_QS_KEYS = frozenset(("page", "offset", "tab"))
+_DISK_QV = re.compile(r"^[A-Za-z0-9_-]{1,24}$")
+_restored = set()   # keys whose copy came from disk and has not been re-rendered since boot
+_dirty = set()      # disk-eligible keys stored since the last checkpoint
+_restore_sem = threading.BoundedSemaphore(1)
+_disk = dict(loaded=0, loaded_bytes=0, load_ms=None, loaded_at=None, written=0, rows=None, bytes=None, last_write=None, dropped=0)
+_last_disk = [0.0]
+_disk_lock = threading.Lock()
+_copy_tl = threading.local()
+
+def _note_copy(kind):
+    _copy_tl.kind = kind
+
+def take_copy_kind():
+    """What render() last served on this thread ('restored' or None), cleared on read. server.py tags the response."""
+    k = getattr(_copy_tl, "kind", None); _copy_tl.kind = None
+    return k
+
+def disk_ok(k):
+    """A key whose page may be written to disk: a public id route, the visitor copy, a short paging query only."""
+    try:
+        path, qst, seg, crawler = k
+    except Exception:
+        return False
+    if crawler or not isinstance(path, str) or not DISK_RX.match(path): return False
+    for kk, vv in qst:
+        if kk not in DISK_QS_KEYS or len(vv) != 1 or not _DISK_QV.match(vv[0] or ""): return False
+    return seg is None or isinstance(seg, (int, str))
+
+def _in_window(now=None):
+    t0 = _disk.get("loaded_at")
+    return bool(t0) and (now or time.time()) - t0 <= RESTORE_WINDOW_S
+
+def restored_ok(k, now=None):
+    """True while k holds a copy reloaded from disk that may be served without a slot: inside the boot window and not
+    older than DISK_MAX_AGE_S. A page that is on disk but was not preloaded (the checkpoint holds more pages than the
+    memory cap) is read from disk here, on demand, by its exact key."""
+    now = now or time.time()
+    if not _in_window(now): return False
+    if k not in _restored:
+        with _lock: have = k in _c or k in _pin
+        if have or not _restore(k, now): return False
+    with _lock:
+        e = _c.get(k)
+        return bool(e) and k in _restored and now - e[0] <= DISK_MAX_AGE_S
+
+_disk_index = {}   # key JSON -> ts for every row on disk (current schema, inside the age cap); a miss never queries SQLite
+_rconn = [None]; _rlock = threading.Lock()
+
+def _kj(k):
+    import json
+    return json.dumps(_key_to_list(k), separators=(",", ":"))
+
+def disk_fetch(k, now=None):
+    """(ts, html) for k from the checkpoint, or None: an eligible key, listed in the index, current schema, not too old."""
+    if not (ENABLED and DISK_ENABLED) or not disk_ok(k): return None
+    kj = _kj(k)
+    if kj not in _disk_index: return None
+    now = now or time.time()
+    import zlib
+    try:
+        with _rlock:
+            if _rconn[0] is None:
+                import sqlite3
+                _rconn[0] = sqlite3.connect(_disk_path(), timeout=2, check_same_thread=False)
+            row = _rconn[0].execute("SELECT ts, z FROM pages WHERE k = ? AND schema = ?", (kj, DISK_SCHEMA)).fetchone()
+        if not row or now - row[0] > DISK_MAX_AGE_S: return None
+        return float(row[0]), zlib.decompress(row[1]).decode("utf-8")
+    except Exception as ex:
+        log.warning("htmlcache: disk read failed (%s)", type(ex).__name__); return None
+
+def _restore(k, now=None):
+    """Read k from disk into the FIFO as a restored copy (its original timestamp). False when there is none."""
+    got = disk_fetch(k, now)
+    if not got: return False
+    ts, html = got; n = size(html)
+    if n > MAX_BYTES // 8: return False
+    with _lock:
+        if k in _c or k in _pin: return k in _restored
+        _c[k] = (ts, html, n); _bytes[0] += n; _restored.add(k); _disk["lazy"] = _disk.get("lazy", 0) + 1
+        while _bytes[0] > MAX_BYTES and _c:
+            k0 = next(iter(_c))
+            if k0 == k: break
+            _bytes[0] -= _c.pop(k0)[2]; stats["evict"] += 1; _restored.discard(k0); _dirty.discard(k0)
+    return True
+
+def last_on_disk(k):
+    """The checkpointed page for k at any age up to DISK_MAX_AGE_S, or None. The shed path uses it as a last-good copy
+    instead of the Busy page. Does not load it into memory."""
+    got = disk_fetch(k)
+    return got[1] if got else None
+
+def _reindex(c, now):
+    _disk_index.clear()
+    for kj, ts in c.execute("SELECT k, ts FROM pages WHERE schema = ? AND ts >= ?", (DISK_SCHEMA, now - DISK_MAX_AGE_S)):
+        _disk_index[kj] = ts
+
+def _disk_path():
+    p = os.environ.get("POASCAN_HTML_DISK_PATH")
+    if p: return p
+    from . import db
+    return os.path.join(os.path.dirname(os.path.abspath(db.DB_PATH)), "htmlcache.db")
+
+def _disk_conn():
+    import sqlite3
+    c = sqlite3.connect(_disk_path(), timeout=5)
+    c.execute("PRAGMA journal_mode=WAL"); c.execute("PRAGMA synchronous=NORMAL")
+    c.execute("CREATE TABLE IF NOT EXISTS pages(k TEXT PRIMARY KEY, ts REAL NOT NULL, schema INTEGER NOT NULL, build TEXT, n INTEGER NOT NULL, z BLOB NOT NULL)")
+    c.execute("CREATE INDEX IF NOT EXISTS pages_ts ON pages(ts)")
+    return c
+
+def persist_disk(force=False, budget_s=None):
+    """Write the copies stored since the last checkpoint (disk-eligible keys only) and prune to the caps. Rate limited
+    to DISK_EVERY. budget_s stops early (the SIGTERM flush has a few seconds). Returns rows written."""
+    if not (ENABLED and DISK_ENABLED): return 0
+    import json, zlib
+    now = time.time()
+    if not force and now - _last_disk[0] < DISK_EVERY: return 0
+    if not _disk_lock.acquire(blocking=False): return 0
+    try:
+        _last_disk[0] = now
+        with _lock:
+            keys = list(_dirty); _dirty.clear()
+            items = [(k, _c[k]) for k in keys if k in _c and k not in _restored]
+        build = _build_id(); rows = []; t0 = time.time()
+        for k, (ts, html, nbytes) in items:
+            if budget_s is not None and time.time() - t0 > budget_s: break
+            if nbytes > MAX_BYTES // 8: continue
+            rows.append((_kj(k), float(ts), DISK_SCHEMA, build, len(html), zlib.compress(html.encode("utf-8"), 6)))
+        c = _disk_conn()
+        try:
+            with c:
+                if rows: c.executemany("INSERT OR REPLACE INTO pages(k, ts, schema, build, n, z) VALUES(?,?,?,?,?,?)", rows)
+                c.execute("DELETE FROM pages WHERE schema != ? OR ts < ?", (DISK_SCHEMA, now - DISK_MAX_AGE_S))
+                n, b = c.execute("SELECT COUNT(*), COALESCE(SUM(LENGTH(z)), 0) FROM pages").fetchone()
+                if n > DISK_MAX_ROWS or b > DISK_MAX_BYTES:   # oldest first until both caps hold
+                    drop, cut_b, cut_n = [], b, n
+                    for kk, zl in c.execute("SELECT k, LENGTH(z) FROM pages ORDER BY ts ASC"):
+                        if cut_n <= DISK_MAX_ROWS and cut_b <= DISK_MAX_BYTES: break
+                        drop.append((kk,)); cut_b -= zl; cut_n -= 1
+                    c.executemany("DELETE FROM pages WHERE k = ?", drop); _disk["dropped"] += len(drop); n, b = cut_n, cut_b
+            _reindex(c, now)
+            _disk.update(written=_disk["written"] + len(rows), rows=n, bytes=b, last_write=now)
+        finally:
+            c.close()
+        return len(rows)
+    except Exception as ex:
+        log.warning("htmlcache: persist disk failed (%s)", type(ex).__name__); return 0
+    finally:
+        _disk_lock.release()
+
+def load_disk(now=None):
+    """Reload checkpointed pages into the FIFO at boot (newest first, up to DISK_LOAD_FRAC of MAX_BYTES), oldest
+    inserted first so FIFO order stays age order. Rows of another DISK_SCHEMA, older than DISK_MAX_AGE_S, of a key that
+    is no longer disk-eligible, or already rendered since boot are skipped. Returns the number loaded."""
+    if not (ENABLED and DISK_ENABLED): return 0
+    import json, zlib
+    now = now or time.time(); t0 = time.time()
+    try:
+        c = _disk_conn()
+    except Exception as ex:
+        log.warning("htmlcache: load disk failed (%s)", type(ex).__name__); return 0
+    got, total, cap = [], 0, int(MAX_BYTES * DISK_LOAD_FRAC)
+    try:
+        _reindex(c, now)
+        for kj, ts, z in c.execute("SELECT k, ts, z FROM pages WHERE schema = ? AND ts >= ? ORDER BY ts DESC", (DISK_SCHEMA, now - DISK_MAX_AGE_S)):
+            try: k = _key_from_list(json.loads(kj))
+            except Exception: k = None
+            if k is None or not disk_ok(k): continue
+            try: html = zlib.decompress(z).decode("utf-8")
+            except Exception: continue
+            n = size(html)
+            if n > MAX_BYTES // 8: continue
+            if total + n > cap: break
+            got.append((k, float(ts), html, n)); total += n
+    except Exception as ex:
+        log.warning("htmlcache: load disk failed (%s)", type(ex).__name__)
+    finally:
+        c.close()
+    loaded = 0
+    with _lock:
+        for k, ts, html, n in reversed(got):
+            if k in _c or k in _pin: continue
+            _c[k] = (ts, html, n); _bytes[0] += n; _restored.add(k); loaded += 1
+    _disk.update(loaded=loaded, loaded_bytes=total, load_ms=round((time.time() - t0) * 1000), loaded_at=time.time())
+    if loaded: log.info("htmlcache: reloaded %d pages from disk in %d ms", loaded, _disk["load_ms"])
+    return loaded
+
+def disk_state():
+    with _lock: restored = len(_restored)
+    return dict(_disk, enabled=bool(ENABLED and DISK_ENABLED), restored_live=restored, indexed=len(_disk_index), schema=DISK_SCHEMA, window_s=RESTORE_WINDOW_S,
+                max_rows=DISK_MAX_ROWS, max_bytes=DISK_MAX_BYTES, max_age_s=DISK_MAX_AGE_S)
+
 def warm_loop(render_path, seg=lambda: None, stop=None):
     """Background: re-render each WARM page when its copy is within WARM_EVERY s of its TTL. render_path(path, qs) -> html
     (it sets up the request context: current segment, not a crawler); seg() is the segment part of the key.
@@ -651,5 +876,6 @@ def warm_loop(render_path, seg=lambda: None, stop=None):
         warm_once(render_path, seg, force)
         try: persist_pins()   # E5: checkpoint the warm pins to /data (rate limited), so a restart serves them warm
         except Exception as ex: log.warning("htmlcache: persist pins failed (%s)", type(ex).__name__)
+        persist_disk()   # 1.26.451: the other rendered pages (rate limited, never raises)
         _wake.wait(WARM_EVERY)
         _wake.clear()

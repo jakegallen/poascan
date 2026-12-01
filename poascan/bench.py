@@ -303,7 +303,7 @@ def agents_bench_html(est, total, trio, feed=(), now=None):
 
 def pour_html(last):
     """The latest close's pool, split into minted (gold) and burned (slag)."""
-    if not last: return '<p class="empty">No closes yet</p>'
+    if not last: return '<p class="empty">No closes yet.</p>'
     pool = float(last.get("pool") or 0); m = float(last.get("minted") or 0); b = float(last.get("burned") or 0)
     mp = 100 * m / pool if pool else 0; bp = last.get("burn_pct") if last.get("burn_pct") is not None else (100 - mp)
     return (f'<div class="pour" id="pour" data-ep="{last.get("epoch")}"><div class="prow"><span class="lbl">Pool</span><b class="fig" title="{pool:,.2f} POA">{compact(pool)}</b></div>'
