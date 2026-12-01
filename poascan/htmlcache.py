@@ -291,6 +291,43 @@ def protocol_pin_expired(k):
     ev = _protocol_event_ts()
     return ev is not None and ts <= ev
 
+
+# 1.26.447: the Domains tab pin was built on boot before the poller had mints, then served at any age
+# (pins have no expiry). The warmer can take many minutes to come back around, so visitors saw an empty
+# feed with no Next even after /api/v1/apps/domains was full. Never store that empty copy, and drop any
+# that slipped in once the poller first has data.
+DOMAINS_EMPTY = "No recent mints in the saved feed yet."
+
+def _is_domains_key(k):
+    if not k or k[0] != "/apps":
+        return False
+    qs = dict(k[1] or ())
+    return qs.get("tab") == ("domains",)
+
+def _domains_html_empty(html):
+    return isinstance(html, str) and DOMAINS_EMPTY in html
+
+def drop_empty_domains_pins():
+    """Drop every stored /apps?tab=domains copy that is still the empty first-boot body (every segment,
+    visitor or crawler, any offset). Called when the domains poller first accepts mints. The next render
+    or warm pass stores the live feed."""
+    n = 0
+    with _lock:
+        keys = [k for k in list(_pin) + list(_c) if _is_domains_key(k)]
+        for k in keys:
+            e = _entry(k)
+            if not e or not _domains_html_empty(e[1]):
+                continue
+            if k in _pin:
+                _pin.pop(k, None); n += 1
+            old = _c.pop(k, None)
+            if old:
+                _bytes[0] -= old[2]
+                n += 1
+    if n:
+        _wake.set()
+    return n
+
 def _drop_key(k):
     with _lock:
         _pin.pop(k, None)
@@ -365,6 +402,15 @@ def put(k, html, now=None):
     """Store a finished render. A warmed page replaces its pin in one assignment, so readers keep the previous copy
     until this one is complete. The pin is not part of the 24 MB FIFO and is never evicted to make room."""
     if not isinstance(html, str): return
+    # Never pin an empty Domains tab: a last-good copy is served at any age, and an empty first-boot
+    # body would hide the feed until the warmer loop (thousands of paths) came back around.
+    if _is_domains_key(k) and _domains_html_empty(html):
+        with _lock:
+            _pin.pop(k, None)
+            old = _c.pop(k, None)
+            if old:
+                _bytes[0] -= old[2]
+        return
     n = size(html)
     if n > MAX_BYTES // 8: return
     ts = now or time.time()

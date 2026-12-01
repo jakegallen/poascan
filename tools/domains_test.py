@@ -1,7 +1,8 @@
-"""Apps Domains tab and cached poadomains.link mint feed (1.26.445).
+"""Apps Domains tab and cached poadomains.link mint feed (1.26.447).
 
 Fixture-backed: only Registered receipts are shown, withheld and market
-events are dropped, the page is cache-first, 20 rows then Next. No prices.
+events are dropped, the page is cache-first, 20 rows then Next. How to mint
+copy is from poadomains.link's public site; no escrow address is shown.
 Run: python3 tools/domains_test.py
 """
 import json, os, sys, tempfile, urllib.error
@@ -11,6 +12,7 @@ from unittest import mock
 os.environ.update(
     POASCAN_DB=os.path.join(tempfile.mkdtemp(), "s.db"),
     POASCAN_INDEXER="0",
+    POASCAN_HTML_CACHE="1",
     POA_BASE="http://127.0.0.1:9",
     POASCAN_MAINTENANCE="0",
 )
@@ -187,10 +189,23 @@ check("empty cache shows a quiet empty state",
       "No recent mints in the saved feed yet." in empty_html and 'class="dom-row"' not in empty_html)
 check("stale cache shows the last copy with a quiet note",
       "Showing a saved copy." in stale_html and 'class="dom-row"' in stale_html)
-feed = html[html.find("dom-store"):html.find("dom-store")+8000] if "dom-store" in html else html
-check("no How to mint, prices, escrow, or payment copy on the Domains tab",
-      "How to mint" not in html and "escrow" not in feed.lower() and "Never send payment" not in html
-      and "593" not in feed and "Mint now" not in html)
+feed = html[html.find("dom-store"):html.find("dom-store")+12000] if "dom-store" in html else html
+import re as _re_howto
+_m = _re_howto.search(r'<details class="mint-card" id="apps-mint"[^>]*>.*?</details>', html, _re_howto.S)
+howto = _m.group(0) if _m else ""
+check("Domains tab has a How to mint card like the other app catalogs",
+      'class="mint-card"' in html and 'id="apps-mint"' in html and ">How to mint<" in html
+      and "Register a .POA name at poadomains.link. Names are permanent. This is not official naming." in html)
+check("How to mint uses poadomains.link public copy, Emblem Wallet, and the payment rule",
+      "community name directory, not official PoA naming" in howto
+      and "Names are permanent: no renewals or expiry." in howto
+      and "100 POA for a common name" in howto and "1000 POA for a premium single emoji" in howto
+      and "Use Emblem Wallet:" in howto and "Never send payment outside the network." in howto
+      and "Never ask me for keys." in howto and "https://poadomains.link/" in howto
+      and "data-copy-mint" in howto)
+check("How to mint has no escrow address and no Ask-agent start prompt",
+      "escrow" not in html.lower() and "poa1" not in howto.lower()
+      and "Ask an agent" not in html and "/start" not in howto and "Mint now" not in html)
 check("no em or en dash on the Domains pages", nodash(html) and nodash(html2) and nodash(empty_html) and nodash(stale_html)
       and nodash(DM.public_json()["official_note"]))
 
@@ -222,7 +237,64 @@ js = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "static
 check("kit sub swap scrolls the module into view so Next does not leave the new rows above the viewport",
       "scrollIntoView" in js.split("function swap")[1].split("D.addEventListener(\"click\"")[0]
       and "data-kit-sub" in js)
-check("version is 1.26.446", AG.VERSION == "1.26.446")
+
+# 65 mints so Next can be followed twice (rows 21-40, then 41-60) and Prev returns.
+extra = []
+base_ts = 1700000000
+for i in range(40):
+    extra.append({
+        "id": f"extra-{i}", "verb": "Registered", "kind": "receipt", "category": "domain",
+        "name": f"page3-{i:02d}", "actor": OWNER, "atMs": (base_ts - i) * 1000,
+        "sequence": 1000 + i, "url": f"https://poadomains.link/d/page3-{i:02d}",
+    })
+# Keep the original 25, plus 40 older names, total 65.
+DM.ingest({"items": FIX["items"] + extra, "sequence": 2000})
+html_p1 = AP.page_html({"tab": ["domains"]})
+html_p2 = AP.page_html({"tab": ["domains"], "offset": ["20"]})
+html_p3 = AP.page_html({"tab": ["domains"], "offset": ["40"]})
+html_back = AP.page_html({"tab": ["domains"], "offset": ["0"]})
+import re as _re
+def _names(h):
+    return _re.findall(r'class="dom-name"[^>]*>\s*([^<]+)', h)
+n1, n2, n3 = _names(html_p1), _names(html_p2), _names(html_p3)
+check("page 2 is rows 21-40, different from page 1, with Next and Prev",
+      len(n2) == 20 and n2 != n1 and "195" not in n2
+      and ">Next<" in html_p2 and "tab=domains&amp;offset=40" in html_p2
+      and ">Prev<" in html_p2 and 'href="/apps?tab=domains"' in html_p2)
+check("page 3 is rows 41-60, different from pages 1 and 2, with Prev back to page 2",
+      len(n3) == 20 and n3 != n1 and n3 != n2
+      and ">Prev<" in html_p3 and "tab=domains&amp;offset=20" in html_p3
+      and "offset=40" not in "".join(n3))
+check("Prev from page 2 and offset 0 return the first page rows",
+      _names(html_back) == n1 and n1[0] == "195")
+
+# Empty first-boot HTML must not be pinned, and the first ingest must drop a slipped-in empty pin.
+from poascan import htmlcache as HC
+k = HC.key("/apps", {"tab": ["domains"]}, None, False)
+k2 = HC.key("/apps", {"tab": ["domains"], "offset": ["20"]}, None, False)
+saved = list(DM.snapshot()["items"])
+DM.reset()
+empty_body = AP.page_html({"tab": ["domains"]})
+HC.put(k, empty_body)
+HC.put(k2, empty_body)
+check("empty Domains HTML is not pinned",
+      HC.last(k) is None and HC.last(k2) is None
+      and "No recent mints in the saved feed yet." in empty_body)
+# Simulate a pin that was stored before this guard (direct write, as a previous build did).
+now = __import__("time").time()
+n = len(empty_body.encode("utf-8")) if False else len(empty_body)
+HC._pin[k] = (now, empty_body, n)
+check("a pre-existing empty pin is visible until the poller fills", HC.last(k) == empty_body)
+DM.ingest(FIX)
+check("first mint ingest drops the empty Domains pin",
+      HC.last(k) is None and DM.feed_ready())
+filled = AP.page_html({"tab": ["domains"]})
+HC.put(k, filled)
+check("a filled Domains page is pinned and is not the empty body",
+      HC.last(k) == filled and "195" in filled and "No recent mints" not in filled
+      and ">Next<" in filled)
+# Restore the long list? not needed.
+check("version is 1.26.447", AG.VERSION == "1.26.447")
 
 print()
 if fails:
