@@ -6,6 +6,7 @@ from .ui import E, addr_link, intc, poa, table, utc, na, card, flag, rel
 # Set to the close-record field name when a public close names refunds. None: show the empty state, never invent rows.
 CLOSE_FIELD = None
 PAGE = 20
+PHASE_LABEL = {"awaiting-landing": "Awaiting landing", "landed-awaiting-quorum": "Awaiting quorum"}
 
 def swap_v2_state(p=None, now=None):
     """'Shipped, not active' until /api/params carries swap_v2_from_ts. Never reports the feature as on before that key exists.
@@ -69,7 +70,6 @@ def state_html(o):
     carries the one warning, Payment not landed. Released only when the node says filled. A node read older than its
     stale window gets a Stale tag. On Pending, a published phase shows as Awaiting landing or Awaiting quorum, and a
     published qualified_attestations count shows, only when present."""
-    from .swap.api import PHASE_LABEL
     lab = o.get("state_label") or (o.get("status") or "").capitalize() or "···"
     out = f'<span class="swst swst-{E(o.get("status") or "")}">{E(lab)}</span>'
     if o.get("warning"):
