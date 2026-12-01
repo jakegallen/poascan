@@ -158,7 +158,7 @@ check("games tab no longer lists PoA Domains",
       and "poadomains.link" not in html_games)
 check("no em or en dash in Apps HTML",
       all(nodash(h) for h in (html, html_posts, html_atp, html_721, html_art, html_games)))
-check("version is 1.26.446", AG.VERSION == "1.26.446")
+check("version is 1.26.447", AG.VERSION == "1.26.447")
 
 # ATP-20 list uses official=false figures from the replay tables
 check("ATP-20 list shows SEAL and MAM from the local replay", "SEAL" in html_atp and "MAM" in html_atp)

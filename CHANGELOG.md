@@ -11,6 +11,14 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [1.26.447] - 2026-11-30
+
+### Fixed
+- Apps Domains: do not pin the empty first-boot HTML. The page was rendered before the domains poller had mints, then served as a last-good copy at any age, so the tab stayed empty (no rows, no Next) after `/api/v1/apps/domains` was full. Empty bodies are not stored, and the poller drops any empty pins once it first has data.
+
+### Added
+- Apps Domains How to mint, in the same collapsed card as ATP-20 and ATP-721. Copy is from poadomains.link's public site: permanent names, 100 POA common or 1000 POA premium, Emblem Wallet, and "Never send payment outside the network." This is not official naming. No escrow address.
+
 ## [1.26.446] - 2026-11-30
 
 ### Fixed

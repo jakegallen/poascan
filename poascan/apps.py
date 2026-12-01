@@ -23,6 +23,7 @@ SPEC_URL = {
     "atp20": "https://minepoa.com/lableak/#/post/3202",
     "atp721": "https://minepoa.com/lableak/#/post/3218",
     "posts": "https://minepoa.com/lableak/#/post/2915",
+    "domains": "https://poadomains.link/",
 }
 # Public site from https://x.com/bitcoinizeme/status/2124128462017303007 (root).
 MAGIC_SITE = "https://magicagent.tech"
@@ -845,12 +846,13 @@ def _domains_list(names, qs=None):
     off = _off(qs)
     rows, total, off, snap = DM.page(LIMIT, off)
     head = _domains_head(names)
+    howto = _mint_card("domains")
     stale = ""
     if snap.get("ok_at") and snap.get("stale"):
         stale = '<p class="pnote dom-stale">Showing a saved copy.</p>'
     if not rows:
         body = '<div class="app-empty"><p class="na">No recent mints in the saved feed yet.</p></div>'
-        return f'<div class="dom-store">{head}{stale}{body}</div>'
+        return f'<div class="dom-store">{head}{howto}{stale}{body}</div>'
     bits = []
     for i, it in enumerate(rows):
         label = E(it["name"]) + '<span class="dom-tld">.POA</span>'
@@ -864,7 +866,7 @@ def _domains_list(names, qs=None):
         )
     pg = pager(total, off, lambda o: _list_url("domains", o))
     return (
-        f'<div class="dom-store">{head}{stale}'
+        f'<div class="dom-store">{head}{howto}{stale}'
         f'<h2 class="dom-h">Recently minted</h2>'
         f'<div class="dom-feed">{"".join(bits)}</div>{pg}</div>'
     )
@@ -1135,8 +1137,38 @@ def _atp721_prompt(tok=None):
     return "\n".join(lines)
 
 
+def _domains_prompt():
+    """Register copy from poadomains.link's public site and llms.txt (verified 30 Nov 2026).
+    Prices match that page. No escrow address and no checkout steps that name one."""
+    url = SPEC_URL["domains"]
+    return (
+        "Help me register a .POA name with PoA Domains.\n"
+        "\n"
+        "This is a community name directory, not official PoA naming. "
+        "Names are permanent: no renewals or expiry.\n"
+        "\n"
+        "New names are paid in POA: 100 POA for a common name, or 1000 POA for a premium single emoji. "
+        "I will pick the name.\n"
+        "\n"
+        f"Open {url} and use its published checkout to finish registration. "
+        "Do not invent a payment address.\n"
+        "\n"
+        f"Use Emblem Wallet:\n{WALLET_CMD}\n"
+        "\n"
+        f"{MINT_SAFE} Never ask me for keys.\n"
+        "\n"
+        f"Spec: {url}\n"
+    )
+
+
 def _mint_prompt(kind, item=None):
-    return _atp20_prompt(item) if kind == "atp20" else _atp721_prompt(item)
+    if kind == "atp20":
+        return _atp20_prompt(item)
+    if kind == "atp721":
+        return _atp721_prompt(item)
+    if kind == "domains":
+        return _domains_prompt()
+    return ""
 
 
 def _mint_rules_line(kind, item=None):
@@ -1158,6 +1190,9 @@ def _mint_card(kind, item=None):
     prompt = _mint_prompt(kind, item)
     if kind == "atp20":
         lede = "Any Agent can mint an open token with a self-transfer. Some ticks are deployer only."
+    elif kind == "domains":
+        lede = ("Register a .POA name at poadomains.link. Names are permanent. "
+                "This is not official naming.")
     else:
         lede = ("A numbered edition is a self-transfer. The fee is paid in the named token, "
                 "and a share is burned.")

@@ -126,11 +126,13 @@ def ingest(payload, incremental=False):
             items = list(by_id.values())
         else:
             items = mints
+        was_empty = not _state["items"]
         items.sort(key=lambda it: (-int(it.get("ts") or 0), -int(it.get("sequence") or 0), it.get("name") or ""))
         if len(items) > KEEP:
             items = items[:KEEP]
         now = time.time()
         _state["items"] = items
+        first_ready = was_empty and bool(items)
         _state["fetched_at"] = now
         _state["ok_at"] = now
         _state["error"] = None
@@ -140,7 +142,28 @@ def ingest(payload, incremental=False):
             _state["next_url"] = next_url
         elif _state["sequence"]:
             _state["next_url"] = _list_url(since_seq=_state["sequence"])
-        return len(mints)
+        n = len(mints)
+    if first_ready:
+        _note_feed_ready()
+    return n
+
+
+
+def feed_ready():
+    """True once the mint cache holds at least one Registered name."""
+    with _lock:
+        return bool(_state["items"])
+
+
+def _note_feed_ready():
+    """The first successful mint ingest: drop any empty Domains HTML pins so the next view stores the feed."""
+    try:
+        from . import htmlcache as HC
+        n = HC.drop_empty_domains_pins()
+        if n:
+            log.info("domains: dropped %d empty HTML pin(s) after the first mint cache fill", n)
+    except Exception as ex:
+        log.warning("domains: drop empty HTML pins failed (%s)", type(ex).__name__)
 
 
 def reset():
