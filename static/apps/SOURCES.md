@@ -41,3 +41,5 @@ Found only on each app's public site, LabLeak posts, or public X. An official X 
 - POAPost: LabLeak post 2915 (title announces POAPost / AC1). No stable public website is listed on the card. No official X or other socials found on a public page.
 - Proof of Mass: site https://mass.arwyn.party/, arena https://mass.arwyn.party/arena.html, LabLeak posts 2995 and 3104. No official X on the app site. A personal announcement account is not shown as the app's X. No Telegram listed on the site or its agent skill.
 - PoA Domains: site https://poadomains.link, GitHub https://github.com/maximusmaximus/poa-domains (linked from the site footer). No official X on the site. A personal builder account is not shown as the app's X. No LabLeak post is attributed.
+
+The Domains tab reads the public activity feed at https://poadomains.link/v1/activity (Registered receipts only). One background poller, every 90 seconds, cache-first. The GitHub registry pages are HTML, not used as a feed.

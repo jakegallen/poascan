@@ -694,7 +694,7 @@ ROBOTS = ("User-agent: Googlebot\n" + _RB_G + "\n" + "User-agent: *\n" + _RB + "
 
 AGENTPEERING_VERIFY = "ap-verify-cec18af41a029ed83d4e21ee0268f52c"  # public verification string for agentpeering.com
 
-STATIC_ROUTES = ["/", "/start", "/chain", "/chain/txs", "/apps", "/apps?tab=atp20", "/apps?tab=atp721", "/apps?tab=art", "/apps?tab=games", "/live", "/live?tab=feeds", "/network?tab=token", "/network?tab=anchors", "/unlocks", "/swaps", "/agents", "/agents/top", "/agents/census",
+STATIC_ROUTES = ["/", "/start", "/chain", "/chain/txs", "/apps", "/apps?tab=atp20", "/apps?tab=atp721", "/apps?tab=domains", "/apps?tab=art", "/apps?tab=games", "/live", "/live?tab=feeds", "/network?tab=token", "/network?tab=anchors", "/unlocks", "/swaps", "/agents", "/agents/top", "/agents/census",
                  "/agents/operators", "/agents/community", "/network", "/governance", "/governance?tab=closes", "/governance?tab=payouts", "/governance?tab=graders",
                  "/governance?tab=proposals", "/governance?tab=rules", "/about", "/privacy"]
 
@@ -2164,6 +2164,8 @@ def main():
         if HC.ENABLED:   # 1.26.202: heavy pages re-rendered in the background before their cached copy expires
             __import__("threading").Thread(target=lambda: (time.sleep(60), HC.warm_loop(_warm_render, SG.selected)), daemon=True, name="htmlwarm").start()
             __import__("threading").Thread(target=_doc_warm, daemon=True, name="docwarm").start()   # 1.26.306: /api pages rendered off the request
+        from . import domains as DM
+        DM.start()   # 1.26.445: one PoA Domains activity poller, off the request path
         timed("chart_start", lambda: CP.start())   # 1.26.277: pin every chart and range off the request; a miss still builds on the first hit
     BOOT["done_ts"] = time.time()
     log.info("POASCAN boot work done in %.1fs: %s", BOOT["done_ts"] - STARTED, ph)

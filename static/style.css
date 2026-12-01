@@ -2380,3 +2380,19 @@ table.erows{width:100%;border-collapse:collapse}table.erows td{padding:0}
 }
 /* 1.26.436: bar charts with more than four date labels show every other one on a phone (ui.bars marks the odd ones .xo) */
 @media (max-width:640px){.ck .xl.xo{display:none}}
+
+.dom-store{min-width:0}
+.dom-h{margin:18px 18px 0;font:600 var(--t12)/var(--lh-tight) var(--ui);letter-spacing:var(--track-label);text-transform:uppercase;color:var(--lbl)}
+.dom-stale{margin:var(--s2) 18px 0}
+.dom-feed{display:flex;flex-direction:column;gap:var(--s2);margin:var(--s3) 18px 18px;min-width:0}
+.dom-row{display:flex;align-items:baseline;justify-content:space-between;gap:var(--s3) 18px;flex-wrap:wrap;margin:0;padding:var(--s3) var(--s4);border:1px solid var(--line);border-radius:var(--r);background:var(--panel-bg);box-shadow:var(--panel-sh);min-width:0}
+.dom-name{font:600 var(--t16)/var(--lh-tight) var(--ui);color:var(--hi);text-decoration:none;letter-spacing:-.01em}
+.dom-name:hover{color:var(--gold-hi)}
+.dom-tld{font-weight:500;color:var(--mute);letter-spacing:.04em}
+.dom-meta{display:flex;align-items:center;gap:var(--s3);min-width:0;margin-left:auto}
+.dom-meta .t{color:var(--mute);white-space:nowrap}
+@media (max-width:420px){
+  .dom-feed,.dom-h,.dom-stale{margin-left:var(--s3);margin-right:var(--s3)}
+  .dom-row{padding:var(--s3)}
+  .dom-meta{width:100%;margin-left:0;justify-content:space-between}
+}

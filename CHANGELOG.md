@@ -11,6 +11,11 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [1.26.445] - 2026-11-30
+
+### Added
+- Apps Domains tab (`/apps?tab=domains`): a recently minted feed of .POA labels from the public poadomains.link activity feed, cached every 90 seconds. Listed as a community name directory, not official naming. The PoA Domains card moves here from Games. 20 rows then Next. `/api/v1/apps/domains`.
+
 ## [1.26.444] - 2026-11-30
 
 ### Added

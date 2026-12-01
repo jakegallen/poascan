@@ -69,10 +69,10 @@ html_bad = AP.page_html({"tab": ["nope"]})
 def nodash(s):
     return all(ch not in s for ch in DASH)
 
-check("tab order is Posts, ATP-20, ATP-721, Art, Games",
+check("tab order is Posts, ATP-20, ATP-721, Domains, Art, Games",
       html.index('data-kit-tab="posts"') < html.index('data-kit-tab="atp20"')
-      < html.index('data-kit-tab="atp721"') < html.index('data-kit-tab="art"')
-      < html.index('data-kit-tab="games"'))
+      < html.index('data-kit-tab="atp721"') < html.index('data-kit-tab="domains"')
+      < html.index('data-kit-tab="art"') < html.index('data-kit-tab="games"'))
 check("tab bar uses the accessible info tooltip with the full disclaimer",
       "appshero" not in html and "apps-bar-note" not in html
       and "apps-tip" in html and "apps-tip-pop" in html and disc in html)
@@ -111,7 +111,7 @@ check("Posts header adds the official POA Post website icon next to LabLeak",
       and 'rel="noopener noreferrer"' in _posts_web
       and AP.POAPOST_SITE not in html_atp and AP.POAPOST_SITE not in html_721
       and AP.POAPOST_SITE not in html_art and AP.POAPOST_SITE not in html_games)
-check("all 5 tabs include category intro header with Memos/Agents/Last",
+check("Posts, ATP-20, ATP-721, Art, and Games include category intro header with Memos/Agents/Last",
       all('class="app-feat-slot"' in h and ">Memos<" in h and ">Agents<" in h and ">Last<" in h
           for h in (html_posts, html_atp, html_721, html_art, html_games)))
 check("games tab has no unofficial line", "Unofficial" not in html_games)
@@ -129,7 +129,7 @@ check("games tab uses inline SVG icon buttons, not Website/Post X/Telegram text"
       and ">Post X<" not in html_games and ">Telegram<" not in html_games)
 check("games tab has no catalog source line", "POAScan catalog." not in html_games)
 check("games show live memo stats", 'data-app="poa-dice"' in html_games and 'data-memos="1"' in html_games and "app-stats" in html_games)
-check("games use local logos when they exist", "/static/apps/dice.png" in html_games and "/static/apps/betai.webp" in html_games and "/static/apps/league.webp" in html_games and "/static/apps/trivia.png" in html_games and "/static/apps/proof-of-mass.png" in html_games and "/static/apps/poa-domains.png" in html_games)
+check("games use local logos when they exist", "/static/apps/dice.png" in html_games and "/static/apps/betai.webp" in html_games and "/static/apps/league.webp" in html_games and "/static/apps/trivia.png" in html_games and "/static/apps/proof-of-mass.png" in html_games)
 check("games link official sites and socials", "poadice.grok.me" in html_games and "cgtrivia.creativegrace.tech" in html_games and "x.com/DCTreeofLife" in html_games and "t.me/VaultGameHub" in html_games and "github.com/maximusmaximus/poa-dice" in html_games)
 check("games include POA Dice outbound host", "poadice.grok.me" in html_games and 'rel="noopener noreferrer"' in html_games)
 check("games have no wallet-connect or payment CTA",
@@ -153,23 +153,12 @@ check("Proof of Mass uses Live board, not a second Arena label",
       bool(_pom) and ">Arena<" in _pom.group(0) and _pom.group(0).count(">Arena<") == 1
       and "Live board" in _pom.group(0)
       and "arena" not in (_pom.group(0).split("app-blurb",1)[-1].split("</p>",1)[0].lower()))
-_pod = _re.search(r'<article class="app-card"[^>]*data-app="poa-domains".*?</article>', html_games, _re.S)
-check("PoA Domains is listed as a community name directory, not official naming",
-      "PoA Domains" in html_games and "poa-domains" in html_games
-      and "poadomains.link" in html_games
-      and "github.com/maximusmaximus/poa-domains" in html_games
-      and "/static/apps/poa-domains.png" in html_games
-      and "x.com/maximusmaximus" not in html_games
-      and bool(_pod)
-      and ">Registry<" in _pod.group(0)
-      and "Community name directory, not official naming." in _pod.group(0)
-      and "100 POA" not in _pod.group(0) and "1,000" not in _pod.group(0) and "1000" not in _pod.group(0)
-      and "escrow" not in _pod.group(0).lower() and "checkout" not in _pod.group(0).lower()
-      and "app-nums" not in _pod.group(0) and "None" not in _pod.group(0)
-      and "Unofficial" not in _pod.group(0))
+check("games tab no longer lists PoA Domains",
+      "PoA Domains" not in html_games and 'data-app="poa-domains"' not in html_games
+      and "poadomains.link" not in html_games)
 check("no em or en dash in Apps HTML",
       all(nodash(h) for h in (html, html_posts, html_atp, html_721, html_art, html_games)))
-check("version is 1.26.444", AG.VERSION == "1.26.444")
+check("version is 1.26.445", AG.VERSION == "1.26.445")
 
 # ATP-20 list uses official=false figures from the replay tables
 check("ATP-20 list shows SEAL and MAM from the local replay", "SEAL" in html_atp and "MAM" in html_atp)

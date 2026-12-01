@@ -18,6 +18,7 @@ check("no sitemap route is a 301 or leaves the site", not [p for p in SV.STATIC_
 check("no sitemap route is robots-blocked", not [p for p in SV.STATIC_ROUTES if SV.sitemap_blocked(p)])
 check("Apps tabs are self-canonical; the default tab and an unknown tab are the bare path",
       canon("/apps?tab=atp20") == "https://poascan.io/apps?tab=atp20" and canon("/apps?tab=games") == "https://poascan.io/apps?tab=games"
+      and canon("/apps?tab=domains") == "https://poascan.io/apps?tab=domains"
       and canon("/apps?tab=posts") == "https://poascan.io/apps" and canon("/apps?tab=zzz") == "https://poascan.io/apps" and canon("/apps?tab=art&offset=20") == "https://poascan.io/apps?tab=art")
 check("Live tabs are self-canonical; REST is the bare path", canon("/live?tab=feeds") == "https://poascan.io/live?tab=feeds" and canon("/live?tab=rest") == "https://poascan.io/live"
       and canon("/live?sel=/api/v1/txs") == "https://poascan.io/live")
