@@ -1,6 +1,6 @@
 """Swap jobs for the host scheduler: the open-offer book (/api/swaps, 60 s), swap tx details (once each) and the
 SOL/ETH USD reference (CoinGecko, 15 min). Upstream reads go through the host's rate-limited client."""
-import json, time, logging, urllib.request
+import json, re, time, logging, urllib.request
 from . import host as H, config as C
 
 log = logging.getLogger("poascan.swap")
@@ -59,10 +59,74 @@ _miss = {}   # offer_id -> consecutive book reads without it (memory only)
 _all = [False]   # first run after start: every settled offer is resolved once under these rules
 
 def _book_status(exp, now, state=None):
-    """1.26.429: an upstream state=expired listing is expired, even if expires_ts is still in the future. A missing
-    or other state (open, held) still follows expires_ts, so a listed open offer past expiry is expired."""
+    """1.26.429: an upstream state=expired listing is expired, even if expires_ts is still in the future. 1.26.448: a
+    held listing is 'held' (a fill is waiting on the external payment; the maker's escrow is locked), never open or
+    expired. A missing or open state follows expires_ts, so a listed open offer past expiry is expired."""
     if state == "expired": return "expired"
+    if state == "held": return "held"
     return "expired" if exp is not None and _f(exp) is not None and _f(exp) <= now else "open"
+
+# ---- node state per offer (1.26.448) ----
+# GET /api/swaps/<offer_id> is the authority for held (pending: the external payment has not been confirmed, escrow
+# locked) and filled (released). The public book omits both, so known in-flight offers (a swap-fill tx, a filled or held
+# row) are read here, cache-first: NODE_PER_RUN a run, each at most every NODE_RECHECK_S, none after the node says
+# filled. A failed read (503 while tx lookup is degraded) keeps the last good node_state; readers tag it stale.
+NODE_EP = "/api/swaps/:id"
+NODE_STATES = ("open", "held", "filled", "expired", "cancelled", "refunded")
+NODE_PER_RUN, NODE_RECHECK_S = 3, 600
+NODE_STALE_S = 1800
+LANDED_KEYS = ("payment_landed",)
+ATTS_KEYS = ("attestation_count", "attestations_count", "payment_attestations")
+
+def _node_doc(d):
+    """(state, payment_landed, atts) from a per-offer body. Only fields the node publishes; nothing is inferred."""
+    if not isinstance(d, dict): return None, None, None
+    o = d.get("offer") if isinstance(d.get("offer"), dict) else d
+    st = o.get("state") if isinstance(o.get("state"), str) else d.get("state")
+    st = st.strip().lower() if isinstance(st, str) else None
+    if st not in NODE_STATES: st = None
+    landed = next((o[k] for k in LANDED_KEYS if isinstance(o.get(k), bool)), None)
+    atts = next((int(o[k]) for k in ATTS_KEYS if isinstance(o.get(k), int) and not isinstance(o.get(k), bool)), None)
+    return st, landed, atts
+
+def apply_node(offer, d, now):
+    """Store one good per-offer read. Returns the node state or None when the body has none."""
+    st, landed, atts = _node_doc(d)
+    if not st:
+        H.write("UPDATE swaps SET node_checked=?, node_err=? WHERE offer_id=?", (now, "no state", offer)); return None
+    H.write("UPDATE swaps SET node_state=?, node_state_ts=?, node_checked=?, node_err=NULL, payment_landed=?, node_atts=?, updated=? WHERE offer_id=?",
+            (st, now, now, None if landed is None else (1 if landed else 0), atts, now, offer))
+    return st
+
+def node_candidates(now, limit=NODE_PER_RUN):
+    """Offers to read: a fill was submitted, or POAScan has them filled or held, the node has not said filled yet, and
+    the last attempt is older than NODE_RECHECK_S. Oldest attempt first."""
+    return [r["offer_id"] for r in H.q(
+        "SELECT offer_id FROM swaps WHERE COALESCE(node_state,'') <> 'filled' AND (status IN ('filled','held') OR node_state='held' "
+        "OR offer_id IN (SELECT offer_id FROM swap_events WHERE kind='swap-fill' AND dropped=0)) "
+        "AND (node_checked IS NULL OR node_checked <= ?) ORDER BY COALESCE(node_checked, 0), offer_id LIMIT ?", (now - NODE_RECHECK_S, int(limit)))]
+
+def job_node_states(now=None):
+    now = int(now or time.time())
+    try:
+        r = H.q1("SELECT next_at FROM fetch_log WHERE endpoint=?", (NODE_EP,))
+        if r and (r.get("next_at") or 0) > now: return 0   # the host's backoff for this endpoint (503 warming, 429)
+    except Exception:
+        pass
+    n = 0
+    for oid in node_candidates(now):
+        if not re.fullmatch(r"[0-9a-f]{64}", oid or ""): 
+            H.write("UPDATE swaps SET node_checked=?, node_err=? WHERE offer_id=?", (now, "bad id", oid)); continue
+        try:
+            d = H.fetch("/api/swaps/" + oid, timeout=10, endpoint=NODE_EP, soft=True)
+        except H.Missing:
+            H.write("UPDATE swaps SET node_checked=?, node_err=? WHERE offer_id=?", (now, "not found", oid)); continue
+        except Exception as e:   # Busy, Shed, Notice: keep the last good state, stop this run (no hammering)
+            H.write("UPDATE swaps SET node_checked=?, node_err=? WHERE offer_id=?", (now, type(e).__name__, oid))
+            break
+        apply_node(oid, d, now); n += 1
+        time.sleep(0.5)
+    return n
 
 def job_swaps():
     now = int(time.time())
@@ -75,6 +139,8 @@ def job_swaps():
         log.warning("/api/swaps: %s", e)
     ingest_events(now)
     backfill_offer_fields(now)
+    try: job_node_states(now)
+    except Exception as e: log.warning("node states: %s", type(e).__name__)
     for r in H.q("SELECT s.offer_id, s.fill_txid, e.json AS body FROM swaps s JOIN swap_events e ON e.txid=s.fill_txid WHERE s.status='filled' AND (s.ext_ref IS NULL OR s.ext_ref='')"):
         ref = _ref_from_stored(r["fill_txid"], r["body"])   # local swap_events and tx_detail only, no upstream call
         if ref: H.write("UPDATE swaps SET ext_ref=? WHERE offer_id=?", (ref, r["offer_id"]))
@@ -102,6 +168,10 @@ def apply_book(d, now):
           ELSE excluded.status END, last_open_seen=excluded.last_open_seen, updated=excluded.updated, fee_bp=excluded.fee_bp, expires_ts=excluded.expires_ts""",
                 (o["offer_id"], o.get("maker"), _f(o.get("poa_locked")), w.get("chain"), w.get("asset"), _f(w.get("amount")), w.get("to"),
                  o.get("expires_ts"), _book_status(o.get("expires_ts"), now, o.get("state")), fee.get("fee_bp"), now, now))
+    for o in d:   # 1.26.448: a book row that names held or filled is node state too (the book usually omits both)
+        if isinstance(o, dict) and o.get("offer_id") and o.get("state") in ("held", "filled"):
+            H.write("UPDATE swaps SET node_state=?, node_state_ts=?, updated=? WHERE offer_id=? AND COALESCE(node_state,'') <> 'filled'",
+                    (o["state"], now, now, o["offer_id"]))
     listed = {o["offer_id"] for o in d if isinstance(o, dict) and o.get("offer_id")}
     for k in list(_miss):
         if k in listed: _miss.pop(k, None)

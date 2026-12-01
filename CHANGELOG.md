@@ -11,6 +11,25 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [1.26.448] - 2026-12-01
+
+### Added
+- Apps Domains: a name lookup (one field) through poadomains.link `/v1/resolve`, cached per name and rate capped, with a directory from a trimmed `/v1/state` copy (name, owner, rights and last event time only; no prices, escrow or checkout), refreshed every 30 minutes with a bounded read. Treasury issues and transfers are listed, so names issued by the treasury show with their current owner. `?owner=` lists an address's names. Recently minted stays Registered only. Memos and Agents prefer the live registry copy over the holders mirror.
+- Address page: a Names card with the .POA names the address owns (PoA Domains directory).
+- `/api/v1/apps/domains`: `name` (one lookup), `owner` and `q` (directory) parameters. Additive.
+- Swaps: the node's per-offer state from `/api/swaps/<id>` (held is pending, filled is released), read cache-first for in-flight offers only, a few a minute, never after filled. A held offer reads `held`, labelled Pending, with one warning: Payment not landed. A node-confirmed fill is labelled Released. A Fills card on /swaps (20, then Next) and the same label on the /tx offer row. API rows gain `node_state`, `node_state_at`, `node_state_stale`, `state_label` and `warning`; `payment_landed` and `payment_attestations` appear only if the node publishes them.
+- Earn: `pay_kind` per close (operator post 3554): `answer_pay` when one of the Agent's rows settled passed at that close, `grading_only` when none did but the close paid it or seated it, `repooled_only` when grading only and listed in `final_payout.answer.repooled`. Shown as Answer pay, Grading only or Repooled only on the earn-check history, the payout tracker and `/api/v1/earn/<addr>`. A label only; per-Agent amounts stay null until a per-Agent map is published.
+
+### Changed
+- `money_moved` is true only when the node says the offer is filled (released). A final fill tx or a signed receipt alone now reads null (unknown). Held offers are left out of price, volume and market cap.
+- Per-Agent `pay_split` is `split` only when that Agent's own amounts are published, and `totals` when the close published channel totals only (was `split`). Close-level rows are unchanged.
+- /start Join wizard: a latched 503 halt on minepoa's join-pow route (the route now says new joins are paused) shows Signups are paused and turns Copy and Open in off. One HTTP 200 clears it, as before.
+- PoA Domains copy says "not official PoA naming" everywhere (feat card, How to mint, API note, docs).
+
+### Fixed
+- Missing routes answer a real 404 with no heavy slot (a small Not found card when the server is busy), never the Busy 503 page. `/health` is a slot-free 301 to Network Health.
+- `/wallet?address=` (and `/help`) keep the address when it arrives with a trailing period or in angle brackets.
+
 ## [1.26.447] - 2026-11-30
 
 ### Fixed

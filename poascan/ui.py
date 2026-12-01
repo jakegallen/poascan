@@ -282,7 +282,7 @@ DESCS = {
     "/find": "Find a Proof of Agent agent by poa1 address or name and follow its rewards, streak and unlocks.",
 }
 TAB_DESCS = {   # tabbed pages whose tabs are their own canonical URLs (canonical()): a description per tab
-    ("/apps", "domains"): "Community name directory on Proof of Agent, not official naming: recently minted .POA labels.",
+    ("/apps", "domains"): "Community name directory on Proof of Agent, not official PoA naming: .POA name lookup and recently minted labels.",
     ("/network", "anchors"): "Proof of Agent anchor timeline: every checkpoint anchored on Base and Solana, the gap between them and a cross check of each state root.",
     ("/network", "token"): "POA token on Proof of Agent: supply, circulating vs locked, vesting and unlocks.",
     ("/network", "health"): "Proof of Agent and POAScan health: feed state, route halts, upstream latency and uptime.",

@@ -214,7 +214,7 @@ def pairs():
 def price_history():
     """One row per filled swap: POA price per 1M POA in the paying asset."""
     out = []
-    for r in H.q("SELECT offer_id, fill_txid, fill_ts, chain, asset, poa, want FROM swaps WHERE status='filled' AND fill_ts IS NOT NULL ORDER BY fill_ts"):
+    for r in H.q("SELECT offer_id, fill_txid, fill_ts, chain, asset, poa, want FROM swaps WHERE status='filled' AND fill_ts IS NOT NULL AND COALESCE(node_state,'') <> 'held' ORDER BY fill_ts"):
         pm = (r["want"] / r["poa"] * 1e6) if r["poa"] and r["want"] else None
         out.append(dict(ts=r["fill_ts"], asset=(r["asset"] or "").upper() or None, chain=r["chain"], poa=r["poa"], paid=r["want"], price_per_1m_poa=pm, offer_id=r["offer_id"], fill_txid=r["fill_txid"]))
     return out

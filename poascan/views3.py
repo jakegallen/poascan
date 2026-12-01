@@ -141,6 +141,9 @@ def reward_tracker(a, p):
                 pd = f'{pd} <span class="dim small">{" · ".join(bits)}</span>'
             elif ch["state"] == "pending" and r:
                 pd = f'{pd} <span class="dim small">split pending</span>'
+            lab = _PCH.PAY_KIND_LABEL.get(ch.get("pay_kind") or "")
+            if lab and r:   # 1.26.448: operator 3554 label, Answer pay, Grading only or Repooled only
+                pd = f'{pd} <span class="tag pk pk-{ch["pay_kind"]}">{lab}</span>'
         if r:
             f = 1.0 if (_SG.carry_unlocked() is True and k < off) else min(1.0, max(0, n - k) / vest); done_t = _close_ts(k + vest - 1 - off)
             vs = (f'<span class="vbar"><i style="width:{f*100:.1f}%"></i></span><span class="num">{f*100:.0f}%</span>'

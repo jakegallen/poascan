@@ -14,6 +14,13 @@ def init(conn):
     conn.executescript(SCHEMA)
     if "fill_usd" not in {r[1] for r in conn.execute("PRAGMA table_info(swaps)")}:
         conn.execute("ALTER TABLE swaps ADD COLUMN fill_usd REAL")  # USD per unit of the paid asset, recorded when the fill is indexed
+    scols = {r[1] for r in conn.execute("PRAGMA table_info(swaps)")}
+    # 1.26.448: the node's own per-offer state (GET /api/swaps/<id>): held is pending (payment not landed), filled is
+    # released. node_state_ts is the last good read; node_checked the last attempt. payment_landed and node_atts stay
+    # NULL unless the node publishes them.
+    for c in ("node_state TEXT", "node_state_ts INTEGER", "node_checked INTEGER", "node_err TEXT", "payment_landed INTEGER", "node_atts INTEGER"):
+        if c.split()[0] not in scols:
+            conn.execute("ALTER TABLE swaps ADD COLUMN " + c)
     cols = {r[1] for r in conn.execute("PRAGMA table_info(swap_events)")}
     if "final" not in cols:   # 1.26.3 (SC-005): ledger finality per swap tx; rows from before are re-read once (checked NULL)
         for c in ("final INTEGER", "checked INTEGER", "dropped INTEGER NOT NULL DEFAULT 0", "first_seen INTEGER"):
@@ -23,8 +30,17 @@ def init(conn):
         conn.execute("UPDATE swap_events SET first_seen=COALESCE(first_seen, ts, 0)")
 
 def effective(r, now=None):
-    """Read-time status (SC-006): an open or delisted offer past its expires_ts reads as expired, even between book reads."""
+    """Read-time status (SC-006): an open or delisted offer past its expires_ts reads as expired, even between book reads.
+    1.26.448: the node's held state wins over the ledger and book (a held offer is never open, expired or filled here):
+    it reads 'held' until the node says filled (released). A final cancel still reads cancelled."""
     now = time.time() if now is None else now
+    ns, st = r.get("node_state"), r.get("status")
+    if st != "cancelled":
+        if ns == "held":
+            return dict(r, status="held")
+        if st == "held":   # stored held from the book; the node has since moved it
+            if ns == "filled": return dict(r, status="filled")
+            if ns in ("open", "expired"): r = dict(r, status=ns)
     if r.get("status") in ("open", "delisted") and r.get("expires_ts") is not None and r["expires_ts"] <= now:
         r = dict(r, status="expired")
     return r

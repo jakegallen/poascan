@@ -87,13 +87,13 @@ def _build_id():
 # to (). /wallet reads only ?address (walletview.page). Dynamic id routes (/tx/<h>, /address/<a>, /epoch/<n>) stay off the
 # map by design: they key on the path, not the query, and take the scrape path.
 CANON_QS = {"/": (), "/index.html": (), "/start": ("tab", "address"), "/join": (), "/onboarding": (), "/about": (), "/privacy": (),
-            "/unlocks": (), "/upgrade": (), "/swaps": (), "/agents": (), "/agents/operators": (),
+            "/unlocks": (), "/upgrade": (), "/swaps": ("offset",), "/agents": (), "/agents/operators": (),
             "/chain": ("tab", "state", "sort", "dir"), "/chain/txs": ("page", "type", "sort", "dir"),
             "/network": ("tab", "range", "metric", "ov", "type", "view"),
             "/agents/top": ("tab", "sort", "dir"), "/agents/census": ("tab",), "/agents/community": ("tab",),
             "/governance": ("tab", "sort", "dir", "filter", "level", "page", "range", "close", "state", "kind", "need",
                             "carry", "csort", "cdir", "asort", "adir", "apage", "offset", "sub"),
-            "/apps": ("tab", "tick", "col", "offset", "sort", "dir")}
+            "/apps": ("tab", "tick", "col", "offset", "sort", "dir", "name", "owner")}
 # 1.26.280: valid tab values per path, registered from the owning modules (server.py) so there is no import cycle and no
 # drift. An unknown tab renders the default page (the views coerce it), so it is dropped from the key too: ?tab=random1,
 # ?tab=random2 ... all collapse onto the default copy instead of each forcing its own render.

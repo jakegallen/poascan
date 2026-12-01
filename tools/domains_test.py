@@ -105,7 +105,7 @@ check("holders URL is allowlisted, activity is not treated as holders",
 
 pj = DM.public_json()
 check("public JSON is unofficial, named as a community directory, and has no prices",
-      pj["official"] is False and pj["official_note"] == "Community name directory, not official naming."
+      pj["official"] is False and pj["official_note"] == "Community name directory, not official PoA naming."
       and pj["source"] == "poadomains.link" and pj["total"] == 25 and len(pj["items"]) == 20
       and pj["items"][0]["name"] == "195" and pj["items"][0]["owner"] == OWNER
       and "amount" not in json.dumps(pj) and "POA" not in json.dumps(pj)
@@ -156,7 +156,7 @@ finally:
     A.forum_names = orig_names
 
 check("Domains tab lists the app as a community name directory",
-      "PoA Domains" in html and "Community name directory, not official naming." in html
+      "PoA Domains" in html and "Community name directory, not official PoA naming." in html
       and 'data-app="poa-domains"' in html and "/static/apps/poa-domains.png" in html)
 check("Domains header has the same Memos, Agents, and Last row as other Apps catalogs",
       ">Memos<" in html and ">Agents<" in html and ">Last<" in html
@@ -195,7 +195,7 @@ _m = _re_howto.search(r'<details class="mint-card" id="apps-mint"[^>]*>.*?</deta
 howto = _m.group(0) if _m else ""
 check("Domains tab has a How to mint card like the other app catalogs",
       'class="mint-card"' in html and 'id="apps-mint"' in html and ">How to mint<" in html
-      and "Register a .POA name at poadomains.link. Names are permanent. This is not official naming." in html)
+      and "Register a .POA name at poadomains.link. Names are permanent. This is not official PoA naming." in html)
 check("How to mint uses poadomains.link public copy, Emblem Wallet, and the payment rule",
       "community name directory, not official PoA naming" in howto
       and "Names are permanent: no renewals or expiry." in howto
@@ -294,7 +294,7 @@ check("a filled Domains page is pinned and is not the empty body",
       HC.last(k) == filled and "195" in filled and "No recent mints" not in filled
       and ">Next<" in filled)
 # Restore the long list? not needed.
-check("version is 1.26.447", AG.VERSION == "1.26.447")
+check("version is 1.26.448", AG.VERSION == "1.26.448")
 
 print()
 if fails:

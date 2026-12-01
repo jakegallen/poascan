@@ -35,8 +35,11 @@ check("join_halt gives since and as_of", h and h["since_ts"] == now - 60 and h["
 _jpr = M.join_pow_route()
 check("join_pow_route: halted true with since and as_of; note names MCP joins as unaffected",
       _jpr["halted"] is True and _jpr["since"] and _jpr["as_of"] and "poa_register" in _jpr["note"] and "GET /api/join-pow" in _jpr["note"])
-check("the HTTP-route halt does not show the /start Joins paused banner (MCP joins open)",
-      M.join_open() is True and S.join_halt_html() == "" and "data-joinhalt" not in SV2.page(lambda title, body, *a, **k: body))
+# 1.26.448 (Dec 1 onboarding audit, Jake approved): the route now answers "New joins are temporarily paused", so a latched
+# HTTP-route halt pauses the /start Join wizard (Signups are paused, Copy and Open in off). API join_state is unchanged.
+_sv = SV2.page(lambda title, body, *a, **k: body)
+check("the HTTP-route halt shows the /start Joins paused banner and pauses the wizard (1.26.448)",
+      M.join_open() is True and "data-joinhalt" in S.join_halt_html() and 'data-paused="1"' in _sv and '"paused":true' in _sv)
 st = M.state()
 check("API join_state not halted from the HTTP-route 503; join_pow_route carries the route; join_open stays a bool",
       st["join_state"] in ("open", "paused") and st["join_state"] != "halted" and st["join_pow_route"]["halted"] is True and isinstance(st["join_open"], bool) and M.join_state() in ("open", "paused"))

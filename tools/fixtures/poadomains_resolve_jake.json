@@ -1,0 +1,65 @@
+{
+ "mode": "registry-committed",
+ "asOf": 1796120062,
+ "sequence": 3128,
+ "stateHash": "27d0037444cf605c20ff2c5278f8046c302670eee6e72c56920481c97e84ac6b",
+ "name": "jake",
+ "deed": {
+  "id": "f2cc13af442fa82ab15ebc5d19248e3cd25cf6e894fee47cafe648d6ea3ff6ce",
+  "name": "jake",
+  "generation": 1,
+  "owner": "poa169z9r55C33n8bhwUXJwTnMutdATCV8sVR7Lm2SMXXZBC",
+  "ownerVersion": 2,
+  "version": 2,
+  "parentId": null,
+  "rights": {
+   "kind": "permanent"
+  },
+  "rightsHash": "c30bc16d87793aa345a6432362f4f06385fb3f02cb6b481ef1163e8dcf939b98",
+  "expiry": null,
+  "renewals": 0,
+  "retired": false,
+  "metadata": [
+   {
+    "cid": "bafkreiarixgmco3xgsypkbsblng6locznmhraauxlao46p4aksfbjn4k4a",
+    "document": {
+     "description": "PoA Domains metadata for jake",
+     "name": "jake",
+     "rightsHash": "c30bc16d87793aa345a6432362f4f06385fb3f02cb6b481ef1163e8dcf939b98",
+     "schema": "poa-domains.metadata.v1"
+    }
+   }
+  ],
+  "records": [],
+  "recordsVersion": 0,
+  "lock": null,
+  "encumbranceVersion": 0,
+  "profileResetAt": 1
+ },
+ "ownership": "permanent",
+ "ownershipConflict": null,
+ "pricing": {
+  "currency": "POA",
+  "decimals": 6,
+  "payWith": "POA checkout",
+  "newNames": {
+   "standard": "100.000000",
+   "premium": "1000.000000"
+  },
+  "checkout": "/v1/escrow/capabilities",
+  "market": "/v1/escrow/market",
+  "account": "/v1/escrow/account",
+  "command": "/v1/escrow/command",
+  "closedRegistryActions": [
+   "announceAuction",
+   "bid",
+   "finalize",
+   "withdrawRefund",
+   "createChildOffer",
+   "fillChildOffer",
+   "sellFixed",
+   "buyFixed"
+  ],
+  "notice": "\ud83e\ude99 Prices, bids, purchases, resales and refunds are in POA through POA checkout. New names: 100 POA (common) or 1000 POA (premium). Read /v1/escrow/capabilities for live status before paying."
+ }
+}
