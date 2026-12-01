@@ -2,7 +2,7 @@
 /v1 prefix (the host maps /api/v1/... onto /api/...). The explorer side reads swaps only through these same routes
 (poascan/swapclient.py): /api/v1/price, /api/v1/swaps, /api/v1/swaps/status, /api/v1/swaps/price-history, /api/v1/swaps/<offer_id>."""
 import contextlib, hashlib, json, os, re, threading, time
-from . import config as C, market as M, store as S, host as H, state as ST
+from . import config as C, market as M, store as S, host as H, state as ST, indexer as IX
 
 OFFER = re.compile(r"^/api/swaps/([A-Za-z0-9_-]{1,128})$")   # after /status and /price-history
 
@@ -45,7 +45,7 @@ def enrich(rows):
                 if mk[1] is not None: r["fill_final"] = bool(mk[1])
         r.update(settle(r, r["offer_id"] in rs, r["offer_id"] in fs))
         r.update(node_fields(r))
-        for k in ("node_state_ts", "node_checked", "node_err", "node_atts", "node_phase", "qualified_atts"): r.pop(k, None)
+        for k in ("node_state_ts", "node_checked", "node_err", "node_atts", "node_phase", "qualified_atts", "fill_atts"): r.pop(k, None)
         if "payment_landed" in r and r["payment_landed"] is None: r.pop("payment_landed")
         _expiry_fields(r)
     return rows
@@ -60,18 +60,27 @@ def node_fields(r, now=None):
     node_state (held, filled, ... or null when never read), node_state_at (last good read), node_state_stale (no good read
     in NODE_STALE_S, or the last attempt failed after it), state_label (Pending for held, Released for node filled,
     Filled for a ledger fill the node has not confirmed), warning ('Payment not landed', held only).
-    payment_landed, payment_attestations, phase and qualified_attestations appear only when the node publishes them;
-    they are never inferred. phase is awaiting-landing or landed-awaiting-quorum only."""
+    payment_landed, payment_attestations and fill_attestations appear only when the node publishes them;
+    they are never inferred. A missing payment_landed is omitted, never sent as false. The older phase
+    (awaiting-landing or landed-awaiting-quorum only) and qualified_attestations names are included when
+    a body still carries them. The Payment not landed warning is held only, and is left off when
+    payment_landed is true."""
     now = now or time.time(); ns = r.get("node_state"); st = r.get("status")
     good = r.get("node_state_ts"); chk = r.get("node_checked")
     stale = bool(ns) and (not good or now - good > NODE_STALE_S or bool(chk and r.get("node_err") and chk > good))
     if st == "held": label = "Pending"
     elif st == "filled": label = "Released" if ns == "filled" else "Filled"
     else: label = STATE_LABEL.get(st, (st or "").capitalize() or None)
+    landed = None if r.get("payment_landed") is None else bool(r["payment_landed"])
+    warn = None
+    if st == "held" and landed is not True:
+        warn = PENDING_WARNING
     out = dict(node_state=ns or None, node_state_at=_iso(good) if good else None, node_state_stale=stale, state_label=label,
-               warning=PENDING_WARNING if st == "held" else None)
-    if r.get("payment_landed") is not None: out["payment_landed"] = bool(r["payment_landed"])
+               warning=warn)
+    if landed is not None: out["payment_landed"] = landed
     if r.get("node_atts") is not None: out["payment_attestations"] = int(r["node_atts"])
+    fatts = IX._fill_load(r.get("fill_atts"))
+    if fatts is not None: out["fill_attestations"] = fatts
     ph = r.get("node_phase")
     if ph in PHASE_LABEL: out["phase"] = ph
     if r.get("qualified_atts") is not None: out["qualified_attestations"] = int(r["qualified_atts"])

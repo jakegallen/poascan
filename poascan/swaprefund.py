@@ -67,18 +67,26 @@ def fee_text(p=None):
 
 def state_html(o):
     """1.26.448: one state cell for a swap offer row (from /api/v1/swaps fields, nothing inferred). Pending (node held)
-    carries the one warning, Payment not landed. Released only when the node says filled. A node read older than its
-    stale window gets a Stale tag. On Pending, a published phase shows as Awaiting landing or Awaiting quorum, and a
-    published qualified_attestations count shows, only when present."""
+    carries the one warning, Payment not landed, unless payment_landed is true (then Landed). Released only when the
+    node says filled. A node read older than its stale window gets a Stale tag. On Pending, a published payment
+    attestations count shows when present (the older qualified_attestations or a fill_attestations integer is used
+    if the new count is missing). An older phase, if still published, shows as Awaiting landing or Awaiting quorum."""
     lab = o.get("state_label") or (o.get("status") or "").capitalize() or "···"
     out = f'<span class="swst swst-{E(o.get("status") or "")}">{E(lab)}</span>'
     if o.get("warning"):
         out += f' <span class="tag warn">{E(o["warning"])}</span>'
     if (o.get("status") == "held" or o.get("state_label") == "Pending"):
+        if o.get("payment_landed") is True:
+            out += ' <span class="tag">Landed</span>'
         pl = PHASE_LABEL.get(o.get("phase")) if isinstance(o.get("phase"), str) else None
         if pl:
             out += f' <span class="tag">{E(pl)}</span>'
-        qa = o.get("qualified_attestations")
+        qa = o.get("payment_attestations")
+        if not (isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0):
+            qa = o.get("qualified_attestations")
+        if not (isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0):
+            fa = o.get("fill_attestations")
+            qa = fa if isinstance(fa, int) and not isinstance(fa, bool) and fa >= 0 else None
         if isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0:
             out += f' <span class="tag">{E("1 attestation" if qa == 1 else str(qa) + " attestations")}</span>'
     if o.get("node_state_stale"):

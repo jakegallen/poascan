@@ -114,8 +114,8 @@ def offer(oid, **k):
 H1, F1, R1 = "1" * 64, "2" * 64, "3" * 64
 check("_book_status: held is its own state", IX._book_status(NOW + 60, NOW, "held") == "held" and IX._book_status(NOW - 60, NOW, "held") == "held")
 check("node body parsing: state only, payment fields only when published",
-      IX._node_doc({"state": "held"}) == ("held", None, None, None, None)
-      and IX._node_doc({"offer": {"state": "filled", "payment_landed": True, "attestation_count": 3}}) == ("filled", True, 3, None, None)
+      IX._node_doc({"state": "held"}) == ("held", None, None, None, None, None)
+      and IX._node_doc({"offer": {"state": "filled", "payment_landed": True, "attestation_count": 3}}) == ("filled", True, 3, None, None, None)
       and IX._node_doc({"state": "weird"})[0] is None)
 offer(H1, status="filled", fill_txid="a" * 64, fill_ts=NOW - 100, taker="poa1taker" + "y" * 30)
 offer(F1, status="filled", fill_txid="b" * 64, fill_ts=NOW - 200, taker="poa1taker" + "y" * 30)
@@ -148,7 +148,7 @@ check("held reads Pending with the one warning, money not moved", h["status"] ==
       and h["warning"] == "Payment not landed" and h["money_moved"] is None and h["taker_credit"] is None)
 check("node filled reads Released and money_moved true", f["status"] == "filled" and f["state_label"] == "Released" and f["money_moved"] is True)
 check("a final fill the node has not confirmed reads Filled, money_moved null", rows["4" * 64]["state_label"] == "Filled" and rows["4" * 64]["money_moved"] is None)
-check("payment_landed and attestations are never invented", "payment_landed" not in h and "payment_attestations" not in h)
+check("payment_landed and attestations are never invented", "payment_landed" not in h and "payment_attestations" not in h and "fill_attestations" not in h)
 check("internal node columns stay out of the API", not any(k in h for k in ("node_checked", "node_err", "node_state_ts", "node_atts")))
 db.write("UPDATE swaps SET node_state_ts=? WHERE offer_id=?", (NOW - 4000, H1)); SA._rc.clear()
 check("an old node read is tagged stale", SA.enrich(SS.swaps_all()) and {r["offer_id"]: r for r in SA.enrich(SS.swaps_all())}[H1]["node_state_stale"] is True)

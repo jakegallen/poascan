@@ -11,6 +11,9 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### Changed
+- Swaps: read the node's `payment_landed`, `payment_attestations` and `fill_attestations` when published (new names first). The earlier `phase` and `qualified_attestations` names are still read if a body carries them. Missing or invalid values stay unknown and are left out; a missing `payment_landed` is never treated as false. A Pending row with `payment_landed` true shows Landed and drops the Payment not landed warning. The attestation count prefers `payment_attestations`, then `qualified_attestations`, then a `fill_attestations` integer. Volume and price rules are unchanged.
+
 ## [1.26.450] - 2026-12-01
 
 ### Changed
