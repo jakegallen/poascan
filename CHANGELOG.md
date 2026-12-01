@@ -11,6 +11,14 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [1.26.446] - 2026-11-30
+
+### Fixed
+- Apps Domains (and other kit pagers): clicking Next now scrolls the module into view so the new rows are visible. The list already returned page 2; the swap had left the window at the old Next button.
+
+### Added
+- Domains feat card shows Memos, Agents and Last, like the other Apps catalogs. Memos and Agents are unique names and owners from the public holders snapshot, unioned with the live mint feed. Last is the newest cached mint.
+
 ## [1.26.445] - 2026-11-30
 
 ### Added

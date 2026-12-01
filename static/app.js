@@ -792,7 +792,7 @@ window.poaRows={cap:rowcap,even:even}})();
 function mod(){return D.querySelector('.kit-mod[data-kit="tabs"]')}
 function after(m){if(K.lt)K.lt(m);if(K.tips)K.tips();if(K.apps)K.apps();if(W.poaRows){W.poaRows.cap();W.poaRows.even()}
 }
-function swap(url,push){var m=mod();if(!m||busy)return false;busy=1;var body=m.querySelector(".kit-body"),tools=m.querySelector(".kit-tools"),h=body.offsetHeight;
+function swap(url,push,sub){var m=mod();if(!m||busy)return false;busy=1;var body=m.querySelector(".kit-body"),tools=m.querySelector(".kit-tools"),h=body.offsetHeight;
  var tm=setTimeout(function(){m.classList.add("kit-busy")},160);
  fetch(url,{credentials:"same-origin",headers:{"X-Requested-With":"poakit"}}).then(function(r){if(!r.ok)throw 0;return r.text()}).then(function(t){
   var d=new DOMParser().parseFromString(t,"text/html"),nm=d.querySelector('.kit-mod[data-kit="tabs"]');if(!nm)throw 0;
@@ -801,13 +801,15 @@ function swap(url,push){var m=mod();if(!m||busy)return false;busy=1;var body=m.q
    m.querySelectorAll(".kit-tabs .chip").forEach(function(c,i){var n=nm.querySelectorAll(".kit-tabs .chip")[i];if(!n)return;c.className=n.className;
     if(n.hasAttribute("aria-current"))c.setAttribute("aria-current","page");else c.removeAttribute("aria-current");var cn=c.querySelector(".dim"),nn=n.querySelector(".dim");if(cn&&nn)cn.textContent=nn.textContent});
    if(d.title)D.title=d.title;if(push)history.pushState({kit:1},"",url);
+   if(sub)m.scrollIntoView({block:"start",behavior:"auto"});   /* 1.26.446: pager swaps used to leave the window at the old Next, so the new rows sat above the viewport */
    body.classList.remove("kit-out");if(!RM){body.classList.add("kit-in");setTimeout(function(){body.classList.remove("kit-in");body.style.minHeight=""},300)}else body.style.minHeight="";
    after(m);clearTimeout(tm);m.classList.remove("kit-busy");busy=0}
   if(RM)put();else{body.classList.add("kit-out");setTimeout(put,140)}
  }).catch(function(){clearTimeout(tm);busy=0;W.location.href=url});return true}
 D.addEventListener("click",function(e){var a=e.target.closest&&e.target.closest(".kit-tabs a[data-kit-tab],a[data-kit-sub]");if(!a||e.defaultPrevented||e.button||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
  if(a.getAttribute("aria-current")==="page"){e.preventDefault();return}
- if(swap(a.href,true))e.preventDefault()});
+ var sub=!!(a.getAttribute("data-kit-sub")&&!a.closest(".kit-tabs"));
+ if(swap(a.href,true,sub))e.preventDefault()});
 W.addEventListener("popstate",function(){if(mod())W.location.reload()});
 /* chart toggle (kit-tg): two server rendered panes, the chip row shows one. */
 D.addEventListener("click",function(e){var b=e.target.closest&&e.target.closest(".kit-tg [data-pane]");if(!b)return;var box=b.closest(".kit-blk")||b.parentNode.parentNode,k=b.getAttribute("data-pane");

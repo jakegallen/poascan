@@ -787,7 +787,7 @@ def _app_card(g, names, s, asof, feat=False):
         f'<{typ} class="app-name">{E(g["name"])}</{typ}>'
         f'<p class="app-blurb">{E(g["blurb"])}</p>'
         f'<p class="app-ref">{links}</p>'
-        + (_bars(s.get("series")) if memos else "")
+        + (_bars(s.get("series")) if memos and any(s.get("series") or []) else "")
         + f'</div>{nums}</article>'
     )
 
@@ -833,27 +833,18 @@ def _minted_when(ts):
     return html
 
 
-def _domains_head():
-    g = DOMAINS_APP
-    links = "".join(_links(g))
-    return (
-        f'<div class="app-feat-slot"><article class="app-card feat" data-app="{E(g["id"])}" '
-        f'style="--app:{E(g["accent"])}">'
-        f'{_logo(g)}'
-        f'<div class="app-body">'
-        f'<div class="app-meta"><span class="app-cat">{E(g["cat"])}</span></div>'
-        f'<h2 class="app-name">{E(g["name"])}</h2>'
-        f'<p class="app-blurb">{E(g["blurb"])}</p>'
-        f'<p class="app-ref">{links}</p>'
-        f'</div></article></div>'
-    )
+def _domains_head(names):
+    from . import domains as DM
+    st = DM.stats()
+    asof = int(dt.datetime.now(dt.timezone.utc).timestamp())
+    return f'<div class="app-feat-slot">{_app_card(DOMAINS_APP, names, st, asof, feat=True)}</div>'
 
 
 def _domains_list(names, qs=None):
     from . import domains as DM
     off = _off(qs)
     rows, total, off, snap = DM.page(LIMIT, off)
-    head = _domains_head()
+    head = _domains_head(names)
     stale = ""
     if snap.get("ok_at") and snap.get("stale"):
         stale = '<p class="pnote dom-stale">Showing a saved copy.</p>'
