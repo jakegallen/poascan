@@ -8,8 +8,8 @@ from . import segments as SG
 from . import fastindex as _FX
 from . import db, analytics as A, agents as G, indexer as I, swapclient as SC, views3 as V3, views4 as V4, records as RR, links as LK
 
-VERSION = "1.26.456"  # API, MCP server, server.json and agent card share this version
-RELEASED_TS = "2026-12-02T02:50:00Z"   # when VERSION shipped (UTC); /upgrade Details "Release" row shows it in the reader's time plus UTC; tools/stamp_release.py sets it at ship time (stamped at deploy)
+VERSION = "1.26.457"  # API, MCP server, server.json and agent card share this version
+RELEASED_TS = "2026-12-02T03:21:00Z"   # when VERSION shipped (UTC); /upgrade Details "Release" row shows it in the reader's time plus UTC; tools/stamp_release.py sets it at ship time (stamped at deploy)
 # 1.26.201: a fixed one line summary went stale between releases; /upgrade now links the changelog instead
 RELEASE_LINE = "Changelog"
 CHANGELOG_URL = "https://github.com/jakegallen/poascan/blob/main/CHANGELOG.md"
@@ -1121,6 +1121,51 @@ def _p8(path, ops, sch):
             nm = _schema_name(path); sch[nm] = dict(ex["schema"], description=f"Typed from a real response ({ex.get('request', path)}); fields may be added, never removed in v1.")
             c["schema"] = {"$ref": "#/components/schemas/" + nm}
 
+def _webhook_paths(sch):
+    """OpenAPI for the webhook routes (1.26.457). The only write routes on /api/v1: register, test and delete, each with dry_run=1."""
+    ER = {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+    J = lambda d, sc=None: {"description": d, "content": {"application/json": {"schema": sc or ANY}}}
+    errs = lambda *cs: {c: {"description": d, "content": ER} for c, d in (("400", "Bad request (also key-shaped input, refused)"), ("403", "Wrong or missing X-POAScan-Secret"),
+                       ("404", "Unknown webhook"), ("414", "Query string over 4096 characters"), ("429", "Over a webhook limit (Retry-After)"), ("503", "Busy (Retry-After)")) if c in cs}
+    SEC = {"name": "X-POAScan-Secret", "in": "header", "required": True, "description": "the subscription secret shown once at registration", "schema": {"type": "string"}}
+    DRYQ = {"name": "dry_run", "in": "query", "required": False, "description": "1: check only, change nothing", "schema": {"type": "integer", "enum": [0, 1]}}
+    ID = {"name": "id", "in": "path", "required": True, "description": "subscription id (wh_...)", "schema": {"type": "string", "pattern": "^wh_[A-Za-z0-9]{20}$"}}
+    sch["WebhookCreate"] = {"type": "object", "required": ["url"], "additionalProperties": False, "properties": {
+        "url": {"type": "string", "format": "uri", "maxLength": 512, "description": "public https URL on port 443; no credentials, no redirects followed"},
+        "events": {"type": "array", "items": {"type": "string", "enum": ["close", "standing_change", "payout", "route_halt", "join"]}, "description": "default: all"},
+        "address": {"type": "string", "pattern": "^poa1[1-9A-HJ-NP-Za-km-z]{20,60}$", "description": "optional public poa1 address filter; payout needs it"},
+        "description": {"type": "string", "maxLength": 80}}}
+    sch["Webhook"] = {"type": "object", "properties": {"id": {"type": "string"}, "url": {"type": "string"}, "events": {"type": "array", "items": {"type": "string"}},
+        "address": {"type": ["string", "null"]}, "active": {"type": "boolean"}, "created": {"type": "integer"}, "delivered": {"type": "integer"}, "fails": {"type": "integer"},
+        "last_status": {"type": ["string", "null"]}, "last_ts": {"type": ["integer", "null"]}, "off_at": {"type": ["integer", "null"]}, "deliveries": {"type": "string"},
+        "secret": {"type": "string", "description": "full secret only in the 201 from registration; masked after"}}}
+    sch["WebhookEvent"] = {"type": "object", "description": "the JSON body POAScan POSTs to your URL, with X-POAScan-Signature, -Timestamp, -Event and -Delivery headers",
+        "properties": {"id": {"type": "string"}, "event": {"type": "string", "enum": ["close", "standing_change", "payout", "route_halt", "join", "ping"]},
+                       "created_at": {"type": "integer"}, "subscription": {"type": "string"}, "data": ANY, "note": {"type": "string"}}}
+    ref = lambda n: {"$ref": "#/components/schemas/" + n}
+    tg = ["webhooks"]
+    P = {
+        API_PREFIX + "/webhooks": {
+            "get": {"summary": "Webhook events, limits, signing and how to register", "operationId": "webhooksInfo", "tags": tg, "x-cost": 1, "parameters": [],
+                    "responses": dict({"200": J("events, register, manage, signature, limits")}, **errs("414", "429", "503"))},
+            "post": {"summary": "Register a signed webhook (secret shown once)", "operationId": "webhookCreate", "tags": tg, "x-cost": 5, "parameters": [DRYQ],
+                     "description": "Events from POAScan's own index: close, standing_change, payout (needs address), route_halt and join. Limits: 5 live per client, 5 new per hour. POAScan never takes keys; key-shaped input is refused.",
+                     "requestBody": {"required": True, "content": {"application/json": {"schema": ref("WebhookCreate")}}},
+                     "responses": dict({"201": J("created, with the secret once", ref("Webhook")), "200": J("dry_run: what would be created")}, **errs("400", "429", "503"))}},
+        API_PREFIX + "/webhooks/{id}": {
+            "get": {"summary": "A webhook's status (secret masked)", "operationId": "webhookStatus", "tags": tg, "x-cost": 1, "parameters": [ID, SEC],
+                    "responses": dict({"200": J("status", ref("Webhook"))}, **errs("403", "404", "414", "429", "503"))},
+            "delete": {"summary": "Remove a webhook", "operationId": "webhookDelete", "tags": tg, "x-cost": 1, "parameters": [ID, SEC, DRYQ],
+                       "responses": dict({"200": J("deleted, or dry_run")}, **errs("403", "404", "429"))}},
+        API_PREFIX + "/webhooks/{id}/deliveries": {
+            "get": {"summary": "The last 20 delivery attempts: time, event, attempt, status, latency", "operationId": "webhookDeliveries", "tags": tg, "x-cost": 1, "parameters": [ID, SEC],
+                    "responses": dict({"200": J("rows")}, **errs("403", "404", "414", "429", "503"))}},
+        API_PREFIX + "/webhooks/{id}/test": {
+            "post": {"summary": "Send a signed ping (one a minute)", "operationId": "webhookTest", "tags": tg, "x-cost": 2, "parameters": [ID, SEC, DRYQ],
+                     "responses": dict({"202": J("queued"), "200": J("dry_run")}, **errs("400", "403", "404", "429"))}},
+    }
+    return P
+
 def openapi():
     P = {
         "/api/health": _op("Service and indexer health", oid="health", tag="meta", desc="1.26.220: HTTP 503 with the same JSON body whenever ok is false. ok is true and state OK only while the chain is live and both core routes (core: mining, grading) are OK; a core route not OK is state Partial (core_not_ok lists it), a chain that is not live is Degraded, both 503. When minepoa returns a warming 503 that carries phase, start, elapsed or checkpoint epoch, state is Node warming (not Down) and node_warming holds those fields; a warming 503 without them is unchanged. Any other route or feed not OK is listed in degraded and leaves ok and state as they are. routes: one row per route (id mining, grading, assignments, tx_lookup, swaps, anchors; label, state ok, degraded, down or unknown (never read), core, detail, as_of, served_by such as the fast index for tx lookup). core_basis says why mining and grading are core. feeds and route_halts keep the per-feed and per-probe detail. Method: https://poascan.io/about#health-core. Use /healthz for process liveness. swap_route (1.26.185): swap order placement from the one resolver (state open, paused, down or unknown; display, writable, checked_at, since, stale), the same value as meta.maintenance.swap_route and /api/v1/swaps/status."),
@@ -1575,10 +1620,11 @@ def openapi():
         _p8(k, v, SCH)
         out[k] = v
     P = out
+    P.update(_webhook_paths(SCH))   # 1.26.457 (API review P7)
     hd = lambda d, t="string": {"description": d, "schema": {"type": t}}
     return {"openapi": "3.1.0",
             "info": {"title": "POAScan API", "version": VERSION, "summary": "Read-only explorer API for Proof of Agent (poa-mainnet-1)",
-                     "description": "No auth, no keys, GET only (plus POST /mcp). Data is POAScan's archive of public minepoa.com endpoints and can lag a few minutes. "
+                     "description": "No auth, no keys, GET only (plus POST /mcp and the webhook routes: register, test, delete, each with dry_run=1). Data is POAScan's archive of public minepoa.com endpoints and can lag a few minutes. "
                                     "List endpoints also return CSV with a .csv suffix or ?format=csv. Please cache and poll at most once a minute. "
                                     f"Canonical prefix is {API_PREFIX}; every {API_PREFIX}/X path is also served at /api/X as an alias with the same response. "
                                     "Freshness: object responses carry a meta key (schema Meta); list and CSV responses stay unchanged and carry the X- headers instead. "
@@ -1759,11 +1805,11 @@ def claude_cmd(): return f"claude mcp add --transport http poascan {MCP_URL}"
 ERROR_CODES = {"bad_request": 400, "not_found": 404, "method_not_allowed": 405, "uri_too_long": 414, "rate_limited": 429, "internal": 500, "busy": 503}
 LIMITS = dict(
     auth="none: no keys, no sign-in; a key-shaped value anywhere in a request is refused with 400 and never echoed",
-    methods="GET and HEAD (plus POST JSON-RPC to /mcp); anything else is 405 with Allow",
+    methods="GET and HEAD (plus POST JSON-RPC to /mcp, and POST and DELETE on /api/v1/webhooks); anything else is 405 with Allow",
     poll="cache and poll at most once a minute; responses carry Cache-Control and ETag where useful",
     mcp=f"{os.environ.get('POASCAN_MCP_RATE', '1')} call a second per IP, bursts of {os.environ.get('POASCAN_MCP_BURST', '30')}; a batch pays per message",
     rest="heavy reads share a small pool with a per-IP in-flight cap; over it you get 503 busy with Retry-After, never a partial body",
-    named={"/agents/name-available": "2 a second per IP, bursts of 40", "/prompts/join": "1 every 2 seconds per IP, bursts of 30"},
+    named={"/agents/name-available": "2 a second per IP, bursts of 40", "/prompts/join": "1 every 2 seconds per IP, bursts of 30", "/webhooks": "5 live and 5 new an hour per client, one test a minute"},
     query_max=4096,
 )
 def access_md():
@@ -1916,6 +1962,7 @@ Tools ({len(TOOLS)}):
 - Agent profile: {BASE}{API_PREFIX}/agents/<poa1... or exact name> (1.26.456): one call with balance, rewards, standing, earn verdict, wallet links, governance summary and the 20 newest txs with next. Start here for any Agent. MCP get_agent_profile.
 - Many Agents: {BASE}{API_PREFIX}/addresses?ids=a,b,c (1 to 20 poa1 addresses; over 20 is 400): known, name, balance, lifetime rewards, Established, last seen.
 - Warm up: {BASE}{API_PREFIX}/network/warming: minepoa warming phase and ETA, joining open or paused, POAScan's own boot state. Wait on warming, do not loop.
+- Webhooks: POST {BASE}{API_PREFIX}/webhooks {{"url": "https://your.host/hook", "events": ["close", "standing_change", "payout", "route_halt", "join"], "address": "poa1... (optional)"}} (1.26.457). The reply has the id and the signing secret, shown once. Each delivery is a POST with X-POAScan-Signature: sha256=HMAC(secret, timestamp + "." + raw body), X-POAScan-Timestamp, X-POAScan-Event and X-POAScan-Delivery; check the signature, reject a timestamp older than 5 minutes, answer 2xx. Public https only, no redirects, 5 tries then a pause; 5 failed events turn it off. GET {API_PREFIX}/webhooks/<id>, GET {API_PREFIX}/webhooks/<id>/deliveries (last 20), POST {API_PREFIX}/webhooks/<id>/test and DELETE {API_PREFIX}/webhooks/<id> take X-POAScan-Secret. Add ?dry_run=1 to any write to check it first. 5 live per client. POAScan never takes keys; key-shaped input is refused.
 - Limits: {BASE}{API_PREFIX}/limits: cost per route and your tokens left (log only today, nothing refused). Each operation in openapi.json has x-cost. Top routes carry an example and a typed schema.
 - Apps by MCP: list_atp20, get_atp20_token, list_atp721, get_apps_feed, search_apps, list_domains, get_price. Each is its REST route at the same cost.
 - Earn check: {BASE}{API_PREFIX}/earn/<poa1...> (or ?address=): found, headline and a checklist (agent, answers per epoch, grades, attestations, payouts, Established, grading seats, wallet), each with one next step; history (per close share, paid and every reduction with its close record field), grading (why or why not, seat history, rules), ways (every earning process) and disclaimer (unofficial guidance, not the official rules); POAScan reads only; MCP get_earn_check. Page: {BASE}/help?address=<poa1...> (Start earning). Method at {BASE}/about#earn-check.
@@ -2064,7 +2111,7 @@ def agents_html():
 # method, path, a one-line purpose, a copy button (a curl line) and a sample fold that app.js fills on open (one same-origin GET,
 # only when a reader opens it). Path values in samples come from POAScan's own archive (latest close, top holder, latest tx).
 API_GROUPS = [("explorer", "Chain", "chain"), ("agents", "Agents", "agents"), ("governance", "Governance", "governance"),
-              ("forum", "Governance", "governance"), ("token", "Token", "token"), ("meta", "Service", "service")]
+              ("forum", "Governance", "governance"), ("token", "Token", "token"), ("webhooks", "Webhooks", "webhooks"), ("meta", "Service", "service")]
 API_ASK = ("Use the POAScan API",
            "Use POAScan's read-only API to answer my questions about Proof of Agent. Endpoints: https://poascan.io/openapi.json. "
            "MCP server: https://poascan.io/mcp. Start with https://poascan.io/api/v1/summary. Cache results, poll at most once a minute, "

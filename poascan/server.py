@@ -6,6 +6,7 @@ from . import guard as GD
 from . import clientip as CIP
 from . import visits as VS
 from . import ratelimit as RL
+from . import webhooks as WH
 from . import network as NW
 from . import keysafe as KS
 from . import names as NM
@@ -32,6 +33,7 @@ STATIC = os.path.join(os.path.dirname(__file__), "..", "static")
 ROOT_FILES = {"/favicon.ico": ("favicon.ico", "image/x-icon"), "/favicon.svg": ("favicon.svg", "image/svg+xml"),
               "/apple-touch-icon.png": ("apple-touch-icon.png", "image/png"), "/apple-touch-icon-precomposed.png": ("apple-touch-icon.png", "image/png"),
               "/site.webmanifest": ("site.webmanifest", "application/manifest+json")}
+WH_RX = re.compile(r"^/api(?:/v1)?/webhooks(?:/wh_[A-Za-z0-9]{20}(?:/test)?)?$")   # 1.26.457: webhook writes
 EST_RX = re.compile(r"^/api(?:/v1)?/(?:address/poa1\w+/established|established/poa1\w+)$")   # 1.26.361: served without a heavy slot (_is_free)
 log = logging.getLogger("server")
 HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -1225,6 +1227,7 @@ class H(BaseHTTPRequestHandler):
                 log.error("ops event: %s", type(e).__name__)
                 try: return self.send(500, "", TXT, {"Cache-Control": "no-store"})
                 except Exception: return
+        if WH_RX.match(pth): return self.webhooks_write("POST", pth)
         if pth != "/mcp": return self.send(405, "read-only", "text/plain", {"Allow": "GET, HEAD"})
         try:
             ok, wait = AG.LIMIT.allow(self.limiter_key())
@@ -1260,7 +1263,38 @@ class H(BaseHTTPRequestHandler):
         if self._health_reserve_guard(): return
         if self.cf_origin_blocked(): return
         self.send(405, "read-only", "text/plain", {"Allow": "GET, HEAD"})
-    do_DELETE = do_PATCH = do_PUT
+    do_PATCH = do_PUT
+    def do_DELETE(self):
+        if self._health_reserve_guard(): return
+        if self.cf_origin_blocked(): return
+        pth = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
+        if WH_RX.match(pth): return self.webhooks_write("DELETE", pth)
+        self.send(405, "read-only", "text/plain", {"Allow": "GET, HEAD"})
+    def webhooks_write(self, method, pth):
+        """1.26.457 (API review P7): POST /api/v1/webhooks registers; POST .../{id}/test pings; DELETE .../{id} removes.
+        Bodies are small JSON, keys are refused, ?dry_run=1 checks without a change. The secret rides only in X-POAScan-Secret."""
+        hd = {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"}
+        p = "/api/" + pth[len(AG.API_PREFIX) + 1:] if pth.startswith(AG.API_PREFIX + "/") else pth
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        if set(qs) - {"dry_run"}: return self.send(400, json.dumps({"error": "only dry_run is a query parameter; the secret goes in X-POAScan-Secret"}), "application/json", hd)
+        if KS.has_key(self.path): return self.send(400, json.dumps({"error": KS.WARN}), "application/json", hd)
+        dry = (qs.get("dry_run") or ["0"])[0] in ("1", "true")
+        sec = self.headers.get("X-POAScan-Secret") or ""
+        m = re.match(r"^/api/webhooks/([^/]+)(/test)?$", p)
+        try:
+            if method == "POST" and p == "/api/webhooks":
+                n = self.headers.get("Content-Length") or ""
+                if not n.isdigit(): return self.send(411, json.dumps({"error": "Content-Length required"}), "application/json", hd)
+                if int(n) > WH.BODY_MAX: return self.send(413, json.dumps({"error": f"body over {WH.BODY_MAX} bytes"}), "application/json", hd)
+                code, d = WH.register(self.rfile.read(int(n)), self.limiter_key(), dry)
+                return self.send(code, json.dumps(d), "application/json", hd)
+            if method == "POST" and m and m.group(2): return self.send(200 if dry else 202, json.dumps(WH.test(m.group(1), sec, dry)), "application/json", hd)
+            if method == "DELETE" and m and not m.group(2): return self.send(200, json.dumps(WH.remove(m.group(1), sec, dry)), "application/json", hd)
+            return self.send(405, json.dumps({"error": "method not allowed"}), "application/json", dict(hd, Allow="GET, POST, DELETE"))
+        except WH.Bad as e: return self.send(400, json.dumps({"error": str(e)}), "application/json", hd)
+        except WH.Missing as e: return self.send(404, json.dumps({"error": str(e)}), "application/json", hd)
+        except WH.Denied as e: return self.send(403, json.dumps({"error": str(e)}), "application/json", hd)
+        except WH.Limited as e: return self.send(429, json.dumps({"error": str(e)}), "application/json", dict(hd, **{"Retry-After": str(max(1, int(e.retry)))}))
     def www(self):
         """www.poascan.io redirects to the apex, keeping path and query. Fly health checks use the machine address, never www."""
         host = (self.headers.get("Host") or "").lower()
@@ -2024,6 +2058,17 @@ class H(BaseHTTPRequestHandler):
                 fmt = "csv" if path.endswith(".csv") else qs.get("format", ["json"])[0]
                 p = path[:-4] if path.endswith(".csv") else path
                 RL.observe(self.limiter_key(), p, VS.api_route(p))   # 1.26.456 (API review P2): log only, never blocks
+                if p == "/api/webhooks" or p.startswith("/api/webhooks/"):   # 1.26.457: info, status and deliveries (status reads need X-POAScan-Secret)
+                    hd = {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"}
+                    if set(qs) - {"cb"}: return self.send(400, json.dumps({"error": "no parameters; the secret goes in X-POAScan-Secret"}), "application/json", hd)
+                    if p == "/api/webhooks": return self.send(200, json.dumps(WH.info()), "application/json", dict(hd, **{"Cache-Control": "public, max-age=300"}))
+                    mw = re.match(r"^/api/webhooks/([^/]+)(/deliveries)?$", p)
+                    if not mw: return self.send(404, json.dumps({"error": "unknown endpoint"}), "application/json", hd)
+                    sec = self.headers.get("X-POAScan-Secret") or ""
+                    try: d = WH.deliveries(mw.group(1), sec) if mw.group(2) else WH.status(mw.group(1), sec)
+                    except WH.Missing as e: return self.send(404, json.dumps({"error": str(e)}), "application/json", hd)
+                    except WH.Denied as e: return self.send(403, json.dumps({"error": str(e)}), "application/json", hd)
+                    return self.send(200, json.dumps(d), "application/json", hd)
                 if p == "/api/limits":
                     if set(qs) - {"cb"}: return self.send(400, json.dumps({"error": "unknown parameter"}), "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*"})
                     return self.send(200, json.dumps(dict(RL.public(self.limiter_key()), meta=AG.meta()), default=str), "application/json",
@@ -2302,6 +2347,8 @@ def main():
     st = __import__("threading").Thread(target=srv.serve_forever, daemon=True, name="serve"); st.start()
     BOOT["serving_ts"] = time.time(); ph["to_listen"] = round(BOOT["serving_ts"] - STARTED, 2)
     log.info("POASCAN listening on %s:%s (%.1fs after start)", host, port, ph["to_listen"])
+    try: WH.start()   # 1.26.457: webhook watcher and two delivery workers, never on a request slot
+    except Exception as e: log.warning("webhooks start: %s", type(e).__name__)
     if indexer: I.start_writes()   # 1.26.451: the swap write check thread starts with the listener, not after the boot backfills
     timed("txs_micro", warm_txs_micro)
     if indexer:
