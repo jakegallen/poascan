@@ -2389,7 +2389,11 @@
    },
    "note": "...",
    "poascan": {
-    "serving_ts": 1764630000,
+    "done_at": 1796182300.12,
+    "phases_s": {
+     "db_init": 24.25
+    },
+    "serving_at": 1796181400.58,
     "warming": false
    }
   },

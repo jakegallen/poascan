@@ -49,6 +49,8 @@ jobs:
         run: python tools/api_review_1201_test.py
       - name: API release A (Agent profile by address or name, addresses batch of 20, network warming, log only request bucket and limits, established alias, eight MCP tools on their REST routes, operationId and x-cost on every op, examples and typed schemas on the top 20; swap routes unchanged)
         run: python tools/api_a_1201_test.py
+      - name: Webhooks (public https only, pinned DNS, private, link local and metadata refused, no redirects; HMAC signature with timestamp; 5 attempts with backoff, off after 5 failed events; 5 live per client, 5 new an hour, test once a minute; dry_run; keys refused; events from POAScan's own index)
+        run: python tools/webhooks_test.py
       - name: Grade history and open seats (settled seats only, scores only from settled juries, open seat counts read in the background at most 3 a minute and once per epoch, assignment lists never kept; header sort, CSV, API, MCP get_grade_history; UPGRADE prompt; join-pow in halts)
         run: python tools/gradehist_test.py
       - name: Grading list gated checks (no ETag upstream, so X-Poa-Blob-Age-S decides; body never read when unchanged; a rebuilt list downloaded at most every 20 min outside close windows; full read every 6 h; Stale follows the last check and minepoa's own as_of)

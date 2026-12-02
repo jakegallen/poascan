@@ -98,7 +98,7 @@ try:
     code, h, b = req("/api/v1/swaps/status"); d = json.loads(b)
     check("swaps/status keeps swap_route and write_ok", "write_ok" in d and "swap_route" in d)
     code, h, b = req("/api/v1/swaps?status=zz")
-    check("swap list 400 body is unchanged", code == 400 and set(json.loads(b)) == {"error"})
+    check("swap list 400 body: error plus code only (1.26.457)", code == 400 and set(json.loads(b)) == {"error", "code"})
     call = lambda n, a: json.loads(req("/mcp", "POST", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": n, "arguments": a}}).encode())[2])
     r = call("get_agent_profile", {"agent": A1})["result"]
     check("MCP get_agent_profile runs the REST route", not r.get("isError") and r["structuredContent"]["address"] == A1 and len(r["structuredContent"]["txs"]) == 20

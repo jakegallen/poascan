@@ -10,6 +10,10 @@ RATE = float(os.environ.get("POASCAN_REST_RATE", "5"))     # tokens a second
 BURST = int(os.environ.get("POASCAN_REST_BURST", "120"))
 MODE = "log_only"   # Jake approved log only; enforcement is a later, separate decision
 MAX_KEYS = 50_000
+# 1.26.457: POASwap's server (its swap ingest and its webhook receiver checks) sends User-Agent "POASwap-..." and is exempt.
+# The bucket is log only, so a copied User-Agent gains nothing; it is never a secret and never goes in a URL.
+EXEMPT_UA = ("POASwap",)
+PARTNER_HOSTS = ("poaswap.io", "www.poaswap.io")   # POASwap's webhook receiver: webhooks.py skips the per webhook hourly cap for these hosts
 EXEMPT = re.compile(r"^/api(?:/v1)?/(?:swaps(?:\.csv)?|swaps/.+|price(?:\.csv)?|trading/status|health|limits)$")
 # cost per route template (the /api/v1 OpenAPI path); everything else costs DEFAULT
 DEFAULT = 1
@@ -37,13 +41,13 @@ def _key(limiter_key):
 def cost_of(template, csv=False):
     return CSV_COST if csv else COSTS.get(template, DEFAULT)
 
-def exempt(path):
-    return bool(EXEMPT.match(path))
+def exempt(path, ua=None):
+    return bool(EXEMPT.match(path)) or bool(ua and str(ua).startswith(EXEMPT_UA))
 
-def observe(limiter_key, path, template):
+def observe(limiter_key, path, template, ua=None):
     """Spend this call's cost. Returns (would_limit, remaining). Never raises, never blocks."""
     try:
-        if exempt(path): return False, None
+        if exempt(path, ua): return False, None
         c = cost_of(template, path.endswith(".csv"))
         now = time.monotonic()
         with _lock:
@@ -74,6 +78,7 @@ def public(limiter_key):
     return dict(mode=MODE, enforced=False, rate_per_s=RATE, burst=BURST, remaining=remaining(limiter_key),
                 cost_default=DEFAULT, cost_csv=CSV_COST, costs=dict(sorted(COSTS.items())),
                 exempt=["/api/v1/swaps*", "/api/v1/price", "/api/v1/trading/status", "/api/v1/health", "/api/v1/limits"],
+                exempt_user_agents=["POASwap* (POASwap's ingest and webhook receiver; prefix match)"],
                 mcp=dict(rate_per_s=None, note="MCP keeps its own bucket: 1 call a second per IP, bursts of 30, a batch pays per message; each tool lists its REST route and cost"),
                 would_limit_today=sum(_over.values()),
                 note="Log only: nothing is refused by this bucket today. Pace to stay above 0 remaining; enforcement would answer 429 rate_limited with Retry-After.")

@@ -11,6 +11,23 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [1.26.457] - 2026-12-01
+
+### Added
+- Webhooks. `POST /api/v1/webhooks` with `{url, events, address}` registers a public https URL for `close`, `standing_change`, `payout` (needs an address), `route_halt` and `join`. The reply carries the id and the signing secret, shown once.
+- Each delivery is a POST with `X-POAScan-Signature: sha256=<HMAC-SHA256(secret, timestamp + "." + body)>`, `X-POAScan-Timestamp`, `X-POAScan-Event` and `X-POAScan-Delivery`.
+- `GET /api/v1/webhooks/{id}`, `GET /api/v1/webhooks/{id}/deliveries` (last 20), `POST /api/v1/webhooks/{id}/test` (one a minute) and `DELETE /api/v1/webhooks/{id}`, with `X-POAScan-Secret`. Every write takes `?dry_run=1`. `GET /api/v1/webhooks` lists events, signing and limits.
+- Safety: https on 443 only, no credentials, public addresses only (private, loopback, link local, metadata, CGNAT, NAT64, 6to4 and Teredo refused), the connection is pinned to the checked address with SNI and certificate checks, redirects are never followed, 5 s timeouts and 10 s in all, 1 KB read, 8 KB payloads. Retries at 30 s, 2 min, 10 min and 30 min; 5 failed events turn a webhook off.
+- Limits: 5 live per client, 5 new per client an hour, 500 in all, 60 deliveries an hour per webhook. Client tags are keyed hashes, never IPs.
+- The secret is derived from a server key and the id, so it is never stored; the database keeps its SHA-256 only. POAScan never takes keys: key-shaped input and secret-like fields are refused.
+- Events come from POAScan's own index (close records, the Established fold, archived join txs, the swap route probe); no added minepoa.com reads. Two worker threads deliver, never on a request slot.
+- `close` covers epoch closes and swap offers reaching a final state, with stable `kind`, `offer_id` and `close_reason`. The `close`, `route_halt` and `join` payload fields are stable and documented (`components.schemas.Webhook*Data`).
+- `/api/v1/network/warming` field names are locked (`components.schemas.NetworkWarming`, `x-stable`).
+
+### Changed
+- Error bodies on the swap routes (`/swaps*`, `/swaps/status`, `/price`, `/trading/status`) now carry `code`. Status codes, headers, success bodies and pagination are unchanged.
+- The log only request bucket exempts POASwap's server by its User-Agent prefix `POASwap`. Webhooks to poaswap.io skip the hourly delivery cap.
+
 ## [1.26.456] - 2026-12-01
 
 ### Added
