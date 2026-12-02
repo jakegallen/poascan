@@ -1,6 +1,6 @@
-// POASCAN_WEBHOOK_SECRET=whsec_... node examples/webhook-receiver.mjs   (serve it behind https)
+// A receiver for POAScan or POASwap events. WEBHOOK_SECRET=... node examples/webhook-receiver.mjs   (serve it behind https)
 import http from "node:http";
-import { parseWebhookEvent } from "../src/index.js";
+import { verifyAny } from "../src/index.js";
 
 const seen = new Set();
 http.createServer((req, res) => {
@@ -9,8 +9,10 @@ http.createServer((req, res) => {
   req.on("end", async () => {
     const body = Buffer.concat(chunks);
     try {
-      const ev = await parseWebhookEvent(process.env.POASCAN_WEBHOOK_SECRET, body, req.headers);
-      if (!seen.has(ev.id)) { seen.add(ev.id); console.log(ev.event, ev.data); }
+      const side = await verifyAny(process.env.WEBHOOK_SECRET, body, req.headers);   // "scan" or "swap"
+      const ev = JSON.parse(body.toString());
+      const id = req.headers["x-poascan-delivery"] || req.headers["x-poaswap-delivery"] || ev.id;
+      if (!seen.has(id)) { seen.add(id); console.log(side, req.headers["x-poascan-event"] || req.headers["x-poaswap-event"], ev); }
       res.writeHead(204).end();
     } catch {
       res.writeHead(400).end();

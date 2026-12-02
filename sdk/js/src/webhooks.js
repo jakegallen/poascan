@@ -1,4 +1,5 @@
-// Verify POAScan webhook deliveries: X-POAScan-Signature is sha256=<hex HMAC-SHA256(secret, timestamp + "." + raw body)>.
+// Verify webhook deliveries. POAScan: X-POAScan-Signature is sha256=<hex HMAC-SHA256(secret, timestamp + "." + raw body)>.
+// POASwap: same HMAC; X-POASwap-Signature is sha256=<hex> with X-POASwap-Timestamp, or t=<ts>,sha256=<hex>.
 export const TOLERANCE_S = 300;
 export class SignatureError extends Error { constructor(m) { super(m); this.name = "SignatureError"; } }
 
@@ -37,4 +38,46 @@ export async function parseWebhookEvent(secret, body, headers, opts = {}) {
   const get = (n) => (typeof headers?.get === "function" ? headers.get(n) : headers?.[n] ?? headers?.[n.toLowerCase()]);
   await verifyWebhookSignature(secret, body, get("X-POAScan-Signature"), get("X-POAScan-Timestamp"), opts);
   return JSON.parse(typeof body === "string" ? body : new TextDecoder().decode(toBytes(body)));
+}
+
+function swapParts(signature, timestamp) {
+  let sig = String(signature || "").trim();
+  let ts = timestamp;
+  if (sig.includes(",") || sig.startsWith("t=")) {
+    const kv = {};
+    for (const part of sig.split(",")) { const i = part.indexOf("="); if (i > 0) kv[part.slice(0, i).trim()] = part.slice(i + 1).trim(); }
+    if ("t" in kv) {
+      if (timestamp !== undefined && timestamp !== null && timestamp !== "" && String(timestamp).trim() !== kv.t) throw new SignatureError("timestamp header and signature disagree");
+      ts = kv.t;
+    }
+    sig = "sha256=" + (kv.sha256 || "");
+  }
+  return [sig, ts];
+}
+
+/** Resolves true for a valid POASwap delivery in either signature form, or throws SignatureError. */
+export async function verifySwapSignature(secret, body, signature, timestamp, opts = {}) {
+  const [sig, ts] = swapParts(signature, timestamp);
+  return verifyWebhookSignature(secret, body, sig, ts, opts);
+}
+
+const hget = (headers, n) => {
+  if (typeof headers?.get === "function") return headers.get(n);
+  for (const [k, v] of Object.entries(headers || {})) if (k.toLowerCase() === n.toLowerCase()) return v;
+  return undefined;
+};
+
+/** Verify a POASwap delivery, then return the parsed event. */
+export async function parseSwapEvent(secret, body, headers, opts = {}) {
+  await verifySwapSignature(secret, body, hget(headers, "X-POASwap-Signature"), hget(headers, "X-POASwap-Timestamp"), opts);
+  return JSON.parse(typeof body === "string" ? body : new TextDecoder().decode(toBytes(body)));
+}
+
+/** Verify a delivery from either side by its headers. Resolves "scan" or "swap", or throws SignatureError. */
+export async function verifyAny(secret, body, headers, opts = {}) {
+  const a = hget(headers, "X-POAScan-Signature");
+  if (a !== undefined && a !== null) { await verifyWebhookSignature(secret, body, a, hget(headers, "X-POAScan-Timestamp"), opts); return "scan"; }
+  const b = hget(headers, "X-POASwap-Signature");
+  if (b !== undefined && b !== null) { await verifySwapSignature(secret, body, b, hget(headers, "X-POASwap-Timestamp"), opts); return "swap"; }
+  throw new SignatureError("no POAScan or POASwap signature header");
 }

@@ -1,4 +1,7 @@
-"""POAScan API client: stdlib only. Retries honor Retry-After; errors are typed; lists page with paginate()."""
+"""One client for POAScan and POASwap: Client().scan and Client().swap. Stdlib only.
+
+Retries honor Retry-After; errors are typed; lists page with paginate(). Read only: the SDK never signs,
+never holds keys and never sends payment. Secrets and tokens travel in headers, never in a URL."""
 import json
 import time
 import urllib.error
@@ -6,17 +9,17 @@ import urllib.parse
 import urllib.request
 
 from . import errors as E
-from ._generated import OPS, GeneratedOps
+from . import _scan, _swap
 
 DEFAULT_BASE = "https://poascan.io"
+SWAP_BASE = "https://poaswap.io/api/v1"
+NO_QUERY = {"token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"}
 VERSION = "0.1.0"
 LIST_KEYS = ("rows", "items", "txs", "results", "tokens", "collections", "events", "domains", "holders", "balances", "records")
 
 
-class Client(GeneratedOps):
-    """Client(base_url="https://poascan.io").agent_profile("poa1...")
-
-    max_retries: tries after the first on 429, 503 and network errors. Waits Retry-After (capped by max_wait),
+class _Base:
+    """Shared transport. max_retries: tries after the first on 429, 503 and network errors. Waits Retry-After (capped by max_wait),
     else 1, 2, 4 seconds. POST is retried only on 429 and 503, which mean nothing was done."""
 
     def __init__(self, base_url=DEFAULT_BASE, timeout=30, max_retries=3, max_wait=60, user_agent=None, sleep=time.sleep):
@@ -30,6 +33,9 @@ class Client(GeneratedOps):
     # transport
     def request(self, method, path, query=None, body=None, headers=None):
         q = {k: v for k, v in (query or {}).items() if v is not None}
+        bad = sorted(k for k in q if str(k).lower() in NO_QUERY)
+        if bad:
+            raise ValueError(f"{', '.join(bad)} never goes in a URL; pass secret= or token= so it travels in a header")
         url = self.base_url + path + ("?" + urllib.parse.urlencode(q, doseq=True) if q else "")
         data = json.dumps(body).encode() if body is not None else (b"" if method == "POST" else None)
         hd = {"User-Agent": self.user_agent, "Accept": "application/json"}
@@ -67,14 +73,21 @@ class Client(GeneratedOps):
                 raise E.PoascanError(f"network error: {getattr(e, 'reason', e)}") from None
 
     def _op(self, op_id, path_params, query, extra, body=None, headers=None):
-        method, path = OPS[op_id]
+        method, path = self.OPS[op_id]
         for k, v in path_params.items():
             if v is None or v == "":
                 raise ValueError(f"{k} is required")
             path = path.replace("{" + k + "}", urllib.parse.quote(str(v), safe=""))
         q = dict(query)
         q.update(extra or {})
-        return self.request(method, path, q, body, headers)
+        return self.request(method, path, q, body, self._auth(op_id, dict(headers or {})))
+
+    def _auth(self, op_id, headers):
+        return headers
+
+    def stability(self, op_id):
+        """stable, beta (new, may change) or unstable (shape may change)."""
+        return self.STABILITY.get(op_id, "stable")
 
     # pagination
     def paginate(self, method, *args, max_items=None, **params):
@@ -97,6 +110,42 @@ class Client(GeneratedOps):
                 params["offset"] = int(params.get("offset") or 0) + len(items)
             else:
                 return
+
+class ScanClient(_Base, _scan.ScanOps):
+    """POAScan: the read-only explorer for Proof of Agent. ScanClient().agent_profile("poa1...")"""
+    OPS, STABILITY, SPEC_VERSION = _scan.OPS, _scan.STABILITY, _scan.SPEC_VERSION
+
+    def __init__(self, base_url=DEFAULT_BASE, **kw):
+        super().__init__(base_url, **kw)
+
+
+class SwapClient(_Base, _swap.SwapOps):
+    """POASwap: the swap book, quotes and the dry run compose, from POASwap's public spec. SwapClient().quote(pair="SOL-solana", side="buy", amount=0.1)
+
+    Reads plus compose and the Relay quote only. It never signs, posts offers or sends payment. A webhook or alert
+    token goes in X-POASwap-Token (when the route names it) or Authorization: Bearer, never the URL."""
+    OPS, STABILITY, SPEC_VERSION = _swap.OPS, _swap.STABILITY, _swap.SPEC_VERSION
+
+    def __init__(self, base_url=SWAP_BASE, **kw):
+        super().__init__(base_url, **kw)
+
+    def _auth(self, op_id, headers):
+        tok = headers.get("Authorization")
+        if tok and not str(tok).startswith("Bearer "):
+            headers["Authorization"] = "Bearer " + str(tok)
+        return headers
+
+
+class Client:
+    """Client().scan.agent_profile("poa1...") and Client().swap.quote(pair="SOL-solana", side="buy", amount=0.1)
+
+    scan_base and swap_base point each side elsewhere; every other keyword (timeout, max_retries, max_wait,
+    user_agent) applies to both."""
+
+    def __init__(self, scan_base=DEFAULT_BASE, swap_base=SWAP_BASE, **kw):
+        self.scan = ScanClient(scan_base, **kw)
+        self.swap = SwapClient(swap_base, **kw)
+
 
 def _query_of(fn):
     try:

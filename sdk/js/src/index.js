@@ -1,10 +1,15 @@
-// POAScan SDK: read-only explorer API for Proof of Agent, plus webhook helpers. https://poascan.io/llms.txt
-import { OPS, SPEC_VERSION, installOps } from "./generated.js";
+// POAScan SDK: one read-only client for POAScan (client.scan) and POASwap (client.swap), plus webhook checks.
+// It never signs, never holds keys and never sends payment. Secrets and tokens go in headers, never a URL.
+import * as SCAN from "./scan.generated.js";
+import * as SWAP from "./swap.generated.js";
 import { BY_STATUS, PoascanError, BadRequest, Forbidden, NotFound, RateLimited, Unavailable } from "./errors.js";
-export { verifyWebhookSignature, parseWebhookEvent, SignatureError, sign as signWebhook } from "./webhooks.js";
-export { PoascanError, BadRequest, Forbidden, NotFound, RateLimited, Unavailable, OPS, SPEC_VERSION };
+export { verifyWebhookSignature, parseWebhookEvent, verifySwapSignature, parseSwapEvent, verifyAny, SignatureError, sign as signWebhook } from "./webhooks.js";
+export { PoascanError, BadRequest, Forbidden, NotFound, RateLimited, Unavailable };
+export const SCAN_OPS = SCAN.OPS, SWAP_OPS = SWAP.OPS, SCAN_SPEC_VERSION = SCAN.SPEC_VERSION, SWAP_SPEC_VERSION = SWAP.SPEC_VERSION;
 
 export const DEFAULT_BASE = "https://poascan.io";
+export const SWAP_BASE = "https://poaswap.io/api/v1";
+const NO_QUERY = new Set(["token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"]);
 export const VERSION = "0.1.0";
 const LIST_KEYS = ["rows", "items", "txs", "results", "tokens", "collections", "events", "domains", "holders", "balances", "records"];
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -16,9 +21,8 @@ function retryAfter(header, bodyValue) {
   return null;
 }
 
-export class PoascanClient {
-  /** new PoascanClient({ baseUrl: "https://poascan.io", maxRetries: 3 }) */
-  constructor({ baseUrl = DEFAULT_BASE, timeoutMs = 30000, maxRetries = 3, maxWaitS = 60, userAgent, fetch: f, sleep } = {}) {
+class BaseClient {
+  constructor({ baseUrl, timeoutMs = 30000, maxRetries = 3, maxWaitS = 60, userAgent, fetch: f, sleep } = {}) {
     this.baseUrl = baseUrl.replace(/\/+$/, "");
     this.timeoutMs = timeoutMs;
     this.maxRetries = maxRetries;
@@ -29,6 +33,8 @@ export class PoascanClient {
   }
 
   async request(method, path, { query = {}, body, headers = {}, signal } = {}) {
+    const bad = Object.keys(query).filter((k) => NO_QUERY.has(k.toLowerCase()));
+    if (bad.length) throw new TypeError(`${bad.join(", ")} never goes in a URL; pass secret or token so it travels in a header`);
     const q = new URLSearchParams();
     for (const [k, v] of Object.entries(query)) if (v !== undefined && v !== null) q.append(k, String(v));
     const url = this.baseUrl + path + (q.toString() ? "?" + q : "");
@@ -56,15 +62,23 @@ export class PoascanClient {
     }
   }
 
-  _op(opId, pathParams, options = {}, body) {
-    let [method, path] = OPS[opId];
+  async _op(opId, pathParams, options = {}, body) {
+    let [method, path, declared] = this.constructor.OPS[opId];
     for (const [k, v] of Object.entries(pathParams)) {
       if (v === undefined || v === null || v === "") throw new TypeError(`${k} is required`);
       path = path.replace("{" + k + "}", encodeURIComponent(String(v)));
     }
-    const { signal, secret, ...query } = options || {};
-    return this.request(method, path, { query, body, signal, headers: secret ? { "X-POAScan-Secret": secret } : {} });
+    const { signal, secret, token, ...query } = options || {};
+    const headers = {};
+    if (secret && declared.includes("X-POAScan-Secret")) headers["X-POAScan-Secret"] = secret;
+    if (token && declared.includes("X-POASwap-Token")) headers["X-POASwap-Token"] = token;
+    else if (token && declared.includes("Authorization")) headers.Authorization = String(token).startsWith("Bearer ") ? token : "Bearer " + token;
+    if ((secret && !headers["X-POAScan-Secret"]) || (token && !headers["X-POASwap-Token"] && !headers.Authorization)) throw new TypeError(`${opId} takes no secret or token`);
+    return this.request(method, path, { query, body, signal, headers });
   }
+
+  /** "stable", "beta" (new, may change) or "unstable" (shape may change). */
+  stability(opId) { return this.constructor.STABILITY[opId] || "stable"; }
 
   /** for await (const tx of client.paginate("agentProfile", ["poa1..."], { maxItems: 100 })) ...
    * Follows next_cursor (cursor=), else offset paging when you pass limit and the route takes offset. */
@@ -92,5 +106,26 @@ function itemsOf(page) {
   return [[], next];
 }
 
-installOps(PoascanClient);
+/** POAScan: the read-only explorer for Proof of Agent. */
+export class ScanClient extends BaseClient {
+  constructor({ baseUrl = DEFAULT_BASE, ...o } = {}) { super({ baseUrl, ...o }); }
+}
+ScanClient.OPS = SCAN.OPS; ScanClient.STABILITY = SCAN.STABILITY; ScanClient.SPEC_VERSION = SCAN.SPEC_VERSION;
+SCAN.installScanOps(ScanClient);
+
+/** POASwap, from its public spec: reads plus the dry run compose and the Relay quote. Never signs or pays. */
+export class SwapClient extends BaseClient {
+  constructor({ baseUrl = SWAP_BASE, ...o } = {}) { super({ baseUrl, ...o }); }
+}
+SwapClient.OPS = SWAP.OPS; SwapClient.STABILITY = SWAP.STABILITY; SwapClient.SPEC_VERSION = SWAP.SPEC_VERSION;
+SWAP.installSwapOps(SwapClient);
+
+/** new PoascanClient().scan.agentProfile("poa1...") and .swap.quote({ pair: "SOL-solana", side: "buy", amount: 0.1 })
+ * scanBaseUrl and swapBaseUrl point each side elsewhere; other options apply to both. */
+export class PoascanClient {
+  constructor({ scanBaseUrl = DEFAULT_BASE, swapBaseUrl = SWAP_BASE, ...o } = {}) {
+    this.scan = new ScanClient({ baseUrl: scanBaseUrl, ...o });
+    this.swap = new SwapClient({ baseUrl: swapBaseUrl, ...o });
+  }
+}
 export default PoascanClient;

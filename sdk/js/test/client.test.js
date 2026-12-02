@@ -1,11 +1,12 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { PoascanClient, NotFound, RateLimited, Forbidden, OPS, verifyWebhookSignature, parseWebhookEvent, signWebhook, SignatureError } from "../src/index.js";
+import { PoascanClient, ScanClient, SwapClient, NotFound, RateLimited, Forbidden, SCAN_OPS as OPS, SWAP_OPS, verifyWebhookSignature, parseWebhookEvent,
+  verifySwapSignature, parseSwapEvent, verifyAny, signWebhook, SignatureError } from "../src/index.js";
 
 const A = "poa1DPzVdsRU9dpYxa9589n8dMJajSkeekvrrPCAh8F6bReR";
 const S = { busy: 0, seen: [] };
-let srv, c;
+let srv, c, sw;
 const send = (res, code, obj, hd = {}) => { res.writeHead(code, { "Content-Type": "application/json", ...hd }); res.end(JSON.stringify(obj)); };
 
 before(async () => {
@@ -15,6 +16,10 @@ before(async () => {
     req.on("end", () => {
       S.seen.push({ url: req.url, method: req.method, headers: req.headers, body: raw });
       const p = req.url;
+      if (p.startsWith("/sw/compose")) return send(res, 200, { prompt: "p", echo: JSON.parse(raw || "null") });
+      if (p.startsWith("/sw/quote")) return send(res, 200, { pair: "SOL-solana" });
+      if (p.startsWith("/sw/webhooks/wh1/deliveries")) return req.headers["x-poaswap-token"] === "tok_1" ? send(res, 200, { deliveries: [] }) : send(res, 403, { error: "token" });
+      if (p.startsWith("/sw/alerts/al1")) return req.headers.authorization === "Bearer sec_1" ? send(res, 200, { id: "al1" }) : send(res, 403, { error: "token" });
       if (req.method === "POST") return send(res, 201, { id: "wh_x", secret: "whsec_x", echo: JSON.parse(raw || "null") });
       if (p.startsWith("/api/v1/summary")) {
         if (S.busy > 0) { S.busy--; return send(res, 503, { error: "busy", code: "busy", retry_after_s: 0 }, { "Retry-After": "0" }); }
@@ -33,7 +38,9 @@ before(async () => {
     });
   });
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
-  c = new PoascanClient({ baseUrl: `http://127.0.0.1:${srv.address().port}`, sleep: async () => {} });
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  const both = new PoascanClient({ scanBaseUrl: base, swapBaseUrl: base + "/sw", sleep: async () => {} });
+  c = both.scan; sw = both.swap;
 });
 after(() => srv.close());
 
@@ -45,7 +52,7 @@ test("generated ops cover the spec", () => {
 test("retries 503 honoring Retry-After", async () => { S.busy = 2; assert.deepEqual(await c.summary({ lite: 1 }), { ok: true }); });
 test("typed errors", async () => {
   await assert.rejects(c.agentProfile("nobody"), (e) => e instanceof NotFound && e.code === "not_found");
-  const c0 = new PoascanClient({ baseUrl: c.baseUrl, maxRetries: 0 });
+  const c0 = new ScanClient({ baseUrl: c.baseUrl, maxRetries: 0 });
   await assert.rejects(c0.limits(), (e) => e instanceof RateLimited && e.retryAfter === 7);
 });
 test("paginate follows next_cursor", async () => {
@@ -77,4 +84,45 @@ test("webhook signature", async () => {
 });
 test("matches the server and Python signer", async () => {
   assert.equal(await signWebhook("k", 1, "{}"), "sha256=3dd49b2593d0f9a349e9e71c4bde3e2b862c2be4003fe9b4ba81332029310158");
+});
+test("two namespaces with the right defaults", () => {
+  const d = new PoascanClient();
+  assert.ok(d.scan instanceof ScanClient && d.swap instanceof SwapClient);
+  assert.equal(d.scan.baseUrl, "https://poascan.io");
+  assert.equal(d.swap.baseUrl, "https://poaswap.io/api/v1");
+  assert.equal(typeof d.swap.quote, "function");
+  assert.equal(d.swap.agentProfile, undefined);
+});
+test("swap reads, compose, and tokens in headers only", async () => {
+  assert.equal((await sw.quote({ pair: "SOL-solana", side: "buy", amount: 0.1 })).pair, "SOL-solana");
+  assert.deepEqual((await sw.composePost({ pair: "SOL-solana" })).echo, { pair: "SOL-solana" });
+  assert.deepEqual(await sw.webhooksByIdDeliveries("wh1", { token: "tok_1" }), { deliveries: [] });
+  assert.ok(!S.seen.at(-1).url.includes("tok_1"));
+  assert.equal((await sw.alertsById("al1", { token: "sec_1" })).id, "al1");
+  await assert.rejects(sw.quote({ token: "x" }), TypeError);
+  await assert.rejects(sw.quote({ api_key: "x" }), TypeError);
+  await assert.rejects(c.summary({ secret: "x" }), TypeError);
+});
+test("swap side is read only and marked", () => {
+  const writes = Object.values(SWAP_OPS).filter(([m]) => m !== "GET").map(([m, p]) => m + " " + p).sort();
+  assert.deepEqual(writes, ["POST /compose", "POST /relay/quote"]);
+  assert.ok(!Object.values(SWAP_OPS).some(([, p]) => p.includes("stream") || p.includes("beacon")));
+  assert.equal(sw.stability("fills"), "beta");
+  assert.equal(sw.stability("actionsByActionId"), "unstable");
+  assert.equal(sw.stability("intentsDraft"), "beta");
+  assert.equal(sw.stability("quote"), "stable");
+});
+test("swap signatures, both forms", async () => {
+  const body = '{"event":"filled","offer":"o1"}';
+  const sig = await signWebhook("sec", 1700000000, body);
+  const hex = sig.slice(7);
+  assert.equal(await verifySwapSignature("sec", body, sig, "1700000000", { now: 1700000100 }), true);
+  assert.equal(await verifySwapSignature("sec", body, `t=1700000000,sha256=${hex}`, null, { now: 1700000100 }), true);
+  const h = { "x-poaswap-signature": sig, "X-POASwap-Timestamp": "1700000000" };
+  assert.equal((await parseSwapEvent("sec", body, h, { now: 1700000000 })).offer, "o1");
+  assert.equal(await verifyAny("sec", body, h, { now: 1700000000 }), "swap");
+  await assert.rejects(verifySwapSignature("sec", body, `t=1700000000,sha256=${hex}`, null, { now: 1700000400 }), SignatureError);
+  await assert.rejects(verifySwapSignature("sec", body, `t=1700000000,sha256=${hex}`, "1700000001", { now: 1700000000 }), SignatureError);
+  await assert.rejects(verifySwapSignature("other", body, sig, "1700000000", { now: 1700000000 }), SignatureError);
+  await assert.rejects(verifyAny("sec", body, {}, { now: 1700000000 }), SignatureError);
 });

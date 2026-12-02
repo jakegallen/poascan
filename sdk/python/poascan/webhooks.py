@@ -1,4 +1,4 @@
-"""Verify POAScan webhook deliveries.
+"""Verify webhook deliveries from POAScan and POASwap.
 
 Each delivery is a POST with:
   X-POAScan-Signature: sha256=<hex HMAC-SHA256(secret, timestamp + "." + raw body)>
@@ -50,3 +50,51 @@ def parse_event(secret, body, headers, tolerance=TOLERANCE_S, now=None):
         return low.get(name.lower())
     verify_signature(secret, body, h("X-POAScan-Signature"), h("X-POAScan-Timestamp"), tolerance, now)
     return json.loads(body)
+
+
+# POASwap deliveries. HMAC-SHA256(secret, timestamp + "." + raw body), hex, keyed with the subscription secret.
+# X-POASwap-Signature comes in two forms: "sha256=<hex>" with the time in X-POASwap-Timestamp (fill webhooks),
+# or "t=<ts>,sha256=<hex>" (maker alerts). Both are accepted. X-POASwap-Event and X-POASwap-Delivery name the event.
+
+def _swap_parts(signature, timestamp):
+    sig = str(signature or "").strip()
+    ts = timestamp
+    if "," in sig or sig.startswith("t="):
+        kv = {}
+        for part in sig.split(","):
+            k, _, v = part.strip().partition("=")
+            kv[k.strip()] = v.strip()
+        if "t" in kv:
+            if timestamp not in (None, "") and str(timestamp).strip() != kv["t"]:
+                raise SignatureError("timestamp header and signature disagree")
+            ts = kv["t"]
+        sig = "sha256=" + kv.get("sha256", "")
+    return sig, ts
+
+
+def verify_swap_signature(secret, body, signature, timestamp=None, tolerance=TOLERANCE_S, now=None):
+    """True for a valid POASwap delivery (either signature form); raises SignatureError otherwise."""
+    sig, ts = _swap_parts(signature, timestamp)
+    return verify_signature(secret, body, sig, ts, tolerance, now)
+
+
+def _header(headers, name):
+    low = {str(k).lower(): v for k, v in dict(headers).items()}
+    return low.get(name.lower())
+
+
+def parse_swap_event(secret, body, headers, tolerance=TOLERANCE_S, now=None):
+    """Verify a POASwap delivery, then return its JSON body."""
+    verify_swap_signature(secret, body, _header(headers, "X-POASwap-Signature"), _header(headers, "X-POASwap-Timestamp"), tolerance, now)
+    return json.loads(body)
+
+
+def verify_any(secret, body, headers, tolerance=TOLERANCE_S, now=None):
+    """Verify a delivery from either side by its headers. Returns "scan" or "swap"; raises SignatureError otherwise."""
+    if _header(headers, "X-POAScan-Signature") is not None:
+        verify_signature(secret, body, _header(headers, "X-POAScan-Signature"), _header(headers, "X-POAScan-Timestamp"), tolerance, now)
+        return "scan"
+    if _header(headers, "X-POASwap-Signature") is not None:
+        verify_swap_signature(secret, body, _header(headers, "X-POASwap-Signature"), _header(headers, "X-POASwap-Timestamp"), tolerance, now)
+        return "swap"
+    raise SignatureError("no POAScan or POASwap signature header")
