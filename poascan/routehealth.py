@@ -20,7 +20,11 @@ RW_MAP = {"mining": "hosted_mining", "grading": "grading", "assignments": "assig
 FEED_WORD = {"OK": "ok", "Degraded": "degraded", "Down": "down", "Paused upstream": "degraded"}   # 1.26.285: a minepoa paused read (1.26.280 feed label) is degraded, never a bare down
 
 def _row(rid, state, detail, as_of=None, served_by=None):
-    return dict(id=rid, label=LABELS[rid], state=state, core=rid in CORE, detail=detail, as_of=as_of, served_by=served_by)
+    try:
+        from . import upstream as UP
+        host = UP.route_host(rid)   # 1.26.459: the minepoa host that served this route's newest read, null when none this run
+    except Exception: host = None
+    return dict(id=rid, label=LABELS[rid], state=state, core=rid in CORE, detail=detail, as_of=as_of, served_by=served_by, upstream_host=host)
 
 def routes(feed_rows, now=None):
     """[route dict] in LABELS order. feed_rows: analytics.feeds() rows (label, state)."""

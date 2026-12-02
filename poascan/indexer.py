@@ -1,6 +1,6 @@
 """Polite poller for public minepoa.com endpoints. Read-only GETs only; never uses keys."""
 import collections, hashlib, json, os, random, re, shutil, tempfile, threading, time, urllib.request, urllib.error, glob, logging, zlib
-from . import db, strain as _ST, segments as _SG, fastindex as _FX, nodewarm as _NW
+from . import db, strain as _ST, segments as _SG, fastindex as _FX, nodewarm as _NW, upstream as _UP
 
 BASE = os.environ.get("POA_BASE", "https://minepoa.com")
 UA = "POAScan-indexer/1.0 (+https://poascan.io; read-only)"
@@ -64,6 +64,7 @@ NOT_MODIFIED = object()            # fetch(..., cond=True) result when the node 
 MAX_BODY = 96 * 1024 * 1024        # decoded size cap (the close list, read as it arrives, has its own: EPOCHS_MAX_BODY)
 _etags = {}                        # path -> ETag of the last 200, in memory only (a restart sends one plain GET)
 _lastmod = {}                      # path -> Last-Modified of the last 200 (sent as If-Modified-Since), in memory only
+_valid_host = {}                   # path -> the host those two validators came from: never sent to the other host (1.26.459)
 
 def _decode(raw, enc):
     """gzip bodies are inflated with a size cap; anything other than gzip or identity is refused."""
@@ -157,8 +158,23 @@ def _parse(path, raw):
     from . import analytics as _A
     return _A.parse_closes(raw.decode(json.detect_encoding(raw), "surrogatepass"))
 
+def _net_busy(msg, retry=None):
+    """A Busy that is a failover case (1.26.459): timeout, network error, 5xx or 503 warming. A 429, a halt notice, a shed or a
+    404 are answers from the host and never one."""
+    b = Busy(msg, retry); b.net = True; return b
+
 def fetch(path, timeout=60, endpoint=None, cond=False, soft=False, gate=None, epoch_sink=None, expect_sha256=None):
-    """GET BASE+path, return parsed JSON. Records health in fetch_log. Raises on failure.
+    """One minepoa read (1.26.459: failover). The same request goes to minepoa.com; when that fails as a timeout, network
+    error, 5xx or 503 warming it is retried once on minepoa.org if that host names the same chain (upstream.py). Single-id
+    reads (soft) and the close list never get a second host. Everything else is _fetch_one."""
+    base = BASE
+    def do(b):
+        c = cond and _valid_host.get(path, b) == b   # a validator learned on one host is never sent to the other
+        return _fetch_one(path, timeout, endpoint, c, soft, gate, epoch_sink, expect_sha256, b, base)
+    return _UP.call(base, path, do, lambda e: bool(getattr(e, "net", False)), key=endpoint or path.split("?")[0], retry=not soft)
+
+def _fetch_one(path, timeout, endpoint, cond, soft, gate, epoch_sink, expect_sha256, base, primary):
+    """GET base+path, return parsed JSON. Records health in fetch_log. Raises on failure.
     Always asks for gzip (SC-009). cond=True sends If-None-Match with the ETag of the last 200 for this exact path and
     returns NOT_MODIFIED on a 304, so the caller keeps what it stored. soft=True (single-id detail reads): redirects are
     not followed, and a 404 or a redirect (minepoa's answer for an unknown id) raises Missing without counting as an
@@ -176,10 +192,10 @@ def fetch(path, timeout=60, endpoint=None, cond=False, soft=False, gate=None, ep
     hd = {"User-Agent": UA, "Accept": "application/json", "Accept-Encoding": "gzip"}
     if cond and _etags.get(path): hd["If-None-Match"] = _etags[path]
     if cond and _lastmod.get(path): hd["If-Modified-Since"] = _lastmod[path]
-    req = urllib.request.Request(BASE + path, headers=hd)
+    req = urllib.request.Request(base + path, headers=hd)
     now = int(time.time()); t0 = time.time()
     try:
-        with (_NOREDIR.open(req, timeout=timeout) if soft else urllib.request.urlopen(req, timeout=timeout)) as r:
+        with (_NOREDIR.open(req, timeout=timeout) if soft or base != primary else urllib.request.urlopen(req, timeout=timeout)) as r:
             if gate is not None and gate(r.headers):
                 count_bytes(ep, GATE_WIRE_BYTES); _probe(ep, True, t0, "304"); count(ep, 304)
                 db.write("INSERT INTO fetch_log(endpoint,last_ok,fails,next_at,err) VALUES(?,?,0,0,NULL) "
@@ -204,6 +220,7 @@ def fetch(path, timeout=60, endpoint=None, cond=False, soft=False, gate=None, ep
                     _probe(ep, False, t0, "sha"); count(ep, "sha")
                     raise Busy("close body sha256 mismatch for %s" % path)
             data = _parse(path, raw); nraw = len(raw); raw = wire = None
+        _UP.verify(base, primary, path, data)   # an answer from the alternate must name the stored chain, else it is refused before anything is recorded
         hit = _ST.detect(path, data, r.headers)   # strain notice guard: a stand-in is never stored, cached or shown as data
         if hit and hit.get("kind") == "retired":   # the endpoint answered that it is retired: not a failure, not a stand-in
             _probe(ep, True, t0, "retired"); count(ep, 200); _ST.clear(path)
@@ -217,6 +234,7 @@ def fetch(path, timeout=60, endpoint=None, cond=False, soft=False, gate=None, ep
             else: _etags.pop(path, None)
             if lm: _lastmod[path] = lm
             else: _lastmod.pop(path, None)
+            _valid_host[path] = base
         db.write("INSERT INTO fetch_log(endpoint,last_ok,fails,next_at,bytes,err) VALUES(?,?,0,0,?,NULL) "
                  "ON CONFLICT(endpoint) DO UPDATE SET last_ok=excluded.last_ok, fails=0, next_at=0, bytes=excluded.bytes, run401=0",
                  (ep, now, nraw))
@@ -257,17 +275,18 @@ def fetch(path, timeout=60, endpoint=None, cond=False, soft=False, gate=None, ep
             _NW.record(path, warm, now, retry)
             _probe(ep, False, t0, "503 warming")
             _fail(ep, "HTTP 503 warming", retry)
-            raise Busy("HTTP 503", retry)
+            raise _net_busy("HTTP 503", retry)
         _probe(ep, False, t0, str(e.code))
         if e.code == 429: _hold[0] = max(_hold[0], time.time() + min(RETRY_AFTER_MAX_S, retry or BACKOFF_BASE_S))
         _fail(ep, f"HTTP {e.code}" + (" halted" if halt else ""), retry)
         if halt: raise Notice(f"HTTP {e.code} endpoint halted", retry)
+        if e.code >= 500 and not (soft and e.code == 503 and retry and SHED_RX.search(msg)): raise _net_busy(f"HTTP {e.code}", retry)
         raise Busy(f"HTTP {e.code}", retry)
     except Busy as e:
         _fail(ep, str(e), e.retry); raise
     except Exception as e:
         count(ep, "err"); _probe(ep, False, t0, type(e).__name__); _fail(ep, type(e).__name__ + ": " + str(e)[:120], None)
-        raise Busy(str(e))
+        raise _net_busy(str(e))
 
 def _probe(ep, ok, t0, code):
     try: db.write("INSERT INTO probes VALUES(?,?,?,?,?)", (int(time.time()), uptime_name(ep), 1 if ok else 0, int((time.time() - t0) * 1000), code))
