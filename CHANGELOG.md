@@ -11,6 +11,12 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [1.26.460] - 2026-12-02
+
+### Added
+- The SDK is on the API page (Spec tab): install lines for `@poascan/sdk` and `poascan`, links to npm, PyPI and `sdk/`, and one short example each.
+- `sdk` in the `/api/v1` index, an SDK section in `llms.txt` and `llms-full.txt`, and `info.x-sdk` plus an SDK line in the OpenAPI description. All additive.
+
 ## [1.26.459] - 2026-12-01
 
 ### Added

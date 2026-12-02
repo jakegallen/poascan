@@ -180,6 +180,29 @@ def mcp_body(qs, tools):
             f'<input type="search" name="q" value="{E(q)}" placeholder="Find a tool" aria-label="Find a tool" autocomplete="off" data-aq></form>')
     return form + '<div class="ares" data-ares>' + KIT.split(lst_html, pane) + "</div>"
 
+# ---------------- SDK ----------------
+def _sdk_rows():
+    from . import agentapi as AG
+    return [("JavaScript", AG.SDK["npm"], AG.SDK["install"]["npm"]), ("Python", AG.SDK["pypi"], AG.SDK["install"]["pip"]), ("Source", AG.SDK["source"], AG.SDK["source"].split("://", 1)[1])]
+SDK_JS = """import { PoascanClient } from "@poascan/sdk";
+
+const c = new PoascanClient();
+const agent = await c.scan.agentProfile("poa1...");
+const book = await c.swap.book();
+console.log(agent.balance, book.pairs);"""
+SDK_PY = """from poascan import Client
+
+c = Client()
+agent = c.scan.agent_profile("poa1...")
+book = c.swap.book()
+print(agent["balance"], book["pairs"])"""
+
+def sdk_body():
+    """The published SDK (sdk/ in the repo): install rows with the package pages, and one short example for each language. Read only."""
+    rows = "".join(f'<li><a href="{E(h)}" rel="noopener noreferrer">{E(t)}</a><code>{E(c)}</code>{copy(c if t != "Source" else h)}</li>' for t, h, c in _sdk_rows())
+    ex = KIT.split(f'<pre class="apip" tabindex="0">{E(SDK_JS)}</pre>' + copy(SDK_JS), f'<pre class="apip" tabindex="0">{E(SDK_PY)}</pre>' + copy(SDK_PY))
+    return '<span class="lbl">SDK</span>' + f'<ul class="aspec">{rows}</ul>' + ex
+
 def spec_body():
     from . import agentapi as AG, oneclick as OC
     l = OC.links("poascan", AG.MCP_URL); fb = OC.fallback("poascan", AG.MCP_URL)
@@ -191,6 +214,7 @@ def spec_body():
     lim = '<p class="dim small">Read-only, no keys. Cache and poll at most once a minute. More than 20 requests in 10 s returns 429.</p>'
     return (KIT.split('<span class="lbl">Config</span>' + f'<pre class="apip" tabindex="0">{E(snip)}</pre>' + copy(snip) + lim,
                       '<span class="lbl">Docs</span>' + f'<ul class="aspec">{dl}</ul>')
+            + sdk_body()
             + '<span class="lbl">Clients</span>' + f'<ul class="aspec clients">{cl}</ul>')
 
 def page(qs, page_fn):
