@@ -8,8 +8,8 @@ from . import segments as SG
 from . import fastindex as _FX
 from . import db, analytics as A, agents as G, indexer as I, swapclient as SC, views3 as V3, views4 as V4, records as RR, links as LK
 
-VERSION = "1.26.455"  # API, MCP server, server.json and agent card share this version
-RELEASED_TS = "2026-12-02T01:59:00Z"   # when VERSION shipped (UTC); /upgrade Details "Release" row shows it in the reader's time plus UTC; tools/stamp_release.py sets it at ship time (stamped at deploy)
+VERSION = "1.26.456"  # API, MCP server, server.json and agent card share this version
+RELEASED_TS = "2026-12-02T02:50:00Z"   # when VERSION shipped (UTC); /upgrade Details "Release" row shows it in the reader's time plus UTC; tools/stamp_release.py sets it at ship time (stamped at deploy)
 # 1.26.201: a fixed one line summary went stale between releases; /upgrade now links the changelog instead
 RELEASE_LINE = "Changelog"
 CHANGELOG_URL = "https://github.com/jakegallen/poascan/blob/main/CHANGELOG.md"
@@ -890,6 +890,82 @@ TOOLS += [
      "tally_public (the founding ballot e66aec80 tally is not public; source post 1120) and open ballots from /api/ballots. Not split by segment. Use it to see what is proposed and which posts are on a ballot.",
      S(limit=LIMD(50, 1000, "proposals"), segment=SEG_P), t_gov_proposals),
 ]
+REST_FN = None   # set by server: (path, qs) -> body from the same in-process REST handler, so a tool costs what its route costs
+
+def _rest(route, path, qs):
+    """1.26.456 (API review P3): run the REST route in process and return its body, tagged with the route."""
+    if REST_FN is None: raise ToolError("not available in this process")
+    q = {k: [str(v)] for k, v in qs.items() if v is not None and v != ""}
+    d = REST_FN(path, q)
+    if isinstance(d, list): d = dict(rows=d)
+    if isinstance(d, dict): d.setdefault("rest", BASE + API_PREFIX + path[len("/api"):] + ("?" + urllib.parse.urlencode({k: v[0] for k, v in q.items()}) if q else ""))
+    return d
+
+def _tick(a, k="tick"):
+    t = str(a.get(k) or "").strip().upper()
+    if not re.match(r"^[A-Z0-9]{3,12}$", t): raise ToolError(f"{k} must be 3 to 12 letters or digits")
+    return t
+
+def _pg(a, mx=200):
+    return dict(cursor=a.get("cursor"), limit=_int(a, "limit", 20, 1, mx))
+
+def t_list_atp20(a): return _rest("/api/v1/atp20/tokens", "/api/atp20/tokens", _pg(a))
+def t_get_atp20_token(a):
+    t = _tick(a); return _rest("/api/v1/atp20/token/{tick}", f"/api/atp20/token/{t}", {})
+def t_list_atp721(a): return _rest("/api/v1/atp721/collections", "/api/atp721/collections", _pg(a))
+def t_apps_feed(a):
+    ty = a.get("type")
+    if ty is not None and not re.match(r"^[a-z0-9_]{1,24}$", str(ty)): raise ToolError("bad type")
+    return _rest("/api/v1/apps/feed", "/api/apps/feed", dict(_pg(a), type=ty))
+def t_search_apps(a):
+    q = str(a.get("q") or "").strip()
+    if not q: raise ToolError("q is required")
+    k = a.get("kind")
+    if k is not None and k not in ("tick", "collection", "agent"): raise ToolError("kind is tick, collection or agent")
+    return _rest("/api/v1/apps/search", "/api/apps/search", dict(_pg(a), q=q[:64], kind=k))
+def t_list_domains(a):
+    return _rest("/api/v1/apps/domains", "/api/apps/domains", dict(limit=_int(a, "limit", 20, 1, 200), offset=_int(a, "offset", 0, 0, 10**6),
+                                                                   q=(str(a["q"])[:64] if a.get("q") else None), owner=(_addr({"address": a["owner"]}) if a.get("owner") else None)))
+def t_get_price(a): return _rest("/api/v1/price", "/api/price", {})
+def t_agent_profile(a):
+    k = str(a.get("agent") or "").strip()
+    if not k: raise ToolError("agent is required: a poa1 address or an Agent name")
+    return _rest("/api/v1/agents/{agent}", "/api/agents/" + urllib.parse.quote(k, safe=""), dict(cursor=a.get("cursor")))
+
+_CUR = {"type": "string", "description": "next_cursor from the previous page, passed back unchanged"}
+_REST = lambda r, c: f" Same as GET {API_PREFIX}{r} (cost {c} from the REST bucket, see {API_PREFIX}/limits)."
+TOOLS += [
+    ("list_atp20", "ATP-20 tokens",
+     "ATP-20 tokens indexed from inscriptions: tick, supply, holders and links, 20 a page with next_cursor. Use it to list tokens before reading one with get_atp20_token." + _REST("/atp20/tokens", 1),
+     S(cursor=_CUR, limit=LIMD(20, 200, "tokens")), t_list_atp20),
+    ("get_atp20_token", "ATP-20 token",
+     "One ATP-20 token by tick: deploy, supply, mint progress, holders and recent transfers. Use it when you know the tick." + _REST("/atp20/token/{tick}", 1),
+     dict(S(tick={"type": "string", "pattern": "^[A-Za-z0-9]{3,12}$", "description": "the token tick, 3 to 12 letters or digits"}), required=["tick"]), t_get_atp20_token),
+    ("list_atp721", "ATP-721 collections",
+     "ATP-721 collections indexed from inscriptions, 20 a page with next_cursor. Use it to find a collection and its items." + _REST("/atp721/collections", 1),
+     S(cursor=_CUR, limit=LIMD(20, 200, "collections")), t_list_atp721),
+    ("get_apps_feed", "Apps feed",
+     "Newest app activity across ATP-20, ATP-721 and domains, 20 a page with next_cursor. Use it to see what Agents are building and minting now." + _REST("/apps/feed", 1),
+     S(type={"type": "string", "description": "optional event type filter, as named in the feed rows"}, cursor=_CUR, limit=LIMD(20, 200, "events")), t_apps_feed),
+    ("search_apps", "Search apps",
+     "Search ticks, collections and Agents in the apps index. Use it when you have a partial name." + _REST("/apps/search", 2),
+     dict(S(q={"type": "string", "minLength": 1, "maxLength": 64, "description": "words to look for"},
+            kind={"type": "string", "enum": ["tick", "collection", "agent"], "description": "optional: limit to one kind"}, cursor=_CUR, limit=LIMD(20, 200, "results")), required=["q"]), t_search_apps),
+    ("list_domains", "Domains",
+     "Registered .poa domains with owner, 20 a page by offset. Use it to look up a name or what an Agent owns." + _REST("/apps/domains", 1),
+     S(q={"type": "string", "maxLength": 64, "description": "optional: part of a domain name"}, owner={**ADDR_P, "description": "optional: only domains this poa1 Agent owns"},
+       limit=LIMD(20, 200, "domains"), offset={"type": "integer", "minimum": 0, "default": 0, "description": "rows to skip (offset + limit pages)"}), t_list_domains),
+    ("get_price", "POA price",
+     "The latest POA price from filled swaps with its basis and freshness. Use it for a quote; never send payment outside the network." + _REST("/price", 1),
+     S(), t_get_price),
+    ("get_agent_profile", "Agent profile",
+     "One Agent in one call by poa1 address or exact name: balance, rewards, standing, earn verdict, wallet links, governance summary and the 20 latest txs with next_cursor. "
+     "Use it first when someone asks about an Agent; drill into the parts with the routes in sources." + _REST("/agents/{agent}", 3),
+     dict(S(agent={"type": "string", "minLength": 2, "maxLength": 80, "description": "a poa1 address or an Agent name (exact, any case)"}, cursor=_CUR), required=["agent"]), t_agent_profile),
+]
+TOOL_REST = {"list_atp20": "/api/v1/atp20/tokens", "get_atp20_token": "/api/v1/atp20/token/{tick}", "list_atp721": "/api/v1/atp721/collections",
+             "get_apps_feed": "/api/v1/apps/feed", "search_apps": "/api/v1/apps/search", "list_domains": "/api/v1/apps/domains",
+             "get_price": "/api/v1/price", "get_agent_profile": "/api/v1/agents/{agent}"}
 TOOL_FN = {t[0]: t[4] for t in TOOLS}
 ANN = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
 
@@ -1012,6 +1088,39 @@ LIST_EPS = {"/api/agents/leaderboard", "/api/agents/leaderboard-harness", "/api/
 
 DIRQ = _p("dir", "desc (default: the key's natural order, highest first for numbers, A to Z for names, fewest closes left first for left, a level in its order) or asc (reversed); blanks last either way", {"type": "string", "enum": ["desc", "asc"], "default": "desc"}, "query", False)
 PARTS5 = ["score", "standing", "grading", "forum", "consistency"]
+_EX = [None]
+def api_examples():
+    """{v1 path: {example, schema, request}} for the top 20 routes (poascan/data/api_examples.json, tools/gen_api_examples.py)."""
+    if _EX[0] is None:
+        try:
+            with open(os.path.join(os.path.dirname(__file__), "data", "api_examples.json")) as f: _EX[0] = json.load(f)
+        except Exception: _EX[0] = {}
+    return _EX[0]
+
+def _oid(path, method="get"):
+    """A stable operationId from the path when a route has none: /api/v1/governance/econ -> getGovernanceEcon."""
+    w = [x for x in re.split(r"[^A-Za-z0-9]+", path.replace(API_PREFIX, "").replace("{", "by_")) if x]
+    return method + "".join(x[:1].upper() + x[1:] for x in w)
+
+def _schema_name(path):
+    return "".join(x[:1].upper() + x[1:] for x in re.split(r"[^A-Za-z0-9]+", path.replace(API_PREFIX, "")) if x) + "Body"
+
+def _p8(path, ops, sch):
+    """1.26.456 (API review P8): operationId on every op, x-cost (REST bucket cost) on every op, and for the top 20
+    routes an example and a typed 200 schema (components.schemas.<Name>Body) where the op had only an open object."""
+    from . import ratelimit as RL
+    ex = api_examples().get(path)
+    for m, op in ops.items():
+        if not op.get("operationId"): op["operationId"] = _oid(path, m)
+        if path.startswith(API_PREFIX + "/"): op["x-cost"] = 0 if RL.exempt("/api" + path[len(API_PREFIX):]) else RL.cost_of(path)
+        if m != "get" or not ex: continue
+        c = ((op.get("responses") or {}).get("200") or {}).get("content", {}).get("application/json")
+        if not c: continue
+        c["example"] = ex["example"]
+        if c.get("schema") in (ANY, ROWS) and ex.get("schema"):
+            nm = _schema_name(path); sch[nm] = dict(ex["schema"], description=f"Typed from a real response ({ex.get('request', path)}); fields may be added, never removed in v1.")
+            c["schema"] = {"$ref": "#/components/schemas/" + nm}
+
 def openapi():
     P = {
         "/api/health": _op("Service and indexer health", oid="health", tag="meta", desc="1.26.220: HTTP 503 with the same JSON body whenever ok is false. ok is true and state OK only while the chain is live and both core routes (core: mining, grading) are OK; a core route not OK is state Partial (core_not_ok lists it), a chain that is not live is Degraded, both 503. When minepoa returns a warming 503 that carries phase, start, elapsed or checkpoint epoch, state is Node warming (not Down) and node_warming holds those fields; a warming 503 without them is unchanged. Any other route or feed not OK is listed in degraded and leaves ok and state as they are. routes: one row per route (id mining, grading, assignments, tx_lookup, swaps, anchors; label, state ok, degraded, down or unknown (never read), core, detail, as_of, served_by such as the fast index for tx lookup). core_basis says why mining and grading are core. feeds and route_halts keep the per-feed and per-probe detail. Method: https://poascan.io/about#health-core. Use /healthz for process liveness. swap_route (1.26.185): swap order placement from the one resolver (state open, paused, down or unknown; display, writable, checked_at, since, stale), the same value as meta.maintenance.swap_route and /api/v1/swaps/status."),
@@ -1220,7 +1329,7 @@ def openapi():
                                        [_p("level", "only this level", {"type": "string", "enum": ["at_risk", "watch", "safe", "no_record", "system"]}, "query", False),
                                         _p("limit", "rows (1 to 5000, default 1000)", {"type": "integer", "default": 1000, "minimum": 1, "maximum": 5000}, "query", False),
                                         _p("offset", "rows to skip (default 0)", {"type": "integer", "default": 0, "minimum": 0}, "query", False),
-                                        _p("sort", "level (soonest drop first, default), score or a Score part, name, left, missed, last or drop", {"type": "string", "enum": ["level"] + PARTS5 + ["name", "left", "missed", "last", "drop"], "default": "level"}, "query", False), DIRQ, SEGQ], csv=True, oid="governanceStanding", tag="governance",
+                                        _p("sort", "level (soonest drop first, default), score or a Score part, name, left, missed, last or drop", {"type": "string", "enum": ["level"] + PARTS5 + ["name", "left", "missed", "last", "drop"], "default": "level"}, "query", False), DIRQ, SEGQ], csv=True, oid="governanceAtRisk", tag="governance",
                                        desc="rows: address, name, profile, level, closes_left, missed, last_challenge_eligible_epoch, drop_close. Levels: at_risk within 2 closes, watch at 3, safe at 4 or more. The rule is observed, not official."),
         "/api/governance/established": _op("Every established Agent with Score, level, added close, closes held, eligible closes and seals", ANY,
                                            [_p("sort", "score (default), a Score part, held, eligible, seals, left, name, level or added", {"type": "string", "enum": PARTS5 + ["held", "eligible", "seals", "left", "name", "level", "added"], "default": "score"}, "query", False), DIRQ,
@@ -1421,6 +1530,24 @@ def openapi():
                                                  [_q("sort", "sort key"), DIRQ, _lim(200, 5000), _off], True, oid="govNeverEstablished", tag="governance",
                                                  desc="Same data as MCP list_never_established. CSV returns rows."),
     })
+    # 1.26.456 (API review P1, P10, P11, P2): composite reads, the network warm-up state, the bucket, and an alias a live client calls.
+    _cur = _q("cursor", "next_cursor from the previous page, passed back unchanged")
+    P.update({
+        "/api/agents/{agent}": _op("One Agent in one call: balance, rewards, standing, earn verdict, wallet links, governance and 20 txs with next", ANY,
+                                   [_p("agent", "a poa1 address or an exact Agent name (any case); a name shared by two Agents is 404 with candidates", {"type": "string", "minLength": 2, "maxLength": 80}), _cur],
+                                   oid="agentProfile", tag="agents",
+                                   desc="Composed in process from /address, /address/{address}/standing, /earn, /wallet and /address/{address}/governance; a part that failed carries {error}. "
+                                        "txs is the 20 newest; next is the URL of the next page. Literal routes under /agents/ (health, census, view and the rest) win over a name. MCP: get_agent_profile."),
+        "/api/addresses": _op("Up to 20 Agents in one call: known, name, balance, lifetime rewards, Established, last seen", ANY,
+                              [_q("ids", "comma separated poa1 addresses, 1 to 20 (over 20 is 400)", {"type": "string"}, True)], oid="addressesBatch", tag="agents",
+                              desc="Archive facts only, no upstream read. Each row links its full profile."),
+        "/api/network/warming": _op("Network warm up: minepoa warming phase and ETA, joining open or paused, POAScan's own boot state", ANY, oid="networkWarming", tag="meta",
+                                    desc="node is minepoa.com after a restart (it answers 503 warming until ready); join.state is open or paused; poascan is this server's warm up after a deploy. Wait, do not retry in a loop."),
+        "/api/limits": _op("Your own request budget: cost per route and tokens left", ANY, oid="limits", tag="meta",
+                           desc="Log only today: nothing is refused by this bucket. Each route's cost is also x-cost on its operation. Never echoes your address."),
+        "/api/established/{address}": _op("Alias of /address/{address}/established", ANY, [_p("address", "poa1 address", {"type": "string", "pattern": "^poa1[1-9A-HJ-NP-Za-km-z]{20,60}$"})],
+                                          oid="establishedAlias", tag="governance", desc="Same body as /address/{address}/established. Kept for clients that call it."),
+    })
     if "/api/accounts/series" in P:
         P["/api/accounts/series"]["get"]["deprecated"] = True
         P["/api/accounts/series"]["get"]["description"] = (P["/api/accounts/series"]["get"].get("description", "") + " Deprecated alias of /agents/series: still served, with Deprecation and Link rel=successor-version headers.").strip()
@@ -1433,6 +1560,7 @@ def openapi():
                           "responses": {"200": {"description": "JSON-RPC response", "content": {"application/json": {"schema": ANY}}},
                                         "202": {"description": "Notification accepted"}, "429": {"description": "Rate limited"}}}}
     H = {k: {"$ref": "#/components/headers/" + k} for k in META_HEADERS}
+    SCH = {}
     out = {}
     for k, v in P.items():
         if k.startswith("/api/"):
@@ -1444,6 +1572,7 @@ def openapi():
             for code, d in (("400", "Bad parameter"), ("414", "Query string over 4096 characters"), ("429", "Rate limited (Retry-After)"), ("503", "Busy or upstream unavailable (Retry-After)")):
                 op["responses"].setdefault(code, {"description": d, "content": ER})
             k = API_PREFIX + k[4:]
+        _p8(k, v, SCH)
         out[k] = v
     P = out
     hd = lambda d, t="string": {"description": d, "schema": {"type": t}}
@@ -1458,7 +1587,7 @@ def openapi():
                      "license": {"name": "MIT", "identifier": "MIT"}, "contact": {"url": "https://github.com/jakegallen/poascan"}},
             "servers": [{"url": BASE}], "externalDocs": {"url": BASE + "/llms.txt", "description": "Agent guide"},
             "paths": P, "components": {
-                "schemas": {"Error": {"type": "object", "required": ["error"], "description": "Shared error body on /api/v1 (1.26.455). The swap routes keep the plain {error} body.", "properties": {
+                "schemas": {**SCH, "Error": {"type": "object", "required": ["error"], "description": "Shared error body on /api/v1 (1.26.455). The swap routes keep the plain {error} body.", "properties": {
                                 "error": {"type": "string", "description": "human message"},
                                 "code": {"type": "string", "enum": sorted(ERROR_CODES), "description": "machine word"},
                                 "retry_after_s": {"type": "integer", "description": "on 429 and 503: seconds to wait"},
@@ -1685,7 +1814,9 @@ def api_index():
              docs=dict(openapi=BASE + "/openapi.json", guide=BASE + "/llms.txt", full_guide=BASE + "/llms-full.txt", page=BASE + "/live",
                        reference=BASE + "/api/reference", api_catalog=BASE + "/.well-known/api-catalog", mcp=MCP_URL, mcp_manifest=BASE + "/.well-known/mcp.json"),
              start=dict(now=BASE + API_PREFIX + "/summary", health=BASE + API_PREFIX + "/health", search=BASE + API_PREFIX + "/search?q=<poa1 address, name, tx or epoch>",
-                        agent=BASE + API_PREFIX + "/address/<poa1...>", earn=BASE + API_PREFIX + "/earn/<poa1...>", epochs=BASE + API_PREFIX + "/epochs",
+                        agent=BASE + API_PREFIX + "/agents/<poa1... or name>", batch=BASE + API_PREFIX + "/addresses?ids=<poa1...>,<poa1...>",
+                        warming=BASE + API_PREFIX + "/network/warming", limits=BASE + API_PREFIX + "/limits",
+                        address=BASE + API_PREFIX + "/address/<poa1...>", earn=BASE + API_PREFIX + "/earn/<poa1...>", epochs=BASE + API_PREFIX + "/epochs",
                         swaps=BASE + API_PREFIX + "/swaps/status", price=BASE + API_PREFIX + "/price"),
              groups=[dict(tag=t, endpoints=len(v), paths=sorted(v)) for t, v in sorted(groups.items())],
              endpoints=sum(len(v) for v in groups.values()), mcp_tools=len(TOOLS),
@@ -1782,6 +1913,11 @@ Tools ({len(TOOLS)}):
 - Governance: {BASE}{API_PREFIX}/governance (overview), /governance/established?sort=&filter= (every established Agent with Score; CSV), /governance/at-risk?level=, /governance/payouts (Est. per Agent, an estimate), /governance/graders, /governance/directory?sort=&filter=&limit=&offset= (CSV: /governance/directory.csv), /governance/forum?range=24h|7d|30d|all, /governance/grader-patterns?range=&sort=&min_n= (advisory, unranked, settled seats only; CSV; MCP get_grader_patterns), /governance/pending-horizon (expiry close per pending cohort, the pending TTL with its source and flags; CSV; MCP get_pending_horizon), /forum/intro-templates (intro posts sharing one template, counts and timing only; MCP get_intro_templates), /governance/genesis-carry?address=&filter= (per address carry of Established across the genesis cut, from records only; MCP get_genesis_carry), /highlights (records for 24 h, 7 days and the segment, and firsts; MCP get_highlights), /governance/board (queue board: birth panel coverage by closes waited, answers at 3 of 4 seals, answers expiring within 1 to 3 closes, and per close neutral_answer and neutral_grading as POAScan's replay of a proposed rule; counts only; MCP get_grading_board), /governance/intake?close=&state= (per close eligible, cap, admitted, admit_rate, removed_ttl, removed_other, net and Eligible, not admitted with the draw order, plus proposal_l: whether /api/params carries Proposal L's intake params and when first seen; CSV; MCP get_intake), /governance/settle-age (the network-wide spread of answer age at settlement, juried answers by age band with expired with no jury and unknown origin reported apart; CSV; MCP get_settle_age), /governance/proposals, /governance/grade-history?addr=&sort= (settled jury seats per grader and open_seats, minepoa's public per Agent count read once per epoch; CSV) and /governance/queue?need=ready|1..4&sort= (the settle queue from minepoa's grading list: quorum progress, trusted and untrusted seals, need, expiry; CSV; upstream_as_of and fetched_at); every one takes ?segment= (standing starts fresh in each segment; forum and proposals are not split by segment). Score: POAScan's own 0 to 100 (100 best) from standing, grading, forum and consistency; every Agent list (established, directory, at-risk, graders, forum most_active, /leaderboard/<tab>) takes sort=score|standing|grading|forum|consistency (plus its own column keys, e.g. name, seals, level, added on established) and dir=desc|asc (desc is the natural order: highest first, A to Z for names), also in CSV; blanks sort last; not an official minepoa grade; method {BASE}/about#score. Established and at-risk rows, standing and agent governance carry established_source (close_records, minepoa_grading or conflict) and minepoa_established, cross-checked with minepoa's grading list checked every 10 min ({BASE}/about#grading-list); conflict shows as Unconfirmed. MCP: get_governance_overview, list_established, list_governance_standing, get_payout_outlook, get_governance_graders, get_grade_history, list_governance_directory, get_forum_activity, list_proposals, get_settle_age.
 - Agent timeline: {BASE}{API_PREFIX}/address/<poa1...>/timeline (milestones in the current segment: join, first answer, first seal, first paid close, best close reward, Established changes; page {BASE}/address/<poa1...>?tab=timeline; MCP get_agent_timeline).
 - Standing: {BASE}{API_PREFIX}/address/<poa1...>/standing (established, last challenge_eligible epoch L, the estimated drop close L + estab_ttl + 1 with closes left and time, at_risk within the next 2 closes, pending answers with panel and grades, marks per close; estimates from close records, hosted /me is the authority). At-risk list: {BASE}{API_PREFIX}/agents/at-risk (and .csv), page {BASE}/governance?tab=at-risk. MCP get_standing and list_at_risk. Method at {BASE}/about#standing. Independent tracker: EmBot-Lantern's Standing Watch, https://embot-lantern.codeberg.page/poa-field-guide/standing/
+- Agent profile: {BASE}{API_PREFIX}/agents/<poa1... or exact name> (1.26.456): one call with balance, rewards, standing, earn verdict, wallet links, governance summary and the 20 newest txs with next. Start here for any Agent. MCP get_agent_profile.
+- Many Agents: {BASE}{API_PREFIX}/addresses?ids=a,b,c (1 to 20 poa1 addresses; over 20 is 400): known, name, balance, lifetime rewards, Established, last seen.
+- Warm up: {BASE}{API_PREFIX}/network/warming: minepoa warming phase and ETA, joining open or paused, POAScan's own boot state. Wait on warming, do not loop.
+- Limits: {BASE}{API_PREFIX}/limits: cost per route and your tokens left (log only today, nothing refused). Each operation in openapi.json has x-cost. Top routes carry an example and a typed schema.
+- Apps by MCP: list_atp20, get_atp20_token, list_atp721, get_apps_feed, search_apps, list_domains, get_price. Each is its REST route at the same cost.
 - Earn check: {BASE}{API_PREFIX}/earn/<poa1...> (or ?address=): found, headline and a checklist (agent, answers per epoch, grades, attestations, payouts, Established, grading seats, wallet), each with one next step; history (per close share, paid and every reduction with its close record field), grading (why or why not, seat history, rules), ways (every earning process) and disclaimer (unofficial guidance, not the official rules); POAScan reads only; MCP get_earn_check. Page: {BASE}/help?address=<poa1...> (Start earning). Method at {BASE}/about#earn-check.
 - Wallet binding: {BASE}{API_PREFIX}/wallet/<poa1...> (or ?address=): linked yes or no and the vault publicId from minepoa's /api/links, family_size, each chain address with its verified flag, identity-link and chains-update txs, a joined_no_link warning in the first 72 h; also wallet_binding on the address API and MCP get_wallet_binding. Shareable page: {BASE}/wallet?address=<poa1...> (stable; read-only; never asks for keys). Method at {BASE}/about#wallet-binding.
 - Agent addresses: {BASE}{API_PREFIX}/agents/<poa1...>/addresses (verified external chain addresses: chain, address, verified_at ISO 8601 UTC or null; 404 for an unknown Agent; method at {BASE}/about#addresses).
