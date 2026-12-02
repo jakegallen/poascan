@@ -2628,73 +2628,141 @@
     ],
     "type": "object"
    },
-   "NetworkWarmingBody": {
+   "NetworkWarming": {
     "additionalProperties": true,
-    "description": "Typed from a real response (/api/v1/network/warming); fields may be added, never removed in v1.",
+    "description": "GET /api/v1/network/warming. Stable field names.",
     "properties": {
      "checked_at": {
+      "format": "date-time",
       "type": "string"
      },
      "join": {
       "additionalProperties": true,
+      "description": "joining",
       "properties": {
        "http_route": {
-        "additionalProperties": true,
-        "properties": {
-         "as_of": {
-          "type": "string"
-         },
-         "halted": {
-          "type": "boolean"
-         },
-         "note": {
-          "type": "string"
-         },
-         "since": {}
-        },
-        "type": "object"
+        "type": [
+         "object",
+         "null"
+        ]
        },
        "open": {
         "type": "boolean"
        },
        "state": {
+        "enum": [
+         "open",
+         "paused",
+         "halted"
+        ],
         "type": "string"
        }
       },
-      "type": "object"
+      "required": [
+       "state",
+       "open",
+       "http_route"
+      ],
+      "type": "object",
+      "x-stable": true
      },
      "node": {
       "additionalProperties": true,
+      "description": "minepoa.com warm up after a restart",
       "properties": {
-       "as_of": {},
-       "checkpoint_epoch": {},
-       "phase": {},
-       "ready_at": {},
-       "ready_eta_seconds": {},
-       "since": {},
+       "as_of": {
+        "type": [
+         "integer",
+         "null"
+        ]
+       },
+       "checkpoint_epoch": {
+        "type": [
+         "integer",
+         "null"
+        ]
+       },
+       "phase": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "ready_at": {
+        "type": [
+         "integer",
+         "null"
+        ]
+       },
+       "ready_eta_seconds": {
+        "type": [
+         "integer",
+         "null"
+        ]
+       },
+       "since": {
+        "type": [
+         "integer",
+         "null"
+        ]
+       },
        "warming": {
         "type": "boolean"
        }
       },
-      "type": "object"
+      "required": [
+       "warming",
+       "phase",
+       "ready_eta_seconds",
+       "ready_at",
+       "since",
+       "as_of",
+       "checkpoint_epoch"
+      ],
+      "type": "object",
+      "x-stable": true
      },
      "note": {
       "type": "string"
      },
      "poascan": {
       "additionalProperties": true,
+      "description": "this server's warm up after a deploy (unix seconds)",
       "properties": {
-       "serving_ts": {
-        "type": "integer"
+       "done_at": {
+        "type": [
+         "number",
+         "null"
+        ]
+       },
+       "phases_s": {
+        "type": "object"
+       },
+       "serving_at": {
+        "type": [
+         "number",
+         "null"
+        ]
        },
        "warming": {
         "type": "boolean"
        }
       },
-      "type": "object"
+      "required": [
+       "warming"
+      ],
+      "type": "object",
+      "x-stable": true
      }
     },
-    "type": "object"
+    "required": [
+     "node",
+     "join",
+     "poascan",
+     "checked_at"
+    ],
+    "type": "object",
+    "x-stable": true
    },
    "ParamsBody": {
     "additionalProperties": true,
@@ -4663,6 +4731,97 @@
     },
     "type": "object"
    },
+   "WebhookCloseData": {
+    "additionalProperties": true,
+    "description": "data of a close event. kind epoch: offer_id null, close_reason epoch_close. kind offer: a swap offer reached a final state.",
+    "properties": {
+     "agents_paid": {
+      "type": "integer"
+     },
+     "close_reason": {
+      "enum": [
+       "epoch_close",
+       "filled",
+       "cancelled",
+       "expired",
+       "delisted",
+       "refunded"
+      ],
+      "type": "string"
+     },
+     "closed_at": {
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "epoch": {
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "fill_txid": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "kind": {
+      "enum": [
+       "epoch",
+       "offer"
+      ],
+      "type": "string"
+     },
+     "maker": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "offer_id": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "poa": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "taker": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "total_paid": {
+      "type": "number"
+     },
+     "url": {
+      "type": "string"
+     },
+     "your_reward": {
+      "type": [
+       "number",
+       "null"
+      ]
+     }
+    },
+    "required": [
+     "kind",
+     "offer_id",
+     "close_reason",
+     "epoch",
+     "closed_at",
+     "url"
+    ],
+    "type": "object",
+    "x-stable": true
+   },
    "WebhookCreate": {
     "additionalProperties": false,
     "properties": {
@@ -4733,6 +4892,74 @@
      }
     },
     "type": "object"
+   },
+   "WebhookJoinData": {
+    "additionalProperties": true,
+    "description": "data of a join event: new Agents since the last event",
+    "properties": {
+     "agents": {
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 20,
+      "type": "array"
+     },
+     "count": {
+      "type": "integer"
+     },
+     "since": {
+      "type": "integer"
+     },
+     "url": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "count",
+     "agents",
+     "since",
+     "url"
+    ],
+    "type": "object",
+    "x-stable": true
+   },
+   "WebhookRouteHaltData": {
+    "additionalProperties": true,
+    "description": "data of a route_halt event: the swap route turned open or halted",
+    "properties": {
+     "display": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "route": {
+      "enum": [
+       "swap_route"
+      ],
+      "type": "string"
+     },
+     "since": {},
+     "state": {
+      "enum": [
+       "open",
+       "halted"
+      ],
+      "type": "string"
+     },
+     "url": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "route",
+     "state",
+     "display",
+     "since",
+     "url"
+    ],
+    "type": "object",
+    "x-stable": true
    }
   }
  },
@@ -4751,7 +4978,7 @@
   },
   "summary": "Read-only explorer API for Proof of Agent (poa-mainnet-1)",
   "title": "POAScan API",
-  "version": "1.26.457"
+  "version": "1.26.458"
  },
  "openapi": "3.1.0",
  "paths": {
@@ -20326,7 +20553,7 @@
   },
   "/api/v1/network/warming": {
    "get": {
-    "description": "node is minepoa.com after a restart (it answers 503 warming until ready); join.state is open or paused; poascan is this server's warm up after a deploy. Wait, do not retry in a loop. Also served at /api/network/warming (unversioned alias, same response).",
+    "description": "node is minepoa.com after a restart (it answers 503 warming until ready); join.state is open or paused; poascan is this server's warm up after a deploy. Wait, do not retry in a loop. Also served at /api/network/warming (unversioned alias, same response). Stable: these field names are locked and will not be renamed or removed in v1; fields may be added.",
     "operationId": "networkWarming",
     "parameters": [],
     "responses": {
@@ -20356,12 +20583,16 @@
          },
          "note": "...",
          "poascan": {
-          "serving_ts": 1764630000,
+          "done_at": 1796182300.12,
+          "phases_s": {
+           "db_init": 24.25
+          },
+          "serving_at": 1796181400.58,
           "warming": false
          }
         },
         "schema": {
-         "$ref": "#/components/schemas/NetworkWarmingBody"
+         "$ref": "#/components/schemas/NetworkWarming"
         }
        }
       },
@@ -20451,7 +20682,8 @@
      "meta"
     ],
     "x-alias": "/api/network/warming",
-    "x-cost": 1
+    "x-cost": 1,
+    "x-stable": true
    }
   },
   "/api/v1/notices/verified": {

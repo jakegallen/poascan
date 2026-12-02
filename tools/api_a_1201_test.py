@@ -111,5 +111,12 @@ finally:
     proc.terminate()
     try: proc.wait(10)
     except Exception: proc.kill()
+# 1.26.458: the warm up read is slot free and its node and join parts are cached 10 s
+_src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "poascan", "server.py")).read()
+check("warming route is slot free", 'if p in ("/api/network/warming", "/api/v1/network/warming"): return True' in _src)
+from poascan import apiplus as _APX
+_APX._WARM.update(t=time.time(), v=({"phase": "replay"}, None, "open"))
+_w = _APX.warming(dict(serving_at=1.0, done_at=None, phases_s={}, warming=True))
+check("warming serves the cached node and join parts", _w["node"]["phase"] == "replay" and _w["join"]["open"] is True and _w["poascan"]["warming"] is True)
 print(f"{len(FAILS)} failed" if FAILS else "all ok")
 sys.exit(1 if FAILS else 0)

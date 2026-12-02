@@ -1,4 +1,6 @@
-"""SDKs (sdk/python, sdk/js): regenerate from this repo's spec, run both test suites, check every operation has a method,
+"""SDKs (sdk/python, sdk/js): one client, client.scan and client.swap. Regenerate from the pinned specs, check the POAScan pin
+against this repo's spec (no breaking change) and that client.swap only exposes reads plus compose and the Relay quote from
+POASwap's public spec, run both test suites, check every operation has a method,
 then drive a local POAScan with the Python SDK (typed errors, limits, warming, webhook dry_run and register) and check that
 the server's webhook signer and both SDK verifiers agree. The SDK package is also named poascan, so it runs in a
 subprocess with only sdk/python on its path."""
@@ -18,7 +20,16 @@ def sdk(code, *args):
     return r.returncode, r.stdout.strip(), r.stderr.strip()[-400:]
 
 r = subprocess.run([sys.executable, os.path.join(ROOT, "sdk", "gen.py")], cwd=ROOT, env=env0, capture_output=True, text=True)
-check("gen.py builds both op layers from the spec", r.returncode == 0 and "operations" in r.stdout)
+check("gen.py builds both op layers from the pinned specs", r.returncode == 0 and "scan:" in r.stdout and "swap:" in r.stdout)
+r = subprocess.run([sys.executable, os.path.join(ROOT, "sdk", "spec_diff.py"), "--side", "scan", "--live", "repo"], cwd=ROOT, env=env0, capture_output=True, text=True)
+check("POAScan pin vs this repo's spec: nothing breaking", r.returncode == 0 and "0 breaking" in r.stdout)
+pin = json.load(open(os.path.join(ROOT, "sdk", "specs", "poaswap.openapi.json")))
+check("POASwap pin is POASwap's public spec (servers poaswap.io)", [x.get("url") for x in pin.get("servers", [])] == ["https://poaswap.io/api/v1"])
+c, out, err = sdk("import json; from poascan._swap import OPS; print(json.dumps({k: list(v) for k, v in OPS.items()}))")
+sw = json.loads(out) if c == 0 else {}
+check("client.swap: every route is in the public spec, GET only plus POST /compose and /relay/quote",
+      sw and all(p in pin["paths"] and m.lower() in pin["paths"][p] for m, p in sw.values())
+      and {(m, p) for m, p in sw.values() if m != "GET"} == {("POST", "/compose"), ("POST", "/relay/quote")})
 r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests"], cwd=SDKPY, env=envs, capture_output=True, text=True)
 check("python SDK tests pass", r.returncode == 0)
 if shutil.which("node"):
@@ -27,12 +38,13 @@ if shutil.which("node"):
 else: print("skip   js: no node on this runner")
 
 from poascan import agentapi as AG
-spec = AG.openapi()
+spec = json.load(open(os.path.join(ROOT, "sdk", "specs", "poascan.openapi.json")))   # the pin; the diff above guards it against this repo
 want = {o["operationId"]: [m.upper(), p] for p, v in spec["paths"].items() if p not in ("/mcp", "/healthz") for m, o in v.items()}
-c, out, err = sdk("import json; from poascan._generated import OPS; print(json.dumps({k: list(v) for k, v in OPS.items()}))")
+c, out, err = sdk("import json; from poascan._scan import OPS; print(json.dumps({k: list(v) for k, v in OPS.items()}))")
 check("every spec operation has an SDK method, same method and path", c == 0 and json.loads(out) == want)
-gjs = open(os.path.join(SDKJS, "src", "generated.js")).read()
-check("the js layer has every operation too", all(f'"{k}": ["{m}", "{p}"]' in gjs for k, (m, p) in want.items()))
+gjs = open(os.path.join(SDKJS, "src", "scan.generated.js")).read()
+sys.path.insert(0, os.path.join(ROOT, "sdk")); import gen as _gen
+check("the js layer has every operation too", all(f'"{_gen.camel(k)}": ["{m}", "{p}"' in gjs for k, (m, p) in want.items()))
 
 # the server's signer and both SDK verifiers agree
 os.environ["POASCAN_DB"] = os.path.join(tempfile.mkdtemp(), "s.db"); os.environ["POASCAN_WEBHOOK_KEY"] = "k" * 64
@@ -41,6 +53,8 @@ sec = WH.secret_of("wh_" + "a" * 20); ts = int(time.time()); body = b'{"id":"dl_
 sig = WH.sign(sec, ts, body)
 c, out, err = sdk("import sys; from poascan import verify_signature; print(verify_signature(sys.argv[1], sys.argv[2].encode(), sys.argv[3], sys.argv[4]))", sec, body.decode(), sig, str(ts))
 check("python SDK verifies a server signed delivery", c == 0 and out == "True")
+c, out, err = sdk("import sys; from poascan import verify_any; print(verify_any(sys.argv[1], sys.argv[2].encode(), {'X-POAScan-Signature': sys.argv[3], 'X-POAScan-Timestamp': sys.argv[4]}))", sec, body.decode(), sig, str(ts))
+check("verify_any routes a POAScan delivery", c == 0 and out == "scan")
 if shutil.which("node"):
     js = ("import { verifyWebhookSignature } from './src/index.js'; const [s, b, g, t] = process.argv.slice(1);"
           "verifyWebhookSignature(s, b, g, t).then(v => console.log(v)).catch(e => { console.log('no'); process.exit(1); });")
@@ -60,7 +74,7 @@ try:
     code = r'''
 import json, sys
 from poascan import Client, NotFound, BadRequest
-c = Client(sys.argv[1], max_retries=1)
+c = Client(sys.argv[1], max_retries=1).scan
 out = {}
 try: c.agent_profile("nobody-here")
 except NotFound as e: out["nf"] = e.code

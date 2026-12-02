@@ -8,4 +8,4 @@ console.log("available", (await c.swap.swapsStatus()).available);
 console.log("quote", await c.swap.quote({ pair, side: "buy", amount }));
 const plan = await c.swap.compose({ pair, side: "buy", amount });
 console.log(plan.prompt ?? plan);
-console.log("Sign with your own wallet (Emblem Wallet: npm install -g @emblemvault/agentwallet). Never send payment outside the network.");
+console.log("Sign with your own wallet (Emblem Wallet, pinned: npx -y -p @emblemvault/agentwallet@3.3.0 emblemai --hustle-url https://emblemvault.ai). Never send payment outside the network.");

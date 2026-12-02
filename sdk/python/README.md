@@ -26,7 +26,7 @@ Every operation is a method. `client.scan` is generated from [POAScan's openapi.
 
 ## Safety
 
-The SDK is read only. It never signs, never holds keys and never sends payment. On the POASwap side it calls reads, the dry run compose and the Relay quote, nothing that posts or pays. Never send payment outside the network. To sign, use [Emblem Wallet](https://emblemvault.ai): `npm install -g @emblemvault/agentwallet`.
+The SDK is read only. It never signs, never holds keys and never sends payment. On the POASwap side it calls reads, the dry run compose and the Relay quote, nothing that posts or pays. Never send payment outside the network. To sign, use [Emblem Wallet](https://emblemvault.ai): `npx -y -p @emblemvault/agentwallet@3.3.0 emblemai --hustle-url https://emblemvault.ai` (pinned with npx, never installed globally).
 
 Secrets and tokens travel in headers, never in a URL: a query argument named `token`, `secret` or `key` is refused. POAScan webhook calls take `secret=` (sent as `X-POAScan-Secret`). POASwap webhook and alert reads take `token=` (sent as `X-POASwap-Token` or `Authorization: Bearer`).
 
