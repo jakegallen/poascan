@@ -1,5 +1,5 @@
 """SDKs (sdk/python, sdk/js): one client, client.scan and client.swap. Regenerate from the pinned specs, check the POAScan pin
-against this repo's spec (no breaking change) and that client.swap only exposes reads plus compose and the Relay quote from
+against this repo's spec (no breaking change) and that client.swap only exposes reads plus compose, the Relay quote and the public balance read from
 POASwap's public spec, run both test suites, check every operation has a method,
 then drive a local POAScan with the Python SDK (typed errors, limits, warming, webhook dry_run and register) and check that
 the server's webhook signer and both SDK verifiers agree. The SDK package is also named poascan, so it runs in a
@@ -27,13 +27,13 @@ pin = json.load(open(os.path.join(ROOT, "sdk", "specs", "poaswap.openapi.json"))
 check("POASwap pin is POASwap's public spec (servers poaswap.io)", [x.get("url") for x in pin.get("servers", [])] == ["https://poaswap.io/api/v1"])
 c, out, err = sdk("import json; from poascan._swap import OPS; print(json.dumps({k: list(v) for k, v in OPS.items()}))")
 sw = json.loads(out) if c == 0 else {}
-check("client.swap: every route is in the public spec, GET only plus POST /compose and /relay/quote",
+check("client.swap: every route is in the public spec, GET only plus POST /compose, /relay/quote and /balance",
       sw and all(p in pin["paths"] and m.lower() in pin["paths"][p] for m, p in sw.values())
-      and {(m, p) for m, p in sw.values() if m != "GET"} == {("POST", "/compose"), ("POST", "/relay/quote")})
+      and {(m, p) for m, p in sw.values() if m != "GET"} == {("POST", "/balance"), ("POST", "/compose"), ("POST", "/relay/quote")})
 r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests"], cwd=SDKPY, env=envs, capture_output=True, text=True)
 check("python SDK tests pass", r.returncode == 0)
 if shutil.which("node"):
-    r = subprocess.run(["node", "--test", "test/client.test.js"], cwd=SDKJS, env=env0, capture_output=True, text=True)
+    r = subprocess.run(["node", "--test", "test/client.test.js", "test/hardening.test.js"], cwd=SDKJS, env=env0, capture_output=True, text=True)
     check("js SDK tests pass", r.returncode == 0)
 else: print("skip   js: no node on this runner")
 

@@ -146,7 +146,7 @@ class T(unittest.TestCase):
 
     def test_swap_read_only_and_marked(self):
         writes = {(m, p) for m, p in SWAP_OPS.values() if m != "GET"}
-        self.assertEqual(writes, {("POST", "/compose"), ("POST", "/relay/quote")})
+        self.assertEqual(writes, {("POST", "/balance"), ("POST", "/compose"), ("POST", "/relay/quote")})
         self.assertFalse(any("stream" in p or "beacon" in p for _, p in SWAP_OPS.values()))
         self.assertEqual(self.s.stability("fills"), "beta")
         self.assertEqual(self.s.stability("intents_draft"), "beta")

@@ -105,7 +105,7 @@ test("swap reads, compose, and tokens in headers only", async () => {
 });
 test("swap side is read only and marked", () => {
   const writes = Object.values(SWAP_OPS).filter(([m]) => m !== "GET").map(([m, p]) => m + " " + p).sort();
-  assert.deepEqual(writes, ["POST /compose", "POST /relay/quote"]);
+  assert.deepEqual(writes, ["POST /balance", "POST /compose", "POST /relay/quote"]);
   assert.ok(!Object.values(SWAP_OPS).some(([, p]) => p.includes("stream") || p.includes("beacon")));
   assert.equal(sw.stability("fills"), "beta");
   assert.equal(sw.stability("actionsByActionId"), "unstable");
