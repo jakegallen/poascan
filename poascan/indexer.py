@@ -252,7 +252,7 @@ def fetch(path, timeout=60, endpoint=None, cond=False, soft=False, gate=None, ep
             _probe(ep, False, t0, "503 shed")
             run = _shed_note(ep, path, msg, retry)
             if run < SHED_RUN: raise Shed("HTTP 503 shed: " + msg, retry)
-        warm = _NW.parse(body) if e.code == 503 and isinstance(body, dict) and not halt else None
+        warm = _NW.parse(body if isinstance(body, dict) else {}, e.headers) if e.code == 503 and not halt else None
         if warm:
             _NW.record(path, warm, now, retry)
             _probe(ep, False, t0, "503 warming")

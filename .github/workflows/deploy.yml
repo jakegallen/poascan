@@ -45,6 +45,8 @@ jobs:
         run: python tools/govnav_test.py
       - name: Live hub
         run: python tools/livehub_test.py
+      - name: API review 1201 (one JSON error shape with code on /api, JSON 405 with Allow, 414 over 4 KB, leaderboard unknown tab 400, /api/v1 index, api-catalog, Link and Deprecation headers, spec additions, llms.txt limits, minepoa warming ETA and header; swap routes unchanged)
+        run: python tools/api_review_1201_test.py
       - name: Grade history and open seats (settled seats only, scores only from settled juries, open seat counts read in the background at most 3 a minute and once per epoch, assignment lists never kept; header sort, CSV, API, MCP get_grade_history; UPGRADE prompt; join-pow in halts)
         run: python tools/gradehist_test.py
       - name: Grading list gated checks (no ETag upstream, so X-Poa-Blob-Age-S decides; body never read when unchanged; a rebuilt list downloaded at most every 20 min outside close windows; full read every 6 h; Stale follows the last check and minepoa's own as_of)

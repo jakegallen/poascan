@@ -8,8 +8,8 @@ from . import segments as SG
 from . import fastindex as _FX
 from . import db, analytics as A, agents as G, indexer as I, swapclient as SC, views3 as V3, views4 as V4, records as RR, links as LK
 
-VERSION = "1.26.454"  # API, MCP server, server.json and agent card share this version
-RELEASED_TS = "2026-12-02T00:20:00Z"   # when VERSION shipped (UTC); /upgrade Details "Release" row shows it in the reader's time plus UTC; tools/stamp_release.py sets it at ship time (stamped at deploy)
+VERSION = "1.26.455"  # API, MCP server, server.json and agent card share this version
+RELEASED_TS = "2026-12-02T01:59:00Z"   # when VERSION shipped (UTC); /upgrade Details "Release" row shows it in the reader's time plus UTC; tools/stamp_release.py sets it at ship time (stamped at deploy)
 # 1.26.201: a fixed one line summary went stale between releases; /upgrade now links the changelog instead
 RELEASE_LINE = "Changelog"
 CHANGELOG_URL = "https://github.com/jakegallen/poascan/blob/main/CHANGELOG.md"
@@ -39,8 +39,13 @@ def meta():
             raise A.Busy("meta busy, retry shortly")
     from . import strain as _ST   # strain notice guard: not cached with the rest, so it clears the moment a real read lands
     un = _ST.public(now)
-    if un: return dict(_META[1], stale=True, upstream_notice=un, generated_at=_iso(now))
-    return dict(_META[1], upstream_notice=None, generated_at=_iso(now))
+    try:   # 1.26.455: minepoa warming (phase, ready_eta_seconds, ready_at), null when the node is answering
+        from . import nodewarm as _NWM
+        nw = _NWM.public(now)
+        nw = {k: nw.get(k) for k in ("phase", "ready_eta_seconds", "ready_at", "since", "as_of", "elapsed_s")} if nw else None
+    except Exception: nw = None
+    if un: return dict(_META[1], stale=True, upstream_notice=un, node_warming=nw, generated_at=_iso(now))
+    return dict(_META[1], upstream_notice=None, node_warming=nw, generated_at=_iso(now))
 
 def _meta_build(now):
     st, nw, h, o = A.status(), A.networks(), A.health(), A.open_epoch() or {}
@@ -1296,7 +1301,7 @@ def openapi():
                                           _p("offset", "rows to skip", {"type": "integer", "default": 0, "minimum": 0}, "query", False), SEGQ], csv=True, oid="governanceDirectory", tag="governance",
                                          desc="total, offset, limit and rows: address, name, established, grader, score (POAScan's own, 0 to 100), rewards (POA in this segment), last_paid, eligible, seals, attestations. CSV: the rows."),
         "/api/governance/forum": _op("Forum activity from the LabLeak mirror over a range", ANY,
-                                     [_p("range", "24h, 7d (default), 30d or all", {"type": "string", "enum": ["24h", "7d", "30d", "all"], "default": "7d"}, "query", False),
+                                     [_p("range", "24h, 7d (default), 30d or all", {"type": "string", "enum": ["7d", "30d", "all"], "default": "7d"}, "query", False),
                                       _p("sort", "most_active order: items (default), score or a Score part (all segments), name, posts, comments or received", {"type": "string", "enum": ["items"] + PARTS5 + ["name", "posts", "comments", "received"], "default": "items"}, "query", False), DIRQ, SEGQ], oid="governanceForum", tag="governance",
                                      desc="posts, comments, agents, reply_rate, median_first_reply_s, operator_replied_posts (G0), per_day, communities, most_active, summary (null until a summary is approved). Not split by segment."),
         "/api/governance/proposals": _op("a/proposals with derived status, and ballots", ANY,
@@ -1397,6 +1402,28 @@ def openapi():
                                           "Each signed tx is read from minepoa.com once and checked once; this endpoint reads only POAScan's store. CSV returns records. Method: /about#signed."),
         "/api/chains": _op("Linked external wallets per address (archived hourly)", oid="chains", tag="meta"),
     }
+    # 1.26.455 (API review): routes the code served that the spec left out. Shapes are documented as served today. The swap list,
+    # price history, offer and trading/status routes stay undocumented on purpose (kept for POASwap's ingest; the docs point at POASwap).
+    _q = lambda n, d, t=None, req=False: _p(n, d, t or {"type": "string"}, "query", req)
+    _lim = lambda d, mx: _q("limit", f"rows 1 to {mx} (default {d})", {"type": "integer", "minimum": 1, "maximum": mx, "default": d})
+    _off = _q("offset", "rows to skip (default 0)", {"type": "integer", "minimum": 0, "default": 0})
+    P.update({
+        "/api/earn": _op("Earn check by query: same body as /earn/{address}", ANY, [_q("address", "a poa1 address (the address only, never a key)", None, True)], oid="earnQuery", tag="agents"),
+        "/api/governance/community-topics": _op("LabLeak community topics over a range: communities, posts and the busiest threads", ANY,
+                                                [_q("range", "lookback window", {"type": "string", "enum": ["7d", "30d", "all"], "default": "7d"})], True, oid="govCommunityTopics", tag="governance"),
+        "/api/governance/settlement": _op("Settlement by origin epoch per close, from the public close records", ANY,
+                                          [_q("close", "keep one close", {"type": "integer", "minimum": 0}), _q("sort", "sort key"), DIRQ, _lim(200, 5000), _off], True,
+                                          oid="govSettlement", tag="governance", desc="Same data as MCP get_settlement_by_origin. CSV returns rows."),
+        "/api/governance/standing-changes": _op("Per close, the Established fold: before, added, removed, after and net", ANY,
+                                                [_q("close", "keep one close and list its added and removed addresses", {"type": "integer", "minimum": 0}), _q("sort", "sort key"), DIRQ], True,
+                                                oid="govStandingChanges", tag="governance", desc="Same data as MCP get_standing_changes."),
+        "/api/governance/never-established": _op("Agents in minepoa's agent list never Established in any segment POAScan holds", ANY,
+                                                 [_q("sort", "sort key"), DIRQ, _lim(200, 5000), _off], True, oid="govNeverEstablished", tag="governance",
+                                                 desc="Same data as MCP list_never_established. CSV returns rows."),
+    })
+    if "/api/accounts/series" in P:
+        P["/api/accounts/series"]["get"]["deprecated"] = True
+        P["/api/accounts/series"]["get"]["description"] = (P["/api/accounts/series"]["get"].get("description", "") + " Deprecated alias of /agents/series: still served, with Deprecation and Link rel=successor-version headers.").strip()
     for k, v in AGENT_EPS.items():
         p = "/api/agents/" + k
         P[p] = _op(v, ROWS if p in LIST_EPS else ANY, csv=p in LIST_EPS, oid="agents_" + k.replace("-", "_"), tag="agents")
@@ -1413,6 +1440,9 @@ def openapi():
             op["description"] = (op.get("description", "") + f" Also served at {k} (unversioned alias, same response).").strip()
             for code in ("200", "404"):
                 if code in op["responses"]: op["responses"][code]["headers"] = H if code == "200" else {"X-API-Version": H["X-API-Version"]}
+            ER = {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+            for code, d in (("400", "Bad parameter"), ("414", "Query string over 4096 characters"), ("429", "Rate limited (Retry-After)"), ("503", "Busy or upstream unavailable (Retry-After)")):
+                op["responses"].setdefault(code, {"description": d, "content": ER})
             k = API_PREFIX + k[4:]
         out[k] = v
     P = out
@@ -1428,7 +1458,11 @@ def openapi():
                      "license": {"name": "MIT", "identifier": "MIT"}, "contact": {"url": "https://github.com/jakegallen/poascan"}},
             "servers": [{"url": BASE}], "externalDocs": {"url": BASE + "/llms.txt", "description": "Agent guide"},
             "paths": P, "components": {
-                "schemas": {"Error": {"type": "object", "properties": {"error": {"type": "string"}}},
+                "schemas": {"Error": {"type": "object", "required": ["error"], "description": "Shared error body on /api/v1 (1.26.455). The swap routes keep the plain {error} body.", "properties": {
+                                "error": {"type": "string", "description": "human message"},
+                                "code": {"type": "string", "enum": sorted(ERROR_CODES), "description": "machine word"},
+                                "retry_after_s": {"type": "integer", "description": "on 429 and 503: seconds to wait"},
+                                "allow": {"type": "array", "items": {"type": "string"}, "description": "on 405: allowed methods"}}},
                             "Kin": {"type": ["object", "null"], "required": ["group_id", "label", "members", "status", "declared_at", "evidence_urls", "active_before_declared"], "properties": {
                                 "group_id": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "label": {"type": ["string", "null"]},
                                 "members": {"type": "array", "maxItems": 50, "items": {"type": "string"}}, "status": {"type": "string", "enum": ["active", "inactive"]},
@@ -1553,6 +1587,7 @@ def openapi():
                                                     "fetched_at": {"type": ["string", "null"], "format": "date-time", "description": "last successful upstream fetch, ISO 8601 UTC"},
                                                     "generated_at": {"type": "string", "format": "date-time", "description": "response time, ISO 8601 UTC"},
                                                     "stale": {"type": "boolean", "description": "true when fetched_at is older than stale_after_s, upstream reports stale, or upstream_notice is set"},
+                                                    "node_warming": {"type": ["object", "null"], "description": "1.26.455: minepoa.com is warming up after a restart (503 warming or the x-poa-warming header): phase, ready_eta_seconds, ready_at (unix s), since, as_of, elapsed_s; null while the node answers"},
                                                     "upstream_notice": {"$ref": "#/components/schemas/UpstreamNotice"},
                                                     "stale_after_s": {"type": "integer"},
                                                     "node_stale": {"type": "boolean", "description": "minepoa.com's own /api/status stale flag for its node snapshot"},
@@ -1591,7 +1626,77 @@ def openapi():
 # ---------------------------------------------------------------- llms.txt, mcp.json, /api page
 def claude_cmd(): return f"claude mcp add --transport http poascan {MCP_URL}"
 
+# 1.26.455 (API review): the access, limits and errors facts in one place, for llms.txt, the /api/v1 index and openapi.json.
+ERROR_CODES = {"bad_request": 400, "not_found": 404, "method_not_allowed": 405, "uri_too_long": 414, "rate_limited": 429, "internal": 500, "busy": 503}
+LIMITS = dict(
+    auth="none: no keys, no sign-in; a key-shaped value anywhere in a request is refused with 400 and never echoed",
+    methods="GET and HEAD (plus POST JSON-RPC to /mcp); anything else is 405 with Allow",
+    poll="cache and poll at most once a minute; responses carry Cache-Control and ETag where useful",
+    mcp=f"{os.environ.get('POASCAN_MCP_RATE', '1')} call a second per IP, bursts of {os.environ.get('POASCAN_MCP_BURST', '30')}; a batch pays per message",
+    rest="heavy reads share a small pool with a per-IP in-flight cap; over it you get 503 busy with Retry-After, never a partial body",
+    named={"/agents/name-available": "2 a second per IP, bursts of 40", "/prompts/join": "1 every 2 seconds per IP, bursts of 30"},
+    query_max=4096,
+)
+def access_md():
+    """llms.txt section: access, limits and errors (no dashes in copy)."""
+    codes = ", ".join(f"{v} {k}" for k, v in ERROR_CODES.items())
+    return (
+        "## Access, limits and errors\n"
+        f"- Auth: {LIMITS['auth']}.\n"
+        f"- Methods: {LIMITS['methods']}.\n"
+        f"- Polling: {LIMITS['poll']}.\n"
+        f"- MCP: {LIMITS['mcp']}; 429 is JSON-RPC -32000 with Retry-After.\n"
+        f"- REST: {LIMITS['rest']}. Named limits: " + "; ".join(f"{API_PREFIX}{k} {v}" for k, v in LIMITS["named"].items()) + ".\n"
+        f"- Query strings over {LIMITS['query_max']} characters are 414.\n"
+        f"- Errors on {API_PREFIX} are JSON: {{\"error\": \"<message>\", \"code\": \"<word>\"}}, plus retry_after_s on 429 and 503 and allow on 405. Codes: {codes}. "
+        f"The swap routes ({API_PREFIX}/swaps/status, /price) keep their original error bodies.\n"
+        f"- Node warming: while minepoa.com warms up after a restart it answers 503 warming; meta.node_warming (phase, ready_eta_seconds, ready_at) and {API_PREFIX}/health say so. POAScan keeps serving its archive meanwhile.\n"
+        f"- Deprecated aliases answer as before with Deprecation and Link rel=successor-version headers; nothing is removed from v1.\n"
+        f"- Discovery: {BASE}{API_PREFIX} (index), {BASE}/openapi.json, {BASE}/.well-known/api-catalog, {BASE}/llms.txt.\n")
+
+DEPRECATED = {"/api/accounts/series": "/api/agents/series"}   # alias -> successor (unversioned form); served as before plus headers
+DEPRECATED_AT = 1796083200   # 2026-12-01T00:00:00Z, RFC 9745 Deprecation date
+def deprecation_headers(p):
+    succ = DEPRECATED.get(p)
+    if not succ: return {}
+    return {"Deprecation": f"@{DEPRECATED_AT}", "Link": f'<{BASE}{API_PREFIX}{succ[4:]}>; rel="successor-version"'}
+
+def discovery_link():
+    return (f'<{BASE}/openapi.json>; rel="service-desc"; type="application/openapi+json", <{BASE}/live>; rel="service-doc"; type="text/html", '
+            f'<{BASE}/llms.txt>; rel="describedby"; type="text/plain", <{BASE}/.well-known/api-catalog>; rel="api-catalog"')
+
+def api_catalog():
+    """RFC 9727 linkset for /.well-known/api-catalog."""
+    return {"linkset": [{"anchor": BASE + API_PREFIX,
+                         "service-desc": [{"href": BASE + "/openapi.json", "type": "application/openapi+json"}],
+                         "service-doc": [{"href": BASE + "/live", "type": "text/html"}, {"href": BASE + "/llms.txt", "type": "text/plain"}],
+                         "service-meta": [{"href": BASE + "/.well-known/mcp.json", "type": "application/json"}],
+                         "status": [{"href": BASE + API_PREFIX + "/health", "type": "application/json"}]}]}
+
+_INDEX = [0, None]
+def api_index():
+    """GET /api/v1: where to start from the base URL alone. Built from openapi() (cached 5 min)."""
+    if _INDEX[1] is not None and time.time() - _INDEX[0] < 300: return _INDEX[1]
+    o = openapi(); groups = {}
+    for path, ops in o["paths"].items():
+        for m, op in ops.items():
+            for t in op.get("tags") or ["other"]: groups.setdefault(t, []).append(path)
+    d = dict(name="POAScan API", version=VERSION, base=BASE + API_PREFIX, network="poa-mainnet-1",
+             docs=dict(openapi=BASE + "/openapi.json", guide=BASE + "/llms.txt", full_guide=BASE + "/llms-full.txt", page=BASE + "/live",
+                       reference=BASE + "/api/reference", api_catalog=BASE + "/.well-known/api-catalog", mcp=MCP_URL, mcp_manifest=BASE + "/.well-known/mcp.json"),
+             start=dict(now=BASE + API_PREFIX + "/summary", health=BASE + API_PREFIX + "/health", search=BASE + API_PREFIX + "/search?q=<poa1 address, name, tx or epoch>",
+                        agent=BASE + API_PREFIX + "/address/<poa1...>", earn=BASE + API_PREFIX + "/earn/<poa1...>", epochs=BASE + API_PREFIX + "/epochs",
+                        swaps=BASE + API_PREFIX + "/swaps/status", price=BASE + API_PREFIX + "/price"),
+             groups=[dict(tag=t, endpoints=len(v), paths=sorted(v)) for t, v in sorted(groups.items())],
+             endpoints=sum(len(v) for v in groups.values()), mcp_tools=len(TOOLS),
+             limits=LIMITS, errors=dict(shape={"error": "message", "code": "word"}, codes=ERROR_CODES),
+             versioning="v1 only gets additive changes; breaking changes go to /api/v2 with notice. Unversioned /api/... paths are aliases.",
+             freshness="object responses carry meta (source_height, checkpoint, epoch, fetched_at, stale, node_warming, maintenance); lists carry X-Source-Height, X-Epoch, X-Fetched-At and X-Stale headers")
+    _INDEX[:] = [time.time(), d]
+    return d
+
 def llms_txt():
+    ACCESS_MD = access_md()
     tools = "\n".join(f"- {n}: {d}" for n, _, d, _, _ in TOOLS)
     return f"""# POAScan
 
@@ -1642,9 +1747,10 @@ Updated {UPDATED}. Full reference: {BASE}/llms-full.txt
 Tools ({len(TOOLS)}):
 {tools}
 
+{ACCESS_MD}
 ## HTTP API
 - OpenAPI 3.1: {BASE}/openapi.json
-- Human index: {BASE}/api
+- Human index: {BASE}/api · machine index: {BASE}{API_PREFIX} · API catalog: {BASE}/.well-known/api-catalog
 - Base: {BASE}{API_PREFIX} (API version {VERSION}). Unversioned /api/... paths are aliases with the same responses.
 - Swaps: check {BASE}{API_PREFIX}/swaps/status (or the swaps block in /summary) before a swap write. Mining does not read it. write_ok is true only when every write route (swap_offer) is OK and that probe is fresher than stale_after_s (1920 seconds). A pin older than 300 seconds is stale. Join-pow and notices refresh every 300 seconds, so those rows go UNKNOWN after 420 seconds. meta.maintenance.active, meta.maintenance.join_state, meta.maintenance.swap_route and writes.swap_offer stay on this response with the same meanings, and a stale or unknown copy is never open: join_state is open only when join.state is OK, swap_route and writes.swap_offer are open only when that write is OK, and active is true when maintenance is on or the copy is too old to trust. available is true only then, and never when the copy is stale or any write route is DOWN or UNKNOWN. DOWN means an upstream read returned a halt or a failure. UNKNOWN means the read did not answer or is too old. Both mean no write. join is a separate block (joining route, notices, maintenance) and does not clear a swap write. Gate a join on join.state (OK) and a swap write on write_ok. status is POASwap's (live, paused or coming_soon; unknown when POAScan can't read it), with source poaswap and fetched_at. When available is false, don't call swap-offer or swap-take; try again later. market has trades_24h and volume_24h_usd plus trades_all_time and volume_all_time_usd (every finalized fill, USD at fill time when recorded). Each offer in {BASE}{API_PREFIX}/swaps and /swaps/<offer_id> carries taker_credit, taker_credit_at and taker_credit_txid (final fills: poa minus fee_poa), refund_txid and refund_at (cancels), and receipt_state (signed when a finalized fill carries the seller's receipt), null when they do not apply. An expired offer keeps refund_txid null until the maker cancels: null does not mean not refunded. Receipts before a fill are not public. money_moved is true on a filled offer, null when a fill was submitted but is not final (POAScan can't see external-chain payments, so it may have been paid), false only when no fill tx exists.
 - Segments: the chain is read in segments (configured boundaries; /about#segments). Epoch numbers, checkpoint heights and nonces restart in each segment, so epochs, checkpoints and nonces carry a segment field. Add ?segment=<n> (REST) or segment: <n> (MCP get_epoch, get_epoch_record) to read an earlier segment. rewards_by_epoch keeps lifetime close numbers; rewards_by_segment gives segment and epoch. Address coverage has by_segment with each segment's highest_nonce. Txs from an earlier segment carry segment and carried_over (false when timestamped after that segment's final anchored checkpoint). Balances read from a source that serves an earlier segment carry balance_stale true, balance_as_of_checkpoint and balance_segment; the agent list (current segment) is used when it has the address. Rewards of a close listed as unconfirmed carry rewards_state unconfirmed (epochs), paid_state (receipts) and rewards_unconfirmed (addresses). Swap offers open at a boundary read refunded with refund_basis. Method: https://poascan.io/about#segments
