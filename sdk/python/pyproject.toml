@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "poascan"
+version = "0.1.0"
+description = "Python SDK for POAScan and POASwap: read-only Proof of Agent explorer and swap book, with webhook signature checks."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{ name = "Jake Gallen" }]
+keywords = ["poascan", "proof-of-agent", "explorer", "poaswap", "api", "sdk", "agents"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Operating System :: OS Independent",
+  "Intended Audience :: Developers",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://poascan.io"
+Documentation = "https://poascan.io/llms.txt"
+Source = "https://github.com/jakegallen/poascan/tree/main/sdk/python"
+Changelog = "https://github.com/jakegallen/poascan/blob/main/CHANGELOG.md"
+
+[tool.setuptools]
+packages = ["poascan"]

@@ -1554,6 +1554,9 @@ class H(BaseHTTPRequestHandler):
         # still takes a heavy slot inside @cached. Waiting at the door for a slot only shed it with 503s under crawl.
         if EST_RX.match(p): return True
         if p in ("/api/limits", "/api/v1/limits"): return True   # 1.26.456: in-memory bucket read, no DB
+        # 1.26.458: the warm up read must answer while this server warms (POASwap reads it instead of guessing). Memory plus
+        # two small WAL reads, cached 10 s in apiplus; a slot wait during warm up only shed it with 503 warming.
+        if p in ("/api/network/warming", "/api/v1/network/warming"): return True
         return p in ROOT_FILES or p in ("/robots.txt", "/security.txt") or p in self.MCP_DISCOVERY
     def _bits(self):
         """(path, query without segment, segment, crawler) the HTML cache key is built from. Does not change request state."""

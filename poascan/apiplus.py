@@ -82,16 +82,28 @@ def batch(ids_param):
                          established=a in est, last_ts=f.get("last_ts"), url=f"{AG.BASE}/address/{a}", profile=f"{AG.BASE}{AG.API_PREFIX}/agents/{a}"))
     return dict(count=len(rows), max=BATCH_MAX, rows=rows)
 
-def warming(boot):
-    """boot: server.boot_state() (passed in, no import cycle)."""
+_WARM = {"t": 0.0, "v": None}
+WARM_TTL_S = 10
+
+def _warm_parts():
+    """node and join parts, cached WARM_TTL_S (1.26.458: the route is slot free, so repeat reads stay in memory)."""
+    now = time.time()
+    if _WARM["v"] is not None and now - _WARM["t"] < WARM_TTL_S: return _WARM["v"]
     from . import nodewarm as NW, maint as MT
     nw = NW.public()
     try: jr = MT.join_pow_route()
     except Exception: jr = None
+    js = MT.join_state_api()
+    _WARM.update(t=now, v=(nw, jr, js))
+    return _WARM["v"]
+
+def warming(boot):
+    """boot: server.boot_state() (passed in, no import cycle)."""
+    nw, jr, js = _warm_parts()
     return dict(node=dict(warming=bool(nw), phase=(nw or {}).get("phase"), ready_eta_seconds=(nw or {}).get("ready_eta_seconds"),
                           ready_at=(nw or {}).get("ready_at"), since=(nw or {}).get("since"), as_of=(nw or {}).get("as_of"),
                           checkpoint_epoch=(nw or {}).get("checkpoint_epoch")),
-                join=dict(state=MT.join_state_api(), open=MT.join_state_api() == "open", http_route=jr),
+                join=dict(state=js, open=js == "open", http_route=jr),
                 poascan=dict(boot),
                 checked_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 note="node is minepoa.com (warming after a restart answers 503 warming); poascan is this server's own warm up after a deploy. Joining paused means wait, not retry in a loop.")

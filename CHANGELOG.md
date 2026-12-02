@@ -11,6 +11,16 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [1.26.458] - 2026-12-01
+
+### Added
+- SDKs in the repo, one client for POAScan and POASwap: `sdk/python` (package `poascan`) and `sdk/js` (package `@poascan/sdk`), MIT. `client.scan` is generated from POAScan's spec, `client.swap` from POASwap's public OpenAPI (reads, the dry run compose and the Relay quote; beta and unstable routes are marked). A thin hand layer adds pagination, typed errors, retries that honor `Retry-After`, tokens in headers only, and webhook signature checks for both sides (both POASwap signature forms, 300 s window, constant time compare).
+- Both specs are pinned in `sdk/specs/`. `sdk/spec_diff.py` and the `spec-drift` CI job (on changes and daily) fail on a breaking change to an operation the SDK exposes.
+- CI builds and tests both (`.github/workflows/sdk.yml`, `tools/sdk_test.py`). A tag named `sdk-v*` publishes them (`.github/workflows/sdk-publish.yml`); not published yet.
+
+### Fixed
+- `/api/v1/network/warming` answers while this server warms up after a deploy (it waited for a request slot and could answer 503 warming). It takes no slot now; its node and join parts are cached 10 s.
+
 ## [1.26.457] - 2026-12-01
 
 ### Added

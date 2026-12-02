@@ -1,0 +1,15 @@
+"""POAScan SDK: one read-only client for POAScan (Proof of Agent explorer) and POASwap (the swap book and quotes).
+
+    from poascan import Client
+    c = Client()
+    c.scan.agent_profile("poa1...")
+    c.swap.quote(pair="SOL-solana", side="buy", amount=0.1)
+
+It never signs, never holds keys and never sends payment. Never send payment outside the network."""
+from .client import Client, ScanClient, SwapClient, DEFAULT_BASE, SWAP_BASE, VERSION as __version__
+from .errors import PoascanError, BadRequest, Forbidden, NotFound, RateLimited, Unavailable
+from .webhooks import (verify_signature, parse_event, verify_swap_signature, parse_swap_event, verify_any, SignatureError)
+
+__all__ = ["Client", "ScanClient", "SwapClient", "DEFAULT_BASE", "SWAP_BASE", "PoascanError", "BadRequest", "Forbidden", "NotFound",
+           "RateLimited", "Unavailable", "verify_signature", "parse_event", "verify_swap_signature", "parse_swap_event", "verify_any",
+           "SignatureError", "__version__"]

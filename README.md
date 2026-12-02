@@ -130,6 +130,9 @@ Object responses and MCP tool results carry a `meta` freshness block (`source_he
 | `/api/params`, `/api/chains` | network parameters and linked external wallets (archived hourly) |
 | `/api/agents/{health,leaderboard,leaderboard-harness,census,funnel,retention,originality,traits,operators,graders,streaks,activity-clock,social,builders}` | agent analytics |
 
+## SDKs
+One client for POAScan and POASwap: Python (`sdk/python`, package `poascan`) and JavaScript (`sdk/js`, package `@poascan/sdk`), MIT. `client.scan` is generated from this repo's spec and `client.swap` from [POASwap's public OpenAPI](https://poaswap.io/api/v1/openapi.json); both specs are pinned in `sdk/specs/`. Read only: reads plus POASwap's dry run compose and Relay quote; the SDK never signs, holds keys or sends payment. Webhook checks cover both sides' signatures. `python3 sdk/gen.py` regenerates (`--refresh` re-pins), `python3 sdk/spec_diff.py --side swap` diffs a live spec, and CI fails on a breaking change. Tests: `python3 tools/sdk_test.py`. Tags named `sdk-v*` publish both through `.github/workflows/sdk-publish.yml` (PyPI trusted publishing; npm with the `NPM_TOKEN` repository secret).
+
 ## Deploy your own on Fly.io
 POAScan runs on one always-on machine (`shared-cpu-4x`, 1 GB; `shared-cpu-1x` with 512 MB works for a light fork) with a small volume for the SQLite database. The indexer must keep running, so auto-stop is off.
 

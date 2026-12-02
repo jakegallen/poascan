@@ -1,0 +1,5174 @@
+{
+ "components": {
+  "schemas": {
+   "Error": {
+    "properties": {
+     "code": {
+      "description": "machine word on the shared errors: rate_limited, uri_too_long, not_found, method_not_allowed, busy, internal",
+      "type": "string"
+     },
+     "error": {
+      "type": "string"
+     },
+     "retry_after_s": {
+      "description": "on 429: seconds to wait",
+      "type": "integer"
+     },
+     "secret": {
+      "description": "true when a key-shaped value was refused; it is never echoed",
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "error"
+    ],
+    "type": "object"
+   },
+   "Offer": {
+    "properties": {
+     "asset": {
+      "type": "string"
+     },
+     "book_state": {
+      "description": "minepoa's own state for a listed offer (minepoa #1214): held means a fill is waiting for attester quorum, so it is not takeable. Only on listed rows when POASwap reads the book itself.",
+      "enum": [
+       "open",
+       "held",
+       "expired"
+      ],
+      "type": "string"
+     },
+     "cancel_ts": {
+      "nullable": true,
+      "type": "integer"
+     },
+     "cancel_txid": {
+      "nullable": true,
+      "type": "string"
+     },
+     "chain": {
+      "type": "string"
+     },
+     "created_ts": {
+      "nullable": true,
+      "type": "integer"
+     },
+     "expires_ts": {
+      "type": "integer"
+     },
+     "ext_ref": {
+      "nullable": true,
+      "type": "string"
+     },
+     "fee_bp": {
+      "nullable": true,
+      "type": "integer"
+     },
+     "fee_poa": {
+      "type": "number"
+     },
+     "fill_atts": {
+      "type": "integer"
+     },
+     "fill_epoch": {
+      "description": "network epoch of the fill; on every filled row, null when unknown",
+      "nullable": true,
+      "type": "integer"
+     },
+     "fill_final": {
+      "type": "boolean"
+     },
+     "fill_ts": {
+      "nullable": true,
+      "type": "integer"
+     },
+     "fill_txid": {
+      "nullable": true,
+      "type": "string"
+     },
+     "fill_usd": {
+      "description": "USD per 1 unit of `asset` at fill time, null if not recorded. Fill value in USD = want x fill_usd.",
+      "nullable": true,
+      "type": "number"
+     },
+     "last_open_seen": {
+      "nullable": true,
+      "type": "integer"
+     },
+     "maker": {
+      "type": "string"
+     },
+     "maker_chains": {
+      "type": "object"
+     },
+     "memo": {
+      "nullable": true,
+      "type": "string"
+     },
+     "offer_id": {
+      "type": "string"
+     },
+     "offer_state": {
+      "description": "Read-only. expired_locked: past expiry and still listed with its POA in escrow; once a receipt is signed, nobody can cancel; if no receipt was signed, the seller can cancel after expiry. Not on the CSV.",
+      "enum": [
+       "live",
+       "held",
+       "expired_locked",
+       "expired_unlisted",
+       "filled",
+       "cancelled",
+       "refunded",
+       "delisted",
+       "unknown"
+      ],
+      "type": "string"
+     },
+     "pay_to": {
+      "type": "string"
+     },
+     "poa": {
+      "type": "number"
+     },
+     "state_clock": {
+      "description": "The clock offer_state's expiry was judged against: minepoa's /api/status as_of when recent, else this server's. Not on the CSV.",
+      "enum": [
+       "minepoa_as_of",
+       "server"
+      ],
+      "type": "string"
+     },
+     "status": {
+      "enum": [
+       "open",
+       "filled",
+       "cancelled",
+       "expired",
+       "delisted",
+       "refunded"
+      ],
+      "type": "string"
+     },
+     "taker": {
+      "nullable": true,
+      "type": "string"
+     },
+     "taker_chains": {
+      "type": "object"
+     },
+     "timeline": {
+      "items": {
+       "type": "object"
+      },
+      "type": "array"
+     },
+     "updated": {
+      "nullable": true,
+      "type": "integer"
+     },
+     "want": {
+      "type": "number"
+     }
+    },
+    "type": "object"
+   },
+   "SwapStatus": {
+    "properties": {
+     "available": {
+      "description": "false whenever status is paused or coming_soon",
+      "type": "boolean"
+     },
+     "code": {
+      "description": "a stable machine-readable cause code",
+      "enum": [
+       "ok",
+       "writes_catching_up",
+       "not_launched",
+       "operator_paused",
+       "book_stale"
+      ],
+      "type": "string"
+     },
+     "detail": {
+      "description": "a short human line naming the cause",
+      "type": "string"
+     },
+     "fresh_after_s": {
+      "type": "integer"
+     },
+     "health": {
+      "description": "the three-way health signal; degraded is live with order writes catching up",
+      "enum": [
+       "ok",
+       "degraded",
+       "paused"
+      ],
+      "type": "string"
+     },
+     "last_attempt": {
+      "nullable": true,
+      "type": "string"
+     },
+     "last_attempt_status": {
+      "nullable": true,
+      "type": "string"
+     },
+     "last_good_read": {
+      "nullable": true,
+      "type": "string"
+     },
+     "last_good_read_age_s": {
+      "nullable": true,
+      "type": "integer"
+     },
+     "market": {
+      "type": "object"
+     },
+     "message": {
+      "nullable": true,
+      "type": "string"
+     },
+     "names": {
+      "type": "object"
+     },
+     "open_offer_count": {
+      "type": "integer"
+     },
+     "open_offers": {
+      "type": "integer"
+     },
+     "reason": {
+      "nullable": true,
+      "type": "string"
+     },
+     "since": {
+      "description": "when the current code began: utc (ISO) and pt (Pacific), either may be null",
+      "type": "object"
+     },
+     "source": {
+      "enum": [
+       "poaswap"
+      ],
+      "type": "string"
+     },
+     "state": {
+      "enum": [
+       "available",
+       "coming_soon",
+       "upgrading"
+      ],
+      "type": "string"
+     },
+     "status": {
+      "enum": [
+       "live",
+       "paused",
+       "coming_soon"
+      ],
+      "type": "string"
+     },
+     "swaps_live": {
+      "description": "the raw launch switch",
+      "type": "boolean"
+     },
+     "updated_at": {
+      "type": "string"
+     },
+     "upstream": {
+      "type": "string"
+     },
+     "url": {
+      "type": "string"
+     },
+     "version": {
+      "type": "integer"
+     }
+    },
+    "type": "object"
+   }
+  }
+ },
+ "info": {
+  "contact": {
+   "url": "https://poaswap.io/live"
+  },
+  "description": "Read-only view of the Proof of Agent swap escrow, plus quotes, prompts, Relay quotes, signed intents, webhooks, maker alerts and the wallet registry. No key, CORS open. POASwap never signs, holds keys or posts offers. Every JSON reply carries X-API-Version; errors are {error, secret}. Writes (webhooks, alerts, intents) are dry runs by default: the reply has dry_run true and an action_id; send the same request again with an X-POASwap-Confirm: <action_id> header (or confirm in the body) to write. A confirmed id never runs twice.",
+  "title": "POASwap API",
+  "version": "1.1.4"
+ },
+ "openapi": "3.0.3",
+ "paths": {
+  "/": {
+   "get": {
+    "parameters": [],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "The API index: every route by group with its cost, the docs, the limits and where to start",
+    "tags": [
+     "meta"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/actions": {
+   "get": {
+    "parameters": [
+     {
+      "description": "take, offer, cancel or relay",
+      "in": "query",
+      "name": "kind",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "your public poa1 address",
+      "in": "query",
+      "name": "agent",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "64-hex offer id",
+      "in": "query",
+      "name": "offer",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "buy or sell",
+      "in": "query",
+      "name": "side",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "as sent",
+      "in": "query",
+      "name": "amount",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "nonce slot, default 0",
+      "in": "query",
+      "name": "slot",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "The action_id for kind plus inputs (the same inputs give the same id), then its status",
+    "tags": [
+     "track"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/actions/{action_id}": {
+   "get": {
+    "parameters": [
+     {
+      "description": "act_ and 24 hex",
+      "in": "path",
+      "name": "action_id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "One write by its action_id (from a dry run, compose, ladder or relay_quote): previewed, built, running, done, failed or rejected (the node refused its ledger tx: the receipt's code, hint and next_nonce); takes and cancels add the public book's state and resend_ok. Read it before any resend. A busy-node job shows only its first characters (job_id and poll_url are private)",
+    "tags": [
+     "track"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/agent/stream": {
+   "get": {
+    "parameters": [
+     {
+      "description": "page token",
+      "in": "query",
+      "name": "page",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited; try again shortly"
+     },
+     "503": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "busy or stale"
+     }
+    },
+    "summary": "The page session's messages as Server-Sent Events (status rows with stage setup carry step and state)",
+    "tags": [
+     "agent"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/agent/{op}": {
+   "post": {
+    "parameters": [
+     {
+      "description": "new, send, close or state",
+      "in": "path",
+      "name": "op",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "additionalProperties": false,
+        "properties": {
+         "page": {
+          "type": "string"
+         },
+         "text": {
+          "type": "string"
+         }
+        },
+        "type": "object"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "411": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "chunked bodies are refused; send Content-Length"
+     },
+     "413": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "body over the route's cap"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited; try again shortly"
+     }
+    },
+    "summary": "The swap page's side of an Agent session (same origin; new, send, close, state)",
+    "tags": [
+     "agent"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/agents/{agent}": {
+   "get": {
+    "parameters": [
+     {
+      "description": "poa1 address or Agent name",
+      "in": "path",
+      "name": "agent",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "404": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "unknown Agent name"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "One Agent's public swap record: name, LabLeak profile, maker and taker counts, open offers, recent fills",
+    "tags": [
+     "track"
+    ],
+    "x-cost": 2
+   }
+  },
+  "/alerts": {
+   "post": {
+    "parameters": [],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "additionalProperties": false,
+        "properties": {
+         "agent": {
+          "description": "optional, your public poa1 address",
+          "type": "string"
+         },
+         "min_price": {
+          "description": "per 1M POA in the pair's asset",
+          "type": "string"
+         },
+         "min_size": {
+          "description": "optional, POA",
+          "type": "string"
+         },
+         "pair": {
+          "description": "asset (every chain) or pair, e.g. SOL or SOL-solana",
+          "type": "string"
+         },
+         "side": {
+          "description": "buy, the intent's side (default)",
+          "enum": [
+           "buy",
+           "sell"
+          ],
+          "type": "string"
+         },
+         "url": {
+          "description": "https URL on port 443, public host",
+          "type": "string"
+         }
+        },
+        "required": [
+         "url",
+         "pair",
+         "min_price"
+        ],
+        "type": "object"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "201": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "411": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "chunked bodies are refused; send Content-Length"
+     },
+     "413": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "body over the route's cap"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited; try again shortly"
+     }
+    },
+    "summary": "Add a maker alert: a signed POST to your https URL when a matching buy intent arrives (the secret is shown once)",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 5
+   }
+  },
+  "/alerts/{id}": {
+   "delete": {
+    "parameters": [
+     {
+      "description": "al_ id",
+      "in": "path",
+      "name": "id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "404": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "unknown id"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "Remove a maker alert. Authorization: Bearer <secret>, or {secret} as the body",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 1
+   },
+   "get": {
+    "parameters": [
+     {
+      "description": "al_ id",
+      "in": "path",
+      "name": "id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "404": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "unknown id"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "A maker alert's status (secret masked). Authorization: Bearer <secret>",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/alerts/{id}/test": {
+   "post": {
+    "parameters": [
+     {
+      "description": "al_ id",
+      "in": "path",
+      "name": "id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "additionalProperties": false,
+        "properties": {
+         "secret": {
+          "description": "the secret from the create reply, if not in the Authorization header",
+          "type": "string"
+         }
+        },
+        "type": "object"
+       }
+      }
+     },
+     "required": false
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "404": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "unknown id"
+     },
+     "413": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "body over the route's cap"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited; try again shortly"
+     }
+    },
+    "summary": "One signed test delivery now (event test). Authorization: Bearer <secret>, or {secret} as the body",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/balance": {
+   "post": {
+    "parameters": [],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "additionalProperties": false,
+        "properties": {
+         "address": {
+          "type": "string"
+         },
+         "pair": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "pair",
+         "address"
+        ],
+        "type": "object"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "411": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "chunked bodies are refused; send Content-Length"
+     },
+     "413": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "body over the route's cap"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited; try again shortly"
+     },
+     "502": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "upstream (Relay or a public RPC) unavailable"
+     }
+    },
+    "summary": "One public balance from a public RPC (never logged or stored)",
+    "tags": [
+     "track"
+    ],
+    "x-cost": 3
+   }
+  },
+  "/beacon": {
+   "post": {
+    "parameters": [],
+    "requestBody": {
+     "content": {
+      "text/plain": {
+       "schema": {
+        "maxLength": 64,
+        "type": "string"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "204": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "411": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "chunked bodies are refused; send Content-Length"
+     },
+     "413": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "body over the route's cap"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "Count one allow-listed page event (navigator.sendBeacon; plain text body, no cookies)",
+    "tags": [
+     "meta"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/book": {
+   "get": {
+    "parameters": [],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "Asks per pair, spread, last fill and recent fills",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/candles": {
+   "get": {
+    "parameters": [
+     {
+      "description": "e.g. SOL-solana (default)",
+      "in": "query",
+      "name": "pair",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "1h, 4h or 1d (default)",
+      "in": "query",
+      "name": "interval",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "next from the last reply (20 a page)",
+      "in": "query",
+      "name": "cursor",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "Price candles per 1M POA from fills (open, high, low, close, vwap, trades), newest first, 20 a page. Self-fills left out; few trades: mark ~ and title Estimate. Few trades so far.",
+    "tags": [
+     "swaps"
+    ],
+    "x-cost": 2
+   }
+  },
+  "/check": {
+   "get": {
+    "parameters": [
+     {
+      "description": "64-hex offer id, or up to 10 comma separated",
+      "in": "query",
+      "name": "offer",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "payment ref from swap-take",
+      "in": "query",
+      "name": "ref",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "what your own swap-receipt read shows",
+      "in": "query",
+      "name": "receipt_ready",
+      "required": false,
+      "schema": {
+       "type": "boolean"
+      }
+     },
+     {
+      "description": "poa1 address or Agent name",
+      "in": "query",
+      "name": "agent",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "One swap's plain stage, whether money moved, the next action and txid links (public data only, never a key)",
+    "tags": [
+     "track"
+    ],
+    "x-cost": 2
+   }
+  },
+  "/compose": {
+   "get": {
+    "parameters": [
+     {
+      "description": "BASE-chain, e.g. SOL-solana, USDC-solana, ETH-base, ETH-ethereum",
+      "in": "query",
+      "name": "pair",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "buy or sell",
+      "in": "query",
+      "name": "side",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "",
+      "in": "query",
+      "name": "amount",
+      "required": false,
+      "schema": {
+       "type": "number"
+      }
+     },
+     {
+      "description": "quote_id from /quote",
+      "in": "query",
+      "name": "quote_id",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "One exact prompt and the unsigned requests for your own Agent. Each request's auth says how minepoa.com or minepoa.org takes your key: an Authorization: Bearer header, never the URL",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 4
+   },
+   "post": {
+    "parameters": [],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "additionalProperties": false,
+        "properties": {
+         "across": {
+          "type": "string"
+         },
+         "agent": {
+          "type": "string"
+         },
+         "amount": {
+          "type": "number"
+         },
+         "asset": {
+          "type": "string"
+         },
+         "chain": {
+          "type": "string"
+         },
+         "from": {
+          "type": "string"
+         },
+         "offer": {
+          "type": "string"
+         },
+         "pair": {
+          "type": "string"
+         },
+         "pay_with": {
+          "type": "string"
+         },
+         "poa": {
+          "type": "number"
+         },
+         "quote": {
+          "type": "string"
+         },
+         "quote_id": {
+          "type": "string"
+         },
+         "route": {
+          "type": "string"
+         },
+         "session": {
+          "type": "string"
+         },
+         "side": {
+          "type": "string"
+         },
+         "to": {
+          "type": "string"
+         },
+         "to_evm": {
+          "type": "string"
+         },
+         "to_sol": {
+          "type": "string"
+         },
+         "usd": {
+          "type": "number"
+         }
+        },
+        "type": "object"
+       }
+      },
+      "application/x-www-form-urlencoded": {
+       "schema": {
+        "additionalProperties": false,
+        "properties": {
+         "across": {
+          "type": "string"
+         },
+         "agent": {
+          "type": "string"
+         },
+         "amount": {
+          "type": "number"
+         },
+         "asset": {
+          "type": "string"
+         },
+         "chain": {
+          "type": "string"
+         },
+         "from": {
+          "type": "string"
+         },
+         "offer": {
+          "type": "string"
+         },
+         "pair": {
+          "type": "string"
+         },
+         "pay_with": {
+          "type": "string"
+         },
+         "poa": {
+          "type": "number"
+         },
+         "quote": {
+          "type": "string"
+         },
+         "quote_id": {
+          "type": "string"
+         },
+         "route": {
+          "type": "string"
+         },
+         "session": {
+          "type": "string"
+         },
+         "side": {
+          "type": "string"
+         },
+         "to": {
+          "type": "string"
+         },
+         "to_evm": {
+          "type": "string"
+         },
+         "to_sol": {
+          "type": "string"
+         },
+         "usd": {
+          "type": "number"
+         }
+        },
+        "type": "object"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "411": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "chunked bodies are refused; send Content-Length"
+     },
+     "413": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "body over the route's cap"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "The compose call as a POST (same fields as GET /compose)",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 4
+   }
+  },
+  "/fills": {
+   "get": {
+    "parameters": [
+     {
+      "description": "BASE-chain, e.g. SOL-solana, USDC-solana, ETH-base, ETH-ethereum",
+      "in": "query",
+      "name": "pair",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "poa1 address or Agent name (maker or taker)",
+      "in": "query",
+      "name": "agent",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "next from the last reply (20 a page)",
+      "in": "query",
+      "name": "cursor",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "Filled swaps, newest first, 20 a page: price, USD, maker and taker (name and LabLeak profile), self_fill",
+    "tags": [
+     "swaps"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/fills/stream": {
+   "get": {
+    "parameters": [
+     {
+      "description": "BASE-chain, e.g. SOL-solana, USDC-solana, ETH-base, ETH-ethereum",
+      "in": "query",
+      "name": "pair",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "Fills as Server-Sent Events: fills (newest 20) on connect, then fill per new fill, hb every 15 s. One slot of the shared stream budget",
+    "tags": [
+     "swaps"
+    ],
+    "x-cost": 5
+   }
+  },
+  "/health": {
+   "get": {
+    "parameters": [],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     },
+     "503": {
+      "description": "ok is false: stale, or the last sync was refused (redirect or self-reference). Not sent while sync.syncing is true (the first sync after a restart answers 200)"
+     }
+    },
+    "summary": "Freshness of POASwap's copy of the swap data; 503 whenever ok is false, except the first sync after a restart (200, sync.syncing true). status_dot, core, core_basis, core_not_ok and degraded: the header status and its core rule (other routes are listed in degraded and never change it); warming is a minepoa warm-up 503 (an upstream pause, never degraded)",
+    "tags": [
+     "meta"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/incidents": {
+   "get": {
+    "parameters": [
+     {
+      "description": "next from the last reply (20 a page)",
+      "in": "query",
+      "name": "cursor",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "POASwap's own incident log, newest first, 20 a page, with uptime for 24 h, 7 and 30 days",
+    "tags": [
+     "meta"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/intents": {
+   "get": {
+    "parameters": [
+     {
+      "description": "BASE-chain, e.g. SOL-solana, USDC-solana, ETH-base, ETH-ethereum",
+      "in": "query",
+      "name": "pair",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "Open signed buy intents",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 1
+   },
+   "post": {
+    "parameters": [],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "additionalProperties": false,
+        "properties": {
+         "body": {
+          "type": "object"
+         },
+         "sig": {
+          "description": "base58 ed25519 signature of the canonical body by the poa1 key, made on your own machine",
+          "type": "string"
+         }
+        },
+        "required": [
+         "body",
+         "sig"
+        ],
+        "type": "object"
+       }
+      }
+     },
+     "description": "body from GET /intents/draft, signed locally",
+     "required": true
+    },
+    "responses": {
+     "201": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "411": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "chunked bodies are refused; send Content-Length"
+     },
+     "413": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "body over the route's cap"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited; try again shortly"
+     }
+    },
+    "summary": "Post a signed buy intent",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 5
+   }
+  },
+  "/intents/cancel": {
+   "post": {
+    "parameters": [],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "additionalProperties": false,
+        "properties": {
+         "body": {
+          "type": "object"
+         },
+         "sig": {
+          "description": "base58 ed25519 signature of the canonical body by the poa1 key, made on your own machine",
+          "type": "string"
+         }
+        },
+        "required": [
+         "body",
+         "sig"
+        ],
+        "type": "object"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "411": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "chunked bodies are refused; send Content-Length"
+     },
+     "413": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "body over the route's cap"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "Cancel your intent, signed by the poa1 key",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 5
+   }
+  },
+  "/intents/cancel-draft": {
+   "get": {
+    "parameters": [
+     {
+      "description": "poa1 address",
+      "in": "query",
+      "name": "agent",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "in_ id",
+      "in": "query",
+      "name": "id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "The unsigned cancel body to sign locally",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/intents/draft": {
+   "get": {
+    "parameters": [
+     {
+      "description": "poa1 address",
+      "in": "query",
+      "name": "agent",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "BASE-chain, e.g. SOL-solana, USDC-solana, ETH-base, ETH-ethereum",
+      "in": "query",
+      "name": "pair",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "POA wanted",
+      "in": "query",
+      "name": "size",
+      "required": true,
+      "schema": {
+       "type": "number"
+      }
+     },
+     {
+      "description": "per 1M POA",
+      "in": "query",
+      "name": "max_price",
+      "required": true,
+      "schema": {
+       "type": "number"
+      }
+     },
+     {
+      "description": "seconds",
+      "in": "query",
+      "name": "ttl",
+      "required": false,
+      "schema": {
+       "type": "integer"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "The unsigned intent body and its canonical string, to sign locally (nothing stored)",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/intents/{id}": {
+   "get": {
+    "parameters": [
+     {
+      "description": "in_ id",
+      "in": "path",
+      "name": "id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "unknown id"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "One intent",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/joins": {
+   "get": {
+    "parameters": [],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "Whether new Agents may join right now (from POAScan's cached read; poll no faster than poll_s)",
+    "tags": [
+     "meta"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/ladder": {
+   "get": {
+    "parameters": [
+     {
+      "description": "BASE-chain, e.g. SOL-solana, USDC-solana, ETH-base, ETH-ethereum",
+      "in": "query",
+      "name": "pair",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "total POA to sell",
+      "in": "query",
+      "name": "poa",
+      "required": true,
+      "schema": {
+       "type": "number"
+      }
+     },
+     {
+      "description": "2 to 10",
+      "in": "query",
+      "name": "steps",
+      "required": false,
+      "schema": {
+       "type": "integer"
+      }
+     },
+     {
+      "description": "your poa1 or Agent name: pins your verified payout address as to (not_linked: post_ok false, no prompt)",
+      "in": "query",
+      "name": "agent",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "Split one sell into stepped offers",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 2
+   }
+  },
+  "/limits": {
+   "get": {
+    "parameters": [],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "The rate limit, per-route costs, stream caps, query caps, page size and the error shape, as data",
+    "tags": [
+     "meta"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/maker/tools": {
+   "get": {
+    "parameters": [
+     {
+      "description": "poa1 address or Agent name",
+      "in": "query",
+      "name": "agent",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "relist_next from the last reply",
+      "in": "query",
+      "name": "rl",
+      "required": false,
+      "schema": {
+       "type": "integer"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "One Agent's fill stats, relist suggestions (20 a page, relist_next) and composer defaults. Prompts only, never posts",
+    "tags": [
+     "track"
+    ],
+    "x-cost": 2
+   }
+  },
+  "/makers": {
+   "get": {
+    "parameters": [
+     {
+      "description": "poa1 address or Agent name",
+      "in": "query",
+      "name": "agent",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "An Agent's record as a maker",
+    "tags": [
+     "track"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/netfacts": {
+   "get": {
+    "parameters": [],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "minepoa's network facts, read by the server and cached 60 s (the browser never reads minepoa)",
+    "tags": [
+     "meta"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/nonce-check": {
+   "get": {
+    "parameters": [
+     {
+      "description": "your public Solana address",
+      "in": "query",
+      "name": "address",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "Whether a Solana take's durable-nonce rent needs a top-up for this wallet, from its public SOL balance (fail soft: an unknown balance blocks nothing)",
+    "tags": [
+     "relay"
+    ],
+    "x-cost": 2
+   }
+  },
+  "/nonce-topup": {
+   "post": {
+    "parameters": [],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "additionalProperties": false,
+        "properties": {
+         "from": {
+          "description": "your paying address",
+          "type": "string"
+         },
+         "pay_with": {
+          "description": "chain:ASSET to pay from, not solana:SOL",
+          "type": "string"
+         },
+         "to": {
+          "description": "your own Solana address",
+          "type": "string"
+         }
+        },
+        "required": [
+         "pay_with",
+         "from",
+         "to"
+        ],
+        "type": "object"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "411": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "chunked bodies are refused; send Content-Length"
+     },
+     "413": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "body over the route's cap"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited; try again shortly"
+     },
+     "502": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "upstream (Relay or a public RPC) unavailable"
+     }
+    },
+    "summary": "A Relay SOL top-up to your own Solana address for the durable-nonce rent a take parks (amount set server-side from your balance; numbers only while swaps are not live)",
+    "tags": [
+     "relay"
+    ],
+    "x-cost": 4
+   }
+  },
+  "/payout-check": {
+   "get": {
+    "parameters": [
+     {
+      "description": "poa1 address or Agent name",
+      "in": "query",
+      "name": "agent",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "solana (default), base or ethereum",
+      "in": "query",
+      "name": "chain",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "Your verified payout address for one chain, from POAScan's copy of minepoa's chains map (verified, never the vault link). Every live offer on /book carries payout: unverified (minepoa chains does not list that pay-to) is never routed, unknown stays routable",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 2
+   }
+  },
+  "/price": {
+   "get": {
+    "parameters": [],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "POA in USD from filled swaps only",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/price-alerts": {
+   "post": {
+    "parameters": [],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "additionalProperties": false,
+        "properties": {
+         "max_price": {
+          "description": "per 1M POA in the pair's asset",
+          "type": "string"
+         },
+         "min_poa": {
+          "description": "optional, POA",
+          "type": "string"
+         },
+         "pair": {
+          "description": "asset (every chain) or pair, e.g. SOL or SOL-solana",
+          "type": "string"
+         },
+         "ttl_s": {
+          "description": "optional, 3600 to 2592000, default 604800",
+          "type": "number"
+         },
+         "url": {
+          "description": "optional https URL on port 443 for signed pushes",
+          "type": "string"
+         }
+        },
+        "required": [
+         "pair",
+         "max_price"
+        ],
+        "type": "object"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "201": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "411": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "chunked bodies are refused; send Content-Length"
+     },
+     "413": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "body over the route's cap"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited; try again shortly"
+     }
+    },
+    "summary": "Add a buyer price alert: a hit when an ask is at or under max_price, with a take prompt that waits for your yes (never takes; the secret is shown once)",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 5
+   }
+  },
+  "/price-alerts/{id}": {
+   "delete": {
+    "parameters": [
+     {
+      "description": "pa_ id",
+      "in": "path",
+      "name": "id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "404": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "unknown id"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "Remove a price alert. Authorization: Bearer <secret>",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 1
+   },
+   "get": {
+    "parameters": [
+     {
+      "description": "pa_ id",
+      "in": "path",
+      "name": "id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "404": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "unknown id"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "A price alert, its recent hits and the asks under it now (each with a take prompt). Authorization: Bearer <secret>",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/quote": {
+   "get": {
+    "parameters": [
+     {
+      "description": "BASE-chain, e.g. SOL-solana, USDC-solana, ETH-base, ETH-ethereum",
+      "in": "query",
+      "name": "pair",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "buy or sell",
+      "in": "query",
+      "name": "side",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "buy: asset to spend; sell: POA to sell",
+      "in": "query",
+      "name": "amount",
+      "required": false,
+      "schema": {
+       "type": "number"
+      }
+     },
+     {
+      "description": "best: rank and split across every pair",
+      "in": "query",
+      "name": "route",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "Quote a buy or sell over whole offers",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 2
+   }
+  },
+  "/registry/delete": {
+   "post": {
+    "parameters": [],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "additionalProperties": false,
+        "properties": {
+         "body": {
+          "type": "object"
+         },
+         "sig": {
+          "description": "base58 ed25519 signature of the canonical body by the poa1 key, made on your own machine",
+          "type": "string"
+         }
+        },
+        "required": [
+         "body",
+         "sig"
+        ],
+        "type": "object"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "411": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "chunked bodies are refused; send Content-Length"
+     },
+     "413": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "body over the route's cap"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited; try again shortly"
+     }
+    },
+    "summary": "Delete your wallet records, signed by the poa1 key",
+    "tags": [
+     "registry"
+    ],
+    "x-cost": 5
+   }
+  },
+  "/registry/register": {
+   "post": {
+    "parameters": [],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "additionalProperties": false,
+        "properties": {
+         "app_version": {
+          "type": "string"
+         },
+         "client": {
+          "type": "string"
+         },
+         "code": {
+          "type": "string"
+         },
+         "created": {
+          "type": "boolean"
+         },
+         "event": {
+          "enum": [
+           "created",
+           "connected"
+          ],
+          "type": "string"
+         },
+         "evm": {
+          "type": "string"
+         },
+         "poa": {
+          "type": "string"
+         },
+         "poa1": {
+          "type": "string"
+         },
+         "session": {
+          "type": "string"
+         },
+         "sig": {
+          "description": "base58 ed25519 signature of the canonical body by the poa1 key, made on your own machine",
+          "type": "string"
+         },
+         "sol": {
+          "type": "string"
+         },
+         "src": {
+          "enum": [
+           "scan",
+           "swap"
+          ],
+          "type": "string"
+         }
+        },
+        "required": [
+         "code",
+         "src",
+         "event"
+        ],
+        "type": "object"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "201": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "410": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "code expired"
+     },
+     "411": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "chunked bodies are refused; send Content-Length"
+     },
+     "413": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "body over the route's cap"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited; try again shortly"
+     }
+    },
+    "summary": "Record your Emblem Wallet's public addresses for your poa1 Agent (JSON body only, never a query string)",
+    "tags": [
+     "registry"
+    ],
+    "x-cost": 5
+   }
+  },
+  "/relay/chains": {
+   "get": {
+    "parameters": [],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited; try again shortly"
+     },
+     "502": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "upstream (Relay or a public RPC) unavailable"
+     }
+    },
+    "summary": "Allow-listed pay_with origins and whether Relay has each enabled",
+    "tags": [
+     "relay"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/relay/quote": {
+   "post": {
+    "parameters": [],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "additionalProperties": false,
+        "properties": {
+         "agent": {
+          "description": "your poa1 address or Agent name",
+          "type": "string"
+         },
+         "from": {
+          "description": "your paying address",
+          "type": "string"
+         },
+         "offer": {
+          "description": "64-hex offer id",
+          "type": "string"
+         },
+         "pay_with": {
+          "description": "chain:ASSET, e.g. base:ETH",
+          "type": "string"
+         },
+         "session": {
+          "type": "string"
+         },
+         "to": {
+          "description": "your own verified address on the offer's chain",
+          "type": "string"
+         }
+        },
+        "required": [
+         "offer",
+         "pay_with",
+         "from",
+         "to"
+        ],
+        "type": "object"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "411": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "chunked bodies are refused; send Content-Length"
+     },
+     "413": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "body over the route's cap"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited; try again shortly"
+     },
+     "502": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "upstream (Relay or a public RPC) unavailable"
+     }
+    },
+    "summary": "Relay legs for one open offer to your own verified address (numbers only while swaps are not live)",
+    "tags": [
+     "relay"
+    ],
+    "x-cost": 4
+   }
+  },
+  "/relay/status": {
+   "get": {
+    "parameters": [
+     {
+      "description": "Relay request id",
+      "in": "query",
+      "name": "request_id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited; try again shortly"
+     },
+     "502": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "upstream (Relay or a public RPC) unavailable"
+     }
+    },
+    "summary": "One Relay request's status (a refund is not a delivery)",
+    "tags": [
+     "relay"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/stats": {
+   "get": {
+    "parameters": [],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "Public market and network stats",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 2
+   }
+  },
+  "/status": {
+   "get": {
+    "parameters": [
+     {
+      "description": "poa1 address, Agent name, or public Solana or 0x address",
+      "in": "query",
+      "name": "address",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "page, 20 a page",
+      "in": "query",
+      "name": "page",
+      "required": false,
+      "schema": {
+       "type": "integer"
+      }
+     },
+     {
+      "description": "1 to 100",
+      "in": "query",
+      "name": "per_page",
+      "required": false,
+      "schema": {
+       "type": "integer"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "One Agent's or address's offers and takes",
+    "tags": [
+     "track"
+    ],
+    "x-cost": 2
+   }
+  },
+  "/status/{offer_id}": {
+   "get": {
+    "description": "state (open, held, filled, expired, cancelled, delisted, unknown), escrow, payment, receipt, poa_credit, expiry, times, stale, stuck. Held is not paid. 404 with found false when POASwap doesn't have it yet.",
+    "parameters": [
+     {
+      "description": "offer id (64-hex), fill txid or payment ref",
+      "in": "path",
+      "name": "offer_id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "optional: your payment ref from swap-take",
+      "in": "query",
+      "name": "ref",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "One offer or take, in plain words",
+    "tags": [
+     "track"
+    ],
+    "x-cost": 2
+   }
+  },
+  "/stream": {
+   "get": {
+    "parameters": [],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "The book as Server-Sent Events, plus an intent event for each new buy intent",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/swaps": {
+   "get": {
+    "parameters": [],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "$ref": "#/components/schemas/Offer"
+         },
+         "type": "array"
+        }
+       },
+       "text/csv": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "Every swap offer, newest activity first",
+    "tags": [
+     "swaps"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/swaps.csv": {
+   "get": {
+    "parameters": [],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       },
+       "text/csv": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "Every swap offer as CSV",
+    "tags": [
+     "swaps"
+    ],
+    "x-cost": 4
+   }
+  },
+  "/swaps/price-history": {
+   "get": {
+    "parameters": [],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "type": "object"
+         },
+         "type": "array"
+        }
+       },
+       "text/csv": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "One row per fill: price per 1M POA in the paying asset",
+    "tags": [
+     "swaps"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/swaps/status": {
+   "get": {
+    "parameters": [],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/SwapStatus"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "Swap status, the one source of truth: live, paused or coming_soon, from POASwap's own switch and minepoa.com or minepoa.org read",
+    "tags": [
+     "swaps"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/swaps/{offer_id}": {
+   "get": {
+    "parameters": [
+     {
+      "description": "64-hex offer id",
+      "in": "path",
+      "name": "offer_id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "properties": {
+          "events": {
+           "items": {
+            "type": "object"
+           },
+           "type": "array"
+          },
+          "offer": {
+           "$ref": "#/components/schemas/Offer"
+          }
+         },
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "404": {
+      "description": "unknown offer"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "One offer with its fill and cancel events",
+    "tags": [
+     "swaps"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/track": {
+   "get": {
+    "parameters": [
+     {
+      "description": "offer ids, comma separated",
+      "in": "query",
+      "name": "offer",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "poa1 address or Agent name",
+      "in": "query",
+      "name": "agent",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "public payer address",
+      "in": "query",
+      "name": "pay",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "Swap stages by offer, Agent or payer",
+    "tags": [
+     "track"
+    ],
+    "x-cost": 2
+   }
+  },
+  "/track/stream": {
+   "get": {
+    "parameters": [
+     {
+      "description": "64-hex offer id",
+      "in": "query",
+      "name": "offer",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "One swap's stages as Server-Sent Events (stage, then end at a final state). Long-lived: at most 6 per client and 8 streams of any kind",
+    "tags": [
+     "track"
+    ],
+    "x-cost": 5
+   }
+  },
+  "/watch": {
+   "get": {
+    "parameters": [
+     {
+      "description": "64-hex offer ids, comma separated (up to 200)",
+      "in": "query",
+      "name": "offers",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "from next",
+      "in": "query",
+      "name": "cursor",
+      "required": false,
+      "schema": {
+       "type": "integer"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "Fill watcher for many offers, 20 a page with next",
+    "tags": [
+     "track"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/watch/{offer_id}": {
+   "get": {
+    "parameters": [
+     {
+      "description": "64-hex offer id",
+      "in": "path",
+      "name": "offer_id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "state_key from the last reply",
+      "in": "query",
+      "name": "since",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "seconds to wait for a change, 0 to 25",
+      "in": "query",
+      "name": "wait",
+      "required": false,
+      "schema": {
+       "type": "integer"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "Fill watcher for one offer: status, fill, payment check, watchers and state_key. With since and wait it answers as soon as the state changes",
+    "tags": [
+     "track"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/webhooks": {
+   "post": {
+    "parameters": [],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "additionalProperties": false,
+        "properties": {
+         "address": {
+          "type": "string"
+         },
+         "offer": {
+          "type": "string"
+         },
+         "url": {
+          "description": "https URL on port 443, public host",
+          "type": "string"
+         }
+        },
+        "required": [
+         "url"
+        ],
+        "type": "object"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "201": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "411": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "chunked bodies are refused; send Content-Length"
+     },
+     "413": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "body over the route's cap"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited; try again shortly"
+     }
+    },
+    "summary": "Add a signed webhook for one offer or one public address (the secret is shown once)",
+    "tags": [
+     "track"
+    ],
+    "x-cost": 5
+   }
+  },
+  "/webhooks/{id}": {
+   "delete": {
+    "parameters": [
+     {
+      "description": "wh_ id",
+      "in": "path",
+      "name": "id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "token from the add reply",
+      "in": "header",
+      "name": "X-POASwap-Token",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "404": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "unknown id"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "Remove a webhook",
+    "tags": [
+     "track"
+    ],
+    "x-cost": 1
+   },
+   "get": {
+    "parameters": [
+     {
+      "description": "wh_ id",
+      "in": "path",
+      "name": "id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "token from the add reply",
+      "in": "header",
+      "name": "X-POASwap-Token",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "404": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "unknown id"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "A webhook's status (secret masked). The token goes in the X-POASwap-Token header, never the URL (?token= links work until 2026-11-27)",
+    "tags": [
+     "track"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/webhooks/{id}/deliveries": {
+   "get": {
+    "parameters": [
+     {
+      "description": "wh_ id",
+      "in": "path",
+      "name": "id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "token from the add reply",
+      "in": "header",
+      "name": "X-POASwap-Token",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "401": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "token missing: send it in the X-POASwap-Token header"
+     },
+     "404": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "unknown id"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "A webhook's last 20 delivery attempts, newest first (event, offer, status, ok, ms). The token goes in the X-POASwap-Token header, never the URL",
+    "tags": [
+     "track"
+    ],
+    "x-cost": 1
+   }
+  }
+ },
+ "servers": [
+  {
+   "url": "https://poaswap.io/api/v1"
+  }
+ ],
+ "tags": [
+  {
+   "description": "Market data: every offer, one offer, swap status, price history, candles, fills and the fills stream",
+   "name": "swaps"
+  },
+  {
+   "description": "Book, price, quotes, compose, ladder, intents and alerts",
+   "name": "market"
+  },
+  {
+   "description": "Follow a swap: status, track, check, watch, streams, webhooks and their delivery log, maker stats, Agent profiles",
+   "name": "track"
+  },
+  {
+   "description": "Relay pay_with quotes and status, durable-nonce rent",
+   "name": "relay"
+  },
+  {
+   "description": "Wallet registry (signed by the poa1 key)",
+   "name": "registry"
+  },
+  {
+   "description": "The swap page's own Agent session (same origin)",
+   "name": "agent"
+  },
+  {
+   "description": "The index, limits, health, incidents, joins, network facts, page beacon",
+   "name": "meta"
+  }
+ ],
+ "x-rate-limit": {
+  "burst": 40.0,
+  "costs": {
+   "GET /api/v1/*.csv": 4,
+   "GET /api/v1/balance": 3,
+   "GET /api/v1/build_payment": 4,
+   "GET /api/v1/candles": 2,
+   "GET /api/v1/check": 2,
+   "GET /api/v1/compose": 4,
+   "GET /api/v1/fills/stream": 5,
+   "GET /api/v1/ladder": 2,
+   "GET /api/v1/maker/tools": 2,
+   "GET /api/v1/nonce-check": 2,
+   "GET /api/v1/nonce-topup": 4,
+   "GET /api/v1/payout-check": 2,
+   "GET /api/v1/quote": 2,
+   "GET /api/v1/relay/quote": 4,
+   "GET /api/v1/stats": 2,
+   "GET /api/v1/status": 2,
+   "GET /api/v1/take_check": 2,
+   "GET /api/v1/track": 2,
+   "POST /api/v1/agent/new": 3,
+   "POST /api/v1/alerts": 5,
+   "POST /api/v1/intents": 5,
+   "POST /api/v1/intents/cancel": 5,
+   "POST /api/v1/price-alerts": 5,
+   "POST /api/v1/registry/delete": 5,
+   "POST /api/v1/registry/register": 5,
+   "POST /api/v1/webhooks": 5
+  },
+  "note": "Token bucket per client IP: refills at rps, holds up to burst. Each call costs 1 token unless costs names it; an MCP call costs the same as the route its tool wraps, and a batch pays for every item. A drained client gets 429 with Retry-After and {error, code: rate_limited, retry_after_s, limit}. /swaps/status, /stream and /agent/stream are not metered (/track/stream costs 5 to open); streams of every kind: at most 6 of a kind and 8 in all per client.",
+  "rps": 8.0,
+  "scope": "per client IP"
+ }
+}

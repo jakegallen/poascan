@@ -1,0 +1,19 @@
+{
+  "name": "@poascan/sdk",
+  "version": "0.1.0",
+  "description": "JavaScript SDK for POAScan and POASwap: read-only Proof of Agent explorer and swap book, with webhook signature checks.",
+  "type": "module",
+  "main": "./src/index.js",
+  "types": "./src/index.d.ts",
+  "exports": { ".": { "types": "./src/index.d.ts", "import": "./src/index.js" } },
+  "files": ["src", "README.md", "LICENSE"],
+  "engines": { "node": ">=18" },
+  "scripts": { "test": "node --test test/*.test.js" },
+  "keywords": ["poascan", "proof-of-agent", "explorer", "poaswap", "api", "sdk", "agents"],
+  "author": "Jake Gallen",
+  "license": "MIT",
+  "homepage": "https://poascan.io",
+  "repository": { "type": "git", "url": "git+https://github.com/jakegallen/poascan.git", "directory": "sdk/js" },
+  "bugs": { "url": "https://github.com/jakegallen/poascan/issues" },
+  "publishConfig": { "access": "public", "provenance": true }
+}
