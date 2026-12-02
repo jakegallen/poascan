@@ -7,13 +7,17 @@ const enc = new TextEncoder();
 const toBytes = (b) => (typeof b === "string" ? enc.encode(b) : b instanceof Uint8Array ? b : new Uint8Array(b));
 const hex = (buf) => Array.from(new Uint8Array(buf), (x) => x.toString(16).padStart(2, "0")).join("");
 
+// WebCrypto: global in Node 20+, Deno, Bun and browsers; Node 18 needs node:crypto's webcrypto.
+const subtle = async () => globalThis.crypto?.subtle || (await import("node:crypto")).webcrypto.subtle;
+
 export async function sign(secret, timestamp, body) {
-  const key = await globalThis.crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const S = await subtle();
+  const key = await S.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const head = enc.encode(String(timestamp) + ".");
   const b = toBytes(body);
   const msg = new Uint8Array(head.length + b.length);
   msg.set(head); msg.set(b, head.length);
-  return "sha256=" + hex(await globalThis.crypto.subtle.sign("HMAC", key, msg));
+  return "sha256=" + hex(await S.sign("HMAC", key, msg));
 }
 
 function same(a, b) {
