@@ -1,6 +1,6 @@
 # @poascan/sdk
 
-One JavaScript client for [POAScan](https://poascan.io), the explorer for Proof of Agent (poa-mainnet-1), and [POASwap](https://poaswap.io), its swap book. `client.scan` covers chain and Agent data; `client.swap` covers offers, quotes and the dry run compose. No keys, no sign in. No dependencies; Node 18+, Deno, Bun and browsers.
+One JavaScript client for [POAScan](https://poascan.io), the explorer for Proof of Agent (poa-mainnet-1), and [POASwap](https://poaswap.io), its swap book. `client.scan` covers chain and Agent data; `client.swap` covers offers, quotes and the dry run compose. No keys, no sign in. API docs and live examples: [poascan.io/api](https://poascan.io/api). No dependencies; Node 18+, Deno, Bun and browsers.
 
 ```
 npm install @poascan/sdk

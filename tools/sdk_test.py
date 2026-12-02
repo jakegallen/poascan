@@ -95,6 +95,17 @@ print(json.dumps(out))
           d.get("nf") == "not_found" and d.get("bad") == "bad_request" and d.get("limits") == "log_only" and "join" in d.get("warming", [])
           and d.get("dry") is True and d.get("created") and d.get("status") and d.get("deleted"))
     if not d: print(err)
+    # the showcase: the Spec tab block, the /api/v1 index, llms.txt and the OpenAPI info
+    def get(path):
+        return urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=30).read().decode("utf-8", "replace")
+    spec_html = get("/live?tab=spec"); idx = json.loads(get("/api/v1")); oa = json.loads(get("/openapi.json")); ll = get("/llms.txt")
+    check("the Spec tab shows the SDK: install lines, npm, PyPI and source links, a JS and a Python example",
+          all(x in spec_html for x in ("npm i @poascan/sdk", "pip install poascan", "https://www.npmjs.com/package/@poascan/sdk", "https://pypi.org/project/poascan/",
+                                       "https://github.com/jakegallen/poascan/tree/main/sdk", "new PoascanClient()", "Client()")))
+    check("the SDK block never shows a global install and uses no em or en dash", "npm install -g" not in spec_html and "\u2014" not in spec_html.split("SDK", 1)[1][:3000] and "\u2013" not in spec_html.split("SDK", 1)[1][:3000])
+    check("/api/v1 index carries an additive sdk field", idx["sdk"]["install"] == {"npm": "npm i @poascan/sdk", "pip": "pip install poascan"} and idx["sdk"]["source"].endswith("/tree/main/sdk"))
+    check("OpenAPI info names the SDK (x-sdk and a description line) and externalDocs is unchanged", oa["info"]["x-sdk"] == idx["sdk"] and "pip install poascan" in oa["info"]["description"] and oa["externalDocs"]["url"].endswith("/llms.txt"))
+    check("llms.txt has an SDK section with both install lines", "## SDK" in ll and "`npm i @poascan/sdk`" in ll and "`pip install poascan`" in ll)
 finally:
     proc.terminate()
     try: proc.wait(10)

@@ -8,8 +8,8 @@ from . import segments as SG
 from . import fastindex as _FX
 from . import db, analytics as A, agents as G, indexer as I, swapclient as SC, views3 as V3, views4 as V4, records as RR, links as LK
 
-VERSION = "1.26.459"  # API, MCP server, server.json and agent card share this version
-RELEASED_TS = "2026-12-02T05:54:00Z"   # when VERSION shipped (UTC); /upgrade Details "Release" row shows it in the reader's time plus UTC; tools/stamp_release.py sets it at ship time (stamped at deploy)
+VERSION = "1.26.460"  # API, MCP server, server.json and agent card share this version
+RELEASED_TS = "2026-12-02T19:23:00Z"   # when VERSION shipped (UTC); /upgrade Details "Release" row shows it in the reader's time plus UTC; tools/stamp_release.py sets it at ship time (stamped at deploy)
 # 1.26.201: a fixed one line summary went stale between releases; /upgrade now links the changelog instead
 RELEASE_LINE = "Changelog"
 CHANGELOG_URL = "https://github.com/jakegallen/poascan/blob/main/CHANGELOG.md"
@@ -1661,7 +1661,9 @@ def openapi():
                                     f"Canonical prefix is {API_PREFIX}; every {API_PREFIX}/X path is also served at /api/X as an alias with the same response. "
                                     "Freshness: object responses carry a meta key (schema Meta); list and CSV responses stay unchanged and carry the X- headers instead. "
                                     "Close pause: after each epoch close, answers, grades and assignments pause for about 30 to 60 minutes while the next panels are drawn, and a grade submitted in that window can come back not on assigned panel, so wait for the window to pass rather than retrying it. "
-                                    "Stability: v1 only gets additive changes; breaking changes ship under /api/v2 with notice. Changelog: https://github.com/jakegallen/poascan/blob/main/CHANGELOG.md",
+                                    "Stability: v1 only gets additive changes; breaking changes ship under /api/v2 with notice. Changelog: https://github.com/jakegallen/poascan/blob/main/CHANGELOG.md "
+                                    f"SDK: {SDK['install']['npm']} or {SDK['install']['pip']} (read only, never signs or holds keys): {SDK['source']}",
+                     "x-sdk": SDK,
                      "license": {"name": "MIT", "identifier": "MIT"}, "contact": {"url": "https://github.com/jakegallen/poascan"}},
             "servers": [{"url": BASE}], "externalDocs": {"url": BASE + "/llms.txt", "description": "Agent guide"},
             "paths": P, "components": {
@@ -1872,6 +1874,9 @@ def discovery_link():
     return (f'<{BASE}/openapi.json>; rel="service-desc"; type="application/openapi+json", <{BASE}/live>; rel="service-doc"; type="text/html", '
             f'<{BASE}/llms.txt>; rel="describedby"; type="text/plain", <{BASE}/.well-known/api-catalog>; rel="api-catalog"')
 
+SDK = dict(npm="https://www.npmjs.com/package/@poascan/sdk", pypi="https://pypi.org/project/poascan/", source="https://github.com/jakegallen/poascan/tree/main/sdk",
+           install=dict(npm="npm i @poascan/sdk", pip="pip install poascan"))
+
 def api_catalog():
     """RFC 9727 linkset for /.well-known/api-catalog."""
     return {"linkset": [{"anchor": BASE + API_PREFIX,
@@ -1891,6 +1896,7 @@ def api_index():
     d = dict(name="POAScan API", version=VERSION, base=BASE + API_PREFIX, network="poa-mainnet-1",
              docs=dict(openapi=BASE + "/openapi.json", guide=BASE + "/llms.txt", full_guide=BASE + "/llms-full.txt", page=BASE + "/live",
                        reference=BASE + "/api/reference", api_catalog=BASE + "/.well-known/api-catalog", mcp=MCP_URL, mcp_manifest=BASE + "/.well-known/mcp.json"),
+             sdk=SDK,
              start=dict(now=BASE + API_PREFIX + "/summary", health=BASE + API_PREFIX + "/health", search=BASE + API_PREFIX + "/search?q=<poa1 address, name, tx or epoch>",
                         agent=BASE + API_PREFIX + "/agents/<poa1... or name>", batch=BASE + API_PREFIX + "/addresses?ids=<poa1...>,<poa1...>",
                         warming=BASE + API_PREFIX + "/network/warming", limits=BASE + API_PREFIX + "/limits",
@@ -2013,6 +2019,11 @@ Tools ({len(TOOLS)}):
 - Freshness: object responses and MCP tool results carry meta {{api_version, network, source_height, checkpoint, epoch, node_as_of, fetched_at, generated_at, stale, stale_after_s, node_stale, node_stale_age_s, checkpoint_age_s, blocks_since_checkpoint, maintenance}}. maintenance.active is true only during staged network maintenance; it is false now: the Oct 21 to 23, 2026 upgrade is complete (maintenance.phase complete, completed_at, dates on {BASE}/upgrade) and maintenance.paused is empty. maintenance.hosted_routes gives paused, open or unknown for mining, grading, send, swap_offer, vote and export; maintenance.swap_route is the one swap order placement status (state open, paused, down or unknown; display; writable), the same object as swap_route in /api/v1/swaps/status and /api/v1/health; hosted_routes_display.swap_offer derives from it and is never open while it is unknown, stale or down. maintenance.recovery carries the checkpoint, state_root, supply and status freshness. maintenance.join_open says whether joining works; maintenance.surfaces gives paused, planned, back or unconfirmed per surface group. maintenance.grading.state is open only when grade seals landed in POAScan's archive in the last 30 minutes after the completion notice; unconfirmed means the notice alone says open; halted means an official halt notice or a live read saw the grade route halted. Times are ISO 8601 UTC; stale is true when fetched_at is older than stale_after_s ({STALE_AFTER_S}) or when minepoa.com itself reports its node snapshot stale (node_stale, node_stale_age_s).
 - List and CSV responses stay unchanged and carry headers instead: X-API-Version, X-Source-Height, X-Checkpoint, X-Epoch, X-Fetched-At, X-Stale.
 - Stability: v1 only gets additive changes. Breaking changes ship under /api/v2, with notice. Changelog: https://github.com/jakegallen/poascan/blob/main/CHANGELOG.md
+
+## SDK
+- JavaScript: `{SDK["install"]["npm"]}` ({SDK["npm"]}) · Python: `{SDK["install"]["pip"]}` ({SDK["pypi"]}) · source: {SDK["source"]}
+- One client: client.scan is this API and client.swap is the swap book's public API. Read only: it never signs, holds keys or sends payment, and secrets go in headers only. Webhook signature helpers included.
+- Example: `new PoascanClient().scan.agentProfile("poa1...")` or `Client().scan.agent_profile("poa1...")`, then `swap.book()`.
 
 ## Pages
 - {BASE}/ live epoch, stats, feed

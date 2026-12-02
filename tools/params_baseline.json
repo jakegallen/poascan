@@ -95,6 +95,7 @@
   "spotcheck_v2_from_epoch",
   "stamp_bits_answer",
   "stamp_bits_join",
+  "state_blob_from_height",
   "suppress_defer_from_epoch",
   "suppress_v2_from_epoch",
   "swap_fee_bp",
