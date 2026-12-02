@@ -5,6 +5,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from . import guard as GD
 from . import clientip as CIP
 from . import visits as VS
+from . import ratelimit as RL
 from . import network as NW
 from . import keysafe as KS
 from . import names as NM
@@ -31,7 +32,7 @@ STATIC = os.path.join(os.path.dirname(__file__), "..", "static")
 ROOT_FILES = {"/favicon.ico": ("favicon.ico", "image/x-icon"), "/favicon.svg": ("favicon.svg", "image/svg+xml"),
               "/apple-touch-icon.png": ("apple-touch-icon.png", "image/png"), "/apple-touch-icon-precomposed.png": ("apple-touch-icon.png", "image/png"),
               "/site.webmanifest": ("site.webmanifest", "application/manifest+json")}
-EST_RX = re.compile(r"^/api(?:/v1)?/address/poa1\w+/established$")   # 1.26.361: served without a heavy slot (_is_free)
+EST_RX = re.compile(r"^/api(?:/v1)?/(?:address/poa1\w+/established|established/poa1\w+)$")   # 1.26.361: served without a heavy slot (_is_free)
 log = logging.getLogger("server")
 HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
 STARTED = int(time.time())
@@ -131,6 +132,8 @@ def _params_mirror():
 
 def api(path, qs):
     """Return (rows_or_obj, is_list). Raises KeyError for unknown routes."""
+    m = re.match(r"^/api/established/(poa1\w+)$", path)   # 1.26.456: alias a live client calls; same body as /api/address/<a>/established
+    if m: path = f"/api/address/{m.group(1)}/established"
     if path == "/api/chain/closes":   # POASCAN data ask 1a: last N closes for the Chain KPI sparklines (archive only, counts only)
         cl = A.chain_closes((qs.get("limit") or ["24"])[0]); return dict(closes=cl, count=len(cl)), False
     if path == "/api/chain/pending-by-origin":   # POASCAN data ask 1c: pending answers per origin epoch by seal count 0..3
@@ -490,6 +493,19 @@ def api(path, qs):
             return HL.api(), False
         from . import introwave as IW
         return IW.api(), False
+    if path in ("/api/addresses", "/api/network/warming") or path.startswith("/api/agents/"):   # 1.26.456 (API review P1, P10, P11)
+        from . import apiplus as APX
+        try:
+            if path == "/api/addresses": return APX.batch(qs.get("ids")), False
+            if path == "/api/network/warming":
+                if set(qs) - {"format"}: raise BadRequest("unknown parameter: " + ", ".join(sorted(set(qs) - {"format"})))
+                return APX.warming(boot_state()), False
+            m = re.match(r"^/api/agents/([^/]{2,80})$", path)
+            if m:
+                cq = qs.get("cursor") or [None]
+                return APX.profile(urllib.parse.unquote(m.group(1)), cq[0]), False
+        except APX.Bad as e: raise BadRequest(str(e))
+        except APX.Missing as e: raise NotFound(str(e), **e.extra)
     raise KeyError(path)
 
 _EP_HREF = re.compile(r'href="/epoch/(\d+)"')
@@ -557,6 +573,15 @@ def _earn_check(a, full=False):
     ff = (EA.forum_rows_fixture if EA.FORUM_FIXTURE else None) if EA.SOURCE else EA.forum_rows_local
     return EA.api(a, get, ff) if full else EA.check(a, EA.gather(a, get, ff))
 AG.EARN_FN = lambda a: earn_check(a, full=True)
+
+def _rest_fn(path, qs):
+    """MCP tools that mirror a REST route (agentapi TOOL_REST) run it here: the same handler, the same cost."""
+    try: return api(path, qs)[0]
+    except (BadRequest, NotFound) as e: raise AG.ToolError(str(e))
+    except KeyError: raise AG.ToolError("unknown route")
+    except TooMany as e: raise AG.ToolError(f"rate limited, retry in {e.retry}s")
+    except Unavailable as e: raise AG.ToolError(str(e))
+AG.REST_FN = _rest_fn
 
 def page(path, qs):
     if path in ("/", "/index.html"): return V.home()
@@ -1480,6 +1505,7 @@ class H(BaseHTTPRequestHandler):
         # 1.26.361: an Agent's Established history is a few ms from cached indexes (agents.settled_index); a cold rebuild
         # still takes a heavy slot inside @cached. Waiting at the door for a slot only shed it with 503s under crawl.
         if EST_RX.match(p): return True
+        if p in ("/api/limits", "/api/v1/limits"): return True   # 1.26.456: in-memory bucket read, no DB
         return p in ROOT_FILES or p in ("/robots.txt", "/security.txt") or p in self.MCP_DISCOVERY
     def _bits(self):
         """(path, query without segment, segment, crawler) the HTML cache key is built from. Does not change request state."""
@@ -1997,6 +2023,11 @@ class H(BaseHTTPRequestHandler):
             if path.startswith("/api/"):
                 fmt = "csv" if path.endswith(".csv") else qs.get("format", ["json"])[0]
                 p = path[:-4] if path.endswith(".csv") else path
+                RL.observe(self.limiter_key(), p, VS.api_route(p))   # 1.26.456 (API review P2): log only, never blocks
+                if p == "/api/limits":
+                    if set(qs) - {"cb"}: return self.send(400, json.dumps({"error": "unknown parameter"}), "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*"})
+                    return self.send(200, json.dumps(dict(RL.public(self.limiter_key()), meta=AG.meta()), default=str), "application/json",
+                                     {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
                 if p == "/api/epoch-records" or re.match(r"^/api/epoch/\d+/record$", p): return self.records(p, qs, fmt)
                 if p == "/api/agents/name-available":   # names.available: POAScan's archive only, no upstream read; the name is never logged
                     ok, wait = NAME_LIMIT.allow(self.limiter_key())

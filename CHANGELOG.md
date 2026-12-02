@@ -11,6 +11,20 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [1.26.456] - 2026-12-01
+
+### Added
+- `GET /api/v1/agents/{poa1 address or name}`: one Agent in one call. Balance, rewards, standing, earn verdict, wallet links, governance summary and the 20 newest txs with `next`. Built from the existing reads; a part that fails carries `{error}`. A name shared by two Agents is a 404 with `candidates`. Literal `/agents/...` routes win over a name.
+- `GET /api/v1/addresses?ids=a,b,c`: up to 20 Agents in one call (archive facts only). Over 20 is a 400.
+- `GET /api/v1/network/warming`: minepoa warming phase and ETA, joining open or paused, and POAScan's own boot state.
+- `GET /api/v1/limits`: cost per route and your tokens left. The per client bucket is log only: nothing is refused. Client keys are an HMAC under a key that rotates daily and lives in memory; no IP is stored or echoed. The swap routes, `/price`, `/health` and `/limits` are exempt.
+- `/api/established/{address}`: alias of `/api/v1/address/{address}/established`, same body.
+- MCP: `list_atp20`, `get_atp20_token`, `list_atp721`, `get_apps_feed`, `search_apps`, `list_domains`, `get_price`, `get_agent_profile` (60 tools). Each runs its REST route in process at the same cost and returns `rest`, the route it ran.
+- OpenAPI: `operationId` on every operation, `x-cost` on every `/api/v1` operation, and an example plus a typed 200 schema (`components.schemas.*Body`) on the top 20 routes, from real responses (`tools/gen_api_examples.py`).
+
+### Changed
+- OpenAPI: `/governance/at-risk` had the same `operationId` as `/governance/standing`; it is now `governanceAtRisk`.
+
 ## [1.26.455] - 2026-12-01
 
 ### Added
