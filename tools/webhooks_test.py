@@ -101,6 +101,33 @@ check("events: close, payout, standing_change and route_halt fire once", n == le
 pay = json.loads([j for j in jobs if j["event"] == "payout"][0]["body"])
 check("events: payout carries the reward and the payment note", pay["data"]["reward"] == 12.5 and "Never send payment outside the network" in pay["note"])
 check("events: a second pass with no change sends nothing", WH.scan() == 0)
+# close (offer): a swap offer reaching a final state, stable offer_id and close_reason
+db.write("CREATE TABLE IF NOT EXISTS swaps(offer_id TEXT PRIMARY KEY, maker TEXT, poa REAL, chain TEXT, asset TEXT, want REAL, pay_to TEXT, expires_ts INTEGER, created_ts INTEGER, status TEXT, taker TEXT, fill_txid TEXT, fill_ts INTEGER, ext_ref TEXT, cancel_txid TEXT, cancel_ts INTEGER, fee_bp INTEGER, memo TEXT, last_open_seen INTEGER, updated INTEGER)")
+db.write("INSERT OR REPLACE INTO swaps(offer_id, maker, status, updated) VALUES('o1', 'poa1M', 'filled', 100)")
+WH.scan()   # records where offers stand
+while not WH.Q.empty(): WH.Q.get_nowait()
+db.write("INSERT OR REPLACE INTO swaps(offer_id, maker, taker, status, fill_txid, fill_ts, poa, updated) VALUES('o2', 'poa1M', 'poa1T', 'filled', 'tx2', 150, 10.0, 200)")
+db.write("INSERT OR REPLACE INTO swaps(offer_id, maker, status, cancel_ts, updated) VALUES('o3', 'poa1M', 'cancelled', 160, 201)")
+WH.scan(); jobs = []
+while not WH.Q.empty(): jobs.append(WH.Q.get_nowait())
+oc = [json.loads(j["body"])["data"] for j in jobs if j["sub"] == d3["id"] and j["event"] == "close"]
+check("events: offer close carries stable kind, offer_id and close_reason, once each", sorted((x["kind"], x["offer_id"], x["close_reason"]) for x in oc) == [("offer", "o2", "filled"), ("offer", "o3", "cancelled")]
+      and all(set(WH.STABLE["close"]) <= set(x) for x in oc))
+st["closes"] = st["closes"] + [dict(epoch=7, ts=3, rewards={})]
+WH.scan(); jobs = []
+while not WH.Q.empty(): jobs.append(WH.Q.get_nowait())
+ec = [json.loads(j["body"])["data"] for j in jobs if j["sub"] == d3["id"] and j["event"] == "close"]
+check("events: epoch close has kind epoch, offer_id null, close_reason epoch_close", ec and ec[0]["kind"] == "epoch" and ec[0]["offer_id"] is None and ec[0]["close_reason"] == "epoch_close"
+      and set(WH.STABLE["close"]) <= set(ec[0]))
+st["route"] = "open"; WH.scan(); jobs = []
+while not WH.Q.empty(): jobs.append(WH.Q.get_nowait())
+rh = [json.loads(j["body"])["data"] for j in jobs if j["sub"] == d3["id"] and j["event"] == "route_halt"]
+check("events: route_halt payload has the stable fields", rh and set(WH.STABLE["route_halt"]) <= set(rh[0]) and rh[0]["state"] == "open")
+# POASwap's receiver skips the hourly cap
+c, d5 = reg({"url": "https://poaswap.io/api/v1/hooks/poascan", "events": ["join"]}, "192.0.2.60")
+WH._sent[d5["id"]] = [time.time()] * 100; WH.SENT.clear()
+WH.deliver(dict(sub=d5["id"], event="join", body=b"{}", delivery="dl_px", attempt=0, due=0))
+check("caps: deliveries to poaswap.io skip the hourly cap", len(WH.SENT) == 1)
 src = open(os.path.join(ROOT, "poascan", "webhooks.py")).read()
 check("events: the watcher makes no upstream read", "urlopen" not in src and "indexer" not in src and "fetch" not in src.split("# ---------- events")[1])
 
@@ -150,7 +177,23 @@ try:
     c, h, b = req("/api/v1/epochs", "DELETE")
     check("http: DELETE elsewhere on /api stays a JSON 405", c == 405 and json.loads(b)["code"] == "method_not_allowed")
     c, h, b = req("/api/v1/swaps?status=zz")
-    check("http: swap list 400 body unchanged", c == 400 and set(json.loads(b)) == {"error"})
+    check("http: swap list 400 body is error plus code only", c == 400 and set(json.loads(b)) == {"error", "code"})
+    c2, h2, b2 = req("/api/v1/swaps?status=zz")
+    check("swap routes: same status, no new headers beyond before (no Allow, no retry_after_s)", c2 == 400 and "retry_after_s" not in b2 and "allow" not in b2)
+    c, h, b = req("/api/v1/swaps/status"); d = json.loads(b)
+    check("swap routes: /swaps/status success body has no code and keeps swap_route and write_ok", c in (200, 503) and "code" not in d and "swap_route" in d and "write_ok" in d)
+    c, h, b = req("/api/v1/swaps?limit=1")
+    check("swap routes: list success shape unchanged (no code)", c in (200, 503) and '"code"' not in b[:200])
+    c, h, b = req("/api/v1/limits", hd={"User-Agent": "POASwap-ingest/1"}); d0 = json.loads(b)["remaining"]
+    for _ in range(3): req("/api/v1/epochs", hd={"User-Agent": "POASwap-ingest/1"})
+    c, h, b = req("/api/v1/limits", hd={"User-Agent": "POASwap-ingest/1"}); d1 = json.loads(b)
+    check("limits: POASwap User-Agent is exempt and documented", d1["remaining"] >= d0 and any("POASwap" in x for x in d1["exempt_user_agents"]))
+    o = json.loads(req("/openapi.json")[2])
+    w = o["components"]["schemas"]["NetworkWarming"]
+    check("warming: stable schema with locked fields", w.get("x-stable") is True and {"node", "join", "poascan", "checked_at"} <= set(w["properties"])
+          and o["paths"]["/api/v1/network/warming"]["get"]["x-stable"] is True)
+    wd = json.loads(req("/api/v1/network/warming")[2])
+    check("warming: live body has every locked field", all(k in wd["node"] for k in w["properties"]["node"]["required"]) and all(k in wd["join"] for k in w["properties"]["join"]["required"]))
     o = json.loads(req("/openapi.json")[2])
     check("spec: webhook routes with operationId, schemas and dry_run", all(p in o["paths"] for p in ("/api/v1/webhooks", "/api/v1/webhooks/{id}", "/api/v1/webhooks/{id}/deliveries", "/api/v1/webhooks/{id}/test"))
           and o["paths"]["/api/v1/webhooks"]["post"]["operationId"] == "webhookCreate" and "WebhookEvent" in o["components"]["schemas"])

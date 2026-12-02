@@ -1025,6 +1025,19 @@ def api_error(code, body, ctype, hdr):
     except Exception:
         return body, ctype, hdr
 
+def frozen_error_code(code, body, ctype):
+    """1.26.457 (POASwap agreed): a JSON error body on the swap routes (/swaps*, /swaps/status, /price, /trading/status) gains
+    code and nothing else. Status codes, headers, success bodies and pagination are unchanged; a body without error is untouched."""
+    try:
+        if not (ctype or "").startswith("application/json"): return body
+        raw = body.decode("utf-8", "replace") if isinstance(body, (bytes, bytearray)) else str(body or "")
+        d = json.loads(raw) if raw.strip() else None
+        if not isinstance(d, dict) or "error" not in d or "code" in d: return body
+        d["code"] = API_ERR_CODES.get(code, "error")
+        return json.dumps(d)
+    except Exception:
+        return body
+
 class BadRequest(Exception):      # 400; extra JSON fields ride along (1.26.455)
     def __init__(self, msg="", **extra): super().__init__(msg); self.extra = extra
 class NotFound(Exception):        # a known route with an unknown subject: 404 with the reason (plus extra JSON fields)
@@ -1120,6 +1133,7 @@ class H(BaseHTTPRequestHandler):
         if code >= 400:
             rp = self._path_only()
             if (rp == "/api" or rp.startswith("/api/")) and not API_FROZEN.match(rp): body, ctype, extra = api_error(code, body, ctype, extra)
+            elif API_FROZEN.match(rp): body = frozen_error_code(code, body, ctype)   # 1.26.457: swap routes gain code only
         b = self.prep(body, ctype)
         gz = (len(b) > 1400 and "gzip" in (self.headers.get("Accept-Encoding") or "") and
               (ctype.startswith("text/") or "json" in ctype or "javascript" in ctype or "svg" in ctype or "manifest" in ctype))
@@ -2057,7 +2071,7 @@ class H(BaseHTTPRequestHandler):
             if path.startswith("/api/"):
                 fmt = "csv" if path.endswith(".csv") else qs.get("format", ["json"])[0]
                 p = path[:-4] if path.endswith(".csv") else path
-                RL.observe(self.limiter_key(), p, VS.api_route(p))   # 1.26.456 (API review P2): log only, never blocks
+                RL.observe(self.limiter_key(), p, VS.api_route(p), self.headers.get("User-Agent"))   # 1.26.456 (API review P2): log only, never blocks
                 if p == "/api/webhooks" or p.startswith("/api/webhooks/"):   # 1.26.457: info, status and deliveries (status reads need X-POAScan-Secret)
                     hd = {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"}
                     if set(qs) - {"cb"}: return self.send(400, json.dumps({"error": "no parameters; the secret goes in X-POAScan-Secret"}), "application/json", hd)

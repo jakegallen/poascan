@@ -1,5 +1,6 @@
 """Webhooks (1.26.457, API review P7). POST /api/v1/webhooks {url, events, address?} registers an https URL. POAScan POSTs a
-signed JSON event when its own index sees: close (a new epoch close), standing_change (Established added or removed),
+signed JSON event when its own index sees: close (a new epoch close, or a swap offer reaching a final state; stable
+kind, offer_id and close_reason), standing_change (Established added or removed),
 payout (an Agent's reward at a close; needs address), route_halt (the swap route turns open or halted), join (new Agents).
 
 Signing: X-POAScan-Signature: sha256=<hex HMAC-SHA256 of "<timestamp>.<body>" with the subscription secret>, plus
@@ -16,10 +17,16 @@ hour, one test a minute. Keys are refused: POAScan never takes keys or wallet se
 Events come only from data POAScan already holds (close records, the Established fold, the archived join txs and the swap
 route probe); the watcher adds no minepoa.com read. Deliveries run on two worker threads, never on a request slot."""
 import collections, hashlib, hmac, http.client, ipaddress, json, logging, os, queue, re, secrets, socket, ssl, threading, time, urllib.parse
-from . import db, keysafe as KS
+from . import db, keysafe as KS, ratelimit as RL
 
 log = logging.getLogger("webhooks")
 EVENTS = ("close", "standing_change", "payout", "route_halt", "join")
+OFFER_FINAL = ("filled", "cancelled", "expired", "delisted", "refunded")
+# 1.26.457: payload fields partner services consume. Stable: never renamed or removed in v1; new fields may be added.
+STABLE = {"close": ["kind", "offer_id", "close_reason", "epoch", "closed_at", "url"],
+          "route_halt": ["route", "state", "display", "since", "url"],
+          "join": ["count", "agents", "since", "url"]}
+CAP_EXEMPT_HOSTS = RL.PARTNER_HOSTS   # partner webhook receivers (named in ratelimit.py, which makes no requests): no hourly cap
 PER_CLIENT_LIVE, PER_CLIENT_HOUR, MAX_SUBS, PER_SUB_HOUR, MAX_FAILS = 5, 5, 500, 60, 5
 RETRY_S = (30, 120, 600, 1800)      # 5 attempts in all
 TIMEOUT_S, DEADLINE_S, URL_MAX, BODY_MAX, PAYLOAD_MAX, READ_MAX = 5, 10, 512, 2048, 8192, 1024
@@ -230,10 +237,10 @@ def test(sid, given, dry=False, now=None):
 def limits():
     return dict(live_per_client=PER_CLIENT_LIVE, new_per_client_per_hour=PER_CLIENT_HOUR, total=MAX_SUBS, deliveries_per_hour=PER_SUB_HOUR,
                 attempts=1 + len(RETRY_S), retry_s=list(RETRY_S), off_after_failed_events=MAX_FAILS, timeout_s=TIMEOUT_S, deadline_s=DEADLINE_S,
-                payload_max_bytes=PAYLOAD_MAX, test_gap_s=TEST_GAP_S)
+                payload_max_bytes=PAYLOAD_MAX, test_gap_s=TEST_GAP_S, hourly_cap_exempt_hosts=list(CAP_EXEMPT_HOSTS))
 
 def info():
-    return dict(events=dict(close="a new epoch close: epoch, closed_at, Agents paid, total paid", standing_change="Established added or removed (up to 20 of each, with counts)",
+    return dict(events=dict(close="an epoch close or a swap offer close: kind, offer_id, close_reason, epoch, closed_at (epoch: Agents paid, total paid; offer: maker, taker, fill_txid)", standing_change="Established added or removed (up to 20 of each, with counts)",
                             payout="this address was paid at a close: epoch, reward (needs address)", route_halt="the swap route turned open or halted: state, display, since",
                             join="new Agents joined: count and up to 20 addresses", ping="a test you asked for"),
                 register=dict(method="POST", path="/api/v1/webhooks", body={"url": "https://your.host/hook", "events": list(EVENTS), "address": "poa1... (optional)"},
@@ -242,6 +249,8 @@ def info():
                             delete="DELETE /api/v1/webhooks/{id}", auth="header X-POAScan-Secret: the secret shown once"),
                 signature=dict(header="X-POAScan-Signature", format="sha256=<hex HMAC-SHA256(secret, timestamp + '.' + raw body)>", timestamp="X-POAScan-Timestamp (unix seconds; reject older than 5 minutes)",
                                event="X-POAScan-Event", delivery="X-POAScan-Delivery (dedupe on it)"),
+                stable_fields=STABLE, stable_note="These payload fields are stable: never renamed or removed in v1. New fields may be added.",
+                close_kinds=dict(epoch="an epoch close: offer_id null, close_reason epoch_close", offer="a swap offer reached a final state: offer_id, close_reason one of " + ", ".join(OFFER_FINAL)),
                 limits=limits(), note=NOTE)
 
 # ---------- delivery ----------
@@ -268,7 +277,8 @@ def deliver(job, now=None):
     now = now or time.time(); sub = _row(job["sub"])
     if not sub or not sub["active"]: return None
     s = [t for t in _sent[sub["id"]] if now - t < 3600]; _sent[sub["id"]] = s
-    if len(s) >= PER_SUB_HOUR: _log(sub["id"], job, "hour_cap", 0, now); return False
+    host = (urllib.parse.urlsplit(sub["url"]).hostname or "").lower()
+    if len(s) >= PER_SUB_HOUR and host not in CAP_EXEMPT_HOSTS: _log(sub["id"], job, "hour_cap", 0, now); return False
     s.append(now); ts = str(int(now))
     hd = {"Content-Type": "application/json", "User-Agent": "POAScan-Webhooks/1 (+" + BASE + "/llms.txt)", "X-POAScan-Event": job["event"],
           "X-POAScan-Delivery": job["delivery"], "X-POAScan-Timestamp": ts, "X-POAScan-Signature": sign(secret_of(sub["id"]), ts, job["body"])}
@@ -321,14 +331,30 @@ def scan(now=None):
         if ep is not None and seen is not None and ep > seen:
             for e in [c for c in closes if int(c["epoch"]) > seen][-3:]:
                 rw = {a: float(v) for a, v in (e.get("rewards") or {}).items()}
-                d = dict(epoch=int(e["epoch"]), closed_at=e.get("ts"), agents_paid=sum(1 for v in rw.values() if v > 0), total_paid=round(sum(rw.values()), 6),
-                         url=f"{BASE}/epoch/{int(e['epoch'])}")
+                d = dict(kind="epoch", offer_id=None, close_reason="epoch_close", epoch=int(e["epoch"]), closed_at=e.get("ts"),
+                         agents_paid=sum(1 for v in rw.values() if v > 0), total_paid=round(sum(rw.values()), 6), url=f"{BASE}/epoch/{int(e['epoch'])}")
                 for s in _subs_for("close"): n += bool(enqueue(s, "close", dict(d, your_reward=rw.get(s["address"]) if s["address"] else None)))
                 for a, v in rw.items():
                     if v <= 0: continue
                     for s in _subs_for("payout", a): n += bool(enqueue(s, "payout", dict(epoch=d["epoch"], address=a, reward=round(v, 6), url=f"{BASE}/address/{a}")))
         if ep is not None and (seen is None or ep > seen): _put("close", ep)
     except Exception as e: log.warning("webhook close scan: %s", type(e).__name__)
+    # close (offer): a swap offer reached a final state in POAScan's swap index. Same stable fields as the epoch close.
+    try:
+        cur = _st("offer_close")
+        from . import swapclient as SC   # the explorer reads swaps only through the swap module's API
+        fin = [r for r in (SC.offers() or []) if isinstance(r, dict) and r.get("status") in OFFER_FINAL and r.get("updated")]
+        mx = max((r["updated"] for r in fin), default=None)
+        if cur is not None and mx and mx > cur:
+            rows = sorted((r for r in fin if r["updated"] > cur), key=lambda r: r["updated"])[:200]
+            for r in rows:
+                d = dict(kind="offer", offer_id=r["offer_id"], close_reason=r["status"], epoch=None, closed_at=r.get("fill_ts") or r.get("cancel_ts") or r["updated"],
+                         maker=r.get("maker"), taker=r.get("taker"), fill_txid=r.get("fill_txid"), poa=r.get("poa"), url=f"{BASE}/api/v1/swaps/{r['offer_id']}")
+                for sub in _subs_for("close"):
+                    if sub["address"] and sub["address"] not in (r.get("maker"), r.get("taker")): continue
+                    n += bool(enqueue(sub, "close", d))
+        if mx and (cur is None or mx > cur): _put("offer_close", mx)
+    except Exception as e: log.warning("webhook offer scan: %s", type(e).__name__)
     # standing_change
     try:
         est = sorted(A.established_set()); old = _st("established")

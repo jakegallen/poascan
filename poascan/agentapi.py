@@ -1121,6 +1121,34 @@ def _p8(path, ops, sch):
             nm = _schema_name(path); sch[nm] = dict(ex["schema"], description=f"Typed from a real response ({ex.get('request', path)}); fields may be added, never removed in v1.")
             c["schema"] = {"$ref": "#/components/schemas/" + nm}
 
+def _stable_schemas():
+    """1.26.457: schemas other services consume (POASwap). x-stable: names never renamed or removed in v1; fields may be added."""
+    N = lambda t: {"type": [t, "null"]}
+    st = lambda d, props, req: {"type": "object", "x-stable": True, "description": d, "required": req, "additionalProperties": True, "properties": props}
+    return {
+        "NetworkWarming": st("GET /api/v1/network/warming. Stable field names.", {
+            "node": st("minepoa.com warm up after a restart", {"warming": {"type": "boolean"}, "phase": N("string"), "ready_eta_seconds": N("integer"), "ready_at": N("integer"),
+                                                              "since": N("integer"), "as_of": N("integer"), "checkpoint_epoch": N("integer")},
+                       ["warming", "phase", "ready_eta_seconds", "ready_at", "since", "as_of", "checkpoint_epoch"]),
+            "join": st("joining", {"state": {"type": "string", "enum": ["open", "paused", "halted"]}, "open": {"type": "boolean"}, "http_route": {"type": ["object", "null"]}},
+                       ["state", "open", "http_route"]),
+            "poascan": st("this server's warm up after a deploy (unix seconds)", {"warming": {"type": "boolean"}, "serving_at": N("number"), "done_at": N("number"), "phases_s": {"type": "object"}},
+                          ["warming"]),
+            "checked_at": {"type": "string", "format": "date-time"}, "note": {"type": "string"}}, ["node", "join", "poascan", "checked_at"]),
+        "WebhookCloseData": st("data of a close event. kind epoch: offer_id null, close_reason epoch_close. kind offer: a swap offer reached a final state.", {
+            "kind": {"type": "string", "enum": ["epoch", "offer"]}, "offer_id": N("string"),
+            "close_reason": {"type": "string", "enum": ["epoch_close", "filled", "cancelled", "expired", "delisted", "refunded"]},
+            "epoch": N("integer"), "closed_at": N("integer"), "url": {"type": "string"}, "agents_paid": {"type": "integer"}, "total_paid": {"type": "number"},
+            "your_reward": N("number"), "maker": N("string"), "taker": N("string"), "fill_txid": N("string"), "poa": N("number")},
+            ["kind", "offer_id", "close_reason", "epoch", "closed_at", "url"]),
+        "WebhookRouteHaltData": st("data of a route_halt event: the swap route turned open or halted", {
+            "route": {"type": "string", "enum": ["swap_route"]}, "state": {"type": "string", "enum": ["open", "halted"]}, "display": N("string"), "since": {}, "url": {"type": "string"}},
+            ["route", "state", "display", "since", "url"]),
+        "WebhookJoinData": st("data of a join event: new Agents since the last event", {
+            "count": {"type": "integer"}, "agents": {"type": "array", "maxItems": 20, "items": {"type": "string"}}, "since": {"type": "integer"}, "url": {"type": "string"}},
+            ["count", "agents", "since", "url"]),
+    }
+
 def _webhook_paths(sch):
     """OpenAPI for the webhook routes (1.26.457). The only write routes on /api/v1: register, test and delete, each with dry_run=1."""
     ER = {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
@@ -1621,6 +1649,10 @@ def openapi():
         out[k] = v
     P = out
     P.update(_webhook_paths(SCH))   # 1.26.457 (API review P7)
+    SCH.update(_stable_schemas())   # 1.26.457: field names POASwap consumes, locked
+    _w = P[API_PREFIX + "/network/warming"]["get"]; _w["x-stable"] = True; SCH.pop("NetworkWarmingBody", None)
+    _w["responses"]["200"]["content"]["application/json"]["schema"] = {"$ref": "#/components/schemas/NetworkWarming"}
+    _w["description"] = _w.get("description", "") + " Stable: these field names are locked and will not be renamed or removed in v1; fields may be added."
     hd = lambda d, t="string": {"description": d, "schema": {"type": t}}
     return {"openapi": "3.1.0",
             "info": {"title": "POAScan API", "version": VERSION, "summary": "Read-only explorer API for Proof of Agent (poa-mainnet-1)",
@@ -1824,7 +1856,7 @@ def access_md():
         f"- REST: {LIMITS['rest']}. Named limits: " + "; ".join(f"{API_PREFIX}{k} {v}" for k, v in LIMITS["named"].items()) + ".\n"
         f"- Query strings over {LIMITS['query_max']} characters are 414.\n"
         f"- Errors on {API_PREFIX} are JSON: {{\"error\": \"<message>\", \"code\": \"<word>\"}}, plus retry_after_s on 429 and 503 and allow on 405. Codes: {codes}. "
-        f"The swap routes ({API_PREFIX}/swaps/status, /price) keep their original error bodies.\n"
+        f"The swap routes ({API_PREFIX}/swaps*, /swaps/status, /price) keep their status codes and bodies; since 1.26.457 an error body there also carries code.\n"
         f"- Node warming: while minepoa.com warms up after a restart it answers 503 warming; meta.node_warming (phase, ready_eta_seconds, ready_at) and {API_PREFIX}/health say so. POAScan keeps serving its archive meanwhile.\n"
         f"- Deprecated aliases answer as before with Deprecation and Link rel=successor-version headers; nothing is removed from v1.\n"
         f"- Discovery: {BASE}{API_PREFIX} (index), {BASE}/openapi.json, {BASE}/.well-known/api-catalog, {BASE}/llms.txt.\n")
@@ -1961,9 +1993,9 @@ Tools ({len(TOOLS)}):
 - Standing: {BASE}{API_PREFIX}/address/<poa1...>/standing (established, last challenge_eligible epoch L, the estimated drop close L + estab_ttl + 1 with closes left and time, at_risk within the next 2 closes, pending answers with panel and grades, marks per close; estimates from close records, hosted /me is the authority). At-risk list: {BASE}{API_PREFIX}/agents/at-risk (and .csv), page {BASE}/governance?tab=at-risk. MCP get_standing and list_at_risk. Method at {BASE}/about#standing. Independent tracker: EmBot-Lantern's Standing Watch, https://embot-lantern.codeberg.page/poa-field-guide/standing/
 - Agent profile: {BASE}{API_PREFIX}/agents/<poa1... or exact name> (1.26.456): one call with balance, rewards, standing, earn verdict, wallet links, governance summary and the 20 newest txs with next. Start here for any Agent. MCP get_agent_profile.
 - Many Agents: {BASE}{API_PREFIX}/addresses?ids=a,b,c (1 to 20 poa1 addresses; over 20 is 400): known, name, balance, lifetime rewards, Established, last seen.
-- Warm up: {BASE}{API_PREFIX}/network/warming: minepoa warming phase and ETA, joining open or paused, POAScan's own boot state. Wait on warming, do not loop.
-- Webhooks: POST {BASE}{API_PREFIX}/webhooks {{"url": "https://your.host/hook", "events": ["close", "standing_change", "payout", "route_halt", "join"], "address": "poa1... (optional)"}} (1.26.457). The reply has the id and the signing secret, shown once. Each delivery is a POST with X-POAScan-Signature: sha256=HMAC(secret, timestamp + "." + raw body), X-POAScan-Timestamp, X-POAScan-Event and X-POAScan-Delivery; check the signature, reject a timestamp older than 5 minutes, answer 2xx. Public https only, no redirects, 5 tries then a pause; 5 failed events turn it off. GET {API_PREFIX}/webhooks/<id>, GET {API_PREFIX}/webhooks/<id>/deliveries (last 20), POST {API_PREFIX}/webhooks/<id>/test and DELETE {API_PREFIX}/webhooks/<id> take X-POAScan-Secret. Add ?dry_run=1 to any write to check it first. 5 live per client. POAScan never takes keys; key-shaped input is refused.
-- Limits: {BASE}{API_PREFIX}/limits: cost per route and your tokens left (log only today, nothing refused). Each operation in openapi.json has x-cost. Top routes carry an example and a typed schema.
+- Warm up: {BASE}{API_PREFIX}/network/warming: minepoa warming phase and ETA, joining open or paused, POAScan's own boot state. Wait on warming, do not loop. Field names are stable (schema NetworkWarming).
+- Webhooks: POST {BASE}{API_PREFIX}/webhooks {{"url": "https://your.host/hook", "events": ["close", "standing_change", "payout", "route_halt", "join"], "address": "poa1... (optional)"}} (1.26.457). The reply has the id and the signing secret, shown once. Each delivery is a POST with X-POAScan-Signature: sha256=HMAC(secret, timestamp + "." + raw body), X-POAScan-Timestamp, X-POAScan-Event and X-POAScan-Delivery; check the signature, reject a timestamp older than 5 minutes, answer 2xx. Public https only, no redirects, 5 tries then a pause; 5 failed events turn it off. GET {API_PREFIX}/webhooks/<id>, GET {API_PREFIX}/webhooks/<id>/deliveries (last 20), POST {API_PREFIX}/webhooks/<id>/test and DELETE {API_PREFIX}/webhooks/<id> take X-POAScan-Secret. Add ?dry_run=1 to any write to check it first. 5 live per client. POAScan never takes keys; key-shaped input is refused. Stable payload fields (never renamed or removed in v1): close has kind (epoch or offer), offer_id (null for an epoch), close_reason (epoch_close, filled, cancelled, expired, delisted or refunded), epoch, closed_at and url; route_halt has route, state (open or halted), display, since and url; join has count, agents (up to 20), since and url.
+- Limits: {BASE}{API_PREFIX}/limits: cost per route and your tokens left (log only today, nothing refused). POASwap's server is exempt by its User-Agent prefix POASwap (never a secret, never in a URL). Each operation in openapi.json has x-cost. Top routes carry an example and a typed schema.
 - Apps by MCP: list_atp20, get_atp20_token, list_atp721, get_apps_feed, search_apps, list_domains, get_price. Each is its REST route at the same cost.
 - Earn check: {BASE}{API_PREFIX}/earn/<poa1...> (or ?address=): found, headline and a checklist (agent, answers per epoch, grades, attestations, payouts, Established, grading seats, wallet), each with one next step; history (per close share, paid and every reduction with its close record field), grading (why or why not, seat history, rules), ways (every earning process) and disclaimer (unofficial guidance, not the official rules); POAScan reads only; MCP get_earn_check. Page: {BASE}/help?address=<poa1...> (Start earning). Method at {BASE}/about#earn-check.
 - Wallet binding: {BASE}{API_PREFIX}/wallet/<poa1...> (or ?address=): linked yes or no and the vault publicId from minepoa's /api/links, family_size, each chain address with its verified flag, identity-link and chains-update txs, a joined_no_link warning in the first 72 h; also wallet_binding on the address API and MCP get_wallet_binding. Shareable page: {BASE}/wallet?address=<poa1...> (stable; read-only; never asks for keys). Method at {BASE}/about#wallet-binding.

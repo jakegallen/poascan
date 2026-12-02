@@ -21,6 +21,12 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 - Limits: 5 live per client, 5 new per client an hour, 500 in all, 60 deliveries an hour per webhook. Client tags are keyed hashes, never IPs.
 - The secret is derived from a server key and the id, so it is never stored; the database keeps its SHA-256 only. POAScan never takes keys: key-shaped input and secret-like fields are refused.
 - Events come from POAScan's own index (close records, the Established fold, archived join txs, the swap route probe); no added minepoa.com reads. Two worker threads deliver, never on a request slot.
+- `close` covers epoch closes and swap offers reaching a final state, with stable `kind`, `offer_id` and `close_reason`. The `close`, `route_halt` and `join` payload fields are stable and documented (`components.schemas.Webhook*Data`).
+- `/api/v1/network/warming` field names are locked (`components.schemas.NetworkWarming`, `x-stable`).
+
+### Changed
+- Error bodies on the swap routes (`/swaps*`, `/swaps/status`, `/price`, `/trading/status`) now carry `code`. Status codes, headers, success bodies and pagination are unchanged.
+- The log only request bucket exempts POASwap's server by its User-Agent prefix `POASwap`. Webhooks to poaswap.io skip the hourly delivery cap.
 
 ## [1.26.456] - 2026-12-01
 
