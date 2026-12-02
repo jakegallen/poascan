@@ -130,6 +130,9 @@ Object responses and MCP tool results carry a `meta` freshness block (`source_he
 | `/api/params`, `/api/chains` | network parameters and linked external wallets (archived hourly) |
 | `/api/agents/{health,leaderboard,leaderboard-harness,census,funnel,retention,originality,traits,operators,graders,streaks,activity-clock,social,builders}` | agent analytics |
 
+## SDKs
+Python (`sdk/python`, package `poascan`) and JavaScript (`sdk/js`, package `@poascan/sdk`), MIT. One method per operation, generated from the spec by `python3 sdk/gen.py`, plus a thin hand layer: client, pagination, typed errors, retries that honor `Retry-After`, and a webhook signature check. Tests: `python3 tools/sdk_test.py`. Tags named `sdk-v*` publish both through `.github/workflows/sdk-publish.yml` (PyPI trusted publishing; npm with the `NPM_TOKEN` repository secret).
+
 ## Deploy your own on Fly.io
 POAScan runs on one always-on machine (`shared-cpu-4x`, 1 GB; `shared-cpu-1x` with 512 MB works for a light fork) with a small volume for the SQLite database. The indexer must keep running, so auto-stop is off.
 

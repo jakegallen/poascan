@@ -11,6 +11,9 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### Added
+- SDKs in the repo: `sdk/python` (package `poascan`) and `sdk/js` (package `@poascan/sdk`), MIT. Generated from the spec (`sdk/gen.py`) plus a client, a pagination iterator, typed errors, retries that honor `Retry-After` and a webhook signature check. CI builds and tests both (`.github/workflows/sdk.yml`, `tools/sdk_test.py`). A tag named `sdk-v*` publishes them (`.github/workflows/sdk-publish.yml`); not published yet.
+
 ## [1.26.457] - 2026-12-01
 
 ### Added
