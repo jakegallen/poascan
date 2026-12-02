@@ -11,6 +11,12 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [1.26.454] - 2026-12-01
+
+### Changed
+- The swap write check (the GET to minepoa's swap-offer route) waits 15 s instead of 10 s. The route has answered in 4.7 s, and a timeout leaves the state unknown. The other route checks keep 10 s.
+- CI: `actions/cache` 4.2.3 to 4.3.0 for the Playwright browser cache.
+
 ## [1.26.453] - 2026-12-01
 
 ### Changed

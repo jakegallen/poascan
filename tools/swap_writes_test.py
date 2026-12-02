@@ -22,6 +22,19 @@ check("probe has no body", req.data is None)
 check("probe has no Authorization, key, token, cookie or signature header",
       not any(h in hdr for h in ("authorization", "x-api-key", "x-key", "cookie", "x-signature", "signature", "x-poa-signature", "proxy-authorization")))
 check("probe sends only User-Agent and Accept", set(hdr) == {"user-agent", "accept"})
+check("write check waits 15 s, the other route checks 10 s", HO.WRITE_TIMEOUT == 15 and HO.TIMEOUT == 10)
+_seen = []
+class _R:
+    status = 200
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def read(self, n): return b"{}"
+class _Op:
+    def open(self, req, timeout=None): _seen.append(timeout); return _R()
+_op0, HO._OPENER = HO._OPENER, _Op()
+try: HO._write_get()
+finally: HO._OPENER = _op0
+check("the write GET opens with the 15 s timeout", _seen == [15])
 import inspect, re
 code = "".join(re.sub(r'""".*?"""|#.*', "", inspect.getsource(f), flags=re.S) for f in (HO.write_request, HO._write_get, HO.write_job))
 check("write check code never reads a key, vault or signer", not any(w in code.lower() for w in ("key", "keysafe", "sign", "vault", "authorization", "environ")))

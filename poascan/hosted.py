@@ -14,6 +14,7 @@ BASE = os.environ.get("POA_BASE", "https://minepoa.com").rstrip("/")
 UA = "POAScan-indexer/1.0 (+https://poascan.io; read-only)"
 ON = os.environ.get("POASCAN_ROUTE_CHECK", "1") != "0"
 EVERY, TIMEOUT, GAP, STALE_S, SKIP_S = 900, 10, 1.0, 3600, 1800   # round interval, fetch timeout, spacing, state trusted for, skip after trouble
+WRITE_TIMEOUT = 15   # the swap write check only: that route has answered in 4.7 s, and a late answer is better than an unknown state
 FLOOR_S = 600   # hard floor between rounds, kept in the database so restarts and deploys never add a round
 BLOB = "hosted_routes"
 # id, public label, path. Fixed list: these are the only paths this module can call.
@@ -149,7 +150,7 @@ def _write_get():
     req = write_request()
     from . import indexer as _I
     try:
-        with _OPENER.open(req, timeout=TIMEOUT) as r: _I.count(WRITE_PATH + " (write check)", r.status); return r.status, r.read(2048)
+        with _OPENER.open(req, timeout=WRITE_TIMEOUT) as r: _I.count(WRITE_PATH + " (write check)", r.status); return r.status, r.read(2048)
     except urllib.error.HTTPError as e:
         _I.count(WRITE_PATH + " (write check)", e.code)
         try: body = e.read(2048)
