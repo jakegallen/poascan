@@ -1,6 +1,6 @@
 # Publish the SDKs when a tag like sdk-v0.1.0 is pushed. Nothing here holds a token.
-# PyPI: trusted publishing (OIDC). Add this repo and workflow as a trusted publisher for the poascan project on pypi.org,
-#       environment "pypi". npm: the NPM_TOKEN repository secret (an automation token for the @poascan org).
+# PyPI: trusted publishing (OIDC). This repo and workflow, environment "pypi".
+# npm: trusted publishing (OIDC). This repo and workflow, no environment. Requires npm 11.5.1 or newer.
 name: Publish SDKs
 
 on:
@@ -49,8 +49,10 @@ jobs:
           python-version: "3.12"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22"
+          node-version: "24"
           registry-url: "https://registry.npmjs.org"
+      - name: Use npm 11.5.1 or newer
+        run: npm install -g npm@latest
       - name: Generate and test
         run: |
           python3 sdk/gen.py
@@ -58,6 +60,4 @@ jobs:
           npm test
       - name: Publish to npm
         working-directory: sdk/js
-        run: npm publish --access public --provenance
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --access public
