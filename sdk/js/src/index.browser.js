@@ -1,0 +1,4 @@
+// Browser and worker entry: the same client, with webhook checks on WebCrypto only. Nothing here imports from node:.
+export * from "./core.js";
+export { verifyWebhookSignature, parseWebhookEvent, verifySwapSignature, parseSwapEvent, verifyAny, SignatureError, sign as signWebhook } from "./webhooks-core.js";
+export { default } from "./core.js";

@@ -1,7 +1,8 @@
 """One client for POAScan and POASwap: Client().scan and Client().swap. Stdlib only.
 
-Retries honor Retry-After; errors are typed; lists page with paginate(). Read only: the SDK never signs,
-never holds keys and never sends payment. Secrets and tokens travel in headers, never in a URL."""
+Read only: the SDK never signs, never holds keys and never sends payment. Secrets and tokens travel in headers, never in a URL.
+Safe by default: requests stay on the configured host, redirects are refused, answers are size capped, a long Retry-After fails fast,
+writes are never retried on their own, and server messages lose their links before they reach an exception."""
 import json
 import time
 import urllib.error
@@ -14,21 +15,90 @@ from . import _scan, _swap
 DEFAULT_BASE = "https://poascan.io"
 SWAP_BASE = "https://poaswap.io/api/v1"
 NO_QUERY = {"token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"}
-VERSION = "0.1.0"
+VERSION = "0.2.0"
+DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 LIST_KEYS = ("rows", "items", "txs", "results", "tokens", "collections", "events", "domains", "holders", "balances", "records")
+SAFE_METHODS = ("GET", "HEAD", "OPTIONS")   # the only ones retried on their own
+_PORTS = {"http": 80, "https": 443}
+
+
+def _origin(url):
+    """(scheme, host, port) of a URL as the client will use it, or None when it does not parse."""
+    try:
+        p = urllib.parse.urlsplit(url)
+        host = p.hostname
+        if p.scheme not in _PORTS or not host:
+            return None
+        return (p.scheme, host.lower(), p.port or _PORTS[p.scheme])
+    except ValueError:
+        return None
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class _SameHostRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow up to 3 redirects, GET and HEAD only, to the same origin."""
+    max_redirections = 3
+
+    def __init__(self, check):
+        self._check = check
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if req.get_method() not in ("GET", "HEAD"):
+            return None
+        newurl = urllib.parse.urljoin(req.full_url, newurl)
+        self._check(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 class _Base:
-    """Shared transport. max_retries: tries after the first on 429, 503 and network errors. Waits Retry-After (capped by max_wait),
-    else 1, 2, 4 seconds. POST is retried only on 429 and 503, which mean nothing was done."""
+    """Shared transport.
 
-    def __init__(self, base_url=DEFAULT_BASE, timeout=30, max_retries=3, max_wait=60, user_agent=None, sleep=time.sleep):
+    timeout: seconds per request (30). max_retries: tries after the first on 429, 503 and network errors (3), for GET and HEAD only.
+    max_wait: the longest Retry-After to wait for (60); a longer ask raises RetryAfterTooLong at once. Without a Retry-After the wait is 1, 2, 4 seconds.
+    max_response_bytes: largest answer to read (8 MiB); None turns the cap off. pin_host: refuse requests to any host but the base URL (True).
+    follow_redirects: False refuses them; True follows up to 3 on GET and HEAD, on the same host only.
+    retry_writes: retry POST and other writes too (False). Off, a 429 or 503 on a POST is raised straight away."""
+
+    def __init__(self, base_url=DEFAULT_BASE, timeout=30, max_retries=3, max_wait=60, user_agent=None, sleep=time.sleep,
+                 max_response_bytes=DEFAULT_MAX_RESPONSE_BYTES, pin_host=True, follow_redirects=False, retry_writes=False):
+        if _origin(base_url) is None:
+            raise ValueError("base_url must be an absolute http or https URL")
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.max_retries = max_retries
         self.max_wait = max_wait
+        self.max_response_bytes = max_response_bytes
+        self.pin_host = pin_host
+        self.follow_redirects = follow_redirects
+        self.retry_writes = retry_writes
         self.user_agent = user_agent or f"poascan-python/{VERSION}"
         self._sleep = sleep
+        self._origin = _origin(self.base_url)
+        handler = _SameHostRedirect(self._pin) if follow_redirects else _NoRedirect()
+        self._opener = urllib.request.build_opener(handler)
+
+    def _pin(self, url):
+        if self.pin_host and _origin(url) != self._origin:
+            raise E.HostNotAllowed("request would go to a host other than the configured one; refused")
+
+    def _read(self, r, status=None):
+        cap = self.max_response_bytes
+        if cap is not None:
+            try:
+                n = int(r.headers.get("Content-Length"))
+            except (TypeError, ValueError):
+                n = None
+            if n is not None and n > cap:
+                raise E.ResponseTooLarge(f"answer is larger than max_response_bytes ({cap})", status)
+            raw = r.read(cap + 1)
+            if len(raw) > cap:
+                raise E.ResponseTooLarge(f"answer is larger than max_response_bytes ({cap})", status)
+            return raw
+        return r.read()
 
     # transport
     def request(self, method, path, query=None, body=None, headers=None):
@@ -37,21 +107,25 @@ class _Base:
         if bad:
             raise ValueError(f"{', '.join(bad)} never goes in a URL; pass secret= or token= so it travels in a header")
         url = self.base_url + path + ("?" + urllib.parse.urlencode(q, doseq=True) if q else "")
+        self._pin(url)
         data = json.dumps(body).encode() if body is not None else (b"" if method == "POST" else None)
         hd = {"User-Agent": self.user_agent, "Accept": "application/json"}
         if body is not None or method == "POST":
             hd["Content-Type"] = "application/json"
         hd.update({k: v for k, v in (headers or {}).items() if v is not None})
+        may_retry = method in SAFE_METHODS or self.retry_writes
         attempt = 0
         while True:
             req = urllib.request.Request(url, data=data, method=method, headers=hd)
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                    raw = r.read()
+                with self._opener.open(req, timeout=self.timeout) as r:
+                    raw = self._read(r)
                     ctype = r.headers.get("Content-Type", "")
                     return json.loads(raw) if "json" in ctype and raw else raw.decode("utf-8", "replace")
             except urllib.error.HTTPError as e:
-                raw = e.read()
+                if 300 <= e.code < 400:
+                    raise E.RedirectRefused("the server answered with a redirect; redirects are refused", e.code) from None
+                raw = self._read(e, e.code)
                 try:
                     d = json.loads(raw)
                 except Exception:
@@ -59,14 +133,22 @@ class _Base:
                 if not isinstance(d, dict):
                     d = {"error": str(d)}
                 ra = _retry_after(e.headers.get("Retry-After"), d.get("retry_after_s"))
-                if e.code in (429, 503) and attempt < self.max_retries:
+                warming = _warming(e.code, e.headers, d)
+                if e.code in (429, 503) and may_retry and attempt < self.max_retries:
+                    if ra is not None and ra > self.max_wait:
+                        raise E.RetryAfterTooLong(f"the server asked to wait {ra:g}s, more than max_wait ({self.max_wait}s)", e.code, d.get("code"), ra, d, warming) from None
                     attempt += 1
                     self._sleep(min(self.max_wait, ra if ra is not None else 2 ** (attempt - 1)))
                     continue
                 cls = E.BY_STATUS.get(e.code, E.PoascanError)
-                raise cls(d.get("error") or f"HTTP {e.code}", e.code, d.get("code"), ra, d) from None
+                msg = d.get("error") if isinstance(d.get("error"), str) and d.get("error") else f"HTTP {e.code}"
+                raise cls(msg, e.code, d.get("code"), ra, d, warming) from None
+            except E.PoascanError:
+                raise
             except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
-                if method in ("GET", "HEAD", "DELETE") and attempt < self.max_retries:
+                if isinstance(getattr(e, "reason", None), E.PoascanError):
+                    raise e.reason from None
+                if may_retry and attempt < self.max_retries:
                     attempt += 1
                     self._sleep(min(self.max_wait, 2 ** (attempt - 1)))
                     continue
@@ -139,8 +221,8 @@ class SwapClient(_Base, _swap.SwapOps):
 class Client:
     """Client().scan.agent_profile("poa1...") and Client().swap.quote(pair="SOL-solana", side="buy", amount=0.1)
 
-    scan_base and swap_base point each side elsewhere; every other keyword (timeout, max_retries, max_wait,
-    user_agent) applies to both."""
+    scan_base and swap_base point each side elsewhere; every other keyword (timeout, max_retries, max_wait, max_response_bytes,
+    pin_host, follow_redirects, retry_writes, user_agent) applies to both."""
 
     def __init__(self, scan_base=DEFAULT_BASE, swap_base=SWAP_BASE, **kw):
         self.scan = ScanClient(scan_base, **kw)
@@ -168,6 +250,13 @@ def _items(page):
         if isinstance(v, list):
             return v, nxt
     return [], nxt
+
+
+def _warming(status, headers, d):
+    if status != 503:
+        return False
+    return bool(headers.get("X-POAScan-Warming") or headers.get("X-POA-Warming") or d.get("warming") is True or d.get("code") == "warming"
+                or d.get("node_warming") or "warming" in str(d.get("error") or "").lower())
 
 
 def _retry_after(header, body_value):

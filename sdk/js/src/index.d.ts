@@ -7,14 +7,42 @@ export declare const SCAN_OPS: Record<string, [string, string, string[]]>;
 export declare const SWAP_OPS: Record<string, [string, string, string[]]>;
 export declare const SCAN_SPEC_VERSION: string;
 export declare const SWAP_SPEC_VERSION: string;
-export declare class PoascanError extends Error { status: number | null; code: string | null; retryAfter: number | null; body: unknown; }
+/** message has its links removed. body is the raw answer: untrusted, never render it as HTML. */
+export declare class PoascanError extends Error { status: number | null; code: string | null; retryAfter: number | null; body: unknown; warming: boolean; }
 export declare class BadRequest extends PoascanError {}
 export declare class Forbidden extends PoascanError {}
 export declare class NotFound extends PoascanError {}
 export declare class RateLimited extends PoascanError {}
 export declare class Unavailable extends PoascanError {}
+export declare class HostNotAllowed extends PoascanError {}
+export declare class ResponseTooLarge extends PoascanError {}
+export declare class RetryAfterTooLong extends PoascanError {}
+export declare class RedirectRefused extends PoascanError {}
+export declare const DEFAULT_MAX_RESPONSE_BYTES: number;
+/** Strip links, URLs and control characters from untrusted text. Error messages already pass through this. */
+export declare function cleanText(s: unknown, max?: number): string;
+/** True for an answer with found:false, a 404, or an error whose body says found:false. */
+export declare function isMissing(x: unknown): boolean;
+/** True while minepoa.com is warming up: a 503 warming error, or an answer with meta.node_warming set. */
+export declare function isWarming(x: unknown): boolean;
+export declare function warmingInfo(x: unknown): { phase: string | null; readyEtaSeconds: number | null; readyAt: number | null } | null;
+/** Resolve to null when the thing is missing (isMissing); rethrow other errors. */
+export declare function orNull<T = any>(p: Promise<T>): Promise<T | null>;
 export declare class SignatureError extends Error {}
-export interface ClientOptions { baseUrl?: string; timeoutMs?: number; maxRetries?: number; maxWaitS?: number; userAgent?: string; fetch?: typeof fetch; sleep?: (s: number) => Promise<void>; }
+export interface ClientOptions {
+  baseUrl?: string; timeoutMs?: number; maxRetries?: number;
+  /** Longest Retry-After to wait for, in seconds (60). A longer ask throws RetryAfterTooLong. */
+  maxWaitS?: number;
+  /** Largest answer to read, in bytes (8 MiB). Infinity turns the cap off. */
+  maxResponseBytes?: number;
+  /** Refuse requests to any host but the configured base URL (true). */
+  pinHost?: boolean;
+  /** "error" (default) refuses redirects. "follow" follows up to 3 on GET and HEAD, on the same host only. */
+  redirect?: "error" | "follow";
+  /** Retry POST and other writes on 429 and 503, and on network errors (false). Off: only GET and HEAD are retried. */
+  retryWrites?: boolean;
+  userAgent?: string; fetch?: typeof fetch; sleep?: (s: number) => Promise<void>;
+}
 declare class BaseClient {
   baseUrl: string;
   request(method: string, path: string, init?: { query?: Record<string, unknown>; body?: unknown; headers?: Record<string, string>; signal?: AbortSignal }): Promise<any>;

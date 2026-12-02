@@ -302,6 +302,8 @@ export interface SwapOps {
   agentsByAgent(agent: string | number, options?: OpOptions): Promise<any>;
   /** A maker alert's status (secret masked). Authorization: Bearer <secret> GET /alerts/{id}. Cost 1. */
   alertsById(id: string | number, options?: OpOptions): Promise<any>;
+  /** One public balance from a public RPC (never logged or stored) POST /balance. Cost 3. Beta: may change. */
+  balancePost(body?: Record<string, unknown>, options?: OpOptions): Promise<any>;
   /** Asks per pair, spread, last fill and recent fills GET /book. Cost 1. */
   book(options?: OpOptions): Promise<any>;
   /** Price candles per 1M POA from fills (open, high, low, close, vwap, trades), newest first, 20 a page. Self-fills left out; few trades: mark ~ and title Estimate. Few trades so far. GET /candles. Cost 2. Beta: may change. */

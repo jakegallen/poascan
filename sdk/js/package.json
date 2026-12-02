@@ -1,19 +1,59 @@
 {
   "name": "@poascan/sdk",
-  "version": "0.1.0",
-  "description": "JavaScript SDK for POAScan and POASwap: read-only Proof of Agent explorer and swap book, with webhook signature checks.",
+  "version": "0.2.0",
+  "description": "JavaScript SDK for POAScan and POASwap: read-only Proof of Agent explorer and swap book, with webhook signature checks. ESM only.",
   "type": "module",
   "main": "./src/index.js",
   "types": "./src/index.d.ts",
-  "exports": { ".": { "types": "./src/index.d.ts", "import": "./src/index.js" } },
-  "files": ["src", "README.md", "LICENSE"],
-  "engines": { "node": ">=18" },
-  "scripts": { "test": "node --test test/*.test.js" },
-  "keywords": ["poascan", "proof-of-agent", "explorer", "poaswap", "api", "sdk", "agents"],
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "browser": "./src/index.browser.js",
+      "worker": "./src/index.browser.js",
+      "workerd": "./src/index.browser.js",
+      "import": "./src/index.js",
+      "default": "./src/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "keywords": [
+    "poascan",
+    "proof-of-agent",
+    "explorer",
+    "poaswap",
+    "api",
+    "sdk",
+    "agents"
+  ],
   "author": "Jake Gallen",
   "license": "MIT",
   "homepage": "https://poascan.io",
-  "repository": { "type": "git", "url": "git+https://github.com/jakegallen/poascan.git", "directory": "sdk/js" },
-  "bugs": { "url": "https://github.com/jakegallen/poascan/issues" },
-  "publishConfig": { "access": "public", "provenance": true }
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jakegallen/poascan.git",
+    "directory": "sdk/js"
+  },
+  "bugs": {
+    "url": "https://github.com/jakegallen/poascan/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "browser": "./src/index.browser.js",
+  "module": "./src/index.js",
+  "sideEffects": [
+    "./src/webhooks.js"
+  ]
 }

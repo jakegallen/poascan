@@ -13,10 +13,10 @@ ROOT = os.path.dirname(HERE)
 SPECS = os.path.join(HERE, "specs")
 SWAP_SPEC_URL = "https://poaswap.io/api/v1/openapi.json"
 
-# POASwap side: reads, plus the dry run compose and the Relay quote. No other write, nothing that signs or pays.
-SWAP_POSTS = {"/compose", "/relay/quote"}
-SWAP_SKIP = {"/stream", "/track/stream", "/agent/stream", "/fills/stream", "/beacon"}   # event streams and page internals: not in 0.1
-SWAP_BETA = {"/", "/limits", "/candles", "/fills", "/agents/{agent}", "/incidents", "/webhooks/{id}/deliveries"}
+# POASwap side: reads, plus the dry run compose, the Relay quote and the public balance read. No other write, nothing that signs or pays.
+SWAP_POSTS = {"/compose", "/relay/quote", "/balance"}
+SWAP_SKIP = {"/stream", "/track/stream", "/agent/stream", "/fills/stream", "/beacon"}   # event streams and page internals: not in the SDK yet
+SWAP_BETA = {"/balance", "/", "/limits", "/candles", "/fills", "/agents/{agent}", "/incidents", "/webhooks/{id}/deliveries"}
 SWAP_UNSTABLE = {"/actions", "/actions/{action_id}"}   # write and builder status: shapes may change
 SCAN_SKIP = {"/mcp", "/healthz"}
 SECRET_HEADERS = {"X-POAScan-Secret": "secret", "X-POASwap-Token": "token", "Authorization": "token"}

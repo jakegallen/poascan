@@ -11,6 +11,24 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.2.0 (`@poascan/sdk` and `poascan`)
+Hardening, in both languages. Existing method names and answer shapes are unchanged.
+
+#### Added
+- Host pinning (`pinHost`, `pin_host`, on by default): a request to any host but the configured base URL is refused before it is sent (`HostNotAllowed`). A base URL must be absolute http or https.
+- Redirects are refused by default (`RedirectRefused`). `redirect: "follow"` (`follow_redirects=True`) follows up to 3 on GET and HEAD, on the same host only.
+- Response size cap (`maxResponseBytes`, `max_response_bytes`, 8 MiB): `ResponseTooLarge`, raised from the Content-Length or after the cap while streaming. Applies to error bodies too.
+- `RetryAfterTooLong`: when the server asks to wait longer than `maxWaitS` (`max_wait`, 60 s), the client fails at once and does not wait. `retryAfter` carries the ask.
+- Helpers for `found: false` and warming answers: `isMissing`, `isWarming`, `warmingInfo`, `orNull` (Python `is_missing`, `is_warming`, `warming_info`, `or_none`), and a `warming` flag on errors.
+- `POST /balance` from POASwap's public spec (v1.1.5; beta): `swap.balancePost` and `swap.balance_post`. The pin moves from 1.1.4 to 1.1.5 (optional `segment` on `/stats`, optional `format` on `/swaps` and `/swaps/price-history`).
+- JavaScript: a browser and worker entry (`src/index.browser.js`) with no `node:` imports, its webhook checks on WebCrypto, picked by the `browser`, `worker` and `workerd` export conditions. Exports gain `types` first, `default` and `./package.json`.
+- READMEs: the JavaScript package is ESM only; PyPI `poascan` shares its top level name with POASwap's vendored `poascan/` package.
+
+#### Changed
+- POST, PUT, PATCH and DELETE are no longer retried on their own on 429, 503 or a network error; only GET and HEAD are. `retryWrites` (`retry_writes`) opts back in. Before, a POST was retried on 429 and 503.
+- A server's error message is untrusted: links and URLs are stripped from `error.message` (`str(error)`). `error.body` stays the raw answer.
+- A `Retry-After` above the cap used to be waited for at the cap and retried; it now raises `RetryAfterTooLong`.
+
 ## [1.26.460] - 2026-12-02
 
 ### Added
