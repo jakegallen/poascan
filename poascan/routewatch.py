@@ -309,8 +309,10 @@ def meta():
 
 def public():
     """/api/v1/routes and MCP get_route_status: every route, plus the swap order placement resolver."""
-    from . import hosted as HO
-    return dict(state(), swap_route=HO.swap_route())
+    from . import hosted as HO, upstream as UP
+    d = state()
+    for r in d["routes"]: r["upstream_host"] = UP.route_host(r["id"])   # 1.26.459: additive; null when no read this run
+    return dict(d, swap_route=HO.swap_route(), upstream_host=UP.current_host(), upstream=UP.public())
 
 def halted_ids():
     try: return {r["id"] for r in halted()}

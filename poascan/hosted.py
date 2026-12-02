@@ -37,19 +37,36 @@ def classify(code, body=b""):
         return None if _ST.text_hit(b) else "open"
     return None
 
+class _Bad5xx(Exception):
+    """A 5xx answer without the halt text: a failover case on a keyless GET (1.26.459). Carries the answer for the last host."""
+    net = True
+    def __init__(self, code, body): super().__init__(f"HTTP {code}"); self.code, self.body = code, body
+
+def _read(base, path, label, timeout):
+    """(code, first 2 KB) of one keyless GET of base+path. A 5xx without the halt text raises _Bad5xx; network errors raise."""
+    req = urllib.request.Request(base + path, headers={"User-Agent": UA, "Accept": "application/json"}, method="GET")
+    from . import indexer as _I   # upstream request counter (/ops/visits)
+    try:
+        with _OPENER.open(req, timeout=timeout) as r: _I.count(label, r.status); return r.status, r.read(2048)
+    except urllib.error.HTTPError as e:
+        _I.count(label, e.code)
+        try: body = e.read(2048)
+        except Exception: body = b""
+        if e.code >= 500 and not (e.code == 503 and b"halted" in body.lower()): raise _Bad5xx(e.code, body)
+        return e.code, body
+    except Exception: _I.count(label, "err"); raise
+
+def _failover_get(path, label, timeout):
+    """The route check and the write check are keyless GETs: a timeout, network error or 5xx on minepoa.com is retried once
+    on minepoa.org when it names the same chain (upstream.py). The halt answer (503 with the halt text) is an answer, not a failure."""
+    from . import upstream as UP
+    try: return UP.call(BASE, path, lambda b: _read(b, path, label, timeout), lambda e: bool(getattr(e, "net", False)) or not isinstance(e, urllib.error.HTTPError), key=path)
+    except _Bad5xx as e: return e.code, e.body   # no host answered better: the first 5xx, as before
+
 def _get(path):
     """(code, first 2 KB). Raises on network errors."""
     if path not in {p for _, _, p in ROUTES}: raise ValueError("path not in the route list")
-    req = urllib.request.Request(BASE + path, headers={"User-Agent": UA, "Accept": "application/json"})
-    from . import indexer as _I   # upstream request counter (/ops/visits)
-    try:
-        with _OPENER.open(req, timeout=TIMEOUT) as r: _I.count(path + " (route check)", r.status); return r.status, r.read(2048)
-    except urllib.error.HTTPError as e:
-        _I.count(path + " (route check)", e.code)
-        try: body = e.read(2048)
-        except Exception: body = b""
-        return e.code, body
-    except Exception: _I.count(path + " (route check)", "err"); raise
+    return _failover_get(path, path + " (route check)", TIMEOUT)
 
 def job(now=None, get=None):
     """Indexer job. Only while maintenance is switched on; a round after trouble is skipped."""
@@ -142,21 +159,12 @@ def write_classify(code, body=b""):
     if isinstance(code, int) and code >= 500: return "down"
     return None
 
-def write_request():
+def write_request(base=None):
     """The probe request, built in one place so a test can check it: GET, no query, no body, no key or auth headers."""
-    return urllib.request.Request(BASE + WRITE_PATH, headers={"User-Agent": UA, "Accept": "application/json"}, method="GET")
+    return urllib.request.Request((base or BASE) + WRITE_PATH, headers={"User-Agent": UA, "Accept": "application/json"}, method="GET")
 
 def _write_get():
-    req = write_request()
-    from . import indexer as _I
-    try:
-        with _OPENER.open(req, timeout=WRITE_TIMEOUT) as r: _I.count(WRITE_PATH + " (write check)", r.status); return r.status, r.read(2048)
-    except urllib.error.HTTPError as e:
-        _I.count(WRITE_PATH + " (write check)", e.code)
-        try: body = e.read(2048)
-        except Exception: body = b""
-        return e.code, body
-    except Exception: _I.count(WRITE_PATH + " (write check)", "err"); raise
+    return _failover_get(WRITE_PATH, WRITE_PATH + " (write check)", WRITE_TIMEOUT)
 
 def write_job(now=None, get=None, force=False):
     """Indexer job (ticks every minute; the stored next_at decides). Records state, http and checked_at, and mirrors the
@@ -299,7 +307,13 @@ def swap_route(now=None):
     disp = SWAP_DISPLAY[st]
     feed = None if st == "unknown" else SWAP_FEED.get(st)   # 1.26.278: a stale or unread probe is not Down
     return dict(state=st, display=disp, writable=None if st == "unknown" else st == "open", probe_state=probe, http=s["http"],
-                checked_at=s["checked_at"], since=s["since"], stale=s["stale"], feed=feed, label=SWAP_LABEL[st], basis=basis)
+                checked_at=s["checked_at"], since=s["since"], stale=s["stale"], feed=feed, label=SWAP_LABEL[st], basis=basis, upstream_host=_swap_host())
+
+def _swap_host():
+    try:
+        from . import upstream as UP
+        return UP.route_host("swap_offer")   # 1.26.459: additive; the host of the newest write check read, null before one
+    except Exception: return None
 
 def swap_display(official=True, now=None):
     """hosted_routes_display.swap_offer: swap_route()['display']; an open read before the official word reads responding."""

@@ -11,6 +11,19 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [1.26.459] - 2026-12-01
+
+### Added
+- minepoa.org failover for POAScan's minepoa reads (`poascan/upstream.py`). minepoa.com stays the primary. A read that fails there as a connect or read timeout, a network error, a 5xx or a 503 warming is retried once, and only then, on https://minepoa.org, the official alternate base URL (G0 notice `alt-base-url-minepoa-org`, tx d54a0fe0, forum post 3590). A good read never touches minepoa.org, so load is unchanged on a good day and rises by at most one request per failed read.
+- Per host circuit breaker: 3 failures in a row prefer the other host for 5 minutes, then minepoa.com is tried first again. A success closes it.
+- Chain identity guard: minepoa.org serves a read only while its `/api/params` names the same `chain_id` and `beacon_genesis` as the copy POAScan stored from minepoa.com (checked at most once every 10 minutes, and only while failing over); `/api/status` and `/api/params` answers are checked again on arrival. With no stored copy, or on a mismatch, there is no failover.
+- `upstream_host` (additive) in `/api/health` (top level and on each of `routes` and `swap_route`) and in `/api/routes`: the host that served the newest read, null when none yet. `upstream` shows the primary, alternate, serving host, breaker state and the identity check.
+
+### Notes
+- Only GET reads fail over: indexer reads, the hosted route checks and the swap write check (a keyless GET). Single-id tx reads and the close list never get a second host. A 429, a halt notice and a 404 are answers, not failures. The alternate is https only, exact host, and never follows a redirect. A non-GET call stays on the host it started on.
+- Unchanged: the agent facing copy, the host allowlist, the join prompt, the protocol file hashes and the swap link base still use minepoa.com.
+- `POASCAN_FAILOVER=0` turns it off.
+
 ## [1.26.458] - 2026-12-01
 
 ### Added
