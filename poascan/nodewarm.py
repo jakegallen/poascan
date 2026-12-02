@@ -20,6 +20,8 @@ START_KEYS = ("started_at", "start_time", "started", "started_ts", "start", "war
               "started_at_ts", "start_ts", "warming_started_at", "began_at", "began")
 ELAPSED_KEYS = ("elapsed", "elapsed_s", "elapsed_seconds", "elapsed_ms", "warmup_elapsed_s",
                 "warmup_elapsed", "elapsed_time")
+ETA_KEYS = ("ready_eta_seconds", "ready_eta_s", "ready_in_seconds", "eta_seconds", "eta_s")   # 1.26.455: minepoa's ETA to ready
+HEADER = "x-poa-warming"   # 1.26.455: minepoa marks a warming answer with this header (value: the phase, or 1)
 EPOCH_KEYS = ("checkpoint_epoch", "last_checkpoint_epoch", "ckpt_epoch", "checkpoint_epoch_n")
 NEST = ("warmup", "warming", "node_warming", "warm_up")
 # A 200 on one of these means the node is answering live data, so the warm-up is over.
@@ -145,19 +147,28 @@ def _pick(src, keys):
     return None, None
 
 
-def parse(body):
+def parse(body, headers=None):
     """Normalized dict (phase, started_ts, elapsed_s, checkpoint_epoch, checkpoint_height) or None.
 
     None when the body is not a warming 503, or when it is the
     {error: warming, retry_after_seconds} shape with none of the new fields.
     """
-    if not _is_warm(body): return None
+    hv = None
+    try: hv = (headers.get(HEADER) if headers is not None else None)
+    except Exception: hv = None
+    hv = str(hv).strip()[:40] if hv not in (None, "") else None
+    if not _is_warm(body) and not hv: return None
     src = _flat(body)
     pk, phase = _pick(src, PHASE_KEYS)
     sk, started = _pick(src, START_KEYS)
     ek, elapsed = _pick(src, ELAPSED_KEYS)
     ck, epoch = _pick(src, EPOCH_KEYS)
     hk, height = _pick(src, ("checkpoint_height",))
+    tk, eta = _pick(src, ETA_KEYS)
+    try: ready_eta_s = max(0, int(float(eta))) if tk and not isinstance(eta, bool) else None
+    except (TypeError, ValueError): ready_eta_s = None
+    if ready_eta_s is not None and ready_eta_s > 7 * 86400: ready_eta_s = None   # implausible: ignore
+    if phase is None and hv and hv.lower() not in ("1", "true", "yes", "warming"): phase = hv
     if isinstance(phase, (dict, list)): phase = None
     elif phase is not None:
         phase = re.sub(r"[\u2013\u2014]", ", ", str(phase)).strip()[:40] or None
@@ -165,10 +176,12 @@ def parse(body):
     elapsed_s = _elapsed(ek, elapsed) if ek else None
     checkpoint_epoch = _epoch(epoch) if ck else None
     checkpoint_height = _epoch(height) if hk else None
-    if phase is None and started_ts is None and elapsed_s is None and checkpoint_epoch is None and checkpoint_height is None:
+    if phase is None and started_ts is None and elapsed_s is None and checkpoint_epoch is None and checkpoint_height is None and ready_eta_s is None and not hv:
         return None
-    return dict(phase=phase, started_ts=started_ts, elapsed_s=elapsed_s,
-                checkpoint_epoch=checkpoint_epoch, checkpoint_height=checkpoint_height)
+    out = dict(phase=phase, started_ts=started_ts, elapsed_s=elapsed_s,
+               checkpoint_epoch=checkpoint_epoch, checkpoint_height=checkpoint_height)
+    if ready_eta_s is not None: out["ready_eta_s"] = ready_eta_s
+    return out
 
 
 def _tpl(path):
@@ -229,8 +242,11 @@ def public(now=None):
     height = next((f["checkpoint_height"] for f in fields if f.get("checkpoint_height") is not None), None)
     first = min(r["first_seen"] for r in recs)
     last = max(r["last_seen"] for r in recs)
+    ready = [r["last_seen"] + r["fields"]["ready_eta_s"] for r in recs if r["fields"].get("ready_eta_s") is not None]
+    ready_at = max(ready) if ready else None
     out = dict(phase=phase, started_ts=started_ts, elapsed_s=elapsed_s, checkpoint_epoch=epoch,
-               checkpoint_height=height, since=first, as_of=last)
+               checkpoint_height=height, since=first, as_of=last,
+               ready_at=int(ready_at) if ready_at else None, ready_eta_seconds=int(max(0, ready_at - now)) if ready_at else None)
     if started_ts is not None:
         from .ui import pt_z
         out["started"] = pt_z(started_ts)

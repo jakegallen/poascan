@@ -388,7 +388,7 @@ def api(path, qs):
     if path == "/api/unlocks": return V3.unlocks_api(), True
     if path.startswith("/api/leaderboard/"):
         t = path.rsplit("/", 1)[1]; t = V4.ALIAS.get(t, t)
-        if t not in V4.COLS: return {"error": "unknown tab", "tabs": list(V4.COLS)}, False
+        if t not in V4.COLS: raise BadRequest("unknown tab", tabs=list(V4.COLS))   # 1.26.455: was a 200 carrying an error
         so = (qs.get("sort") or [""])[0]; d = (qs.get("dir") or ["desc"])[0]
         if so and so not in V4.sorts(t): raise BadRequest("sort must be one of " + ", ".join(x for x in V4.sorts(t) if x))
         if d not in ("desc", "asc"): raise BadRequest("dir must be desc or asc")
@@ -963,7 +963,43 @@ IMMUTABLE = "public, max-age=31536000, immutable"
 QS_RX = re.compile(r"\?[^\s\"']*")   # query strings (searches included) never reach the log
 J_RX = re.compile(r"(?<= )/j(?:/[^\s\"']*)?(?=[\s\"']|$)")   # check-in paths are logged as /j/[check-in] only
 
-class BadRequest(Exception): pass
+# 1.26.455 (API review): one JSON error shape on /api and /api/v1. Every 4xx/5xx there carries
+# {"error": "<message>", "code": "<word>"} (plus retry_after_s on 429/503 and allow on 405), CORS and X-API-Version,
+# whatever route raised it. Bodies that already carry error keep every field; only code (and the hints) are added. The
+# swap family POASwap ingests (/swaps*, /price, /trading/status) is left byte for byte as it was. /api/health keeps its
+# own 503 body (ok false) for uptime monitors.
+API_ERR_CODES = {400: "bad_request", 401: "unauthorized", 403: "forbidden", 404: "not_found", 405: "method_not_allowed", 406: "not_acceptable",
+                 409: "conflict", 411: "length_required", 413: "too_large", 414: "uri_too_long", 429: "rate_limited", 500: "internal",
+                 502: "upstream", 503: "busy", 504: "timeout"}
+API_FROZEN = re.compile(r"^/api(?:/v1)?/(?:swaps(?:\.csv)?|swaps/.+|price(?:\.csv)?|trading/status)$")
+API_QS_MAX = 4096   # 1.26.455: a longer /api query string is a 414 before any routing (no route takes anywhere near this)
+def api_error(code, body, ctype, hdr):
+    """(body, ctype, hdr) for an /api error response in the shared shape. Never raises; unknown shapes pass through."""
+    try:
+        word = API_ERR_CODES.get(code, "error")
+        raw = body.decode("utf-8", "replace") if isinstance(body, (bytes, bytearray)) else str(body if body is not None else "")
+        if (ctype or "").startswith("application/json"):
+            try: d = json.loads(raw) if raw.strip() else {}
+            except ValueError: return body, ctype, hdr
+            if not isinstance(d, dict) or ("ok" in d and "error" not in d): return body, ctype, hdr
+            if "error" not in d: d["error"] = word.replace("_", " ")
+        elif (ctype or "").startswith("text/plain"):
+            d = {"error": raw.strip() or word.replace("_", " ")}
+        else:
+            return body, ctype, hdr
+        if not isinstance(d.get("error"), str): d["error"] = str(d["error"])
+        d.setdefault("code", word)
+        ra = str((hdr or {}).get("Retry-After") or "")
+        if code in (429, 503) and ra.isdigit(): d.setdefault("retry_after_s", int(ra))
+        if code == 405: d.setdefault("allow", [m.strip() for m in str((hdr or {}).get("Allow") or "GET, HEAD").split(",") if m.strip()])
+        h = dict(hdr or {}); h.setdefault("Access-Control-Allow-Origin", "*"); h.setdefault("X-API-Version", AG.VERSION)
+        if code == 405: h.setdefault("Allow", "GET, HEAD")
+        return json.dumps(d, default=str), "application/json", h
+    except Exception:
+        return body, ctype, hdr
+
+class BadRequest(Exception):      # 400; extra JSON fields ride along (1.26.455)
+    def __init__(self, msg="", **extra): super().__init__(msg); self.extra = extra
 class NotFound(Exception):        # a known route with an unknown subject: 404 with the reason (plus extra JSON fields)
     def __init__(self, msg, **extra): super().__init__(msg); self.extra = extra
 class TooMany(Exception):         # the per-client or global on-demand upstream budget is spent: 429 with Retry-After
@@ -1054,6 +1090,9 @@ class H(BaseHTTPRequestHandler):
             VS.COUNTER.hit(self.command, code, self.path, self.headers.get("User-Agent"), self.headers.get("Referer"), self.client_ip, ms, self.headers.get("Fly-Region"))
             APT.record(self.path, code, ms, ctype)   # 6a: in-process API telemetry (route-template keys only, no client ids)
         except Exception: pass   # counting never breaks a response
+        if code >= 400:
+            rp = self._path_only()
+            if (rp == "/api" or rp.startswith("/api/")) and not API_FROZEN.match(rp): body, ctype, extra = api_error(code, body, ctype, extra)
         b = self.prep(body, ctype)
         gz = (len(b) > 1400 and "gzip" in (self.headers.get("Accept-Encoding") or "") and
               (ctype.startswith("text/") or "json" in ctype or "javascript" in ctype or "svg" in ctype or "manifest" in ctype))
@@ -1428,6 +1467,7 @@ class H(BaseHTTPRequestHandler):
         "/.well-known/mcp/server-card.json", "/.well-known/mcp-server-card",
         "/.well-known/agent-card.json", "/.well-known/agent.json",
         "/.well-known/ai-catalog.json", "/.well-known/mcp/catalog.json",
+        "/.well-known/api-catalog",   # 1.26.455: constants only
     })
     def _is_free(self):
         """Cheap immutable files: no heavy slot, no wait, no `server busy`."""
@@ -1744,9 +1784,14 @@ class H(BaseHTTPRequestHandler):
         if self.key_guard(): return
         if self.www(): return
         u = urllib.parse.urlparse(self.path); path = u.path.rstrip("/") or "/"; qs = urllib.parse.parse_qs(u.query)
+        if (path == "/api" or path.startswith("/api/")) and len(u.query) > API_QS_MAX and not API_FROZEN.match(path):
+            return self.send(414, json.dumps({"error": f"query string too long (max {API_QS_MAX} characters)"}), "application/json", {"Cache-Control": "no-store"})
         if path == "/j" or path.startswith("/j/"): return self.checkin(path, u.query)
         off = offsite(path)
         if off: return self.send(301, "", TXT, {"Location": off, "Cache-Control": "public, max-age=3600"})
+        if path == AG.API_PREFIX:   # 1.26.455: the bare /api/v1 is a JSON index (where to start); /api stays the docs page
+            return self.send(200, json.dumps(AG.api_index(), indent=1), "application/json",
+                             {"Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=300", "X-API-Version": AG.VERSION, "Link": AG.discovery_link()})
         if path == AG.API_PREFIX: path = "/api"                                   # /api/v1 is canonical; /api/... stays as an alias
         elif path.startswith(AG.API_PREFIX + "/"): path = "/api/" + path[len(AG.API_PREFIX) + 1:]
         # 1.26.91: ?segment=<n> reads an archived chain segment (segments.py); dropped from qs so routes that take no
@@ -1852,7 +1897,10 @@ class H(BaseHTTPRequestHandler):
             if path == "/sitemap.xml": return self.send(200, sitemap(), "application/xml; charset=utf-8", {"Cache-Control": "public, max-age=600"})
             if path == "/mcp": return self.send(405, json.dumps(AG._err(None, -32000, "Method not allowed: POST JSON-RPC to /mcp (stateless Streamable HTTP, no SSE stream)")), "application/json", MCP_HDRS)
             if path == "/openapi-gpt.json": return self.send(200, json.dumps(AG.openapi_gpt(), indent=1), "application/json", {"Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=300"})
-            if path == "/openapi.json": return self.send(200, json.dumps(AG.openapi(), indent=1), "application/json", {"Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=300"})
+            if path == "/openapi.json": return self.send(200, json.dumps(AG.openapi(), indent=1), "application/json", {"Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=300", "Link": AG.discovery_link()})
+            if path == "/.well-known/api-catalog":   # 1.26.455: RFC 9727 linkset
+                return self.send(200, json.dumps(AG.api_catalog(), indent=1), 'application/linkset+json; profile="https://www.rfc-editor.org/info/rfc9727"',
+                                 {"Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=3600", "Link": AG.discovery_link()})
             if path == "/llms-full.txt": return self.send(200, AG.llms_full_txt(), TXT, {"Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=300"})
             if path in ("/mcp/server-card", "/.well-known/mcp/server-card.json", "/.well-known/mcp-server-card"):
                 ct = "application/json" if path.endswith(".json") else "application/mcp-server-card+json"
@@ -1869,7 +1917,7 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, f'<?xml version="1.0"?>\n<users>\n\t<user>{E(V.SITE_VERIFY["bing"])}</user>\n</users>\n', "application/xml; charset=utf-8")
             if path in ("/.well-known/ai-catalog.json", "/.well-known/mcp/catalog.json"):
                 return self.send(200, json.dumps(AG.ai_catalog(), indent=1), "application/ai-catalog+json", {"Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=3600"})
-            if path in ("/llms.txt", "/.well-known/llms.txt"): return self.send(200, AG.llms_txt(), TXT, {"Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=300"})
+            if path in ("/llms.txt", "/.well-known/llms.txt"): return self.send(200, AG.llms_txt(), TXT, {"Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=300", "Link": AG.discovery_link()})
             if path == "/.well-known/mcp.json": return self.send(200, json.dumps(AG.mcp_manifest(), indent=1), "application/json", {"Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=300"})
             if path == "/api":
                 raw = urllib.parse.urlsplit(self.path).query
@@ -2002,7 +2050,7 @@ class H(BaseHTTPRequestHandler):
                 try: data, is_list = api(p, qs)
                 except NotFound as e: return self.send(404, json.dumps(dict({"error": str(e)}, **getattr(e, "extra", {}))), "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=60"})
                 except KeyError: return self.send(404, json.dumps({"error": "unknown endpoint"}), "application/json", {"X-API-Version": AG.VERSION})
-                except BadRequest as e: return self.send(400, json.dumps({"error": str(e)}), "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*"})
+                except BadRequest as e: return self.send(400, json.dumps(dict({"error": str(e)}, **getattr(e, "extra", {}))), "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*"})
                 except TooMany as e: return self.send(429, json.dumps({"error": str(e)}), "application/json", {"X-API-Version": AG.VERSION, "Retry-After": str(e.retry), "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
                 except (SW.Busy, A.Busy) as e: return self.send(503, json.dumps({"error": str(e)}), "application/json", {"X-API-Version": AG.VERSION, "Retry-After": "10", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
                 except Unavailable as e: return self.send(503, json.dumps({"error": str(e)}), "application/json", {"X-API-Version": AG.VERSION, "Retry-After": "60", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
@@ -2034,6 +2082,7 @@ class H(BaseHTTPRequestHandler):
                     name = p.strip("/").replace("/", "_") + ".csv"
                     return self.send(200, to_csv(rows), "text/csv; charset=utf-8", dict(mh, **{"Content-Disposition": f'attachment; filename="{name}"', "Access-Control-Allow-Origin": "*"}))
                 hd = dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": (self.TXS_CDN if p == "/api/txs" else "max-age=15")})
+                if p in AG.DEPRECATED: hd.update(AG.deprecation_headers(p))   # 1.26.455: still served, successor named
                 b = self.prep(json.dumps(data, default=str), "application/json")
                 if not tag and p not in MICRO_SKIP: _micro_put(ck, b, hd)
                 return self.send(200, b, "application/json", hd)

@@ -11,6 +11,24 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [1.26.455] - 2026-12-01
+
+### Added
+- `GET /api/v1` is a JSON index: docs links, start points, endpoint groups, limits, the error shape and the versioning rule. `/api` still opens the docs page.
+- `/.well-known/api-catalog` (RFC 9727 linkset). `/openapi.json`, `/llms.txt`, `/api/v1` and the catalog send a `Link` header (service-desc, service-doc, describedby, api-catalog).
+- llms.txt: an Access, limits and errors section.
+- `meta.node_warming` on object responses: minepoa.com warm-up phase, `ready_eta_seconds` and `ready_at`, null while the node answers. The indexer also reads `ready_eta_seconds` and the `x-poa-warming` header on a warming 503.
+- OpenAPI: `/governance/settlement`, `/governance/standing-changes`, `/governance/never-established`, `/governance/community-topics` and `/earn?address=` were served but undocumented. Every GET lists 400, 414, 429 and 503. `Error` documents `code`, `retry_after_s` and `allow`.
+
+### Changed
+- Errors under `/api` share one JSON shape: `{"error": "<message>", "code": "<word>"}`, plus `retry_after_s` on 429 and 503 and `allow` on 405, with CORS. Existing fields and messages are kept; `code` is added. Plain text 405, 400 key refusals and busy 503s on `/api` are now JSON with the same message. The swap routes POASwap ingests (`/swaps`, `/swaps/*`, `/price`, `/trading/status`) keep their bodies byte for byte, and `/health` keeps its own 503 body.
+- Non-GET methods on `/api` answer a JSON 405 with `Allow: GET, HEAD`.
+- A query string over 4096 characters on `/api` is a 414 (`uri_too_long`) before routing.
+- `/api/v1/leaderboard/<unknown tab>` is a 400 with the valid `tabs` (it was a 200 carrying an error).
+
+### Deprecated
+- `/api/v1/accounts/series` (use `/api/v1/agents/series`). It is still served with the same body, plus `Deprecation` and `Link: rel="successor-version"` headers. Nothing is removed from v1.
+
 ## [1.26.454] - 2026-12-01
 
 ### Changed
