@@ -283,10 +283,17 @@ def off_market_check(px, best_px, allow_off_market=False, warn_at=3, block_at=10
 
 
 def quote_result(q):
-    """Read /quote output as a result: {"kind": "route" | "below_minimum" | "none", ...}. below_minimum carries the smallest whole offer."""
+    """Read /quote output as a result: {"kind": "route" | "below_minimum" | "none", ...}. below_minimum carries the smallest whole offer.
+    Fail closed like the CLI: kind is "none" when evidence.book_confirmed is false or the guard is stale."""
     q = q if isinstance(q, dict) else {}
     guard = q.get("guard") if isinstance(q.get("guard"), dict) else {}
+    evidence = q.get("evidence") if isinstance(q.get("evidence"), dict) else {}
     flags = guard.get("flags") if isinstance(guard.get("flags"), list) else []
+    confirmed = evidence.get("book_confirmed") if "book_confirmed" in evidence else guard.get("book_confirmed")
+    stale = any(isinstance(f, dict) and f.get("code") in ("stale", "book_stale") for f in flags) or guard.get("stale") is True
+    if confirmed is False or stale:
+        return {"kind": "none", "below_minimum": False,
+                "message": "the book is not confirmed" if confirmed is False else "the book guard is stale", "quote": q}
     below = next((f for f in flags if isinstance(f, dict) and f.get("code") == "below_min"), None)
     route = q.get("route") if isinstance(q.get("route"), dict) else {}
     count = route.get("count")
@@ -543,9 +550,85 @@ def quote_to_take(client, offer_id, allow_off_market=False):
     }
 
 
-def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_off_market=False):
+def swap_of(client):
+    """A SwapClient, or the .swap side of a Client / PoascanClient."""
+    if client is not None and callable(getattr(client, "swaps_status", None)):
+        return client
+    inner = getattr(client, "swap", None)
+    if inner is not None and callable(getattr(inner, "swaps_status", None)):
+        return inner
+    return client
+
+
+def scan_of(client):
+    """The ScanClient used for documented public address reads."""
+    if client is not None and callable(getattr(client, "get_address", None)):
+        return client
+    for attr in ("scan", "_scan", "scan_client"):
+        inner = getattr(client, attr, None)
+        if inner is not None and callable(getattr(inner, "get_address", None)):
+            return inner
+    return None
+
+
+def _as_poa_amount(v):
+    if v is None or v == "":
+        return None
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return float(v)
+    if isinstance(v, str) and v.strip():
+        try:
+            return float(v.replace(",", ""))
+        except ValueError:
+            return None
+    if isinstance(v, dict):
+        for k in ("spendable_est", "spendable", "spendable_poa", "poa", "balance"):
+            n = _as_poa_amount(v.get(k))
+            if n is not None:
+                return n
+    return None
+
+
+def spendable_poa(client, address, scan=None):
+    """Spendable POA for a poa1 address, from the documented public POAScan address endpoint (GET /api/v1/address/<poa1>).
+
+    Returns {address, poa, spendable, source, as_of, stale, found, warning}. Never invents a balance: a missing or
+    unreadable read is None with a warning, not 0. A stale 0 is reported with stale=True so it is not treated as a real 0.
+    """
+    addr = str(address or "").strip()
+    if not re.match(r"^poa1[1-9A-HJ-NP-Za-km-z]{20,60}$", addr):
+        return {"address": addr or None, "poa": None, "spendable": None, "source": None, "as_of": None, "stale": None,
+                "found": False, "warning": "address must be a poa1 address"}
+    sc = scan or scan_of(client)
+    if sc is None or not callable(getattr(sc, "get_address", None)):
+        return {"address": addr, "poa": None, "spendable": None, "source": None, "as_of": None, "stale": None,
+                "found": False, "warning": "no POAScan client: pass a Client, a ScanClient, or scan="}
+    try:
+        row = sc.get_address(addr)
+    except Exception as e:
+        return {"address": addr, "poa": None, "spendable": None, "source": None, "as_of": None, "stale": None,
+                "found": False, "warning": f"could not read /api/v1/address: {e}"}
+    if not isinstance(row, dict):
+        return {"address": addr, "poa": None, "spendable": None, "source": None, "as_of": None, "stale": None,
+                "found": False, "warning": "address response was empty"}
+    spendable = _as_poa_amount(row.get("spendable_est", row.get("spendable", row.get("spendable_poa"))))
+    poa = spendable if spendable is not None else _as_poa_amount(row.get("balance"))
+    stale = row.get("stale") is True or row.get("balance_stale") is True
+    source = row.get("source") or row.get("balance_source") or ("light" if row.get("served") == "light" else None)
+    as_of = row.get("as_of") or row.get("balance_as_of") or row.get("read_at")
+    found = row.get("found") is not False and (poa is not None or spendable is not None or row.get("address") is not None)
+    warning = "address response had no spendable or balance field" if poa is None and spendable is None else None
+    return {"address": addr, "poa": poa, "spendable": spendable, "source": source, "as_of": as_of, "stale": stale,
+            "found": bool(found), "warning": warning, "raw": row}
+
+
+def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_off_market=False, address=None, size=None):
     """One pre-flight: swaps available, the pinned offer still on the book and unheld with a verified payout, time left, and the funding need and
-    nonce rent from a read-only compose. Fails closed: anything unreadable is a failed check."""
+    nonce rent from a read-only compose. Accepts a SwapClient or a Client (uses client.swap). When address is set, checks spendable POA
+    against size when a public read is available, otherwise warns. Never invents a balance. Fails closed: anything unreadable is a failed check."""
+    swap = swap_of(client)
     checks, warnings = [], []
 
     def add(name, ok, detail):
@@ -553,7 +636,7 @@ def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_o
 
     st = None
     try:
-        st = client.swaps_status()
+        st = swap.swaps_status()
         up = (st or {}).get("available") is True
         add("swaps_available", up, "available" if up else "swaps are not available")
     except Exception as e:  # unreadable is a failed check
@@ -562,7 +645,7 @@ def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_o
     if offer_id:
         _check_hex(offer_id)
         try:
-            book = client.book()
+            book = swap.book()
             hit = _find_ask(book, offer_id)
             if hit:
                 ask, pair_key = hit[0], hit[1]["key"]
@@ -586,7 +669,7 @@ def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_o
     amt = amount if amount is not None else (ask or {}).get("want")
     if p and amt:
         try:
-            c = client.compose(pair=p, side=side, amount=float(amt))
+            c = swap.compose(pair=p, side=side, amount=float(amt))
             summ = (c or {}).get("summary") or {}
             rent = (summ.get("sol_needed") or {}).get("nonce_rent")
             funding = summ.get("funding")
@@ -618,6 +701,31 @@ def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_o
                 defer = defer or {"state": "epoch_closing", "ready_eta_seconds": None, "next_close_in_s": nc, "message": "a close is due"}
     elif isinstance(st, dict):
         warnings.append({"code": "no_trade_window", "msg": "the status did not report a trade_window: timing is unchecked"})
+    poa_size = size if size is not None else (amount if side == "sell" else ((ask or {}).get("poa") if ask else None))
+    if address:
+        try:
+            bal = spendable_poa(client, address, scan=scan_of(client) or scan_of(swap))
+            if bal.get("poa") is None and bal.get("spendable") is None:
+                warnings.append({"code": "poa_balance_unreadable", "msg": bal.get("warning") or "could not read spendable POA; balance was not assumed"})
+            elif bal.get("stale") and (bal.get("spendable") if bal.get("spendable") is not None else bal.get("poa")) == 0:
+                warnings.append({"code": "poa_balance_stale", "msg": "spendable POA read is a stale 0; not treated as a real 0"})
+            elif poa_size is not None:
+                try:
+                    need = float(poa_size)
+                except (TypeError, ValueError):
+                    need = None
+                have = bal.get("spendable") if bal.get("spendable") is not None else bal.get("poa")
+                if need is not None and have is not None:
+                    enough = have >= need
+                    add("poa_balance", enough, f"spendable {have} POA covers size {need}" if enough else f"spendable {have} POA is below size {need}")
+                if bal.get("stale"):
+                    warnings.append({"code": "poa_balance_stale", "msg": f"spendable POA read is stale (as_of {bal.get('as_of') or 'unknown'})"})
+            elif bal.get("stale"):
+                warnings.append({"code": "poa_balance_stale", "msg": f"spendable POA read is stale (as_of {bal.get('as_of') or 'unknown'})"})
+        except Exception as e:
+            warnings.append({"code": "poa_balance_unreadable", "msg": f"could not read spendable POA: {e}"})
+    elif poa_size is not None and side == "sell":
+        warnings.append({"code": "poa_balance_unchecked", "msg": "pass address (poa1) to check spendable POA against size; no balance was assumed"})
     failed = [c for c in checks if not c["ok"]]
     return {"ok": not failed and bool(checks), "blockers": [f"{c['name']}: {c['detail']}" for c in failed], "checks": checks, "funding_need": funding, "nonce_rent": rent,
             "warnings": warnings, "defer": defer}

@@ -120,10 +120,10 @@ def payload(addr, reason="cache"):
                  or vest_src == "last_known" or (sp is None and bal is not None))
     as_of_iso = _iso(as_of_i) if as_of_i else (as_of if isinstance(as_of, str) and "T" in as_of else None)
     row = dict(address=a, balance=bal, spendable_est=sp, locked_est=lk,
-               as_of=as_of_iso, read_at=_iso(now), stale=stale,
+               source=source or "light", as_of=as_of_iso, read_at=_iso(now), stale=stale,
                balance_as_of=as_of_i, balance_source=source, rewards_total=rsum,
                served="light", served_reason=reason, vest_source=vest_src,
-               note="Light copy from POAScan's stored agent list and close records. No live address read.")
+               note="Light copy from POAScan's stored agent list and close records. No live address read. source, as_of and stale mark freshness: a stale 0 is not a real 0.")
     _remember(row)
     return row
 

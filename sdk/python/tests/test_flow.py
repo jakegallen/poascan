@@ -694,7 +694,7 @@ class Siblings(unittest.TestCase):
         c = poascan.Client()
         self.assertIsInstance(c.minepoa, MinepoaClient)
         self.assertEqual(c.minepoa.base_url, "https://minepoa.com")
-        self.assertEqual(poascan.__version__, "0.6.3")
+        self.assertEqual(poascan.__version__, "0.6.4")
 
     def test_maker_plan_alerts(self):
         p = poascan.maker_offer_plan("SOL-solana", 5, want_amount=0.1, ttl_seconds=3600, verified_address="So" + "1" * 40)
@@ -966,6 +966,187 @@ class Sdk061(unittest.TestCase):
         self.assertIs(s["broadcast"], False)
         self.assertEqual(s["payment_ref"], "5U1rFke9xxx")
         self.assertFalse(s["payment_not_broadcast"])
+
+
+
+PAY135 = "5UT6BLZB5FatKj63uhwf6LYkuvT8YZ74bhGqLrvp64QoZAn5EckuzroJnxb1Bq9w5Yp6NsstppXM5kGhWLkbDeMi"
+FILL135 = "1862123542c40ac214ced36c26187cc8a576a66f7824a90e5a49fe17e53fb6f4"
+
+
+class Sdk064(unittest.TestCase):
+    def test_fill_txid_of_ignores_broadcast_sig(self):
+        self.assertIsNone(F.fill_txid_of({"broadcast_sig": PAY135, "ref": PAY135}))
+        self.assertEqual(F.fill_txid_of({"fills": [FILL135], "state": "held"}), FILL135)
+        self.assertEqual(F.fill_txid_of({"fill": {"txid": FILL135}}), FILL135)
+
+    def test_minepoa_fills_override_hold_and_receipt_stages(self):
+        status = {"state": "held", "receipt_waiting": True, "found": True}
+        intent = {"ref": PAY135, "receipt_ready": True, "broadcast": True}
+        self.assertEqual(F.offer_stage_of(status), "payment_held_awaiting_receipt")
+        self.assertEqual(F.offer_stage_of(status, {"intent": intent, "broadcast": True}), "receipt_ready")
+        stage = F.offer_stage_of(status, {"intent": intent, "broadcast": True, "fills": [FILL135], "fill_txid": FILL135})
+        self.assertEqual(stage, "filled")
+        self.assertNotEqual(stage, "payment_held_awaiting_receipt")
+        self.assertNotEqual(stage, "receipt_ready")
+
+    def test_settlement_reads_minepoa_fills_and_ignores_missing_swaps_row(self):
+        def route(env, m, h, p, q, hd, b):
+            if p == f"/api/v1/swaps/{ID}":
+                return js({"error": "unknown endpoint"}, 404)
+            if p == f"/api/swaps/{ID}":
+                return js({"state": "held", "fills": [FILL135]})
+            if p == f"/api/swap-intents/{ID}":
+                return js([{"ref": PAY135, "receipt_ready": True, "broadcast": True}])
+            if p == f"/status/{ID}":
+                return js({"state": "held", "receipt_waiting": True, "found": True})
+            if p in ("/swaps/status", "/api/status"):
+                return js({"K": 5, **READY})
+            return js({}, 404)
+        s = F.settlement(Env(route).swap, ID)
+        self.assertEqual(s["fill_txid"], FILL135)
+        self.assertEqual(s["stage"], "filled")
+        self.assertEqual(s["payment_ref"], PAY135)
+        self.assertEqual(s["errors"], [])
+
+        def route2(env, m, h, p, q, hd, b):
+            if p == f"/api/v1/swaps/{ID}":
+                return js({"error": "unknown endpoint"}, 404)
+            if p == f"/api/swaps/{ID}":
+                return js({"state": "held"})
+            if p == f"/api/swap-intents/{ID}":
+                return js([{"ref": PAY135, "receipt_ready": True, "broadcast": True}])
+            if p == f"/status/{ID}":
+                return js({"state": "held", "receipt_waiting": True, "found": True})
+            if p in ("/swaps/status", "/api/status"):
+                return js({"K": 5, **READY})
+            return js({}, 404)
+        st = F.MemoryStateStore()
+        st.set(f"take:{ID}", {"v": 1, "offer": ID, "fill_txid": FILL135, "payment_ref": PAY135, "stage": "filled"})
+        s2 = F.settlement(Env(route2).swap, ID, store=st)
+        self.assertEqual(s2["fill_txid"], FILL135)
+        self.assertEqual(s2["errors"], [])
+
+    def test_dry_run_walks_resume_and_does_not_recomplete_a_fill(self):
+        rec = {"v": 1, "offer": ID, "key": "take-fixed-key-064xxxx", "stage": "completing", "take_attempts": 1, "complete_attempts": 1, "history": [], "payment_ref": PAY135, "intent": {"offer": ID, "pay_to": "PAY"}}
+        def route(env, m, h, p, q, hd, b):
+            if p == "/api/hosted/swap-take":
+                env.writes.append("sent")
+                return js({"ok": True, "fill_txid": FILL135})
+            if p == f"/api/swaps/{ID}":
+                return js({"state": "held", "fills": [FILL135]})
+            if p == f"/api/swap-intents/{ID}":
+                return js([{"ref": PAY135, "receipt_ready": True, "broadcast": True}])
+            return take_route({})(env, m, h, p, q, hd, b)
+        e = Env(route)
+        st = F.MemoryStateStore()
+        st.set(f"take:{ID}", dict(rec))
+        before = st.get(f"take:{ID}")
+        r = F.take_flow(e.swap, ID, signer, yes, store=st, dry_run=True, key=rec["key"], poll=1)
+        self.assertEqual(r["status"], "dry_run")
+        self.assertEqual(r["would"], "mark_filled")
+        self.assertEqual(r["fill_txid"], FILL135)
+        self.assertEqual(e.writes, [])
+        self.assertEqual(st.get(f"take:{ID}"), before)
+
+        def route2(env, m, h, p, q, hd, b):
+            if p == "/api/hosted/swap-take":
+                env.writes.append("sent")
+                return js({"ok": True})
+            if p == f"/api/swaps/{ID}":
+                return js({"state": "held"})
+            if p == f"/api/swap-intents/{ID}":
+                return js([{"ref": PAY135, "receipt_ready": True, "broadcast": True}])
+            return take_route({})(env, m, h, p, q, hd, b)
+        e2 = Env(route2)
+        st2 = F.MemoryStateStore()
+        st2.set(f"take:{ID}", dict(rec))
+        r2 = F.take_flow(e2.swap, ID, signer, yes, store=st2, dry_run=True, key=rec["key"], poll=1)
+        self.assertEqual(r2["status"], "dry_run")
+        self.assertEqual(r2["would"], "complete")
+        self.assertEqual(e2.writes, [])
+        self.assertEqual(st2.get(f"take:{ID}")["complete_attempts"], 1)
+
+    def test_never_recompletes_when_minepoa_already_has_a_fill(self):
+        rec = {"v": 1, "offer": ID, "key": "take-fixed-key-064xxxx", "stage": "completing", "take_attempts": 1, "complete_attempts": 1, "history": [], "payment_ref": PAY135}
+        def route(env, m, h, p, q, hd, b):
+            if p == "/api/hosted/swap-take":
+                return js({"ok": True})
+            if p == f"/api/swaps/{ID}":
+                return js({"state": "held", "fills": [FILL135]})
+            if p == f"/api/swap-intents/{ID}":
+                return js([{"ref": PAY135, "receipt_ready": True, "broadcast": True}])
+            return take_route({})(env, m, h, p, q, hd, b)
+        e = Env(route)
+        st = F.MemoryStateStore()
+        st.set(f"take:{ID}", rec)
+        r = F.take_flow(e.swap, ID, signer, yes, store=st, poll=1)
+        self.assertEqual(r["status"], "filled")
+        self.assertEqual(st.get(f"take:{ID}")["fill_txid"], FILL135)
+        self.assertEqual(e.writes, [])
+
+    def test_complete_reply_fill_txid_saved_not_broadcast_sig(self):
+        state = {}
+        def route(env, m, h, p, q, hd, b):
+            if p == "/api/hosted/swap-take":
+                state["takes"] = state.get("takes", 0) + 1
+                if state["takes"] == 1:
+                    state["s"] = "held"
+                    return js({"ok": True, "ref": PAY135})
+                return js({"ok": True, "fill_txid": FILL135, "broadcast_sig": PAY135})
+            if p == f"/api/swap-intents/{ID}":
+                return js([{"ref": PAY135, "receipt_ready": True, "broadcast": True}] if state.get("takes") else [])
+            if p == f"/api/swaps/{ID}":
+                return js({"state": "held"})
+            return take_route(state)(env, m, h, p, q, hd, b)
+        e = Env(route)
+        st = F.MemoryStateStore()
+        r = F.take_flow(e.swap, ID, signer, yes, store=st, poll=1, fill_timeout=1)
+        self.assertEqual(r["status"], "filled")
+        self.assertEqual(st.get(f"take:{ID}")["fill_txid"], FILL135)
+        self.assertNotEqual(st.get(f"take:{ID}")["fill_txid"], PAY135)
+        self.assertEqual(r["payment_ref"], PAY135)
+
+    def test_take_conflict_keeps_raw_body_hint_and_redacts(self):
+        self.assertEqual(F.take_conflict_of({"error": "offer is still settling"})["hint"], "offer_settling")
+        self.assertEqual(F.take_conflict_of({"error": "taker has an open intent", "code": "open_intent"})["hint"], "taker_has_open_intent")
+        self.assertEqual(F.take_conflict_of({"error": "conflict"})["hint"], "unknown")
+        red = F.redact_take_error({"error": "conflict", "token": "sekrit", "signature": PAY135, "authorization": "Bearer abcdefghijkl"})
+        self.assertEqual(red["token"], "[redacted]")
+        self.assertEqual(red["signature"], "[redacted]")
+        self.assertEqual(red["authorization"], "[redacted]")
+        self.assertIn("redacted sig", json.dumps(F.redact_take_error({"msg": "sig " + PAY135})))
+
+        def route(env, m, h, p, q, hd, b):
+            if p == "/api/hosted/swap-take":
+                return js({"error": "taker has an open intent", "code": "open_intent", "token": "sekrit-token", "signature": PAY135}, 409)
+            return take_route({})(env, m, h, p, q, hd, b)
+        e = Env(route)
+        st = F.MemoryStateStore()
+        r = F.take_flow(e.swap, ID, signer, yes, store=st, poll=1)
+        self.assertEqual(r["status"], "take_conflict")
+        self.assertEqual(r["conflict"]["hint"], "taker_has_open_intent")
+        self.assertEqual(r["error"]["http_status"], 409)
+        self.assertEqual(r["last_take_error"]["http_status"], 409)
+        self.assertEqual(r["error"]["body"]["code"], "open_intent")
+        self.assertEqual(r["error"]["body"]["token"], "[redacted]")
+        self.assertEqual(r["error"]["body"]["signature"], "[redacted]")
+        saved = st.get(f"take:{ID}")
+        self.assertEqual(saved["last_take_error"]["http_status"], 409)
+        self.assertEqual(saved["last_take_error"]["body"]["token"], "[redacted]")
+        self.assertEqual(len(e.writes), 1)
+        self.assertNotEqual(saved["stage"], "taking")
+        blob = json.dumps(r, default=str) + json.dumps(saved, default=str)
+        self.assertNotIn("sekrit-token", blob)
+
+    def test_receipt_guard_is_check_only(self):
+        e = Env(take_route({}))
+        g = F.receipt_guard(e.swap, offer=ID, intent="R1")
+        self.assertFalse(g["would_send"])
+        self.assertFalse(g["sent"])
+        self.assertEqual(g["hosted_call"]["method"], "GET")
+        self.assertIn("swap-pending-receipts", g["hosted_call"]["path"])
+        self.assertNotIn("test-token", json.dumps(g, default=str))
+
 
 
 

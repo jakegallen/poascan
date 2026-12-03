@@ -11,6 +11,30 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.6.4 (`@poascan/sdk` and `poascan`)
+Additive, in both packages. The SDK still never signs, holds keys or sends payment.
+
+#### Fixed
+- `takeFlow` / `take_flow` uses the complete reply's `broadcast_sig` and `fill_txid` immediately (it does not wait on `/status` when the fill id is in the reply) and saves `paymentRef` / `payment_ref` after complete. Never treats `broadcast_sig` as a fill id.
+- `settlement()` prefers the flow store's fill txid when `/status` lags (pass `store`). It also reads minepoa `/api/swaps/<id>` so a fill listed only under `fills` (while `/status` still looks held) overrides hold/receipt stages and populates `fillTxid`.
+- `offerStageOf` / `offer_stage_of`: any minepoa fill evidence (`fills` list or `fill_txid`) overrides hold/receipt stages.
+- `settlement()` treats a missing POAScan swaps row (404, `"unknown endpoint"`, `"offer not found"`) as unknown, not an `errors[]` entry.
+- `takeFlow` `dryRun` walks the resume and complete path when a take already went out, and reports what it would do without sending or writing.
+- Before any re-sent complete, `takeFlow` checks minepoa intents/fills and never re-completes a filled trade.
+- A 409 take is `take_conflict` (not a retryable `"conflict"` log). It includes the raw (redacted) response body or code and a `hint` of `offer_settling` (retry after about 60s, once), `taker_has_open_intent` (wait for your unsettled trade), or `unknown`. The hint uses only what the body says. Never auto-retries.
+- On any take error (409 or otherwise), the raw HTTP status and response body are kept on the returned error and saved on the flow store record (`lastTakeError` / `last_take_error`). Tokens and signatures are redacted.
+- `quoteResult` / `quote_result` reports kind `"none"` when `evidence.book_confirmed` is false or the guard is stale, failing closed like the CLI.
+- `preflight` accepts a `PoascanClient` / `Client` or `client.swap`.
+
+#### Added
+- `receiptGuard` / `receipt_guard({ offer, intent })`: runs the `releaseOne` check and returns `go` only when exactly one pending intent exists and it matches the expected offer and intent; otherwise no-go with reasons. It returns the exact hosted call for the caller to make. The SDK never signs or sends.
+- `spendablePoa` / `spendable_poa`: a spendable POA read from the documented public POAScan address endpoint (`GET /api/v1/address/<poa1>`), with `source`, `asOf` / `as_of` and `stale`. Never invents a balance. `preflight` checks spendable POA >= size when it can, otherwise warns.
+
+#### Changed
+- POAScan `/api/v1/address/<poa1>` (and the light copy served under load) carries additive `source`, `as_of` and `stale` fields so a stale 0 is distinguishable from a real 0.
+- POAScan `/api/v1/swaps/<64-hex-id>` returns `{ error: "offer not found", found: false, offer_id }` (plus `code: "not_found"`) when the offer is not in the archive yet, instead of `"unknown endpoint"`. Unknown routes and non-hex offer paths are unchanged.
+- Versions move to 0.6.4. `/api/v1` `sdk.version` is 0.6.4.
+
 ### SDK 0.6.3 (`@poascan/sdk` and `poascan`)
 Additive, in both packages. The SDK still never signs, holds keys or sends payment.
 

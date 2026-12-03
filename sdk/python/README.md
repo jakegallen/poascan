@@ -93,7 +93,7 @@ A quote below the smallest whole offer comes back from `quote_result(q)` with `k
 
 `c.swap.quote(route="best", poa=5000)` ranks and splits across every pair. With `route="best"`, `poa` or `usd` needs no `pair`. `amount` still needs a `pair` or `asset`. `poascan.models` has `TypedDict`s for `Book`, `BookPair`, `BookLevel`, `BookPayout`, `Quote`, `QuotePair`, `QuoteOffer` and `QuoteError`. `bids` is always empty today.
 
-## Hands-off flows (0.6.3)
+## Hands-off flows (0.6.4)
 
 These helpers wait, check and sequence. **The SDK never signs, holds a key or sends payment.** Every write helper takes two callbacks you own: `signer(unsigned)` receives the unsigned request (method, host, path, body, Idempotency-Key) and returns `{"headers": {...}}` with your credential (or pass `send=` to transport it yourself), and `approve(intent)` returns true only when your mandate allows that exact write. Without `approve` nothing is sent. Tokens travel in headers only. **Before each write helper below, reread minepoa's docs for that call ([go.md](https://minepoa.com/go.md), [skill.md](https://minepoa.com/skill.md)); do not skim.**
 
@@ -106,6 +106,8 @@ These helpers wait, check and sequence. **The SDK never signs, holds a key or se
 | Reclaim an expired offer | `swap.reclaim(offer, signer, approve)` |
 | Post an offer without a blind retry | `swap.create_offer_safe(plan, agent, signer, approve)` |
 | Check one release before it is sent | `swap.release_one(offer, expected_ref)` (check only) |
+| Guard a maker receipt check-in | `swap.receipt_guard(offer, intent)` (check only; returns the hosted call, never sends) |
+| Spendable POA (public address read) | `spendable_poa(address)` or `preflight(address=..., size=...)` |
 | One step, one time | `once_lock`, `FileLockStore` |
 
 **Closes and upgrades.** An epoch close takes about 15 minutes. An upgrade is about 30 minutes of reboot loading today and is shrinking to 2 to 5 minutes. The API stops accepting writes in those windows, and POASwap reports it in `/swaps/status` as `trade_window` (`ready`, `epoch_closing`, `closing`, `warming`, `recovering`). `wait_until_ready` and `take_flow` wait it out, and `preflight` defers when a close or warm-up is under way. Every number (`ready_eta_seconds`, `next_close_in_s`, `safe_min_seconds_left`) is read from the API and never from a constant here. Restarts are planned a day ahead: `swap.window(notices=True)` also reads minepoa's public `/api/notices` when it has one (optional). Terms match POASwap's [timing](https://poaswap.io/docs/sdk/timing.md) and [recovery](https://poaswap.io/docs/sdk/recovery.md) pages, which hold the full tables.
@@ -117,6 +119,10 @@ These helpers wait, check and sequence. **The SDK never signs, holds a key or se
 **Settlement.** `payment_landed` and `money_moved` mean the payment landed only; they do not release escrow. `credited`, `credit_txid` and `credited_at` come from taker credit, not from the fill tx or `poa_credit.final`. `awaiting_attestation` stays true, with an n/K reason, while payment attestations are below K (fill-tx attestations never count). That is not a failed or stuck take. Cancel refunds are read from `/status.refund`. A take that returns filled with no fill id is `fill_pending`. `take_flow` defaults `until` to `"filled"`; pass `dry_run=True` to plan and approve without sending or writing to the store. A resume re-runs the window check, preflight, the fair-price check and approve before every write, unless a take or payment already went out for that key. After a take, `payment_ref` is saved from the take reply. `broadcast:false` before the maker receipt is the designed hosted hold (`payment_held_awaiting_receipt`), not an error. `payment_not_broadcast` is flagged only after the receipt is signed and broadcast stays false past the watchdog; re-broadcast the same signed tx, never re-sign. Use `FileStateStore` so a restart does not double-post.
 
 **`release_one` is check only.** Pass `agent` or `offers` so the check covers every offer you own; without one it fails closed. It never calls the unscoped `swap-pending-receipts`, never signs and never writes. Sending a release waits on the owner's approval and is not implemented here.
+
+**`receipt_guard(offer, intent)`** runs that check and returns `go` only when exactly one pending intent matches the expected offer and intent. It also returns the exact hosted call for you to make. The SDK never signs or sends it.
+
+**`spendable_poa`** reads spendable POA from `GET /api/v1/address/<poa1>`, with `source`, `as_of` and `stale`. It never invents a balance. A stale 0 is flagged `stale` and is not treated as a real 0. `preflight` accepts a `Client` or `client.swap`, and checks spendable POA >= size when it can (otherwise it warns). `quote_result` reports no route when the book is unconfirmed or the guard is stale. After complete, `take_flow` uses the reply's `broadcast_sig` and `fill_txid` immediately and saves `payment_ref`; `settlement(store=...)` prefers the flow store's fill txid when `/status` lags.
 
 **Upcoming, not shipped:** the next node version is expected to broadcast the payment itself, with Agents only verifying before they attest. The signer callback is the one place that would change.
 

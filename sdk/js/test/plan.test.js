@@ -32,6 +32,12 @@ test("quoteResult: a route, a below-minimum result with the smallest whole offer
   assert.equal(below.kind, "below_minimum"); assert.equal(below.belowMinimum, true); assert.equal(below.smallest, 1); assert.equal(below.unit, "SOL");
   assert.equal(quoteResult({ route: { type: "single", count: 1 }, guard: { flags: [] } }).kind, "route");
   assert.equal(quoteResult({ route: { type: "none", count: 0 }, guard: { flags: [] } }).kind, "none");
+  const unconfirmed = quoteResult({ route: { type: "single", count: 1 }, evidence: { book_confirmed: false }, guard: { flags: [] } });
+  assert.equal(unconfirmed.kind, "none");
+  assert.match(unconfirmed.message || unconfirmed.reason || JSON.stringify(unconfirmed), /book is not confirmed/);
+  assert.equal(quoteResult({ route: { type: "single", count: 1 }, guard: { flags: [{ code: "stale" }] } }).kind, "none");
+  assert.equal(quoteResult({ route: { type: "single", count: 1 }, guard: { stale: true, flags: [] } }).kind, "none");
+  assert.equal(quoteResult({ route: { type: "single", count: 1 }, evidence: { book_confirmed: true }, guard: { flags: [] } }).kind, "route");
 });
 
 test("makerOfferPlan: defaults to 24 h, warns when short, refuses over 30 days, fails closed with no verified address", () => {
