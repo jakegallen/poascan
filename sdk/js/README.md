@@ -108,6 +108,8 @@ try {
 
 Both sides sign `HMAC-SHA256(secret, timestamp + "." + raw body)` in hex and allow 300 seconds of clock skew. POAScan sends `X-POAScan-Signature: sha256=<hex>` with `X-POAScan-Timestamp`. POASwap sends `X-POASwap-Signature` as `sha256=<hex>` with `X-POASwap-Timestamp`, or as `t=<ts>,sha256=<hex>`; `verifySwapSignature` accepts both. `parseWebhookEvent` and `parseSwapEvent` verify and return the JSON. Add `{ dry_run: 1 }` to any POAScan write to check it first.
 
+POASwap deliveries carry one shared `POASwap-Signature: t=<unix>,sha256=<hex>` header. `parseSwapEvent(secret, rawBody, headers)` and `verifyAny` prefer it and fall back to the legacy `X-POASwap-Signature` (with `X-POASwap-Timestamp` for fills). A timestamp more than 300 seconds off is rejected.
+
 ## Develop
 
 Changes are listed in the [changelog](https://github.com/jakegallen/poascan/blob/main/CHANGELOG.md). `python3 sdk/gen.py` regenerates `src/scan.generated.js` and `src/swap.generated.js` from `sdk/specs/`; `--refresh` re-pins both specs first. `python3 sdk/spec_diff.py --side swap` diffs a live spec against the pin. Tests: `npm test` in `sdk/js`.

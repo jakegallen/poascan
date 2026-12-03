@@ -15,7 +15,7 @@ export const SCAN_OPS = SCAN.OPS, SWAP_OPS = SWAP.OPS, SCAN_SPEC_VERSION = SCAN.
 export const DEFAULT_BASE = "https://poascan.io";
 export const SWAP_BASE = "https://poaswap.io/api/v1";
 const NO_QUERY = new Set(["token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"]);
-export const VERSION = "0.3.0";
+export const VERSION = "0.3.1";
 export const DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const LIST_KEYS = ["rows", "items", "txs", "results", "tokens", "collections", "events", "domains", "holders", "balances", "records"];
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);   // the only ones retried on their own
