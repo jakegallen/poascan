@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { SwapClient, PoascanClient, MinepoaClient, PoascanError, Unauthorized, SlotLatched, Conflict, ReauthRequired, FlowStopped, WaitTimeout, parseWarming, classifyError, normalizeFee,
-  offerStageOf, window as tradeWindow, waitUntilReady, waitFor, settlement, refundsFromRecord, refundsByOffer, refundsFromStatus, unwrapSwapRow, reclaim, createOfferSafe, onceLock, pollJob, redact, redactingLogger,
+  offerStageOf, paymentRefFrom, broadcastOf, receiptSignedOf, window as tradeWindow, waitUntilReady, waitFor, settlement, refundsFromRecord, refundsByOffer, refundsFromStatus, unwrapSwapRow, reclaim, createOfferSafe, onceLock, pollJob, redact, redactingLogger,
   releaseOne, takeFlow, memoryStateStore, ALERT_TYPES, parseAlert, canonicalJson, alertEvents, alertsReplay, alertsGet, alertsTest, alertsRemove, onEvent, subscribeAlerts, verifyAlertSignature, preflight, makerOfferPlan, fillIdOf, fillConfirmed, attestationsOf, stuckClock, offMarketCheck, askPricePer1M, parseSse } from "../src/index.js";
 
 const ID = "ab".repeat(32), MAKER = "poa1Maker";
@@ -88,7 +88,9 @@ test("offerStageOf maps /status replies to the stage enum", () => {
   assert.equal(offerStageOf({ state: "open" }), "open");
   assert.equal(offerStageOf({ state: "open", take_pending: true }), "taken");
   assert.equal(offerStageOf({ state: "held", payment_seen: true }), "payment_held");
-  assert.equal(offerStageOf({ state: "held", receipt_waiting: true }), "pending_receipt");
+  assert.equal(offerStageOf({ state: "held", receipt_waiting: true }), "payment_held_awaiting_receipt");
+  assert.equal(offerStageOf({ state: "held", receipt_waiting: true }, { broadcast: true }), "pending_receipt");
+  assert.equal(offerStageOf({ state: "open" }, { intent: { ref: "5U1r", broadcast: false } }), "payment_held_awaiting_receipt");
   assert.equal(offerStageOf({ state: "held", receipt_ready: true }), "receipt_ready");
   assert.equal(offerStageOf({ state: "filled" }), "fill_pending");
   assert.equal(offerStageOf({ state: "filled", fill_id: FILL }), "filled");
@@ -192,8 +194,8 @@ test("waitFor: alert driven wake, and the polling fallback", async () => {
     route: async (u) => { if (u.pathname.endsWith("/events")) return json({ events: [], cursor: 0, more: false, gap: false }); if (u.pathname.endsWith("/stream")) return sse([frame(alert(1, "payment.held"))], { hang: true }); } });
   const never = () => new Promise(() => {});
   const c = new SwapClient({ fetch: n.f, sleep: never, updateCheck: false });
-  const r = await waitFor(c, ID, "pending_receipt", { alerts: { id: "sa_1", token: "tok-abcdef" }, pollS: 3600 });
-  assert.deepEqual([r.reached, r.stage, r.via], [true, "pending_receipt", "alerts"]);
+  const r = await waitFor(c, ID, "payment_held_awaiting_receipt", { alerts: { id: "sa_1", token: "tok-abcdef" }, pollS: 3600 });
+  assert.deepEqual([r.reached, r.stage, r.via], [true, "payment_held_awaiting_receipt", "alerts"]);
   // fallback: the alert stream is refused with a 401, polling carries on
   let n2reads = 0;
   const n2 = net({ statusFn: () => { n2reads++; return json(n2reads < 3 ? { state: "open" } : { state: "filled", fill_id: FILL }); }, route: async (u) => { if (u.pathname.includes("swap-alerts")) return json({ error: "no" }, 401); } });
@@ -733,5 +735,71 @@ test("0.6.2: approve intent includes maker and quoteToTake's off_market warning"
   assert.equal(intent.off_market_warning, intent.offMarketWarning);
   assert.ok((intent.warnings || []).some((w) => w.code === "off_market"));
   assert.equal(takes(n).length, 0);
+});
+
+test("0.6.3: hosted hold is payment_held_awaiting_receipt; payment_not_broadcast only after receipt + watchdog; paymentRef saved from take reply", async () => {
+  assert.equal(paymentRefFrom({ ok: true, ref: "5U1rFke9xxx" }), "5U1rFke9xxx");
+  assert.equal(broadcastOf({ broadcast: false }, null), false);
+  assert.equal(receiptSignedOf({ receipt_ready: true }), true);
+
+  // Before the receipt: broadcast:false is the designed hold, not an error. paymentRef comes from the take reply.
+  const n = takeNet({ route: async (u) => {
+    if (u.pathname === "/api/hosted/swap-take") { n.set("held"); return json({ ok: true, ref: "5U1rFke9xxx" }); }
+    if (u.pathname.startsWith("/api/swap-intents/")) return json([{ ref: "5U1rFke9xxx", receipt_ready: false, broadcast: false }]);
+  } });
+  const calls = [];
+  const store = memoryStateStore();
+  const r = await takeFlow(mk(n), { offerId: ID, signer: signer(calls), approve: () => true, store, pollS: 1, receiptTimeoutMs: 1000 });
+  assert.equal(r.status, "waiting");
+  assert.equal(r.stage, "payment_held_awaiting_receipt");
+  assert.equal(r.paymentRef, "5U1rFke9xxx");
+  assert.equal(r.broadcast, false);
+  assert.deepEqual(calls, ["take"]);
+  assert.match(r.reasons.join(" "), /receipt is not ready/);
+
+  const s = await settlement(mk(n), ID);
+  assert.equal(s.stage, "payment_held_awaiting_receipt");
+  assert.equal(s.broadcast, false);
+  assert.equal(s.paymentRef, "5U1rFke9xxx");
+  assert.equal(s.takeInProgress, true);
+  assert.equal(s.paymentNotBroadcast, false);
+
+  // Receipt signed, broadcast still false, inside the watchdog: waiting, never complete, never re-sign.
+  n.set("ready");
+  n.st.intents = [{ ref: "5U1rFke9xxx", receipt_ready: true, broadcast: false }];
+  const r2 = await takeFlow(mk(n), { offerId: ID, signer: signer(calls), approve: () => true, store, pollS: 1, stuckAfterMs: 60_000 });
+  assert.equal(r2.status, "waiting");
+  assert.equal(r2.broadcast, false);
+  assert.equal(r2.paymentRef, "5U1rFke9xxx");
+  assert.match(r2.reasons.join(" "), /designed hosted hold/);
+  assert.deepEqual(calls, ["take"]);
+
+  // Past the watchdog: payment_not_broadcast, still no new signature.
+  const c3 = clk();
+  const saved = await store.get(`take:${ID}`);
+  saved.receiptReadyAtMs = c3.now() - 1;
+  await store.set(`take:${ID}`, saved);
+  const r3 = await takeFlow(mk(n, c3), { offerId: ID, signer: signer(calls), approve: () => true, store, pollS: 1, now: c3.now, stuckAfterMs: 0 });
+  assert.equal(r3.status, "payment_not_broadcast");
+  assert.equal(r3.broadcast, false);
+  assert.equal(r3.paymentRef, "5U1rFke9xxx");
+  assert.match(r3.reasons.join(" "), /never re-sign/);
+  assert.deepEqual(calls, ["take"]);
+
+  const s3 = await settlement(mk(n), ID);
+  assert.equal(s3.paymentNotBroadcast, true);
+  assert.equal(s3.broadcast, false);
+  assert.equal(s3.stage, "receipt_ready");
+});
+
+test("0.6.3: settlement shows a take in progress from the minepoa intent, not just open", async () => {
+  const n = net({ status: { state: "open", found: true }, intents: [{ ref: "5U1rFke9xxx", taker: "poa1T", receipt_ready: false, broadcast: false }] });
+  const s = await settlement(mk(n), ID);
+  assert.notEqual(s.stage, "open");
+  assert.equal(s.stage, "payment_held_awaiting_receipt");
+  assert.equal(s.takeInProgress, true);
+  assert.equal(s.broadcast, false);
+  assert.equal(s.paymentRef, "5U1rFke9xxx");
+  assert.equal(s.paymentNotBroadcast, false);
 });
 

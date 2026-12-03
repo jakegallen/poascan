@@ -20,11 +20,39 @@ function timer(client, s) {
 
 // ---------- stages ----------
 /** The offer stages the SDK reports, in order. fill_pending: a take/fill reply said filled but no fill id has landed yet. attesting: filled, payment confirmations in progress, POA not credited yet. settled: POA credited. */
-export const OFFER_STAGES = Object.freeze(["open", "taken", "payment_held", "pending_receipt", "receipt_ready", "fill_pending", "filled", "attesting", "settled"]);
+export const OFFER_STAGES = Object.freeze(["open", "taken", "payment_held_awaiting_receipt", "payment_held", "pending_receipt", "receipt_ready", "fill_pending", "filled", "attesting", "settled"]);
 /** Stages that end an offer without a fill. */
 export const END_STAGES = Object.freeze(["expired", "cancelled", "refunded", "delisted"]);
 const lc = (v) => String(v ?? "").toLowerCase();
 const pos = (v) => typeof v === "number" && v > 0;
+/** Payment / take ref from a status row, take reply, or minepoa intent. */
+export function paymentRefFrom(obj) {
+  if (!obj || typeof obj !== "object") return null;
+  for (const v of [obj.ref, obj.payment_ref, obj.paymentRef, obj.ext_ref,
+    obj.take?.ref, obj.take?.payment_ref, obj.payment?.ref, obj.payment?.payment_ref,
+    obj.broadcast_sig, obj.txid, obj.sig, obj.signature]) {
+    if (typeof v === "string" && v) return v;
+  }
+  return null;
+}
+
+/** true / false / null. Explicit minepoa `broadcast` wins; payment_seen implies on-chain. */
+export function broadcastOf(intent, status) {
+  const cands = [intent?.broadcast, intent?.broadcasted, status?.broadcast, status?.payment_broadcast, status?.payment?.broadcast];
+  for (const v of cands) {
+    if (v === true || v === "true") return true;
+    if (v === false || v === "false") return false;
+  }
+  if (status && (status.payment_seen === true || status.payment_landed === true || status.payment_broadcast === true)) return true;
+  return null;
+}
+
+export function receiptSignedOf(status, intent) {
+  const s = status && typeof status === "object" ? status : {};
+  const rs = lc(s.receipt?.state ?? s.receipt_state ?? intent?.receipt_state);
+  return s.receipt_ready === true || s.receipt_seen === true || intent?.receipt_ready === true || intent?.receipt_seen === true || /^(signed|ready|seen)$/.test(rs);
+}
+
 /** One stage name from a POASwap /status reply (and optionally a POAScan swaps row or settlement view). Never throws; "unknown" for anything unrecognized. */
 export function offerStageOf(status, extra) {
   const s = status && typeof status === "object" ? status : {}, x = extra && typeof extra === "object" ? extra : {};
@@ -55,15 +83,20 @@ export function offerStageOf(status, extra) {
     return pa > 0 || fa > 0 || landed || paid ? "attesting" : "filled";
   }
   if (credited) return "settled";
-  const early = new Set(["", "held", "taken", "open", "live", "pending_receipt", "receipt_ready", "receipt"]);
-  const takeSeen = s.take_pending === true || s.receipt_waiting === true || st === "held" || xs === "held" || s.payment_seen === true || s.receipt_seen === true;
+  const early = new Set(["", "held", "taken", "open", "live", "pending_receipt", "receipt_ready", "receipt", "payment_held_awaiting_receipt", "payment_held"]);
+  const intent = x.intent && typeof x.intent === "object" ? x.intent : null;
+  const broadcast = Object.prototype.hasOwnProperty.call(x, "broadcast") ? x.broadcast : broadcastOf(intent, s);
+  const takeInProgress = x.takeInProgress === true || x.take_in_progress === true || !!intent;
+  const takeSeen = s.take_pending === true || s.receipt_waiting === true || st === "held" || xs === "held" || s.payment_seen === true || s.receipt_seen === true || takeInProgress;
   if ((takeSeen || st === "taken") && early.has(st) && early.has(xs || st)) {
-    const rs = lc(s.receipt?.state);
-    if (s.receipt_ready === true || s.receipt_seen === true || /^(signed|ready|seen)$/.test(rs)) return "receipt_ready";
-    if (s.receipt_waiting === true) return "pending_receipt";
-    if (s.payment_seen === true || /^(held|seen|landed|final)$/.test(lc(s.payment?.state))) return "payment_held";
+    if (receiptSignedOf(s, intent)) return "receipt_ready";
+    // Hosted hold: payment signed and held on minepoa, broadcast after the maker receipt. Not an error.
+    if (s.receipt_waiting === true) return broadcast === true ? "pending_receipt" : "payment_held_awaiting_receipt";
+    if (s.payment_seen === true || broadcast === true || /^(held|seen|landed|final)$/.test(lc(s.payment?.state))) return "payment_held";
+    if (broadcast === false || takeInProgress) return "payment_held_awaiting_receipt";
     return "taken";
   }
+  if ((st === "open" || st === "live" || !st) && takeInProgress) return receiptSignedOf(s, intent) ? "receipt_ready" : (broadcast === true ? "payment_held" : "payment_held_awaiting_receipt");
   if (st === "open" || st === "live") return "open";
   // An unknown live state must never stall as receipt_ready or unknown: keep watching from "taken".
   if (st || xs) return "taken";
@@ -297,8 +330,17 @@ export async function settlement(swap, offerId, { scan, signal, epochs = [], req
   if (k === null) { try { const ms = await swap.minepoa.read("/api/status", { signal }); const mk = asNum(ms?.K); if (mk !== null && mk > 0) { k = mk; kSource = "minepoa_status"; } } catch { /* K stays unknown */ } }
   const eta = asNum(firstDef(get("settle_eta_seconds"), get("attestation_eta_seconds"), get("eta_seconds")));
   const refunds = await refundsByOffer(swap, offerId, { epochs, scan: sc, signal }).catch((e) => { errors.push(`refunds: ${cleanText(e?.message || e, 80)}`); return { refunded: null, refunds: [] }; });
-  const extra = { status: row?.status, node_state: row?.node_state, payment_landed: landed, payment_attestations: pa, fill_attestations: fa, poa_credit: get("poa_credit"), taker_credit: get("taker_credit") ?? get("takerCredit") };
+  let intent = null;
+  try {
+    const ir = await (swap.minepoa ?? swap).read(`/api/swap-intents/${offerId}`, { signal });
+    intent = listOf(ir?.intents ? ir.intents : ir)[0] ?? null;
+  } catch { /* intents are optional enrichment */ }
+  const broadcast = broadcastOf(intent, st);
+  const paymentRef = paymentRefFrom(st) || paymentRefFrom(intent);
+  const takeInProgress = !!(intent || paymentRef);
+  const extra = { status: row?.status, node_state: row?.node_state, payment_landed: landed, payment_attestations: pa, fill_attestations: fa, poa_credit: get("poa_credit"), taker_credit: get("taker_credit") ?? get("takerCredit"), intent, broadcast, payment_ref: paymentRef, takeInProgress };
   const stage = offerStageOf(st, extra);
+  const paymentNotBroadcast = receiptSignedOf(st, intent) && broadcast === false;
   const tc = get("taker_credit") ?? get("takerCredit") ?? null;
   const creditState = String((tc && typeof tc === "object" ? (tc.state ?? tc.status) : "") || "").toLowerCase();
   const credited = !!(tc && ["credited", "done", "final", "released"].includes(creditState));
@@ -313,8 +355,9 @@ export async function settlement(swap, offerId, { scan, signal, epochs = [], req
     takerCredit: get("taker_credit") ?? get("takerCredit") ?? null, receiptState: get("receipt_state") ?? st?.receipt?.state ?? null,
     credited, creditTxid: typeof creditTxid === "string" && creditTxid ? creditTxid : null, creditedAt: creditedAt ?? null,
     moneyMoved: landed === true, awaitingAttestation: aw.awaiting, awaitingAttestationReason: aw.reason,
+    broadcast, paymentRef, paymentNotBroadcast, takeInProgress,
     attestationsNeeded: k, attestationsNeededSource: kSource, etaSeconds: eta, refunded: refunds.refunded, refunds: refunds.refunds,
-    releasesEscrow: false, note: "payment_landed and money_moved mean the payment landed only. They do not release escrow. Fill-tx attestations never count toward credit. Settlement reports awaiting_attestation n/K until payment attestations reach K (swap fills are not auto-attested; read minepoa's go.md and skill.md).", errors,
+    releasesEscrow: false, note: "payment_landed and money_moved mean the payment landed only. They do not release escrow. Fill-tx attestations never count toward credit. Settlement reports awaiting_attestation n/K until payment attestations reach K (swap fills are not auto-attested; read minepoa's go.md and skill.md). broadcast:false before the maker receipt is the designed hosted hold (stage payment_held_awaiting_receipt). paymentNotBroadcast is true only after the receipt is signed and broadcast is still false.", errors,
   };
 }
 
@@ -555,23 +598,27 @@ export async function releaseOne(swap, offerId, expectedRef, { offers, agent, mi
 
 
 async function paymentRefOf(swap, minepoa, offerId, signal) {
-  try {
-    const st = await swap.statusByOfferId(offerId, { signal });
-    for (const v of [st?.ref, st?.payment_ref, st?.ext_ref, st?.take?.ref, st?.payment?.ref, st?.broadcast_sig]) if (typeof v === "string" && v) return v;
-  } catch {}
+  try { const v = paymentRefFrom(await swap.statusByOfferId(offerId, { signal })); if (v) return v; } catch {}
   try {
     const row = await minepoa.read(`/api/swap-intents/${offerId}`, { signal });
-    const it = listOf(row?.intents ? row.intents : row)[0];
-    for (const v of [it?.ref, it?.payment_ref, it?.ext_ref]) if (typeof v === "string" && v) return v;
+    const v = paymentRefFrom(listOf(row?.intents ? row.intents : row)[0]);
+    if (v) return v;
   } catch {}
   return null;
 }
 
+async function firstTakeIntent(minepoa, offerId, signal) {
+  try {
+    const row = await minepoa.read(`/api/swap-intents/${offerId}`, { signal });
+    return listOf(row?.intents ? row.intents : row)[0] ?? null;
+  } catch { return null; }
+}
+
 // ---------- the resumable take flow ----------
 /** The stages a take flow saves, in order. */
-export const FLOW_STAGES = Object.freeze(["new", "preflighted", "intent", "approved", "taking", "taken", "receipt_ready", "completing", "fill_pending", "filled", "settled", "ended"]);
+export const FLOW_STAGES = Object.freeze(["new", "preflighted", "intent", "approved", "taking", "taken", "payment_held_awaiting_receipt", "receipt_ready", "completing", "fill_pending", "filled", "settled", "ended"]);
 const fi = (s) => FLOW_STAGES.indexOf(s);
-const TAKEN_STAGES = new Set(["taken", "payment_held", "pending_receipt", "receipt_ready", "fill_pending", "filled", "attesting", "settled"]);
+const TAKEN_STAGES = new Set(["taken", "payment_held_awaiting_receipt", "payment_held", "pending_receipt", "receipt_ready", "fill_pending", "filled", "attesting", "settled"]);
 
 /**
  * The hands-off buy: window, preflight, intent (pinned and rechecked), approve, signer, take, wait for the receipt, complete, wait for the fill (and settlement when until is "settled").
@@ -582,7 +629,9 @@ const TAKEN_STAGES = new Set(["taken", "payment_held", "pending_receipt", "recei
  * dryRun never writes to the store. A resume re-runs the window check, preflight, the fair-price check and approve before every write, unless a take or payment already went out for that key (then follow that one, never re-send).
  * Wake path: pass alerts { id, token } and every wait is alert driven (take, held, receipt, filled, settled) with polling only as the fallback.
  * notify({ kind: "filled" | "settled" | "exception" | "stuck", line }) gives two notifications per trade, one for each exception, and a stuck warning if a take stays in fill_pending (or broadcast) longer than stuckAfterMs (default 20 min). The warning never retries a write.
- * Returns { status: "settled" | "filled" | "declined" | "blocked" | "deferred" | "not_accepted" | "waiting" | "unknown" | "ended", stage, offer, key, intent, settlement, record, reasons }.
+ * After a take, paymentRef is saved from the take reply. broadcast:false before the maker receipt is the designed hosted hold: stage payment_held_awaiting_receipt, not an error.
+ * payment_not_broadcast is returned only if broadcast stays false after the receipt is signed, past the watchdog (stuckAfterMs, default 20 min). Never re-sign or create a new payment; re-broadcast the same signed tx.
+ * Returns { status: "settled" | "filled" | "declined" | "blocked" | "deferred" | "not_accepted" | "waiting" | "unknown" | "ended" | "dry_run" | "payment_not_broadcast", stage, offer, key, intent, settlement, record, reasons, paymentRef, broadcast }.
  */
 export async function takeFlow(swap, opts = {}) {
   const { offerId, signer, approve, store = memoryStateStore(), minepoa = swap.minepoa, send, signal, alerts, until = "filled", notify, onStage, recheck = true, waitReady = true,
@@ -607,7 +656,7 @@ export async function takeFlow(swap, opts = {}) {
   const out = async (status, extra = {}) => {
     let settle = null;
     if (["filled", "settled"].includes(status) || extra.withSettlement) settle = await settlement(swap, offerId, { signal }).catch(() => null);
-    return { status, stage: rec.stage, offer: offerId, key: rec.key, intent: rec.intent ?? null, settlement: settle, record: rec, reasons: [], ...extra };
+    return { status, stage: rec.stage, offer: offerId, key: rec.key, intent: rec.intent ?? null, settlement: settle, record: rec, reasons: [], paymentRef: rec.paymentRef ?? null, broadcast: rec.broadcast ?? null, ...extra };
   };
   if (!raw) await save({});
   if (rec.stage === "settled" || (rec.stage === "filled" && until !== "settled") || rec.stage === "ended") return out(rec.stage === "ended" ? "ended" : rec.stage);
@@ -632,6 +681,33 @@ export async function takeFlow(swap, opts = {}) {
     }
     say("exception", `${kind} outcome ${r.status}: read the offer, do not resend`);
     return out("unknown", { reasons: [`the ${kind} outcome is ${r.status}: run again with the same store to read state and resume; the key is saved`] });
+  };
+  const markTaken = async (r) => {
+    const fromReply = paymentRefFrom(r?.data) || paymentRefFrom(r?.data?.take) || paymentRefFrom(r);
+    const pref = rec.paymentRef || fromReply || await paymentRefOf(swap, minepoa, offerId, signal);
+    const it = await firstTakeIntent(minepoa, offerId, signal);
+    const bc = broadcastOf(it, null);
+    await save({ stage: "taken", paymentRef: pref, broadcast: bc });
+    // Hosted hold: payment signed and held, waiting on the maker receipt. Not an error.
+    if (!receiptSignedOf(null, it) && bc !== true) await save({ stage: "payment_held_awaiting_receipt", paymentRef: pref, broadcast: bc });
+  };
+  const checkBroadcastAfterReceipt = async () => {
+    const t0 = rec.receiptReadyAtMs ?? now();
+    if (rec.receiptReadyAtMs == null) await save({ receiptReadyAtMs: t0, receiptReadyAt: rec.receiptReadyAt || iso(t0) });
+    const it = await firstTakeIntent(minepoa, offerId, signal);
+    let st = null;
+    try { st = await swap.statusByOfferId(offerId, { signal }); } catch {}
+    const bc = broadcastOf(it, st);
+    const pref = rec.paymentRef || paymentRefFrom(it) || paymentRefFrom(st);
+    await save({ paymentRef: pref || rec.paymentRef, broadcast: bc });
+    if (bc !== false) return null; // true or unknown: proceed (do not treat a missing flag as an error)
+    if (now() - (rec.receiptReadyAtMs ?? t0) < stuckAfterMs) {
+      return out("waiting", { reasons: ["the maker's receipt is signed; the payment is still held on minepoa (broadcast:false). This is the designed hosted hold until it broadcasts. Run again to keep watching; payment_not_broadcast is only flagged after the watchdog."], paymentRef: rec.paymentRef, broadcast: false });
+    }
+    const msg = "the maker's receipt is signed but the payment tx is still not broadcast, past the watchdog. Re-broadcast the same signed tx; never re-sign or create a new payment.";
+    say("stuck", msg);
+    try { onStuck?.({ kind: "payment_not_broadcast", offer: offerId, paymentRef: rec.paymentRef, message: msg }); } catch {}
+    return out("payment_not_broadcast", { reasons: [msg], paymentRef: rec.paymentRef, broadcast: false });
   };
 
   // A. before any write: re-run window, preflight, fair-price and approve unless a take or payment already went out for this key.
@@ -668,25 +744,25 @@ export async function takeFlow(swap, opts = {}) {
     if (dryRun) return out("dry_run", { reasons: ["dryRun: nothing was sent"] });
     const r = await send1("take", "takeAttempts");
     if (r.status !== "sent") return stuck(r, "take");
-    await save({ stage: "taken", paymentRef: rec.paymentRef || await paymentRefOf(swap, minepoa, offerId, signal) });
+    await markTaken(r);
   } else if (dryRun) {
     return out("dry_run", { reasons: ["dryRun: a take already went out for this key; nothing more was sent"] });
   }
   // B. a take was sent but its outcome was never confirmed: read state before anything else
   if (rec.stage === "taking") {
     const st = await swap.statusByOfferId(offerId, { signal }).catch(() => null);
-    if (TAKEN_STAGES.has(offerStageOf(st))) await save({ stage: "taken", paymentRef: rec.paymentRef || await paymentRefOf(swap, minepoa, offerId, signal) });
+    if (TAKEN_STAGES.has(offerStageOf(st))) await markTaken({ data: st });
     else if (rec.takeAttempts >= 2) return out("unknown", { reasons: ["two takes were sent with the same key and no take is visible: stop and tell the human"] });
     else {
       const w = await window(swap, { signal });
       if (!w.ready) return out("deferred", { window: w, reasons: ["a take is in doubt and the window is not ready: wait, then run again"] });
       const r = await send1("take", "takeAttempts");   // same key: a replay returns the original result, never a second take
       if (r.status !== "sent") return stuck(r, "take");
-      await save({ stage: "taken", paymentRef: rec.paymentRef || await paymentRefOf(swap, minepoa, offerId, signal) });
+      await markTaken(r);
     }
   }
   // C. wait for the maker's receipt
-  if (rec.stage === "taken") {
+  if (rec.stage === "taken" || rec.stage === "payment_held_awaiting_receipt") {
     const w = await waitFor(swap, offerId, "receipt_ready", { ...waitOpts, timeoutMs: receiptTimeoutMs, also: async () => (await receiptReady(minepoa, offerId, signal)) });
     if (w.ended) { await save({ stage: "ended", endedAs: w.ended }); say("exception", `offer ended as ${w.ended} before the receipt`); return out("ended", { reasons: [`the offer ended as ${w.ended}`], withSettlement: true }); }
     if (!w.reached) return out("waiting", { reasons: ["the maker's receipt is not ready yet: run again to keep waiting"] });
@@ -704,6 +780,8 @@ export async function takeFlow(swap, opts = {}) {
       if (r.status !== "sent") return stuck(r, "complete");
     }
   } else if (rec.stage === "receipt_ready") {
+    const held = await checkBroadcastAfterReceipt();
+    if (held) return held;
     const w = await window(swap, { signal });
     if (!w.ready) { try { await waitUntilReady(swap, { timeoutMs: readyTimeoutMs, signal, now }); } catch (e) { if (e instanceof WaitTimeout) return out("deferred", { window: e.body, reasons: ["the receipt is ready but the window is not: run again"] }); throw e; } }
     const r = await send1("complete", "completeAttempts");
