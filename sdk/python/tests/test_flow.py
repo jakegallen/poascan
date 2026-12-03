@@ -69,7 +69,7 @@ class Env:
 READY = {"available": True, "trade_window": {"state": "ready", "light": "green", "safe_min_seconds_left": 1800, "next_close_in_s": 99999}}
 EXP = int(time.time()) + 86400
 FILL = "cd" * 32
-ASK = {"id": ID, "offer_id": ID, "want": 0.1, "poa": 5.0, "payout": {"state": "verified", "address": "PAY"}, "held": False, "exp": EXP}
+ASK = {"id": ID, "offer_id": ID, "want": 0.1, "poa": 5.0, "payout": {"state": "verified", "address": "PAY"}, "held": False, "exp": EXP, "maker": {"addr": ME}}
 
 
 def signer(ctx):
@@ -692,7 +692,7 @@ class Siblings(unittest.TestCase):
         c = poascan.Client()
         self.assertIsInstance(c.minepoa, MinepoaClient)
         self.assertEqual(c.minepoa.base_url, "https://minepoa.com")
-        self.assertEqual(poascan.__version__, "0.6.1")
+        self.assertEqual(poascan.__version__, "0.6.2")
 
     def test_maker_plan_alerts(self):
         p = poascan.maker_offer_plan("SOL-solana", 5, want_amount=0.1, ttl_seconds=3600, verified_address="So" + "1" * 40)
@@ -835,6 +835,46 @@ class Sdk061(unittest.TestCase):
         r2 = F.create_offer_safe(e2.swap, plan, ME, signer, yes, allow_off_market=True, test=True)
         self.assertIn(r2["status"], ("created", "pending", "found"))
         self.assertTrue(any((q or {}).get("test") in (True, "true", "True") or "test" in (q or {}) for q in calls))
+
+    def test_dry_run_never_writes_and_leftover_approved_revalidates(self):
+        state = {}
+        e = Env(take_route(state))
+        st = F.MemoryStateStore()
+        seen = []
+        r = F.take_flow(e.swap, ID, signer, lambda p: seen.append(p) or True, store=st, dry_run=True, key="take-fixed-key-062xxxx", poll=1)
+        self.assertEqual(r["status"], "dry_run")
+        self.assertEqual(state.get("takes", 0), 0)
+        self.assertIsNone(st.get(f"take:{ID}"))
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["maker"], ME)
+        self.assertEqual(seen[0]["pay_to"], "PAY")
+        leftover = {"v": 1, "offer": ID, "key": "take-fixed-key-062xxxx", "stage": "approved", "take_attempts": 0, "complete_attempts": 0, "history": [], "payment_ref": None, "intent": {"offer": ID, "pay_to": "PAY"}}
+        st.set(f"take:{ID}", leftover)
+        seen2 = []
+        live = F.take_flow(e.swap, ID, signer, lambda p: seen2.append(p) or False, store=st, key="take-fixed-key-062xxxx", poll=1)
+        self.assertEqual(live["status"], "declined")
+        self.assertEqual(state.get("takes", 0), 0)
+        self.assertEqual(len(seen2), 1)
+        self.assertEqual(seen2[0]["maker"], ME)
+
+    def test_approve_intent_has_maker_and_off_market_warning(self):
+        cheap = "ef" * 32
+        def route(env, m, h, p, q, hd, b):
+            if p == "/book":
+                other = dict(ASK, id=cheap, offer_id=cheap, want=0.02)
+                return js({"pairs": [{"key": "SOL|solana", "asks": [ASK, other]}]})
+            return take_route({})(env, m, h, p, q, hd, b)
+        e = Env(route)
+        seen = []
+        r = F.take_flow(e.swap, ID, signer, lambda p: seen.append(p) or True, dry_run=True, poll=1)
+        self.assertEqual(r["status"], "dry_run")
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["maker"], ME)
+        self.assertTrue(seen[0].get("off_market_warning") or seen[0].get("offMarketWarning"))
+        self.assertRegex(seen[0]["off_market_warning"] or "", r"x the best same-side ask")
+        self.assertTrue(any(w.get("code") == "off_market" for w in (seen[0].get("warnings") or [])))
+        self.assertEqual(e.writes, [])
+
 
 
 if __name__ == "__main__":

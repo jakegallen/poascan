@@ -214,6 +214,22 @@ def stuck_clock(stuck_after=20 * 60.0, on_stuck=None, on_awaiting_attestation=No
     return observe
 
 
+def maker_addr(row):
+    """Maker address from a book ask or offer row (string or {addr})."""
+    if not isinstance(row, dict):
+        return None
+    m = row.get("maker")
+    if m is None:
+        m = row.get("maker_addr") or row.get("makerAddr")
+    if isinstance(m, str) and m:
+        return m
+    if isinstance(m, dict):
+        a = m.get("addr") or m.get("address") or m.get("poa1")
+        if isinstance(a, str) and a:
+            return a
+    return None
+
+
 def ask_price_per_1m(ask):
     """SOL per 1M POA from an ask (px, or want/poa)."""
     if not isinstance(ask, dict):
@@ -476,7 +492,7 @@ def _quote_offer(offer_id, hit):
     exp = ask.get("exp") if ask.get("exp") is not None else ask.get("expires_ts")
     return {"id": offer_id, "pair": pair["key"].replace("|", "-"), "poa": ask.get("poa"), "want": ask.get("want"), "amount": ask.get("want"),
             "pay_to": pay, "payTo": pay, "expires_ts": exp, "expiresTs": exp, "held": bool(ask.get("held")),
-            "payout_state": payout.get("state") or "unknown"}
+            "payout_state": payout.get("state") or "unknown", "maker": maker_addr(ask)}
 
 
 def quote_to_take(client, offer_id, allow_off_market=False):

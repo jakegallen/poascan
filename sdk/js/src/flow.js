@@ -4,7 +4,7 @@
 // The SDK never signs and never holds a key. A write helper builds an unsigned request and hands it to YOUR signer callback; the callback
 // returns the credential headers to attach (or you pass `send` and transport it yourself). Nothing is sent without approve(). Browser safe: no node: imports.
 import { PoascanError, Unauthorized, FlowStopped, WaitTimeout, ReauthRequired, SlotLatched, OutcomeUnknown, classifyError, parseWarming, normalizeFee, cleanText } from "./errors.js";
-import { newIdempotencyKey, quoteToTake, preflight, fillConfirmed, fillIdOf, stuckClock, attestationsOf, isIdempotencyKey, awaitingAttestationOf, askPricePer1M, bestSameSideAskPx, offMarketCheck } from "./plan.js";
+import { newIdempotencyKey, quoteToTake, preflight, fillConfirmed, fillIdOf, stuckClock, attestationsOf, isIdempotencyKey, awaitingAttestationOf, askPricePer1M, bestSameSideAskPx, offMarketCheck, makerAddr } from "./plan.js";
 import { alertEvents } from "./alerts.js";
 
 const isHex64 = (s) => /^[0-9a-f]{64}$/i.test(String(s));
@@ -579,6 +579,7 @@ const TAKEN_STAGES = new Set(["taken", "payment_held", "pending_receipt", "recei
  * unsigned request and returns { headers } with your credential (or pass send to transport it yourself). approve(intent) must return true: put your mandate checks (caps, pairs,
  * price bounds, expiry) there. The Idempotency-Key and the stage are saved to store BEFORE each send, so a crash resumes with the same key and never takes twice: a take is sent at
  * most twice, always with the same key, and never once the offer shows a take. Run it again with the same store to resume.
+ * dryRun never writes to the store. A resume re-runs the window check, preflight, the fair-price check and approve before every write, unless a take or payment already went out for that key (then follow that one, never re-send).
  * Wake path: pass alerts { id, token } and every wait is alert driven (take, held, receipt, filled, settled) with polling only as the fallback.
  * notify({ kind: "filled" | "settled" | "exception" | "stuck", line }) gives two notifications per trade, one for each exception, and a stuck warning if a take stays in fill_pending (or broadcast) longer than stuckAfterMs (default 20 min). The warning never retries a write.
  * Returns { status: "settled" | "filled" | "declined" | "blocked" | "deferred" | "not_accepted" | "waiting" | "unknown" | "ended", stage, offer, key, intent, settlement, record, reasons }.
@@ -586,7 +587,7 @@ const TAKEN_STAGES = new Set(["taken", "payment_held", "pending_receipt", "recei
 export async function takeFlow(swap, opts = {}) {
   const { offerId, signer, approve, store = memoryStateStore(), minepoa = swap.minepoa, send, signal, alerts, until = "filled", notify, onStage, recheck = true, waitReady = true,
     readyTimeoutMs = 45 * 60000, receiptTimeoutMs = 24 * 3600000, fillTimeoutMs = 3600000, settleTimeoutMs = 3600000, pollS = 30, now = Date.now,
-    stuckAfterMs = 20 * 60 * 1000, onStuck, key, dryRun = false } = opts;
+    stuckAfterMs = 20 * 60 * 1000, onStuck, key, dryRun = false, allowOffMarket = false } = opts;
   if (!isHex64(offerId)) throw new TypeError("offerId must be a 64-hex offer id");
   if (typeof signer !== "function") throw new TypeError("signer is required: a function that returns { headers } with your credential");
   needApprove(approve);
@@ -598,9 +599,10 @@ export async function takeFlow(swap, opts = {}) {
   const save = async (patch) => {
     rec = { ...rec, ...patch, updated: iso(now()) };
     if (patch.stage) rec.history = [...rec.history, { stage: patch.stage, at: rec.updated }].slice(-40);
-    await store.set(rkey, rec);
+    if (!dryRun) await store.set(rkey, rec);
     if (patch.stage) { try { onStage?.({ stage: patch.stage, offer: offerId, at: rec.updated }); } catch {} }
   };
+  const takeSent = () => (Number(rec.takeAttempts) > 0) || !!(rec.paymentRef) || fi(rec.stage) >= fi("taking");
   const say = (kind, line) => { try { notify?.({ kind, line, offer: offerId }); } catch {} };
   const out = async (status, extra = {}) => {
     let settle = null;
@@ -632,41 +634,43 @@ export async function takeFlow(swap, opts = {}) {
     return out("unknown", { reasons: [`the ${kind} outcome is ${r.status}: run again with the same store to read state and resume; the key is saved`] });
   };
 
-  // A. before any write
-  if (fi(rec.stage) < fi("taking")) {
-    if (fi(rec.stage) < fi("approved")) {
-      let w = await window(swap, { signal });
-      if (!w.ready) {
-        if (!waitReady) return out("deferred", { window: w, reasons: [w.message || `window is ${w.state}`] });
-        say("exception", `window is ${w.state}: waiting`);
-        try { w = await waitUntilReady(swap, { timeoutMs: readyTimeoutMs, signal, now }); } catch (e) { if (e instanceof WaitTimeout) return out("deferred", { window: e.body, reasons: ["the window was not ready in time"] }); throw e; }
-      }
-      const pf = await preflight(swap, { offerId, signal });
-      if (!pf.ok) return out("blocked", { reasons: pf.blockers, preflight: pf });
-      await save({ stage: "preflighted" });
-      const q = await quoteToTake(swap, offerId, { signal });
-      if (!q.ok) return out("blocked", { reasons: q.reasons.map((r) => r.msg) });
-      const a = q.offer, fee = normalizeFee(q.quote?.summary ?? q.quote ?? {});
-      const payTo = a.payTo ?? a.pay_to ?? null;
-      const expiresTs = a.expiresTs ?? a.expires_ts ?? q.quote?.summary?.deadline_ts ?? null;
-      const amount = a.amount ?? a.want;
-      if (payTo == null || payTo === "" || amount == null || expiresTs == null) {
-        return out("blocked", { reasons: ["refuse to pay: the intent must pin payTo, amount and expiresTs (one or more is missing)"] });
-      }
-      const intent = { offer: offerId, pair: a.pair, poa: a.poa, want: a.want, amount, payTo, pay_to: payTo, payoutState: a.payoutState, expiresTs, quoteId: q.quote?.quote_id ?? null, fee, idempotencyKey: rec.key };
-      if (recheck) {
-        const bad = await recheckOnMinepoa(minepoa, offerId, { ...a, payTo, want: amount, expiresTs }, signal);
-        if (bad) return out("blocked", { reasons: [bad] });
-      }
-      await save({ stage: "intent", intent });
-      const ap = await approved(approve, { kind: "take", ...intent });
-      if (!ap.ok) return out("declined", { reasons: [ap.reason] });
-      await save({ stage: "approved" });
+  // A. before any write: re-run window, preflight, fair-price and approve unless a take or payment already went out for this key.
+  if (!takeSent()) {
+    let w = await window(swap, { signal });
+    if (!w.ready) {
+      if (!waitReady) return out("deferred", { window: w, reasons: [w.message || `window is ${w.state}`] });
+      say("exception", `window is ${w.state}: waiting`);
+      try { w = await waitUntilReady(swap, { timeoutMs: readyTimeoutMs, signal, now }); } catch (e) { if (e instanceof WaitTimeout) return out("deferred", { window: e.body, reasons: ["the window was not ready in time"] }); throw e; }
     }
+    const pf = await preflight(swap, { offerId, signal, allowOffMarket });
+    if (!pf.ok) return out("blocked", { reasons: pf.blockers, preflight: pf });
+    await save({ stage: "preflighted" });
+    const q = await quoteToTake(swap, offerId, { signal, allowOffMarket });
+    if (!q.ok) return out("blocked", { reasons: q.reasons.map((r) => r.msg) });
+    const a = q.offer, fee = normalizeFee(q.quote?.summary ?? q.quote ?? {});
+    const payTo = a.payTo ?? a.pay_to ?? null;
+    const expiresTs = a.expiresTs ?? a.expires_ts ?? q.quote?.summary?.deadline_ts ?? null;
+    const amount = a.amount ?? a.want;
+    if (payTo == null || payTo === "" || amount == null || expiresTs == null) {
+      return out("blocked", { reasons: ["refuse to pay: the intent must pin payTo, amount and expiresTs (one or more is missing)"] });
+    }
+    const offMarketWarning = (q.warnings || []).find((x) => x.code === "off_market")?.msg ?? null;
+    const intent = { offer: offerId, pair: a.pair, poa: a.poa, want: a.want, amount, payTo, pay_to: payTo, payoutState: a.payoutState, expiresTs, quoteId: q.quote?.quote_id ?? null, fee, idempotencyKey: rec.key,
+      maker: a.maker ?? makerAddr(a), warnings: q.warnings || [], offMarketWarning, off_market_warning: offMarketWarning };
+    if (recheck) {
+      const bad = await recheckOnMinepoa(minepoa, offerId, { ...a, payTo, want: amount, expiresTs }, signal);
+      if (bad) return out("blocked", { reasons: [bad] });
+    }
+    await save({ stage: "intent", intent });
+    const ap = await approved(approve, { kind: "take", ...intent });
+    if (!ap.ok) return out("declined", { reasons: [ap.reason] });
+    await save({ stage: "approved" });
     if (dryRun) return out("dry_run", { reasons: ["dryRun: nothing was sent"] });
     const r = await send1("take", "takeAttempts");
     if (r.status !== "sent") return stuck(r, "take");
     await save({ stage: "taken", paymentRef: rec.paymentRef || await paymentRefOf(swap, minepoa, offerId, signal) });
+  } else if (dryRun) {
+    return out("dry_run", { reasons: ["dryRun: a take already went out for this key; nothing more was sent"] });
   }
   // B. a take was sent but its outcome was never confirmed: read state before anything else
   if (rec.stage === "taking") {

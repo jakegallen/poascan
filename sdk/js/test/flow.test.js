@@ -696,3 +696,42 @@ test("0.6.1: createOfferSafe sends test=true when marked; blocks 10x off-market 
   assert.ok(["created", "pending", "found"].includes(ok.status), ok.status);
   assert.ok(calls.some((c) => String(c.q).includes("test=")));
 });
+
+test("0.6.2: dryRun never writes; a leftover approved stage re-runs checks and will not send if approve refuses", async () => {
+  const store = memoryStateStore();
+  const n = takeNet();
+  const seen = [];
+  const r = await takeFlow(mk(n), { offerId: ID, signer: signer(), approve: (i) => { seen.push(i); return true; }, store, dryRun: true, key: "take-fixed-key-062xxxx", pollS: 1 });
+  assert.equal(r.status, "dry_run");
+  assert.equal(takes(n).length, 0);
+  assert.equal(await store.get(`take:${ID}`), undefined);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].maker, MAKER);
+  assert.equal(seen[0].payTo, "PAY");
+
+  const leftover = { v: 1, offer: ID, key: "take-fixed-key-062xxxx", stage: "approved", takeAttempts: 0, completeAttempts: 0, history: [], paymentRef: null, intent: { offer: ID, payTo: "PAY" } };
+  await store.set(`take:${ID}`, leftover);
+  const seen2 = [];
+  const live = await takeFlow(mk(n), { offerId: ID, signer: signer(), approve: (i) => { seen2.push(i); return false; }, store, key: "take-fixed-key-062xxxx", pollS: 1 });
+  assert.equal(live.status, "declined");
+  assert.equal(takes(n).length, 0);
+  assert.equal(seen2.length, 1);
+  assert.equal(seen2[0].maker, MAKER);
+});
+
+test("0.6.2: approve intent includes maker and quoteToTake's off_market warning", async () => {
+  const cheap = "ef".repeat(32);
+  const n = takeNet({ route: async (u) => {
+    if (u.pathname.endsWith("/book")) return json({ pairs: [{ key: "SOL|solana", asks: [askRow(), askRow({ id: cheap, poa: 25000, want: 0.003 })] }] });
+  } });
+  let intent = null;
+  const r = await takeFlow(mk(n), { offerId: ID, signer: signer(), approve: (i) => { intent = i; return true; }, dryRun: true, pollS: 1 });
+  assert.equal(r.status, "dry_run");
+  assert.equal(intent.maker, MAKER);
+  assert.ok(intent.offMarketWarning);
+  assert.match(intent.offMarketWarning, /x the best same-side ask/);
+  assert.equal(intent.off_market_warning, intent.offMarketWarning);
+  assert.ok((intent.warnings || []).some((w) => w.code === "off_market"));
+  assert.equal(takes(n).length, 0);
+});
+

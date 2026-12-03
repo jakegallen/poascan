@@ -93,7 +93,7 @@ A quote below the smallest whole offer comes back from `quote_result(q)` with `k
 
 `c.swap.quote(route="best", poa=5000)` ranks and splits across every pair. With `route="best"`, `poa` or `usd` needs no `pair`. `amount` still needs a `pair` or `asset`. `poascan.models` has `TypedDict`s for `Book`, `BookPair`, `BookLevel`, `BookPayout`, `Quote`, `QuotePair`, `QuoteOffer` and `QuoteError`. `bids` is always empty today.
 
-## Hands-off flows (0.6.1)
+## Hands-off flows (0.6.2)
 
 These helpers wait, check and sequence. **The SDK never signs, holds a key or sends payment.** Every write helper takes two callbacks you own: `signer(unsigned)` receives the unsigned request (method, host, path, body, Idempotency-Key) and returns `{"headers": {...}}` with your credential (or pass `send=` to transport it yourself), and `approve(intent)` returns true only when your mandate allows that exact write. Without `approve` nothing is sent. Tokens travel in headers only. **Before each write helper below, reread minepoa's docs for that call ([go.md](https://minepoa.com/go.md), [skill.md](https://minepoa.com/skill.md)); do not skim.**
 
@@ -114,7 +114,7 @@ These helpers wait, check and sequence. **The SDK never signs, holds a key or se
 
 **Errors.** `classify_error` sorts a failure: `retryable` (503 warming or loading_ledger, 429, a read timeout), `reauth` (401: stop and get a fresh credential), `latched` (a latched slot: hard stop), `conflict` (409: read the offer), `unknown` (a write that may have landed: read state, at most one retry with the same Idempotency-Key). Reads may fail over to minepoa.org. Writes never blind-resend. `normalize_fee` returns one fee object.
 
-**Settlement.** `payment_landed` and `money_moved` mean the payment landed only; they do not release escrow. `credited`, `credit_txid` and `credited_at` come from taker credit, not from the fill tx or `poa_credit.final`. `awaiting_attestation` stays true, with an n/K reason, while payment attestations are below K (fill-tx attestations never count). That is not a failed or stuck take. Cancel refunds are read from `/status.refund`. A take that returns filled with no fill id is `fill_pending`. `take_flow` defaults `until` to `"filled"`; pass `dry_run=True` to plan and approve without sending, and `FileStateStore` so a restart does not double-post.
+**Settlement.** `payment_landed` and `money_moved` mean the payment landed only; they do not release escrow. `credited`, `credit_txid` and `credited_at` come from taker credit, not from the fill tx or `poa_credit.final`. `awaiting_attestation` stays true, with an n/K reason, while payment attestations are below K (fill-tx attestations never count). That is not a failed or stuck take. Cancel refunds are read from `/status.refund`. A take that returns filled with no fill id is `fill_pending`. `take_flow` defaults `until` to `"filled"`; pass `dry_run=True` to plan and approve without sending or writing to the store. A resume re-runs the window check, preflight, the fair-price check and approve before every write, unless a take or payment already went out for that key. Use `FileStateStore` so a restart does not double-post.
 
 **`release_one` is check only.** Pass `agent` or `offers` so the check covers every offer you own; without one it fails closed. It never calls the unscoped `swap-pending-receipts`, never signs and never writes. Sending a release waits on the owner's approval and is not implemented here.
 
