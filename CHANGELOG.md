@@ -15,6 +15,7 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 Additive. Existing method names and answer shapes are unchanged.
 
 #### Added
+- `client.swap` is re-pinned to POASwap's public spec 1.1.10 (from 1.1.9). Additive. `BookPayout.state` is an enum (`verified`, `unverified` or `unknown`), so the generated TypeScript type and the Python TypedDict now match the `BookPayoutState` helper. A 401 on `/agent/stream` tells the caller to send `Authorization: Bearer <page token>`.
 - A quiet update notice, in both packages. On first client construction the SDK checks `https://poascan.io/api/v1` `sdk.version` and, if a newer stable release is out, prints one line such as `poascan sdk: new version 0.5.0 available (you have 0.4.1). Update: npm i @poascan/sdk@latest` (or `pip install -U poascan`). It never installs or auto-updates. The check is fire-and-forget, short, host-pinned, refuses redirects, size capped, and fails silently. At most once per process, cached for 24 hours when a writable cache directory exists (the browser does one check per page load, with no cache). Opt out with `updateCheck: false` / `update_check=False` or `POASCAN_NO_UPDATE_CHECK=1`. Automatically skipped when `CI=true`, `NODE_ENV=test`, or under pytest or unittest. Pre-release or older advertised versions never trigger a notice.
 - `/api/v1` `sdk.version` is 0.4.1, the same contract as 0.4.0.
 

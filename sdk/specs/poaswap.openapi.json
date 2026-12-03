@@ -487,6 +487,12 @@
       "type": "string"
      },
      "state": {
+      "description": "verified, unverified or unknown. The server emits only these three on BookPayout.",
+      "enum": [
+       "verified",
+       "unverified",
+       "unknown"
+      ],
       "type": "string"
      },
      "verified_at": {
@@ -1384,7 +1390,7 @@
   },
   "description": "Read-only view of the Proof of Agent swap escrow, plus quotes, prompts, Relay quotes, signed intents, webhooks, maker alerts and the wallet registry. No key, CORS open. POASwap never signs, holds keys or posts offers. Every JSON reply carries X-API-Version; errors are {error}, plus code on the shared ones and secret when a key-shaped value was refused. Writes (webhooks, alerts, intents) are dry runs by default: the reply has dry_run true and an action_id; send the same request again with an X-POASwap-Confirm: <action_id> header (or confirm in the body) to write. A confirmed id never runs twice. SDK: npm i @poascan/sdk or pip install poascan (read only, never signs or holds keys): https://github.com/jakegallen/poascan/tree/main/sdk",
   "title": "POASwap API",
-  "version": "1.1.9",
+  "version": "1.1.10",
   "x-sdk": {
    "install": {
     "npm": "npm i @poascan/sdk",
@@ -1666,7 +1672,7 @@
         }
        }
       },
-      "description": "token missing: send it in the X-POASwap-Token header"
+      "description": "send Authorization: Bearer <page token> (?page= deprecated)"
      },
      "414": {
       "content": {

@@ -459,7 +459,7 @@ export interface SwapOps {
 }
 
 
-// Models from the pinned POASwap spec 1.1.9. Every field is optional unless the spec marks it required.
+// Models from the pinned POASwap spec 1.1.10. Every field is optional unless the spec marks it required.
 export interface ApiMeta {
   api_version?: string;
   commit?: string | null;
@@ -593,7 +593,7 @@ export interface BookPayout {
   note?: string | null;
   routable?: boolean | null;
   source?: string | null;
-  state?: string;
+  state?: "verified" | "unverified" | "unknown";
   verified_at?: string | null;
 }
 export interface BookPending {
