@@ -11,11 +11,12 @@ import urllib.request
 
 from . import errors as E
 from . import _scan, _swap
+from . import stream as _stream
 
 DEFAULT_BASE = "https://poascan.io"
 SWAP_BASE = "https://poaswap.io/api/v1"
 NO_QUERY = {"token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"}
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 LIST_KEYS = ("rows", "items", "txs", "results", "tokens", "collections", "events", "domains", "holders", "balances", "records")
 SAFE_METHODS = ("GET", "HEAD", "OPTIONS")   # the only ones retried on their own
@@ -210,6 +211,27 @@ class SwapClient(_Base, _swap.SwapOps):
 
     def __init__(self, base_url=SWAP_BASE, **kw):
         super().__init__(base_url, **kw)
+
+    def stream(self, name, pair=None, offer=None, **opts):
+        """Follow a public POASwap stream, read only: "book" (/stream), "fills" (/fills/stream) or "track" (/track/stream, pass offer).
+
+        for ev in client.swap.stream("fills", pair="SOL-solana"): ...   (ev is {"event", "id", "data"})
+        Options: stop (a threading.Event), last_event_id, base_backoff (1.0), max_backoff (30.0), max_reconnects, idle_timeout (60.0),
+        max_message_bytes (1 MiB), include_heartbeats, on_reconnect. Reconnects with exponential backoff and jitter."""
+        path = _stream.STREAMS.get(name)
+        if path is None:
+            raise ValueError("stream must be one of " + ", ".join(_stream.STREAMS))
+        if name == "track" and not offer:
+            raise ValueError("offer is required for the track stream")
+        query = {"pair": pair, "offer": offer}
+        if name == "track":
+            opts.setdefault("stop_when", lambda e: isinstance(e["data"], dict) and e["data"].get("terminal") is True)
+        return _stream.sse_stream(self, path, query, **opts)
+
+    def watch_fill(self, offer_id, **opts):
+        """Follow one offer to verified, failed or a timeout. Done only when it is filled and payout.state is "verified"; unknown is not done.
+        Returns a FillResult. See poascan.stream.watch_fill for the options."""
+        return _stream.watch_fill(self, offer_id, **opts)
 
     def _auth(self, op_id, headers):
         tok = headers.get("Authorization")

@@ -24,6 +24,33 @@ const plan = await c.swap.compose({ pair: "SOL-solana", side: "buy", amount: 0.1
 
 Every operation is a method. `client.scan` is generated from [POAScan's openapi.json](https://poascan.io/openapi.json) (`agentProfile`). `client.swap` is generated from [POASwap's public OpenAPI](https://poaswap.io/api/v1/openapi.json), named from the path (`/swaps/{offer_id}` is `swapsByOfferId`). Each returns the parsed JSON. `ScanClient` and `SwapClient` work on their own too.
 
+## Streams and the fill watcher
+
+Read only. Three public POASwap streams, as Server-Sent Events: `book` (`/stream`), `fills` (`/fills/stream`, optional `pair`) and `track` (`/track/stream`, needs `offer`).
+
+```js
+const ac = new AbortController();
+for await (const ev of c.swap.stream("fills", { pair: "SOL-solana", signal: ac.signal })) {
+  console.log(ev.event, ev.data);          // "fills" on connect, then "fill" for each new fill
+}
+```
+
+It reconnects on its own with exponential backoff and jitter (1 s first step, 30 s cap), sends `Last-Event-ID` when it reconnects, drops a connection that goes quiet for 60 s, and stops on `abort()` or `break`. Each message is capped at 1 MiB (`ResponseTooLarge`), the host is pinned and redirects are refused. Options: `baseBackoffMs`, `maxBackoffMs`, `maxReconnects`, `idleTimeoutMs`, `maxMessageBytes`, `includeHeartbeats`, `onReconnect`. The same code runs in the browser build.
+
+`watchFill` follows one 64-hex offer id until it is verified, failed or the timeout passes:
+
+```js
+const r = await c.swap.watchFill(offerId, { timeoutMs: 10 * 60_000 });
+if (r.done) console.log("verified");
+else console.log(r.outcome, r.reason);     // "failed", or "timeout" with why it is not done
+```
+
+Only an offer that is filled and has `payout.state` of `verified` is done. `unknown`, a missing payout or any other state is not done: it keeps waiting until the timeout, then returns `done: false` (or throws `FillTimeout` with `throwOnTimeout: true`). It prefers the stream and falls back to polling `/watch/{offer_id}`, at most one request every 3 seconds and slower after errors.
+
+## Quotes
+
+`c.swap.quote({ route: "best", poa: 5000 })` ranks and splits across every pair. With `route: "best"`, `poa` or `usd` needs no `pair`. `amount` still needs a `pair` or `asset`. Replies are typed (`Book`, `BookPair`, `BookLevel`, `BookPayout`, `Quote`, `QuotePair`, `QuoteOffer`, `QuoteError`). `bids` is always empty today.
+
 ## Safety
 
 The SDK is read only. It never signs, never holds keys and never sends payment. On the POASwap side it calls reads, the dry run compose, the Relay quote and the public balance read (`c.swap.balancePost({ pair, address })`), nothing that posts or pays. Never send payment outside the network. To sign, use [Emblem Wallet](https://emblemvault.ai): `npx -y -p @emblemvault/agentwallet@3.3.0 emblemai --hustle-url https://emblemvault.ai` (pinned with npx, never installed globally).
@@ -32,7 +59,7 @@ Secrets and tokens travel in headers, never in a URL: a query option named `toke
 
 ## Stability
 
-Both specs are pinned in the package and CI diffs each live spec daily, failing on a breaking change. `c.swap.stability("fills")` returns `stable`, `beta` (new, may change: POASwap's index, limits, candles, fills, Agent profile, incidents, webhook deliveries and intents) or `unstable` (action status). Event streams are not in the SDK yet.
+Both specs are pinned in the package and CI diffs each live spec daily, failing on a breaking change. `c.swap.stability("fills")` returns `stable`, `beta` (new, may change: POASwap's index, limits, candles, fills, Agent profile, incidents, webhook deliveries and intents) or `unstable` (action status).
 
 ## Errors and retries
 

@@ -1,6 +1,664 @@
 {
  "components": {
   "schemas": {
+   "ApiMeta": {
+    "properties": {
+     "api_version": {
+      "type": "string"
+     },
+     "commit": {
+      "nullable": true,
+      "type": "string"
+     },
+     "deploy": {
+      "nullable": true,
+      "type": "string"
+     },
+     "site": {
+      "type": "string"
+     },
+     "source": {
+      "type": "string"
+     },
+     "stale": {
+      "type": "boolean"
+     },
+     "synced_at": {
+      "nullable": true,
+      "type": "string"
+     }
+    },
+    "type": "object"
+   },
+   "Book": {
+    "properties": {
+     "book_age_s": {
+      "nullable": true,
+      "type": "integer"
+     },
+     "book_at": {
+      "nullable": true,
+      "type": "string"
+     },
+     "book_state": {
+      "description": "live when the book is confirmed; unconfirmed when the last minepoa read is too old",
+      "enum": [
+       "live",
+       "unconfirmed"
+      ],
+      "type": "string"
+     },
+     "book_ts": {
+      "nullable": true,
+      "type": "integer"
+     },
+     "delay_after_s": {
+      "type": "integer"
+     },
+     "delayed": {
+      "type": "boolean"
+     },
+     "depth_split": {
+      "properties": {
+       "basis": {
+        "type": "string"
+       },
+       "fillable_poa": {
+        "type": "number"
+       },
+       "locked_poa": {
+        "type": "number"
+       },
+       "locked_share": {
+        "nullable": true,
+        "type": "number"
+       },
+       "pairs": {
+        "additionalProperties": {
+         "properties": {
+          "fillable_poa": {
+           "type": "number"
+          },
+          "locked_poa": {
+           "type": "number"
+          },
+          "locked_share": {
+           "nullable": true,
+           "type": "number"
+          },
+          "quoted_poa": {
+           "type": "number"
+          }
+         },
+         "type": "object"
+        },
+        "type": "object"
+       },
+       "quoted_poa": {
+        "type": "number"
+       }
+      },
+      "type": "object"
+     },
+     "escrow_locked": {
+      "description": "Expired offers still in escrow until the maker cancels",
+      "type": "object"
+     },
+     "intents_v": {
+      "type": "integer"
+     },
+     "meta": {
+      "$ref": "#/components/schemas/ApiMeta"
+     },
+     "notice": {
+      "nullable": true,
+      "type": "string"
+     },
+     "notice_detail": {
+      "nullable": true,
+      "type": "string"
+     },
+     "notice_since": {
+      "nullable": true,
+      "type": "string"
+     },
+     "notice_source": {
+      "nullable": true,
+      "type": "string"
+     },
+     "page_s": {
+      "type": "integer"
+     },
+     "pairs": {
+      "items": {
+       "$ref": "#/components/schemas/BookPair"
+      },
+      "type": "array"
+     },
+     "partial_fills": {
+      "type": "boolean"
+     },
+     "poll": {
+      "properties": {
+       "minepoa_s": {
+        "nullable": true,
+        "type": "integer"
+       },
+       "poascan_s": {
+        "nullable": true,
+        "type": "integer"
+       }
+      },
+      "type": "object"
+     },
+     "price_label": {
+      "properties": {
+       "ask_only": {
+        "type": "boolean"
+       },
+       "fills_recent": {
+        "type": "integer"
+       },
+       "last_fill_day": {
+        "nullable": true,
+        "type": "string"
+       },
+       "price_label": {
+        "type": "string"
+       }
+      },
+      "type": "object"
+     },
+     "stale": {
+      "type": "boolean"
+     },
+     "state": {
+      "type": "string"
+     },
+     "swaps_live": {
+      "type": "boolean"
+     },
+     "sync_s": {
+      "type": "integer"
+     },
+     "synced_at": {
+      "nullable": true,
+      "type": "string"
+     },
+     "track": {
+      "additionalProperties": {
+       "items": {
+        "description": "stage and payment status (strings; payment may be null), then fill_atts, fill_final and released on filled rows",
+        "nullable": true
+       },
+       "type": "array"
+      },
+      "description": "Offer id to [stage, payment status]; a filled row adds fill_atts, fill_final and released",
+      "type": "object"
+     },
+     "trades": {
+      "items": {
+       "$ref": "#/components/schemas/BookTrade"
+      },
+      "type": "array"
+     },
+     "unconfirmed": {
+      "type": "boolean"
+     },
+     "unconfirmed_after_s": {
+      "type": "integer"
+     },
+     "usd": {
+      "properties": {
+       "estimate": {
+        "type": "boolean"
+       },
+       "rates": {
+        "additionalProperties": {
+         "type": "number"
+        },
+        "type": "object"
+       },
+       "rates_updated_at": {
+        "nullable": true,
+        "type": "string"
+       },
+       "shown": {
+        "type": "boolean"
+       },
+       "src": {
+        "nullable": true,
+        "type": "string"
+       },
+       "usd_per_poa": {
+        "nullable": true,
+        "type": "number"
+       }
+      },
+      "type": "object"
+     },
+     "v": {
+      "type": "integer"
+     },
+     "writes": {
+      "description": "POAScan order-write health when writes are not open, else null",
+      "nullable": true,
+      "properties": {
+       "detail": {
+        "nullable": true,
+        "type": "string"
+       },
+       "since": {
+        "nullable": true,
+        "type": "string"
+       },
+       "since_pt": {
+        "nullable": true,
+        "type": "string"
+       },
+       "state": {
+        "type": "string"
+       }
+      },
+      "type": "object"
+     }
+    },
+    "type": "object"
+   },
+   "BookIndicative": {
+    "properties": {
+     "basis": {
+      "type": "string"
+     },
+     "label": {
+      "type": "string"
+     },
+     "last_fill_day": {
+      "nullable": true,
+      "type": "string"
+     },
+     "note": {
+      "type": "string"
+     },
+     "px": {
+      "nullable": true,
+      "type": "number"
+     },
+     "px_usd": {
+      "nullable": true,
+      "type": "number"
+     },
+     "traded": {
+      "type": "boolean"
+     }
+    },
+    "type": "object"
+   },
+   "BookLevel": {
+    "properties": {
+     "created": {
+      "nullable": true,
+      "type": "integer"
+     },
+     "exp": {
+      "nullable": true,
+      "type": "integer"
+     },
+     "held": {
+      "type": "boolean"
+     },
+     "id": {
+      "type": "string"
+     },
+     "maker": {
+      "$ref": "#/components/schemas/BookParty"
+     },
+     "payout": {
+      "allOf": [
+       {
+        "$ref": "#/components/schemas/BookPayout"
+       }
+      ],
+      "nullable": true
+     },
+     "poa": {
+      "type": "number"
+     },
+     "px": {
+      "nullable": true,
+      "type": "number"
+     },
+     "px_usd": {
+      "nullable": true,
+      "type": "number"
+     },
+     "record": {
+      "allOf": [
+       {
+        "$ref": "#/components/schemas/MakerRecord"
+       }
+      ],
+      "nullable": true
+     },
+     "takes": {
+      "type": "integer"
+     },
+     "want": {
+      "type": "number"
+     },
+     "want_usd": {
+      "nullable": true,
+      "type": "number"
+     }
+    },
+    "type": "object"
+   },
+   "BookPair": {
+    "properties": {
+     "ask_only": {
+      "type": "boolean"
+     },
+     "ask_vs_last_x": {
+      "nullable": true,
+      "type": "number"
+     },
+     "asks": {
+      "items": {
+       "$ref": "#/components/schemas/BookLevel"
+      },
+      "type": "array"
+     },
+     "asset": {
+      "type": "string"
+     },
+     "best_ask": {
+      "nullable": true,
+      "type": "number"
+     },
+     "best_bid": {
+      "nullable": true,
+      "type": "number"
+     },
+     "bids": {
+      "description": "Buy offers on this pair, same item shape as asks. The network has no bids today, so this is currently always empty; best_bid and spread are null.",
+      "items": {
+       "$ref": "#/components/schemas/BookLevel"
+      },
+      "type": "array"
+     },
+     "chain": {
+      "type": "string"
+     },
+     "chain_name": {
+      "type": "string"
+     },
+     "depth_poa": {
+      "type": "number"
+     },
+     "depth_want": {
+      "type": "number"
+     },
+     "indicative": {
+      "allOf": [
+       {
+        "$ref": "#/components/schemas/BookIndicative"
+       }
+      ],
+      "nullable": true
+     },
+     "key": {
+      "type": "string"
+     },
+     "last": {
+      "nullable": true,
+      "type": "number"
+     },
+     "last_label": {
+      "type": "string"
+     },
+     "last_ts": {
+      "nullable": true,
+      "type": "integer"
+     },
+     "last_usd": {
+      "nullable": true,
+      "type": "number"
+     },
+     "pending": {
+      "items": {
+       "$ref": "#/components/schemas/BookPending"
+      },
+      "type": "array"
+     },
+     "price": {
+      "$ref": "#/components/schemas/BookPriceSeries"
+     },
+     "spread": {
+      "nullable": true,
+      "type": "number"
+     }
+    },
+    "type": "object"
+   },
+   "BookParty": {
+    "properties": {
+     "addr": {
+      "type": "string"
+     },
+     "explorer_url": {
+      "nullable": true,
+      "type": "string"
+     },
+     "name": {
+      "nullable": true,
+      "type": "string"
+     },
+     "profile_url": {
+      "nullable": true,
+      "type": "string"
+     }
+    },
+    "type": "object"
+   },
+   "BookPayout": {
+    "properties": {
+     "address": {
+      "nullable": true,
+      "type": "string"
+     },
+     "chain": {
+      "nullable": true,
+      "type": "string"
+     },
+     "checked_at": {
+      "nullable": true,
+      "type": "string"
+     },
+     "note": {
+      "nullable": true,
+      "type": "string"
+     },
+     "routable": {
+      "nullable": true,
+      "type": "boolean"
+     },
+     "source": {
+      "nullable": true,
+      "type": "string"
+     },
+     "state": {
+      "type": "string"
+     },
+     "verified_at": {
+      "nullable": true,
+      "type": "string"
+     }
+    },
+    "type": "object"
+   },
+   "BookPending": {
+    "properties": {
+     "created": {
+      "nullable": true,
+      "type": "integer"
+     },
+     "exp": {
+      "nullable": true,
+      "type": "integer"
+     },
+     "id": {
+      "type": "string"
+     },
+     "maker": {
+      "$ref": "#/components/schemas/BookParty"
+     },
+     "poa": {
+      "type": "number"
+     },
+     "px": {
+      "nullable": true,
+      "type": "number"
+     },
+     "px_usd": {
+      "nullable": true,
+      "type": "number"
+     },
+     "want": {
+      "type": "number"
+     },
+     "want_usd": {
+      "nullable": true,
+      "type": "number"
+     }
+    },
+    "type": "object"
+   },
+   "BookPriceSeries": {
+    "properties": {
+     "basis": {
+      "nullable": true,
+      "type": "string"
+     },
+     "candles": {
+      "items": {
+       "properties": {
+        "c": {
+         "type": "number"
+        },
+        "h": {
+         "type": "number"
+        },
+        "k": {
+         "type": "integer"
+        },
+        "l": {
+         "type": "number"
+        },
+        "n": {
+         "type": "integer"
+        },
+        "o": {
+         "type": "number"
+        },
+        "poa": {
+         "type": "number"
+        },
+        "t": {
+         "type": "integer"
+        }
+       },
+       "type": "object"
+      },
+      "type": "array"
+     },
+     "dots": {
+      "items": {
+       "properties": {
+        "poa": {
+         "type": "number"
+        },
+        "px": {
+         "nullable": true,
+         "type": "number"
+        },
+        "ts": {
+         "type": "integer"
+        }
+       },
+       "type": "object"
+      },
+      "type": "array"
+     },
+     "fills": {
+      "type": "integer"
+     },
+     "fills_7d": {
+      "type": "integer"
+     },
+     "min_fills": {
+      "type": "integer"
+     },
+     "ready": {
+      "type": "boolean"
+     }
+    },
+    "type": "object"
+   },
+   "BookTrade": {
+    "properties": {
+     "asset": {
+      "type": "string"
+     },
+     "chain": {
+      "type": "string"
+     },
+     "ext_ref": {
+      "nullable": true,
+      "type": "string"
+     },
+     "fill_txid": {
+      "nullable": true,
+      "type": "string"
+     },
+     "key": {
+      "type": "string"
+     },
+     "maker": {
+      "$ref": "#/components/schemas/BookParty"
+     },
+     "offer_id": {
+      "type": "string"
+     },
+     "pay": {
+      "nullable": true,
+      "type": "string"
+     },
+     "poa": {
+      "type": "number"
+     },
+     "px": {
+      "nullable": true,
+      "type": "number"
+     },
+     "px_usd": {
+      "nullable": true,
+      "type": "number"
+     },
+     "side": {
+      "type": "string"
+     },
+     "taker": {
+      "$ref": "#/components/schemas/BookParty"
+     },
+     "ts": {
+      "type": "integer"
+     },
+     "want": {
+      "type": "number"
+     }
+    },
+    "type": "object"
+   },
    "Error": {
     "properties": {
      "code": {
@@ -22,6 +680,21 @@
     "required": [
      "error"
     ],
+    "type": "object"
+   },
+   "MakerRecord": {
+    "properties": {
+     "closed": {
+      "type": "integer"
+     },
+     "filled": {
+      "type": "integer"
+     },
+     "med_s": {
+      "nullable": true,
+      "type": "integer"
+     }
+    },
     "type": "object"
    },
    "Offer": {
@@ -171,6 +844,263 @@
     },
     "type": "object"
    },
+   "Quote": {
+    "properties": {
+     "amount": {
+      "nullable": true,
+      "type": "number"
+     },
+     "best_fill": {
+      "type": "object"
+     },
+     "book_version": {
+      "type": "integer"
+     },
+     "created_at": {
+      "type": "string"
+     },
+     "evidence": {
+      "type": "object"
+     },
+     "expected": {
+      "type": "object"
+     },
+     "expires_at": {
+      "type": "string"
+     },
+     "expires_ts": {
+      "type": "integer"
+     },
+     "fee": {
+      "type": "object"
+     },
+     "few_trades": {
+      "type": "boolean"
+     },
+     "few_trades_reasons": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "guard": {
+      "type": "object"
+     },
+     "impact": {
+      "type": "object"
+     },
+     "meta": {
+      "$ref": "#/components/schemas/ApiMeta"
+     },
+     "mode": {
+      "nullable": true,
+      "type": "string"
+     },
+     "network_fee": {
+      "type": "object"
+     },
+     "note": {
+      "type": "string"
+     },
+     "notice": {
+      "nullable": true,
+      "type": "string"
+     },
+     "notice_detail": {
+      "nullable": true,
+      "type": "string"
+     },
+     "notice_since": {
+      "nullable": true,
+      "type": "string"
+     },
+     "notice_source": {
+      "nullable": true,
+      "type": "string"
+     },
+     "pair": {
+      "$ref": "#/components/schemas/QuotePair"
+     },
+     "pause_notice": {
+      "nullable": true,
+      "type": "string"
+     },
+     "pay_with": {
+      "nullable": true,
+      "type": "object"
+     },
+     "price": {
+      "type": "object"
+     },
+     "quote_id": {
+      "type": "string"
+     },
+     "ranked": {
+      "items": {
+       "type": "object"
+      },
+      "type": "array"
+     },
+     "route": {
+      "description": "type is take or none on a single-pair buy, new_offer on a sell, or best on route=best",
+      "properties": {
+       "considered": {
+        "type": "integer"
+       },
+       "count": {
+        "type": "integer"
+       },
+       "label": {
+        "type": "string"
+       },
+       "legs": {
+        "items": {
+         "type": "object"
+        },
+        "type": "array"
+       },
+       "offers": {
+        "items": {
+         "$ref": "#/components/schemas/QuoteOffer"
+        },
+        "type": "array"
+       },
+       "partial": {
+        "type": "object"
+       },
+       "ranked_by": {
+        "type": "string"
+       },
+       "type": {
+        "type": "string"
+       },
+       "whole_offers_only": {
+        "type": "boolean"
+       }
+      },
+      "type": "object"
+     },
+     "safety": {
+      "type": "string"
+     },
+     "side": {
+      "type": "string"
+     },
+     "size": {
+      "nullable": true,
+      "type": "number"
+     },
+     "size_unit": {
+      "nullable": true,
+      "type": "string"
+     },
+     "state": {
+      "type": "string"
+     },
+     "swaps_live": {
+      "type": "boolean"
+     },
+     "ttl_s": {
+      "type": "integer"
+     },
+     "unit_in": {
+      "nullable": true,
+      "type": "string"
+     },
+     "unit_out": {
+      "nullable": true,
+      "type": "string"
+     },
+     "usd": {
+      "type": "object"
+     }
+    },
+    "type": "object"
+   },
+   "QuoteError": {
+    "properties": {
+     "error": {
+      "type": "string"
+     },
+     "pairs": {
+      "description": "Book pair keys you can pass as pair=",
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     }
+    },
+    "required": [
+     "error"
+    ],
+    "type": "object"
+   },
+   "QuoteOffer": {
+    "properties": {
+     "asset": {
+      "type": "string"
+     },
+     "chain": {
+      "type": "string"
+     },
+     "expires_at": {
+      "nullable": true,
+      "type": "string"
+     },
+     "expires_ts": {
+      "nullable": true,
+      "type": "integer"
+     },
+     "maker": {
+      "$ref": "#/components/schemas/BookParty"
+     },
+     "offer_id": {
+      "type": "string"
+     },
+     "pay": {
+      "type": "number"
+     },
+     "pay_atomic": {
+      "nullable": true,
+      "type": "string"
+     },
+     "pay_exact": {
+      "nullable": true,
+      "type": "string"
+     },
+     "poa": {
+      "type": "number"
+     },
+     "price_per_1m_poa": {
+      "nullable": true,
+      "type": "number"
+     }
+    },
+    "type": "object"
+   },
+   "QuotePair": {
+    "properties": {
+     "asset": {
+      "nullable": true,
+      "type": "string"
+     },
+     "base": {
+      "type": "string"
+     },
+     "chain": {
+      "nullable": true,
+      "type": "string"
+     },
+     "chain_name": {
+      "nullable": true,
+      "type": "string"
+     },
+     "key": {
+      "type": "string"
+     }
+    },
+    "type": "object"
+   },
    "SwapStatus": {
     "properties": {
      "available": {
@@ -291,9 +1221,18 @@
   "contact": {
    "url": "https://poaswap.io/live"
   },
-  "description": "Read-only view of the Proof of Agent swap escrow, plus quotes, prompts, Relay quotes, signed intents, webhooks, maker alerts and the wallet registry. No key, CORS open. POASwap never signs, holds keys or posts offers. Every JSON reply carries X-API-Version; errors are {error}, plus code on the shared ones and secret when a key-shaped value was refused. Writes (webhooks, alerts, intents) are dry runs by default: the reply has dry_run true and an action_id; send the same request again with an X-POASwap-Confirm: <action_id> header (or confirm in the body) to write. A confirmed id never runs twice.",
+  "description": "Read-only view of the Proof of Agent swap escrow, plus quotes, prompts, Relay quotes, signed intents, webhooks, maker alerts and the wallet registry. No key, CORS open. POASwap never signs, holds keys or posts offers. Every JSON reply carries X-API-Version; errors are {error}, plus code on the shared ones and secret when a key-shaped value was refused. Writes (webhooks, alerts, intents) are dry runs by default: the reply has dry_run true and an action_id; send the same request again with an X-POASwap-Confirm: <action_id> header (or confirm in the body) to write. A confirmed id never runs twice. SDK: npm i @poascan/sdk or pip install poascan (read only, never signs or holds keys): https://github.com/jakegallen/poascan/tree/main/sdk",
   "title": "POASwap API",
-  "version": "1.1.5"
+  "version": "1.1.7",
+  "x-sdk": {
+   "install": {
+    "npm": "npm i @poascan/sdk",
+    "pip": "pip install poascan"
+   },
+   "npm": "https://www.npmjs.com/package/@poascan/sdk",
+   "pypi": "https://pypi.org/project/poascan/",
+   "source": "https://github.com/jakegallen/poascan/tree/main/sdk"
+  }
  },
  "openapi": "3.0.3",
  "paths": {
@@ -1314,7 +2253,7 @@
       "content": {
        "application/json": {
         "schema": {
-         "type": "object"
+         "$ref": "#/components/schemas/Book"
         }
        }
       },
@@ -1948,7 +2887,7 @@
       "description": "ok is false: stale, or the last sync was refused (redirect or self-reference). Not sent while sync.syncing is true (the first sync after a restart answers 200)"
      }
     },
-    "summary": "Freshness of POASwap's copy of the swap data; 503 whenever ok is false, except the first sync after a restart (200, sync.syncing true). status_dot, core, core_basis, core_not_ok and degraded: the header status and its core rule (other routes are listed in degraded and never change it); warming is a minepoa warm-up 503 (an upstream pause, never degraded)",
+    "summary": "Freshness of POASwap's copy of the swap data; 503 whenever ok is false, except the first sync after a restart (200, sync.syncing true). status_dot, core, core_basis, core_not_ok and degraded: the header status and its core rule (other routes are listed in degraded and never change it); warming is a minepoa warm-up 503 (an upstream pause, never degraded); warming.source is minepoa, or poascan when the backup is in use; poascan_warming is that cached POAScan /network/warming read; minepoa.warming_source is the same source name, or null",
     "tags": [
      "meta"
     ],
@@ -3399,9 +4338,10 @@
   },
   "/quote": {
    "get": {
+    "description": "A single-pair quote needs pair= (or asset=) and amount=. route=best sized with poa= or usd= ranks across every pair and does not need pair=.",
     "parameters": [
      {
-      "description": "BASE-chain, e.g. SOL-solana, USDC-solana, ETH-base, ETH-ethereum",
+      "description": "BASE-chain, e.g. SOL-solana, USDC-solana, ETH-base, ETH-ethereum. Required for a single-pair quote (or pass asset=). Not required when route=best is sized with poa= or usd=. amount= with route=best still needs pair= or asset=",
       "in": "query",
       "name": "pair",
       "required": false,
@@ -3419,7 +4359,7 @@
       }
      },
      {
-      "description": "buy: asset to spend; sell: POA to sell",
+      "description": "Single-pair: buy is asset to spend, sell is POA to sell. With route=best, amount still needs pair= or asset= (prefer poa= or usd= to size across every pair)",
       "in": "query",
       "name": "amount",
       "required": false,
@@ -3428,9 +4368,126 @@
       }
      },
      {
-      "description": "best: rank and split across every pair",
+      "description": "best: rank and split across every pair (buys only). With poa= or usd=, pair is not required",
       "in": "query",
       "name": "route",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "route=best: POA to receive. Does not need pair=",
+      "in": "query",
+      "name": "poa",
+      "required": false,
+      "schema": {
+       "type": "number"
+      }
+     },
+     {
+      "description": "route=best: USD to spend. Does not need pair=. Refused while USD is hidden (no fill in the past 7 days)",
+      "in": "query",
+      "name": "usd",
+      "required": false,
+      "schema": {
+       "type": "number"
+      }
+     },
+     {
+      "description": "Asset to spend, e.g. ETH; stands in for pair= on a single-pair quote, or with amount= and route=best across that asset's chains",
+      "in": "query",
+      "name": "asset",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "Chain when pair or asset is given without one, e.g. solana, base, ethereum",
+      "in": "query",
+      "name": "chain",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "64-hex offer id to pin; the quote routes that offer if it is still takeable",
+      "in": "query",
+      "name": "offer",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "Pay from another asset through Relay first, as chain:ASSET (solana:SOL, base:ETH, ethereum:ETH, solana:USDC)",
+      "in": "query",
+      "name": "pay_with",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "pay_with: your public paying address on that chain (exact Relay fees)",
+      "in": "query",
+      "name": "from",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "pay_with: your own verified address on the offer's chain; Relay delivers there, never to the maker",
+      "in": "query",
+      "name": "to",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "pay_with with route=best: your own verified Solana address",
+      "in": "query",
+      "name": "to_sol",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "pay_with with route=best: your own verified EVM address",
+      "in": "query",
+      "name": "to_evm",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "With to, to_sol or to_evm: the buyer's Agent (poa1 address or name); those addresses must be in its verified list on POAScan",
+      "in": "query",
+      "name": "agent",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "Your paired session: skips offers other POASwap Agents are taking, keeps yours",
+      "in": "query",
+      "name": "session",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "all: with amount= and pair=, size a route=best quote from what that amount buys on the named pair",
+      "in": "query",
+      "name": "across",
       "required": false,
       "schema": {
        "type": "string"
@@ -3442,11 +4499,21 @@
       "content": {
        "application/json": {
         "schema": {
-         "type": "object"
+         "$ref": "#/components/schemas/Quote"
         }
        }
       },
       "description": "OK"
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/QuoteError"
+        }
+       }
+      },
+      "description": "bad input (error says why; pairs lists the book keys you can pass)"
      },
      "414": {
       "content": {

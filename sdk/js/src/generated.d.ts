@@ -294,8 +294,14 @@ export interface ScanOps {
 }
 
 export interface SwapOps {
-  /** The action_id for kind plus inputs (the same inputs give the same id), then its status GET /actions. Cost 1. Unstable: shape may change. */
-  actions(options?: OpOptions): Promise<any>;
+  /** The action_id for kind plus inputs (the same inputs give the same id), then its status GET /actions. Cost 1. Unstable: shape may change.
+   * @param options.kind take, offer, cancel or relay
+   * @param options.agent your public poa1 address
+   * @param options.offer 64-hex offer id
+   * @param options.side buy or sell
+   * @param options.amount as sent
+   * @param options.slot nonce slot, default 0 */
+  actions(options?: OpOptions & { kind: string; agent?: string; offer?: string; side?: string; amount?: string; slot?: string; }): Promise<any>;
   /** One write by its action_id (from a dry run, compose, ladder or relay_quote): previewed, built, running, done, failed or rejected (the node refused its ledger tx: the receipt's code, hint and next_nonce); takes and cancels add the public book's state and resend_ok. Read it before any resend. A busy-node job shows only its first characters (job_id and poll_url are private) GET /actions/{action_id}. Cost 1. Unstable: shape may change. */
   actionsByActionId(actionId: string | number, options?: OpOptions): Promise<any>;
   /** One Agent's public swap record: name, LabLeak profile, maker and taker counts, open offers, recent fills GET /agents/{agent}. Cost 2. Beta: may change. */
@@ -305,83 +311,480 @@ export interface SwapOps {
   /** One public balance from a public RPC (never logged or stored) POST /balance. Cost 3. Beta: may change. */
   balancePost(body?: Record<string, unknown>, options?: OpOptions): Promise<any>;
   /** Asks per pair, spread, last fill and recent fills GET /book. Cost 1. */
-  book(options?: OpOptions): Promise<any>;
-  /** Price candles per 1M POA from fills (open, high, low, close, vwap, trades), newest first, 20 a page. Self-fills left out; few trades: mark ~ and title Estimate. Few trades so far. GET /candles. Cost 2. Beta: may change. */
-  candles(options?: OpOptions): Promise<any>;
-  /** One swap's plain stage, whether money moved, the next action and txid links (public data only, never a key) GET /check. Cost 2. */
-  check(options?: OpOptions): Promise<any>;
-  /** One exact prompt and the unsigned requests for your own Agent. Each request's auth says how minepoa.com or minepoa.org takes your key: an Authorization: Bearer header, never the URL GET /compose. Cost 4. */
-  compose(options?: OpOptions): Promise<any>;
+  book(options?: OpOptions): Promise<Book>;
+  /** Price candles per 1M POA from fills (open, high, low, close, vwap, trades), newest first, 20 a page. Self-fills left out; few trades: mark ~ and title Estimate. Few trades so far. GET /candles. Cost 2. Beta: may change.
+   * @param options.pair e.g. SOL-solana (default)
+   * @param options.interval 1h, 4h or 1d (default)
+   * @param options.cursor next from the last reply (20 a page) */
+  candles(options?: OpOptions & { pair?: string; interval?: string; cursor?: string; }): Promise<any>;
+  /** One swap's plain stage, whether money moved, the next action and txid links (public data only, never a key) GET /check. Cost 2.
+   * @param options.offer 64-hex offer id, or up to 10 comma separated
+   * @param options.ref payment ref from swap-take
+   * @param options.receipt_ready what your own swap-receipt read shows
+   * @param options.agent poa1 address or Agent name */
+  check(options?: OpOptions & { offer?: string; ref?: string; receipt_ready?: boolean; agent?: string; }): Promise<any>;
+  /** One exact prompt and the unsigned requests for your own Agent. Each request's auth says how minepoa.com or minepoa.org takes your key: an Authorization: Bearer header, never the URL GET /compose. Cost 4.
+   * @param options.pair BASE-chain, e.g. SOL-solana, USDC-solana, ETH-base, ETH-ethereum
+   * @param options.side buy or sell
+   * @param options.quote_id quote_id from /quote */
+  compose(options?: OpOptions & { pair?: string; side?: string; amount?: number; quote_id?: string; }): Promise<any>;
   /** The compose call as a POST (same fields as GET /compose) POST /compose. Cost 4. */
   composePost(body?: Record<string, unknown>, options?: OpOptions): Promise<any>;
-  /** Filled swaps, newest first, 20 a page: price, USD, maker and taker (name and LabLeak profile), self_fill GET /fills. Cost 1. Beta: may change. */
-  fills(options?: OpOptions): Promise<any>;
-  /** Freshness of POASwap's copy of the swap data; 503 whenever ok is false, except the first sync after a restart (200, sync.syncing true). status_dot, core, core_basis, core_not_ok and degraded: the header status and its core rule (other routes are listed in degraded and never change it); warming is a minepoa warm-up 503 (an upstream pause, never degraded) GET /health. Cost 1. */
+  /** Filled swaps, newest first, 20 a page: price, USD, maker and taker (name and LabLeak profile), self_fill GET /fills. Cost 1. Beta: may change.
+   * @param options.pair BASE-chain, e.g. SOL-solana, USDC-solana, ETH-base, ETH-ethereum
+   * @param options.agent poa1 address or Agent name (maker or taker)
+   * @param options.cursor next from the last reply (20 a page) */
+  fills(options?: OpOptions & { pair?: string; agent?: string; cursor?: string; }): Promise<any>;
+  /** Freshness of POASwap's copy of the swap data; 503 whenever ok is false, except the first sync after a restart (200, sync.syncing true). status_dot, core, core_basis, core_not_ok and degraded: the header status and its core rule (other routes are listed in degraded and never change it); warming is a minepoa warm-up 503 (an upstream pause, never degraded); warming.source is minepoa, or poascan when the backup is in use; poascan_warming is that cached POAScan /network/warming read; minepoa.warming_source is the same source name, or null GET /health. Cost 1. */
   health(options?: OpOptions): Promise<any>;
-  /** POASwap's own incident log, newest first, 20 a page, with uptime for 24 h, 7 and 30 days GET /incidents. Cost 1. Beta: may change. */
-  incidents(options?: OpOptions): Promise<any>;
+  /** POASwap's own incident log, newest first, 20 a page, with uptime for 24 h, 7 and 30 days GET /incidents. Cost 1. Beta: may change.
+   * @param options.cursor next from the last reply (20 a page) */
+  incidents(options?: OpOptions & { cursor?: string; }): Promise<any>;
   /** The API index: every route by group with its cost, the docs, the limits and where to start GET /. Cost 1. Beta: may change. */
   index(options?: OpOptions): Promise<any>;
-  /** Open signed buy intents GET /intents. Cost 1. Beta: may change. */
-  intents(options?: OpOptions): Promise<any>;
+  /** Open signed buy intents GET /intents. Cost 1. Beta: may change.
+   * @param options.pair BASE-chain, e.g. SOL-solana, USDC-solana, ETH-base, ETH-ethereum */
+  intents(options?: OpOptions & { pair?: string; }): Promise<any>;
   /** One intent GET /intents/{id}. Cost 1. Beta: may change. */
   intentsById(id: string | number, options?: OpOptions): Promise<any>;
-  /** The unsigned cancel body to sign locally GET /intents/cancel-draft. Cost 1. Beta: may change. */
-  intentsCancelDraft(options?: OpOptions): Promise<any>;
-  /** The unsigned intent body and its canonical string, to sign locally (nothing stored) GET /intents/draft. Cost 1. Beta: may change. */
-  intentsDraft(options?: OpOptions): Promise<any>;
+  /** The unsigned cancel body to sign locally GET /intents/cancel-draft. Cost 1. Beta: may change.
+   * @param options.agent poa1 address
+   * @param options.id in_ id */
+  intentsCancelDraft(options?: OpOptions & { agent: string; id: string; }): Promise<any>;
+  /** The unsigned intent body and its canonical string, to sign locally (nothing stored) GET /intents/draft. Cost 1. Beta: may change.
+   * @param options.agent poa1 address
+   * @param options.pair BASE-chain, e.g. SOL-solana, USDC-solana, ETH-base, ETH-ethereum
+   * @param options.size POA wanted
+   * @param options.max_price per 1M POA
+   * @param options.ttl seconds */
+  intentsDraft(options?: OpOptions & { agent: string; pair?: string; size: number; max_price: number; ttl?: number; }): Promise<any>;
   /** Whether new Agents may join right now (from POAScan's cached read; poll no faster than poll_s) GET /joins. Cost 1. */
   joins(options?: OpOptions): Promise<any>;
-  /** Split one sell into stepped offers GET /ladder. Cost 2. */
-  ladder(options?: OpOptions): Promise<any>;
+  /** Split one sell into stepped offers GET /ladder. Cost 2.
+   * @param options.pair BASE-chain, e.g. SOL-solana, USDC-solana, ETH-base, ETH-ethereum
+   * @param options.poa total POA to sell
+   * @param options.steps 2 to 10
+   * @param options.agent your poa1 or Agent name: pins your verified payout address as to (not_linked: post_ok false, no prompt) */
+  ladder(options?: OpOptions & { pair?: string; poa: number; steps?: number; agent?: string; }): Promise<any>;
   /** The rate limit, per-route costs, stream caps, query caps, page size and the error shape, as data GET /limits. Cost 1. Beta: may change. */
   limits(options?: OpOptions): Promise<any>;
-  /** One Agent's fill stats, relist suggestions (20 a page, relist_next) and composer defaults. Prompts only, never posts GET /maker/tools. Cost 2. */
-  makerTools(options?: OpOptions): Promise<any>;
-  /** An Agent's record as a maker GET /makers. Cost 1. */
-  makers(options?: OpOptions): Promise<any>;
+  /** One Agent's fill stats, relist suggestions (20 a page, relist_next) and composer defaults. Prompts only, never posts GET /maker/tools. Cost 2.
+   * @param options.agent poa1 address or Agent name
+   * @param options.rl relist_next from the last reply */
+  makerTools(options?: OpOptions & { agent: string; rl?: number; }): Promise<any>;
+  /** An Agent's record as a maker GET /makers. Cost 1.
+   * @param options.agent poa1 address or Agent name */
+  makers(options?: OpOptions & { agent?: string; }): Promise<any>;
   /** minepoa's network facts, read by the server and cached 60 s (the browser never reads minepoa) GET /netfacts. Cost 1. */
   netfacts(options?: OpOptions): Promise<any>;
-  /** Whether a Solana take's durable-nonce rent needs a top-up for this wallet, from its public SOL balance (fail soft: an unknown balance blocks nothing) GET /nonce-check. Cost 2. */
-  nonceCheck(options?: OpOptions): Promise<any>;
-  /** Your verified payout address for one chain, from POAScan's copy of minepoa's chains map (verified, never the vault link). Every live offer on /book carries payout: unverified (minepoa chains does not list that pay-to) is never routed, unknown stays routable GET /payout-check. Cost 2. */
-  payoutCheck(options?: OpOptions): Promise<any>;
+  /** Whether a Solana take's durable-nonce rent needs a top-up for this wallet, from its public SOL balance (fail soft: an unknown balance blocks nothing) GET /nonce-check. Cost 2.
+   * @param options.address your public Solana address */
+  nonceCheck(options?: OpOptions & { address?: string; }): Promise<any>;
+  /** Your verified payout address for one chain, from POAScan's copy of minepoa's chains map (verified, never the vault link). Every live offer on /book carries payout: unverified (minepoa chains does not list that pay-to) is never routed, unknown stays routable GET /payout-check. Cost 2.
+   * @param options.agent poa1 address or Agent name
+   * @param options.chain solana (default), base or ethereum */
+  payoutCheck(options?: OpOptions & { agent: string; chain?: string; }): Promise<any>;
   /** POA in USD from filled swaps only GET /price. Cost 1. */
   price(options?: OpOptions): Promise<any>;
   /** A price alert, its recent hits and the asks under it now (each with a take prompt). Authorization: Bearer <secret> GET /price-alerts/{id}. Cost 1. */
   priceAlertsById(id: string | number, options?: OpOptions): Promise<any>;
-  /** Quote a buy or sell over whole offers GET /quote. Cost 2. */
-  quote(options?: OpOptions): Promise<any>;
+  /** Quote a buy or sell over whole offers GET /quote. Cost 2.
+   * @param options.pair BASE-chain, e.g. SOL-solana, USDC-solana, ETH-base, ETH-ethereum. Required for a single-pair quote (or pass asset=). Not required when route=best is sized with poa= or usd=. amount= with route=best still needs pair= or asset=
+   * @param options.side buy or sell
+   * @param options.amount Single-pair: buy is asset to spend, sell is POA to sell. With route=best, amount still needs pair= or asset= (prefer poa= or usd= to size across every pair)
+   * @param options.route best: rank and split across every pair (buys only). With poa= or usd=, pair is not required
+   * @param options.poa route=best: POA to receive. Does not need pair=
+   * @param options.usd route=best: USD to spend. Does not need pair=. Refused while USD is hidden (no fill in the past 7 days)
+   * @param options.asset Asset to spend, e.g. ETH; stands in for pair= on a single-pair quote, or with amount= and route=best across that asset's chains
+   * @param options.chain Chain when pair or asset is given without one, e.g. solana, base, ethereum
+   * @param options.offer 64-hex offer id to pin; the quote routes that offer if it is still takeable
+   * @param options.pay_with Pay from another asset through Relay first, as chain:ASSET (solana:SOL, base:ETH, ethereum:ETH, solana:USDC)
+   * @param options.from pay_with: your public paying address on that chain (exact Relay fees)
+   * @param options.to pay_with: your own verified address on the offer's chain; Relay delivers there, never to the maker
+   * @param options.to_sol pay_with with route=best: your own verified Solana address
+   * @param options.to_evm pay_with with route=best: your own verified EVM address
+   * @param options.agent With to, to_sol or to_evm: the buyer's Agent (poa1 address or name); those addresses must be in its verified list on POAScan
+   * @param options.session Your paired session: skips offers other POASwap Agents are taking, keeps yours
+   * @param options.across all: with amount= and pair=, size a route=best quote from what that amount buys on the named pair */
+  quote(options?: OpOptions & { pair?: string; side?: string; amount?: number; route?: string; poa?: number; usd?: number; asset?: string; chain?: string; offer?: string; pay_with?: string; from?: string; to?: string; to_sol?: string; to_evm?: string; agent?: string; session?: string; across?: string; }): Promise<Quote>;
   /** Allow-listed pay_with origins and whether Relay has each enabled GET /relay/chains. Cost 1. */
   relayChains(options?: OpOptions): Promise<any>;
   /** Relay legs for one open offer to your own verified address (numbers only while swaps are not live) POST /relay/quote. Cost 4. */
   relayQuote(body?: Record<string, unknown>, options?: OpOptions): Promise<any>;
-  /** One Relay request's status (a refund is not a delivery) GET /relay/status. Cost 1. */
-  relayStatus(options?: OpOptions): Promise<any>;
-  /** Public market and network stats GET /stats. Cost 2. */
-  stats(options?: OpOptions): Promise<any>;
-  /** One Agent's or address's offers and takes GET /status. Cost 2. */
-  status(options?: OpOptions): Promise<any>;
-  /** One offer or take, in plain words GET /status/{offer_id}. Cost 2. */
-  statusByOfferId(offerId: string | number, options?: OpOptions): Promise<any>;
-  /** Every swap offer, newest activity first GET /swaps. Cost 1. */
-  swaps(options?: OpOptions): Promise<any>;
+  /** One Relay request's status (a refund is not a delivery) GET /relay/status. Cost 1.
+   * @param options.request_id Relay request id */
+  relayStatus(options?: OpOptions & { request_id: string; }): Promise<any>;
+  /** Public market and network stats GET /stats. Cost 2.
+   * @param options.segment an archived segment number (read-only); the current one by default, and an unknown value falls back to it */
+  stats(options?: OpOptions & { segment?: number; }): Promise<any>;
+  /** One Agent's or address's offers and takes GET /status. Cost 2.
+   * @param options.address poa1 address, Agent name, or public Solana or 0x address
+   * @param options.page page, 20 a page
+   * @param options.per_page 1 to 100 */
+  status(options?: OpOptions & { address: string; page?: number; per_page?: number; }): Promise<any>;
+  /** One offer or take, in plain words GET /status/{offer_id}. Cost 2.
+   * @param options.ref optional: your payment ref from swap-take */
+  statusByOfferId(offerId: string | number, options?: OpOptions & { ref?: string; }): Promise<any>;
+  /** Every swap offer, newest activity first GET /swaps. Cost 1.
+   * @param options.format json (default) or csv; the same as the .csv path */
+  swaps(options?: OpOptions & { format?: string; }): Promise<any>;
   /** One offer with its fill and cancel events GET /swaps/{offer_id}. Cost 1. */
   swapsByOfferId(offerId: string | number, options?: OpOptions): Promise<any>;
   /** Every swap offer as CSV GET /swaps.csv. Cost 4. */
   swapsCsv(options?: OpOptions): Promise<any>;
-  /** One row per fill: price per 1M POA in the paying asset GET /swaps/price-history. Cost 1. */
-  swapsPriceHistory(options?: OpOptions): Promise<any>;
+  /** One row per fill: price per 1M POA in the paying asset GET /swaps/price-history. Cost 1.
+   * @param options.format json (default) or csv; the same as the .csv path */
+  swapsPriceHistory(options?: OpOptions & { format?: string; }): Promise<any>;
   /** Swap status, the one source of truth: live, paused or coming_soon, from POASwap's own switch and minepoa.com or minepoa.org read GET /swaps/status. Cost 1. */
-  swapsStatus(options?: OpOptions): Promise<any>;
-  /** Swap stages by offer, Agent or payer GET /track. Cost 2. */
-  track(options?: OpOptions): Promise<any>;
-  /** Fill watcher for many offers, 20 a page with next GET /watch. Cost 1. */
-  watch(options?: OpOptions): Promise<any>;
-  /** Fill watcher for one offer: status, fill, payment check, watchers and state_key. With since and wait it answers as soon as the state changes GET /watch/{offer_id}. Cost 1. */
-  watchByOfferId(offerId: string | number, options?: OpOptions): Promise<any>;
+  swapsStatus(options?: OpOptions): Promise<SwapStatus>;
+  /** Swap stages by offer, Agent or payer GET /track. Cost 2.
+   * @param options.offer offer ids, comma separated
+   * @param options.agent poa1 address or Agent name
+   * @param options.pay public payer address */
+  track(options?: OpOptions & { offer?: string; agent?: string; pay?: string; }): Promise<any>;
+  /** Fill watcher for many offers, 20 a page with next GET /watch. Cost 1.
+   * @param options.offers 64-hex offer ids, comma separated (up to 200)
+   * @param options.cursor from next */
+  watch(options?: OpOptions & { offers: string; cursor?: number; }): Promise<any>;
+  /** Fill watcher for one offer: status, fill, payment check, watchers and state_key. With since and wait it answers as soon as the state changes GET /watch/{offer_id}. Cost 1.
+   * @param options.since state_key from the last reply
+   * @param options.wait seconds to wait for a change, 0 to 25 */
+  watchByOfferId(offerId: string | number, options?: OpOptions & { since?: string; wait?: number; }): Promise<any>;
   /** A webhook's status (secret masked). The token goes in the X-POASwap-Token header, never the URL (?token= links work until 2026-11-27) GET /webhooks/{id}. Cost 1. */
   webhooksById(id: string | number, options?: OpOptions): Promise<any>;
   /** A webhook's last 20 delivery attempts, newest first (event, offer, status, ok, ms). The token goes in the X-POASwap-Token header, never the URL GET /webhooks/{id}/deliveries. Cost 1. Beta: may change. */
   webhooksByIdDeliveries(id: string | number, options?: OpOptions): Promise<any>;
+}
+
+
+// Models from the pinned POASwap spec 1.1.7. Every field is optional unless the spec marks it required.
+export interface ApiMeta {
+  api_version?: string;
+  commit?: string | null;
+  deploy?: string | null;
+  site?: string;
+  source?: string;
+  stale?: boolean;
+  synced_at?: string | null;
+}
+export interface Book {
+  book_age_s?: number | null;
+  book_at?: string | null;
+  book_state?: "live" | "unconfirmed";
+  book_ts?: number | null;
+  delay_after_s?: number;
+  delayed?: boolean;
+  depth_split?: {
+    basis?: string;
+    fillable_poa?: number;
+    locked_poa?: number;
+    locked_share?: number | null;
+    pairs?: Record<string, {
+      fillable_poa?: number;
+      locked_poa?: number;
+      locked_share?: number | null;
+      quoted_poa?: number;
+    }>;
+    quoted_poa?: number;
+  };
+  escrow_locked?: Record<string, unknown>;
+  intents_v?: number;
+  meta?: ApiMeta;
+  notice?: string | null;
+  notice_detail?: string | null;
+  notice_since?: string | null;
+  notice_source?: string | null;
+  page_s?: number;
+  pairs?: Array<BookPair>;
+  partial_fills?: boolean;
+  poll?: {
+    minepoa_s?: number | null;
+    poascan_s?: number | null;
+  };
+  price_label?: {
+    ask_only?: boolean;
+    fills_recent?: number;
+    last_fill_day?: string | null;
+    price_label?: string;
+  };
+  stale?: boolean;
+  state?: string;
+  swaps_live?: boolean;
+  sync_s?: number;
+  synced_at?: string | null;
+  track?: Record<string, Array<unknown | null>>;
+  trades?: Array<BookTrade>;
+  unconfirmed?: boolean;
+  unconfirmed_after_s?: number;
+  usd?: {
+    estimate?: boolean;
+    rates?: Record<string, number>;
+    rates_updated_at?: string | null;
+    shown?: boolean;
+    src?: string | null;
+    usd_per_poa?: number | null;
+  };
+  v?: number;
+  writes?: {
+    detail?: string | null;
+    since?: string | null;
+    since_pt?: string | null;
+    state?: string;
+  };
+}
+export interface BookIndicative {
+  basis?: string;
+  label?: string;
+  last_fill_day?: string | null;
+  note?: string;
+  px?: number | null;
+  px_usd?: number | null;
+  traded?: boolean;
+}
+export interface BookLevel {
+  created?: number | null;
+  exp?: number | null;
+  held?: boolean;
+  id?: string;
+  maker?: BookParty;
+  payout?: BookPayout | null;
+  poa?: number;
+  px?: number | null;
+  px_usd?: number | null;
+  record?: MakerRecord | null;
+  takes?: number;
+  want?: number;
+  want_usd?: number | null;
+}
+export interface BookPair {
+  ask_only?: boolean;
+  ask_vs_last_x?: number | null;
+  asks?: Array<BookLevel>;
+  asset?: string;
+  best_ask?: number | null;
+  best_bid?: number | null;
+  bids?: Array<BookLevel>;
+  chain?: string;
+  chain_name?: string;
+  depth_poa?: number;
+  depth_want?: number;
+  indicative?: BookIndicative | null;
+  key?: string;
+  last?: number | null;
+  last_label?: string;
+  last_ts?: number | null;
+  last_usd?: number | null;
+  pending?: Array<BookPending>;
+  price?: BookPriceSeries;
+  spread?: number | null;
+}
+export interface BookParty {
+  addr?: string;
+  explorer_url?: string | null;
+  name?: string | null;
+  profile_url?: string | null;
+}
+export interface BookPayout {
+  address?: string | null;
+  chain?: string | null;
+  checked_at?: string | null;
+  note?: string | null;
+  routable?: boolean | null;
+  source?: string | null;
+  state?: string;
+  verified_at?: string | null;
+}
+export interface BookPending {
+  created?: number | null;
+  exp?: number | null;
+  id?: string;
+  maker?: BookParty;
+  poa?: number;
+  px?: number | null;
+  px_usd?: number | null;
+  want?: number;
+  want_usd?: number | null;
+}
+export interface BookPriceSeries {
+  basis?: string | null;
+  candles?: Array<{
+    c?: number;
+    h?: number;
+    k?: number;
+    l?: number;
+    n?: number;
+    o?: number;
+    poa?: number;
+    t?: number;
+  }>;
+  dots?: Array<{
+    poa?: number;
+    px?: number | null;
+    ts?: number;
+  }>;
+  fills?: number;
+  fills_7d?: number;
+  min_fills?: number;
+  ready?: boolean;
+}
+export interface BookTrade {
+  asset?: string;
+  chain?: string;
+  ext_ref?: string | null;
+  fill_txid?: string | null;
+  key?: string;
+  maker?: BookParty;
+  offer_id?: string;
+  pay?: string | null;
+  poa?: number;
+  px?: number | null;
+  px_usd?: number | null;
+  side?: string;
+  taker?: BookParty;
+  ts?: number;
+  want?: number;
+}
+export interface Error {
+  code?: string;
+  error: string;
+  retry_after_s?: number;
+  secret?: boolean;
+}
+export interface MakerRecord {
+  closed?: number;
+  filled?: number;
+  med_s?: number | null;
+}
+export interface Offer {
+  asset?: string;
+  book_state?: "open" | "held" | "expired";
+  cancel_ts?: number | null;
+  cancel_txid?: string | null;
+  chain?: string;
+  created_ts?: number | null;
+  expires_ts?: number;
+  ext_ref?: string | null;
+  fee_bp?: number | null;
+  fee_poa?: number;
+  fill_atts?: number;
+  fill_epoch?: number | null;
+  fill_final?: boolean;
+  fill_ts?: number | null;
+  fill_txid?: string | null;
+  fill_usd?: number | null;
+  last_open_seen?: number | null;
+  maker?: string;
+  maker_chains?: Record<string, unknown>;
+  memo?: string | null;
+  offer_id?: string;
+  offer_state?: "live" | "held" | "expired_locked" | "expired_unlisted" | "filled" | "cancelled" | "refunded" | "delisted" | "unknown";
+  pay_to?: string;
+  poa?: number;
+  state_clock?: "minepoa_as_of" | "server";
+  status?: "open" | "filled" | "cancelled" | "expired" | "delisted" | "refunded";
+  taker?: string | null;
+  taker_chains?: Record<string, unknown>;
+  timeline?: Array<Record<string, unknown>>;
+  updated?: number | null;
+  want?: number;
+}
+export interface Quote {
+  amount?: number | null;
+  best_fill?: Record<string, unknown>;
+  book_version?: number;
+  created_at?: string;
+  evidence?: Record<string, unknown>;
+  expected?: Record<string, unknown>;
+  expires_at?: string;
+  expires_ts?: number;
+  fee?: Record<string, unknown>;
+  few_trades?: boolean;
+  few_trades_reasons?: Array<string>;
+  guard?: Record<string, unknown>;
+  impact?: Record<string, unknown>;
+  meta?: ApiMeta;
+  mode?: string | null;
+  network_fee?: Record<string, unknown>;
+  note?: string;
+  notice?: string | null;
+  notice_detail?: string | null;
+  notice_since?: string | null;
+  notice_source?: string | null;
+  pair?: QuotePair;
+  pause_notice?: string | null;
+  pay_with?: Record<string, unknown> | null;
+  price?: Record<string, unknown>;
+  quote_id?: string;
+  ranked?: Array<Record<string, unknown>>;
+  route?: {
+    considered?: number;
+    count?: number;
+    label?: string;
+    legs?: Array<Record<string, unknown>>;
+    offers?: Array<QuoteOffer>;
+    partial?: Record<string, unknown>;
+    ranked_by?: string;
+    type?: string;
+    whole_offers_only?: boolean;
+  };
+  safety?: string;
+  side?: string;
+  size?: number | null;
+  size_unit?: string | null;
+  state?: string;
+  swaps_live?: boolean;
+  ttl_s?: number;
+  unit_in?: string | null;
+  unit_out?: string | null;
+  usd?: Record<string, unknown>;
+}
+export interface QuoteError {
+  error: string;
+  pairs?: Array<string>;
+}
+export interface QuoteOffer {
+  asset?: string;
+  chain?: string;
+  expires_at?: string | null;
+  expires_ts?: number | null;
+  maker?: BookParty;
+  offer_id?: string;
+  pay?: number;
+  pay_atomic?: string | null;
+  pay_exact?: string | null;
+  poa?: number;
+  price_per_1m_poa?: number | null;
+}
+export interface QuotePair {
+  asset?: string | null;
+  base?: string;
+  chain?: string | null;
+  chain_name?: string | null;
+  key?: string;
+}
+export interface SwapStatus {
+  available?: boolean;
+  code?: "ok" | "writes_catching_up" | "not_launched" | "operator_paused" | "book_stale";
+  detail?: string;
+  fresh_after_s?: number;
+  health?: "ok" | "degraded" | "paused";
+  last_attempt?: string | null;
+  last_attempt_status?: string | null;
+  last_good_read?: string | null;
+  last_good_read_age_s?: number | null;
+  market?: Record<string, unknown>;
+  message?: string | null;
+  names?: Record<string, unknown>;
+  open_offer_count?: number;
+  open_offers?: number;
+  reason?: string | null;
+  since?: Record<string, unknown>;
+  source?: "poaswap";
+  state?: "available" | "coming_soon" | "upgrading";
+  status?: "live" | "paused" | "coming_soon";
+  swaps_live?: boolean;
+  updated_at?: string;
+  upstream?: string;
+  url?: string;
+  version?: number;
 }

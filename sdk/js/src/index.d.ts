@@ -1,4 +1,5 @@
 import { ScanOps, SwapOps, OpOptions } from "./generated.js";
+export * from "./generated.js";
 export { OpOptions } from "./generated.js";
 export declare const DEFAULT_BASE: string;
 export declare const SWAP_BASE: string;
@@ -52,7 +53,43 @@ declare class BaseClient {
 export declare interface ScanClient extends ScanOps {}
 export declare class ScanClient extends BaseClient { constructor(options?: ClientOptions); }
 export declare interface SwapClient extends SwapOps {}
-export declare class SwapClient extends BaseClient { constructor(options?: ClientOptions); }
+export declare class SwapClient extends BaseClient {
+  constructor(options?: ClientOptions);
+  /** Follow a public stream, read only: "book", "fills" (optional pair) or "track" (offer required). Reconnects with backoff and jitter. */
+  stream(name: "book" | "fills" | "track", options?: StreamOptions & { pair?: string; offer?: string }): AsyncGenerator<StreamEvent, void, void>;
+  /** Follow one 64-hex offer id until verified, failed or timeout. done is true only when filled and payout.state is "verified". */
+  watchFill(id: string, options?: WatchFillOptions): Promise<FillResult>;
+}
+export interface StreamEvent { event: string; id?: string; data: any }
+export interface StreamOptions {
+  signal?: AbortSignal; lastEventId?: string;
+  /** First reconnect delay (1000) and the cap (30000), in ms. Delays double, with jitter. */
+  baseBackoffMs?: number; maxBackoffMs?: number;
+  /** Give up after this many failed connects in a row (Infinity). */
+  maxReconnects?: number;
+  /** Reconnect when nothing, not even a heartbeat, arrives for this long (60000). */
+  idleTimeoutMs?: number;
+  /** Largest single message (1 MiB). A bigger one throws ResponseTooLarge. */
+  maxMessageBytes?: number;
+  includeHeartbeats?: boolean; stopOnEnd?: boolean;
+  onReconnect?: (info: { attempt: number; delayMs: number; reason: string }) => void;
+  random?: () => number;
+}
+export interface WatchFillOptions {
+  /** Give up after this long (600000 ms). */
+  timeoutMs?: number; useStream?: boolean;
+  /** Fewest seconds between requests (3, minimum 1) and the long-poll window (20, at most 25). */
+  minIntervalS?: number; waitS?: number; maxBackoffS?: number;
+  throwOnTimeout?: boolean; signal?: AbortSignal; now?: () => number; random?: () => number;
+}
+export interface FillResult {
+  done: boolean; outcome: "verified" | "failed" | "timeout"; reason: string; id: string;
+  stage: string | null; filled: boolean; payoutState: string | null; reply: any; elapsedMs: number;
+}
+export declare class FillTimeout extends PoascanError { result: FillResult }
+export declare const STREAMS: { book: string; fills: string; track: string };
+export declare function judgeFill(reply: any): { outcome: "verified" | "failed" | "waiting"; done: boolean; payoutState: string | null; filled: boolean; stage: string };
+export declare function parseSse(body: ReadableStream<Uint8Array>, options?: { maxMessageBytes?: number; idleMs?: number }): AsyncGenerator<{ event: string; id?: string; data: string; retry?: number }>;
 export declare class PoascanClient {
   constructor(options?: Omit<ClientOptions, "baseUrl"> & { scanBaseUrl?: string; swapBaseUrl?: string });
   scan: ScanClient;
