@@ -2340,6 +2340,10 @@ def main():
     timed("db_init", db.init)
     timed("record_start", _record_start)   # bump the persisted process start/restart counter (surfaced on /api/status diagnostics)
     VS.COUNTER.start()
+    try:
+        from . import sdkusage as SU
+        timed("sdkusage_start", SU.start)
+    except Exception as e: log.warning("sdkusage start: %s", type(e).__name__)
     timed("checkin_start", CK.start)   # when signup check-ins began (since_ts on /ops/funnel)
     timed("ops_start", OI.start)   # when the /ops/internal counters began (since_ts)
     def _term(*_):   # flush the visit counts, then exit as before

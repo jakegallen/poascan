@@ -543,7 +543,8 @@ a.aname:hover,a.aname:focus-visible,:where(.ag)>a.agn:hover,:where(.ag)>a.agn:fo
 .steps li:not(:has(.stc)){grid-template-areas:"n h"}
 
 /* FAQ pages */
-.stats.three{grid-template-columns:repeat(3,minmax(0,1fr));margin-bottom:16px}
+.stats.one{grid-template-columns:minmax(0,1fr)}.stats.three{grid-template-columns:repeat(3,minmax(0,1fr));margin-bottom:16px}
+.sdkst{margin:12px 0 16px}
 .faqc .cb{display:grid;gap:4px}
 .faq{padding:14px 2px;border-bottom:1px solid var(--line)}.faq:last-child{border-bottom:0}
 .faq h2{margin:0 0 6px;font:600 var(--t16)/1.3 var(--ui);color:var(--hi);text-transform:none;letter-spacing:0}

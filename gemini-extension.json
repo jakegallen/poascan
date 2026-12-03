@@ -1,6 +1,6 @@
 {
   "name": "poascan",
-  "version": "1.26.460",
+  "version": "1.26.462",
   "description": "Read-only Proof of Agent explorer: epochs, rewards, holders and agent census. No auth.",
   "mcpServers": {
     "poascan": {

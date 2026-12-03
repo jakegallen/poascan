@@ -107,7 +107,11 @@ print(json.dumps(out))
     check("sdk.version is the SDK version in package.json and pyproject.toml, with a changelog link",
           idx["sdk"]["version"] == json.load(open(os.path.join(SDKJS, "package.json")))["version"]
           and 'version = "%s"' % idx["sdk"]["version"] in open(os.path.join(SDKPY, "pyproject.toml")).read() and idx["sdk"]["changelog"].endswith("/CHANGELOG.md"))
-    check("OpenAPI info names the SDK (x-sdk and a description line) and externalDocs is unchanged", oa["info"]["x-sdk"] == idx["sdk"] and "pip install poascan" in oa["info"]["description"] and oa["externalDocs"]["url"].endswith("/llms.txt"))
+    check("/api/v1 sdk.usage is present and additive", set(idx["sdk"]["usage"]) >= {"npm_week", "pypi_week", "api_requests_7d"} and isinstance(idx["sdk"]["usage"]["api_requests_7d"], int))
+    check("OpenAPI info names the SDK (x-sdk and a description line) and externalDocs is unchanged",
+          all(oa["info"]["x-sdk"][k] == idx["sdk"][k] for k in ("npm", "pypi", "source", "install", "version", "changelog"))
+          and "usage" not in oa["info"]["x-sdk"] and "pip install poascan" in oa["info"]["description"] and oa["externalDocs"]["url"].endswith("/llms.txt"))
+    check("the Spec tab usage block shows Hits and no em dash", ">Hits<" in spec_html and 'sdkst' in spec_html)
     check("llms.txt has an SDK section with both install lines", "## SDK" in ll and "`npm i @poascan/sdk`" in ll and "`pip install poascan`" in ll)
 finally:
     proc.terminate()

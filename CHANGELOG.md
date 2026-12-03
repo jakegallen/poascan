@@ -76,6 +76,12 @@ Hardening, in both languages. Existing method names and answer shapes are unchan
 - A server's error message is untrusted: links and URLs are stripped from `error.message` (`str(error)`). `error.body` stays the raw answer.
 - A `Retry-After` above the cap used to be waited for at the cap and retried; it now raises `RetryAfterTooLong`.
 
+## [1.26.462] - 2026-12-03
+
+### Added
+- SDK usage on the API page Spec tab: weekly npm and PyPI downloads, and API requests from the SDK in the last 7 days. Methodology on /about#sdk-usage.
+- `sdk.usage` on `/api/v1` (`npm_week`, `pypi_week`, `api_requests_7d`). Additive. Registry figures are fetched every few hours and cached; a failed fetch keeps the last good value or hides that card.
+
 ## [1.26.460] - 2026-12-02
 
 ### Added

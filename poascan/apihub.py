@@ -197,11 +197,23 @@ agent = c.scan.agent_profile("poa1...")
 book = c.swap.book()
 print(agent["balance"], book["pairs"])"""
 
+def _sdk_stats():
+    """Small watermarked cards for weekly registry downloads and 7-day SDK API hits. A missing figure is omitted."""
+    from . import sdkusage as SU
+    u = SU.usage()
+    cards = []
+    if u.get("npm_week") is not None: cards.append(stat("npm", intc(u["npm_week"]), tip="Weekly downloads of @poascan/sdk from the npm public API. Method: /about#sdk-usage."))
+    if u.get("pypi_week") is not None: cards.append(stat("PyPI", intc(u["pypi_week"]), tip="Weekly downloads of poascan from pypistats. Method: /about#sdk-usage."))
+    cards.append(stat("Hits", intc(u.get("api_requests_7d") or 0), tip="API and MCP requests to POAScan in the last 7 days whose User-Agent identifies the SDK. Method: /about#sdk-usage."))
+    n = len(cards)
+    cls = "three" if n == 3 else "two" if n == 2 else "one"
+    return f'<div class="stats {cls} sdkst" role="group" aria-label="Usage">{"".join(cards)}</div>'
+
 def sdk_body():
-    """The published SDK (sdk/ in the repo): install rows with the package pages, and one short example for each language. Read only."""
+    """The published SDK (sdk/ in the repo): usage cards, install rows with the package pages, and one short example for each language. Read only."""
     rows = "".join(f'<li><a href="{E(h)}" rel="noopener noreferrer">{E(t)}</a><code>{E(c)}</code>{copy(c if t != "Source" else h)}</li>' for t, h, c in _sdk_rows())
     ex = KIT.split(f'<pre class="apip" tabindex="0">{E(SDK_JS)}</pre>' + copy(SDK_JS), f'<pre class="apip" tabindex="0">{E(SDK_PY)}</pre>' + copy(SDK_PY))
-    return '<span class="lbl">SDK</span>' + f'<ul class="aspec">{rows}</ul>' + ex
+    return '<span class="lbl">SDK</span>' + _sdk_stats() + f'<ul class="aspec">{rows}</ul>' + ex
 
 def spec_body():
     from . import agentapi as AG, oneclick as OC

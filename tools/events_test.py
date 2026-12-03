@@ -29,7 +29,9 @@ def allowed(VS):
             "tag": lambda k: bool(VS.TAG_RX.match(k)), "device": lambda k: k in VS.DEVICES,
             "country": lambda k: bool(re.fullmatch(r"[A-Z]{2}|unknown", k)), "edge": lambda k: k in VS.EDGES or k == "other",
             "search": lambda k: k in VS.SEARCH or k == "other", "404": lambda k: k in grp, "5xx": lambda k: k in grp,
-            "ms": lambda k: k.partition(".")[0] in grp and k.partition(".")[2] in {b for _, b in VS.MS_BUCKETS} | {VS.MS_TOP}}
+            "ms": lambda k: k.partition(".")[0] in grp and k.partition(".")[2] in {b for _, b in VS.MS_BUCKETS} | {VS.MS_TOP},
+            "pjoin": lambda k: k in VS.PJOIN_KEYS or k == "other",
+            "sdk": lambda k: bool(VS.SDK_KEY_RX.match(k))}
 
 def scan(path, VS):
     con = sqlite3.connect(path); ok = allowed(VS); bad = []
