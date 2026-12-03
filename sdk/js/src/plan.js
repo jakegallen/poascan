@@ -42,7 +42,9 @@ export function quoteResult(q) {
 /** A valid Idempotency-Key (1 to 128 of letters, digits, . _ : -). label is a short readable prefix. */
 export function newIdempotencyKey(label = "poascan") {
   const bytes = new Uint8Array(12);
-  globalThis.crypto.getRandomValues(bytes);
+  // Keys are identifiers, not secrets. Node 18 has no global WebCrypto, so fall back to time plus Math.random for uniqueness.
+  if (globalThis.crypto?.getRandomValues) globalThis.crypto.getRandomValues(bytes);
+  else { let t = Date.now(); for (let i = 0; i < bytes.length; i++) { bytes[i] = Math.floor(Math.random() * 256) ^ (t & 255); t = Math.floor(t / 7); } }
   const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
   const clean = String(label).replace(/[^A-Za-z0-9._:-]/g, "-").slice(0, 100) || "poascan";
   return `${clean}:${hex}`;
