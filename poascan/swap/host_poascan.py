@@ -56,6 +56,15 @@ def tx_marks(ids):
     ids = [i for i in ids if i]
     if not ids: return {}
     return {r["id"]: (r["atts"], r["final"]) for r in _db.q(f"SELECT id, atts, final FROM txs WHERE id IN ({','.join('?' * len(ids))})", tuple(ids))}
+
+def escrow_refunds():
+    """{offer_id: escrow_refund} from close-record basis.escrow_refunds. Empty when none are published."""
+    from .. import swaprefund as _SR
+    try:
+        return _SR.refund_by_offer()
+    except Exception:
+        return {}
+
 def swap_tx_ids():
     """Swap txs the core indexer has archived, oldest first; the swap indexer reads each one's detail once."""
     return [r["id"] for r in _db.q("SELECT id FROM txs WHERE type LIKE 'swap-%' OR type='attest-fill' ORDER BY ts")]

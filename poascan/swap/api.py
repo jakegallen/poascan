@@ -24,11 +24,7 @@ def enrich(rows):
     rows = [dict(r) for r in rows]
     if not rows: return rows
     ch = S.chains(); ev = S.events_all(); marks = H.tx_marks([r.get("fill_txid") for r in rows]); rs = S.receipt_signed(); fs = S.fill_submitted()
-    try:
-        from .. import swaprefund as SR
-        refunds = SR.refund_by_offer()
-    except Exception:
-        refunds = {}
+    refunds = H.escrow_refunds() if hasattr(H, "escrow_refunds") else {}
     ep = getattr(H, "epoch_of_ts", None)   # optional host hook: network epoch of a ledger timestamp
     ST.correct(rows)
     for r in rows:
