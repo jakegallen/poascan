@@ -13,11 +13,12 @@ from . import errors as E
 from . import _scan, _swap
 from . import stream as _stream
 from . import update as _update
+from . import plan as _plan
 
 DEFAULT_BASE = "https://poascan.io"
 SWAP_BASE = "https://poaswap.io/api/v1"
 NO_QUERY = {"token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"}
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 LIST_KEYS = ("rows", "items", "txs", "results", "tokens", "collections", "events", "domains", "holders", "balances", "records")
 SAFE_METHODS = ("GET", "HEAD", "OPTIONS")   # the only ones retried on their own
@@ -243,6 +244,26 @@ class SwapClient(_Base, _swap.SwapOps):
         """Follow one offer to verified, failed or a timeout. Done only when it is filled and payout.state is "verified"; unknown is not done.
         Returns a FillResult. See poascan.stream.watch_fill for the options."""
         return _stream.watch_fill(self, offer_id, **opts)
+
+    def quote_to_take(self, offer_id):
+        """Plan for taking one open offer, as data; fails closed. See poascan.plan.quote_to_take. Nothing is taken."""
+        return _plan.quote_to_take(self, offer_id)
+
+    def preflight(self, **opts):
+        """One read only pre-flight before you sign. See poascan.plan.preflight."""
+        return _plan.preflight(self, **opts)
+
+    def maker_offer_plan(self, **opts):
+        """Plan for posting one sell offer, as data; fails closed with no verified payout address. See poascan.plan.maker_offer_plan."""
+        return _plan.maker_offer_plan(**opts)
+
+    def watch_ask(self, offer_id, **opts):
+        """Follow one ask without false drop-outs. See poascan.plan.watch_ask."""
+        return _plan.watch_ask(self, offer_id, **opts)
+
+    def wait_for_offer(self, **opts):
+        """Wait for a new ask, with a diagnosis when none appears. See poascan.plan.wait_for_offer."""
+        return _plan.wait_for_offer(self, **opts)
 
     def _auth(self, op_id, headers):
         tok = headers.get("Authorization")

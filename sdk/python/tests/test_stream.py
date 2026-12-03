@@ -220,7 +220,7 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(judge_fill({**f, "payout": {"state": "unverified"}})["outcome"], "waiting")
         self.assertFalse(judge_fill(f)["done"])
         self.assertFalse(judge_fill({**W(stage="offered", filled=False), "payout": {"state": "verified"}})["done"])
-        self.assertEqual(judge_fill(W(stage="expired", filled=False))["outcome"], "failed")
+        self.assertEqual(judge_fill(W(stage="expired", filled=False))["outcome"], "expired")
         self.assertEqual(judge_fill(W(stage="cancelled"))["outcome"], "failed")
         self.assertEqual(judge_fill(None)["outcome"], "waiting")
 
@@ -267,7 +267,7 @@ class WatchTests(unittest.TestCase):
 
     def test_failed_404_and_error_backoff(self):
         clk = Clock()
-        r = wclient(lambda n, req: js(W(stage="expired", filled=False)), clk).watch_fill(ID, use_stream=False, now=clk.now)
+        r = wclient(lambda n, req: js(W(stage="cancelled", filled=False)), clk).watch_fill(ID, use_stream=False, now=clk.now)
         self.assertEqual((r.outcome, r.done), ("failed", False))
         clk2, starts = Clock(), []
 

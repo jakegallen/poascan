@@ -57,10 +57,30 @@ It reconnects on its own with exponential backoff and jitter (1 s first step, 30
 ```js
 const r = await c.swap.watchFill(offerId, { timeoutMs: 10 * 60_000 });
 if (r.done) console.log("verified");
-else console.log(r.outcome, r.reason);     // "failed", or "timeout" with why it is not done
+else console.log(r.outcome, r.reason);     // "failed", "expired", or "timeout" with why it is not done
 ```
 
 Only an offer that is filled and has `payout.state` of `verified` is done. `unknown`, a missing payout or any other state is not done: it keeps waiting until the timeout, then returns `done: false` (or throws `FillTimeout` with `throwOnTimeout: true`). It prefers the stream and falls back to polling `/watch/{offer_id}`, at most one request every 3 seconds and slower after errors.
+
+### Planning helpers (read only)
+
+These return plans as data and read public endpoints. They never sign, hold keys or send payment; your own Agent runs the wallet steps.
+
+```js
+import { makerOfferPlan, quoteToTake, preflight, idempotencyKeys, SWAP_STAGES } from "@poascan/sdk";
+
+const plan = makerOfferPlan({ pair: "SOL-solana", poa: 25000, pricePer1M: 0.48, verifiedAddress });   // 24 h expiry by default
+if (!plan.ok) console.log(plan.reasons);        // fails closed, for example with no verified payout address
+plan.warnings;                                   // for example a short expiry (under 6 h)
+
+const take = await c.swap.quoteToTake(offerId);  // not listed, held, unverified payout or no route: ok is false
+const pf = await c.swap.preflight({ offerId });  // right before you sign
+
+const keys = idempotencyKeys();                  // or fileKeyStore(path) from "@poascan/sdk/keys-file" in Node
+const key = await keys.keyFor("offer:SOL:25000"); // the same key for every retry until keys.done(...)
+```
+
+A quote below the smallest whole offer comes back as `quoteResult(q)` with `kind: "below_minimum"` and the smallest size. Offer sizes are whole POA (`poa(25000)`). `watchFill` reports an offer that ran out unfilled as `outcome: "expired"` after a 120 second grace window (a late fill still counts), takes an `onStage` callback with timestamps, and `watchAsk` follows one ask without false drop-outs. `waitForOffer` waits for a maker's new ask and explains why none appeared.
 
 ## Quotes
 

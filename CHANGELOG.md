@@ -11,6 +11,24 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.5.0 (`@poascan/sdk` and `poascan`)
+Additive, in both packages. Existing method names and answer shapes are unchanged, with one behavior note under Changed. The SDK still never signs, holds keys or sends payment: every helper below reads public endpoints or returns a plan as data.
+
+#### Added
+- `makerOfferPlan` (`maker_offer_plan`): a plan for posting one sell offer. It defaults to a 24 hour expiry (the value POASwap's compose pins; the limit is 30 days, only by passing `ttlSeconds`), warns under 6 hours, and fails closed (`ok: false`, no params) when there is no verified payout address for the chain.
+- `quoteToTake` (`quote_to_take`): reads swaps status, the book and one pinned quote, and fails closed unless the offer is listed, not held, has a verified payout and routes.
+- `preflight`: one read only check right before you sign (swaps up, offer still listed and unheld, payout verified, time left, funding need and nonce rent). Anything unreadable is a failed check.
+- `quoteResult` and a typed below-minimum result: `{ kind: "below_minimum", smallest, unit }` in place of an empty route.
+- Typed names: `SWAP_STAGES` and `SwapStage`, `OFFER_STATES` and `OfferState`, and the named POA unit (`POA_UNIT`, `poa(n)`), in whole POA.
+- `onStage` (`on_stage`) on `watchFill`: one call per change of stage, payout state or outcome, with a timestamp and its source. A throwing callback never breaks the watch.
+- An Idempotency-Key helper: `idempotencyKeys` (`IdempotencyKeys`) hands out the same valid key for one intent until you mark it done, with an in-memory store and an on-disk store (`@poascan/sdk/keys-file` in Node, `FileKeyStore` in Python), plus `isUnknownWriteOutcome` for the retry-once-with-the-same-key rule.
+- `watchAsk` (`watch_ask`): follow one ask on the book without false drop-outs. An ask is reported absent only after two full book events in a row and a status read that no longer says open, so a short sync gap never shows as a vanished offer.
+- `waitForOffer` (`wait_for_offer`): wait gently for a maker's new ask and, if none appears, report the maker's offer counts and its chains-map status when you pass a reader for it.
+
+#### Changed
+- `watchFill` treats expiry as its own outcome. An offer that runs out unfilled now returns `outcome: "expired"` (it was `"failed"`), after a 120 second grace window (`expiryGraceMs`, `expiry_grace`) in which a late fill still counts as `verified`. Cancelled, delisted, rejected and refunded stay `failed`. If you compared `outcome` to `"failed"` to detect expiry, check for `"expired"` too.
+- Versions move to 0.5.0. `/api/v1` `sdk.version` is 0.5.0.
+
 ### SDK 0.4.1 (`@poascan/sdk` and `poascan`)
 Additive. Existing method names and answer shapes are unchanged.
 
