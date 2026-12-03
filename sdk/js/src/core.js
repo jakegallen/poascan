@@ -7,6 +7,8 @@ import * as SWAP from "./swap.generated.js";
 import { sseStream, watchFill, judgeFill, parseSse, STREAMS, FillTimeout, DEFAULT_MAX_MESSAGE_BYTES } from "./stream.js";
 import { BY_STATUS, PoascanError, BadRequest, Forbidden, Unauthorized, NotFound, RateLimited, Unavailable, HostNotAllowed, ResponseTooLarge, RetryAfterTooLong,
   RedirectRefused, cleanText, isMissing, isWarming, warmingInfo, orNull } from "./errors.js";
+import { scheduleUpdateCheck } from "./update.js";
+export { parseSemver, isNewerRelease, updateNotice, checkForUpdate, scheduleUpdateCheck, resetUpdateCheck, isUpdateCheckDisabled } from "./update.js";
 export { PoascanError, BadRequest, Forbidden, Unauthorized, NotFound, RateLimited, Unavailable, HostNotAllowed, ResponseTooLarge, RetryAfterTooLong, RedirectRefused,
   cleanText, isMissing, isWarming, warmingInfo, orNull };
 export { parseSse, judgeFill, FillTimeout, STREAMS, DEFAULT_MAX_MESSAGE_BYTES };
@@ -15,7 +17,7 @@ export const SCAN_OPS = SCAN.OPS, SWAP_OPS = SWAP.OPS, SCAN_SPEC_VERSION = SCAN.
 export const DEFAULT_BASE = "https://poascan.io";
 export const SWAP_BASE = "https://poaswap.io/api/v1";
 const NO_QUERY = new Set(["token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"]);
-export const VERSION = "0.4.0";
+export const VERSION = "0.4.1";
 /** The payout.state values POASwap reports on a /book ask and after a fill. Anything else a future server sends reads as "unknown". */
 export const PAYOUT_STATES = Object.freeze(["verified", "unverified", "unknown"]);
 /** payout.state as one of PAYOUT_STATES. A missing payout, a missing state or a value this version does not know is "unknown", never "verified". */
@@ -60,9 +62,9 @@ async function readCapped(res, maxBytes) {
 
 class BaseClient {
   /** Options: baseUrl, timeoutMs (30000), maxRetries (3), maxWaitS (60), maxResponseBytes (8 MiB), pinHost (true), redirect ("error", or "follow": GET and HEAD only, same host, 3 hops),
-   *  retryWrites (false), userAgent, fetch, sleep. */
+   *  retryWrites (false), userAgent, fetch, sleep, updateCheck (true: on first construction, print one line if a newer SDK is out; never installs). */
   constructor({ baseUrl, timeoutMs = 30000, maxRetries = 3, maxWaitS = 60, maxResponseBytes = DEFAULT_MAX_RESPONSE_BYTES, pinHost = true,
-    redirect = "error", retryWrites = false, userAgent, fetch: f, sleep } = {}) {
+    redirect = "error", retryWrites = false, userAgent, fetch: f, sleep, updateCheck = true } = {}) {
     if (redirect !== "error" && redirect !== "follow") throw new TypeError('redirect must be "error" or "follow"');
     let u;
     try { u = new URL(baseUrl); } catch { throw new TypeError("baseUrl must be an absolute http or https URL"); }
@@ -79,6 +81,7 @@ class BaseClient {
     this._origin = u.origin;
     this._fetch = f || globalThis.fetch.bind(globalThis);
     this._sleep = sleep || ((s) => sleepMs(s * 1000));
+    scheduleUpdateCheck({ updateCheck, current: VERSION, kind: "js", userAgent: this.userAgent });
   }
 
   _pin(url) {

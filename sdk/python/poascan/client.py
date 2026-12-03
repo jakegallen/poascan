@@ -12,11 +12,12 @@ import urllib.request
 from . import errors as E
 from . import _scan, _swap
 from . import stream as _stream
+from . import update as _update
 
 DEFAULT_BASE = "https://poascan.io"
 SWAP_BASE = "https://poaswap.io/api/v1"
 NO_QUERY = {"token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"}
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 LIST_KEYS = ("rows", "items", "txs", "results", "tokens", "collections", "events", "domains", "holders", "balances", "records")
 SAFE_METHODS = ("GET", "HEAD", "OPTIONS")   # the only ones retried on their own
@@ -65,7 +66,8 @@ class _Base:
     retry_writes: retry POST and other writes too (False). Off, a 429 or 503 on a POST is raised straight away."""
 
     def __init__(self, base_url=DEFAULT_BASE, timeout=30, max_retries=3, max_wait=60, user_agent=None, sleep=time.sleep,
-                 max_response_bytes=DEFAULT_MAX_RESPONSE_BYTES, pin_host=True, follow_redirects=False, retry_writes=False):
+                 max_response_bytes=DEFAULT_MAX_RESPONSE_BYTES, pin_host=True, follow_redirects=False, retry_writes=False,
+                 update_check=True):
         if _origin(base_url) is None:
             raise ValueError("base_url must be an absolute http or https URL")
         self.base_url = base_url.rstrip("/")
@@ -81,6 +83,7 @@ class _Base:
         self._origin = _origin(self.base_url)
         handler = _SameHostRedirect(self._pin) if follow_redirects else _NoRedirect()
         self._opener = urllib.request.build_opener(handler)
+        _update.schedule_update_check(VERSION, update_check=update_check, user_agent=self.user_agent)
 
     def _pin(self, url):
         if self.pin_host and _origin(url) != self._origin:
@@ -252,7 +255,10 @@ class Client:
     """Client().scan.agent_profile("poa1...") and Client().swap.quote(pair="SOL-solana", side="buy", amount=0.1)
 
     scan_base and swap_base point each side elsewhere; every other keyword (timeout, max_retries, max_wait, max_response_bytes,
-    pin_host, follow_redirects, retry_writes, user_agent) applies to both."""
+    pin_host, follow_redirects, retry_writes, user_agent, update_check) applies to both.
+
+    On first construction the SDK may check poascan.io for a newer package version and print one line if one is out.
+    It never installs anything. Pass update_check=False or set POASCAN_NO_UPDATE_CHECK=1 to skip."""
 
     def __init__(self, scan_base=DEFAULT_BASE, swap_base=SWAP_BASE, **kw):
         self.scan = ScanClient(scan_base, **kw)
