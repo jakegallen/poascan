@@ -1,6 +1,6 @@
 """SQLite storage for POAScan. One file, WAL mode, one connection per thread."""
 from . import keysafe as _KS
-import os, sqlite3, threading, json, time
+import os, re, sqlite3, threading, json, time
 
 DB_PATH = os.environ.get("POASCAN_DB", os.path.join(os.path.dirname(__file__), "..", "data", "poascan.db"))
 _local = threading.local()
@@ -54,8 +54,8 @@ CREATE TABLE IF NOT EXISTS visit_referrers(day TEXT NOT NULL, domain TEXT NOT NU
 CREATE TABLE IF NOT EXISTS visit_uniques(day TEXT PRIMARY KEY, uniques INTEGER NOT NULL DEFAULT 0,
   segments INTEGER NOT NULL DEFAULT 1) WITHOUT ROWID;
 -- daily event counts (1.23.0): every key comes from a fixed allowlist or pattern in visits.py (route template, tool name, prompt id, tag)
--- 1.26.44 adds 'pjoin' (/api/v1/prompts/join fetches by registry client id); init() rebuilds an older table to allow it
-CREATE TABLE IF NOT EXISTS visit_counts(day TEXT NOT NULL, metric TEXT NOT NULL CHECK (metric IN ('api','mcp','client','prompt','tag','device','country','edge','search','404','5xx','ms','pjoin')),
+-- 1.26.44 adds 'pjoin' (/api/v1/prompts/join fetches by registry client id); 1.26.462 adds 'sdk' (SDK User-Agent, language and version only); init() rebuilds an older table to allow them
+CREATE TABLE IF NOT EXISTS visit_counts(day TEXT NOT NULL, metric TEXT NOT NULL CHECK (metric IN ('api','mcp','client','prompt','tag','device','country','edge','search','404','5xx','ms','pjoin','sdk')),
   key TEXT NOT NULL CHECK (length(key) <= 64), n INTEGER NOT NULL DEFAULT 0 CHECK (n >= 0), PRIMARY KEY (day, metric, key)) WITHOUT ROWID;
 -- daily network rollup (1.24.0, poascan/network.py): per UTC day aggregates of archived txs and snapshots, updated incrementally
 CREATE TABLE IF NOT EXISTS network_daily(day INTEGER PRIMARY KEY, txs TEXT, snaps TEXT, updated INTEGER);
@@ -159,6 +159,7 @@ def init():
         from . import atp721 as _ATP721
         _ATP721.init(conn())
         _visit_counts_pjoin()
+        _visit_counts_sdk()
         _segments()
         fl = {r[1] for r in conn().execute("PRAGMA table_info(fetch_log)")}   # 1.26.147: hard_err (the last failure that slows the feed), run401
         for col in ("hard_err", "run401"):
@@ -186,6 +187,18 @@ def _visit_counts_pjoin():
     if not r or "'pjoin'" in r[0]: return
     new = r[0].replace("'ms')", "'ms','pjoin')", 1).replace("visit_counts(", "visit_counts_new(", 1).replace("IF NOT EXISTS ", "", 1)
     if "'pjoin'" not in new: raise RuntimeError("visit_counts CHECK not recognised; not migrating")
+    c.commit()
+    c.executescript("BEGIN IMMEDIATE; DROP TABLE IF EXISTS visit_counts_new; " + new + "; INSERT INTO visit_counts_new(day,metric,key,n) SELECT day,metric,key,n FROM visit_counts;"
+                    " DROP TABLE visit_counts; ALTER TABLE visit_counts_new RENAME TO visit_counts; COMMIT;")
+
+def _visit_counts_sdk():
+    """1.26.462: add 'sdk' to the visit_counts metric CHECK, same rebuild as _visit_counts_pjoin. Idempotent.
+    After a prior rebuild SQLite stores the name quoted (CREATE TABLE "visit_counts"(), so a plain visit_counts( replace misses."""
+    c = conn(); r = c.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='visit_counts'").fetchone()
+    if not r or "'sdk'" in r[0]: return
+    sql = r[0].replace("'pjoin')", "'pjoin','sdk')", 1)
+    new = re.sub(r"CREATE TABLE (IF NOT EXISTS )?[\"']?visit_counts[\"']?\(", "CREATE TABLE visit_counts_new(", sql, count=1)
+    if "'sdk'" not in new or "visit_counts_new(" not in new: raise RuntimeError("visit_counts CHECK not recognised; not migrating")
     c.commit()
     c.executescript("BEGIN IMMEDIATE; DROP TABLE IF EXISTS visit_counts_new; " + new + "; INSERT INTO visit_counts_new(day,metric,key,n) SELECT day,metric,key,n FROM visit_counts;"
                     " DROP TABLE visit_counts; ALTER TABLE visit_counts_new RENAME TO visit_counts; COMMIT;")

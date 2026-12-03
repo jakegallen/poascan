@@ -46,7 +46,8 @@ METRICS = {
     "search": "/search outcomes by result type, never the query",
     "404": "not-found responses by path group",
     "5xx": "server errors by path group",
-    "ms": "server response time bucket by path group"}
+    "ms": "server response time bucket by path group",
+    "sdk": "API and MCP requests whose User-Agent identifies the published SDK, by language and version only (never the User-Agent itself)"}
 MS_BUCKETS = ((100, "lt100ms"), (300, "lt300ms"), (1000, "lt1s"))
 MS_TOP = "ge1s"
 TAG_RX = re.compile(r"^[a-z0-9_-]{1,24}$")
@@ -71,6 +72,27 @@ API_SRC = None                           # callable returning the OpenAPI path t
 MCP_TOOLS = frozenset()                  # tool names (set by server.py)
 PROMPT_IDS = frozenset()                 # prompt button ids (set by server.py from prompts.ids())
 PJOIN_KEYS = frozenset()                 # /api/v1/prompts/join client keys: registry ids plus "none" (set by server.py)
+
+# SDK User-Agent (0.4.0 default, also earlier packages): poascan-js/0.4.0 and poascan-python/0.4.0, plus a loose
+# match for poascan-sdk and @poascan/sdk. Internal tools (poascan-sdk-gen, poascan-sdk-spec-diff) are not counted.
+# The stored key is language:version (js:0.4.0), language only, or other; never the raw User-Agent.
+SDK_OFFICIAL_RX = re.compile(r"(?i)(?:^|[\s])poascan-(js|python)/(\d+\.\d+\.\d+)\b")
+SDK_LOOSE_RX = re.compile(r"(?i)@poascan/sdk(?:/(\d+\.\d+\.\d+))?|(?<![a-z])poascan-sdk(?!-)(?:/(\d+\.\d+\.\d+))?")
+SDK_KEY_RX = re.compile(r"^(?:js|python|other)(?::\d+\.\d+\.\d+)?$")
+SDK_KEY_CAP = 64
+
+def sdk_client(ua):
+    """A visit_counts key for an SDK User-Agent, or None when this is not the published SDK."""
+    if not ua or "poascan" not in ua.lower(): return None
+    m = SDK_OFFICIAL_RX.search(ua)
+    if m:
+        k = f"{m.group(1).lower()}:{m.group(2)}"
+        return k if SDK_KEY_RX.match(k) else "other"
+    m = SDK_LOOSE_RX.search(ua)
+    if not m: return None
+    ver = m.group(1) or m.group(2)
+    k = f"other:{ver}" if ver else "other"
+    return k if SDK_KEY_RX.match(k) else "other"
 
 def client(ua):
     if not ua: return "none"
@@ -159,6 +181,22 @@ def referrer(ref):
 
 def today(t=None): return time.strftime("%Y-%m-%d", time.gmtime(t if t is not None else time.time()))
 
+def sdk_requests_7d(now=None):
+    """API and MCP requests attributed to the SDK in the last 7 UTC days, including today's unflushed counts."""
+    now = time.time() if now is None else now
+    end = today(now)
+    start = (dt.datetime.strptime(end, "%Y-%m-%d").date() - dt.timedelta(days=6)).isoformat()
+    n = 0
+    try:
+        r = db.q1("SELECT COALESCE(SUM(n), 0) AS n FROM visit_counts WHERE metric='sdk' AND day BETWEEN ? AND ?", (start, end))
+        n = int((r or {}).get("n") or 0)
+    except Exception:
+        n = 0
+    with COUNTER.lk:
+        if start <= COUNTER.day <= end:
+            n += sum(v for (m, _k), v in COUNTER.ev.items() if m == "sdk")
+    return n
+
 def _sigma(x):
     if x == 1: return math.inf
     y, z = 1.0, x
@@ -213,6 +251,9 @@ class Counter:
             if code >= 500: self._ev("5xx", g)
             elif code == 404 and g != "search": self._ev("404", g)   # search misses are counted under search
             if p.startswith("/api/"): self._ev("api", api_route(p))   # every API call, whatever the status
+            if p.startswith("/api/") or p == "/mcp":
+                sk = sdk_client(ua or "")
+                if sk: self._ev("sdk", self._sdk_key(sk))
         if not ok: return
         k = kind(p, ua or "")
         if k == "human":
@@ -247,6 +288,12 @@ class Counter:
 
     def _ev(self, m, key):
         k = (m, key); self.ev[k] = self.ev.get(k, 0) + 1
+
+    def _sdk_key(self, k):
+        """Cap distinct SDK keys in a day; extras count as 'other'. Keys already fail SDK_KEY_RX as 'other'."""
+        if k != "other" and ("sdk", k) not in self.ev and sum(1 for m, _ in self.ev if m == "sdk") >= SDK_KEY_CAP - 1:
+            k = "other"
+        return k
 
     def _tag(self, t, n):
         if ("tag", t) not in self.ev and sum(1 for m, _ in self.ev if m == "tag") >= TAG_CAP - 1: t = "other"

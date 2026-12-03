@@ -8,8 +8,8 @@ from . import segments as SG
 from . import fastindex as _FX
 from . import db, analytics as A, agents as G, indexer as I, swapclient as SC, views3 as V3, views4 as V4, records as RR, links as LK
 
-VERSION = "1.26.460"  # API, MCP server, server.json and agent card share this version
-RELEASED_TS = "2026-12-02T19:23:00Z"   # when VERSION shipped (UTC); /upgrade Details "Release" row shows it in the reader's time plus UTC; tools/stamp_release.py sets it at ship time (stamped at deploy)
+VERSION = "1.26.462"  # API, MCP server, server.json and agent card share this version
+RELEASED_TS = "2026-12-03T04:24:00Z"   # when VERSION shipped (UTC); /upgrade Details "Release" row shows it in the reader's time plus UTC; tools/stamp_release.py sets it at ship time (stamped at deploy)
 # 1.26.201: a fixed one line summary went stale between releases; /upgrade now links the changelog instead
 RELEASE_LINE = "Changelog"
 CHANGELOG_URL = "https://github.com/jakegallen/poascan/blob/main/CHANGELOG.md"
@@ -1877,6 +1877,11 @@ def discovery_link():
 SDK = dict(version="0.4.0", changelog="https://github.com/jakegallen/poascan/blob/main/CHANGELOG.md", npm="https://www.npmjs.com/package/@poascan/sdk", pypi="https://pypi.org/project/poascan/", source="https://github.com/jakegallen/poascan/tree/main/sdk",
            install=dict(npm="npm i @poascan/sdk", pip="pip install poascan"))
 
+def sdk_index():
+    """The static SDK field plus live usage counts. Additive; existing keys are unchanged."""
+    from . import sdkusage as SU
+    return dict(SDK, usage=SU.usage())
+
 def api_catalog():
     """RFC 9727 linkset for /.well-known/api-catalog."""
     return {"linkset": [{"anchor": BASE + API_PREFIX,
@@ -1896,7 +1901,7 @@ def api_index():
     d = dict(name="POAScan API", version=VERSION, base=BASE + API_PREFIX, network="poa-mainnet-1",
              docs=dict(openapi=BASE + "/openapi.json", guide=BASE + "/llms.txt", full_guide=BASE + "/llms-full.txt", page=BASE + "/live",
                        reference=BASE + "/api/reference", api_catalog=BASE + "/.well-known/api-catalog", mcp=MCP_URL, mcp_manifest=BASE + "/.well-known/mcp.json"),
-             sdk=SDK,
+             sdk=sdk_index(),
              start=dict(now=BASE + API_PREFIX + "/summary", health=BASE + API_PREFIX + "/health", search=BASE + API_PREFIX + "/search?q=<poa1 address, name, tx or epoch>",
                         agent=BASE + API_PREFIX + "/agents/<poa1... or name>", batch=BASE + API_PREFIX + "/addresses?ids=<poa1...>,<poa1...>",
                         warming=BASE + API_PREFIX + "/network/warming", limits=BASE + API_PREFIX + "/limits",
