@@ -11,6 +11,18 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.3.2 (`@poascan/sdk` and `poascan`)
+Additive. Existing method names and answer shapes are unchanged.
+
+#### Added
+- `client.swap` is re-pinned to POASwap's public spec 1.1.9 (from 1.1.8). `payout` (the same `BookPayout` as a /book ask: `state` verified, unverified or unknown, plus routable, chain, address, verified_at, source, checked_at and note) is now on `/status/{offer_id}`, `/status?offer=` and `?id=`, `/watch/{offer_id}` (inside `watch`), `/watch?offers=` and `/track/stream` stage events, including filled offers that have left /book. It is null on a 404 status record.
+- `swap.stream("agent")` follows `/agent/stream`, authenticated only with `Authorization: Bearer <page token>` (`token` in JS, `token=` in Python). The deprecated `?page=` form is refused. A 401 before the stream opens is `Unauthorized` and is not retried.
+- `Last-Event-ID` is sent only on `/stream` (the id is the book version) and `/agent/stream` (the id is the message id). It is not tracked or sent for `/fills/stream` or `/track/stream`, which have no id lines and send a fresh snapshot each connect.
+- The fill watcher reads `payout` from `/watch`, `/status` and track stage events. Done still means filled and `payout.state` is `verified`; unknown, unverified or null keeps waiting and ends as a timeout result that says it is not done.
+
+#### Changed
+- Versions move to 0.3.2.
+
 ### SDK 0.3.1 (`@poascan/sdk` and `poascan`)
 #### Added
 - Webhook checks for POASwap's shared `POASwap-Signature` header (`t=<unix>,sha256=<hex HMAC-SHA256(secret, "<t>." + raw body)>`, 300 s tolerance). `parseSwapEvent` and `verifyAny` (`parse_swap_event`, `verify_any`) prefer it and fall back to the legacy `X-POASwap-Signature`: fills send `sha256=<hex>` with `X-POASwap-Timestamp`, alerts send `t=,sha256=`. A present but invalid `POASwap-Signature` is rejected, never retried as legacy. Header names are matched case-insensitively and the compare is constant time.

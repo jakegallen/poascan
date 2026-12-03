@@ -19,4 +19,11 @@ test("live: book, quote and one stream connect", { skip: !live, timeout: 60000 }
   for await (const ev of c.stream("book", { signal: ac.signal, maxReconnects: 1 })) { first = ev; break; }
   clearTimeout(timer);
   assert.ok(first && typeof first.event === "string");
+  const fills = await c.fills();
+  const offer = fills.fills?.[0]?.offer_id;
+  if (offer) {
+    const r = await c.watchFill(offer, { timeoutMs: 20000 });
+    if (r.filled && r.payoutState === "verified") assert.equal(r.done, true);
+    else { assert.equal(r.done, false); assert.equal(r.outcome, "timeout"); }
+  }
 });

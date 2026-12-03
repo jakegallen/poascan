@@ -33,6 +33,8 @@ export class PoascanError extends Error {
 }
 export class BadRequest extends PoascanError {}
 export class Forbidden extends PoascanError {}
+/** 401: a missing or refused token. Not retried. */
+export class Unauthorized extends PoascanError {}
 export class NotFound extends PoascanError {}
 export class RateLimited extends PoascanError {}
 export class Unavailable extends PoascanError {}
@@ -44,7 +46,7 @@ export class ResponseTooLarge extends PoascanError {}
 export class RetryAfterTooLong extends PoascanError {}
 /** The server answered with a redirect and redirects are refused (the default). */
 export class RedirectRefused extends PoascanError {}
-export const BY_STATUS = { 400: BadRequest, 403: Forbidden, 404: NotFound, 413: BadRequest, 414: BadRequest, 429: RateLimited, 503: Unavailable };
+export const BY_STATUS = { 400: BadRequest, 401: Unauthorized, 403: Forbidden, 404: NotFound, 413: BadRequest, 414: BadRequest, 429: RateLimited, 503: Unavailable };
 
 // found:false and warming helpers
 

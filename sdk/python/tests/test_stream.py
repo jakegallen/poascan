@@ -9,7 +9,7 @@ import urllib.error
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import poascan  # noqa: E402
-from poascan import SwapClient, ResponseTooLarge, RedirectRefused, RetryAfterTooLong, PoascanError, FillTimeout, judge_fill, parse_sse, STREAMS  # noqa: E402
+from poascan import SwapClient, ResponseTooLarge, RedirectRefused, RetryAfterTooLong, PoascanError, Unauthorized, FillTimeout, judge_fill, parse_sse, STREAMS  # noqa: E402
 from test_hardening import Resp, FakeOpener, hdrs  # noqa: E402
 
 ID = "ab" * 32
@@ -95,14 +95,17 @@ class StreamTests(unittest.TestCase):
 
     def test_bad_arguments(self):
         c = swap(lambda n, req: sse(""))
-        for bad in ("agent", "nope"):
-            with self.assertRaises(ValueError):
-                c.stream(bad)
+        with self.assertRaises(ValueError):
+            c.stream("nope")
         with self.assertRaises(ValueError):
             c.stream("track")
         with self.assertRaises(ValueError):
+            c.stream("agent")
+        with self.assertRaises(ValueError):
+            c.stream("agent", page="tok")
+        with self.assertRaises(ValueError):
             list(poascan.sse_stream(c, "/stream", {"token": "x"}))
-        self.assertEqual(sorted(STREAMS), ["book", "fills", "track"])
+        self.assertEqual(sorted(STREAMS), ["agent", "book", "fills", "track"])
 
     def test_reconnect_backoff_cap_and_last_event_id(self):
         delays = []
@@ -312,7 +315,7 @@ class WatchTests(unittest.TestCase):
 class SpecTests(unittest.TestCase):
     def test_pinned_spec_and_models(self):
         from poascan import _swap_models as M
-        self.assertEqual(SwapClient.SPEC_VERSION, "1.1.8")
+        self.assertEqual(SwapClient.SPEC_VERSION, "1.1.9")
         for name in ("Book", "BookLevel", "BookPair", "BookPayout", "Quote", "QuotePair", "QuoteOffer", "QuoteError"):
             self.assertTrue(hasattr(M, name), name)
         self.assertIn("bids", M.BookPair.__annotations__)
@@ -320,6 +323,69 @@ class SpecTests(unittest.TestCase):
         c = swap(lambda n, req: js({"quote_id": "q"}))
         c.quote(route="best", usd=5)
         self.assertTrue(c._opener.calls[0].full_url.endswith("?route=best&usd=5"))
+
+
+
+    def test_last_event_id_only_on_book_and_agent(self):
+        c = swap(lambda n, req: sse(ev("fills", {"fills": []}, 12) if n == 1 else ev("fill", {"x": 1})))
+        take(c.stream("fills"), 2)
+        self.assertIsNone(c._opener.calls[0].get_header("Last-event-id"))
+        self.assertIsNone(c._opener.calls[1].get_header("Last-event-id"))
+        c2 = swap(lambda n, req: sse(ev("stage", {"terminal": False}, "should-not") if n == 1 else ev("stage", {"terminal": True})))
+        list(c2.stream("track", offer=ID))
+        for req in c2._opener.calls:
+            self.assertIsNone(req.get_header("Last-event-id"))
+        c3 = swap(lambda n, req: sse(ev("snapshot", {"v": 7}, 7) if n == 1 else ev("book", {"v": 8}, 8)))
+        take(c3.stream("book"), 2)
+        self.assertEqual(c3._opener.calls[1].get_header("Last-event-id"), "7")
+
+    def test_agent_auth_header_and_401(self):
+        c = swap(lambda n, req: sse(ev("state", {"stage": "setup"})), base_url="https://poaswap.io/api/v1")
+        out = take(c.stream("agent", token="page-tok"), 1)
+        self.assertEqual(out[0]["event"], "state")
+        req = c._opener.calls[0]
+        self.assertEqual(req.full_url, "https://poaswap.io/api/v1/agent/stream")
+        self.assertEqual(req.get_header("Authorization"), "Bearer page-tok")
+        self.assertNotIn("page=", req.full_url)
+        c2 = swap(lambda n, req: sse(ev("state", {})))
+        take(c2.stream("agent", token="Bearer abc"), 1)
+        self.assertEqual(c2._opener.calls[0].get_header("Authorization"), "Bearer abc")
+        c3 = swap(lambda n, req: js({"error": "bad token"}, 401))
+        with self.assertRaises(Unauthorized) as cm:
+            list(c3.stream("agent", token="nope"))
+        self.assertEqual(cm.exception.status, 401)
+        self.assertEqual(len(c3._opener.calls), 1)
+        c4 = swap(lambda n, req: sse(ev("message", {"t": 1}, "m1") if n == 1 else ev("message", {"t": 2}, "m2")))
+        take(c4.stream("agent", token="t"), 2)
+        self.assertEqual(c4._opener.calls[1].get_header("Last-event-id"), "m1")
+        self.assertEqual(c4._opener.calls[1].get_header("Authorization"), "Bearer t")
+
+
+class PayoutSourceTests(unittest.TestCase):
+    def test_judge_from_status_watch_and_track(self):
+        self.assertTrue(judge_fill({"state": "filled", "payout": {"state": "verified"}})["done"])
+        self.assertFalse(judge_fill({"state": "filled", "payout": {"state": "unverified"}})["done"])
+        self.assertFalse(judge_fill({"state": "filled", "payout": None})["done"])
+        self.assertTrue(judge_fill({"watch": {"stage": "filled", "filled": True, "payout": {"state": "verified"}}})["done"])
+        self.assertTrue(judge_fill({"stage": "filled", "filled": True, "payout": {"state": "verified"}})["done"])
+        self.assertEqual(judge_fill({"stage": "filled", "filled": True, "payout": {"state": "unknown"}})["outcome"], "waiting")
+
+    def test_watch_fill_from_track_and_status(self):
+        clk = Clock()
+        c = wclient(lambda n, req: sse(ev("stage", {"stage": "filled", "filled": True, "terminal": True, "payout": {"state": "verified"}})) if "/track/stream" in req.full_url else js(W(stage="offered", filled=False)), clk)
+        r = c.watch_fill(ID, now=clk.now, rand=lambda: 0.0)
+        self.assertTrue(r.done)
+        self.assertEqual(r.payout_state, "verified")
+        clk2 = Clock()
+        def fn(n, req):
+            if "/track/stream" in req.full_url:
+                return js({"error": "no"}, 429, {"Retry-After": "600"})
+            if "/status/" in req.full_url:
+                return js({"state": "filled", "payout": {"state": "verified"}})
+            return js(W(stage="filled", filled=True))
+        r2 = wclient(fn, clk2).watch_fill(ID, now=clk2.now, rand=lambda: 0.0)
+        self.assertTrue(r2.done)
+        self.assertEqual(r2.payout_state, "verified")
 
 
 class LiveSmoke(unittest.TestCase):
@@ -335,6 +401,14 @@ class LiveSmoke(unittest.TestCase):
         t = threading.Timer(15, stop.set); t.daemon = True; t.start()
         first = next(iter(c.stream("book", stop=stop, max_reconnects=1)))
         self.assertTrue(first["event"])
+        fills = c.fills().get("fills") or []
+        if fills:
+            r = c.watch_fill(fills[0]["offer_id"], timeout=20)
+            if r.filled and r.payout_state == "verified":
+                self.assertTrue(r.done)
+            else:
+                self.assertFalse(r.done)
+                self.assertEqual(r.outcome, "timeout")
 
 
 if __name__ == "__main__":

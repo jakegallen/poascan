@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { SwapClient, ScanClient, PoascanClient, HostNotAllowed, ResponseTooLarge, RedirectRefused, RetryAfterTooLong, NotFound, PoascanError,
+import { SwapClient, ScanClient, PoascanClient, HostNotAllowed, ResponseTooLarge, RedirectRefused, RetryAfterTooLong, NotFound, Unauthorized, PoascanError,
   FillTimeout, judgeFill, parseSse, STREAMS, SWAP_OPS } from "../src/index.js";
 import * as browser from "../src/index.browser.js";
 
@@ -44,10 +44,12 @@ test("stream: names, query, headers and parsed JSON; heartbeats hidden by defaul
 
 test("stream: unknown name, track without offer and secrets in the query are refused; there is no write path", async () => {
   const c = swap(fakeFetch(() => sse([])));
-  assert.throws(() => c.stream("agent"), TypeError);
+  assert.throws(() => c.stream("nope"), TypeError);
   assert.throws(() => c.stream("track"), TypeError);
+  assert.throws(() => c.stream("agent"), TypeError);
+  assert.throws(() => c.stream("agent", { page: "tok" }), TypeError);
   await assert.rejects(collect(c.stream("book", { query: { token: "x" } })), TypeError);
-  assert.deepEqual(Object.keys(STREAMS).sort(), ["book", "fills", "track"]);
+  assert.deepEqual(Object.keys(STREAMS).sort(), ["agent", "book", "fills", "track"]);
 });
 
 test("stream: reconnects with exponential backoff, jitter and a cap, and resumes with Last-Event-ID", async () => {
@@ -264,9 +266,71 @@ test("SDK stays read only: no stream or watcher request uses a body or a method 
 // ---- typed models and the pinned spec
 test("quote and book are in the pinned 1.1.8 spec with their query params", async () => {
   const { SWAP_SPEC_VERSION } = await import("../src/index.js");
-  assert.equal(SWAP_SPEC_VERSION, "1.1.8");
+  assert.equal(SWAP_SPEC_VERSION, "1.1.9");
   assert.ok(SWAP_OPS.quote && SWAP_OPS.book);
   const f = fakeFetch(() => json({ quote_id: "q" }));
   await new SwapClient({ fetch: f }).quote({ route: "best", usd: 5 });
   assert.equal(new URL(f.calls[0].url).search, "?route=best&usd=5");
+});
+
+test("stream: Last-Event-ID is sent only on book and agent, never on fills or track", async () => {
+  const f = fakeFetch((n) => n === 1 ? sse(["id: 12\nevent: fills\ndata: {\"fills\":[]}\n\n"]) : sse(["event: fill\ndata: {\"x\":1}\n\n"]));
+  await collect(swap(f).stream("fills"), 2);
+  assert.equal(f.calls[0].init.headers["Last-Event-ID"], undefined);
+  assert.equal(f.calls[1].init.headers["Last-Event-ID"], undefined);
+  const f2 = fakeFetch((n) => n === 1 ? sse(["id: should-not-resume\nevent: stage\ndata: {\"terminal\":false}\n\n"]) : sse(["event: stage\ndata: {\"terminal\":true}\n\n"]));
+  await collect(swap(f2).stream("track", { offer: ID }));
+  for (const c of f2.calls) assert.equal(c.init.headers["Last-Event-ID"], undefined);
+  const f3 = fakeFetch((n) => n === 1 ? sse(["id: 7\nevent: snapshot\ndata: {\"v\":7}\n\n"]) : sse(["id: 8\nevent: book\ndata: {\"v\":8}\n\n"]));
+  await collect(swap(f3).stream("book"), 2);
+  assert.equal(f3.calls[1].init.headers["Last-Event-ID"], "7");
+});
+
+test("stream: agent sends Authorization Bearer, never page or token in the URL, and a 401 is Unauthorized with no retry", async () => {
+  const f = fakeFetch(() => sse(["event: state\ndata: {\"stage\":\"setup\"}\n\n"]));
+  const evs = await collect(swap(f, { baseUrl: "https://poaswap.io/api/v1" }).stream("agent", { token: "page-tok" }), 1);
+  assert.equal(evs[0].event, "state");
+  assert.equal(f.calls[0].url, "https://poaswap.io/api/v1/agent/stream");
+  assert.equal(f.calls[0].init.headers.Authorization, "Bearer page-tok");
+  assert.ok(!f.calls[0].url.includes("page="));
+  const already = fakeFetch(() => sse(["event: state\ndata: {}\n\n"]));
+  await collect(swap(already).stream("agent", { token: "Bearer abc" }), 1);
+  assert.equal(already.calls[0].init.headers.Authorization, "Bearer abc");
+  const f401 = fakeFetch(() => json({ error: "bad token" }, 401));
+  await assert.rejects(collect(swap(f401).stream("agent", { token: "nope" })), (e) => e instanceof Unauthorized && e.status === 401);
+  assert.equal(f401.calls.length, 1);
+  const fResume = fakeFetch((n) => n === 1 ? sse(["id: m1\nevent: message\ndata: {\"t\":1}\n\n"]) : sse(["id: m2\nevent: message\ndata: {\"t\":2}\n\n"]));
+  await collect(swap(fResume).stream("agent", { token: "t" }), 2);
+  assert.equal(fResume.calls[1].init.headers["Last-Event-ID"], "m1");
+  assert.equal(fResume.calls[1].init.headers.Authorization, "Bearer t");
+});
+
+test("judgeFill reads payout from status, watch and track events; unverified and null are not done", () => {
+  assert.equal(judgeFill({ state: "filled", payout: { state: "verified" } }).done, true);
+  assert.equal(judgeFill({ state: "filled", payout: { state: "unverified" } }).done, false);
+  assert.equal(judgeFill({ state: "filled", payout: null }).done, false);
+  assert.equal(judgeFill({ watch: { stage: "filled", filled: true, payout: { state: "verified" } } }).done, true);
+  assert.equal(judgeFill({ stage: "filled", filled: true, payout: { state: "verified" } }).done, true); // track stage
+  assert.equal(judgeFill({ stage: "filled", filled: true, payout: { state: "unknown" } }).outcome, "waiting");
+});
+
+test("watchFill settles from a track stage payout and from a status fallback", async () => {
+  const clk = clock();
+  const c = new SwapClient({ sleep: clk.sleep, fetch: fakeFetch((n, url) => {
+    if (url.includes("/track/stream")) return sse(["event: stage\ndata: {\"stage\":\"filled\",\"filled\":true,\"terminal\":true,\"payout\":{\"state\":\"verified\"}}\n\n"]);
+    return json(W({ stage: "offered", filled: false }));
+  }) });
+  const r = await c.watchFill(ID, { now: clk.now, random: () => 0 });
+  assert.equal(r.done, true);
+  assert.equal(r.payoutState, "verified");
+  // watch has a fill but no payout; status does
+  const clk2 = clock();
+  const c2 = new SwapClient({ sleep: clk2.sleep, fetch: fakeFetch((n, url) => {
+    if (url.includes("/track/stream")) return json({ error: "no" }, 429, { "Retry-After": "600" });
+    if (url.includes("/status/")) return json({ state: "filled", payout: { state: "verified" } });
+    return json(W({ stage: "filled", filled: true }));
+  }) });
+  const r2 = await c2.watchFill(ID, { now: clk2.now, random: () => 0 });
+  assert.equal(r2.done, true);
+  assert.equal(r2.payoutState, "verified");
 });

@@ -16,7 +16,7 @@ from . import stream as _stream
 DEFAULT_BASE = "https://poascan.io"
 SWAP_BASE = "https://poaswap.io/api/v1"
 NO_QUERY = {"token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"}
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 LIST_KEYS = ("rows", "items", "txs", "results", "tokens", "collections", "events", "domains", "holders", "balances", "records")
 SAFE_METHODS = ("GET", "HEAD", "OPTIONS")   # the only ones retried on their own
@@ -212,8 +212,9 @@ class SwapClient(_Base, _swap.SwapOps):
     def __init__(self, base_url=SWAP_BASE, **kw):
         super().__init__(base_url, **kw)
 
-    def stream(self, name, pair=None, offer=None, **opts):
-        """Follow a public POASwap stream, read only: "book" (/stream), "fills" (/fills/stream) or "track" (/track/stream, pass offer).
+    def stream(self, name, pair=None, offer=None, token=None, page=None, **opts):
+        """Follow a public POASwap stream, read only: "book" (/stream), "fills" (/fills/stream), "track" (/track/stream, pass offer)
+        or "agent" (/agent/stream, pass token=; it travels in Authorization, never the URL).
 
         for ev in client.swap.stream("fills", pair="SOL-solana"): ...   (ev is {"event", "id", "data"})
         Options: stop (a threading.Event), last_event_id, base_backoff (1.0), max_backoff (30.0), max_reconnects, idle_timeout (60.0),
@@ -221,12 +222,19 @@ class SwapClient(_Base, _swap.SwapOps):
         path = _stream.STREAMS.get(name)
         if path is None:
             raise ValueError("stream must be one of " + ", ".join(_stream.STREAMS))
+        if page is not None:
+            raise ValueError("page never goes in a URL; pass token so it travels in a header")
         if name == "track" and not offer:
             raise ValueError("offer is required for the track stream")
         query = {"pair": pair, "offer": offer}
+        headers = dict(opts.pop("headers", None) or {})
+        if name == "agent":
+            if not token:
+                raise ValueError("token is required for the agent stream and travels in Authorization, never the URL")
+            headers["Authorization"] = token if str(token).startswith("Bearer ") else "Bearer " + str(token)
         if name == "track":
             opts.setdefault("stop_when", lambda e: isinstance(e["data"], dict) and e["data"].get("terminal") is True)
-        return _stream.sse_stream(self, path, query, **opts)
+        return _stream.sse_stream(self, path, query, headers=headers, **opts)
 
     def watch_fill(self, offer_id, **opts):
         """Follow one offer to verified, failed or a timeout. Done only when it is filled and payout.state is "verified"; unknown is not done.

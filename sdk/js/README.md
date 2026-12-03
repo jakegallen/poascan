@@ -26,7 +26,7 @@ Every operation is a method. `client.scan` is generated from [POAScan's openapi.
 
 ## Streams and the fill watcher
 
-Read only. Three public POASwap streams, as Server-Sent Events: `book` (`/stream`), `fills` (`/fills/stream`, optional `pair`) and `track` (`/track/stream`, needs `offer`).
+Read only. Three public POASwap streams, as Server-Sent Events: `book` (`/stream`), `fills` (`/fills/stream`, optional `pair`) and `track` (`/track/stream`, needs `offer`), or `agent` (`/agent/stream`, pass `{ token }`; it travels in `Authorization`, never the URL).
 
 ```js
 const ac = new AbortController();
@@ -35,7 +35,7 @@ for await (const ev of c.swap.stream("fills", { pair: "SOL-solana", signal: ac.s
 }
 ```
 
-It reconnects on its own with exponential backoff and jitter (1 s first step, 30 s cap), sends `Last-Event-ID` when it reconnects, drops a connection that goes quiet for 60 s, and stops on `abort()` or `break`. Each message is capped at 1 MiB (`ResponseTooLarge`), the host is pinned and redirects are refused. Options: `baseBackoffMs`, `maxBackoffMs`, `maxReconnects`, `idleTimeoutMs`, `maxMessageBytes`, `includeHeartbeats`, `onReconnect`. The same code runs in the browser build.
+It reconnects on its own with exponential backoff and jitter (1 s first step, 30 s cap), sends `Last-Event-ID` when it reconnects on `book` and `agent` only, drops a connection that goes quiet for 60 s, and stops on `abort()` or `break`. Each message is capped at 1 MiB (`ResponseTooLarge`), the host is pinned and redirects are refused. Options: `baseBackoffMs`, `maxBackoffMs`, `maxReconnects`, `idleTimeoutMs`, `maxMessageBytes`, `includeHeartbeats`, `onReconnect`. The same code runs in the browser build.
 
 `watchFill` follows one 64-hex offer id until it is verified, failed or the timeout passes:
 
