@@ -1214,6 +1214,167 @@
      }
     },
     "type": "object"
+   },
+   "WatchOne": {
+    "properties": {
+     "book_age_s": {
+      "nullable": true,
+      "type": "integer"
+     },
+     "changed": {
+      "type": "boolean"
+     },
+     "next": {
+      "type": "object"
+     },
+     "note": {
+      "nullable": true,
+      "type": "string"
+     },
+     "notify": {
+      "type": "object"
+     },
+     "retry_after_s": {
+      "nullable": true,
+      "type": "integer"
+     },
+     "waited_s": {
+      "type": "number"
+     },
+     "watch": {
+      "$ref": "#/components/schemas/WatchRecord"
+     }
+    },
+    "type": "object"
+   },
+   "WatchPage": {
+    "properties": {
+     "count": {
+      "type": "integer"
+     },
+     "cursor": {
+      "type": "integer"
+     },
+     "items": {
+      "items": {
+       "$ref": "#/components/schemas/WatchRecord"
+      },
+      "type": "array"
+     },
+     "next": {
+      "nullable": true,
+      "type": "integer"
+     },
+     "next_url": {
+      "nullable": true,
+      "type": "string"
+     },
+     "page_size": {
+      "type": "integer"
+     },
+     "unknown": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     }
+    },
+    "type": "object"
+   },
+   "WatchRecord": {
+    "properties": {
+     "asset": {
+      "type": "string"
+     },
+     "chain": {
+      "type": "string"
+     },
+     "created_ts": {
+      "nullable": true,
+      "type": "integer"
+     },
+     "expires_ts": {
+      "nullable": true,
+      "type": "integer"
+     },
+     "fill_at": {
+      "nullable": true,
+      "type": "string"
+     },
+     "fill_final": {
+      "nullable": true,
+      "type": "boolean"
+     },
+     "fill_ts": {
+      "nullable": true,
+      "type": "integer"
+     },
+     "fill_txid": {
+      "nullable": true,
+      "type": "string"
+     },
+     "filled": {
+      "type": "boolean"
+     },
+     "label": {
+      "type": "string"
+     },
+     "offer_id": {
+      "type": "string"
+     },
+     "page": {
+      "type": "string"
+     },
+     "pair": {
+      "type": "string"
+     },
+     "payment": {
+      "nullable": true,
+      "type": "string"
+     },
+     "payout": {
+      "$ref": "#/components/schemas/BookPayout"
+     },
+     "poa": {
+      "nullable": true,
+      "type": "number"
+     },
+     "released": {
+      "nullable": true,
+      "type": "boolean"
+     },
+     "stage": {
+      "type": "string"
+     },
+     "stall_note": {
+      "nullable": true,
+      "type": "string"
+     },
+     "stalled": {
+      "type": "boolean"
+     },
+     "stalled_for_s": {
+      "nullable": true,
+      "type": "integer"
+     },
+     "state_key": {
+      "type": "string"
+     },
+     "status": {
+      "type": "string"
+     },
+     "terminal": {
+      "type": "boolean"
+     },
+     "want": {
+      "nullable": true,
+      "type": "number"
+     },
+     "watchers": {
+      "type": "integer"
+     }
+    },
+    "type": "object"
    }
   }
  },
@@ -1223,7 +1384,7 @@
   },
   "description": "Read-only view of the Proof of Agent swap escrow, plus quotes, prompts, Relay quotes, signed intents, webhooks, maker alerts and the wallet registry. No key, CORS open. POASwap never signs, holds keys or posts offers. Every JSON reply carries X-API-Version; errors are {error}, plus code on the shared ones and secret when a key-shaped value was refused. Writes (webhooks, alerts, intents) are dry runs by default: the reply has dry_run true and an action_id; send the same request again with an X-POASwap-Confirm: <action_id> header (or confirm in the body) to write. A confirmed id never runs twice. SDK: npm i @poascan/sdk or pip install poascan (read only, never signs or holds keys): https://github.com/jakegallen/poascan/tree/main/sdk",
   "title": "POASwap API",
-  "version": "1.1.8",
+  "version": "1.1.9",
   "x-sdk": {
    "install": {
     "npm": "npm i @poascan/sdk",
@@ -1440,12 +1601,40 @@
   },
   "/agent/stream": {
    "get": {
+    "description": "Prefer Authorization: Bearer <page token>. The page query is deprecated but still works when no Authorization header is sent. A malformed, empty or unknown Bearer token is 401 JSON before the stream opens. Message events carry id: <message id>; Last-Event-ID (or ?last=) resumes after that id. The opening state event has no id and is always sent.",
     "parameters": [
      {
-      "description": "page token",
+      "description": "Bearer <page token>. Preferred over the page query.",
+      "in": "header",
+      "name": "Authorization",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "Deprecated: page token in the query string. Prefer Authorization: Bearer. Still accepted when no Authorization header is sent.",
       "in": "query",
       "name": "page",
-      "required": true,
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "Resume after this message id. Honored. The opening state event is always sent.",
+      "in": "header",
+      "name": "Last-Event-ID",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "Fallback for Last-Event-ID: the last message id",
+      "in": "query",
+      "name": "last",
+      "required": false,
       "schema": {
        "type": "string"
       }
@@ -1468,6 +1657,16 @@
         }
        }
       }
+     },
+     "401": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "token missing: send it in the X-POASwap-Token header"
      },
      "414": {
       "content": {
@@ -1500,7 +1699,7 @@
       "description": "busy or stale"
      }
     },
-    "summary": "The page session's messages as Server-Sent Events (status rows with stage setup carry step and state)",
+    "summary": "The page session's messages as Server-Sent Events (status rows with stage setup carry step and state). Auth: Authorization: Bearer <page token> (preferred). The page query still works and is deprecated. A bad or unknown Authorization header is 401. Message events carry id:; Last-Event-ID (or ?last=) resumes after that message id. The opening state event has no id and is always sent. Tokens are never logged.",
     "tags": [
      "agent"
     ],
@@ -2810,11 +3009,21 @@
   },
   "/fills/stream": {
    "get": {
+    "description": "Last-Event-ID is ignored. There is no event buffer: each connect sends the newest 20 fills.",
     "parameters": [
      {
       "description": "BASE-chain, e.g. SOL-solana, USDC-solana, ETH-base, ETH-ethereum",
       "in": "query",
       "name": "pair",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "Ignored: this stream has no id: lines and no event buffer.",
+      "in": "header",
+      "name": "Last-Event-ID",
       "required": false,
       "schema": {
        "type": "string"
@@ -2853,7 +3062,7 @@
       "description": "rate limited: wait Retry-After seconds"
      }
     },
-    "summary": "Fills as Server-Sent Events: fills (newest 20) on connect, then fill per new fill, hb every 15 s. One slot of the shared stream budget",
+    "summary": "Fills as Server-Sent Events: fills (newest 20) on connect, then fill per new fill, hb every 15 s. Events have no id: lines; Last-Event-ID is ignored. One slot of the shared stream budget",
     "tags": [
      "swaps"
     ],
@@ -5132,12 +5341,31 @@
   },
   "/status": {
    "get": {
+    "description": "Give address=, or offer= / id= for one offer (same record as /status/{offer_id}, including payout). address= rows also carry payout.",
     "parameters": [
      {
       "description": "poa1 address, Agent name, or public Solana or 0x address",
       "in": "query",
       "name": "address",
-      "required": true,
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "64-hex offer id, fill txid or payment ref (same record as /status/{offer_id}, including payout)",
+      "in": "query",
+      "name": "offer",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "Alias of offer=: 64-hex offer id, fill txid or payment ref",
+      "in": "query",
+      "name": "id",
+      "required": false,
       "schema": {
        "type": "string"
       }
@@ -5193,7 +5421,7 @@
       "description": "rate limited: wait Retry-After seconds"
      }
     },
-    "summary": "One Agent's or address's offers and takes",
+    "summary": "One Agent's or address's offers and takes, or one offer via offer= or id=",
     "tags": [
      "track"
     ],
@@ -5202,7 +5430,7 @@
   },
   "/status/{offer_id}": {
    "get": {
-    "description": "state (open, held, filled, expired, cancelled, delisted, unknown), escrow, payment, receipt, poa_credit, expiry, times, stale, stuck. Held is not paid. 404 with found false when POASwap doesn't have it yet.",
+    "description": "state (open, held, filled, expired, cancelled, delisted, unknown), escrow, payment, payout (BookPayout, from cache only, including filled offers that have left /book; unknown if not confirmed, never verified without a match), receipt, poa_credit, expiry, times, stale, stuck. Held is not paid. 404 with found false and payout null when POASwap doesn't have it yet.",
     "parameters": [
      {
       "description": "offer id (64-hex), fill txid or payment ref",
@@ -5255,7 +5483,7 @@
       "description": "rate limited: wait Retry-After seconds"
      }
     },
-    "summary": "One offer or take, in plain words",
+    "summary": "One offer or take, in plain words, including payout (same BookPayout as a /book ask, including after a fill; unknown if not confirmed)",
     "tags": [
      "track"
     ],
@@ -5264,7 +5492,27 @@
   },
   "/stream": {
    "get": {
-    "parameters": [],
+    "description": "Honors Last-Event-ID (and ?last=). id: is the book version on snapshot, book and sync events.",
+    "parameters": [
+     {
+      "description": "Book version last received. When it equals the current version, the snapshot is skipped.",
+      "in": "header",
+      "name": "Last-Event-ID",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "Fallback for Last-Event-ID: the book version",
+      "in": "query",
+      "name": "last",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
     "responses": {
      "200": {
       "content": {
@@ -5297,7 +5545,7 @@
       "description": "rate limited: wait Retry-After seconds"
      }
     },
-    "summary": "The book as Server-Sent Events, plus an intent event for each new buy intent",
+    "summary": "The book as Server-Sent Events, plus an intent event for each new buy intent. Events carry id: with the book version. Last-Event-ID (or ?last=) equal to the current version skips the snapshot; later book, sync and hb events still go out.",
     "tags": [
      "market"
     ],
@@ -5651,12 +5899,22 @@
   },
   "/track/stream": {
    "get": {
+    "description": "Last-Event-ID is ignored. There is no event buffer: each connect sends the current stage (including payout), then end if terminal.",
     "parameters": [
      {
       "description": "64-hex offer id",
       "in": "query",
       "name": "offer",
       "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "Ignored: this stream has no id: lines and no event buffer.",
+      "in": "header",
+      "name": "Last-Event-ID",
+      "required": false,
       "schema": {
        "type": "string"
       }
@@ -5694,7 +5952,7 @@
       "description": "rate limited: wait Retry-After seconds"
      }
     },
-    "summary": "One swap's stages as Server-Sent Events (stage, then end at a final state). Long-lived: at most 6 per client and 8 streams of any kind",
+    "summary": "One swap's stages as Server-Sent Events (stage, then end at a final state). stage carries the same payout as /watch. Events have no id: lines; Last-Event-ID is ignored. Each connect sends the current stage. Long-lived: at most 6 per client and 8 streams of any kind",
     "tags": [
      "track"
     ],
@@ -5728,7 +5986,7 @@
       "content": {
        "application/json": {
         "schema": {
-         "type": "object"
+         "$ref": "#/components/schemas/WatchPage"
         }
        }
       },
@@ -5755,7 +6013,7 @@
       "description": "rate limited: wait Retry-After seconds"
      }
     },
-    "summary": "Fill watcher for many offers, 20 a page with next",
+    "summary": "Fill watcher for many offers, 20 a page with next. Each item includes payout (same BookPayout as a /book ask, including after a fill).",
     "tags": [
      "track"
     ],
@@ -5764,6 +6022,7 @@
   },
   "/watch/{offer_id}": {
    "get": {
+    "description": "payout is the same BookPayout as a /book ask, from cache only, including filled offers that have left /book. unknown if not confirmed, never verified without a match. /watch is a long-poll, not a stream.",
     "parameters": [
      {
       "description": "64-hex offer id",
@@ -5798,7 +6057,7 @@
       "content": {
        "application/json": {
         "schema": {
-         "type": "object"
+         "$ref": "#/components/schemas/WatchOne"
         }
        }
       },
@@ -5825,7 +6084,7 @@
       "description": "rate limited: wait Retry-After seconds"
      }
     },
-    "summary": "Fill watcher for one offer: status, fill, payment check, watchers and state_key. With since and wait it answers as soon as the state changes",
+    "summary": "Fill watcher for one offer: status, fill, payment check, payout, watchers and state_key. With since and wait it answers as soon as the state changes",
     "tags": [
      "track"
     ],

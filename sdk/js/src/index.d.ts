@@ -12,6 +12,7 @@ export declare const SWAP_SPEC_VERSION: string;
 export declare class PoascanError extends Error { status: number | null; code: string | null; retryAfter: number | null; body: unknown; warming: boolean; }
 export declare class BadRequest extends PoascanError {}
 export declare class Forbidden extends PoascanError {}
+export declare class Unauthorized extends PoascanError {}
 export declare class NotFound extends PoascanError {}
 export declare class RateLimited extends PoascanError {}
 export declare class Unavailable extends PoascanError {}
@@ -55,8 +56,8 @@ export declare class ScanClient extends BaseClient { constructor(options?: Clien
 export declare interface SwapClient extends SwapOps {}
 export declare class SwapClient extends BaseClient {
   constructor(options?: ClientOptions);
-  /** Follow a public stream, read only: "book", "fills" (optional pair) or "track" (offer required). Reconnects with backoff and jitter. */
-  stream(name: "book" | "fills" | "track", options?: StreamOptions & { pair?: string; offer?: string }): AsyncGenerator<StreamEvent, void, void>;
+  /** Follow a public stream, read only: "book", "fills" (optional pair), "track" (offer required) or "agent" (token required, Authorization header only). */
+  stream(name: "book" | "fills" | "track" | "agent", options?: StreamOptions & { pair?: string; offer?: string; token?: string }): AsyncGenerator<StreamEvent, void, void>;
   /** Follow one 64-hex offer id until verified, failed or timeout. done is true only when filled and payout.state is "verified". */
   watchFill(id: string, options?: WatchFillOptions): Promise<FillResult>;
 }
@@ -87,7 +88,7 @@ export interface FillResult {
   stage: string | null; filled: boolean; payoutState: string | null; reply: any; elapsedMs: number;
 }
 export declare class FillTimeout extends PoascanError { result: FillResult }
-export declare const STREAMS: { book: string; fills: string; track: string };
+export declare const STREAMS: { book: string; fills: string; track: string; agent: string };
 export declare function judgeFill(reply: any): { outcome: "verified" | "failed" | "waiting"; done: boolean; payoutState: string | null; filled: boolean; stage: string };
 export declare function parseSse(body: ReadableStream<Uint8Array>, options?: { maxMessageBytes?: number; idleMs?: number }): AsyncGenerator<{ event: string; id?: string; data: string; retry?: number }>;
 export declare class PoascanClient {

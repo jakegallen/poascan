@@ -50,6 +50,10 @@ class Forbidden(PoascanError):
     """403: for webhooks, a wrong or missing secret."""
 
 
+class Unauthorized(PoascanError):
+    """401: a missing or refused token. Not retried."""
+
+
 class NotFound(PoascanError):
     """404: unknown route or subject."""
 
@@ -78,7 +82,7 @@ class RedirectRefused(PoascanError):
     """The server answered with a redirect and redirects are refused (the default)."""
 
 
-BY_STATUS = {400: BadRequest, 403: Forbidden, 404: NotFound, 413: BadRequest, 414: BadRequest, 429: RateLimited, 503: Unavailable}
+BY_STATUS = {400: BadRequest, 401: Unauthorized, 403: Forbidden, 404: NotFound, 413: BadRequest, 414: BadRequest, 429: RateLimited, 503: Unavailable}
 
 
 # found:false and warming helpers

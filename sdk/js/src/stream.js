@@ -1,11 +1,13 @@
 // Read-only event streams (Server-Sent Events) and the fill watcher for POASwap. Browser safe: fetch and WebStreams only.
 // Nothing here writes. It follows the client's 0.2.0 safety defaults: requests stay on the pinned host, redirects are refused,
 // every message is size capped, a long Retry-After fails fast, and server text loses its links before it reaches an error.
-import { BY_STATUS, PoascanError, RedirectRefused, ResponseTooLarge, RetryAfterTooLong, NotFound, cleanText } from "./errors.js";
+import { BY_STATUS, PoascanError, RedirectRefused, ResponseTooLarge, RetryAfterTooLong, NotFound, Unauthorized, cleanText } from "./errors.js";
 
 export const DEFAULT_MAX_MESSAGE_BYTES = 1024 * 1024;
-/** The public POASwap streams the SDK follows. /agent/stream is a web page's own session (its token travels in the URL) and is not offered. */
-export const STREAMS = { book: "/stream", fills: "/fills/stream", track: "/track/stream" };
+/** The public POASwap streams the SDK follows. Last-Event-ID is sent only on book (/stream) and agent (/agent/stream). */
+export const STREAMS = { book: "/stream", fills: "/fills/stream", track: "/track/stream", agent: "/agent/stream" };
+/** Streams that honor Last-Event-ID. /fills/stream and /track/stream have no id lines and send a fresh snapshot each connect. */
+export const RESUME_STREAMS = new Set(["/stream", "/agent/stream"]);
 
 const rand = () => Math.random();
 const abortError = (signal) => signal?.reason instanceof Error ? signal.reason : Object.assign(new Error("aborted"), { name: "AbortError" });
@@ -72,15 +74,16 @@ function parseData(s) { try { return JSON.parse(s); } catch { return s; } }
 /**
  * for await (const ev of client.swap.stream("fills", { pair: "SOL-solana" })) ...
  * Yields { event, id, data } (data parsed as JSON when it is). Reconnects on its own with exponential backoff and jitter, up to
- * maxBackoffMs, and sends Last-Event-ID on a reconnect. Stops when the signal aborts or the loop calls break.
- * Options: signal, query, lastEventId, baseBackoffMs (1000), maxBackoffMs (30000), maxReconnects (Infinity, in a row without a message),
+ * maxBackoffMs, and sends Last-Event-ID on a reconnect for /stream and /agent/stream only. Stops when the signal aborts or the loop calls break.
+ * Options: signal, query, headers, lastEventId, baseBackoffMs (1000), maxBackoffMs (30000), maxReconnects (Infinity, in a row without a message),
  *   idleTimeoutMs (60000: reconnect when nothing, not even a heartbeat, arrives), maxMessageBytes (1 MiB), includeHeartbeats (false),
  *   stopOnEnd (true: stop after an "end" event), random, onReconnect({ attempt, delayMs, reason }).
  */
 export async function* sseStream(client, path, opts = {}) {
-  const { signal, query = {}, baseBackoffMs = 1000, maxBackoffMs = 30000, maxReconnects = Infinity, idleTimeoutMs = 60000,
+  const { signal, query = {}, headers: extraHeaders = {}, baseBackoffMs = 1000, maxBackoffMs = 30000, maxReconnects = Infinity, idleTimeoutMs = 60000,
     maxMessageBytes = DEFAULT_MAX_MESSAGE_BYTES, includeHeartbeats = false, stopOnEnd = true, random = rand, onReconnect, stopWhen } = opts;
-  let lastId = opts.lastEventId, serverRetry = null, fails = 0;
+  const resume = opts.resume !== undefined ? opts.resume : RESUME_STREAMS.has(path);
+  let lastId = resume ? opts.lastEventId : undefined, serverRetry = null, fails = 0;
   const ctl = new AbortController();
   const onAbort = () => ctl.abort(signal.reason);
   if (signal) { if (signal.aborted) throw abortError(signal); signal.addEventListener("abort", onAbort, { once: true }); }
@@ -94,9 +97,9 @@ export async function* sseStream(client, path, opts = {}) {
     for (;;) {
       if (ctl.signal.aborted) throw abortError(ctl.signal);
       let reason = "closed", waitS = null;
-      const hd = { Accept: "text/event-stream", "Cache-Control": "no-cache" };
+      const hd = { Accept: "text/event-stream", "Cache-Control": "no-cache", ...extraHeaders };
       if (typeof window === "undefined") hd["User-Agent"] = client.userAgent;
-      if (lastId !== undefined) hd["Last-Event-ID"] = lastId;
+      if (resume && lastId !== undefined && lastId !== null && lastId !== "") hd["Last-Event-ID"] = lastId;
       let res;
       const conn = new AbortController();
       const stop = () => conn.abort(ctl.signal.reason);
@@ -134,7 +137,7 @@ export async function* sseStream(client, path, opts = {}) {
           let sawEvent = false, ended = false;
           try {
             for await (const ev of parseSse(res.body, { maxMessageBytes, signal: ctl.signal, idleMs: idleTimeoutMs, onIdle: () => { reason = "idle"; } })) {
-              if (ev.id !== undefined) lastId = ev.id;
+              if (resume && ev.id !== undefined) lastId = ev.id;
               if (ev.retry !== undefined) serverRetry = ev.retry;
               if (!sawEvent) { sawEvent = true; fails = 0; }
               const out = { event: ev.event, id: ev.id, data: parseData(ev.data) };
@@ -172,9 +175,10 @@ export async function* sseStream(client, path, opts = {}) {
 const FAILED = new Set(["cancelled", "canceled", "expired", "delisted", "failed", "rejected", "refunded"]);
 const isHex64 = (s) => /^[0-9a-f]{64}$/i.test(String(s));
 
-/** Where a reply keeps payout.state, if it does: reply.payout, reply.watch.payout, reply.take.payout or reply.payment.payout. */
+/** Where a reply keeps payout: top-level (status or a track stage event), watch.payout, or take/payment.payout. */
 function payoutOf(r) {
-  for (const c of [r?.payout, r?.watch?.payout, r?.take?.payout, r?.payment?.payout, r?.watch?.payment?.payout]) if (c && typeof c === "object") return c;
+  if (!r || typeof r !== "object") return null;
+  for (const c of [r.payout, r.watch?.payout, r.data?.payout, r.take?.payout, r.payment?.payout, r.watch?.payment?.payout]) if (c && typeof c === "object") return c;
   return null;
 }
 
@@ -251,7 +255,26 @@ export async function watchFill(client, id, opts = {}) {
       return { outcome: "waiting", done: false };
     } finally { clearTimeout(timer); ctl.signal.removeEventListener("abort", stop); }
   };
-  const settle = (j) => j.outcome === "verified" ? result("verified", "filled and payout.state is verified")
+  // If /watch has a fill but no payout, one gentle GET /status/{id} (same spacing).
+  const readStatus = async () => {
+    const gap = lastStart + minS * 1000 - now();
+    if (gap > 0) await nap(client, Math.min(gap, Math.max(0, left())) / 1000, ctl.signal);
+    if (left() <= 0) return null;
+    lastStart = now();
+    const rctl = new AbortController(), stop = () => rctl.abort(ctl.signal.reason);
+    ctl.signal.addEventListener("abort", stop, { once: true });
+    const timer = setTimeout(() => rctl.abort(new Error("request timeout")), Math.max(1000, Math.min(left(), 15000)));
+    try {
+      const r = await client.statusByOfferId(id, { signal: rctl.signal });
+      if (r) last = r;
+      return judgeFill(r);
+    } catch (e) {
+      if (ctl.signal.aborted) throw abortError(ctl.signal);
+      if (e instanceof PoascanError && e.status && e.status !== 429 && e.status < 500) return last ? judgeFill(last) : { outcome: "waiting", done: false };
+      return last ? judgeFill(last) : { outcome: "waiting", done: false };
+    } finally { clearTimeout(timer); ctl.signal.removeEventListener("abort", stop); }
+  };
+    const settle = (j) => j.outcome === "verified" ? result("verified", "filled and payout.state is verified")
     : j.outcome === "failed" ? result("failed", `the offer ended as ${j.stage}`) : null;
   const backoff = async () => {
     if (!errs) return;
@@ -260,6 +283,7 @@ export async function watchFill(client, id, opts = {}) {
   };
   try {
     let j = await read(false); let s = j && settle(j); if (s) return s;
+    if (j && j.filled && !j.payoutState) { j = await readStatus(); s = j && settle(j); if (s) return s; }
     if (useStream) {
       const sctl = new AbortController(), sstop = () => sctl.abort(ctl.signal.reason);
       ctl.signal.addEventListener("abort", sstop, { once: true });
@@ -269,10 +293,15 @@ export async function watchFill(client, id, opts = {}) {
         // The stream only wakes the watcher: every stage event, and a heartbeat after 15 s of quiet, triggers one gentle /watch read.
         for await (const ev of sseStream(client, STREAMS.track, { query: { offer: id }, signal: sctl.signal, includeHeartbeats: true, maxReconnects: 3 })) {
           const stage = typeof ev.data === "object" && ev.data ? ev.data : null;
+          if (stage && (ev.event === "stage" || ev.event === "end")) {
+            last = stage;
+            s = settle(judgeFill(stage)); if (s) return s;
+          }
           if (ev.event === "hb" && now() - lastRead < 15000) continue;
           if (ev.event === "hb" || ev.event === "stage" || ev.event === "end") {
             lastRead = now();
             j = await read(false); if (j) { s = settle(j); if (s) return s; }
+            if (j && j.filled && !j.payoutState) { j = await readStatus(); if (j) { s = settle(j); if (s) return s; } }
             if (stage?.terminal === true || ev.event === "end") break;
           }
           if (left() <= 0) return timedOut();
@@ -291,6 +320,7 @@ export async function watchFill(client, id, opts = {}) {
       j = await read(true);
       if (!j) return timedOut();
       s = settle(j); if (s) return s;
+      if (j.filled && !j.payoutState) { j = await readStatus(); if (!j) return timedOut(); s = settle(j); if (s) return s; }
     }
   } finally { if (signal) signal.removeEventListener("abort", onAbort); ctl.abort(new Error("watch finished")); }
 }

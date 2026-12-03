@@ -16,9 +16,9 @@ SWAP_SPEC_URL = "https://poaswap.io/api/v1/openapi.json"
 # POASwap side: reads, plus the dry run compose, the Relay quote and the public balance read. No other write, nothing that signs or pays.
 SWAP_POSTS = {"/compose", "/relay/quote", "/balance"}
 # Hand written layer (stream helpers): these GET paths and these models are part of the SDK surface and are watched by spec_diff.py.
-SWAP_STREAMS = {"/stream": [], "/fills/stream": ["pair"], "/track/stream": ["offer"]}
+SWAP_STREAMS = {"/stream": [], "/fills/stream": ["pair"], "/track/stream": ["offer"], "/agent/stream": []}
 SWAP_MODELS = ["Book", "BookLevel", "BookPair", "BookPayout", "Quote", "QuotePair", "QuoteOffer", "QuoteError"]
-SWAP_SKIP = {"/stream", "/track/stream", "/agent/stream", "/fills/stream", "/beacon"}   # event streams and page internals: not in the SDK yet
+SWAP_SKIP = {"/stream", "/track/stream", "/agent/stream", "/fills/stream", "/beacon"}   # event streams are hand-written helpers; beacon is a page internal
 SWAP_BETA = {"/balance", "/", "/limits", "/candles", "/fills", "/agents/{agent}", "/incidents", "/webhooks/{id}/deliveries"}
 SWAP_UNSTABLE = {"/actions", "/actions/{action_id}"}   # write and builder status: shapes may change
 SCAN_SKIP = {"/mcp", "/healthz"}

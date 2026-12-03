@@ -16,10 +16,11 @@ from typing import Any, Optional
 from . import errors as E
 
 DEFAULT_MAX_MESSAGE_BYTES = 1024 * 1024
-# The public POASwap streams. /agent/stream is a web page's own session (its token travels in the URL) and is not offered.
-STREAMS = {"book": "/stream", "fills": "/fills/stream", "track": "/track/stream"}
+# The public POASwap streams. Last-Event-ID is sent only on book (/stream) and agent (/agent/stream).
+STREAMS = {"book": "/stream", "fills": "/fills/stream", "track": "/track/stream", "agent": "/agent/stream"}
+RESUME_STREAMS = {"/stream", "/agent/stream"}
 _FAILED = {"cancelled", "canceled", "expired", "delisted", "failed", "rejected", "refunded"}
-_NO_QUERY = {"token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"}
+_NO_QUERY = {"token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization", "page"}
 
 
 class Stopped(Exception):
@@ -69,12 +70,12 @@ def _json(s):
 
 def sse_stream(client, path, query=None, stop=None, last_event_id=None, base_backoff=1.0, max_backoff=30.0, max_reconnects=None,
                idle_timeout=60.0, max_message_bytes=DEFAULT_MAX_MESSAGE_BYTES, include_heartbeats=False, stop_on_end=True,
-               stop_when=None, rand=_random.random, on_reconnect=None):
+               stop_when=None, rand=_random.random, on_reconnect=None, headers=None, resume=None):
     """Generator of {"event", "id", "data"} dicts (data parsed as JSON when it is).
 
     Reconnects on its own with exponential backoff and jitter, never longer than max_backoff seconds, and sends Last-Event-ID
-    on a reconnect. Ends when the stop threading.Event is set (checked at least every 5 seconds), when you close() the generator,
-    or after an "end" event. max_reconnects: failed connects in a row before it raises (None: keep trying).
+    on a reconnect for /stream and /agent/stream only. Ends when the stop threading.Event is set (checked at least every 5 seconds),
+    when you close() the generator, or after an "end" event. max_reconnects: failed connects in a row before it raises (None: keep trying).
     idle_timeout: reconnect when nothing, not even a heartbeat, arrives for this many seconds."""
     q = {k: v for k, v in (query or {}).items() if v is not None}
     bad = sorted(k for k in q if str(k).lower() in _NO_QUERY)
@@ -82,7 +83,8 @@ def sse_stream(client, path, query=None, stop=None, last_event_id=None, base_bac
         raise ValueError(f"{', '.join(bad)} never goes in a URL")
     url = client.base_url + path + ("?" + urllib.parse.urlencode(q) if q else "")
     client._pin(url)
-    last_id, server_retry, fails = last_event_id, None, 0
+    do_resume = RESUME_STREAMS.__contains__(path) if resume is None else bool(resume)
+    last_id, server_retry, fails = (last_event_id if do_resume else None), None, 0
 
     def check():
         if stop is not None and stop.is_set():
@@ -93,7 +95,9 @@ def sse_stream(client, path, query=None, stop=None, last_event_id=None, base_bac
             check()
             reason, wait = "closed by the server", None
             hd = {"User-Agent": client.user_agent, "Accept": "text/event-stream", "Cache-Control": "no-cache"}
-            if last_id is not None:
+            if headers:
+                hd.update({k: v for k, v in headers.items() if v is not None})
+            if do_resume and last_id not in (None, ""):
                 hd["Last-Event-ID"] = last_id
             req = urllib.request.Request(url, method="GET", headers=hd)
             resp, sock_timeout = None, min(5.0, idle_timeout)
@@ -133,7 +137,7 @@ def sse_stream(client, path, query=None, stop=None, last_event_id=None, base_bac
                         it = parse_sse(_Patient(resp, idle_timeout, check), max_message_bytes)
                         for ev, ident, data, retry in it:
                             idle_since = time.monotonic()
-                            if ident is not None:
+                            if do_resume and ident is not None:
                                 last_id = ident
                             if retry is not None:
                                 server_retry = retry / 1000.0
@@ -220,7 +224,9 @@ def _payout_of(r):
     if not isinstance(r, dict):
         return None
     w = r.get("watch") if isinstance(r.get("watch"), dict) else {}
-    cands = [r.get("payout"), w.get("payout"), (r.get("take") or {}).get("payout") if isinstance(r.get("take"), dict) else None,
+    data = r.get("data") if isinstance(r.get("data"), dict) else {}
+    cands = [r.get("payout"), w.get("payout"), data.get("payout"),
+             (r.get("take") or {}).get("payout") if isinstance(r.get("take"), dict) else None,
              (r.get("payment") or {}).get("payout") if isinstance(r.get("payment"), dict) else None]
     return next((c for c in cands if isinstance(c, dict)), None)
 
@@ -339,13 +345,33 @@ def watch_fill(client, offer_id, timeout=600.0, use_stream=True, min_interval=3.
             st["errs"] += 1
             return {"outcome": "waiting", "done": False}
 
+    def read_status():
+        gap = st["start"] + min_s - now()
+        if gap > 0:
+            nap(min(gap, max(0.0, left())))
+        if left() <= 0:
+            return None
+        st["start"] = now()
+        try:
+            r = client.status_by_offer_id(offer_id)
+            if r is not None:
+                st["last"] = r
+            return judge_fill(r)
+        except E.PoascanError:
+            return judge_fill(st["last"]) if st["last"] is not None else {"outcome": "waiting", "done": False}
+
+    def maybe_status(j):
+        if j and j.get("filled") and not j.get("payout_state"):
+            return read_status()
+        return j
+
     def backoff():
         if st["errs"]:
             d = min(max_backoff, min_s * 2 ** min(st["errs"], 10))
             nap(min(d / 2 + rand() * d / 2, max(0.0, left())))
 
     try:
-        j = read(False)
+        j = maybe_status(read(False))
         s = j and settle(j)
         if s:
             return s
@@ -356,16 +382,22 @@ def watch_fill(client, offer_id, timeout=600.0, use_stream=True, min_interval=3.
                                      stop_when=lambda e: isinstance(e["data"], dict) and e["data"].get("terminal") is True):
                     if left() <= 0:
                         return timed_out()
+                    data = ev["data"] if isinstance(ev.get("data"), dict) else None
+                    if data and ev["event"] in ("stage", "end"):
+                        st["last"] = data
+                        s = settle(judge_fill(data))
+                        if s:
+                            return s
                     if ev["event"] == "hb" and now() - last_read < 15:
                         continue
                     if ev["event"] in ("hb", "stage", "end"):
                         last_read = now()
-                        j = read(False)
+                        j = maybe_status(read(False))
                         if j:
                             s = settle(j)
                             if s:
                                 return s
-                        if ev["event"] == "end" or (isinstance(ev["data"], dict) and ev["data"].get("terminal") is True):
+                        if ev["event"] == "end" or (data and data.get("terminal") is True):
                             break
             except E.PoascanError:
                 if left() <= 0:
@@ -376,7 +408,7 @@ def watch_fill(client, offer_id, timeout=600.0, use_stream=True, min_interval=3.
             backoff()
             if left() <= 0:
                 return timed_out()
-            j = read(True)
+            j = maybe_status(read(True))
             if j is None:
                 return timed_out()
             s = settle(j)

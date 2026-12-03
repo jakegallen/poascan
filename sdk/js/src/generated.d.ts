@@ -417,12 +417,14 @@ export interface SwapOps {
   /** Public market and network stats GET /stats. Cost 2.
    * @param options.segment an archived segment number (read-only); the current one by default, and an unknown value falls back to it */
   stats(options?: OpOptions & { segment?: number; }): Promise<any>;
-  /** One Agent's or address's offers and takes GET /status. Cost 2.
+  /** One Agent's or address's offers and takes, or one offer via offer= or id= GET /status. Cost 2.
    * @param options.address poa1 address, Agent name, or public Solana or 0x address
+   * @param options.offer 64-hex offer id, fill txid or payment ref (same record as /status/{offer_id}, including payout)
+   * @param options.id Alias of offer=: 64-hex offer id, fill txid or payment ref
    * @param options.page page, 20 a page
    * @param options.per_page 1 to 100 */
-  status(options?: OpOptions & { address: string; page?: number; per_page?: number; }): Promise<any>;
-  /** One offer or take, in plain words GET /status/{offer_id}. Cost 2.
+  status(options?: OpOptions & { address?: string; offer?: string; id?: string; page?: number; per_page?: number; }): Promise<any>;
+  /** One offer or take, in plain words, including payout (same BookPayout as a /book ask, including after a fill; unknown if not confirmed) GET /status/{offer_id}. Cost 2.
    * @param options.ref optional: your payment ref from swap-take */
   statusByOfferId(offerId: string | number, options?: OpOptions & { ref?: string; }): Promise<any>;
   /** Every swap offer, newest activity first GET /swaps. Cost 1.
@@ -442,14 +444,14 @@ export interface SwapOps {
    * @param options.agent poa1 address or Agent name
    * @param options.pay public payer address */
   track(options?: OpOptions & { offer?: string; agent?: string; pay?: string; }): Promise<any>;
-  /** Fill watcher for many offers, 20 a page with next GET /watch. Cost 1.
+  /** Fill watcher for many offers, 20 a page with next. Each item includes payout (same BookPayout as a /book ask, including after a fill). GET /watch. Cost 1.
    * @param options.offers 64-hex offer ids, comma separated (up to 200)
    * @param options.cursor from next */
-  watch(options?: OpOptions & { offers: string; cursor?: number; }): Promise<any>;
-  /** Fill watcher for one offer: status, fill, payment check, watchers and state_key. With since and wait it answers as soon as the state changes GET /watch/{offer_id}. Cost 1.
+  watch(options?: OpOptions & { offers: string; cursor?: number; }): Promise<WatchPage>;
+  /** Fill watcher for one offer: status, fill, payment check, payout, watchers and state_key. With since and wait it answers as soon as the state changes GET /watch/{offer_id}. Cost 1.
    * @param options.since state_key from the last reply
    * @param options.wait seconds to wait for a change, 0 to 25 */
-  watchByOfferId(offerId: string | number, options?: OpOptions & { since?: string; wait?: number; }): Promise<any>;
+  watchByOfferId(offerId: string | number, options?: OpOptions & { since?: string; wait?: number; }): Promise<WatchOne>;
   /** A webhook's status (secret masked). The token goes in the X-POASwap-Token header, never the URL (?token= links work until 2026-11-27) GET /webhooks/{id}. Cost 1. */
   webhooksById(id: string | number, options?: OpOptions): Promise<any>;
   /** A webhook's last 20 delivery attempts, newest first (event, offer, status, ok, ms). The token goes in the X-POASwap-Token header, never the URL GET /webhooks/{id}/deliveries. Cost 1. Beta: may change. */
@@ -457,7 +459,7 @@ export interface SwapOps {
 }
 
 
-// Models from the pinned POASwap spec 1.1.8. Every field is optional unless the spec marks it required.
+// Models from the pinned POASwap spec 1.1.9. Every field is optional unless the spec marks it required.
 export interface ApiMeta {
   api_version?: string;
   commit?: string | null;
@@ -787,4 +789,51 @@ export interface SwapStatus {
   upstream?: string;
   url?: string;
   version?: number;
+}
+export interface WatchOne {
+  book_age_s?: number | null;
+  changed?: boolean;
+  next?: Record<string, unknown>;
+  note?: string | null;
+  notify?: Record<string, unknown>;
+  retry_after_s?: number | null;
+  waited_s?: number;
+  watch?: WatchRecord;
+}
+export interface WatchPage {
+  count?: number;
+  cursor?: number;
+  items?: Array<WatchRecord>;
+  next?: number | null;
+  next_url?: string | null;
+  page_size?: number;
+  unknown?: Array<string>;
+}
+export interface WatchRecord {
+  asset?: string;
+  chain?: string;
+  created_ts?: number | null;
+  expires_ts?: number | null;
+  fill_at?: string | null;
+  fill_final?: boolean | null;
+  fill_ts?: number | null;
+  fill_txid?: string | null;
+  filled?: boolean;
+  label?: string;
+  offer_id?: string;
+  page?: string;
+  pair?: string;
+  payment?: string | null;
+  payout?: BookPayout;
+  poa?: number | null;
+  released?: boolean | null;
+  stage?: string;
+  stall_note?: string | null;
+  stalled?: boolean;
+  stalled_for_s?: number | null;
+  state_key?: string;
+  status?: string;
+  terminal?: boolean;
+  want?: number | null;
+  watchers?: number;
 }

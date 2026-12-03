@@ -5,9 +5,9 @@
 import * as SCAN from "./scan.generated.js";
 import * as SWAP from "./swap.generated.js";
 import { sseStream, watchFill, judgeFill, parseSse, STREAMS, FillTimeout, DEFAULT_MAX_MESSAGE_BYTES } from "./stream.js";
-import { BY_STATUS, PoascanError, BadRequest, Forbidden, NotFound, RateLimited, Unavailable, HostNotAllowed, ResponseTooLarge, RetryAfterTooLong,
+import { BY_STATUS, PoascanError, BadRequest, Forbidden, Unauthorized, NotFound, RateLimited, Unavailable, HostNotAllowed, ResponseTooLarge, RetryAfterTooLong,
   RedirectRefused, cleanText, isMissing, isWarming, warmingInfo, orNull } from "./errors.js";
-export { PoascanError, BadRequest, Forbidden, NotFound, RateLimited, Unavailable, HostNotAllowed, ResponseTooLarge, RetryAfterTooLong, RedirectRefused,
+export { PoascanError, BadRequest, Forbidden, Unauthorized, NotFound, RateLimited, Unavailable, HostNotAllowed, ResponseTooLarge, RetryAfterTooLong, RedirectRefused,
   cleanText, isMissing, isWarming, warmingInfo, orNull };
 export { parseSse, judgeFill, FillTimeout, STREAMS, DEFAULT_MAX_MESSAGE_BYTES };
 export const SCAN_OPS = SCAN.OPS, SWAP_OPS = SWAP.OPS, SCAN_SPEC_VERSION = SCAN.SPEC_VERSION, SWAP_SPEC_VERSION = SWAP.SPEC_VERSION;
@@ -15,7 +15,7 @@ export const SCAN_OPS = SCAN.OPS, SWAP_OPS = SWAP.OPS, SCAN_SPEC_VERSION = SCAN.
 export const DEFAULT_BASE = "https://poascan.io";
 export const SWAP_BASE = "https://poaswap.io/api/v1";
 const NO_QUERY = new Set(["token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"]);
-export const VERSION = "0.3.1";
+export const VERSION = "0.3.2";
 export const DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const LIST_KEYS = ["rows", "items", "txs", "results", "tokens", "collections", "events", "domains", "holders", "balances", "records"];
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);   // the only ones retried on their own
@@ -195,18 +195,24 @@ export class SwapClient extends BaseClient {
 SwapClient.OPS = SWAP.OPS; SwapClient.STABILITY = SWAP.STABILITY; SwapClient.SPEC_VERSION = SWAP.SPEC_VERSION;
 SWAP.installSwapOps(SwapClient);
 
-/** Follow a public POASwap stream, read only: "book" (/stream), "fills" (/fills/stream) or "track" (/track/stream, pass offer).
+/** Follow a public POASwap stream, read only: "book" (/stream), "fills" (/fills/stream), "track" (/track/stream, pass offer)
+ *  or "agent" (/agent/stream, pass token in Authorization, never the URL).
  *  for await (const ev of client.swap.stream("fills", { pair: "SOL-solana" })) ...  See sseStream for the options. */
 SwapClient.prototype.stream = function (name, opts = {}) {
   const path = STREAMS[name];
   if (!path) throw new TypeError(`stream must be one of ${Object.keys(STREAMS).join(", ")}`);
-  const { pair, offer, ...rest } = opts;
-  const query = { ...(rest.query || {}) };
+  const { pair, offer, token, page, query: qIn, headers: hIn, ...rest } = opts;
+  if (page !== undefined || qIn?.page !== undefined) throw new TypeError("page never goes in a URL; pass token so it travels in a header");
+  const query = { ...(qIn || {}) };
   if (pair !== undefined) query.pair = pair;
   if (offer !== undefined) query.offer = offer;
   if (name === "track" && !query.offer) throw new TypeError("offer is required for the track stream");
-  const { query: _q, ...o } = rest;
-  return sseStream(this, path, { ...o, query, stopWhen: name === "track" ? (e) => e.data?.terminal === true : undefined });
+  const headers = { ...(hIn || {}) };
+  if (name === "agent") {
+    if (!token) throw new TypeError("token is required for the agent stream and travels in Authorization, never the URL");
+    headers.Authorization = String(token).startsWith("Bearer ") ? token : "Bearer " + token;
+  }
+  return sseStream(this, path, { ...rest, query, headers, stopWhen: name === "track" ? (e) => e.data?.terminal === true : undefined });
 };
 
 /** Follow one offer to verified, failed or a timeout. Done only when it is filled and payout.state is "verified"; unknown is not done. */
