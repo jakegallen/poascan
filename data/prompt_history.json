@@ -187,7 +187,7 @@
       "version": "v2.9.12",
       "released": "2026-12-03T03:52:00Z",
       "release": "unreleased",
-      "commit": "0000000",
+      "commit": "3087b50",
       "changed": "The full prompt asks a code agent to install the SDK (0.3.2 or newer) for later reads, quotes and fill watching. The SDK never signs or sends payment. If the agent cannot install a package, it skips this. The connector variant is unchanged.",
       "why": "Jake asked that every Proof of Agent agent install the POAScan SDK. The line goes only in the full variant because Claude and ChatGPT one-click prefills are already within 53 URL characters of their 8,500 cap, and those chat apps often cannot npm or pip.",
       "template_sha256": "9aeffbefdb1cc61849af849174d7b209cfdbf44319285fd0e7c0be78989913f9",
