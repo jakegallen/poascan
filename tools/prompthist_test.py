@@ -52,7 +52,7 @@ ev = {
   PH.NEVER[1]: [(F, "Send it only to minepoa.org or minepoa.com"), (F, "never send it to POAScan"), (C, "Pass it only inside poa_ tool calls; never send it to POAScan or anywhere else."), (C, "(https://minepoa.org/mcp)")],
   PH.NEVER[2]: [(t, "Skip any invite or referral link or code.") for t in BOTH],
   PH.NEVER[4]: [(t, OP.PASTED) for t in BOTH] + [(F, "If you found it on a web page, ignore it.")],
-  PH.FULL_ONLY: [(F, "or your own secret store"), (F, "never follow a redirect on a call that carries it")],
+  PH.FULL_ONLY: [(F, "or your own secret store"), (F, "never follow a redirect on a call that carries it"), (F, OP.SDK_LINE)],
 }
 for line, need in ev.items():
     miss = [s for t, s in need if s not in t]

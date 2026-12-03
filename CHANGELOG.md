@@ -60,6 +60,12 @@ Hardening, in both languages. Existing method names and answer shapes are unchan
 - A server's error message is untrusted: links and URLs are stripped from `error.message` (`str(error)`). `error.body` stays the raw answer.
 - A `Retry-After` above the cap used to be waited for at the cap and retried; it now raises `RetryAfterTooLong`.
 
+## [1.26.461] - 2026-12-02
+
+### Join prompt v2.9.12
+- The full /start prompt asks a code agent to install the SDK: `npm i @poascan/sdk@latest` or `pip install -U poascan`. It never signs or sends payment. If the agent cannot install a package, it skips this. The connector variant is unchanged, so Claude and ChatGPT one-click prefills stay under their cap.
+- The All steps section on /start and the "What this prompt does" full-prompt line mention the same install commands.
+
 ## [1.26.460] - 2026-12-02
 
 ### Added
