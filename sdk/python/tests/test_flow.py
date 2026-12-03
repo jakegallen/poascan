@@ -113,7 +113,9 @@ class Stage(unittest.TestCase):
         s = F.offer_stage_of
         self.assertEqual(s({"state": "open"}), "open")
         self.assertEqual(s({"state": "open", "take_pending": True}), "taken")
-        self.assertEqual(s({"state": "held", "receipt_waiting": True}), "pending_receipt")
+        self.assertEqual(s({"state": "held", "receipt_waiting": True}), "payment_held_awaiting_receipt")
+        self.assertEqual(s({"state": "held", "receipt_waiting": True}, {"broadcast": True}), "pending_receipt")
+        self.assertEqual(s({"state": "open"}, {"intent": {"ref": "5U1r", "broadcast": False}}), "payment_held_awaiting_receipt")
         self.assertEqual(s({"state": "held", "receipt_ready": True}), "receipt_ready")
         self.assertEqual(s({"state": "filled"}), "fill_pending")
         self.assertEqual(s({"state": "filled", "fill_id": FILL}), "filled")
@@ -692,7 +694,7 @@ class Siblings(unittest.TestCase):
         c = poascan.Client()
         self.assertIsInstance(c.minepoa, MinepoaClient)
         self.assertEqual(c.minepoa.base_url, "https://minepoa.com")
-        self.assertEqual(poascan.__version__, "0.6.2")
+        self.assertEqual(poascan.__version__, "0.6.3")
 
     def test_maker_plan_alerts(self):
         p = poascan.maker_offer_plan("SOL-solana", 5, want_amount=0.1, ttl_seconds=3600, verified_address="So" + "1" * 40)
@@ -874,6 +876,96 @@ class Sdk061(unittest.TestCase):
         self.assertRegex(seen[0]["off_market_warning"] or "", r"x the best same-side ask")
         self.assertTrue(any(w.get("code") == "off_market" for w in (seen[0].get("warnings") or [])))
         self.assertEqual(e.writes, [])
+
+
+
+
+
+    def test_hosted_hold_saves_payment_ref_and_flags_payment_not_broadcast_only_after_receipt_and_watchdog(self):
+        self.assertEqual(F.payment_ref_from({"ok": True, "ref": "5U1rFke9xxx"}), "5U1rFke9xxx")
+        self.assertIs(F.broadcast_of({"broadcast": False}), False)
+        self.assertTrue(F.receipt_signed_of({"receipt_ready": True}))
+        state = {"s": "open", "signed": False, "broadcast": False, "takes": 0}
+
+        def route(env, m, h, p, q, hd, b):
+            if p == "/api/hosted/swap-take":
+                state["takes"] = state.get("takes", 0) + 1
+                state["s"] = "held"
+                return js({"ok": True, "ref": "5U1rFke9xxx"})
+            if p == f"/api/swap-intents/{ID}":
+                return js([{"ref": "5U1rFke9xxx", "taker": "t", "receipt_ready": state.get("signed") is True, "broadcast": state.get("broadcast")}])
+            if p == f"/status/{ID}":
+                s = state.get("s", "open")
+                if s == "ready":
+                    return js({"state": "held", "receipt_ready": True, "take_pending": True})
+                if s == "held":
+                    return js({"state": "held", "take_pending": True, "receipt_waiting": True})
+                return js({"state": "open"})
+            return take_route(state)(env, m, h, p, q, hd, b)
+
+        e = Env(route)
+        st = F.MemoryStateStore()
+        calls = []
+
+        def sig(ctx):
+            calls.append(ctx["kind"])
+            return {"headers": {"Authorization": "Bearer test-token-123456"}}
+
+        r = F.take_flow(e.swap, ID, sig, yes, store=st, poll=1, receipt_timeout=1)
+        self.assertEqual(r["status"], "waiting")
+        self.assertEqual(r["stage"], "payment_held_awaiting_receipt")
+        self.assertEqual(r["payment_ref"], "5U1rFke9xxx")
+        self.assertIs(r["broadcast"], False)
+        self.assertEqual(calls, ["take"])
+        self.assertRegex(" ".join(r["reasons"]), r"receipt is not ready")
+
+        s = F.settlement(e.swap, ID)
+        self.assertEqual(s["stage"], "payment_held_awaiting_receipt")
+        self.assertIs(s["broadcast"], False)
+        self.assertEqual(s["payment_ref"], "5U1rFke9xxx")
+        self.assertTrue(s["take_in_progress"])
+        self.assertFalse(s["payment_not_broadcast"])
+
+        state["s"] = "ready"
+        state["signed"] = True
+        r2 = F.take_flow(e.swap, ID, sig, yes, store=st, poll=1, stuck_after=60)
+        self.assertEqual(r2["status"], "waiting")
+        self.assertIs(r2["broadcast"], False)
+        self.assertEqual(r2["payment_ref"], "5U1rFke9xxx")
+        self.assertRegex(" ".join(r2["reasons"]), r"designed hosted hold")
+        self.assertEqual(calls, ["take"])
+
+        rec = st.get(f"take:{ID}")
+        rec["receipt_ready_at"] = 0
+        st.set(f"take:{ID}", rec)
+        r3 = F.take_flow(e.swap, ID, sig, yes, store=st, poll=1, now=lambda: 100, stuck_after=0)
+        self.assertEqual(r3["status"], "payment_not_broadcast")
+        self.assertIs(r3["broadcast"], False)
+        self.assertEqual(r3["payment_ref"], "5U1rFke9xxx")
+        self.assertRegex(" ".join(r3["reasons"]), r"never re-sign")
+        self.assertEqual(calls, ["take"])
+
+        s3 = F.settlement(e.swap, ID)
+        self.assertTrue(s3["payment_not_broadcast"])
+        self.assertIs(s3["broadcast"], False)
+        self.assertEqual(s3["stage"], "receipt_ready")
+
+    def test_settlement_shows_take_in_progress_from_minepoa_intent(self):
+        def route(env, m, h, p, q, hd, b):
+            if p == f"/api/swap-intents/{ID}":
+                return js([{"ref": "5U1rFke9xxx", "taker": "t", "receipt_ready": False, "broadcast": False}])
+            if p == f"/status/{ID}":
+                return js({"state": "open", "found": True})
+            if p.startswith("/api/v1/swaps/"):
+                return js({"offer_id": ID, "status": "open"})
+            return js(READY) if p in ("/swaps/status", "/api/status") else js({}, 404)
+        s = F.settlement(Env(route).swap, ID)
+        self.assertNotEqual(s["stage"], "open")
+        self.assertEqual(s["stage"], "payment_held_awaiting_receipt")
+        self.assertTrue(s["take_in_progress"])
+        self.assertIs(s["broadcast"], False)
+        self.assertEqual(s["payment_ref"], "5U1rFke9xxx")
+        self.assertFalse(s["payment_not_broadcast"])
 
 
 

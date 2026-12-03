@@ -11,6 +11,17 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.6.3 (`@poascan/sdk` and `poascan`)
+Additive, in both packages. The SDK still never signs, holds keys or sends payment.
+
+#### Fixed
+- `takeFlow` / `settlement`: `broadcast:false` before the maker receipt is the designed hosted hold (payment signed and held on minepoa, broadcast after the receipt). The stage is `payment_held_awaiting_receipt`, not an error. `payment_not_broadcast` is flagged only if broadcast stays false after the receipt is signed, past the watchdog (default 20 min). Never re-sign or create a new payment; re-broadcast the same signed tx.
+- `takeFlow` saves `paymentRef` from the take reply (falling back to status / minepoa intents).
+- `settlement()` shows a take in progress from the minepoa intent (not just `open`), and surfaces `broadcast`, `paymentRef` / `payment_ref`, `paymentNotBroadcast` / `payment_not_broadcast`, and `takeInProgress` / `take_in_progress`.
+
+#### Changed
+- Versions move to 0.6.3. `/api/v1` `sdk.version` is 0.6.3.
+
 ### SDK 0.6.2 (`@poascan/sdk` and `poascan`)
 Additive, in both packages. The SDK still never signs, holds keys or sends payment.
 
