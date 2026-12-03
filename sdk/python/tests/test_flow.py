@@ -628,6 +628,59 @@ class TakeFlow(unittest.TestCase):
             F.wait_for(e.swap, ID, "filled", timeout=5)
 
 
+class Spec113(unittest.TestCase):
+    def test_union_and_attesting(self):
+        self.assertEqual(list(A.ALERT_TYPES), ["offer.listed", "offer.taken", "offer.held", "payment.held", "payment.attesting", "receipt.waiting", "receipt.signed", "offer.filled",
+                                               "offer.settled", "offer.expired", "offer.cancelled", "offer.refunded", "network.warming", "network.ready", "epoch.closing"])
+        a = A.parse_alert({"id": "e1", "type": "payment.attesting", "attestations": 2, "required": 5, "trade_window": {"state": "ready"}})
+        self.assertEqual((a["known"], a["attestations"], a["required"], a["trade_window"]["state"]), (True, 2, 5, "ready"))
+        self.assertIsNone(A.parse_alert({"id": "e2", "type": "payment.attesting", "attestations": 1})["required"])
+        self.assertTrue(A.parse_alert({"id": "e3", "type": "offer.settled"})["terminal"])
+        u = A.parse_alert({"id": "e4", "type": "offer.brand_new"})
+        self.assertEqual((u["known"], u["type"], u["raw"]["type"]), (False, "offer.brand_new", "offer.brand_new"))
+
+    def test_window_note(self):
+        e = Env(lambda env, m, h, p, q, hd, b: js({"available": True, "trade_window": {"state": "recovering", "note": "Advice only."}}))
+        w = F.window(e.swap)
+        self.assertEqual((w["state"], w["note"], w["caution"]), ("recovering", "Advice only.", True))
+
+    def test_settlement_required_from_minepoa_status(self):
+        def route(env, m, h, p, q, hd, b):
+            if p == f"/api/v1/swaps/{ID}":
+                return js({"offer_id": ID, "status": "held", "payment_landed": False, "payment_attestations": 0})
+            if p == f"/status/{ID}":
+                return js({"state": "open", "take_pending": True})
+            if p == "/api/status":
+                return js({"K": 5})
+            return js({}, 404)
+        e = Env(route)
+        s = F.settlement(e.swap, ID)
+        self.assertEqual((s["attestations_needed"], s["attestations_needed_source"]), (5, "minepoa_status"))
+        s2 = F.settlement(e.swap, ID, required=7)
+        self.assertEqual((s2["attestations_needed"], s2["attestations_needed_source"]), (7, "api"))
+        e2 = Env(lambda env, m, h, p, q, hd, b: js({"offer_id": ID, "status": "held"}) if "/swaps/" in p else js({}, 404))
+        self.assertIsNone(F.settlement(e2.swap, ID)["attestations_needed"])
+
+    def test_wait_for_offer_uses_verified_chains(self):
+        def run(vc, reader):
+            clk = [0.0]
+
+            def route(env, m, h, p, q, hd, b):
+                if p == "/book":
+                    return js({"pairs": [{"key": "SOL|solana", "asks": []}]})
+                if p.startswith("/agents/"):
+                    return js({"maker": {"offers": 0, "open": 0}, "verified_chains": vc})
+                return js({}, 404)
+            e = Env(route)
+            e.swap._sleep = lambda s: clk.__setitem__(0, clk[0] + s)
+            return poascan.wait_for_offer(e.swap, "SOL-solana", maker="poa1M", min_interval=60, diagnose_after=120, timeout=300, read_maker_chains=reader, now=lambda: clk[0])
+        called = []
+        r = run({"solana": {"address": "S", "verified": True}, "ethereum": None, "source": "x", "note": "n"}, lambda m: called.append(m) or {})
+        self.assertEqual((called, r["diagnosis"]["chains_source"]), ([], "verified_chains"))
+        r = run({"solana": None, "ethereum": None, "source": "x", "note": "not cached"}, lambda m: called.append(m) or {"solana": {"verified": False}})
+        self.assertEqual((len(called), r["diagnosis"]["chains"]), (1, {"solana": {"verified": False}}))
+
+
 class Siblings(unittest.TestCase):
     def test_client_has_minepoa_and_version(self):
         c = poascan.Client()

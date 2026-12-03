@@ -60,7 +60,7 @@ export function offerStageOf(status, extra) {
  * Pass notices: true to also read minepoa's public notices (/api/notices) once, optional, additive: a pause or planned restart shows as window.notice.
  */
 export async function window(swap, { signal, notices = false } = {}) {
-  const w = { state: "unknown", light: null, phase: null, readyEtaSeconds: null, nextCloseInS: null, safeMinSecondsLeft: null, message: null, available: null,
+  const w = { state: "unknown", light: null, phase: null, readyEtaSeconds: null, nextCloseInS: null, safeMinSecondsLeft: null, message: null, note: null, available: null,
     ready: false, defer: false, caution: false, notice: null, known: false, readError: null };
   try {
     const st = await swap.swapsStatus({ signal });
@@ -71,6 +71,7 @@ export async function window(swap, { signal, notices = false } = {}) {
       const n = (v) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
       w.readyEtaSeconds = n(tw.ready_eta_seconds); w.nextCloseInS = n(tw.next_close_in_s); w.safeMinSecondsLeft = n(tw.safe_min_seconds_left);
       w.message = typeof tw.message === "string" ? cleanText(tw.message, 300) : null;
+      w.note = typeof tw.note === "string" ? cleanText(tw.note, 300) : null;
     }
   } catch (e) {
     const p = parseWarming(e);
@@ -214,9 +215,10 @@ export async function refundsByOffer(swap, offerId, { epochs = [], scan, signal,
 /**
  * The settlement view of one offer: payment_landed, payment_attestations, fill_attestations and refunds by offer. Reads POAScan's swaps row and POASwap /status.
  * Operator semantics: payment_landed is display only. It is true once payment_attestations is above zero and it does NOT release escrow (releasesEscrow is always false).
+ * required (optional): the K from a payment.attesting alert. When neither the API row nor the alert has it, K is read from minepoa /api/status (K, currently 5).
  * A missing payment_landed is unknown (null), never false. attestationsNeeded (the K in n of K) and etaSeconds are filled only when the API sends them, else null.
  */
-export async function settlement(swap, offerId, { scan, signal, epochs = [] } = {}) {
+export async function settlement(swap, offerId, { scan, signal, epochs = [], required } = {}) {
   if (!isHex64(offerId)) throw new TypeError("offerId must be a 64-hex offer id");
   const sc = scan ?? swap.scanClient, errors = [];
   const [row, st] = await Promise.all([
@@ -229,13 +231,14 @@ export async function settlement(swap, offerId, { scan, signal, epochs = [] } = 
   let landed = raw === true || raw === false ? raw : typeof raw === "string" || typeof raw === "number" ? (raw !== "" && raw !== 0 && raw !== "0" ? true : null) : null;
   let derived = false;
   if (landed !== true && pa !== null && pa > 0) { landed = true; derived = true; }
-  const k = asNum(firstDef(get("attestations_needed"), get("attestations_required"), get("payment_attestations_needed")));
+  let k = asNum(firstDef(get("attestations_needed"), get("attestations_required"), get("payment_attestations_needed"), required)), kSource = k === null ? null : "api";
+  if (k === null) { try { const ms = await swap.minepoa.read("/api/status", { signal }); const mk = asNum(ms?.K); if (mk !== null && mk > 0) { k = mk; kSource = "minepoa_status"; } } catch { /* K stays unknown */ } }
   const eta = asNum(firstDef(get("settle_eta_seconds"), get("attestation_eta_seconds"), get("eta_seconds")));
   const refunds = await refundsByOffer(swap, offerId, { epochs, scan: sc, signal }).catch((e) => { errors.push(`refunds: ${cleanText(e?.message || e, 80)}`); return { refunded: null, refunds: [] }; });
   return {
     offer: offerId, found: !!(row || (st && st.found !== false)), stage: offerStageOf(st, row ? { status: row.status, node_state: row.node_state, payment_landed: landed, payment_attestations: pa, fill_attestations: fa } : { payment_landed: landed, payment_attestations: pa, fill_attestations: fa }),
     paymentLanded: landed, paymentLandedDerived: derived, paymentLandedAt: row?.payment_landed_at ?? null, paymentAttestations: pa, fillAttestations: fa,
-    attestationsNeeded: k, etaSeconds: eta, refunded: refunds.refunded, refunds: refunds.refunds,
+    attestationsNeeded: k, attestationsNeededSource: kSource, etaSeconds: eta, refunded: refunds.refunded, refunds: refunds.refunds,
     releasesEscrow: false, note: "payment_landed is display only: true once payment_attestations is above zero. It does not release escrow.", errors,
   };
 }

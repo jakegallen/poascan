@@ -1,14 +1,14 @@
-// POASwap swap alerts (spec 1.1.12): typed events, a signed subscribe, replay, pending, an SSE follower with resume, and a webhook check.
+// POASwap swap alerts (spec 1.1.13): typed events, a signed subscribe, replay, pending, an SSE follower with resume, and a webhook check.
 // Alerts only read state POASwap already holds. Nothing here signs: subscribeAlerts hands the body to YOUR signer and sends only the signature it returns.
 // The subscription secret goes in the Authorization header, never in a URL, and is never logged. Browser safe: no node: imports.
 import { PoascanError, Unauthorized, FlowStopped, classifyError, cleanText } from "./errors.js";
 import { sseStream } from "./stream.js";
 import { verifySwapSignature } from "./webhooks-core.js";
 
-/** Every event type POASwap 1.1.12 sends. A type this version does not know still comes through, with known false. */
-export const ALERT_TYPES = Object.freeze(["offer.listed", "offer.taken", "payment.held", "receipt.waiting", "receipt.signed", "offer.filled", "offer.expired",
-  "offer.cancelled", "offer.refunded", "network.warming", "network.ready", "epoch.closing"]);
-const TERMINAL = new Set(["offer.filled", "offer.expired", "offer.cancelled", "offer.refunded"]);
+/** Every event type POASwap 1.1.13 sends (the typed union, exactly these 15 names). A type this version does not know still comes through, with known false. */
+export const ALERT_TYPES = Object.freeze(["offer.listed", "offer.taken", "offer.held", "payment.held", "payment.attesting", "receipt.waiting", "receipt.signed", "offer.filled",
+  "offer.settled", "offer.expired", "offer.cancelled", "offer.refunded", "network.warming", "network.ready", "epoch.closing"]);
+const TERMINAL = new Set(["offer.settled", "offer.filled", "offer.expired", "offer.cancelled", "offer.refunded"]);
 const NETWORK = new Set(["network.warming", "network.ready", "epoch.closing"]);
 const isNum = (v) => typeof v === "number" && Number.isFinite(v);
 
@@ -25,6 +25,9 @@ export function parseAlert(raw) {
     agent: typeof r.agent === "string" ? r.agent : null, time: typeof r.time === "string" ? r.time : null, secondsLeft: isNum(r.seconds_left) ? r.seconds_left : null,
     actionNeeded: r.action_needed === true, nextStep: typeof r.next_step === "string" ? cleanText(r.next_step, 400) : null, reminder: r.reminder === true,
     offer: r.offer && typeof r.offer === "object" ? r.offer : null, terminal: TERMINAL.has(type), network: NETWORK.has(type), raw: r,
+    // payment.attesting: attestations is n; required is K and is present only when minepoa publishes it. It fires when n changes.
+    attestations: isNum(r.attestations) ? r.attestations : null, required: isNum(r.required) ? r.required : null,
+    tradeWindow: r.trade_window && typeof r.trade_window === "object" ? r.trade_window : null,
   };
 }
 

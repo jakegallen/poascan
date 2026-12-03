@@ -106,7 +106,7 @@ def window(swap, notices=False):
     Returns {state, light, phase, ready_eta_seconds, next_close_in_s, safe_min_seconds_left, message, available, ready, defer, caution, notice, known, read_error}.
     An epoch close takes about 15 min and an upgrade about 30 min today (shrinking to 2 to 5 min); the API stops accepting writes in those windows.
     Every number comes from the API, none is a constant. notices=True also reads minepoa's public /api/notices once (optional, additive)."""
-    w = {"state": "unknown", "light": None, "phase": None, "ready_eta_seconds": None, "next_close_in_s": None, "safe_min_seconds_left": None, "message": None,
+    w = {"state": "unknown", "light": None, "phase": None, "ready_eta_seconds": None, "next_close_in_s": None, "safe_min_seconds_left": None, "message": None, "note": None,
          "available": None, "ready": False, "defer": False, "caution": False, "notice": None, "known": False, "read_error": None}
     try:
         st = swap.swaps_status() or {}
@@ -120,6 +120,7 @@ def window(swap, notices=False):
                 return v if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0 else None
             w["ready_eta_seconds"], w["next_close_in_s"], w["safe_min_seconds_left"] = n(tw.get("ready_eta_seconds")), n(tw.get("next_close_in_s")), n(tw.get("safe_min_seconds_left"))
             w["message"] = E.clean_text(tw["message"], 300) if isinstance(tw.get("message"), str) else None
+            w["note"] = E.clean_text(tw["note"], 300) if isinstance(tw.get("note"), str) else None
     except Exception as e:
         p = E.parse_warming(e)
         w["read_error"] = E.clean_text(str(e), 120)
@@ -316,9 +317,10 @@ def refunds_by_offer(swap, offer_id, epochs=(), scan=None):
     return {"offer": offer_id, "refunded": True if refunds else None, "refunds": refunds, "checked_epochs": checked, "note": "identify a refund by offer id plus close epoch; rows have no txid"}
 
 
-def settlement(swap, offer_id, scan=None, epochs=()):
+def settlement(swap, offer_id, scan=None, epochs=(), required=None):
     """The settlement view of one offer: payment_landed, payment_attestations, fill_attestations and refunds by offer. Reads POAScan's swaps row and POASwap /status.
     Operator semantics: payment_landed is display only. It is true once payment_attestations is above zero and it does NOT release escrow (releases_escrow is always False).
+    required (optional): the K from a payment.attesting alert. When neither the API row nor the alert has it, K is read from minepoa /api/status.
     A missing payment_landed is unknown (None), never False. attestations_needed (the K in n of K) and eta_seconds are filled only when the API sends them, else None."""
     if not _hex(offer_id):
         raise ValueError("offer_id must be a 64-hex offer id")
@@ -344,7 +346,15 @@ def settlement(swap, offer_id, scan=None, epochs=()):
     derived = False
     if landed is not True and pa is not None and pa > 0:
         landed, derived = True, True
-    k = _num(_first(get("attestations_needed"), get("attestations_required"), get("payment_attestations_needed")))
+    k = _num(_first(get("attestations_needed"), get("attestations_required"), get("payment_attestations_needed"), required))
+    k_source = "api" if k is not None else None
+    if k is None:   # neither the API row nor an alert has K: read it from minepoa /api/status (K, currently 5)
+        try:
+            mk = _num((swap.minepoa.read("/api/status") or {}).get("K"))
+            if mk is not None and mk > 0:
+                k, k_source = mk, "minepoa_status"
+        except Exception:
+            pass
     eta = _num(_first(get("settle_eta_seconds"), get("attestation_eta_seconds"), get("eta_seconds")))
     try:
         rf = refunds_by_offer(swap, offer_id, epochs, sc)
@@ -355,7 +365,7 @@ def settlement(swap, offer_id, scan=None, epochs=()):
     if row:
         extra.update(status=row.get("status"), node_state=row.get("node_state"))
     return {"offer": offer_id, "found": bool(row or (st and st.get("found") is not False)), "stage": offer_stage_of(st, extra), "payment_landed": landed, "payment_landed_derived": derived,
-            "payment_landed_at": (row or {}).get("payment_landed_at"), "payment_attestations": pa, "fill_attestations": fa, "attestations_needed": k, "eta_seconds": eta,
+            "payment_landed_at": (row or {}).get("payment_landed_at"), "payment_attestations": pa, "fill_attestations": fa, "attestations_needed": k, "attestations_needed_source": k_source, "eta_seconds": eta,
             "refunded": rf["refunded"], "refunds": rf["refunds"], "releases_escrow": False,
             "note": "payment_landed is display only: true once payment_attestations is above zero. It does not release escrow.", "errors": errors}
 

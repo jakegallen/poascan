@@ -327,7 +327,7 @@ class WatchTests(unittest.TestCase):
 class SpecTests(unittest.TestCase):
     def test_pinned_spec_and_models(self):
         from poascan import _swap_models as M
-        self.assertEqual(SwapClient.SPEC_VERSION, "1.1.12")
+        self.assertEqual(SwapClient.SPEC_VERSION, "1.1.13")
         for name in ("Book", "BookLevel", "BookPair", "BookPayout", "Quote", "QuotePair", "QuoteOffer", "QuoteError"):
             self.assertTrue(hasattr(M, name), name)
         self.assertIn("bids", M.BookPair.__annotations__)

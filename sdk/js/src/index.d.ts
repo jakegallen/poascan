@@ -203,7 +203,7 @@ export declare const OFFER_STAGES: readonly OfferStage[];
 export declare const END_STAGES: readonly EndStage[];
 export declare const FLOW_STAGES: readonly string[];
 export declare function offerStageOf(status: unknown, extra?: unknown): OfferStage | EndStage | "unknown";
-export interface TradeWindow { state: string; light: string | null; phase: string | null; readyEtaSeconds: number | null; nextCloseInS: number | null; safeMinSecondsLeft: number | null; message: string | null; available: boolean | null; ready: boolean; defer: boolean; caution: boolean; notice: { text: string; starts: unknown; ends: unknown } | null; known: boolean }
+export interface TradeWindow { state: string; light: string | null; phase: string | null; readyEtaSeconds: number | null; nextCloseInS: number | null; safeMinSecondsLeft: number | null; message: string | null; note: string | null; available: boolean | null; ready: boolean; defer: boolean; caution: boolean; notice: { text: string; starts: unknown; ends: unknown } | null; known: boolean }
 export interface WindowOptions { signal?: AbortSignal; notices?: boolean }
 export interface WaitReadyOptions extends WindowOptions { timeoutMs?: number; minIntervalS?: number; maxIntervalS?: number; onWait?: (w: TradeWindow) => void; now?: () => number; throwOnTimeout?: boolean }
 export declare function window(client: SwapClient, options?: WindowOptions): Promise<TradeWindow>;
@@ -215,7 +215,7 @@ export interface RefundRow { offer: string; maker: string | null; amount: number
 export interface RefundsResult { offer: string; refunded: true | null; refunds: RefundRow[]; checkedEpochs: number[]; note: string }
 export declare function refundsFromRecord(record: unknown, offerId: string, epoch?: number | null): RefundRow[];
 export declare function refundsByOffer(client: SwapClient, offerId: string, options?: { epochs?: number[]; scan?: ScanClient; signal?: AbortSignal }): Promise<RefundsResult>;
-export interface Settlement { offer: string; found: boolean; stage: string; paymentLanded: boolean | null; paymentLandedDerived: boolean; paymentLandedAt: string | null; paymentAttestations: number | null; fillAttestations: number | null; attestationsNeeded: number | null; etaSeconds: number | null; refunded: true | null; refunds: RefundRow[]; releasesEscrow: false; note: string; errors: string[] }
+export interface Settlement { offer: string; found: boolean; stage: string; paymentLanded: boolean | null; paymentLandedDerived: boolean; paymentLandedAt: string | null; paymentAttestations: number | null; fillAttestations: number | null; attestationsNeeded: number | null; attestationsNeededSource: "api" | "minepoa_status" | null; etaSeconds: number | null; refunded: true | null; refunds: RefundRow[]; releasesEscrow: false; note: string; errors: string[] }
 export declare function settlement(client: SwapClient, offerId: string, options?: { scan?: ScanClient; signal?: AbortSignal; epochs?: number[] }): Promise<Settlement>;
 /** What your signer receives: the unsigned request. Return { headers } with your credential (or { body }), or false to decline. The SDK never signs and never keeps the headers. */
 export interface UnsignedWrite { kind: "take" | "complete" | "reclaim" | "swap-offer" | "job-poll"; offer?: string; intent?: any; request: { method: string; host: string; path: string; query: Record<string, unknown>; url: string; body: unknown; headers: Record<string, string> } }
@@ -238,8 +238,11 @@ export declare function releaseOne(client: SwapClient, offerId: string, expected
 export interface TakeFlowOptions extends WriteOptions { offerId: string; alerts?: { id: string; token: string; since?: number }; until?: "filled" | "settled"; notify?: (n: { kind: "filled" | "settled" | "exception"; line: string; offer: string }) => void; onStage?: (e: { stage: string; offer: string; at: string }) => void; recheck?: boolean; waitReady?: boolean; readyTimeoutMs?: number; receiptTimeoutMs?: number; fillTimeoutMs?: number; settleTimeoutMs?: number; pollS?: number }
 export interface TakeFlowResult { status: "settled" | "filled" | "declined" | "blocked" | "deferred" | "not_accepted" | "waiting" | "unknown" | "ended"; stage: string; offer: string; key: string; intent: any; settlement: Settlement | null; record: any; reasons: string[]; retryAfterS?: number | null }
 export declare function takeFlow(client: SwapClient, options: TakeFlowOptions): Promise<TakeFlowResult>;
-export declare const ALERT_TYPES: readonly string[];
-export interface SwapAlert { id: string; seq: number | null; type: string; known: boolean; offerId: string | null; role: "maker" | "taker" | null; agent: string | null; time: string | null; secondsLeft: number | null; actionNeeded: boolean; nextStep: string | null; reminder: boolean; offer: any; terminal: boolean; network: boolean; raw: any }
+export type AlertType = "offer.listed" | "offer.taken" | "offer.held" | "payment.held" | "payment.attesting" | "receipt.waiting" | "receipt.signed" | "offer.filled" | "offer.settled" | "offer.expired" | "offer.cancelled" | "offer.refunded" | "network.warming" | "network.ready" | "epoch.closing";
+export declare const ALERT_TYPES: readonly AlertType[];
+export interface SwapAlertBase { id: string; seq: number | null; offerId: string | null; role: "maker" | "taker" | null; agent: string | null; time: string | null; secondsLeft: number | null; actionNeeded: boolean; nextStep: string | null; reminder: boolean; offer: any; terminal: boolean; network: boolean; attestations: number | null; required: number | null; tradeWindow: Record<string, unknown> | null; raw: any }
+/** The typed union is exactly the 15 names. A name this version does not know passes through with known false and its raw body. */
+export type SwapAlert = (SwapAlertBase & { type: AlertType; known: true }) | (SwapAlertBase & { type: string; known: false })
 export declare function parseAlert(raw: unknown): SwapAlert | null;
 export declare function canonicalJson(v: unknown): string;
 export declare function alertSubscriptionBody(options: { agent: string; offer?: string; url?: string; nonce?: string; created?: number }): Record<string, unknown>;

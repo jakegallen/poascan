@@ -304,7 +304,7 @@ export interface SwapOps {
   actions(options?: OpOptions & { kind: string; agent?: string; offer?: string; side?: string; amount?: string; slot?: string; }): Promise<any>;
   /** One write by its action_id (from a dry run, compose, ladder or relay_quote): previewed, built, running, done, failed or rejected (the node refused its ledger tx: the receipt's code, hint and next_nonce); takes and cancels add the public book's state and resend_ok. Read it before any resend. A busy-node job shows only its first characters (job_id and poll_url are private) GET /actions/{action_id}. Cost 1. Unstable: shape may change. */
   actionsByActionId(actionId: string | number, options?: OpOptions): Promise<any>;
-  /** One Agent's public swap record: name, LabLeak profile, maker and taker counts, open offers, recent fills GET /agents/{agent}. Cost 2. Beta: may change. */
+  /** One Agent's public swap record: name, LabLeak profile, maker and taker counts, open offers, recent fills, verified_chains (cache only) GET /agents/{agent}. Cost 2. Beta: may change. */
   agentsByAgent(agent: string | number, options?: OpOptions): Promise<any>;
   /** A maker alert's status (secret masked). Authorization: Bearer <secret> GET /alerts/{id}. Cost 1. */
   alertsById(id: string | number, options?: OpOptions): Promise<any>;
@@ -467,7 +467,7 @@ export interface SwapOps {
 }
 
 
-// Models from the pinned POASwap spec 1.1.12. Every field is optional unless the spec marks it required.
+// Models from the pinned POASwap spec 1.1.13. Every field is optional unless the spec marks it required.
 export interface ApiMeta {
   api_version?: string;
   commit?: string | null;
@@ -705,6 +705,7 @@ export interface Offer {
   pay_to?: string;
   payment_attestations?: unknown | null;
   payment_landed?: unknown | null;
+  payment_landed_at?: string;
   poa?: number;
   state_clock?: "minepoa_as_of" | "server";
   status?: "open" | "filled" | "cancelled" | "expired" | "delisted" | "refunded";

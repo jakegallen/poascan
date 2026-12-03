@@ -147,6 +147,19 @@ test("waitForOffer finds a new ask; with none it diagnoses the maker (offers, an
   assert.match(miss.diagnosis.hint, /no verified address/); assert.ok(stages.includes("diagnosis"));
 });
 
+test("waitForOffer uses verified_chains when present and keeps readMakerChains as the fallback (empty means not cached)", async () => {
+  const run = async (vc, reader) => {
+    const clk2 = clock();
+    const c2 = swapWith((u) => u.includes("/book") ? json(book([])) : u.includes("/agents/") ? json({ maker: { offers: 0, open: 0 }, verified_chains: vc }) : json({}, 404), clk2);
+    return waitForOffer(c2, { pair: "SOL-solana", maker: "poa1M", now: clk2.now, minIntervalS: 60, diagnoseAfterMs: 120000, timeoutMs: 300000, readMakerChains: reader });
+  };
+  let called = 0;
+  const cached = await run({ solana: { address: "S", verified: true }, ethereum: null, source: "poascan_addresses", note: "x" }, async () => { called++; return {}; });
+  assert.equal(called, 0); assert.equal(cached.diagnosis.chainsSource, "verified_chains"); assert.equal(cached.diagnosis.chains.solana.verified, true);
+  const empty = await run({ solana: null, ethereum: null, source: "poascan_addresses", note: "not cached" }, async () => { called++; return { solana: { verified: false } }; });
+  assert.equal(called, 1); assert.deepEqual(empty.diagnosis.chains, { solana: { verified: false } });
+});
+
 test("the browser entry exports the same plan helpers", () => {
   for (const k of ["makerOfferPlan", "quoteToTake", "preflight", "watchAsk", "waitForOffer", "idempotencyKeys", "quoteResult", "SWAP_STAGES", "POA_UNIT", "poa"]) assert.equal(typeof browser[k], "undefined" === typeof browser[k] ? "x" : typeof browser[k]);
   assert.equal(browser.makerOfferPlan, makerOfferPlan);
