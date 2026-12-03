@@ -334,3 +334,20 @@ test("watchFill settles from a track stage payout and from a status fallback", a
   assert.equal(r2.done, true);
   assert.equal(r2.payoutState, "verified");
 });
+
+test("payoutStateOf never reads missing or unknown as verified; both entries export it", async () => {
+  const { payoutStateOf, PAYOUT_STATES } = await import("../src/index.js");
+  assert.deepEqual([...PAYOUT_STATES], ["verified", "unverified", "unknown"]);
+  for (const [x, want] of [[{ state: "verified" }, "verified"], [{ state: "unverified" }, "unverified"], [{ state: "unknown" }, "unknown"],
+    [{ state: "VERIFIED" }, "unknown"], [{ state: "new-state" }, "unknown"], [{}, "unknown"], [null, "unknown"], [undefined, "unknown"], ["verified", "unknown"]]) assert.equal(payoutStateOf(x), want);
+  assert.equal(browser.payoutStateOf({ state: "verified" }), "verified");
+});
+
+test("a stream asks with Accept (plus Last-Event-ID) only: no header a browser preflight would refuse", async () => {
+  const f = fakeFetch(() => sse(["id: 3\nevent: snapshot\ndata: {}\n\n"]));
+  await collect(swap(f).stream("book", { stopOnEnd: true, maxReconnects: 0, lastEventId: "3" }), 1);
+  const h = f.calls[0].init.headers;
+  const names = Object.keys(h).map((k) => k.toLowerCase()).filter((k) => k !== "user-agent");
+  assert.deepEqual(names.sort(), ["accept", "last-event-id"]);
+  assert.match(new SwapClient().userAgent, /^poascan-js\/\d+\.\d+\.\d+ \(\+https:\/\/github\.com\/jakegallen\/poascan/);
+});

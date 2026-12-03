@@ -104,6 +104,9 @@ print(json.dumps(out))
                                        "https://github.com/jakegallen/poascan/tree/main/sdk", "new PoascanClient()", "Client()")))
     check("the SDK block never shows a global install and uses no em or en dash", "npm install -g" not in spec_html and "\u2014" not in spec_html.split("SDK", 1)[1][:3000] and "\u2013" not in spec_html.split("SDK", 1)[1][:3000])
     check("/api/v1 index carries an additive sdk field", idx["sdk"]["install"] == {"npm": "npm i @poascan/sdk", "pip": "pip install poascan"} and idx["sdk"]["source"].endswith("/tree/main/sdk"))
+    check("sdk.version is the SDK version in package.json and pyproject.toml, with a changelog link",
+          idx["sdk"]["version"] == json.load(open(os.path.join(SDKJS, "package.json")))["version"]
+          and 'version = "%s"' % idx["sdk"]["version"] in open(os.path.join(SDKPY, "pyproject.toml")).read() and idx["sdk"]["changelog"].endswith("/CHANGELOG.md"))
     check("OpenAPI info names the SDK (x-sdk and a description line) and externalDocs is unchanged", oa["info"]["x-sdk"] == idx["sdk"] and "pip install poascan" in oa["info"]["description"] and oa["externalDocs"]["url"].endswith("/llms.txt"))
     check("llms.txt has an SDK section with both install lines", "## SDK" in ll and "`npm i @poascan/sdk`" in ll and "`pip install poascan`" in ll)
 finally:

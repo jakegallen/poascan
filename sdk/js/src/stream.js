@@ -97,7 +97,8 @@ export async function* sseStream(client, path, opts = {}) {
     for (;;) {
       if (ctl.signal.aborted) throw abortError(ctl.signal);
       let reason = "closed", waitS = null;
-      const hd = { Accept: "text/event-stream", "Cache-Control": "no-cache", ...extraHeaders };
+      // Only Accept, plus Authorization and Last-Event-ID where a stream needs them: POASwap's CORS preflight allows exactly those, so a browser can connect.
+      const hd = { Accept: "text/event-stream", ...extraHeaders };
       if (typeof window === "undefined") hd["User-Agent"] = client.userAgent;
       if (resume && lastId !== undefined && lastId !== null && lastId !== "") hd["Last-Event-ID"] = lastId;
       let res;

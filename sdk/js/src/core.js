@@ -15,7 +15,14 @@ export const SCAN_OPS = SCAN.OPS, SWAP_OPS = SWAP.OPS, SCAN_SPEC_VERSION = SCAN.
 export const DEFAULT_BASE = "https://poascan.io";
 export const SWAP_BASE = "https://poaswap.io/api/v1";
 const NO_QUERY = new Set(["token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"]);
-export const VERSION = "0.3.2";
+export const VERSION = "0.4.0";
+/** The payout.state values POASwap reports on a /book ask and after a fill. Anything else a future server sends reads as "unknown". */
+export const PAYOUT_STATES = Object.freeze(["verified", "unverified", "unknown"]);
+/** payout.state as one of PAYOUT_STATES. A missing payout, a missing state or a value this version does not know is "unknown", never "verified". */
+export function payoutStateOf(payout) {
+  const s = payout && typeof payout === "object" ? payout.state : null;
+  return PAYOUT_STATES.includes(s) ? s : "unknown";
+}
 export const DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const LIST_KEYS = ["rows", "items", "txs", "results", "tokens", "collections", "events", "domains", "holders", "balances", "records"];
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);   // the only ones retried on their own
@@ -68,7 +75,7 @@ class BaseClient {
     this.pinHost = pinHost;
     this.redirect = redirect;
     this.retryWrites = retryWrites;
-    this.userAgent = userAgent || `poascan-js/${VERSION}`;
+    this.userAgent = userAgent || `poascan-js/${VERSION} (+https://github.com/jakegallen/poascan/tree/main/sdk)`;
     this._origin = u.origin;
     this._fetch = f || globalThis.fetch.bind(globalThis);
     this._sleep = sleep || ((s) => sleepMs(s * 1000));

@@ -4,6 +4,10 @@ export { OpOptions } from "./generated.js";
 export declare const DEFAULT_BASE: string;
 export declare const SWAP_BASE: string;
 export declare const VERSION: string;
+export type BookPayoutState = "verified" | "unverified" | "unknown";
+export declare const PAYOUT_STATES: readonly BookPayoutState[];
+/** payout.state as a BookPayoutState. Missing or unrecognised reads as "unknown", never "verified". */
+export declare function payoutStateOf(payout: { state?: string | null } | null | undefined): BookPayoutState;
 export declare const SCAN_OPS: Record<string, [string, string, string[]]>;
 export declare const SWAP_OPS: Record<string, [string, string, string[]]>;
 export declare const SCAN_SPEC_VERSION: string;
