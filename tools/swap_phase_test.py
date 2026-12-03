@@ -108,7 +108,7 @@ check("a later per-id body without the fields leaves them unknown, not 0 or fals
       and "payment_attestations" not in api_clear and "fill_attestations" not in api_clear
       and db.q1("SELECT node_phase, qualified_atts, payment_landed, node_fill_atts FROM swaps WHERE offer_id=?", (H1,))["payment_landed"] is None)
 
-IX.apply_node(H1, {"state": "held", "phase": "nope", "qualified_attestations": "2", "payment_landed": "false", "fill_attestations": "1"}, NOW + 2)
+IX.apply_node(H1, {"state": "held", "phase": "nope", "qualified_attestations": "2", "payment_landed": "maybe", "fill_attestations": "1"}, NOW + 2)
 api_bad = enrich_one(H1)
 check("garbage on a per-id body is not stored",
       "phase" not in api_bad and "qualified_attestations" not in api_bad and "payment_landed" not in api_bad

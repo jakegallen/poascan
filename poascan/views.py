@@ -868,9 +868,8 @@ def swaps_card(a, total, qs):
     out = []
     for r in rows:
         nf = _SA.node_fields(r)
-        lab = nf.get("state_label") or "···"
-        cls = "warn" if r.get("status") == "held" else ("ok" if r.get("status") == "filled" else "")
-        st = f'<span class="tag {cls}">{E(lab)}</span>' + (f' <span class="tag warn">{E(nf["warning"])}</span>' if nf.get("warning") else "")
+        from .swaprefund import state_html
+        st = state_html({**dict(r), **nf})
         side = "Maker" if r.get("maker") == a else "Taker"
         want = f'<span class="num">{plain(r["want"], 6)}</span> <span class="unit">{E((r.get("asset") or "").upper())}</span>' if r.get("want") is not None else "···"
         tx = r.get("fill_txid") or r.get("cancel_txid")

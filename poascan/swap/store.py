@@ -17,10 +17,10 @@ def init(conn):
     scols = {r[1] for r in conn.execute("PRAGMA table_info(swaps)")}
     # 1.26.448: the node's own per-offer state (GET /api/swaps/<id>): held is pending (payment not landed), filled is
     # released. node_state_ts is the last good read; node_checked the last attempt. payment_landed and node_atts stay
-    # NULL unless the node publishes them. node_fill_atts holds fill_attestations (an int or a JSON list; not the ledger fill_atts field). node_phase and
+    # NULL unless the node publishes them. payment_landed_at is a unix time when the node sends a timestamp (ISO or epoch), else NULL. node_fill_atts holds fill_attestations (an int or a JSON list; not the ledger fill_atts field). node_phase and
     # qualified_atts stay NULL unless the older phase or qualified_attestations names are still present (missing is
     # unknown, never 0 or false).
-    for c in ("node_state TEXT", "node_state_ts INTEGER", "node_checked INTEGER", "node_err TEXT", "payment_landed INTEGER", "node_atts INTEGER", "node_phase TEXT", "qualified_atts INTEGER", "node_fill_atts TEXT"):
+    for c in ("node_state TEXT", "node_state_ts INTEGER", "node_checked INTEGER", "node_err TEXT", "payment_landed INTEGER", "payment_landed_at INTEGER", "node_atts INTEGER", "node_phase TEXT", "qualified_atts INTEGER", "node_fill_atts TEXT"):
         if c.split()[0] not in scols:
             conn.execute("ALTER TABLE swaps ADD COLUMN " + c)
     cols = {r[1] for r in conn.execute("PRAGMA table_info(swap_events)")}

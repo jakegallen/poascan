@@ -1,10 +1,11 @@
-"""Read-only auto-refund view (1.26.409). Rows come from a named field on close records once that field exists.
-CLOSE_FIELD stays unset until the field is named on a public close; this module does not guess it. Cap 20."""
+"""Read-only auto-refund view. Rows come from basis.escrow_refunds on close records (offer, maker, amount;
+txid or refund_txid when present). Cap 20, then Next. Parses unknown shapes without failing."""
+import contextlib
 from . import analytics as A
-from .ui import E, addr_link, intc, poa, table, utc, na, card, flag, rel
+from .ui import E, addr_link, poa, table, utc, na, card, flag, rel, lt
 
-# Set to the close-record field name when a public close names refunds. None: show the empty state, never invent rows.
-CLOSE_FIELD = None
+# Named field on a public close (basis.escrow_refunds, or the same key at the top of the record).
+CLOSE_FIELD = "escrow_refunds"
 PAGE = 20
 PHASE_LABEL = {"awaiting-landing": "Awaiting landing", "landed-awaiting-quorum": "Awaiting quorum"}
 
@@ -21,40 +22,135 @@ def swap_v2_state(p=None, now=None):
         return dict(state="shipped", label="Shipped, not active", from_ts=int(ts))
     return dict(state="active", label="Active from " + utc(ts, "%b %d %H:%M"), from_ts=int(ts))
 
+def _amt(v):
+    """A published amount: number or numeric string. Garbage is None."""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return v
+    if isinstance(v, str):
+        t = v.strip()
+        if not t:
+            return None
+        try:
+            return float(t)
+        except ValueError:
+            return None
+    return None
+
 def _rows_from_close(rec, field):
-    """Offer rows under one close's named field. Accepts a list of dicts; unknown shapes are skipped, not guessed."""
-    blob = rec.get(field) if isinstance(rec, dict) else None
+    """Offer rows under one close's named field. Accepts a list of dicts; unknown shapes are skipped, not guessed.
+    Real published shape is {offer, maker, amount}. Also accepts offer_id, id, txid, refund_txid, qty, poa."""
+    if not isinstance(rec, dict):
+        return []
+    blob = rec.get(field)
     if blob is None and isinstance(rec.get("basis"), dict):
         blob = rec["basis"].get(field)
     if not isinstance(blob, list):
         return []
     epoch = rec.get("epoch")
     height = rec.get("height") or rec.get("close_height") or rec.get("checkpoint_height")
+    segment = rec.get("segment")
     out = []
     for r in blob:
         if not isinstance(r, dict):
             continue
         offer = r.get("offer_id") or r.get("offer") or r.get("id")
+        if isinstance(offer, bool) or offer is None:
+            offer = None
+        else:
+            offer = str(offer).strip() or None
         maker = r.get("maker") or r.get("addr") or r.get("address")
-        amount = r.get("amount") or r.get("poa") or r.get("qty")
+        if isinstance(maker, bool) or not maker:
+            maker = None
+        amount = _amt(r.get("amount") if "amount" in r else r.get("poa") if "poa" in r else r.get("qty"))
         txid = r.get("refund_txid") or r.get("txid")
+        if isinstance(txid, bool) or not txid:
+            txid = None
+        else:
+            txid = str(txid).strip() or None
         h = r.get("close_height") or r.get("height") or height
         if not offer and not maker:
             continue
         out.append(dict(offer=offer, maker=maker, amount=amount, close_height=h, refund_txid=txid, epoch=epoch,
-                        close_ts=rec.get("close_ts") or rec.get("ts")))
+                        close_ts=rec.get("close_ts") or rec.get("ts"), segment=segment))
     return out
 
-def refunds(limit=PAGE):
-    """Up to `limit` auto-refund rows, newest close first. Empty while CLOSE_FIELD is unset or no close carries it."""
+def _close_records():
+    """Slim close records across segments, oldest first. basis.escrow_refunds stays on the slim record (only pending is split out)."""
+    out = []
+    try:
+        from . import segments as SG
+        nums = list(getattr(SG, "NUMBERS", None) or [None])
+    except Exception:
+        nums = [None]
+    for n in nums:
+        try:
+            ctx = SG.use(n) if n is not None else contextlib.nullcontext()
+            with ctx:
+                for rec in (A.epochs_raw() or []):
+                    if isinstance(rec, dict):
+                        row = dict(rec)
+                        if n is not None and "segment" not in row:
+                            row["segment"] = n
+                        out.append(row)
+        except Exception:
+            continue
+    out.sort(key=lambda r: (int(r.get("ts") or r.get("close_ts") or 0), int(r.get("epoch") or 0)))
+    return out
+
+def _all_refunds():
     if not CLOSE_FIELD:
         return []
     out = []
-    for rec in reversed(list(A.epoch_rows() or [])):
+    for rec in reversed(_close_records()):
         out.extend(_rows_from_close(rec, CLOSE_FIELD))
-        if len(out) >= limit:
-            break
-    return out[:limit]
+    return out
+
+def refunds(limit=PAGE, offset=0):
+    """Up to `limit` auto-refund rows, newest close first, after `offset`. Empty when no close carries escrow_refunds."""
+    rows = _all_refunds()
+    off = max(0, int(offset or 0))
+    if limit is None:
+        return rows[off:]
+    return rows[off:off + int(limit)]
+
+def refund_by_offer():
+    """{offer_id: escrow_refund API object} for offers named in close escrow_refunds. First (newest) close wins."""
+    out = {}
+    for r in _all_refunds():
+        oid = r.get("offer")
+        if not oid or oid in out:
+            continue
+        item = {}
+        if r.get("offer"):
+            item["offer"] = r["offer"]
+        if r.get("amount") is not None:
+            item["amount"] = r["amount"]
+        if r.get("maker"):
+            item["maker"] = r["maker"]
+        if r.get("epoch") is not None:
+            try:
+                item["epoch"] = int(r["epoch"])
+            except (TypeError, ValueError):
+                pass
+        ts = r.get("close_ts")
+        if ts:
+            try:
+                item["close_ts"] = time_iso(int(ts))
+            except (TypeError, ValueError):
+                pass
+        if r.get("refund_txid"):
+            item["refund_txid"] = r["refund_txid"]
+        if r.get("close_height") is not None:
+            item["close_height"] = r["close_height"]
+        if item:
+            out[oid] = item
+    return out
+
+def time_iso(ts):
+    import time
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(ts)))
 
 def fee_text(p=None):
     """The swap fee, once, from swap_fee_bp (100 is 1%)."""
@@ -65,7 +161,14 @@ def fee_text(p=None):
     if bp % 100 == 0: return f"{bp // 100}%"
     return f"{bp / 100:g}%"
 
-def state_html(o):
+def _landed_true(o):
+    if o.get("payment_landed") is True:
+        return True
+    if o.get("payment_landed_at"):
+        return True
+    return False
+
+def state_html(o, counts=True):
     """1.26.448: one state cell for a swap offer row (from /api/v1/swaps fields, nothing inferred). Pending (node held)
     carries the one warning, Payment not landed, unless payment_landed is true (then Landed). Released only when the
     node says filled. A node read older than its stale window gets a Stale tag. On Pending, a published payment
@@ -75,8 +178,8 @@ def state_html(o):
     out = f'<span class="swst swst-{E(o.get("status") or "")}">{E(lab)}</span>'
     if o.get("warning"):
         out += f' <span class="tag warn">{E(o["warning"])}</span>'
-    if (o.get("status") == "held" or o.get("state_label") == "Pending"):
-        if o.get("payment_landed") is True:
+    if counts and (o.get("status") == "held" or o.get("state_label") == "Pending"):
+        if _landed_true(o):
             out += ' <span class="tag">Landed</span>'
         pl = PHASE_LABEL.get(o.get("phase")) if isinstance(o.get("phase"), str) else None
         if pl:
@@ -92,6 +195,37 @@ def state_html(o):
     if o.get("node_state_stale"):
         out += " " + flag("Stale", "Last node read " + (o.get("node_state_at") or "unknown") + ". Showing a saved copy.")
     return out
+
+def held_detail_rows(o):
+    """Terse kv rows for a held offer on the /tx swap detail: Payment landed, and attestation counts. Absent fields are omitted."""
+    if not o or not (o.get("status") == "held" or o.get("state_label") == "Pending"):
+        return []
+    rows = []
+    at = o.get("payment_landed_at")
+    ts = None
+    if at:
+        try:
+            ts = int(at)
+        except (TypeError, ValueError):
+            from .ui import iso_ts
+            ts = iso_ts(at)
+    if ts:
+        rows.append(("Payment landed", lt(ts)))
+    elif o.get("payment_landed") is True:
+        rows.append(("Payment landed", "Yes"))
+    elif o.get("payment_landed") is False:
+        rows.append(("Payment landed", "No"))
+    qa = o.get("payment_attestations")
+    if not (isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0):
+        qa = o.get("qualified_attestations")
+    if isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0:
+        rows.append(("Payment attestations", str(qa)))
+    fa = o.get("fill_attestations")
+    if isinstance(fa, int) and not isinstance(fa, bool) and fa >= 0:
+        rows.append(("Fill attestations", str(fa)))
+    elif isinstance(fa, list):
+        rows.append(("Fill attestations", str(len(fa))))
+    return rows
 
 def fills(offset=0):
     """Offers with a fill: Pending (node held) first, then fills newest first. 20 a page."""
@@ -115,9 +249,71 @@ def fills_card(offset=0, names=None):
         return rel(int(t)) if t else "···"
     body = table(["Offer", "Maker", "POA", "State", "When"],
                  [[offer(r), addr_link(r.get("maker"), names, (6, 4)) if r.get("maker") else "···",
-                   poa(r["poa"]) if r.get("poa") is not None else "···", state_html(r), when(r)] for r in rows], cls="wrapt")
+                   poa(r["poa"]) if r.get("poa") is not None else "···", state_html(r), when(r)] for r in rows],
+                 cls="wrapt", pri=[0, 2, 3], usd=(2,))
     pg = pager(total, off, lambda o: "/swaps" + (f"?offset={o}" if o else "") + "#fills")
     return card("Fills", body + pg, id="fills")
+
+def _epoch_href(epoch, segment=None):
+    try:
+        from . import segments as SG
+        cur = getattr(SG, "CURRENT", None)
+    except Exception:
+        cur = None
+    if epoch is None:
+        return None
+    q = ""
+    if segment is not None and cur is not None and segment != cur:
+        q = f"?segment={int(segment)}"
+    return f"/epoch/{int(epoch)}{q}"
+
+def refunds_card(offset=0):
+    """Escrow refunds grouped per close. Offer links to /tx; a refund txid links to the explorer when present."""
+    from .govhub import pager
+    all_rows = _all_refunds()
+    total = len(all_rows)
+    off = max(0, int(offset or 0))
+    if total and off >= total:
+        off = (total - 1) // PAGE * PAGE
+    rows = all_rows[off:off + PAGE]
+    if not rows:
+        return card("Escrow refunds", na("No escrow refunds yet."), id="refunds")
+    have_tx = any(r.get("refund_txid") for r in rows)
+    heads = ["Offer", "Amount"] + (["Tx"] if have_tx else [])
+    chunks = []
+    i = 0
+    while i < len(rows):
+        key = (rows[i].get("epoch"), rows[i].get("segment"), rows[i].get("close_ts"))
+        j = i + 1
+        while j < len(rows) and (rows[j].get("epoch"), rows[j].get("segment"), rows[j].get("close_ts")) == key:
+            j += 1
+        group = rows[i:j]
+        ep = group[0].get("epoch")
+        href = _epoch_href(ep, group[0].get("segment"))
+        label = f"E{int(ep)}" if ep is not None else "Close"
+        title = f'<a href="{E(href)}">{E(label)}</a>' if href else E(label)
+        ts = group[0].get("close_ts")
+        if ts:
+            try:
+                title += " " + rel(int(ts))
+            except (TypeError, ValueError):
+                pass
+        def offer(r):
+            o = r.get("offer") or ""
+            return f'<a class="mono" href="/tx/{E(o)}">{E(str(o)[:10])}</a>' if o else "···"
+        def tx(r):
+            t = r.get("refund_txid")
+            return f'<a class="mono" href="/tx/{E(t)}">{E(str(t)[:10])}</a>' if t else "···"
+        body_rows = []
+        for r in group:
+            cells = [offer(r), poa(r["amount"]) if r.get("amount") is not None else "···"]
+            if have_tx:
+                cells.append(tx(r))
+            body_rows.append(cells)
+        chunks.append(f'<p class="escrow-ep">{title}</p>' + table(heads, body_rows, cls="wrapt", pri=list(range(len(heads))), usd=(1,)))
+        i = j
+    pg = pager(total, off, lambda o: "/swaps" + (f"?roffset={o}" if o else "") + "#refunds")
+    return card("Escrow refunds", "".join(chunks) + pg, id="refunds")
 
 def page_html(qs=None):
     """/swaps explorer body: fee, swap v2 state, auto-refund rows or the empty state. Trading stays on POASwap."""
@@ -133,29 +329,16 @@ def page_html(qs=None):
     if isinstance(per, int): figs.append(("Per close", f"{per:,}"))
     from . import kit as KIT
     head = KIT.figs(figs) if figs else ""
-    rows = refunds()
     names = A.forum_names()
-    if not rows:
-        body = na("No close has named refunds yet.")
-    else:
-        def maker(r):
-            a = r.get("maker")
-            return addr_link(a, names, (8, 6)) if a else "···"
-        def offer(r):
-            o = r.get("offer")
-            return f'<span class="mono">{E(str(o)[:16])}</span>' if o else "···"
-        def tx(r):
-            t = r.get("refund_txid")
-            return f'<a class="mono" href="/tx/{E(t)}">{E(str(t)[:10])}...</a>' if t else "···"
-        body = table(["Offer", "Maker", "Amount", "Close height", "Refund tx"],
-                     [[offer(r), maker(r), poa(r["amount"]) if r.get("amount") is not None else "···",
-                       intc(r["close_height"]) if r.get("close_height") is not None else "···", tx(r)]
-                      for r in rows], cls="wrapt")
     try:
         off = max(0, int(((qs or {}).get("offset") or ["0"])[0]))
     except (TypeError, ValueError):
         off = 0
-    return head + fills_card(off, names) + card("Refunds", body)
+    try:
+        roff = max(0, int(((qs or {}).get("roffset") or ["0"])[0]))
+    except (TypeError, ValueError):
+        roff = 0
+    return head + fills_card(off, names) + refunds_card(roff)
 
 def page(qs=None):
     from . import views as V

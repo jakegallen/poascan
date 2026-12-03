@@ -242,7 +242,7 @@ _v2 = SR.swap_v2_state(_p)
 check("swap v2: Shipped, not active when swap_v2_from_ts is absent", _v2["state"] == "shipped" and _v2["label"] == "Shipped, not active")
 check("swap v2: still not on when the key is in the future", SR.swap_v2_state(dict(_p, swap_v2_from_ts=now + 3600), now=now)["state"] == "shipped")
 check("fee text is 1% from swap_fee_bp 100", SR.fee_text(_p) == "1%")
-check("refund rows stay empty while the close field is unnamed", SR.CLOSE_FIELD is None and SR.refunds() == [])
+check("refund rows stay empty when no close in this fixture carries escrow_refunds", SR.CLOSE_FIELD == "escrow_refunds" and SR.refunds() == [])
 _lag = NH.checkpoint_lag({"height": 1366456, "checkpoint_height": 1349590}, {"checkpoint_height": 1349590})
 check("checkpoint lag: 2000-block threshold flags 16866 behind", _lag["lag"] == 16866 and _lag["behind"] is True)
 check("checkpoint lag: a small gap is not flagged", NH.checkpoint_lag({"height": 1000, "checkpoint_height": 900}, {"checkpoint_height": 900})["behind"] is False)
@@ -251,7 +251,7 @@ _lag2 = NH.checkpoint_lag({"height": 5000, "checkpoint_height": 4000}, {"checkpo
 check("checkpoint lag: status checkpoint wins over networks", _lag2["checkpoint"] == 4500 and _lag2["lag"] == 500)
 db.put_blob("params", _p); A._cache.clear()
 html = SR.page_html()
-check("swaps page: empty refund state, v2 shipped, 1% fee, no dash", "No close has named refunds yet." in html and "Shipped, not active" in html and ">1%<" in html
-      and "on<" not in html.lower() and not re.search("[\\u2013\\u2014]", html) and "Refunds" in html)
+check("swaps page: empty refund state, v2 shipped, 1% fee, no dash", "No escrow refunds yet." in html and "Shipped, not active" in html and ">1%<" in html
+      and "on<" not in html.lower() and not re.search("[\\u2013\\u2014]", html) and "Escrow refunds" in html)
 
 print("all passed" if not fails else f"{len(fails)} FAILED"); sys.exit(1 if fails else 0)

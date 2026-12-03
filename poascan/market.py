@@ -68,9 +68,16 @@ def tx_rows(b, nm=None):
         out.append(("To", addr_link(o["maker"], nm, (48, 0)) + ' <span class="dim small">maker</span>'))
         out.append(("Amount", f'<span class="num">{plain(o["poa"], 6)}</span> <span class="unit">POA</span> for <span class="num">{plain(o["want"], 6)}</span> <span class="unit">{asset}</span>'
                     + (f' <span class="dim small">· taker gets {plain(net, 6)} POA after the {fee * 100:g}% fee</span>' if net else "")))
-        from .swaprefund import state_html   # 1.26.448: Pending (node held) with Payment not landed, Released when the node says filled
-        out.append(("Offer", f'{net_logo(ch)}<b>POA / {asset}</b> {state_html(o)}'
+        from .swaprefund import state_html, held_detail_rows
+        # 1.26.463: held offers get Payment landed and attestation counts as their own rows, so those tags stay off the Offer cell
+        held = o.get("status") == "held" or o.get("state_label") == "Pending"
+        o2 = dict(o)
+        if held and (o.get("payment_landed") is not None or o.get("payment_landed_at")):
+            o2.pop("warning", None)
+        out.append(("Offer", f'{net_logo(ch)}<b>POA / {asset}</b> {state_html(o2, counts=not held)}'
                     f'<div class="mono wrap small">{E(oid)}</div>'))
+        if held:
+            out.extend(held_detail_rows(o))
     elif oid:
         out.append(("Offer", f'<span class="mono wrap">{E(oid)}</span>'))
     if pr.get("ref"):
