@@ -93,6 +93,18 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(req.get_header("Accept"), "text/event-stream")
         self.assertIsNone(req.data)
 
+    def test_stream_headers_stay_browser_safe_and_payout_state_helper(self):
+        c = swap(lambda n, req: sse(ev("snapshot", {"v": 3}, 3)), base_url="https://poaswap.io/api/v1")
+        take(c.stream("book", max_reconnects=0, last_event_id="3"), 1)
+        names = sorted(k.lower() for k, _ in c._opener.calls[0].header_items() if k.lower() != "user-agent")
+        self.assertEqual(names, ["accept", "last-event-id"])
+        self.assertRegex(c.user_agent, r"^poascan-python/\d+\.\d+\.\d+ \(\+https://github\.com/jakegallen/poascan")
+        import poascan as P
+        self.assertEqual(P.PAYOUT_STATES, ("verified", "unverified", "unknown"))
+        for x, want in [({"state": "verified"}, "verified"), ({"state": "unverified"}, "unverified"), ({"state": "VERIFIED"}, "unknown"), ({"state": "new"}, "unknown"),
+                        ({}, "unknown"), (None, "unknown"), ("verified", "unknown")]:
+            self.assertEqual(P.payout_state_of(x), want)
+
     def test_bad_arguments(self):
         c = swap(lambda n, req: sse(""))
         with self.assertRaises(ValueError):

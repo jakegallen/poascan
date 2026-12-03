@@ -16,7 +16,7 @@ from . import stream as _stream
 DEFAULT_BASE = "https://poascan.io"
 SWAP_BASE = "https://poaswap.io/api/v1"
 NO_QUERY = {"token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"}
-VERSION = "0.3.2"
+VERSION = "0.4.0"
 DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 LIST_KEYS = ("rows", "items", "txs", "results", "tokens", "collections", "events", "domains", "holders", "balances", "records")
 SAFE_METHODS = ("GET", "HEAD", "OPTIONS")   # the only ones retried on their own
@@ -76,7 +76,7 @@ class _Base:
         self.pin_host = pin_host
         self.follow_redirects = follow_redirects
         self.retry_writes = retry_writes
-        self.user_agent = user_agent or f"poascan-python/{VERSION}"
+        self.user_agent = user_agent or f"poascan-python/{VERSION} (+https://github.com/jakegallen/poascan/tree/main/sdk)"
         self._sleep = sleep
         self._origin = _origin(self.base_url)
         handler = _SameHostRedirect(self._pin) if follow_redirects else _NoRedirect()

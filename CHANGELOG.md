@@ -11,6 +11,22 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.4.0 (`@poascan/sdk` and `poascan`)
+Additive. Existing method names and answer shapes are unchanged.
+
+#### Fixed
+- Streams no longer send a `Cache-Control` request header. POASwap's CORS preflight does not allow it, so `stream()` failed to connect from a real browser page (found by running the browser build in headless Chromium). Only `Accept`, `Authorization` and `Last-Event-ID` are sent now. Node and Python were not affected.
+
+#### Added
+- `BookPayoutState` (`"verified" | "unverified" | "unknown"`), `PAYOUT_STATES` and `payoutStateOf(payout)` (Python: `payout_state_of`). A missing payout, missing state or a value this version does not know reads as `unknown`, never `verified`.
+- The user agent names the SDK, its version and its source: `poascan-js/0.4.0 (+https://github.com/jakegallen/poascan/tree/main/sdk)`, and the same shape for `poascan-python`.
+- `/api/v1` `sdk` (and OpenAPI `x-sdk`) now carries `version` (the latest SDK release) and `changelog`. A test ties `version` to the package versions.
+- Example agent, read only, in `sdk/js/examples/agent.mjs` and `sdk/python/examples/agent.py`: watch the book, best route quote, follow a fill with `watchFill`.
+- CI runs the browser build in headless Chromium (`sdk/js/test/browser/run.py`): reads, a quote, a stream connect, the fill watcher and webhook checks on WebCrypto, with a preflight that allows only the headers the live server allows.
+
+#### Changed
+- Versions move to 0.4.0.
+
 ### SDK 0.3.2 (`@poascan/sdk` and `poascan`)
 Additive. Existing method names and answer shapes are unchanged.
 

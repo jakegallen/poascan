@@ -11,7 +11,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from . import errors as E
 
@@ -19,6 +19,17 @@ DEFAULT_MAX_MESSAGE_BYTES = 1024 * 1024
 # The public POASwap streams. Last-Event-ID is sent only on book (/stream) and agent (/agent/stream).
 STREAMS = {"book": "/stream", "fills": "/fills/stream", "track": "/track/stream", "agent": "/agent/stream"}
 RESUME_STREAMS = {"/stream", "/agent/stream"}
+# The payout.state values POASwap reports on a /book ask and after a fill. Anything else a future server sends reads as "unknown".
+BookPayoutState = Literal["verified", "unverified", "unknown"]
+PAYOUT_STATES = ("verified", "unverified", "unknown")
+
+
+def payout_state_of(payout) -> BookPayoutState:
+    """payout.state as one of PAYOUT_STATES. A missing payout, a missing state or a value this version does not know is "unknown", never "verified"."""
+    s = payout.get("state") if isinstance(payout, dict) else None
+    return s if s in PAYOUT_STATES else "unknown"
+
+
 _FAILED = {"cancelled", "canceled", "expired", "delisted", "failed", "rejected", "refunded"}
 _NO_QUERY = {"token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization", "page"}
 
@@ -94,7 +105,7 @@ def sse_stream(client, path, query=None, stop=None, last_event_id=None, base_bac
         while True:
             check()
             reason, wait = "closed by the server", None
-            hd = {"User-Agent": client.user_agent, "Accept": "text/event-stream", "Cache-Control": "no-cache"}
+            hd = {"User-Agent": client.user_agent, "Accept": "text/event-stream"}
             if headers:
                 hd.update({k: v for k, v in headers.items() if v is not None})
             if do_resume and last_id not in (None, ""):

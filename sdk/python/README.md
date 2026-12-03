@@ -26,6 +26,22 @@ plan = c.swap.compose(pair="SOL-solana", side="buy", amount=0.1)   # a prompt an
 
 Every operation is a method. `client.scan` is generated from [POAScan's openapi.json](https://poascan.io/openapi.json) (`agentProfile` is `agent_profile`). `client.swap` is generated from [POASwap's public OpenAPI](https://poaswap.io/api/v1/openapi.json), named from the path (`/swaps/{offer_id}` is `swaps_by_offer_id`). Each returns the parsed JSON. `ScanClient` and `SwapClient` work on their own too.
 
+## Quickstart for an agent
+
+Read only. It watches the book, asks for the best route and follows a fill until it is filled and the payout is verified. `payout_state_of` reads `verified`, `unverified` or `unknown`, and anything else is `unknown`.
+
+```python
+from poascan import Client, payout_state_of
+c = Client()
+for ev in c.swap.stream("book"):
+    print(ev["event"], len(ev["data"]["pairs"])); break
+q = c.swap.quote(route="best", poa=1000)
+# Pay only through your own wallet (Emblem Wallet). Never send payment outside the network.
+r = c.swap.watch_fill(offer_id)                  # r.done only when filled and the payout is verified
+```
+
+A full script is in [examples/agent.py](https://github.com/jakegallen/poascan/blob/main/sdk/python/examples/agent.py).
+
 ## Streams and the fill watcher
 
 Read only. Three public POASwap streams, as Server-Sent Events: `book` (`/stream`), `fills` (`/fills/stream`, optional `pair`) and `track` (`/track/stream`, needs `offer`), or `agent` (`/agent/stream`, pass `token=`; it travels in `Authorization`, never the URL).
