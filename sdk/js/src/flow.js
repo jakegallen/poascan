@@ -4,7 +4,7 @@
 // The SDK never signs and never holds a key. A write helper builds an unsigned request and hands it to YOUR signer callback; the callback
 // returns the credential headers to attach (or you pass `send` and transport it yourself). Nothing is sent without approve(). Browser safe: no node: imports.
 import { PoascanError, Unauthorized, FlowStopped, WaitTimeout, ReauthRequired, SlotLatched, OutcomeUnknown, classifyError, parseWarming, normalizeFee, cleanText } from "./errors.js";
-import { newIdempotencyKey, quoteToTake, preflight } from "./plan.js";
+import { newIdempotencyKey, quoteToTake, preflight, fillConfirmed, fillIdOf, stuckClock, attestationsOf, isIdempotencyKey, awaitingAttestationOf, askPricePer1M, bestSameSideAskPx, offMarketCheck } from "./plan.js";
 import { alertEvents } from "./alerts.js";
 
 const isHex64 = (s) => /^[0-9a-f]{64}$/i.test(String(s));
@@ -19,8 +19,8 @@ function timer(client, s) {
 }
 
 // ---------- stages ----------
-/** The offer stages the SDK reports, in order. attesting: filled, payment confirmations in progress, POA not credited yet. settled: POA credited. */
-export const OFFER_STAGES = Object.freeze(["open", "taken", "payment_held", "pending_receipt", "receipt_ready", "filled", "attesting", "settled"]);
+/** The offer stages the SDK reports, in order. fill_pending: a take/fill reply said filled but no fill id has landed yet. attesting: filled, payment confirmations in progress, POA not credited yet. settled: POA credited. */
+export const OFFER_STAGES = Object.freeze(["open", "taken", "payment_held", "pending_receipt", "receipt_ready", "fill_pending", "filled", "attesting", "settled"]);
 /** Stages that end an offer without a fill. */
 export const END_STAGES = Object.freeze(["expired", "cancelled", "refunded", "delisted"]);
 const lc = (v) => String(v ?? "").toLowerCase();
@@ -35,13 +35,29 @@ export function offerStageOf(status, extra) {
   if (/^expired/.test(st) && !s.take_pending) return "expired";
   if (st === "cancelled" || st === "canceled" || xs === "cancelled") return "cancelled";
   if (st === "delisted") return "delisted";
-  const credit = s.poa_credit || {};
-  const credited = credit.final === true || /^(credited|done|final|released|paid)$/.test(lc(credit.state)) || !!credit.txid;
-  const pa = s.payment_attestations ?? x.payment_attestations ?? x.paymentAttestations, fa = s.fill_attestations ?? x.fill_attestations ?? x.fillAttestations;
+  // Settled only when taker_credit.state is a credit state and taker_credit is present.
+  // poa_credit.final / poa_credit.txid / poa_credit.state refer to the fill tx and must not mark it settled.
+  const taker = s.taker_credit ?? s.takerCredit ?? x.taker_credit ?? x.takerCredit;
+  const takerState = (taker && typeof taker === "object") ? lc(taker.state ?? taker.status) : "";
+  const creditState = /^(credited|done|final|released)$/.test(takerState);
+  const takerPresent = taker != null && taker !== "";
+  const credited = creditState && takerPresent;
+  const pa = attestationsOf(s.payment_attestations ?? x.payment_attestations ?? x.paymentAttestations).count;
+  const fa = attestationsOf(s.fill_attestations ?? x.fill_attestations ?? x.fillAttestations).count;
   const landed = s.payment_landed === true || x.payment_landed === true || x.paymentLanded === true;
-  if (st === "filled" || xs === "filled") return credited ? "settled" : (pos(pa) || pos(fa) || landed ? "attesting" : "filled");
+  const confirmed = fillConfirmed(s, x);
+  const paid = st === "paid" || xs === "paid" || st === "attesting" || xs === "attesting";
+  // A node "filled" (or "broadcast") with no fill id / payment evidence is fill_pending, not filled.
+  // "paid" (Paid, waiting for release) and a held offer with attestations below K are attesting, never receipt_ready.
+  if (st === "filled" || xs === "filled" || st === "broadcast" || xs === "broadcast" || paid || confirmed) {
+    if (credited) return "settled";
+    if (!confirmed && !paid) return "fill_pending";
+    return pa > 0 || fa > 0 || landed || paid ? "attesting" : "filled";
+  }
+  if (credited) return "settled";
+  const early = new Set(["", "held", "taken", "open", "live", "pending_receipt", "receipt_ready", "receipt"]);
   const takeSeen = s.take_pending === true || s.receipt_waiting === true || st === "held" || xs === "held" || s.payment_seen === true || s.receipt_seen === true;
-  if (takeSeen || st === "taken") {
+  if ((takeSeen || st === "taken") && early.has(st) && early.has(xs || st)) {
     const rs = lc(s.receipt?.state);
     if (s.receipt_ready === true || s.receipt_seen === true || /^(signed|ready|seen)$/.test(rs)) return "receipt_ready";
     if (s.receipt_waiting === true) return "pending_receipt";
@@ -49,6 +65,8 @@ export function offerStageOf(status, extra) {
     return "taken";
   }
   if (st === "open" || st === "live") return "open";
+  // An unknown live state must never stall as receipt_ready or unknown: keep watching from "taken".
+  if (st || xs) return "taken";
   return "unknown";
 }
 
@@ -88,7 +106,7 @@ export async function window(swap, { signal, notices = false } = {}) {
   }
   w.ready = w.state === "ready" && w.available !== false && !(w.notice && /pause/i.test(w.notice.text));
   w.defer = ["epoch_closing", "closing", "warming"].includes(w.state) || w.available === false;
-  w.caution = w.state === "recovering" || (w.notice && !w.defer);
+  w.caution = w.state === "recovering" || !!(w.notice && !w.defer);
   return w;
 }
 
@@ -122,16 +140,31 @@ const idx = (s) => OFFER_STAGES.indexOf(s);
  * (alertsError set), latched throws SlotLatched, anything hard throws. Returns { reached, stage, ended, via: "alerts" | "poll", timedOut, elapsedMs, reply, alertsError }.
  * Options: alerts, pollS, timeoutMs (default 24 h), signal, onUpdate({ stage, via, reply }), also (async () => truthy marks reached via "also"), throwOnTimeout, now.
  */
+async function fillExtra(swap, offerId, status, ev, signal) {
+  const extra = ev && typeof ev === "object" ? { ...ev } : {};
+  if (fillConfirmed(status, extra)) return extra;
+  const mine = swap.minepoa;
+  if (mine && typeof mine.read === "function") {
+    try {
+      const row = await mine.read(`/api/swaps/${offerId}`, { signal });
+      if (row && typeof row === "object") Object.assign(extra, row);
+    } catch {}
+  }
+  return extra;
+}
+
 export async function waitFor(swap, offerId, stage, opts = {}) {
   if (!isHex64(offerId)) throw new TypeError("offerId must be a 64-hex offer id");
   if (idx(stage) < 0 && !END_STAGES.includes(stage)) throw new TypeError(`stage must be one of ${[...OFFER_STAGES, ...END_STAGES].join(", ")}`);
-  const { alerts, pollS = 30, timeoutMs = 86400000, signal, onUpdate, also, throwOnTimeout = false, now = Date.now } = opts;
+  const { alerts, pollS = 30, timeoutMs = 86400000, signal, onUpdate, also, throwOnTimeout = false, now = Date.now, stuckAfterMs = 20 * 60 * 1000, onStuck, onAwaitingAttestation } = opts;
   const t0 = now(), ctl = new AbortController();
   const onAbort = () => ctl.abort(signal.reason);
   if (signal) { if (signal.aborted) throw abortError(signal); signal.addEventListener("abort", onAbort, { once: true }); }
   let it = alerts?.id && alerts?.token ? alertEvents(swap, alerts.id, { token: alerts.token, since: alerts.since, signal: ctl.signal, maxReconnects: 3, includeHeartbeats: false })[Symbol.asyncIterator]() : null;
-  let pull = null, alertsError = null, last = null, lastStage = null, via = it ? "alerts" : "poll", errs = 0, woke = "poll";
-  const result = (o) => ({ reached: false, stage: lastStage, ended: null, via: woke, timedOut: false, elapsedMs: now() - t0, reply: last, alertsError: alertsError ? cleanText(alertsError.message || alertsError, 120) : null, ...o });
+  let pull = null, alertsError = null, last = null, lastStage = null, via = it ? "alerts" : "poll", errs = 0, woke = "poll", lastAlert = null;
+  const watch = stuckClock({ stuckAfterMs, onStuck, onAwaitingAttestation, now });
+  let lastAwait = { awaitingAttestation: false, awaitingAttestationReason: null, paymentAttestations: 0, attestationsNeeded: null };
+  const result = (o) => ({ reached: false, stage: lastStage, ended: null, via: woke, timedOut: false, elapsedMs: now() - t0, reply: last, alertsError: alertsError ? cleanText(alertsError.message || alertsError, 120) : null, ...lastAwait, ...o });
   const wake = async (s) => {
     if (!it) { await nap(swap, s, ctl.signal); woke = "poll"; return; }
     const tm = timer(swap, s);
@@ -144,7 +177,7 @@ export async function waitFor(swap, offerId, stage, opts = {}) {
         if (got.e) { if (ctl.signal.aborted) throw abortError(ctl.signal); alertsError = got.e; it = null; woke = "poll"; return; }
         if (got.r.done) { it = null; woke = "poll"; return; }
         const ev = got.r.value;
-        if (ev?.offerId === offerId || ev?.network || ev?.type === "gap") { woke = "alerts"; return; }
+        if (ev?.offerId === offerId || ev?.network || ev?.type === "gap") { lastAlert = ev; woke = "alerts"; return; }
       }
     } finally { tm.cancel(); }
   };
@@ -153,8 +186,13 @@ export async function waitFor(swap, offerId, stage, opts = {}) {
       try {
         const r = await swap.statusByOfferId(offerId, { signal: ctl.signal });
         errs = 0; last = r;
-        const cur = r?.found === false ? "unknown" : offerStageOf(r);
-        if (cur !== lastStage) { lastStage = cur; try { onUpdate?.({ stage: cur, via: woke, reply: r }); } catch {} }
+        const extra = r?.found === false ? {} : await fillExtra(swap, offerId, r, lastAlert, ctl.signal);
+        const cur = r?.found === false ? "unknown" : offerStageOf(r, extra);
+        const pa = attestationsOf(r?.payment_attestations ?? extra?.payment_attestations).count;
+        const aw = awaitingAttestationOf({ credited: cur === "settled", paymentAttestations: pa, attestationsNeeded: extra?.attestations_needed ?? r?.attestations_needed, stage: cur });
+        lastAwait = { awaitingAttestation: aw.awaiting, awaitingAttestationReason: aw.reason, paymentAttestations: aw.n, attestationsNeeded: aw.k };
+        if (cur !== lastStage) { lastStage = cur; try { onUpdate?.({ stage: cur, via: woke, reply: r, extra, awaitingAttestation: aw.awaiting, reason: aw.reason }); } catch {} }
+        if (idx(stage) >= idx("filled") || stage === "attesting" || stage === "settled") watch.observe(cur, { offer: offerId, awaitingAttestation: aw.awaiting, n: aw.n, k: aw.k });
         if (cur === stage || (idx(cur) >= 0 && idx(stage) >= 0 && idx(cur) >= idx(stage))) return result({ reached: true, via: woke });
         if (END_STAGES.includes(cur)) return result({ ended: cur, via: woke });
         if (also && (await also(r))) return result({ reached: true, via: "also" });
@@ -169,7 +207,7 @@ export async function waitFor(swap, offerId, stage, opts = {}) {
           await nap(swap, k.retryAfterS ?? Math.min(60, 2 ** Math.min(errs, 6)), ctl.signal);
         }
       }
-      if (now() - t0 >= timeoutMs) { if (throwOnTimeout) throw new WaitTimeout(`${stage} not reached in ${Math.round(timeoutMs / 1000)} s`); return result({ timedOut: true }); }
+      if (now() - t0 >= timeoutMs) { const why = lastAwait.awaitingAttestationReason ? ` (${lastAwait.awaitingAttestationReason})` : ""; if (throwOnTimeout) throw new WaitTimeout(`${stage} not reached in ${Math.round(timeoutMs / 1000)} s${why}`); return result({ timedOut: true }); }
       await wake(Math.max(1, Math.min(pollS, (timeoutMs - (now() - t0)) / 1000)));
     }
   } finally { if (signal) signal.removeEventListener("abort", onAbort); ctl.abort(new Error("wait finished")); try { await it?.return?.(); } catch {} }
@@ -178,6 +216,24 @@ export async function waitFor(swap, offerId, stage, opts = {}) {
 // ---------- settlement and refunds ----------
 const asNum = (v) => { const n = typeof v === "string" && v.trim() !== "" ? Number(v) : v; return typeof n === "number" && Number.isFinite(n) ? n : null; };
 const firstDef = (...v) => v.find((x) => x !== undefined && x !== null);
+/** Unwrap POAScan's { offer, events, meta } envelope so payment fields, fill_txid and taker_credit are on the row. */
+export function unwrapSwapRow(row) {
+  if (row && typeof row === "object" && row.offer && typeof row.offer === "object" && ("events" in row || "meta" in row)) {
+    return { ...row.offer, events: row.events, meta: row.meta };
+  }
+  return row && typeof row === "object" ? row : null;
+}
+/** Cancel and other refunds carried on POASwap /status.refund (txid included when the node sends one). */
+export function refundsFromStatus(status, offerId) {
+  const r = status?.refund;
+  if (!r || typeof r !== "object") return [];
+  const txid = r.txid ?? r.refund_txid ?? r.tx ?? r.sig ?? null;
+  const state = lc(r.state);
+  if ((!state || state === "none" || state === "unknown") && !(typeof txid === "string" && txid)) return [];
+  return [{ offer: String(offerId || r.offer || r.offer_id || ""), maker: typeof r.maker === "string" ? r.maker : null, amount: asNum(r.amount), amountRaw: r.amount ?? null,
+    epoch: asNum(r.epoch), closeTs: asNum(r.at ?? r.ts ?? r.refunded_at ?? r.time) ?? null, refundTxid: typeof txid === "string" && txid ? txid : null,
+    source: "status_refund", note: txid ? "from POASwap /status.refund" : "from POASwap /status.refund; no txid on the row" }];
+}
 
 /** Refund rows for one offer from a close record (basis.escrow_refunds, or the same key at the top). Rows are { offer, maker, amount } with no txid: identify a refund by offer id plus close epoch. */
 export function refundsFromRecord(record, offerId, epoch = null) {
@@ -209,7 +265,11 @@ export async function refundsByOffer(swap, offerId, { epochs = [], scan, signal,
     const rec = await sc.request("GET", `/api/v1/epoch/${encodeURIComponent(n)}/record`, { signal, maxRetries: 1 }).catch((e) => { if (e?.status === 404) return null; throw e; });
     for (const r of refundsFromRecord(rec, offerId, n)) if (!refunds.some((x) => x.epoch === r.epoch && x.source === "close_record")) refunds.push(r);
   }
-  return { offer: offerId, refunded: refunds.length ? true : null, refunds, checkedEpochs: checked, note: "identify a refund by offer id plus close epoch; rows have no txid" };
+  try {
+    const st = await swap.statusByOfferId(offerId, { signal });
+    for (const r of refundsFromStatus(st, offerId)) if (!refunds.some((x) => (r.refundTxid && x.refundTxid === r.refundTxid) || (x.source === "status_refund" && x.offer === r.offer))) refunds.push(r);
+  } catch (e) { /* status refunds are additive; a failed status read does not hide close-record refunds */ }
+  return { offer: offerId, refunded: refunds.length ? true : null, refunds, checkedEpochs: checked, note: "identify a refund by offer id plus close epoch, or by /status.refund (cancel refunds include a txid when sent)" };
 }
 
 /**
@@ -221,31 +281,51 @@ export async function refundsByOffer(swap, offerId, { epochs = [], scan, signal,
 export async function settlement(swap, offerId, { scan, signal, epochs = [], required } = {}) {
   if (!isHex64(offerId)) throw new TypeError("offerId must be a 64-hex offer id");
   const sc = scan ?? swap.scanClient, errors = [];
-  const [row, st] = await Promise.all([
+  const [rawRow, st] = await Promise.all([
     sc.request("GET", `/api/v1/swaps/${offerId}`, { signal }).catch((e) => { errors.push(`swaps row: ${cleanText(e?.message || e, 80)}`); return null; }),
     swap.statusByOfferId(offerId, { signal }).catch((e) => { errors.push(`status: ${cleanText(e?.message || e, 80)}`); return null; }),
   ]);
+  const row = unwrapSwapRow(rawRow);
   const get = (k) => firstDef(row?.[k], st?.[k]);
-  const pa = asNum(get("payment_attestations")), fa = asNum(get("fill_attestations"));
+  const paInfo = attestationsOf(get("payment_attestations")), faInfo = attestationsOf(get("fill_attestations"));
+  const pa = paInfo.count, fa = faInfo.count;
   const raw = get("payment_landed");
   let landed = raw === true || raw === false ? raw : typeof raw === "string" || typeof raw === "number" ? (raw !== "" && raw !== 0 && raw !== "0" ? true : null) : null;
   let derived = false;
-  if (landed !== true && pa !== null && pa > 0) { landed = true; derived = true; }
+  if (landed !== true && pa > 0) { landed = true; derived = true; }
   let k = asNum(firstDef(get("attestations_needed"), get("attestations_required"), get("payment_attestations_needed"), required)), kSource = k === null ? null : "api";
   if (k === null) { try { const ms = await swap.minepoa.read("/api/status", { signal }); const mk = asNum(ms?.K); if (mk !== null && mk > 0) { k = mk; kSource = "minepoa_status"; } } catch { /* K stays unknown */ } }
   const eta = asNum(firstDef(get("settle_eta_seconds"), get("attestation_eta_seconds"), get("eta_seconds")));
   const refunds = await refundsByOffer(swap, offerId, { epochs, scan: sc, signal }).catch((e) => { errors.push(`refunds: ${cleanText(e?.message || e, 80)}`); return { refunded: null, refunds: [] }; });
+  const extra = { status: row?.status, node_state: row?.node_state, payment_landed: landed, payment_attestations: pa, fill_attestations: fa, poa_credit: get("poa_credit"), taker_credit: get("taker_credit") ?? get("takerCredit") };
+  const stage = offerStageOf(st, extra);
+  const tc = get("taker_credit") ?? get("takerCredit") ?? null;
+  const creditState = String((tc && typeof tc === "object" ? (tc.state ?? tc.status) : "") || "").toLowerCase();
+  const credited = !!(tc && ["credited", "done", "final", "released"].includes(creditState));
+  const creditTxid = (tc && typeof tc === "object" ? (tc.txid ?? tc.credit_txid ?? tc.tx ?? tc.sig) : null) || get("credit_txid") || get("credited_txid") || null;
+  const creditedAt = (tc && typeof tc === "object" ? (tc.at ?? tc.credited_at ?? tc.time) : null) || get("credited_at") || null;
+  const aw = awaitingAttestationOf({ credited, paymentAttestations: pa, attestationsNeeded: k, stage });
   return {
-    offer: offerId, found: !!(row || (st && st.found !== false)), stage: offerStageOf(st, row ? { status: row.status, node_state: row.node_state, payment_landed: landed, payment_attestations: pa, fill_attestations: fa } : { payment_landed: landed, payment_attestations: pa, fill_attestations: fa }),
-    paymentLanded: landed, paymentLandedDerived: derived, paymentLandedAt: row?.payment_landed_at ?? null, paymentAttestations: pa, fillAttestations: fa,
+    offer: offerId, found: !!(row || (st && st.found !== false)), stage,
+    paymentLanded: landed, paymentLandedDerived: derived, paymentLandedAt: row?.payment_landed_at ?? st?.payment_landed_at ?? null, paymentAttestations: pa, fillAttestations: fa,
+    fillAttestationList: faInfo.list, paymentAttestationList: paInfo.list,
+    fillTxid: get("fill_txid") ?? get("fillTxid") ?? fillIdOf(row) ?? fillIdOf(st) ?? null,
+    takerCredit: get("taker_credit") ?? get("takerCredit") ?? null, receiptState: get("receipt_state") ?? st?.receipt?.state ?? null,
+    credited, creditTxid: typeof creditTxid === "string" && creditTxid ? creditTxid : null, creditedAt: creditedAt ?? null,
+    moneyMoved: landed === true, awaitingAttestation: aw.awaiting, awaitingAttestationReason: aw.reason,
     attestationsNeeded: k, attestationsNeededSource: kSource, etaSeconds: eta, refunded: refunds.refunded, refunds: refunds.refunds,
-    releasesEscrow: false, note: "payment_landed is display only: true once payment_attestations is above zero. It does not release escrow.", errors,
+    releasesEscrow: false, note: "payment_landed and money_moved mean the payment landed only. They do not release escrow. Fill-tx attestations never count toward credit. Settlement reports awaiting_attestation n/K until payment attestations reach K (swap fills are not auto-attested; read minepoa's go.md and skill.md).", errors,
   };
 }
 
 // ---------- stores, locks, jobs, logging ----------
 /** In-memory state store { get, set, delete }. Pass your own (sync or async) to survive a restart; Node has fileKeyStore from "@poascan/sdk/keys-file". Holds ids and stages, never credentials. */
-export function memoryStateStore() { const m = new Map(); return { get: (k) => m.get(k), set: (k, v) => { m.set(k, v); }, delete: (k) => { m.delete(k); } }; }
+export function memoryStateStore() { const m = new Map(); return { _memory: true, get: (k) => m.get(k), set: (k, v) => { m.set(k, v); }, delete: (k) => { m.delete(k); } }; }
+function warnIfMemoryStore(kind, store) {
+  if (store && store._memory !== true) return;
+  const msg = `${kind} is using an in-memory store: a process restart can lose the Idempotency-Key and saved stage. Pass fileStateStore from @poascan/sdk/keys-file (Node) or FileStateStore (Python) to resume safely.`;
+  try { console.warn(msg); } catch {}
+}
 /** In-memory lock store for onceLock. Node has fileLockStore(dir) in "@poascan/sdk/keys-file" (exclusive file create, survives a restart). */
 export function memoryLockStore() { const s = new Set(); return { create: (n) => { if (s.has(n)) return false; s.add(n); return true; }, has: (n) => s.has(n), clear: (n) => { s.delete(n); } }; }
 /** A once-lock: one step runs one time. acquire(name) is true the first time, false after. run(name, fn) calls fn only when it acquires, else throws FlowStopped.
@@ -356,6 +436,7 @@ const approved = async (approve, payload) => { const r = await approve(payload);
  * Options: signer, approve (required), store, lock, retryOnce, verifyMs (360000), verifyEveryS (30), send, signal, minepoa.
  */
 export async function reclaim(swap, offerId, { signer, approve, store = memoryStateStore(), lock = onceLock(), retryOnce = false, verifyMs = 360000, verifyEveryS = 30, send, signal, minepoa = swap.minepoa, now = Date.now } = {}) {
+  warnIfMemoryStore("reclaim", store);
   if (!isHex64(offerId)) throw new TypeError("offerId must be a 64-hex offer id");
   if (typeof signer !== "function") throw new TypeError("signer is required");
   needApprove(approve);
@@ -395,7 +476,8 @@ const listOf = (r) => (Array.isArray(r) ? r : Array.isArray(r?.swaps) ? r.swaps 
  * created since the attempt). Found: returned. Not found: at most one retry with the SAME key, only when retryOnce is true, the window is ready and minWaitS (300) has passed.
  * Still not found: status "unknown", stop. Options: plan, agent, signer, approve (required), store, lock, retryOnce, minWaitS, send, signal.
  */
-export async function createOfferSafe(swap, { plan, agent, signer, approve, store = memoryStateStore(), lock = onceLock(), retryOnce = false, minWaitS = 300, send, signal, minepoa = swap.minepoa, now = Date.now } = {}) {
+export async function createOfferSafe(swap, { plan, agent, signer, approve, store = memoryStateStore(), lock = onceLock(), retryOnce = false, minWaitS = 300, send, signal, minepoa = swap.minepoa, now = Date.now, test = false, allowOffMarket = false } = {}) {
+  warnIfMemoryStore("createOfferSafe", store);
   if (!plan || plan.ok !== true || !plan.params) throw new FlowStopped("the plan is not ok: fix its reasons first (makerOfferPlan)");
   if (typeof signer !== "function") throw new TypeError("signer is required");
   if (typeof agent !== "string" || !agent.startsWith("poa1")) throw new TypeError("agent must be your poa1 address");
@@ -419,12 +501,20 @@ export async function createOfferSafe(swap, { plan, agent, signer, approve, stor
     if (!w.ready) return { status: "deferred", window: w, reasons: [w.message || `window is ${w.state}`] };
     rec = { intent, key: key || newIdempotencyKey("offer"), attempts: 0, firstAt: iso(now()) };
   }
-  const ap = await approved(approve, { kind: "swap-offer", params: p, idempotencyKey: rec.key });
+  try {
+    const book = await swap.book({ signal });
+    const pairKey = `${p.asset}|${p.chain}`;
+    const px = askPricePer1M({ poa: p.amount, want: p.want_amount });
+    const om = offMarketCheck(px, bestSameSideAskPx(book, pairKey), { allowOffMarket });
+    if (om.block) return { status: "blocked", reasons: [om.reason], offMarket: om };
+    rec = { ...rec, offMarketWarning: om.warn ? om.reason : null };
+  } catch { /* book unreadable: do not block */ }
+  const ap = await approved(approve, { kind: "swap-offer", params: p, idempotencyKey: rec.key, test: !!test });
   if (!ap.ok) return { status: "declined", reasons: [ap.reason] };
   if (!(await lock.acquire(`create:${rec.key}:${rec.attempts + 1}`))) throw new FlowStopped("the create once-lock is held: read state, do not resend");
   rec = { ...rec, attempts: rec.attempts + 1 };
   await store.set(rkey, rec);
-  const r = await sendWrite(minepoa, { method: "GET", path: "/api/hosted/swap-offer", query: { amount: Number(p.amount).toFixed(6), chain: p.chain, asset: p.asset, want_amount: trimDec(p.want_amount, 9), to: p.to, ttl: p.ttl }, headers: { "Idempotency-Key": rec.key } },
+  const r = await sendWrite(minepoa, { method: "GET", path: "/api/hosted/swap-offer", query: { amount: Number(p.amount).toFixed(6), chain: p.chain, asset: p.asset, want_amount: trimDec(p.want_amount, 9), to: p.to, ttl: p.ttl, ...(test ? { test: true } : {}) }, headers: { "Idempotency-Key": rec.key } },
     { signer, kind: "swap-offer", context: { params: p }, send, signal });
   if (r.status === "not_accepted") { await lock.clear(`create:${rec.key}:${rec.attempts}`); await store.set(rkey, { ...rec, attempts: rec.attempts - 1 }); return { status: "not_accepted", retryAfterS: r.retryAfterS }; }
   if (r.status === "sent" || r.status === "pending") {
@@ -446,8 +536,10 @@ export async function releaseOne(swap, offerId, expectedRef, { offers, agent, mi
   if (!isHex64(offerId)) throw new TypeError("offerId must be a 64-hex offer id");
   if (typeof expectedRef !== "string" || !expectedRef) throw new TypeError("expectedRef is required");
   const reasons = []; const ids = new Set([offerId]);
-  for (const o of offers || []) if (isHex64(o)) ids.add(o);
+  const listed = Array.isArray(offers) ? offers.filter((o) => isHex64(o)) : [];
+  for (const o of listed) ids.add(o);
   if (agent) { try { for (const o of listOf(await minepoa.read("/api/swaps", { signal }))) if ((o.maker === agent || o.maker?.addr === agent) && isHex64(o.offer_id ?? o.id)) ids.add(o.offer_id ?? o.id); } catch (e) { reasons.push(`could not list your offers: ${cleanText(e?.message || e, 80)}`); } }
+  if (!agent && listed.length === 0) reasons.push("agent or offers is required so the check covers every offer you own; without it releaseOne fails closed");
   const pending = [];
   for (const id of ids) {
     try {
@@ -461,11 +553,25 @@ export async function releaseOne(swap, offerId, expectedRef, { offers, agent, mi
   return { ok: reasons.length === 0, offer: offerId, expectedRef, checkedOffers: [...ids], pending, reasons, wouldSend: false, sent: false, note: "check only: the release (swap-pending-receipts) is unscoped and waits on the owner's approval" };
 }
 
+
+async function paymentRefOf(swap, minepoa, offerId, signal) {
+  try {
+    const st = await swap.statusByOfferId(offerId, { signal });
+    for (const v of [st?.ref, st?.payment_ref, st?.ext_ref, st?.take?.ref, st?.payment?.ref, st?.broadcast_sig]) if (typeof v === "string" && v) return v;
+  } catch {}
+  try {
+    const row = await minepoa.read(`/api/swap-intents/${offerId}`, { signal });
+    const it = listOf(row?.intents ? row.intents : row)[0];
+    for (const v of [it?.ref, it?.payment_ref, it?.ext_ref]) if (typeof v === "string" && v) return v;
+  } catch {}
+  return null;
+}
+
 // ---------- the resumable take flow ----------
 /** The stages a take flow saves, in order. */
-export const FLOW_STAGES = Object.freeze(["new", "preflighted", "intent", "approved", "taking", "taken", "receipt_ready", "completing", "filled", "settled", "ended"]);
+export const FLOW_STAGES = Object.freeze(["new", "preflighted", "intent", "approved", "taking", "taken", "receipt_ready", "completing", "fill_pending", "filled", "settled", "ended"]);
 const fi = (s) => FLOW_STAGES.indexOf(s);
-const TAKEN_STAGES = new Set(["taken", "payment_held", "pending_receipt", "receipt_ready", "filled", "attesting", "settled"]);
+const TAKEN_STAGES = new Set(["taken", "payment_held", "pending_receipt", "receipt_ready", "fill_pending", "filled", "attesting", "settled"]);
 
 /**
  * The hands-off buy: window, preflight, intent (pinned and rechecked), approve, signer, take, wait for the receipt, complete, wait for the fill (and settlement when until is "settled").
@@ -474,18 +580,21 @@ const TAKEN_STAGES = new Set(["taken", "payment_held", "pending_receipt", "recei
  * price bounds, expiry) there. The Idempotency-Key and the stage are saved to store BEFORE each send, so a crash resumes with the same key and never takes twice: a take is sent at
  * most twice, always with the same key, and never once the offer shows a take. Run it again with the same store to resume.
  * Wake path: pass alerts { id, token } and every wait is alert driven (take, held, receipt, filled, settled) with polling only as the fallback.
- * notify({ kind: "filled" | "settled" | "exception", line }) gives two notifications per trade and one for each exception.
+ * notify({ kind: "filled" | "settled" | "exception" | "stuck", line }) gives two notifications per trade, one for each exception, and a stuck warning if a take stays in fill_pending (or broadcast) longer than stuckAfterMs (default 20 min). The warning never retries a write.
  * Returns { status: "settled" | "filled" | "declined" | "blocked" | "deferred" | "not_accepted" | "waiting" | "unknown" | "ended", stage, offer, key, intent, settlement, record, reasons }.
  */
 export async function takeFlow(swap, opts = {}) {
   const { offerId, signer, approve, store = memoryStateStore(), minepoa = swap.minepoa, send, signal, alerts, until = "filled", notify, onStage, recheck = true, waitReady = true,
-    readyTimeoutMs = 45 * 60000, receiptTimeoutMs = 24 * 3600000, fillTimeoutMs = 3600000, settleTimeoutMs = 3600000, pollS = 30, now = Date.now } = opts;
+    readyTimeoutMs = 45 * 60000, receiptTimeoutMs = 24 * 3600000, fillTimeoutMs = 3600000, settleTimeoutMs = 3600000, pollS = 30, now = Date.now,
+    stuckAfterMs = 20 * 60 * 1000, onStuck, key, dryRun = false } = opts;
   if (!isHex64(offerId)) throw new TypeError("offerId must be a 64-hex offer id");
   if (typeof signer !== "function") throw new TypeError("signer is required: a function that returns { headers } with your credential");
   needApprove(approve);
+  warnIfMemoryStore("takeFlow", store);
+  if (key != null && !isIdempotencyKey(key)) throw new TypeError("key must be a valid Idempotency-Key (1 to 128 of letters, digits, . _ : -)");
   const rkey = `take:${offerId}`;
   let raw = await store.get(rkey); if (typeof raw === "string") { try { raw = JSON.parse(raw); } catch { raw = null; } }
-  let rec = raw && raw.v === 1 ? raw : { v: 1, offer: offerId, key: newIdempotencyKey(`take-${offerId.slice(0, 8)}`), stage: "new", takeAttempts: 0, completeAttempts: 0, history: [] };
+  let rec = raw && raw.v === 1 ? raw : { v: 1, offer: offerId, key: key || newIdempotencyKey(`take-${offerId.slice(0, 8)}`), stage: "new", takeAttempts: 0, completeAttempts: 0, history: [], paymentRef: null };
   const save = async (patch) => {
     rec = { ...rec, ...patch, updated: iso(now()) };
     if (patch.stage) rec.history = [...rec.history, { stage: patch.stage, at: rec.updated }].slice(-40);
@@ -538,9 +647,15 @@ export async function takeFlow(swap, opts = {}) {
       const q = await quoteToTake(swap, offerId, { signal });
       if (!q.ok) return out("blocked", { reasons: q.reasons.map((r) => r.msg) });
       const a = q.offer, fee = normalizeFee(q.quote?.summary ?? q.quote ?? {});
-      const intent = { offer: offerId, pair: a.pair, poa: a.poa, want: a.want, payoutState: a.payoutState, expiresTs: q.quote?.summary?.deadline_ts ?? null, quoteId: q.quote?.quote_id ?? null, fee, idempotencyKey: rec.key };
+      const payTo = a.payTo ?? a.pay_to ?? null;
+      const expiresTs = a.expiresTs ?? a.expires_ts ?? q.quote?.summary?.deadline_ts ?? null;
+      const amount = a.amount ?? a.want;
+      if (payTo == null || payTo === "" || amount == null || expiresTs == null) {
+        return out("blocked", { reasons: ["refuse to pay: the intent must pin payTo, amount and expiresTs (one or more is missing)"] });
+      }
+      const intent = { offer: offerId, pair: a.pair, poa: a.poa, want: a.want, amount, payTo, pay_to: payTo, payoutState: a.payoutState, expiresTs, quoteId: q.quote?.quote_id ?? null, fee, idempotencyKey: rec.key };
       if (recheck) {
-        const bad = await recheckOnMinepoa(minepoa, offerId, a, signal);
+        const bad = await recheckOnMinepoa(minepoa, offerId, { ...a, payTo, want: amount, expiresTs }, signal);
         if (bad) return out("blocked", { reasons: [bad] });
       }
       await save({ stage: "intent", intent });
@@ -548,21 +663,22 @@ export async function takeFlow(swap, opts = {}) {
       if (!ap.ok) return out("declined", { reasons: [ap.reason] });
       await save({ stage: "approved" });
     }
+    if (dryRun) return out("dry_run", { reasons: ["dryRun: nothing was sent"] });
     const r = await send1("take", "takeAttempts");
     if (r.status !== "sent") return stuck(r, "take");
-    await save({ stage: "taken" });
+    await save({ stage: "taken", paymentRef: rec.paymentRef || await paymentRefOf(swap, minepoa, offerId, signal) });
   }
   // B. a take was sent but its outcome was never confirmed: read state before anything else
   if (rec.stage === "taking") {
     const st = await swap.statusByOfferId(offerId, { signal }).catch(() => null);
-    if (TAKEN_STAGES.has(offerStageOf(st))) await save({ stage: "taken" });
+    if (TAKEN_STAGES.has(offerStageOf(st))) await save({ stage: "taken", paymentRef: rec.paymentRef || await paymentRefOf(swap, minepoa, offerId, signal) });
     else if (rec.takeAttempts >= 2) return out("unknown", { reasons: ["two takes were sent with the same key and no take is visible: stop and tell the human"] });
     else {
       const w = await window(swap, { signal });
       if (!w.ready) return out("deferred", { window: w, reasons: ["a take is in doubt and the window is not ready: wait, then run again"] });
       const r = await send1("take", "takeAttempts");   // same key: a replay returns the original result, never a second take
       if (r.status !== "sent") return stuck(r, "take");
-      await save({ stage: "taken" });
+      await save({ stage: "taken", paymentRef: rec.paymentRef || await paymentRefOf(swap, minepoa, offerId, signal) });
     }
   }
   // C. wait for the maker's receipt
@@ -589,16 +705,21 @@ export async function takeFlow(swap, opts = {}) {
     const r = await send1("complete", "completeAttempts");
     if (r.status !== "sent") return stuck(r, "complete");
   }
-  // E. wait for the fill, then settlement
+  // E. wait for the fill, then settlement. A 200 "filled" with no fill id is fill_pending: keep the key, keep watching, never take again with a new key.
   if (fi(rec.stage) < fi("filled")) {
-    const f = await waitFor(swap, offerId, "filled", { ...waitOpts, timeoutMs: fillTimeoutMs });
+    const warn = (ev) => { const kind = ev?.kind === "awaiting_attestation" ? "awaiting_attestation" : "stuck"; say(kind, ev.message); try { if (kind === "awaiting_attestation") opts.onAwaitingAttestation?.(ev); else onStuck?.(ev); } catch {} };
+    const f = await waitFor(swap, offerId, "filled", { ...waitOpts, timeoutMs: fillTimeoutMs, stuckAfterMs, onStuck: warn, onAwaitingAttestation: warn,
+      onUpdate: (e) => { if (e.stage === "fill_pending" && rec.stage !== "fill_pending") { try { save({ stage: "fill_pending" }); } catch {} } } });
     if (f.ended) { await save({ stage: "ended", endedAs: f.ended }); say("exception", `offer ended as ${f.ended}`); return out("ended", { withSettlement: true }); }
-    if (!f.reached) return out("waiting", { reasons: ["not filled yet: run again to keep waiting"] });
+    if (!f.reached) {
+      if (f.stage === "fill_pending") await save({ stage: "fill_pending" });
+      return out("waiting", { reasons: [f.stage === "fill_pending" ? "fill pending: the node said filled but no fill id has landed yet; run again with the same store to keep waiting" : "not filled yet: run again to keep waiting"] });
+    }
     await save({ stage: "filled" });
     say("filled", `Offer ${offerId.slice(0, 8)} filled. POA is credited after the network confirms the payment.`);
   }
   if (until === "settled") {
-    const s = await waitFor(swap, offerId, "settled", { ...waitOpts, timeoutMs: settleTimeoutMs });
+    const s = await waitFor(swap, offerId, "settled", { ...waitOpts, timeoutMs: settleTimeoutMs, stuckAfterMs, onStuck: warn, onAwaitingAttestation: warn });
     if (!s.reached) return out("filled", { reasons: ["filled, not settled yet: run again with until: \"settled\" to keep waiting"] });
     await save({ stage: "settled" });
     say("settled", `Offer ${offerId.slice(0, 8)} settled: POA credited.`);
@@ -620,10 +741,18 @@ async function recheckOnMinepoa(minepoa, offerId, ask, signal) {
   try { list = listOf(await minepoa.read("/api/swaps", { signal })); } catch (e) { return `could not re-read minepoa /api/swaps to confirm the offer: ${cleanText(e?.message || e, 80)}`; }
   const o = list.find((x) => (x.offer_id ?? x.id ?? x.offer) === offerId);
   if (!o) return "the offer is not on minepoa /api/swaps any more";
-  const wantAmt = asNum(o.want?.amount ?? o.want_amount), wantTo = o.want?.to ?? o.pay_to ?? null;
-  if (wantAmt !== null && ask.want !== undefined && Math.abs(wantAmt - Number(ask.want)) > 1e-12) return "the offer's price on minepoa differs from the pinned value";
+  const wantAmt = asNum(o.want?.amount ?? o.want_amount ?? o.want), wantTo = o.want?.to ?? o.pay_to ?? o.payTo ?? null;
+  const pinAmt = ask.amount ?? ask.want;
+  const pinTo = ask.payTo ?? ask.pay_to;
+  const pinExp = ask.expiresTs ?? ask.expires_ts;
+  if (pinTo == null || pinTo === "" || pinAmt == null || pinExp == null) return "refuse to pay: the intent must pin payTo, amount and expiresTs";
+  if (wantTo == null || wantTo === "") return "the payout address is missing on minepoa";
+  if (wantTo !== pinTo) return "the payout address on minepoa differs from the pinned value";
+  if (wantAmt === null) return "the amount is missing on minepoa";
+  if (Math.abs(wantAmt - Number(pinAmt)) > 1e-12) return "the offer's price on minepoa differs from the pinned value";
   const poaAmt = asNum(o.poa_locked ?? o.poa ?? o.amount);
   if (poaAmt !== null && ask.poa !== undefined && Math.abs(poaAmt - Number(ask.poa)) > 1e-9) return "the POA size on minepoa differs from the pinned value";
-  if (wantTo && ask.payTo && wantTo !== ask.payTo) return "the payout address on minepoa differs from the pinned value";
+  const exp = o.expires_ts ?? o.exp ?? o.expiresTs;
+  if (exp != null && pinExp != null && Number(exp) !== Number(pinExp) && Math.abs(Number(exp) - Number(pinExp)) > 1) return "the expiry on minepoa differs from the pinned value";
   return null;
 }

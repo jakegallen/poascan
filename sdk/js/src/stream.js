@@ -2,6 +2,7 @@
 // Nothing here writes. It follows the client's 0.2.0 safety defaults: requests stay on the pinned host, redirects are refused,
 // every message is size capped, a long Retry-After fails fast, and server text loses its links before it reaches an error.
 import { alertEvents } from "./alerts.js";
+import { fillConfirmed, stuckClock } from "./plan.js";
 import { BY_STATUS, PoascanError, RedirectRefused, ResponseTooLarge, RetryAfterTooLong, NotFound, Unauthorized, cleanText } from "./errors.js";
 
 export const DEFAULT_MAX_MESSAGE_BYTES = 1024 * 1024;
@@ -37,7 +38,11 @@ export async function* parseSse(body, { maxMessageBytes = DEFAULT_MAX_MESSAGE_BY
     if (l === "") return flush();
     pending += l.length + 1;
     if (pending > maxMessageBytes) throw tooLarge();
-    if (l.startsWith(":")) return null;
+    if (l.startsWith(":")) {
+      const c = l.slice(1).trim();
+      if (/^hb\b/i.test(c) || /^heartbeat\b/i.test(c)) return { event: "hb", id: cur.id, data: c, retry: cur.retry, heartbeat: true };
+      return null;
+    }
     const i = l.indexOf(":");
     const f = i < 0 ? l : l.slice(0, i);
     let v = i < 0 ? "" : l.slice(i + 1);
@@ -193,13 +198,16 @@ export function judgeFill(reply) {
   const stage = String(w.stage ?? w.state ?? "").toLowerCase(), status = String(w.status ?? "").toLowerCase();
   const payout = payoutOf(reply);
   const payoutState = typeof payout?.state === "string" ? payout.state : null;
-  const filled = w.filled === true || stage === "filled" || status === "released" || status === "filled";
-  const expired = !filled && (isExpired(stage) || isExpired(status));
-  if (expired) return { outcome: "expired", done: false, payoutState, filled, stage: stage || status };
-  const failed = !filled && (FAILED.has(stage) || FAILED.has(status));
-  if (failed) return { outcome: "failed", done: false, payoutState, filled, stage: stage || status };
-  if (filled && payoutState === "verified") return { outcome: "verified", done: true, payoutState, filled, stage: stage || status };
-  return { outcome: "waiting", done: false, payoutState, filled, stage: stage || status };
+  const claimed = w.filled === true || stage === "filled" || status === "released" || status === "filled" || stage === "fill_pending";
+  const confirmed = fillConfirmed(reply) || fillConfirmed(w) || (claimed && payoutState === "verified");
+  const filled = claimed || confirmed;
+  const outStage = (claimed && !confirmed) ? "fill_pending" : (stage || status);
+  const expired = !claimed && !confirmed && (isExpired(stage) || isExpired(status));
+  if (expired) return { outcome: "expired", done: false, payoutState, filled, stage: outStage };
+  const failed = !claimed && !confirmed && (FAILED.has(stage) || FAILED.has(status));
+  if (failed) return { outcome: "failed", done: false, payoutState, filled, stage: outStage };
+  if (filled && payoutState === "verified") return { outcome: "verified", done: true, payoutState, filled, stage: outStage || "filled" };
+  return { outcome: "waiting", done: false, payoutState, filled, stage: outStage };
 }
 
 export class FillTimeout extends PoascanError {
@@ -219,13 +227,15 @@ export class FillTimeout extends PoascanError {
 export async function watchFill(client, id, opts = {}) {
   if (!isHex64(id)) throw new TypeError("id must be a 64-hex offer id");
   const { timeoutMs = 600000, useStream = true, minIntervalS = 3, waitS = 20, maxBackoffS = 60, throwOnTimeout = false, signal,
-    now = Date.now, random = rand, expiryGraceMs = 120000, onStage, alerts } = opts;
+    now = Date.now, random = rand, expiryGraceMs = 120000, onStage, alerts, stuckAfterMs = 20 * 60 * 1000, onStuck, onAwaitingAttestation } = opts;
   const minS = Math.max(1, Number(minIntervalS) || 3);
   const t0 = now(), deadline = t0 + timeoutMs;
   const ctl = new AbortController();
   const onAbort = () => ctl.abort(signal.reason);
   if (signal) { if (signal.aborted) throw abortError(signal); signal.addEventListener("abort", onAbort, { once: true }); }
   let last = null, since, lastStart = -Infinity, errs = 0, expiredAt = null, lastNote = null;
+  const fwd = (which) => (ev) => { try { which?.({ ...ev, offer: id }); } catch {} };
+  const watch = stuckClock({ stuckAfterMs, onStuck: fwd(onStuck), onAwaitingAttestation: fwd(onAwaitingAttestation), now });
   const left = () => deadline - now();
   const result = (outcome, reason) => {
     const j = last ? judgeFill(last) : { stage: null, filled: false, payoutState: null };
@@ -233,6 +243,7 @@ export async function watchFill(client, id, opts = {}) {
   };
   // One callback per change, with a timestamp. A throwing callback never breaks the watch.
   const note = (j, source) => {
+    if (j) watch.observe(j.stage, { offer: id });
     if (onStage && j) {
       const k = `${j.stage}|${j.payoutState}|${j.outcome}|${j.filled}`;
       if (k !== lastNote) {

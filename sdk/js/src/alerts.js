@@ -5,11 +5,11 @@ import { PoascanError, Unauthorized, FlowStopped, classifyError, cleanText } fro
 import { sseStream } from "./stream.js";
 import { verifySwapSignature } from "./webhooks-core.js";
 
-/** Every event type POASwap 1.1.13 sends (the typed union, exactly these 15 names). A type this version does not know still comes through, with known false. */
+/** Every event type POASwap 1.1.13 sends (the typed union, these names, plus test from POST /swap-alerts/{id}/test). A type this version does not know still comes through, with known false. */
 export const ALERT_TYPES = Object.freeze(["offer.listed", "offer.taken", "offer.held", "payment.held", "payment.attesting", "receipt.waiting", "receipt.signed", "offer.filled",
-  "offer.settled", "offer.expired", "offer.cancelled", "offer.refunded", "network.warming", "network.ready", "epoch.closing"]);
+  "offer.settled", "offer.expired", "offer.cancelled", "offer.refunded", "network.warming", "network.ready", "epoch.closing", "test"]);
 const TERMINAL = new Set(["offer.settled", "offer.filled", "offer.expired", "offer.cancelled", "offer.refunded"]);
-const NETWORK = new Set(["network.warming", "network.ready", "epoch.closing"]);
+const NETWORK = new Set(["network.warming", "network.ready", "epoch.closing", "test"]);
 const isNum = (v) => typeof v === "number" && Number.isFinite(v);
 
 /** One alert as a typed event: { id, seq, type, known, offerId, role, agent, time, secondsLeft, actionNeeded, nextStep, reminder, offer, terminal, network, raw }.
@@ -148,8 +148,26 @@ export async function* alertEvents(swap, id, opts = {}) {
 }
 
 /** Run handler(event) for each alert until the signal aborts or the handler returns false. Returns a promise. A throwing handler never stops the follow. */
+
+/** GET /swap-alerts/{id} (spec 1.1.13). token is the subscription secret and travels in Authorization, never the URL. */
+export async function alertsGet(swap, id, { token, signal } = {}) {
+  return swap.request("GET", `/swap-alerts/${encodeURIComponent(id)}`, { headers: bearer(reqToken(token)), signal });
+}
+/** POST /swap-alerts/{id}/test (spec 1.1.13): ask POASwap to send a test event to the subscription. */
+export async function alertsTest(swap, id, { token, signal } = {}) {
+  return swap.request("POST", `/swap-alerts/${encodeURIComponent(id)}/test`, { headers: bearer(reqToken(token)), body: {}, signal, maxRetries: 0 });
+}
+/** DELETE /swap-alerts/{id} (spec 1.1.13). */
+export async function alertsRemove(swap, id, { token, signal } = {}) {
+  return swap.request("DELETE", `/swap-alerts/${encodeURIComponent(id)}`, { headers: bearer(reqToken(token)), signal, maxRetries: 0 });
+}
 export async function onEvent(swap, id, handler, opts = {}) {
-  for await (const ev of alertEvents(swap, id, opts)) {
-    try { if ((await handler(ev)) === false) return; } catch {}
+  try {
+    for await (const ev of alertEvents(swap, id, opts)) {
+      try { if ((await handler(ev)) === false) return; } catch {}
+    }
+  } catch (e) {
+    if (opts.signal?.aborted || e?.name === "AbortError") return;
+    throw e;
   }
 }

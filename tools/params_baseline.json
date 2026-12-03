@@ -88,6 +88,7 @@
   "settle_establish_from_epoch",
   "settlement_veto_from_epoch",
   "slash_pardons",
+  "slot_decide_from_ts",
   "slot_final_lock_from_ts",
   "slot_latch_from_ts",
   "sortition_nullifier",

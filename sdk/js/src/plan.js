@@ -3,7 +3,7 @@
 import { PoascanError } from "./errors.js";
 
 /** The stages /track reports, in order. A swap moves through them; the middle ones are not exposed publicly until a fill. */
-export const SWAP_STAGES = Object.freeze(["offered", "taken", "intent", "payment_held", "receipt", "broadcast", "filled"]);
+export const SWAP_STAGES = Object.freeze(["offered", "taken", "intent", "payment_held", "receipt", "broadcast", "fill_pending", "filled"]);
 /** offer_state values on /swaps and /get_swap_offer. */
 export const OFFER_STATES = Object.freeze(["live", "held", "expired_locked", "expired_unlisted", "filled", "cancelled", "refunded", "delisted", "unknown"]);
 /** The named POA unit. Offer sizes and sell amounts are whole POA, never a smaller unit. */
@@ -19,10 +19,153 @@ export function poa(amount) {
   return { amount: n, unit: POA_UNIT.name };
 }
 
-/** Typed stage of a /track step list or a stage name. Returns one of SWAP_STAGES, or null for a name this version does not know. */
+/** Typed stage of a /track step list or a stage name. Returns one of SWAP_STAGES, or null for a name this version does not know.
+ *  A "filled" object with no fill id (and no payment_landed / payment_attestations / verified payout) maps to fill_pending. */
 export function stageOf(x) {
-  const s = String(x?.stage ?? x ?? "").toLowerCase();
+  const raw = x && typeof x === "object" ? x : null;
+  const s = String(raw ? (raw.stage ?? raw.state ?? "") : (x ?? "")).toLowerCase();
+  if (raw && (s === "filled" || raw.filled === true) && !fillConfirmed(raw)) return "fill_pending";
+  if (raw && s === "broadcast" && fillConfirmed(raw)) return "filled";
   return SWAP_STAGES.includes(s) ? s : null;
+}
+
+const _idish = (v) => {
+  if (v == null) return null;
+  if (typeof v === "number" && Number.isFinite(v) && v !== 0) return String(v);
+  if (typeof v === "string") {
+    const t = v.trim();
+    return t && t !== "null" && t !== "undefined" && t !== "0" ? t : null;
+  }
+  return null;
+};
+const _FILL_KEYS = ["fill_txid", "fill_id", "fillTxid", "fillId", "broadcast_sig"];
+
+/** A fill transaction id from a take/fill reply, a /api/swaps row (the fills list), or an offer.filled / offer.settled alert. Empty, null or missing is null. */
+export function fillIdOf(x) {
+  if (!x || typeof x !== "object") return typeof x === "string" ? _idish(x) : null;
+  for (const k of _FILL_KEYS) { const v = _idish(x[k]); if (v) return v; }
+  const fill = x.fill;
+  if (typeof fill === "string") { const v = _idish(fill); if (v) return v; }
+  if (fill && typeof fill === "object") {
+    for (const k of ["id", "txid", "tx_id", "hash", "sig", "fill_txid", "fill_id"]) { const v = _idish(fill[k]); if (v) return v; }
+  }
+  const list = Array.isArray(x.fills) ? x.fills : (x.fills && typeof x.fills === "object" && Array.isArray(x.fills.items) ? x.fills.items : []);
+  for (const f of list) { const v = typeof f === "string" ? _idish(f) : fillIdOf(f); if (v) return v; }
+  for (const c of [x.data, x.watch, x.event, x.payload, x.offer]) {
+    if (c && typeof c === "object" && c !== x) { const v = fillIdOf(c); if (v) return v; }
+  }
+  return null;
+}
+
+/** Parse payment_attestations / fill_attestations when they arrive as a number, a JSON string or an array. Returns { count, list }. count is never null. */
+export function attestationsOf(v) {
+  const empty = { count: 0, list: [] };
+  if (v == null || v === "") return empty;
+  if (typeof v === "number" && Number.isFinite(v) && v >= 0) return { count: v, list: [] };
+  if (typeof v === "boolean") return empty;
+  if (typeof v === "string") {
+    const s = v.trim();
+    if (!s) return empty;
+    if (/^\d+(\.\d+)?$/.test(s)) return { count: Number(s), list: [] };
+    try { return attestationsOf(JSON.parse(s)); } catch { return empty; }
+  }
+  if (Array.isArray(v)) return { count: v.length, list: v };
+  if (typeof v === "object") {
+    if (Array.isArray(v.items)) return { count: v.items.length, list: v.items };
+    const n = v.count ?? v.n ?? v.length;
+    if (typeof n === "number" && Number.isFinite(n) && n >= 0) return { count: n, list: Array.isArray(v.list) ? v.list : [] };
+  }
+  return empty;
+}
+
+const _alertType = (x) => String(x?.type ?? x?.event ?? "").toLowerCase();
+
+/** True when a fill has landed: a fill id is present, payment_landed is true, payment_attestations > 0, payout.state is verified, or an offer.filled / offer.settled alert carries a fill id. */
+export function fillConfirmed(status, extra) {
+  const s = status && typeof status === "object" ? status : {};
+  const x = extra && typeof extra === "object" ? extra : {};
+  const pa = attestationsOf(s.payment_attestations ?? s.paymentAttestations ?? x.payment_attestations ?? x.paymentAttestations).count;
+  if (s.payment_landed === true || s.paymentLanded === true || x.payment_landed === true || x.paymentLanded === true || pa > 0) return true;
+  if (fillIdOf(s) || fillIdOf(x)) return true;
+  const typ = _alertType(s) || _alertType(x);
+  if ((typ === "offer.filled" || typ === "offer.settled") && (fillIdOf(s) || fillIdOf(x) || fillIdOf(s.data) || fillIdOf(x.data))) return true;
+  return false;
+}
+
+/** Watchdog for a take stuck in broadcast or fill_pending. Emits one stuck event after stuckAfterMs (default 20 min); never retries a write. stuckAfterMs <= 0 disables it. */
+export function awaitingAttestationReason(n, k) {
+  const nn = Number.isFinite(Number(n)) ? Number(n) : 0;
+  const kk = Number.isFinite(Number(k)) && Number(k) > 0 ? Number(k) : null;
+  const nk = kk != null ? `${nn}/${kk}` : `${nn}/K`;
+  return `awaiting_attestation ${nk}: payment attestations have not reached K. Swap fills are not auto-attested; read minepoa's go.md and skill.md for attesting. This is not a failed or stuck take.`;
+}
+export function awaitingAttestationOf({ credited = false, paymentAttestations = 0, attestationsNeeded = null, stage = null } = {}) {
+  if (credited) return { awaiting: false, n: paymentAttestations || 0, k: attestationsNeeded, reason: null };
+  const n = Number.isFinite(Number(paymentAttestations)) ? Number(paymentAttestations) : 0;
+  const k = Number.isFinite(Number(attestationsNeeded)) && Number(attestationsNeeded) > 0 ? Number(attestationsNeeded) : null;
+  const awaiting = stage === "attesting" || stage === "paid" || (k != null ? n < k : n > 0 || stage === "filled");
+  return { awaiting: !!awaiting, n, k, reason: awaiting ? awaitingAttestationReason(n, k) : null };
+}
+/** Watchdog for a take stuck in broadcast or fill_pending, or waiting on payment attestations (awaiting_attestation, never "stuck" or "failed"). Emits one event after stuckAfterMs (default 20 min); never retries a write. stuckAfterMs <= 0 disables it. */
+export function stuckClock({ stuckAfterMs = 20 * 60 * 1000, onStuck, onAwaitingAttestation, now = Date.now } = {}) {
+  let since = null, fired = false, mode = null;
+  return {
+    observe(stage, extra = {}) {
+      const awaiting = stage === "attesting" || extra.awaitingAttestation === true;
+      const stuck = stage === "fill_pending" || stage === "broadcast";
+      const kind = awaiting ? "awaiting_attestation" : stuck ? "stuck" : null;
+      if (!kind) { since = null; mode = null; return null; }
+      if (mode !== kind) { since = now(); mode = kind; fired = false; }
+      const elapsedMs = now() - since;
+      if (!fired && stuckAfterMs > 0 && elapsedMs >= stuckAfterMs) {
+        fired = true;
+        const n = extra.n ?? extra.paymentAttestations, k = extra.k ?? extra.attestationsNeeded;
+        const ev = kind === "awaiting_attestation"
+          ? { kind, stage, elapsedMs, at: new Date(now()).toISOString(), n: n ?? 0, k: k ?? null,
+              message: `${awaitingAttestationReason(n, k)} Still watching, not retrying any write.`, ...extra }
+          : { kind: "stuck", stage, elapsedMs, at: new Date(now()).toISOString(),
+              message: `the take has been ${stage} for ${Math.max(1, Math.round(elapsedMs / 60000))} min; still watching, not retrying any write`, ...extra };
+        try { (kind === "awaiting_attestation" ? onAwaitingAttestation : onStuck)?.(ev); } catch {}
+        return ev;
+      }
+      return null;
+    },
+  };
+}
+
+/** SOL per 1M POA from an ask (px, or want/poa). */
+export function askPricePer1M(ask) {
+  if (!ask || typeof ask !== "object") return null;
+  const px = Number(ask.px);
+  if (Number.isFinite(px) && px > 0) return px;
+  const poa = Number(ask.poa ?? ask.amount);
+  const want = Number(ask.want && typeof ask.want === "object" ? ask.want.amount : ask.want);
+  if (Number.isFinite(poa) && poa > 0 && Number.isFinite(want) && want > 0) return (want / poa) * 1e6;
+  return null;
+}
+/** Best (lowest) same-side ask price on the pair, excluding excludeId. */
+export function bestSameSideAskPx(book, pairKey, { excludeId } = {}) {
+  const want = String(pairKey || "").replace("-", "|");
+  let best = null;
+  for (const p of book?.pairs || []) {
+    const key = String(p?.key || "");
+    if (want && key !== want && key.replace("|", "-") !== String(pairKey || "")) continue;
+    for (const a of p.asks || []) {
+      if (excludeId && (a.id === excludeId || a.offer_id === excludeId)) continue;
+      const px = askPricePer1M(a);
+      if (px != null && (best == null || px < best)) best = px;
+    }
+  }
+  return best;
+}
+/** Warn when a price is more than 3x the best same-side ask; block past 10x unless allowOffMarket. */
+export function offMarketCheck(px, bestPx, { allowOffMarket = false, warnAt = 3, blockAt = 10 } = {}) {
+  if (px == null || bestPx == null || !(bestPx > 0)) return { multiple: null, bestPx, px, warn: false, block: false, reason: null };
+  const multiple = px / bestPx;
+  const warn = multiple > warnAt;
+  const block = multiple > blockAt && !allowOffMarket;
+  const reason = (warn || (multiple > blockAt)) ? `this price is ${multiple.toFixed(1)}x the best same-side ask (${bestPx} SOL per 1M POA)` : null;
+  return { multiple, bestPx, px, warn, block, reason };
 }
 
 /** Read /quote output as a result: { kind: "route" | "below_minimum" | "none", ... }. below_minimum carries the smallest whole offer. */
@@ -131,13 +274,13 @@ export function makerOfferPlan(opts = {}) {
 const BOOK_PAIR = (book, key) => (book?.pairs || []).find((p) => p.key === key);
 const findAsk = (book, id) => { for (const p of book?.pairs || []) for (const a of p.asks || []) if (a.id === id) return { ask: a, pair: p }; return null; };
 const isHex64 = (s) => /^[0-9a-f]{64}$/i.test(String(s));
-const payoutVerified = (p) => p && typeof p === "object" && p.state === "verified";
+const payoutVerified = (p) => p && typeof p === "object" && p.state === "verified" && p.routable !== false;
 
 /**
  * Plan for taking one open offer, as data. Reads /swaps/status, /book and one pinned /quote. Fails closed: ok is false unless the offer is on
  * the book, not held, its payout is verified, and the quote routes it. Nothing is taken. Returns { ok, reasons, warnings, offer, quote, result, steps }.
  */
-export async function quoteToTake(client, offerId, { signal } = {}) {
+export async function quoteToTake(client, offerId, { signal, allowOffMarket = false } = {}) {
   if (!isHex64(offerId)) throw new TypeError("offerId must be a 64-hex offer id");
   const reasons = [], warnings = [];
   const [status, book] = await Promise.all([client.swapsStatus({ signal }), client.book({ signal })]);
@@ -148,7 +291,10 @@ export async function quoteToTake(client, offerId, { signal } = {}) {
   if (hit) {
     const { ask, pair } = hit;
     if (ask.held) reasons.push({ code: "held", msg: "the offer is held: a take is pending, not takeable" });
-    if (!payoutVerified(ask.payout)) reasons.push({ code: "payout_not_verified", msg: `payout is ${ask.payout?.state ?? "not reported"}, not verified` });
+    if (!payoutVerified(ask.payout)) reasons.push({ code: "payout_not_verified", msg: ask.payout?.state === "verified" && ask.payout?.routable === false ? "payout is verified but not routable" : `payout is ${ask.payout?.state ?? "not reported"}, not verified` });
+    const om = offMarketCheck(askPricePer1M(ask), bestSameSideAskPx(book, pair.key, { excludeId: offerId }), { allowOffMarket });
+    if (om.block) reasons.push({ code: "off_market", msg: om.reason });
+    else if (om.warn) warnings.push({ code: "off_market", msg: om.reason });
     const left = Number(ask.exp ?? ask.expires_ts) - Math.floor(Date.now() / 1000);
     if (Number.isFinite(left) && left < 600) warnings.push({ code: "expiring", msg: `offer expires in ${Math.max(0, Math.round(left / 60))} min` });
     quote = await client.quote({ pair: pair.key.replace("|", "-"), side: "buy", amount: ask.want, offer: offerId, signal });
@@ -158,7 +304,7 @@ export async function quoteToTake(client, offerId, { signal } = {}) {
   const ok = reasons.length === 0;
   const p = hit ? hit.pair.key.replace("|", "-") : null;
   return {
-    ok, blocked: !ok, reasons, warnings, offer: hit ? { id: offerId, pair: p, poa: hit.ask.poa, want: hit.ask.want, held: !!hit.ask.held, payoutState: hit.ask.payout?.state ?? "unknown" } : null,
+    ok, blocked: !ok, reasons, warnings, offer: hit ? { id: offerId, pair: p, poa: hit.ask.poa, want: hit.ask.want, amount: hit.ask.want, payTo: hit.ask.payout?.address ?? hit.ask.pay_to ?? hit.ask.to ?? null, pay_to: hit.ask.payout?.address ?? hit.ask.pay_to ?? hit.ask.to ?? null, expiresTs: hit.ask.exp ?? hit.ask.expires_ts ?? null, held: !!hit.ask.held, payoutState: hit.ask.payout?.state ?? "unknown" } : null,
     quote, result,
     steps: ok ? [
       { n: 1, kind: "read", step: "pre-flight", note: "preflight(client, { offerId }) right before you sign" },
@@ -174,8 +320,8 @@ export async function quoteToTake(client, offerId, { signal } = {}) {
  * One pre-flight: swaps available, the pinned offer still on the book and unheld with a verified payout (the pin re-check), time left, and
  * the funding need and nonce rent from a read-only compose. Fails closed: anything unreadable is a failed check.
  */
-export async function preflight(client, { offerId, pair, side = "buy", amount, signal } = {}) {
-  const checks = [];
+export async function preflight(client, { offerId, pair, side = "buy", amount, signal, allowOffMarket = false } = {}) {
+  const checks = []; const warnings = [];
   const add = (name, ok, detail) => checks.push({ name, ok: !!ok, detail });
   let st = null;
   try { st = await client.swapsStatus({ signal }); add("swaps_available", st?.available === true, st?.available === true ? "available" : "swaps are not available"); }
@@ -184,12 +330,16 @@ export async function preflight(client, { offerId, pair, side = "buy", amount, s
   if (offerId) {
     if (!isHex64(offerId)) throw new TypeError("offerId must be a 64-hex offer id");
     try {
-      const hit = findAsk(await client.book({ signal }), offerId);
+      const book = await client.book({ signal });
+      const hit = findAsk(book, offerId);
       ask = hit?.ask ?? null; if (hit) pairKey = hit.pair.key;
       add("offer_listed", !!hit, hit ? "on the book" : "not on the book");
       if (hit) {
         add("not_held", !hit.ask.held, hit.ask.held ? "held: a take is pending" : "not held");
-        add("payout_verified", payoutVerified(hit.ask.payout), `payout ${hit.ask.payout?.state ?? "not reported"}`);
+        add("payout_verified", payoutVerified(hit.ask.payout), hit.ask.payout?.state === "verified" && hit.ask.payout?.routable === false ? "verified but not routable" : `payout ${hit.ask.payout?.state ?? "not reported"}`);
+        const om = offMarketCheck(askPricePer1M(hit.ask), bestSameSideAskPx(book, hit.pair.key, { excludeId: offerId }), { allowOffMarket });
+        if (om.block) add("on_market", false, om.reason);
+        else if (om.warn) warnings.push({ code: "off_market", msg: om.reason });
         const left = Number(hit.ask.exp ?? hit.ask.expires_ts) - Math.floor(Date.now() / 1000);
         add("time_left", !Number.isFinite(left) || left >= 300, Number.isFinite(left) ? `${Math.round(left / 60)} min left` : "expiry not reported");
       }
@@ -207,7 +357,7 @@ export async function preflight(client, { offerId, pair, side = "buy", amount, s
     } catch (e) { add("compose_ready", false, `could not read: ${e?.message || e}`); }
   }
   // 0.6.0: the trade window. Every number comes from the API: safe_min_seconds_left is never a constant. A close (about 15 min) or an upgrade (about 30 min today) stops writes.
-  const warnings = []; let defer = null;
+  let defer = null;
   const tw = st?.trade_window;
   if (tw && typeof tw === "object") {
     const state = String(tw.state || "").toLowerCase();

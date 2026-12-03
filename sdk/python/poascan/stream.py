@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Optional
 
 from . import errors as E
+from .plan import fill_confirmed, stuck_clock
 
 DEFAULT_MAX_MESSAGE_BYTES = 1024 * 1024
 # The public POASwap streams. Last-Event-ID is sent only on book (/stream) and agent (/agent/stream).
@@ -57,6 +58,9 @@ def parse_sse(fp, max_message_bytes=DEFAULT_MAX_MESSAGE_BYTES):
         if pending > max_message_bytes:
             raise E.ResponseTooLarge(f"one stream message is larger than max_message_bytes ({max_message_bytes})")
         if line.startswith(":"):
+            c = line[1:].strip()
+            if c.lower().startswith("hb") or c.lower().startswith("heartbeat"):
+                yield ("hb", ident, c, retry)
             continue
         name, _, value = line.partition(":")
         if value.startswith(" "):
@@ -251,14 +255,17 @@ def judge_fill(reply):
     stage, status = str(w.get("stage") or w.get("state") or "").lower(), str(w.get("status") or "").lower()
     payout = _payout_of(r)
     ps = payout.get("state") if isinstance(payout, dict) and isinstance(payout.get("state"), str) else None
-    filled = w.get("filled") is True or stage == "filled" or status in ("released", "filled")
-    out = {"payout_state": ps, "filled": filled, "stage": stage or status}
-    if not filled and (stage.startswith("expired") or status.startswith("expired")):
+    claimed = w.get("filled") is True or stage in ("filled", "fill_pending") or status in ("released", "filled")
+    confirmed = fill_confirmed(r) or fill_confirmed(w) or (claimed and ps == "verified")
+    filled = claimed or confirmed
+    out_stage = "fill_pending" if claimed and not confirmed else (stage or status)
+    out = {"payout_state": ps, "filled": filled, "stage": out_stage}
+    if not claimed and not confirmed and (stage.startswith("expired") or status.startswith("expired")):
         return {"outcome": "expired", "done": False, **out}
-    if not filled and (stage in _FAILED or status in _FAILED):
+    if not claimed and not confirmed and (stage in _FAILED or status in _FAILED):
         return {"outcome": "failed", "done": False, **out}
     if filled and ps == "verified":
-        return {"outcome": "verified", "done": True, **out}
+        return {"outcome": "verified", "done": True, **{**out, "stage": out_stage or "filled"}}
     return {"outcome": "waiting", "done": False, **out}
 
 
@@ -290,7 +297,8 @@ class FillResult:
 
 
 def watch_fill(client, offer_id, timeout=600.0, use_stream=True, min_interval=3.0, wait=20, max_backoff=60.0, throw_on_timeout=False,
-               stop=None, now=time.monotonic, rand=_random.random, expiry_grace=120.0, on_stage=None, alerts=None):
+               stop=None, now=time.monotonic, rand=_random.random, expiry_grace=120.0, on_stage=None, alerts=None,
+               stuck_after=20 * 60.0, on_stuck=None, on_awaiting_attestation=None):
     """Follow one offer (64-hex id) until it is verified, failed or the timeout passes. Read only: GET /track/stream and GET /watch/{id}.
 
     Done only when the offer is filled and payout.state is "verified". A filled offer whose payout is "unknown" keeps waiting until the
@@ -306,6 +314,9 @@ def watch_fill(client, offer_id, timeout=600.0, use_stream=True, min_interval=3.
     t0 = now()
     deadline = t0 + timeout
     st = {"last": None, "since": None, "start": -1e18, "errs": 0, "expired_at": None, "note": None}
+    def _fwd(cb):
+        return (lambda ev: cb(dict(ev, offer=offer_id))) if cb else None
+    watch = stuck_clock(stuck_after=stuck_after, on_stuck=_fwd(on_stuck), on_awaiting_attestation=_fwd(on_awaiting_attestation), now=now)
 
     def left():
         return deadline - now()
@@ -325,6 +336,8 @@ def watch_fill(client, offer_id, timeout=600.0, use_stream=True, min_interval=3.
         return FillResult(outcome == "verified", outcome, reason, offer_id, j.get("stage") or None, bool(j.get("filled")), j.get("payout_state"), st["last"], now() - t0)
 
     def note(j, source):
+        if j:
+            watch(j.get("stage"), {"offer": offer_id})
         if on_stage and j:
             k = (j.get("stage"), j.get("payout_state"), j.get("outcome"), j.get("filled"))
             if k != st["note"]:

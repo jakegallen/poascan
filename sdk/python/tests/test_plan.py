@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import poascan  # noqa: E402
 from poascan import (SwapClient, SWAP_STAGES, OFFER_STATES, POA_UNIT, OFFER_TTL, poa, stage_of, quote_result, new_idempotency_key, is_idempotency_key,
-                     IdempotencyKeys, FileKeyStore, is_unknown_write_outcome, maker_offer_plan, judge_fill, PoascanError)  # noqa: E402
+                     IdempotencyKeys, FileKeyStore, FileStateStore, is_unknown_write_outcome, maker_offer_plan, judge_fill, PoascanError)  # noqa: E402
 from test_hardening import FakeOpener  # noqa: E402
 from test_stream import Clock, W, ID, js, sse, ev  # noqa: E402
 
@@ -25,8 +25,8 @@ def mk(fn, clk=None):
 
 
 def ask(**o):
-    return {"id": ID, "px": 0.48, "poa": 25000, "want": 0.012, "exp": int(time.time()) + 86400, "held": False, "takes": 0,
-            "maker": {"addr": "poa1M"}, "payout": {"state": "verified"}, **o}
+    return {"id": ID, "px": 0.48, "poa": 25000, "want": 0.012, "exp": 2_000_000_000, "held": False, "takes": 0,
+            "maker": {"addr": "poa1M"}, "payout": {"state": "verified", "address": "PAY"}, **o}
 
 
 def book(asks):
@@ -52,7 +52,7 @@ def route(b, q=None, st=None, compose=None):
 
 class PlanTests(unittest.TestCase):
     def test_names_and_unit(self):
-        self.assertEqual(list(SWAP_STAGES), ["offered", "taken", "intent", "payment_held", "receipt", "broadcast", "filled"])
+        self.assertEqual(list(SWAP_STAGES), ["offered", "taken", "intent", "payment_held", "receipt", "broadcast", "fill_pending", "filled"])
         self.assertIn("expired_locked", OFFER_STATES)
         self.assertEqual(stage_of({"stage": "payment_held"}), "payment_held")
         self.assertIsNone(stage_of("nope"))
@@ -226,3 +226,22 @@ class PlanTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Sdk061Plan(unittest.TestCase):
+    def test_file_state_store_alias_and_off_market_and_routable(self):
+        self.assertIs(FileStateStore, FileKeyStore)
+        cheap = ask(px=0.03, poa=1000, want=0.00003, id="11"*32)
+        pricey = ask(px=0.48, poa=1000, want=0.00048)
+        blocked = mk(route(book([cheap, pricey]))).quote_to_take(ID)
+        self.assertFalse(blocked["ok"])
+        self.assertIn("off_market", [r["code"] for r in blocked["reasons"]])
+        allowed = mk(route(book([cheap, pricey]))).quote_to_take(ID, allow_off_market=True)
+        self.assertTrue(allowed["ok"])
+        mid = ask(px=0.12, poa=1000, want=0.00012)
+        warned = mk(route(book([cheap, mid]))).quote_to_take(ID)
+        self.assertTrue(warned["ok"])
+        self.assertIn("off_market", [r["code"] for r in warned["warnings"]])
+        bad = mk(route(book([ask(payout={"state": "verified", "routable": False, "address": "PAY"})]))).quote_to_take(ID)
+        self.assertFalse(bad["ok"])
+        self.assertIn("payout_not_verified", [r["code"] for r in bad["reasons"]])

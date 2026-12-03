@@ -12,7 +12,7 @@ from typing import Literal, get_args
 
 from . import errors as E
 
-SwapStage = Literal["offered", "taken", "intent", "payment_held", "receipt", "broadcast", "filled"]
+SwapStage = Literal["offered", "taken", "intent", "payment_held", "receipt", "broadcast", "fill_pending", "filled"]
 OfferState = Literal["live", "held", "expired_locked", "expired_unlisted", "filled", "cancelled", "refunded", "delisted", "unknown"]
 SWAP_STAGES = get_args(SwapStage)
 OFFER_STATES = get_args(OfferState)
@@ -40,10 +40,230 @@ def poa(amount):
 
 
 def stage_of(x):
-    """A stage name in SWAP_STAGES, or None for a name this version does not know."""
-    v = x.get("stage") if isinstance(x, dict) else x
+    """A stage name in SWAP_STAGES, or None for a name this version does not know.
+    A "filled" object with no fill id (and no payment_landed / payment_attestations / verified payout) maps to fill_pending."""
+    raw = x if isinstance(x, dict) else None
+    if raw is not None:
+        v = raw.get("stage") if raw.get("stage") is not None else raw.get("state")
+    else:
+        v = x
     s = str(v if v is not None else "").lower()
+    if raw is not None and (s == "filled" or raw.get("filled") is True) and not fill_confirmed(raw):
+        return "fill_pending"
+    if raw is not None and s == "broadcast" and fill_confirmed(raw):
+        return "filled"
     return s if s in SWAP_STAGES else None
+
+
+def _idish(v):
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)) and v == v and abs(v) != float("inf") and v != 0:
+        return str(v)
+    if isinstance(v, str):
+        t = v.strip()
+        return t if t and t.lower() not in ("null", "undefined", "0") else None
+    return None
+
+
+_FILL_KEYS = ("fill_txid", "fill_id", "fillTxid", "fillId", "broadcast_sig")
+
+
+def fill_id_of(x):
+    """A fill transaction id from a take/fill reply, a /api/swaps row (the fills list), or an offer.filled / offer.settled alert. Empty, None or missing is None."""
+    if isinstance(x, str):
+        return _idish(x)
+    if not isinstance(x, dict):
+        return None
+    for k in _FILL_KEYS:
+        v = _idish(x.get(k))
+        if v:
+            return v
+    fill = x.get("fill")
+    if isinstance(fill, str):
+        v = _idish(fill)
+        if v:
+            return v
+    if isinstance(fill, dict):
+        for k in ("id", "txid", "tx_id", "hash", "sig", "fill_txid", "fill_id"):
+            v = _idish(fill.get(k))
+            if v:
+                return v
+    fills = x.get("fills")
+    if isinstance(fills, dict):
+        fills = fills.get("items")
+    if isinstance(fills, list):
+        for f in fills:
+            v = _idish(f) if isinstance(f, str) else fill_id_of(f)
+            if v:
+                return v
+    for k in ("data", "watch", "event", "payload", "offer"):
+        c = x.get(k)
+        if isinstance(c, dict) and c is not x:
+            v = fill_id_of(c)
+            if v:
+                return v
+    return None
+
+
+def _alert_type(x):
+    if not isinstance(x, dict):
+        return ""
+    return str(x.get("type") or x.get("event") or "").lower()
+
+
+def attestations_of(v):
+    """Parse payment_attestations / fill_attestations when they arrive as a number, a JSON string or an array. Returns {"count", "list"}. count is never None."""
+    empty = {"count": 0, "list": []}
+    if v is None or v == "":
+        return empty
+    if isinstance(v, bool):
+        return empty
+    if isinstance(v, (int, float)) and v == v and abs(v) != float("inf") and v >= 0:
+        return {"count": v, "list": []}
+    if isinstance(v, str):
+        s = v.strip()
+        if not s:
+            return empty
+        try:
+            if s.replace(".", "", 1).isdigit():
+                return {"count": float(s) if "." in s else int(s), "list": []}
+            return attestations_of(json.loads(s))
+        except (ValueError, TypeError):
+            return empty
+    if isinstance(v, list):
+        return {"count": len(v), "list": v}
+    if isinstance(v, dict):
+        if isinstance(v.get("items"), list):
+            return {"count": len(v["items"]), "list": v["items"]}
+        n = v.get("count", v.get("n", v.get("length")))
+        if isinstance(n, (int, float)) and not isinstance(n, bool) and n >= 0:
+            return {"count": n, "list": v["list"] if isinstance(v.get("list"), list) else []}
+    return empty
+
+
+def fill_confirmed(status, extra=None):
+    """True when a fill has landed: a fill id is present, payment_landed is true, payment_attestations > 0, payout.state is verified, or an offer.filled / offer.settled alert carries a fill id."""
+    s = status if isinstance(status, dict) else {}
+    x = extra if isinstance(extra, dict) else {}
+    pa = attestations_of(s.get("payment_attestations") if s.get("payment_attestations") is not None else s.get("paymentAttestations") if s.get("paymentAttestations") is not None else x.get("payment_attestations") if x.get("payment_attestations") is not None else x.get("paymentAttestations"))["count"]
+    if s.get("payment_landed") is True or s.get("paymentLanded") is True or x.get("payment_landed") is True or x.get("paymentLanded") is True or pa > 0:
+        return True
+    if fill_id_of(s) or fill_id_of(x):
+        return True
+    typ = _alert_type(s) or _alert_type(x)
+    if typ in ("offer.filled", "offer.settled") and (fill_id_of(s) or fill_id_of(x) or fill_id_of(s.get("data")) or fill_id_of(x.get("data"))):
+        return True
+    return False
+
+
+def awaiting_attestation_reason(n, k):
+    nn = n if isinstance(n, (int, float)) and n == n else 0
+    kk = k if isinstance(k, (int, float)) and k == k and k > 0 else None
+    nk = f"{int(nn)}/{int(kk)}" if kk is not None else f"{int(nn)}/K"
+    return (f"awaiting_attestation {nk}: payment attestations have not reached K. "
+            "Swap fills are not auto-attested; read minepoa's go.md and skill.md for attesting. "
+            "This is not a failed or stuck take.")
+
+
+def awaiting_attestation_of(credited=False, payment_attestations=0, attestations_needed=None, stage=None):
+    if credited:
+        return {"awaiting": False, "n": payment_attestations or 0, "k": attestations_needed, "reason": None}
+    n = payment_attestations if isinstance(payment_attestations, (int, float)) and payment_attestations == payment_attestations else 0
+    k = attestations_needed if isinstance(attestations_needed, (int, float)) and attestations_needed == attestations_needed and attestations_needed > 0 else None
+    awaiting = stage in ("attesting", "paid") or (n < k if k is not None else (n > 0 or stage == "filled"))
+    return {"awaiting": bool(awaiting), "n": n, "k": k, "reason": awaiting_attestation_reason(n, k) if awaiting else None}
+
+
+def stuck_clock(stuck_after=20 * 60.0, on_stuck=None, on_awaiting_attestation=None, now=time.time):
+    """Watchdog for a take stuck in broadcast or fill_pending, or waiting on payment attestations (awaiting_attestation, never stuck or failed).
+    Emits one event after stuck_after seconds (default 20 min); never retries a write. stuck_after <= 0 disables it."""
+    st = {"since": None, "fired": False, "mode": None}
+
+    def observe(stage, extra=None):
+        extra = extra or {}
+        awaiting = stage == "attesting" or extra.get("awaiting_attestation") is True
+        stuck = stage in ("fill_pending", "broadcast")
+        kind = "awaiting_attestation" if awaiting else ("stuck" if stuck else None)
+        if not kind:
+            st["since"], st["mode"] = None, None
+            return None
+        if st["mode"] != kind:
+            st["since"], st["mode"], st["fired"] = now(), kind, False
+        elapsed = now() - st["since"]
+        if not st["fired"] and stuck_after and stuck_after > 0 and elapsed >= stuck_after:
+            st["fired"] = True
+            n, k = extra.get("n", extra.get("payment_attestations")), extra.get("k", extra.get("attestations_needed"))
+            if kind == "awaiting_attestation":
+                ev = dict({"kind": kind, "stage": stage, "elapsed_s": elapsed, "at": _iso(), "n": n or 0, "k": k,
+                           "message": awaiting_attestation_reason(n, k) + " Still watching, not retrying any write."}, **extra)
+                cb = on_awaiting_attestation
+            else:
+                ev = dict({"kind": "stuck", "stage": stage, "elapsed_s": elapsed, "at": _iso(),
+                           "message": f"the take has been {stage} for {max(1, int(round(elapsed / 60)))} min; still watching, not retrying any write"}, **extra)
+                cb = on_stuck
+            if cb:
+                try:
+                    cb(ev)
+                except Exception:
+                    pass
+            return ev
+        return None
+    return observe
+
+
+def ask_price_per_1m(ask):
+    """SOL per 1M POA from an ask (px, or want/poa)."""
+    if not isinstance(ask, dict):
+        return None
+    px = ask.get("px")
+    try:
+        if px is not None and float(px) > 0:
+            return float(px)
+    except (TypeError, ValueError):
+        pass
+    try:
+        poa = float(ask.get("poa") if ask.get("poa") is not None else ask.get("amount"))
+        want = ask.get("want")
+        want = float(want.get("amount") if isinstance(want, dict) else want)
+        if poa > 0 and want > 0:
+            return want / poa * 1e6
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
+def best_same_side_ask_px(book, pair_key, exclude_id=None):
+    want = (pair_key or "").replace("-", "|")
+    best = None
+    for p in (book or {}).get("pairs") or []:
+        if not isinstance(p, dict):
+            continue
+        key = str(p.get("key") or "")
+        if want and key != want and key.replace("|", "-") != (pair_key or ""):
+            continue
+        for a in p.get("asks") or []:
+            if not isinstance(a, dict):
+                continue
+            if exclude_id and (a.get("id") == exclude_id or a.get("offer_id") == exclude_id):
+                continue
+            px = ask_price_per_1m(a)
+            if px is not None and (best is None or px < best):
+                best = px
+    return best
+
+
+def off_market_check(px, best_px, allow_off_market=False, warn_at=3, block_at=10):
+    """Warn past 3x the best same-side ask; block past 10x unless allow_off_market."""
+    if px is None or best_px is None or not (best_px > 0):
+        return {"multiple": None, "best_px": best_px, "px": px, "warn": False, "block": False, "reason": None}
+    multiple = px / best_px
+    warn = multiple > warn_at
+    block = multiple > block_at and not allow_off_market
+    reason = f"this price is {multiple:.1f}x the best same-side ask ({best_px} SOL per 1M POA)" if (warn or multiple > block_at) else None
+    return {"multiple": multiple, "best_px": best_px, "px": px, "warn": warn, "block": block, "reason": reason}
 
 
 def quote_result(q):
@@ -131,6 +351,9 @@ class FileKeyStore:
         o = self._load()
         o.pop(intent, None)
         self._save(o)
+
+
+FileStateStore = FileKeyStore  # alias: a take_flow store that survives a restart (ids and stages, never a credential)
 
 
 class IdempotencyKeys:
@@ -237,7 +460,7 @@ def _find_ask(book, offer_id):
 
 
 def _verified(p):
-    return isinstance(p, dict) and p.get("state") == "verified"
+    return isinstance(p, dict) and p.get("state") == "verified" and p.get("routable") is not False
 
 
 def _check_hex(offer_id):
@@ -245,7 +468,18 @@ def _check_hex(offer_id):
         raise ValueError("offer_id must be a 64-hex offer id")
 
 
-def quote_to_take(client, offer_id):
+
+def _quote_offer(offer_id, hit):
+    ask, pair = hit
+    payout = ask.get("payout") if isinstance(ask.get("payout"), dict) else {}
+    pay = payout.get("address") or ask.get("pay_to") or ask.get("to")
+    exp = ask.get("exp") if ask.get("exp") is not None else ask.get("expires_ts")
+    return {"id": offer_id, "pair": pair["key"].replace("|", "-"), "poa": ask.get("poa"), "want": ask.get("want"), "amount": ask.get("want"),
+            "pay_to": pay, "payTo": pay, "expires_ts": exp, "expiresTs": exp, "held": bool(ask.get("held")),
+            "payout_state": payout.get("state") or "unknown"}
+
+
+def quote_to_take(client, offer_id, allow_off_market=False):
     """Plan for taking one open offer, as data. Reads swaps status, the book and one pinned quote. Fails closed: "ok" is False unless the offer is
     on the book, not held, its payout is verified, and the quote routes it. Nothing is taken."""
     _check_hex(offer_id)
@@ -262,8 +496,15 @@ def quote_to_take(client, offer_id):
         ask, pair = hit
         if ask.get("held"):
             reasons.append({"code": "held", "msg": "the offer is held: a take is pending, not takeable"})
+        payout = ask.get("payout") if isinstance(ask.get("payout"), dict) else {}
         if not _verified(ask.get("payout")):
-            reasons.append({"code": "payout_not_verified", "msg": f"payout is {(ask.get('payout') or {}).get('state') or 'not reported'}, not verified"})
+            msg = "payout is verified but not routable" if payout.get("state") == "verified" and payout.get("routable") is False else f"payout is {payout.get('state') or 'not reported'}, not verified"
+            reasons.append({"code": "payout_not_verified", "msg": msg})
+        om = off_market_check(ask_price_per_1m(ask), best_same_side_ask_px(book, pair["key"], exclude_id=offer_id), allow_off_market=allow_off_market)
+        if om["block"]:
+            reasons.append({"code": "off_market", "msg": om["reason"]})
+        elif om["warn"]:
+            warnings.append({"code": "off_market", "msg": om["reason"]})
         exp = ask.get("exp") or ask.get("expires_ts")
         if isinstance(exp, (int, float)) and exp - time.time() < 600:
             warnings.append({"code": "expiring", "msg": f"offer expires in {max(0, round((exp - time.time()) / 60))} min"})
@@ -274,8 +515,7 @@ def quote_to_take(client, offer_id):
     ok = not reasons
     return {
         "ok": ok, "blocked": not ok, "reasons": reasons, "warnings": warnings,
-        "offer": {"id": offer_id, "pair": hit[1]["key"].replace("|", "-"), "poa": hit[0].get("poa"), "want": hit[0].get("want"), "held": bool(hit[0].get("held")),
-                  "payout_state": (hit[0].get("payout") or {}).get("state") or "unknown"} if hit else None,
+        "offer": _quote_offer(offer_id, hit) if hit else None,
         "quote": quote, "result": result,
         "steps": [
             {"n": 1, "kind": "read", "step": "pre-flight", "note": "preflight(client, offer_id=...) right before you sign"},
@@ -287,10 +527,10 @@ def quote_to_take(client, offer_id):
     }
 
 
-def preflight(client, offer_id=None, pair=None, side="buy", amount=None):
+def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_off_market=False):
     """One pre-flight: swaps available, the pinned offer still on the book and unheld with a verified payout, time left, and the funding need and
     nonce rent from a read-only compose. Fails closed: anything unreadable is a failed check."""
-    checks = []
+    checks, warnings = [], []
 
     def add(name, ok, detail):
         checks.append({"name": name, "ok": bool(ok), "detail": detail})
@@ -306,14 +546,21 @@ def preflight(client, offer_id=None, pair=None, side="buy", amount=None):
     if offer_id:
         _check_hex(offer_id)
         try:
-            hit = _find_ask(client.book(), offer_id)
+            book = client.book()
+            hit = _find_ask(book, offer_id)
             if hit:
                 ask, pair_key = hit[0], hit[1]["key"]
             add("offer_listed", bool(hit), "on the book" if hit else "not on the book")
             if hit:
                 a = hit[0]
+                pay = a.get("payout") if isinstance(a.get("payout"), dict) else {}
                 add("not_held", not a.get("held"), "held: a take is pending" if a.get("held") else "not held")
-                add("payout_verified", _verified(a.get("payout")), f"payout {(a.get('payout') or {}).get('state') or 'not reported'}")
+                add("payout_verified", _verified(a.get("payout")), "verified but not routable" if pay.get("state") == "verified" and pay.get("routable") is False else f"payout {pay.get('state') or 'not reported'}")
+                om = off_market_check(ask_price_per_1m(a), best_same_side_ask_px(book, hit[1]["key"], exclude_id=offer_id), allow_off_market=allow_off_market)
+                if om["block"]:
+                    add("on_market", False, om["reason"])
+                elif om["warn"]:
+                    warnings.append({"code": "off_market", "msg": om["reason"]})
                 exp = a.get("exp") or a.get("expires_ts")
                 left = exp - time.time() if isinstance(exp, (int, float)) else None
                 add("time_left", left is None or left >= 300, f"{round(left / 60)} min left" if left is not None else "expiry not reported")
@@ -332,7 +579,7 @@ def preflight(client, offer_id=None, pair=None, side="buy", amount=None):
         except Exception as e:
             add("compose_ready", False, f"could not read: {e}")
     # 0.6.0: the trade window. Every number comes from the API: safe_min_seconds_left is never a constant. A close (about 15 min) or an upgrade (about 30 min today) stops writes.
-    warnings, defer = [], None
+    defer = None
     tw = (st or {}).get("trade_window") if isinstance(st, dict) else None
     if isinstance(tw, dict):
         state = str(tw.get("state") or "").lower()

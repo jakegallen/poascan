@@ -20,7 +20,7 @@ from . import alerts as _alerts
 DEFAULT_BASE = "https://poascan.io"
 SWAP_BASE = "https://poaswap.io/api/v1"
 NO_QUERY = {"token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"}
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 MINEPOA_BASE = "https://minepoa.com"
 MINEPOA_ALT_BASE = "https://minepoa.org"
 DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -253,9 +253,9 @@ class SwapClient(_Base, _swap.SwapOps):
         Returns a FillResult. See poascan.stream.watch_fill for the options."""
         return _stream.watch_fill(self, offer_id, **opts)
 
-    def quote_to_take(self, offer_id):
+    def quote_to_take(self, offer_id, **opts):
         """Plan for taking one open offer, as data; fails closed. See poascan.plan.quote_to_take. Nothing is taken."""
-        return _plan.quote_to_take(self, offer_id)
+        return _plan.quote_to_take(self, offer_id, **opts)
 
     def preflight(self, **opts):
         """One read only pre-flight before you sign. See poascan.plan.preflight."""
@@ -342,6 +342,16 @@ class SwapClient(_Base, _swap.SwapOps):
 
     def alerts_pending(self, sub_id, token):
         return _alerts.alerts_pending(self, sub_id, token)
+
+    def alerts_get(self, sub_id, token):
+        return _alerts.alerts_get(self, sub_id, token)
+
+    def alerts_test(self, sub_id, token):
+        return _alerts.alerts_test(self, sub_id, token)
+
+    def alerts_remove(self, sub_id, token):
+        return _alerts.alerts_remove(self, sub_id, token)
+
 
     def on_event(self, sub_id, token, handler, **opts):
         return _alerts.on_event(self, sub_id, token, handler, **opts)
