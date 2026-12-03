@@ -2,8 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { SwapClient, PoascanClient, MinepoaClient, PoascanError, Unauthorized, SlotLatched, Conflict, ReauthRequired, FlowStopped, WaitTimeout, parseWarming, classifyError, normalizeFee,
-  offerStageOf, window as tradeWindow, waitUntilReady, waitFor, settlement, refundsFromRecord, refundsByOffer, reclaim, createOfferSafe, onceLock, pollJob, redact, redactingLogger,
-  releaseOne, takeFlow, memoryStateStore, ALERT_TYPES, parseAlert, canonicalJson, alertEvents, alertsReplay, subscribeAlerts, verifyAlertSignature, preflight, makerOfferPlan } from "../src/index.js";
+  offerStageOf, window as tradeWindow, waitUntilReady, waitFor, settlement, refundsFromRecord, refundsByOffer, refundsFromStatus, unwrapSwapRow, reclaim, createOfferSafe, onceLock, pollJob, redact, redactingLogger,
+  releaseOne, takeFlow, memoryStateStore, ALERT_TYPES, parseAlert, canonicalJson, alertEvents, alertsReplay, alertsGet, alertsTest, alertsRemove, onEvent, subscribeAlerts, verifyAlertSignature, preflight, makerOfferPlan, fillIdOf, fillConfirmed, attestationsOf, stuckClock, offMarketCheck, askPricePer1M, parseSse } from "../src/index.js";
 
 const ID = "ab".repeat(32), MAKER = "poa1Maker";
 const json = (obj, status = 200, h = {}) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json", ...h } });
@@ -13,13 +13,15 @@ const alert = (seq, type, extra = {}) => ({ id: `evt_${seq}`, seq, type, offer_i
 const frame = (a) => `id: ${a.seq}\nevent: alert\ndata: ${JSON.stringify(a)}\n\n`;
 const clk = () => { let t = 1_700_000_000_000; const waits = []; return { now: () => t, sleep: async (s) => { waits.push(s); t += s * 1000; }, waits }; };
 const GREEN = { available: true, trade_window: { state: "ready", light: "green", phase: null, ready_eta_seconds: null, next_close_in_s: 20000, safe_min_seconds_left: 1800, message: "Good time to trade." } };
-const askRow = (o = {}) => ({ id: ID, poa: 25000, want: 0.012, exp: Math.floor(Date.now() / 1000) + 86400, held: false, maker: { addr: MAKER }, payout: { state: "verified" }, ...o });
+const EXP = Math.floor(Date.now() / 1000) + 86400;
+const FILL = "cd".repeat(32);
+const askRow = (o = {}) => ({ id: ID, poa: 25000, want: 0.012, exp: EXP, held: false, maker: { addr: MAKER }, payout: { state: "verified", address: "PAY" }, ...o });
 const BOOK = { pairs: [{ key: "SOL|solana", asks: [askRow()] }] };
 const QUOTE = { quote_id: "q1", route: { type: "single", count: 1 }, guard: { flags: [] }, summary: { fee: { bp: 100, pct: 1, poa: 250, paid_by: "taker" } } };
 
 // A fake network. state.status is what POASwap /status answers. state.log records every call.
 function net(over = {}) {
-  const st = { status: { state: "open", found: true }, swapsStatus: GREEN, intents: [], minepoaSwaps: [{ offer_id: ID, poa_locked: 25000, want: { amount: 0.012, to: "PAY" }, expires_ts: 9e9 }], takes: 0, log: [], ...over };
+  const st = { status: { state: "open", found: true }, swapsStatus: GREEN, intents: [], minepoaSwaps: [{ offer_id: ID, poa_locked: 25000, want: { amount: 0.012, to: "PAY" }, expires_ts: EXP }], takes: 0, log: [], ...over };
   const f = async (u, init = {}) => {
     const url = new URL(String(u)), p = url.pathname, m = init.method || "GET";
     st.log.push({ m, p, q: url.search, h: init.headers || {} });
@@ -88,11 +90,14 @@ test("offerStageOf maps /status replies to the stage enum", () => {
   assert.equal(offerStageOf({ state: "held", payment_seen: true }), "payment_held");
   assert.equal(offerStageOf({ state: "held", receipt_waiting: true }), "pending_receipt");
   assert.equal(offerStageOf({ state: "held", receipt_ready: true }), "receipt_ready");
-  assert.equal(offerStageOf({ state: "filled" }), "filled");
+  assert.equal(offerStageOf({ state: "filled" }), "fill_pending");
+  assert.equal(offerStageOf({ state: "filled", fill_id: FILL }), "filled");
   assert.equal(offerStageOf({ state: "filled", payment_attestations: 2 }), "attesting");
-  assert.equal(offerStageOf({ state: "filled", poa_credit: { state: "credited" } }), "settled");
+  assert.equal(offerStageOf({ state: "paid", payment_attestations: 1, receipt_ready: true }), "attesting");
+  assert.equal(offerStageOf({ state: "filled", fill_id: FILL, taker_credit: { state: "credited", amount: 24750 } }), "settled");
+  assert.notEqual(offerStageOf({ state: "filled", fill_id: FILL, poa_credit: { final: true, txid: FILL } }), "settled");
   assert.equal(offerStageOf({ state: "expired_locked" }), "expired");
-  assert.equal(offerStageOf({ state: "weird" }), "unknown");
+  assert.equal(offerStageOf({ state: "weird" }), "taken");
   assert.equal(offerStageOf(null), "unknown");
 });
 
@@ -191,7 +196,7 @@ test("waitFor: alert driven wake, and the polling fallback", async () => {
   assert.deepEqual([r.reached, r.stage, r.via], [true, "pending_receipt", "alerts"]);
   // fallback: the alert stream is refused with a 401, polling carries on
   let n2reads = 0;
-  const n2 = net({ statusFn: () => { n2reads++; return json(n2reads < 3 ? { state: "open" } : { state: "filled" }); }, route: async (u) => { if (u.pathname.includes("swap-alerts")) return json({ error: "no" }, 401); } });
+  const n2 = net({ statusFn: () => { n2reads++; return json(n2reads < 3 ? { state: "open" } : { state: "filled", fill_id: FILL }); }, route: async (u) => { if (u.pathname.includes("swap-alerts")) return json({ error: "no" }, 401); } });
   const c2 = clk(); const r2 = await waitFor(mk(n2, c2), ID, "filled", { alerts: { id: "sa_1", token: "tok-abcdef" }, pollS: 5, now: c2.now });
   assert.equal(r2.reached, true); assert.equal(r2.via, "poll"); assert.ok(r2.alertsError);
   const n3 = net({ status: { state: "expired" } });
@@ -202,7 +207,7 @@ test("waitFor: alert driven wake, and the polling fallback", async () => {
 
 test("waitFor retries a warming 503 and stops on latched", async () => {
   let k = 0;
-  const n = net({ statusFn: () => { k++; return k === 1 ? json({ error: "loading_ledger", retry_after_seconds: 7 }, 503) : json({ state: "filled" }); } });
+  const n = net({ statusFn: () => { k++; return k === 1 ? json({ error: "loading_ledger", retry_after_seconds: 7 }, 503) : json({ state: "filled", fill_id: FILL }); } });
   const c0 = clk(); const c = new SwapClient({ fetch: n.f, sleep: c0.sleep, updateCheck: false, maxRetries: 0 });
   assert.equal((await waitFor(c, ID, "filled", { now: c0.now })).reached, true); assert.ok(c0.waits.includes(7));
   const n2 = net({ statusFn: () => json({ error: "slot latched" }, 409) });
@@ -323,25 +328,25 @@ test("releaseOne is check only: it verifies exactly the expected ref is pending,
   const REF = "ref1".repeat(8);
   const n = net({ intents: [{ ref: REF, taker: "poa1T", receipt_ready: false, broadcast: false }] });
   const c = mk(n);
-  const ok = await releaseOne(c, ID, REF, {});
+  const ok = await releaseOne(c, ID, REF, { offers: [ID] });
   assert.equal(ok.ok, true); assert.equal(ok.sent, false); assert.equal(ok.wouldSend, false);
   assert.ok(n.st.log.every((l) => l.m === "GET")); assert.ok(n.st.log.every((l) => !l.p.includes("pending-receipts")));
-  assert.equal((await releaseOne(c, ID, "other")).ok, false);
+  assert.equal((await releaseOne(c, ID, "other", { offers: [ID] })).ok, false);
   n.st.intents = [{ ref: REF, receipt_ready: false }, { ref: "second", receipt_ready: false }];
-  const two = await releaseOne(c, ID, REF);
+  const two = await releaseOne(c, ID, REF, { offers: [ID] });
   assert.equal(two.ok, false); assert.match(two.reasons.join(" "), /expected exactly 1/);
   n.st.intents = [{ ref: REF, receipt_ready: true }];
-  assert.equal((await releaseOne(c, ID, REF)).ok, false);
-  await assert.rejects(releaseOne(c, ID, REF, { send: true }), FlowStopped);
+  assert.equal((await releaseOne(c, ID, REF, { offers: [ID] })).ok, false);
+  await assert.rejects(releaseOne(c, ID, REF, { offers: [ID], send: true }), FlowStopped);
   assert.ok(n.st.log.every((l) => l.m === "GET" && !l.p.includes("pending-receipts")));
   const warm = net({ swapsStatus: { available: true, trade_window: { state: "warming" } }, intents: [{ ref: REF, receipt_ready: false }] });
-  assert.equal((await releaseOne(mk(warm), ID, REF)).ok, false);
+  assert.equal((await releaseOne(mk(warm), ID, REF, { offers: [ID] })).ok, false);
 });
 
 // ---- the take flow ----
 function takeNet(extra = {}) {
   let stage = "open";
-  const n = net({ statusFn: () => json(stage === "open" ? { state: "open" } : stage === "held" ? { state: "held", take_pending: true, receipt_waiting: true } : stage === "ready" ? { state: "held", receipt_ready: true } : { state: "filled", poa_credit: { state: "credited" } }), ...extra });
+  const n = net({ statusFn: () => json(stage === "open" ? { state: "open" } : stage === "held" ? { state: "held", take_pending: true, receipt_waiting: true } : stage === "ready" ? { state: "held", receipt_ready: true } : { state: "filled", fill_id: FILL, poa_credit: { state: "credited" } }), ...extra });
   n.set = (s) => { stage = s; };
   return n;
 }
@@ -413,7 +418,7 @@ test("takeFlow defers while the window is warming, and blocks when preflight fai
   const c0 = clk();
   const d2 = await takeFlow(mk(warm, c0), { offerId: ID, signer: signer(), approve: () => true, readyTimeoutMs: 30000, now: c0.now });
   assert.equal(d2.status, "deferred");
-  const bad = takeNet({ minepoaSwaps: [{ offer_id: ID, poa_locked: 25000, want: { amount: 0.5 } }] });
+  const bad = takeNet({ minepoaSwaps: [{ offer_id: ID, poa_locked: 25000, want: { amount: 0.5, to: "PAY" }, expires_ts: EXP }] });
   const b = await takeFlow(mk(bad), { offerId: ID, signer: signer(), approve: () => true });
   assert.equal(b.status, "blocked"); assert.match(b.reasons.join(" "), /price/); assert.equal(takes(bad).length, 0);
 });
@@ -470,9 +475,9 @@ test("makerOfferPlan carries the alert wake path", () => {
   assert.equal(makerOfferPlan({ pair: "bad" }).alerts, null);
 });
 
-test("1.1.13: the typed union is exactly the 15 names; payment.attesting carries n and optional K; unknown names pass through", () => {
+test("1.1.13: the typed union is the documented names plus test; payment.attesting carries n and optional K; unknown names pass through", () => {
   assert.deepEqual([...ALERT_TYPES], ["offer.listed", "offer.taken", "offer.held", "payment.held", "payment.attesting", "receipt.waiting", "receipt.signed", "offer.filled",
-    "offer.settled", "offer.expired", "offer.cancelled", "offer.refunded", "network.warming", "network.ready", "epoch.closing"]);
+    "offer.settled", "offer.expired", "offer.cancelled", "offer.refunded", "network.warming", "network.ready", "epoch.closing", "test"]);
   const a = parseAlert(alert(1, "payment.attesting", { attestations: 2, required: 5, trade_window: { state: "ready" } }));
   assert.deepEqual([a.known, a.attestations, a.required, a.tradeWindow.state, a.terminal], [true, 2, 5, "ready", false]);
   assert.equal(parseAlert(alert(2, "payment.attesting", { attestations: 1 })).required, null);
@@ -496,4 +501,198 @@ test("1.1.13: settlement fills K from the alert, else from minepoa /api/status, 
   const s2 = await settlement(mk(net({ scanRow: row, route: async (u) => u.pathname === "/api/status" ? json({ K: 5 }) : null })), ID, { required: 7 });
   assert.deepEqual([s2.attestationsNeeded, s2.attestationsNeededSource], [7, "api"]);
   assert.equal((await settlement(mk(net({ scanRow: row })), ID)).attestationsNeeded, null);
+});
+
+
+test("0.6.1: a filled claim without a fill id is fill_pending; then filled once the fill appears; watchdog fires", async () => {
+  const c0 = clk();
+  let n = 0;
+  const net1 = net({ statusFn: () => { n++; return json(n < 3 ? { state: "filled" } : { state: "filled", fill_id: FILL }); } });
+  const stages = [];
+  const r = await waitFor(mk(net1, c0), ID, "filled", { pollS: 5, now: c0.now, timeoutMs: 60000 });
+  assert.equal(r.reached, true); assert.equal(r.stage, "filled");
+  const evs = [];
+  const clock = { t: 0, now: () => clock.t };
+  const w = stuckClock({ stuckAfterMs: 20, onStuck: (e) => evs.push(e), now: clock.now });
+  assert.equal(w.observe("fill_pending"), null);
+  clock.t = 21;
+  const ev = w.observe("fill_pending", { offer: ID });
+  assert.equal(ev.kind, "stuck"); assert.equal(evs.length, 1);
+  const evs2 = [];
+  clock.t = 0;
+  const w2 = stuckClock({ stuckAfterMs: 20, onAwaitingAttestation: (e) => evs2.push(e), onStuck: (e) => evs2.push(e), now: clock.now });
+  w2.observe("attesting", { awaitingAttestation: true, n: 1, k: 5 });
+  clock.t = 21;
+  const ev2 = w2.observe("attesting", { awaitingAttestation: true, n: 1, k: 5 });
+  assert.equal(ev2.kind, "awaiting_attestation");
+  assert.match(ev2.message, /awaiting_attestation 1\/5/);
+  assert.ok(!evs2.some((e) => e.kind === "stuck"));
+});
+
+test("0.6.1: settlement unwraps the envelope, parses attestation strings, cancel refunds, credited vs money_moved, awaiting n/K", async () => {
+  const RID = "9f947596" + "ab".repeat(28);
+  const TX = "5d12c2eb" + "cd".repeat(28);
+  const n = net({
+    status: { state: "paid", found: true, fill_attestations: JSON.stringify([{ n: 1 }]), payment_attestations: 1, refund: { state: "refunded", txid: TX, at: 1764733920 } },
+    scanRow: { offer: { offer_id: RID, status: "held", payment_attestations: 1, fill_attestations: "2", taker_credit: null, fill_txid: FILL }, events: [], meta: {} },
+    route: async (u) => u.pathname === "/api/status" ? json({ K: 5 }) : (u.pathname.endsWith("/status/" + RID) || u.pathname.includes("/status/") ? json({ state: "paid", payment_attestations: 1, refund: { state: "refunded", txid: TX } }) : null),
+  });
+  // refundsFromStatus unit
+  const rows = refundsFromStatus({ refund: { txid: TX } }, RID);
+  assert.equal(rows[0].refundTxid, TX);
+  const s = await settlement(mk(net({
+    status: { state: "paid", found: true, payment_attestations: 1 },
+    scanRow: { offer: { offer_id: ID, status: "held", payment_attestations: 1, fill_attestations: '[{"id":"a"}]', poa_credit: { state: "final", txid: FILL, final: true }, taker_credit: null, fill_txid: FILL }, events: [], meta: {} },
+    route: async (u) => u.pathname === "/api/status" ? json({ K: 5 }) : null,
+  })), ID);
+  assert.equal(s.stage, "attesting");
+  assert.equal(s.paymentAttestations, 1);
+  assert.equal(s.fillAttestations, 1);
+  assert.equal(Array.isArray(s.fillAttestationList), true);
+  assert.equal(s.credited, false);
+  assert.equal(s.moneyMoved, true);
+  assert.equal(s.awaitingAttestation, true);
+  assert.match(s.awaitingAttestationReason, /1\/5/);
+  assert.match(s.awaitingAttestationReason, /not a failed or stuck take/);
+  assert.equal(s.fillTxid, FILL);
+  const cancelled = await settlement(mk(net({
+    status: { state: "cancelled", found: true, refund: { state: "refunded", txid: TX } },
+    scanRow: { offer_id: ID, status: "cancelled" },
+  })), ID);
+  assert.equal(cancelled.stage, "refunded");
+  assert.equal(cancelled.refunded, true);
+  assert.equal(cancelled.refunds[0].refundTxid, TX);
+  assert.equal(unwrapSwapRow({ offer: { offer_id: ID, fill_txid: FILL }, events: [] }).fill_txid, FILL);
+  const settled = await settlement(mk(net({
+    status: { state: "filled", found: true, fill_id: FILL, payment_attestations: 5, taker_credit: { state: "credited", txid: "credit-tx", at: "2026-12-03T20:00:00Z" } },
+    scanRow: { offer_id: ID, status: "filled", payment_attestations: 5, taker_credit: { state: "credited", txid: "credit-tx", at: "2026-12-03T20:00:00Z" }, fill_txid: FILL },
+  })), ID);
+  assert.equal(settled.credited, true);
+  assert.equal(settled.creditTxid, "credit-tx");
+  assert.equal(settled.awaitingAttestation, false);
+  assert.equal(settled.stage, "settled");
+});
+
+test("0.6.1: releaseOne fails closed without agent or offers; window().caution is a boolean", async () => {
+  const REF = "ref1".repeat(8);
+  const n = net({ intents: [{ ref: REF, taker: "poa1T", receipt_ready: false, broadcast: false }] });
+  const closed = await releaseOne(mk(n), ID, REF);
+  assert.equal(closed.ok, false);
+  assert.match(closed.reasons.join(" "), /agent or offers/);
+  const w = await tradeWindow(mk(net()));
+  assert.equal(typeof w.caution, "boolean");
+  assert.equal(w.caution, false);
+});
+
+test("0.6.1: quoteToTake pins payTo, amount and expiresTs; takeFlow dryRun sends nothing and keeps the key", async () => {
+  const plan = await mk(net()).quoteToTake(ID);
+  assert.equal(plan.offer.payTo, "PAY");
+  assert.equal(plan.offer.pay_to, "PAY");
+  assert.equal(plan.offer.amount, 0.012);
+  assert.equal(plan.offer.expiresTs, EXP);
+  const n = takeNet();
+  const r = await takeFlow(mk(n), { offerId: ID, signer: signer(), approve: (i) => i.payTo === "PAY" && i.amount === 0.012 && i.expiresTs === EXP, dryRun: true, key: "take-fixed-key-061xxxx", pollS: 1 });
+  assert.equal(r.status, "dry_run");
+  assert.equal(r.key, "take-fixed-key-061xxxx");
+  assert.equal(takes(n).length, 0);
+  assert.equal(r.intent.payTo, "PAY");
+  assert.equal(r.intent.expiresTs, EXP);
+});
+
+test("0.6.1: takeFlow dryRun does not send a take; a missing payTo is refused", async () => {
+  const n = takeNet();
+  const r = await takeFlow(mk(n), { offerId: ID, signer: signer(), approve: () => true, dryRun: true, pollS: 1 });
+  assert.equal(takes(n).length, 0);
+  assert.ok(["blocked", "declined", "deferred", "waiting", "filled"].includes(r.status) || r.record || r.intent);
+  if (r.intent) {
+    assert.equal(r.intent.payTo, "PAY");
+    assert.equal(r.intent.expiresTs, EXP);
+    assert.equal(r.key, r.intent.idempotencyKey || r.key);
+  }
+  const badBook = net({ route: async (u, init, st) => {
+    if (u.pathname.endsWith("/book")) return json({ pairs: [{ key: "SOL|solana", asks: [askRow({ payout: { state: "verified", address: null } })] }] });
+  } });
+  // payout address missing on book: quoteToTake payTo null, takeFlow refuses
+  const c2 = mk(net({ minepoaSwaps: [{ offer_id: ID, poa_locked: 25000, want: { amount: 0.012, to: "PAY" }, expires_ts: EXP }],
+    route: async (u) => u.pathname.endsWith("/book") ? json({ pairs: [{ key: "SOL|solana", asks: [askRow({ payout: { state: "verified" } })] }] }) : null }));
+  // askRow default has address PAY - override without address and without pay_to
+  const n3 = net({ route: async (u) => {
+    if (u.pathname.endsWith("/book")) return json({ pairs: [{ key: "SOL|solana", asks: [{ id: ID, poa: 25000, want: 0.012, exp: EXP, held: false, maker: { addr: MAKER }, payout: { state: "verified" } }] }] });
+  } });
+  const plan = await mk(n3).quoteToTake(ID);
+  assert.equal(plan.offer.payTo, null);
+  const refused = await takeFlow(mk(n3), { offerId: ID, signer: signer(), approve: () => true, pollS: 1 });
+  assert.equal(refused.status, "blocked");
+  assert.match(refused.reasons.join(" "), /payTo|pay_to|expiresTs/);
+});
+
+test("0.6.1: includeHeartbeats yields ': hb' comment lines; onEvent resolves cleanly on abort; alerts test/get/remove; ALERT_TYPES includes test", async () => {
+  assert.ok(ALERT_TYPES.includes("test"));
+  const evs = [];
+  const body = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(": hb\n\nid: 1\nevent: fill\ndata: {\"x\":1}\n\n")); c.close(); } });
+  for await (const e of parseSse(body)) evs.push(e);
+  assert.equal(evs[0].event, "hb");
+  assert.equal(evs[1].event, "fill");
+  const ac = new AbortController(); ac.abort();
+  await onEvent(mk(net()), "sa_1", () => {}, { token: "tok-abcdef", signal: ac.signal });
+  let seen = [];
+  const n = net({ route: async (u, init) => {
+    if (u.pathname.includes("/swap-alerts/sa_1/test")) { seen.push("test"); return json({ ok: true }); }
+    if (u.pathname.includes("/swap-alerts/sa_1") && (init.method || "GET") === "GET") { seen.push("get"); return json({ id: "sa_1" }); }
+    if (u.pathname.includes("/swap-alerts/sa_1") && init.method === "DELETE") { seen.push("remove"); return json({ ok: true }); }
+  } });
+  const c = mk(n);
+  await alertsGet(c, "sa_1", { token: "tok-abcdef" });
+  await alertsTest(c, "sa_1", { token: "tok-abcdef" });
+  await alertsRemove(c, "sa_1", { token: "tok-abcdef" });
+  assert.deepEqual(seen, ["get", "test", "remove"]);
+  const gets = n.st.log.filter((l) => l.p.includes("swap-alerts"));
+  assert.ok(gets.every((l) => !String(l.q).includes("tok")));
+});
+
+test("0.6.1: fair-price warn at 3x and block at 10x unless allowOffMarket; payoutVerified requires routable !== false", async () => {
+  const cheap = askRow({ px: 0.03, poa: 1000, want: 0.00003, id: "11".repeat(32), payout: { state: "verified", address: "PAY" } });
+  const pricey = askRow({ px: 0.48, poa: 1000, want: 0.00048, payout: { state: "verified", address: "PAY" } }); // 16x
+  const mid = askRow({ px: 0.12, poa: 1000, want: 0.00012, payout: { state: "verified", address: "PAY" } }); // 4x warn
+  const book16 = { pairs: [{ key: "SOL|solana", asks: [cheap, pricey] }] };
+  const n16 = net({ route: async (u) => u.pathname.endsWith("/book") ? json(book16) : null });
+  const blocked = await mk(n16).quoteToTake(ID);
+  assert.equal(blocked.ok, false);
+  assert.ok(blocked.reasons.some((r) => r.code === "off_market"));
+  const allowed = await mk(n16).quoteToTake(ID, { allowOffMarket: true });
+  assert.equal(allowed.ok, true);
+  const book4 = { pairs: [{ key: "SOL|solana", asks: [cheap, mid] }] };
+  const n4 = net({ route: async (u) => u.pathname.endsWith("/book") ? json(book4) : null });
+  // mid uses mid's id which is still ID (askRow default). exclude self then best is cheap 0.03, mid is 4x.
+  const warned = await mk(n4).quoteToTake(ID);
+  assert.equal(warned.ok, true);
+  assert.ok(warned.warnings.some((r) => r.code === "off_market"));
+  const bad = await mk(net({ route: async (u) => u.pathname.endsWith("/book") ? json({ pairs: [{ key: "SOL|solana", asks: [askRow({ payout: { state: "verified", routable: false, address: "PAY" } })] }] }) : null })).quoteToTake(ID);
+  assert.equal(bad.ok, false);
+  assert.ok(bad.reasons.some((r) => r.code === "payout_not_verified"));
+  const chk = offMarketCheck(0.48, 0.03);
+  assert.equal(chk.block, true);
+  assert.ok(chk.multiple > 10);
+});
+
+test("0.6.1: createOfferSafe sends test=true when marked; blocks 10x off-market unless allowOffMarket", async () => {
+  const plan = makerOfferPlan({ pair: "SOL-solana", poa: 1000, wantAmount: 0.00048, verifiedAddress: "PAY" });
+  assert.equal(plan.ok, true);
+  const cheap = { id: "11".repeat(32), poa: 1000, want: 0.00003, px: 0.03, payout: { state: "verified", address: "X" } };
+  const n = net({ route: async (u, init) => {
+    if (u.pathname === "/api/hosted/swap-offer") return json({ offer_id: ID }, 200);
+    if (u.pathname.endsWith("/book")) return json({ pairs: [{ key: "SOL|solana", asks: [cheap] }] });
+    if (u.pathname === "/api/swaps") return json([]);
+  } });
+  const blocked = await createOfferSafe(mk(n), { plan, agent: "poa1" + "m".repeat(38), signer: signer(), approve: () => true });
+  assert.equal(blocked.status, "blocked");
+  const calls = [];
+  const n2 = net({ route: async (u, init, st) => {
+    if (u.pathname === "/api/hosted/swap-offer") { calls.push({ q: u.search, h: init.headers }); return json({ offer_id: ID }); }
+    if (u.pathname.endsWith("/book")) return json({ pairs: [{ key: "SOL|solana", asks: [cheap] }] });
+    if (u.pathname === "/api/swaps") return json([]);
+  } });
+  const ok = await createOfferSafe(mk(n2), { plan, agent: "poa1" + "m".repeat(38), signer: signer(), approve: () => true, allowOffMarket: true, test: true });
+  assert.ok(["created", "pending", "found"].includes(ok.status), ok.status);
+  assert.ok(calls.some((c) => String(c.q).includes("test=")));
 });

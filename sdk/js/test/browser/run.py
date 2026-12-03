@@ -186,7 +186,7 @@ def main():
             fails.append("noticeLine")
         plan = pg.evaluate(JS_PLAN)
         print("plan", json.dumps(plan))
-        if not (plan["keyOk"] and plan["ttl"] == 86400 and plan["closed"] and plan["below"] and plan["stages"] == 7 and plan["unit"] == "POA" and plan["expired"] == "expired"):
+        if not (plan["keyOk"] and plan["ttl"] == 86400 and plan["closed"] and plan["below"] and plan["stages"] == 8 and plan["unit"] == "POA" and plan["expired"] == "expired"):
             fails.append("plan")
         if errs:
             print("page errors", errs)

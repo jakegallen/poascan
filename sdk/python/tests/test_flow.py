@@ -67,7 +67,9 @@ class Env:
 
 
 READY = {"available": True, "trade_window": {"state": "ready", "light": "green", "safe_min_seconds_left": 1800, "next_close_in_s": 99999}}
-ASK = {"id": ID, "offer_id": ID, "want": 0.1, "poa": 5.0, "payout": {"state": "verified"}, "held": False, "exp": time.time() + 86400}
+EXP = int(time.time()) + 86400
+FILL = "cd" * 32
+ASK = {"id": ID, "offer_id": ID, "want": 0.1, "poa": 5.0, "payout": {"state": "verified", "address": "PAY"}, "held": False, "exp": EXP}
 
 
 def signer(ctx):
@@ -113,11 +115,15 @@ class Stage(unittest.TestCase):
         self.assertEqual(s({"state": "open", "take_pending": True}), "taken")
         self.assertEqual(s({"state": "held", "receipt_waiting": True}), "pending_receipt")
         self.assertEqual(s({"state": "held", "receipt_ready": True}), "receipt_ready")
-        self.assertEqual(s({"state": "filled"}), "filled")
+        self.assertEqual(s({"state": "filled"}), "fill_pending")
+        self.assertEqual(s({"state": "filled", "fill_id": FILL}), "filled")
         self.assertEqual(s({"state": "filled", "payment_attestations": 1}), "attesting")
-        self.assertEqual(s({"state": "filled", "poa_credit": {"final": True}}), "settled")
+        self.assertEqual(s({"state": "paid", "payment_attestations": 1, "receipt_ready": True}), "attesting")
+        self.assertEqual(s({"state": "filled", "fill_id": FILL, "taker_credit": {"state": "credited", "amount": 24750}}), "settled")
+        self.assertNotEqual(s({"state": "filled", "fill_id": FILL, "poa_credit": {"final": True}}), "settled")
         self.assertEqual(s({"state": "expired"}), "expired")
         self.assertEqual(s({"state": "refunded"}), "refunded")
+        self.assertEqual(s({"state": "weird"}), "taken")
         self.assertEqual(s(None), "unknown")
 
 
@@ -355,18 +361,18 @@ class Writes(unittest.TestCase):
                 return js(READY)
             return js({}, 404)
         e = Env(route)
-        r = F.release_one(e.swap, ID, "REF1")
+        r = F.release_one(e.swap, ID, "REF1", offers=[ID])
         self.assertTrue(r["ok"])
         self.assertFalse(r["sent"])
-        self.assertFalse(F.release_one(e.swap, ID, "OTHER")["ok"])
+        self.assertFalse(F.release_one(e.swap, ID, "OTHER", offers=[ID])["ok"])
         with self.assertRaises(E.FlowStopped):
-            F.release_one(e.swap, ID, "REF1", send=lambda r: None)
+            F.release_one(e.swap, ID, "REF1", offers=[ID], send=lambda r: None)
         self.assertEqual(e.writes, [])
         self.assertFalse([r for r in e.log if "pending-receipts" in r[2]])
 
     def test_release_one_two_pending_fails(self):
         e = Env(lambda env, m, h, p, q, hd, b: js([{"ref": "A"}, {"ref": "B"}]) if "intents" in p else js(READY))
-        self.assertFalse(F.release_one(e.swap, ID, "A")["ok"])
+        self.assertFalse(F.release_one(e.swap, ID, "A", offers=[ID])["ok"])
 
     def test_reclaim_once_and_verify(self):
         state = {"s": "expired"}
@@ -449,7 +455,7 @@ def take_route(state, fail_take=None, key_log=None):
         if p == "/compose":
             return js({"ready": True, "summary": {"funding": {}, "sol_needed": {"nonce_rent": 0.001}}, "quote_id": "q1"})
         if p == "/api/swaps":
-            return js([{"offer_id": ID, "want_amount": 0.1, "poa": 5.0}])
+            return js([{"offer_id": ID, "want": {"amount": 0.1, "to": "PAY"}, "want_amount": 0.1, "poa": 5.0, "expires_ts": EXP}])
         if p == "/api/hosted/swap-take":
             if key_log is not None:
                 key_log.append(hd.get("idempotency-key"))
@@ -467,7 +473,7 @@ def take_route(state, fail_take=None, key_log=None):
             return js([{"ref": "R", "taker": "t", "receipt_ready": state.get("s") == "held" and state.get("signed", True), "broadcast": True}])
         if p == f"/status/{ID}":
             s = state.get("s", "open")
-            return js({"state": "filled"} if s == "filled" else {"state": "open", "take_pending": True, "receipt_ready": True} if s == "held" else {"state": "open"})
+            return js({"state": "filled", "fill_id": FILL} if s == "filled" else {"state": "open", "take_pending": True, "receipt_ready": True} if s == "held" else {"state": "open"})
         return js({}, 404)
     return route
 
@@ -604,7 +610,7 @@ class TakeFlow(unittest.TestCase):
         def route(env, m, h, p, q, hd, b):
             if p == f"/status/{ID}":
                 state["n"] += 1
-                return js({"state": "filled"} if state["n"] >= 2 else {"state": "open"})
+                return js({"state": "filled", "fill_id": FILL} if state["n"] >= 2 else {"state": "open"})
             if p.endswith("/events"):
                 return js({"events": [], "cursor": 0, "more": False})
             if p.endswith("/stream"):
@@ -631,7 +637,7 @@ class TakeFlow(unittest.TestCase):
 class Spec113(unittest.TestCase):
     def test_union_and_attesting(self):
         self.assertEqual(list(A.ALERT_TYPES), ["offer.listed", "offer.taken", "offer.held", "payment.held", "payment.attesting", "receipt.waiting", "receipt.signed", "offer.filled",
-                                               "offer.settled", "offer.expired", "offer.cancelled", "offer.refunded", "network.warming", "network.ready", "epoch.closing"])
+                                               "offer.settled", "offer.expired", "offer.cancelled", "offer.refunded", "network.warming", "network.ready", "epoch.closing", "test"])
         a = A.parse_alert({"id": "e1", "type": "payment.attesting", "attestations": 2, "required": 5, "trade_window": {"state": "ready"}})
         self.assertEqual((a["known"], a["attestations"], a["required"], a["trade_window"]["state"]), (True, 2, 5, "ready"))
         self.assertIsNone(A.parse_alert({"id": "e2", "type": "payment.attesting", "attestations": 1})["required"])
@@ -686,7 +692,7 @@ class Siblings(unittest.TestCase):
         c = poascan.Client()
         self.assertIsInstance(c.minepoa, MinepoaClient)
         self.assertEqual(c.minepoa.base_url, "https://minepoa.com")
-        self.assertEqual(poascan.__version__, "0.6.0")
+        self.assertEqual(poascan.__version__, "0.6.1")
 
     def test_maker_plan_alerts(self):
         p = poascan.maker_offer_plan("SOL-solana", 5, want_amount=0.1, ttl_seconds=3600, verified_address="So" + "1" * 40)
@@ -699,6 +705,136 @@ class Siblings(unittest.TestCase):
                 t = fh.read()
             self.assertNotRegex(t, r"(?i)(private_key|mnemonic|secret_key)\s*=")
             self.assertNotRegex(t, r"[?&](token|secret|key)=")
+
+
+
+class Sdk061(unittest.TestCase):
+    def test_fill_pending_then_filled_and_watchdog_names_attestation_gap(self):
+        from poascan.plan import stuck_clock
+        evs = []
+        now = {"t": 0}
+        obs = stuck_clock(stuck_after=20, on_stuck=evs.append, on_awaiting_attestation=evs.append, now=lambda: now["t"])
+        obs("fill_pending")
+        now["t"] = 21
+        ev = obs("fill_pending")
+        self.assertEqual(ev["kind"], "stuck")
+        evs.clear()
+        now["t"] = 0
+        obs = stuck_clock(stuck_after=20, on_stuck=evs.append, on_awaiting_attestation=evs.append, now=lambda: now["t"])
+        obs("attesting", {"awaiting_attestation": True, "n": 1, "k": 5})
+        now["t"] = 21
+        ev = obs("attesting", {"awaiting_attestation": True, "n": 1, "k": 5})
+        self.assertEqual(ev["kind"], "awaiting_attestation")
+        self.assertIn("1/5", ev["message"])
+        self.assertFalse(any(x["kind"] == "stuck" for x in evs))
+
+    def test_settlement_envelope_string_atts_cancel_refund_credited_and_awaiting(self):
+        RID = "9f947596" + "ab" * 28
+        TX = "5d12c2eb" + "cd" * 28
+        self.assertEqual(F.refunds_from_status({"refund": {"txid": TX}}, RID)[0]["refund_txid"], TX)
+        def route(env, m, h, p, q, hd, b):
+            if p == f"/api/v1/swaps/{ID}":
+                return js({"offer": {"offer_id": ID, "status": "held", "payment_attestations": 1, "fill_attestations": '[{"id":"a"}]', "poa_credit": {"state": "final", "txid": FILL, "final": True}, "taker_credit": None, "fill_txid": FILL}, "events": [], "meta": {}})
+            if p == f"/status/{ID}":
+                return js({"state": "paid", "found": True, "payment_attestations": 1})
+            if p == "/api/status":
+                return js({"K": 5})
+            return js({}, 404)
+        e = Env(route)
+        s = F.settlement(e.swap, ID)
+        self.assertEqual(s["stage"], "attesting")
+        self.assertEqual(s["payment_attestations"], 1)
+        self.assertEqual(s["fill_attestations"], 1)
+        self.assertTrue(s["awaiting_attestation"])
+        self.assertIn("1/5", s["awaiting_attestation_reason"])
+        self.assertFalse(s["credited"])
+        self.assertTrue(s["money_moved"])
+        self.assertEqual(F.unwrap_swap_row({"offer": {"offer_id": ID, "fill_txid": FILL}, "events": []})["fill_txid"], FILL)
+        def route_ref(env, m, h, p, q, hd, b):
+            if p == f"/status/{ID}":
+                return js({"state": "cancelled", "found": True, "refund": {"state": "refunded", "txid": TX}})
+            if p == f"/api/v1/swaps/{ID}":
+                return js({"offer_id": ID, "status": "cancelled"})
+            return js({}, 404)
+        cxl = F.settlement(Env(route_ref).swap, ID)
+        self.assertEqual(cxl["stage"], "refunded")
+        self.assertEqual(cxl["refunded"], True)
+        self.assertEqual(cxl["refunds"][0]["refund_txid"], TX)
+        def route2(env, m, h, p, q, hd, b):
+            row = {"offer_id": ID, "status": "filled", "payment_attestations": 5, "taker_credit": {"state": "credited", "txid": "credit-tx", "at": "2026-12-03T20:00:00Z"}, "fill_txid": FILL}
+            if p == f"/api/v1/swaps/{ID}":
+                return js(row)
+            if p == f"/status/{ID}":
+                return js({"state": "filled", "found": True, "fill_id": FILL, "payment_attestations": 5, "taker_credit": row["taker_credit"]})
+            return js({}, 404)
+        s2 = F.settlement(Env(route2).swap, ID)
+        self.assertTrue(s2["credited"])
+        self.assertEqual(s2["credit_txid"], "credit-tx")
+        self.assertFalse(s2["awaiting_attestation"])
+        self.assertEqual(s2["stage"], "settled")
+
+    def test_release_one_fails_closed_and_caution_is_bool(self):
+        e = Env(lambda env, m, h, p, q, hd, b: js([{"ref": "REF1", "receipt_ready": False}]) if "intents" in p else js(READY))
+        r = F.release_one(e.swap, ID, "REF1")
+        self.assertFalse(r["ok"])
+        self.assertTrue(any("agent" in x or "offers" in x for x in r["reasons"]))
+        w = F.window(Env(lambda *a: js(READY)).swap)
+        self.assertIsInstance(w["caution"], bool)
+        self.assertFalse(w["caution"])
+
+    def test_quote_pins_and_take_flow_dry_run_and_key(self):
+        e = Env(take_route({}))
+        plan = poascan.quote_to_take(e.swap, ID)
+        self.assertEqual(plan["offer"]["pay_to"], "PAY")
+        self.assertEqual(plan["offer"]["amount"], 0.1)
+        self.assertEqual(plan["offer"]["expires_ts"], EXP)
+        r = F.take_flow(e.swap, ID, signer, yes, dry_run=True, key="take-fixed-key-061xxxx", poll=1)
+        self.assertEqual(r["status"], "dry_run")
+        self.assertEqual(r["key"], "take-fixed-key-061xxxx")
+        self.assertEqual(e.writes, [])
+        self.assertEqual(r["intent"]["pay_to"], "PAY")
+
+    def test_alerts_get_test_remove_and_on_event_abort(self):
+        self.assertIn("test", A.ALERT_TYPES)
+        seen = []
+        def route(env, m, h, p, q, hd, b):
+            if p.endswith("/swap-alerts/sa_1/test"):
+                seen.append("test"); return js({"ok": True})
+            if p.endswith("/swap-alerts/sa_1") and m == "GET":
+                seen.append("get"); return js({"id": "sa_1"})
+            if p.endswith("/swap-alerts/sa_1") and m == "DELETE":
+                seen.append("remove"); return js({"ok": True})
+            return js({}, 404)
+        e = Env(route)
+        A.alerts_get(e.swap, "sa_1", "tok-abcdef")
+        A.alerts_test(e.swap, "sa_1", "tok-abcdef")
+        A.alerts_remove(e.swap, "sa_1", "tok-abcdef")
+        self.assertEqual(seen, ["get", "test", "remove"])
+        self.assertFalse(any("tok-abcdef" in (r[3] or {}) or "tok-abcdef" in r[2] for r in e.log))
+        stop = threading.Event()
+        stop.set()
+        A.on_event(e.swap, "sa_1", "tok-abcdef", lambda ev: None, stop=stop)
+
+    def test_create_offer_safe_test_flag_and_off_market(self):
+        plan = poascan.maker_offer_plan("SOL-solana", 1000, want_amount=0.00048, ttl_seconds=3600, verified_address="So" + "1" * 40)
+        self.assertTrue(plan["ok"], plan.get("reasons"))
+        cheap = {"id": "11" * 32, "poa": 1000, "want": 0.00003, "px": 0.03}
+        calls = []
+        def route(env, m, h, p, q, hd, b):
+            if p == "/api/hosted/swap-offer":
+                calls.append(q); return js({"offer_id": ID})
+            if p == "/book":
+                return js({"pairs": [{"key": "SOL|solana", "asks": [cheap]}]})
+            if p == "/api/swaps":
+                return js([])
+            return js(READY)
+        e = Env(route)
+        r = F.create_offer_safe(e.swap, plan, ME, signer, yes)
+        self.assertEqual(r["status"], "blocked")
+        e2 = Env(route)
+        r2 = F.create_offer_safe(e2.swap, plan, ME, signer, yes, allow_off_market=True, test=True)
+        self.assertIn(r2["status"], ("created", "pending", "found"))
+        self.assertTrue(any((q or {}).get("test") in (True, "true", "True") or "test" in (q or {}) for q in calls))
 
 
 if __name__ == "__main__":

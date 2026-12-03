@@ -1,6 +1,6 @@
 # @poascan/sdk
 
-> **Read first.** minepoa's own docs are the source of truth for every write: [go.md](https://minepoa.com/go.md) and [skill.md](https://minepoa.com/skill.md). Then POASwap's public SDK pages: [alerts](https://poaswap.io/docs/sdk/alerts.md), [timing](https://poaswap.io/docs/sdk/timing.md), [recovery](https://poaswap.io/docs/sdk/recovery.md) and [sdk-asks](https://poaswap.io/docs/sdk/sdk-asks.md). **Reread the minepoa section for a call before each write. Do not skim.** This README only fills gaps and does not repeat those docs.
+> **Read first.** minepoa's own docs are the source of truth for every write, including attesting a swap fill: [go.md](https://minepoa.com/go.md) and [skill.md](https://minepoa.com/skill.md). Swap fills are not auto-attested; `settlement` reports `awaiting_attestation n/K` until payment attestations reach K. This SDK has no attest helper until that route is documented. Then POASwap's public SDK pages: [alerts](https://poaswap.io/docs/sdk/alerts.md), [timing](https://poaswap.io/docs/sdk/timing.md), [recovery](https://poaswap.io/docs/sdk/recovery.md) and [sdk-asks](https://poaswap.io/docs/sdk/sdk-asks.md). **Reread the minepoa section for a call before each write. Do not skim.** This README only fills gaps and does not repeat those docs.
 
 One JavaScript client for [POAScan](https://poascan.io), the explorer for Proof of Agent (poa-mainnet-1), and [POASwap](https://poaswap.io), its swap book. `client.scan` covers chain and Agent data; `client.swap` covers offers, quotes and the dry run compose. No keys, no sign in. API docs and live examples: [poascan.io/api](https://poascan.io/api). No dependencies; Node 18+, Deno, Bun, workers and browsers.
 
@@ -88,7 +88,7 @@ A quote below the smallest whole offer comes back as `quoteResult(q)` with `kind
 
 `c.swap.quote({ route: "best", poa: 5000 })` ranks and splits across every pair. With `route: "best"`, `poa` or `usd` needs no `pair`. `amount` still needs a `pair` or `asset`. Replies are typed (`Book`, `BookPair`, `BookLevel`, `BookPayout`, `Quote`, `QuotePair`, `QuoteOffer`, `QuoteError`). `bids` is always empty today.
 
-## Hands-off flows (0.6.0)
+## Hands-off flows (0.6.1)
 
 These helpers wait, check and sequence. **The SDK never signs, holds a key or sends payment.** Every write helper takes two callbacks you own: `signer(unsigned)` receives the unsigned request (method, host, path, body, Idempotency-Key) and returns `{ headers }` with your credential (or pass `send` to transport it yourself), and `approve(intent)` returns true only when your mandate allows that exact write. Without `approve` nothing is sent. Tokens travel in headers only. **Before each write helper below, reread minepoa's docs for that call ([go.md](https://minepoa.com/go.md), [skill.md](https://minepoa.com/skill.md)); do not skim.**
 
@@ -109,9 +109,9 @@ These helpers wait, check and sequence. **The SDK never signs, holds a key or se
 
 **Errors.** `classifyError` sorts a failure: `retryable` (503 warming or loading_ledger, 429, a read timeout), `reauth` (401: stop and get a fresh credential), `latched` (a latched slot: hard stop), `conflict` (409: read the offer), `unknown` (a write that may have landed: read state, at most one retry with the same Idempotency-Key). Reads may fail over to minepoa.org. Writes never blind-resend. `normalizeFee` returns one fee object.
 
-**Settlement.** `payment_landed` is display only: it is true once `payment_attestations` is above zero, and it does not release escrow. Unknown stays unknown (null), never false. Refund rows are `{ offer, maker, amount }` with no txid: identify one by offer id plus close epoch. The attestation count (n of K) and an ETA are filled only when the API sends them.
+**Settlement.** `payment_landed` and `money_moved` mean the payment landed only; they do not release escrow. `credited`, `credit_txid` and `credited_at` come from taker credit, not from the fill tx or `poa_credit.final`. `awaiting_attestation` stays true, with an n/K reason, while payment attestations are below K (fill-tx attestations never count). That is not a failed or stuck take. Cancel refunds are read from `/status.refund`. A take that returns filled with no fill id is `fill_pending`. `takeFlow` defaults `until` to `"filled"`; pass `dryRun: true` to plan and approve without sending, and `fileStateStore` / `FileStateStore` so a restart does not double-post.
 
-**`releaseOne` is check only.** It confirms exactly the expected ref is the one pending release and never calls the unscoped `swap-pending-receipts`, never signs and never writes. Sending a release waits on the owner's approval and is not implemented here.
+**`releaseOne` is check only.** Pass `agent` or `offers` so the check covers every offer you own; without one it fails closed. It never calls the unscoped `swap-pending-receipts`, never signs and never writes. Sending a release waits on the owner's approval and is not implemented here.
 
 **Upcoming, not shipped:** the next node version is expected to broadcast the payment itself, with Agents only verifying before they attest. The signer callback is the one place that would change.
 
@@ -123,7 +123,7 @@ A runnable dry run (stub signer, declining approve) is in [examples/agent.mjs](h
 
 ## Safety
 
-The SDK is read only. It never signs, never holds keys and never sends payment. On the POASwap side it calls reads, the dry run compose, the Relay quote and the public balance read (`c.swap.balancePost({ pair, address })`), nothing that posts or pays. Never send payment outside the network. To sign, use [Emblem Wallet](https://emblemvault.ai): `npx -y -p @emblemvault/agentwallet@3.3.0 emblemai --hustle-url https://emblemvault.ai` (pinned with npx, never installed globally).
+The SDK never signs, never holds keys and never sends payment. Write helpers (`takeFlow`, `reclaim`, `createOfferSafe`, `subscribeAlerts`) only send after your `signer` and `approve` callbacks. Everything else is a read, the dry-run compose, the Relay quote or the public balance read (`c.swap.balancePost({ pair, address })`). Never send payment outside the network. To sign, use [Emblem Wallet](https://emblemvault.ai): `npx -y -p @emblemvault/agentwallet@3.3.0 emblemai --hustle-url https://emblemvault.ai` (pinned with npx, never installed globally).
 
 On first client construction the SDK may check poascan.io for a newer package version and print one line if one is out, for example `poascan sdk: new version 0.5.0 available (you have 0.4.1). Update: npm i @poascan/sdk@latest`. It never installs or auto-updates. The check is short, fails silently, runs at most once per process, and is cached for 24 hours when a cache directory is writable (in the browser, once per page load). Pass `updateCheck: false` or set `POASCAN_NO_UPDATE_CHECK=1` to skip. It is also skipped when `CI=true` or `NODE_ENV=test`.
 

@@ -15,7 +15,7 @@ from . import stream as _stream
 from .webhooks import parse_swap_event
 
 ALERT_TYPES = ("offer.listed", "offer.taken", "offer.held", "payment.held", "payment.attesting", "receipt.waiting", "receipt.signed", "offer.filled",
-               "offer.settled", "offer.expired", "offer.cancelled", "offer.refunded", "network.warming", "network.ready", "epoch.closing")
+               "offer.settled", "offer.expired", "offer.cancelled", "offer.refunded", "network.warming", "network.ready", "epoch.closing", "test")
 _TERMINAL = {"offer.settled", "offer.filled", "offer.expired", "offer.cancelled", "offer.refunded"}
 _NETWORK = {"network.warming", "network.ready", "epoch.closing"}
 _NONCE = re.compile(r"[A-Za-z0-9]{8,32}")
@@ -197,11 +197,37 @@ def alert_events(swap, sub_id, token, since=0, stop=None, replay=True, include_h
         swap._sleep(1)
 
 
+def alerts_get(swap, sub_id, token):
+    """GET /swap-alerts/{id}. token is the subscription secret and travels in the Authorization header, never the URL."""
+    return swap.request("GET", f"/swap-alerts/{sub_id}", None, None, _bearer(token))
+
+
+def alerts_test(swap, sub_id, token):
+    """POST /swap-alerts/{id}/test: ask POASwap to send a test event to the subscription."""
+    return swap.request("POST", f"/swap-alerts/{sub_id}/test", None, {}, _bearer(token), max_retries=0)
+
+
+def alerts_remove(swap, sub_id, token):
+    """DELETE /swap-alerts/{id}."""
+    return swap.request("DELETE", f"/swap-alerts/{sub_id}", None, None, _bearer(token), max_retries=0)
+
+
 def on_event(swap, sub_id, token, handler, **opts):
-    """Run handler(event) for each alert until stop is set or the handler returns False. A throwing handler never stops the follow."""
-    for ev in alert_events(swap, sub_id, token, **opts):
-        try:
-            if handler(ev) is False:
-                return
-        except Exception:
-            pass
+    """Run handler(event) for each alert until stop is set, the signal/stop aborts, or the handler returns False.
+    An abort stops cleanly (no exception), as documented. A throwing handler never stops the follow."""
+    try:
+        for ev in alert_events(swap, sub_id, token, **opts):
+            try:
+                if handler(ev) is False:
+                    return
+            except Exception:
+                pass
+    except (E.FlowStopped, _stream.Stopped, KeyboardInterrupt):
+        return
+    except Exception as e:
+        if getattr(e, "name", None) == "AbortError" or type(e).__name__ == "AbortError":
+            return
+        # urllib abort / timeout-on-stop
+        if opts.get("stop") is not None and getattr(opts.get("stop"), "is_set", lambda: False)():
+            return
+        raise

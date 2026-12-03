@@ -11,6 +11,28 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.6.1 (`@poascan/sdk` and `poascan`)
+Additive, in both packages. The SDK still never signs, holds keys or sends payment.
+
+#### Added
+- `fill_pending`: a take or fill reply that claims filled with no fill id stays in `fill_pending`. `filled` is reported only after a fill id, `payment_landed`, payment attestations above zero, or a verified payout. A stuck watchdog (default 20 minutes) warns without retrying any write.
+- Settlement is explicit about credit: `credited`, `credit_txid` and `credited_at` come from taker credit, not from `poa_credit.final` or the fill tx. `money_moved` means the payment landed only. `awaiting_attestation` stays true, with an `n/K` reason, while payment attestations are below K. Fill-tx attestations never count toward credit. This is not a failed or stuck take; swap fills are not auto-attested (see minepoa's [go.md](https://minepoa.com/go.md) and [skill.md](https://minepoa.com/skill.md)).
+- Fair-price check in `quoteToTake`, `preflight` and `createOfferSafe`: warn past 3x the best same-side ask, and block past 10x unless `allowOffMarket` is set.
+- `createOfferSafe` / `create_offer_safe` passes `test=true` when the caller marks a test.
+- `takeFlow` accepts `options.key` and `dryRun` (default `until` stays `"filled"`), pins `payTo`, amount and `expiresTs`, and saves the payment ref. It refuses to pay if a pin is missing or changed.
+- `alerts().get` / `test` / `remove` (spec 1.1.13), and `test` in `ALERT_TYPES`.
+- Python `FileStateStore` alias of `FileKeyStore`. Attestation counts accept a JSON string or an array and are never null. `refundsByOffer` and `settlement` read `/status.refund` so cancel refunds count.
+
+#### Changed
+- `offerStageOf` maps live `paid` to `attesting` (or `settled` once taker credit is final), never `receipt_ready`. Unknown live states keep `waitFor` watching.
+- `releaseOne` fails closed when `agent` or `offers` is missing.
+- `includeHeartbeats` yields SSE comment heartbeats (`: hb`). `onEvent` resolves cleanly on abort, with no AbortError.
+- `window().caution` is a boolean in both languages (never null).
+- `payoutVerified` also requires `routable !== false`.
+- `createOfferSafe`, `reclaim` and `takeFlow` warn when they use the in-memory store; use `fileStateStore` / `FileStateStore`.
+- README no longer calls the SDK purely read-only: it lists the write helpers and points attesting at minepoa's own docs.
+- Versions move to 0.6.1. `/api/v1` `sdk.version` is 0.6.1.
+
 ### SDK 0.6.0 (`@poascan/sdk` and `poascan`)
 Additive, in both packages. Existing method names and answer shapes are unchanged. The SDK still never signs, holds keys or sends payment: every write helper hands an unsigned request to a signer callback you own and sends nothing without your `approve` callback. Docs point Agents back to minepoa's own docs ([go.md](https://minepoa.com/go.md), [skill.md](https://minepoa.com/skill.md)): reread them before each write.
 

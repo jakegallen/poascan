@@ -4,7 +4,7 @@ export { OpOptions } from "./generated.js";
 export declare const DEFAULT_BASE: string;
 export declare const SWAP_BASE: string;
 export declare const VERSION: string;
-export type SwapStage = "offered" | "taken" | "intent" | "payment_held" | "receipt" | "broadcast" | "filled";
+export type SwapStage = "offered" | "taken" | "intent" | "payment_held" | "receipt" | "broadcast" | "fill_pending" | "filled";
 export declare const SWAP_STAGES: readonly SwapStage[];
 export type OfferState = "live" | "held" | "expired_locked" | "expired_unlisted" | "filled" | "cancelled" | "refunded" | "delisted" | "unknown";
 export declare const OFFER_STATES: readonly OfferState[];
@@ -13,6 +13,18 @@ export declare const OFFER_TTL: { readonly default: 86400; readonly recommended:
 /** { amount, unit: "POA" } in whole POA. Throws on a non-positive or non-finite number. */
 export declare function poa(amount: number): { amount: number; unit: "POA" };
 export declare function stageOf(x: unknown): SwapStage | null;
+/** A fill id (or any equivalent field) from a take reply, status, or minepoa fills list. */
+export declare function fillIdOf(x: unknown): string | null;
+/** True once a fill has landed: a fill id is present, payment_landed is true, payment_attestations > 0, or payout.state is "verified". A "filled" claim with none of those is not confirmed. */
+export declare function fillConfirmed(x: unknown): boolean;
+/** Count (never null; 0 if missing) and list of attestations. Accepts a number, a JSON string, or an array. */
+export declare function attestationsOf(x: unknown, keys?: string[]): { count: number; list: unknown[] };
+export declare function awaitingAttestationReason(n: unknown, k: unknown): string;
+export declare function awaitingAttestationOf(x: { credited?: boolean; paymentAttestations?: number; attestationsNeeded?: number | null; stage?: string | null }): { awaiting: boolean; n: number; k: number | null; reason: string | null };
+export declare function askPricePer1M(ask: unknown): number | null;
+export declare function bestSameSideAskPx(book: unknown, pairKey?: string, options?: { excludeId?: string }): number | null;
+export declare function offMarketCheck(px: number | null | undefined, bestPx: number | null | undefined, options?: { allowOffMarket?: boolean; warnAt?: number; blockAt?: number }): { multiple: number | null; bestPx: number | null | undefined; px: number | null | undefined; warn: boolean; block: boolean; reason: string | null };
+export declare function stuckClock(options?: { stuckAfterMs?: number; onStuck?: (e: any) => void; onAwaitingAttestation?: (e: any) => void; now?: () => number }): { observe(stage: string, extra?: Record<string, unknown>): any };
 export type QuoteResult =
   | { kind: "route"; belowMinimum: false; route: string; count: number; quote: any }
   | { kind: "below_minimum"; belowMinimum: true; smallest: number | null; unit: string | null; message: string; quote: any }
@@ -33,10 +45,10 @@ export interface MakerOfferPlan { ok: boolean; blocked: boolean; reasons: PlanRe
   params: { amount: number; chain: string; asset: string; want_amount: number; to: string; ttl: number } | null; steps: PlanStep[]; idempotencyKey: string | null; custody: string }
 /** Plan for posting one sell offer, as data. Pure. Fails closed with no verified payout address. Default expiry 24 h, max 30 days; warns under 6 h. */
 export declare function makerOfferPlan(options: { pair: string; poa: number; wantAmount?: number; pricePer1M?: number; ttlSeconds?: number; verifiedAddress?: string; idempotencyKey?: string }): MakerOfferPlan;
-export interface TakePlan { ok: boolean; blocked: boolean; reasons: PlanReason[]; warnings: PlanReason[]; offer: { id: string; pair: string; poa: number; want: number; held: boolean; payoutState: string } | null; quote: any; result: QuoteResult | null; steps: PlanStep[]; custody: string }
-export declare function quoteToTake(client: SwapClient, offerId: string, options?: { signal?: AbortSignal }): Promise<TakePlan>;
-export interface PreflightResult { ok: boolean; blockers: string[]; checks: Array<{ name: string; ok: boolean; detail: string }>; fundingNeed: unknown; nonceRent: unknown }
-export declare function preflight(client: SwapClient, options?: { offerId?: string; pair?: string; side?: "buy" | "sell"; amount?: number; signal?: AbortSignal }): Promise<PreflightResult>;
+export interface TakePlan { ok: boolean; blocked: boolean; reasons: PlanReason[]; warnings: PlanReason[]; offer: { id: string; pair: string; poa: number; want: number; held: boolean; payoutState: string; amount?: number; payTo?: string | null; pay_to?: string | null; expiresTs?: number | null } | null; quote: any; result: QuoteResult | null; steps: PlanStep[]; custody: string }
+export declare function quoteToTake(client: SwapClient, offerId: string, options?: { signal?: AbortSignal; allowOffMarket?: boolean }): Promise<TakePlan>;
+export interface PreflightResult { ok: boolean; blockers: string[]; warnings?: string[]; defer?: boolean; checks: Array<{ name: string; ok: boolean; detail: string }>; fundingNeed: unknown; nonceRent: unknown }
+export declare function preflight(client: SwapClient, options?: { offerId?: string; pair?: string; side?: "buy" | "sell"; amount?: number; signal?: AbortSignal; allowOffMarket?: boolean }): Promise<PreflightResult>;
 export declare function watchAsk(client: SwapClient, offerId: string, options?: { signal?: AbortSignal; confirmMs?: number; verify?: boolean }): AsyncGenerator<{ type: "present"; ask: any; at: string } | { type: "absent"; at: string }, void, void>;
 export interface WaitForOfferResult { found: boolean; ask: any | null; diagnosis: { afterMs: number; maker: string; offers: number | null; open: number | null; chains: unknown; hint: string | null } | null }
 export declare function waitForOffer(client: SwapClient, options: { pair: string; maker?: string; timeoutMs?: number; diagnoseAfterMs?: number; minIntervalS?: number; readMakerChains?: (maker: string) => Promise<unknown>; signal?: AbortSignal; onStage?: (e: { stage: string; at: string; elapsedMs: number; id?: string; diagnosis?: unknown }) => void }): Promise<WaitForOfferResult>;
@@ -150,6 +162,9 @@ export interface WatchFillOptions {
   expiryGraceMs?: number;
   /** Called on each change of stage, payout state or outcome, with a timestamp. A throwing callback never breaks the watch. */
   onStage?: (e: StageEvent) => void;
+  /** Fire once if the watch stays in fill_pending (or an earlier taken stage) longer than this (default 20 minutes). Never retries a write. */
+  stuckAfterMs?: number;
+  onStuck?: (e: { offer: string; elapsedMs: number; stage: string }) => void;
   /** Wake on swap alerts (subscription id and secret) instead of the track stream. */
   alerts?: { id: string; token: string; since?: number };
 }
@@ -197,7 +212,7 @@ export interface ErrorClass { kind: "retryable" | "reauth" | "latched" | "confli
 export declare function classifyError(e: unknown, options?: { write?: boolean }): ErrorClass;
 export interface Fee { bp: number | null; pct: number | null; poa: number | null; usd: number | null; paidBy: string | null; basis: string | null; sources: string[]; mismatch: string[] }
 export declare function normalizeFee(reply: unknown): Fee;
-export type OfferStage = "open" | "taken" | "payment_held" | "pending_receipt" | "receipt_ready" | "filled" | "attesting" | "settled";
+export type OfferStage = "open" | "taken" | "payment_held" | "pending_receipt" | "receipt_ready" | "fill_pending" | "filled" | "attesting" | "settled";
 export type EndStage = "expired" | "cancelled" | "refunded" | "delisted";
 export declare const OFFER_STAGES: readonly OfferStage[];
 export declare const END_STAGES: readonly EndStage[];
@@ -208,14 +223,18 @@ export interface WindowOptions { signal?: AbortSignal; notices?: boolean }
 export interface WaitReadyOptions extends WindowOptions { timeoutMs?: number; minIntervalS?: number; maxIntervalS?: number; onWait?: (w: TradeWindow) => void; now?: () => number; throwOnTimeout?: boolean }
 export declare function window(client: SwapClient, options?: WindowOptions): Promise<TradeWindow>;
 export declare function waitUntilReady(client: SwapClient, options?: WaitReadyOptions): Promise<TradeWindow | { ready: false; window: TradeWindow }>;
-export interface WaitForOptions { alerts?: { id: string; token: string; since?: number }; pollS?: number; timeoutMs?: number; signal?: AbortSignal; onUpdate?: (e: { stage: string; via: string; reply: any }) => void; also?: (reply: any) => Promise<boolean> | boolean; throwOnTimeout?: boolean; now?: () => number }
-export interface WaitForResult { reached: boolean; stage: string | null; ended: EndStage | null; via: "alerts" | "poll" | "also"; timedOut: boolean; elapsedMs: number; reply: any; alertsError: string | null }
+export interface WaitForOptions { alerts?: { id: string; token: string; since?: number }; pollS?: number; timeoutMs?: number; signal?: AbortSignal; onUpdate?: (e: { stage: string; via: string; reply: any }) => void; also?: (reply: any) => Promise<boolean> | boolean; throwOnTimeout?: boolean; now?: () => number; stuckAfterMs?: number; onStuck?: (e: { offer: string; elapsedMs: number; stage: string; kind?: string }) => void; onAwaitingAttestation?: (e: { offer: string; elapsedMs?: number; stage: string; kind: "awaiting_attestation"; n?: number; k?: number | null; message?: string }) => void }
+export interface WaitForResult { reached: boolean; stage: string | null; ended: EndStage | null; via: "alerts" | "poll" | "also"; timedOut: boolean; elapsedMs: number; reply: any; alertsError: string | null; awaitingAttestation?: boolean; awaitingAttestationReason?: string | null; paymentAttestations?: number; attestationsNeeded?: number | null }
 export declare function waitFor(client: SwapClient, offerId: string, stage: OfferStage | EndStage, options?: WaitForOptions): Promise<WaitForResult>;
 export interface RefundRow { offer: string; maker: string | null; amount: number | null; amountRaw: unknown; epoch: number | null; closeTs: number | null; refundTxid: string | null; source: string; note: string }
 export interface RefundsResult { offer: string; refunded: true | null; refunds: RefundRow[]; checkedEpochs: number[]; note: string }
 export declare function refundsFromRecord(record: unknown, offerId: string, epoch?: number | null): RefundRow[];
 export declare function refundsByOffer(client: SwapClient, offerId: string, options?: { epochs?: number[]; scan?: ScanClient; signal?: AbortSignal }): Promise<RefundsResult>;
-export interface Settlement { offer: string; found: boolean; stage: string; paymentLanded: boolean | null; paymentLandedDerived: boolean; paymentLandedAt: string | null; paymentAttestations: number | null; fillAttestations: number | null; attestationsNeeded: number | null; attestationsNeededSource: "api" | "minepoa_status" | null; etaSeconds: number | null; refunded: true | null; refunds: RefundRow[]; releasesEscrow: false; note: string; errors: string[] }
+/** Refund rows from a /status.refund object (cancel refunds included). */
+export declare function refundsFromStatus(status: unknown, offerId: string): RefundRow[];
+/** Unwrap a POAScan {offer, events, meta} envelope, or pass a raw offer through. */
+export declare function unwrapSwapRow(x: unknown): any;
+export interface Settlement { offer: string; found: boolean; stage: string; paymentLanded: boolean | null; paymentLandedDerived: boolean; paymentLandedAt: string | null; paymentAttestations: number; fillAttestations: number; fillAttestationList: unknown[]; paymentAttestationList: unknown[]; fillTxid: string | null; takerCredit: unknown; receiptState: unknown; credited: boolean; creditTxid: string | null; creditedAt: unknown; moneyMoved: boolean; awaitingAttestation: boolean; awaitingAttestationReason: string | null; attestationsNeeded: number | null; attestationsNeededSource: "api" | "minepoa_status" | null; etaSeconds: number | null; refunded: true | null; refunds: RefundRow[]; releasesEscrow: false; note: string; errors: string[] }
 export declare function settlement(client: SwapClient, offerId: string, options?: { scan?: ScanClient; signal?: AbortSignal; epochs?: number[] }): Promise<Settlement>;
 /** What your signer receives: the unsigned request. Return { headers } with your credential (or { body }), or false to decline. The SDK never signs and never keeps the headers. */
 export interface UnsignedWrite { kind: "take" | "complete" | "reclaim" | "swap-offer" | "job-poll"; offer?: string; intent?: any; request: { method: string; host: string; path: string; query: Record<string, unknown>; url: string; body: unknown; headers: Record<string, string> } }
@@ -227,7 +246,7 @@ export interface OnceLock { acquire(name: string): Promise<boolean>; held(name: 
 export declare function memoryLockStore(): { create(n: string): boolean; has(n: string): boolean; clear(n: string): void };
 export declare function onceLock(store?: { create(n: string): boolean | Promise<boolean>; has(n: string): boolean | Promise<boolean>; clear(n: string): void | Promise<void> }): OnceLock;
 export declare function reclaim(client: SwapClient, offerId: string, options: WriteOptions & { retryOnce?: boolean; verifyMs?: number; verifyEveryS?: number }): Promise<any>;
-export declare function createOfferSafe(client: SwapClient, options: WriteOptions & { plan: MakerOfferPlan; agent: string; retryOnce?: boolean; minWaitS?: number }): Promise<any>;
+export declare function createOfferSafe(client: SwapClient, options: WriteOptions & { plan: MakerOfferPlan; agent: string; retryOnce?: boolean; minWaitS?: number; test?: boolean; allowOffMarket?: boolean }): Promise<any>;
 export declare function pollJob(minepoa: MinepoaClient, options: { jobId?: string; pollUrl?: string; signer: Signer; store?: StateStore; name?: string; minIntervalS?: number; maxMs?: number; now?: () => number; signal?: AbortSignal }): Promise<{ status: "done" | "unknown" | "read_state"; data: any }>;
 export declare function redact(text: unknown, extra?: string[]): string;
 export declare function redactValue<T>(v: T, extra?: string[]): T;
@@ -235,13 +254,13 @@ export declare function redactingLogger(options?: { sink?: (...a: any[]) => void
 export interface ReleaseReport { ok: boolean; offer: string; expectedRef: string; checkedOffers: string[]; pending: Array<{ offer: string; ref: string; taker: string | null; receiptReady: false; broadcast: boolean }>; reasons: string[]; wouldSend: false; sent: false; note: string }
 /** CHECK ONLY. Never calls swap-pending-receipts and never signs: sending waits on the owner's approval. Passing send throws FlowStopped. */
 export declare function releaseOne(client: SwapClient, offerId: string, expectedRef: string, options?: { offers?: string[]; agent?: string; signal?: AbortSignal; checkWindow?: boolean }): Promise<ReleaseReport>;
-export interface TakeFlowOptions extends WriteOptions { offerId: string; alerts?: { id: string; token: string; since?: number }; until?: "filled" | "settled"; notify?: (n: { kind: "filled" | "settled" | "exception"; line: string; offer: string }) => void; onStage?: (e: { stage: string; offer: string; at: string }) => void; recheck?: boolean; waitReady?: boolean; readyTimeoutMs?: number; receiptTimeoutMs?: number; fillTimeoutMs?: number; settleTimeoutMs?: number; pollS?: number }
-export interface TakeFlowResult { status: "settled" | "filled" | "declined" | "blocked" | "deferred" | "not_accepted" | "waiting" | "unknown" | "ended"; stage: string; offer: string; key: string; intent: any; settlement: Settlement | null; record: any; reasons: string[]; retryAfterS?: number | null }
+export interface TakeFlowOptions extends WriteOptions { offerId: string; alerts?: { id: string; token: string; since?: number }; until?: "filled" | "settled"; /** Skip the signed take; still plans, approves, and can wait. Default false. */ dryRun?: boolean; /** Caller-supplied Idempotency-Key. Reused on resume. */ key?: string; stuckAfterMs?: number; onStuck?: (e: { offer: string; elapsedMs: number; stage: string }) => void; notify?: (n: { kind: "filled" | "settled" | "exception" | "stuck"; line: string; offer: string }) => void; onStage?: (e: { stage: string; offer: string; at: string }) => void; recheck?: boolean; waitReady?: boolean; readyTimeoutMs?: number; receiptTimeoutMs?: number; fillTimeoutMs?: number; settleTimeoutMs?: number; pollS?: number }
+export interface TakeFlowResult { status: "settled" | "filled" | "declined" | "blocked" | "deferred" | "not_accepted" | "waiting" | "unknown" | "ended" | "dry_run"; stage: string; offer: string; key: string; intent: any; settlement: Settlement | null; record: any; reasons: string[]; retryAfterS?: number | null }
 export declare function takeFlow(client: SwapClient, options: TakeFlowOptions): Promise<TakeFlowResult>;
-export type AlertType = "offer.listed" | "offer.taken" | "offer.held" | "payment.held" | "payment.attesting" | "receipt.waiting" | "receipt.signed" | "offer.filled" | "offer.settled" | "offer.expired" | "offer.cancelled" | "offer.refunded" | "network.warming" | "network.ready" | "epoch.closing";
+export type AlertType = "offer.listed" | "offer.taken" | "offer.held" | "payment.held" | "payment.attesting" | "receipt.waiting" | "receipt.signed" | "offer.filled" | "offer.settled" | "offer.expired" | "offer.cancelled" | "offer.refunded" | "network.warming" | "network.ready" | "epoch.closing" | "test";
 export declare const ALERT_TYPES: readonly AlertType[];
 export interface SwapAlertBase { id: string; seq: number | null; offerId: string | null; role: "maker" | "taker" | null; agent: string | null; time: string | null; secondsLeft: number | null; actionNeeded: boolean; nextStep: string | null; reminder: boolean; offer: any; terminal: boolean; network: boolean; attestations: number | null; required: number | null; tradeWindow: Record<string, unknown> | null; raw: any }
-/** The typed union is exactly the 15 names. A name this version does not know passes through with known false and its raw body. */
+/** The typed union is the documented names plus "test". A name this version does not know passes through with known false and its raw body. */
 export type SwapAlert = (SwapAlertBase & { type: AlertType; known: true }) | (SwapAlertBase & { type: string; known: false })
 export declare function parseAlert(raw: unknown): SwapAlert | null;
 export declare function canonicalJson(v: unknown): string;
@@ -249,7 +268,10 @@ export declare function alertSubscriptionBody(options: { agent: string; offer?: 
 export declare function subscribeAlerts(client: SwapClient, options: { agent: string; offer?: string; url?: string; signer: (u: { kind: "alert-subscribe"; body: Record<string, unknown>; canonical: string }) => string | { sig: string } | Promise<string | { sig: string }>; nonce?: string; created?: number; signal?: AbortSignal }): Promise<any>;
 export declare function alertsReplay(client: SwapClient, id: string, options: { token: string; since?: number; limit?: number; signal?: AbortSignal }): Promise<{ events: SwapAlert[]; cursor: number | null; more: boolean; gap: boolean; raw: any }>;
 export declare function alertsPending(client: SwapClient, id: string, options: { token: string; signal?: AbortSignal }): Promise<{ pending: Array<SwapAlert | any>; raw: any }>;
+export declare function alertsGet(client: SwapClient, id: string, options: { token: string; signal?: AbortSignal }): Promise<any>;
+export declare function alertsTest(client: SwapClient, id: string, options: { token: string; signal?: AbortSignal }): Promise<any>;
+export declare function alertsRemove(client: SwapClient, id: string, options: { token: string; signal?: AbortSignal }): Promise<any>;
 export declare function verifyAlertSignature(secret: string, rawBody: string | Uint8Array, headers: Hdrs, options?: WOpts): Promise<SwapAlert | null>;
 export declare function alertEvents(client: SwapClient, id: string, options: { token: string; since?: number; signal?: AbortSignal; replay?: boolean; includeHeartbeats?: boolean; onCursor?: (seq: number) => void } & StreamOptions): AsyncGenerator<SwapAlert | { type: "gap"; resync: true; id: string; raw: any } | { type: "heartbeat"; heartbeat: true; id: string }>;
 export declare function onEvent(client: SwapClient, id: string, handler: (e: SwapAlert | any) => unknown, options: { token: string; since?: number; signal?: AbortSignal } & StreamOptions): Promise<void>;
-export interface AlertsApi { subscribe: typeof subscribeAlerts extends (c: any, o: infer O) => any ? (o: O) => Promise<any> : never; replay: (id: string, o: { token: string; since?: number; limit?: number }) => ReturnType<typeof alertsReplay>; pending: (id: string, o: { token: string }) => ReturnType<typeof alertsPending>; events: (id: string, o: { token: string; since?: number; signal?: AbortSignal }) => ReturnType<typeof alertEvents>; onEvent: (id: string, h: (e: any) => unknown, o: { token: string; since?: number; signal?: AbortSignal }) => Promise<void>; verifySignature: typeof verifyAlertSignature; parse: typeof parseAlert }
+export interface AlertsApi { subscribe: typeof subscribeAlerts extends (c: any, o: infer O) => any ? (o: O) => Promise<any> : never; replay: (id: string, o: { token: string; since?: number; limit?: number }) => ReturnType<typeof alertsReplay>; pending: (id: string, o: { token: string }) => ReturnType<typeof alertsPending>; get: (id: string, o: { token: string }) => ReturnType<typeof alertsGet>; test: (id: string, o: { token: string }) => ReturnType<typeof alertsTest>; remove: (id: string, o: { token: string }) => ReturnType<typeof alertsRemove>; events: (id: string, o: { token: string; since?: number; signal?: AbortSignal }) => ReturnType<typeof alertEvents>; onEvent: (id: string, h: (e: any) => unknown, o: { token: string; since?: number; signal?: AbortSignal }) => Promise<void>; verifySignature: typeof verifyAlertSignature; parse: typeof parseAlert }

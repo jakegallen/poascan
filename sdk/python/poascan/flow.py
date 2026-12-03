@@ -7,6 +7,7 @@ Reread the section for a call before each write, field by field. Do not skim. Th
 The SDK never signs and never holds a key. A write helper builds an unsigned request and hands it to YOUR signer callback; the callback returns the
 credential headers to attach, {"headers": {...}} (or pass send= and transport it yourself). Nothing is sent without approve(). Stdlib only."""
 import json
+import warnings
 import os
 import queue
 import re
@@ -17,12 +18,12 @@ import urllib.parse
 from . import errors as E
 from . import stream as _stream
 from .alerts import alert_events
-from .plan import new_idempotency_key, quote_to_take, preflight
+from .plan import new_idempotency_key, quote_to_take, preflight, fill_confirmed, fill_id_of, stuck_clock, attestations_of, is_idempotency_key, awaiting_attestation_of, ask_price_per_1m, best_same_side_ask_px, off_market_check
 
-OFFER_STAGES = ("open", "taken", "payment_held", "pending_receipt", "receipt_ready", "filled", "attesting", "settled")
+OFFER_STAGES = ("open", "taken", "payment_held", "pending_receipt", "receipt_ready", "fill_pending", "filled", "attesting", "settled")
 END_STAGES = ("expired", "cancelled", "refunded", "delisted")
-FLOW_STAGES = ("new", "preflighted", "intent", "approved", "taking", "taken", "receipt_ready", "completing", "filled", "settled", "ended")
-_TAKEN = {"taken", "payment_held", "pending_receipt", "receipt_ready", "filled", "attesting", "settled"}
+FLOW_STAGES = ("new", "preflighted", "intent", "approved", "taking", "taken", "receipt_ready", "completing", "fill_pending", "filled", "settled", "ended")
+_TAKEN = {"taken", "payment_held", "pending_receipt", "receipt_ready", "fill_pending", "filled", "attesting", "settled"}
 _HEX = re.compile(r"[0-9a-fA-F]{64}")
 
 
@@ -78,15 +79,31 @@ def offer_stage_of(status, extra=None):
         return "cancelled"
     if st == "delisted":
         return "delisted"
-    credit = s.get("poa_credit") if isinstance(s.get("poa_credit"), dict) else {}
-    credited = credit.get("final") is True or _lc(credit.get("state")) in ("credited", "done", "final", "released", "paid") or bool(credit.get("txid"))
-    pa = _first(s.get("payment_attestations"), x.get("payment_attestations"))
-    fa = _first(s.get("fill_attestations"), x.get("fill_attestations"))
+    # Settled only when taker_credit.state is a credit state and taker_credit is present.
+    # poa_credit.final / poa_credit.txid / poa_credit.state refer to the fill tx and must not mark it settled.
+    taker = s.get("taker_credit") if s.get("taker_credit") is not None else x.get("taker_credit")
+    if taker is None:
+        taker = s.get("takerCredit") if s.get("takerCredit") is not None else x.get("takerCredit")
+    taker_state = _lc((taker or {}).get("state") or (taker or {}).get("status")) if isinstance(taker, dict) else ""
+    credit_state = taker_state in ("credited", "done", "final", "released")
+    taker_present = taker not in (None, "")
+    credited = credit_state and taker_present
+    pa = attestations_of(_first(s.get("payment_attestations"), x.get("payment_attestations")))["count"]
+    fa = attestations_of(_first(s.get("fill_attestations"), x.get("fill_attestations")))["count"]
     landed = s.get("payment_landed") is True or x.get("payment_landed") is True
-    if st == "filled" or xs == "filled":
-        return "settled" if credited else ("attesting" if (_pos(pa) or _pos(fa) or landed) else "filled")
+    confirmed = fill_confirmed(s, x)
+    paid = st in ("paid", "attesting") or xs in ("paid", "attesting")
+    if st in ("filled", "broadcast") or xs in ("filled", "broadcast") or paid or confirmed:
+        if credited:
+            return "settled"
+        if not confirmed and not paid:
+            return "fill_pending"
+        return "attesting" if (pa > 0 or fa > 0 or landed or paid) else "filled"
+    if credited:
+        return "settled"
+    early = {"", "held", "taken", "open", "live", "pending_receipt", "receipt_ready", "receipt"}
     take_seen = s.get("take_pending") is True or s.get("receipt_waiting") is True or st in ("held", "taken") or xs == "held" or s.get("payment_seen") is True or s.get("receipt_seen") is True
-    if take_seen:
+    if take_seen and st in early and (xs or st) in early:
         rs = _lc((s.get("receipt") or {}).get("state") if isinstance(s.get("receipt"), dict) else None)
         if s.get("receipt_ready") is True or s.get("receipt_seen") is True or rs in ("signed", "ready", "seen"):
             return "receipt_ready"
@@ -97,6 +114,8 @@ def offer_stage_of(status, extra=None):
         return "taken"
     if st in ("open", "live"):
         return "open"
+    if st or xs:
+        return "taken"
     return "unknown"
 
 
@@ -140,7 +159,7 @@ def window(swap, notices=False):
             pass
     w["ready"] = w["state"] == "ready" and w["available"] is not False and not (w["notice"] and re.search("pause", w["notice"]["text"], re.I))
     w["defer"] = w["state"] in ("epoch_closing", "closing", "warming") or w["available"] is False
-    w["caution"] = w["state"] == "recovering" or bool(w["notice"] and not w["defer"])
+    w["caution"] = bool(w["state"] == "recovering" or (w["notice"] and not w["defer"]))
     return w
 
 
@@ -169,7 +188,23 @@ def wait_until_ready(swap, timeout=45 * 60.0, min_interval=15.0, max_interval=12
 
 
 # ---------- waiting ----------
-def wait_for(swap, offer_id, stage, alerts=None, poll=30.0, timeout=86400.0, stop=None, on_update=None, also=None, throw_on_timeout=False, now=time.monotonic):
+def _fill_extra(swap, offer_id, status, ev=None):
+    extra = dict(ev) if isinstance(ev, dict) else {}
+    if fill_confirmed(status, extra):
+        return extra
+    mine = getattr(swap, "minepoa", None)
+    if mine is not None and hasattr(mine, "read"):
+        try:
+            row = mine.read(f"/api/swaps/{offer_id}")
+            if isinstance(row, dict):
+                extra.update(row)
+        except Exception:
+            pass
+    return extra
+
+
+def wait_for(swap, offer_id, stage, alerts=None, poll=30.0, timeout=86400.0, stop=None, on_update=None, also=None, throw_on_timeout=False, now=time.monotonic,
+             stuck_after=20 * 60.0, on_stuck=None, on_awaiting_attestation=None):
     """Wait until an offer reaches a stage (OFFER_STAGES order; a later stage counts). Alert driven when you pass alerts={"id", "token"}: every alert for this
     offer wakes one /status read, and polling (every poll seconds, default 30) is only the fallback. An end stage (expired, cancelled, refunded, delisted) returns early with
     ended set. Errors are classified: retryable (503 warming, timeouts, 429) back off and go on, reauth on the alert stream falls back to polling (alerts_error set),
@@ -182,7 +217,9 @@ def wait_for(swap, offer_id, stage, alerts=None, poll=30.0, timeout=86400.0, sto
     t0 = now()
     q, th, halt = queue.Queue(), None, threading.Event()
     sub = alerts if isinstance(alerts, dict) and alerts.get("id") and alerts.get("token") else None
-    st = {"last": None, "stage": None, "errs": 0, "via": "alerts" if sub else "poll", "aerr": None, "alive": bool(sub)}
+    st = {"last": None, "stage": None, "errs": 0, "via": "alerts" if sub else "poll", "aerr": None, "alive": bool(sub), "alert": None}
+    watch = stuck_clock(stuck_after=stuck_after, on_stuck=on_stuck, on_awaiting_attestation=on_awaiting_attestation, now=now)
+    st_await = {"awaiting_attestation": False, "awaiting_attestation_reason": None, "payment_attestations": 0, "attestations_needed": None}
 
     def pump():
         try:
@@ -197,7 +234,9 @@ def wait_for(swap, offer_id, stage, alerts=None, poll=30.0, timeout=86400.0, sto
 
     def result(**k):
         r = {"reached": False, "stage": st["stage"], "ended": None, "via": st["via"], "timed_out": False, "elapsed_s": now() - t0, "reply": st["last"],
-             "alerts_error": E.clean_text(str(st["aerr"]), 120) if st["aerr"] else None}
+             "alerts_error": E.clean_text(str(st["aerr"]), 120) if st["aerr"] else None,
+             "awaiting_attestation": st_await["awaiting_attestation"], "awaiting_attestation_reason": st_await["awaiting_attestation_reason"],
+             "payment_attestations": st_await["payment_attestations"], "attestations_needed": st_await["attestations_needed"]}
         r.update(k)
         return r
 
@@ -222,21 +261,27 @@ def wait_for(swap, offer_id, stage, alerts=None, poll=30.0, timeout=86400.0, sto
                 st["alive"], st["via"] = False, "poll"
                 return
             if v.get("offer_id") == offer_id or v.get("network") or v.get("type") == "gap":
-                st["via"] = "alerts"
+                st["alert"], st["via"] = v, "alerts"
                 return
     try:
         while True:
             try:
                 r = swap.status_by_offer_id(offer_id)
                 st["errs"], st["last"] = 0, r
-                cur = "unknown" if isinstance(r, dict) and r.get("found") is False else offer_stage_of(r)
+                extra = {} if isinstance(r, dict) and r.get("found") is False else _fill_extra(swap, offer_id, r, st.get("alert"))
+                cur = "unknown" if isinstance(r, dict) and r.get("found") is False else offer_stage_of(r, extra)
+                pa = attestations_of((r or {}).get("payment_attestations") if isinstance(r, dict) and (r or {}).get("payment_attestations") is not None else (extra or {}).get("payment_attestations"))["count"]
+                aw = awaiting_attestation_of(credited=(cur == "settled"), payment_attestations=pa, attestations_needed=(extra or {}).get("attestations_needed") or (r or {}).get("attestations_needed") if isinstance(r, dict) else None, stage=cur)
+                st_await.update(awaiting_attestation=aw["awaiting"], awaiting_attestation_reason=aw["reason"], payment_attestations=aw["n"], attestations_needed=aw["k"])
                 if cur != st["stage"]:
                     st["stage"] = cur
                     if on_update:
                         try:
-                            on_update({"stage": cur, "via": st["via"], "reply": r})
+                            on_update({"stage": cur, "via": st["via"], "reply": r, "extra": extra, "awaiting_attestation": aw["awaiting"], "reason": aw["reason"]})
                         except Exception:
                             pass
+                if _idx(stage) >= _idx("filled") or stage in ("attesting", "settled"):
+                    watch(cur, {"offer": offer_id, "awaiting_attestation": aw["awaiting"], "n": aw["n"], "k": aw["k"]})
                 if cur == stage or (_idx(cur) >= 0 and _idx(stage) >= 0 and _idx(cur) >= _idx(stage)):
                     return result(reached=True)
                 if cur in END_STAGES:
@@ -258,7 +303,8 @@ def wait_for(swap, offer_id, stage, alerts=None, poll=30.0, timeout=86400.0, sto
                     swap._sleep(k["retry_after_s"] if k["retry_after_s"] is not None else min(60, 2 ** min(st["errs"], 6)))
             if now() - t0 >= timeout:
                 if throw_on_timeout:
-                    raise E.WaitTimeout(f"{stage} not reached in {round(timeout)} s")
+                    why = f" ({st_await['awaiting_attestation_reason']})" if st_await.get("awaiting_attestation_reason") else ""
+                    raise E.WaitTimeout(f"{stage} not reached in {round(timeout)} s{why}")
                 return result(timed_out=True)
             wake(max(1.0, min(poll, timeout - (now() - t0))))
     finally:
@@ -266,7 +312,33 @@ def wait_for(swap, offer_id, stage, alerts=None, poll=30.0, timeout=86400.0, sto
 
 
 # ---------- settlement and refunds ----------
+def unwrap_swap_row(row):
+    """Unwrap POAScan's {offer, events, meta} envelope so payment fields, fill_txid and taker_credit are on the row."""
+    if isinstance(row, dict) and isinstance(row.get("offer"), dict) and ("events" in row or "meta" in row):
+        out = dict(row["offer"])
+        out["events"], out["meta"] = row.get("events"), row.get("meta")
+        return out
+    return row if isinstance(row, dict) else None
+
+
+def refunds_from_status(status, offer_id):
+    """Cancel and other refunds carried on POASwap /status.refund (txid included when the node sends one)."""
+    r = status.get("refund") if isinstance(status, dict) else None
+    if not isinstance(r, dict):
+        return []
+    txid = r.get("txid") or r.get("refund_txid") or r.get("tx") or r.get("sig")
+    state = _lc(r.get("state"))
+    if (not state or state in ("none", "unknown")) and not (isinstance(txid, str) and txid):
+        return []
+    return [{"offer": str(offer_id or r.get("offer") or r.get("offer_id") or ""), "maker": r.get("maker") if isinstance(r.get("maker"), str) else None,
+             "amount": _num(r.get("amount")), "amount_raw": r.get("amount"), "epoch": _num(r.get("epoch")),
+             "close_ts": _num(_first(r.get("at"), r.get("ts"), r.get("refunded_at"), r.get("time"))),
+             "refund_txid": txid if isinstance(txid, str) and txid else None, "source": "status_refund",
+             "note": "from POASwap /status.refund" if txid else "from POASwap /status.refund; no txid on the row"}]
+
+
 def refunds_from_record(record, offer_id, epoch=None):
+
     """Refund rows for one offer from a close record (basis.escrow_refunds, or the same key at the top). Rows are {offer, maker, amount} with no txid:
     identify a refund by offer id plus close epoch."""
     rec = record if isinstance(record, dict) else {}
@@ -314,7 +386,14 @@ def refunds_by_offer(swap, offer_id, epochs=(), scan=None):
         for r in refunds_from_record(rec, offer_id, n):
             if not any(x["epoch"] == r["epoch"] and x["source"] == "close_record" for x in refunds):
                 refunds.append(r)
-    return {"offer": offer_id, "refunded": True if refunds else None, "refunds": refunds, "checked_epochs": checked, "note": "identify a refund by offer id plus close epoch; rows have no txid"}
+    try:
+        st = swap.status_by_offer_id(offer_id)
+        for r in refunds_from_status(st, offer_id):
+            if not any((r.get("refund_txid") and x.get("refund_txid") == r.get("refund_txid")) or (x.get("source") == "status_refund" and x.get("offer") == r.get("offer")) for x in refunds):
+                refunds.append(r)
+    except E.PoascanError:
+        pass
+    return {"offer": offer_id, "refunded": True if refunds else None, "refunds": refunds, "checked_epochs": checked, "note": "identify a refund by offer id plus close epoch, or by /status.refund (cancel refunds include a txid when sent)"}
 
 
 def settlement(swap, offer_id, scan=None, epochs=(), required=None):
@@ -335,16 +414,17 @@ def settlement(swap, offer_id, scan=None, epochs=(), required=None):
     except E.PoascanError as e:
         st = None
         errors.append("status: " + E.clean_text(str(e), 80))
-    row = row if isinstance(row, dict) else None
+    row = unwrap_swap_row(row) if isinstance(row, dict) else None
     st = st if isinstance(st, dict) else None
 
     def get(k):
         return _first((row or {}).get(k), (st or {}).get(k))
-    pa, fa = _num(get("payment_attestations")), _num(get("fill_attestations"))
+    pa_info, fa_info = attestations_of(get("payment_attestations")), attestations_of(get("fill_attestations"))
+    pa, fa = pa_info["count"], fa_info["count"]
     raw = get("payment_landed")
     landed = raw if isinstance(raw, bool) else (True if raw not in ("", 0, "0", None) and isinstance(raw, (str, int, float)) else None)
     derived = False
-    if landed is not True and pa is not None and pa > 0:
+    if landed is not True and pa > 0:
         landed, derived = True, True
     k = _num(_first(get("attestations_needed"), get("attestations_required"), get("payment_attestations_needed"), required))
     k_source = "api" if k is not None else None
@@ -361,18 +441,47 @@ def settlement(swap, offer_id, scan=None, epochs=(), required=None):
     except E.PoascanError as e:
         errors.append("refunds: " + E.clean_text(str(e), 80))
         rf = {"refunded": None, "refunds": []}
-    extra = {"payment_landed": landed, "payment_attestations": pa, "fill_attestations": fa}
+    extra = {"payment_landed": landed, "payment_attestations": pa, "fill_attestations": fa, "poa_credit": get("poa_credit"), "taker_credit": get("taker_credit")}
     if row:
         extra.update(status=row.get("status"), node_state=row.get("node_state"))
-    return {"offer": offer_id, "found": bool(row or (st and st.get("found") is not False)), "stage": offer_stage_of(st, extra), "payment_landed": landed, "payment_landed_derived": derived,
-            "payment_landed_at": (row or {}).get("payment_landed_at"), "payment_attestations": pa, "fill_attestations": fa, "attestations_needed": k, "attestations_needed_source": k_source, "eta_seconds": eta,
+    stage = offer_stage_of(st, extra)
+    tc = get("taker_credit")
+    credit_state = str((tc or {}).get("state") or (tc or {}).get("status") or "").lower() if isinstance(tc, dict) else ""
+    credited = bool(isinstance(tc, dict) and credit_state in ("credited", "done", "final", "released"))
+    credit_txid = None
+    credited_at = None
+    if isinstance(tc, dict):
+        credit_txid = tc.get("txid") or tc.get("credit_txid") or tc.get("tx") or tc.get("sig")
+        credited_at = tc.get("at") or tc.get("credited_at") or tc.get("time")
+    credit_txid = credit_txid or get("credit_txid") or get("credited_txid")
+    credited_at = credited_at or get("credited_at")
+    aw = awaiting_attestation_of(credited=credited, payment_attestations=pa, attestations_needed=k, stage=stage)
+    receipt_state = get("receipt_state")
+    if receipt_state is None and isinstance((st or {}).get("receipt"), dict):
+        receipt_state = (st or {}).get("receipt", {}).get("state")
+    return {"offer": offer_id, "found": bool(row or (st and st.get("found") is not False)), "stage": stage, "payment_landed": landed, "payment_landed_derived": derived,
+            "payment_landed_at": (row or {}).get("payment_landed_at") or (st or {}).get("payment_landed_at"), "payment_attestations": pa, "fill_attestations": fa,
+            "fill_attestation_list": fa_info["list"], "payment_attestation_list": pa_info["list"],
+            "fill_txid": get("fill_txid") or fill_id_of(row) or fill_id_of(st),
+            "taker_credit": get("taker_credit"), "receipt_state": receipt_state,
+            "credited": credited, "credit_txid": credit_txid if isinstance(credit_txid, str) and credit_txid else None, "credited_at": credited_at,
+            "money_moved": True if landed is True else False if landed is False else None,
+            "awaiting_attestation": aw["awaiting"], "awaiting_attestation_reason": aw["reason"],
+            "attestations_needed": k, "attestations_needed_source": k_source, "eta_seconds": eta,
             "refunded": rf["refunded"], "refunds": rf["refunds"], "releases_escrow": False,
-            "note": "payment_landed is display only: true once payment_attestations is above zero. It does not release escrow.", "errors": errors}
+            "note": "payment_landed and money_moved mean the payment landed only. They do not release escrow. Fill-tx attestations never count toward credit. Settlement reports awaiting_attestation n/K until payment attestations reach K (swap fills are not auto-attested; read minepoa's go.md and skill.md).", "errors": errors}
 
 
 # ---------- stores, locks, jobs, logging ----------
+def _warn_memory_store(kind, store):
+    if store is not None and not getattr(store, "_memory", False):
+        return
+    warnings.warn(f"{kind} is using an in-memory store: a process restart can lose the Idempotency-Key and saved stage. Pass FileStateStore (an alias of FileKeyStore) to resume safely.", stacklevel=3)
+
+
 class MemoryStateStore:
-    """In-memory state store {get, set, delete}. Pass your own to survive a restart; FileKeyStore also works. Holds ids and stages, never credentials."""
+    """In-memory state store {get, set, delete}. Pass your own to survive a restart; FileStateStore (FileKeyStore) survives a restart. Holds ids and stages, never credentials."""
+    _memory = True
 
     def __init__(self):
         self._m = {}
@@ -627,6 +736,8 @@ def reclaim(swap, offer_id, signer, approve, store=None, lock=None, retry_once=F
     for up to verify_s, never by the reply, and never cancels again. approve is required."""
     if not _hex(offer_id):
         raise ValueError("offer_id must be a 64-hex offer id")
+    store = store if store is not None else MemoryStateStore()
+    _warn_memory_store("reclaim", store)
     if not callable(signer):
         raise TypeError("signer is required")
     _need_approve(approve)
@@ -683,13 +794,15 @@ def _trim(n, d):
     return s.rstrip("0").rstrip(".") if "." in s else s
 
 
-def create_offer_safe(swap, plan, agent, signer, approve, store=None, lock=None, retry_once=False, min_wait=300.0, send=None, minepoa=None, now=time.time):
+def create_offer_safe(swap, plan, agent, signer, approve, store=None, lock=None, retry_once=False, min_wait=300.0, send=None, minepoa=None, now=time.time, test=False, allow_off_market=False):
     """Create an offer without ever retrying blind. plan is a maker_offer_plan result (ok must be True); agent is your poa1 address. READ minepoa's offer docs first.
     One send per intent with a stable Idempotency-Key. After a timeout or 5xx the helper does NOT resend: it reads minepoa /api/swaps for your offer (same maker, size and price,
     created since the attempt). Found: returned. Not found: at most one retry with the SAME key, only when retry_once is True, the window is ready and min_wait (300 s) has passed.
     Still not found: status "unknown", stop. approve is required."""
     if not plan or plan.get("ok") is not True or not plan.get("params"):
         raise E.FlowStopped("the plan is not ok: fix its reasons first (maker_offer_plan)")
+    store = store if store is not None else MemoryStateStore()
+    _warn_memory_store("create_offer_safe", store)
     if not callable(signer):
         raise TypeError("signer is required")
     if not isinstance(agent, str) or not agent.startswith("poa1"):
@@ -738,7 +851,16 @@ def create_offer_safe(swap, plan, agent, signer, approve, store=None, lock=None,
         if not w["ready"]:
             return {"status": "deferred", "window": w, "reasons": [w["message"] or f"window is {w['state']}"]}
         rec = {"intent": intent, "key": plan.get("idempotency_key") or new_idempotency_key("offer"), "attempts": 0, "first_at": _iso(now())}
-    ap = _approved(approve, {"kind": "swap-offer", "params": p, "idempotency_key": rec["key"]})
+    try:
+        book = swap.book()
+        pair_key = f"{p['asset']}|{p['chain']}"
+        om = off_market_check(ask_price_per_1m({"poa": p["amount"], "want": p["want_amount"]}), best_same_side_ask_px(book, pair_key), allow_off_market=allow_off_market)
+        if om["block"]:
+            return {"status": "blocked", "reasons": [om["reason"]], "off_market": om}
+        rec = dict(rec, off_market_warning=om["reason"] if om["warn"] else None)
+    except E.PoascanError:
+        pass
+    ap = _approved(approve, {"kind": "swap-offer", "params": p, "idempotency_key": rec["key"], "test": bool(test)})
     if not ap["ok"]:
         return {"status": "declined", "reasons": [ap["reason"]]}
     if not lock.acquire(f"create:{rec['key']}:{rec['attempts'] + 1}"):
@@ -746,7 +868,7 @@ def create_offer_safe(swap, plan, agent, signer, approve, store=None, lock=None,
     rec = dict(rec, attempts=rec["attempts"] + 1)
     store.set(rkey, rec)
     r = _send_write(minepoa, {"method": "GET", "path": "/api/hosted/swap-offer", "headers": {"Idempotency-Key": rec["key"]},
-                              "query": {"amount": f"{float(p['amount']):.6f}", "chain": p["chain"], "asset": p["asset"], "want_amount": _trim(p["want_amount"], 9), "to": p["to"], "ttl": p["ttl"]}},
+                              "query": {**{"amount": f"{float(p['amount']):.6f}", "chain": p["chain"], "asset": p["asset"], "want_amount": _trim(p["want_amount"], 9), "to": p["to"], "ttl": p["ttl"]}, **({"test": True} if test else {})}},
                     signer, "swap-offer", {"params": p}, send)
     if r["status"] == "not_accepted":
         lock.clear(f"create:{rec['key']}:{rec['attempts']}")
@@ -778,9 +900,12 @@ def release_one(swap, offer_id, expected_ref, offers=None, agent=None, minepoa=N
         raise ValueError("expected_ref is required")
     minepoa = minepoa or swap.minepoa
     reasons, ids = [], [offer_id]
-    for o in offers or []:
-        if _hex(o) and o not in ids:
+    listed = [o for o in (offers or []) if _hex(o)]
+    for o in listed:
+        if o not in ids:
             ids.append(o)
+    if not agent and not listed:
+        reasons.append("agent or offers is required so the check covers every offer you own; without it release_one fails closed")
     if agent:
         try:
             for o in _list_of(minepoa.read("/api/swaps")):
@@ -831,24 +956,63 @@ def _recheck_on_minepoa(minepoa, offer_id, ask):
     if not o:
         return "the offer is not on minepoa /api/swaps any more"
     want = o.get("want") if isinstance(o.get("want"), dict) else {}
-    wa = _num(_first(want.get("amount"), o.get("want_amount")))
-    if wa is not None and ask.get("want") is not None and abs(wa - float(ask["want"])) > 1e-12:
+    wa = _num(_first(want.get("amount"), o.get("want_amount"), o.get("want")))
+    want_to = want.get("to") or o.get("pay_to") or o.get("payTo")
+    pin_to = ask.get("pay_to") or ask.get("payTo")
+    pin_amt = ask.get("amount") if ask.get("amount") is not None else ask.get("want")
+    pin_exp = ask.get("expires_ts") if ask.get("expires_ts") is not None else ask.get("expiresTs")
+    if not pin_to or pin_amt is None or pin_exp is None:
+        return "refuse to pay: the intent must pin pay_to, amount and expires_ts"
+    if not want_to:
+        return "the payout address is missing on minepoa"
+    if want_to != pin_to:
+        return "the payout address on minepoa differs from the pinned value"
+    if wa is None:
+        return "the amount is missing on minepoa"
+    if abs(wa - float(pin_amt)) > 1e-12:
         return "the offer's price on minepoa differs from the pinned value"
     pa = _num(_first(o.get("poa_locked"), o.get("poa"), o.get("amount")))
     if pa is not None and ask.get("poa") is not None and abs(pa - float(ask["poa"])) > 1e-9:
         return "the POA size on minepoa differs from the pinned value"
+    exp = _first(o.get("expires_ts"), o.get("exp"), o.get("expiresTs"))
+    if exp is not None and pin_exp is not None and abs(float(exp) - float(pin_exp)) > 1:
+        return "the expiry on minepoa differs from the pinned value"
+    return None
+
+
+
+def _payment_ref_of(swap, minepoa, offer_id):
+    try:
+        st = swap.status_by_offer_id(offer_id) or {}
+        for v in (st.get("ref"), st.get("payment_ref"), st.get("ext_ref"), (st.get("take") or {}).get("ref") if isinstance(st.get("take"), dict) else None,
+                  (st.get("payment") or {}).get("ref") if isinstance(st.get("payment"), dict) else None, st.get("broadcast_sig")):
+            if isinstance(v, str) and v:
+                return v
+    except E.PoascanError:
+        pass
+    try:
+        row = minepoa.read(f"/api/swap-intents/{offer_id}")
+        lst = _list_of(row.get("intents") if isinstance(row, dict) and "intents" in row else row)
+        it = lst[0] if lst else None
+        if isinstance(it, dict):
+            for v in (it.get("ref"), it.get("payment_ref"), it.get("ext_ref")):
+                if isinstance(v, str) and v:
+                    return v
+    except E.PoascanError:
+        pass
     return None
 
 
 def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=None, alerts=None, until="filled", notify=None, on_stage=None, recheck=True, wait_ready=True,
-              ready_timeout=45 * 60.0, receipt_timeout=24 * 3600.0, fill_timeout=3600.0, settle_timeout=3600.0, poll=30.0, now=time.time):
+              ready_timeout=45 * 60.0, receipt_timeout=24 * 3600.0, fill_timeout=3600.0, settle_timeout=3600.0, poll=30.0, now=time.time,
+              stuck_after=20 * 60.0, on_stuck=None, on_awaiting_attestation=None, key=None, dry_run=False):
     """The hands-off buy: window, preflight, intent (pinned and rechecked), approve, signer, take, wait for the receipt, complete, wait for the fill (and settlement when until="settled").
     READ minepoa's docs (go.md, skill.md) before relying on this. The SDK never signs and never holds a key: signer({"kind": "take" | "complete" | "job-poll", "request", "intent"}) gets
     the unsigned request and returns {"headers": ...} with your credential (or pass send= to transport it yourself). approve(intent) must return True: put your mandate checks (caps,
     pairs, price bounds, expiry) there. The Idempotency-Key and the stage are saved to store BEFORE each send, so a crash resumes with the same key and never takes twice: a take is sent at
     most twice, always with the same key, and never once the offer shows a take. Run it again with the same store to resume.
     Wake path: pass alerts={"id", "token"} and every wait is alert driven (take, held, receipt, filled, settled) with polling only as the fallback.
-    notify({"kind": "filled" | "settled" | "exception", "line", "offer"}) gives two notifications per trade and one for each exception.
+    notify({"kind": "filled" | "settled" | "exception" | "stuck", "line", "offer"}) gives two notifications per trade, one for each exception, and a stuck warning if a take stays in fill_pending (or broadcast) longer than stuck_after seconds (default 20 min). The warning never retries a write.
     Returns {status: settled | filled | declined | blocked | deferred | not_accepted | waiting | unknown | ended, stage, offer, key, intent, settlement, record, reasons}."""
     if not _hex(offer_id):
         raise ValueError("offer_id must be a 64-hex offer id")
@@ -856,6 +1020,9 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
         raise TypeError("signer is required: a function that returns {'headers': ...} with your credential")
     _need_approve(approve)
     store = store if store is not None else MemoryStateStore()
+    _warn_memory_store("take_flow", store)
+    if key is not None and not is_idempotency_key(key):
+        raise ValueError("key must be a valid Idempotency-Key (1 to 128 of letters, digits, . _ : -)")
     minepoa = minepoa or swap.minepoa
     rkey = f"take:{offer_id}"
     raw = store.get(rkey)
@@ -864,7 +1031,7 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
             raw = json.loads(raw)
         except ValueError:
             raw = None
-    rec = raw if isinstance(raw, dict) and raw.get("v") == 1 else {"v": 1, "offer": offer_id, "key": new_idempotency_key(f"take-{offer_id[:8]}"), "stage": "new", "take_attempts": 0, "complete_attempts": 0, "history": []}
+    rec = raw if isinstance(raw, dict) and raw.get("v") == 1 else {"v": 1, "offer": offer_id, "key": key or new_idempotency_key(f"take-{offer_id[:8]}"), "stage": "new", "take_attempts": 0, "complete_attempts": 0, "history": [], "payment_ref": None}
 
     def save(**patch):
         nonlocal rec
@@ -941,10 +1108,18 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
                 return out("blocked", reasons=[r["msg"] for r in q["reasons"]])
             a = q["offer"]
             quote = q.get("quote") or {}
-            intent = {"offer": offer_id, "pair": a["pair"], "poa": a["poa"], "want": a["want"], "payout_state": a["payout_state"], "expires_ts": (quote.get("summary") or {}).get("deadline_ts"),
+            pay_to = a.get("pay_to") or a.get("payTo")
+            expires_ts = a.get("expires_ts") if a.get("expires_ts") is not None else a.get("expiresTs")
+            if expires_ts is None:
+                expires_ts = (quote.get("summary") or {}).get("deadline_ts")
+            amount = a.get("amount") if a.get("amount") is not None else a.get("want")
+            if not pay_to or amount is None or expires_ts is None:
+                return out("blocked", reasons=["refuse to pay: the intent must pin pay_to, amount and expires_ts (one or more is missing)"])
+            intent = {"offer": offer_id, "pair": a["pair"], "poa": a["poa"], "want": a["want"], "amount": amount, "pay_to": pay_to, "payTo": pay_to,
+                      "payout_state": a["payout_state"], "expires_ts": expires_ts, "expiresTs": expires_ts,
                       "quote_id": quote.get("quote_id"), "fee": E.normalize_fee(quote.get("summary") or quote), "idempotency_key": rec["key"]}
             if recheck:
-                bad = _recheck_on_minepoa(minepoa, offer_id, a)
+                bad = _recheck_on_minepoa(minepoa, offer_id, dict(a, pay_to=pay_to, amount=amount, expires_ts=expires_ts))
                 if bad:
                     return out("blocked", reasons=[bad])
             save(stage="intent", intent=intent)
@@ -952,17 +1127,19 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
             if not ap["ok"]:
                 return out("declined", reasons=[ap["reason"]])
             save(stage="approved")
+        if dry_run:
+            return out("dry_run", reasons=["dry_run: nothing was sent"])
         r = send1("take", "take_attempts")
         if r["status"] != "sent":
             return stuck(r, "take")
-        save(stage="taken")
+        save(stage="taken", payment_ref=rec.get("payment_ref") or _payment_ref_of(swap, minepoa, offer_id))
     if rec["stage"] == "taking":
         try:
             s = swap.status_by_offer_id(offer_id)
         except E.PoascanError:
             s = None
         if offer_stage_of(s) in _TAKEN:
-            save(stage="taken")
+            save(stage="taken", payment_ref=rec.get("payment_ref") or _payment_ref_of(swap, minepoa, offer_id))
         elif rec["take_attempts"] >= 2:
             return out("unknown", reasons=["two takes were sent with the same key and no take is visible: stop and tell the human"])
         else:
@@ -972,7 +1149,7 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
             r = send1("take", "take_attempts")   # same key: a replay returns the original result, never a second take
             if r["status"] != "sent":
                 return stuck(r, "take")
-            save(stage="taken")
+            save(stage="taken", payment_ref=rec.get("payment_ref") or _payment_ref_of(swap, minepoa, offer_id))
     if rec["stage"] == "taken":
         w = wait_for(swap, offer_id, "receipt_ready", timeout=receipt_timeout, also=lambda _r: _receipt_ready(minepoa, offer_id), **wopts)
         if w["ended"]:
@@ -1009,17 +1186,33 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
         if r["status"] != "sent":
             return stuck(r, "complete")
     if fi(rec["stage"]) < fi("filled"):
-        f = wait_for(swap, offer_id, "filled", timeout=fill_timeout, **wopts)
+        def warn(ev):
+            kind = "awaiting_attestation" if ev.get("kind") == "awaiting_attestation" else "stuck"
+            say(kind, ev.get("message"))
+            cb = on_awaiting_attestation if kind == "awaiting_attestation" else on_stuck
+            if cb:
+                try:
+                    cb(ev)
+                except Exception:
+                    pass
+
+        def on_up(e):
+            if e.get("stage") == "fill_pending" and rec["stage"] != "fill_pending":
+                save(stage="fill_pending")
+        f = wait_for(swap, offer_id, "filled", timeout=fill_timeout, stuck_after=stuck_after, on_stuck=warn, on_awaiting_attestation=warn, on_update=on_up, **wopts)
         if f["ended"]:
             save(stage="ended", ended_as=f["ended"])
             say("exception", f"offer ended as {f['ended']}")
             return out("ended", with_settlement=True)
         if not f["reached"]:
-            return out("waiting", reasons=["not filled yet: run again to keep waiting"])
+            if f.get("stage") == "fill_pending":
+                save(stage="fill_pending")
+            reason = "fill pending: the node said filled but no fill id has landed yet; run again with the same store to keep waiting" if f.get("stage") == "fill_pending" else "not filled yet: run again to keep waiting"
+            return out("waiting", reasons=[reason])
         save(stage="filled")
         say("filled", f"Offer {offer_id[:8]} filled. POA is credited after the network confirms the payment.")
     if until == "settled":
-        s = wait_for(swap, offer_id, "settled", timeout=settle_timeout, **wopts)
+        s = wait_for(swap, offer_id, "settled", timeout=settle_timeout, stuck_after=stuck_after, on_stuck=warn, on_awaiting_attestation=warn, **wopts)
         if not s["reached"]:
             return out("filled", reasons=['filled, not settled yet: run again with until="settled" to keep waiting'])
         save(stage="settled")

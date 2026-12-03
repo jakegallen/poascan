@@ -28,7 +28,8 @@ console.log("window", w.state, w.message ?? "", "safe_min_seconds_left", w.safeM
 // 2. The resumable take flow: preflight, intent, approve, signer, take, wait for the receipt, complete, wait for the fill.
 //    Same store on a rerun resumes with the SAME Idempotency-Key and never takes twice.
 const alerts = process.env.ALERTS_ID && process.env.ALERTS_TOKEN ? { id: process.env.ALERTS_ID, token: process.env.ALERTS_TOKEN } : undefined;
-const r = await c.swap.takeFlow({ offerId: offer, signer, approve, alerts, until: "settled", waitReady: false,
+const r = await c.swap.takeFlow({ /* filled only after a fill id; fill_pending otherwise; onStuck after 20 min; awaiting_attestation n/K is not stuck */
+   offerId: offer, signer, approve, alerts, until: "settled", waitReady: false,
   notify: (n) => console.log("notify", n.kind, n.line), onStage: (s) => console.log("stage", s.stage) });
 console.log("flow", r.status, r.reasons?.join("; ") ?? "");
 

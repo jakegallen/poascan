@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SwapClient, SWAP_STAGES, OFFER_STATES, POA_UNIT, OFFER_TTL, poa, stageOf, quoteResult, newIdempotencyKey, isIdempotencyKey, idempotencyKeys,
-  isUnknownWriteOutcome, makerOfferPlan, quoteToTake, preflight, watchAsk, waitForOffer, judgeFill, PoascanError } from "../src/index.js";
+  isUnknownWriteOutcome, makerOfferPlan, quoteToTake, preflight, watchAsk, waitForOffer, judgeFill, PoascanError, fillIdOf, fillConfirmed, attestationsOf } from "../src/index.js";
 import * as browser from "../src/index.browser.js";
 import { fileKeyStore } from "../src/keys-file.js";
 
@@ -14,12 +14,13 @@ const enc = new TextEncoder();
 const sse = (parts) => new Response(new ReadableStream({ start(c) { for (const p of parts) c.enqueue(enc.encode(p)); c.close(); } }), { status: 200, headers: { "Content-Type": "text/event-stream" } });
 const ev = (event, data, id) => `${id ? `id: ${id}\n` : ""}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 const clock = () => { let t = 1_700_000_000_000; const waits = []; return { now: () => t, sleep: async (s) => { waits.push(s); t += s * 1000; }, waits }; };
-const ask = (o = {}) => ({ id: ID, px: 0.48, poa: 25000, want: 0.012, exp: Math.floor(Date.now() / 1000) + 86400, held: false, takes: 0, maker: { addr: "poa1M" }, payout: { state: "verified" }, ...o });
+const EXP = 2_000_000_000;
+const ask = (o = {}) => ({ id: ID, px: 0.48, poa: 25000, want: 0.012, exp: EXP, held: false, takes: 0, maker: { addr: "poa1M" }, payout: { state: "verified", address: "PAY" }, ...o });
 const book = (asks) => ({ pairs: [{ key: "SOL|solana", asks }] });
 const swapWith = (fn, clk = clock()) => new SwapClient({ fetch: async (u, i) => fn(String(u), i), sleep: clk.sleep, updateCheck: false });
 
 test("typed names: stages, offer states, the named POA unit", () => {
-  assert.deepEqual([...SWAP_STAGES], ["offered", "taken", "intent", "payment_held", "receipt", "broadcast", "filled"]);
+  assert.deepEqual([...SWAP_STAGES], ["offered", "taken", "intent", "payment_held", "receipt", "broadcast", "fill_pending", "filled"]);
   assert.ok(OFFER_STATES.includes("expired_locked") && OFFER_STATES.includes("unknown"));
   assert.equal(stageOf({ stage: "payment_held" }), "payment_held"); assert.equal(stageOf("nope"), null);
   assert.deepEqual(poa(25000), { amount: 25000, unit: "POA" }); assert.equal(POA_UNIT.name, "POA");
