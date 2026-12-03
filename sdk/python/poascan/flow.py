@@ -18,7 +18,7 @@ import urllib.parse
 from . import errors as E
 from . import stream as _stream
 from .alerts import alert_events
-from .plan import new_idempotency_key, quote_to_take, preflight, fill_confirmed, fill_id_of, stuck_clock, attestations_of, is_idempotency_key, awaiting_attestation_of, ask_price_per_1m, best_same_side_ask_px, off_market_check
+from .plan import new_idempotency_key, quote_to_take, preflight, fill_confirmed, fill_id_of, stuck_clock, attestations_of, is_idempotency_key, awaiting_attestation_of, ask_price_per_1m, best_same_side_ask_px, off_market_check, maker_addr
 
 OFFER_STAGES = ("open", "taken", "payment_held", "pending_receipt", "receipt_ready", "fill_pending", "filled", "attesting", "settled")
 END_STAGES = ("expired", "cancelled", "refunded", "delisted")
@@ -1005,12 +1005,13 @@ def _payment_ref_of(swap, minepoa, offer_id):
 
 def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=None, alerts=None, until="filled", notify=None, on_stage=None, recheck=True, wait_ready=True,
               ready_timeout=45 * 60.0, receipt_timeout=24 * 3600.0, fill_timeout=3600.0, settle_timeout=3600.0, poll=30.0, now=time.time,
-              stuck_after=20 * 60.0, on_stuck=None, on_awaiting_attestation=None, key=None, dry_run=False):
+              stuck_after=20 * 60.0, on_stuck=None, on_awaiting_attestation=None, key=None, dry_run=False, allow_off_market=False):
     """The hands-off buy: window, preflight, intent (pinned and rechecked), approve, signer, take, wait for the receipt, complete, wait for the fill (and settlement when until="settled").
     READ minepoa's docs (go.md, skill.md) before relying on this. The SDK never signs and never holds a key: signer({"kind": "take" | "complete" | "job-poll", "request", "intent"}) gets
     the unsigned request and returns {"headers": ...} with your credential (or pass send= to transport it yourself). approve(intent) must return True: put your mandate checks (caps,
     pairs, price bounds, expiry) there. The Idempotency-Key and the stage are saved to store BEFORE each send, so a crash resumes with the same key and never takes twice: a take is sent at
     most twice, always with the same key, and never once the offer shows a take. Run it again with the same store to resume.
+    dry_run never writes to the store. A resume re-runs the window check, preflight, the fair-price check and approve before every write, unless a take or payment already went out for that key (then follow that one, never re-send).
     Wake path: pass alerts={"id", "token"} and every wait is alert driven (take, held, receipt, filled, settled) with polling only as the fallback.
     notify({"kind": "filled" | "settled" | "exception" | "stuck", "line", "offer"}) gives two notifications per trade, one for each exception, and a stuck warning if a take stays in fill_pending (or broadcast) longer than stuck_after seconds (default 20 min). The warning never retries a write.
     Returns {status: settled | filled | declined | blocked | deferred | not_accepted | waiting | unknown | ended, stage, offer, key, intent, settlement, record, reasons}."""
@@ -1038,7 +1039,8 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
         rec = dict(rec, **patch, updated=_iso(now()))
         if "stage" in patch:
             rec["history"] = (rec["history"] + [{"stage": patch["stage"], "at": rec["updated"]}])[-40:]
-        store.set(rkey, rec)
+        if not dry_run:
+            store.set(rkey, rec)
         if "stage" in patch and on_stage:
             try:
                 on_stage({"stage": patch["stage"], "offer": offer_id, "at": rec["updated"]})
@@ -1062,6 +1064,14 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
         return dict({"status": status, "stage": rec["stage"], "offer": offer_id, "key": rec["key"], "intent": rec.get("intent"), "settlement": settle, "record": rec, "reasons": []}, **extra)
 
     fi = FLOW_STAGES.index
+
+    def take_sent():
+        try:
+            past = fi(rec["stage"]) >= fi("taking")
+        except ValueError:
+            past = False
+        return (rec.get("take_attempts") or 0) > 0 or bool(rec.get("payment_ref")) or past
+
     if not (isinstance(raw, dict) and raw.get("v") == 1):
         save()
     if rec["stage"] == "settled" or (rec["stage"] == "filled" and until != "settled") or rec["stage"] == "ended":
@@ -1088,51 +1098,55 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
         say("exception", f"{kind} outcome {r['status']}: read the offer, do not resend")
         return out("unknown", reasons=[f"the {kind} outcome is {r['status']}: run again with the same store to read state and resume; the key is saved"])
 
-    if fi(rec["stage"]) < fi("taking"):
-        if fi(rec["stage"]) < fi("approved"):
-            w = window(swap)
-            if not w["ready"]:
-                if not wait_ready:
-                    return out("deferred", window=w, reasons=[w["message"] or f"window is {w['state']}"])
-                say("exception", f"window is {w['state']}: waiting")
-                try:
-                    wait_until_ready(swap, timeout=ready_timeout)
-                except E.WaitTimeout as e:
-                    return out("deferred", window=e.body, reasons=["the window was not ready in time"])
-            pf = preflight(swap, offer_id=offer_id)
-            if not pf["ok"]:
-                return out("blocked", reasons=pf["blockers"], preflight=pf)
-            save(stage="preflighted")
-            q = quote_to_take(swap, offer_id)
-            if not q["ok"]:
-                return out("blocked", reasons=[r["msg"] for r in q["reasons"]])
-            a = q["offer"]
-            quote = q.get("quote") or {}
-            pay_to = a.get("pay_to") or a.get("payTo")
-            expires_ts = a.get("expires_ts") if a.get("expires_ts") is not None else a.get("expiresTs")
-            if expires_ts is None:
-                expires_ts = (quote.get("summary") or {}).get("deadline_ts")
-            amount = a.get("amount") if a.get("amount") is not None else a.get("want")
-            if not pay_to or amount is None or expires_ts is None:
-                return out("blocked", reasons=["refuse to pay: the intent must pin pay_to, amount and expires_ts (one or more is missing)"])
-            intent = {"offer": offer_id, "pair": a["pair"], "poa": a["poa"], "want": a["want"], "amount": amount, "pay_to": pay_to, "payTo": pay_to,
-                      "payout_state": a["payout_state"], "expires_ts": expires_ts, "expiresTs": expires_ts,
-                      "quote_id": quote.get("quote_id"), "fee": E.normalize_fee(quote.get("summary") or quote), "idempotency_key": rec["key"]}
-            if recheck:
-                bad = _recheck_on_minepoa(minepoa, offer_id, dict(a, pay_to=pay_to, amount=amount, expires_ts=expires_ts))
-                if bad:
-                    return out("blocked", reasons=[bad])
-            save(stage="intent", intent=intent)
-            ap = _approved(approve, dict({"kind": "take"}, **intent))
-            if not ap["ok"]:
-                return out("declined", reasons=[ap["reason"]])
-            save(stage="approved")
+    if not take_sent():
+        w = window(swap)
+        if not w["ready"]:
+            if not wait_ready:
+                return out("deferred", window=w, reasons=[w["message"] or f"window is {w['state']}"])
+            say("exception", f"window is {w['state']}: waiting")
+            try:
+                wait_until_ready(swap, timeout=ready_timeout)
+            except E.WaitTimeout as e:
+                return out("deferred", window=e.body, reasons=["the window was not ready in time"])
+        pf = preflight(swap, offer_id=offer_id, allow_off_market=allow_off_market)
+        if not pf["ok"]:
+            return out("blocked", reasons=pf["blockers"], preflight=pf)
+        save(stage="preflighted")
+        q = quote_to_take(swap, offer_id, allow_off_market=allow_off_market)
+        if not q["ok"]:
+            return out("blocked", reasons=[r["msg"] for r in q["reasons"]])
+        a = q["offer"]
+        quote = q.get("quote") or {}
+        pay_to = a.get("pay_to") or a.get("payTo")
+        expires_ts = a.get("expires_ts") if a.get("expires_ts") is not None else a.get("expiresTs")
+        if expires_ts is None:
+            expires_ts = (quote.get("summary") or {}).get("deadline_ts")
+        amount = a.get("amount") if a.get("amount") is not None else a.get("want")
+        if not pay_to or amount is None or expires_ts is None:
+            return out("blocked", reasons=["refuse to pay: the intent must pin pay_to, amount and expires_ts (one or more is missing)"])
+        off_market_warning = next((w["msg"] for w in (q.get("warnings") or []) if w.get("code") == "off_market"), None)
+        intent = {"offer": offer_id, "pair": a["pair"], "poa": a["poa"], "want": a["want"], "amount": amount, "pay_to": pay_to, "payTo": pay_to,
+                  "payout_state": a["payout_state"], "expires_ts": expires_ts, "expiresTs": expires_ts,
+                  "quote_id": quote.get("quote_id"), "fee": E.normalize_fee(quote.get("summary") or quote), "idempotency_key": rec["key"],
+                  "maker": a.get("maker") or maker_addr(a), "warnings": q.get("warnings") or [],
+                  "off_market_warning": off_market_warning, "offMarketWarning": off_market_warning}
+        if recheck:
+            bad = _recheck_on_minepoa(minepoa, offer_id, dict(a, pay_to=pay_to, amount=amount, expires_ts=expires_ts))
+            if bad:
+                return out("blocked", reasons=[bad])
+        save(stage="intent", intent=intent)
+        ap = _approved(approve, dict({"kind": "take"}, **intent))
+        if not ap["ok"]:
+            return out("declined", reasons=[ap["reason"]])
+        save(stage="approved")
         if dry_run:
             return out("dry_run", reasons=["dry_run: nothing was sent"])
         r = send1("take", "take_attempts")
         if r["status"] != "sent":
             return stuck(r, "take")
         save(stage="taken", payment_ref=rec.get("payment_ref") or _payment_ref_of(swap, minepoa, offer_id))
+    elif dry_run:
+        return out("dry_run", reasons=["dry_run: a take already went out for this key; nothing more was sent"])
     if rec["stage"] == "taking":
         try:
             s = swap.status_by_offer_id(offer_id)

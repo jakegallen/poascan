@@ -11,6 +11,17 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.6.2 (`@poascan/sdk` and `poascan`)
+Additive, in both packages. The SDK still never signs, holds keys or sends payment.
+
+#### Fixed
+- `takeFlow` / `take_flow`: a `dryRun` no longer writes to the state store. A leftover `approved` stage (the 0.6.1 dry-run bug) is not treated as a sent take. Any resume re-runs the window check, preflight, the fair-price check and `approve` before every write, unless a take or payment already went out for that key (then follow that one, never re-send).
+
+#### Changed
+- The approve intent includes `maker`, and passes through `quoteToTake`'s `off_market` warning as `warnings` plus `offMarketWarning` / `off_market_warning`.
+- Versions move to 0.6.2. `/api/v1` `sdk.version` is 0.6.2.
+
+
 ### SDK 0.6.1 (`@poascan/sdk` and `poascan`)
 Additive, in both packages. The SDK still never signs, holds keys or sends payment.
 

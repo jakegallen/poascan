@@ -133,6 +133,18 @@ export function stuckClock({ stuckAfterMs = 20 * 60 * 1000, onStuck, onAwaitingA
   };
 }
 
+/** Maker address from a book ask or offer row (string or { addr }). */
+export function makerAddr(row) {
+  if (!row || typeof row !== "object") return null;
+  const m = row.maker ?? row.maker_addr ?? row.makerAddr;
+  if (typeof m === "string" && m) return m;
+  if (m && typeof m === "object") {
+    const a = m.addr ?? m.address ?? m.poa1;
+    if (typeof a === "string" && a) return a;
+  }
+  return null;
+}
+
 /** SOL per 1M POA from an ask (px, or want/poa). */
 export function askPricePer1M(ask) {
   if (!ask || typeof ask !== "object") return null;
@@ -304,7 +316,7 @@ export async function quoteToTake(client, offerId, { signal, allowOffMarket = fa
   const ok = reasons.length === 0;
   const p = hit ? hit.pair.key.replace("|", "-") : null;
   return {
-    ok, blocked: !ok, reasons, warnings, offer: hit ? { id: offerId, pair: p, poa: hit.ask.poa, want: hit.ask.want, amount: hit.ask.want, payTo: hit.ask.payout?.address ?? hit.ask.pay_to ?? hit.ask.to ?? null, pay_to: hit.ask.payout?.address ?? hit.ask.pay_to ?? hit.ask.to ?? null, expiresTs: hit.ask.exp ?? hit.ask.expires_ts ?? null, held: !!hit.ask.held, payoutState: hit.ask.payout?.state ?? "unknown" } : null,
+    ok, blocked: !ok, reasons, warnings, offer: hit ? { id: offerId, pair: p, poa: hit.ask.poa, want: hit.ask.want, amount: hit.ask.want, payTo: hit.ask.payout?.address ?? hit.ask.pay_to ?? hit.ask.to ?? null, pay_to: hit.ask.payout?.address ?? hit.ask.pay_to ?? hit.ask.to ?? null, expiresTs: hit.ask.exp ?? hit.ask.expires_ts ?? null, held: !!hit.ask.held, payoutState: hit.ask.payout?.state ?? "unknown", maker: makerAddr(hit.ask) } : null,
     quote, result,
     steps: ok ? [
       { n: 1, kind: "read", step: "pre-flight", note: "preflight(client, { offerId }) right before you sign" },
