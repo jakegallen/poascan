@@ -1,0 +1,1018 @@
+"""Hands-off helpers for POASwap and minepoa: timing window, waits, settlement view, and the resumable take flow.
+
+READ FIRST: minepoa's own docs (https://minepoa.com/go.md and https://minepoa.com/skill.md) are the source of truth for every write.
+Reread the section for a call before each write, field by field. Do not skim. These helpers only fill gaps. Then see https://poaswap.io/docs/sdk/
+(alerts.md, timing.md, recovery.md).
+
+The SDK never signs and never holds a key. A write helper builds an unsigned request and hands it to YOUR signer callback; the callback returns the
+credential headers to attach, {"headers": {...}} (or pass send= and transport it yourself). Nothing is sent without approve(). Stdlib only."""
+import json
+import os
+import queue
+import re
+import threading
+import time
+import urllib.parse
+
+from . import errors as E
+from . import stream as _stream
+from .alerts import alert_events
+from .plan import new_idempotency_key, quote_to_take, preflight
+
+OFFER_STAGES = ("open", "taken", "payment_held", "pending_receipt", "receipt_ready", "filled", "attesting", "settled")
+END_STAGES = ("expired", "cancelled", "refunded", "delisted")
+FLOW_STAGES = ("new", "preflighted", "intent", "approved", "taking", "taken", "receipt_ready", "completing", "filled", "settled", "ended")
+_TAKEN = {"taken", "payment_held", "pending_receipt", "receipt_ready", "filled", "attesting", "settled"}
+_HEX = re.compile(r"[0-9a-fA-F]{64}")
+
+
+def _hex(s):
+    return bool(_HEX.fullmatch(str(s)))
+
+
+def _iso(t=None):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t if t is not None else time.time()))
+
+
+def _lc(v):
+    return str(v if v is not None else "").lower()
+
+
+def _pos(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
+
+
+def _num(v):
+    if isinstance(v, str) and v.strip() != "":
+        try:
+            v = float(v)
+        except ValueError:
+            return None
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) != float("inf") else None
+
+
+def _first(*v):
+    for x in v:
+        if x is not None:
+            return x
+    return None
+
+
+def _idx(s):
+    return OFFER_STAGES.index(s) if s in OFFER_STAGES else -1
+
+
+def offer_stage_of(status, extra=None):
+    """One stage name from a POASwap /status reply (and optionally a POAScan swaps row or settlement view). Never raises; "unknown" for anything unrecognized.
+    attesting: filled, payment confirmations in progress, POA not credited yet. settled: POA credited."""
+    s = status if isinstance(status, dict) else {}
+    x = extra if isinstance(extra, dict) else {}
+    st = _lc(s.get("state") or x.get("status") or x.get("node_state"))
+    xs = _lc(x.get("status") or x.get("node_state"))
+    refund = s.get("refund") if isinstance(s.get("refund"), dict) else {}
+    if st == "refunded" or xs == "refunded" or (_lc(refund.get("state")) not in ("", "none", "unknown")):
+        return "refunded"
+    if st.startswith("expired") and not s.get("take_pending"):
+        return "expired"
+    if st in ("cancelled", "canceled") or xs == "cancelled":
+        return "cancelled"
+    if st == "delisted":
+        return "delisted"
+    credit = s.get("poa_credit") if isinstance(s.get("poa_credit"), dict) else {}
+    credited = credit.get("final") is True or _lc(credit.get("state")) in ("credited", "done", "final", "released", "paid") or bool(credit.get("txid"))
+    pa = _first(s.get("payment_attestations"), x.get("payment_attestations"))
+    fa = _first(s.get("fill_attestations"), x.get("fill_attestations"))
+    landed = s.get("payment_landed") is True or x.get("payment_landed") is True
+    if st == "filled" or xs == "filled":
+        return "settled" if credited else ("attesting" if (_pos(pa) or _pos(fa) or landed) else "filled")
+    take_seen = s.get("take_pending") is True or s.get("receipt_waiting") is True or st in ("held", "taken") or xs == "held" or s.get("payment_seen") is True or s.get("receipt_seen") is True
+    if take_seen:
+        rs = _lc((s.get("receipt") or {}).get("state") if isinstance(s.get("receipt"), dict) else None)
+        if s.get("receipt_ready") is True or s.get("receipt_seen") is True or rs in ("signed", "ready", "seen"):
+            return "receipt_ready"
+        if s.get("receipt_waiting") is True:
+            return "pending_receipt"
+        if s.get("payment_seen") is True or _lc((s.get("payment") or {}).get("state") if isinstance(s.get("payment"), dict) else None) in ("held", "seen", "landed", "final"):
+            return "payment_held"
+        return "taken"
+    if st in ("open", "live"):
+        return "open"
+    return "unknown"
+
+
+# ---------- timing ----------
+def window(swap, notices=False):
+    """The trade window, read from POASwap /swaps/status (trade_window). Never raises on a read failure: state "unknown" (or "warming" for a 503 warm-up).
+    Returns {state, light, phase, ready_eta_seconds, next_close_in_s, safe_min_seconds_left, message, available, ready, defer, caution, notice, known, read_error}.
+    An epoch close takes about 15 min and an upgrade about 30 min today (shrinking to 2 to 5 min); the API stops accepting writes in those windows.
+    Every number comes from the API, none is a constant. notices=True also reads minepoa's public /api/notices once (optional, additive)."""
+    w = {"state": "unknown", "light": None, "phase": None, "ready_eta_seconds": None, "next_close_in_s": None, "safe_min_seconds_left": None, "message": None,
+         "available": None, "ready": False, "defer": False, "caution": False, "notice": None, "known": False, "read_error": None}
+    try:
+        st = swap.swaps_status() or {}
+        w["available"] = True if st.get("available") is True else False if st.get("available") is False else None
+        tw = st.get("trade_window")
+        if isinstance(tw, dict):
+            w["known"], w["state"], w["light"] = True, _lc(tw.get("state")) or "unknown", tw.get("light")
+            w["phase"] = E.clean_text(tw["phase"], 60) if isinstance(tw.get("phase"), str) else None
+
+            def n(v):
+                return v if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0 else None
+            w["ready_eta_seconds"], w["next_close_in_s"], w["safe_min_seconds_left"] = n(tw.get("ready_eta_seconds")), n(tw.get("next_close_in_s")), n(tw.get("safe_min_seconds_left"))
+            w["message"] = E.clean_text(tw["message"], 300) if isinstance(tw.get("message"), str) else None
+    except Exception as e:
+        p = E.parse_warming(e)
+        w["read_error"] = E.clean_text(str(e), 120)
+        if p["warming"]:
+            w["state"], w["phase"], w["known"] = "warming", p["phase"], True
+            w["ready_eta_seconds"] = p["ready_eta_seconds"] if p["ready_eta_seconds"] is not None else p["retry_after_seconds"]
+    if notices:
+        try:
+            r = swap.minepoa.read("/api/notices")
+            lst = r if isinstance(r, list) else r.get("active") if isinstance(r, dict) and isinstance(r.get("active"), list) else r.get("notices") if isinstance(r, dict) and isinstance(r.get("notices"), list) else []
+            for x in lst:
+                if isinstance(x, dict) and re.search(r"pause|restart|upgrade|maint|outage|critical|reboot", f"{x.get('type') or ''} {x.get('kind') or ''} {x.get('title') or ''} {x.get('msg') or x.get('text') or x.get('message') or ''}", re.I):
+                    w["notice"] = {"text": E.clean_text(x.get("msg") or x.get("text") or x.get("message") or x.get("title") or "", 300), "starts": x.get("starts_at") or x.get("start") or x.get("issued_ts"),
+                                   "ends": x.get("ends_at") or x.get("end") or x.get("expires_ts")}
+                    break
+        except Exception:
+            pass
+    w["ready"] = w["state"] == "ready" and w["available"] is not False and not (w["notice"] and re.search("pause", w["notice"]["text"], re.I))
+    w["defer"] = w["state"] in ("epoch_closing", "closing", "warming") or w["available"] is False
+    w["caution"] = w["state"] == "recovering" or bool(w["notice"] and not w["defer"])
+    return w
+
+
+def wait_until_ready(swap, timeout=45 * 60.0, min_interval=15.0, max_interval=120.0, on_wait=None, now=time.monotonic, throw_on_timeout=True, notices=False):
+    """Wait until the window is ready (a close, an upgrade or a warm-up is over). Polls /swaps/status gently, longer between reads when ready_eta_seconds is large.
+    Returns the ready window. Raises WaitTimeout after timeout seconds (default 45 min) unless throw_on_timeout is False (then {"ready": False, "window": w})."""
+    t0, n = now(), 0
+    while True:
+        w = window(swap, notices)
+        if w["ready"]:
+            return w
+        if on_wait:
+            try:
+                on_wait(w)
+            except Exception:
+                pass
+        if now() - t0 >= timeout:
+            if throw_on_timeout:
+                e = E.WaitTimeout(f"the window was not ready after {round(timeout)} s (state {w['state']})")
+                e.body = w
+                raise e
+            return {"ready": False, "window": w}
+        hint = max(min_interval, min(max_interval, w["ready_eta_seconds"] / 4)) if w["ready_eta_seconds"] is not None else min(max_interval, min_interval * 2 ** min(n, 4))
+        n += 1
+        swap._sleep(max(0.0, min(hint, timeout - (now() - t0))))
+
+
+# ---------- waiting ----------
+def wait_for(swap, offer_id, stage, alerts=None, poll=30.0, timeout=86400.0, stop=None, on_update=None, also=None, throw_on_timeout=False, now=time.monotonic):
+    """Wait until an offer reaches a stage (OFFER_STAGES order; a later stage counts). Alert driven when you pass alerts={"id", "token"}: every alert for this
+    offer wakes one /status read, and polling (every poll seconds, default 30) is only the fallback. An end stage (expired, cancelled, refunded, delisted) returns early with
+    ended set. Errors are classified: retryable (503 warming, timeouts, 429) back off and go on, reauth on the alert stream falls back to polling (alerts_error set),
+    latched raises SlotLatched, anything hard raises. Returns {reached, stage, ended, via, timed_out, elapsed_s, reply, alerts_error}.
+    also: a callable(reply) -> truthy marks reached via "also"."""
+    if not _hex(offer_id):
+        raise ValueError("offer_id must be a 64-hex offer id")
+    if _idx(stage) < 0 and stage not in END_STAGES:
+        raise ValueError("stage must be one of " + ", ".join(OFFER_STAGES + END_STAGES))
+    t0 = now()
+    q, th, halt = queue.Queue(), None, threading.Event()
+    sub = alerts if isinstance(alerts, dict) and alerts.get("id") and alerts.get("token") else None
+    st = {"last": None, "stage": None, "errs": 0, "via": "alerts" if sub else "poll", "aerr": None, "alive": bool(sub)}
+
+    def pump():
+        try:
+            for ev in alert_events(swap, sub["id"], sub["token"], since=sub.get("since") or 0, stop=halt, include_heartbeats=False, max_reconnects=3):
+                q.put(("ev", ev))
+        except Exception as e:  # reauth or a lost stream: fall back to polling
+            q.put(("err", e))
+        q.put(("end", None))
+    if sub:
+        th = threading.Thread(target=pump, daemon=True)
+        th.start()
+
+    def result(**k):
+        r = {"reached": False, "stage": st["stage"], "ended": None, "via": st["via"], "timed_out": False, "elapsed_s": now() - t0, "reply": st["last"],
+             "alerts_error": E.clean_text(str(st["aerr"]), 120) if st["aerr"] else None}
+        r.update(k)
+        return r
+
+    def wake(s):
+        if not st["alive"]:
+            if stop is not None and stop.is_set():
+                raise _stream.Stopped()
+            swap._sleep(s)
+            st["via"] = "poll"
+            return
+        end = time.monotonic() + s
+        while True:
+            try:
+                kind, v = q.get(timeout=max(0.0, end - time.monotonic()))
+            except queue.Empty:
+                st["via"] = "poll"
+                return
+            if kind == "err":
+                st["aerr"], st["alive"], st["via"] = v, False, "poll"
+                return
+            if kind == "end":
+                st["alive"], st["via"] = False, "poll"
+                return
+            if v.get("offer_id") == offer_id or v.get("network") or v.get("type") == "gap":
+                st["via"] = "alerts"
+                return
+    try:
+        while True:
+            try:
+                r = swap.status_by_offer_id(offer_id)
+                st["errs"], st["last"] = 0, r
+                cur = "unknown" if isinstance(r, dict) and r.get("found") is False else offer_stage_of(r)
+                if cur != st["stage"]:
+                    st["stage"] = cur
+                    if on_update:
+                        try:
+                            on_update({"stage": cur, "via": st["via"], "reply": r})
+                        except Exception:
+                            pass
+                if cur == stage or (_idx(cur) >= 0 and _idx(stage) >= 0 and _idx(cur) >= _idx(stage)):
+                    return result(reached=True)
+                if cur in END_STAGES:
+                    return result(ended=cur)
+                if also and also(r):
+                    return result(reached=True, via="also")
+            except E.PoascanError as e:
+                if e.status == 404 or (isinstance(e.body, dict) and e.body.get("found") is False):
+                    pass
+                else:
+                    k = E.classify_error(e)
+                    if k["kind"] == "latched":
+                        raise
+                    if k["kind"] == "reauth":
+                        raise e if isinstance(e, E.Unauthorized) else E.ReauthRequired("credential refused", 401)
+                    if k["kind"] != "retryable":
+                        raise
+                    st["errs"] += 1
+                    swap._sleep(k["retry_after_s"] if k["retry_after_s"] is not None else min(60, 2 ** min(st["errs"], 6)))
+            if now() - t0 >= timeout:
+                if throw_on_timeout:
+                    raise E.WaitTimeout(f"{stage} not reached in {round(timeout)} s")
+                return result(timed_out=True)
+            wake(max(1.0, min(poll, timeout - (now() - t0))))
+    finally:
+        halt.set()
+
+
+# ---------- settlement and refunds ----------
+def refunds_from_record(record, offer_id, epoch=None):
+    """Refund rows for one offer from a close record (basis.escrow_refunds, or the same key at the top). Rows are {offer, maker, amount} with no txid:
+    identify a refund by offer id plus close epoch."""
+    rec = record if isinstance(record, dict) else {}
+    rows = (rec.get("basis") or {}).get("escrow_refunds") if isinstance(rec.get("basis"), dict) else None
+    if rows is None:
+        rows = rec.get("escrow_refunds")
+    if not isinstance(rows, list):
+        return []
+    want = str(offer_id).lower()
+    out = []
+    for r in rows:
+        if isinstance(r, dict) and str(r.get("offer") or r.get("offer_id") or "").lower() == want:
+            out.append({"offer": want, "maker": r.get("maker") if isinstance(r.get("maker"), str) else None, "amount": _num(r.get("amount")), "amount_raw": r.get("amount"),
+                        "epoch": epoch if epoch is not None else _num(_first(rec.get("epoch"), rec.get("n"))), "close_ts": _num(_first(rec.get("close_ts"), rec.get("ts"))),
+                        "refund_txid": None, "source": "close_record", "note": "the close record names no refund txid: the refund is a state change in that close's signed record"})
+    return out
+
+
+def _scan(swap, scan):
+    return scan if scan is not None else swap.scan_client
+
+
+def refunds_by_offer(swap, offer_id, epochs=(), scan=None):
+    """Refunds for one offer. Fast path: POAScan's /api/v1/swaps/{offer} row, which carries escrow_refund when a close names the offer. Deep path (opt-in, large):
+    pass epochs=[n, ...] to scan those close records (each is several MB: keep the list short, never poll it). Returns {offer, refunded, refunds, checked_epochs, note};
+    refunded is True when a refund row was found, None (not False) otherwise: absent from a close means not refunded by that close."""
+    if not _hex(offer_id):
+        raise ValueError("offer_id must be a 64-hex offer id")
+    sc, refunds, checked = _scan(swap, scan), [], []
+    try:
+        row = sc.request("GET", f"/api/v1/swaps/{offer_id}")
+        er = row.get("escrow_refund") if isinstance(row, dict) else None
+        if isinstance(er, dict):
+            refunds.append({"offer": offer_id, "maker": er.get("maker") or row.get("maker"), "amount": _num(er.get("amount")), "amount_raw": er.get("amount"), "epoch": _num(er.get("epoch")),
+                            "close_ts": _num(er.get("close_ts")), "refund_txid": er.get("refund_txid"), "source": "swaps_row", "note": "" if er.get("refund_txid") else "no refund txid: identify by offer id plus close epoch"})
+    except E.PoascanError as e:
+        if E.classify_error(e)["kind"] == "hard" and e.status != 404:
+            raise
+    for n in epochs:
+        checked.append(n)
+        try:
+            rec = sc.request("GET", f"/api/v1/epoch/{n}/record", max_retries=1)
+        except E.NotFound:
+            rec = None
+        for r in refunds_from_record(rec, offer_id, n):
+            if not any(x["epoch"] == r["epoch"] and x["source"] == "close_record" for x in refunds):
+                refunds.append(r)
+    return {"offer": offer_id, "refunded": True if refunds else None, "refunds": refunds, "checked_epochs": checked, "note": "identify a refund by offer id plus close epoch; rows have no txid"}
+
+
+def settlement(swap, offer_id, scan=None, epochs=()):
+    """The settlement view of one offer: payment_landed, payment_attestations, fill_attestations and refunds by offer. Reads POAScan's swaps row and POASwap /status.
+    Operator semantics: payment_landed is display only. It is true once payment_attestations is above zero and it does NOT release escrow (releases_escrow is always False).
+    A missing payment_landed is unknown (None), never False. attestations_needed (the K in n of K) and eta_seconds are filled only when the API sends them, else None."""
+    if not _hex(offer_id):
+        raise ValueError("offer_id must be a 64-hex offer id")
+    sc, errors = _scan(swap, scan), []
+    try:
+        row = sc.request("GET", f"/api/v1/swaps/{offer_id}")
+    except E.PoascanError as e:
+        row = None
+        errors.append("swaps row: " + E.clean_text(str(e), 80))
+    try:
+        st = swap.status_by_offer_id(offer_id)
+    except E.PoascanError as e:
+        st = None
+        errors.append("status: " + E.clean_text(str(e), 80))
+    row = row if isinstance(row, dict) else None
+    st = st if isinstance(st, dict) else None
+
+    def get(k):
+        return _first((row or {}).get(k), (st or {}).get(k))
+    pa, fa = _num(get("payment_attestations")), _num(get("fill_attestations"))
+    raw = get("payment_landed")
+    landed = raw if isinstance(raw, bool) else (True if raw not in ("", 0, "0", None) and isinstance(raw, (str, int, float)) else None)
+    derived = False
+    if landed is not True and pa is not None and pa > 0:
+        landed, derived = True, True
+    k = _num(_first(get("attestations_needed"), get("attestations_required"), get("payment_attestations_needed")))
+    eta = _num(_first(get("settle_eta_seconds"), get("attestation_eta_seconds"), get("eta_seconds")))
+    try:
+        rf = refunds_by_offer(swap, offer_id, epochs, sc)
+    except E.PoascanError as e:
+        errors.append("refunds: " + E.clean_text(str(e), 80))
+        rf = {"refunded": None, "refunds": []}
+    extra = {"payment_landed": landed, "payment_attestations": pa, "fill_attestations": fa}
+    if row:
+        extra.update(status=row.get("status"), node_state=row.get("node_state"))
+    return {"offer": offer_id, "found": bool(row or (st and st.get("found") is not False)), "stage": offer_stage_of(st, extra), "payment_landed": landed, "payment_landed_derived": derived,
+            "payment_landed_at": (row or {}).get("payment_landed_at"), "payment_attestations": pa, "fill_attestations": fa, "attestations_needed": k, "eta_seconds": eta,
+            "refunded": rf["refunded"], "refunds": rf["refunds"], "releases_escrow": False,
+            "note": "payment_landed is display only: true once payment_attestations is above zero. It does not release escrow.", "errors": errors}
+
+
+# ---------- stores, locks, jobs, logging ----------
+class MemoryStateStore:
+    """In-memory state store {get, set, delete}. Pass your own to survive a restart; FileKeyStore also works. Holds ids and stages, never credentials."""
+
+    def __init__(self):
+        self._m = {}
+
+    def get(self, k):
+        return self._m.get(k)
+
+    def set(self, k, v):
+        self._m[k] = v
+
+    def delete(self, k):
+        self._m.pop(k, None)
+
+
+class MemoryLockStore:
+    def __init__(self):
+        self._s = set()
+
+    def create(self, n):
+        if n in self._s:
+            return False
+        self._s.add(n)
+        return True
+
+    def has(self, n):
+        return n in self._s
+
+    def clear(self, n):
+        self._s.discard(n)
+
+
+class FileLockStore:
+    """A once-lock store on disk for OnceLock: the lock is a file created with exclusive mode (0600), so a second run, or a restart, cannot repeat the step.
+    Clear one by hand after a state read shows the step did not happen."""
+
+    def __init__(self, directory):
+        self.dir = str(directory)
+
+    def _f(self, n):
+        return os.path.join(self.dir, re.sub(r"[^A-Za-z0-9._:-]", "_", str(n)) + ".once.lock")
+
+    def create(self, n):
+        os.makedirs(self.dir, mode=0o700, exist_ok=True)
+        try:
+            os.close(os.open(self._f(n), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            return True
+        except FileExistsError:
+            return False
+
+    def has(self, n):
+        return os.path.exists(self._f(n))
+
+    def clear(self, n):
+        try:
+            os.unlink(self._f(n))
+        except OSError:
+            pass
+
+
+class OnceLock:
+    """A once-lock: one step runs one time. acquire(name) is True the first time, False after. run(name, fn) calls fn only when it acquires, else raises FlowStopped.
+    Create the lock before the call, not after: a crash after the call must still block a rerun. A human clears a lock after a state read shows the step did not happen."""
+
+    def __init__(self, store=None):
+        self.store = store or MemoryLockStore()
+
+    def acquire(self, name):
+        return self.store.create(str(name)) is True
+
+    def held(self, name):
+        return bool(self.store.has(str(name)))
+
+    def clear(self, name):
+        self.store.clear(str(name))
+
+    def run(self, name, fn):
+        if not self.store.create(str(name)):
+            raise E.FlowStopped(f"once-lock {E.clean_text(name, 60)} is held: this step already ran or is in doubt; read state, do not resend")
+        return fn()
+
+
+def once_lock(store=None):
+    return OnceLock(store)
+
+
+_SECRET_KEYS = re.compile(r"^(authorization|token|secret|signing_secret|password|private_key|privkey|mnemonic|seed|api_key|apikey|bearer|job_id|poll_url|x-poaswap-token|x-poascan-secret|guid|authtoken)$", re.I)
+
+
+def redact(text, extra=()):
+    """Strip bearer tokens, JWTs, pk_ keys, key-like query values, job ids and poll URLs from text. extra: exact secret strings to remove too."""
+    t = str(text if text is not None else "")
+    for s in extra:
+        if isinstance(s, str) and len(s) >= 6:
+            t = t.replace(s, "[redacted]")
+    t = re.sub(r"Bearer\s+[A-Za-z0-9._~+/=-]{6,}", "Bearer [redacted]", t, flags=re.I)
+    t = re.sub(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}", "[redacted jwt]", t)
+    t = re.sub(r"\bpk_[A-Za-z0-9_]{6,}", "pk_[redacted]", t)
+    t = re.sub(r"([?&](?:token|secret|key|api_key|apikey|password|authorization|bearer|job_id)=)[^&\s\"']+", r"\1[redacted]", t, flags=re.I)
+    t = re.sub(r"(\"(?:authorization|token|secret|signing_secret|password|private_key|mnemonic|seed|api_key|bearer|job_id|poll_url)\"\s*:\s*\")[^\"]*(\")", r"\1[redacted]\2", t, flags=re.I)
+    t = re.sub(r"\b(authorization|x-poaswap-token|x-poascan-secret)\s*[:=]\s*[^\n]*", r"\1: [redacted]", t, flags=re.I)
+    return t
+
+
+def redact_value(v, extra=(), depth=0):
+    """Deep copy of a value with secret-named keys replaced and every string redacted."""
+    if isinstance(v, str):
+        return redact(v, extra)
+    if isinstance(v, (list, tuple)) and depth <= 6:
+        return [redact_value(x, extra, depth + 1) for x in v]
+    if isinstance(v, dict) and depth <= 6:
+        return {k: ("[redacted]" if _SECRET_KEYS.match(str(k)) else redact_value(x, extra, depth + 1)) for k, x in v.items()}
+    return v
+
+
+class RedactingLogger:
+    """A logger that never prints a token: log, info, warn, error all pass through redact. secrets: exact strings (your bearer) to remove as well."""
+
+    def __init__(self, sink=print, secrets=()):
+        self.sink, self.secrets = sink, tuple(secrets)
+
+    def _fmt(self, a):
+        return redact(a if isinstance(a, str) else json.dumps(redact_value(a, self.secrets), default=str), self.secrets)
+
+    def _emit(self, lvl, args):
+        self.sink(*([f"[{lvl}]"] if lvl else []), *[self._fmt(a) for a in args])
+
+    def log(self, *a):
+        self._emit("", a)
+
+    def info(self, *a):
+        self._emit("info", a)
+
+    def warn(self, *a):
+        self._emit("warn", a)
+
+    def error(self, *a):
+        self._emit("error", a)
+
+    def redact(self, t):
+        return redact(t, self.secrets)
+
+
+def redacting_logger(sink=print, secrets=()):
+    return RedactingLogger(sink, secrets)
+
+
+def _hdrs(h):
+    return {k: v for k, v in (h or {}).items() if isinstance(v, str)} if isinstance(h, dict) else {}
+
+
+def _send_write(minepoa, req, signer, kind, context=None, send=None):
+    """Hand a request to the signer, then send it once (never retried by the client). Returns {status: sent | pending | not_accepted | unknown | conflict | declined, data, error, kind, retry_after_s, job}.
+    Raises ReauthRequired, SlotLatched."""
+    qs = urllib.parse.urlencode({k: str(v) for k, v in (req.get("query") or {}).items() if v is not None})
+    unsigned = dict(context or {}, kind=kind, request={"method": req["method"], "host": minepoa.base_url, "path": req["path"], "query": dict(req.get("query") or {}),
+                                                        "url": minepoa.base_url + req["path"] + ("?" + qs if qs else ""), "body": req.get("body"), "headers": _hdrs(req.get("headers"))})
+    signed = signer(unsigned)
+    if signed is False:
+        return {"status": "declined", "data": None, "error": None, "kind": None, "retry_after_s": None, "job": None}
+    headers = dict(_hdrs(req.get("headers")), **_hdrs((signed or {}).get("headers") if isinstance(signed, dict) else None))
+    body = signed["body"] if isinstance(signed, dict) and "body" in signed else req.get("body")
+    try:
+        if send:
+            data = send(dict(unsigned["request"], headers=headers, body=body))
+        else:
+            data = minepoa.request(req["method"], req["path"], req.get("query"), body, headers, max_retries=0)
+        job = None
+        if isinstance(data, dict) and (data.get("job_id") or data.get("poll_url")):
+            job = {"job_id": data.get("job_id"), "poll_url": data.get("poll_url"), "retry_after_s": _num(data.get("retry_after_seconds"))}
+        return {"status": "pending" if job else "sent", "data": data, "error": None, "kind": None, "retry_after_s": job["retry_after_s"] if job else None, "job": job}
+    except E.PoascanError as e:
+        k = E.classify_error(e, write=True)
+        if k["kind"] == "reauth":
+            raise E.ReauthRequired(str(e), e.status, e.code, e.retry_after, e.body) if not isinstance(e, E.ReauthRequired) else e
+        if k["kind"] == "latched":
+            raise e if isinstance(e, E.SlotLatched) else E.SlotLatched(str(e), e.status, e.code, e.retry_after, e.body)
+        status = {"retryable": "not_accepted", "conflict": "conflict", "unknown": "unknown"}.get(k["kind"], "failed")
+        if status == "failed":
+            raise
+        return {"status": status, "data": None, "error": e, "kind": k["kind"], "retry_after_s": k["retry_after_s"], "job": None}
+
+
+def poll_job(minepoa, signer, job_id=None, poll_url=None, store=None, name=None, min_interval=5.0, max_s=300.0, now=time.monotonic):
+    """Follow a 202 job. Polls only a same-origin /api/job path of this client's host with the credential attached after that check, honors retry_after_seconds
+    (at least min_interval, default 5), never resubmits, and reports "unknown" after max_s (default 5 min). signer({"kind": "job-poll", "request"}) returns {"headers"} with your credential.
+    Result: {"status": "done" | "unknown" | "read_state", "data"}. 404 and 410 are not a new answer (read_state: read the offer, do not resend); 408 job_expired is unknown;
+    409 duplicate_in_flight means keep polling. The job id is saved to store (key job:<name>) only if you pass one, and is never logged."""
+    if not callable(signer):
+        raise TypeError("signer is required: it supplies the credential header for the poll")
+    u = urllib.parse.urlsplit(urllib.parse.urljoin(minepoa.base_url + "/", poll_url or f"/api/job/{urllib.parse.quote(job_id or '', safe='')}"))
+    base = urllib.parse.urlsplit(minepoa.base_url)
+    if (u.scheme, u.netloc) != (base.scheme, base.netloc) or not u.path.startswith("/api/job"):
+        raise E.FlowStopped("poll_url is not a same-origin /api/job path: refusing to send the credential there")
+    query = dict(urllib.parse.parse_qsl(u.query))
+    if store is not None and name and job_id:
+        store.set(f"job:{name}", {"job_id": job_id, "saved_at": _iso()})
+    t0, wait = now(), min_interval
+    while True:
+        minepoa._sleep(wait)
+        signed = signer({"kind": "job-poll", "request": {"method": "GET", "host": minepoa.base_url, "path": u.path, "query": query, "headers": {}}})
+        try:
+            d = minepoa.request("GET", u.path, query, None, _hdrs((signed or {}).get("headers") if isinstance(signed, dict) else None), max_retries=0)
+            st = _lc(d.get("status") or d.get("state")) if isinstance(d, dict) else ""
+            if isinstance(d, dict) and (d.get("pending") is True or st in ("pending", "queued", "running", "accepted", "in_flight")):
+                wait = max(min_interval, _num(d.get("retry_after_seconds")) or min_interval)
+            else:
+                return {"status": "done", "data": d}
+        except E.PoascanError as e:
+            k = E.classify_error(e)
+            if e.status in (404, 410):
+                return {"status": "read_state", "data": None, "error": e}
+            if e.status == 408:
+                return {"status": "unknown", "data": None, "error": e}
+            if e.status == 409:
+                wait = max(min_interval, _num((e.body or {}).get("retry_after_seconds")) or min_interval)
+            elif k["kind"] == "retryable":
+                wait = max(min_interval, k["retry_after_s"] or min_interval)
+            elif k["kind"] == "reauth":
+                raise E.ReauthRequired("credential refused", 401)
+            else:
+                raise
+        if now() - t0 >= max_s:
+            return {"status": "unknown", "data": None}
+
+
+def _need_approve(a):
+    if not callable(a):
+        raise TypeError("approve is required: a function that returns True when the owner (or a mandate you enforce) allows this exact write. Nothing is sent without it.")
+
+
+def _approved(approve, payload):
+    r = approve(payload)
+    if r is True or (isinstance(r, dict) and r.get("ok") is True):
+        return {"ok": True}
+    return {"ok": False, "reason": E.clean_text((r or {}).get("reason") if isinstance(r, dict) and r.get("reason") else "not approved", 200)}
+
+
+def _list_of(r):
+    if isinstance(r, list):
+        return r
+    if isinstance(r, dict):
+        for k in ("swaps", "offers"):
+            if isinstance(r.get(k), list):
+                return r[k]
+    return []
+
+
+def reclaim(swap, offer_id, signer, approve, store=None, lock=None, retry_once=False, verify_s=360.0, verify_every=30.0, send=None, minepoa=None, now=time.time):
+    """Reclaim an expired offer's POA (swap-cancel, GET with a Bearer header and a stable Idempotency-Key "reclaim-<first 16 of the offer id>").
+    READ minepoa's docs first (go.md, skill.md). Checks first: the offer is expired, no receipt is waiting or signed (once a receipt is signed nobody can cancel), and the window is ready.
+    Sent at most once; a second try needs retry_once=True and a state read showing it is still locked. After the send it verifies by reads (state cancelled or refunded)
+    for up to verify_s, never by the reply, and never cancels again. approve is required."""
+    if not _hex(offer_id):
+        raise ValueError("offer_id must be a 64-hex offer id")
+    if not callable(signer):
+        raise TypeError("signer is required")
+    _need_approve(approve)
+    store = store if store is not None else MemoryStateStore()
+    lock = lock if lock is not None else OnceLock()
+    minepoa = minepoa or swap.minepoa
+    key, rkey = f"reclaim-{offer_id[:16]}", f"reclaim:{offer_id}"
+    rec = store.get(rkey) or {"attempts": 0}
+    st = swap.status_by_offer_id(offer_id)
+    stage = offer_stage_of(st)
+    if stage in ("cancelled", "refunded"):
+        return {"status": "already_done", "stage": stage, "offer": offer_id}
+    if not _lc((st or {}).get("state")).startswith("expired"):
+        return {"status": "blocked", "offer": offer_id, "reasons": [f"the offer is {_lc((st or {}).get('state')) or 'unknown'}, not expired: a reclaim works only after expiry"]}
+    if (st or {}).get("receipt_waiting") is True or _lc((st or {}).get("locked_reason")) == "receipt_pending" or stage == "receipt_ready":
+        return {"status": "blocked", "offer": offer_id, "reasons": ["a receipt is waiting or signed: nobody can cancel now"]}
+    w = window(swap)
+    if not w["ready"]:
+        return {"status": "deferred", "offer": offer_id, "window": w, "reasons": [w["message"] or f"window is {w['state']}"]}
+    if rec["attempts"] >= 1 and not (retry_once and rec["attempts"] == 1):
+        return {"status": "unknown", "offer": offer_id, "attempts": rec["attempts"], "reasons": ["a reclaim was already sent: read state (minepoa /api/swaps/<offer>, /api/hosted/me), do not cancel again"]}
+    ap = _approved(approve, {"kind": "reclaim", "offer": offer_id, "poa": ((st or {}).get("escrow") or {}).get("poa"), "idempotency_key": key})
+    if not ap["ok"]:
+        return {"status": "declined", "offer": offer_id, "reasons": [ap["reason"]]}
+    lname = f"cancel:{offer_id}:{rec['attempts'] + 1}"
+    if not lock.acquire(lname):
+        raise E.FlowStopped("the cancel once-lock is held: read state, do not resend")
+    store.set(rkey, dict(rec, attempts=rec["attempts"] + 1, key=key, at=_iso(now())))
+    r = _send_write(minepoa, {"method": "GET", "path": "/api/hosted/swap-cancel", "query": {"offer": offer_id}, "headers": {"Idempotency-Key": key}}, signer, "reclaim", {"offer": offer_id}, send)
+    if r["status"] == "not_accepted":
+        lock.clear(lname)
+        store.set(rkey, dict(rec, attempts=rec["attempts"]))
+        return {"status": "not_accepted", "offer": offer_id, "retry_after_s": r["retry_after_s"], "reasons": ["not accepted: wait, then call again once"]}
+    if r["status"] not in ("sent", "pending"):
+        return {"status": r["status"], "offer": offer_id, "reasons": ["outcome unknown: read state, do not resend"]}
+    verified, state, t0 = False, None, time.monotonic()
+    while verify_s > 0:
+        try:
+            d = minepoa.read(f"/api/swaps/{offer_id}")
+            state = _lc((d or {}).get("state") or (d or {}).get("status")) if isinstance(d, dict) else None
+            if state in ("cancelled", "refunded"):
+                verified = True
+                break
+        except E.PoascanError:
+            pass
+        if time.monotonic() - t0 >= verify_s:
+            break
+        swap._sleep(verify_every)
+    return {"status": "verified" if verified else "sent_unverified", "offer": offer_id, "state": state, "key": key}
+
+
+def _trim(n, d):
+    s = f"{float(n):.{d}f}"
+    return s.rstrip("0").rstrip(".") if "." in s else s
+
+
+def create_offer_safe(swap, plan, agent, signer, approve, store=None, lock=None, retry_once=False, min_wait=300.0, send=None, minepoa=None, now=time.time):
+    """Create an offer without ever retrying blind. plan is a maker_offer_plan result (ok must be True); agent is your poa1 address. READ minepoa's offer docs first.
+    One send per intent with a stable Idempotency-Key. After a timeout or 5xx the helper does NOT resend: it reads minepoa /api/swaps for your offer (same maker, size and price,
+    created since the attempt). Found: returned. Not found: at most one retry with the SAME key, only when retry_once is True, the window is ready and min_wait (300 s) has passed.
+    Still not found: status "unknown", stop. approve is required."""
+    if not plan or plan.get("ok") is not True or not plan.get("params"):
+        raise E.FlowStopped("the plan is not ok: fix its reasons first (maker_offer_plan)")
+    if not callable(signer):
+        raise TypeError("signer is required")
+    if not isinstance(agent, str) or not agent.startswith("poa1"):
+        raise ValueError("agent must be your poa1 address")
+    _need_approve(approve)
+    store = store if store is not None else MemoryStateStore()
+    lock = lock if lock is not None else OnceLock()
+    minepoa = minepoa or swap.minepoa
+    p = plan["params"]
+    intent = f"offer:{p['asset']}-{p['chain']}:{p['amount']}:{p['want_amount']}:{p['ttl']}"
+    rkey = f"create:{intent}"
+    rec = store.get(rkey)
+
+    def found():
+        for o in _list_of(minepoa.read("/api/swaps")):
+            mk = o.get("maker")
+            if (mk == agent or (isinstance(mk, dict) and mk.get("addr") == agent)):
+                try:
+                    amt = float(o.get("poa", o.get("poa_locked", o.get("amount"))))
+                    want = o.get("want")
+                    wa = float(want.get("amount") if isinstance(want, dict) else o.get("want_amount", want))
+                    created = float(o.get("created_ts", o.get("created", float("inf"))))
+                except (TypeError, ValueError):
+                    continue
+                if abs(amt - p["amount"]) < 1e-9 and abs(wa - p["want_amount"]) < 1e-9 and created >= _parse_iso(rec["first_at"]) - 60:
+                    return o
+        return None
+    if rec and rec["attempts"] >= 1:
+        try:
+            hit = found()
+        except E.PoascanError:
+            hit = None
+        if hit:
+            oid = hit.get("offer_id") or hit.get("id")
+            store.set(rkey, dict(rec, offer_id=oid, done=True))
+            return {"status": "found", "offer_id": oid, "offer": hit}
+        if rec.get("done"):
+            return {"status": "found", "offer_id": rec.get("offer_id")}
+        if rec["attempts"] >= 2:
+            return {"status": "unknown", "reasons": ["two sends with the same key and no offer found: stop and report UNKNOWN"]}
+        w = window(swap)
+        if not retry_once or not w["ready"] or now() - _parse_iso(rec["first_at"]) < min_wait:
+            return {"status": "pending_unknown", "window": w, "reasons": [f"not found yet: wait (at least {round(min_wait)} s, a ready window), then call again with retry_once=True"]}
+    else:
+        w = window(swap)
+        if not w["ready"]:
+            return {"status": "deferred", "window": w, "reasons": [w["message"] or f"window is {w['state']}"]}
+        rec = {"intent": intent, "key": plan.get("idempotency_key") or new_idempotency_key("offer"), "attempts": 0, "first_at": _iso(now())}
+    ap = _approved(approve, {"kind": "swap-offer", "params": p, "idempotency_key": rec["key"]})
+    if not ap["ok"]:
+        return {"status": "declined", "reasons": [ap["reason"]]}
+    if not lock.acquire(f"create:{rec['key']}:{rec['attempts'] + 1}"):
+        raise E.FlowStopped("the create once-lock is held: read state, do not resend")
+    rec = dict(rec, attempts=rec["attempts"] + 1)
+    store.set(rkey, rec)
+    r = _send_write(minepoa, {"method": "GET", "path": "/api/hosted/swap-offer", "headers": {"Idempotency-Key": rec["key"]},
+                              "query": {"amount": f"{float(p['amount']):.6f}", "chain": p["chain"], "asset": p["asset"], "want_amount": _trim(p["want_amount"], 9), "to": p["to"], "ttl": p["ttl"]}},
+                    signer, "swap-offer", {"params": p}, send)
+    if r["status"] == "not_accepted":
+        lock.clear(f"create:{rec['key']}:{rec['attempts']}")
+        store.set(rkey, dict(rec, attempts=rec["attempts"] - 1))
+        return {"status": "not_accepted", "retry_after_s": r["retry_after_s"]}
+    if r["status"] in ("sent", "pending"):
+        d = r["data"] if isinstance(r["data"], dict) else {}
+        oid = d.get("offer_id") or d.get("offer") or d.get("id")
+        store.set(rkey, dict(rec, offer_id=oid, done=r["status"] == "sent"))
+        return {"status": "created" if r["status"] == "sent" else "pending", "offer_id": oid, "reply": r["data"], "job": r["job"], "key": rec["key"]}
+    return {"status": r["status"], "key": rec["key"], "reasons": ["outcome unknown: do not resend; read minepoa /api/swaps, then call again"]}
+
+
+def _parse_iso(s):
+    import calendar
+    return calendar.timegm(time.strptime(s, "%Y-%m-%dT%H:%M:%SZ"))
+
+
+def release_one(swap, offer_id, expected_ref, offers=None, agent=None, minepoa=None, check_window=True, send=None):
+    """release_one(offer, expected_ref): CHECK ONLY. It reads minepoa's pending intents (GET /api/swap-intents/<offer>) for the offer and for each of your other open offers
+    (offers=, or agent= to list them from /api/swaps) and reports whether exactly one unsigned intent is pending, on this offer, with this ref. It never calls
+    swap-pending-receipts, never signs and never writes: that call signs every pending intent on every offer you own, so SENDING WAITS ON THE OWNER'S APPROVAL and is not implemented.
+    Passing send raises FlowStopped. Returns {ok, offer, expected_ref, checked_offers, pending, reasons, would_send: False, sent: False, note}."""
+    if send:
+        raise E.FlowStopped("release_one is check only: sending waits on the owner's approval and is not implemented")
+    if not _hex(offer_id):
+        raise ValueError("offer_id must be a 64-hex offer id")
+    if not isinstance(expected_ref, str) or not expected_ref:
+        raise ValueError("expected_ref is required")
+    minepoa = minepoa or swap.minepoa
+    reasons, ids = [], [offer_id]
+    for o in offers or []:
+        if _hex(o) and o not in ids:
+            ids.append(o)
+    if agent:
+        try:
+            for o in _list_of(minepoa.read("/api/swaps")):
+                mk, oid = o.get("maker"), o.get("offer_id") or o.get("id")
+                if (mk == agent or (isinstance(mk, dict) and mk.get("addr") == agent)) and _hex(oid) and oid not in ids:
+                    ids.append(oid)
+        except E.PoascanError as e:
+            reasons.append("could not list your offers: " + E.clean_text(str(e), 80))
+    pending = []
+    for oid in ids:
+        try:
+            r = minepoa.read(f"/api/swap-intents/{oid}")
+            for it in _list_of(r.get("intents") if isinstance(r, dict) and "intents" in r else r):
+                if isinstance(it, dict) and it.get("receipt_ready") is not True:
+                    pending.append({"offer": oid, "ref": str(it.get("ref") or it.get("payment_ref") or ""), "taker": it.get("taker"), "receipt_ready": False, "broadcast": it.get("broadcast") is True})
+        except E.PoascanError as e:
+            reasons.append(f"could not read intents for {oid[:8]}: " + E.clean_text(str(e), 80))
+    if len(pending) != 1:
+        reasons.append(f"{len(pending)} unsigned pending intents, expected exactly 1")
+    else:
+        if pending[0]["offer"] != offer_id:
+            reasons.append("the one pending intent is on a different offer")
+        if pending[0]["ref"] != expected_ref:
+            reasons.append("the pending intent's ref does not match expected_ref")
+    if check_window:
+        w = window(swap)
+        if not w["ready"]:
+            reasons.append(f"window is {w['state']}: a receipt during a close or warm-up can fail")
+    return {"ok": not reasons, "offer": offer_id, "expected_ref": expected_ref, "checked_offers": ids, "pending": pending, "reasons": reasons, "would_send": False, "sent": False,
+            "note": "check only: the release (swap-pending-receipts) is unscoped and waits on the owner's approval"}
+
+
+def _receipt_ready(minepoa, offer_id):
+    try:
+        r = minepoa.read(f"/api/swap-intents/{offer_id}")
+        lst = _list_of(r.get("intents") if isinstance(r, dict) and "intents" in r else r)
+        return len(lst) == 1 and isinstance(lst[0], dict) and lst[0].get("receipt_ready") is True
+    except E.PoascanError:
+        return False
+
+
+def _recheck_on_minepoa(minepoa, offer_id, ask):
+    try:
+        lst = _list_of(minepoa.read("/api/swaps"))
+    except E.PoascanError as e:
+        return "could not re-read minepoa /api/swaps to confirm the offer: " + E.clean_text(str(e), 80)
+    o = next((x for x in lst if isinstance(x, dict) and (x.get("offer_id") or x.get("id") or x.get("offer")) == offer_id), None)
+    if not o:
+        return "the offer is not on minepoa /api/swaps any more"
+    want = o.get("want") if isinstance(o.get("want"), dict) else {}
+    wa = _num(_first(want.get("amount"), o.get("want_amount")))
+    if wa is not None and ask.get("want") is not None and abs(wa - float(ask["want"])) > 1e-12:
+        return "the offer's price on minepoa differs from the pinned value"
+    pa = _num(_first(o.get("poa_locked"), o.get("poa"), o.get("amount")))
+    if pa is not None and ask.get("poa") is not None and abs(pa - float(ask["poa"])) > 1e-9:
+        return "the POA size on minepoa differs from the pinned value"
+    return None
+
+
+def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=None, alerts=None, until="filled", notify=None, on_stage=None, recheck=True, wait_ready=True,
+              ready_timeout=45 * 60.0, receipt_timeout=24 * 3600.0, fill_timeout=3600.0, settle_timeout=3600.0, poll=30.0, now=time.time):
+    """The hands-off buy: window, preflight, intent (pinned and rechecked), approve, signer, take, wait for the receipt, complete, wait for the fill (and settlement when until="settled").
+    READ minepoa's docs (go.md, skill.md) before relying on this. The SDK never signs and never holds a key: signer({"kind": "take" | "complete" | "job-poll", "request", "intent"}) gets
+    the unsigned request and returns {"headers": ...} with your credential (or pass send= to transport it yourself). approve(intent) must return True: put your mandate checks (caps,
+    pairs, price bounds, expiry) there. The Idempotency-Key and the stage are saved to store BEFORE each send, so a crash resumes with the same key and never takes twice: a take is sent at
+    most twice, always with the same key, and never once the offer shows a take. Run it again with the same store to resume.
+    Wake path: pass alerts={"id", "token"} and every wait is alert driven (take, held, receipt, filled, settled) with polling only as the fallback.
+    notify({"kind": "filled" | "settled" | "exception", "line", "offer"}) gives two notifications per trade and one for each exception.
+    Returns {status: settled | filled | declined | blocked | deferred | not_accepted | waiting | unknown | ended, stage, offer, key, intent, settlement, record, reasons}."""
+    if not _hex(offer_id):
+        raise ValueError("offer_id must be a 64-hex offer id")
+    if not callable(signer):
+        raise TypeError("signer is required: a function that returns {'headers': ...} with your credential")
+    _need_approve(approve)
+    store = store if store is not None else MemoryStateStore()
+    minepoa = minepoa or swap.minepoa
+    rkey = f"take:{offer_id}"
+    raw = store.get(rkey)
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            raw = None
+    rec = raw if isinstance(raw, dict) and raw.get("v") == 1 else {"v": 1, "offer": offer_id, "key": new_idempotency_key(f"take-{offer_id[:8]}"), "stage": "new", "take_attempts": 0, "complete_attempts": 0, "history": []}
+
+    def save(**patch):
+        nonlocal rec
+        rec = dict(rec, **patch, updated=_iso(now()))
+        if "stage" in patch:
+            rec["history"] = (rec["history"] + [{"stage": patch["stage"], "at": rec["updated"]}])[-40:]
+        store.set(rkey, rec)
+        if "stage" in patch and on_stage:
+            try:
+                on_stage({"stage": patch["stage"], "offer": offer_id, "at": rec["updated"]})
+            except Exception:
+                pass
+
+    def say(kind, line):
+        if notify:
+            try:
+                notify({"kind": kind, "line": line, "offer": offer_id})
+            except Exception:
+                pass
+
+    def out(status, with_settlement=False, **extra):
+        settle = None
+        if status in ("filled", "settled") or with_settlement:
+            try:
+                settle = settlement(swap, offer_id)
+            except Exception:
+                settle = None
+        return dict({"status": status, "stage": rec["stage"], "offer": offer_id, "key": rec["key"], "intent": rec.get("intent"), "settlement": settle, "record": rec, "reasons": []}, **extra)
+
+    fi = FLOW_STAGES.index
+    if not (isinstance(raw, dict) and raw.get("v") == 1):
+        save()
+    if rec["stage"] == "settled" or (rec["stage"] == "filled" and until != "settled") or rec["stage"] == "ended":
+        return out("ended" if rec["stage"] == "ended" else rec["stage"])
+    wopts = {"alerts": alerts, "poll": poll}
+
+    def request():
+        return {"method": "POST", "path": "/api/hosted/swap-take", "body": {"offer": offer_id}, "headers": {"Idempotency-Key": rec["key"]}}
+
+    def send1(kind, field):
+        save(stage="taking" if kind == "take" else "completing", **{field: rec[field] + 1})
+        r = _send_write(minepoa, request(), signer, kind, {"offer": offer_id, "intent": rec.get("intent")}, send)
+        if r["status"] == "pending" and r["job"]:
+            save(job_id=r["job"].get("job_id"))
+            j = poll_job(minepoa, signer, r["job"].get("job_id"), r["job"].get("poll_url"), store, rec["key"], now=time.monotonic)
+            return dict(r, status="sent" if j["status"] == "done" else "unknown", data=j.get("data"))
+        return r
+
+    def stuck(r, kind):
+        if r["status"] == "not_accepted":
+            field = "take_attempts" if kind == "take" else "complete_attempts"
+            save(stage="approved" if kind == "take" else "receipt_ready", **{field: rec[field] - 1})
+            return out("not_accepted", retry_after_s=r["retry_after_s"], reasons=["not accepted: wait, then run again with the same store"])
+        say("exception", f"{kind} outcome {r['status']}: read the offer, do not resend")
+        return out("unknown", reasons=[f"the {kind} outcome is {r['status']}: run again with the same store to read state and resume; the key is saved"])
+
+    if fi(rec["stage"]) < fi("taking"):
+        if fi(rec["stage"]) < fi("approved"):
+            w = window(swap)
+            if not w["ready"]:
+                if not wait_ready:
+                    return out("deferred", window=w, reasons=[w["message"] or f"window is {w['state']}"])
+                say("exception", f"window is {w['state']}: waiting")
+                try:
+                    wait_until_ready(swap, timeout=ready_timeout)
+                except E.WaitTimeout as e:
+                    return out("deferred", window=e.body, reasons=["the window was not ready in time"])
+            pf = preflight(swap, offer_id=offer_id)
+            if not pf["ok"]:
+                return out("blocked", reasons=pf["blockers"], preflight=pf)
+            save(stage="preflighted")
+            q = quote_to_take(swap, offer_id)
+            if not q["ok"]:
+                return out("blocked", reasons=[r["msg"] for r in q["reasons"]])
+            a = q["offer"]
+            quote = q.get("quote") or {}
+            intent = {"offer": offer_id, "pair": a["pair"], "poa": a["poa"], "want": a["want"], "payout_state": a["payout_state"], "expires_ts": (quote.get("summary") or {}).get("deadline_ts"),
+                      "quote_id": quote.get("quote_id"), "fee": E.normalize_fee(quote.get("summary") or quote), "idempotency_key": rec["key"]}
+            if recheck:
+                bad = _recheck_on_minepoa(minepoa, offer_id, a)
+                if bad:
+                    return out("blocked", reasons=[bad])
+            save(stage="intent", intent=intent)
+            ap = _approved(approve, dict({"kind": "take"}, **intent))
+            if not ap["ok"]:
+                return out("declined", reasons=[ap["reason"]])
+            save(stage="approved")
+        r = send1("take", "take_attempts")
+        if r["status"] != "sent":
+            return stuck(r, "take")
+        save(stage="taken")
+    if rec["stage"] == "taking":
+        try:
+            s = swap.status_by_offer_id(offer_id)
+        except E.PoascanError:
+            s = None
+        if offer_stage_of(s) in _TAKEN:
+            save(stage="taken")
+        elif rec["take_attempts"] >= 2:
+            return out("unknown", reasons=["two takes were sent with the same key and no take is visible: stop and tell the human"])
+        else:
+            w = window(swap)
+            if not w["ready"]:
+                return out("deferred", window=w, reasons=["a take is in doubt and the window is not ready: wait, then run again"])
+            r = send1("take", "take_attempts")   # same key: a replay returns the original result, never a second take
+            if r["status"] != "sent":
+                return stuck(r, "take")
+            save(stage="taken")
+    if rec["stage"] == "taken":
+        w = wait_for(swap, offer_id, "receipt_ready", timeout=receipt_timeout, also=lambda _r: _receipt_ready(minepoa, offer_id), **wopts)
+        if w["ended"]:
+            save(stage="ended", ended_as=w["ended"])
+            say("exception", f"offer ended as {w['ended']} before the receipt")
+            return out("ended", with_settlement=True, reasons=[f"the offer ended as {w['ended']}"])
+        if not w["reached"]:
+            return out("waiting", reasons=["the maker's receipt is not ready yet: run again to keep waiting"])
+        save(stage="receipt_ready")
+    if rec["stage"] == "completing":
+        try:
+            s = swap.status_by_offer_id(offer_id)
+        except E.PoascanError:
+            s = None
+        if _idx(offer_stage_of(s)) >= _idx("filled"):
+            save(stage="filled")
+        elif rec["complete_attempts"] >= 2:
+            return out("unknown", reasons=["two completes were sent with the same key and no fill is visible: stop and tell the human"])
+        else:
+            w = window(swap)
+            if not w["ready"]:
+                return out("deferred", window=w, reasons=["a complete is in doubt and the window is not ready: wait, then run again"])
+            r = send1("complete", "complete_attempts")
+            if r["status"] != "sent":
+                return stuck(r, "complete")
+    elif rec["stage"] == "receipt_ready":
+        w = window(swap)
+        if not w["ready"]:
+            try:
+                wait_until_ready(swap, timeout=ready_timeout)
+            except E.WaitTimeout as e:
+                return out("deferred", window=e.body, reasons=["the receipt is ready but the window is not: run again"])
+        r = send1("complete", "complete_attempts")
+        if r["status"] != "sent":
+            return stuck(r, "complete")
+    if fi(rec["stage"]) < fi("filled"):
+        f = wait_for(swap, offer_id, "filled", timeout=fill_timeout, **wopts)
+        if f["ended"]:
+            save(stage="ended", ended_as=f["ended"])
+            say("exception", f"offer ended as {f['ended']}")
+            return out("ended", with_settlement=True)
+        if not f["reached"]:
+            return out("waiting", reasons=["not filled yet: run again to keep waiting"])
+        save(stage="filled")
+        say("filled", f"Offer {offer_id[:8]} filled. POA is credited after the network confirms the payment.")
+    if until == "settled":
+        s = wait_for(swap, offer_id, "settled", timeout=settle_timeout, **wopts)
+        if not s["reached"]:
+            return out("filled", reasons=['filled, not settled yet: run again with until="settled" to keep waiting'])
+        save(stage="settled")
+        say("settled", f"Offer {offer_id[:8]} settled: POA credited.")
+        return out("settled")
+    return out("filled")

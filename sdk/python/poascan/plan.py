@@ -217,7 +217,10 @@ def maker_offer_plan(pair, poa, want_amount=None, price_per_1m=None, ttl_seconds
             {"n": 2, "kind": "wallet", "step": "swap-offer", "note": "use the swap-offer request that compose(side sell) returns; send an Idempotency-Key; after a timeout read state first, then retry once with the SAME key", "params": params},
             {"n": 3, "kind": "read", "step": "confirm", "note": "GET /status/{offer_id} or /track?offer= until it is listed; a timeout does not mean it failed"},
         ],
-        "idempotency_key": idempotency_key, "custody": CUSTODY,
+        "idempotency_key": idempotency_key,
+        "alerts": ({"subscribe_for": "offer", "events": ["offer.taken", "payment.held", "receipt.waiting", "receipt.signed", "offer.filled", "offer.expired", "offer.refunded"],
+                    "wait_for": ["taken", "pending_receipt", "filled", "settled"],
+                    "note": "READ minepoa's docs (go.md, skill.md) before each write; an alert never signs for you."} if ok else None), "custody": CUSTODY,
     }
 
 
@@ -292,6 +295,7 @@ def preflight(client, offer_id=None, pair=None, side="buy", amount=None):
     def add(name, ok, detail):
         checks.append({"name": name, "ok": bool(ok), "detail": detail})
 
+    st = None
     try:
         st = client.swaps_status()
         up = (st or {}).get("available") is True
@@ -327,8 +331,33 @@ def preflight(client, offer_id=None, pair=None, side="buy", amount=None):
             add("compose_ready", ready, "ready" if ready else str((c or {}).get("reason") or "not ready"))
         except Exception as e:
             add("compose_ready", False, f"could not read: {e}")
+    # 0.6.0: the trade window. Every number comes from the API: safe_min_seconds_left is never a constant. A close (about 15 min) or an upgrade (about 30 min today) stops writes.
+    warnings, defer = [], None
+    tw = (st or {}).get("trade_window") if isinstance(st, dict) else None
+    if isinstance(tw, dict):
+        state = str(tw.get("state") or "").lower()
+        if state and state != "ready":
+            add("trade_window", state == "recovering", str(tw.get("message") or f"window is {state}"))
+            if state in ("warming", "epoch_closing", "closing"):
+                defer = {"state": state, "ready_eta_seconds": tw.get("ready_eta_seconds") if isinstance(tw.get("ready_eta_seconds"), (int, float)) else None,
+                         "next_close_in_s": tw.get("next_close_in_s") if isinstance(tw.get("next_close_in_s"), (int, float)) else None, "message": tw.get("message")}
+            else:
+                warnings.append({"code": "recovering", "msg": "the node warmed up in the last 15 min: read your offer before you act"})
+        safe = tw.get("safe_min_seconds_left")
+        if ask and isinstance(safe, (int, float)) and not isinstance(safe, bool) and safe > 0:
+            exp = ask.get("exp") or ask.get("expires_ts")
+            if isinstance(exp, (int, float)):
+                left = exp - time.time()
+                add("safe_time_left", left >= safe, f"{round(left / 60)} min left, {round(safe / 60)} min needed to outlast a close plus a warm-up")
+            nc = tw.get("next_close_in_s")
+            if isinstance(nc, (int, float)) and nc < safe:
+                add("close_not_due", False, f"a close is due in about {round(nc / 60)} min")
+                defer = defer or {"state": "epoch_closing", "ready_eta_seconds": None, "next_close_in_s": nc, "message": "a close is due"}
+    elif isinstance(st, dict):
+        warnings.append({"code": "no_trade_window", "msg": "the status did not report a trade_window: timing is unchecked"})
     failed = [c for c in checks if not c["ok"]]
-    return {"ok": not failed and bool(checks), "blockers": [f"{c['name']}: {c['detail']}" for c in failed], "checks": checks, "funding_need": funding, "nonce_rent": rent}
+    return {"ok": not failed and bool(checks), "blockers": [f"{c['name']}: {c['detail']}" for c in failed], "checks": checks, "funding_need": funding, "nonce_rent": rent,
+            "warnings": warnings, "defer": defer}
 
 
 def watch_ask(client, offer_id, confirm_s=5.0, verify=True, stop=None, now=time.monotonic):

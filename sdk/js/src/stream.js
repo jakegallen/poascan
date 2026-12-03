@@ -1,6 +1,7 @@
 // Read-only event streams (Server-Sent Events) and the fill watcher for POASwap. Browser safe: fetch and WebStreams only.
 // Nothing here writes. It follows the client's 0.2.0 safety defaults: requests stay on the pinned host, redirects are refused,
 // every message is size capped, a long Retry-After fails fast, and server text loses its links before it reaches an error.
+import { alertEvents } from "./alerts.js";
 import { BY_STATUS, PoascanError, RedirectRefused, ResponseTooLarge, RetryAfterTooLong, NotFound, Unauthorized, cleanText } from "./errors.js";
 
 export const DEFAULT_MAX_MESSAGE_BYTES = 1024 * 1024;
@@ -218,7 +219,7 @@ export class FillTimeout extends PoascanError {
 export async function watchFill(client, id, opts = {}) {
   if (!isHex64(id)) throw new TypeError("id must be a 64-hex offer id");
   const { timeoutMs = 600000, useStream = true, minIntervalS = 3, waitS = 20, maxBackoffS = 60, throwOnTimeout = false, signal,
-    now = Date.now, random = rand, expiryGraceMs = 120000, onStage } = opts;
+    now = Date.now, random = rand, expiryGraceMs = 120000, onStage, alerts } = opts;
   const minS = Math.max(1, Number(minIntervalS) || 3);
   const t0 = now(), deadline = t0 + timeoutMs;
   const ctl = new AbortController();
@@ -317,7 +318,12 @@ export async function watchFill(client, id, opts = {}) {
       let lastRead = now();
       try {
         // The stream only wakes the watcher: every stage event, and a heartbeat after 15 s of quiet, triggers one gentle /watch read.
-        for await (const ev of sseStream(client, STREAMS.track, { query: { offer: id }, signal: sctl.signal, includeHeartbeats: true, maxReconnects: 3 })) {
+        // With alerts: { id, token } the wake-ups come from the swap alert stream (each alert for this offer, and network events) instead of /track/stream.
+        const source = alerts?.id && alerts?.token
+          ? (async function* () { for await (const a of alertEvents(client, alerts.id, { token: alerts.token, since: alerts.since, signal: sctl.signal, maxReconnects: 3, includeHeartbeats: true })) {
+              if (a.heartbeat) yield { event: "hb", data: null }; else if (a.offerId === id || a.network) yield { event: "stage", data: null }; } })()
+          : sseStream(client, STREAMS.track, { query: { offer: id }, signal: sctl.signal, includeHeartbeats: true, maxReconnects: 3 });
+        for await (const ev of source) {
           const stage = typeof ev.data === "object" && ev.data ? ev.data : null;
           if (stage && (ev.event === "stage" || ev.event === "end")) {
             last = stage;

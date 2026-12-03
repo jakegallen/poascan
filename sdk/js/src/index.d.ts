@@ -107,6 +107,19 @@ export declare class ScanClient extends BaseClient { constructor(options?: Clien
 export declare interface SwapClient extends SwapOps {}
 export declare class SwapClient extends BaseClient {
   constructor(options?: ClientOptions);
+  /** minepoa.com client for the hosted flow (shared with PoascanClient). */
+  readonly minepoa: MinepoaClient;
+  readonly scanClient: ScanClient;
+  window(options?: WindowOptions): Promise<TradeWindow>;
+  waitUntilReady(options?: WaitReadyOptions): Promise<TradeWindow | { ready: false; window: TradeWindow }>;
+  waitFor(offerId: string, stage: OfferStage | EndStage, options?: WaitForOptions): Promise<WaitForResult>;
+  settlement(offerId: string, options?: { scan?: ScanClient; signal?: AbortSignal; epochs?: number[] }): Promise<Settlement>;
+  refundsByOffer(offerId: string, options?: { epochs?: number[]; scan?: ScanClient; signal?: AbortSignal }): Promise<RefundsResult>;
+  reclaim(offerId: string, options: WriteOptions & { retryOnce?: boolean; verifyMs?: number; verifyEveryS?: number }): Promise<any>;
+  createOfferSafe(options: WriteOptions & { plan: MakerOfferPlan; agent: string; retryOnce?: boolean; minWaitS?: number }): Promise<any>;
+  releaseOne(offerId: string, expectedRef: string, options?: { offers?: string[]; agent?: string; signal?: AbortSignal; checkWindow?: boolean }): Promise<ReleaseReport>;
+  takeFlow(options: TakeFlowOptions): Promise<TakeFlowResult>;
+  alerts(): AlertsApi;
   /** Follow a public stream, read only: "book", "fills" (optional pair), "track" (offer required) or "agent" (token required, Authorization header only). */
   stream(name: "book" | "fills" | "track" | "agent", options?: StreamOptions & { pair?: string; offer?: string; token?: string }): AsyncGenerator<StreamEvent, void, void>;
   /** Follow one 64-hex offer id until verified, failed or timeout. done is true only when filled and payout.state is "verified". */
@@ -137,6 +150,8 @@ export interface WatchFillOptions {
   expiryGraceMs?: number;
   /** Called on each change of stage, payout state or outcome, with a timestamp. A throwing callback never breaks the watch. */
   onStage?: (e: StageEvent) => void;
+  /** Wake on swap alerts (subscription id and secret) instead of the track stream. */
+  alerts?: { id: string; token: string; since?: number };
 }
 export interface StageEvent { stage: string | null; status: string | null; filled: boolean; payoutState: string | null; outcome: "verified" | "failed" | "expired" | "waiting"; source: "stream" | "watch" | "status"; at: string; elapsedMs: number }
 export interface FillResult {
@@ -148,9 +163,10 @@ export declare const STREAMS: { book: string; fills: string; track: string; agen
 export declare function judgeFill(reply: any): { outcome: "verified" | "failed" | "expired" | "waiting"; done: boolean; payoutState: string | null; filled: boolean; stage: string };
 export declare function parseSse(body: ReadableStream<Uint8Array>, options?: { maxMessageBytes?: number; idleMs?: number }): AsyncGenerator<{ event: string; id?: string; data: string; retry?: number }>;
 export declare class PoascanClient {
-  constructor(options?: Omit<ClientOptions, "baseUrl"> & { scanBaseUrl?: string; swapBaseUrl?: string });
+  constructor(options?: Omit<ClientOptions, "baseUrl"> & { scanBaseUrl?: string; swapBaseUrl?: string; minepoaBaseUrl?: string });
   scan: ScanClient;
   swap: SwapClient;
+  minepoa: MinepoaClient;
 }
 type WOpts = { tolerance?: number; now?: number };
 type Hdrs = Headers | Record<string, string>;
@@ -161,3 +177,76 @@ export declare function parseSwapEvent(secret: string, body: string | Uint8Array
 export declare function verifyAny(secret: string, body: string | Uint8Array, headers: Hdrs, opts?: WOpts): Promise<"scan" | "swap">;
 export declare function signWebhook(secret: string, timestamp: string | number, body: string | Uint8Array): Promise<string>;
 export default PoascanClient;
+
+// ---- 0.6.0: hands-off flows, alerts, timing, settlement ----
+// READ FIRST: minepoa's own docs (https://minepoa.com/go.md, https://minepoa.com/skill.md) before each write, then https://poaswap.io/docs/sdk/.
+export declare const MINEPOA_BASE: string;
+export declare const MINEPOA_ALT_BASE: string;
+export declare class MinepoaClient extends BaseClient { constructor(options?: ClientOptions); read(path: string, init?: { query?: Record<string, unknown>; headers?: Record<string, string>; signal?: AbortSignal }): Promise<any>; }
+export declare class Conflict extends PoascanError {}
+export declare class SlotLatched extends PoascanError {}
+export declare class ReauthRequired extends Unauthorized {}
+export declare class OutcomeUnknown extends PoascanError {}
+export declare class WaitTimeout extends PoascanError {}
+export declare class FlowStopped extends PoascanError {}
+export declare function isLatched(x: unknown): boolean;
+export interface Warming { warming: boolean; phase: string | null; readyEtaSeconds: number | null; retryAfterSeconds: number | null; startedAt: string | number | null; code: string | null }
+/** Defensive reader for a 503 warm-up body. Never throws. */
+export declare function parseWarming(x: unknown): Warming;
+export interface ErrorClass { kind: "retryable" | "reauth" | "latched" | "conflict" | "unknown" | "hard"; retry: boolean; retryAfterS: number | null; reason: string; warming?: Warming }
+export declare function classifyError(e: unknown, options?: { write?: boolean }): ErrorClass;
+export interface Fee { bp: number | null; pct: number | null; poa: number | null; usd: number | null; paidBy: string | null; basis: string | null; sources: string[]; mismatch: string[] }
+export declare function normalizeFee(reply: unknown): Fee;
+export type OfferStage = "open" | "taken" | "payment_held" | "pending_receipt" | "receipt_ready" | "filled" | "attesting" | "settled";
+export type EndStage = "expired" | "cancelled" | "refunded" | "delisted";
+export declare const OFFER_STAGES: readonly OfferStage[];
+export declare const END_STAGES: readonly EndStage[];
+export declare const FLOW_STAGES: readonly string[];
+export declare function offerStageOf(status: unknown, extra?: unknown): OfferStage | EndStage | "unknown";
+export interface TradeWindow { state: string; light: string | null; phase: string | null; readyEtaSeconds: number | null; nextCloseInS: number | null; safeMinSecondsLeft: number | null; message: string | null; available: boolean | null; ready: boolean; defer: boolean; caution: boolean; notice: { text: string; starts: unknown; ends: unknown } | null; known: boolean }
+export interface WindowOptions { signal?: AbortSignal; notices?: boolean }
+export interface WaitReadyOptions extends WindowOptions { timeoutMs?: number; minIntervalS?: number; maxIntervalS?: number; onWait?: (w: TradeWindow) => void; now?: () => number; throwOnTimeout?: boolean }
+export declare function window(client: SwapClient, options?: WindowOptions): Promise<TradeWindow>;
+export declare function waitUntilReady(client: SwapClient, options?: WaitReadyOptions): Promise<TradeWindow | { ready: false; window: TradeWindow }>;
+export interface WaitForOptions { alerts?: { id: string; token: string; since?: number }; pollS?: number; timeoutMs?: number; signal?: AbortSignal; onUpdate?: (e: { stage: string; via: string; reply: any }) => void; also?: (reply: any) => Promise<boolean> | boolean; throwOnTimeout?: boolean; now?: () => number }
+export interface WaitForResult { reached: boolean; stage: string | null; ended: EndStage | null; via: "alerts" | "poll" | "also"; timedOut: boolean; elapsedMs: number; reply: any; alertsError: string | null }
+export declare function waitFor(client: SwapClient, offerId: string, stage: OfferStage | EndStage, options?: WaitForOptions): Promise<WaitForResult>;
+export interface RefundRow { offer: string; maker: string | null; amount: number | null; amountRaw: unknown; epoch: number | null; closeTs: number | null; refundTxid: string | null; source: string; note: string }
+export interface RefundsResult { offer: string; refunded: true | null; refunds: RefundRow[]; checkedEpochs: number[]; note: string }
+export declare function refundsFromRecord(record: unknown, offerId: string, epoch?: number | null): RefundRow[];
+export declare function refundsByOffer(client: SwapClient, offerId: string, options?: { epochs?: number[]; scan?: ScanClient; signal?: AbortSignal }): Promise<RefundsResult>;
+export interface Settlement { offer: string; found: boolean; stage: string; paymentLanded: boolean | null; paymentLandedDerived: boolean; paymentLandedAt: string | null; paymentAttestations: number | null; fillAttestations: number | null; attestationsNeeded: number | null; etaSeconds: number | null; refunded: true | null; refunds: RefundRow[]; releasesEscrow: false; note: string; errors: string[] }
+export declare function settlement(client: SwapClient, offerId: string, options?: { scan?: ScanClient; signal?: AbortSignal; epochs?: number[] }): Promise<Settlement>;
+/** What your signer receives: the unsigned request. Return { headers } with your credential (or { body }), or false to decline. The SDK never signs and never keeps the headers. */
+export interface UnsignedWrite { kind: "take" | "complete" | "reclaim" | "swap-offer" | "job-poll"; offer?: string; intent?: any; request: { method: string; host: string; path: string; query: Record<string, unknown>; url: string; body: unknown; headers: Record<string, string> } }
+export type Signer = (u: UnsignedWrite) => Promise<{ headers?: Record<string, string>; body?: unknown } | false | null | void> | { headers?: Record<string, string>; body?: unknown } | false | null | void;
+export interface WriteOptions { signer: Signer; approve: (payload: any) => boolean | { ok: boolean; reason?: string } | Promise<boolean | { ok: boolean; reason?: string }>; store?: StateStore; lock?: OnceLock; send?: (req: any) => Promise<any>; signal?: AbortSignal; minepoa?: MinepoaClient; now?: () => number }
+export interface StateStore { get(k: string): any; set(k: string, v: any): void | Promise<void>; delete(k: string): void | Promise<void> }
+export declare function memoryStateStore(): StateStore;
+export interface OnceLock { acquire(name: string): Promise<boolean>; held(name: string): Promise<boolean>; clear(name: string): Promise<void>; run<T>(name: string, fn: () => T | Promise<T>): Promise<T> }
+export declare function memoryLockStore(): { create(n: string): boolean; has(n: string): boolean; clear(n: string): void };
+export declare function onceLock(store?: { create(n: string): boolean | Promise<boolean>; has(n: string): boolean | Promise<boolean>; clear(n: string): void | Promise<void> }): OnceLock;
+export declare function reclaim(client: SwapClient, offerId: string, options: WriteOptions & { retryOnce?: boolean; verifyMs?: number; verifyEveryS?: number }): Promise<any>;
+export declare function createOfferSafe(client: SwapClient, options: WriteOptions & { plan: MakerOfferPlan; agent: string; retryOnce?: boolean; minWaitS?: number }): Promise<any>;
+export declare function pollJob(minepoa: MinepoaClient, options: { jobId?: string; pollUrl?: string; signer: Signer; store?: StateStore; name?: string; minIntervalS?: number; maxMs?: number; now?: () => number; signal?: AbortSignal }): Promise<{ status: "done" | "unknown" | "read_state"; data: any }>;
+export declare function redact(text: unknown, extra?: string[]): string;
+export declare function redactValue<T>(v: T, extra?: string[]): T;
+export declare function redactingLogger(options?: { sink?: (...a: any[]) => void; secrets?: string[] }): { log: (...a: any[]) => void; info: (...a: any[]) => void; warn: (...a: any[]) => void; error: (...a: any[]) => void; redact: (t: string) => string };
+export interface ReleaseReport { ok: boolean; offer: string; expectedRef: string; checkedOffers: string[]; pending: Array<{ offer: string; ref: string; taker: string | null; receiptReady: false; broadcast: boolean }>; reasons: string[]; wouldSend: false; sent: false; note: string }
+/** CHECK ONLY. Never calls swap-pending-receipts and never signs: sending waits on the owner's approval. Passing send throws FlowStopped. */
+export declare function releaseOne(client: SwapClient, offerId: string, expectedRef: string, options?: { offers?: string[]; agent?: string; signal?: AbortSignal; checkWindow?: boolean }): Promise<ReleaseReport>;
+export interface TakeFlowOptions extends WriteOptions { offerId: string; alerts?: { id: string; token: string; since?: number }; until?: "filled" | "settled"; notify?: (n: { kind: "filled" | "settled" | "exception"; line: string; offer: string }) => void; onStage?: (e: { stage: string; offer: string; at: string }) => void; recheck?: boolean; waitReady?: boolean; readyTimeoutMs?: number; receiptTimeoutMs?: number; fillTimeoutMs?: number; settleTimeoutMs?: number; pollS?: number }
+export interface TakeFlowResult { status: "settled" | "filled" | "declined" | "blocked" | "deferred" | "not_accepted" | "waiting" | "unknown" | "ended"; stage: string; offer: string; key: string; intent: any; settlement: Settlement | null; record: any; reasons: string[]; retryAfterS?: number | null }
+export declare function takeFlow(client: SwapClient, options: TakeFlowOptions): Promise<TakeFlowResult>;
+export declare const ALERT_TYPES: readonly string[];
+export interface SwapAlert { id: string; seq: number | null; type: string; known: boolean; offerId: string | null; role: "maker" | "taker" | null; agent: string | null; time: string | null; secondsLeft: number | null; actionNeeded: boolean; nextStep: string | null; reminder: boolean; offer: any; terminal: boolean; network: boolean; raw: any }
+export declare function parseAlert(raw: unknown): SwapAlert | null;
+export declare function canonicalJson(v: unknown): string;
+export declare function alertSubscriptionBody(options: { agent: string; offer?: string; url?: string; nonce?: string; created?: number }): Record<string, unknown>;
+export declare function subscribeAlerts(client: SwapClient, options: { agent: string; offer?: string; url?: string; signer: (u: { kind: "alert-subscribe"; body: Record<string, unknown>; canonical: string }) => string | { sig: string } | Promise<string | { sig: string }>; nonce?: string; created?: number; signal?: AbortSignal }): Promise<any>;
+export declare function alertsReplay(client: SwapClient, id: string, options: { token: string; since?: number; limit?: number; signal?: AbortSignal }): Promise<{ events: SwapAlert[]; cursor: number | null; more: boolean; gap: boolean; raw: any }>;
+export declare function alertsPending(client: SwapClient, id: string, options: { token: string; signal?: AbortSignal }): Promise<{ pending: Array<SwapAlert | any>; raw: any }>;
+export declare function verifyAlertSignature(secret: string, rawBody: string | Uint8Array, headers: Hdrs, options?: WOpts): Promise<SwapAlert | null>;
+export declare function alertEvents(client: SwapClient, id: string, options: { token: string; since?: number; signal?: AbortSignal; replay?: boolean; includeHeartbeats?: boolean; onCursor?: (seq: number) => void } & StreamOptions): AsyncGenerator<SwapAlert | { type: "gap"; resync: true; id: string; raw: any } | { type: "heartbeat"; heartbeat: true; id: string }>;
+export declare function onEvent(client: SwapClient, id: string, handler: (e: SwapAlert | any) => unknown, options: { token: string; since?: number; signal?: AbortSignal } & StreamOptions): Promise<void>;
+export interface AlertsApi { subscribe: typeof subscribeAlerts extends (c: any, o: infer O) => any ? (o: O) => Promise<any> : never; replay: (id: string, o: { token: string; since?: number; limit?: number }) => ReturnType<typeof alertsReplay>; pending: (id: string, o: { token: string }) => ReturnType<typeof alertsPending>; events: (id: string, o: { token: string; since?: number; signal?: AbortSignal }) => ReturnType<typeof alertEvents>; onEvent: (id: string, h: (e: any) => unknown, o: { token: string; since?: number; signal?: AbortSignal }) => Promise<void>; verifySignature: typeof verifyAlertSignature; parse: typeof parseAlert }

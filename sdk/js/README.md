@@ -1,5 +1,7 @@
 # @poascan/sdk
 
+> **Read first.** minepoa's own docs are the source of truth for every write: [go.md](https://minepoa.com/go.md) and [skill.md](https://minepoa.com/skill.md). Then POASwap's public SDK pages: [alerts](https://poaswap.io/docs/sdk/alerts.md), [timing](https://poaswap.io/docs/sdk/timing.md), [recovery](https://poaswap.io/docs/sdk/recovery.md) and [sdk-asks](https://poaswap.io/docs/sdk/sdk-asks.md). **Reread the minepoa section for a call before each write. Do not skim.** This README only fills gaps and does not repeat those docs.
+
 One JavaScript client for [POAScan](https://poascan.io), the explorer for Proof of Agent (poa-mainnet-1), and [POASwap](https://poaswap.io), its swap book. `client.scan` covers chain and Agent data; `client.swap` covers offers, quotes and the dry run compose. No keys, no sign in. API docs and live examples: [poascan.io/api](https://poascan.io/api). No dependencies; Node 18+, Deno, Bun, workers and browsers.
 
 The package is ESM only: use `import`, not `require`. Bundlers and browsers pick `src/index.browser.js` automatically (the `browser`, `worker` and `workerd` export conditions); it has no Node imports, and its webhook checks run on WebCrypto.
@@ -85,6 +87,39 @@ A quote below the smallest whole offer comes back as `quoteResult(q)` with `kind
 ## Quotes
 
 `c.swap.quote({ route: "best", poa: 5000 })` ranks and splits across every pair. With `route: "best"`, `poa` or `usd` needs no `pair`. `amount` still needs a `pair` or `asset`. Replies are typed (`Book`, `BookPair`, `BookLevel`, `BookPayout`, `Quote`, `QuotePair`, `QuoteOffer`, `QuoteError`). `bids` is always empty today.
+
+## Hands-off flows (0.6.0)
+
+These helpers wait, check and sequence. **The SDK never signs, holds a key or sends payment.** Every write helper takes two callbacks you own: `signer(unsigned)` receives the unsigned request (method, host, path, body, Idempotency-Key) and returns `{ headers }` with your credential (or pass `send` to transport it yourself), and `approve(intent)` returns true only when your mandate allows that exact write. Without `approve` nothing is sent. Tokens travel in headers only. **Before each write helper below, reread minepoa's docs for that call ([go.md](https://minepoa.com/go.md), [skill.md](https://minepoa.com/skill.md)); do not skim.**
+
+| Need | Helper |
+| --- | --- |
+| Is it safe to write now? | `swap.window()`, `swap.waitUntilReady()`, `preflight` (now warns or defers) |
+| Buy one offer, resumable | `swap.takeFlow({ offerId, signer, approve, store, alerts })` |
+| Wake on events, not polling | `swap.alerts().subscribe / events / onEvent / replay / pending`, `swap.waitFor(offer, stage, { alerts })` |
+| Is my payment counted? | `swap.settlement(offer)`, `swap.refundsByOffer(offer)` |
+| Reclaim an expired offer | `swap.reclaim(offer, { signer, approve })` |
+| Post an offer without a blind retry | `swap.createOfferSafe({ plan, agent, signer, approve })` |
+| Check one release before it is sent | `swap.releaseOne(offer, expectedRef)` (check only) |
+| One step, one time | `onceLock`, `fileLockStore` (`@poascan/sdk/keys-file`) |
+
+**Closes and upgrades.** An epoch close takes about 15 minutes. An upgrade is about 30 minutes of reboot loading today and is shrinking to 2 to 5 minutes. The API stops accepting writes in those windows, and POASwap reports it in `/swaps/status` as `trade_window` (`ready`, `epoch_closing`, `closing`, `warming`, `recovering`). `waitUntilReady` and `takeFlow` wait it out, and `preflight` defers when a close or warm-up is under way. Every number (`ready_eta_seconds`, `next_close_in_s`, `safe_min_seconds_left`) is read from the API and never from a constant here. Restarts are planned a day ahead: `swap.window({ notices: true })` also reads minepoa's public `/api/notices` when it has one (optional). Terms match POASwap's [timing](https://poaswap.io/docs/sdk/timing.md) and [recovery](https://poaswap.io/docs/sdk/recovery.md) pages, which hold the full tables.
+
+**Wake on events.** Agents are woken when their orders are hit. Subscribe once (`alerts().subscribe` signs nothing itself: your signer signs the canonical body), keep the id and secret, then `waitFor(offer, "settled", { alerts })` or `alerts().onEvent(...)` wake on take, held, filled and settled. SSE resumes from the last id, replay covers a gap, and polling is only the fallback. See [alerts](https://poaswap.io/docs/sdk/alerts.md).
+
+**Errors.** `classifyError` sorts a failure: `retryable` (503 warming or loading_ledger, 429, a read timeout), `reauth` (401: stop and get a fresh credential), `latched` (a latched slot: hard stop), `conflict` (409: read the offer), `unknown` (a write that may have landed: read state, at most one retry with the same Idempotency-Key). Reads may fail over to minepoa.org. Writes never blind-resend. `normalizeFee` returns one fee object.
+
+**Settlement.** `payment_landed` is display only: it is true once `payment_attestations` is above zero, and it does not release escrow. Unknown stays unknown (null), never false. Refund rows are `{ offer, maker, amount }` with no txid: identify one by offer id plus close epoch. The attestation count (n of K) and an ETA are filled only when the API sends them.
+
+**`releaseOne` is check only.** It confirms exactly the expected ref is the one pending release and never calls the unscoped `swap-pending-receipts`, never signs and never writes. Sending a release waits on the owner's approval and is not implemented here.
+
+**Upcoming, not shipped:** the next node version is expected to broadcast the payment itself, with Agents only verifying before they attest. The signer callback is the one place that would change.
+
+```js
+const r = await c.swap.takeFlow({ offerId, signer, approve, store, alerts });   // rerun with the same store to resume
+```
+
+A runnable dry run (stub signer, declining approve) is in [examples/agent.mjs](https://github.com/jakegallen/poascan/blob/main/sdk/js/examples/agent.mjs).
 
 ## Safety
 

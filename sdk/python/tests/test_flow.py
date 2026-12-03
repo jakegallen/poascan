@@ -1,0 +1,652 @@
+import hashlib
+import hmac
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+import sys
+import urllib.parse
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import poascan
+from poascan import errors as E
+from poascan import flow as F
+from poascan import alerts as A
+from poascan.client import SwapClient, ScanClient, MinepoaClient
+from test_hardening import FakeOpener
+
+ID = "ab" * 32
+SSE = {"Content-Type": "text/event-stream"}
+ME = "poa1" + "q" * 40
+
+
+def js(obj, status=200, headers=None):
+    return (status, obj, headers or {})
+
+
+def sse(text):
+    return (200, text.encode(), SSE)
+
+
+def ev(event, data, ident=None):
+    return (f"id: {ident}\n" if ident is not None else "") + f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+
+class Env:
+    """One fake network for all three hosts. route(env, method, host, path, query, headers, body) returns js(...) or an Exception."""
+
+    def __init__(self, route):
+        self.route, self.log, self.writes = route, [], []
+
+        def fn(n, req):
+            u = urllib.parse.urlsplit(req.full_url)
+            q = dict(urllib.parse.parse_qsl(u.query))
+            h = {k.lower(): v for k, v in req.headers.items()}
+            body = json.loads(req.data) if req.data else None
+            path = u.path[7:] if u.netloc == "poaswap.io" and u.path.startswith("/api/v1/") else u.path
+            rec = (req.get_method(), u.netloc, path, q, h, body)
+            self.log.append(rec)
+            if u.netloc == "minepoa.com" and ("/hosted/" in u.path or req.get_method() == "POST"):
+                self.writes.append(rec)
+            return self.route(self, *rec)
+        self.fn = fn
+        self.slept = []
+        self.swap = SwapClient(sleep=self.slept.append)
+        self.swap._opener = FakeOpener(fn)
+        self.mp = MinepoaClient(sleep=self.slept.append)
+        self.mp._opener = FakeOpener(fn)
+        self.scan = ScanClient(sleep=self.slept.append)
+        self.scan._opener = FakeOpener(fn)
+        self.swap._minepoa, self.swap._scan = self.mp, self.scan
+
+    def calls(self, path):
+        return [r for r in self.log if r[2] == path]
+
+
+READY = {"available": True, "trade_window": {"state": "ready", "light": "green", "safe_min_seconds_left": 1800, "next_close_in_s": 99999}}
+ASK = {"id": ID, "offer_id": ID, "want": 0.1, "poa": 5.0, "payout": {"state": "verified"}, "held": False, "exp": time.time() + 86400}
+
+
+def signer(ctx):
+    return {"headers": {"Authorization": "Bearer test-token-123456"}}
+
+
+def yes(p):
+    return True
+
+
+class Errors(unittest.TestCase):
+    def test_parse_warming_defensive(self):
+        self.assertFalse(E.parse_warming(None)["warming"])
+        self.assertFalse(E.parse_warming("junk{")["warming"])
+        w = E.parse_warming({"error": "loading_ledger", "phase": "replaying", "ready_eta_seconds": "120", "retry_after_seconds": -5})
+        self.assertTrue(w["warming"])
+        self.assertEqual((w["phase"], w["ready_eta_seconds"], w["retry_after_seconds"]), ("replaying", 120, None))
+        self.assertEqual(E.parse_warming({"warming": True, "ready_eta_seconds": 10 ** 12})["ready_eta_seconds"], 86400 * 7)
+        self.assertTrue(E.parse_warming(json.dumps({"node_warming": True}))["warming"])
+
+    def test_classify(self):
+        c = E.classify_error
+        self.assertEqual(c(E.Unavailable("x", 503, None, 30, {"error": "warming"}, True))["kind"], "retryable")
+        self.assertEqual(c(E.Unauthorized("no", 401))["kind"], "reauth")
+        self.assertEqual(c(E.PoascanError("slot latched", 400, None, None, {"error": "slot latched"}))["kind"], "latched")
+        self.assertEqual(c(E.Conflict("dup", 409))["kind"], "conflict")
+        self.assertEqual(c(E.PoascanError("timed out"), write=True)["kind"], "unknown")
+        self.assertEqual(c(E.PoascanError("timed out"))["kind"], "retryable")
+        self.assertEqual(c(E.BadRequest("bad", 400))["kind"], "hard")
+        self.assertEqual(c(E.PoascanError("x", 408))["kind"], "unknown")
+
+    def test_normalize_fee(self):
+        f = E.normalize_fee({"fee": {"bp": 100, "paid_by": "taker"}, "fill": {"fee": {"bp": 100, "poa": 0.05}}})
+        self.assertEqual((f["bp"], f["pct"], f["poa"], f["mismatch"]), (100, 1.0, 0.05, []))
+        self.assertIn("bp", E.normalize_fee({"fee": {"bp": 100}, "fill": {"fee": {"bp": 50}}})["mismatch"])
+        self.assertIsNone(E.normalize_fee(None)["bp"])
+
+
+class Stage(unittest.TestCase):
+    def test_stages(self):
+        s = F.offer_stage_of
+        self.assertEqual(s({"state": "open"}), "open")
+        self.assertEqual(s({"state": "open", "take_pending": True}), "taken")
+        self.assertEqual(s({"state": "held", "receipt_waiting": True}), "pending_receipt")
+        self.assertEqual(s({"state": "held", "receipt_ready": True}), "receipt_ready")
+        self.assertEqual(s({"state": "filled"}), "filled")
+        self.assertEqual(s({"state": "filled", "payment_attestations": 1}), "attesting")
+        self.assertEqual(s({"state": "filled", "poa_credit": {"final": True}}), "settled")
+        self.assertEqual(s({"state": "expired"}), "expired")
+        self.assertEqual(s({"state": "refunded"}), "refunded")
+        self.assertEqual(s(None), "unknown")
+
+
+class Alerts(unittest.TestCase):
+    def test_parse_and_canonical(self):
+        a = A.parse_alert({"id": "e1", "seq": "3", "type": "offer.taken", "offer_id": ID, "role": "maker", "action_needed": True})
+        self.assertEqual((a["seq"], a["known"], a["action_needed"], a["terminal"]), (3, True, True, False))
+        self.assertIsNone(A.parse_alert({"type": "x"}))
+        self.assertTrue(A.parse_alert({"id": 1, "type": "offer.filled"})["terminal"])
+        self.assertEqual(A.canonical_json({"b": 1, "a": {"d": 2, "c": 3}}), '{"a":{"c":3,"d":2},"b":1}')
+
+    def test_subscribe_signer_once(self):
+        seen = []
+
+        def sg(ctx):
+            seen.append(ctx)
+            return "SIG"
+        e = Env(lambda env, m, h, p, q, hd, b: js({"id": "sub1", "token": "tok"}))
+        r = A.subscribe_alerts(e.swap, ME, sg, offer=ID, nonce="abcdef12", created=1700000000)
+        self.assertEqual(r["id"], "sub1")
+        self.assertEqual(len(e.log), 1)
+        self.assertEqual(e.log[0][5]["sig"], "SIG")
+        self.assertEqual(e.log[0][5]["body"]["type"], "poaswap-swap-alerts-v1")
+        self.assertEqual(seen[0]["canonical"], A.canonical_json(seen[0]["body"]))
+        with self.assertRaises(ValueError):
+            A.alert_subscription_body(ME, nonce="short")
+        with self.assertRaises(E.FlowStopped):
+            A.subscribe_alerts(e.swap, ME, lambda c: None)
+
+    def test_subscribe_not_retried_on_503(self):
+        e = Env(lambda env, m, h, p, q, hd, b: js({"error": "warming"}, 503, {"Retry-After": "1"}))
+        with self.assertRaises(E.PoascanError):
+            A.subscribe_alerts(e.swap, ME, lambda c: "SIG")
+        self.assertEqual(len(e.log), 1)
+
+    def test_verify_signature(self):
+        body = json.dumps({"id": "e1", "type": "offer.filled", "offer_id": ID}).encode()
+        t = int(time.time())
+        mac = hmac.new(b"sec", str(t).encode() + b"." + body, hashlib.sha256).hexdigest()
+        a = A.verify_alert_signature("sec", body, {"POASwap-Signature": f"t={t},sha256={mac}"})
+        self.assertEqual(a["type"], "offer.filled")
+        with self.assertRaises(Exception):
+            A.verify_alert_signature("sec", body, {"POASwap-Signature": f"t={t - 1000},sha256={mac}"})
+        with self.assertRaises(Exception):
+            A.verify_alert_signature("wrong", body, {"POASwap-Signature": f"t={t},sha256={mac}"})
+
+    def test_sse_resume_dedupe_and_header(self):
+        def route(env, m, h, p, q, hd, b):
+            if p.endswith("/events"):
+                return js({"events": [], "cursor": 0, "more": False})
+            n = len(env.calls(p))
+            if n == 1:
+                return sse(ev("alert", {"id": "e1", "seq": 1, "type": "offer.taken", "offer_id": ID}, 1) + ev("alert", {"id": "e2", "seq": 2, "type": "payment.held", "offer_id": ID}, 2))
+            return sse(ev("alert", {"id": "e2", "seq": 2, "type": "payment.held", "offer_id": ID}, 2) + ev("alert", {"id": "e3", "seq": 3, "type": "offer.filled", "offer_id": ID}, 3) + ev("end", {}))
+        e = Env(route)
+        got = [x["id"] for x in A.alert_events(e.swap, "sub1", "tok", base_backoff=0.0)]
+        self.assertEqual(got, ["e1", "e2", "e3"])
+        streams = e.calls("/swap-alerts/sub1/stream")
+        self.assertGreaterEqual(len(streams), 2)
+        self.assertEqual(streams[1][4].get("last-event-id"), "2")
+        self.assertEqual(streams[0][4]["authorization"], "Bearer tok")
+        self.assertNotIn("tok", streams[0][3].values())
+
+    def test_replay_gap(self):
+        def route(env, m, h, p, q, hd, b):
+            if p.endswith("/events"):
+                return js({"events": [{"id": "e9", "seq": 9, "type": "offer.listed"}], "cursor": 9, "more": False, "gap": True})
+            return sse(ev("end", {}))
+        e = Env(route)
+        got = list(A.alert_events(e.swap, "sub1", "tok"))
+        self.assertTrue(got[0]["resync"])
+        self.assertEqual(got[1]["id"], "e9")
+
+
+class Timing(unittest.TestCase):
+    def test_window_states_and_503(self):
+        e = Env(lambda env, m, h, p, q, hd, b: js(READY))
+        w = F.window(e.swap)
+        self.assertTrue(w["ready"])
+        self.assertEqual(w["safe_min_seconds_left"], 1800)
+        e = Env(lambda env, m, h, p, q, hd, b: js({"error": "loading_ledger", "phase": "replaying", "ready_eta_seconds": 600}, 503, {"Retry-After": "2"}))
+        w = F.window(e.swap)
+        self.assertEqual((w["state"], w["ready_eta_seconds"], w["defer"], w["ready"]), ("warming", 600, True, False))
+
+    def test_wait_until_ready_and_timeout(self):
+        def route(env, m, h, p, q, hd, b):
+            n = len(env.calls("/swaps/status"))
+            return js({"available": True, "trade_window": {"state": "epoch_closing" if n < 3 else "ready", "ready_eta_seconds": 60}})
+        e = Env(route)
+        w = F.wait_until_ready(e.swap, min_interval=1)
+        self.assertTrue(w["ready"])
+        self.assertGreaterEqual(len(e.slept), 2)
+        e2 = Env(lambda env, m, h, p, q, hd, b: js({"available": True, "trade_window": {"state": "warming"}}))
+        clk = [0.0]
+        e2.swap._sleep = lambda s: clk.__setitem__(0, clk[0] + s)
+        with self.assertRaises(E.WaitTimeout):
+            F.wait_until_ready(e2.swap, timeout=100, min_interval=10, now=lambda: clk[0])
+
+    def test_notices_optional(self):
+        def route(env, m, h, p, q, hd, b):
+            if p == "/api/notices":
+                return js({"active": [{"id": 1, "severity": "warn", "msg": "Planned upgrade restart tomorrow", "issued_ts": 1, "expires_ts": 2}]})
+            return js(READY)
+        e = Env(route)
+        w = F.window(e.swap, notices=True)
+        self.assertIn("upgrade", w["notice"]["text"])
+        self.assertTrue(w["caution"])
+        self.assertFalse(F.window(e.swap)["notice"])
+
+    def test_preflight_defers_when_closing(self):
+        def route(env, m, h, p, q, hd, b):
+            if p == "/swaps/status":
+                return js({"available": True, "trade_window": {"state": "epoch_closing", "ready_eta_seconds": 900, "safe_min_seconds_left": 1800}})
+            if p == "/book":
+                return js({"pairs": [{"key": "SOL|solana", "asks": [ASK]}]})
+            return js({"ready": True, "summary": {}})
+        e = Env(route)
+        pf = poascan.preflight(e.swap, offer_id=ID)
+        self.assertFalse(pf["ok"])
+        self.assertEqual(pf["defer"]["state"], "epoch_closing")
+
+
+class Settle(unittest.TestCase):
+    def test_settlement_and_refunds(self):
+        def route(env, m, h, p, q, hd, b):
+            if p == f"/api/v1/swaps/{ID}":
+                return js({"offer_id": ID, "status": "filled", "payment_attestations": 2, "fill_attestations": 1, "escrow_refund": {"amount": 5, "epoch": 12, "close_ts": 99, "offer": ID, "maker": ME}})
+            if p == f"/status/{ID}":
+                return js({"state": "filled"})
+            return js({}, 404)
+        e = Env(route)
+        s = F.settlement(e.swap, ID)
+        self.assertTrue(s["payment_landed"])
+        self.assertTrue(s["payment_landed_derived"])
+        self.assertFalse(s["releases_escrow"])
+        self.assertEqual(s["refunds"][0]["epoch"], 12)
+        self.assertIsNone(s["refunds"][0]["refund_txid"])
+        self.assertIsNone(s["attestations_needed"])
+        self.assertEqual(s["stage"], "attesting")
+
+    def test_payment_landed_unknown_not_false(self):
+        e = Env(lambda env, m, h, p, q, hd, b: js({"offer_id": ID, "state": "open"}) if "/status/" in p else js({"offer_id": ID, "status": "open"}))
+        self.assertIsNone(F.settlement(e.swap, ID)["payment_landed"])
+
+    def test_refund_from_close_record(self):
+        def route(env, m, h, p, q, hd, b):
+            if p == f"/api/v1/swaps/{ID}":
+                return js({"offer_id": ID})
+            if p == "/api/v1/epoch/7/record":
+                return js({"basis": {"escrow_refunds": [{"offer": ID, "maker": ME, "amount": 3}, {"offer": "cd" * 32, "maker": ME, "amount": 9}]}})
+            return js({}, 404)
+        e = Env(route)
+        r = F.refunds_by_offer(e.swap, ID, epochs=[7])
+        self.assertEqual([x["amount"] for x in r["refunds"]], [3])
+        self.assertTrue(r["refunded"])
+        self.assertEqual(r["refunds"][0]["epoch"], 7)
+
+
+class Helpers(unittest.TestCase):
+    def test_once_lock(self):
+        l = F.once_lock()
+        self.assertEqual(l.run("a", lambda: 1), 1)
+        with self.assertRaises(E.FlowStopped):
+            l.run("a", lambda: 2)
+        with tempfile.TemporaryDirectory() as d:
+            fl = F.OnceLock(F.FileLockStore(d))
+            self.assertTrue(fl.acquire("x"))
+            self.assertFalse(F.OnceLock(F.FileLockStore(d)).acquire("x"))
+            self.assertEqual(oct(os.stat(os.path.join(d, os.listdir(d)[0])).st_mode & 0o777), "0o600")
+
+    def test_redacting_logger(self):
+        out = []
+        lg = F.redacting_logger(lambda *a: out.append(" ".join(a)), secrets=["supersecretvalue"])
+        lg.log("Authorization: Bearer abc123456789 supersecretvalue", {"token": "t", "n": 1, "u": "https://x/y?token=abc&a=1"})
+        txt = out[0]
+        for bad in ("abc123456789", "supersecretvalue", "token=abc"):
+            self.assertNotIn(bad, txt)
+
+    def test_poll_job_origin_and_unknown(self):
+        def route(env, m, h, p, q, hd, b):
+            return js({"status": "pending", "retry_after_seconds": 1})
+        e = Env(route)
+        with self.assertRaises(E.FlowStopped):
+            F.poll_job(e.mp, signer, "j1", "https://evil.example/api/job/j1")
+        self.assertEqual(len(e.log), 0)
+        clk = [0.0]
+        e.mp._sleep = lambda s: clk.__setitem__(0, clk[0] + s)
+        r = F.poll_job(e.mp, signer, "j1", "/api/job/j1", now=lambda: clk[0], max_s=30)
+        self.assertEqual(r["status"], "unknown")
+        self.assertTrue(all(c[4].get("authorization") for c in e.log))
+        self.assertTrue(e.slept == [] and clk[0] >= 5)
+
+    def test_poll_job_expired_and_gone(self):
+        e = Env(lambda env, m, h, p, q, hd, b: js({"error": "job_expired"}, 408))
+        self.assertEqual(F.poll_job(e.mp, signer, "j1")["status"], "unknown")
+        e = Env(lambda env, m, h, p, q, hd, b: js({"error": "gone"}, 410))
+        self.assertEqual(F.poll_job(e.mp, signer, "j1")["status"], "read_state")
+
+
+class Writes(unittest.TestCase):
+    def test_minepoa_never_retries_write(self):
+        e = Env(lambda env, m, h, p, q, hd, b: js({"error": "warming"}, 503, {"Retry-After": "1"}))
+        with self.assertRaises(E.PoascanError):
+            e.mp.request("GET", "/api/hosted/swap-cancel", {"offer": ID}, None, {"Authorization": "Bearer x"}, max_retries=0)
+        self.assertEqual(len(e.log), 1)
+
+    def test_read_fails_over(self):
+        def route(env, m, h, p, q, hd, b):
+            return js({"error": "warming"}, 503) if h == "minepoa.com" else js({"ok": True})
+        e = Env(route)
+        e.mp._opener = FakeOpener(e.fn)
+        # the alternate client must share the fake opener too
+        orig = MinepoaClient.read
+
+        def read(self, path, query=None, headers=None):
+            try:
+                return self.request("GET", path, query, None, headers)
+            except E.PoascanError:
+                if self._alt is None:
+                    self._alt = MinepoaClient(self._alt_base, sleep=lambda s: None)
+                    self._alt._opener = FakeOpener(e.fn)
+                return self._alt.request("GET", path, query, None, headers)
+        MinepoaClient.read = read
+        try:
+            self.assertEqual(e.mp.read("/api/swaps"), {"ok": True})
+        finally:
+            MinepoaClient.read = orig
+        self.assertEqual(e.log[-1][1], "minepoa.org")
+
+    def test_release_one_never_writes(self):
+        def route(env, m, h, p, q, hd, b):
+            if p == f"/api/swap-intents/{ID}":
+                return js([{"ref": "REF1", "taker": "t", "receipt_ready": False, "broadcast": False}])
+            if p == "/swaps/status":
+                return js(READY)
+            return js({}, 404)
+        e = Env(route)
+        r = F.release_one(e.swap, ID, "REF1")
+        self.assertTrue(r["ok"])
+        self.assertFalse(r["sent"])
+        self.assertFalse(F.release_one(e.swap, ID, "OTHER")["ok"])
+        with self.assertRaises(E.FlowStopped):
+            F.release_one(e.swap, ID, "REF1", send=lambda r: None)
+        self.assertEqual(e.writes, [])
+        self.assertFalse([r for r in e.log if "pending-receipts" in r[2]])
+
+    def test_release_one_two_pending_fails(self):
+        e = Env(lambda env, m, h, p, q, hd, b: js([{"ref": "A"}, {"ref": "B"}]) if "intents" in p else js(READY))
+        self.assertFalse(F.release_one(e.swap, ID, "A")["ok"])
+
+    def test_reclaim_once_and_verify(self):
+        state = {"s": "expired"}
+
+        def route(env, m, h, p, q, hd, b):
+            if p == f"/status/{ID}":
+                return js({"state": state["s"]})
+            if p == "/swaps/status":
+                return js(READY)
+            if p == "/api/hosted/swap-cancel":
+                state["s"] = "cancelled"
+                return js({"ok": True})
+            if p == f"/api/swaps/{ID}":
+                return js({"state": "cancelled"})
+            return js({}, 404)
+        e = Env(route)
+        st = F.MemoryStateStore()
+        r = F.reclaim(e.swap, ID, signer, yes, store=st, verify_every=0)
+        self.assertEqual(r["status"], "verified")
+        w = e.calls("/api/hosted/swap-cancel")
+        self.assertEqual(len(w), 1)
+        self.assertEqual(w[0][4]["idempotency-key"], f"reclaim-{ID[:16]}")
+        self.assertEqual(w[0][4]["authorization"], "Bearer test-token-123456")
+        self.assertEqual(F.reclaim(e.swap, ID, signer, yes, store=st)["status"], "already_done")
+
+    def test_reclaim_blocked_with_receipt_and_declined(self):
+        e = Env(lambda env, m, h, p, q, hd, b: js({"state": "expired", "receipt_waiting": True}) if "/status/" in p else js(READY))
+        self.assertEqual(F.reclaim(e.swap, ID, signer, yes)["status"], "blocked")
+        e = Env(lambda env, m, h, p, q, hd, b: js({"state": "expired"}) if "/status/" in p else js(READY))
+        self.assertEqual(F.reclaim(e.swap, ID, signer, lambda p: False)["status"], "declined")
+        self.assertEqual(e.writes, [])
+        with self.assertRaises(TypeError):
+            F.reclaim(e.swap, ID, signer, None)
+
+    def test_create_offer_safe_no_blind_retry(self):
+        plan = poascan.maker_offer_plan("SOL-solana", 5, want_amount=0.1, ttl_seconds=3600, verified_address="So" + "1" * 40)
+        self.assertTrue(plan["ok"], plan.get("reasons"))
+
+        def route(env, m, h, p, q, hd, b):
+            if p == "/api/hosted/swap-offer":
+                return js({"error": "gateway"}, 524)
+            if p == "/api/swaps":
+                return js([])
+            return js(READY)
+        e = Env(route)
+        st = F.MemoryStateStore()
+        r = F.create_offer_safe(e.swap, plan, ME, signer, yes, store=st)
+        self.assertEqual(r["status"], "unknown")
+        r2 = F.create_offer_safe(e.swap, plan, ME, signer, yes, store=st)
+        self.assertEqual(r2["status"], "pending_unknown")
+        self.assertEqual(len(e.calls("/api/hosted/swap-offer")), 1)
+
+    def test_create_offer_safe_found(self):
+        plan = poascan.maker_offer_plan("SOL-solana", 5, want_amount=0.1, ttl_seconds=3600, verified_address="So" + "1" * 40)
+        made = {"n": 0}
+
+        def route(env, m, h, p, q, hd, b):
+            if p == "/api/hosted/swap-offer":
+                made["n"] += 1
+                return js({"error": "gateway"}, 524)
+            if p == "/api/swaps":
+                return js([{"offer_id": ID, "maker": ME, "poa": 5, "want_amount": 0.1, "created_ts": time.time() + 5}])
+            return js(READY)
+        e = Env(route)
+        st = F.MemoryStateStore()
+        F.create_offer_safe(e.swap, plan, ME, signer, yes, store=st)
+        r = F.create_offer_safe(e.swap, plan, ME, signer, yes, store=st)
+        self.assertEqual((r["status"], r["offer_id"]), ("found", ID))
+        self.assertEqual(made["n"], 1)
+
+
+def take_route(state, fail_take=None, key_log=None):
+    def route(env, m, h, p, q, hd, b):
+        if p == "/swaps/status":
+            return js(READY)
+        if p == "/book":
+            return js({"pairs": [{"key": "SOL|solana", "asks": [ASK]}]})
+        if p == "/quote":
+            return js({"quote_id": "q1", "route": {"type": "single", "count": 1}, "guard": {"flags": []}, "summary": {"fee": {"bp": 100, "pct": 1, "poa": 0.05, "paid_by": "taker"}}})
+        if p == "/compose":
+            return js({"ready": True, "summary": {"funding": {}, "sol_needed": {"nonce_rent": 0.001}}, "quote_id": "q1"})
+        if p == "/api/swaps":
+            return js([{"offer_id": ID, "want_amount": 0.1, "poa": 5.0}])
+        if p == "/api/hosted/swap-take":
+            if key_log is not None:
+                key_log.append(hd.get("idempotency-key"))
+            if fail_take:
+                r = fail_take(env)
+                if r:
+                    return r
+            state["takes"] = state.get("takes", 0) + 1
+            if state["takes"] == 1:
+                state["s"] = "held"
+                return js({"ok": True, "receipt_ready": False})
+            state["s"] = "filled"
+            return js({"ok": True})
+        if p == f"/api/swap-intents/{ID}":
+            return js([{"ref": "R", "taker": "t", "receipt_ready": state.get("s") == "held" and state.get("signed", True), "broadcast": True}])
+        if p == f"/status/{ID}":
+            s = state.get("s", "open")
+            return js({"state": "filled"} if s == "filled" else {"state": "open", "take_pending": True, "receipt_ready": True} if s == "held" else {"state": "open"})
+        return js({}, 404)
+    return route
+
+
+class TakeFlow(unittest.TestCase):
+    def run_flow(self, e, **kw):
+        kw.setdefault("poll", 1)
+        kw.setdefault("recheck", True)
+        return F.take_flow(e.swap, ID, kw.pop("signer", signer), kw.pop("approve", yes), **kw)
+
+    def test_happy_path(self):
+        state, keys, intents = {}, [], []
+        e = Env(take_route(state, key_log=keys))
+        r = self.run_flow(e, approve=lambda p: intents.append(p) or True)
+        self.assertEqual(r["status"], "filled")
+        self.assertEqual(len(set(keys)), 1)
+        self.assertEqual(len(keys), 2)
+        self.assertEqual(intents[0]["kind"], "take")
+        self.assertIn("fee", intents[0])
+        for w in e.writes:
+            self.assertEqual(w[4]["authorization"], "Bearer test-token-123456")
+            self.assertNotIn("test-token", json.dumps(w[3]))
+
+    def test_crash_resume_same_key_never_twice(self):
+        state, keys = {}, []
+        e = Env(take_route(state, key_log=keys))
+        st = F.MemoryStateStore()
+        calls = {"n": 0}
+
+        def crashing(ctx):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("process died")
+            return signer(ctx)
+        with self.assertRaises(RuntimeError):
+            self.run_flow(e, store=st, signer=crashing)
+        saved = st.get(f"take:{ID}")
+        self.assertEqual(saved["stage"], "taking")
+        key = saved["key"]
+        self.assertEqual(e.writes, [])   # the crash was before the send
+        r = self.run_flow(e, store=st)
+        self.assertEqual(r["status"], "filled")
+        self.assertEqual(set(keys), {key})
+        self.assertLessEqual(state["takes"], 2)
+
+    def test_resume_after_take_visible_does_not_retake(self):
+        state, keys = {"s": "held", "takes": 1}, []
+        e = Env(take_route(state, key_log=keys))
+        st = F.MemoryStateStore()
+        st.set(f"take:{ID}", {"v": 1, "offer": ID, "key": "take-abcd-1", "stage": "taking", "take_attempts": 1, "complete_attempts": 0, "history": [], "intent": {}})
+        r = self.run_flow(e, store=st)
+        self.assertEqual(r["status"], "filled")
+        self.assertEqual(keys, ["take-abcd-1"])   # only the complete, same key: no second take
+
+    def test_401_reauth_stops(self):
+        e = Env(take_route({}, fail_take=lambda env: js({"error": "unauthorized"}, 401)))
+        with self.assertRaises(E.ReauthRequired):
+            self.run_flow(e)
+        self.assertEqual(len(e.calls("/api/hosted/swap-take")), 1)
+
+    def test_503_not_accepted_then_resume_same_key(self):
+        state, keys = {}, []
+        first = {"d": True}
+
+        def fail(env):
+            if first["d"]:
+                first["d"] = False
+                return js({"error": "loading_ledger"}, 503, {"Retry-After": "5"})
+        e = Env(take_route(state, fail_take=fail, key_log=keys))
+        st = F.MemoryStateStore()
+        r = self.run_flow(e, store=st)
+        self.assertEqual(r["status"], "not_accepted")
+        self.assertEqual(len(e.calls("/api/hosted/swap-take")), 1)
+        r = self.run_flow(e, store=st)
+        self.assertEqual(r["status"], "filled")
+        self.assertEqual(len(set(keys)), 1)
+
+    def test_latched_hard_stop(self):
+        e = Env(take_route({}, fail_take=lambda env: js({"error": "slot latched"}, 400)))
+        with self.assertRaises(E.SlotLatched):
+            self.run_flow(e)
+
+    def test_timeout_is_unknown_and_max_two_sends(self):
+        state, keys = {}, []
+
+        def fail(env):
+            return js({"error": "gateway"}, 524)
+        e = Env(take_route(state, fail_take=fail, key_log=keys))
+        st = F.MemoryStateStore()
+        self.assertEqual(self.run_flow(e, store=st)["status"], "unknown")
+        self.run_flow(e, store=st)
+        r = self.run_flow(e, store=st)
+        self.assertEqual(r["status"], "unknown")
+        self.assertEqual(len(keys), 2)
+        self.assertEqual(len(set(keys)), 1)
+
+    def test_declined_sends_nothing(self):
+        e = Env(take_route({}))
+        r = self.run_flow(e, approve=lambda p: {"ok": False, "reason": "over cap"})
+        self.assertEqual(r["status"], "declined")
+        self.assertEqual(e.writes, [])
+        with self.assertRaises(TypeError):
+            F.take_flow(e.swap, ID, signer, None)
+
+    def test_defer_when_window_closed(self):
+        def route(env, m, h, p, q, hd, b):
+            if p == "/swaps/status":
+                return js({"available": True, "trade_window": {"state": "epoch_closing", "ready_eta_seconds": 900}})
+            return js({}, 404)
+        e = Env(route)
+        r = self.run_flow(e, wait_ready=False)
+        self.assertEqual(r["status"], "deferred")
+        self.assertEqual(e.writes, [])
+
+    def test_202_job(self):
+        state = {}
+        base = take_route(state)
+
+        def route(env, m, h, p, q, hd, b):
+            if p == "/api/hosted/swap-take" and not state.get("took"):
+                state["took"] = True
+                state["s"], state["takes"] = "held", 1
+                return js({"job_id": "J1", "poll_url": "/api/job/J1", "retry_after_seconds": 5}, 202)
+            if p == "/api/job/J1":
+                return js({"status": "done", "ok": True})
+            return base(env, m, h, p, q, hd, b)
+        e = Env(route)
+        self.assertEqual(self.run_flow(e)["status"], "filled")
+        self.assertTrue(e.calls("/api/job/J1"))
+
+    def test_wait_for_alert_driven_with_poll_fallback(self):
+        state = {"n": 0}
+
+        def route(env, m, h, p, q, hd, b):
+            if p == f"/status/{ID}":
+                state["n"] += 1
+                return js({"state": "filled"} if state["n"] >= 2 else {"state": "open"})
+            if p.endswith("/events"):
+                return js({"events": [], "cursor": 0, "more": False})
+            if p.endswith("/stream"):
+                return sse(ev("alert", {"id": "e1", "seq": 1, "type": "offer.filled", "offer_id": ID}, 1) + ev("end", {}))
+            return js({}, 404)
+        e = Env(route)
+        r = F.wait_for(e.swap, ID, "filled", alerts={"id": "sub1", "token": "tok"}, poll=5, timeout=60)
+        self.assertTrue(r["reached"])
+        e2 = Env(route)
+        state["n"] = 0
+        r = F.wait_for(e2.swap, ID, "filled", poll=1, timeout=60)
+        self.assertTrue(r["reached"])
+        self.assertEqual(r["via"], "poll")
+
+    def test_wait_for_latched_and_reauth(self):
+        e = Env(lambda env, m, h, p, q, hd, b: js({"error": "slot latched"}, 400))
+        with self.assertRaises(E.SlotLatched):
+            F.wait_for(e.swap, ID, "filled", timeout=5)
+        e = Env(lambda env, m, h, p, q, hd, b: js({"error": "no"}, 401))
+        with self.assertRaises(E.Unauthorized):
+            F.wait_for(e.swap, ID, "filled", timeout=5)
+
+
+class Siblings(unittest.TestCase):
+    def test_client_has_minepoa_and_version(self):
+        c = poascan.Client()
+        self.assertIsInstance(c.minepoa, MinepoaClient)
+        self.assertEqual(c.minepoa.base_url, "https://minepoa.com")
+        self.assertEqual(poascan.__version__, "0.6.0")
+
+    def test_maker_plan_alerts(self):
+        p = poascan.maker_offer_plan("SOL-solana", 5, want_amount=0.1, ttl_seconds=3600, verified_address="So" + "1" * 40)
+        self.assertIn("offer.taken", p["alerts"]["events"])
+
+    def test_examples_never_hold_keys(self):
+        d = os.path.join(os.path.dirname(__file__), "..", "examples")
+        for f in os.listdir(d):
+            with open(os.path.join(d, f)) as fh:
+                t = fh.read()
+            self.assertNotRegex(t, r"(?i)(private_key|mnemonic|secret_key)\s*=")
+            self.assertNotRegex(t, r"[?&](token|secret|key)=")
+
+
+if __name__ == "__main__":
+    unittest.main()
