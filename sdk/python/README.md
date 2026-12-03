@@ -75,6 +75,8 @@ Only an offer that is filled and has `payout.state` of `verified` is done. `unkn
 
 The SDK is read only. It never signs, never holds keys and never sends payment. On the POASwap side it calls reads, the dry run compose, the Relay quote and the public balance read (`c.swap.balance_post({"pair": ..., "address": ...})`), nothing that posts or pays. Never send payment outside the network. To sign, use [Emblem Wallet](https://emblemvault.ai): `npx -y -p @emblemvault/agentwallet@3.3.0 emblemai --hustle-url https://emblemvault.ai` (pinned with npx, never installed globally).
 
+On first client construction the SDK may check poascan.io for a newer package version and print one line if one is out, for example `poascan sdk: new version 0.5.0 available (you have 0.4.1). Update: pip install -U poascan`. It never installs or auto-updates. The check is short, fails silently, runs at most once per process, and is cached for 24 hours when a cache directory is writable. Pass `update_check=False` or set `POASCAN_NO_UPDATE_CHECK=1` to skip. It is also skipped when `CI=true` or when running under pytest or unittest.
+
 Secrets and tokens travel in headers, never in a URL: a query argument named `token`, `secret` or `key` is refused. POAScan webhook calls take `secret=` (sent as `X-POAScan-Secret`). POASwap webhook and alert reads take `token=` (sent as `X-POASwap-Token` or `Authorization: Bearer`).
 
 ## Stability

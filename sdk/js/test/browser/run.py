@@ -3,7 +3,7 @@
     python3 test/browser/run.py          # hermetic: poaswap.io is answered by the test, nothing leaves the machine
     python3 test/browser/run.py --live   # read only against the live poaswap.io (book, quote, one stream connect, 404 payout null)
 
-Checks: a read, a quote, a stream connect, the fill watcher, and a webhook signature through WebCrypto, all in a real page."""
+Checks: a read, a quote, a stream connect, the fill watcher, a webhook signature through WebCrypto, and the update notice, all in a real page."""
 import functools
 import hashlib
 import hmac
@@ -48,6 +48,10 @@ def mock(route, request):
     url = request.url
     if request.method == "OPTIONS":
         return route.fulfill(status=204, headers={**CORS, "access-control-allow-methods": "GET"})
+    path = url.split("?")[0].rstrip("/")
+    if "poascan.io" in url and path.endswith("/api/v1"):
+        return route.fulfill(status=200, headers={**CORS, "content-type": "application/json"},
+                             body=json.dumps({"sdk": {"version": "0.0.1"}}))
     if url.endswith("/book"):
         return route.fulfill(status=200, headers={**CORS, "content-type": "application/json"}, body=json.dumps({"pairs": [{"key": "SOL|solana", "asks": [], "bids": []}]}))
     if "/quote" in url:
@@ -65,7 +69,7 @@ JS = """
 async () => {
   const m = await import("/src/index.browser.js");
   const out = {};
-  const c = new m.SwapClient();
+  const c = new m.SwapClient({ updateCheck: false });
   out.version = m.VERSION;
   const book = await c.book();
   out.pairs = book.pairs.length;
@@ -91,7 +95,7 @@ async () => {
 JS_FILL = """
 async (id) => {
   const m = await import("/src/index.browser.js");
-  const c = new m.SwapClient();
+  const c = new m.SwapClient({ updateCheck: false });
   const r = await c.watchFill(id, { timeoutMs: 15000, useStream: false });
   return { done: r.done, outcome: r.outcome, payoutState: r.payoutState };
 }
@@ -100,9 +104,26 @@ async (id) => {
 JS_404 = """
 async () => {
   const m = await import("/src/index.browser.js");
-  const c = new m.SwapClient();
+  const c = new m.SwapClient({ updateCheck: false });
   try { const r = await c.statusByOfferId("00".repeat(32)); return { threw: false, found: r.found, payout: r.payout ?? null }; }
   catch (e) { return { threw: true, status: e.status, found: e.body?.found, payout: e.body?.payout ?? null }; }
+}
+"""
+
+JS_NOTICE = """
+async () => {
+  const m = await import("/src/index.browser.js");
+  const lines = [];
+  const fetchOf = (v) => async (url, init) => {
+    if (url !== "https://poascan.io/api/v1") throw new Error("host");
+    if (init.redirect !== "error") throw new Error("redirect");
+    return new Response(JSON.stringify({ sdk: { version: v } }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  const blank = { readCache: async () => null, writeCache: async () => {}, env: {} };
+  const newer = await m.checkForUpdate({ current: m.VERSION, kind: "js", fetch: fetchOf("9.9.9"), print: (l) => lines.push(l), ...blank });
+  const same = await m.checkForUpdate({ current: m.VERSION, kind: "js", fetch: fetchOf(m.VERSION), print: (l) => lines.push("SAME"), ...blank });
+  const older = await m.checkForUpdate({ current: m.VERSION, kind: "js", fetch: fetchOf("0.0.1"), print: (l) => lines.push("OLD"), ...blank });
+  return { newer, same, older, lines, want: m.updateNotice("9.9.9", m.VERSION), noNodeImport: typeof m.checkForUpdate === "function" };
 }
 """
 
@@ -118,6 +139,7 @@ def main():
         pg.on("pageerror", lambda e: errs.append(str(e)))
         if not LIVE:
             pg.route("https://poaswap.io/**", mock)
+            pg.route("https://poascan.io/**", mock)
         pg.goto(base + "/test/browser/page.html")
         res = pg.evaluate(JS)
         print(json.dumps(res))
@@ -129,7 +151,7 @@ def main():
         if res.get("streamFirst") != "snapshot":
             fails.append("streamFirst")
         if LIVE:
-            fid = pg.evaluate("async () => { const m = await import('/src/index.browser.js'); return (await new m.SwapClient().fills()).fills[0].offer_id; }")
+            fid = pg.evaluate("async () => { const m = await import('/src/index.browser.js'); return (await new m.SwapClient({ updateCheck: false }).fills()).fills[0].offer_id; }")
             r = pg.evaluate(JS_FILL, fid)
             print("fill", json.dumps(r))
             if not r["done"]:
@@ -143,6 +165,12 @@ def main():
             print("fill", json.dumps(r))
             if not (r["done"] and r["payoutState"] == "verified"):
                 fails.append("fill")
+        notice = pg.evaluate(JS_NOTICE)
+        print("notice", json.dumps(notice))
+        if notice.get("newer") != "9.9.9" or notice.get("same") is not None or notice.get("older") is not None:
+            fails.append("notice")
+        if notice.get("lines") != [notice.get("want")]:
+            fails.append("noticeLine")
         if errs:
             print("page errors", errs)
             fails.append("pageerror")

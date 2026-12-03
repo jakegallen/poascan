@@ -4,6 +4,15 @@ export { OpOptions } from "./generated.js";
 export declare const DEFAULT_BASE: string;
 export declare const SWAP_BASE: string;
 export declare const VERSION: string;
+export declare function parseSemver(v: unknown): { major: number; minor: number; patch: number; pre: string | null } | null;
+/** True only when latest is a stable release newer than current. Pre-release and older advertised versions are never newer. */
+export declare function isNewerRelease(latest: unknown, current: unknown): boolean;
+export declare function updateNotice(latest: string, current: string, kind?: "js" | "python"): string;
+export declare function isUpdateCheckDisabled(env?: Record<string, string | undefined>, updateCheck?: boolean): boolean;
+export declare function checkForUpdate(options?: Record<string, unknown>): Promise<string | null>;
+export declare function scheduleUpdateCheck(options?: Record<string, unknown>): Promise<string | null> | null;
+export declare function resetUpdateCheck(): void;
+
 export type BookPayoutState = "verified" | "unverified" | "unknown";
 export declare const PAYOUT_STATES: readonly BookPayoutState[];
 /** payout.state as a BookPayoutState. Missing or unrecognised reads as "unknown", never "verified". */
@@ -48,6 +57,8 @@ export interface ClientOptions {
   /** Retry POST and other writes on 429 and 503, and on network errors (false). Off: only GET and HEAD are retried. */
   retryWrites?: boolean;
   userAgent?: string; fetch?: typeof fetch; sleep?: (s: number) => Promise<void>;
+  /** On first construction, print one line if a newer SDK is out (true). Never installs. False, or POASCAN_NO_UPDATE_CHECK=1, skips. */
+  updateCheck?: boolean;
 }
 declare class BaseClient {
   baseUrl: string;
