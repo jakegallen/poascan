@@ -24,6 +24,7 @@ def enrich(rows):
     rows = [dict(r) for r in rows]
     if not rows: return rows
     ch = S.chains(); ev = S.events_all(); marks = H.tx_marks([r.get("fill_txid") for r in rows]); rs = S.receipt_signed(); fs = S.fill_submitted()
+    refunds = H.escrow_refunds() if hasattr(H, "escrow_refunds") else {}
     ep = getattr(H, "epoch_of_ts", None)   # optional host hook: network epoch of a ledger timestamp
     ST.correct(rows)
     for r in rows:
@@ -44,9 +45,15 @@ def enrich(rows):
                 if mk[0] is not None: r["fill_atts"] = int(mk[0])
                 if mk[1] is not None: r["fill_final"] = bool(mk[1])
         r.update(settle(r, r["offer_id"] in rs, r["offer_id"] in fs))
-        r.update(node_fields(r))
-        for k in ("node_state_ts", "node_checked", "node_err", "node_atts", "node_phase", "qualified_atts", "node_fill_atts"): r.pop(k, None)
+        nf = node_fields(r)
+        r.update(nf)
+        for k in ("node_state_ts", "node_checked", "node_err", "node_atts", "node_phase", "qualified_atts", "node_fill_atts", "payment_landed_at"): r.pop(k, None)
         if "payment_landed" in r and r["payment_landed"] is None: r.pop("payment_landed")
+        if nf.get("payment_landed_at"):
+            r["payment_landed_at"] = nf["payment_landed_at"]
+        er = refunds.get(r.get("offer_id"))
+        if er:
+            r["escrow_refund"] = er
         _expiry_fields(r)
     return rows
 
@@ -61,23 +68,39 @@ def node_fields(r, now=None):
     in NODE_STALE_S, or the last attempt failed after it), state_label (Pending for held, Released for node filled,
     Filled for a ledger fill the node has not confirmed), warning ('Payment not landed', held only).
     payment_landed, payment_attestations and fill_attestations appear only when the node publishes them;
-    they are never inferred. A missing payment_landed is omitted, never sent as false. The older phase
-    (awaiting-landing or landed-awaiting-quorum only) and qualified_attestations names are included when
-    a body still carries them. The Payment not landed warning is held only, and is left off when
-    payment_landed is true."""
+    they are never inferred. A missing payment_landed is omitted, never sent as false. payment_landed stays a
+    bool. When the node sends a timestamp (ISO or epoch), payment_landed is true and payment_landed_at is that
+    time as ISO UTC. The older phase (awaiting-landing or landed-awaiting-quorum only) and
+    qualified_attestations names are included when a body still carries them. The Payment not landed
+    warning is held only, and is left off when payment_landed is true."""
     now = now or time.time(); ns = r.get("node_state"); st = r.get("status")
     good = r.get("node_state_ts"); chk = r.get("node_checked")
     stale = bool(ns) and (not good or now - good > NODE_STALE_S or bool(chk and r.get("node_err") and chk > good))
     if st == "held": label = "Pending"
     elif st == "filled": label = "Released" if ns == "filled" else "Filled"
     else: label = STATE_LABEL.get(st, (st or "").capitalize() or None)
-    landed = None if r.get("payment_landed") is None else bool(r["payment_landed"])
+    raw_landed, raw_at = r.get("payment_landed"), r.get("payment_landed_at")
+    if raw_landed is None and raw_at is None:
+        landed = None
+    elif raw_landed is None:
+        landed = True
+    else:
+        landed = bool(raw_landed)
     warn = None
     if st == "held" and landed is not True:
         warn = PENDING_WARNING
     out = dict(node_state=ns or None, node_state_at=_iso(good) if good else None, node_state_stale=stale, state_label=label,
                warning=warn)
     if landed is not None: out["payment_landed"] = landed
+    if raw_at is not None:
+        try:
+            at = int(raw_at)
+        except (TypeError, ValueError):
+            at = None
+        if at:
+            iso = _iso(at)
+            if iso:
+                out["payment_landed_at"] = iso
     if r.get("node_atts") is not None: out["payment_attestations"] = int(r["node_atts"])
     fatts = IX._fill_load(r.get("node_fill_atts"))
     if fatts is not None: out["fill_attestations"] = fatts

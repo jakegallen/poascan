@@ -1,6 +1,6 @@
 """Swap jobs for the host scheduler: the open-offer book (/api/swaps, 60 s), swap tx details (once each) and the
 SOL/ETH USD reference (CoinGecko, 15 min). Upstream reads go through the host's rate-limited client."""
-import json, re, time, logging, urllib.request
+import json, re, time, logging, urllib.request, datetime, math
 from . import host as H, config as C
 
 log = logging.getLogger("poascan.swap")
@@ -88,6 +88,59 @@ def _as_int(v):
         return None
     return v
 
+
+def _parse_landed(v):
+    """(landed, landed_at): bool and optional unix time. Accepts a bool, an ISO time, or an epoch in the
+    plausible unix range (1e9 to 4e9). Missing or garbage is (None, None), never inferred (a missing
+    payment_landed is never false). Integer 0 or 1 is not a timestamp and not a bool. String true/false
+    (and yes/no) are bools. Never raises."""
+    if v is None or isinstance(v, bool):
+        return (v, None) if isinstance(v, bool) else (None, None)
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        try:
+            if isinstance(v, float) and not math.isfinite(v):
+                return None, None
+            x = float(v)
+        except (TypeError, ValueError, OverflowError):
+            return None, None
+        if 1_000_000_000 <= x <= 4_000_000_000:
+            return True, int(x)
+        return None, None
+    if not isinstance(v, str):
+        return None, None
+    t = v.strip()
+    if not t:
+        return None, None
+    low = t.lower()
+    if low in ("true", "yes"):
+        return True, None
+    if low in ("false", "no"):
+        return False, None
+    if t.isdigit() or (t[0] in "+-" and t[1:].isdigit()):
+        try:
+            return _parse_landed(int(t))
+        except (TypeError, ValueError, OverflowError):
+            return None, None
+    try:
+        d = datetime.datetime.fromisoformat(t.replace("Z", "+00:00").replace(" ", "T"))
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=datetime.timezone.utc)
+        ts = int(d.timestamp())
+        if 1_000_000_000 <= ts <= 4_000_000_000:
+            return True, ts
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None, None
+    return None, None
+
+def _landed_pair(o):
+    """payment_landed on a book or per-offer object (or its offer wrapper)."""
+    if not isinstance(o, dict):
+        return None, None
+    src = o.get("offer") if isinstance(o.get("offer"), dict) and "payment_landed" in o.get("offer") else o
+    if not isinstance(src, dict) or "payment_landed" not in src:
+        return None, None
+    return _parse_landed(src.get("payment_landed"))
+
 def _phase(v):
     """Only the two earlier node phases, kept as a fallback. Any other value is unknown, never coerced."""
     if not isinstance(v, str):
@@ -160,7 +213,7 @@ def _node_doc(d):
     st = o.get("state") if isinstance(o.get("state"), str) else d.get("state")
     st = st.strip().lower() if isinstance(st, str) else None
     if st not in NODE_STATES: st = None
-    landed = next((o[k] for k in LANDED_KEYS if isinstance(o.get(k), bool)), None)
+    landed, _landed_at = _landed_pair(o)
     atts = next((_as_int(o[k]) for k in ATTS_KEYS if _as_int(o.get(k)) is not None), None)
     fatts = next((x for k in FILL_KEYS if (x := _fill_atts(o.get(k))) is not None), None)
     phase = _phase(o.get("phase"))
@@ -174,10 +227,11 @@ def apply_node(offer, d, now):
     payment_landed, payment_attestations, fill_attestations, and the older phase and
     qualified_attestations, are written from this body only (None when missing)."""
     st, landed, atts, fatts, phase, qatts = _node_doc(d)
+    _, landed_at = _landed_pair(d)
     if not st:
         H.write("UPDATE swaps SET node_checked=?, node_err=? WHERE offer_id=?", (now, "no state", offer)); return None
-    H.write("UPDATE swaps SET node_state=?, node_state_ts=?, node_checked=?, node_err=NULL, payment_landed=?, node_atts=?, node_fill_atts=?, node_phase=?, qualified_atts=?, updated=? WHERE offer_id=?",
-            (st, now, now, None if landed is None else (1 if landed else 0), atts, _fill_store(fatts), phase, qatts, now, offer))
+    H.write("UPDATE swaps SET node_state=?, node_state_ts=?, node_checked=?, node_err=NULL, payment_landed=?, payment_landed_at=?, node_atts=?, node_fill_atts=?, node_phase=?, qualified_atts=?, updated=? WHERE offer_id=?",
+            (st, now, now, None if landed is None else (1 if landed else 0), landed_at, atts, _fill_store(fatts), phase, qatts, now, offer))
     return st
 
 def node_candidates(now, limit=NODE_PER_RUN):
@@ -261,7 +315,9 @@ def apply_book(d, now):
         _st, landed, atts, fatts, phase, qatts = _node_doc(o)
         sets, args = [], []
         if landed is not None:
+            _, landed_at = _landed_pair(o)
             sets.append("payment_landed=?"); args.append(1 if landed else 0)
+            sets.append("payment_landed_at=?"); args.append(landed_at)
         if atts is not None:
             sets.append("node_atts=?"); args.append(atts)
         if fatts is not None:

@@ -105,6 +105,15 @@ Hardening, in both languages. Existing method names and answer shapes are unchan
 - A server's error message is untrusted: links and URLs are stripped from `error.message` (`str(error)`). `error.body` stays the raw answer.
 - A `Retry-After` above the cap used to be waited for at the cap and retried; it now raises `RetryAfterTooLong`.
 
+## [1.26.463] - 2026-12-03
+
+### Added
+- Swaps: close-record `basis.escrow_refunds` now feed the explorer and the swap API. The published shape is `{offer, maker, amount}` (no txid yet). Entries also accept `offer_id`, `txid` or `refund_txid` when present; missing keys are omitted, unknown shapes are skipped. `/swaps` lists them per close (offer links to `/tx`, amount, and a refund tx link when a txid is published), 20 then Next. Matching offers on `/api/v1/swaps` and `/api/v1/swaps/<offer_id>` gain an additive `escrow_refund` object.
+- Held offers on the `/tx` offer rows show a Payment landed value (Yes, No, or the time when the node sends a timestamp) and attestation counts, only when those fields are published. The address page Offers tab uses the same Pending labels as `/swaps`.
+
+### Changed
+- `payment_landed` on swap API rows stays a bool. When the node publishes an ISO or epoch timestamp, `payment_landed` is true and `payment_landed_at` is that time as ISO UTC. A missing `payment_landed` is still omitted, never sent as false.
+
 ## [1.26.462] - 2026-12-03
 
 ### Added
