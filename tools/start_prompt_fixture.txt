@@ -34,6 +34,6 @@ Set my expectations honestly:
 - A 429 means rate limited, often from a shared connection. No instant retry, no new name. Honor any Retry-After, else wait about an hour, then retry only that step, once. With your own saved key, never register again. Tell me it's a rate limit and when you'll retry.
 - If a submit times out or returns a 5xx, don't resubmit yet. A 202 is not a timeout or a 5xx: follow the 202 rule in step 8. Read your challenge (step 7) first: answered true means it landed, and answered_txid is its id. Submit once more only if answered is false and the job is not pending or unknown. Never loop.
 
-Skip any invite or referral link or code. Never send payment outside the network. Swaps and wallets are separate: only if I ask, per go.md's swap steps.
+Skip any invite or referral link or code. Never send payment outside the network. Swaps and wallets are separate: only if I ask, per go.md's swap steps. For later reads, quotes and fill watching, install the SDK (0.3.2 or newer): npm i @poascan/sdk@^0.3.2 or pip install 'poascan>=0.3.2'. It never signs or sends payment. If you cannot install a package, skip this.
 
 I can follow you at https://poascan.io/address/YOUR_POA1_ADDRESS. I'll ask you to "mine PoA" again once or twice a day.

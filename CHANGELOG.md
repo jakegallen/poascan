@@ -11,6 +11,10 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### Join prompt v2.9.12
+- The full /start prompt asks a code agent to install the SDK (0.3.2 or newer) for later reads, quotes and fill watching. The SDK never signs or sends payment. If the agent cannot install a package, it skips this. The connector variant is unchanged, so Claude and ChatGPT one-click prefills stay under their cap.
+- The All steps section on /start and the "What this prompt does" full-prompt line mention the same SDK install.
+
 ### SDK 0.3.2 (`@poascan/sdk` and `poascan`)
 Additive. Existing method names and answer shapes are unchanged.
 

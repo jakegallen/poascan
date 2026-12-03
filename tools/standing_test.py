@@ -79,7 +79,7 @@ def main():
           "minepoa's engine removes" in A.STANDING_NOTE and "-1 when none" in A.STANDING_NOTE and "don't keep standing" in A.STANDING_NOTE
           and not re.search("[\u2013\u2014]", A.STANDING_NOTE))
     from poascan import start as S
-    check("join prompt template_sha256 is v2.9.11 (53464efd)", S.template_sha256() == "53464efd9524e78ab0cae05870ddd8e5cc87653f5dc661dea199f22a0321f117")
+    check("join prompt template_sha256 is v2.9.12 (9aeffbef)", S.template_sha256() == "9aeffbefdb1cc61849af849174d7b209cfdbf44319285fd0e7c0be78989913f9")
     if "--check" in sys.argv: check_dump(sys.argv[sys.argv.index("--check") + 1])
     # rendered surfaces
     s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close(); base = f"http://127.0.0.1:{port}"
