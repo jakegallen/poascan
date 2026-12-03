@@ -45,6 +45,23 @@ def diff(side, pinned, live):
         for n, (where, req) in now.items():
             if n not in was and req: breaking.append(f"{tag}: new required {where} parameter {n}")
             elif n not in was: added.append(f"{tag}: new optional parameter {n}")
+    if side == "swap":
+        for path, need in gen.SWAP_STREAMS.items():   # the stream helpers: path still there, GET, and the query names they send
+            now = params(live, "GET", path)
+            if now is None: breaking.append(f"GET {path}: stream removed"); continue
+            for n in need:
+                if n not in now: breaking.append(f"GET {path}: parameter {n} removed")
+            for n, (where, req) in now.items():
+                if req and n not in need: breaking.append(f"GET {path}: new required {where} parameter {n}")
+        pm, lm = pinned.get("components", {}).get("schemas", {}), live.get("components", {}).get("schemas", {})
+        for name in gen.SWAP_MODELS:   # additive only: a model or a field the SDK types must not disappear or change type
+            if name not in lm: breaking.append(f"model {name}: removed"); continue
+            for f, sc in (pm.get(name, {}).get("properties") or {}).items():
+                now_sc = (lm[name].get("properties") or {}).get(f)
+                if now_sc is None: breaking.append(f"model {name}: field {f} removed")
+                elif now_sc.get("type") != sc.get("type") or now_sc.get("$ref") != sc.get("$ref"): breaking.append(f"model {name}: field {f} changed type")
+            for f in (lm[name].get("properties") or {}):
+                if f not in (pm.get(name, {}).get("properties") or {}): added.append(f"model {name}: new field {f}")
     have = {(o["method"], o["path"]) for o in mine}
     for o in gen.ops(live, side):
         if (o["method"], o["path"]) not in have: added.append(f'{o["method"]} {o["path"]}: new operation (regenerate to add it)')

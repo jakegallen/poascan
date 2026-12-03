@@ -11,6 +11,17 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.3.0 (`@poascan/sdk` and `poascan`)
+Additive. Existing method names and answer shapes are unchanged.
+
+#### Added
+- `client.swap` is re-pinned to POASwap's public spec 1.1.7 (from 1.1.5). New typed models: `Book`, `BookPair`, `BookLevel` (`bids` is always empty today), `BookPayout`, `Quote`, `QuotePair`, `QuoteOffer` and `QuoteError`, plus typed query options and parameter notes on `quote` (`route=best` with `poa=` or `usd=` needs no `pair`). JavaScript exports the types; Python has `poascan.models` (`TypedDict`s). The spec-drift check now also watches the stream paths and these models (a removed field fails; a new field only prints).
+- Read-only stream helpers for POASwap's public Server-Sent Events: `swap.stream("book" | "fills" | "track")` (an async iterator in JavaScript, a generator in Python). Automatic reconnect with exponential backoff, jitter and a 30 s cap, `Last-Event-ID` resume, an idle timeout, abort or close, a 1 MiB cap per message, host pinning and refused redirects. The browser build has it too. `/agent/stream` (a page's own session, token in the URL) is not offered.
+- `swap.watchFill(id)` and `swap.watch_fill(id)`: follow one offer until verified, failed or a timeout. Done only when the offer is filled and `payout.state` is `verified`; `unknown`, missing or any other state keeps waiting and ends as a timeout result that says it is not done. Stream first, then polling of `/watch/{offer_id}` at most once every 3 seconds, slower after errors.
+
+#### Changed
+- Versions move to 0.3.0.
+
 ### SDK 0.2.0 (`@poascan/sdk` and `poascan`)
 Hardening, in both languages. Existing method names and answer shapes are unchanged.
 

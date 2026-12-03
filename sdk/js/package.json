@@ -1,6 +1,6 @@
 {
   "name": "@poascan/sdk",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "JavaScript SDK for POAScan and POASwap: read-only Proof of Agent explorer and swap book, with webhook signature checks. ESM only.",
   "type": "module",
   "main": "./src/index.js",
@@ -25,7 +25,8 @@
     "node": ">=18"
   },
   "scripts": {
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "test:live": "SDK_LIVE=1 node --test test/live.test.js"
   },
   "keywords": [
     "poascan",
