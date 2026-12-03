@@ -1,6 +1,6 @@
 // Planning and watching helpers for POASwap. Read only: they return plans as data and read public endpoints.
 // Nothing here signs, holds keys or sends payment, and no step runs by itself. Browser safe: no node: imports.
-import { PoascanError } from "./errors.js";
+import { PoascanError, parseWarming } from "./errors.js";
 
 /** The stages /track reports, in order. A swap moves through them; the middle ones are not exposed publicly until a fill. */
 export const SWAP_STAGES = Object.freeze(["offered", "taken", "intent", "payment_held", "receipt", "broadcast", "fill_pending", "filled"]);
@@ -10,6 +10,23 @@ export const OFFER_STATES = Object.freeze(["live", "held", "expired_locked", "ex
 export const POA_UNIT = Object.freeze({ name: "POA", symbol: "POA", note: "whole POA, not base units" });
 export const OFFER_TTL = Object.freeze({ default: 86400, recommended: 86400, shortBelow: 21600, min: 60, max: 30 * 86400 });
 const KEY_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+
+/** Whether a book or offer read is warming or unconfirmed. Fail closed: do not treat it as a maker or payTo mismatch.
+ *  Returns { unconfirmed, warming, retryAfterSeconds, reason }. reason is "book_unconfirmed" when unconfirmed. */
+export function bookReadState(book, error) {
+  const w = parseWarming(error) || parseWarming(book);
+  const body = book && typeof book === "object" ? book : null;
+  const confirmed = body ? (body.book_confirmed ?? body.confirmed ?? body.evidence?.book_confirmed ?? body.guard?.book_confirmed) : undefined;
+  const flagged = !!(body && (body.unconfirmed === true || body.book_unconfirmed === true || body.warming === true));
+  const unconfirmed = !!(w.warming || flagged || confirmed === false);
+  return {
+    unconfirmed,
+    warming: !!(w.warming || body?.warming === true),
+    retryAfterSeconds: w.retryAfterSeconds ?? w.readyEtaSeconds ?? (typeof body?.retry_after_seconds === "number" ? body.retry_after_seconds : null),
+    reason: unconfirmed ? "book_unconfirmed" : null,
+  };
+}
+
 const PAIR_RE = /^([A-Za-z0-9]+)-([a-z0-9]+)$/;
 
 /** poa(25000) is { amount: 25000, unit: "POA" }. Throws on a non-positive or non-finite number. */
@@ -303,7 +320,22 @@ const payoutVerified = (p) => p && typeof p === "object" && p.state === "verifie
 export async function quoteToTake(client, offerId, { signal, allowOffMarket = false } = {}) {
   if (!isHex64(offerId)) throw new TypeError("offerId must be a 64-hex offer id");
   const reasons = [], warnings = [];
-  const [status, book] = await Promise.all([client.swapsStatus({ signal }), client.book({ signal })]);
+  let status = null, book = null;
+  try {
+    [status, book] = await Promise.all([client.swapsStatus({ signal }), client.book({ signal })]);
+  } catch (e) {
+    const br = bookReadState(e?.body ?? null, e);
+    if (br.unconfirmed || e?.status === 503) {
+      reasons.push({ code: "book_unconfirmed", msg: "the book or offer read is warming or unconfirmed; retry later" });
+      return { ok: false, blocked: true, reasons, warnings, offer: null, quote: null, result: null, steps: [], custody: "The SDK never signs, holds keys or sends payment." };
+    }
+    throw e;
+  }
+  const br = bookReadState(book);
+  if (br.unconfirmed) {
+    reasons.push({ code: "book_unconfirmed", msg: "the book or offer read is warming or unconfirmed; retry later" });
+    return { ok: false, blocked: true, reasons, warnings, offer: null, quote: null, result: null, steps: [], custody: "The SDK never signs, holds keys or sends payment." };
+  }
   if (status?.available !== true) reasons.push({ code: "swaps_unavailable", msg: "swaps are not available right now" });
   const hit = findAsk(book, offerId);
   if (!hit) reasons.push({ code: "not_on_book", msg: "the offer is not on the book (taken, expired, cancelled or not listed yet)" });
@@ -416,6 +448,10 @@ export async function preflight(client, { offerId, pair, side = "buy", amount, s
     if (!isHex64(offerId)) throw new TypeError("offerId must be a 64-hex offer id");
     try {
       const book = await swap.book({ signal });
+      const br = bookReadState(book);
+      if (br.unconfirmed) {
+        add("book_confirmed", false, "book_unconfirmed: the book or offer read is warming or unconfirmed; retry later");
+      } else {
       const hit = findAsk(book, offerId);
       ask = hit?.ask ?? null; if (hit) pairKey = hit.pair.key;
       add("offer_listed", !!hit, hit ? "on the book" : "not on the book");
@@ -428,7 +464,12 @@ export async function preflight(client, { offerId, pair, side = "buy", amount, s
         const left = Number(hit.ask.exp ?? hit.ask.expires_ts) - Math.floor(Date.now() / 1000);
         add("time_left", !Number.isFinite(left) || left >= 300, Number.isFinite(left) ? `${Math.round(left / 60)} min left` : "expiry not reported");
       }
-    } catch (e) { add("offer_listed", false, `could not read: ${e?.message || e}`); }
+      }
+    } catch (e) {
+      const br = bookReadState(e?.body ?? null, e);
+      if (br.unconfirmed || e?.status === 503) add("book_confirmed", false, "book_unconfirmed: the book or offer read is warming or unconfirmed; retry later");
+      else add("offer_listed", false, `could not read: ${e?.message || e}`);
+    }
   }
   const p = pairKey ? pairKey.replace("|", "-") : null;
   const amt = amount ?? ask?.want;

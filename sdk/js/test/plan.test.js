@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SwapClient, SWAP_STAGES, OFFER_STATES, POA_UNIT, OFFER_TTL, poa, stageOf, quoteResult, newIdempotencyKey, isIdempotencyKey, idempotencyKeys,
-  isUnknownWriteOutcome, makerOfferPlan, quoteToTake, preflight, watchAsk, waitForOffer, judgeFill, PoascanError, fillIdOf, fillConfirmed, attestationsOf } from "../src/index.js";
+  isUnknownWriteOutcome, makerOfferPlan, quoteToTake, preflight, bookReadState, watchAsk, waitForOffer, judgeFill, PoascanError, fillIdOf, fillConfirmed, attestationsOf } from "../src/index.js";
 import * as browser from "../src/index.browser.js";
 import { fileKeyStore } from "../src/keys-file.js";
 
@@ -170,4 +170,23 @@ test("waitForOffer uses verified_chains when present and keeps readMakerChains a
 test("the browser entry exports the same plan helpers", () => {
   for (const k of ["makerOfferPlan", "quoteToTake", "preflight", "watchAsk", "waitForOffer", "idempotencyKeys", "quoteResult", "SWAP_STAGES", "POA_UNIT", "poa"]) assert.equal(typeof browser[k], "undefined" === typeof browser[k] ? "x" : typeof browser[k]);
   assert.equal(browser.makerOfferPlan, makerOfferPlan);
+});
+
+test("0.6.5 F27: quoteToTake and preflight fail closed with book_unconfirmed when the book is warming or unconfirmed", async () => {
+  const routes = (b, st = { available: true }) => (u) => u.endsWith("/swaps/status") ? json(st) : u.includes("/book") ? json(b) : u.includes("/compose") ? json({ ready: true, summary: { funding: { need: 0.012 }, sol_needed: { nonce_rent: 0.001 } } }) : json({}, 404);
+  const warm = { warming: true, retry_after_seconds: 15, pairs: [{ key: "SOL|solana", asks: [ask({ payout: { state: "unknown" }, pay_to: "OTHER" })] }] };
+  const q = await swapWith(routes(warm)).quoteToTake(ID);
+  assert.equal(q.ok, false);
+  assert.ok(q.reasons.some((r) => r.code === "book_unconfirmed"));
+  assert.ok(!q.reasons.some((r) => r.code === "payout_not_verified" || r.code === "not_on_book"));
+  const unconf = { book_confirmed: false, pairs: [{ key: "SOL|solana", asks: [ask()] }] };
+  const q2 = await swapWith(routes(unconf)).quoteToTake(ID);
+  assert.equal(q2.ok, false);
+  assert.ok(q2.reasons.some((r) => r.code === "book_unconfirmed"));
+  const pf = await swapWith(routes(warm)).preflight({ offerId: ID });
+  assert.equal(pf.ok, false);
+  assert.ok(pf.blockers.some((b) => /book_unconfirmed/.test(b)));
+  assert.ok(!pf.blockers.some((b) => /payout/.test(b) && !/book_unconfirmed/.test(b)));
+  assert.equal(bookReadState(warm).reason, "book_unconfirmed");
+  assert.equal(bookReadState({ pairs: [] }).unconfirmed, false);
 });

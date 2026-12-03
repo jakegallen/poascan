@@ -14,9 +14,9 @@ const json = (obj, status = 200, headers = {}) => new Response(JSON.stringify(ob
 const fakeFetch = (fn) => { const calls = []; const f = async (url, init) => { calls.push({ url, init }); return fn(calls.length, url, init); }; f.calls = calls; return f; };
 const noSleep = () => { const waits = []; const s = async (x) => { waits.push(x); }; s.waits = waits; return s; };
 
-test("version is 0.6.4 and matches package.json", () => {
-  assert.equal(VERSION, "0.6.4");
-  assert.equal(JSON.parse(readFileSync(join(HERE, "..", "package.json"), "utf8")).version, "0.6.4");
+test("version is 0.6.5 and matches package.json", () => {
+  assert.equal(VERSION, "0.6.5");
+  assert.equal(JSON.parse(readFileSync(join(HERE, "..", "package.json"), "utf8")).version, "0.6.5");
 });
 
 // 1. host pinning

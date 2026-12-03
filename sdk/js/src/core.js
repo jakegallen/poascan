@@ -13,9 +13,9 @@ import * as PLAN from "./plan.js";
 import * as FLOW from "./flow.js";
 import * as ALERTS from "./alerts.js";
 export { SWAP_STAGES, OFFER_STATES, POA_UNIT, OFFER_TTL, poa, stageOf, quoteResult, newIdempotencyKey, isIdempotencyKey, memoryKeyStore, idempotencyKeys,
-  isUnknownWriteOutcome, makerOfferPlan, quoteToTake, preflight, watchAsk, waitForOffer, fillIdOf, fillConfirmed, attestationsOf, stuckClock, awaitingAttestationOf, awaitingAttestationReason, askPricePer1M, bestSameSideAskPx, offMarketCheck, makerAddr, swapOf, scanOf, spendablePoa } from "./plan.js";
+  isUnknownWriteOutcome, makerOfferPlan, quoteToTake, preflight, watchAsk, waitForOffer, fillIdOf, fillConfirmed, attestationsOf, stuckClock, awaitingAttestationOf, awaitingAttestationReason, askPricePer1M, bestSameSideAskPx, offMarketCheck, makerAddr, swapOf, scanOf, spendablePoa, bookReadState } from "./plan.js";
 export { OFFER_STAGES, END_STAGES, FLOW_STAGES, offerStageOf, paymentRefFrom, broadcastOf, receiptSignedOf, window, waitUntilReady, waitFor, settlement, refundsByOffer, refundsFromRecord, refundsFromStatus, unwrapSwapRow, reclaim, createOfferSafe, onceLock, memoryLockStore,
-  memoryStateStore, pollJob, redact, redactValue, redactingLogger, releaseOne, receiptGuard, takeFlow, fillTxidOf, takeConflictOf, takeErrorOf, redactTakeError, readMinepoaFill } from "./flow.js";
+  memoryStateStore, pollJob, redact, redactValue, redactingLogger, releaseOne, receiptGuard, takeFlow, fillTxidOf, takeConflictOf, takeErrorOf, redactTakeError, readMinepoaFill, MINEPOA_READ_TIMEOUT_MS } from "./flow.js";
 export { ALERT_TYPES, parseAlert, canonicalJson, alertSubscriptionBody, subscribeAlerts, alertsReplay, alertsPending, alertsGet, alertsTest, alertsRemove, verifyAlertSignature, alertEvents, onEvent } from "./alerts.js";
 export { parseSemver, isNewerRelease, updateNotice, checkForUpdate, scheduleUpdateCheck, resetUpdateCheck, isUpdateCheckDisabled } from "./update.js";
 export { PoascanError, BadRequest, Forbidden, Unauthorized, NotFound, RateLimited, Unavailable, HostNotAllowed, ResponseTooLarge, RetryAfterTooLong, RedirectRefused,
@@ -27,7 +27,7 @@ export const SCAN_OPS = SCAN.OPS, SWAP_OPS = SWAP.OPS, SCAN_SPEC_VERSION = SCAN.
 export const DEFAULT_BASE = "https://poascan.io";
 export const SWAP_BASE = "https://poaswap.io/api/v1";
 const NO_QUERY = new Set(["token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"]);
-export const VERSION = "0.6.4";
+export const VERSION = "0.6.5";
 export const MINEPOA_BASE = "https://minepoa.com";
 export const MINEPOA_ALT_BASE = "https://minepoa.org";
 /** The payout.state values POASwap reports on a /book ask and after a fill. Anything else a future server sends reads as "unknown". */
@@ -105,8 +105,10 @@ class BaseClient {
     if (origin !== this._origin) throw new HostNotAllowed("request would go to a host other than the configured one; refused");
   }
 
-  async request(method, path, { query = {}, body, headers = {}, signal, maxRetries } = {}) {
+  async request(method, path, { query = {}, body, headers = {}, signal, maxRetries, timeoutMs } = {}) {
     const maxR = Number.isInteger(maxRetries) && maxRetries >= 0 ? maxRetries : this.maxRetries;   // a write passes 0: it is never retried on its own
+    const tMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : this.timeoutMs;
+    signal = withTimeoutSignal(signal, tMs);
     const bad = Object.keys(query).filter((k) => NO_QUERY.has(k.toLowerCase()));
     if (bad.length) throw new TypeError(`${bad.join(", ")} never goes in a URL; pass secret or token so it travels in a header`);
     const q = new URLSearchParams();
@@ -122,7 +124,7 @@ class BaseClient {
       for (let hop = 0; ; hop++) {
         try {
           res = await this._fetch(cur, { method, headers: hd, body: body !== undefined ? JSON.stringify(body) : method === "POST" ? "" : undefined,
-            redirect: this.redirect === "follow" ? "manual" : "error", signal: signal || (AbortSignal.timeout ? AbortSignal.timeout(this.timeoutMs) : undefined) });
+            redirect: this.redirect === "follow" ? "manual" : "error", signal });
         } catch (e) {
           const why = `${e?.message || ""} ${e?.cause?.message || ""}`;
           if (/redirect/i.test(why)) throw new RedirectRefused("the server answered with a redirect; redirects are refused");
@@ -191,6 +193,20 @@ class BaseClient {
   }
 }
 
+/** Merge a caller AbortSignal with a per-request timeout. */
+function withTimeoutSignal(signal, ms) {
+  const t = (typeof AbortSignal !== "undefined" && AbortSignal.timeout && Number.isFinite(ms) && ms > 0) ? AbortSignal.timeout(ms) : undefined;
+  if (!t) return signal;
+  if (!signal) return t;
+  if (typeof AbortSignal.any === "function") return AbortSignal.any([signal, t]);
+  const c = new AbortController();
+  const go = () => { try { c.abort(signal.aborted ? signal.reason : t.reason); } catch { try { c.abort(); } catch {} } };
+  if (signal.aborted || t.aborted) { go(); return c.signal; }
+  signal.addEventListener("abort", go, { once: true });
+  t.addEventListener("abort", go, { once: true });
+  return c.signal;
+}
+
 function warmingOf(res, d) {
   if (res.status !== 503) return false;
   const h = res.headers;
@@ -228,7 +244,7 @@ export class MinepoaClient extends BaseClient {
   async read(path, opts = {}) {
     try { return await this.request("GET", path, opts); }
     catch (e) {
-      if (!this._altBase || classifyError(e).kind !== "retryable") throw e;
+      if (opts.failover === false || !this._altBase || classifyError(e).kind !== "retryable") throw e;
       this._alt ??= new MinepoaClient({ ...this._opts, baseUrl: this._altBase });
       this._alt._altBase = null;
       return this._alt.request("GET", path, opts);

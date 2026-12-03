@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import poascan  # noqa: E402
 from poascan import (SwapClient, SWAP_STAGES, OFFER_STATES, POA_UNIT, OFFER_TTL, poa, stage_of, quote_result, new_idempotency_key, is_idempotency_key,
-                     IdempotencyKeys, FileKeyStore, FileStateStore, is_unknown_write_outcome, maker_offer_plan, judge_fill, PoascanError)  # noqa: E402
+                     IdempotencyKeys, FileKeyStore, FileStateStore, is_unknown_write_outcome, maker_offer_plan, judge_fill, PoascanError, book_read_state)  # noqa: E402
 from test_hardening import FakeOpener  # noqa: E402
 from test_stream import Clock, W, ID, js, sse, ev  # noqa: E402
 
@@ -251,3 +251,22 @@ class Sdk061Plan(unittest.TestCase):
         bad = mk(route(book([ask(payout={"state": "verified", "routable": False, "address": "PAY"})]))).quote_to_take(ID)
         self.assertFalse(bad["ok"])
         self.assertIn("payout_not_verified", [r["code"] for r in bad["reasons"]])
+
+
+class Sdk065Plan(unittest.TestCase):
+    def test_book_unconfirmed_fails_closed(self):
+        warm = {"warming": True, "retry_after_seconds": 15, "pairs": [{"key": "SOL|solana", "asks": [ask(payout={"state": "unknown"}, pay_to="OTHER")]}]}
+        q = mk(route(warm)).quote_to_take(ID)
+        self.assertFalse(q["ok"])
+        self.assertIn("book_unconfirmed", [r["code"] for r in q["reasons"]])
+        self.assertNotIn("payout_not_verified", [r["code"] for r in q["reasons"]])
+        self.assertNotIn("not_on_book", [r["code"] for r in q["reasons"]])
+        unconf = {"book_confirmed": False, "pairs": [{"key": "SOL|solana", "asks": [ask()]}]}
+        q2 = mk(route(unconf)).quote_to_take(ID)
+        self.assertFalse(q2["ok"])
+        self.assertIn("book_unconfirmed", [r["code"] for r in q2["reasons"]])
+        pf = mk(route(warm)).preflight(offer_id=ID)
+        self.assertFalse(pf["ok"])
+        self.assertTrue(any("book_unconfirmed" in b for b in pf["blockers"]))
+        self.assertEqual(book_read_state(warm)["reason"], "book_unconfirmed")
+        self.assertFalse(book_read_state({"pairs": []})["unconfirmed"])

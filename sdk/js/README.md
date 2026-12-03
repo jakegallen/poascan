@@ -88,7 +88,7 @@ A quote below the smallest whole offer comes back as `quoteResult(q)` with `kind
 
 `c.swap.quote({ route: "best", poa: 5000 })` ranks and splits across every pair. With `route: "best"`, `poa` or `usd` needs no `pair`. `amount` still needs a `pair` or `asset`. Replies are typed (`Book`, `BookPair`, `BookLevel`, `BookPayout`, `Quote`, `QuotePair`, `QuoteOffer`, `QuoteError`). `bids` is always empty today.
 
-## Hands-off flows (0.6.4)
+## Hands-off flows (0.6.5)
 
 These helpers wait, check and sequence. **The SDK never signs, holds a key or sends payment.** Every write helper takes two callbacks you own: `signer(unsigned)` receives the unsigned request (method, host, path, body, Idempotency-Key) and returns `{ headers }` with your credential (or pass `send` to transport it yourself), and `approve(intent)` returns true only when your mandate allows that exact write. Without `approve` nothing is sent. Tokens travel in headers only. **Before each write helper below, reread minepoa's docs for that call ([go.md](https://minepoa.com/go.md), [skill.md](https://minepoa.com/skill.md)); do not skim.**
 

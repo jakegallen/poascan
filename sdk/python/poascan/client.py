@@ -20,7 +20,7 @@ from . import alerts as _alerts
 DEFAULT_BASE = "https://poascan.io"
 SWAP_BASE = "https://poaswap.io/api/v1"
 NO_QUERY = {"token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"}
-VERSION = "0.6.4"
+VERSION = "0.6.5"
 MINEPOA_BASE = "https://minepoa.com"
 MINEPOA_ALT_BASE = "https://minepoa.org"
 DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -113,8 +113,9 @@ class _Base:
         return r.read()
 
     # transport
-    def request(self, method, path, query=None, body=None, headers=None, max_retries=None):
+    def request(self, method, path, query=None, body=None, headers=None, max_retries=None, timeout=None):
         max_r = max_retries if isinstance(max_retries, int) and max_retries >= 0 else self.max_retries   # a write passes 0: never retried on its own
+        req_timeout = self.timeout if timeout is None else timeout
         q = {k: v for k, v in (query or {}).items() if v is not None}
         bad = sorted(k for k in q if str(k).lower() in NO_QUERY)
         if bad:
@@ -131,7 +132,7 @@ class _Base:
         while True:
             req = urllib.request.Request(url, data=data, method=method, headers=hd)
             try:
-                with self._opener.open(req, timeout=self.timeout) as r:
+                with self._opener.open(req, timeout=req_timeout) as r:
                     raw = self._read(r)
                     ctype = r.headers.get("Content-Type", "")
                     return json.loads(raw) if "json" in ctype and raw else raw.decode("utf-8", "replace")
@@ -375,17 +376,18 @@ class MinepoaClient(_Base):
         self._alt_base = MINEPOA_ALT_BASE if base_url.rstrip("/") == MINEPOA_BASE else None
         self._alt = None
 
-    def read(self, path, query=None, headers=None):
-        """A read that may fail over to minepoa.org (same API) on a retryable failure. Writes never go through here."""
+    def read(self, path, query=None, headers=None, max_retries=None, timeout=None, failover=True):
+        """A read that may fail over to minepoa.org (same API) on a retryable failure. Writes never go through here.
+        Pass failover=False to stay on the configured host. timeout and max_retries override the client defaults for this call."""
         try:
-            return self.request("GET", path, query, None, headers)
+            return self.request("GET", path, query, None, headers, max_retries=max_retries, timeout=timeout)
         except E.PoascanError as e:
-            if not self._alt_base or E.classify_error(e)["kind"] != "retryable":
+            if not failover or not self._alt_base or E.classify_error(e)["kind"] != "retryable":
                 raise
             if self._alt is None:
                 self._alt = MinepoaClient(self._alt_base, **self._opts)
                 self._alt._alt_base = None
-            return self._alt.request("GET", path, query, None, headers)
+            return self._alt.request("GET", path, query, None, headers, max_retries=max_retries, timeout=timeout)
 
 
 class Client:

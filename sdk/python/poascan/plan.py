@@ -24,6 +24,36 @@ _HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
 CUSTODY = "The SDK never signs, holds keys or sends payment. Never send payment outside the network."
 
 
+def book_read_state(book, error=None):
+    """Whether a book or offer read is warming or unconfirmed. Fail closed: do not treat it as a maker or payTo mismatch.
+    Returns {unconfirmed, warming, retry_after_seconds, reason}. reason is book_unconfirmed when unconfirmed."""
+    w = E.parse_warming(error) if error is not None else {"warming": False, "retry_after_seconds": None, "ready_eta_seconds": None}
+    if book is not None and not (isinstance(w, dict) and w.get("warming")):
+        w2 = E.parse_warming(book)
+        if w2.get("warming"):
+            w = w2
+    body = book if isinstance(book, dict) else None
+    confirmed = None
+    if isinstance(body, dict):
+        ev = body.get("evidence") if isinstance(body.get("evidence"), dict) else {}
+        gd = body.get("guard") if isinstance(body.get("guard"), dict) else {}
+        confirmed = body.get("book_confirmed")
+        if confirmed is None:
+            confirmed = body.get("confirmed")
+        if confirmed is None:
+            confirmed = ev.get("book_confirmed")
+        if confirmed is None:
+            confirmed = gd.get("book_confirmed")
+    flagged = bool(body and (body.get("unconfirmed") is True or body.get("book_unconfirmed") is True or body.get("warming") is True))
+    warming = bool((w or {}).get("warming") or (body and body.get("warming") is True))
+    unconfirmed = bool(warming or flagged or confirmed is False)
+    retry = (w or {}).get("retry_after_seconds") or (w or {}).get("ready_eta_seconds")
+    if retry is None and isinstance(body, dict) and isinstance(body.get("retry_after_seconds"), (int, float)):
+        retry = body.get("retry_after_seconds")
+    return {"unconfirmed": unconfirmed, "warming": warming, "retry_after_seconds": retry, "reason": "book_unconfirmed" if unconfirmed else None}
+
+
+
 def _iso(t=None):
     return datetime.fromtimestamp(t if t is not None else time.time(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
@@ -507,8 +537,19 @@ def quote_to_take(client, offer_id, allow_off_market=False):
     on the book, not held, its payout is verified, and the quote routes it. Nothing is taken."""
     _check_hex(offer_id)
     reasons, warnings = [], []
-    status = client.swaps_status()
-    book = client.book()
+    try:
+        status = client.swaps_status()
+        book = client.book()
+    except Exception as e:
+        br = book_read_state(getattr(e, "body", None), e)
+        if br["unconfirmed"] or getattr(e, "status", None) == 503:
+            reasons.append({"code": "book_unconfirmed", "msg": "the book or offer read is warming or unconfirmed; retry later"})
+            return {"ok": False, "blocked": True, "reasons": reasons, "warnings": warnings, "offer": None, "quote": None, "result": None, "steps": [], "custody": CUSTODY}
+        raise
+    br = book_read_state(book)
+    if br["unconfirmed"]:
+        reasons.append({"code": "book_unconfirmed", "msg": "the book or offer read is warming or unconfirmed; retry later"})
+        return {"ok": False, "blocked": True, "reasons": reasons, "warnings": warnings, "offer": None, "quote": None, "result": None, "steps": [], "custody": CUSTODY}
     if not (status or {}).get("available") is True:
         reasons.append({"code": "swaps_unavailable", "msg": "swaps are not available right now"})
     hit = _find_ask(book, offer_id)
@@ -646,10 +687,15 @@ def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_o
         _check_hex(offer_id)
         try:
             book = swap.book()
-            hit = _find_ask(book, offer_id)
-            if hit:
-                ask, pair_key = hit[0], hit[1]["key"]
-            add("offer_listed", bool(hit), "on the book" if hit else "not on the book")
+            br = book_read_state(book)
+            if br["unconfirmed"]:
+                add("book_confirmed", False, "book_unconfirmed: the book or offer read is warming or unconfirmed; retry later")
+                hit = None
+            else:
+                hit = _find_ask(book, offer_id)
+                if hit:
+                    ask, pair_key = hit[0], hit[1]["key"]
+                add("offer_listed", bool(hit), "on the book" if hit else "not on the book")
             if hit:
                 a = hit[0]
                 pay = a.get("payout") if isinstance(a.get("payout"), dict) else {}
@@ -664,7 +710,11 @@ def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_o
                 left = exp - time.time() if isinstance(exp, (int, float)) else None
                 add("time_left", left is None or left >= 300, f"{round(left / 60)} min left" if left is not None else "expiry not reported")
         except Exception as e:
-            add("offer_listed", False, f"could not read: {e}")
+            br = book_read_state(getattr(e, "body", None), e)
+            if br["unconfirmed"] or getattr(e, "status", None) == 503:
+                add("book_confirmed", False, "book_unconfirmed: the book or offer read is warming or unconfirmed; retry later")
+            else:
+                add("offer_listed", False, f"could not read: {e}")
     p = pair_key.replace("|", "-") if pair_key else None
     amt = amount if amount is not None else (ask or {}).get("want")
     if p and amt:

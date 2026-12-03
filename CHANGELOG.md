@@ -11,7 +11,22 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
-### SDK 0.6.4 (`@poascan/sdk` and `poascan`)
+### SDK 0.6.5 (`@poascan/sdk` and `poascan`)
+Additive, in both packages. The SDK still never signs, holds keys or sends payment.
+
+#### Fixed
+- Fill checks (`dryRun`, re-complete, `settlement`) fall back to the minepoa `/api/swaps` list, filtered to the offer id, when `/api/swaps/<id>` is 503 or warming. A warming body is never treated as not found or as a mismatch.
+- `dryRun` on a completing store that is already filled on minepoa returns `would: mark_filled` with `fillTxid` / `fill_txid` set, not `status: filled` with both null.
+- A store whose last take ended in `take_conflict` is terminal: `dryRun` and resume do not report `would: take`. Pass `resetConflict` / `reset_conflict` to clear it and try again (prefer a fresh key).
+- `takeConflictOf` / `take_conflict_of`: code `duplicate_in_flight` maps to hint `in_flight`. Unrecognized bodies still fall back to `unknown`.
+- When the book or offer read is warming or unconfirmed, the intent check (`preflight`, `quoteToTake` / `quote_to_take`, and the minepoa recheck) fails closed with reason `book_unconfirmed` (retry later), not a maker or payTo mismatch (F27).
+- `settlement()` and fill reads use a short per-request timeout, reuse fetched data within one call, run independent reads in parallel, and honor minepoa `{warming, retry_after_seconds}` by returning quickly as unknown instead of blocking (F28). Target: `settlement()` under 10s when minepoa is healthy.
+
+#### Changed
+- Versions move to 0.6.5. `/api/v1` `sdk.version` is 0.6.5.
+
+### SDK 0.6.4
+ (`@poascan/sdk` and `poascan`)
 Additive, in both packages. The SDK still never signs, holds keys or sends payment.
 
 #### Fixed
