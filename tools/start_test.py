@@ -31,7 +31,7 @@ check("v2: version and wording; no wallet or swap setup, no setup code path (REG
       and "poaswap" not in OP.TEMPLATE.lower() and "guid=" not in OP.TEMPLATE)
 check("v2.9.12: full variant installs the SDK for later reads; connector unchanged; no npm install, no POASwap name, no new poascan.io URL",
       OP.VERSION == "v2.9.12" and OP.SDK_LINE in OP.TEMPLATE and OP.SDK_LINE not in OP.CONNECTOR
-      and "npm i @poascan/sdk@^0.3.2" in OP.TEMPLATE and "pip install 'poascan>=0.3.2'" in OP.TEMPLATE
+      and "npm i @poascan/sdk@latest" in OP.TEMPLATE and "pip install -U poascan" in OP.TEMPLATE
       and "npm install" not in OP.TEMPLATE + OP.CONNECTOR and "poaswap" not in OP.TEMPLATE.lower()
       and "It never signs or sends payment." in OP.TEMPLATE and "If you cannot install a package, skip this." in OP.TEMPLATE
       and len(OP.CONNECTOR) == 5937 and OP.SDK_LINE in dict(OP.blocks(OP.TEMPLATE.replace(OP.SLOT, "n")))["closing"])

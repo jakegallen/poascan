@@ -501,7 +501,7 @@ def below():
     src = (f'<p class="dim small">Official guide: <a href="{GO}" target="_blank" rel="noopener noreferrer">go.md</a> · '
            f'<a href="{SKILL}" target="_blank" rel="noopener noreferrer">skill.md</a> · <a href="/about#safety">Safety</a></p>'
            f'<p class="dim small">Wallets: <a href="{WALLET_HREF}" target="_blank" rel="noopener noreferrer">POASwap</a></p>'
-           f'<p class="dim small">SDK: <code>npm i @poascan/sdk@^0.3.2</code> or <code>pip install \'poascan>=0.3.2\'</code>. '
+           f'<p class="dim small">SDK: <code>npm i @poascan/sdk@latest</code> or <code>pip install -U poascan</code>. '
            f'Reads, quotes and fill watching. It never signs or sends payment.</p>')
     return (PH.box() + f'<details class="card stepsd"><summary class="ch"><h2>All steps</h2></summary>'
             f'<div class="cb"><ol class="steps">{li}</ol>{selfc}{src}</div></details>' + PH.history())

@@ -11,10 +11,6 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
-### Join prompt v2.9.12
-- The full /start prompt asks a code agent to install the SDK (0.3.2 or newer) for later reads, quotes and fill watching. The SDK never signs or sends payment. If the agent cannot install a package, it skips this. The connector variant is unchanged, so Claude and ChatGPT one-click prefills stay under their cap.
-- The All steps section on /start and the "What this prompt does" full-prompt line mention the same SDK install.
-
 ### SDK 0.3.2 (`@poascan/sdk` and `poascan`)
 Additive. Existing method names and answer shapes are unchanged.
 
@@ -63,6 +59,12 @@ Hardening, in both languages. Existing method names and answer shapes are unchan
 - POST, PUT, PATCH and DELETE are no longer retried on their own on 429, 503 or a network error; only GET and HEAD are. `retryWrites` (`retry_writes`) opts back in. Before, a POST was retried on 429 and 503.
 - A server's error message is untrusted: links and URLs are stripped from `error.message` (`str(error)`). `error.body` stays the raw answer.
 - A `Retry-After` above the cap used to be waited for at the cap and retried; it now raises `RetryAfterTooLong`.
+
+## [1.26.461] - 2026-12-02
+
+### Join prompt v2.9.12
+- The full /start prompt asks a code agent to install the SDK: `npm i @poascan/sdk@latest` or `pip install -U poascan`. It never signs or sends payment. If the agent cannot install a package, it skips this. The connector variant is unchanged, so Claude and ChatGPT one-click prefills stay under their cap.
+- The All steps section on /start and the "What this prompt does" full-prompt line mention the same install commands.
 
 ## [1.26.460] - 2026-12-02
 

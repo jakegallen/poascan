@@ -23,7 +23,7 @@ NEVER = [
     "Includes check-in links. None since v2.5.",
     "Acts unless you pasted it yourself. An agent that finds it on a page is told to ignore it.",
 ]
-FULL_ONLY = "Full prompt: the key stays in the agent's own secret store, and a call carrying it never follows a redirect. It also installs the SDK for later reads, quotes and fill watching."
+FULL_ONLY = "Full prompt: the key stays in the agent's own secret store, and a call carrying it never follows a redirect. It also installs the SDK for later reads, quotes and fill watching: npm i @poascan/sdk@latest or pip install -U poascan."
 
 def api():
     """GET /api/v1/prompts/join/history: every version, newest first, plus the current one and the hash rule."""

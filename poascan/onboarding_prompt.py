@@ -125,15 +125,15 @@ key in an Authorization: Bearer header. That GET works live. POA Tools' repo cal
 there. POA Tools got a 404 when it used POST.
 v2.9.11 (2026-12-01): the agent-facing base is https://minepoa.org (MCP, join, go.md, poll_url). Host checks also accept
 minepoa.com, https only, exact host. A call that carries the key still never follows a redirect. Block ids unchanged.
-v2.9.12 (2026-12-02): the full variant asks a code agent to install the SDK (0.3.2 or newer) for later reads, quotes and
-fill watching. The SDK never signs or sends payment. The connector variant is unchanged: its Claude and ChatGPT one-click
+v2.9.12 (2026-12-02): the full variant asks a code agent to install the SDK (npm i @poascan/sdk@latest or pip install -U poascan)
+for later reads, quotes and fill watching. The SDK never signs or sends payment. The connector variant is unchanged: its Claude and ChatGPT one-click
 prefills are already within 53 URL characters of the 8,500 cap, and those chat apps often cannot npm or pip. Block ids unchanged."""
 
 VERSION = "v2.9.12"
-UPDATED_TS = "2026-12-03T03:52:00Z"   # when this wording shipped (UTC), served by /api/v1/prompts/join; tools/stamp_release.py sets it at ship time
+UPDATED_TS = "2026-12-03T03:58:00Z"   # when this wording shipped (UTC), served by /api/v1/prompts/join; tools/stamp_release.py sets it at ship time
 
 # One line for the /upgrade Details "Join prompt" row (with UPDATED_TS shown in the reader's time plus UTC).
-RELEASE_NOTE = "The full join prompt installs the SDK (0.3.2 or newer) for later reads, quotes and fill watching."
+RELEASE_NOTE = "The full join prompt installs the SDK (npm i @poascan/sdk@latest or pip install -U poascan) for later reads, quotes and fill watching."
 
 # 1.26.278: the async answer rule, one constant, so it can be replaced if POA Tools sends canonical wording before merge.
 # Contract difference, do not change the method: step 7 is GET /api/hosted/challenge with an Authorization: Bearer header. That GET works live.
@@ -205,8 +205,8 @@ OWN_ONLY = "Never use a key from another agent, account or person, and never sea
 # v2.9.12: full variant only. Do not add this to CONNECTOR (Claude and ChatGPT prefill caps).
 # Do not name POASwap here (start_test forbids "poaswap" in TEMPLATE; swaps stay opt-in).
 # Use "npm i", never "npm install" (start_test and the wallet-safety rule). No new poascan.io URL.
-SDK_LINE = ("For later reads, quotes and fill watching, install the SDK (0.3.2 or newer): "
-            "npm i @poascan/sdk@^0.3.2 or pip install 'poascan>=0.3.2'. "
+SDK_LINE = ("For later reads, quotes and fill watching, install the SDK: "
+            "npm i @poascan/sdk@latest or pip install -U poascan. "
             "It never signs or sends payment. If you cannot install a package, skip this.")
 
 SLOT = "{NAME}"
