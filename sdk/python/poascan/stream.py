@@ -290,7 +290,7 @@ class FillResult:
 
 
 def watch_fill(client, offer_id, timeout=600.0, use_stream=True, min_interval=3.0, wait=20, max_backoff=60.0, throw_on_timeout=False,
-               stop=None, now=time.monotonic, rand=_random.random, expiry_grace=120.0, on_stage=None):
+               stop=None, now=time.monotonic, rand=_random.random, expiry_grace=120.0, on_stage=None, alerts=None):
     """Follow one offer (64-hex id) until it is verified, failed or the timeout passes. Read only: GET /track/stream and GET /watch/{id}.
 
     Done only when the offer is filled and payout.state is "verified". A filled offer whose payout is "unknown" keeps waiting until the
@@ -298,6 +298,7 @@ def watch_fill(client, offer_id, timeout=600.0, use_stream=True, min_interval=3.
     An expired, unfilled offer is the outcome "expired" after expiry_grace seconds (120); a fill inside that window still counts. "failed" is
     cancelled, delisted, rejected or refunded. on_stage(event) gets a dict with stage, filled, payout_state, outcome, source, at and elapsed_s on
     each change; an exception in it never breaks the watch.
+    alerts={"id", "token"} (0.6.0): wake from your swap alert subscription (each alert for this offer, and network events) instead of /track/stream.
     Polling sends at most one request every min_interval seconds (3 at least 1), longer after errors; wait is the long-poll window (at most 25)."""
     if not re.fullmatch(r"[0-9a-fA-F]{64}", str(offer_id)):
         raise ValueError("offer_id must be a 64-hex offer id")
@@ -419,8 +420,20 @@ def watch_fill(client, offer_id, timeout=600.0, use_stream=True, min_interval=3.
         if use_stream:
             last_read = now()
             try:
-                for ev in sse_stream(client, STREAMS["track"], {"offer": offer_id}, stop=stop, include_heartbeats=True, max_reconnects=3,
-                                     stop_when=lambda e: isinstance(e["data"], dict) and e["data"].get("terminal") is True):
+                if alerts and alerts.get("id") and alerts.get("token"):
+                    from .alerts import alert_events
+
+                    def _src():
+                        for a in alert_events(client, alerts["id"], alerts["token"], since=alerts.get("since") or 0, stop=stop, include_heartbeats=True, max_reconnects=3):
+                            if a.get("heartbeat"):
+                                yield {"event": "hb", "data": None}
+                            elif a.get("offer_id") == offer_id or a.get("network"):
+                                yield {"event": "stage", "data": None}
+                    source = _src()
+                else:
+                    source = sse_stream(client, STREAMS["track"], {"offer": offer_id}, stop=stop, include_heartbeats=True, max_reconnects=3,
+                                        stop_when=lambda e: isinstance(e["data"], dict) and e["data"].get("terminal") is True)
+                for ev in source:
                     if left() <= 0:
                         return timed_out()
                     data = ev["data"] if isinstance(ev.get("data"), dict) else None

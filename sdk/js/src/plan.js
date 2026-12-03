@@ -121,6 +121,9 @@ export function makerOfferPlan(opts = {}) {
       { n: 3, kind: "read", step: "confirm", note: "GET /status/{offer_id} or /track?offer= until it is listed; a timeout does not mean it failed" },
     ],
     idempotencyKey: idempotencyKey ?? null,
+    // 0.6.0: the wake path. Subscribe for this offer (subscribeAlerts, your signer signs), then waitFor(offerId, "taken") and onward; polling is only the fallback.
+    alerts: ok ? { subscribeFor: "offer", events: ["offer.taken", "payment.held", "receipt.waiting", "receipt.signed", "offer.filled", "offer.expired", "offer.refunded"],
+      waitFor: ["taken", "pending_receipt", "filled", "settled"], note: "READ minepoa's docs (go.md, skill.md) before each write; an alert never signs for you." } : null,
     custody: "The SDK never signs, holds keys or sends payment. Never send payment outside the network.",
   };
 }
@@ -203,8 +206,25 @@ export async function preflight(client, { offerId, pair, side = "buy", amount, s
       checks.funding = sum.funding ?? null; checks.nonceRent = rent;
     } catch (e) { add("compose_ready", false, `could not read: ${e?.message || e}`); }
   }
+  // 0.6.0: the trade window. Every number comes from the API: safe_min_seconds_left is never a constant. A close (about 15 min) or an upgrade (about 30 min today) stops writes.
+  const warnings = []; let defer = null;
+  const tw = st?.trade_window;
+  if (tw && typeof tw === "object") {
+    const state = String(tw.state || "").toLowerCase();
+    if (state && state !== "ready") {
+      add("trade_window", state === "recovering", String(tw.message || `window is ${state}`));
+      if (["warming", "epoch_closing", "closing"].includes(state)) defer = { state, readyEtaSeconds: Number.isFinite(tw.ready_eta_seconds) ? tw.ready_eta_seconds : null, nextCloseInS: Number.isFinite(tw.next_close_in_s) ? tw.next_close_in_s : null, message: tw.message ?? null };
+      else warnings.push({ code: "recovering", msg: "the node warmed up in the last 15 min: read your offer before you act" });
+    }
+    const safe = Number(tw.safe_min_seconds_left);
+    if (ask && Number.isFinite(safe) && safe > 0) {
+      const left = Number(ask.exp ?? ask.expires_ts) - Math.floor(Date.now() / 1000);
+      if (Number.isFinite(left)) add("safe_time_left", left >= safe, `${Math.round(left / 60)} min left, ${Math.round(safe / 60)} min needed to outlast a close plus a warm-up`);
+      if (Number.isFinite(tw.next_close_in_s) && tw.next_close_in_s < safe) { add("close_not_due", false, `a close is due in about ${Math.round(tw.next_close_in_s / 60)} min`); defer ||= { state: "epoch_closing", readyEtaSeconds: null, nextCloseInS: tw.next_close_in_s, message: "a close is due" }; }
+    }
+  } else if (st) warnings.push({ code: "no_trade_window", msg: "the status did not report a trade_window: timing is unchecked" });
   const failed = checks.filter((c) => !c.ok);
-  return { ok: failed.length === 0 && checks.length > 0, blockers: failed.map((c) => `${c.name}: ${c.detail}`), checks: [...checks], fundingNeed: checks.funding ?? null, nonceRent: checks.nonceRent ?? null };
+  return { ok: failed.length === 0 && checks.length > 0, blockers: failed.map((c) => `${c.name}: ${c.detail}`), checks: [...checks], fundingNeed: checks.funding ?? null, nonceRent: checks.nonceRent ?? null, warnings, defer };
 }
 
 /**

@@ -6,13 +6,20 @@ import * as SCAN from "./scan.generated.js";
 import * as SWAP from "./swap.generated.js";
 import { sseStream, watchFill, judgeFill, parseSse, STREAMS, FillTimeout, DEFAULT_MAX_MESSAGE_BYTES } from "./stream.js";
 import { BY_STATUS, PoascanError, BadRequest, Forbidden, Unauthorized, NotFound, RateLimited, Unavailable, HostNotAllowed, ResponseTooLarge, RetryAfterTooLong,
-  RedirectRefused, cleanText, isMissing, isWarming, warmingInfo, orNull } from "./errors.js";
+  RedirectRefused, Conflict, SlotLatched, ReauthRequired, OutcomeUnknown, WaitTimeout, FlowStopped, isLatched, parseWarming, classifyError, normalizeFee,
+  cleanText, isMissing, isWarming, warmingInfo, orNull } from "./errors.js";
 import { scheduleUpdateCheck } from "./update.js";
 import * as PLAN from "./plan.js";
+import * as FLOW from "./flow.js";
+import * as ALERTS from "./alerts.js";
 export { SWAP_STAGES, OFFER_STATES, POA_UNIT, OFFER_TTL, poa, stageOf, quoteResult, newIdempotencyKey, isIdempotencyKey, memoryKeyStore, idempotencyKeys,
   isUnknownWriteOutcome, makerOfferPlan, quoteToTake, preflight, watchAsk, waitForOffer } from "./plan.js";
+export { OFFER_STAGES, END_STAGES, FLOW_STAGES, offerStageOf, window, waitUntilReady, waitFor, settlement, refundsByOffer, refundsFromRecord, reclaim, createOfferSafe, onceLock, memoryLockStore,
+  memoryStateStore, pollJob, redact, redactValue, redactingLogger, releaseOne, takeFlow } from "./flow.js";
+export { ALERT_TYPES, parseAlert, canonicalJson, alertSubscriptionBody, subscribeAlerts, alertsReplay, alertsPending, verifyAlertSignature, alertEvents, onEvent } from "./alerts.js";
 export { parseSemver, isNewerRelease, updateNotice, checkForUpdate, scheduleUpdateCheck, resetUpdateCheck, isUpdateCheckDisabled } from "./update.js";
 export { PoascanError, BadRequest, Forbidden, Unauthorized, NotFound, RateLimited, Unavailable, HostNotAllowed, ResponseTooLarge, RetryAfterTooLong, RedirectRefused,
+  Conflict, SlotLatched, ReauthRequired, OutcomeUnknown, WaitTimeout, FlowStopped, isLatched, parseWarming, classifyError, normalizeFee,
   cleanText, isMissing, isWarming, warmingInfo, orNull };
 export { parseSse, judgeFill, FillTimeout, STREAMS, DEFAULT_MAX_MESSAGE_BYTES };
 export const SCAN_OPS = SCAN.OPS, SWAP_OPS = SWAP.OPS, SCAN_SPEC_VERSION = SCAN.SPEC_VERSION, SWAP_SPEC_VERSION = SWAP.SPEC_VERSION;
@@ -20,7 +27,9 @@ export const SCAN_OPS = SCAN.OPS, SWAP_OPS = SWAP.OPS, SCAN_SPEC_VERSION = SCAN.
 export const DEFAULT_BASE = "https://poascan.io";
 export const SWAP_BASE = "https://poaswap.io/api/v1";
 const NO_QUERY = new Set(["token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"]);
-export const VERSION = "0.5.0";
+export const VERSION = "0.6.0";
+export const MINEPOA_BASE = "https://minepoa.com";
+export const MINEPOA_ALT_BASE = "https://minepoa.org";
 /** The payout.state values POASwap reports on a /book ask and after a fill. Anything else a future server sends reads as "unknown". */
 export const PAYOUT_STATES = Object.freeze(["verified", "unverified", "unknown"]);
 /** payout.state as one of PAYOUT_STATES. A missing payout, a missing state or a value this version does not know is "unknown", never "verified". */
@@ -82,8 +91,10 @@ class BaseClient {
     this.retryWrites = retryWrites;
     this.userAgent = userAgent || `poascan-js/${VERSION} (+https://github.com/jakegallen/poascan/tree/main/sdk)`;
     this._origin = u.origin;
+    this._opts = { timeoutMs, maxRetries, maxWaitS, maxResponseBytes, pinHost, redirect, userAgent: this.userAgent, fetch: f, sleep, updateCheck: false };
     this._fetch = f || globalThis.fetch.bind(globalThis);
     this._sleep = sleep || ((s) => sleepMs(s * 1000));
+    this._customSleep = !!sleep;
     scheduleUpdateCheck({ updateCheck, current: VERSION, kind: "js", userAgent: this.userAgent });
   }
 
@@ -94,7 +105,8 @@ class BaseClient {
     if (origin !== this._origin) throw new HostNotAllowed("request would go to a host other than the configured one; refused");
   }
 
-  async request(method, path, { query = {}, body, headers = {}, signal } = {}) {
+  async request(method, path, { query = {}, body, headers = {}, signal, maxRetries } = {}) {
+    const maxR = Number.isInteger(maxRetries) && maxRetries >= 0 ? maxRetries : this.maxRetries;   // a write passes 0: it is never retried on its own
     const bad = Object.keys(query).filter((k) => NO_QUERY.has(k.toLowerCase()));
     if (bad.length) throw new TypeError(`${bad.join(", ")} never goes in a URL; pass secret or token so it travels in a header`);
     const q = new URLSearchParams();
@@ -114,7 +126,7 @@ class BaseClient {
         } catch (e) {
           const why = `${e?.message || ""} ${e?.cause?.message || ""}`;
           if (/redirect/i.test(why)) throw new RedirectRefused("the server answered with a redirect; redirects are refused");
-          if (mayRetry && attempt < this.maxRetries) { res = null; break; }
+          if (mayRetry && attempt < maxR) { res = null; break; }
           throw new PoascanError(`network error: ${e?.message || e}`);
         }
         const isRedirect = res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400);
@@ -133,13 +145,13 @@ class BaseClient {
       if (res.ok) return data;
       const d = data && typeof data === "object" ? data : { error: String(data || `HTTP ${res.status}`).slice(0, 300) };
       const ra = retryAfter(res.headers.get("Retry-After"), d.retry_after_s);
-      const retryable = (res.status === 429 || res.status === 503) && mayRetry && attempt < this.maxRetries;
+      const retryable = (res.status === 429 || res.status === 503) && mayRetry && attempt < maxR;
       if (retryable) {
         if (ra !== null && ra > this.maxWaitS) throw new RetryAfterTooLong(`the server asked to wait ${ra}s, more than maxWaitS (${this.maxWaitS}s)`, { status: res.status, code: d.code ?? null, retryAfter: ra, body: d, warming: warmingOf(res, d) });
         await this._sleep(Math.min(this.maxWaitS, ra ?? 2 ** attempt));
         continue;
       }
-      const Cls = BY_STATUS[res.status] || PoascanError;
+      const Cls = isLatched(d) ? SlotLatched : BY_STATUS[res.status] || PoascanError;
       throw new Cls(typeof d.error === "string" && d.error ? d.error : `HTTP ${res.status}`, { status: res.status, code: d.code ?? null, retryAfter: ra, body: d, warming: warmingOf(res, d) });
     }
   }
@@ -208,6 +220,25 @@ export class SwapClient extends BaseClient {
 SwapClient.OPS = SWAP.OPS; SwapClient.STABILITY = SWAP.STABILITY; SwapClient.SPEC_VERSION = SWAP.SPEC_VERSION;
 SWAP.installSwapOps(SwapClient);
 
+/** minepoa.com, the network's own API: the reads the hosted flow needs and the writes your own signer authorizes (flow.js).
+ *  Pinned to its host like every client here. A write is sent once: this client never retries one, whatever its method (minepoa's hosted writes are GETs). */
+export class MinepoaClient extends BaseClient {
+  constructor({ baseUrl = MINEPOA_BASE, ...o } = {}) { super({ baseUrl, ...o, retryWrites: false }); this._altBase = baseUrl === MINEPOA_BASE ? MINEPOA_ALT_BASE : null; }
+  /** A read that may fail over to minepoa.org (same API) on a retryable failure. Writes never go through here. */
+  async read(path, opts = {}) {
+    try { return await this.request("GET", path, opts); }
+    catch (e) {
+      if (!this._altBase || classifyError(e).kind !== "retryable") throw e;
+      this._alt ??= new MinepoaClient({ ...this._opts, baseUrl: this._altBase });
+      this._alt._altBase = null;
+      return this._alt.request("GET", path, opts);
+    }
+  }
+}
+
+Object.defineProperty(SwapClient.prototype, "minepoa", { get() { return (this._minepoa ??= new MinepoaClient({ ...this._opts })); }, configurable: true });
+Object.defineProperty(SwapClient.prototype, "scanClient", { get() { return (this._scan ??= new ScanClient({ ...this._opts })); }, configurable: true });
+
 /** Follow a public POASwap stream, read only: "book" (/stream), "fills" (/fills/stream), "track" (/track/stream, pass offer)
  *  or "agent" (/agent/stream, pass token in Authorization, never the URL).
  *  for await (const ev of client.swap.stream("fills", { pair: "SOL-solana" })) ...  See sseStream for the options. */
@@ -238,12 +269,30 @@ SwapClient.prototype.watchAsk = function (offerId, opts) { return PLAN.watchAsk(
 SwapClient.prototype.waitForOffer = function (opts) { return PLAN.waitForOffer(this, opts); };
 SwapClient.prototype.makerOfferPlan = function (opts) { return PLAN.makerOfferPlan(opts); };
 
+/** 0.6.0: timing, waiting, settlement and the hands-off flows (flow.js), and swap alerts (alerts.js). Writes need your signer and approve callbacks. */
+SwapClient.prototype.window = function (opts) { return FLOW.window(this, opts); };
+SwapClient.prototype.waitUntilReady = function (opts) { return FLOW.waitUntilReady(this, opts); };
+SwapClient.prototype.waitFor = function (offerId, stage, opts) { return FLOW.waitFor(this, offerId, stage, opts); };
+SwapClient.prototype.settlement = function (offerId, opts) { return FLOW.settlement(this, offerId, opts); };
+SwapClient.prototype.refundsByOffer = function (offerId, opts) { return FLOW.refundsByOffer(this, offerId, opts); };
+SwapClient.prototype.reclaim = function (offerId, opts) { return FLOW.reclaim(this, offerId, opts); };
+SwapClient.prototype.createOfferSafe = function (opts) { return FLOW.createOfferSafe(this, opts); };
+SwapClient.prototype.releaseOne = function (offerId, expectedRef, opts) { return FLOW.releaseOne(this, offerId, expectedRef, opts); };
+SwapClient.prototype.takeFlow = function (opts) { return FLOW.takeFlow(this, opts); };
+SwapClient.prototype.alerts = function () {
+  const sw = this;
+  return { subscribe: (o) => ALERTS.subscribeAlerts(sw, o), replay: (id, o) => ALERTS.alertsReplay(sw, id, o), pending: (id, o) => ALERTS.alertsPending(sw, id, o),
+    events: (id, o) => ALERTS.alertEvents(sw, id, o), onEvent: (id, handler, o) => ALERTS.onEvent(sw, id, handler, o), verifySignature: ALERTS.verifyAlertSignature, parse: ALERTS.parseAlert };
+};
+
 /** new PoascanClient().scan.agentProfile("poa1...") and .swap.quote({ pair: "SOL-solana", side: "buy", amount: 0.1 })
  * scanBaseUrl and swapBaseUrl point each side elsewhere; other options apply to both. */
 export class PoascanClient {
-  constructor({ scanBaseUrl = DEFAULT_BASE, swapBaseUrl = SWAP_BASE, ...o } = {}) {
+  constructor({ scanBaseUrl = DEFAULT_BASE, swapBaseUrl = SWAP_BASE, minepoaBaseUrl = MINEPOA_BASE, ...o } = {}) {
     this.scan = new ScanClient({ baseUrl: scanBaseUrl, ...o });
     this.swap = new SwapClient({ baseUrl: swapBaseUrl, ...o });
+    this.minepoa = new MinepoaClient({ baseUrl: minepoaBaseUrl, ...o });
+    this.swap._scan = this.scan; this.swap._minepoa = this.minepoa;   // the helpers in flow.js find their siblings here
   }
 }
 export default PoascanClient;

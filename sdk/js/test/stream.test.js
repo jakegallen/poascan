@@ -264,9 +264,9 @@ test("SDK stays read only: no stream or watcher request uses a body or a method 
 });
 
 // ---- typed models and the pinned spec
-test("quote and book are in the pinned 1.1.8 spec with their query params", async () => {
+test("quote and book are in the pinned spec with their query params", async () => {
   const { SWAP_SPEC_VERSION } = await import("../src/index.js");
-  assert.equal(SWAP_SPEC_VERSION, "1.1.10");
+  assert.equal(SWAP_SPEC_VERSION, "1.1.12");
   assert.ok(SWAP_OPS.quote && SWAP_OPS.book);
   const f = fakeFetch(() => json({ quote_id: "q" }));
   await new SwapClient({ fetch: f }).quote({ route: "best", usd: 5 });

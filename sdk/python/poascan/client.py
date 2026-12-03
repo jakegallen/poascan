@@ -14,11 +14,15 @@ from . import _scan, _swap
 from . import stream as _stream
 from . import update as _update
 from . import plan as _plan
+from . import flow as _flow
+from . import alerts as _alerts
 
 DEFAULT_BASE = "https://poascan.io"
 SWAP_BASE = "https://poaswap.io/api/v1"
 NO_QUERY = {"token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"}
-VERSION = "0.5.0"
+VERSION = "0.6.0"
+MINEPOA_BASE = "https://minepoa.com"
+MINEPOA_ALT_BASE = "https://minepoa.org"
 DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 LIST_KEYS = ("rows", "items", "txs", "results", "tokens", "collections", "events", "domains", "holders", "balances", "records")
 SAFE_METHODS = ("GET", "HEAD", "OPTIONS")   # the only ones retried on their own
@@ -81,6 +85,9 @@ class _Base:
         self.retry_writes = retry_writes
         self.user_agent = user_agent or f"poascan-python/{VERSION} (+https://github.com/jakegallen/poascan/tree/main/sdk)"
         self._sleep = sleep
+        self._custom_sleep = sleep is not time.sleep
+        self._opts = dict(timeout=timeout, max_retries=max_retries, max_wait=max_wait, user_agent=self.user_agent, sleep=sleep, max_response_bytes=max_response_bytes,
+                          pin_host=pin_host, follow_redirects=follow_redirects, update_check=False)
         self._origin = _origin(self.base_url)
         handler = _SameHostRedirect(self._pin) if follow_redirects else _NoRedirect()
         self._opener = urllib.request.build_opener(handler)
@@ -106,7 +113,8 @@ class _Base:
         return r.read()
 
     # transport
-    def request(self, method, path, query=None, body=None, headers=None):
+    def request(self, method, path, query=None, body=None, headers=None, max_retries=None):
+        max_r = max_retries if isinstance(max_retries, int) and max_retries >= 0 else self.max_retries   # a write passes 0: never retried on its own
         q = {k: v for k, v in (query or {}).items() if v is not None}
         bad = sorted(k for k in q if str(k).lower() in NO_QUERY)
         if bad:
@@ -139,13 +147,13 @@ class _Base:
                     d = {"error": str(d)}
                 ra = _retry_after(e.headers.get("Retry-After"), d.get("retry_after_s"))
                 warming = _warming(e.code, e.headers, d)
-                if e.code in (429, 503) and may_retry and attempt < self.max_retries:
+                if e.code in (429, 503) and may_retry and attempt < max_r:
                     if ra is not None and ra > self.max_wait:
                         raise E.RetryAfterTooLong(f"the server asked to wait {ra:g}s, more than max_wait ({self.max_wait}s)", e.code, d.get("code"), ra, d, warming) from None
                     attempt += 1
                     self._sleep(min(self.max_wait, ra if ra is not None else 2 ** (attempt - 1)))
                     continue
-                cls = E.BY_STATUS.get(e.code, E.PoascanError)
+                cls = E.SlotLatched if E.is_latched(d) else E.BY_STATUS.get(e.code, E.PoascanError)
                 msg = d.get("error") if isinstance(d.get("error"), str) and d.get("error") else f"HTTP {e.code}"
                 raise cls(msg, e.code, d.get("code"), ra, d, warming) from None
             except E.PoascanError:
@@ -153,7 +161,7 @@ class _Base:
             except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
                 if isinstance(getattr(e, "reason", None), E.PoascanError):
                     raise e.reason from None
-                if may_retry and attempt < self.max_retries:
+                if may_retry and attempt < max_r:
                     attempt += 1
                     self._sleep(min(self.max_wait, 2 ** (attempt - 1)))
                     continue
@@ -271,6 +279,96 @@ class SwapClient(_Base, _swap.SwapOps):
             headers["Authorization"] = "Bearer " + str(tok)
         return headers
 
+    # ---- 0.6.0: hands-off flow. READ minepoa's docs (https://minepoa.com/go.md, /skill.md) before every write; reread, do not skim. ----
+    @property
+    def minepoa(self):
+        """The minepoa.com client the write helpers use (created on first use, pinned to its host)."""
+        m = getattr(self, "_minepoa", None)
+        if m is None:
+            o = dict(self._opts)
+            m = self._minepoa = MinepoaClient(**o)
+        return m
+
+    @property
+    def scan_client(self):
+        s = getattr(self, "_scan", None)
+        if s is None:
+            s = self._scan = ScanClient(**dict(self._opts))
+        return s
+
+    def window(self, **opts):
+        """The trade window from /swaps/status: ready, epoch_closing, closing, warming or recovering, with times read from the API. See poascan.flow.window."""
+        return _flow.window(self, **opts)
+
+    def wait_until_ready(self, **opts):
+        """Wait out a close (about 15 min), an upgrade (about 30 min today, 2 to 5 min later) or a warm-up. See poascan.flow.wait_until_ready."""
+        return _flow.wait_until_ready(self, **opts)
+
+    def wait_for(self, offer_id, stage, **opts):
+        """Wait for an offer to reach a stage; alert driven with alerts={"id", "token"}, polling as fallback. See poascan.flow.wait_for."""
+        return _flow.wait_for(self, offer_id, stage, **opts)
+
+    def settlement(self, offer_id, **opts):
+        """payment_landed (display only), attestations and refunds by offer. See poascan.flow.settlement."""
+        return _flow.settlement(self, offer_id, **opts)
+
+    def refunds_by_offer(self, offer_id, **opts):
+        return _flow.refunds_by_offer(self, offer_id, **opts)
+
+    def reclaim(self, offer_id, signer, approve, **opts):
+        """Reclaim an expired offer (a write; your signer and approve decide). Reread minepoa's docs first. See poascan.flow.reclaim."""
+        return _flow.reclaim(self, offer_id, signer, approve, **opts)
+
+    def create_offer_safe(self, plan, agent, signer, approve, **opts):
+        """Create an offer without a blind retry (a write). Reread minepoa's docs first. See poascan.flow.create_offer_safe."""
+        return _flow.create_offer_safe(self, plan, agent, signer, approve, **opts)
+
+    def release_one(self, offer_id, expected_ref, **opts):
+        """CHECK ONLY: verify exactly the expected ref is pending. Never sends; sending waits on the owner's approval. See poascan.flow.release_one."""
+        return _flow.release_one(self, offer_id, expected_ref, **opts)
+
+    def take_flow(self, offer_id, signer, approve, **opts):
+        """The resumable take flow (a write; your signer and approve decide). Reread minepoa's docs first. See poascan.flow.take_flow."""
+        return _flow.take_flow(self, offer_id, signer, approve, **opts)
+
+    def subscribe_alerts(self, agent, signer, **opts):
+        return _alerts.subscribe_alerts(self, agent, signer, **opts)
+
+    def alert_events(self, sub_id, token, **opts):
+        return _alerts.alert_events(self, sub_id, token, **opts)
+
+    def alerts_replay(self, sub_id, token, **opts):
+        return _alerts.alerts_replay(self, sub_id, token, **opts)
+
+    def alerts_pending(self, sub_id, token):
+        return _alerts.alerts_pending(self, sub_id, token)
+
+    def on_event(self, sub_id, token, handler, **opts):
+        return _alerts.on_event(self, sub_id, token, handler, **opts)
+
+
+class MinepoaClient(_Base):
+    """minepoa.com, the network's own API: the reads the hosted flow needs and the writes your own signer authorizes (poascan.flow).
+    Pinned to its host like every client here. A write is sent once: this client never retries one, whatever its method (minepoa's hosted writes are GETs)."""
+
+    def __init__(self, base_url=MINEPOA_BASE, **kw):
+        kw["retry_writes"] = False
+        super().__init__(base_url, **kw)
+        self._alt_base = MINEPOA_ALT_BASE if base_url.rstrip("/") == MINEPOA_BASE else None
+        self._alt = None
+
+    def read(self, path, query=None, headers=None):
+        """A read that may fail over to minepoa.org (same API) on a retryable failure. Writes never go through here."""
+        try:
+            return self.request("GET", path, query, None, headers)
+        except E.PoascanError as e:
+            if not self._alt_base or E.classify_error(e)["kind"] != "retryable":
+                raise
+            if self._alt is None:
+                self._alt = MinepoaClient(self._alt_base, **self._opts)
+                self._alt._alt_base = None
+            return self._alt.request("GET", path, query, None, headers)
+
 
 class Client:
     """Client().scan.agent_profile("poa1...") and Client().swap.quote(pair="SOL-solana", side="buy", amount=0.1)
@@ -281,9 +379,11 @@ class Client:
     On first construction the SDK may check poascan.io for a newer package version and print one line if one is out.
     It never installs anything. Pass update_check=False or set POASCAN_NO_UPDATE_CHECK=1 to skip."""
 
-    def __init__(self, scan_base=DEFAULT_BASE, swap_base=SWAP_BASE, **kw):
+    def __init__(self, scan_base=DEFAULT_BASE, swap_base=SWAP_BASE, minepoa_base=MINEPOA_BASE, **kw):
         self.scan = ScanClient(scan_base, **kw)
         self.swap = SwapClient(swap_base, **kw)
+        self.minepoa = MinepoaClient(minepoa_base, **kw)
+        self.swap._scan, self.swap._minepoa = self.scan, self.minepoa   # the helpers in flow.py find their siblings here
 
 
 def _query_of(fn):

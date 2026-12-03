@@ -46,7 +46,25 @@ export class ResponseTooLarge extends PoascanError {}
 export class RetryAfterTooLong extends PoascanError {}
 /** The server answered with a redirect and redirects are refused (the default). */
 export class RedirectRefused extends PoascanError {}
-export const BY_STATUS = { 400: BadRequest, 401: Unauthorized, 403: Forbidden, 404: NotFound, 413: BadRequest, 414: BadRequest, 429: RateLimited, 503: Unavailable };
+/** 409: a duplicate or a write already in flight. Never retried: read the offer first. */
+export class Conflict extends PoascanError {}
+/** A "slot latched" or duplicate-slot answer. Hard stop: never resend into a used slot. */
+export class SlotLatched extends PoascanError {}
+/** A credential was refused (401). Stop writes, get a fresh credential from the owner, then start again. */
+export class ReauthRequired extends Unauthorized {}
+/** A write may or may not have landed (timeout, 5xx, 524, 408 job_expired). Read state; at most one retry, with the SAME Idempotency-Key. */
+export class OutcomeUnknown extends PoascanError {}
+/** A wait ran out before the thing it waited for happened. Nothing was written because of it. */
+export class WaitTimeout extends PoascanError {}
+/** A helper refused to go on (a safety check failed, a step would repeat, a check-only helper was asked to send). Nothing was sent. */
+export class FlowStopped extends PoascanError {}
+export const BY_STATUS = { 400: BadRequest, 401: Unauthorized, 403: Forbidden, 404: NotFound, 409: Conflict, 413: BadRequest, 414: BadRequest, 429: RateLimited, 503: Unavailable };
+
+/** True when an error body or message says a slot is latched or a duplicate slot. */
+export function isLatched(x) {
+  const t = typeof x === "string" ? x : x && typeof x === "object" ? `${x.error ?? ""} ${x.code ?? ""} ${x.message ?? ""}` : "";
+  return /slot[\s_-]*latched|latched[\s_-]*slot|nonce[_ -]?slot[_ -]?used|duplicate[\s_-]*slot/i.test(t);
+}
 
 // found:false and warming helpers
 
@@ -87,4 +105,88 @@ export async function orNull(promise) {
     if (isMissing(e)) return null;
     throw e;
   }
+}
+
+const num = (v, lo = 0, hi = 86400 * 7) => {
+  const n = typeof v === "string" && v.trim() !== "" ? Number(v) : v;
+  return typeof n === "number" && Number.isFinite(n) && n >= lo ? Math.min(n, hi) : null;
+};
+
+/**
+ * Defensive reader for a minepoa or POASwap warm-up answer. Takes a 503 body (object, JSON string, plain text), an error, or a
+ * { status, headers, body } shape. Never throws. Returns { warming, phase, readyEtaSeconds, retryAfterSeconds, startedAt, code }.
+ * Accepts error, phase, ready_eta_seconds, retry_after_seconds (or retry_after_s), started_at, and the nested meta.node_warming form.
+ * Numbers may be strings; negative or non-finite values are dropped; a huge value is capped at 7 days.
+ */
+export function parseWarming(x) {
+  const out = { warming: false, phase: null, readyEtaSeconds: null, retryAfterSeconds: null, startedAt: null, code: null };
+  try {
+    let b = x instanceof PoascanError ? x.body : x && typeof x === "object" && "body" in x && !("error" in x) ? x.body : x;
+    if (typeof b === "string") { try { b = JSON.parse(b); } catch { b = { error: b }; } }
+    if (!b || typeof b !== "object") return x instanceof PoascanError && x.warming ? { ...out, warming: true } : out;
+    const w = warmOf(b) || b;
+    const text = `${b.error ?? ""} ${b.code ?? ""} ${b.phase ?? ""} ${w.phase ?? ""}`;
+    const flagged = (x instanceof PoascanError && !!x.warming) || b.warming === true || !!b.node_warming || !!b.meta?.node_warming || (b.node && b.node.warming === true)
+      || /loading_ledger|warming|epoch_closing|replaying|syncing/i.test(text);
+    out.warming = !!flagged;
+    const ph = w.phase ?? b.phase; out.phase = typeof ph === "string" ? cleanText(ph, 60) : null;
+    out.code = typeof b.code === "string" ? cleanText(b.code, 60) : typeof b.error === "string" && /^[a-z_]{3,40}$/.test(b.error) ? b.error : null;
+    out.readyEtaSeconds = num(w.ready_eta_seconds ?? b.ready_eta_seconds);
+    out.retryAfterSeconds = num(w.retry_after_seconds ?? b.retry_after_seconds ?? w.retry_after_s ?? b.retry_after_s ?? (x instanceof PoascanError ? x.retryAfter : null));
+    const st = w.started_at ?? b.started_at; out.startedAt = typeof st === "string" ? cleanText(st, 40) : num(st, 0, 1e12);
+  } catch { /* never throws */ }
+  return out;
+}
+
+/**
+ * Sort an error into what to do next. kind is one of:
+ *   "retryable"  503 warming, loading_ledger or epoch_closing, a 429, a read timeout. Wait retryAfterS (when given), then try again. Nothing was accepted.
+ *   "reauth"     401: stop, get a fresh credential from the owner. Do not retry with the same one.
+ *   "latched"    slot latched or duplicate slot: hard stop, never resend.
+ *   "conflict"   409: do not retry, read the offer.
+ *   "unknown"    a write that may have landed (timeout, 5xx other than 503, 524, 408): read state, then at most one retry with the SAME key.
+ *   "hard"       any other 4xx or a local error: fix the request.
+ * write: true means the call was a write, so a timeout is "unknown" and not "retryable".
+ */
+export function classifyError(e, { write = false } = {}) {
+  const base = (kind, reason, extra = {}) => ({ kind, retry: kind === "retryable", retryAfterS: null, reason, ...extra });
+  const body = e instanceof PoascanError ? e.body : null;
+  if (e instanceof SlotLatched || isLatched(body) || isLatched(e?.message)) return base("latched", "slot latched: stop, never resend into a used slot");
+  if (e instanceof Unauthorized || e?.status === 401) return base("reauth", "the credential was refused: stop writes and get a fresh one from the owner");
+  const w = parseWarming(e);
+  if (e?.status === 503 || w.warming) return base("retryable", w.warming ? `minepoa is warming${w.phase ? ` (${w.phase})` : ""}` : "service unavailable", { retryAfterS: w.retryAfterSeconds ?? w.readyEtaSeconds ?? num(e?.retryAfter), warming: w });
+  if (e?.status === 429) return base("retryable", "rate limited or queue full: not accepted", { retryAfterS: num(e.retryAfter) });
+  if (e?.status === 408) return base("unknown", "job expired or timed out: the result is unknown, read state, do not resubmit");
+  if (e?.status === 409) return base("conflict", "duplicate or in flight: do not retry, read the offer");
+  const net = e?.status == null && (e instanceof PoascanError || e?.name === "AbortError" || e?.name === "TimeoutError" || /timeout|timed out|network|fetch failed|ECONN|EAI_AGAIN/i.test(String(e?.message || "")));
+  if (net) return write ? base("unknown", "network error or timeout on a write: it may have landed") : base("retryable", "network error or timeout");
+  if (typeof e?.status === "number" && e.status >= 500) return write ? base("unknown", `HTTP ${e.status} on a write: it may have landed`) : base("retryable", `HTTP ${e.status}`);
+  return base("hard", cleanText(e?.message || "request refused", 120));
+}
+
+const feeNum = (v) => { const n = typeof v === "string" && v.trim() !== "" ? Number(v) : v; return typeof n === "number" && Number.isFinite(n) ? n : null; };
+
+/**
+ * One fee object from a reply that may carry two (a top-level fee and fill.fee) or flat fee_bp, fee_pct, fee_poa fields.
+ * Returns { bp, pct, poa, usd, paidBy, basis, sources, mismatch }. Unknown parts are null. mismatch lists fields where two sources disagree.
+ */
+export function normalizeFee(reply) {
+  const cands = [];
+  const add = (src, f) => { if (f && typeof f === "object") cands.push([src, f]); };
+  add("fee", reply?.fee); add("fill.fee", reply?.fill?.fee); add("summary.fee", reply?.summary?.fee); add("quote.fee", reply?.quote?.fee);
+  if (reply && typeof reply === "object" && (reply.fee_bp != null || reply.fee_poa != null || reply.fee_pct != null)) add("flat", { bp: reply.fee_bp, pct: reply.fee_pct, poa: reply.fee_poa });
+  if (reply && typeof reply.fee === "number") add("fee", { poa: reply.fee });
+  const out = { bp: null, pct: null, poa: null, usd: null, paidBy: null, basis: null, sources: cands.map((c) => c[0]), mismatch: [] };
+  for (const [, f] of cands) {
+    const got = { bp: feeNum(f.bp ?? f.fee_bp), pct: feeNum(f.pct ?? f.fee_pct), poa: feeNum(f.poa ?? f.fee_poa ?? f.amount), usd: feeNum(f.usd) };
+    for (const k of ["bp", "pct", "poa", "usd"]) {
+      if (got[k] === null) continue;
+      if (out[k] === null) out[k] = got[k]; else if (out[k] !== got[k] && !out.mismatch.includes(k)) out.mismatch.push(k);
+    }
+    if (!out.paidBy && typeof f.paid_by === "string") out.paidBy = cleanText(f.paid_by, 20);
+    if (!out.basis && typeof f.basis === "string") out.basis = cleanText(f.basis, 200);
+  }
+  if (out.bp === null && out.pct !== null) out.bp = Math.round(out.pct * 100);
+  if (out.pct === null && out.bp !== null) out.pct = out.bp / 100;
+  return out;
 }

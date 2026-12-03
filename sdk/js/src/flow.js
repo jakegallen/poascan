@@ -1,0 +1,626 @@
+// Hands-off helpers for POASwap and minepoa: timing window, waits, settlement view, and the resumable take flow.
+// READ FIRST: minepoa's own docs (https://minepoa.com/go.md and https://minepoa.com/skill.md) are the source of truth for every write.
+// Reread the section for a call before each write, field by field. Do not skim. These helpers only fill gaps. Then see https://poaswap.io/docs/sdk/ (alerts.md, timing.md, recovery.md).
+// The SDK never signs and never holds a key. A write helper builds an unsigned request and hands it to YOUR signer callback; the callback
+// returns the credential headers to attach (or you pass `send` and transport it yourself). Nothing is sent without approve(). Browser safe: no node: imports.
+import { PoascanError, Unauthorized, FlowStopped, WaitTimeout, ReauthRequired, SlotLatched, OutcomeUnknown, classifyError, parseWarming, normalizeFee, cleanText } from "./errors.js";
+import { newIdempotencyKey, quoteToTake, preflight } from "./plan.js";
+import { alertEvents } from "./alerts.js";
+
+const isHex64 = (s) => /^[0-9a-f]{64}$/i.test(String(s));
+const iso = (ms) => new Date(ms).toISOString();
+const abortError = (signal) => signal?.reason instanceof Error ? signal.reason : Object.assign(new Error("aborted"), { name: "AbortError" });
+const nap = async (client, s, signal) => { if (signal?.aborted) throw abortError(signal); await client._sleep(Math.max(0, s)); if (signal?.aborted) throw abortError(signal); };
+/** A sleep that can be cancelled: a real timer on the default clock, the client's own sleep when you injected one. */
+function timer(client, s) {
+  if (client._customSleep) return { promise: client._sleep(s).then(() => "timeout"), cancel() {} };
+  let t; const promise = new Promise((r) => { t = setTimeout(() => r("timeout"), s * 1000); });
+  return { promise, cancel() { clearTimeout(t); } };
+}
+
+// ---------- stages ----------
+/** The offer stages the SDK reports, in order. attesting: filled, payment confirmations in progress, POA not credited yet. settled: POA credited. */
+export const OFFER_STAGES = Object.freeze(["open", "taken", "payment_held", "pending_receipt", "receipt_ready", "filled", "attesting", "settled"]);
+/** Stages that end an offer without a fill. */
+export const END_STAGES = Object.freeze(["expired", "cancelled", "refunded", "delisted"]);
+const lc = (v) => String(v ?? "").toLowerCase();
+const pos = (v) => typeof v === "number" && v > 0;
+/** One stage name from a POASwap /status reply (and optionally a POAScan swaps row or settlement view). Never throws; "unknown" for anything unrecognized. */
+export function offerStageOf(status, extra) {
+  const s = status && typeof status === "object" ? status : {}, x = extra && typeof extra === "object" ? extra : {};
+  const st = lc(s.state || x.status || x.node_state);
+  const xs = lc(x.status || x.node_state);
+  const refunded = st === "refunded" || xs === "refunded" || (s.refund && lc(s.refund.state) && !["none", "unknown", ""].includes(lc(s.refund.state)));
+  if (refunded) return "refunded";
+  if (/^expired/.test(st) && !s.take_pending) return "expired";
+  if (st === "cancelled" || st === "canceled" || xs === "cancelled") return "cancelled";
+  if (st === "delisted") return "delisted";
+  const credit = s.poa_credit || {};
+  const credited = credit.final === true || /^(credited|done|final|released|paid)$/.test(lc(credit.state)) || !!credit.txid;
+  const pa = s.payment_attestations ?? x.payment_attestations ?? x.paymentAttestations, fa = s.fill_attestations ?? x.fill_attestations ?? x.fillAttestations;
+  const landed = s.payment_landed === true || x.payment_landed === true || x.paymentLanded === true;
+  if (st === "filled" || xs === "filled") return credited ? "settled" : (pos(pa) || pos(fa) || landed ? "attesting" : "filled");
+  const takeSeen = s.take_pending === true || s.receipt_waiting === true || st === "held" || xs === "held" || s.payment_seen === true || s.receipt_seen === true;
+  if (takeSeen || st === "taken") {
+    const rs = lc(s.receipt?.state);
+    if (s.receipt_ready === true || s.receipt_seen === true || /^(signed|ready|seen)$/.test(rs)) return "receipt_ready";
+    if (s.receipt_waiting === true) return "pending_receipt";
+    if (s.payment_seen === true || /^(held|seen|landed|final)$/.test(lc(s.payment?.state))) return "payment_held";
+    return "taken";
+  }
+  if (st === "open" || st === "live") return "open";
+  return "unknown";
+}
+
+// ---------- timing ----------
+/**
+ * The trade window, read from POASwap /swaps/status (trade_window). Never throws on a read failure: it returns state "unknown" (or "warming" for a 503 warm-up).
+ * { state, light, phase, readyEtaSeconds, nextCloseInS, safeMinSecondsLeft, message, available, ready, defer, caution, notice, known }.
+ * An epoch close takes about 15 min and an upgrade about 30 min today (shrinking to 2 to 5 min); the API stops accepting writes in those windows. Every number comes from the API, none is a constant.
+ * Pass notices: true to also read minepoa's public notices (/api/notices) once, optional, additive: a pause or planned restart shows as window.notice.
+ */
+export async function window(swap, { signal, notices = false } = {}) {
+  const w = { state: "unknown", light: null, phase: null, readyEtaSeconds: null, nextCloseInS: null, safeMinSecondsLeft: null, message: null, available: null,
+    ready: false, defer: false, caution: false, notice: null, known: false, readError: null };
+  try {
+    const st = await swap.swapsStatus({ signal });
+    w.available = st?.available === true ? true : st?.available === false ? false : null;
+    const tw = st?.trade_window;
+    if (tw && typeof tw === "object") {
+      w.known = true; w.state = lc(tw.state) || "unknown"; w.light = tw.light ?? null; w.phase = typeof tw.phase === "string" ? cleanText(tw.phase, 60) : null;
+      const n = (v) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
+      w.readyEtaSeconds = n(tw.ready_eta_seconds); w.nextCloseInS = n(tw.next_close_in_s); w.safeMinSecondsLeft = n(tw.safe_min_seconds_left);
+      w.message = typeof tw.message === "string" ? cleanText(tw.message, 300) : null;
+    }
+  } catch (e) {
+    const p = parseWarming(e);
+    w.readError = cleanText(e?.message || e, 120);
+    if (p.warming) { w.state = "warming"; w.phase = p.phase; w.readyEtaSeconds = p.readyEtaSeconds ?? p.retryAfterSeconds; w.known = true; }
+  }
+  if (notices) {
+    try {
+      const r = await swap.minepoa.read("/api/notices", { signal });
+      const list = Array.isArray(r) ? r : Array.isArray(r?.active) ? r.active : Array.isArray(r?.notices) ? r.notices : [];
+      const hit = list.find((x) => x && /pause|restart|upgrade|maint|outage|critical|reboot/i.test(`${x.type ?? ""} ${x.kind ?? ""} ${x.title ?? ""} ${x.msg ?? x.text ?? x.message ?? ""}`));
+      if (hit) w.notice = { text: cleanText(hit.msg ?? hit.text ?? hit.message ?? hit.title ?? "", 300), starts: hit.starts_at ?? hit.start ?? hit.issued_ts ?? null, ends: hit.ends_at ?? hit.end ?? hit.expires_ts ?? null };
+    } catch { /* optional */ }
+  }
+  w.ready = w.state === "ready" && w.available !== false && !(w.notice && /pause/i.test(w.notice.text));
+  w.defer = ["epoch_closing", "closing", "warming"].includes(w.state) || w.available === false;
+  w.caution = w.state === "recovering" || (w.notice && !w.defer);
+  return w;
+}
+
+/**
+ * Wait until the window is ready (a close, an upgrade or a warm-up is over). Polls /swaps/status gently, longer between reads when readyEtaSeconds is large.
+ * Returns the ready window. Throws WaitTimeout after timeoutMs (default 45 min) unless throwOnTimeout is false (then returns { ready: false, window }).
+ * Options: timeoutMs, minIntervalS (15), maxIntervalS (120), signal, onWait(window), now, throwOnTimeout, notices.
+ */
+export async function waitUntilReady(swap, { timeoutMs = 45 * 60000, minIntervalS = 15, maxIntervalS = 120, signal, onWait, now = Date.now, throwOnTimeout = true, notices = false } = {}) {
+  const t0 = now(); let n = 0, w = null;
+  for (;;) {
+    w = await window(swap, { signal, notices });
+    if (w.ready) return w;
+    try { onWait?.(w); } catch {}
+    if (now() - t0 >= timeoutMs) {
+      if (throwOnTimeout) throw new WaitTimeout(`the window was not ready after ${Math.round(timeoutMs / 1000)} s (state ${w.state})`, { body: w });
+      return { ready: false, window: w };
+    }
+    const hint = w.readyEtaSeconds !== null ? Math.max(minIntervalS, Math.min(maxIntervalS, w.readyEtaSeconds / 4)) : Math.min(maxIntervalS, minIntervalS * 2 ** Math.min(n, 4));
+    n++;
+    await nap(swap, Math.min(hint, Math.max(0, (timeoutMs - (now() - t0)) / 1000)), signal);
+  }
+}
+
+// ---------- waiting ----------
+const idx = (s) => OFFER_STAGES.indexOf(s);
+/**
+ * Wait until an offer reaches a stage (OFFER_STAGES order; reaching a later stage counts). Alert driven when you pass alerts: { id, token }: every alert for this
+ * offer wakes one /status read, and polling (every pollS, default 30) is only the fallback and the heartbeat. An end stage (expired, cancelled, refunded, delisted)
+ * returns early with ended set. Errors are classified: retryable (503 warming, timeouts, 429) back off and go on, reauth on the alert stream falls back to polling
+ * (alertsError set), latched throws SlotLatched, anything hard throws. Returns { reached, stage, ended, via: "alerts" | "poll", timedOut, elapsedMs, reply, alertsError }.
+ * Options: alerts, pollS, timeoutMs (default 24 h), signal, onUpdate({ stage, via, reply }), also (async () => truthy marks reached via "also"), throwOnTimeout, now.
+ */
+export async function waitFor(swap, offerId, stage, opts = {}) {
+  if (!isHex64(offerId)) throw new TypeError("offerId must be a 64-hex offer id");
+  if (idx(stage) < 0 && !END_STAGES.includes(stage)) throw new TypeError(`stage must be one of ${[...OFFER_STAGES, ...END_STAGES].join(", ")}`);
+  const { alerts, pollS = 30, timeoutMs = 86400000, signal, onUpdate, also, throwOnTimeout = false, now = Date.now } = opts;
+  const t0 = now(), ctl = new AbortController();
+  const onAbort = () => ctl.abort(signal.reason);
+  if (signal) { if (signal.aborted) throw abortError(signal); signal.addEventListener("abort", onAbort, { once: true }); }
+  let it = alerts?.id && alerts?.token ? alertEvents(swap, alerts.id, { token: alerts.token, since: alerts.since, signal: ctl.signal, maxReconnects: 3, includeHeartbeats: false })[Symbol.asyncIterator]() : null;
+  let pull = null, alertsError = null, last = null, lastStage = null, via = it ? "alerts" : "poll", errs = 0, woke = "poll";
+  const result = (o) => ({ reached: false, stage: lastStage, ended: null, via: woke, timedOut: false, elapsedMs: now() - t0, reply: last, alertsError: alertsError ? cleanText(alertsError.message || alertsError, 120) : null, ...o });
+  const wake = async (s) => {
+    if (!it) { await nap(swap, s, ctl.signal); woke = "poll"; return; }
+    const tm = timer(swap, s);
+    try {
+      for (;;) {
+        pull ??= it.next().then((r) => ({ r }), (e) => ({ e }));
+        const got = await Promise.race([pull, tm.promise]);
+        if (got === "timeout") { woke = "poll"; return; }
+        pull = null;
+        if (got.e) { if (ctl.signal.aborted) throw abortError(ctl.signal); alertsError = got.e; it = null; woke = "poll"; return; }
+        if (got.r.done) { it = null; woke = "poll"; return; }
+        const ev = got.r.value;
+        if (ev?.offerId === offerId || ev?.network || ev?.type === "gap") { woke = "alerts"; return; }
+      }
+    } finally { tm.cancel(); }
+  };
+  try {
+    for (;;) {
+      try {
+        const r = await swap.statusByOfferId(offerId, { signal: ctl.signal });
+        errs = 0; last = r;
+        const cur = r?.found === false ? "unknown" : offerStageOf(r);
+        if (cur !== lastStage) { lastStage = cur; try { onUpdate?.({ stage: cur, via: woke, reply: r }); } catch {} }
+        if (cur === stage || (idx(cur) >= 0 && idx(stage) >= 0 && idx(cur) >= idx(stage))) return result({ reached: true, via: woke });
+        if (END_STAGES.includes(cur)) return result({ ended: cur, via: woke });
+        if (also && (await also(r))) return result({ reached: true, via: "also" });
+      } catch (e) {
+        if (ctl.signal.aborted) throw abortError(ctl.signal);
+        if (e?.status === 404 || e?.body?.found === false) { /* not ingested yet */ } else {
+          const k = classifyError(e);
+          if (k.kind === "latched") throw e;
+          if (k.kind === "reauth") throw e instanceof Unauthorized ? e : new ReauthRequired("credential refused", { status: 401 });
+          if (k.kind !== "retryable") throw e;
+          errs++;
+          await nap(swap, k.retryAfterS ?? Math.min(60, 2 ** Math.min(errs, 6)), ctl.signal);
+        }
+      }
+      if (now() - t0 >= timeoutMs) { if (throwOnTimeout) throw new WaitTimeout(`${stage} not reached in ${Math.round(timeoutMs / 1000)} s`); return result({ timedOut: true }); }
+      await wake(Math.max(1, Math.min(pollS, (timeoutMs - (now() - t0)) / 1000)));
+    }
+  } finally { if (signal) signal.removeEventListener("abort", onAbort); ctl.abort(new Error("wait finished")); try { await it?.return?.(); } catch {} }
+}
+
+// ---------- settlement and refunds ----------
+const asNum = (v) => { const n = typeof v === "string" && v.trim() !== "" ? Number(v) : v; return typeof n === "number" && Number.isFinite(n) ? n : null; };
+const firstDef = (...v) => v.find((x) => x !== undefined && x !== null);
+
+/** Refund rows for one offer from a close record (basis.escrow_refunds, or the same key at the top). Rows are { offer, maker, amount } with no txid: identify a refund by offer id plus close epoch. */
+export function refundsFromRecord(record, offerId, epoch = null) {
+  const rows = record?.basis?.escrow_refunds ?? record?.escrow_refunds;
+  if (!Array.isArray(rows)) return [];
+  const want = String(offerId).toLowerCase();
+  return rows.filter((r) => r && String(r.offer ?? r.offer_id ?? "").toLowerCase() === want).map((r) => ({
+    offer: want, maker: typeof r.maker === "string" ? r.maker : null, amount: asNum(r.amount), amountRaw: r.amount ?? null,
+    epoch: epoch ?? asNum(record?.epoch ?? record?.n), closeTs: asNum(record?.close_ts ?? record?.ts) ?? null, refundTxid: null,
+    source: "close_record", note: "the close record names no refund txid: the refund is a state change in that close's signed record",
+  }));
+}
+
+/**
+ * Refunds for one offer. Fast path: POAScan's /api/v1/swaps/{offer} row, which carries escrow_refund when a close names the offer. Deep path (opt-in, large):
+ * pass epochs: [n, ...] to scan those close records (each is several MB, so keep the list short and never poll it). Returns { offer, refunded, refunds, checkedEpochs, note }.
+ * refunded is true when a refund row was found, null (not false) when nothing was found: absent from a close means not refunded by that close.
+ */
+export async function refundsByOffer(swap, offerId, { epochs = [], scan, signal, maxRecordBytes = 32 * 1024 * 1024 } = {}) {
+  if (!isHex64(offerId)) throw new TypeError("offerId must be a 64-hex offer id");
+  const sc = scan ?? swap.scanClient, refunds = [], checked = [];
+  try {
+    const row = await sc.request("GET", `/api/v1/swaps/${offerId}`, { signal });
+    const er = row?.escrow_refund;
+    if (er && typeof er === "object") refunds.push({ offer: offerId, maker: er.maker ?? row.maker ?? null, amount: asNum(er.amount), amountRaw: er.amount ?? null, epoch: asNum(er.epoch), closeTs: asNum(er.close_ts), refundTxid: er.refund_txid ?? null, source: "swaps_row", note: er.refund_txid ? "" : "no refund txid: identify by offer id plus close epoch" });
+  } catch (e) { if (classifyError(e).kind === "hard" && e?.status !== 404) throw e; }
+  for (const n of epochs) {
+    checked.push(n);
+    const rec = await sc.request("GET", `/api/v1/epoch/${encodeURIComponent(n)}/record`, { signal, maxRetries: 1 }).catch((e) => { if (e?.status === 404) return null; throw e; });
+    for (const r of refundsFromRecord(rec, offerId, n)) if (!refunds.some((x) => x.epoch === r.epoch && x.source === "close_record")) refunds.push(r);
+  }
+  return { offer: offerId, refunded: refunds.length ? true : null, refunds, checkedEpochs: checked, note: "identify a refund by offer id plus close epoch; rows have no txid" };
+}
+
+/**
+ * The settlement view of one offer: payment_landed, payment_attestations, fill_attestations and refunds by offer. Reads POAScan's swaps row and POASwap /status.
+ * Operator semantics: payment_landed is display only. It is true once payment_attestations is above zero and it does NOT release escrow (releasesEscrow is always false).
+ * A missing payment_landed is unknown (null), never false. attestationsNeeded (the K in n of K) and etaSeconds are filled only when the API sends them, else null.
+ */
+export async function settlement(swap, offerId, { scan, signal, epochs = [] } = {}) {
+  if (!isHex64(offerId)) throw new TypeError("offerId must be a 64-hex offer id");
+  const sc = scan ?? swap.scanClient, errors = [];
+  const [row, st] = await Promise.all([
+    sc.request("GET", `/api/v1/swaps/${offerId}`, { signal }).catch((e) => { errors.push(`swaps row: ${cleanText(e?.message || e, 80)}`); return null; }),
+    swap.statusByOfferId(offerId, { signal }).catch((e) => { errors.push(`status: ${cleanText(e?.message || e, 80)}`); return null; }),
+  ]);
+  const get = (k) => firstDef(row?.[k], st?.[k]);
+  const pa = asNum(get("payment_attestations")), fa = asNum(get("fill_attestations"));
+  const raw = get("payment_landed");
+  let landed = raw === true || raw === false ? raw : typeof raw === "string" || typeof raw === "number" ? (raw !== "" && raw !== 0 && raw !== "0" ? true : null) : null;
+  let derived = false;
+  if (landed !== true && pa !== null && pa > 0) { landed = true; derived = true; }
+  const k = asNum(firstDef(get("attestations_needed"), get("attestations_required"), get("payment_attestations_needed")));
+  const eta = asNum(firstDef(get("settle_eta_seconds"), get("attestation_eta_seconds"), get("eta_seconds")));
+  const refunds = await refundsByOffer(swap, offerId, { epochs, scan: sc, signal }).catch((e) => { errors.push(`refunds: ${cleanText(e?.message || e, 80)}`); return { refunded: null, refunds: [] }; });
+  return {
+    offer: offerId, found: !!(row || (st && st.found !== false)), stage: offerStageOf(st, row ? { status: row.status, node_state: row.node_state, payment_landed: landed, payment_attestations: pa, fill_attestations: fa } : { payment_landed: landed, payment_attestations: pa, fill_attestations: fa }),
+    paymentLanded: landed, paymentLandedDerived: derived, paymentLandedAt: row?.payment_landed_at ?? null, paymentAttestations: pa, fillAttestations: fa,
+    attestationsNeeded: k, etaSeconds: eta, refunded: refunds.refunded, refunds: refunds.refunds,
+    releasesEscrow: false, note: "payment_landed is display only: true once payment_attestations is above zero. It does not release escrow.", errors,
+  };
+}
+
+// ---------- stores, locks, jobs, logging ----------
+/** In-memory state store { get, set, delete }. Pass your own (sync or async) to survive a restart; Node has fileKeyStore from "@poascan/sdk/keys-file". Holds ids and stages, never credentials. */
+export function memoryStateStore() { const m = new Map(); return { get: (k) => m.get(k), set: (k, v) => { m.set(k, v); }, delete: (k) => { m.delete(k); } }; }
+/** In-memory lock store for onceLock. Node has fileLockStore(dir) in "@poascan/sdk/keys-file" (exclusive file create, survives a restart). */
+export function memoryLockStore() { const s = new Set(); return { create: (n) => { if (s.has(n)) return false; s.add(n); return true; }, has: (n) => s.has(n), clear: (n) => { s.delete(n); } }; }
+/** A once-lock: one step runs one time. acquire(name) is true the first time, false after. run(name, fn) calls fn only when it acquires, else throws FlowStopped.
+ *  Create the lock before the call, not after: a crash after the call must still block a rerun. A human clears a lock after a state read shows the step did not happen. */
+export function onceLock(store = memoryLockStore()) {
+  return {
+    async acquire(name) { return (await store.create(String(name))) === true; },
+    async held(name) { return !!(await store.has(String(name))); },
+    async clear(name) { await store.clear(String(name)); },
+    async run(name, fn) { if (!(await store.create(String(name)))) throw new FlowStopped(`once-lock ${cleanText(name, 60)} is held: this step already ran or is in doubt; read state, do not resend`); return fn(); },
+  };
+}
+
+const SECRET_KEYS = /^(authorization|token|secret|signing_secret|password|private_key|privkey|mnemonic|seed|api_key|apikey|bearer|job_id|poll_url|x-poaswap-token|x-poascan-secret|guid|authtoken)$/i;
+/** Strip bearer tokens, JWTs, pk_ keys, key-like query values, job ids and poll URLs from text. extra: exact secret strings to remove too. */
+export function redact(text, extra = []) {
+  let t = String(text ?? "");
+  for (const s of extra) if (typeof s === "string" && s.length >= 6) t = t.split(s).join("[redacted]");
+  return t
+    .replace(/Bearer\s+[A-Za-z0-9._~+\/=-]{6,}/gi, "Bearer [redacted]")
+    .replace(/\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}/g, "[redacted jwt]")
+    .replace(/\bpk_[A-Za-z0-9_]{6,}/g, "pk_[redacted]")
+    .replace(/([?&](?:token|secret|key|api_key|apikey|password|authorization|bearer|job_id)=)[^&\s"']+/gi, "$1[redacted]")
+    .replace(/("(?:authorization|token|secret|signing_secret|password|private_key|mnemonic|seed|api_key|bearer|job_id|poll_url)"\s*:\s*")[^"]*(")/gi, "$1[redacted]$2")
+    .replace(/\b(authorization|x-poaswap-token|x-poascan-secret)\s*[:=]\s*[^\n]*/gi, "$1: [redacted]");
+}
+/** Deep copy of a value with secret-named keys replaced and every string redacted. */
+export function redactValue(v, extra = [], depth = 0) {
+  if (typeof v === "string") return redact(v, extra);
+  if (v === null || typeof v !== "object" || depth > 6) return v;
+  if (Array.isArray(v)) return v.map((x) => redactValue(x, extra, depth + 1));
+  const o = {}; for (const [k, x] of Object.entries(v)) o[k] = SECRET_KEYS.test(k) ? "[redacted]" : redactValue(x, extra, depth + 1);
+  return o;
+}
+/** A logger that never prints a token: log, info, warn, error all pass through redact. secrets: exact strings (your bearer) to remove as well. */
+export function redactingLogger({ sink = (...a) => console.log(...a), secrets = [] } = {}) {
+  const fmt = (a) => redact(typeof a === "string" ? a : JSON.stringify(redactValue(a, secrets)), secrets);
+  const mk = (lvl) => (...args) => sink(lvl ? `[${lvl}]` : "", ...args.map(fmt));
+  return { log: mk(""), info: mk("info"), warn: mk("warn"), error: mk("error"), redact: (t) => redact(t, secrets) };
+}
+
+const hdrs = (r) => { const o = {}; if (r && typeof r === "object") for (const [k, v] of Object.entries(r)) if (typeof v === "string") o[k] = v; return o; };
+
+/** Hand a request to the signer, then send it once (never retried by the client). Returns { status: "sent" | "pending" | "not_accepted" | "unknown" | "conflict", data, error, kind, retryAfterS, job }. Throws ReauthRequired, SlotLatched. */
+async function sendWrite(minepoa, req, { signer, kind, context = {}, send, signal }) {
+  const qs = new URLSearchParams(Object.entries(req.query || {}).filter(([, v]) => v != null).map(([k, v]) => [k, String(v)])).toString();
+  const unsigned = { kind, ...context, request: { method: req.method, host: minepoa.baseUrl, path: req.path, query: { ...(req.query || {}) }, url: minepoa.baseUrl + req.path + (qs ? "?" + qs : ""), body: req.body ?? null, headers: { ...hdrs(req.headers) } } };
+  const signed = await signer(unsigned);
+  if (signed === false || signed === null) return { status: "declined", data: null, error: null, kind: null, retryAfterS: null, job: null };
+  const headers = { ...hdrs(req.headers), ...hdrs(signed?.headers) };
+  const body = signed?.body !== undefined ? signed.body : req.body;
+  try {
+    const data = send ? await send({ ...unsigned.request, headers, body }) : await minepoa.request(req.method, req.path, { query: req.query, body, headers, signal, maxRetries: 0 });
+    const job = data && typeof data === "object" && (data.job_id || data.poll_url) ? { jobId: data.job_id ?? null, pollUrl: data.poll_url ?? null, retryAfterS: asNum(data.retry_after_seconds) } : null;
+    return { status: job ? "pending" : "sent", data, error: null, kind: null, retryAfterS: job?.retryAfterS ?? null, job };
+  } catch (e) {
+    const k = classifyError(e, { write: true });
+    if (k.kind === "reauth") throw e instanceof Unauthorized ? new ReauthRequired(e.message, { status: 401, body: e.body }) : e;
+    if (k.kind === "latched") throw e instanceof SlotLatched ? e : new SlotLatched(e.message, { status: e.status, body: e.body });
+    const status = k.kind === "retryable" ? "not_accepted" : k.kind === "conflict" ? "conflict" : k.kind === "unknown" ? "unknown" : "failed";
+    if (status === "failed") throw e;
+    return { status, data: null, error: e, kind: k.kind, retryAfterS: k.retryAfterS, job: null };
+  }
+}
+
+/**
+ * Follow a 202 job. Saves nothing itself except through store (key job:<name>), polls only a same-origin /api/job path of this client's host with the credential
+ * attached after that check, honors retry_after_seconds (at least minIntervalS, default 5), never resubmits, and reports "unknown" after maxMs (default 5 min).
+ * signer({ kind: "job-poll", request }) returns { headers } with your credential. Result: { status: "done" | "unknown" | "read_state", data }.
+ * 404 and 410 are not a new answer (read_state: read the offer, do not resend); 408 job_expired is unknown; 409 duplicate_in_flight means keep polling.
+ */
+export async function pollJob(minepoa, { jobId, pollUrl, signer, store, name, minIntervalS = 5, maxMs = 300000, now = Date.now, signal } = {}) {
+  if (typeof signer !== "function") throw new TypeError("signer is required: it supplies the credential header for the poll");
+  let u;
+  try { u = new URL(pollUrl || `/api/job/${encodeURIComponent(jobId || "")}`, minepoa.baseUrl); } catch { throw new FlowStopped("poll_url is not a valid URL"); }
+  if (u.origin !== new URL(minepoa.baseUrl).origin || !u.pathname.startsWith("/api/job")) throw new FlowStopped("poll_url is not a same-origin /api/job path: refusing to send the credential there");
+  if (store && name && jobId) await store.set(`job:${name}`, { jobId, savedAt: iso(now()) });
+  const t0 = now(); let wait = minIntervalS;
+  for (;;) {
+    await nap(minepoa, wait, signal);
+    const signed = await signer({ kind: "job-poll", request: { method: "GET", host: minepoa.baseUrl, path: u.pathname, query: Object.fromEntries(u.searchParams), headers: {} } });
+    try {
+      const d = await minepoa.request("GET", u.pathname, { query: Object.fromEntries(u.searchParams), headers: hdrs(signed?.headers), signal, maxRetries: 0 });
+      const st = lc(d?.status ?? d?.state);
+      if (d && typeof d === "object" && (d.pending === true || /^(pending|queued|running|accepted|in_flight)$/.test(st))) { wait = Math.max(minIntervalS, asNum(d.retry_after_seconds) ?? minIntervalS); }
+      else return { status: "done", data: d };
+    } catch (e) {
+      const k = classifyError(e, { write: false });
+      if (e?.status === 404 || e?.status === 410) return { status: "read_state", data: null, error: e };
+      if (e?.status === 408) return { status: "unknown", data: null, error: e };
+      if (e?.status === 409) wait = Math.max(minIntervalS, asNum(e.body?.retry_after_seconds) ?? minIntervalS);
+      else if (k.kind === "retryable") wait = Math.max(minIntervalS, k.retryAfterS ?? minIntervalS);
+      else if (k.kind === "reauth") throw new ReauthRequired("credential refused", { status: 401 });
+      else if (k.kind === "latched") throw e;
+      else throw e;
+    }
+    if (now() - t0 >= maxMs) return { status: "unknown", data: null };
+  }
+}
+
+const needApprove = (a) => { if (typeof a !== "function") throw new TypeError("approve is required: a function that returns true when the owner (or a mandate you enforce) allows this exact write. Nothing is sent without it."); };
+const approved = async (approve, payload) => { const r = await approve(payload); return r === true || r?.ok === true ? { ok: true } : { ok: false, reason: cleanText(r?.reason || "not approved", 200) }; };
+
+/**
+ * Reclaim an expired offer's POA (swap-cancel, GET with a Bearer header and a stable Idempotency-Key "reclaim-<first 16 of the offer id>"). READ minepoa's docs first (go.md, skill.md).
+ * Checks first: the offer is expired, no receipt is waiting or signed (once a receipt is signed nobody can cancel), and the window is ready. Sent at most once; a second try needs
+ * retryOnce: true and a state read showing it is still locked. After the send it verifies by reads (state cancelled or refunded) for up to verifyMs, never by the reply, and never cancels again.
+ * Options: signer, approve (required), store, lock, retryOnce, verifyMs (360000), verifyEveryS (30), send, signal, minepoa.
+ */
+export async function reclaim(swap, offerId, { signer, approve, store = memoryStateStore(), lock = onceLock(), retryOnce = false, verifyMs = 360000, verifyEveryS = 30, send, signal, minepoa = swap.minepoa, now = Date.now } = {}) {
+  if (!isHex64(offerId)) throw new TypeError("offerId must be a 64-hex offer id");
+  if (typeof signer !== "function") throw new TypeError("signer is required");
+  needApprove(approve);
+  const key = `reclaim-${offerId.slice(0, 16)}`, rkey = `reclaim:${offerId}`;
+  const rec = (await store.get(rkey)) || { attempts: 0 };
+  const st = await swap.statusByOfferId(offerId, { signal });
+  const stage = offerStageOf(st);
+  if (["cancelled", "refunded"].includes(stage)) return { status: "already_done", stage, offer: offerId };
+  if (!/^expired/.test(lc(st?.state))) return { status: "blocked", offer: offerId, reasons: [`the offer is ${lc(st?.state) || "unknown"}, not expired: a reclaim works only after expiry`] };
+  if (st?.receipt_waiting === true || lc(st?.locked_reason) === "receipt_pending" || stage === "receipt_ready") return { status: "blocked", offer: offerId, reasons: ["a receipt is waiting or signed: nobody can cancel now"] };
+  const w = await window(swap, { signal });
+  if (!w.ready) return { status: "deferred", offer: offerId, window: w, reasons: [w.message || `window is ${w.state}`] };
+  if (rec.attempts >= 1 && !(retryOnce && rec.attempts === 1)) return { status: "unknown", offer: offerId, attempts: rec.attempts, reasons: ["a reclaim was already sent: read state (minepoa /api/swaps/<offer>, /api/hosted/me), do not cancel again"] };
+  const ap = await approved(approve, { kind: "reclaim", offer: offerId, poa: st?.escrow?.poa ?? null, idempotencyKey: key });
+  if (!ap.ok) return { status: "declined", offer: offerId, reasons: [ap.reason] };
+  const lname = `cancel:${offerId}:${rec.attempts + 1}`;
+  if (!(await lock.acquire(lname))) throw new FlowStopped("the cancel once-lock is held: read state, do not resend");
+  await store.set(rkey, { ...rec, attempts: rec.attempts + 1, key, at: iso(now()) });
+  const r = await sendWrite(minepoa, { method: "GET", path: "/api/hosted/swap-cancel", query: { offer: offerId }, headers: { "Idempotency-Key": key } }, { signer, kind: "reclaim", context: { offer: offerId }, send, signal });
+  if (r.status === "not_accepted") { await lock.clear(lname); await store.set(rkey, { ...rec, attempts: rec.attempts }); return { status: "not_accepted", offer: offerId, retryAfterS: r.retryAfterS, reasons: ["not accepted: wait, then call again once"] }; }
+  if (r.status !== "sent" && r.status !== "pending") return { status: r.status, offer: offerId, reasons: ["outcome unknown: read state, do not resend"] };
+  let verified = false, state = null; const t0 = now();
+  while (verifyMs > 0) {
+    try { const d = await minepoa.read(`/api/swaps/${offerId}`, { signal }); state = lc(d?.state ?? d?.status); if (state === "cancelled" || state === "refunded") { verified = true; break; } } catch {}
+    if (now() - t0 >= verifyMs) break;
+    await nap(swap, verifyEveryS, signal);
+  }
+  return { status: verified ? "verified" : "sent_unverified", offer: offerId, state, key };
+}
+
+const trimDec = (n, d) => { const s = Number(n).toFixed(d); return s.includes(".") ? s.replace(/0+$/, "").replace(/\.$/, "") : s; };
+const listOf = (r) => (Array.isArray(r) ? r : Array.isArray(r?.swaps) ? r.swaps : Array.isArray(r?.offers) ? r.offers : []);
+
+/**
+ * Create an offer without ever retrying blind. plan is a makerOfferPlan result (ok must be true); agent is your poa1 address. READ minepoa's offer docs first.
+ * One send per intent with a stable Idempotency-Key. After a timeout or 5xx the helper does NOT resend: it reads minepoa /api/swaps for your offer (same maker, size and price,
+ * created since the attempt). Found: returned. Not found: at most one retry with the SAME key, only when retryOnce is true, the window is ready and minWaitS (300) has passed.
+ * Still not found: status "unknown", stop. Options: plan, agent, signer, approve (required), store, lock, retryOnce, minWaitS, send, signal.
+ */
+export async function createOfferSafe(swap, { plan, agent, signer, approve, store = memoryStateStore(), lock = onceLock(), retryOnce = false, minWaitS = 300, send, signal, minepoa = swap.minepoa, now = Date.now } = {}) {
+  if (!plan || plan.ok !== true || !plan.params) throw new FlowStopped("the plan is not ok: fix its reasons first (makerOfferPlan)");
+  if (typeof signer !== "function") throw new TypeError("signer is required");
+  if (typeof agent !== "string" || !agent.startsWith("poa1")) throw new TypeError("agent must be your poa1 address");
+  needApprove(approve);
+  const p = plan.params, intent = `offer:${p.asset}-${p.chain}:${p.amount}:${p.want_amount}:${p.ttl}`, rkey = `create:${intent}`;
+  const key = plan.idempotencyKey || null;
+  let rec = (await store.get(rkey)) || null;
+  const found = async () => {
+    const list = listOf(await minepoa.read("/api/swaps", { signal }));
+    return list.find((o) => (o.maker === agent || o.maker?.addr === agent) && Math.abs(Number(o.poa ?? o.poa_locked ?? o.amount) - p.amount) < 1e-9 && Math.abs(Number(o.want?.amount ?? o.want_amount ?? o.want) - p.want_amount) < 1e-9 && Number(o.created_ts ?? o.created ?? Infinity) >= Math.floor(Date.parse(rec.firstAt) / 1000) - 60) || null;
+  };
+  if (rec && rec.attempts >= 1) {
+    const hit = await found().catch(() => null);
+    if (hit) { await store.set(rkey, { ...rec, offerId: hit.offer_id ?? hit.id ?? null, done: true }); return { status: "found", offerId: hit.offer_id ?? hit.id ?? null, offer: hit }; }
+    if (rec.done) return { status: "found", offerId: rec.offerId };
+    if (rec.attempts >= 2) return { status: "unknown", reasons: ["two sends with the same key and no offer found: stop and report UNKNOWN"] };
+    const w = await window(swap, { signal });
+    if (!retryOnce || !w.ready || (now() - Date.parse(rec.firstAt)) / 1000 < minWaitS) return { status: "pending_unknown", reasons: [`not found yet: wait (at least ${minWaitS} s, a ready window), then call again with retryOnce: true`], window: w };
+  } else {
+    const w = await window(swap, { signal });
+    if (!w.ready) return { status: "deferred", window: w, reasons: [w.message || `window is ${w.state}`] };
+    rec = { intent, key: key || newIdempotencyKey("offer"), attempts: 0, firstAt: iso(now()) };
+  }
+  const ap = await approved(approve, { kind: "swap-offer", params: p, idempotencyKey: rec.key });
+  if (!ap.ok) return { status: "declined", reasons: [ap.reason] };
+  if (!(await lock.acquire(`create:${rec.key}:${rec.attempts + 1}`))) throw new FlowStopped("the create once-lock is held: read state, do not resend");
+  rec = { ...rec, attempts: rec.attempts + 1 };
+  await store.set(rkey, rec);
+  const r = await sendWrite(minepoa, { method: "GET", path: "/api/hosted/swap-offer", query: { amount: Number(p.amount).toFixed(6), chain: p.chain, asset: p.asset, want_amount: trimDec(p.want_amount, 9), to: p.to, ttl: p.ttl }, headers: { "Idempotency-Key": rec.key } },
+    { signer, kind: "swap-offer", context: { params: p }, send, signal });
+  if (r.status === "not_accepted") { await lock.clear(`create:${rec.key}:${rec.attempts}`); await store.set(rkey, { ...rec, attempts: rec.attempts - 1 }); return { status: "not_accepted", retryAfterS: r.retryAfterS }; }
+  if (r.status === "sent" || r.status === "pending") {
+    const id = r.data?.offer_id ?? r.data?.offer ?? r.data?.id ?? null;
+    await store.set(rkey, { ...rec, offerId: id, done: r.status === "sent" });
+    return { status: r.status === "sent" ? "created" : "pending", offerId: id, reply: r.data, job: r.job, key: rec.key };
+  }
+  return { status: r.status, key: rec.key, reasons: ["outcome unknown: do not resend; read minepoa /api/swaps, then call again"] };
+}
+
+/**
+ * releaseOne(offer, expectedRef): CHECK ONLY. It reads minepoa's pending intents (GET /api/swap-intents/<offer>) for the offer and for each of your other open offers
+ * (offers, or agent to list them from /api/swaps) and reports whether exactly one unsigned intent is pending, on this offer, with this ref. It never calls
+ * swap-pending-receipts, never signs and never writes: that call signs every pending intent on every offer you own, so SENDING WAITS ON THE OWNER'S APPROVAL and is not implemented.
+ * Passing send throws FlowStopped. Returns { ok, offer, expectedRef, checkedOffers, pending, reasons, wouldSend: false, sent: false }.
+ */
+export async function releaseOne(swap, offerId, expectedRef, { offers, agent, minepoa = swap.minepoa, signal, checkWindow = true, send } = {}) {
+  if (send) throw new FlowStopped("releaseOne is check only: sending waits on the owner's approval and is not implemented");
+  if (!isHex64(offerId)) throw new TypeError("offerId must be a 64-hex offer id");
+  if (typeof expectedRef !== "string" || !expectedRef) throw new TypeError("expectedRef is required");
+  const reasons = []; const ids = new Set([offerId]);
+  for (const o of offers || []) if (isHex64(o)) ids.add(o);
+  if (agent) { try { for (const o of listOf(await minepoa.read("/api/swaps", { signal }))) if ((o.maker === agent || o.maker?.addr === agent) && isHex64(o.offer_id ?? o.id)) ids.add(o.offer_id ?? o.id); } catch (e) { reasons.push(`could not list your offers: ${cleanText(e?.message || e, 80)}`); } }
+  const pending = [];
+  for (const id of ids) {
+    try {
+      const r = await minepoa.read(`/api/swap-intents/${id}`, { signal });
+      for (const it of listOf(r?.intents ? r.intents : r)) if (it && it.receipt_ready !== true) pending.push({ offer: id, ref: String(it.ref ?? it.payment_ref ?? ""), taker: it.taker ?? null, receiptReady: false, broadcast: it.broadcast === true });
+    } catch (e) { reasons.push(`could not read intents for ${id.slice(0, 8)}: ${cleanText(e?.message || e, 80)}`); }
+  }
+  if (pending.length !== 1) reasons.push(`${pending.length} unsigned pending intents, expected exactly 1`);
+  else { if (pending[0].offer !== offerId) reasons.push("the one pending intent is on a different offer"); if (pending[0].ref !== expectedRef) reasons.push("the pending intent's ref does not match expectedRef"); }
+  if (checkWindow) { const w = await window(swap, { signal }); if (!w.ready) reasons.push(`window is ${w.state}: a receipt during a close or warm-up can fail`); }
+  return { ok: reasons.length === 0, offer: offerId, expectedRef, checkedOffers: [...ids], pending, reasons, wouldSend: false, sent: false, note: "check only: the release (swap-pending-receipts) is unscoped and waits on the owner's approval" };
+}
+
+// ---------- the resumable take flow ----------
+/** The stages a take flow saves, in order. */
+export const FLOW_STAGES = Object.freeze(["new", "preflighted", "intent", "approved", "taking", "taken", "receipt_ready", "completing", "filled", "settled", "ended"]);
+const fi = (s) => FLOW_STAGES.indexOf(s);
+const TAKEN_STAGES = new Set(["taken", "payment_held", "pending_receipt", "receipt_ready", "filled", "attesting", "settled"]);
+
+/**
+ * The hands-off buy: window, preflight, intent (pinned and rechecked), approve, signer, take, wait for the receipt, complete, wait for the fill (and settlement when until is "settled").
+ * READ minepoa's docs (go.md, skill.md) before relying on this. The SDK never signs and never holds a key: signer({ kind: "take" | "complete" | "job-poll", request, intent }) gets the
+ * unsigned request and returns { headers } with your credential (or pass send to transport it yourself). approve(intent) must return true: put your mandate checks (caps, pairs,
+ * price bounds, expiry) there. The Idempotency-Key and the stage are saved to store BEFORE each send, so a crash resumes with the same key and never takes twice: a take is sent at
+ * most twice, always with the same key, and never once the offer shows a take. Run it again with the same store to resume.
+ * Wake path: pass alerts { id, token } and every wait is alert driven (take, held, receipt, filled, settled) with polling only as the fallback.
+ * notify({ kind: "filled" | "settled" | "exception", line }) gives two notifications per trade and one for each exception.
+ * Returns { status: "settled" | "filled" | "declined" | "blocked" | "deferred" | "not_accepted" | "waiting" | "unknown" | "ended", stage, offer, key, intent, settlement, record, reasons }.
+ */
+export async function takeFlow(swap, opts = {}) {
+  const { offerId, signer, approve, store = memoryStateStore(), minepoa = swap.minepoa, send, signal, alerts, until = "filled", notify, onStage, recheck = true, waitReady = true,
+    readyTimeoutMs = 45 * 60000, receiptTimeoutMs = 24 * 3600000, fillTimeoutMs = 3600000, settleTimeoutMs = 3600000, pollS = 30, now = Date.now } = opts;
+  if (!isHex64(offerId)) throw new TypeError("offerId must be a 64-hex offer id");
+  if (typeof signer !== "function") throw new TypeError("signer is required: a function that returns { headers } with your credential");
+  needApprove(approve);
+  const rkey = `take:${offerId}`;
+  let raw = await store.get(rkey); if (typeof raw === "string") { try { raw = JSON.parse(raw); } catch { raw = null; } }
+  let rec = raw && raw.v === 1 ? raw : { v: 1, offer: offerId, key: newIdempotencyKey(`take-${offerId.slice(0, 8)}`), stage: "new", takeAttempts: 0, completeAttempts: 0, history: [] };
+  const save = async (patch) => {
+    rec = { ...rec, ...patch, updated: iso(now()) };
+    if (patch.stage) rec.history = [...rec.history, { stage: patch.stage, at: rec.updated }].slice(-40);
+    await store.set(rkey, rec);
+    if (patch.stage) { try { onStage?.({ stage: patch.stage, offer: offerId, at: rec.updated }); } catch {} }
+  };
+  const say = (kind, line) => { try { notify?.({ kind, line, offer: offerId }); } catch {} };
+  const out = async (status, extra = {}) => {
+    let settle = null;
+    if (["filled", "settled"].includes(status) || extra.withSettlement) settle = await settlement(swap, offerId, { signal }).catch(() => null);
+    return { status, stage: rec.stage, offer: offerId, key: rec.key, intent: rec.intent ?? null, settlement: settle, record: rec, reasons: [], ...extra };
+  };
+  if (!raw) await save({});
+  if (rec.stage === "settled" || (rec.stage === "filled" && until !== "settled") || rec.stage === "ended") return out(rec.stage === "ended" ? "ended" : rec.stage);
+  const waitOpts = { alerts, pollS, signal, now };
+  const request = (kind) => ({ method: "POST", path: "/api/hosted/swap-take", body: { offer: offerId }, headers: { "Idempotency-Key": rec.key } });
+
+  const send1 = async (kind, attemptsField) => {
+    await save({ stage: kind === "take" ? "taking" : "completing", [attemptsField]: rec[attemptsField] + 1 });
+    const r = await sendWrite(minepoa, request(kind), { signer, kind, context: { offer: offerId, intent: rec.intent }, send, signal });
+    if (r.status === "pending" && r.job) {
+      await save({ jobId: r.job.jobId ?? null });
+      const j = await pollJob(minepoa, { jobId: r.job.jobId, pollUrl: r.job.pollUrl, signer, store, name: rec.key, now, signal });
+      return { ...r, status: j.status === "done" ? "sent" : j.status === "read_state" ? "unknown" : "unknown", data: j.data };
+    }
+    return r;
+  };
+  const stuck = async (r, kind) => {
+    if (r.status === "not_accepted") {
+      const back = kind === "take" ? "approved" : "receipt_ready";
+      await save({ stage: back, [kind === "take" ? "takeAttempts" : "completeAttempts"]: rec[kind === "take" ? "takeAttempts" : "completeAttempts"] - 1 });
+      return out("not_accepted", { retryAfterS: r.retryAfterS, reasons: ["not accepted: wait, then run again with the same store"] });
+    }
+    say("exception", `${kind} outcome ${r.status}: read the offer, do not resend`);
+    return out("unknown", { reasons: [`the ${kind} outcome is ${r.status}: run again with the same store to read state and resume; the key is saved`] });
+  };
+
+  // A. before any write
+  if (fi(rec.stage) < fi("taking")) {
+    if (fi(rec.stage) < fi("approved")) {
+      let w = await window(swap, { signal });
+      if (!w.ready) {
+        if (!waitReady) return out("deferred", { window: w, reasons: [w.message || `window is ${w.state}`] });
+        say("exception", `window is ${w.state}: waiting`);
+        try { w = await waitUntilReady(swap, { timeoutMs: readyTimeoutMs, signal, now }); } catch (e) { if (e instanceof WaitTimeout) return out("deferred", { window: e.body, reasons: ["the window was not ready in time"] }); throw e; }
+      }
+      const pf = await preflight(swap, { offerId, signal });
+      if (!pf.ok) return out("blocked", { reasons: pf.blockers, preflight: pf });
+      await save({ stage: "preflighted" });
+      const q = await quoteToTake(swap, offerId, { signal });
+      if (!q.ok) return out("blocked", { reasons: q.reasons.map((r) => r.msg) });
+      const a = q.offer, fee = normalizeFee(q.quote?.summary ?? q.quote ?? {});
+      const intent = { offer: offerId, pair: a.pair, poa: a.poa, want: a.want, payoutState: a.payoutState, expiresTs: q.quote?.summary?.deadline_ts ?? null, quoteId: q.quote?.quote_id ?? null, fee, idempotencyKey: rec.key };
+      if (recheck) {
+        const bad = await recheckOnMinepoa(minepoa, offerId, a, signal);
+        if (bad) return out("blocked", { reasons: [bad] });
+      }
+      await save({ stage: "intent", intent });
+      const ap = await approved(approve, { kind: "take", ...intent });
+      if (!ap.ok) return out("declined", { reasons: [ap.reason] });
+      await save({ stage: "approved" });
+    }
+    const r = await send1("take", "takeAttempts");
+    if (r.status !== "sent") return stuck(r, "take");
+    await save({ stage: "taken" });
+  }
+  // B. a take was sent but its outcome was never confirmed: read state before anything else
+  if (rec.stage === "taking") {
+    const st = await swap.statusByOfferId(offerId, { signal }).catch(() => null);
+    if (TAKEN_STAGES.has(offerStageOf(st))) await save({ stage: "taken" });
+    else if (rec.takeAttempts >= 2) return out("unknown", { reasons: ["two takes were sent with the same key and no take is visible: stop and tell the human"] });
+    else {
+      const w = await window(swap, { signal });
+      if (!w.ready) return out("deferred", { window: w, reasons: ["a take is in doubt and the window is not ready: wait, then run again"] });
+      const r = await send1("take", "takeAttempts");   // same key: a replay returns the original result, never a second take
+      if (r.status !== "sent") return stuck(r, "take");
+      await save({ stage: "taken" });
+    }
+  }
+  // C. wait for the maker's receipt
+  if (rec.stage === "taken") {
+    const w = await waitFor(swap, offerId, "receipt_ready", { ...waitOpts, timeoutMs: receiptTimeoutMs, also: async () => (await receiptReady(minepoa, offerId, signal)) });
+    if (w.ended) { await save({ stage: "ended", endedAs: w.ended }); say("exception", `offer ended as ${w.ended} before the receipt`); return out("ended", { reasons: [`the offer ended as ${w.ended}`], withSettlement: true }); }
+    if (!w.reached) return out("waiting", { reasons: ["the maker's receipt is not ready yet: run again to keep waiting"] });
+    await save({ stage: "receipt_ready" });
+  }
+  // D. complete once
+  if (rec.stage === "completing") {
+    const st = await swap.statusByOfferId(offerId, { signal }).catch(() => null);
+    if (idx(offerStageOf(st)) >= idx("filled")) await save({ stage: "filled" });
+    else if (rec.completeAttempts >= 2) return out("unknown", { reasons: ["two completes were sent with the same key and no fill is visible: stop and tell the human"] });
+    else {
+      const w = await window(swap, { signal });
+      if (!w.ready) return out("deferred", { window: w, reasons: ["a complete is in doubt and the window is not ready: wait, then run again"] });
+      const r = await send1("complete", "completeAttempts");
+      if (r.status !== "sent") return stuck(r, "complete");
+    }
+  } else if (rec.stage === "receipt_ready") {
+    const w = await window(swap, { signal });
+    if (!w.ready) { try { await waitUntilReady(swap, { timeoutMs: readyTimeoutMs, signal, now }); } catch (e) { if (e instanceof WaitTimeout) return out("deferred", { window: e.body, reasons: ["the receipt is ready but the window is not: run again"] }); throw e; } }
+    const r = await send1("complete", "completeAttempts");
+    if (r.status !== "sent") return stuck(r, "complete");
+  }
+  // E. wait for the fill, then settlement
+  if (fi(rec.stage) < fi("filled")) {
+    const f = await waitFor(swap, offerId, "filled", { ...waitOpts, timeoutMs: fillTimeoutMs });
+    if (f.ended) { await save({ stage: "ended", endedAs: f.ended }); say("exception", `offer ended as ${f.ended}`); return out("ended", { withSettlement: true }); }
+    if (!f.reached) return out("waiting", { reasons: ["not filled yet: run again to keep waiting"] });
+    await save({ stage: "filled" });
+    say("filled", `Offer ${offerId.slice(0, 8)} filled. POA is credited after the network confirms the payment.`);
+  }
+  if (until === "settled") {
+    const s = await waitFor(swap, offerId, "settled", { ...waitOpts, timeoutMs: settleTimeoutMs });
+    if (!s.reached) return out("filled", { reasons: ["filled, not settled yet: run again with until: \"settled\" to keep waiting"] });
+    await save({ stage: "settled" });
+    say("settled", `Offer ${offerId.slice(0, 8)} settled: POA credited.`);
+    return out("settled");
+  }
+  return out("filled");
+}
+
+async function receiptReady(minepoa, offerId, signal) {
+  try {
+    const r = await minepoa.read(`/api/swap-intents/${offerId}`, { signal });
+    const list = listOf(r?.intents ? r.intents : r);
+    return list.length === 1 && list[0].receipt_ready === true;
+  } catch { return false; }
+}
+
+async function recheckOnMinepoa(minepoa, offerId, ask, signal) {
+  let list;
+  try { list = listOf(await minepoa.read("/api/swaps", { signal })); } catch (e) { return `could not re-read minepoa /api/swaps to confirm the offer: ${cleanText(e?.message || e, 80)}`; }
+  const o = list.find((x) => (x.offer_id ?? x.id ?? x.offer) === offerId);
+  if (!o) return "the offer is not on minepoa /api/swaps any more";
+  const wantAmt = asNum(o.want?.amount ?? o.want_amount), wantTo = o.want?.to ?? o.pay_to ?? null;
+  if (wantAmt !== null && ask.want !== undefined && Math.abs(wantAmt - Number(ask.want)) > 1e-12) return "the offer's price on minepoa differs from the pinned value";
+  const poaAmt = asNum(o.poa_locked ?? o.poa ?? o.amount);
+  if (poaAmt !== null && ask.poa !== undefined && Math.abs(poaAmt - Number(ask.poa)) > 1e-9) return "the POA size on minepoa differs from the pinned value";
+  if (wantTo && ask.payTo && wantTo !== ask.payTo) return "the payout address on minepoa differs from the pinned value";
+  return null;
+}

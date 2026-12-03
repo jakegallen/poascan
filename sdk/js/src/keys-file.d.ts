@@ -1,3 +1,8 @@
 export interface KeyStore { get(intent: string): string | undefined | Promise<string | undefined>; set(intent: string, key: string): void | Promise<void>; delete(intent: string): void | Promise<void> }
 /** An Idempotency-Key store on disk (Node only), so a retry after a crash reuses the same key. Holds keys, not secrets. */
 export declare function fileKeyStore(path: string): KeyStore;
+/** Same file store, for the take flow's saved stage. Ids and stages only, never a credential. */
+export declare const fileStateStore: typeof fileKeyStore;
+export interface LockStore { create(name: string): boolean | Promise<boolean>; has(name: string): boolean | Promise<boolean>; clear(name: string): void | Promise<void> }
+/** A once-lock store on disk (Node only) for onceLock(): exclusive file create, survives a restart. */
+export declare function fileLockStore(dir: string): LockStore;

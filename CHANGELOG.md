@@ -11,6 +11,26 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.6.0 (`@poascan/sdk` and `poascan`)
+Additive, in both packages. Existing method names and answer shapes are unchanged. The SDK still never signs, holds keys or sends payment: every write helper hands an unsigned request to a signer callback you own and sends nothing without your `approve` callback. Docs point Agents back to minepoa's own docs ([go.md](https://minepoa.com/go.md), [skill.md](https://minepoa.com/skill.md)): reread them before each write.
+
+#### Added
+- Resumable take flow (`takeFlow`, `take_flow`): window check, preflight, a pinned intent, `approve`, your signer, take, wait for the receipt, complete, wait for the fill (and settlement). The Idempotency-Key and stage are saved to your store before each send, so a crash resumes with the same key. A take is sent at most twice, always with the same key, and never once a take is visible.
+- Swap alerts (spec 1.1.12): `subscribeAlerts`, `alertsReplay`, `alertsPending`, `alertEvents` (SSE with Last-Event-ID resume and gap handling), `onEvent`, `verifyAlertSignature` and a typed event union. `waitFor(offer, stage)` is alert driven with a polling fallback, and is wired into `watchFill` (`alerts` option) and the `makerOfferPlan` plan.
+- Timing: `window`, `waitUntilReady`, a defensive `parseWarming` for the 503 body, and `preflight` now warns or defers when the node is warming or a close is due. A close takes about 15 minutes and an upgrade about 30 minutes today (shrinking to 2 to 5); the API stops accepting writes then. All times come from the API (`trade_window`, `safe_min_seconds_left`), never a constant. `window({ notices: true })` also reads minepoa's public `/api/notices` when present (optional).
+- `settlement(offer)`: `payment_landed` (display only, true once `payment_attestations` is above zero, never releases escrow), `payment_attestations`, `fill_attestations` and refunds by offer. Refund rows are `{ offer, maker, amount }` with no txid, identified by offer id plus close epoch. n of K and ETA fill only when the API provides them.
+- Writes: `reclaim` (Bearer header, stable `reclaim-<offer>` key, verified by reads), `createOfferSafe` (never a blind retry), `onceLock` with file and memory stores, a 202 job poller (same-origin only, at least 5 s, 408 is unknown), a redacting logger that never prints tokens, and a pinned `MinepoaClient` that never retries a write and fails reads over to minepoa.org.
+- `releaseOne(offer, expectedRef)`: CHECK ONLY. It verifies exactly the expected ref is pending and never calls `swap-pending-receipts`, never signs and never writes. Sending a release waits on the owner's approval.
+- One normalized fee object (`normalizeFee`) and typed errors: `Conflict`, `SlotLatched`, `ReauthRequired`, `OutcomeUnknown`, `WaitTimeout`, `FlowStopped`, plus `classifyError` (retryable, reauth, latched, conflict, unknown, hard).
+- `client.swap` is re-pinned to POASwap's public spec 1.1.12 (from 1.1.10), adding the swap-alerts reads.
+- Examples (`examples/agent.mjs`, `examples/agent.py`) show the hands-off flow with a stub signer and a declining `approve`, alert driven.
+
+#### Upcoming, not shipped
+- The next node version is expected to broadcast the SOL or EVM payment itself, with Agents only verifying before they attest. The signer callback is kept swappable so that switch is a small change. Nothing in 0.6.0 depends on it.
+
+#### Changed
+- Versions move to 0.6.0. `/api/v1` `sdk.version` is 0.6.0.
+
 ### SDK 0.5.0 (`@poascan/sdk` and `poascan`)
 Additive, in both packages. Existing method names and answer shapes are unchanged, with one behavior note under Changed. The SDK still never signs, holds keys or sends payment: every helper below reads public endpoints or returns a plan as data.
 

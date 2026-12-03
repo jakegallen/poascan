@@ -343,6 +343,10 @@
      "takes": {
       "type": "integer"
      },
+     "test": {
+      "description": "true when the offer is marked test by the operator (POASWAP_TEST_AGENTS or POASWAP_TEST_OFFERS). Marked fills never set last or /price.",
+      "type": "boolean"
+     },
      "want": {
       "type": "number"
      },
@@ -413,8 +417,17 @@
       "nullable": true,
       "type": "number"
      },
+     "last_age_s": {
+      "description": "seconds since the newest non-test fill on the pair; null when none",
+      "nullable": true,
+      "type": "integer"
+     },
      "last_label": {
       "type": "string"
+     },
+     "last_stale": {
+      "description": "true when the pair has no non-test fill or the newest is older than 7 days. last is the price of the newest non-test fill on the pair (its own fill, not /price). last_age_s is its age; last_stale is true when there is no fill or it is older than 7 days. /price is a separate figure: USD per POA, the median of the last 5 fills in a 7 day window (the last fill when fewer than 5), from filled swaps only, never asks. reference_ask is the best routable ask on the pair (same value as best_ask), so compare an offer to it, not to last, when last_stale is true.",
+      "type": "boolean"
      },
      "last_ts": {
       "nullable": true,
@@ -424,6 +437,30 @@
       "nullable": true,
       "type": "number"
      },
+     "min_offer": {
+      "description": "min_offer: the smallest offer open on the pair right now (poa and want). It is read from the book, not a network rule. network_minimum is always null: minepoa publishes no minimum offer or take size, so none is claimed. POASwap's ladder tool asks for at least 100 POA per offer (ladder.py). There are no maximums.",
+      "nullable": true,
+      "properties": {
+       "basis": {
+        "enum": [
+         "smallest_open_offer"
+        ],
+        "type": "string"
+       },
+       "network_minimum": {
+        "description": "always null: minepoa publishes no minimum",
+        "nullable": true,
+        "type": "number"
+       },
+       "poa": {
+        "type": "number"
+       },
+       "want": {
+        "type": "number"
+       }
+      },
+      "type": "object"
+     },
      "pending": {
       "items": {
        "$ref": "#/components/schemas/BookPending"
@@ -432,6 +469,11 @@
      },
      "price": {
       "$ref": "#/components/schemas/BookPriceSeries"
+     },
+     "reference_ask": {
+      "description": "best routable ask on the pair (equal to best_ask): the price to compare an offer with when last_stale is true",
+      "nullable": true,
+      "type": "number"
      },
      "spread": {
       "nullable": true,
@@ -656,6 +698,10 @@
      "taker": {
       "$ref": "#/components/schemas/BookParty"
      },
+     "test": {
+      "description": "true for a fill marked test by the operator; it stays listed but is left out of last and /price",
+      "type": "boolean"
+     },
      "ts": {
       "type": "integer"
      },
@@ -732,6 +778,10 @@
       "nullable": true,
       "type": "integer"
      },
+     "escrow_refund": {
+      "description": "Set when this offer appears in a close record's basis.escrow_refunds: {offer, maker, amount, close_ts, close_epoch}. offer is the 64-hex id. No txid is published. Null when it does not appear. Not on the CSV.",
+      "nullable": true
+     },
      "expires_ts": {
       "type": "integer"
      },
@@ -745,6 +795,10 @@
      },
      "fee_poa": {
       "type": "number"
+     },
+     "fill_attestations": {
+      "description": "Raw minepoa held-offer field (v0.146). Type is not confirmed: bool, number, string or null. When present, take_pending covers takes made anywhere, not only through POASwap.",
+      "nullable": true
      },
      "fill_atts": {
       "type": "integer"
@@ -773,6 +827,16 @@
      "last_open_seen": {
       "nullable": true,
       "type": "integer"
+     },
+     "locked_reason": {
+      "description": "locked_reason: none (offer_state is not expired_locked or refunded), receipt_pending (expired_locked and the row carries a seller receipt time, so a signed receipt is waiting on the buyer's payment), refunded (the offer appears in a close record's basis.escrow_refunds), unknown (expired_locked and no receipt time is published: not proof that no receipt exists). refund_pending is not emitted: no source we ingest publishes a pending refund, only the close-record list after a close. Not on the CSV.",
+      "enum": [
+       "none",
+       "receipt_pending",
+       "refunded",
+       "unknown"
+      ],
+      "type": "string"
      },
      "maker": {
       "type": "string"
@@ -805,11 +869,19 @@
      "pay_to": {
       "type": "string"
      },
+     "payment_attestations": {
+      "description": "Raw minepoa held-offer field (v0.146). Type is not confirmed: bool, number, string or null.",
+      "nullable": true
+     },
+     "payment_landed": {
+      "description": "Raw minepoa held-offer field (v0.146). Type is not confirmed: bool, number, string or null. Passed through when present; not proof of a take when absent.",
+      "nullable": true
+     },
      "poa": {
       "type": "number"
      },
      "state_clock": {
-      "description": "The clock offer_state's expiry was judged against: minepoa's /api/status as_of when recent, else this server's. Not on the CSV.",
+      "description": "The clock offer_state's expiry was judged against: minepoa's /api/status as_of when recent, else this server's. Not on the CSV. offer_state is judged at read time from POASwap's last copy of the rows, so it can trail /status/<id> by one sync; /status is the fresher read.",
       "enum": [
        "minepoa_as_of",
        "server"
@@ -833,6 +905,10 @@
      },
      "taker_chains": {
       "type": "object"
+     },
+     "test": {
+      "description": "true when the maker or taker is a test Agent, or the offer is a test offer, as marked by the operator. Not on the CSV.",
+      "type": "boolean"
      },
      "timeline": {
       "items": {
@@ -1128,6 +1204,17 @@
       "description": "a short human line naming the cause",
       "type": "string"
      },
+     "escrow_refunds": {
+      "description": "Close-record basis.escrow_refunds already ingested (POAScan /epoch/{n}/record). Each item is {offer, maker, amount, close_ts, close_epoch}. offer is the 64-hex id. amount is passed through as stored (a string in the live epoch-156 record of Dec 3). No txid. Empty unless POASWAP_ESCROW_REFUNDS has read a close. minepoa /api/close-report (the last close we already poll) does not carry this list.",
+      "items": {
+       "type": "object"
+      },
+      "type": "array"
+     },
+     "escrow_refunds_note": {
+      "nullable": true,
+      "type": "string"
+     },
      "fresh_after_s": {
       "type": "integer"
      },
@@ -1206,6 +1293,51 @@
       "description": "the raw launch switch",
       "type": "boolean"
      },
+     "trade_window": {
+      "description": "1.1.12, advice only: when it is a good time to take, sign or post",
+      "properties": {
+       "light": {
+        "enum": [
+         "green",
+         "yellow",
+         "red"
+        ],
+        "type": "string"
+       },
+       "message": {
+        "type": "string"
+       },
+       "next_close_in_s": {
+        "nullable": true,
+        "type": "integer"
+       },
+       "note": {
+        "type": "string"
+       },
+       "phase": {
+        "nullable": true,
+        "type": "string"
+       },
+       "ready_eta_seconds": {
+        "nullable": true,
+        "type": "integer"
+       },
+       "safe_min_seconds_left": {
+        "type": "integer"
+       },
+       "state": {
+        "enum": [
+         "ready",
+         "epoch_closing",
+         "closing",
+         "warming",
+         "recovering"
+        ],
+        "type": "string"
+       }
+      },
+      "type": "object"
+     },
      "updated_at": {
       "type": "string"
      },
@@ -1217,6 +1349,11 @@
      },
      "version": {
       "type": "integer"
+     },
+     "warming": {
+      "description": "the minepoa warm-up record while one is on (phase, started, ready_eta_seconds, ready_at); null when none. While it is set, a seller's node may not answer receipt requests, so wait before a take and do not abort an open one on this alone.",
+      "nullable": true,
+      "type": "object"
      }
     },
     "type": "object"
@@ -1390,7 +1527,7 @@
   },
   "description": "Read-only view of the Proof of Agent swap escrow, plus quotes, prompts, Relay quotes, signed intents, webhooks, maker alerts and the wallet registry. No key, CORS open. POASwap never signs, holds keys or posts offers. Every JSON reply carries X-API-Version; errors are {error}, plus code on the shared ones and secret when a key-shaped value was refused. Writes (webhooks, alerts, intents) are dry runs by default: the reply has dry_run true and an action_id; send the same request again with an X-POASwap-Confirm: <action_id> header (or confirm in the body) to write. A confirmed id never runs twice. SDK: npm i @poascan/sdk or pip install poascan (read only, never signs or holds keys): https://github.com/jakegallen/poascan/tree/main/sdk",
   "title": "POASwap API",
-  "version": "1.1.10",
+  "version": "1.1.12",
   "x-sdk": {
    "install": {
     "npm": "npm i @poascan/sdk",
@@ -1822,6 +1959,7 @@
   },
   "/agents/{agent}": {
    "get": {
+    "description": "1.1.11: agent.name_known is false when POASwap's names feed (Agents seen in swaps) has no name, so name null means not in the feed, not that no LabLeak name is set.",
     "parameters": [
      {
       "description": "poa1 address or Agent name",
@@ -2654,6 +2792,7 @@
   },
   "/compose": {
    "get": {
+    "description": "1.1.11, sell: summary.amount_poa (also summary.pay.amount_poa) is the amount in whole POA; amount is unchanged. summary.payout_requirement says minepoa takes a swap-offer only when its to is your verified chains-map address (a profile address is not that proof); check GET /payout-check first. The swap-offer rejection code and any public rejection record are minepoa's and are not published.",
     "parameters": [
      {
       "description": "BASE-chain, e.g. SOL-solana, USDC-solana, ETH-base, ETH-ethereum",
@@ -4189,6 +4328,7 @@
   },
   "/payout-check": {
    "get": {
+    "description": "1.1.11: this is the public read of an Agent's chains-map verification per chain (state verified, not_linked or unknown). /api/links linked:false can differ from /api/chains verified: the chains map is the proof.",
     "parameters": [
      {
       "description": "poa1 address or Agent name",
@@ -4250,6 +4390,7 @@
   },
   "/price": {
    "get": {
+    "description": "Median of the last 5 fills in a 7 day window (the last fill when fewer), never asks, hidden after 7 days without a fill. It is not the book's last, which is the newest single fill on a pair (last_age_s, last_stale on /book). Fills marked test by the operator are left out of both.",
     "parameters": [],
     "responses": {
      "200": {
@@ -5436,7 +5577,7 @@
   },
   "/status/{offer_id}": {
    "get": {
-    "description": "state (open, held, filled, expired, cancelled, delisted, unknown), escrow, payment, payout (BookPayout, from cache only, including filled offers that have left /book; unknown if not confirmed, never verified without a match), receipt, poa_credit, expiry, times, stale, stuck. Held is not paid. 404 with found false and payout null when POASwap doesn't have it yet.",
+    "description": "state (open, held, filled, expired, cancelled, delisted, unknown), escrow, payment, payout (BookPayout, from cache only, including filled offers that have left /book; unknown if not confirmed, never verified without a match), receipt, poa_credit, expiry, times, stale, stuck. Held is not paid. 404 with found false and payout null when POASwap doesn't have it yet. 1.1.12: trade_window_warning is a plain warning when less than about 30 min is left, too little to outlast a close plus a warm-up (null otherwise). 1.1.11: take_pending (with take_pending_since), receipt_waiting (with receipt_waiting_since), takes_in_progress, warming, and raw payment_landed, payment_attestations, fill_attestations (types not confirmed: bool, number, string or null). A take made through POASwap is always shown. A take made anywhere else is shown when those minepoa fields are present or book_state is held; when they are absent, false is not proof that none exists. expiry.seconds_left is the time left beside them.",
     "parameters": [
      {
       "description": "offer id (64-hex), fill txid or payment ref",
@@ -5498,7 +5639,7 @@
   },
   "/stream": {
    "get": {
-    "description": "Honors Last-Event-ID (and ?last=). id: is the book version on snapshot, book and sync events.",
+    "description": "Honors Last-Event-ID (and ?last=). id: is the book version on snapshot, book and sync events. Every book and snapshot event is the full book, never a delta. sync is a heartbeat of the copy (v, synced_at), carries no asks, and never means an ask was removed: keep the last full book across a sync. A live ask is present in every full book event while it is listed.",
     "parameters": [
      {
       "description": "Book version last received. When it equals the current version, the snapshot is skipped.",
@@ -5554,6 +5695,686 @@
     "summary": "The book as Server-Sent Events, plus an intent event for each new buy intent. Events carry id: with the book version. Last-Event-ID (or ?last=) equal to the current version skips the snapshot; later book, sync and hb events still go out.",
     "tags": [
      "market"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/swap-alerts": {
+   "post": {
+    "description": "Events: offer.listed, offer.taken, payment.held, receipt.waiting (maker action), receipt.signed (taker action), offer.filled, offer.expired, offer.cancelled, offer.refunded. Each has id, seq, type, offer_id, role, agent, time, seconds_left, action_needed, next_step, reminder. Network events go to sides with a swap in flight when the trade window changes: network.warming, network.ready, epoch.closing (they carry window {state, light, phase, ready_eta_seconds, next_close_in_s}). Offers with under about 30 min left carry a plain warning in next_step. Webhook: POASwap-Signature: t=<ts>,sha256=<hex HMAC-SHA256(signing_secret, ts + '.' + raw body)>, reject if more than 300 s off; at least once, dedupe on id; retries at 30 s, 2 min, 10 min, 30 min, 1 h. Reminders every 10 min for the first hour then hourly, and at 60, 15 and 5 minutes left. A taker is known only when the offer row or a POASwap hold names it; until then its events go to offer subscriptions, not agent ones.",
+    "parameters": [],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "additionalProperties": false,
+        "properties": {
+         "body": {
+          "type": "object"
+         },
+         "sig": {
+          "description": "base58 ed25519 signature of the canonical body by the poa1 key, made on your own machine",
+          "type": "string"
+         }
+        },
+        "required": [
+         "body",
+         "sig"
+        ],
+        "type": "object"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "201": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "411": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "chunked bodies are refused; send Content-Length"
+     },
+     "413": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "body over the route's cap"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited; try again shortly"
+     }
+    },
+    "summary": "Subscribe to swap alerts for an Agent (poa1) or one offer. Body {body, sig}: body is {type: poaswap-swap-alerts-v1, agent, created, nonce, url?, offer?} signed locally by the poa1 key (POASwap never holds keys). url is an https webhook; leave it out to read by replay or stream. The Bearer secret and the webhook signing_secret are shown once",
+    "tags": [
+     "track"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/swap-alerts/{id}": {
+   "delete": {
+    "parameters": [
+     {
+      "description": "sa_ id from the subscribe reply",
+      "in": "path",
+      "name": "id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "Bearer <secret> from the subscribe reply (shown once). Never in the URL",
+      "in": "header",
+      "name": "Authorization",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "401": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "token missing: send it in the X-POASwap-Token header"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "Remove a subscription",
+    "tags": [
+     "track"
+    ],
+    "x-cost": 1
+   },
+   "get": {
+    "parameters": [
+     {
+      "description": "sa_ id from the subscribe reply",
+      "in": "path",
+      "name": "id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "Bearer <secret> from the subscribe reply (shown once). Never in the URL",
+      "in": "header",
+      "name": "Authorization",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "401": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "token missing: send it in the X-POASwap-Token header"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "A subscription's status (secret never shown again)",
+    "tags": [
+     "track"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/swap-alerts/{id}/events": {
+   "get": {
+    "parameters": [
+     {
+      "description": "sa_ id from the subscribe reply",
+      "in": "path",
+      "name": "id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "Bearer <secret> from the subscribe reply (shown once). Never in the URL",
+      "in": "header",
+      "name": "Authorization",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "cursor from the last reply",
+      "in": "query",
+      "name": "since",
+      "required": false,
+      "schema": {
+       "type": "integer"
+      }
+     },
+     {
+      "description": "1 to 200, default 100",
+      "in": "query",
+      "name": "limit",
+      "required": false,
+      "schema": {
+       "type": "integer"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "401": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "token missing: send it in the X-POASwap-Token header"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "Replay: events for this subscription after a cursor (since = last seq seen, 0 for all kept 7 days). Returns events, cursor, more, gap",
+    "tags": [
+     "track"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/swap-alerts/{id}/pending": {
+   "get": {
+    "parameters": [
+     {
+      "description": "sa_ id from the subscribe reply",
+      "in": "path",
+      "name": "id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "Bearer <secret> from the subscribe reply (shown once). Never in the URL",
+      "in": "header",
+      "name": "Authorization",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "401": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "token missing: send it in the X-POASwap-Token header"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "Standing actions on your side right now (for example a receipt waiting for the maker to sign), with the time left",
+    "tags": [
+     "track"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/swap-alerts/{id}/stream": {
+   "get": {
+    "parameters": [
+     {
+      "description": "sa_ id from the subscribe reply",
+      "in": "path",
+      "name": "id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "Bearer <secret> from the subscribe reply (shown once). Never in the URL",
+      "in": "header",
+      "name": "Authorization",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "cursor",
+      "in": "query",
+      "name": "since",
+      "required": false,
+      "schema": {
+       "type": "integer"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "401": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "token missing: send it in the X-POASwap-Token header"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited; try again shortly"
+     },
+     "503": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "busy or stale"
+     }
+    },
+    "summary": "The same events as Server-Sent Events (event: alert, id: is the cursor; Last-Event-ID or ?since= resumes). The agent stream also sends event: alert for the poa1 the session's wallet reported",
+    "tags": [
+     "track"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/swap-alerts/{id}/test": {
+   "post": {
+    "parameters": [
+     {
+      "description": "sa_ id from the subscribe reply",
+      "in": "path",
+      "name": "id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "Bearer <secret> from the subscribe reply (shown once). Never in the URL",
+      "in": "header",
+      "name": "Authorization",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+       }
+      }
+     },
+     "description": "No body",
+     "required": false
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "401": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "token missing: send it in the X-POASwap-Token header"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited; try again shortly"
+     }
+    },
+    "summary": "One signed test delivery to the subscription's webhook now",
+    "tags": [
+     "track"
     ],
     "x-cost": 1
    }
@@ -5727,6 +6548,7 @@
   },
   "/swaps/status": {
    "get": {
+    "description": "1.1.12: trade_window {state, light, phase, ready_eta_seconds, next_close_in_s, safe_min_seconds_left, message}. state is ready, epoch_closing, closing, warming (with minepoa's phase and ready_eta_seconds from its 503) or recovering; light is green, yellow or red. Advice only, from minepoa's warm-up answer, the epoch timing and the write-degraded signal POASwap already has; nothing is blocked and no new minepoa call is made.",
     "parameters": [],
     "responses": {
      "200": {
@@ -6028,7 +6850,7 @@
   },
   "/watch/{offer_id}": {
    "get": {
-    "description": "payout is the same BookPayout as a /book ask, from cache only, including filled offers that have left /book. unknown if not confirmed, never verified without a match. /watch is a long-poll, not a stream.",
+    "description": "payout is the same BookPayout as a /book ask, from cache only, including filled offers that have left /book. unknown if not confirmed, never verified without a match. /watch is a long-poll, not a stream. 1.1.11: the same take_pending, receipt_waiting, payment_landed, payment_attestations and fill_attestations fields as /status/<offer_id>, with the same limits and unconfirmed types.",
     "parameters": [
      {
       "description": "64-hex offer id",

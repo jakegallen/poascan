@@ -427,6 +427,14 @@ export interface SwapOps {
   /** One offer or take, in plain words, including payout (same BookPayout as a /book ask, including after a fill; unknown if not confirmed) GET /status/{offer_id}. Cost 2.
    * @param options.ref optional: your payment ref from swap-take */
   statusByOfferId(offerId: string | number, options?: OpOptions & { ref?: string; }): Promise<any>;
+  /** A subscription's status (secret never shown again) GET /swap-alerts/{id}. Cost 1. */
+  swapAlertsById(id: string | number, options?: OpOptions): Promise<any>;
+  /** Replay: events for this subscription after a cursor (since = last seq seen, 0 for all kept 7 days). Returns events, cursor, more, gap GET /swap-alerts/{id}/events. Cost 1.
+   * @param options.since cursor from the last reply
+   * @param options.limit 1 to 200, default 100 */
+  swapAlertsByIdEvents(id: string | number, options?: OpOptions & { since?: number; limit?: number; }): Promise<any>;
+  /** Standing actions on your side right now (for example a receipt waiting for the maker to sign), with the time left GET /swap-alerts/{id}/pending. Cost 1. */
+  swapAlertsByIdPending(id: string | number, options?: OpOptions): Promise<any>;
   /** Every swap offer, newest activity first GET /swaps. Cost 1.
    * @param options.format json (default) or csv; the same as the .csv path */
   swaps(options?: OpOptions & { format?: string; }): Promise<any>;
@@ -459,7 +467,7 @@ export interface SwapOps {
 }
 
 
-// Models from the pinned POASwap spec 1.1.10. Every field is optional unless the spec marks it required.
+// Models from the pinned POASwap spec 1.1.12. Every field is optional unless the spec marks it required.
 export interface ApiMeta {
   api_version?: string;
   commit?: string | null;
@@ -555,6 +563,7 @@ export interface BookLevel {
   px_usd?: number | null;
   record?: MakerRecord | null;
   takes?: number;
+  test?: boolean;
   want?: number;
   want_usd?: number | null;
 }
@@ -573,11 +582,20 @@ export interface BookPair {
   indicative?: BookIndicative | null;
   key?: string;
   last?: number | null;
+  last_age_s?: number | null;
   last_label?: string;
+  last_stale?: boolean;
   last_ts?: number | null;
   last_usd?: number | null;
+  min_offer?: {
+    basis?: "smallest_open_offer";
+    network_minimum?: number | null;
+    poa?: number;
+    want?: number;
+  };
   pending?: Array<BookPending>;
   price?: BookPriceSeries;
+  reference_ask?: number | null;
   spread?: number | null;
 }
 export interface BookParty {
@@ -643,6 +661,7 @@ export interface BookTrade {
   px_usd?: number | null;
   side?: string;
   taker?: BookParty;
+  test?: boolean;
   ts?: number;
   want?: number;
 }
@@ -664,10 +683,12 @@ export interface Offer {
   cancel_txid?: string | null;
   chain?: string;
   created_ts?: number | null;
+  escrow_refund?: unknown | null;
   expires_ts?: number;
   ext_ref?: string | null;
   fee_bp?: number | null;
   fee_poa?: number;
+  fill_attestations?: unknown | null;
   fill_atts?: number;
   fill_epoch?: number | null;
   fill_final?: boolean;
@@ -675,17 +696,21 @@ export interface Offer {
   fill_txid?: string | null;
   fill_usd?: number | null;
   last_open_seen?: number | null;
+  locked_reason?: "none" | "receipt_pending" | "refunded" | "unknown";
   maker?: string;
   maker_chains?: Record<string, unknown>;
   memo?: string | null;
   offer_id?: string;
   offer_state?: "live" | "held" | "expired_locked" | "expired_unlisted" | "filled" | "cancelled" | "refunded" | "delisted" | "unknown";
   pay_to?: string;
+  payment_attestations?: unknown | null;
+  payment_landed?: unknown | null;
   poa?: number;
   state_clock?: "minepoa_as_of" | "server";
   status?: "open" | "filled" | "cancelled" | "expired" | "delisted" | "refunded";
   taker?: string | null;
   taker_chains?: Record<string, unknown>;
+  test?: boolean;
   timeline?: Array<Record<string, unknown>>;
   updated?: number | null;
   want?: number;
@@ -768,6 +793,8 @@ export interface SwapStatus {
   available?: boolean;
   code?: "ok" | "writes_catching_up" | "not_launched" | "operator_paused" | "book_stale";
   detail?: string;
+  escrow_refunds?: Array<Record<string, unknown>>;
+  escrow_refunds_note?: string | null;
   fresh_after_s?: number;
   health?: "ok" | "degraded" | "paused";
   last_attempt?: string | null;
@@ -785,10 +812,21 @@ export interface SwapStatus {
   state?: "available" | "coming_soon" | "upgrading";
   status?: "live" | "paused" | "coming_soon";
   swaps_live?: boolean;
+  trade_window?: {
+    light?: "green" | "yellow" | "red";
+    message?: string;
+    next_close_in_s?: number | null;
+    note?: string;
+    phase?: string | null;
+    ready_eta_seconds?: number | null;
+    safe_min_seconds_left?: number;
+    state?: "ready" | "epoch_closing" | "closing" | "warming" | "recovering";
+  };
   updated_at?: string;
   upstream?: string;
   url?: string;
   version?: number;
+  warming?: Record<string, unknown> | null;
 }
 export interface WatchOne {
   book_age_s?: number | null;
