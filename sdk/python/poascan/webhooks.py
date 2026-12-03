@@ -53,7 +53,7 @@ def parse_event(secret, body, headers, tolerance=TOLERANCE_S, now=None):
 
 
 # POASwap deliveries. HMAC-SHA256(secret, timestamp + "." + raw body), hex, keyed with the subscription secret.
-# X-POASwap-Signature comes in two forms: "sha256=<hex>" with the time in X-POASwap-Timestamp (fill webhooks),
+# POASwap-Signature (t=<ts>,sha256=<hex>) is on every delivery and is preferred. The legacy X-POASwap-Signature comes in two forms: "sha256=<hex>" with the time in X-POASwap-Timestamp (fill webhooks),
 # or "t=<ts>,sha256=<hex>" (maker alerts). Both are accepted. X-POASwap-Event and X-POASwap-Delivery name the event.
 
 def _swap_parts(signature, timestamp):
@@ -83,9 +83,19 @@ def _header(headers, name):
     return low.get(name.lower())
 
 
+def _swap_headers(headers):
+    """The shared POASwap-Signature (t=<unix>,sha256=<hex>) when present, else the legacy X-POASwap-Signature and X-POASwap-Timestamp.
+    A present but bad POASwap-Signature is rejected, never retried as legacy."""
+    shared = _header(headers, "POASwap-Signature")
+    if shared not in (None, ""):
+        return shared, None
+    return _header(headers, "X-POASwap-Signature"), _header(headers, "X-POASwap-Timestamp")
+
+
 def parse_swap_event(secret, body, headers, tolerance=TOLERANCE_S, now=None):
-    """Verify a POASwap delivery, then return its JSON body."""
-    verify_swap_signature(secret, body, _header(headers, "X-POASwap-Signature"), _header(headers, "X-POASwap-Timestamp"), tolerance, now)
+    """Verify a POASwap delivery, then return its JSON body. Prefers POASwap-Signature, falls back to X-POASwap-Signature."""
+    sig, ts = _swap_headers(headers)
+    verify_swap_signature(secret, body, sig, ts, tolerance, now)
     return json.loads(body)
 
 
@@ -94,7 +104,8 @@ def verify_any(secret, body, headers, tolerance=TOLERANCE_S, now=None):
     if _header(headers, "X-POAScan-Signature") is not None:
         verify_signature(secret, body, _header(headers, "X-POAScan-Signature"), _header(headers, "X-POAScan-Timestamp"), tolerance, now)
         return "scan"
-    if _header(headers, "X-POASwap-Signature") is not None:
-        verify_swap_signature(secret, body, _header(headers, "X-POASwap-Signature"), _header(headers, "X-POASwap-Timestamp"), tolerance, now)
+    sig, ts = _swap_headers(headers)
+    if sig is not None:
+        verify_swap_signature(secret, body, sig, ts, tolerance, now)
         return "swap"
     raise SignatureError("no POAScan or POASwap signature header")

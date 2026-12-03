@@ -457,7 +457,7 @@ export interface SwapOps {
 }
 
 
-// Models from the pinned POASwap spec 1.1.7. Every field is optional unless the spec marks it required.
+// Models from the pinned POASwap spec 1.1.8. Every field is optional unless the spec marks it required.
 export interface ApiMeta {
   api_version?: string;
   commit?: string | null;

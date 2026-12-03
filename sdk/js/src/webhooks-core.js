@@ -1,5 +1,5 @@
 // Verify webhook deliveries. POAScan: X-POAScan-Signature is sha256=<hex HMAC-SHA256(secret, timestamp + "." + raw body)>.
-// POASwap: same HMAC; X-POASwap-Signature is sha256=<hex> with X-POASwap-Timestamp, or t=<ts>,sha256=<hex>.
+// POASwap: same HMAC. POASwap-Signature is t=<ts>,sha256=<hex> on every delivery (preferred); the legacy X-POASwap-Signature is sha256=<hex> with X-POASwap-Timestamp, or t=<ts>,sha256=<hex>.
 export const TOLERANCE_S = 300;
 export class SignatureError extends Error { constructor(m) { super(m); this.name = "SignatureError"; } }
 
@@ -28,9 +28,8 @@ export async function sign(secret, timestamp, body) {
 }
 
 function same(a, b) {
-  if (a.length !== b.length) return false;
-  let d = 0;
-  for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  let d = a.length ^ b.length;
+  for (let i = 0; i < Math.max(a.length, b.length); i++) d |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
   return d === 0;
 }
 
@@ -78,9 +77,17 @@ const hget = (headers, n) => {
   return undefined;
 };
 
-/** Verify a POASwap delivery, then return the parsed event. */
+// Which header carries the POASwap signature: the shared POASwap-Signature (t=<unix>,sha256=<hex>) when it is present, else the legacy
+// X-POASwap-Signature (fills: sha256=<hex> plus X-POASwap-Timestamp; alerts: t=,sha256=). A present but bad POASwap-Signature is rejected, never retried as legacy.
+const swapHeaders = (headers) => {
+  const shared = hget(headers, "POASwap-Signature");
+  if (shared !== undefined && shared !== null && shared !== "") return [shared, undefined];
+  return [hget(headers, "X-POASwap-Signature"), hget(headers, "X-POASwap-Timestamp")];
+};
+
+/** Verify a POASwap delivery, then return the parsed event. Prefers POASwap-Signature, falls back to X-POASwap-Signature. */
 export async function parseSwapEvent(secret, body, headers, opts = {}) {
-  await verifySwapSignature(secret, body, hget(headers, "X-POASwap-Signature"), hget(headers, "X-POASwap-Timestamp"), opts);
+  await verifySwapSignature(secret, body, ...swapHeaders(headers), opts);
   return JSON.parse(typeof body === "string" ? body : new TextDecoder().decode(toBytes(body)));
 }
 
@@ -88,7 +95,7 @@ export async function parseSwapEvent(secret, body, headers, opts = {}) {
 export async function verifyAny(secret, body, headers, opts = {}) {
   const a = hget(headers, "X-POAScan-Signature");
   if (a !== undefined && a !== null) { await verifyWebhookSignature(secret, body, a, hget(headers, "X-POAScan-Timestamp"), opts); return "scan"; }
-  const b = hget(headers, "X-POASwap-Signature");
-  if (b !== undefined && b !== null) { await verifySwapSignature(secret, body, b, hget(headers, "X-POASwap-Timestamp"), opts); return "swap"; }
+  const [b, bt] = swapHeaders(headers);
+  if (b !== undefined && b !== null) { await verifySwapSignature(secret, body, b, bt, opts); return "swap"; }
   throw new SignatureError("no POAScan or POASwap signature header");
 }

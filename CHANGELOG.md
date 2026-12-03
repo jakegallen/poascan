@@ -11,6 +11,14 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.3.1 (`@poascan/sdk` and `poascan`)
+#### Added
+- Webhook checks for POASwap's shared `POASwap-Signature` header (`t=<unix>,sha256=<hex HMAC-SHA256(secret, "<t>." + raw body)>`, 300 s tolerance). `parseSwapEvent` and `verifyAny` (`parse_swap_event`, `verify_any`) prefer it and fall back to the legacy `X-POASwap-Signature`: fills send `sha256=<hex>` with `X-POASwap-Timestamp`, alerts send `t=,sha256=`. A present but invalid `POASwap-Signature` is rejected, never retried as legacy. Header names are matched case-insensitively and the compare is constant time.
+- `client.swap` is re-pinned to POASwap's public spec 1.1.8 (from 1.1.7). Additive. POAScan's own spec is re-pinned to 1.26.460.
+
+#### Changed
+- 0.3.0 was published before the shared header was in the SDK; 0.3.1 is the same code plus these changes.
+
 ### SDK 0.3.0 (`@poascan/sdk` and `poascan`)
 Additive. Existing method names and answer shapes are unchanged.
 

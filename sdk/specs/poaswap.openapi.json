@@ -1223,7 +1223,7 @@
   },
   "description": "Read-only view of the Proof of Agent swap escrow, plus quotes, prompts, Relay quotes, signed intents, webhooks, maker alerts and the wallet registry. No key, CORS open. POASwap never signs, holds keys or posts offers. Every JSON reply carries X-API-Version; errors are {error}, plus code on the shared ones and secret when a key-shaped value was refused. Writes (webhooks, alerts, intents) are dry runs by default: the reply has dry_run true and an action_id; send the same request again with an X-POASwap-Confirm: <action_id> header (or confirm in the body) to write. A confirmed id never runs twice. SDK: npm i @poascan/sdk or pip install poascan (read only, never signs or holds keys): https://github.com/jakegallen/poascan/tree/main/sdk",
   "title": "POASwap API",
-  "version": "1.1.7",
+  "version": "1.1.8",
   "x-sdk": {
    "install": {
     "npm": "npm i @poascan/sdk",
@@ -1232,6 +1232,17 @@
    "npm": "https://www.npmjs.com/package/@poascan/sdk",
    "pypi": "https://pypi.org/project/poascan/",
    "source": "https://github.com/jakegallen/poascan/tree/main/sdk"
+  },
+  "x-webhook-signature": {
+   "algorithm": "HMAC-SHA256",
+   "header": "POASwap-Signature",
+   "legacy": {
+    "alerts_and_price_alerts": "X-POASwap-Signature: t=<unix>,sha256=<hex> of <t>.<raw body> (same value as POASwap-Signature)",
+    "fill_webhooks": "X-POASwap-Signature: sha256=<hex> of <timestamp>.<raw body>, plus X-POASwap-Timestamp"
+   },
+   "scheme": "t=<unix seconds>,sha256=<hex>",
+   "signed": "<t>.<raw body>",
+   "tolerance_s": 300
   }
  },
  "openapi": "3.0.3",
@@ -1784,7 +1795,7 @@
       "description": "rate limited; try again shortly"
      }
     },
-    "summary": "Add a maker alert: a signed POST to your https URL when a matching buy intent arrives (the secret is shown once)",
+    "summary": "Add a maker alert: a signed POST to your https URL when a matching buy intent arrives (the secret is shown once). Deliveries send POASwap-Signature and X-POASwap-Signature, both t=<ts>,sha256=<hex HMAC of ts + '.' + raw body> (reject if more than 300 s off)",
     "tags": [
      "market"
     ],
@@ -4173,7 +4184,7 @@
       "description": "rate limited; try again shortly"
      }
     },
-    "summary": "Add a buyer price alert: a hit when an ask is at or under max_price, with a take prompt that waits for your yes (never takes; the secret is shown once)",
+    "summary": "Add a buyer price alert: a hit when an ask is at or under max_price, with a take prompt that waits for your yes (never takes; the secret is shown once). Signed pushes send POASwap-Signature and X-POASwap-Signature, both t=<ts>,sha256=<hex HMAC of ts + '.' + raw body> (reject if more than 300 s off)",
     "tags": [
      "market"
     ],
@@ -5919,7 +5930,7 @@
       "description": "rate limited; try again shortly"
      }
     },
-    "summary": "Add a signed webhook for one offer or one public address (the secret is shown once)",
+    "summary": "Add a signed webhook for one offer or one public address (the secret is shown once). Deliveries send POASwap-Signature: t=<ts>,sha256=<hex HMAC of ts + '.' + raw body> (reject if more than 300 s off) and keep X-POASwap-Signature: sha256=<hex> of the same string",
     "tags": [
      "track"
     ],
