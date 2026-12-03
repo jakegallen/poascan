@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { SwapClient, PoascanClient, MinepoaClient, PoascanError, Unauthorized, SlotLatched, Conflict, ReauthRequired, FlowStopped, WaitTimeout, parseWarming, classifyError, normalizeFee,
   offerStageOf, paymentRefFrom, broadcastOf, receiptSignedOf, window as tradeWindow, waitUntilReady, waitFor, settlement, refundsFromRecord, refundsByOffer, refundsFromStatus, unwrapSwapRow, reclaim, createOfferSafe, onceLock, pollJob, redact, redactingLogger,
-  releaseOne, receiptGuard, takeFlow, memoryStateStore, fillTxidOf, takeConflictOf, takeErrorOf, redactTakeError, ALERT_TYPES, parseAlert, canonicalJson, alertEvents, alertsReplay, alertsGet, alertsTest, alertsRemove, onEvent, subscribeAlerts, verifyAlertSignature, preflight, makerOfferPlan, fillIdOf, fillConfirmed, attestationsOf, stuckClock, offMarketCheck, askPricePer1M, parseSse } from "../src/index.js";
+  releaseOne, receiptGuard, takeFlow, memoryStateStore, fillTxidOf, takeConflictOf, takeErrorOf, redactTakeError, readMinepoaFill, ALERT_TYPES, parseAlert, canonicalJson, alertEvents, alertsReplay, alertsGet, alertsTest, alertsRemove, onEvent, subscribeAlerts, verifyAlertSignature, preflight, makerOfferPlan, fillIdOf, fillConfirmed, attestationsOf, stuckClock, offMarketCheck, askPricePer1M, parseSse } from "../src/index.js";
 
 const ID = "ab".repeat(32), MAKER = "poa1Maker";
 const json = (obj, status = 200, h = {}) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json", ...h } });
@@ -957,4 +957,82 @@ test("0.6.4: receiptGuard is check-only and go only when exactly one matching pe
   assert.equal(g.hostedCall.method, "GET");
   assert.match(g.hostedCall.path, /swap-pending-receipts/);
   assert.ok(!JSON.stringify(g).includes("SECRET-TOKEN"));
+});
+
+test("0.6.5: takeConflictOf maps duplicate_in_flight to in_flight; unknown stays the fallback", () => {
+  assert.equal(takeConflictOf({ code: "duplicate_in_flight" }).hint, "in_flight");
+  assert.equal(takeConflictOf({ error: "duplicate_in_flight" }).hint, "in_flight");
+  assert.equal(takeConflictOf({ code: "duplicate_in_flight", error: "conflict" }).hint, "in_flight");
+  assert.equal(takeConflictOf({ error: "conflict" }).hint, "unknown");
+  assert.equal(takeConflictOf({ error: "offer is still settling" }).hint, "offer_settling");
+});
+
+test("0.6.5: fill check falls back to the /api/swaps list when /api/swaps/<id> is 503 warming", async () => {
+  const n = net({ route: async (u) => {
+    if (u.pathname === `/api/swaps/${ID}`) return json({ warming: true, retry_after_seconds: 60 }, 503);
+    if (u.pathname === "/api/swaps") return json([{ offer_id: ID, state: "filled", fills: [FILL135] }]);
+    if (u.pathname.startsWith("/api/swap-intents/")) return json([]);
+  } });
+  const t0 = Date.now();
+  const got = await readMinepoaFill(mk(n).minepoa, ID);
+  assert.ok(Date.now() - t0 < 2000, "warming must return quickly, not wait retry_after");
+  assert.equal(got.fillTxid, FILL135);
+  assert.equal(got.source, "list");
+  assert.equal(got.warming, false);
+  const store = memoryStateStore();
+  await store.set(`take:${ID}`, { v: 1, offer: ID, key: "take-fixed-key-065xxxx", stage: "completing", takeAttempts: 1, completeAttempts: 1, history: [], paymentRef: PAY135 });
+  const r = await takeFlow(mk(n), { offerId: ID, signer: signer(), approve: () => true, store, dryRun: true, key: "take-fixed-key-065xxxx", pollS: 1 });
+  assert.equal(r.status, "dry_run");
+  assert.equal(r.would, "mark_filled");
+  assert.equal(r.fillTxid, FILL135);
+});
+
+test("0.6.5: settlement uses the list fallback, honors warming without blocking, and stays under 10s", async () => {
+  const n = net({
+    status: { state: "held", found: true },
+    route: async (u) => {
+      if (u.pathname === `/api/swaps/${ID}`) return json({ warming: true, retry_after_seconds: 60 }, 503);
+      if (u.pathname === "/api/swaps") return json([{ offer_id: ID, state: "filled", fills: [FILL135] }]);
+      if (u.pathname.startsWith("/api/swap-intents/")) return json([]);
+      if (u.pathname === "/api/status") return json({ K: 5 });
+    },
+  });
+  const t0 = Date.now();
+  const s = await settlement(mk(n), ID);
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed < 10000, `settlement took ${elapsed}ms`);
+  assert.equal(s.fillTxid, FILL135);
+  assert.equal(s.warming, false);
+  assert.ok(!s.errors.some((e) => /unknown endpoint/i.test(e)));
+});
+
+test("0.6.5: a take_conflict store is terminal until resetConflict", async () => {
+  const store = memoryStateStore();
+  const n = takeNet({ route: async (u) => {
+    if (u.pathname === "/api/hosted/swap-take") return json({ error: "duplicate_in_flight", code: "duplicate_in_flight" }, 409);
+  } });
+  const r = await takeFlow(mk(n), { offerId: ID, signer: signer(), approve: () => true, store, pollS: 1 });
+  assert.equal(r.status, "take_conflict");
+  assert.equal(r.conflict.hint, "in_flight");
+  assert.equal(r.needsReset, true);
+  assert.equal((await store.get(`take:${ID}`)).takeConflict, true);
+  const d = await takeFlow(mk(n), { offerId: ID, signer: signer(), approve: () => true, store, dryRun: true, pollS: 1 });
+  assert.equal(d.status, "take_conflict");
+  assert.equal(d.would, null);
+  assert.equal(d.needsReset, true);
+  assert.equal(takes(n).length, 1);
+  const again = await takeFlow(mk(n), { offerId: ID, signer: signer(), approve: () => true, store, dryRun: true, resetConflict: true, pollS: 1 });
+  assert.equal(again.status, "dry_run");
+  assert.equal(again.would, "take");
+});
+
+test("0.6.5: warming minepoa recheck is book_unconfirmed, not a payout mismatch", async () => {
+  const n = takeNet({ route: async (u) => {
+    if (u.pathname === "/api/swaps") return json({ warming: true, retry_after_seconds: 20 }, 503);
+  } });
+  const r = await takeFlow(mk(n), { offerId: ID, signer: signer(), approve: () => true, store: memoryStateStore(), pollS: 1, waitReady: false });
+  assert.equal(r.status, "blocked");
+  assert.match(r.reasons.join(" "), /book_unconfirmed/);
+  assert.doesNotMatch(r.reasons.join(" "), /differs from the pinned|maker/);
+  assert.equal(takes(n).length, 0);
 });

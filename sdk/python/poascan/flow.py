@@ -18,7 +18,9 @@ import urllib.parse
 from . import errors as E
 from . import stream as _stream
 from .alerts import alert_events
-from .plan import new_idempotency_key, quote_to_take, preflight, fill_confirmed, fill_id_of, stuck_clock, attestations_of, is_idempotency_key, awaiting_attestation_of, ask_price_per_1m, best_same_side_ask_px, off_market_check, maker_addr
+from concurrent.futures import ThreadPoolExecutor
+
+from .plan import new_idempotency_key, quote_to_take, preflight, fill_confirmed, fill_id_of, stuck_clock, attestations_of, is_idempotency_key, awaiting_attestation_of, ask_price_per_1m, best_same_side_ask_px, off_market_check, maker_addr, book_read_state
 
 OFFER_STAGES = ("open", "taken", "payment_held_awaiting_receipt", "payment_held", "pending_receipt", "receipt_ready", "fill_pending", "filled", "attesting", "settled")
 END_STAGES = ("expired", "cancelled", "refunded", "delisted")
@@ -147,7 +149,7 @@ def fill_txid_of(*objs):
 
 
 def take_conflict_of(body, error=None):
-    """Classify a 409 take body: hint is offer_settling, taker_has_open_intent, or unknown. Uses only what the body says. Never auto-retries."""
+    """Classify a 409 take body: hint is in_flight (code duplicate_in_flight), offer_settling, taker_has_open_intent, or unknown. Uses only what the body says. Never auto-retries."""
     raw = body
     if raw is None and error is not None:
         raw = getattr(error, "body", None)
@@ -160,8 +162,12 @@ def take_conflict_of(body, error=None):
         code = getattr(error, "code", None)
     msg = getattr(error, "message", None) or (str(error) if error is not None else "")
     text = f"{raw if isinstance(raw, str) else json.dumps(raw or '')} {code or ''} {msg}".lower()
+    code_str = str(code or "").lower()
     hint, message = "unknown", "offer busy or taken; do not retry in a loop"
-    if re.search(r"open[_ ]?intent|existing intent|already.{0,40}(take|intent)|one (open )?take per|taker.{0,40}(pending|open|unsettled)|pending.{0,30}(take|intent)|unsettled (trade|intent|take)", text):
+    # duplicate_in_flight is a known minepoa code: hint in_flight. Unrecognized bodies stay unknown.
+    if re.search(r"duplicate[_ ]?in[_ ]?flight|\bin[_ ]flight\b", code_str) or re.search(r"duplicate[_ ]in[_ ]flight|\bduplicate in flight\b", text):
+        hint, message = "in_flight", "a take is already in flight; wait, do not retry"
+    elif re.search(r"open[_ ]?intent|existing intent|already.{0,40}(take|intent)|one (open )?take per|taker.{0,40}(pending|open|unsettled)|pending.{0,30}(take|intent)|unsettled (trade|intent|take)", text):
         hint, message = "taker_has_open_intent", "wait for your unsettled trade"
     elif re.search(r"settling|not (yet )?ready|not yet (available|open|listed)|try again|retry.{0,20}(in|after)|still (being )?(created|indexed|settled|ingested)|offer.{0,30}(pending|warming|settling)", text):
         hint, message = "offer_settling", "retry after about 60s, once"
@@ -344,24 +350,151 @@ def wait_until_ready(swap, timeout=45 * 60.0, min_interval=15.0, max_interval=12
 
 
 # ---------- waiting ----------
-def read_minepoa_fill(minepoa, offer_id):
-    """Read minepoa /api/swaps/<id> and /api/swap-intents/<id>; return {row, intent, fill_txid}. Never raises."""
-    row, intent = None, None
-    if minepoa is not None and hasattr(minepoa, "read"):
+MINEPOA_READ_TIMEOUT = 8.0
+
+
+def _offer_key(x):
+    if not isinstance(x, dict):
+        return None
+    v = x.get("offer_id") or x.get("id") or x.get("offer")
+    return v if isinstance(v, str) else None
+
+
+def _read_state(body, error=None):
+    w = E.parse_warming(error) if error is not None else {"warming": False, "retry_after_seconds": None, "ready_eta_seconds": None}
+    if body is not None:
+        w2 = E.parse_warming(body)
+        if w2.get("warming") and not w.get("warming"):
+            w = w2
+    warming = bool(w.get("warming") or (isinstance(body, dict) and body.get("warming") is True) or getattr(error, "status", None) == 503)
+    confirmed = None
+    if isinstance(body, dict):
+        ev = body.get("evidence") if isinstance(body.get("evidence"), dict) else {}
+        confirmed = body.get("book_confirmed")
+        if confirmed is None:
+            confirmed = body.get("confirmed")
+        if confirmed is None:
+            confirmed = ev.get("book_confirmed")
+    unconfirmed = bool(warming or confirmed is False or (isinstance(body, dict) and (body.get("unconfirmed") is True or body.get("book_unconfirmed") is True)))
+    retry = w.get("retry_after_seconds") or w.get("ready_eta_seconds")
+    if retry is None and isinstance(body, dict) and isinstance(body.get("retry_after_seconds"), (int, float)):
+        retry = body.get("retry_after_seconds")
+    return {"warming": warming, "unconfirmed": unconfirmed, "retry_after_seconds": retry}
+
+
+def _pick_swap_row(r, offer_id):
+    if isinstance(r, list):
+        return next((x for x in r if _offer_key(x) == offer_id), r[0] if r else None)
+    if isinstance(r, dict):
+        items = r.get("swaps") if isinstance(r.get("swaps"), list) else (r.get("offers") if isinstance(r.get("offers"), list) else None)
+        if items is not None:
+            return next((x for x in items if _offer_key(x) == offer_id), None)
+        if _offer_key(r) == offer_id or r.get("fills") or r.get("fill_txid") or r.get("fillTxid") or r.get("state") or r.get("status"):
+            return r
+        return r
+    return None
+
+
+def _minepoa_read(minepoa, path, timeout=MINEPOA_READ_TIMEOUT):
+    try:
+        return minepoa.read(path, max_retries=0, timeout=timeout, failover=False)
+    except TypeError:
+        return minepoa.read(path)
+
+
+def _list_items(r):
+    if isinstance(r, list):
+        return r
+    if isinstance(r, dict):
+        if isinstance(r.get("swaps"), list):
+            return r["swaps"]
+        if isinstance(r.get("offers"), list):
+            return r["offers"]
+        if isinstance(r.get("intents"), list):
+            return r["intents"]
+    return []
+
+
+def read_minepoa_fill(minepoa, offer_id, cache=None, timeout=MINEPOA_READ_TIMEOUT):
+    """Read minepoa fill evidence for one offer. Tries /api/swaps/<id> and /api/swap-intents/<id> with a short timeout and no retries.
+    When the per-id row is 503 or warming, falls back to GET /api/swaps filtered to the id (reuses cache['list'] within one call).
+    A warming body is returned quickly as {warming, retry_after_seconds} and is never treated as not-found. Never raises."""
+    cache = cache if isinstance(cache, dict) else {}
+    out = {"row": None, "intent": None, "fill_txid": None, "warming": False, "retry_after_seconds": None, "source": None}
+    if minepoa is None or not hasattr(minepoa, "read"):
+        return out
+
+    def load_list():
+        if "list" in cache:
+            return cache["list"]
         try:
-            r = minepoa.read(f"/api/swaps/{offer_id}")
-            if isinstance(r, list):
-                r = next((x for x in r if (x.get("offer_id") or x.get("id") or x.get("offer")) == offer_id), r[0] if r else None)
-            row = r if isinstance(r, dict) else None
-        except Exception:
-            row = None
+            r = _minepoa_read(minepoa, "/api/swaps", timeout)
+            st = _read_state(r)
+            cache["list"] = {"items": _list_items(r), "warming": st["warming"] or st["unconfirmed"], "retry_after_seconds": st["retry_after_seconds"]}
+        except Exception as e:
+            st = _read_state(getattr(e, "body", None), e)
+            cache["list"] = {"items": [], "warming": st["warming"] or getattr(e, "status", None) == 503, "retry_after_seconds": st["retry_after_seconds"]}
+        return cache["list"]
+
+    def read_id():
+        id_map = cache.setdefault("id", {})
+        if offer_id in id_map:
+            return id_map[offer_id]
         try:
-            ir = minepoa.read(f"/api/swap-intents/{offer_id}")
-            lst = _list_of(ir.get("intents") if isinstance(ir, dict) and "intents" in ir else ir)
-            intent = lst[0] if lst else None
+            r = _minepoa_read(minepoa, f"/api/swaps/{offer_id}", timeout)
+            st = _read_state(r)
+            got = {"row": _pick_swap_row(r, offer_id), "warming": st["warming"] or st["unconfirmed"], "retry_after_seconds": st["retry_after_seconds"], "source": "id"}
+        except Exception as e:
+            st = _read_state(getattr(e, "body", None), e)
+            got = {"row": None, "warming": st["warming"] or getattr(e, "status", None) == 503, "retry_after_seconds": st["retry_after_seconds"], "source": None}
+        id_map[offer_id] = got
+        return got
+
+    def read_intent():
+        imap = cache.setdefault("intent", {})
+        if offer_id in imap:
+            return imap[offer_id]
+        intent = None
+        try:
+            ir = _minepoa_read(minepoa, f"/api/swap-intents/{offer_id}", timeout)
+            st = _read_state(ir)
+            items = _list_of(ir.get("intents") if isinstance(ir, dict) and "intents" in ir else ir)
+            if not (st["warming"] and not items):
+                intent = items[0] if items else None
         except Exception:
             intent = None
-    return {"row": row, "intent": intent, "fill_txid": fill_txid_of(row, (row or {}).get("offer") if isinstance(row, dict) else None, intent)}
+        imap[offer_id] = intent
+        return intent
+
+    # Parallelize the two independent reads.
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f_id = ex.submit(read_id)
+        f_it = ex.submit(read_intent)
+        id_got, intent = f_id.result(), f_it.result()
+
+    out["intent"] = intent
+    out["row"] = id_got.get("row") if isinstance(id_got.get("row"), dict) else None
+    out["source"] = id_got.get("source")
+    out["warming"] = bool(id_got.get("warming"))
+    out["retry_after_seconds"] = id_got.get("retry_after_seconds")
+    out["fill_txid"] = fill_txid_of(out["row"], (out["row"] or {}).get("offer") if isinstance(out["row"], dict) else None, out["intent"])
+
+    if not out["fill_txid"] and (out["warming"] or not out["row"]):
+        lst = load_list()
+        found = next((x for x in (lst.get("items") or []) if _offer_key(x) == offer_id), None)
+        if found:
+            out["row"] = found
+            out["source"] = "list"
+            out["fill_txid"] = fill_txid_of(found, found.get("offer") if isinstance(found, dict) else None, out["intent"])
+        if not out["fill_txid"]:
+            out["warming"] = out["warming"] or bool(lst.get("warming"))
+            out["retry_after_seconds"] = out["retry_after_seconds"] if out["retry_after_seconds"] is not None else lst.get("retry_after_seconds")
+        else:
+            out["warming"] = False
+    elif out["fill_txid"]:
+        out["warming"] = False
+    return out
+
 
 
 def _swaps_row_missing(e):
@@ -584,25 +717,61 @@ def refunds_by_offer(swap, offer_id, epochs=(), scan=None):
     return {"offer": offer_id, "refunded": True if refunds else None, "refunds": refunds, "checked_epochs": checked, "note": "identify a refund by offer id plus close epoch, or by /status.refund (cancel refunds include a txid when sent)"}
 
 
-def settlement(swap, offer_id, scan=None, epochs=(), required=None, store=None):
+def settlement(swap, offer_id, scan=None, epochs=(), required=None, store=None, cache=None, fill=None, read_timeout=MINEPOA_READ_TIMEOUT):
     """The settlement view of one offer: payment_landed, payment_attestations, fill_attestations and refunds by offer. Reads POAScan's swaps row and POASwap /status.
     Operator semantics: payment_landed is display only. It is true once payment_attestations is above zero and it does NOT release escrow (releases_escrow is always False).
     required (optional): the K from a payment.attesting alert. When neither the API row nor the alert has it, K is read from minepoa /api/status.
-    A missing payment_landed is unknown (None), never False. attestations_needed (the K in n of K) and eta_seconds are filled only when the API sends them, else None."""
+    A missing payment_landed is unknown (None), never False. attestations_needed (the K in n of K) and eta_seconds are filled only when the API sends them, else None.
+    Independent reads run in parallel with a short minepoa timeout. A warming minepoa body is returned quickly (warming, retry_after_seconds) and is never treated as not-found."""
     if not _hex(offer_id):
         raise ValueError("offer_id must be a 64-hex offer id")
     sc, errors = _scan(swap, scan), []
-    try:
-        row = sc.request("GET", f"/api/v1/swaps/{offer_id}")
-    except E.PoascanError as e:
-        row = None
-        if not _swaps_row_missing(e):
-            errors.append("swaps row: " + E.clean_text(str(e), 80))
-    try:
-        st = swap.status_by_offer_id(offer_id)
-    except E.PoascanError as e:
-        st = None
-        errors.append("status: " + E.clean_text(str(e), 80))
+    fill_cache = cache if isinstance(cache, dict) else {}
+
+    def _row():
+        try:
+            return sc.request("GET", f"/api/v1/swaps/{offer_id}", timeout=read_timeout, max_retries=0)
+        except TypeError:
+            try:
+                return sc.request("GET", f"/api/v1/swaps/{offer_id}")
+            except E.PoascanError as e:
+                if not _swaps_row_missing(e):
+                    errors.append("swaps row: " + E.clean_text(str(e), 80))
+                return None
+        except E.PoascanError as e:
+            if not _swaps_row_missing(e):
+                errors.append("swaps row: " + E.clean_text(str(e), 80))
+            return None
+
+    def _status():
+        try:
+            return swap.status_by_offer_id(offer_id)
+        except E.PoascanError as e:
+            errors.append("status: " + E.clean_text(str(e), 80))
+            return None
+
+    def _refunds():
+        try:
+            return refunds_by_offer(swap, offer_id, epochs, sc)
+        except E.PoascanError as e:
+            errors.append("refunds: " + E.clean_text(str(e), 80))
+            return {"refunded": None, "refunds": []}
+
+    def _kstatus():
+        try:
+            return _minepoa_read(swap.minepoa or swap, "/api/status", read_timeout)
+        except Exception:
+            return None
+
+    def _fill():
+        if isinstance(fill, dict):
+            return fill
+        return read_minepoa_fill(swap.minepoa or swap, offer_id, cache=fill_cache, timeout=read_timeout)
+
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        futs = [ex.submit(fn) for fn in (_row, _status, _refunds, _kstatus, _fill)]
+        row, st, rf, k_status, mine_fill = [f.result() for f in futs]
+
     row = unwrap_swap_row(row) if isinstance(row, dict) else None
     st = st if isinstance(st, dict) else None
 
@@ -617,20 +786,11 @@ def settlement(swap, offer_id, scan=None, epochs=(), required=None, store=None):
         landed, derived = True, True
     k = _num(_first(get("attestations_needed"), get("attestations_required"), get("payment_attestations_needed"), required))
     k_source = "api" if k is not None else None
-    if k is None:   # neither the API row nor an alert has K: read it from minepoa /api/status (K, currently 5)
-        try:
-            mk = _num((swap.minepoa.read("/api/status") or {}).get("K"))
-            if mk is not None and mk > 0:
-                k, k_source = mk, "minepoa_status"
-        except Exception:
-            pass
+    if k is None:   # neither the API row nor an alert has K: use the parallel minepoa /api/status read
+        mk = _num((k_status or {}).get("K")) if isinstance(k_status, dict) else None
+        if mk is not None and mk > 0:
+            k, k_source = mk, "minepoa_status"
     eta = _num(_first(get("settle_eta_seconds"), get("attestation_eta_seconds"), get("eta_seconds")))
-    try:
-        rf = refunds_by_offer(swap, offer_id, epochs, sc)
-    except E.PoascanError as e:
-        errors.append("refunds: " + E.clean_text(str(e), 80))
-        rf = {"refunded": None, "refunds": []}
-    mine_fill = read_minepoa_fill(swap.minepoa or swap, offer_id)
     intent = mine_fill.get("intent")
     broadcast = broadcast_of(intent, st)
     stored_fill, stored_ref = None, None
@@ -683,7 +843,7 @@ def settlement(swap, offer_id, scan=None, epochs=(), required=None, store=None):
             "awaiting_attestation": aw["awaiting"], "awaiting_attestation_reason": aw["reason"],
             "broadcast": broadcast, "payment_ref": payment_ref, "payment_not_broadcast": payment_not_broadcast, "take_in_progress": take_in_progress,
             "attestations_needed": k, "attestations_needed_source": k_source, "eta_seconds": eta,
-            "refunded": rf["refunded"], "refunds": rf["refunds"], "releases_escrow": False,
+            "refunded": rf["refunded"], "refunds": rf["refunds"], "warming": bool(mine_fill.get("warming")), "retry_after_seconds": mine_fill.get("retry_after_seconds"), "releases_escrow": False,
             "note": "payment_landed and money_moved mean the payment landed only. They do not release escrow. Fill-tx attestations never count toward credit. Settlement reports awaiting_attestation n/K until payment attestations reach K (swap fills are not auto-attested; read minepoa's go.md and skill.md). broadcast:false before the maker receipt is the designed hosted hold (stage payment_held_awaiting_receipt). payment_not_broadcast is true only after the receipt is signed and broadcast is still false.", "errors": errors}
 
 
@@ -1197,10 +1357,20 @@ def _receipt_ready(minepoa, offer_id):
         return False
 
 
-def _recheck_on_minepoa(minepoa, offer_id, ask):
+def _recheck_on_minepoa(minepoa, offer_id, ask, cache=None):
+    book_unconfirmed = "book_unconfirmed: the book or offer read is warming or unconfirmed; retry later"
     try:
-        lst = _list_of(minepoa.read("/api/swaps"))
+        body = _minepoa_read(minepoa, "/api/swaps")
+        st = _read_state(body)
+        if st["warming"] or st["unconfirmed"]:
+            return book_unconfirmed
+        lst = _list_of(body)
+        if isinstance(cache, dict) and "list" not in cache:
+            cache["list"] = {"items": lst, "warming": False, "retry_after_seconds": st["retry_after_seconds"]}
     except E.PoascanError as e:
+        st = _read_state(getattr(e, "body", None), e)
+        if st["warming"] or st["unconfirmed"] or getattr(e, "status", None) == 503:
+            return book_unconfirmed
         return "could not re-read minepoa /api/swaps to confirm the offer: " + E.clean_text(str(e), 80)
     o = next((x for x in lst if isinstance(x, dict) and (x.get("offer_id") or x.get("id") or x.get("offer")) == offer_id), None)
     if not o:
@@ -1253,7 +1423,7 @@ def _first_take_intent(minepoa, offer_id):
 
 def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=None, alerts=None, until="filled", notify=None, on_stage=None, recheck=True, wait_ready=True,
               ready_timeout=45 * 60.0, receipt_timeout=24 * 3600.0, fill_timeout=3600.0, settle_timeout=3600.0, poll=30.0, now=time.time,
-              stuck_after=20 * 60.0, on_stuck=None, on_awaiting_attestation=None, key=None, dry_run=False, allow_off_market=False):
+              stuck_after=20 * 60.0, on_stuck=None, on_awaiting_attestation=None, key=None, dry_run=False, allow_off_market=False, reset_conflict=False, cache=None):
     """The hands-off buy: window, preflight, intent (pinned and rechecked), approve, signer, take, wait for the receipt, complete, wait for the fill (and settlement when until="settled").
     READ minepoa's docs (go.md, skill.md) before relying on this. The SDK never signs and never holds a key: signer({"kind": "take" | "complete" | "job-poll", "request", "intent"}) gets
     the unsigned request and returns {"headers": ...} with your credential (or pass send= to transport it yourself). approve(intent) must return True: put your mandate checks (caps,
@@ -1264,7 +1434,8 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
     notify({"kind": "filled" | "settled" | "exception" | "stuck", "line", "offer"}) gives two notifications per trade, one for each exception, and a stuck warning if a take stays in fill_pending (or broadcast) longer than stuck_after seconds (default 20 min). The warning never retries a write.
     After a take, payment_ref is saved from the take reply. broadcast:false before the maker receipt is the designed hosted hold: stage payment_held_awaiting_receipt, not an error.
     payment_not_broadcast is returned only if broadcast stays false after the receipt is signed, past the watchdog (stuck_after, default 20 min). Never re-sign or create a new payment; re-broadcast the same signed tx.
-    Returns {status: settled | filled | declined | blocked | deferred | not_accepted | waiting | unknown | ended | dry_run | payment_not_broadcast, stage, offer, key, intent, settlement, record, reasons, payment_ref, broadcast}."""
+    A store whose last take ended in take_conflict is terminal: dry_run and resume do not report would: take. Pass reset_conflict to clear it and try again (prefer a fresh key).
+    Returns {status: settled | filled | declined | blocked | deferred | not_accepted | waiting | unknown | ended | dry_run | payment_not_broadcast | take_conflict | failed, stage, offer, key, intent, settlement, record, reasons, payment_ref, broadcast}."""
     if not _hex(offer_id):
         raise ValueError("offer_id must be a 64-hex offer id")
     if not callable(signer):
@@ -1297,6 +1468,8 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
             except Exception:
                 pass
 
+    fill_cache = cache if isinstance(cache, dict) else {}
+
     def say(kind, line):
         if notify:
             try:
@@ -1308,7 +1481,7 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
         settle = None
         if status in ("filled", "settled") or with_settlement:
             try:
-                settle = settlement(swap, offer_id, store=store)
+                settle = settlement(swap, offer_id, store=store, cache=fill_cache)
             except Exception:
                 settle = None
         return dict({"status": status, "stage": rec["stage"], "offer": offer_id, "key": rec["key"], "intent": rec.get("intent"), "settlement": settle, "record": rec, "reasons": [], "payment_ref": rec.get("payment_ref"), "broadcast": rec.get("broadcast")}, **extra)
@@ -1322,8 +1495,20 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
             past = False
         return (rec.get("take_attempts") or 0) > 0 or bool(rec.get("payment_ref")) or past
 
+    def take_conflicted():
+        if rec.get("take_conflict") is True or rec.get("takeConflict") is True:
+            return True
+        err = rec.get("last_take_error") or rec.get("lastTakeError") or {}
+        return isinstance(err, dict) and (err.get("http_status") == 409 or err.get("httpStatus") == 409)
+
     if not (isinstance(raw, dict) and raw.get("v") == 1):
         save()
+    if take_conflicted():
+        if reset_conflict:
+            save(take_conflict=False, takeConflict=False, conflict=None, last_take_error=None, lastTakeError=None)
+        else:
+            return out("take_conflict", would=None, needs_reset=True, conflict=rec.get("conflict"), last_take_error=rec.get("last_take_error") or rec.get("lastTakeError"),
+                       reasons=["last take ended in take_conflict; pass reset_conflict to clear and try again (prefer a fresh key)"])
     if rec["stage"] == "settled" or (rec["stage"] == "filled" and until != "settled") or rec["stage"] == "ended":
         return out("ended" if rec["stage"] == "ended" else rec["stage"])
     wopts = {"alerts": alerts, "poll": poll}
@@ -1362,8 +1547,8 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
             return out("not_accepted", retry_after_s=r["retry_after_s"], reasons=["not accepted: wait, then run again with the same store"], **err_extra)
         if r["status"] == "conflict" and kind == "take":
             info = take_conflict_of(getattr(r.get("error"), "body", None) or r.get("data") or r.get("error"), r.get("error"))
-            save(stage="approved", take_attempts=max(0, rec["take_attempts"] - 1), last_take_error=snap)
-            return out("take_conflict", conflict=info, reasons=[f"take conflict (409): {info['hint']}: {info['message']}"], payment_ref=rec.get("payment_ref"), **err_extra)
+            save(stage="approved", take_attempts=max(0, rec["take_attempts"] - 1), last_take_error=snap, take_conflict=True, conflict=info)
+            return out("take_conflict", conflict=info, needs_reset=True, reasons=[f"take conflict (409): {info['hint']}: {info['message']}"], payment_ref=rec.get("payment_ref"), **err_extra)
         if r["status"] == "failed" and kind == "take":
             save(stage="approved", take_attempts=max(0, rec["take_attempts"] - 1))
             return out("failed", reasons=["the take was refused; the raw status and body are saved"], **err_extra)
@@ -1371,9 +1556,9 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
         return out("unknown", reasons=[f"the {kind} outcome is {r['status']}: run again with the same store to read state and resume; the key is saved"], **err_extra)
 
     def already_filled():
-        got = read_minepoa_fill(minepoa, offer_id)
+        got = read_minepoa_fill(minepoa, offer_id, cache=fill_cache)
         pref = rec.get("payment_ref") or payment_ref_from(got.get("intent"))
-        if got.get("fill_txid"):
+        if got.get("fill_txid") and not dry_run:
             save(stage="filled", fill_txid=got["fill_txid"], payment_ref=pref or rec.get("payment_ref"))
         return got
 
@@ -1481,7 +1666,7 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
                   "maker": a.get("maker") or maker_addr(a), "warnings": q.get("warnings") or [],
                   "off_market_warning": off_market_warning, "offMarketWarning": off_market_warning}
         if recheck:
-            bad = _recheck_on_minepoa(minepoa, offer_id, dict(a, pay_to=pay_to, amount=amount, expires_ts=expires_ts))
+            bad = _recheck_on_minepoa(minepoa, offer_id, dict(a, pay_to=pay_to, amount=amount, expires_ts=expires_ts), cache=fill_cache)
             if bad:
                 return out("blocked", reasons=[bad])
         save(stage="intent", intent=intent)
@@ -1550,7 +1735,10 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
             except E.PoascanError:
                 s = None
             if _idx(offer_stage_of(s, {"fill_txid": got.get("fill_txid"), "fills": (got.get("row") or {}).get("fills"), "intent": got.get("intent")})) >= _idx("filled"):
-                save(stage="filled")
+                fid = fill_txid_of(s, got.get("row"), got.get("intent"), rec) or got.get("fill_txid") or rec.get("fill_txid")
+                if dry_run:
+                    return out("dry_run", would="mark_filled", fill_txid=fid, reasons=["dry_run: minepoa or status already shows a fill; would not re-complete"])
+                save(stage="filled", fill_txid=fid or rec.get("fill_txid"))
             elif dry_run:
                 return out("dry_run", would="complete", reasons=["dry_run: would send complete; nothing was sent"])
             elif rec["stage"] == "completing" and rec["complete_attempts"] >= 2:

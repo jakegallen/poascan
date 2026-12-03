@@ -83,8 +83,12 @@ export function takeConflictOf(body, error) {
   const raw = body != null ? body : (error && typeof error === "object" ? (error.body ?? error.data ?? null) : null);
   const code = (raw && typeof raw === "object" ? (raw.code ?? raw.error ?? raw.reason ?? raw.err) : null) ?? (typeof error?.code === "string" ? error.code : null) ?? null;
   const text = `${typeof raw === "string" ? raw : JSON.stringify(raw ?? "")} ${code ?? ""} ${error?.message ?? ""}`.toLowerCase();
+  const codeStr = String(code ?? "").toLowerCase();
   let hint = "unknown", message = "offer busy or taken; do not retry in a loop";
-  if (/open[_ ]?intent|existing intent|already.{0,40}(take|intent)|one (open )?take per|taker.{0,40}(pending|open|unsettled)|pending.{0,30}(take|intent)|unsettled (trade|intent|take)/.test(text)) {
+  // duplicate_in_flight is a known minepoa code: hint in_flight. Unrecognized bodies stay unknown.
+  if (/duplicate[_ ]?in[_ ]?flight|in[_ ]flight/.test(codeStr) || /duplicate[_ ]in[_ ]flight|duplicate in flight/.test(text)) {
+    hint = "in_flight"; message = "a take is already in flight; wait, do not retry";
+  } else if (/open[_ ]?intent|existing intent|already.{0,40}(take|intent)|one (open )?take per|taker.{0,40}(pending|open|unsettled)|pending.{0,30}(take|intent)|unsettled (trade|intent|take)/.test(text)) {
     hint = "taker_has_open_intent"; message = "wait for your unsettled trade";
   } else if (/settling|not (yet )?ready|not yet (available|open|listed)|try again|retry.{0,20}(in|after)|still (being )?(created|indexed|settled|ingested)|offer.{0,30}(pending|warming|settling)/.test(text)) {
     hint = "offer_settling"; message = "retry after about 60s, once";
@@ -238,20 +242,118 @@ const idx = (s) => OFFER_STAGES.indexOf(s);
  * (alertsError set), latched throws SlotLatched, anything hard throws. Returns { reached, stage, ended, via: "alerts" | "poll", timedOut, elapsedMs, reply, alertsError }.
  * Options: alerts, pollS, timeoutMs (default 24 h), signal, onUpdate({ stage, via, reply }), also (async () => truthy marks reached via "also"), throwOnTimeout, now.
  */
-export async function readMinepoaFill(minepoa, offerId, signal) {
-  let row = null, intent = null;
-  if (minepoa && typeof minepoa.read === "function") {
-    try {
-      let r = await minepoa.read(`/api/swaps/${offerId}`, { signal });
-      if (Array.isArray(r)) r = r.find((x) => (x?.offer_id ?? x?.id ?? x?.offer) === offerId) || r[0] || null;
-      row = r && typeof r === "object" ? r : null;
-    } catch {}
-    try {
-      const ir = await minepoa.read(`/api/swap-intents/${offerId}`, { signal });
-      intent = listOf(ir?.intents ? ir.intents : ir)[0] ?? null;
-    } catch {}
+/** Per-request timeout (ms) for minepoa enrichment reads. Settlement and fill checks use this so a warming 503 does not block for the client default. */
+export const MINEPOA_READ_TIMEOUT_MS = 8000;
+
+function offerKeyOf(x) {
+  if (x == null || typeof x !== "object") return null;
+  const v = x.offer_id ?? x.id ?? x.offer;
+  return typeof v === "string" ? v : null;
+}
+
+function readStateOf(body, error) {
+  const w = parseWarming(error) || parseWarming(body);
+  const confirmed = body && typeof body === "object" ? (body.book_confirmed ?? body.confirmed ?? body.evidence?.book_confirmed) : undefined;
+  const warming = !!(w.warming || (body && body.warming === true) || error?.status === 503);
+  const unconfirmed = !!(warming || confirmed === false || (body && (body.unconfirmed === true || body.book_unconfirmed === true)));
+  return { warming, unconfirmed, retryAfterSeconds: w.retryAfterSeconds ?? w.readyEtaSeconds ?? (typeof body?.retry_after_seconds === "number" ? body.retry_after_seconds : null) };
+}
+
+function pickSwapRow(r, offerId) {
+  if (Array.isArray(r)) return r.find((x) => offerKeyOf(x) === offerId) || r[0] || null;
+  if (r && typeof r === "object") {
+    const items = Array.isArray(r.swaps) ? r.swaps : Array.isArray(r.offers) ? r.offers : null;
+    if (items) return items.find((x) => offerKeyOf(x) === offerId) || null;
+    if (offerKeyOf(r) === offerId || r.fills || r.fill_txid || r.fillTxid || r.state || r.status) return r;
   }
-  return { row, intent, fillTxid: fillTxidOf(row, row?.offer, intent) };
+  return r && typeof r === "object" ? r : null;
+}
+
+const minepoaReadOpts = (signal, timeoutMs = MINEPOA_READ_TIMEOUT_MS) => ({ signal, maxRetries: 0, failover: false, timeoutMs });
+
+/**
+ * Read minepoa fill evidence for one offer. Tries /api/swaps/<id> and /api/swap-intents/<id> in parallel with a short timeout and no retries.
+ * When the per-id row is 503 or warming, falls back to GET /api/swaps and filters to the id (and reuses `cache.list` within one call).
+ * A warming body is returned quickly as { warming, retryAfterSeconds } and is never treated as not-found. Never throws.
+ * Third argument may be an AbortSignal or { signal, cache, timeoutMs }.
+ */
+export async function readMinepoaFill(minepoa, offerId, signal, opts) {
+  if (signal && typeof signal === "object" && !("aborted" in signal) && (signal.cache || signal.timeoutMs != null || signal.signal || signal.failover === false)) {
+    opts = signal; signal = opts.signal;
+  }
+  opts = opts || {};
+  const timeoutMs = Number.isFinite(Number(opts.timeoutMs)) && Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : MINEPOA_READ_TIMEOUT_MS;
+  const cache = opts.cache || {};
+  const ro = minepoaReadOpts(signal, timeoutMs);
+  const out = { row: null, intent: null, fillTxid: null, warming: false, retryAfterSeconds: null, source: null };
+  if (!minepoa || typeof minepoa.read !== "function") return out;
+
+  const loadList = async () => {
+    if (cache.list !== undefined) return cache.list;
+    try {
+      const r = await minepoa.read("/api/swaps", ro);
+      const st = readStateOf(r);
+      cache.list = { items: Array.isArray(r) ? r : (Array.isArray(r?.swaps) ? r.swaps : (Array.isArray(r?.offers) ? r.offers : [])), warming: st.warming || st.unconfirmed, retryAfterSeconds: st.retryAfterSeconds };
+    } catch (e) {
+      const st = readStateOf(e?.body, e);
+      cache.list = { items: [], warming: st.warming || e?.status === 503, retryAfterSeconds: st.retryAfterSeconds };
+    }
+    return cache.list;
+  };
+
+  const readId = async () => {
+    if (cache.id instanceof Map && cache.id.has(offerId)) return cache.id.get(offerId);
+    let got;
+    try {
+      const r = await minepoa.read(`/api/swaps/${offerId}`, ro);
+      const st = readStateOf(r);
+      got = { row: pickSwapRow(r, offerId), warming: st.warming || st.unconfirmed, retryAfterSeconds: st.retryAfterSeconds, source: "id" };
+    } catch (e) {
+      const st = readStateOf(e?.body, e);
+      got = { row: null, warming: st.warming || e?.status === 503, retryAfterSeconds: st.retryAfterSeconds, source: null };
+    }
+    (cache.id ??= new Map()).set(offerId, got);
+    return got;
+  };
+
+  const readIntent = async () => {
+    if (cache.intent instanceof Map && cache.intent.has(offerId)) return cache.intent.get(offerId);
+    let intent = null;
+    try {
+      const ir = await minepoa.read(`/api/swap-intents/${offerId}`, ro);
+      const st = readStateOf(ir);
+      if (!(st.warming && !listOf(ir?.intents ? ir.intents : ir).length)) intent = listOf(ir?.intents ? ir.intents : ir)[0] ?? null;
+    } catch { /* intents are optional enrichment */ }
+    (cache.intent ??= new Map()).set(offerId, intent);
+    return intent;
+  };
+
+  const [idGot, intent] = await Promise.all([readId(), readIntent()]);
+  out.intent = intent;
+  out.row = idGot.row && typeof idGot.row === "object" ? idGot.row : null;
+  out.source = idGot.source;
+  out.warming = !!idGot.warming;
+  out.retryAfterSeconds = idGot.retryAfterSeconds ?? null;
+  out.fillTxid = fillTxidOf(out.row, out.row?.offer, out.intent);
+
+  if (!out.fillTxid && (out.warming || !out.row)) {
+    const list = await loadList();
+    const found = (list.items || []).find((x) => offerKeyOf(x) === offerId) || null;
+    if (found) {
+      out.row = found;
+      out.source = "list";
+      out.fillTxid = fillTxidOf(found, found.offer, out.intent);
+    }
+    if (!out.fillTxid) {
+      out.warming = out.warming || !!list.warming;
+      out.retryAfterSeconds = out.retryAfterSeconds ?? list.retryAfterSeconds ?? null;
+    } else {
+      out.warming = false;
+    }
+  } else if (out.fillTxid) {
+    out.warming = false;
+  }
+  return out;
 }
 
 function swapsRowMissing(e) {
@@ -260,11 +362,11 @@ function swapsRowMissing(e) {
   return /unknown endpoint|offer not found|not found/i.test(String(e.message || e.body?.error || e));
 }
 
-async function fillExtra(swap, offerId, status, ev, signal) {
+async function fillExtra(swap, offerId, status, ev, signal, cache) {
   const extra = ev && typeof ev === "object" ? { ...ev } : {};
   const evFill = fillTxidOf(status, extra);
   if (evFill) { extra.fill_txid = evFill; return extra; }
-  const got = await readMinepoaFill(swap.minepoa ?? swap, offerId, signal);
+  const got = await readMinepoaFill(swap.minepoa ?? swap, offerId, { signal, cache, timeoutMs: MINEPOA_READ_TIMEOUT_MS });
   if (got.row) Object.assign(extra, got.row.offer && typeof got.row.offer === "object" ? { ...got.row, ...got.row.offer } : got.row);
   if (got.intent) extra.intent = extra.intent || got.intent;
   if (got.fillTxid) extra.fill_txid = got.fillTxid;
@@ -396,15 +498,20 @@ export async function refundsByOffer(swap, offerId, { epochs = [], scan, signal,
  * required (optional): the K from a payment.attesting alert. When neither the API row nor the alert has it, K is read from minepoa /api/status (K, currently 5).
  * A missing payment_landed is unknown (null), never false. attestationsNeeded (the K in n of K) and etaSeconds are filled only when the API sends them, else null.
  */
-export async function settlement(swap, offerId, { scan, signal, epochs = [], required, store } = {}) {
+export async function settlement(swap, offerId, { scan, signal, epochs = [], required, store, cache, fill, readTimeoutMs = MINEPOA_READ_TIMEOUT_MS } = {}) {
   if (!isHex64(offerId)) throw new TypeError("offerId must be a 64-hex offer id");
   const sc = scan ?? swap.scanClient, errors = [];
-  const [rawRow, st] = await Promise.all([
-    sc.request("GET", `/api/v1/swaps/${offerId}`, { signal }).catch((e) => {
+  const fillCache = cache || {};
+  const ro = { signal, maxRetries: 0, timeoutMs: readTimeoutMs };
+  const [rawRow, st, refunds, kStatus, mineFillLoaded] = await Promise.all([
+    sc.request("GET", `/api/v1/swaps/${offerId}`, ro).catch((e) => {
       if (!swapsRowMissing(e)) errors.push(`swaps row: ${cleanText(e?.message || e, 80)}`);
       return null;
     }),
-    swap.statusByOfferId(offerId, { signal }).catch((e) => { errors.push(`status: ${cleanText(e?.message || e, 80)}`); return null; }),
+    swap.statusByOfferId(offerId, ro).catch((e) => { errors.push(`status: ${cleanText(e?.message || e, 80)}`); return null; }),
+    refundsByOffer(swap, offerId, { epochs, scan: sc, signal }).catch((e) => { errors.push(`refunds: ${cleanText(e?.message || e, 80)}`); return { refunded: null, refunds: [] }; }),
+    (async () => { try { return await (swap.minepoa ?? swap).read("/api/status", { ...ro, failover: false }); } catch { return null; } })(),
+    fill && typeof fill === "object" ? Promise.resolve(fill) : readMinepoaFill(swap.minepoa ?? swap, offerId, { signal, cache: fillCache, timeoutMs: readTimeoutMs }),
   ]);
   const row = unwrapSwapRow(rawRow);
   const get = (k) => firstDef(row?.[k], st?.[k]);
@@ -415,10 +522,9 @@ export async function settlement(swap, offerId, { scan, signal, epochs = [], req
   let derived = false;
   if (landed !== true && pa > 0) { landed = true; derived = true; }
   let k = asNum(firstDef(get("attestations_needed"), get("attestations_required"), get("payment_attestations_needed"), required)), kSource = k === null ? null : "api";
-  if (k === null) { try { const ms = await swap.minepoa.read("/api/status", { signal }); const mk = asNum(ms?.K); if (mk !== null && mk > 0) { k = mk; kSource = "minepoa_status"; } } catch { /* K stays unknown */ } }
+  if (k === null) { const mk = asNum(kStatus?.K); if (mk !== null && mk > 0) { k = mk; kSource = "minepoa_status"; } }
   const eta = asNum(firstDef(get("settle_eta_seconds"), get("attestation_eta_seconds"), get("eta_seconds")));
-  const refunds = await refundsByOffer(swap, offerId, { epochs, scan: sc, signal }).catch((e) => { errors.push(`refunds: ${cleanText(e?.message || e, 80)}`); return { refunded: null, refunds: [] }; });
-  const mineFill = await readMinepoaFill(swap.minepoa ?? swap, offerId, signal);
+  const mineFill = mineFillLoaded || { row: null, intent: null, fillTxid: null, warming: false, retryAfterSeconds: null };
   const intent = mineFill.intent;
   const broadcast = broadcastOf(intent, st);
   let storedFill = null, storedRef = null;
@@ -453,6 +559,7 @@ export async function settlement(swap, offerId, { scan, signal, epochs = [], req
     moneyMoved: landed === true, awaitingAttestation: aw.awaiting, awaitingAttestationReason: aw.reason,
     broadcast, paymentRef, paymentNotBroadcast, takeInProgress,
     attestationsNeeded: k, attestationsNeededSource: kSource, etaSeconds: eta, refunded: refunds.refunded, refunds: refunds.refunds,
+    warming: !!mineFill.warming, retryAfterSeconds: mineFill.retryAfterSeconds ?? null,
     releasesEscrow: false, note: "payment_landed and money_moved mean the payment landed only. They do not release escrow. Fill-tx attestations never count toward credit. Settlement reports awaiting_attestation n/K until payment attestations reach K (swap fills are not auto-attested; read minepoa's go.md and skill.md). broadcast:false before the maker receipt is the designed hosted hold (stage payment_held_awaiting_receipt). paymentNotBroadcast is true only after the receipt is signed and broadcast is still false.", errors,
   };
 }
@@ -759,12 +866,14 @@ const TAKEN_STAGES = new Set(["taken", "payment_held_awaiting_receipt", "payment
  * notify({ kind: "filled" | "settled" | "exception" | "stuck", line }) gives two notifications per trade, one for each exception, and a stuck warning if a take stays in fill_pending (or broadcast) longer than stuckAfterMs (default 20 min). The warning never retries a write.
  * After a take, paymentRef is saved from the take reply. broadcast:false before the maker receipt is the designed hosted hold: stage payment_held_awaiting_receipt, not an error.
  * payment_not_broadcast is returned only if broadcast stays false after the receipt is signed, past the watchdog (stuckAfterMs, default 20 min). Never re-sign or create a new payment; re-broadcast the same signed tx.
- * Returns { status: "settled" | "filled" | "declined" | "blocked" | "deferred" | "not_accepted" | "waiting" | "unknown" | "ended" | "dry_run" | "payment_not_broadcast", stage, offer, key, intent, settlement, record, reasons, paymentRef, broadcast }.
+ * A store whose last take ended in take_conflict is terminal: dryRun and resume do not report would: take. Pass resetConflict (or reset_conflict) to clear it and try again (prefer a fresh key).
+ * Returns { status: "settled" | "filled" | "declined" | "blocked" | "deferred" | "not_accepted" | "waiting" | "unknown" | "ended" | "dry_run" | "payment_not_broadcast" | "take_conflict" | "failed", stage, offer, key, intent, settlement, record, reasons, paymentRef, broadcast }.
  */
 export async function takeFlow(swap, opts = {}) {
   const { offerId, signer, approve, store = memoryStateStore(), minepoa = swap.minepoa, send, signal, alerts, until = "filled", notify, onStage, recheck = true, waitReady = true,
     readyTimeoutMs = 45 * 60000, receiptTimeoutMs = 24 * 3600000, fillTimeoutMs = 3600000, settleTimeoutMs = 3600000, pollS = 30, now = Date.now,
-    stuckAfterMs = 20 * 60 * 1000, onStuck, key, dryRun = false, allowOffMarket = false } = opts;
+    stuckAfterMs = 20 * 60 * 1000, onStuck, key, dryRun = false, allowOffMarket = false, resetConflict = false } = opts;
+  const resetTakeConflict = resetConflict === true || opts.reset_conflict === true;
   if (!isHex64(offerId)) throw new TypeError("offerId must be a 64-hex offer id");
   if (typeof signer !== "function") throw new TypeError("signer is required: a function that returns { headers } with your credential");
   needApprove(approve);
@@ -781,12 +890,25 @@ export async function takeFlow(swap, opts = {}) {
   };
   const takeSent = () => (Number(rec.takeAttempts) > 0) || !!(rec.paymentRef) || fi(rec.stage) >= fi("taking");
   const say = (kind, line) => { try { notify?.({ kind, line, offer: offerId }); } catch {} };
+  const fillCache = opts.cache || {};
   const out = async (status, extra = {}) => {
     let settle = null;
-    if (["filled", "settled"].includes(status) || extra.withSettlement) settle = await settlement(swap, offerId, { signal, store }).catch(() => null);
+    if (["filled", "settled"].includes(status) || extra.withSettlement) settle = await settlement(swap, offerId, { signal, store, cache: fillCache }).catch(() => null);
     return { status, stage: rec.stage, offer: offerId, key: rec.key, intent: rec.intent ?? null, settlement: settle, record: rec, reasons: [], paymentRef: rec.paymentRef ?? null, broadcast: rec.broadcast ?? null, ...extra };
   };
+  const takeConflicted = () => {
+    if (rec.takeConflict === true || rec.take_conflict === true) return true;
+    const err = rec.lastTakeError || rec.last_take_error;
+    return !!(err && typeof err === "object" && (err.httpStatus === 409 || err.http_status === 409));
+  };
   if (!raw) await save({});
+  if (takeConflicted()) {
+    if (resetTakeConflict) {
+      await save({ takeConflict: false, take_conflict: false, conflict: null, lastTakeError: null, last_take_error: null });
+    } else {
+      return out("take_conflict", { would: null, needsReset: true, conflict: rec.conflict ?? null, lastTakeError: rec.lastTakeError || rec.last_take_error || null, reasons: ["last take ended in take_conflict; pass resetConflict to clear and try again (prefer a fresh key)"] });
+    }
+  }
   if (rec.stage === "settled" || (rec.stage === "filled" && until !== "settled") || rec.stage === "ended") return out(rec.stage === "ended" ? "ended" : rec.stage);
   const waitOpts = { alerts, pollS, signal, now };
   const request = (kind) => ({ method: "POST", path: "/api/hosted/swap-take", body: { offer: offerId }, headers: { "Idempotency-Key": rec.key } });
@@ -825,8 +947,8 @@ export async function takeFlow(swap, opts = {}) {
     }
     if (r.status === "conflict" && kind === "take") {
       const info = takeConflictOf(r.error?.body ?? r.data ?? r.error, r.error);
-      await save({ stage: "approved", takeAttempts: Math.max(0, rec.takeAttempts - 1), lastTakeError: snap });
-      return out("take_conflict", { conflict: info, reasons: [`take conflict (409): ${info.hint}: ${info.message}`], paymentRef: rec.paymentRef, ...errExtra });
+      await save({ stage: "approved", takeAttempts: Math.max(0, rec.takeAttempts - 1), lastTakeError: snap, takeConflict: true, conflict: info });
+      return out("take_conflict", { conflict: info, needsReset: true, reasons: [`take conflict (409): ${info.hint}: ${info.message}`], paymentRef: rec.paymentRef, ...errExtra });
     }
     if (r.status === "failed" && kind === "take") {
       await save({ stage: "approved", takeAttempts: Math.max(0, rec.takeAttempts - 1) });
@@ -836,10 +958,10 @@ export async function takeFlow(swap, opts = {}) {
     return out("unknown", { reasons: [`the ${kind} outcome is ${r.status}: run again with the same store to read state and resume; the key is saved`], ...errExtra });
   };
   const alreadyFilled = async () => {
-    const got = await readMinepoaFill(minepoa, offerId, signal);
+    const got = await readMinepoaFill(minepoa, offerId, { signal, cache: fillCache, timeoutMs: MINEPOA_READ_TIMEOUT_MS });
     const pref = rec.paymentRef || paymentRefFrom(got.intent);
     if (got.fillTxid) {
-      await save({ stage: "filled", fillTxid: got.fillTxid, paymentRef: pref || rec.paymentRef });
+      if (!dryRun) await save({ stage: "filled", fillTxid: got.fillTxid, paymentRef: pref || rec.paymentRef });
       return got;
     }
     return got;
@@ -919,7 +1041,7 @@ export async function takeFlow(swap, opts = {}) {
     const intent = { offer: offerId, pair: a.pair, poa: a.poa, want: a.want, amount, payTo, pay_to: payTo, payoutState: a.payoutState, expiresTs, quoteId: q.quote?.quote_id ?? null, fee, idempotencyKey: rec.key,
       maker: a.maker ?? makerAddr(a), warnings: q.warnings || [], offMarketWarning, off_market_warning: offMarketWarning };
     if (recheck) {
-      const bad = await recheckOnMinepoa(minepoa, offerId, { ...a, payTo, want: amount, expiresTs }, signal);
+      const bad = await recheckOnMinepoa(minepoa, offerId, { ...a, payTo, want: amount, expiresTs }, signal, fillCache);
       if (bad) return out("blocked", { reasons: [bad] });
     }
     await save({ stage: "intent", intent });
@@ -978,8 +1100,11 @@ export async function takeFlow(swap, opts = {}) {
       if (dryRun) return out("dry_run", { would: "mark_filled", fillTxid: got.fillTxid, reasons: ["dryRun: minepoa already has a fill; would not re-complete"] });
     } else if (rec.stage === "completing" || rec.stage === "receipt_ready") {
       const st = await swap.statusByOfferId(offerId, { signal }).catch(() => null);
-      if (idx(offerStageOf(st, { fill_txid: got.fillTxid, fills: got.row?.fills, intent: got.intent })) >= idx("filled")) await save({ stage: "filled" });
-      else if (dryRun) {
+      if (idx(offerStageOf(st, { fill_txid: got.fillTxid, fills: got.row?.fills, intent: got.intent })) >= idx("filled")) {
+        const fid = fillTxidOf(st, got.row, got.intent, rec) || got.fillTxid || rec.fillTxid || null;
+        if (dryRun) return out("dry_run", { would: "mark_filled", fillTxid: fid, reasons: ["dryRun: minepoa or status already shows a fill; would not re-complete"] });
+        await save({ stage: "filled", fillTxid: fid || rec.fillTxid });
+      } else if (dryRun) {
         return out("dry_run", { would: "complete", reasons: ["dryRun: would send complete; nothing was sent"] });
       } else if (rec.stage === "completing" && rec.completeAttempts >= 2) return out("unknown", { reasons: ["two completes were sent with the same key and no fill is visible: stop and tell the human"] });
       else {
@@ -1026,15 +1151,26 @@ export async function takeFlow(swap, opts = {}) {
 
 async function receiptReady(minepoa, offerId, signal) {
   try {
-    const r = await minepoa.read(`/api/swap-intents/${offerId}`, { signal });
+    const r = await minepoa.read(`/api/swap-intents/${offerId}`, minepoaReadOpts(signal));
     const list = listOf(r?.intents ? r.intents : r);
     return list.length === 1 && list[0].receipt_ready === true;
   } catch { return false; }
 }
 
-async function recheckOnMinepoa(minepoa, offerId, ask, signal) {
-  let list;
-  try { list = listOf(await minepoa.read("/api/swaps", { signal })); } catch (e) { return `could not re-read minepoa /api/swaps to confirm the offer: ${cleanText(e?.message || e, 80)}`; }
+async function recheckOnMinepoa(minepoa, offerId, ask, signal, cache) {
+  const bookUnconfirmed = "book_unconfirmed: the book or offer read is warming or unconfirmed; retry later";
+  let body, list;
+  try {
+    body = await minepoa.read("/api/swaps", minepoaReadOpts(signal));
+    const st = readStateOf(body);
+    if (st.warming || st.unconfirmed) return bookUnconfirmed;
+    list = listOf(body);
+    if (cache && cache.list === undefined) cache.list = { items: list, warming: false, retryAfterSeconds: st.retryAfterSeconds };
+  } catch (e) {
+    const st = readStateOf(e?.body, e);
+    if (st.warming || st.unconfirmed || e?.status === 503) return bookUnconfirmed;
+    return `could not re-read minepoa /api/swaps to confirm the offer: ${cleanText(e?.message || e, 80)}`;
+  }
   const o = list.find((x) => (x.offer_id ?? x.id ?? x.offer) === offerId);
   if (!o) return "the offer is not on minepoa /api/swaps any more";
   const wantAmt = asNum(o.want?.amount ?? o.want_amount ?? o.want), wantTo = o.want?.to ?? o.pay_to ?? o.payTo ?? null;
@@ -1043,8 +1179,8 @@ async function recheckOnMinepoa(minepoa, offerId, ask, signal) {
   const pinExp = ask.expiresTs ?? ask.expires_ts;
   if (pinTo == null || pinTo === "" || pinAmt == null || pinExp == null) return "refuse to pay: the intent must pin payTo, amount and expiresTs";
   if (wantTo == null || wantTo === "") return "the payout address is missing on minepoa";
-  if (wantTo !== pinTo) return "the payout address on minepoa differs from the pinned value";
   if (wantAmt === null) return "the amount is missing on minepoa";
+  if (wantTo !== pinTo) return "the payout address on minepoa differs from the pinned value";
   if (Math.abs(wantAmt - Number(pinAmt)) > 1e-12) return "the offer's price on minepoa differs from the pinned value";
   const poaAmt = asNum(o.poa_locked ?? o.poa ?? o.amount);
   if (poaAmt !== null && ask.poa !== undefined && Math.abs(poaAmt - Number(ask.poa)) > 1e-9) return "the POA size on minepoa differs from the pinned value";
@@ -1052,3 +1188,4 @@ async function recheckOnMinepoa(minepoa, offerId, ask, signal) {
   if (exp != null && pinExp != null && Number(exp) !== Number(pinExp) && Math.abs(Number(exp) - Number(pinExp)) > 1) return "the expiry on minepoa differs from the pinned value";
   return null;
 }
+
