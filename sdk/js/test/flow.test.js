@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { SwapClient, PoascanClient, MinepoaClient, PoascanError, Unauthorized, SlotLatched, Conflict, ReauthRequired, FlowStopped, WaitTimeout, parseWarming, classifyError, normalizeFee,
   offerStageOf, paymentRefFrom, broadcastOf, receiptSignedOf, window as tradeWindow, waitUntilReady, waitFor, settlement, refundsFromRecord, refundsByOffer, refundsFromStatus, unwrapSwapRow, reclaim, createOfferSafe, onceLock, pollJob, redact, redactingLogger,
-  releaseOne, takeFlow, memoryStateStore, ALERT_TYPES, parseAlert, canonicalJson, alertEvents, alertsReplay, alertsGet, alertsTest, alertsRemove, onEvent, subscribeAlerts, verifyAlertSignature, preflight, makerOfferPlan, fillIdOf, fillConfirmed, attestationsOf, stuckClock, offMarketCheck, askPricePer1M, parseSse } from "../src/index.js";
+  releaseOne, receiptGuard, takeFlow, memoryStateStore, fillTxidOf, takeConflictOf, takeErrorOf, redactTakeError, ALERT_TYPES, parseAlert, canonicalJson, alertEvents, alertsReplay, alertsGet, alertsTest, alertsRemove, onEvent, subscribeAlerts, verifyAlertSignature, preflight, makerOfferPlan, fillIdOf, fillConfirmed, attestationsOf, stuckClock, offMarketCheck, askPricePer1M, parseSse } from "../src/index.js";
 
 const ID = "ab".repeat(32), MAKER = "poa1Maker";
 const json = (obj, status = 200, h = {}) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json", ...h } });
@@ -803,3 +803,158 @@ test("0.6.3: settlement shows a take in progress from the minepoa intent, not ju
   assert.equal(s.paymentNotBroadcast, false);
 });
 
+const PAY135 = "5UT6BLZB5FatKj63uhwf6LYkuvT8YZ74bhGqLrvp64QoZAn5EckuzroJnxb1Bq9w5Yp6NsstppXM5kGhWLkbDeMi";
+const FILL135 = "1862123542c40ac214ced36c26187cc8a576a66f7824a90e5a49fe17e53fb6f4";
+
+test("0.6.4: fillTxidOf never treats broadcast_sig as a fill; fills list is enough", () => {
+  assert.equal(fillTxidOf({ broadcast_sig: PAY135, ref: PAY135 }), null);
+  assert.equal(fillTxidOf({ fills: [FILL135], state: "held" }), FILL135);
+  assert.equal(fillTxidOf({ fill: { txid: FILL135 } }), FILL135);
+  assert.equal(fillTxidOf({ events: [{ kind: "swap-fill", txid: FILL135 }] }), FILL135);
+});
+
+test("0.6.4: a minepoa fills list on a still-held row overrides hold/receipt stages (135e9bfb shape)", () => {
+  const status = { state: "held", receipt_waiting: true, found: true };
+  const intent = { ref: PAY135, receipt_ready: true, broadcast: true };
+  assert.equal(offerStageOf(status), "payment_held_awaiting_receipt");
+  assert.equal(offerStageOf(status, { intent, broadcast: true }), "receipt_ready");
+  const stage = offerStageOf(status, { intent, broadcast: true, fills: [FILL135], fill_txid: FILL135 });
+  assert.equal(stage, "filled");
+  assert.notEqual(stage, "payment_held_awaiting_receipt");
+  assert.notEqual(stage, "receipt_ready");
+});
+
+test("0.6.4: settlement reads minepoa fills, ignores a missing swaps-row 404, and prefers the store fill when status lags", async () => {
+  const n = net({
+    status: { state: "held", receipt_waiting: true, found: true },
+    intents: [{ ref: PAY135, receipt_ready: true, broadcast: true }],
+    route: async (u) => {
+      if (u.pathname.startsWith("/api/v1/swaps/")) return json({ error: "unknown endpoint" }, 404);
+      if (u.pathname === `/api/swaps/${ID}`) return json({ state: "held", fills: [FILL135] });
+    },
+  });
+  const s = await settlement(mk(n), ID);
+  assert.equal(s.fillTxid, FILL135);
+  assert.equal(s.stage, "filled");
+  assert.equal(s.paymentRef, PAY135);
+  assert.deepEqual(s.errors, []);
+
+  const store = memoryStateStore();
+  const n2 = net({
+    status: { state: "held", receipt_waiting: true, found: true },
+    intents: [{ ref: PAY135, receipt_ready: true, broadcast: true }],
+    route: async (u) => {
+      if (u.pathname.startsWith("/api/v1/swaps/")) return json({ error: "unknown endpoint" }, 404);
+      if (u.pathname === `/api/swaps/${ID}`) return json({ state: "held" });
+    },
+  });
+  await store.set(`take:${ID}`, { v: 1, offer: ID, fillTxid: FILL135, paymentRef: PAY135, stage: "filled" });
+  const s2 = await settlement(mk(n2), ID, { store });
+  assert.equal(s2.fillTxid, FILL135);
+  assert.deepEqual(s2.errors, []);
+});
+
+test("0.6.4: dryRun walks resume/complete without sending or writing; a minepoa fill is mark_filled, not a re-complete", async () => {
+  const store = memoryStateStore();
+  const rec = { v: 1, offer: ID, key: "take-fixed-key-064xxxx", stage: "completing", takeAttempts: 1, completeAttempts: 1, history: [], paymentRef: PAY135, intent: { offer: ID, payTo: "PAY" } };
+  await store.set(`take:${ID}`, rec);
+  const n = takeNet({ route: async (u) => {
+    if (u.pathname === `/api/swaps/${ID}`) return json({ state: "held", fills: [FILL135] });
+    if (u.pathname.startsWith("/api/swap-intents/")) return json([{ ref: PAY135, receipt_ready: true, broadcast: true }]);
+    if (u.pathname === "/api/hosted/swap-take") return json({ ok: true, fill_txid: FILL135 });
+  } });
+  const before = JSON.stringify(await store.get(`take:${ID}`));
+  const r = await takeFlow(mk(n), { offerId: ID, signer: signer(), approve: () => true, store, dryRun: true, key: rec.key, pollS: 1 });
+  assert.equal(r.status, "dry_run");
+  assert.equal(r.would, "mark_filled");
+  assert.equal(r.fillTxid, FILL135);
+  assert.equal(takes(n).length, 0);
+  assert.equal(JSON.stringify(await store.get(`take:${ID}`)), before);
+
+  const store2 = memoryStateStore();
+  await store2.set(`take:${ID}`, { ...rec, stage: "completing", completeAttempts: 1 });
+  const n2 = takeNet({ route: async (u) => {
+    if (u.pathname === `/api/swaps/${ID}`) return json({ state: "held" });
+    if (u.pathname.startsWith("/api/swap-intents/")) return json([{ ref: PAY135, receipt_ready: true, broadcast: true }]);
+    if (u.pathname === "/api/hosted/swap-take") return json({ ok: true });
+  } });
+  const r2 = await takeFlow(mk(n2), { offerId: ID, signer: signer(), approve: () => true, store: store2, dryRun: true, key: rec.key, pollS: 1 });
+  assert.equal(r2.status, "dry_run");
+  assert.equal(r2.would, "complete");
+  assert.equal(takes(n2).length, 0);
+  assert.equal((await store2.get(`take:${ID}`)).stage, "completing");
+  assert.equal((await store2.get(`take:${ID}`)).completeAttempts, 1);
+});
+
+test("0.6.4: never re-completes a trade that already has a minepoa fill", async () => {
+  const store = memoryStateStore();
+  await store.set(`take:${ID}`, { v: 1, offer: ID, key: "take-fixed-key-064xxxx", stage: "completing", takeAttempts: 1, completeAttempts: 1, history: [], paymentRef: PAY135 });
+  const n = takeNet({ route: async (u) => {
+    if (u.pathname === `/api/swaps/${ID}`) return json({ state: "held", fills: [FILL135] });
+    if (u.pathname.startsWith("/api/swap-intents/")) return json([{ ref: PAY135, receipt_ready: true, broadcast: true }]);
+    if (u.pathname === "/api/hosted/swap-take") return json({ ok: true });
+  } });
+  const r = await takeFlow(mk(n), { offerId: ID, signer: signer(), approve: () => true, store, pollS: 1 });
+  assert.equal(r.status, "filled");
+  assert.equal((await store.get(`take:${ID}`)).fillTxid, FILL135);
+  assert.equal(takes(n).length, 0);
+});
+
+test("0.6.4: takeFlow uses the complete reply fill_txid immediately and does not treat broadcast_sig as a fill", async () => {
+  const store = memoryStateStore();
+  const n = takeNet({ route: async (u) => {
+    if (u.pathname === "/api/hosted/swap-take") { n.takeCount = (n.takeCount || 0) + 1; n.set(n.takeCount === 1 ? "held" : "held"); return n.takeCount === 1 ? json({ ok: true, ref: PAY135 }) : json({ ok: true, fill_txid: FILL135, broadcast_sig: PAY135 }); }
+    if (u.pathname.startsWith("/api/swap-intents/")) return json(n.takeCount ? [{ ref: PAY135, receipt_ready: true, broadcast: true }] : []);
+    if (u.pathname === `/api/swaps/${ID}`) return json({ state: "held" });
+  } });
+  const r = await takeFlow(mk(n), { offerId: ID, signer: signer(), approve: () => true, store, pollS: 1, fillTimeoutMs: 1000 });
+  assert.equal(r.status, "filled");
+  assert.equal(r.record.fillTxid, FILL135);
+  assert.notEqual(r.record.fillTxid, PAY135);
+  assert.equal(r.paymentRef, PAY135);
+});
+
+test("0.6.4: a 409 take is take_conflict with raw body, hint from the body only, no retry loop; lastTakeError is saved and redacted", async () => {
+  assert.equal(takeConflictOf({ error: "offer is still settling" }).hint, "offer_settling");
+  assert.equal(takeConflictOf({ error: "taker has an open intent", code: "open_intent" }).hint, "taker_has_open_intent");
+  assert.equal(takeConflictOf({ error: "conflict" }).hint, "unknown");
+  const red = redactTakeError({ error: "conflict", token: "sekrit", signature: PAY135, authorization: "Bearer abcdefghijkl" });
+  assert.equal(red.token, "[redacted]");
+  assert.equal(red.signature, "[redacted]");
+  assert.equal(red.authorization, "[redacted]");
+  assert.match(JSON.stringify(redactTakeError({ msg: `sig ${PAY135}` })), /redacted sig/);
+
+  const store = memoryStateStore();
+  const n = takeNet({ route: async (u) => {
+    if (u.pathname === "/api/hosted/swap-take") return json({ error: "taker has an open intent", code: "open_intent", token: "sekrit-token", signature: PAY135 }, 409);
+  } });
+  const r = await takeFlow(mk(n), { offerId: ID, signer: signer(), approve: () => true, store, pollS: 1 });
+  assert.equal(r.status, "take_conflict");
+  assert.equal(r.conflict.hint, "taker_has_open_intent");
+  assert.equal(r.conflict.httpStatus, 409);
+  assert.equal(r.error.httpStatus, 409);
+  assert.equal(r.lastTakeError.httpStatus, 409);
+  assert.equal(r.error.body.code, "open_intent");
+  assert.equal(r.error.body.token, "[redacted]");
+  assert.equal(r.error.body.signature, "[redacted]");
+  const saved = await store.get(`take:${ID}`);
+  assert.equal(saved.lastTakeError.httpStatus, 409);
+  assert.equal(saved.lastTakeError.body.token, "[redacted]");
+  assert.equal(takes(n).length, 1);
+  assert.notEqual(saved.stage, "taking");
+  assert.ok(!JSON.stringify(r).includes("sekrit-token"));
+  assert.ok(!JSON.stringify(saved).includes("sekrit-token"));
+});
+
+test("0.6.4: receiptGuard is check-only and go only when exactly one matching pending intent exists", async () => {
+  const n = net({ route: async (u) => {
+    if (u.pathname === "/api/hosted/swap-pending-receipts" || u.pathname.includes("pending-receipt")) return json({ pending: [{ offer: ID, ref: "R1" }] });
+  } });
+  n.st.intents = [{ offer: ID, ref: "R1", receipt_ready: false, broadcast: false }];
+  const g = await receiptGuard(mk(n), { offer: ID, intent: "R1" });
+  assert.equal(g.wouldSend, false);
+  assert.equal(g.sent, false);
+  assert.equal(g.hostedCall.method, "GET");
+  assert.match(g.hostedCall.path, /swap-pending-receipts/);
+  assert.ok(!JSON.stringify(g).includes("SECRET-TOKEN"));
+});

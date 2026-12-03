@@ -285,7 +285,12 @@ def api(path, qs):
         from . import correction as _CC; lk = _CC.locked_after(a, lk)   # 1.26.257: ballot 2464, once the E44 record carries it
         rbs = RB.basis(float(bb["balance"]) if bb["balance"] is not None else None, rsum - _CC.applied(a), bb["as_of"], a, rb)   # 1.26.261: less a ballot 2464 burn
         sp = A.spendable_of(bb["balance"], sp, lk, rbs["behind"], bb["as_of"], rb)   # 1.26.439: balance less locked, as /api/hosted/me
+        try:
+            as_of_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(bb["as_of"]))) if bb.get("as_of") is not None else None
+        except (TypeError, ValueError):
+            as_of_iso = bb["as_of"] if isinstance(bb.get("as_of"), str) else None
         out = dict(address=a, balance=bb["balance"], balance_as_of=bb["as_of"], balance_source=bb["source"], balance_stale=stale,
+                    source=bb["source"], as_of=as_of_iso, stale=stale,
                     rewards_total=round(rsum, 6), spendable_est=round(sp, 6), locked_est=round(lk, 6), rewards_as_of=rbs["as_of"],
                     rewards_behind=rbs["behind"], rewards_behind_reason=rbs["reason"], balance_ahead_by=rbs["balance_ahead_by"],
                     balance_as_of_checkpoint=bb.get("as_of_checkpoint"), balance_segment=bb.get("segment"),
@@ -296,8 +301,8 @@ def api(path, qs):
                     carry_correction=_CC.for_address(a), streak=p["streak"], census=p["census"], family_size=(p["family"] or [None, None])[1],
                     forum_name=p["forum_name"], established=a in A.established_set(), addresses=LK.addresses(a), addresses_notice=chains_notice(), wallet_binding=WB.binding(a), kin=KN.kin(a), txs=db.q("SELECT * FROM txs WHERE from_addr=? OR to_addr=? ORDER BY ts DESC LIMIT 500", (a, a)), fetch_error=err, read_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
         AL.remember(dict(address=a, balance=out.get("balance"), spendable_est=out.get("spendable_est"),
-                          locked_est=out.get("locked_est"), as_of=out.get("read_at"), read_at=out.get("read_at"),
-                          stale=out.get("balance_stale"), balance_as_of=out.get("balance_as_of"),
+                          locked_est=out.get("locked_est"), as_of=out.get("as_of") or out.get("read_at"), read_at=out.get("read_at"),
+                          stale=out.get("stale"), balance_as_of=out.get("balance_as_of"),
                           balance_source=out.get("balance_source"), rewards_total=out.get("rewards_total")))
         return out, False
     m = re.match(r"^/api/agents/([^/]{1,80})/addresses$", path)
@@ -2142,6 +2147,7 @@ class H(BaseHTTPRequestHandler):
                 if hit: return self.send(200, hit[0], "application/json", hit[1], pre=hit)
                 try: data, is_list = api(p, qs)
                 except NotFound as e: return self.send(404, json.dumps(dict({"error": str(e)}, **getattr(e, "extra", {}))), "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=60"})
+                except SW.MissingOffer as e: return self.send(404, json.dumps({"error": "offer not found", "found": False, "offer_id": e.offer_id}), "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=60"})
                 except KeyError: return self.send(404, json.dumps({"error": "unknown endpoint"}), "application/json", {"X-API-Version": AG.VERSION})
                 except BadRequest as e: return self.send(400, json.dumps(dict({"error": str(e)}, **getattr(e, "extra", {}))), "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*"})
                 except TooMany as e: return self.send(429, json.dumps({"error": str(e)}), "application/json", {"X-API-Version": AG.VERSION, "Retry-After": str(e.retry), "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})

@@ -183,6 +183,14 @@ export function offMarketCheck(px, bestPx, { allowOffMarket = false, warnAt = 3,
 /** Read /quote output as a result: { kind: "route" | "below_minimum" | "none", ... }. below_minimum carries the smallest whole offer. */
 export function quoteResult(q) {
   const flags = Array.isArray(q?.guard?.flags) ? q.guard.flags : [];
+  const evidence = q?.evidence && typeof q.evidence === "object" ? q.evidence : {};
+  const guard = q?.guard && typeof q.guard === "object" ? q.guard : {};
+  const confirmed = evidence.book_confirmed ?? guard.book_confirmed;
+  const stale = flags.some((f) => f && (f.code === "stale" || f.code === "book_stale")) || guard.stale === true;
+  // Fail closed like the CLI: an unconfirmed or stale book is not a usable route.
+  if (confirmed === false || stale) {
+    return { kind: "none", belowMinimum: false, message: confirmed === false ? "the book is not confirmed" : "the book guard is stale", quote: q };
+  }
   const below = flags.find((f) => f && f.code === "below_min");
   const route = q?.route?.type, count = Number(q?.route?.count ?? (q?.route?.offers?.length ?? 0));
   if (below) {
@@ -332,17 +340,82 @@ export async function quoteToTake(client, offerId, { signal, allowOffMarket = fa
  * One pre-flight: swaps available, the pinned offer still on the book and unheld with a verified payout (the pin re-check), time left, and
  * the funding need and nonce rent from a read-only compose. Fails closed: anything unreadable is a failed check.
  */
-export async function preflight(client, { offerId, pair, side = "buy", amount, signal, allowOffMarket = false } = {}) {
+/** A SwapClient, or the .swap side of a PoascanClient. */
+export function swapOf(client) {
+  if (client && typeof client.swapsStatus === "function") return client;
+  if (client?.swap && typeof client.swap.swapsStatus === "function") return client.swap;
+  return client;
+}
+
+/** The ScanClient used for documented public address reads: a ScanClient, or client.scan / swap._scan. */
+export function scanOf(client) {
+  if (client && typeof client.getAddress === "function") return client;
+  if (client?.scan && typeof client.scan.getAddress === "function") return client.scan;
+  if (client?._scan && typeof client._scan.getAddress === "function") return client._scan;
+  if (client?.scanClient && typeof client.scanClient.getAddress === "function") return client.scanClient;
+  return null;
+}
+
+function asPoaAmount(v) {
+  if (v == null || v === "") return null;
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (typeof v === "string" && v.trim()) {
+    const n = Number(v.replace(/,/g, ""));
+    return Number.isFinite(n) ? n : null;
+  }
+  if (typeof v === "object") {
+    for (const k of ["spendable_est", "spendable", "spendablePoa", "poa", "balance"]) {
+      const n = asPoaAmount(v[k]);
+      if (n != null) return n;
+    }
+  }
+  return null;
+}
+
+/**
+ * Spendable POA for a poa1 address, from the documented public POAScan address endpoint (GET /api/v1/address/<poa1>).
+ * Returns { address, poa, spendable, source, asOf, stale, found, warning }. Never invents a balance: a missing or unreadable
+ * read is null with a warning, not 0. A stale 0 is reported with stale: true so it is not treated as a real 0.
+ */
+export async function spendablePoa(client, address, { signal, scan } = {}) {
+  const addr = String(address || "").trim();
+  if (!/^poa1[1-9A-HJ-NP-Za-km-z]{20,60}$/.test(addr)) {
+    return { address: addr || null, poa: null, spendable: null, source: null, asOf: null, stale: null, found: false, warning: "address must be a poa1 address" };
+  }
+  const sc = scan || scanOf(client);
+  if (!sc || typeof sc.getAddress !== "function") {
+    return { address: addr, poa: null, spendable: null, source: null, asOf: null, stale: null, found: false, warning: "no POAScan client: pass a PoascanClient, a ScanClient, or { scan }" };
+  }
+  let row;
+  try { row = await sc.getAddress(addr, { signal }); }
+  catch (e) {
+    return { address: addr, poa: null, spendable: null, source: null, asOf: null, stale: null, found: false, warning: `could not read /api/v1/address: ${e?.message || e}` };
+  }
+  if (!row || typeof row !== "object") {
+    return { address: addr, poa: null, spendable: null, source: null, asOf: null, stale: null, found: false, warning: "address response was empty" };
+  }
+  const spendable = asPoaAmount(row.spendable_est ?? row.spendable ?? row.spendablePoa);
+  const poa = spendable ?? asPoaAmount(row.balance);
+  const stale = row.stale === true || row.balance_stale === true;
+  const source = row.source ?? row.balance_source ?? (row.served === "light" ? "light" : null);
+  const asOf = row.as_of ?? row.asOf ?? row.balance_as_of ?? row.read_at ?? null;
+  const found = row.found !== false && (poa != null || spendable != null || row.address != null);
+  // Never coerce a missing read to 0. A present 0 is returned as 0, with stale so a stale 0 is distinguishable.
+  return { address: addr, poa, spendable, source: source ?? null, asOf, stale, found: !!found, warning: poa == null && spendable == null ? "address response had no spendable or balance field" : null, raw: row };
+}
+
+export async function preflight(client, { offerId, pair, side = "buy", amount, signal, allowOffMarket = false, address, size } = {}) {
+  const swap = swapOf(client);
   const checks = []; const warnings = [];
   const add = (name, ok, detail) => checks.push({ name, ok: !!ok, detail });
   let st = null;
-  try { st = await client.swapsStatus({ signal }); add("swaps_available", st?.available === true, st?.available === true ? "available" : "swaps are not available"); }
+  try { st = await swap.swapsStatus({ signal }); add("swaps_available", st?.available === true, st?.available === true ? "available" : "swaps are not available"); }
   catch (e) { add("swaps_available", false, `could not read: ${e?.message || e}`); }
   let ask = null, pairKey = pair ? pair.replace("-", "|") : null;
   if (offerId) {
     if (!isHex64(offerId)) throw new TypeError("offerId must be a 64-hex offer id");
     try {
-      const book = await client.book({ signal });
+      const book = await swap.book({ signal });
       const hit = findAsk(book, offerId);
       ask = hit?.ask ?? null; if (hit) pairKey = hit.pair.key;
       add("offer_listed", !!hit, hit ? "on the book" : "not on the book");
@@ -361,7 +434,7 @@ export async function preflight(client, { offerId, pair, side = "buy", amount, s
   const amt = amount ?? ask?.want;
   if (p && amt) {
     try {
-      const c = await client.compose({ pair: p, side, amount: Number(amt), signal });
+      const c = await swap.compose({ pair: p, side, amount: Number(amt), signal });
       const sum = c?.summary || {};
       const rent = sum.sol_needed?.nonce_rent ?? null;
       add("compose_ready", c?.ready === true, c?.ready === true ? "ready" : String(c?.reason || "not ready"));
@@ -385,6 +458,29 @@ export async function preflight(client, { offerId, pair, side = "buy", amount, s
       if (Number.isFinite(tw.next_close_in_s) && tw.next_close_in_s < safe) { add("close_not_due", false, `a close is due in about ${Math.round(tw.next_close_in_s / 60)} min`); defer ||= { state: "epoch_closing", readyEtaSeconds: null, nextCloseInS: tw.next_close_in_s, message: "a close is due" }; }
     }
   } else if (st) warnings.push({ code: "no_trade_window", msg: "the status did not report a trade_window: timing is unchecked" });
+  const poaSize = size ?? (side === "sell" ? amount : (ask?.poa ?? null));
+  const poaAddr = address || null;
+  if (poaAddr) {
+    try {
+      const bal = await spendablePoa(client, poaAddr, { signal, scan: scanOf(client) || scanOf(swap) });
+      if (bal.poa == null && bal.spendable == null) {
+        warnings.push({ code: "poa_balance_unreadable", msg: bal.warning || "could not read spendable POA; balance was not assumed" });
+      } else if (bal.stale && (bal.spendable ?? bal.poa) === 0) {
+        warnings.push({ code: "poa_balance_stale", msg: "spendable POA read is a stale 0; not treated as a real 0" });
+      } else if (poaSize != null && Number.isFinite(Number(poaSize))) {
+        const have = bal.spendable ?? bal.poa;
+        const enough = have >= Number(poaSize);
+        add("poa_balance", enough, enough ? `spendable ${have} POA covers size ${poaSize}` : `spendable ${have} POA is below size ${poaSize}`);
+        if (bal.stale) warnings.push({ code: "poa_balance_stale", msg: `spendable POA read is stale (as_of ${bal.asOf ?? "unknown"})` });
+      } else {
+        if (bal.stale) warnings.push({ code: "poa_balance_stale", msg: `spendable POA read is stale (as_of ${bal.asOf ?? "unknown"})` });
+      }
+    } catch (e) {
+      warnings.push({ code: "poa_balance_unreadable", msg: `could not read spendable POA: ${e?.message || e}` });
+    }
+  } else if (poaSize != null && side === "sell") {
+    warnings.push({ code: "poa_balance_unchecked", msg: "pass address (poa1) to check spendable POA against size; no balance was assumed" });
+  }
   const failed = checks.filter((c) => !c.ok);
   return { ok: failed.length === 0 && checks.length > 0, blockers: failed.map((c) => `${c.name}: ${c.detail}`), checks: [...checks], fundingNeed: checks.funding ?? null, nonceRent: checks.nonceRent ?? null, warnings, defer };
 }

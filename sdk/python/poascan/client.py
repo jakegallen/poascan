@@ -20,7 +20,7 @@ from . import alerts as _alerts
 DEFAULT_BASE = "https://poascan.io"
 SWAP_BASE = "https://poaswap.io/api/v1"
 NO_QUERY = {"token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"}
-VERSION = "0.6.3"
+VERSION = "0.6.4"
 MINEPOA_BASE = "https://minepoa.com"
 MINEPOA_ALT_BASE = "https://minepoa.org"
 DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -258,8 +258,12 @@ class SwapClient(_Base, _swap.SwapOps):
         return _plan.quote_to_take(self, offer_id, **opts)
 
     def preflight(self, **opts):
-        """One read only pre-flight before you sign. See poascan.plan.preflight."""
+        """One read only pre-flight before you sign. See poascan.plan.preflight. Accepts a SwapClient or a Client."""
         return _plan.preflight(self, **opts)
+
+    def spendable_poa(self, address, **opts):
+        """Spendable POA from the documented public /api/v1/address endpoint. Never invents a balance."""
+        return _plan.spendable_poa(self, address, **opts)
 
     def maker_offer_plan(self, **opts):
         """Plan for posting one sell offer, as data; fails closed with no verified payout address. See poascan.plan.maker_offer_plan."""
@@ -322,6 +326,10 @@ class SwapClient(_Base, _swap.SwapOps):
     def create_offer_safe(self, plan, agent, signer, approve, **opts):
         """Create an offer without a blind retry (a write). Reread minepoa's docs first. See poascan.flow.create_offer_safe."""
         return _flow.create_offer_safe(self, plan, agent, signer, approve, **opts)
+
+    def receipt_guard(self, offer, intent, **opts):
+        """Check-only maker receipt guard. See poascan.flow.receipt_guard. The SDK never signs or sends."""
+        return _flow.receipt_guard(self, offer, intent, **opts)
 
     def release_one(self, offer_id, expected_ref, **opts):
         """CHECK ONLY: verify exactly the expected ref is pending. Never sends; sending waits on the owner's approval. See poascan.flow.release_one."""
@@ -394,6 +402,18 @@ class Client:
         self.swap = SwapClient(swap_base, **kw)
         self.minepoa = MinepoaClient(minepoa_base, **kw)
         self.swap._scan, self.swap._minepoa = self.scan, self.minepoa   # the helpers in flow.py find their siblings here
+
+    def preflight(self, **opts):
+        """One read only pre-flight. Accepts this Client or client.swap."""
+        return _plan.preflight(self, **opts)
+
+    def spendable_poa(self, address, **opts):
+        """Spendable POA from GET /api/v1/address/<poa1>. Never invents a balance."""
+        return _plan.spendable_poa(self, address, **opts)
+
+    def receipt_guard(self, offer, intent, **opts):
+        """Check-only maker receipt guard. The SDK never signs or sends."""
+        return _flow.receipt_guard(self.swap, offer, intent, **opts)
 
 
 def _query_of(fn):

@@ -148,6 +148,12 @@ def settle(r, signed, submitted=False):
         out["refund_at"] = r["refund_basis"]["at"]; out["money_moved"] = False   # refund_txid stays null: no per-offer refund tx is public
     return out
 
+class MissingOffer(Exception):
+    """A well-formed 64-hex offer id that is not in the archive yet (or ever)."""
+    def __init__(self, offer_id):
+        self.offer_id = offer_id
+        super().__init__("offer not found")
+
 def offer_json(oid):
     """One offer with its fill and cancel events, or None."""
     r = S.offer(oid)
@@ -181,7 +187,11 @@ def _build(path):
     m = OFFER.match(path)
     if m:
         d = offer_json(m.group(1))
-        if d is None: raise KeyError(path)
+        if d is None:
+            oid = m.group(1)
+            if re.fullmatch(r"[0-9a-fA-F]{64}", oid):
+                raise MissingOffer(oid.lower())
+            raise KeyError(path)
         return d, False
     raise KeyError(path)
 
@@ -240,7 +250,7 @@ def _fresh_age(d):
 ETAG_ROUTES = ("/api/swaps", "/api/swaps/price-history")   # list routes: unchanged data answers If-None-Match with 304
 
 def api(path, qs):
-    """(rows_or_obj, is_list) for a swap API path, or raises KeyError.
+    """(rows_or_obj, is_list) for a swap API path, or raises KeyError or MissingOffer.
     In-process /api/swaps/status is the local book and the POASwap flag, so open_offers is the live count.
     The HTTP request path does not use this: server.py serves the pinned clearance copy."""
     data, is_list, _ = _cached(path)

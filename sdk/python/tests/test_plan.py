@@ -68,6 +68,12 @@ class PlanTests(unittest.TestCase):
         self.assertEqual((below["kind"], below["smallest"], below["unit"]), ("below_minimum", 1.0, "SOL"))
         self.assertEqual(quote_result({"route": {"type": "single", "count": 1}, "guard": {"flags": []}})["kind"], "route")
         self.assertEqual(quote_result({"route": {"type": "none", "count": 0}, "guard": {"flags": []}})["kind"], "none")
+        unconfirmed = quote_result({"route": {"type": "single", "count": 1}, "evidence": {"book_confirmed": False}, "guard": {"flags": []}})
+        self.assertEqual(unconfirmed["kind"], "none")
+        self.assertIn("book is not confirmed", unconfirmed["message"])
+        self.assertEqual(quote_result({"route": {"type": "single", "count": 1}, "guard": {"flags": [{"code": "stale"}]}})["kind"], "none")
+        self.assertEqual(quote_result({"route": {"type": "single", "count": 1}, "guard": {"stale": True, "flags": []}})["kind"], "none")
+        self.assertEqual(quote_result({"route": {"type": "single", "count": 1}, "evidence": {"book_confirmed": True}, "guard": {"flags": []}})["kind"], "route")
 
     def test_maker_offer_plan(self):
         ok = maker_offer_plan("SOL-solana", 25000, want_amount=0.012, verified_address="HwZm")

@@ -13,9 +13,9 @@ import * as PLAN from "./plan.js";
 import * as FLOW from "./flow.js";
 import * as ALERTS from "./alerts.js";
 export { SWAP_STAGES, OFFER_STATES, POA_UNIT, OFFER_TTL, poa, stageOf, quoteResult, newIdempotencyKey, isIdempotencyKey, memoryKeyStore, idempotencyKeys,
-  isUnknownWriteOutcome, makerOfferPlan, quoteToTake, preflight, watchAsk, waitForOffer, fillIdOf, fillConfirmed, attestationsOf, stuckClock, awaitingAttestationOf, awaitingAttestationReason, askPricePer1M, bestSameSideAskPx, offMarketCheck, makerAddr } from "./plan.js";
+  isUnknownWriteOutcome, makerOfferPlan, quoteToTake, preflight, watchAsk, waitForOffer, fillIdOf, fillConfirmed, attestationsOf, stuckClock, awaitingAttestationOf, awaitingAttestationReason, askPricePer1M, bestSameSideAskPx, offMarketCheck, makerAddr, swapOf, scanOf, spendablePoa } from "./plan.js";
 export { OFFER_STAGES, END_STAGES, FLOW_STAGES, offerStageOf, paymentRefFrom, broadcastOf, receiptSignedOf, window, waitUntilReady, waitFor, settlement, refundsByOffer, refundsFromRecord, refundsFromStatus, unwrapSwapRow, reclaim, createOfferSafe, onceLock, memoryLockStore,
-  memoryStateStore, pollJob, redact, redactValue, redactingLogger, releaseOne, takeFlow } from "./flow.js";
+  memoryStateStore, pollJob, redact, redactValue, redactingLogger, releaseOne, receiptGuard, takeFlow, fillTxidOf, takeConflictOf, takeErrorOf, redactTakeError, readMinepoaFill } from "./flow.js";
 export { ALERT_TYPES, parseAlert, canonicalJson, alertSubscriptionBody, subscribeAlerts, alertsReplay, alertsPending, alertsGet, alertsTest, alertsRemove, verifyAlertSignature, alertEvents, onEvent } from "./alerts.js";
 export { parseSemver, isNewerRelease, updateNotice, checkForUpdate, scheduleUpdateCheck, resetUpdateCheck, isUpdateCheckDisabled } from "./update.js";
 export { PoascanError, BadRequest, Forbidden, Unauthorized, NotFound, RateLimited, Unavailable, HostNotAllowed, ResponseTooLarge, RetryAfterTooLong, RedirectRefused,
@@ -27,7 +27,7 @@ export const SCAN_OPS = SCAN.OPS, SWAP_OPS = SWAP.OPS, SCAN_SPEC_VERSION = SCAN.
 export const DEFAULT_BASE = "https://poascan.io";
 export const SWAP_BASE = "https://poaswap.io/api/v1";
 const NO_QUERY = new Set(["token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"]);
-export const VERSION = "0.6.3";
+export const VERSION = "0.6.4";
 export const MINEPOA_BASE = "https://minepoa.com";
 export const MINEPOA_ALT_BASE = "https://minepoa.org";
 /** The payout.state values POASwap reports on a /book ask and after a fill. Anything else a future server sends reads as "unknown". */
@@ -265,6 +265,7 @@ SwapClient.prototype.watchFill = function (id, opts = {}) { return watchFill(thi
 /** Plans and waiters (read only; nothing signs or pays). See plan.js. */
 SwapClient.prototype.quoteToTake = function (offerId, opts) { return PLAN.quoteToTake(this, offerId, opts); };
 SwapClient.prototype.preflight = function (opts) { return PLAN.preflight(this, opts); };
+SwapClient.prototype.spendablePoa = function (address, opts) { return PLAN.spendablePoa(this, address, opts); };
 SwapClient.prototype.watchAsk = function (offerId, opts) { return PLAN.watchAsk(this, offerId, opts); };
 SwapClient.prototype.waitForOffer = function (opts) { return PLAN.waitForOffer(this, opts); };
 SwapClient.prototype.makerOfferPlan = function (opts) { return PLAN.makerOfferPlan(opts); };
@@ -278,6 +279,7 @@ SwapClient.prototype.refundsByOffer = function (offerId, opts) { return FLOW.ref
 SwapClient.prototype.reclaim = function (offerId, opts) { return FLOW.reclaim(this, offerId, opts); };
 SwapClient.prototype.createOfferSafe = function (opts) { return FLOW.createOfferSafe(this, opts); };
 SwapClient.prototype.releaseOne = function (offerId, expectedRef, opts) { return FLOW.releaseOne(this, offerId, expectedRef, opts); };
+SwapClient.prototype.receiptGuard = function (opts) { return FLOW.receiptGuard(this, opts); };
 SwapClient.prototype.takeFlow = function (opts) { return FLOW.takeFlow(this, opts); };
 SwapClient.prototype.alerts = function () {
   const sw = this;
@@ -295,5 +297,8 @@ export class PoascanClient {
     this.minepoa = new MinepoaClient({ baseUrl: minepoaBaseUrl, ...o });
     this.swap._scan = this.scan; this.swap._minepoa = this.minepoa;   // the helpers in flow.js find their siblings here
   }
+  preflight(opts) { return PLAN.preflight(this, opts); }
+  spendablePoa(address, opts) { return PLAN.spendablePoa(this, address, opts); }
+  receiptGuard(opts) { return FLOW.receiptGuard(this.swap, opts); }
 }
 export default PoascanClient;
