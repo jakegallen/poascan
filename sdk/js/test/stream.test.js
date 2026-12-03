@@ -162,7 +162,7 @@ test("judgeFill: only filled plus payout verified is done", () => {
   assert.equal(judgeFill({ ...W({ stage: "filled", filled: true }), ...pay("unverified") }).outcome, "waiting");
   assert.equal(judgeFill(W({ stage: "filled", filled: true })).done, false);                  // no payout reported
   assert.equal(judgeFill({ ...W({ stage: "offered", filled: false }), ...pay("verified") }).done, false);   // address verified on an open offer is not a fill
-  assert.equal(judgeFill(W({ stage: "expired", filled: false })).outcome, "failed");
+  assert.equal(judgeFill(W({ stage: "expired", filled: false })).outcome, "expired");
   assert.equal(judgeFill(W({ stage: "cancelled" })).outcome, "failed");
   assert.equal(judgeFill({ watch: { stage: "filled", filled: true, payout: { state: "verified" } } }).done, true);
   assert.equal(judgeFill(null).outcome, "waiting");
@@ -205,7 +205,7 @@ test("watchFill: polling stays gentle: at most one request per 3 s over the whol
 
 test("watchFill: failed states end it at once; 404 not yet seen keeps waiting; errors back off", async () => {
   const clk = clock();
-  const c = watchClient(() => json(W({ stage: "expired", filled: false })), clk);
+  const c = watchClient(() => json(W({ stage: "cancelled", filled: false })), clk);
   const r = await c.watchFill(ID, { useStream: false, now: clk.now });
   assert.equal(r.outcome, "failed"); assert.equal(r.done, false);
   const clk2 = clock(), starts = [];

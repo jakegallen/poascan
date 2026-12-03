@@ -173,7 +173,8 @@ export async function* sseStream(client, path, opts = {}) {
   }
 }
 
-const FAILED = new Set(["cancelled", "canceled", "expired", "delisted", "failed", "rejected", "refunded"]);
+const FAILED = new Set(["cancelled", "canceled", "delisted", "failed", "rejected", "refunded"]);
+const isExpired = (x) => /^expired/.test(x);   // expired, expired_locked, expired_unlisted
 const isHex64 = (s) => /^[0-9a-f]{64}$/i.test(String(s));
 
 /** Where a reply keeps payout: top-level (status or a track stage event), watch.payout, or take/payment.payout. */
@@ -184,13 +185,16 @@ function payoutOf(r) {
 }
 
 /** Classify one /watch (or /status) reply. Done only when the offer is filled and payout.state is exactly "verified".
- *  Unknown, missing or any other payout state is not done. */
+ *  Unknown, missing or any other payout state is not done. An offer that ran out unfilled is its own outcome, "expired", not "failed":
+ *  it can still be filled late (expired_locked), so the watcher keeps looking for a short window. */
 export function judgeFill(reply) {
   const w = reply?.watch && typeof reply.watch === "object" ? reply.watch : reply || {};
   const stage = String(w.stage ?? w.state ?? "").toLowerCase(), status = String(w.status ?? "").toLowerCase();
   const payout = payoutOf(reply);
   const payoutState = typeof payout?.state === "string" ? payout.state : null;
   const filled = w.filled === true || stage === "filled" || status === "released" || status === "filled";
+  const expired = !filled && (isExpired(stage) || isExpired(status));
+  if (expired) return { outcome: "expired", done: false, payoutState, filled, stage: stage || status };
   const failed = !filled && (FAILED.has(stage) || FAILED.has(status));
   if (failed) return { outcome: "failed", done: false, payoutState, filled, stage: stage || status };
   if (filled && payoutState === "verified") return { outcome: "verified", done: true, payoutState, filled, stage: stage || status };
@@ -203,7 +207,9 @@ export class FillTimeout extends PoascanError {
 
 /**
  * Follow one offer (64-hex id) until it is verified, failed or the timeout passes. Read only: GET /track/stream and GET /watch/{id}.
- * Returns { done, outcome: "verified" | "failed" | "timeout", reason, id, stage, filled, payoutState, reply, elapsedMs }.
+ * Returns { done, outcome: "verified" | "failed" | "expired" | "timeout", reason, id, stage, filled, payoutState, reply, elapsedMs }.
+ * "expired" is an offer that ran out unfilled and stayed so for expiryGraceMs (120000); a fill inside that window still counts. "failed" is
+ * cancelled, delisted, rejected or refunded. onStage({ stage, status, filled, payoutState, outcome, source, at, elapsedMs }) is called on each change.
  * done is true only for "verified" (filled and payout.state "verified"). A filled offer whose payout is "unknown" keeps waiting
  * until the timeout, then returns done false. Options: timeoutMs (600000), useStream (true; falls back to polling), minIntervalS (3),
  * waitS (20, the long-poll window), maxBackoffS (60), throwOnTimeout (false), signal, now, random.
@@ -212,19 +218,31 @@ export class FillTimeout extends PoascanError {
 export async function watchFill(client, id, opts = {}) {
   if (!isHex64(id)) throw new TypeError("id must be a 64-hex offer id");
   const { timeoutMs = 600000, useStream = true, minIntervalS = 3, waitS = 20, maxBackoffS = 60, throwOnTimeout = false, signal,
-    now = Date.now, random = rand } = opts;
+    now = Date.now, random = rand, expiryGraceMs = 120000, onStage } = opts;
   const minS = Math.max(1, Number(minIntervalS) || 3);
   const t0 = now(), deadline = t0 + timeoutMs;
   const ctl = new AbortController();
   const onAbort = () => ctl.abort(signal.reason);
   if (signal) { if (signal.aborted) throw abortError(signal); signal.addEventListener("abort", onAbort, { once: true }); }
-  let last = null, since, lastStart = -Infinity, errs = 0;
+  let last = null, since, lastStart = -Infinity, errs = 0, expiredAt = null, lastNote = null;
   const left = () => deadline - now();
   const result = (outcome, reason) => {
     const j = last ? judgeFill(last) : { stage: null, filled: false, payoutState: null };
     return { done: outcome === "verified", outcome, reason, id, stage: j.stage || null, filled: !!j.filled, payoutState: j.payoutState ?? null, reply: last, elapsedMs: now() - t0 };
   };
+  // One callback per change, with a timestamp. A throwing callback never breaks the watch.
+  const note = (j, source) => {
+    if (onStage && j) {
+      const k = `${j.stage}|${j.payoutState}|${j.outcome}|${j.filled}`;
+      if (k !== lastNote) {
+        lastNote = k;
+        try { onStage({ stage: j.stage || null, status: j.stage || null, filled: !!j.filled, payoutState: j.payoutState ?? null, outcome: j.outcome, source, at: new Date(now()).toISOString(), elapsedMs: now() - t0 }); } catch {}
+      }
+    }
+    return j;
+  };
   const timedOut = () => {
+    if (expiredAt !== null) return result("expired", "the offer expired unfilled");
     const j = last ? judgeFill(last) : { filled: false, payoutState: null };
     const r = result("timeout", `not done: ${j.filled ? `filled, but payout.state is ${j.payoutState ?? "not reported"}, not verified` : "not filled yet"} when the ${timeoutMs} ms timeout passed`);
     if (throwOnTimeout) throw new FillTimeout(r.reason, r);
@@ -246,7 +264,7 @@ export async function watchFill(client, id, opts = {}) {
       last = r;
       const k = r?.watch?.state_key ?? r?.next?.since;
       if (k) since = k;
-      return judgeFill(r);
+      return note(judgeFill(r), "watch");
     } catch (e) {
       if (ctl.signal.aborted) throw abortError(ctl.signal);
       if (e instanceof NotFound || e?.body?.found === false) { errs++; return { outcome: "waiting", done: false }; }   // not ingested yet
@@ -268,15 +286,22 @@ export async function watchFill(client, id, opts = {}) {
     try {
       const r = await client.statusByOfferId(id, { signal: rctl.signal });
       if (r) last = r;
-      return judgeFill(r);
+      return note(judgeFill(r), "status");
     } catch (e) {
       if (ctl.signal.aborted) throw abortError(ctl.signal);
       if (e instanceof PoascanError && e.status && e.status !== 429 && e.status < 500) return last ? judgeFill(last) : { outcome: "waiting", done: false };
       return last ? judgeFill(last) : { outcome: "waiting", done: false };
     } finally { clearTimeout(timer); ctl.signal.removeEventListener("abort", stop); }
   };
-    const settle = (j) => j.outcome === "verified" ? result("verified", "filled and payout.state is verified")
-    : j.outcome === "failed" ? result("failed", `the offer ended as ${j.stage}`) : null;
+  const settle = (j) => {
+    if (j.outcome === "verified") return result("verified", "filled and payout.state is verified");
+    if (j.outcome === "failed") return result("failed", `the offer ended as ${j.stage}`);
+    if (j.outcome === "expired") {
+      if (expiredAt === null) expiredAt = now();
+      if (now() - expiredAt >= expiryGraceMs) return result("expired", `the offer expired unfilled and stayed so for ${expiryGraceMs} ms`);
+    }
+    return null;
+  };
   const backoff = async () => {
     if (!errs) return;
     const d = Math.min(maxBackoffS, minS * 2 ** Math.min(errs, 10));
@@ -296,7 +321,7 @@ export async function watchFill(client, id, opts = {}) {
           const stage = typeof ev.data === "object" && ev.data ? ev.data : null;
           if (stage && (ev.event === "stage" || ev.event === "end")) {
             last = stage;
-            s = settle(judgeFill(stage)); if (s) return s;
+            s = settle(note(judgeFill(stage), "stream")); if (s) return s;
           }
           if (ev.event === "hb" && now() - lastRead < 15000) continue;
           if (ev.event === "hb" || ev.event === "stage" || ev.event === "end") {

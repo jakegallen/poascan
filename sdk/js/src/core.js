@@ -8,6 +8,9 @@ import { sseStream, watchFill, judgeFill, parseSse, STREAMS, FillTimeout, DEFAUL
 import { BY_STATUS, PoascanError, BadRequest, Forbidden, Unauthorized, NotFound, RateLimited, Unavailable, HostNotAllowed, ResponseTooLarge, RetryAfterTooLong,
   RedirectRefused, cleanText, isMissing, isWarming, warmingInfo, orNull } from "./errors.js";
 import { scheduleUpdateCheck } from "./update.js";
+import * as PLAN from "./plan.js";
+export { SWAP_STAGES, OFFER_STATES, POA_UNIT, OFFER_TTL, poa, stageOf, quoteResult, newIdempotencyKey, isIdempotencyKey, memoryKeyStore, idempotencyKeys,
+  isUnknownWriteOutcome, makerOfferPlan, quoteToTake, preflight, watchAsk, waitForOffer } from "./plan.js";
 export { parseSemver, isNewerRelease, updateNotice, checkForUpdate, scheduleUpdateCheck, resetUpdateCheck, isUpdateCheckDisabled } from "./update.js";
 export { PoascanError, BadRequest, Forbidden, Unauthorized, NotFound, RateLimited, Unavailable, HostNotAllowed, ResponseTooLarge, RetryAfterTooLong, RedirectRefused,
   cleanText, isMissing, isWarming, warmingInfo, orNull };
@@ -17,7 +20,7 @@ export const SCAN_OPS = SCAN.OPS, SWAP_OPS = SWAP.OPS, SCAN_SPEC_VERSION = SCAN.
 export const DEFAULT_BASE = "https://poascan.io";
 export const SWAP_BASE = "https://poaswap.io/api/v1";
 const NO_QUERY = new Set(["token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"]);
-export const VERSION = "0.4.1";
+export const VERSION = "0.5.0";
 /** The payout.state values POASwap reports on a /book ask and after a fill. Anything else a future server sends reads as "unknown". */
 export const PAYOUT_STATES = Object.freeze(["verified", "unverified", "unknown"]);
 /** payout.state as one of PAYOUT_STATES. A missing payout, a missing state or a value this version does not know is "unknown", never "verified". */
@@ -227,6 +230,13 @@ SwapClient.prototype.stream = function (name, opts = {}) {
 
 /** Follow one offer to verified, failed or a timeout. Done only when it is filled and payout.state is "verified"; unknown is not done. */
 SwapClient.prototype.watchFill = function (id, opts = {}) { return watchFill(this, id, opts); };
+
+/** Plans and waiters (read only; nothing signs or pays). See plan.js. */
+SwapClient.prototype.quoteToTake = function (offerId, opts) { return PLAN.quoteToTake(this, offerId, opts); };
+SwapClient.prototype.preflight = function (opts) { return PLAN.preflight(this, opts); };
+SwapClient.prototype.watchAsk = function (offerId, opts) { return PLAN.watchAsk(this, offerId, opts); };
+SwapClient.prototype.waitForOffer = function (opts) { return PLAN.waitForOffer(this, opts); };
+SwapClient.prototype.makerOfferPlan = function (opts) { return PLAN.makerOfferPlan(opts); };
 
 /** new PoascanClient().scan.agentProfile("poa1...") and .swap.quote({ pair: "SOL-solana", side: "buy", amount: 0.1 })
  * scanBaseUrl and swapBaseUrl point each side elsewhere; other options apply to both. */

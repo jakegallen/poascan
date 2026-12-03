@@ -1,0 +1,416 @@
+"""Planning and watching helpers for POASwap. Read only: they return plans as data and read public endpoints.
+
+Nothing here signs, holds keys or sends payment, and no step runs by itself. Stdlib only."""
+import json
+import os
+import re
+import secrets
+import tempfile
+import time
+from datetime import datetime, timezone
+from typing import Literal, get_args
+
+from . import errors as E
+
+SwapStage = Literal["offered", "taken", "intent", "payment_held", "receipt", "broadcast", "filled"]
+OfferState = Literal["live", "held", "expired_locked", "expired_unlisted", "filled", "cancelled", "refunded", "delisted", "unknown"]
+SWAP_STAGES = get_args(SwapStage)
+OFFER_STATES = get_args(OfferState)
+POA_UNIT = {"name": "POA", "symbol": "POA", "note": "whole POA, not base units"}
+OFFER_TTL = {"default": 86400, "recommended": 86400, "short_below": 21600, "min": 60, "max": 30 * 86400}
+_KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_PAIR_RE = re.compile(r"^([A-Za-z0-9]+)-([a-z0-9]+)$")
+_HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
+CUSTODY = "The SDK never signs, holds keys or sends payment. Never send payment outside the network."
+
+
+def _iso(t=None):
+    return datetime.fromtimestamp(t if t is not None else time.time(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def poa(amount):
+    """poa(25000) is {"amount": 25000.0, "unit": "POA"}. Raises ValueError on a non-positive or non-finite number."""
+    try:
+        n = float(amount)
+    except (TypeError, ValueError):
+        raise ValueError("POA amount must be a positive number of whole POA") from None
+    if n != n or n in (float("inf"), float("-inf")) or n <= 0 or isinstance(amount, bool):
+        raise ValueError("POA amount must be a positive number of whole POA")
+    return {"amount": n, "unit": "POA"}
+
+
+def stage_of(x):
+    """A stage name in SWAP_STAGES, or None for a name this version does not know."""
+    v = x.get("stage") if isinstance(x, dict) else x
+    s = str(v if v is not None else "").lower()
+    return s if s in SWAP_STAGES else None
+
+
+def quote_result(q):
+    """Read /quote output as a result: {"kind": "route" | "below_minimum" | "none", ...}. below_minimum carries the smallest whole offer."""
+    q = q if isinstance(q, dict) else {}
+    guard = q.get("guard") if isinstance(q.get("guard"), dict) else {}
+    flags = guard.get("flags") if isinstance(guard.get("flags"), list) else []
+    below = next((f for f in flags if isinstance(f, dict) and f.get("code") == "below_min"), None)
+    route = q.get("route") if isinstance(q.get("route"), dict) else {}
+    count = route.get("count")
+    if count is None:
+        count = len(route.get("offers") or [])
+    if below:
+        m = re.search(r"smallest offer is\s+([0-9.,]+)\s*([A-Za-z0-9]+)?", str(below.get("msg") or ""), re.I)
+        pair = q.get("pair") if isinstance(q.get("pair"), dict) else {}
+        return {"kind": "below_minimum", "below_minimum": True, "smallest": float(m.group(1).replace(",", "")) if m else None,
+                "unit": (m.group(2) if m and m.group(2) else pair.get("asset")), "message": str(below.get("msg") or "below the smallest whole offer"), "quote": q}
+    if not route.get("type") or route.get("type") == "none" or not count:
+        return {"kind": "none", "below_minimum": False, "message": "no route", "quote": q}
+    return {"kind": "route", "below_minimum": False, "route": route.get("type"), "count": count, "quote": q}
+
+
+def new_idempotency_key(label="poascan"):
+    """A valid Idempotency-Key (1 to 128 of letters, digits, . _ : -). label is a short readable prefix."""
+    clean = re.sub(r"[^A-Za-z0-9._:-]", "-", str(label))[:100] or "poascan"
+    return f"{clean}:{secrets.token_hex(12)}"
+
+
+def is_idempotency_key(k):
+    return isinstance(k, str) and bool(_KEY_RE.match(k))
+
+
+class MemoryKeyStore:
+    """In-memory key store. Any object with get(intent), set(intent, key) and delete(intent) works; FileKeyStore survives a restart."""
+
+    def __init__(self):
+        self._m = {}
+
+    def get(self, intent):
+        return self._m.get(intent)
+
+    def set(self, intent, key):
+        self._m[intent] = key
+
+    def delete(self, intent):
+        self._m.pop(intent, None)
+
+
+class FileKeyStore:
+    """Idempotency-Keys on disk, written 0600 with an atomic rename, so a retry after a crash reuses the same key. Keys only, no secrets."""
+
+    def __init__(self, path):
+        self.path = str(path)
+
+    def _load(self):
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                j = json.load(f)
+            return j if isinstance(j, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save(self, o):
+        d = os.path.dirname(self.path) or "."
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=d, prefix=".keys-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(o, f)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self.path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+
+    def get(self, intent):
+        return self._load().get(intent)
+
+    def set(self, intent, key):
+        o = self._load()
+        o[intent] = key
+        self._save(o)
+
+    def delete(self, intent):
+        o = self._load()
+        o.pop(intent, None)
+        self._save(o)
+
+
+class IdempotencyKeys:
+    """key_for("offer:SOL:25000") returns the same key every time until done(intent), so a retry after a timeout, a 524 or a restart reuses it.
+    Never make a new key for a retry. The SDK only makes and remembers keys: it never sends the write."""
+
+    def __init__(self, store=None, label="poascan"):
+        self.store = store if store is not None else MemoryKeyStore()
+        self.label = label
+
+    def key_for(self, intent):
+        if not intent or not isinstance(intent, str):
+            raise ValueError("intent must be a non-empty string")
+        have = self.store.get(intent)
+        if is_idempotency_key(have):
+            return have
+        k = new_idempotency_key(self.label)
+        self.store.set(intent, k)
+        return k
+
+    def done(self, intent):
+        self.store.delete(intent)
+
+
+def is_unknown_write_outcome(e):
+    """True for an error after which a write may or may not have landed (timeout, network, 5xx, 524). Retry once with the SAME key."""
+    if e is None:
+        return False
+    if isinstance(e, E.PoascanError):
+        return e.status is None or e.status >= 500 or e.status in (408, 524)
+    return isinstance(e, (TimeoutError, ConnectionError)) or bool(re.search(r"timeout|timed out|network", str(e), re.I))
+
+
+def maker_offer_plan(pair, poa, want_amount=None, price_per_1m=None, ttl_seconds=None, verified_address=None, idempotency_key=None):
+    """Plan for posting one sell offer, as data. Pure: no reads, no writes. Your own Agent runs the wallet steps.
+
+    ttl_seconds defaults to 24 h (max 30 days). Fails closed: "ok" is False, with "reasons", when there is no verified payout address,
+    a bad size or an out of range expiry. Warns on a short expiry (under 6 h)."""
+    size = poa
+    ttl_seconds = OFFER_TTL["default"] if ttl_seconds is None else ttl_seconds
+    reasons, warnings = [], []
+    m = _PAIR_RE.match(str(pair or ""))
+    if not m:
+        reasons.append({"code": "bad_pair", "msg": "pair must look like SOL-solana"})
+    asset, chain = (m.group(1), m.group(2)) if m else (None, None)
+    try:
+        n = float(size)
+        if not (n > 0) or n == float("inf") or isinstance(size, bool):
+            raise ValueError
+    except (TypeError, ValueError):
+        n = None
+        reasons.append({"code": "bad_size", "msg": "poa must be a positive number of whole POA"})
+    want = None
+    try:
+        if want_amount is not None:
+            want = float(want_amount)
+        elif price_per_1m is not None and n is not None:
+            want = n / 1e6 * float(price_per_1m)
+    except (TypeError, ValueError):
+        want = None
+    if want is None or not (want > 0) or want == float("inf"):
+        reasons.append({"code": "bad_price", "msg": "give want_amount, or price_per_1m"})
+        want = None
+    ttl_ok = isinstance(ttl_seconds, int) and not isinstance(ttl_seconds, bool) and OFFER_TTL["min"] <= ttl_seconds <= OFFER_TTL["max"]
+    if not ttl_ok:
+        reasons.append({"code": "bad_ttl", "msg": f"ttl_seconds must be a whole number from {OFFER_TTL['min']} to {OFFER_TTL['max']} (30 days)"})
+    elif ttl_seconds < OFFER_TTL["short_below"]:
+        warnings.append({"code": "short_expiry", "msg": f"expiry is {round(ttl_seconds / 60)} min; a take can wait on your receipt through a node warmup. Use {OFFER_TTL['recommended']} (24 h) unless you will be online."})
+    elif ttl_seconds < OFFER_TTL["recommended"]:
+        warnings.append({"code": "under_24h", "msg": "expiry is under 24 h"})
+    has_addr = isinstance(verified_address, str) and bool(verified_address.strip())
+    if not has_addr:
+        reasons.append({"code": "no_verified_payout_address", "msg": f"no verified payout address for {chain or 'the chain'}: add it to your chains map with ownership proof first. A swap-offer without it never lists, and the book shows nothing."})
+    if idempotency_key is not None and not is_idempotency_key(idempotency_key):
+        reasons.append({"code": "bad_idempotency_key", "msg": "Idempotency-Key must be 1 to 128 of letters, digits, . _ : -"})
+    ok = not reasons
+    params = {"amount": n, "chain": chain, "asset": asset, "want_amount": want, "to": verified_address, "ttl": ttl_seconds} if ok else None
+    return {
+        "ok": ok, "blocked": not ok, "reasons": reasons, "warnings": warnings, "pair": pair if m else None, "unit": "POA",
+        "ttl_seconds": ttl_seconds if ttl_ok else None, "expires_in_hours": round(ttl_seconds / 3600, 1) if ttl_ok else None, "params": params,
+        "steps": [
+            {"n": 0, "kind": "wallet", "step": "verify payout address", "note": f"your {chain or 'chain'} address is verified in your chains map (ownership proof)", "done": has_addr},
+            {"n": 1, "kind": "wallet", "step": "funding", "note": f"spendable POA at your PoA address covers {n if n is not None else 'the offer size'} POA"},
+            {"n": 2, "kind": "wallet", "step": "swap-offer", "note": "use the swap-offer request that compose(side sell) returns; send an Idempotency-Key; after a timeout read state first, then retry once with the SAME key", "params": params},
+            {"n": 3, "kind": "read", "step": "confirm", "note": "GET /status/{offer_id} or /track?offer= until it is listed; a timeout does not mean it failed"},
+        ],
+        "idempotency_key": idempotency_key, "custody": CUSTODY,
+    }
+
+
+def _pair(book, key):
+    return next((p for p in (book or {}).get("pairs") or [] if p.get("key") == key), None)
+
+
+def _find_ask(book, offer_id):
+    for p in (book or {}).get("pairs") or []:
+        for a in p.get("asks") or []:
+            if a.get("id") == offer_id:
+                return a, p
+    return None
+
+
+def _verified(p):
+    return isinstance(p, dict) and p.get("state") == "verified"
+
+
+def _check_hex(offer_id):
+    if not _HEX64.match(str(offer_id)):
+        raise ValueError("offer_id must be a 64-hex offer id")
+
+
+def quote_to_take(client, offer_id):
+    """Plan for taking one open offer, as data. Reads swaps status, the book and one pinned quote. Fails closed: "ok" is False unless the offer is
+    on the book, not held, its payout is verified, and the quote routes it. Nothing is taken."""
+    _check_hex(offer_id)
+    reasons, warnings = [], []
+    status = client.swaps_status()
+    book = client.book()
+    if not (status or {}).get("available") is True:
+        reasons.append({"code": "swaps_unavailable", "msg": "swaps are not available right now"})
+    hit = _find_ask(book, offer_id)
+    if not hit:
+        reasons.append({"code": "not_on_book", "msg": "the offer is not on the book (taken, expired, cancelled or not listed yet)"})
+    quote = result = None
+    if hit:
+        ask, pair = hit
+        if ask.get("held"):
+            reasons.append({"code": "held", "msg": "the offer is held: a take is pending, not takeable"})
+        if not _verified(ask.get("payout")):
+            reasons.append({"code": "payout_not_verified", "msg": f"payout is {(ask.get('payout') or {}).get('state') or 'not reported'}, not verified"})
+        exp = ask.get("exp") or ask.get("expires_ts")
+        if isinstance(exp, (int, float)) and exp - time.time() < 600:
+            warnings.append({"code": "expiring", "msg": f"offer expires in {max(0, round((exp - time.time()) / 60))} min"})
+        quote = client.quote(pair=pair["key"].replace("|", "-"), side="buy", amount=ask.get("want"), offer=offer_id)
+        result = quote_result(quote)
+        if result["kind"] != "route":
+            reasons.append({"code": result["kind"], "msg": result["message"]})
+    ok = not reasons
+    return {
+        "ok": ok, "blocked": not ok, "reasons": reasons, "warnings": warnings,
+        "offer": {"id": offer_id, "pair": hit[1]["key"].replace("|", "-"), "poa": hit[0].get("poa"), "want": hit[0].get("want"), "held": bool(hit[0].get("held")),
+                  "payout_state": (hit[0].get("payout") or {}).get("state") or "unknown"} if hit else None,
+        "quote": quote, "result": result,
+        "steps": [
+            {"n": 1, "kind": "read", "step": "pre-flight", "note": "preflight(client, offer_id=...) right before you sign"},
+            {"n": 2, "kind": "read", "step": "compose", "url": f"{client.base_url}/compose?quote_id={(quote or {}).get('quote_id')}", "note": "the unsigned plan for your own Agent"},
+            {"n": 3, "kind": "wallet", "step": "take and pay", "note": "your own Agent signs and pays; one take per offer; send an Idempotency-Key; never send payment outside the network"},
+            {"n": 4, "kind": "read", "step": "follow", "url": f"{client.base_url}/track?offer={offer_id}", "note": "watch_fill(client, id): done only when filled and payout verified"},
+        ] if ok else [],
+        "custody": "The SDK never signs, holds keys or sends payment.",
+    }
+
+
+def preflight(client, offer_id=None, pair=None, side="buy", amount=None):
+    """One pre-flight: swaps available, the pinned offer still on the book and unheld with a verified payout, time left, and the funding need and
+    nonce rent from a read-only compose. Fails closed: anything unreadable is a failed check."""
+    checks = []
+
+    def add(name, ok, detail):
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+
+    try:
+        st = client.swaps_status()
+        up = (st or {}).get("available") is True
+        add("swaps_available", up, "available" if up else "swaps are not available")
+    except Exception as e:  # unreadable is a failed check
+        add("swaps_available", False, f"could not read: {e}")
+    ask, pair_key, funding, rent = None, (pair.replace("-", "|") if pair else None), None, None
+    if offer_id:
+        _check_hex(offer_id)
+        try:
+            hit = _find_ask(client.book(), offer_id)
+            if hit:
+                ask, pair_key = hit[0], hit[1]["key"]
+            add("offer_listed", bool(hit), "on the book" if hit else "not on the book")
+            if hit:
+                a = hit[0]
+                add("not_held", not a.get("held"), "held: a take is pending" if a.get("held") else "not held")
+                add("payout_verified", _verified(a.get("payout")), f"payout {(a.get('payout') or {}).get('state') or 'not reported'}")
+                exp = a.get("exp") or a.get("expires_ts")
+                left = exp - time.time() if isinstance(exp, (int, float)) else None
+                add("time_left", left is None or left >= 300, f"{round(left / 60)} min left" if left is not None else "expiry not reported")
+        except Exception as e:
+            add("offer_listed", False, f"could not read: {e}")
+    p = pair_key.replace("|", "-") if pair_key else None
+    amt = amount if amount is not None else (ask or {}).get("want")
+    if p and amt:
+        try:
+            c = client.compose(pair=p, side=side, amount=float(amt))
+            summ = (c or {}).get("summary") or {}
+            rent = (summ.get("sol_needed") or {}).get("nonce_rent")
+            funding = summ.get("funding")
+            ready = (c or {}).get("ready") is True
+            add("compose_ready", ready, "ready" if ready else str((c or {}).get("reason") or "not ready"))
+        except Exception as e:
+            add("compose_ready", False, f"could not read: {e}")
+    failed = [c for c in checks if not c["ok"]]
+    return {"ok": not failed and bool(checks), "blockers": [f"{c['name']}: {c['detail']}" for c in failed], "checks": checks, "funding_need": funding, "nonce_rent": rent}
+
+
+def watch_ask(client, offer_id, confirm_s=5.0, verify=True, stop=None, now=time.monotonic):
+    """Follow one ask on the book without false drop-outs. Yields {"type": "present", "ask"} when it is listed and {"type": "absent"} only once it
+    has been missing from two full book events in a row AND status no longer says open. A sync event, or a book event that is not a full book,
+    never changes presence."""
+    _check_hex(offer_id)
+    present, missing, missing_since = None, 0, 0.0
+    for ev in client.stream("book", stop=stop):
+        d = ev.get("data")
+        if not isinstance(d, dict) or not isinstance(d.get("pairs"), list) or ev.get("event") not in ("snapshot", "book"):
+            continue
+        hit = _find_ask(d, offer_id)
+        if hit:
+            missing = 0
+            if present is not True:
+                present = True
+                yield {"type": "present", "ask": hit[0], "at": _iso()}
+            continue
+        if missing == 0:
+            missing_since = now()
+        missing += 1
+        if present is False or missing < 2 or now() - missing_since < confirm_s:
+            continue
+        if verify:
+            try:
+                s = client.status_by_offer_id(offer_id) or {}
+                if str(s.get("state") or s.get("status") or "").lower() == "open":
+                    continue
+            except E.PoascanError:
+                continue
+        present = False
+        yield {"type": "absent", "at": _iso()}
+
+
+def wait_for_offer(client, pair, maker=None, timeout=1800.0, diagnose_after=300.0, min_interval=30.0, read_maker_chains=None, on_stage=None, stop=None, now=time.monotonic):
+    """Wait for a new ask from a maker (or any new ask on a pair), reading the book gently (at most once per min_interval seconds). If nothing
+    appears after diagnose_after it reports why: the maker's offer counts, and the maker's chains-map status when you pass read_maker_chains(maker).
+    Returns {"found", "ask", "diagnosis"}."""
+    key = str(pair or "").replace("-", "|")
+    t0 = now()
+    before = {a.get("id") for a in (_pair(client.book(), key) or {}).get("asks") or []}
+    diagnosis = None
+
+    def emit(e):
+        if on_stage:
+            try:
+                on_stage(e)
+            except Exception:
+                pass
+
+    while True:
+        if stop is not None and stop.is_set():
+            raise E.PoascanError("stopped")
+        client._sleep(min_interval)
+        asks = (_pair(client.book(), key) or {}).get("asks") or []
+        mk = lambda a: (a.get("maker") or {}).get("addr") if isinstance(a.get("maker"), dict) else a.get("maker")
+        hit = next((a for a in asks if a.get("id") not in before and (not maker or mk(a) == maker or (a.get("maker") or {}).get("address") == maker)), None)
+        if hit:
+            emit({"stage": "offered", "at": _iso(), "elapsed_s": now() - t0, "id": hit.get("id")})
+            return {"found": True, "ask": hit, "diagnosis": None}
+        el = now() - t0
+        if diagnosis is None and maker and el >= diagnose_after:
+            diagnosis = {"after_s": el, "maker": maker, "offers": None, "open": None, "chains": None, "hint": None}
+            try:
+                a = client.agents_by_agent(maker) or {}
+                diagnosis["offers"] = (a.get("maker") or {}).get("offers", 0)
+                diagnosis["open"] = (a.get("maker") or {}).get("open", a.get("open_offers", 0))
+            except E.PoascanError as e:
+                diagnosis["offers_error"] = str(e)[:120]
+            if callable(read_maker_chains):
+                try:
+                    diagnosis["chains"] = read_maker_chains(maker)
+                except Exception as e:
+                    diagnosis["chains_error"] = str(e)[:120]
+            c = diagnosis["chains"]
+            chain_ok = isinstance(c, dict) and any(v is True or (isinstance(v, dict) and v.get("verified") is True) for v in c.values())
+            if diagnosis["offers"] == 0 and (not chain_ok if c else True):
+                diagnosis["hint"] = ("the maker has no verified address in its chains map and no offer: a swap-offer does not list without one" if c
+                                     else "no offer yet and the chains map was not read: check the maker has a verified payout address (pass read_maker_chains)")
+            else:
+                diagnosis["hint"] = "the maker has offers but none new on this pair"
+            emit({"stage": "diagnosis", "at": _iso(), "elapsed_s": el, "diagnosis": diagnosis})
+        if el >= timeout:
+            return {"found": False, "ask": None, "diagnosis": diagnosis}

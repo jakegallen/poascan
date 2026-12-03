@@ -127,6 +127,19 @@ async () => {
 }
 """
 
+JS_PLAN = """
+async () => {
+  const m = await import("/src/index.browser.js");
+  const keys = m.idempotencyKeys();
+  const k = await keys.keyFor("offer:1");
+  const ok = m.makerOfferPlan({ pair: "SOL-solana", poa: 25000, wantAmount: 0.012, verifiedAddress: "HwZm" });
+  const closed = m.makerOfferPlan({ pair: "SOL-solana", poa: 25000, wantAmount: 0.012 });
+  const below = m.quoteResult({ route: { type: "none", count: 0 }, guard: { flags: [{ code: "below_min", msg: "Smallest offer is 1 SOL; offers fill whole" }] } });
+  return { keyOk: m.isIdempotencyKey(k) && k === await keys.keyFor("offer:1"), ttl: ok.params.ttl, closed: closed.ok === false && closed.params === null,
+    below: below.kind === "below_minimum" && below.smallest === 1, stages: m.SWAP_STAGES.length, unit: m.poa(5).unit, expired: m.judgeFill({ watch: { stage: "expired", filled: false } }).outcome };
+}
+"""
+
 
 def main():
     srv = serve()
@@ -171,6 +184,10 @@ def main():
             fails.append("notice")
         if notice.get("lines") != [notice.get("want")]:
             fails.append("noticeLine")
+        plan = pg.evaluate(JS_PLAN)
+        print("plan", json.dumps(plan))
+        if not (plan["keyOk"] and plan["ttl"] == 86400 and plan["closed"] and plan["below"] and plan["stages"] == 7 and plan["unit"] == "POA" and plan["expired"] == "expired"):
+            fails.append("plan")
         if errs:
             print("page errors", errs)
             fails.append("pageerror")

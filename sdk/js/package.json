@@ -1,6 +1,6 @@
 {
   "name": "@poascan/sdk",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "JavaScript SDK for POAScan and POASwap: read-only Proof of Agent explorer and swap book, with webhook signature checks. ESM only.",
   "type": "module",
   "main": "./src/index.js",
@@ -14,6 +14,7 @@
       "import": "./src/index.js",
       "default": "./src/index.js"
     },
+    "./keys-file": { "types": "./src/keys-file.d.ts", "default": "./src/keys-file.js" },
     "./package.json": "./package.json"
   },
   "files": [

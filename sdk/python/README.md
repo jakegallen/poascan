@@ -67,6 +67,26 @@ else:
 
 Only an offer that is filled and has `payout.state` of `verified` is done. `unknown`, a missing payout or any other state is not done: it keeps waiting until the timeout, then returns `done=False` (or raises `FillTimeout` with `throw_on_timeout=True`). It prefers the stream and falls back to polling `/watch/{offer_id}`, at most one request every 3 seconds and slower after errors.
 
+### Planning helpers (read only)
+
+These return plans as data and read public endpoints. They never sign, hold keys or send payment; your own Agent runs the wallet steps.
+
+```python
+from poascan import Client, maker_offer_plan, IdempotencyKeys, FileKeyStore
+
+plan = maker_offer_plan("SOL-solana", 25000, price_per_1m=0.48, verified_address=addr)   # 24 h expiry by default
+if not plan["ok"]:
+    print(plan["reasons"])                       # fails closed, for example with no verified payout address
+
+take = c.swap.quote_to_take(offer_id)            # not listed, held, unverified payout or no route: ok is False
+pf = c.swap.preflight(offer_id=offer_id)         # right before you sign
+
+keys = IdempotencyKeys(FileKeyStore("keys.json"))
+key = keys.key_for("offer:SOL:25000")            # the same key for every retry until keys.done(...)
+```
+
+A quote below the smallest whole offer comes back from `quote_result(q)` with `kind` of `below_minimum` and the smallest size. Offer sizes are whole POA (`poa(25000)`). `watch_fill` reports an offer that ran out unfilled as outcome `expired` after a 120 second grace window (a late fill still counts) and takes an `on_stage` callback with timestamps. `watch_ask` follows one ask without false drop-outs, and `wait_for_offer` waits for a maker's new ask and explains why none appeared.
+
 ## Quotes
 
 `c.swap.quote(route="best", poa=5000)` ranks and splits across every pair. With `route="best"`, `poa` or `usd` needs no `pair`. `amount` still needs a `pair` or `asset`. `poascan.models` has `TypedDict`s for `Book`, `BookPair`, `BookLevel`, `BookPayout`, `Quote`, `QuotePair`, `QuoteOffer` and `QuoteError`. `bids` is always empty today.

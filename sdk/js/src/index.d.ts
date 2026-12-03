@@ -4,6 +4,42 @@ export { OpOptions } from "./generated.js";
 export declare const DEFAULT_BASE: string;
 export declare const SWAP_BASE: string;
 export declare const VERSION: string;
+export type SwapStage = "offered" | "taken" | "intent" | "payment_held" | "receipt" | "broadcast" | "filled";
+export declare const SWAP_STAGES: readonly SwapStage[];
+export type OfferState = "live" | "held" | "expired_locked" | "expired_unlisted" | "filled" | "cancelled" | "refunded" | "delisted" | "unknown";
+export declare const OFFER_STATES: readonly OfferState[];
+export declare const POA_UNIT: { readonly name: "POA"; readonly symbol: "POA"; readonly note: string };
+export declare const OFFER_TTL: { readonly default: 86400; readonly recommended: 86400; readonly shortBelow: 21600; readonly min: 60; readonly max: 2592000 };
+/** { amount, unit: "POA" } in whole POA. Throws on a non-positive or non-finite number. */
+export declare function poa(amount: number): { amount: number; unit: "POA" };
+export declare function stageOf(x: unknown): SwapStage | null;
+export type QuoteResult =
+  | { kind: "route"; belowMinimum: false; route: string; count: number; quote: any }
+  | { kind: "below_minimum"; belowMinimum: true; smallest: number | null; unit: string | null; message: string; quote: any }
+  | { kind: "none"; belowMinimum: false; message: string; quote: any };
+/** Read /quote output as a result. below_minimum carries the smallest whole offer. */
+export declare function quoteResult(q: any): QuoteResult;
+export declare function newIdempotencyKey(label?: string): string;
+export declare function isIdempotencyKey(k: unknown): boolean;
+export interface KeyStore { get(intent: string): string | undefined | Promise<string | undefined>; set(intent: string, key: string): void | Promise<void>; delete(intent: string): void | Promise<void> }
+export declare function memoryKeyStore(): KeyStore;
+/** keyFor(intent) returns the same Idempotency-Key until done(intent): reuse it for every retry of one write. */
+export declare function idempotencyKeys(store?: KeyStore, options?: { label?: string }): { keyFor(intent: string): Promise<string>; done(intent: string): Promise<void> };
+/** True for an error after which a write may or may not have landed. Retry once with the SAME key. */
+export declare function isUnknownWriteOutcome(e: unknown): boolean;
+export interface PlanReason { code: string; msg: string }
+export interface PlanStep { n: number; kind: "wallet" | "read"; step: string; note?: string; url?: string; done?: boolean; params?: Record<string, unknown> | null }
+export interface MakerOfferPlan { ok: boolean; blocked: boolean; reasons: PlanReason[]; warnings: PlanReason[]; pair: string | null; unit: "POA"; ttlSeconds: number | null; expiresInHours: number | null;
+  params: { amount: number; chain: string; asset: string; want_amount: number; to: string; ttl: number } | null; steps: PlanStep[]; idempotencyKey: string | null; custody: string }
+/** Plan for posting one sell offer, as data. Pure. Fails closed with no verified payout address. Default expiry 24 h, max 30 days; warns under 6 h. */
+export declare function makerOfferPlan(options: { pair: string; poa: number; wantAmount?: number; pricePer1M?: number; ttlSeconds?: number; verifiedAddress?: string; idempotencyKey?: string }): MakerOfferPlan;
+export interface TakePlan { ok: boolean; blocked: boolean; reasons: PlanReason[]; warnings: PlanReason[]; offer: { id: string; pair: string; poa: number; want: number; held: boolean; payoutState: string } | null; quote: any; result: QuoteResult | null; steps: PlanStep[]; custody: string }
+export declare function quoteToTake(client: SwapClient, offerId: string, options?: { signal?: AbortSignal }): Promise<TakePlan>;
+export interface PreflightResult { ok: boolean; blockers: string[]; checks: Array<{ name: string; ok: boolean; detail: string }>; fundingNeed: unknown; nonceRent: unknown }
+export declare function preflight(client: SwapClient, options?: { offerId?: string; pair?: string; side?: "buy" | "sell"; amount?: number; signal?: AbortSignal }): Promise<PreflightResult>;
+export declare function watchAsk(client: SwapClient, offerId: string, options?: { signal?: AbortSignal; confirmMs?: number; verify?: boolean }): AsyncGenerator<{ type: "present"; ask: any; at: string } | { type: "absent"; at: string }, void, void>;
+export interface WaitForOfferResult { found: boolean; ask: any | null; diagnosis: { afterMs: number; maker: string; offers: number | null; open: number | null; chains: unknown; hint: string | null } | null }
+export declare function waitForOffer(client: SwapClient, options: { pair: string; maker?: string; timeoutMs?: number; diagnoseAfterMs?: number; minIntervalS?: number; readMakerChains?: (maker: string) => Promise<unknown>; signal?: AbortSignal; onStage?: (e: { stage: string; at: string; elapsedMs: number; id?: string; diagnosis?: unknown }) => void }): Promise<WaitForOfferResult>;
 export declare function parseSemver(v: unknown): { major: number; minor: number; patch: number; pre: string | null } | null;
 /** True only when latest is a stable release newer than current. Pre-release and older advertised versions are never newer. */
 export declare function isNewerRelease(latest: unknown, current: unknown): boolean;
@@ -97,14 +133,19 @@ export interface WatchFillOptions {
   /** Fewest seconds between requests (3, minimum 1) and the long-poll window (20, at most 25). */
   minIntervalS?: number; waitS?: number; maxBackoffS?: number;
   throwOnTimeout?: boolean; signal?: AbortSignal; now?: () => number; random?: () => number;
+  /** How long an expired, unfilled offer is watched for a late fill before the result is "expired" (120000 ms). */
+  expiryGraceMs?: number;
+  /** Called on each change of stage, payout state or outcome, with a timestamp. A throwing callback never breaks the watch. */
+  onStage?: (e: StageEvent) => void;
 }
+export interface StageEvent { stage: string | null; status: string | null; filled: boolean; payoutState: string | null; outcome: "verified" | "failed" | "expired" | "waiting"; source: "stream" | "watch" | "status"; at: string; elapsedMs: number }
 export interface FillResult {
-  done: boolean; outcome: "verified" | "failed" | "timeout"; reason: string; id: string;
+  done: boolean; outcome: "verified" | "failed" | "expired" | "timeout"; reason: string; id: string;
   stage: string | null; filled: boolean; payoutState: string | null; reply: any; elapsedMs: number;
 }
 export declare class FillTimeout extends PoascanError { result: FillResult }
 export declare const STREAMS: { book: string; fills: string; track: string; agent: string };
-export declare function judgeFill(reply: any): { outcome: "verified" | "failed" | "waiting"; done: boolean; payoutState: string | null; filled: boolean; stage: string };
+export declare function judgeFill(reply: any): { outcome: "verified" | "failed" | "expired" | "waiting"; done: boolean; payoutState: string | null; filled: boolean; stage: string };
 export declare function parseSse(body: ReadableStream<Uint8Array>, options?: { maxMessageBytes?: number; idleMs?: number }): AsyncGenerator<{ event: string; id?: string; data: string; retry?: number }>;
 export declare class PoascanClient {
   constructor(options?: Omit<ClientOptions, "baseUrl"> & { scanBaseUrl?: string; swapBaseUrl?: string });
