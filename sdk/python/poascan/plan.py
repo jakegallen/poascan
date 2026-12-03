@@ -422,13 +422,23 @@ def wait_for_offer(client, pair, maker=None, timeout=1800.0, diagnose_after=300.
         el = now() - t0
         if diagnosis is None and maker and el >= diagnose_after:
             diagnosis = {"after_s": el, "maker": maker, "offers": None, "open": None, "chains": None, "hint": None}
+            cached = None
             try:
                 a = client.agents_by_agent(maker) or {}
                 diagnosis["offers"] = (a.get("maker") or {}).get("offers", 0)
                 diagnosis["open"] = (a.get("maker") or {}).get("open", a.get("open_offers", 0))
+                # 1.1.13: verified_chains is a read-only cache copy. Empty means not cached yet, so read_maker_chains stays the fallback.
+                vc = a.get("verified_chains")
+                if isinstance(vc, dict):
+                    chains = {k: v for k, v in vc.items() if k not in ("source", "checked_at", "note") and isinstance(v, dict)}
+                    if chains:
+                        cached = chains
+                        diagnosis["chains_source"] = "verified_chains"
             except E.PoascanError as e:
                 diagnosis["offers_error"] = str(e)[:120]
-            if callable(read_maker_chains):
+            if cached:
+                diagnosis["chains"] = cached
+            elif callable(read_maker_chains):
                 try:
                     diagnosis["chains"] = read_maker_chains(maker)
                 except Exception as e:

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { SwapClient, PoascanClient, MinepoaClient, PoascanError, Unauthorized, SlotLatched, Conflict, ReauthRequired, FlowStopped, WaitTimeout, parseWarming, classifyError, normalizeFee,
   offerStageOf, window as tradeWindow, waitUntilReady, waitFor, settlement, refundsFromRecord, refundsByOffer, reclaim, createOfferSafe, onceLock, pollJob, redact, redactingLogger,
-  releaseOne, takeFlow, memoryStateStore, parseAlert, canonicalJson, alertEvents, alertsReplay, subscribeAlerts, verifyAlertSignature, preflight, makerOfferPlan } from "../src/index.js";
+  releaseOne, takeFlow, memoryStateStore, ALERT_TYPES, parseAlert, canonicalJson, alertEvents, alertsReplay, subscribeAlerts, verifyAlertSignature, preflight, makerOfferPlan } from "../src/index.js";
 
 const ID = "ab".repeat(32), MAKER = "poa1Maker";
 const json = (obj, status = 200, h = {}) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json", ...h } });
@@ -468,4 +468,32 @@ test("makerOfferPlan carries the alert wake path", () => {
   const p = makerOfferPlan({ pair: "SOL-solana", poa: 25000, wantAmount: 0.012, verifiedAddress: "HwZm" });
   assert.ok(p.alerts.events.includes("offer.taken")); assert.deepEqual(p.alerts.waitFor.slice(0, 2), ["taken", "pending_receipt"]);
   assert.equal(makerOfferPlan({ pair: "bad" }).alerts, null);
+});
+
+test("1.1.13: the typed union is exactly the 15 names; payment.attesting carries n and optional K; unknown names pass through", () => {
+  assert.deepEqual([...ALERT_TYPES], ["offer.listed", "offer.taken", "offer.held", "payment.held", "payment.attesting", "receipt.waiting", "receipt.signed", "offer.filled",
+    "offer.settled", "offer.expired", "offer.cancelled", "offer.refunded", "network.warming", "network.ready", "epoch.closing"]);
+  const a = parseAlert(alert(1, "payment.attesting", { attestations: 2, required: 5, trade_window: { state: "ready" } }));
+  assert.deepEqual([a.known, a.attestations, a.required, a.tradeWindow.state, a.terminal], [true, 2, 5, "ready", false]);
+  assert.equal(parseAlert(alert(2, "payment.attesting", { attestations: 1 })).required, null);
+  assert.equal(parseAlert(alert(3, "offer.settled")).terminal, true);
+  assert.equal(parseAlert(alert(4, "offer.held")).known, true);
+  const u = parseAlert(alert(5, "offer.brand_new"));
+  assert.deepEqual([u.known, u.type, u.raw.type], [false, "offer.brand_new", "offer.brand_new"]);
+});
+
+test("1.1.13: window carries the stable trade_window note", async () => {
+  const n = net({ swapsStatus: { available: true, trade_window: { ...GREEN.trade_window, state: "recovering", note: "Advice only." } } });
+  const w = await tradeWindow(mk(n));
+  assert.deepEqual([w.state, w.note, w.caution], ["recovering", "Advice only.", true]);
+});
+
+test("1.1.13: settlement fills K from the alert, else from minepoa /api/status, else leaves it unknown", async () => {
+  const row = { offer_id: ID, status: "held", payment_landed: false, payment_attestations: 0 };
+  const n = net({ scanRow: row, route: async (u) => u.pathname === "/api/status" ? json({ K: 5 }) : null });
+  const s = await settlement(mk(n), ID);
+  assert.deepEqual([s.attestationsNeeded, s.attestationsNeededSource], [5, "minepoa_status"]);
+  const s2 = await settlement(mk(net({ scanRow: row, route: async (u) => u.pathname === "/api/status" ? json({ K: 5 }) : null })), ID, { required: 7 });
+  assert.deepEqual([s2.attestationsNeeded, s2.attestationsNeededSource], [7, "api"]);
+  assert.equal((await settlement(mk(net({ scanRow: row })), ID)).attestationsNeeded, null);
 });

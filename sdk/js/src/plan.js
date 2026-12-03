@@ -270,8 +270,15 @@ export async function waitForOffer(client, { pair, maker, timeoutMs = 30 * 60000
     const el = now() - t0;
     if (!diagnosis && maker && el >= diagnoseAfterMs) {
       diagnosis = { afterMs: el, maker, offers: null, open: null, chains: null, hint: null };
-      try { const a = await client.agentsByAgent(maker, { signal }); diagnosis.offers = a?.maker?.offers ?? 0; diagnosis.open = a?.maker?.open ?? a?.open_offers ?? 0; } catch (e) { diagnosis.offersError = String(e?.message || e).slice(0, 120); }
-      if (typeof readMakerChains === "function") { try { diagnosis.chains = await readMakerChains(maker); } catch (e) { diagnosis.chainsError = String(e?.message || e).slice(0, 120); } }
+      let cached = null;
+      try {
+        const a = await client.agentsByAgent(maker, { signal }); diagnosis.offers = a?.maker?.offers ?? 0; diagnosis.open = a?.maker?.open ?? a?.open_offers ?? 0;
+        // 1.1.13: verified_chains is a read-only cache copy. An empty one means not cached yet, so the caller's reader stays the fallback.
+        const vc = a?.verified_chains;
+        if (vc && typeof vc === "object") { const chains = Object.fromEntries(Object.entries(vc).filter(([k, v]) => !["source", "checked_at", "note"].includes(k) && v && typeof v === "object")); if (Object.keys(chains).length) { cached = chains; diagnosis.chainsSource = "verified_chains"; } }
+      } catch (e) { diagnosis.offersError = String(e?.message || e).slice(0, 120); }
+      if (cached) diagnosis.chains = cached;
+      else if (typeof readMakerChains === "function") { try { diagnosis.chains = await readMakerChains(maker); } catch (e) { diagnosis.chainsError = String(e?.message || e).slice(0, 120); } }
       const c = diagnosis.chains, chainOk = c && typeof c === "object" && Object.values(c).some((v) => v === true || v?.verified === true);
       diagnosis.hint = diagnosis.offers === 0 && (c ? !chainOk : true)
         ? (c ? "the maker has no verified address in its chains map and no offer: a swap-offer does not list without one" : "no offer yet and the chains map was not read: check the maker has a verified payout address (pass readMakerChains)")

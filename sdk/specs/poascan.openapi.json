@@ -4978,15 +4978,17 @@
   },
   "summary": "Read-only explorer API for Proof of Agent (poa-mainnet-1)",
   "title": "POAScan API",
-  "version": "1.26.460",
+  "version": "1.26.463",
   "x-sdk": {
+   "changelog": "https://github.com/jakegallen/poascan/blob/main/CHANGELOG.md",
    "install": {
     "npm": "npm i @poascan/sdk",
     "pip": "pip install poascan"
    },
    "npm": "https://www.npmjs.com/package/@poascan/sdk",
    "pypi": "https://pypi.org/project/poascan/",
-   "source": "https://github.com/jakegallen/poascan/tree/main/sdk"
+   "source": "https://github.com/jakegallen/poascan/tree/main/sdk",
+   "version": "0.6.0"
   }
  },
  "openapi": "3.1.0",

@@ -1,4 +1,4 @@
-"""POASwap swap alerts (spec 1.1.12): typed events, a signed subscribe, replay, pending, an SSE follower with resume, and a webhook check.
+"""POASwap swap alerts (spec 1.1.13): typed events, a signed subscribe, replay, pending, an SSE follower with resume, and a webhook check.
 
 Alerts only read state POASwap already holds. Nothing here signs: subscribe_alerts hands the body to YOUR signer and sends only the signature it returns.
 The subscription secret goes in the Authorization header, never in a URL, and is never logged.
@@ -14,9 +14,9 @@ from . import errors as E
 from . import stream as _stream
 from .webhooks import parse_swap_event
 
-ALERT_TYPES = ("offer.listed", "offer.taken", "payment.held", "receipt.waiting", "receipt.signed", "offer.filled", "offer.expired",
-               "offer.cancelled", "offer.refunded", "network.warming", "network.ready", "epoch.closing")
-_TERMINAL = {"offer.filled", "offer.expired", "offer.cancelled", "offer.refunded"}
+ALERT_TYPES = ("offer.listed", "offer.taken", "offer.held", "payment.held", "payment.attesting", "receipt.waiting", "receipt.signed", "offer.filled",
+               "offer.settled", "offer.expired", "offer.cancelled", "offer.refunded", "network.warming", "network.ready", "epoch.closing")
+_TERMINAL = {"offer.settled", "offer.filled", "offer.expired", "offer.cancelled", "offer.refunded"}
 _NETWORK = {"network.warming", "network.ready", "epoch.closing"}
 _NONCE = re.compile(r"[A-Za-z0-9]{8,32}")
 
@@ -50,7 +50,10 @@ def parse_alert(raw):
             "time": r["time"] if isinstance(r.get("time"), str) else None, "seconds_left": r["seconds_left"] if _isnum(r.get("seconds_left")) else None,
             "action_needed": r.get("action_needed") is True, "next_step": E.clean_text(r["next_step"], 400) if isinstance(r.get("next_step"), str) else None,
             "reminder": r.get("reminder") is True, "offer": r["offer"] if isinstance(r.get("offer"), dict) else None,
-            "terminal": t in _TERMINAL, "network": t in _NETWORK, "raw": r}
+            "terminal": t in _TERMINAL, "network": t in _NETWORK, "raw": r,
+            # payment.attesting: attestations is n; required is K and is present only when minepoa publishes it. It fires when n changes.
+            "attestations": r["attestations"] if _isnum(r.get("attestations")) else None, "required": r["required"] if _isnum(r.get("required")) else None,
+            "trade_window": r["trade_window"] if isinstance(r.get("trade_window"), dict) else None}
 
 
 def canonical_json(v):
