@@ -764,32 +764,31 @@ test("0.6.3: hosted hold is payment_held_awaiting_receipt; payment_not_broadcast
   assert.equal(s.takeInProgress, true);
   assert.equal(s.paymentNotBroadcast, false);
 
-  // Receipt signed, broadcast still false, inside the watchdog: waiting, never complete, never re-sign.
+  // 0.6.7: receipt signed, broadcast still false: awaiting_taker_broadcast, would complete, nothing sent unless autoComplete.
   n.set("ready");
   n.st.intents = [{ ref: "5U1rFke9xxx", receipt_ready: true, broadcast: false }];
   const r2 = await takeFlow(mk(n), { offerId: ID, signer: signer(calls), approve: () => true, store, pollS: 1, stuckAfterMs: 60_000 });
-  assert.equal(r2.status, "waiting");
+  assert.equal(r2.status, "awaiting_taker_broadcast");
+  assert.equal(r2.would, "complete");
   assert.equal(r2.broadcast, false);
   assert.equal(r2.paymentRef, "5U1rFke9xxx");
-  assert.match(r2.reasons.join(" "), /designed hosted hold/);
   assert.deepEqual(calls, ["take"]);
 
-  // Past the watchdog: payment_not_broadcast, still no new signature.
+  // Past the watchdog: timed out, still would complete and still nothing sent.
   const c3 = clk();
   const saved = await store.get(`take:${ID}`);
   saved.receiptReadyAtMs = c3.now() - 1;
   await store.set(`take:${ID}`, saved);
   const r3 = await takeFlow(mk(n, c3), { offerId: ID, signer: signer(calls), approve: () => true, store, pollS: 1, now: c3.now, stuckAfterMs: 0 });
-  assert.equal(r3.status, "payment_not_broadcast");
-  assert.equal(r3.broadcast, false);
-  assert.equal(r3.paymentRef, "5U1rFke9xxx");
-  assert.match(r3.reasons.join(" "), /never re-sign/);
+  assert.equal(r3.status, "awaiting_taker_broadcast_timeout");
+  assert.equal(r3.timedOut, true);
+  assert.equal(r3.would, "complete");
   assert.deepEqual(calls, ["take"]);
 
   const s3 = await settlement(mk(n), ID);
   assert.equal(s3.paymentNotBroadcast, true);
   assert.equal(s3.broadcast, false);
-  assert.equal(s3.stage, "receipt_ready");
+  assert.equal(s3.stage, "awaiting_taker_broadcast"); // 0.6.7: receipt signed, payment still held
 });
 
 test("0.6.3: settlement shows a take in progress from the minepoa intent, not just open", async () => {
@@ -1128,4 +1127,138 @@ test("0.6.6: mark_filled requires minepoa fill evidence; POASwap /status is only
   assert.equal(s.fillTxid, null);
   assert.equal(s.fillTxidHint, FILL135);
   assert.equal(s.fillTxidHintSource, "poaswap_status");
+});
+
+// ---------- 0.6.7 ----------
+import { broadcastHeld, signReceipt, consistentStage, testMarkOf, epochWarmOf, durableInfoOf } from "../src/index.js";
+
+const A780 = "a780f044ecd75373bf46e5c5e78f5dfc0fd79245920decf3138ecba153625c98";
+const A780_FILL = "12a8570dc77c9a2deb9f784f1fb47fd99dca122f35cee84bbf19196609ba1982";
+const E48_FILL = "5a74d2cf9dc83cea854a91d5053c559f205690ff5c5472772676a745b5a0b19d";
+// minepoa /api/swaps/<id> live shape (Dec 3): state filled, fill_txids: ["<64-hex>"], no fills list.
+const mpRow = (id, fill) => ({ offer_id: id, state: "filled", fill_txids: [fill], maker: "poa1AesF", expires_ts: EXP, stale_age_s: 20 });
+
+test("0.6.7 (A): fillTxidOf and readMinepoaFill read the fill_txids array (135e9bfb shape)", async () => {
+  assert.equal(fillTxidOf(mpRow(ID, FILL135)), FILL135);
+  const n = takeNet({ route: async (u) => { if (u.pathname === `/api/swaps/${ID}`) return json(mpRow(ID, FILL135)); } });
+  const got = await readMinepoaFill(mk(n).minepoa, ID);
+  assert.equal(got.fillTxid, FILL135);
+  const store = memoryStateStore();
+  await store.set(`take:${ID}`, { v: 1, offer: ID, key: "k-135", stage: "completing", takeAttempts: 1, completeAttempts: 1, history: [] });
+  const r = await takeFlow(mk(n), { offerId: ID, signer: signer(), approve: () => true, store, dryRun: true, pollS: 1 });
+  assert.equal(r.would, "mark_filled");
+  assert.equal(r.fillTxid, FILL135);
+  assert.equal(takes(n).length, 0);
+});
+
+test("0.6.7 (B): a store already at filled returns its fill, from the store or confirmed from minepoa", async () => {
+  const n = takeNet({ route: async (u) => { if (u.pathname === `/api/swaps/${ID}`) return json(mpRow(ID, E48_FILL)); } });
+  const s1 = memoryStateStore();
+  await s1.set(`take:${ID}`, { v: 1, offer: ID, key: "k1", stage: "filled", takeAttempts: 1, completeAttempts: 1, history: [] });
+  const r1 = await takeFlow(mk(n), { offerId: ID, signer: signer(), approve: () => true, store: s1, dryRun: true, pollS: 1 });
+  assert.equal(r1.status, "filled");
+  assert.equal(r1.fillTxid, E48_FILL);
+  assert.equal(r1.fillTxidSource, "minepoa");
+  const s2 = memoryStateStore();
+  await s2.set(`take:${ID}`, { v: 1, offer: ID, key: "k2", stage: "filled", takeAttempts: 1, completeAttempts: 1, history: [], fillTxid: FILL });
+  const r2 = await takeFlow(mk(n), { offerId: ID, signer: signer(), approve: () => true, store: s2, dryRun: true, pollS: 1 });
+  assert.equal(r2.fillTxid, FILL);
+  assert.equal(r2.fillTxidSource, "store");
+  assert.equal(takes(n).length, 0);
+});
+
+test("0.6.7 (C): minepoa fill evidence beats delisted / closed / expired (a780f044 shape)", () => {
+  const extra = { minepoa: mpRow(A780, A780_FILL) };
+  for (const st of ["delisted", "closed", "expired"]) {
+    const stage = offerStageOf({ state: st, found: true }, extra);
+    assert.ok(["filled", "attesting"].includes(stage), `${st} -> ${stage}`);
+  }
+  assert.equal(offerStageOf({ state: "delisted", found: true }, {}), "delisted");
+});
+
+test("0.6.7 (D): paused taking store + intent receipt_ready true, broadcast false (a780f044): would complete; autoComplete opt-in sends once", async () => {
+  const intent = { ref: "5U1rFke9a780", taker: "poa1T", receipt_ready: true, broadcast: false };
+  const route = async (u) => {
+    if (u.pathname === `/api/swaps/${A780}`) return json({ offer_id: A780, state: "held", maker: "poa1AesF" });
+    if (u.pathname.startsWith("/api/swap-intents/")) return json([intent]);
+    if (u.pathname.includes("/status/")) return json({ state: "held", receipt_ready: true, take_pending: true });
+  };
+  const paused = { v: 1, offer: A780, key: "take-a780-key", stage: "taking", takeAttempts: 1, completeAttempts: 0, history: [], paymentRef: "5U1rFke9a780", taker: "poa1T", lastTakeError: { httpStatus: null, message: "unknown after 31s" } };
+  // dryRun and live default: would complete, nothing sent
+  for (const dryRun of [true, false]) {
+    const n = takeNet({ route });
+    const store = memoryStateStore();
+    await store.set(`take:${A780}`, { ...paused });
+    const r = await takeFlow(mk(n), { offerId: A780, signer: signer(), approve: () => true, store, dryRun, pollS: 1, taker: "poa1T" });
+    assert.equal(r.would, "complete", `dryRun=${dryRun}`);
+    assert.equal(dryRun ? "dry_run" : "awaiting_taker_broadcast", r.status);
+    assert.equal(r.stage, "awaiting_taker_broadcast");
+    assert.equal(r.completeCall.method, "POST");
+    assert.equal(r.completeCall.path, "/api/hosted/swap-take");
+    assert.equal(takes(n).length, 0);
+  }
+  // broadcastHeld helper: default would complete
+  const n2 = takeNet({ route });
+  const st2 = memoryStateStore();
+  await st2.set(`take:${A780}`, { ...paused });
+  const b = await broadcastHeld(mk(n2), A780, { store: st2 });
+  assert.equal(b.stage, "awaiting_taker_broadcast");
+  assert.equal(b.would, "complete");
+  assert.equal(b.sent, false);
+  assert.equal(takes(n2).length, 0);
+  // opt-in: autoComplete sends the hosted complete once with the saved key
+  const n3 = takeNet({ route: async (u, init) => { if (u.pathname === "/api/hosted/swap-take") return json({ ok: true, stage: "filled", fill: { fill_txid: A780_FILL } }); return route(u, init); } });
+  const st3 = memoryStateStore();
+  await st3.set(`take:${A780}`, { ...paused });
+  const c = await broadcastHeld(mk(n3), A780, { store: st3, autoComplete: true, signer: signer(), approve: () => true });
+  assert.equal(c.sent, true);
+  assert.equal(c.status, "filled");
+  assert.equal(c.fillTxid, A780_FILL);
+  const t = takes(n3);
+  assert.equal(t.length, 1);
+  assert.equal(t[0].h["Idempotency-Key"], "take-a780-key");
+  const again = await broadcastHeld(mk(n3), A780, { store: st3, autoComplete: true, signer: signer(), approve: () => true });
+  assert.equal(takes(n3).length, 1, "never a second complete");
+  assert.equal(again.status, "filled");
+});
+
+test("0.6.7: signReceipt is unsupported (no scoped signing route), carries receiptGuard, never sends the unscoped route", async () => {
+  const n = takeNet({ route: async (u) => { if (u.pathname === "/api/hosted/swap-receipt") return json({ receipt_ready: true, broadcast: false }); } });
+  const r = await signReceipt(mk(n), { offer: ID, ref: "ref1" });
+  assert.equal(r.status, "unsupported");
+  assert.equal(r.sent, false);
+  assert.equal(r.hostedCall.path, "/api/hosted/swap-pending-receipts");
+  assert.equal(typeof r.guard.go, "boolean");
+  assert.equal(r.receipt.read, true);
+  assert.equal(r.receipt.receiptReady, true);
+  assert.equal(n.st.log.filter((l) => l.p === "/api/hosted/swap-pending-receipts").length, 0);
+});
+
+test("0.6.7 (W12): 409 durable-in-flight maps to durable_in_flight with the open build id; preflight blocks on a saved one", async () => {
+  const body = { error: "409-durable-in-flight: you already have an open durable build (54f6d7cea9b9...) ... the nonce slot is single-occupancy" };
+  const c = takeConflictOf(body);
+  assert.equal(c.hint, "durable_in_flight");
+  assert.equal(c.durableBuild.buildId, "54f6d7cea9b9");
+  assert.equal(durableInfoOf(body).buildId, "54f6d7cea9b9");
+  assert.equal(takeConflictOf({ code: "in_flight" }).hint, "in_flight");
+  const n = takeNet();
+  const pf = await preflight(mk(n), { offerId: ID, lastTakeError: { body } });
+  assert.ok(pf.checks.some((x) => x.name === "durable_slot_free" && !x.ok));
+  assert.equal(pf.solCosts.nonceRefreshLamports, 5000);
+  assert.equal(pf.solCosts.nonceRentLamports, 1000000);
+  assert.equal(pf.solCosts.paymentLamports, 12000000);
+  assert.equal(pf.solCosts.totalLamports, 12000000 + 5000 + 5000 + 1000000);
+});
+
+test("0.6.7: consistentStage stops on two agreeing reads, bounded; window exposes warming; testMarkOf", async () => {
+  let i = 0; const seq = [{ stage: "open" }, { stage: "filled", fillTxid: "x" }, { stage: "filled", fillTxid: "x" }, { stage: "z" }];
+  const r = await consistentStage(async () => seq[i++], { gapMs: 1 });
+  assert.deepEqual([r.stage, r.consistent, r.reads], ["filled", true, 3]);
+  i = 0; const s2 = [{ stage: "a" }, { stage: "b" }, { stage: "c" }, { stage: "c" }];
+  const r2 = await consistentStage(async () => s2[i++], { gapMs: 1 });
+  assert.deepEqual([r2.consistent, r2.reads], [false, 3]);
+  assert.equal(epochWarmOf({ trade_window: { state: "ready" } }).warming, false);
+  assert.equal(epochWarmOf({ trade_window: { state: "warming" }, warming: { phase: "replaying", last_checkpoint: { epoch: 9 } } }).epoch, 9);
+  assert.equal(testMarkOf(true, {}, { test: false }).mismatch, true);
+  assert.equal(testMarkOf(true, {}).accepted, null);
 });

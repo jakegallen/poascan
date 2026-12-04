@@ -20,7 +20,7 @@ function timer(client, s) {
 
 // ---------- stages ----------
 /** The offer stages the SDK reports, in order. fill_pending: a take/fill reply said filled but no fill id has landed yet. attesting: filled, payment confirmations in progress, POA not credited yet. settled: POA credited. */
-export const OFFER_STAGES = Object.freeze(["open", "taken", "payment_held_awaiting_receipt", "payment_held", "pending_receipt", "receipt_ready", "fill_pending", "filled", "attesting", "settled"]);
+export const OFFER_STAGES = Object.freeze(["open", "taken", "payment_held_awaiting_receipt", "payment_held", "pending_receipt", "receipt_ready", "awaiting_taker_broadcast", "fill_pending", "filled", "attesting", "settled"]);
 /** Stages that end an offer without a fill. */
 export const END_STAGES = Object.freeze(["expired", "cancelled", "refunded", "delisted"]);
 const lc = (v) => String(v ?? "").toLowerCase();
@@ -66,6 +66,13 @@ export function fillTxidOf(...objs) {
     }
     const list = Array.isArray(obj.fills) ? obj.fills : (obj.fills && typeof obj.fills === "object" && Array.isArray(obj.fills.items) ? obj.fills.items : []);
     for (const f of list) { const v = take(f); if (v) return v; }
+    // 0.6.7 (A): minepoa /api/swaps/<id> lists fills as fill_txids: ["<64-hex>"].
+    const list2 = Array.isArray(obj.fill_txids) ? obj.fill_txids : Array.isArray(obj.fillTxids) ? obj.fillTxids : [];
+    for (const f of list2) { const v = take(f); if (v) return v; }
+    // POAScan swaps rows and POASwap /status carry per-fill fill_attestations: [{ id: <fill txid>, payment_attestations }].
+    let fa = obj.fill_attestations ?? obj.fillAttestations;
+    if (typeof fa === "string" && fa.trim().startsWith("[")) { try { fa = JSON.parse(fa); } catch { fa = null; } }
+    if (Array.isArray(fa)) for (const f of fa) { if (f && typeof f === "object" && typeof f.id === "string" && /^[0-9a-f]{64}$/i.test(f.id)) return f.id; }
     const evs = Array.isArray(obj.events) ? obj.events : [];
     for (const e of evs) {
       const kind = String(e?.kind ?? e?.type ?? e?.event ?? "").toLowerCase();
@@ -85,9 +92,13 @@ export function takeConflictOf(body, error) {
   const text = `${typeof raw === "string" ? raw : JSON.stringify(raw ?? "")} ${code ?? ""} ${error?.message ?? ""}`.toLowerCase();
   const codeStr = String(code ?? "").toLowerCase();
   let hint = "unknown", message = "offer busy or taken; do not retry in a loop";
+  // 0.6.7 (W12): the minepoa durable nonce slot holds one build at a time. "409-durable-in-flight: you already have an open durable build (<id>)".
+  const durable = /durable[_ -]?in[_ -]?flight|open durable build|nonce slot is single/.test(text);
   // duplicate_in_flight / in_flight: hint in_flight. Do not use /\\b/: a regular string would turn it into a backspace byte.
   // Unrecognized bodies stay unknown.
-  if (/duplicate[_ ]?in[_ ]?flight/.test(codeStr) || codeStr === "in_flight" || /(?:^|[^a-z0-9_])in[_ ]flight(?:$|[^a-z0-9_])/.test(codeStr) || /duplicate[_ ]in[_ ]flight|(?:^|[^a-z0-9_])in[_ ]flight(?:$|[^a-z0-9_])/.test(text)) {
+  if (durable) {
+    hint = "durable_in_flight"; message = "you have an open durable build on minepoa (single nonce slot); wait for it to free (BUILD_TTL_S 15 min from its create), do not retry the take in a loop";
+  } else if (/duplicate[_ ]?in[_ ]?flight/.test(codeStr) || codeStr === "in_flight" || /(?:^|[^a-z0-9_])in[_ ]flight(?:$|[^a-z0-9_])/.test(codeStr) || /duplicate[_ ]in[_ ]flight|(?:^|[^a-z0-9_])in[_ ]flight(?:$|[^a-z0-9_])/.test(text)) {
     hint = "in_flight"; message = "a take is already in flight; wait, do not retry";
   } else if (/open[_ ]?intent|existing intent|already.{0,40}(take|intent)|one (open )?take per|taker.{0,40}(pending|open|unsettled)|pending.{0,30}(take|intent)|unsettled (trade|intent|take)/.test(text)) {
     hint = "taker_has_open_intent"; message = "wait for your unsettled trade";
@@ -95,8 +106,23 @@ export function takeConflictOf(body, error) {
     hint = "offer_settling"; message = "retry after about 60s, once";
   }
   const snap = takeErrorOf(error, { body: raw, httpStatus: 409 });
-  return { hint, code: code == null ? null : String(code), body: snap.body, status: 409, httpStatus: snap.httpStatus || 409, message };
+  const out = { hint, code: code == null ? null : String(code), body: snap.body, status: 409, httpStatus: snap.httpStatus || 409, message };
+  if (durable) {
+    const rawText = `${typeof raw === "string" ? raw : JSON.stringify(raw ?? "")} ${error?.message ?? ""}`;
+    const m = rawText.match(/open durable build \(?([0-9a-zA-Z_-]{6,})/i);
+    const rb = raw && typeof raw === "object" ? raw : {};
+    const build = (typeof rb.build_id === "string" && rb.build_id) || (typeof rb.open_build === "string" && rb.open_build) || (m ? m[1] : null);
+    const exp = rb.expires_at ?? rb.expiresAt ?? rb.build_expires_at ?? rb.free_at ?? null;
+    const offer = rb.build_offer ?? rb.open_build_offer ?? rb.offer ?? null;
+    out.durableBuild = { buildId: build ? String(build).replace(/\.+$/, "") : null, offer: typeof offer === "string" && isHex64(offer) ? offer : null, expiresAt: exp ?? null,
+      ttlSeconds: DURABLE_BUILD_TTL_S, note: "minepoa exposes no read of the open build; the id comes from the 409 body. The slot frees after BUILD_TTL_S (15 min from create) via lazyAdvanceExpired on the next swap-take. There is no public cancel route." };
+    out.retryAfterS = asNum(rb.retry_after_seconds ?? rb.retry_after_s);
+  }
+  return out;
 }
+
+/** minepoa BUILD_TTL_S: a signed durable build occupies the nonce slot for 15 min from create (documented by the operator; no read exposes it). */
+export const DURABLE_BUILD_TTL_S = 900;
 
 const BOOK_UNCONFIRMED = "book_unconfirmed: the book or offer read is warming or unconfirmed; retry later";
 
@@ -226,9 +252,19 @@ export function offerStageOf(status, extra) {
   const xs = lc(x.status || x.node_state);
   const refunded = st === "refunded" || xs === "refunded" || (s.refund && lc(s.refund.state) && !["none", "unknown", ""].includes(lc(s.refund.state)));
   if (refunded) return "refunded";
+  // 0.6.7 (C): minepoa fill evidence always beats an end state (delisted, closed, expired) reported elsewhere.
+  const mineFillEarly = fillTxidOf(x, x.intent, x.minepoa, x.row);
+  if (mineFillEarly && (/^expired/.test(st) || /^expired/.test(xs) || ["delisted", "closed"].includes(st) || ["delisted", "closed"].includes(xs))) {
+    const paE = attestationsOf(s.payment_attestations ?? x.payment_attestations ?? x.paymentAttestations).count;
+    const faE = attestationsOf(s.fill_attestations ?? x.fill_attestations ?? x.fillAttestations).count;
+    const takerE = s.taker_credit ?? s.takerCredit ?? x.taker_credit ?? x.takerCredit;
+    const tStateE = takerE && typeof takerE === "object" ? lc(takerE.state ?? takerE.status) : "";
+    if (takerE && /^(credited|done|final|released)$/.test(tStateE)) return "settled";
+    return paE > 0 || faE > 0 || s.payment_landed === true || x.payment_landed === true ? "attesting" : "filled";
+  }
   if (/^expired/.test(st) && !s.take_pending) return "expired";
   if (st === "cancelled" || st === "canceled" || xs === "cancelled") return "cancelled";
-  if (st === "delisted") return "delisted";
+  if (st === "delisted" || st === "closed") return "delisted";
   // Settled only when taker_credit.state is a credit state and taker_credit is present.
   // poa_credit.final / poa_credit.txid / poa_credit.state refer to the fill tx and must not mark it settled.
   const taker = s.taker_credit ?? s.takerCredit ?? x.taker_credit ?? x.takerCredit;
@@ -257,14 +293,14 @@ export function offerStageOf(status, extra) {
   const takeInProgress = x.takeInProgress === true || x.take_in_progress === true || !!intent;
   const takeSeen = s.take_pending === true || s.receipt_waiting === true || st === "held" || xs === "held" || s.payment_seen === true || s.receipt_seen === true || takeInProgress;
   if ((takeSeen || st === "taken") && early.has(st) && early.has(xs || st)) {
-    if (receiptSignedOf(s, intent)) return "receipt_ready";
+    if (receiptSignedOf(s, intent)) return broadcast === false ? "awaiting_taker_broadcast" : "receipt_ready";
     // Hosted hold: payment signed and held on minepoa, broadcast after the maker receipt. Not an error.
     if (s.receipt_waiting === true) return broadcast === true ? "pending_receipt" : "payment_held_awaiting_receipt";
     if (s.payment_seen === true || broadcast === true || /^(held|seen|landed|final)$/.test(lc(s.payment?.state))) return "payment_held";
     if (broadcast === false || takeInProgress) return "payment_held_awaiting_receipt";
     return "taken";
   }
-  if ((st === "open" || st === "live" || !st) && takeInProgress) return receiptSignedOf(s, intent) ? "receipt_ready" : (broadcast === true ? "payment_held" : "payment_held_awaiting_receipt");
+  if ((st === "open" || st === "live" || !st) && takeInProgress) return receiptSignedOf(s, intent) ? (broadcast === false ? "awaiting_taker_broadcast" : "receipt_ready") : (broadcast === true ? "payment_held" : "payment_held_awaiting_receipt");
   if (st === "open" || st === "live") return "open";
   // An unknown live state must never stall as receipt_ready or unknown: keep watching from "taken".
   if (st || xs) return "taken";
@@ -278,12 +314,57 @@ export function offerStageOf(status, extra) {
  * An epoch close takes about 15 min and an upgrade about 30 min today (shrinking to 2 to 5 min); the API stops accepting writes in those windows. Every number comes from the API, none is a constant.
  * Pass notices: true to also read minepoa's public notices (/api/notices) once, optional, additive: a pause or planned restart shows as window.notice.
  */
+/**
+ * 0.6.7 (W15/W9): reads lag writes. Read a stage with `read()` until two reads in a row agree, bounded by maxReads (default 3) and a short gap
+ * (gapMs, default 750). Returns { stage, consistent, reads, values, warming }. READS ONLY: pass a read function, never a write.
+ */
+export async function consistentStage(read, { maxReads = 3, gapMs = 750, sleep } = {}) {
+  const wait = sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const values = [];
+  let warming = false, prev;
+  for (let i = 0; i < Math.max(2, maxReads); i++) {
+    let v;
+    try { v = await read(); } catch (e) { v = { error: cleanText(String(e?.message || e), 120), warming: !!(parseWarming(e?.body, e) || {}).warming }; }
+    if (v && typeof v === "object" && v.warming) warming = true;
+    const key = v && typeof v === "object" ? JSON.stringify([v.stage ?? null, v.fillTxid ?? v.fill_txid ?? null]) : JSON.stringify(v ?? null);
+    values.push(v);
+    if (i > 0 && key === prev && !(v && typeof v === "object" && v.warming)) return { stage: v && typeof v === "object" ? v.stage ?? null : v, consistent: true, reads: i + 1, values, warming };
+    prev = key;
+    if (i < Math.max(2, maxReads) - 1) await wait(gapMs);
+  }
+  const last = values[values.length - 1];
+  return { stage: last && typeof last === "object" ? last.stage ?? null : last, consistent: false, reads: values.length, values, warming };
+}
+
+/** 0.6.7 (item 4): epoch / warm state from a POASwap /swaps/status body: warming flag, epoch (epochs_closed or epoch, if reported), and the warm-up phase detail. */
+export function epochWarmOf(st) {
+  const out = { warming: null, epoch: null, warm: null };
+  if (!st || typeof st !== "object") return out;
+  const tw = st.trade_window && typeof st.trade_window === "object" ? st.trade_window : {};
+  const wm = st.warming && typeof st.warming === "object" ? st.warming : null;
+  const state = lc(tw.state);
+  if (wm) out.warming = true;
+  else if (st.warming === true || state === "warming") out.warming = true;
+  else if (state) out.warming = false;
+  const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : (typeof v === "string" && /^\d+$/.test(v) ? Number(v) : null));
+  const ep = num(st.epoch) ?? num(st.epochs_closed) ?? num(tw.epoch) ?? num(wm?.last_checkpoint?.epoch) ?? num(wm?.epoch);
+  out.epoch = ep;
+  const src = wm || tw;
+  const warm = { phase: typeof src.phase === "string" ? cleanText(src.phase, 60) : null, elapsedS: num(src.elapsed_s), typicalWarmS: num(src.typical_warm_s),
+    readyEtaSeconds: num(src.ready_eta_seconds) ?? num(tw.ready_eta_seconds), checkpointHeight: num(wm?.last_checkpoint?.height) ?? num(st.checkpoint_height) };
+  out.warm = (out.warming || warm.phase || warm.elapsedS != null || warm.typicalWarmS != null) ? warm : null;
+  return out;
+}
+
 export async function window(swap, { signal, notices = false } = {}) {
   const w = { state: "unknown", light: null, phase: null, readyEtaSeconds: null, nextCloseInS: null, safeMinSecondsLeft: null, message: null, note: null, available: null,
-    ready: false, defer: false, caution: false, notice: null, known: false, readError: null };
+    ready: false, defer: false, caution: false, notice: null, known: false, readError: null,
+    // 0.6.7 (item 4): epoch / warm state, from the same /swaps/status read (no extra calls).
+    warming: null, epoch: null, warm: null };
   try {
     const st = await swap.swapsStatus({ signal });
     w.available = st?.available === true ? true : st?.available === false ? false : null;
+    Object.assign(w, epochWarmOf(st));
     const tw = st?.trade_window;
     if (tw && typeof tw === "object") {
       w.known = true; w.state = lc(tw.state) || "unknown"; w.light = tw.light ?? null; w.phase = typeof tw.phase === "string" ? cleanText(tw.phase, 60) : null;
@@ -295,8 +376,9 @@ export async function window(swap, { signal, notices = false } = {}) {
   } catch (e) {
     const p = parseWarming(e);
     w.readError = cleanText(e?.message || e, 120);
-    if (p.warming) { w.state = "warming"; w.phase = p.phase; w.readyEtaSeconds = p.readyEtaSeconds ?? p.retryAfterSeconds; w.known = true; }
+    if (p.warming) { w.state = "warming"; w.phase = p.phase; w.readyEtaSeconds = p.readyEtaSeconds ?? p.retryAfterSeconds; w.known = true; w.warming = true; }
   }
+  if (w.warming == null) w.warming = w.state === "warming";
   if (notices) {
     try {
       const r = await swap.minepoa.read("/api/notices", { signal });
@@ -668,6 +750,9 @@ export async function settlement(swap, offerId, { scan, signal, epochs = [], req
     moneyMoved: landed === true, awaitingAttestation: aw.awaiting, awaitingAttestationReason: aw.reason,
     broadcast, paymentRef, paymentNotBroadcast, takeInProgress,
     attestationsNeeded: k, attestationsNeededSource: kSource, etaSeconds: eta, refunded: refunds.refunded, refunds: refunds.refunds,
+    // 0.6.7 (item 6): attestation progress n/K. ETA only when an API reports one (etaSeconds); otherwise null.
+    attestationProgress: { n: pa ?? null, k: k ?? null, label: `${pa ?? "?"} of ${k ?? "?"}`, remaining: pa != null && k != null ? Math.max(0, k - pa) : null,
+      etaSeconds: eta, etaSource: eta != null ? "api" : null },
     warming: !!mineFill.warming, retryAfterSeconds: mineFill.retryAfterSeconds ?? null,
     releasesEscrow: false, note: "payment_landed and money_moved mean the payment landed only. They do not release escrow. Fill-tx attestations never count toward credit. Settlement reports awaiting_attestation n/K until payment attestations reach K (swap fills are not auto-attested; read minepoa's go.md and skill.md). broadcast:false before the maker receipt is the designed hosted hold (stage payment_held_awaiting_receipt). paymentNotBroadcast is true only after the receipt is signed and broadcast is still false.", errors,
   };
@@ -725,7 +810,7 @@ export function redactingLogger({ sink = (...a) => console.log(...a), secrets = 
 const hdrs = (r) => { const o = {}; if (r && typeof r === "object") for (const [k, v] of Object.entries(r)) if (typeof v === "string") o[k] = v; return o; };
 
 /** Hand a request to the signer, then send it once (never retried by the client). Returns { status: "sent" | "pending" | "not_accepted" | "unknown" | "conflict", data, error, kind, retryAfterS, job }. Throws ReauthRequired, SlotLatched. */
-async function sendWrite(minepoa, req, { signer, kind, context = {}, send, signal }) {
+async function sendWrite(minepoa, req, { signer, kind, context = {}, send, signal, timeoutMs }) {
   const qs = new URLSearchParams(Object.entries(req.query || {}).filter(([, v]) => v != null).map(([k, v]) => [k, String(v)])).toString();
   const unsigned = { kind, ...context, request: { method: req.method, host: minepoa.baseUrl, path: req.path, query: { ...(req.query || {}) }, url: minepoa.baseUrl + req.path + (qs ? "?" + qs : ""), body: req.body ?? null, headers: { ...hdrs(req.headers) } } };
   const signed = await signer(unsigned);
@@ -733,7 +818,7 @@ async function sendWrite(minepoa, req, { signer, kind, context = {}, send, signa
   const headers = { ...hdrs(req.headers), ...hdrs(signed?.headers) };
   const body = signed?.body !== undefined ? signed.body : req.body;
   try {
-    const data = send ? await send({ ...unsigned.request, headers, body }) : await minepoa.request(req.method, req.path, { query: req.query, body, headers, signal, maxRetries: 0 });
+    const data = send ? await send({ ...unsigned.request, headers, body }) : await minepoa.request(req.method, req.path, { query: req.query, body, headers, signal, maxRetries: 0, ...(Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? { timeoutMs: Number(timeoutMs) } : {}) });
     const job = data && typeof data === "object" && (data.job_id || data.poll_url) ? { jobId: data.job_id ?? null, pollUrl: data.poll_url ?? null, retryAfterS: asNum(data.retry_after_seconds) } : null;
     return { status: job ? "pending" : "sent", data, error: null, kind: null, retryAfterS: job?.retryAfterS ?? null, job };
   } catch (e) {
@@ -875,9 +960,27 @@ export async function createOfferSafe(swap, { plan, agent, signer, approve, stor
   if (r.status === "sent" || r.status === "pending") {
     const id = r.data?.offer_id ?? r.data?.offer ?? r.data?.id ?? null;
     await store.set(rkey, { ...rec, offerId: id, done: r.status === "sent" });
-    return { status: r.status === "sent" ? "created" : "pending", offerId: id, reply: r.data, job: r.job, key: rec.key };
+    const tm = testMarkOf(!!test, r.data, null);
+    return { status: r.status === "sent" ? "created" : "pending", offerId: id, reply: r.data, job: r.job, key: rec.key, testRequested: !!test, testAccepted: tm.accepted, testMark: tm };
   }
   return { status: r.status, key: rec.key, reasons: ["outcome unknown: do not resend; read minepoa /api/swaps, then call again"] };
+}
+
+/**
+ * 0.6.7 (item 5): did the test flag stick? Uses the create reply when it echoes test / is_test / test_mark, else the POASwap book ask ("test": true|false) when the
+ * caller passes the book. minepoa's own /api/swaps list carries no test field, so without either the answer is null (unknown), never a guess.
+ */
+export function testMarkOf(requested, reply, bookAsk) {
+  const pick = (o) => {
+    if (!o || typeof o !== "object") return null;
+    for (const k of ["test", "is_test", "test_mark", "testMark", "test_marked"]) if (typeof o[k] === "boolean") return o[k];
+    return o.offer && typeof o.offer === "object" ? pick(o.offer) : null;
+  };
+  const fromReply = pick(reply), fromBook = pick(bookAsk);
+  const accepted = fromReply ?? fromBook;
+  return { requested: !!requested, accepted, source: fromReply != null ? "create_reply" : fromBook != null ? "poaswap_book" : null,
+    mismatch: !!requested && accepted === false,
+    note: accepted == null ? "no test flag in the create reply or the book: unknown whether minepoa accepted test=true" : null };
 }
 
 /**
@@ -941,6 +1044,51 @@ export async function receiptGuard(swap, { offer, intent, offers, agent, minepoa
 }
 
 
+/**
+ * 0.6.7 (item 2): signReceipt(offerId). minepoa's hosted docs and OpenAPI list no single-offer receipt signing route: the only hosted signer is
+ * GET /api/hosted/swap-pending-receipts, which signs every pending intent on every offer you own. So this returns status "unsupported" together with
+ * receiptGuard's exactly-one check and that hosted call described (never sent). It never calls the unscoped route. When a named ref is passed, it also
+ * reads the scoped GET /api/hosted/swap-receipt?offer&ref (a read, no signing) and returns the existing receipt state, which makes a re-call idempotent.
+ */
+export async function signReceipt(swap, { offer, offerId, intent, ref, offers, agent, minepoa = swap.minepoa, signal, checkWindow = true } = {}) {
+  const id = offer ?? offerId;
+  if (!isHex64(id)) throw new TypeError("offer (offerId) must be a 64-hex offer id");
+  let expected = typeof intent === "string" ? intent : intent && typeof intent === "object" ? String(intent.ref ?? intent.payment_ref ?? "") : (typeof ref === "string" ? ref : "");
+  if (!expected) expected = (await paymentRefOf(swap, minepoa, id, signal)) || "";
+  let guard = null;
+  if (expected) {
+    try { guard = await receiptGuard(swap, { offer: id, intent: expected, offers, agent, minepoa, signal, checkWindow }); } catch (e) { guard = { go: false, reasons: [`receiptGuard could not check: ${cleanText(String(e?.message || e))}`] }; }
+  }
+  const host = String((minepoa && minepoa.baseUrl) || "https://minepoa.com").replace(/\/$/, "");
+  const unscoped = {
+    method: "GET", path: "/api/hosted/swap-pending-receipts",
+    url: `${host}/api/hosted/swap-pending-receipts`,
+    headers: { Authorization: "Bearer <your credential; the SDK does not attach it>" },
+    note: "unscoped: signs every pending intent on every offer you own. The SDK never sends it.",
+  };
+  const receipt = expected ? await readReceiptState(minepoa, id, expected, signal) : { read: false, reason: "no payment ref known for this offer" };
+  const go = guard?.go === true;
+  return {
+    status: "unsupported", supported: false, offer: id, intent: expected || null,
+    reason: "minepoa exposes no single-offer receipt signing route (checked go.md, skill.md and openapi.yaml); the only hosted signer is the unscoped swap-pending-receipts",
+    guard: { go, exactlyOne: go, reasons: guard?.reasons ?? [], pending: guard?.pending ?? null },
+    hostedCall: unscoped, scopedRead: expected ? { method: "GET", path: "/api/hosted/swap-receipt", query: { offer: id, ref: expected } } : null,
+    receipt, wouldSend: false, sent: false,
+    note: "check only: the SDK never signs or sends a receipt call",
+  };
+}
+
+/** 0.6.7 (W14): read the scoped GET /api/hosted/swap-receipt?offer&ref. A read: returns the existing receipt state; a re-call reads the same state. Never signs. */
+export async function readReceiptState(minepoa, offer, ref, signal) {
+  try {
+    const r = await minepoa.read(`/api/hosted/swap-receipt?${new URLSearchParams({ offer, ref }).toString()}`, { signal });
+    return { read: true, receiptReady: receiptSignedOf(r) === true, broadcast: broadcastOf(r), state: r && typeof r === "object" ? r : null };
+  } catch (e) {
+    const w = parseWarming(e?.body, e);
+    return { read: false, status: e?.status ?? null, warming: !!w, reason: w ? "swap-receipt is warming; retry later" : cleanText(String(e?.message || e)) };
+  }
+}
+
 async function paymentRefOf(swap, minepoa, offerId, signal) {
   try { const v = paymentRefFrom(await swap.statusByOfferId(offerId, { signal })); if (v) return v; } catch {}
   try {
@@ -960,7 +1108,7 @@ async function firstTakeIntent(minepoa, offerId, signal) {
 
 // ---------- the resumable take flow ----------
 /** The stages a take flow saves, in order. */
-export const FLOW_STAGES = Object.freeze(["new", "preflighted", "intent", "approved", "taking", "taken", "payment_held_awaiting_receipt", "receipt_ready", "completing", "fill_pending", "filled", "settled", "ended"]);
+export const FLOW_STAGES = Object.freeze(["new", "preflighted", "intent", "approved", "taking", "taken", "payment_held_awaiting_receipt", "receipt_ready", "awaiting_taker_broadcast", "completing", "fill_pending", "filled", "settled", "ended"]);
 const fi = (s) => FLOW_STAGES.indexOf(s);
 const TAKEN_STAGES = new Set(["taken", "payment_held_awaiting_receipt", "payment_held", "pending_receipt", "receipt_ready", "fill_pending", "filled", "attesting", "settled"]);
 
@@ -974,7 +1122,7 @@ const TAKEN_STAGES = new Set(["taken", "payment_held_awaiting_receipt", "payment
  * Wake path: pass alerts { id, token } and every wait is alert driven (take, held, receipt, filled, settled) with polling only as the fallback.
  * notify({ kind: "filled" | "settled" | "exception" | "stuck", line }) gives two notifications per trade, one for each exception, and a stuck warning if a take stays in fill_pending (or broadcast) longer than stuckAfterMs (default 20 min). The warning never retries a write.
  * After a take, paymentRef is saved from the take reply. broadcast:false before the maker receipt is the designed hosted hold: stage payment_held_awaiting_receipt, not an error.
- * payment_not_broadcast is returned only if broadcast stays false after the receipt is signed, past the watchdog (stuckAfterMs, default 20 min). Never re-sign or create a new payment; re-broadcast the same signed tx.
+ * 0.6.7: if broadcast stays false after the receipt is signed, the status is awaiting_taker_broadcast, or awaiting_taker_broadcast_timeout past the watchdog (stuckAfterMs, default 20 min). Never re-sign or create a new payment; re-broadcast the same signed tx.
  * A store whose last take ended in take_conflict is terminal: dryRun and resume do not report would: take. Pass resetConflict (or reset_conflict) to clear it and try again (prefer a fresh key).
  * A <=0.6.3 store at stage taking with takeAttempts >= 1 and no takeConflict or lastTakeError is not auto-resumed: takeFlow first checks minepoa for an intent or fill by this taker, adopts one if found, and otherwise returns terminal unresolved_take (would: null) unless resetConflict is passed. migrateTakeStore(record) or migrateTakeStore(store, offerId) marks that store. A taking resume (dry or live) applies the same book_unconfirmed gate as a fresh take. mark_filled is returned only with minepoa fill evidence; if /api/swaps/<id> and the list are both warming, would is wait_fill_evidence. A POASwap /status txid is fillTxidHint (source poaswap_status), never fillTxid.
  * Returns { status: "settled" | "filled" | "declined" | "blocked" | "deferred" | "not_accepted" | "waiting" | "unknown" | "ended" | "dry_run" | "payment_not_broadcast" | "take_conflict" | "failed" | "unresolved_take", stage, offer, key, intent, settlement, record, reasons, paymentRef, broadcast }.
@@ -982,7 +1130,7 @@ const TAKEN_STAGES = new Set(["taken", "payment_held_awaiting_receipt", "payment
 export async function takeFlow(swap, opts = {}) {
   const { offerId, signer, approve, store = memoryStateStore(), minepoa = swap.minepoa, send, signal, alerts, until = "filled", notify, onStage, recheck = true, waitReady = true,
     readyTimeoutMs = 45 * 60000, receiptTimeoutMs = 24 * 3600000, fillTimeoutMs = 3600000, settleTimeoutMs = 3600000, pollS = 30, now = Date.now,
-    stuckAfterMs = 20 * 60 * 1000, onStuck, key, dryRun = false, allowOffMarket = false, resetConflict = false } = opts;
+    stuckAfterMs = 20 * 60 * 1000, onStuck, key, dryRun = false, allowOffMarket = false, resetConflict = false, autoComplete = false, takeTimeoutMs = TAKE_TIMEOUT_MS } = opts;
   const resetTakeConflict = resetConflict === true || opts.reset_conflict === true;
   if (!isHex64(offerId)) throw new TypeError("offerId must be a 64-hex offer id");
   if (typeof signer !== "function") throw new TypeError("signer is required: a function that returns { headers } with your credential");
@@ -1019,7 +1167,16 @@ export async function takeFlow(swap, opts = {}) {
       return out("take_conflict", { would: null, needsReset: true, conflict: rec.conflict ?? null, lastTakeError: rec.lastTakeError || rec.last_take_error || null, reasons: ["last take ended in take_conflict; pass resetConflict to clear and try again (prefer a fresh key)"] });
     }
   }
-  if (rec.stage === "settled" || (rec.stage === "filled" && until !== "settled") || rec.stage === "ended") return out(rec.stage === "ended" ? "ended" : rec.stage);
+  if (rec.stage === "settled" || (rec.stage === "filled" && until !== "settled") || rec.stage === "ended") {
+    if (rec.stage === "ended") return out("ended");
+    // 0.6.7 (B): a store already at filled still reports its fill: from the store, else confirmed from minepoa.
+    let fill = rec.fillTxid || rec.fill_txid || null, fillSource = fill ? "store" : null;
+    if (!fill) {
+      const got = await readMinepoaFill(minepoa, offerId, { signal, cache: opts.cache || {}, timeoutMs: MINEPOA_READ_TIMEOUT_MS });
+      if (got.fillTxid) { fill = got.fillTxid; fillSource = "minepoa"; if (!dryRun) await save({ fillTxid: fill }); }
+    }
+    return out(rec.stage, { fillTxid: fill, fillTxidSource: fillSource, ...(dryRun ? { would: null } : {}) });
+  }
   const waitOpts = { alerts, pollS, signal, now };
   const request = (kind) => ({ method: "POST", path: "/api/hosted/swap-take", body: { offer: offerId }, headers: { "Idempotency-Key": rec.key } });
 
@@ -1027,7 +1184,7 @@ export async function takeFlow(swap, opts = {}) {
     if (dryRun) return { status: "dry_run", data: null, would: kind, error: null };
     await save({ stage: kind === "take" ? "taking" : "completing", [attemptsField]: rec[attemptsField] + 1 });
     try {
-      const r = await sendWrite(minepoa, request(kind), { signer, kind, context: { offer: offerId, intent: rec.intent }, send, signal });
+      const r = await sendWrite(minepoa, request(kind), { signer, kind, context: { offer: offerId, intent: rec.intent }, send, signal, timeoutMs: takeTimeoutMs });
       if (r.status === "pending" && r.job) {
         await save({ jobId: r.job.jobId ?? null });
         const j = await pollJob(minepoa, { jobId: r.job.jobId, pollUrl: r.job.pollUrl, signer, store, name: rec.key, now, signal });
@@ -1067,6 +1224,15 @@ export async function takeFlow(swap, opts = {}) {
     }
     say("exception", `${kind} outcome ${r.status}: read the offer, do not resend`);
     return out("unknown", { reasons: [`the ${kind} outcome is ${r.status}: run again with the same store to read state and resume; the key is saved`], ...errExtra });
+  };
+  // 0.6.7: watchdog clock for awaiting_taker_broadcast. Saves receiptReadyAtMs the first time the signed receipt is seen.
+  const takerWatch = async (intent, st) => {
+    let t0 = rec.receiptReadyAtMs ?? null;
+    if (t0 == null) { t0 = now(); if (!dryRun) await save({ receiptReadyAtMs: t0, receiptReadyAt: iso(t0) }); }
+    const waitedMs = Math.max(0, now() - t0);
+    const timedOut = waitedMs >= stuckAfterMs;
+    if (timedOut) { const msg = "awaiting_taker_broadcast past the watchdog: the maker receipt is signed but the taker's held payment is not broadcast"; say("stuck", msg); try { onStuck?.({ kind: "awaiting_taker_broadcast", offer: offerId, waitedMs, message: msg }); } catch {} }
+    return { receiptReady: true, broadcast: false, waitedMs, timedOut, paymentRef: rec.paymentRef || paymentRefFrom(intent) || paymentRefFrom(st) || null, completeCall: completeCall(minepoa, offerId, rec.key) };
   };
   const alreadyFilled = async () => {
     const got = await readMinepoaFill(minepoa, offerId, { signal, cache: fillCache, timeoutMs: MINEPOA_READ_TIMEOUT_MS });
@@ -1176,6 +1342,14 @@ export async function takeFlow(swap, opts = {}) {
     const adopt = !!(ours && (found.how === "taker" || found.how === "ref" || takenVisible || isLegacyTakingStore(rec) || rec.unresolvedTake === true || rec.unresolved_take === true));
     if (got.fillTxid) {
       if (dryRun) return out("dry_run", { would: "mark_filled", fillTxid: got.fillTxid, reasons: ["dryRun: minepoa already has a fill; would not re-take or re-complete"] });
+    } else if (adopt && (dryRun || autoComplete !== true) && receiptSignedOf(st, ours) && broadcastOf(ours, st) === false && !got.warming) {
+      // 0.6.7 (D): paused 'taking' store, minepoa intent receipt_ready true and broadcast false (a780f044): awaiting_taker_broadcast.
+      const wd = await takerWatch(ours, st);
+      if (dryRun) return out("dry_run", { would: "complete", stage: "awaiting_taker_broadcast", fillTxid: null, ...wd, reasons: ["dryRun: the take is on minepoa, the maker receipt is signed and the held payment is not broadcast; would complete (same key); nothing was sent"] });
+      return out(wd.timedOut ? "awaiting_taker_broadcast_timeout" : "awaiting_taker_broadcast", { would: "complete", stage: "awaiting_taker_broadcast", fillTxid: null, ...wd,
+        reasons: ["the take is on minepoa, the maker receipt is signed and the held payment is not broadcast; would complete (same key). Pass autoComplete: true to send it"] });
+    } else if (adopt && autoComplete === true && receiptSignedOf(st, ours) && broadcastOf(ours, st) === false) {
+      await save({ stage: "receipt_ready", paymentRef: rec.paymentRef || paymentRefFrom(ours) || null, broadcast: false });
     } else if (adopt) {
       if (dryRun) return out("dry_run", { would: "mark_taken", fillTxid: null, ...hint, reasons: ["dryRun: a minepoa intent for this taker is already visible; would mark taken and walk receipt/complete"] });
       await markTaken({ data: st });
@@ -1233,9 +1407,16 @@ export async function takeFlow(swap, opts = {}) {
         return out("dry_run", { would: "complete", reasons: ["dryRun: would send complete; nothing was sent"] });
       } else if (rec.stage === "completing" && rec.completeAttempts >= 2) return out("unknown", { reasons: ["two completes were sent with the same key and no fill is visible: stop and tell the human"] });
       else {
-        if (rec.stage === "receipt_ready") {
-          const held = await checkBroadcastAfterReceipt();
-          if (held) return held;
+        if (rec.stage === "receipt_ready" && autoComplete !== true) {
+          const it = got.intent || await firstTakeIntent(minepoa, offerId, signal);
+          if (broadcastOf(it, st) === false) {
+            const wd = await takerWatch(it, st);
+            return out(wd.timedOut ? "awaiting_taker_broadcast_timeout" : "awaiting_taker_broadcast", { would: "complete", stage: "awaiting_taker_broadcast", ...wd,
+              reasons: ["the maker receipt is signed and the held payment is not broadcast (awaiting_taker_broadcast); would complete (same key). Pass autoComplete: true to send it"] });
+          }
+        }
+        if (rec.stage === "receipt_ready" && autoComplete === true) {
+          await save({ receiptReadyAtMs: rec.receiptReadyAtMs ?? now() });
         }
         const w = await window(swap, { signal });
         if (!w.ready) {
@@ -1272,6 +1453,107 @@ export async function takeFlow(swap, opts = {}) {
     return out("settled");
   }
   return out("filled");
+}
+
+// ---------- 0.6.7: taker broadcast watchdog ----------
+/** Default per-request timeout for the hosted take / complete call. W14: takes took 10 to 52 s, so 90 s covers the slow end. */
+export const TAKE_TIMEOUT_MS = 90000;
+/** Default watchdog for awaiting_taker_broadcast: the maker receipt is signed but the taker's held payment is not broadcast. */
+export const TAKER_BROADCAST_TIMEOUT_MS = 20 * 60 * 1000;
+
+/**
+ * The hosted complete call for a taker: POST /api/hosted/swap-take with the SAME offer and the SAME Idempotency-Key as the take.
+ * minepoa go.md and openapi (swapTake) describe this re-call after the maker signs as the step that broadcasts the held payment. A second take can broadcast the held payment, so the SDK sends it at most once and only with autoComplete.
+ * The SDK never signs: your signer returns the credential header.
+ */
+export function completeCall(minepoa, offerId, key) {
+  const host = String((minepoa && minepoa.baseUrl) || "https://minepoa.com").replace(/\/$/, "");
+  return { method: "POST", path: "/api/hosted/swap-take", body: { offer: offerId }, headers: { "Idempotency-Key": key || "<the take's Idempotency-Key>" },
+    url: `${host}/api/hosted/swap-take`, note: "hosted complete: re-call of swap-take with the take's key. After the maker receipt it broadcasts the held payment and fills. The SDK never signs." };
+}
+
+async function loadTakeRecord(store, offerId) {
+  if (!store || typeof store.get !== "function") return null;
+  let raw = await store.get(`take:${offerId}`);
+  if (typeof raw === "string") { try { raw = JSON.parse(raw); } catch { raw = null; } }
+  return raw && typeof raw === "object" ? raw : null;
+}
+
+/**
+ * Taker broadcast watchdog (a780f044 shape: a paused 'taking' store whose minepoa intent shows receipt_ready true and broadcast false).
+ * Reads minepoa fill evidence and the intent (read only). Reports stage awaiting_taker_broadcast when the receipt is signed and the held
+ * payment is not broadcast, with waitedMs since the receipt was first seen and timedOut past timeoutMs (default 20 min).
+ * The complete call (POST /api/hosted/swap-take, same key) is made ONLY when autoComplete is true (and dryRun is false), at most once per
+ * offer per store, and never when minepoa shows a fill or when an earlier complete is saved. By default it returns would: "complete".
+ * Never re-takes, never re-signs, never creates a new payment. The SDK never signs and never holds a key.
+ * Options: store, signer, approve, autoComplete (false), dryRun (false), timeoutMs (20 min), takeTimeoutMs (90 s), key, send, signal, now, lock, cache.
+ */
+export async function broadcastHeld(swap, offerId, opts = {}) {
+  const { store = null, signer, approve, autoComplete = false, dryRun = false, timeoutMs = TAKER_BROADCAST_TIMEOUT_MS, takeTimeoutMs = TAKE_TIMEOUT_MS,
+    send, signal, now = Date.now, lock } = opts;
+  if (!isHex64(offerId)) throw new TypeError("offerId must be a 64-hex offer id");
+  const minepoa = opts.minepoa ?? swap.minepoa ?? swap;
+  const rec = await loadTakeRecord(store, offerId);
+  const key = opts.key || rec?.key || null;
+  const got = await readMinepoaFill(minepoa, offerId, { signal, cache: opts.cache || {}, timeoutMs: MINEPOA_READ_TIMEOUT_MS });
+  let st = null;
+  try { st = await swap.statusByOfferId(offerId, { signal }); } catch { /* optional */ }
+  const intents = Array.isArray(got.intents) ? got.intents : [];
+  const found = intentByTaker(got, rec, opts);
+  const intent = found.intent || (intents.length === 1 ? intents[0] : null);
+  const storedFill = rec?.fillTxid || rec?.fill_txid || null;
+  const fill = got.fillTxid || storedFill || null;
+  const receipt = receiptSignedOf(st, intent) || intent?.receipt_ready === true;
+  const bc = broadcastOf(intent, st);
+  const pref = rec?.paymentRef || rec?.payment_ref || paymentRefFrom(intent) || paymentRefFrom(st) || null;
+  const reasons = [];
+  const call = completeCall(minepoa, offerId, key);
+  const base = { offer: offerId, storeStage: rec?.stage ?? null, fillTxid: fill, fillTxidSource: got.fillTxid ? "minepoa" : storedFill ? "store" : null,
+    paymentRef: pref, receiptReady: !!receipt, broadcast: bc, intentsSeen: intents.length, warming: !!got.warming, retryAfterSeconds: got.retryAfterSeconds ?? null,
+    completeCall: call, sent: false, would: null, key, reasons };
+  if (fill) return { ...base, status: "filled", stage: "filled", reasons: ["minepoa (or the store) has a fill: nothing to complete"] };
+  if (!intent && !receipt) {
+    if (got.warming) return { ...base, status: "waiting", stage: rec?.stage ?? "unknown", would: "wait_fill_evidence", reasons: ["minepoa reads are warming; retry later, do not complete"] };
+    return { ...base, status: "no_intent", stage: rec?.stage ?? "unknown", reasons: ["no minepoa intent for this offer is visible; nothing to complete"] };
+  }
+  if (!receipt) return { ...base, status: "waiting", stage: "payment_held_awaiting_receipt", would: "wait_receipt", reasons: ["the maker receipt is not ready; the held payment waits for it"] };
+  if (bc === true) return { ...base, status: "waiting", stage: "receipt_ready", would: "wait_fill", reasons: ["the payment is broadcast; wait for the fill, do not complete again"] };
+  // receipt signed, payment still held: awaiting_taker_broadcast
+  const seenMs = rec?.receiptReadyAtMs ?? (rec?.receipt_ready_at != null ? Number(rec.receipt_ready_at) * (Number(rec.receipt_ready_at) < 1e11 ? 1000 : 1) : null);
+  const waitedMs = seenMs != null && Number.isFinite(seenMs) ? Math.max(0, now() - seenMs) : null;
+  const timedOut = waitedMs != null && waitedMs >= timeoutMs;
+  const priorComplete = Number(rec?.completeAttempts ?? rec?.complete_attempts ?? 0) >= 1 || rec?.stage === "completing";
+  const view = { ...base, stage: "awaiting_taker_broadcast", waitedMs, timedOut, timeoutMs };
+  if (timedOut) {
+    const msg = "awaiting_taker_broadcast past the watchdog: the maker receipt is signed but the taker's held payment is not broadcast";
+    reasons.push(msg);
+    try { opts.onStuck?.({ kind: "awaiting_taker_broadcast", offer: offerId, waitedMs, message: msg }); } catch {}
+  }
+  if (priorComplete) return { ...view, status: "unknown", reasons: [...reasons, "a complete was already sent for this offer (store): read minepoa, do not send another"] };
+  if (dryRun || autoComplete !== true) {
+    return { ...view, status: timedOut ? "awaiting_taker_broadcast_timeout" : "awaiting_taker_broadcast", would: "complete",
+      reasons: [...reasons, dryRun ? "dryRun: would complete (re-call swap-take with the same key); nothing was sent" : "would complete (re-call swap-take with the same key); pass autoComplete: true to send it"] };
+  }
+  if (typeof signer !== "function") throw new TypeError("signer is required to complete: a function that returns { headers } with your credential");
+  needApprove(approve);
+  if (!key) return { ...view, status: "blocked", reasons: [...reasons, "no Idempotency-Key: pass the take's key or a store that saved it; a new key is never minted for a complete"] };
+  const ap = await approved(approve, { kind: "complete", offer: offerId, paymentRef: pref, idempotencyKey: key });
+  if (!ap.ok) return { ...view, status: "declined", reasons: [...reasons, ap.reason] };
+  if (lock && typeof lock.acquire === "function" && !(await lock.acquire(`complete:${offerId}`))) throw new FlowStopped("the complete once-lock is held: read state, do not resend");
+  const saveStore = async (patch) => { if (store && typeof store.set === "function") { const cur = (await loadTakeRecord(store, offerId)) || rec || { v: 1, offer: offerId, key }; await store.set(`take:${offerId}`, { ...cur, ...patch, updated: iso(now()) }); } };
+  await saveStore({ stage: "completing", completeAttempts: Number(rec?.completeAttempts ?? 0) + 1 });
+  const r = await sendWrite(minepoa, { method: "POST", path: "/api/hosted/swap-take", body: { offer: offerId }, headers: { "Idempotency-Key": key } },
+    { signer, kind: "complete", context: { offer: offerId }, send, signal, timeoutMs: takeTimeoutMs });
+  if (r.status !== "sent" && r.status !== "pending") {
+    const snap = takeErrorOf(r.error, { body: r.error?.body ?? r.data, httpStatus: r.error?.status });
+    return { ...view, status: r.status === "not_accepted" ? "not_accepted" : "unknown", sent: true, error: snap, reasons: [...reasons, `complete outcome ${r.status}: read minepoa, do not resend`] };
+  }
+  const data = r.data && typeof r.data === "object" ? r.data : {};
+  const fillReply = fillTxidOf({ fill_txid: data.fill_txid, fillTxid: data.fillTxid, fill: data.fill });
+  if (fillReply) await saveStore({ stage: "filled", fillTxid: fillReply });
+  return { ...view, status: fillReply ? "filled" : "completed", stage: fillReply ? "filled" : "completing", sent: true, fillTxid: fillReply || null,
+    fillTxidSource: fillReply ? "complete_reply" : null, broadcastSig: typeof data.broadcast_sig === "string" ? data.broadcast_sig : null, reply: redactTakeError(data),
+    reasons: [...reasons, fillReply ? "complete reply carried the fill" : "complete sent once; run again to read the fill"] };
 }
 
 async function receiptReady(minepoa, offerId, signal) {

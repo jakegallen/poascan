@@ -88,7 +88,7 @@ A quote below the smallest whole offer comes back as `quoteResult(q)` with `kind
 
 `c.swap.quote({ route: "best", poa: 5000 })` ranks and splits across every pair. With `route: "best"`, `poa` or `usd` needs no `pair`. `amount` still needs a `pair` or `asset`. Replies are typed (`Book`, `BookPair`, `BookLevel`, `BookPayout`, `Quote`, `QuotePair`, `QuoteOffer`, `QuoteError`). `bids` is always empty today.
 
-## Hands-off flows (0.6.6)
+## Hands-off flows (0.6.7)
 
 These helpers wait, check and sequence. **The SDK never signs, holds a key or sends payment.** Every write helper takes two callbacks you own: `signer(unsigned)` receives the unsigned request (method, host, path, body, Idempotency-Key) and returns `{ headers }` with your credential (or pass `send` to transport it yourself), and `approve(intent)` returns true only when your mandate allows that exact write. Without `approve` nothing is sent. Tokens travel in headers only. **Before each write helper below, reread minepoa's docs for that call ([go.md](https://minepoa.com/go.md), [skill.md](https://minepoa.com/skill.md)); do not skim.**
 
@@ -104,6 +104,10 @@ These helpers wait, check and sequence. **The SDK never signs, holds a key or se
 | Guard a maker receipt check-in | `swap.receiptGuard({ offer, intent })` (check only; returns the hosted call, never sends) |
 | Spendable POA (public address read) | `spendablePoa(address)` or `preflight({ address, size })` |
 | One step, one time | `onceLock`, `fileLockStore` (`@poascan/sdk/keys-file`) |
+| Taker stalled after the maker receipt | `broadcastHeld(offer)` / `broadcast_held(offer)`: stage `awaiting_taker_broadcast`; `would: "complete"` by default, sends the hosted complete (same key) only with `autoComplete: true` |
+| Scoped receipt for one offer | `signReceipt(offer)` / `sign_receipt(offer)`: `unsupported` (no single-offer signing route on minepoa) plus `receiptGuard`'s exactly-one result |
+| Solana cost of a take | `preflight` returns `solCosts` / `sol_costs` (payment, network fee, nonce refresh 5,000 lamports, nonce rent) |
+| Stage from lagging reads | `consistentStage(read)` / `consistent_stage(read)`: two agreeing reads, bounded, reads only |
 
 **Closes and upgrades.** An epoch close takes about 15 minutes. An upgrade is about 30 minutes of reboot loading today and is shrinking to 2 to 5 minutes. The API stops accepting writes in those windows, and POASwap reports it in `/swaps/status` as `trade_window` (`ready`, `epoch_closing`, `closing`, `warming`, `recovering`). `waitUntilReady` and `takeFlow` wait it out, and `preflight` defers when a close or warm-up is under way. Every number (`ready_eta_seconds`, `next_close_in_s`, `safe_min_seconds_left`) is read from the API and never from a constant here. Restarts are planned a day ahead: `swap.window({ notices: true })` also reads minepoa's public `/api/notices` when it has one (optional). Terms match POASwap's [timing](https://poaswap.io/docs/sdk/timing.md) and [recovery](https://poaswap.io/docs/sdk/recovery.md) pages, which hold the full tables.
 
