@@ -694,7 +694,7 @@ class Siblings(unittest.TestCase):
         c = poascan.Client()
         self.assertIsInstance(c.minepoa, MinepoaClient)
         self.assertEqual(c.minepoa.base_url, "https://minepoa.com")
-        self.assertEqual(poascan.__version__, "0.6.5")
+        self.assertEqual(poascan.__version__, "0.6.6")
 
     def test_maker_plan_alerts(self):
         p = poascan.maker_offer_plan("SOL-solana", 5, want_amount=0.1, ttl_seconds=3600, verified_address="So" + "1" * 40)
@@ -1236,6 +1236,116 @@ class Sdk065(unittest.TestCase):
         self.assertTrue(any("book_unconfirmed" in x for x in r["reasons"]))
         self.assertFalse(any("differs from the pinned" in x or "maker" in x for x in r["reasons"]))
         self.assertEqual(e.writes, [])
+
+    def test_bare_in_flight_code_maps_to_in_flight(self):
+        self.assertEqual(F.take_conflict_of({"code": "in_flight"})["hint"], "in_flight")
+        self.assertEqual(F.take_conflict_of({"code": "duplicate_in_flight"})["hint"], "in_flight")
+        self.assertEqual(F.take_conflict_of({"error": "conflict"})["hint"], "unknown")
+
+    def test_legacy_taking_store_is_unresolved_unless_minepoa_has_intent_or_fill(self):
+        legacy = {"v": 1, "offer": ID, "key": "legacy-key-063xxxx", "stage": "taking", "take_attempts": 1, "complete_attempts": 0, "history": [], "payment_ref": None}
+        self.assertTrue(F.is_legacy_taking_store(legacy))
+        mig = F.migrate_take_store(dict(legacy))
+        self.assertTrue(mig["changed"])
+        self.assertEqual(mig["status"], "unresolved_take")
+        self.assertTrue(mig["record"]["unresolved_take"])
+
+        def route(env, m, h, p, q, hd, b):
+            if p == f"/api/swap-intents/{ID}":
+                return js([])
+            return take_route({})(env, m, h, p, q, hd, b)
+        e = Env(route)
+        st = F.MemoryStateStore()
+        st.set(f"take:{ID}", dict(legacy))
+        r = F.take_flow(e.swap, ID, signer, yes, store=st, dry_run=True, poll=1)
+        self.assertEqual(r["status"], "unresolved_take")
+        self.assertIsNone(r.get("would"))
+        self.assertTrue(r.get("needs_reset") or r.get("needsReset"))
+        self.assertEqual(e.writes, [])
+        marked = F.migrate_take_store(st, ID)
+        self.assertTrue(marked["changed"])
+        self.assertTrue(st.get(f"take:{ID}")["unresolved_take"])
+        again = F.take_flow(e.swap, ID, signer, yes, store=st, dry_run=True, reset_conflict=True, poll=1)
+        self.assertEqual(again["status"], "dry_run")
+        self.assertEqual(again["would"], "take")
+
+        def route_fill(env, m, h, p, q, hd, b):
+            if p == f"/api/swaps/{ID}":
+                return js({"offer_id": ID, "fills": [FILL135]})
+            if p == f"/api/swap-intents/{ID}":
+                return js([])
+            return take_route({})(env, m, h, p, q, hd, b)
+        e2 = Env(route_fill)
+        st2 = F.MemoryStateStore()
+        st2.set(f"take:{ID}", dict(legacy))
+        f = F.take_flow(e2.swap, ID, signer, yes, store=st2, dry_run=True, poll=1)
+        self.assertEqual(f["status"], "dry_run")
+        self.assertEqual(f["would"], "mark_filled")
+        self.assertEqual(f["fill_txid"], FILL135)
+
+        def route_intent(env, m, h, p, q, hd, b):
+            if p == f"/api/swap-intents/{ID}":
+                return js([{"ref": "R", "taker": "poa1T", "receipt_ready": False}])
+            return take_route({})(env, m, h, p, q, hd, b)
+        e3 = Env(route_intent)
+        st3 = F.MemoryStateStore()
+        st3.set(f"take:{ID}", dict(legacy, taker="poa1T"))
+        i = F.take_flow(e3.swap, ID, signer, yes, store=st3, dry_run=True, poll=1, taker="poa1T")
+        self.assertEqual(i["status"], "dry_run")
+        self.assertEqual(i["would"], "mark_taken")
+        self.assertEqual(e3.writes, [])
+
+    def test_taking_resume_applies_book_unconfirmed_gate(self):
+        rec = {"v": 1, "offer": ID, "key": "resume-key-065xxxx", "stage": "taking", "take_attempts": 1, "complete_attempts": 0, "history": [], "payment_ref": None, "last_take_error": {"http_status": 500, "body": {"error": "timeout"}}}
+        def route(env, m, h, p, q, hd, b):
+            if p == "/api/swaps":
+                return js({"warming": True, "retry_after_seconds": 20}, 503)
+            if p == f"/api/swap-intents/{ID}":
+                return js([])
+            return take_route({})(env, m, h, p, q, hd, b)
+        e = Env(route)
+        st = F.MemoryStateStore()
+        st.set(f"take:{ID}", rec)
+        r = F.take_flow(e.swap, ID, signer, yes, store=st, dry_run=True, poll=1)
+        self.assertEqual(r["status"], "blocked")
+        self.assertIsNone(r.get("would"))
+        self.assertTrue(any("book_unconfirmed" in x for x in r["reasons"]))
+        self.assertEqual(e.writes, [])
+
+    def test_mark_filled_requires_minepoa_evidence_status_is_only_a_hint(self):
+        rec = {"v": 1, "offer": ID, "key": "complete-key-065xxxx", "stage": "completing", "take_attempts": 1, "complete_attempts": 1, "history": [], "payment_ref": "R"}
+        def route(env, m, h, p, q, hd, b):
+            if p in (f"/api/swaps/{ID}", "/api/swaps"):
+                return js({"warming": True, "retry_after_seconds": 15}, 503)
+            if p == f"/status/{ID}":
+                return js({"state": "filled", "fill_id": FILL135, "found": True})
+            if p == f"/api/swap-intents/{ID}":
+                return js([])
+            return take_route({})(env, m, h, p, q, hd, b)
+        e = Env(route)
+        st = F.MemoryStateStore()
+        st.set(f"take:{ID}", rec)
+        r = F.take_flow(e.swap, ID, signer, yes, store=st, dry_run=True, poll=1)
+        self.assertEqual(r["status"], "dry_run")
+        self.assertEqual(r["would"], "wait_fill_evidence")
+        self.assertIsNone(r.get("fill_txid"))
+        self.assertEqual(r.get("fill_txid_hint") or r.get("fillTxidHint"), FILL135)
+        self.assertEqual(r.get("fill_txid_hint_source") or r.get("fillTxidHintSource"), "poaswap_status")
+
+        def route2(env, m, h, p, q, hd, b):
+            if p in (f"/api/swaps/{ID}", "/api/swaps"):
+                return js({"warming": True, "retry_after_seconds": 15}, 503)
+            if p == f"/status/{ID}":
+                return js({"state": "filled", "fill_id": FILL135, "found": True})
+            if p.startswith("/api/v1/swaps/") or p == f"/swaps/{ID}":
+                return js({"error": "unknown endpoint"}, 404)
+            return take_route({})(env, m, h, p, q, hd, b)
+        e2 = Env(route2)
+        s = F.settlement(e2.swap, ID)
+        self.assertIsNone(s.get("fill_txid"))
+        self.assertEqual(s.get("fill_txid_hint") or s.get("fillTxidHint"), FILL135)
+        self.assertEqual(s.get("fill_txid_hint_source") or s.get("fillTxidHintSource"), "poaswap_status")
+
 
 
 if __name__ == "__main__":

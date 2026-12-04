@@ -149,7 +149,7 @@ def fill_txid_of(*objs):
 
 
 def take_conflict_of(body, error=None):
-    """Classify a 409 take body: hint is in_flight (code duplicate_in_flight), offer_settling, taker_has_open_intent, or unknown. Uses only what the body says. Never auto-retries."""
+    """Classify a 409 take body: hint is in_flight (code duplicate_in_flight or in_flight), offer_settling, taker_has_open_intent, or unknown. Uses only what the body says. Never auto-retries."""
     raw = body
     if raw is None and error is not None:
         raw = getattr(error, "body", None)
@@ -164,8 +164,10 @@ def take_conflict_of(body, error=None):
     text = f"{raw if isinstance(raw, str) else json.dumps(raw or '')} {code or ''} {msg}".lower()
     code_str = str(code or "").lower()
     hint, message = "unknown", "offer busy or taken; do not retry in a loop"
-    # duplicate_in_flight is a known minepoa code: hint in_flight. Unrecognized bodies stay unknown.
-    if re.search(r"duplicate[_ ]?in[_ ]?flight|\bin[_ ]flight\b", code_str) or re.search(r"duplicate[_ ]in[_ ]flight|\bduplicate in flight\b", text):
+    # duplicate_in_flight / in_flight: hint in_flight. Do not use \b in a regular string (that is a backspace). Unrecognized bodies stay unknown.
+    if (re.search(r"duplicate[_ ]?in[_ ]?flight", code_str) or code_str == "in_flight"
+            or re.search(r"(?:^|[^a-z0-9_])in[_ ]flight(?:$|[^a-z0-9_])", code_str)
+            or re.search(r"duplicate[_ ]in[_ ]flight|(?:^|[^a-z0-9_])in[_ ]flight(?:$|[^a-z0-9_])", text)):
         hint, message = "in_flight", "a take is already in flight; wait, do not retry"
     elif re.search(r"open[_ ]?intent|existing intent|already.{0,40}(take|intent)|one (open )?take per|taker.{0,40}(pending|open|unsettled)|pending.{0,30}(take|intent)|unsettled (trade|intent|take)", text):
         hint, message = "taker_has_open_intent", "wait for your unsettled trade"
@@ -173,6 +175,131 @@ def take_conflict_of(body, error=None):
         hint, message = "offer_settling", "retry after about 60s, once"
     snap = take_error_of(error, {"body": raw, "http_status": 409})
     return {"hint": hint, "code": str(code) if code is not None else None, "body": snap["body"], "status": 409, "http_status": snap["http_status"] or 409, "httpStatus": snap["http_status"] or 409, "message": message}
+
+
+BOOK_UNCONFIRMED = "book_unconfirmed: the book or offer read is warming or unconfirmed; retry later"
+
+
+def is_legacy_taking_store(rec):
+    """A <=0.6.3 taking store: a take went out, but no take_conflict flag or last_take_error was saved."""
+    if not isinstance(rec, dict):
+        return False
+    if rec.get("stage") != "taking":
+        return False
+    try:
+        attempts = int(rec.get("take_attempts") if rec.get("take_attempts") is not None else rec.get("takeAttempts") or 0)
+    except (TypeError, ValueError):
+        attempts = 0
+    if attempts < 1:
+        return False
+    if rec.get("take_conflict") is True or rec.get("takeConflict") is True or rec.get("unresolved_take") is True or rec.get("unresolvedTake") is True:
+        return False
+    err = rec.get("last_take_error") or rec.get("lastTakeError")
+    return not isinstance(err, dict)
+
+
+def migrate_take_store(rec_or_store, offer_id=None):
+    """Mark a legacy taking store as unresolved_take so resume will not auto-send a take.
+    Pass a record, or (store, offer_id) to read and write the flow store. Does not send or sign.
+    take_flow still checks minepoa for an intent or fill first and adopts one if found."""
+    is_store = rec_or_store is not None and callable(getattr(rec_or_store, "get", None)) and not isinstance(rec_or_store, dict)
+    rec, rkey = rec_or_store, None
+    if is_store:
+        if not _hex(offer_id):
+            raise ValueError("offer_id must be a 64-hex offer id")
+        rkey = f"take:{offer_id}"
+        rec = rec_or_store.get(rkey)
+        if isinstance(rec, str):
+            try:
+                rec = json.loads(rec)
+            except Exception:
+                rec = None
+    if not isinstance(rec, dict):
+        return {"record": rec, "changed": False, "status": None, "reason": None}
+    if is_legacy_taking_store(rec):
+        record = dict(rec, unresolved_take=True, unresolvedTake=True)
+        if is_store and callable(getattr(rec_or_store, "set", None)):
+            rec_or_store.set(rkey, record)
+        return {"record": record, "changed": True, "status": "unresolved_take",
+                "reason": "legacy taking store (no take_conflict or last_take_error); marked unresolved_take. take_flow first checks minepoa for an intent or fill by this taker; if none, it stays terminal unless reset_conflict is passed (prefer a fresh key)."}
+    status = "unresolved_take" if rec.get("unresolved_take") is True or rec.get("unresolvedTake") is True else ("take_conflict" if rec.get("take_conflict") is True or rec.get("takeConflict") is True else None)
+    return {"record": rec, "changed": False, "status": status, "reason": None}
+
+
+def _taker_addr_of(x):
+    if not isinstance(x, dict):
+        return None
+    v = x.get("taker") or x.get("taker_addr") or x.get("takerAddr") or x.get("agent") or x.get("addr") or x.get("address")
+    if isinstance(v, dict):
+        v = v.get("addr") or v.get("address")
+    return v if isinstance(v, str) and v else None
+
+
+def _intents_of(got):
+    if not isinstance(got, dict):
+        return []
+    raw = got.get("intents")
+    if isinstance(raw, list) and raw:
+        return [x for x in raw if isinstance(x, dict)]
+    row = got.get("row") if isinstance(got.get("row"), dict) else {}
+    if isinstance(row.get("intents"), list) and row["intents"]:
+        return [x for x in row["intents"] if isinstance(x, dict)]
+    it = got.get("intent")
+    return [it] if isinstance(it, dict) else []
+
+
+def _intent_by_taker(got, rec, opts=None):
+    lst = _intents_of(got)
+    if not lst:
+        return {"intent": None, "how": None}
+    rec = rec if isinstance(rec, dict) else {}
+    opts = opts if isinstance(opts, dict) else {}
+    want = _taker_addr_of(opts) or _taker_addr_of(rec) or _taker_addr_of(rec.get("intent") if isinstance(rec.get("intent"), dict) else None)
+    if want:
+        hit = next((it for it in lst if _taker_addr_of(it) == want), None)
+        return {"intent": hit, "how": "taker" if hit else None}
+    pref = rec.get("payment_ref") or rec.get("paymentRef")
+    if pref:
+        hit = next((it for it in lst if (it.get("ref") or it.get("payment_ref") or it.get("paymentRef")) == pref), None)
+        if hit:
+            return {"intent": hit, "how": "ref"}
+    return {"intent": lst[0], "how": "single"} if len(lst) == 1 else {"intent": None, "how": None}
+
+
+def _status_fill_hint(st):
+    hint = fill_txid_of(st)
+    if not hint:
+        return {}
+    return {"fill_txid_hint": hint, "fillTxidHint": hint, "fill_txid_hint_source": "poaswap_status", "fillTxidHintSource": "poaswap_status"}
+
+
+def _take_book_gate(swap, minepoa, offer_id, cache=None):
+    try:
+        book = swap.book()
+        br = book_read_state(book)
+        if br.get("unconfirmed"):
+            return BOOK_UNCONFIRMED
+    except Exception as e:
+        br = book_read_state(getattr(e, "body", None), e)
+        if br.get("unconfirmed") or getattr(e, "status", None) == 503:
+            return BOOK_UNCONFIRMED
+        return "could not read the book to confirm a take resume: " + E.clean_text(str(getattr(e, "message", e)), 80)
+    if minepoa is not None and hasattr(minepoa, "read"):
+        cache = cache if isinstance(cache, dict) else {}
+        try:
+            if cache.get("list") and "items" in cache["list"]:
+                body = {"swaps": cache["list"]["items"]}
+                st = {"warming": bool(cache["list"].get("warming")), "unconfirmed": bool(cache["list"].get("warming"))}
+            else:
+                body = _minepoa_read(minepoa, "/api/swaps")
+                st = _read_state(body)
+            if st.get("warming") or st.get("unconfirmed"):
+                return BOOK_UNCONFIRMED
+        except Exception as e:
+            st = _read_state(getattr(e, "body", None), e)
+            if st.get("warming") or st.get("unconfirmed") or getattr(e, "status", None) == 503:
+                return BOOK_UNCONFIRMED
+    return None
 
 
 _SIGISH = re.compile(r"\b[1-9A-HJ-NP-Za-km-z]{86,88}\b")
@@ -420,7 +547,7 @@ def read_minepoa_fill(minepoa, offer_id, cache=None, timeout=MINEPOA_READ_TIMEOU
     When the per-id row is 503 or warming, falls back to GET /api/swaps filtered to the id (reuses cache['list'] within one call).
     A warming body is returned quickly as {warming, retry_after_seconds} and is never treated as not-found. Never raises."""
     cache = cache if isinstance(cache, dict) else {}
-    out = {"row": None, "intent": None, "fill_txid": None, "warming": False, "retry_after_seconds": None, "source": None}
+    out = {"row": None, "intent": None, "intents": [], "fill_txid": None, "warming": False, "retry_after_seconds": None, "source": None}
     if minepoa is None or not hasattr(minepoa, "read"):
         return out
 
@@ -453,31 +580,37 @@ def read_minepoa_fill(minepoa, offer_id, cache=None, timeout=MINEPOA_READ_TIMEOU
     def read_intent():
         imap = cache.setdefault("intent", {})
         if offer_id in imap:
-            return imap[offer_id]
-        intent = None
+            v = imap[offer_id]
+            return v if isinstance(v, list) else ([v] if v else [])
+        intents = []
         try:
             ir = _minepoa_read(minepoa, f"/api/swap-intents/{offer_id}", timeout)
             st = _read_state(ir)
             items = _list_of(ir.get("intents") if isinstance(ir, dict) and "intents" in ir else ir)
             if not (st["warming"] and not items):
-                intent = items[0] if items else None
+                intents = items
         except Exception:
-            intent = None
-        imap[offer_id] = intent
-        return intent
+            intents = []
+        imap[offer_id] = intents
+        return intents
 
     # Parallelize the two independent reads.
     with ThreadPoolExecutor(max_workers=2) as ex:
         f_id = ex.submit(read_id)
         f_it = ex.submit(read_intent)
-        id_got, intent = f_id.result(), f_it.result()
+        id_got, intents = f_id.result(), f_it.result()
 
-    out["intent"] = intent
+    out["intents"] = [x for x in intents if isinstance(x, dict)] if isinstance(intents, list) else ([intents] if isinstance(intents, dict) else [])
+    out["intent"] = out["intents"][0] if out["intents"] else None
     out["row"] = id_got.get("row") if isinstance(id_got.get("row"), dict) else None
     out["source"] = id_got.get("source")
     out["warming"] = bool(id_got.get("warming"))
     out["retry_after_seconds"] = id_got.get("retry_after_seconds")
     out["fill_txid"] = fill_txid_of(out["row"], (out["row"] or {}).get("offer") if isinstance(out["row"], dict) else None, out["intent"])
+    row_intents = (out["row"] or {}).get("intents") if isinstance(out["row"], dict) else None
+    if isinstance(row_intents, list) and row_intents and not out["intents"]:
+        out["intents"] = [x for x in row_intents if isinstance(x, dict)]
+        out["intent"] = out["intents"][0] if out["intents"] else out["intent"]
 
     if not out["fill_txid"] and (out["warming"] or not out["row"]):
         lst = load_list()
@@ -836,7 +969,11 @@ def settlement(swap, offer_id, scan=None, epochs=(), required=None, store=None, 
     return {"offer": offer_id, "found": bool(row or (st and st.get("found") is not False)), "stage": stage, "payment_landed": landed, "payment_landed_derived": derived,
             "payment_landed_at": (row or {}).get("payment_landed_at") or (st or {}).get("payment_landed_at"), "payment_attestations": pa, "fill_attestations": fa,
             "fill_attestation_list": fa_info["list"], "payment_attestation_list": pa_info["list"],
-            "fill_txid": get("fill_txid") or fill_txid_of(row, st, intent, mine_fill.get("row"), mine_fill) or stored_fill,
+            "fill_txid": mine_fill.get("fill_txid") or stored_fill or fill_txid_of(row, mine_fill.get("row"), mine_fill) or None,
+            "fill_txid_hint": None if (mine_fill.get("fill_txid") or stored_fill or fill_txid_of(row, mine_fill.get("row"), mine_fill)) else fill_txid_of(st),
+            "fillTxidHint": None if (mine_fill.get("fill_txid") or stored_fill or fill_txid_of(row, mine_fill.get("row"), mine_fill)) else fill_txid_of(st),
+            "fill_txid_hint_source": "poaswap_status" if not (mine_fill.get("fill_txid") or stored_fill or fill_txid_of(row, mine_fill.get("row"), mine_fill)) and fill_txid_of(st) else None,
+            "fillTxidHintSource": "poaswap_status" if not (mine_fill.get("fill_txid") or stored_fill or fill_txid_of(row, mine_fill.get("row"), mine_fill)) and fill_txid_of(st) else None,
             "taker_credit": get("taker_credit"), "receipt_state": receipt_state,
             "credited": credited, "credit_txid": credit_txid if isinstance(credit_txid, str) and credit_txid else None, "credited_at": credited_at,
             "money_moved": True if landed is True else False if landed is False else None,
@@ -1423,7 +1560,7 @@ def _first_take_intent(minepoa, offer_id):
 
 def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=None, alerts=None, until="filled", notify=None, on_stage=None, recheck=True, wait_ready=True,
               ready_timeout=45 * 60.0, receipt_timeout=24 * 3600.0, fill_timeout=3600.0, settle_timeout=3600.0, poll=30.0, now=time.time,
-              stuck_after=20 * 60.0, on_stuck=None, on_awaiting_attestation=None, key=None, dry_run=False, allow_off_market=False, reset_conflict=False, cache=None):
+              stuck_after=20 * 60.0, on_stuck=None, on_awaiting_attestation=None, key=None, dry_run=False, allow_off_market=False, reset_conflict=False, cache=None, taker=None):
     """The hands-off buy: window, preflight, intent (pinned and rechecked), approve, signer, take, wait for the receipt, complete, wait for the fill (and settlement when until="settled").
     READ minepoa's docs (go.md, skill.md) before relying on this. The SDK never signs and never holds a key: signer({"kind": "take" | "complete" | "job-poll", "request", "intent"}) gets
     the unsigned request and returns {"headers": ...} with your credential (or pass send= to transport it yourself). approve(intent) must return True: put your mandate checks (caps,
@@ -1435,7 +1572,8 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
     After a take, payment_ref is saved from the take reply. broadcast:false before the maker receipt is the designed hosted hold: stage payment_held_awaiting_receipt, not an error.
     payment_not_broadcast is returned only if broadcast stays false after the receipt is signed, past the watchdog (stuck_after, default 20 min). Never re-sign or create a new payment; re-broadcast the same signed tx.
     A store whose last take ended in take_conflict is terminal: dry_run and resume do not report would: take. Pass reset_conflict to clear it and try again (prefer a fresh key).
-    Returns {status: settled | filled | declined | blocked | deferred | not_accepted | waiting | unknown | ended | dry_run | payment_not_broadcast | take_conflict | failed, stage, offer, key, intent, settlement, record, reasons, payment_ref, broadcast}."""
+    A <=0.6.3 store at stage taking with take_attempts >= 1 and no take_conflict or last_take_error is not auto-resumed: take_flow first checks minepoa for an intent or fill by this taker, adopts one if found, and otherwise returns terminal unresolved_take (would: null) unless reset_conflict is passed. migrate_take_store(record) or migrate_take_store(store, offer_id) marks that store. A taking resume (dry or live) applies the same book_unconfirmed gate as a fresh take. mark_filled is returned only with minepoa fill evidence; if /api/swaps/<id> and the list are both warming, would is wait_fill_evidence. A POASwap /status txid is fill_txid_hint (source poaswap_status), never fill_txid.
+    Returns {status: settled | filled | declined | blocked | deferred | not_accepted | waiting | unknown | ended | dry_run | payment_not_broadcast | take_conflict | failed | unresolved_take, stage, offer, key, intent, settlement, record, reasons, payment_ref, broadcast}."""
     if not _hex(offer_id):
         raise ValueError("offer_id must be a 64-hex offer id")
     if not callable(signer):
@@ -1505,7 +1643,7 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
         save()
     if take_conflicted():
         if reset_conflict:
-            save(take_conflict=False, takeConflict=False, conflict=None, last_take_error=None, lastTakeError=None)
+            save(take_conflict=False, takeConflict=False, conflict=None, last_take_error=None, lastTakeError=None, unresolved_take=False, unresolvedTake=False)
         else:
             return out("take_conflict", would=None, needs_reset=True, conflict=rec.get("conflict"), last_take_error=rec.get("last_take_error") or rec.get("lastTakeError"),
                        reasons=["last take ended in take_conflict; pass reset_conflict to clear and try again (prefer a fresh key)"])
@@ -1526,6 +1664,10 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
             k = E.classify_error(e, write=True)
             if kind == "take" and k["kind"] not in ("reauth", "latched"):
                 return {"status": "failed", "data": None, "error": e, "kind": k["kind"], "retry_after_s": k.get("retry_after_s"), "job": None}
+            raise
+        except Exception as e:
+            if kind == "take":
+                remember_take_error({"error": e, "data": None})
             raise
         if r["status"] == "pending" and r["job"]:
             save(job_id=r["job"].get("job_id"))
@@ -1682,38 +1824,58 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
         mark_taken(r)
     if rec["stage"] == "taking":
         got = already_filled()
+        try:
+            s = swap.status_by_offer_id(offer_id)
+        except E.PoascanError:
+            s = None
+        hint = _status_fill_hint(s)
+        found = _intent_by_taker(got, rec, {"taker": taker})
+        ours = found.get("intent")
+        taken_visible = offer_stage_of(s, {"fill_txid": got.get("fill_txid"), "fills": (got.get("row") or {}).get("fills")}) in _TAKEN
+        adopt = bool(ours and (found.get("how") in ("taker", "ref") or taken_visible or is_legacy_taking_store(rec) or rec.get("unresolved_take") is True or rec.get("unresolvedTake") is True))
         if got.get("fill_txid"):
             if dry_run:
                 return out("dry_run", would="mark_filled", fill_txid=got["fill_txid"], reasons=["dry_run: minepoa already has a fill; would not re-take or re-complete"])
-        else:
-            try:
-                s = swap.status_by_offer_id(offer_id)
-            except E.PoascanError:
-                s = None
-            extra = {"fill_txid": got.get("fill_txid"), "fills": (got.get("row") or {}).get("fills"), "intent": got.get("intent")}
-            if got.get("fill_txid") or offer_stage_of(s) in _TAKEN:
+        elif adopt:
+            if dry_run:
+                return out("dry_run", would="mark_taken", fill_txid=None, reasons=["dry_run: a minepoa intent for this taker is already visible; would mark taken and walk receipt/complete"], **hint)
+            mark_taken({"data": s})
+        elif (is_legacy_taking_store(rec) or rec.get("unresolved_take") is True or rec.get("unresolvedTake") is True) and not reset_conflict:
+            if got.get("warming"):
                 if dry_run:
-                    return out("dry_run", would="mark_taken", reasons=["dry_run: a take is already visible; would mark taken and walk receipt/complete"])
-                mark_taken({"data": s})
-            elif dry_run:
+                    return out("dry_run", would="wait_fill_evidence", fill_txid=None, warming=True, retry_after_seconds=got.get("retry_after_seconds"), reasons=["dry_run: minepoa intent/fill reads are warming; would not resume a take or mark filled from POASwap /status"], **hint)
+                return out("waiting", fill_txid=None, warming=True, retry_after_seconds=got.get("retry_after_seconds"), reasons=["minepoa intent/fill reads are warming; retry later, do not resend the take"], **hint)
+            if not dry_run:
+                save(unresolved_take=True, unresolvedTake=True)
+            return out("unresolved_take", would=None, needs_reset=True, needsReset=True, fill_txid=None, reasons=["a take was sent (legacy store has no take_conflict or last_take_error) but minepoa has no intent or fill for this taker on this offer; pass reset_conflict to try again (prefer a fresh key)"], **hint)
+        else:
+            gated = _take_book_gate(swap, minepoa, offer_id, fill_cache)
+            if gated:
+                return out("blocked", would=None, reasons=[gated])
+            if dry_run:
                 return out("dry_run", would="take", reasons=["dry_run: would resume the take (same key); nothing was sent"])
-            elif rec["take_attempts"] >= 2:
+            if rec["take_attempts"] >= 2:
                 return out("unknown", reasons=["two takes were sent with the same key and no take is visible: stop and tell the human"])
-            else:
-                w = window(swap)
-                if not w["ready"]:
-                    return out("deferred", window=w, reasons=["a take is in doubt and the window is not ready: wait, then run again"])
-                r = send1("take", "take_attempts")   # same key: a replay returns the original result, never a second take
-                if r["status"] != "sent":
-                    return stuck(r, "take")
-                mark_taken(r)
+            w = window(swap)
+            if not w["ready"]:
+                return out("deferred", window=w, reasons=["a take is in doubt and the window is not ready: wait, then run again"])
+            r = send1("take", "take_attempts")   # same key: a replay returns the original result, never a second take
+            if r["status"] != "sent":
+                return stuck(r, "take")
+            mark_taken(r)
     if rec["stage"] in ("taken", "payment_held_awaiting_receipt"):
         if dry_run:
             got = already_filled()
             ready = bool(got.get("fill_txid")) or receipt_signed_of(None, got.get("intent")) or (got.get("intent") or {}).get("receipt_ready") is True
+            if not got.get("fill_txid") and got.get("warming"):
+                try:
+                    s_held = swap.status_by_offer_id(offer_id)
+                except E.PoascanError:
+                    s_held = None
+                return out("dry_run", would="wait_fill_evidence", fill_txid=None, warming=True, retry_after_seconds=got.get("retry_after_seconds"), reasons=["dry_run: minepoa fill evidence is warming; would not mark filled from POASwap /status"], **_status_fill_hint(s_held))
             would = "mark_filled" if got.get("fill_txid") else ("complete" if ready else "wait_receipt")
             reason = "dry_run: minepoa already has a fill; would not re-complete" if got.get("fill_txid") else ("dry_run: would send complete; nothing was sent" if ready else "dry_run: would wait for the maker receipt; nothing was sent")
-            return out("dry_run", would=would, fill_txid=got.get("fill_txid") or rec.get("fill_txid"), reasons=[reason])
+            return out("dry_run", would=would, fill_txid=got.get("fill_txid") or None, reasons=[reason])
         early = already_filled()
         if not early.get("fill_txid"):
             w = wait_for(swap, offer_id, "receipt_ready", timeout=receipt_timeout, also=lambda _r: _receipt_ready(minepoa, offer_id), **wopts)
@@ -1734,11 +1896,11 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
                 s = swap.status_by_offer_id(offer_id)
             except E.PoascanError:
                 s = None
-            if _idx(offer_stage_of(s, {"fill_txid": got.get("fill_txid"), "fills": (got.get("row") or {}).get("fills"), "intent": got.get("intent")})) >= _idx("filled"):
-                fid = fill_txid_of(s, got.get("row"), got.get("intent"), rec) or got.get("fill_txid") or rec.get("fill_txid")
+            hint = _status_fill_hint(s)
+            if got.get("warming") or (_idx(offer_stage_of(s, {"fill_txid": got.get("fill_txid"), "fills": (got.get("row") or {}).get("fills"), "intent": got.get("intent")})) >= _idx("filled") and not got.get("fill_txid")):
                 if dry_run:
-                    return out("dry_run", would="mark_filled", fill_txid=fid, reasons=["dry_run: minepoa or status already shows a fill; would not re-complete"])
-                save(stage="filled", fill_txid=fid or rec.get("fill_txid"))
+                    return out("dry_run", would="wait_fill_evidence", fill_txid=None, warming=bool(got.get("warming")), retry_after_seconds=got.get("retry_after_seconds"), reasons=["dry_run: minepoa fill evidence is warming or missing; would not mark filled from POASwap /status"], **hint)
+                return out("waiting", fill_txid=None, warming=bool(got.get("warming")), retry_after_seconds=got.get("retry_after_seconds"), reasons=["minepoa fill evidence is warming or missing; retry later, do not re-complete"], **hint)
             elif dry_run:
                 return out("dry_run", would="complete", reasons=["dry_run: would send complete; nothing was sent"])
             elif rec["stage"] == "completing" and rec["complete_attempts"] >= 2:
