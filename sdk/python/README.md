@@ -295,3 +295,43 @@ POASwap deliveries carry one shared `POASwap-Signature: t=<unix>,sha256=<hex>` h
 `python3 sdk/gen.py` regenerates `poascan/_scan.py` and `poascan/_swap.py` from `sdk/specs/`; `--refresh` re-pins both specs first. `python3 sdk/spec_diff.py --side swap` diffs a live spec against the pin. Changes are listed in the [changelog](https://github.com/jakegallen/poascan/blob/main/CHANGELOG.md). Tests: `python3 -m unittest discover -s sdk/python/tests`.
 
 MIT licensed.
+
+## SDK 0.7.4, part 1: taker auto-pay, risk limits, speed fixes
+
+Defaults: on and live by default. Every feature has an opt-out flag.
+
+| Feature | Default | Opt out |
+|---|---|---|
+| Taker auto-pay | on, live, when a payer is supplied | `auto_pay=False` |
+| Risk limits | on: $25 per trade, $100 per 24 h, 5 open offers; native caps if USD unknown | `limits=False` |
+| Kill switch | armed (`POASCAN_KILL_SWITCH=1`, kill file, `kill()`) | `kill_switch=False` |
+| Post-503 settle | on, 30 s before the same-key retry | `intent_settle=0` |
+
+```python
+from poascan import auto_pay_receipts, risk_limits
+pay = auto_pay_receipts(minepoa, offer=offer_id, terms=offer_terms, ref=ref, taker=taker, receipt=recv_sig, payer=my_payer)
+```
+
+It pays only when `receipt_ready` is true, the receipt verifies against the want.to key, and the terms match exactly. One payment per ref. The SDK never holds keys.
+
+## SDK 0.7.4, part 2: daemon, quote and scanner, event feed, P&L, ETH leg
+
+| Feature | Default | Opt out |
+|---|---|---|
+| Swap daemon | on, always | `daemon: false` / `daemon=False` |
+| Event feed client | on | `feed: false` / `feed=False` |
+| P&L ledger | on | `ledger: false` / `ledger=False` |
+| ETH leg (EIP-191 receipt verify) | on | n/a (verify only) |
+| Maker auto-quote / relist | off until reference and budget are supplied, then on | `autoQuote: false` / `auto_quote=False` |
+| Taker scanner | off until band and budget are supplied, then on | `scanner: false` / `scanner=False` |
+
+```js
+import { swapDaemon } from "@poascan/sdk";
+// The journal is a file by default: POASCAN_JOURNAL, else ~/.poascan/journal-<agent>.jsonl (dir 0700, file 0600, fsync per line).
+const d = swapDaemon(minepoa, { agent: "poa1...", signer: receiptSigner, payer: myPayer });
+// journal: "memory" keeps it in memory (survives nothing); journal: "./swap-journal.jsonl" picks a path.
+await d.watchMaker(offerId, { terms });
+await d.watchTaker(otherOfferId, { ref, terms });
+```
+
+Event feed (speed hint only): `GET https://poascan.io/api/v1/swaps/events?offer=<id>`, SSE `/api/v1/swaps/events/stream`. P&L: `GET https://poascan.io/api/v1/swaps/pnl?address=poa1...`.

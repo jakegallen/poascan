@@ -834,7 +834,7 @@ def address(a):
         from . import governance as GV
         main = GV.agent_tab(a, qs)
     elif tab == "atp20": main = atp20_card(a, n20, qs)
-    elif tab == "swaps": main = swaps_card(a, nsw, qs)
+    elif tab == "swaps": main = swaps_card(a, nsw, qs) + pnl_card(a, qs)
     else:
         itree, n_inv = V3.invite_tree(a); rl = RC.for_address(a, 50)
         rcpt = card(f"Answers · {len(rl)}", RC.list_html(rl), f'<a class="more" href="/api/v1/receipts?address={E(a)}">API →</a>') if rl else ""
@@ -899,6 +899,42 @@ def swaps_card(a, total, qs):
     body = table(["Side", "POA", "For", "State", "When"], out, cls="wrapt", pri=[0, 1, 3], usd=(1,)) if out else na("No offers yet.")
     pg = pager(total, off, lambda o: f"/address/{E(a)}?tab=swaps" + (f"&amp;offset={o}" if o else ""))
     return card("Offers", body + pg, X.usd_toggle(), id="swaps")
+
+def pnl_card(a, qs):
+    """0.7.4: P&L for this Agent from POAScan's swap index (filled swaps, local only). Terse labels, USD inline, 20 a page with Next.
+    Its own pager (?pnl_offset=), so paging it leaves the Offers list alone. No fee column or fee text: the 1% fee is counted
+    inside the P&L numbers and the fee text lives only on /swaps."""
+    import importlib
+    _P = importlib.import_module("poascan.swap.pnl")
+    from .govhub import pager, PAGE
+    try:
+        off = max(0, int(((qs or {}).get("pnl_offset") or ["0"])[0]))
+    except (TypeError, ValueError):
+        off = 0
+    try:
+        d = _P.pnl(a, offset=off, limit=PAGE)
+    except Exception:
+        return ""
+    if not d["total"]:
+        return ""
+    def usd(v):
+        if v is None:
+            return '<span class="na">···</span>'
+        if 0 < abs(v) < 0.005:
+            return f'<span class="num">{"+" if v > 0 else "-"}&lt;0.01</span> <span class="unit">USD</span>'
+        v = v + 0.0
+        return f'<span class="num">{"+" if v > 0 else ""}{v:,.2f}</span> <span class="unit">USD</span>'
+    out = []
+    for r in d["rows"]:
+        side = "Maker" if r["side"] == "maker" else "Taker"
+        want = f'<span class="num">{plain(r["amount"], 6)}</span> <span class="unit">{E(r["asset"] or "")}</span>'
+        out.append([f'<a class="mono" href="/offer/{E(r["offer"])}">{E(r["offer"][:8])}</a>', side, poa(r["poa"]), want, usd(r["usd"]), usd(r["running_usd"]), rel(r["ts"])])
+    body = table(["Offer", "Side", "POA", "For", "P&amp;L", "Running", "When"], out, cls="wrapt", pri=[1, 4, 5])
+    net = ", ".join(f'{"+" if v > 0 else ""}{plain(v, 6 if k != "POA" else 2)} {E(k)}' for k, v in d["net"].items() if v)
+    head = (f'<p class="note">Swaps {d["swaps"]} (maker {d["maker_swaps"]}, taker {d["taker_swaps"]}). '
+            f'Net {net or "0"}. Profit {usd(d["profit_usd"])}.</p>')
+    pg = pager(d["total"], off, lambda o: f"/address/{E(a)}?tab=swaps" + (f"&amp;pnl_offset={o}" if o else ""))
+    return card("P&amp;L", head + body + pg, id="pnl")
 
 def atp20_card(a, total, qs):
     """Every ATP-20 tick this address holds (unofficial memo replay, archive only), A to Z, 20 a page with Next."""

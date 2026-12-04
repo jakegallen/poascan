@@ -212,8 +212,9 @@ class SelfCustodyTests(unittest.TestCase):
         tampered = {**r["offer"], "want": {**r["offer"]["want"], "amount": "0.020000000"}}
         self.assertFalse(SC.verify_offer_receipt(tampered, offer_id=r["offerId"], ref=r["ref"], taker=r["taker"], recv_sig=r["recvSig"])["verified"])
         self.assertFalse(SC.verify_offer_receipt(r["offer"], offer_id=r["offerId"], ref=r["ref"], taker=V["maker"], recv_sig=r["recvSig"])["verified"])
-        self.assertIsNone(SC.verify_offer_receipt({**r["offer"], "want": {**r["offer"]["want"], "chain": "ethereum"}}, offer_id=r["offerId"], ref=r["ref"],
-                                                   taker=r["taker"], recv_sig=r["recvSig"])["verified"])
+        # 0.7.4 ETH leg: ethereum receipts are verified (EIP-191); a Solana ed25519 signature is not a valid EIP-191 signature
+        self.assertIs(SC.verify_offer_receipt({**r["offer"], "want": {**r["offer"]["want"], "chain": "ethereum"}}, offer_id=r["offerId"], ref=r["ref"],
+                                              taker=r["taker"], recv_sig=r["recvSig"])["verified"], False)
 
     def test_120_gate_no_intent_needed(self):
         r = V["receipt"]

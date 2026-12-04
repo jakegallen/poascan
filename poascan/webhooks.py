@@ -20,7 +20,8 @@ import collections, hashlib, hmac, http.client, ipaddress, json, logging, os, qu
 from . import db, keysafe as KS, ratelimit as RL
 
 log = logging.getLogger("webhooks")
-EVENTS = ("close", "standing_change", "payout", "route_halt", "join")
+EVENTS = ("close", "standing_change", "payout", "route_halt", "join", "swap")
+OPT_IN_EVENTS = ("swap",)   # 0.7.4: only when asked for by name (not in the default list)
 OFFER_FINAL = ("filled", "cancelled", "expired", "delisted", "refunded")
 # 1.26.457: payload fields partner services consume. Stable: never renamed or removed in v1; new fields may be added.
 STABLE = {"close": ["kind", "offer_id", "close_reason", "epoch", "closed_at", "url"],
@@ -182,7 +183,7 @@ def parse_body(raw):
 def validate(b):
     url, host, ip = check_url(b.get("url"))
     a = b.get("address")
-    ev = b.get("events") or [e for e in EVENTS if a or e != "payout"]   # default: every event that fits (payout needs an address)
+    ev = b.get("events") or [e for e in EVENTS if (a or e != "payout") and e not in OPT_IN_EVENTS]   # default: every event that fits (payout needs an address; swap is opt-in)
     if isinstance(ev, str): ev = [x.strip() for x in ev.split(",") if x.strip()]
     if not isinstance(ev, list) or not ev or any(e not in EVENTS for e in ev): raise Bad("events: one or more of " + ", ".join(EVENTS))
     ev = sorted(set(ev), key=EVENTS.index)
@@ -242,7 +243,8 @@ def limits():
 def info():
     return dict(events=dict(close="an epoch close or a swap offer close: kind, offer_id, close_reason, epoch, closed_at (epoch: Agents paid, total paid; offer: maker, taker, fill_txid)", standing_change="Established added or removed (up to 20 of each, with counts)",
                             payout="this address was paid at a close: epoch, reward (needs address)", route_halt="the swap route turned open or halted: state, display, since",
-                            join="new Agents joined: count and up to 20 addresses", ping="a test you asked for"),
+                            join="new Agents joined: count and up to 20 addresses", ping="a test you asked for",
+                            swap="opt-in: swap events for offers this address made or took (offer, intent, payment_landed, fill, release, cancel, expire). A speed hint: verify on minepoa before acting. Same events as GET /api/v1/swaps/events"),
                 register=dict(method="POST", path="/api/v1/webhooks", body={"url": "https://your.host/hook", "events": list(EVENTS), "address": "poa1... (optional)"},
                               dry_run="add ?dry_run=1 to check without creating"),
                 manage=dict(status="GET /api/v1/webhooks/{id}", deliveries="GET /api/v1/webhooks/{id}/deliveries", test="POST /api/v1/webhooks/{id}/test",
@@ -355,6 +357,25 @@ def scan(now=None):
                     n += bool(enqueue(sub, "close", d))
         if mx and (cur is None or mx > cur): _put("offer_close", mx)
     except Exception as e: log.warning("webhook offer scan: %s", type(e).__name__)
+    # swap (0.7.4, opt-in): events from POAScan's own swap rows (poascan/swap/events.py), for subscribers that asked for "swap".
+    try:
+        subs = _subs_for("swap")
+        if subs:
+            from . import swapclient as SWE   # the explorer reads swaps only through the swap module's API
+            cur = _st("swap_cursor")
+            d = SWE.events(since=cur or None, limit=200) if cur is not None else None
+            if d:
+                for e in d["events"]:
+                    for sub in subs:
+                        if sub["address"] and sub["address"] not in (e.get("maker"), e.get("taker")): continue
+                        n += bool(enqueue(sub, "swap", dict(e, url=f"{BASE}/api/v1/swaps/{e['offer']}")))
+                if d["next"]: _put("swap_cursor", d["next"])
+            elif cur is None:
+                last = SWE.events(limit=500)
+                while last.get("more"):
+                    last = SWE.events(since=last["next"], limit=500)
+                _put("swap_cursor", last["next"] or "")   # start from now: no backlog on the first scan
+    except Exception as e: log.warning("webhook swap scan: %s", type(e).__name__)
     # standing_change
     try:
         est = sorted(A.established_set()); old = _st("established")

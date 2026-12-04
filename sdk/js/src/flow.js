@@ -1276,7 +1276,8 @@ const TAKEN_STAGES = new Set(["taken", "payment_held_awaiting_receipt", "payment
 export async function takeFlow(swap, opts = {}) {
   const { offerId, signer, approve, store = memoryStateStore(), minepoa = swap.minepoa, send, signal, alerts, until = "filled", notify, onStage, recheck = true, waitReady = true,
     readyTimeoutMs = 45 * 60000, receiptTimeoutMs = 24 * 3600000, fillTimeoutMs = 3600000, settleTimeoutMs = 3600000, pollS = 30, now = Date.now,
-    stuckAfterMs = 20 * 60 * 1000, onStuck, key, dryRun = false, allowOffMarket = false, resetConflict = false, autoComplete = false, takeTimeoutMs = TAKE_TIMEOUT_MS } = opts;
+    stuckAfterMs = 20 * 60 * 1000, onStuck, key, dryRun = false, allowOffMarket = false, resetConflict = false, autoComplete = false, takeTimeoutMs = TAKE_TIMEOUT_MS,
+    intentSettleMs = INTENT_SETTLE_MS, intentSettlePollMs = INTENT_SETTLE_POLL_MS, settleSleep: settleSleepOpt = null } = opts;
   const resetTakeConflict = resetConflict === true || opts.reset_conflict === true;
   if (!isHex64(offerId)) throw new TypeError("offerId must be a 64-hex offer id");
   // 0.6.9 (W23): no take path for a self-custody wallet. Typed unsupported, before any read or write.
@@ -1339,16 +1340,39 @@ export async function takeFlow(swap, opts = {}) {
     const txt = (() => { try { return JSON.stringify(r?.error?.body ?? r?.data ?? "") + " " + String(r?.error?.message || ""); } catch { return ""; } })();
     return st === 503 && /origin_timeout/i.test(txt);
   };
+  const settleSleep = settleSleepOpt || ((ms) => nap(minepoa && typeof minepoa._sleep === "function" ? minepoa : swap, ms / 1000, signal));
+  const settleIntentAfter503 = async () => {
+    const windowMs = Math.max(0, Number(intentSettleMs) || 0);
+    const pollMs = Math.max(1000, Number(intentSettlePollMs) || INTENT_SETTLE_POLL_MS);
+    const t0 = now();
+    let reads = 0, goodRead = false;
+    const maxReads = Math.ceil(windowMs / pollMs) + 1;
+    while (reads < maxReads) {
+      reads += 1;
+      const ir = await readOfferIntents(minepoa, offerId, signal);
+      if (ir.read && !ir.warming) {
+        goodRead = true;
+        const found = intentByTaker({ intents: ir.intents }, rec, opts);
+        if (found.intent) return { found, reads, goodRead };
+      }
+      const elapsed = now() - t0;
+      if (elapsed >= windowMs) break;
+      await settleSleep(Math.min(pollMs, windowMs - elapsed));
+    }
+    return { found: null, reads, goodRead };
+  };
   const sendTakeWithOriginTimeoutRetry = async () => {
     const r = await send1("take", "takeAttempts");
-    if (!isOriginTimeout(r)) return r;
-    const ir = await readOfferIntents(minepoa, offerId, signal);
-    const found = intentByTaker({ intents: ir.intents }, rec, opts);
-    if (found.intent) {
-      await save({ stage: "taken", paymentRef: rec.paymentRef || paymentRefFrom(found.intent) || null });
-      return { status: "sent", data: { intent: found.intent }, error: null, originTimeout: true, adopted: true };
+    if (!isOriginTimeout(r)) return r;   // a plain 503 (loading_ledger, warming) is not accepted: no settle, no adopt
+    // 0.7.4 (POASwap W9, 73b388ad): the intent can be created at the 503 time yet swap-intents reads empty for a while (created 1:02:18 PM PT,
+    // empty at 1:02:34). Poll swap-intents for intentSettleMs (default 30 s, every intentSettlePollMs 5 s) with the SAME Idempotency-Key
+    // before the one same-key retry. Found: adopt it, no resend.
+    const settle = await settleIntentAfter503();
+    if (settle.found) {
+      await save({ stage: "taken", paymentRef: rec.paymentRef || paymentRefFrom(settle.found.intent) || null });
+      return { status: "sent", data: { intent: settle.found.intent }, error: null, originTimeout: true, adopted: true, settleReads: settle.reads };
     }
-    if (!ir.read || ir.warming) return r;   // cannot tell applied from not applied: no retry
+    if (!settle.goodRead) return r;   // cannot tell applied from not applied: no retry
     if (rec.takeAttempts >= 2) return r;
     say("exception", "take got 503 origin_timeout and no intent is visible: one retry with the same Idempotency-Key");
     return send1("take", "takeAttempts");
@@ -1649,6 +1673,9 @@ export async function takeFlow(swap, opts = {}) {
 
 // ---------- 0.6.7: taker broadcast watchdog ----------
 /** Default per-request timeout for the hosted take / complete call. 0.6.9 (W14): 120 s (was 90 s): hosted sign and take calls took up to 99 s. A timeout is an unknown outcome: read state, never resend. */
+/** 0.7.4 (W9): after a 503 / origin_timeout on take, poll swap-intents this long before the one same-key retry. */
+export const INTENT_SETTLE_MS = 30000;
+export const INTENT_SETTLE_POLL_MS = 5000;
 export const TAKE_TIMEOUT_MS = 180000;   // 0.7.0 (W14): takes took 87 s and 106 s; at least 180 s
 /** Default watchdog for awaiting_taker_broadcast: the maker receipt is signed but the taker's held payment is not broadcast. */
 export const TAKER_BROADCAST_TIMEOUT_MS = 20 * 60 * 1000;

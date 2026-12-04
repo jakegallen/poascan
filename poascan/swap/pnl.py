@@ -1,0 +1,83 @@
+"""0.7.4 per-agent P&L from POAScan's own swap index (no upstream read). Filled offers this address made (maker) or took (taker).
+The 1% fee is paid by the taker, in POA. Running profit = net POA and net paid asset, each valued in USD (fill_usd when the fill
+recorded it, else the current reference); None when a moved asset has no USD price."""
+import importlib
+import time
+
+S = importlib.import_module("poascan.swap.store")
+H = importlib.import_module("poascan.swap.host")
+FEE_BP = 100
+
+
+def _usd_per_unit(r):
+    if r.get("fill_usd"):
+        return float(r["fill_usd"])
+    try:
+        return (S.fx() or {}).get((r.get("asset") or "").upper())
+    except Exception:
+        return None
+
+
+def _poa_usd(rows):
+    """USD per POA from fills that recorded fill_usd, else the price reference; None when neither exists."""
+    for r in reversed(rows):
+        u = r.get("fill_usd")
+        poa, want = r.get("poa"), r.get("want")
+        if u and poa and want:
+            return float(u) * float(want) / float(poa)
+    try:
+        from . import market as M
+        p = M.price() or {}
+        return p.get("usd_per_poa")
+    except Exception:
+        return None
+
+
+def rows_for(a):
+    now = time.time()
+    out = []
+    for r in H.q("SELECT * FROM swaps WHERE (maker=? OR taker=?) ORDER BY COALESCE(fill_ts, created_ts) ASC, offer_id", (a, a)):
+        r = S.effective(dict(r), now)
+        if r.get("status") not in ("filled",) and r.get("node_state") != "filled":
+            continue
+        out.append(r)
+    return out
+
+
+def pnl(a, offset=0, limit=20):
+    rows = rows_for(a)
+    poa_usd = _poa_usd(rows)
+    items, net = [], {"POA": 0.0}
+    running = 0.0
+    running_ok = poa_usd is not None
+    fees = 0.0
+    maker_n = taker_n = 0
+    for r in rows:
+        side = "maker" if r.get("maker") == a else "taker"
+        maker_n += side == "maker"
+        taker_n += side == "taker"
+        poa = float(r.get("poa") or 0)
+        fee_bp = r.get("fee_bp") if r.get("fee_bp") is not None else FEE_BP
+        fee = poa * fee_bp / 10000 if side == "taker" else 0.0
+        fees += fee
+        asset = (r.get("asset") or "").upper() or None
+        amount = float(r.get("want") or 0)
+        poa_delta = -poa if side == "maker" else poa - fee
+        asset_delta = amount if side == "maker" else -amount
+        net["POA"] += poa_delta
+        if asset:
+            net[asset] = net.get(asset, 0.0) + asset_delta
+        u = _usd_per_unit(r)
+        usd = None
+        if poa_usd is not None and (u is not None or asset_delta == 0):
+            usd = round(poa_delta * poa_usd + (asset_delta * u if u is not None else 0), 6) + 0.0
+            running += usd
+        else:
+            running_ok = False
+        items.append({"offer": r.get("offer_id"), "side": side, "poa": poa, "asset": asset, "amount": amount, "fee_poa": fee,
+                      "ts": r.get("fill_ts") or r.get("created_ts"), "usd": round(usd, 2) if usd is not None else None,
+                      "running_usd": round(running, 2) if (usd is not None and running_ok) else None})
+    items.reverse()   # newest first
+    running = round(running, 6) + 0.0
+    return {"address": a, "swaps": len(rows), "maker_swaps": maker_n, "taker_swaps": taker_n, "fees_poa": fees, "net": net,
+            "profit_usd": round(running, 2) if running_ok and rows else None, "rows": items[offset:offset + limit], "total": len(items)}

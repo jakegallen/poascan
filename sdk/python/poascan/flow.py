@@ -1827,6 +1827,9 @@ def read_receipt_state(minepoa, offer, ref, timeout=None, role=None, reread_on_t
 # ---------- 0.6.7: taker broadcast watchdog ----------
 #: Default per-request timeout for the hosted take / complete call. 0.6.9 (W14): 120 s (was 90 s): hosted sign and take calls took up to 99 s.
 #: A timeout is an unknown outcome: read state, never resend.
+#: 0.7.4 (W9): after a 503 / origin_timeout on take, poll swap-intents this long (seconds) before the one same-key retry.
+INTENT_SETTLE = 30.0
+INTENT_SETTLE_POLL = 5.0
 TAKE_TIMEOUT = 180.0  # 0.7.0 (W14): takes took 87 s and 106 s; at least 180 s
 TAKER_BROADCAST_TIMEOUT = 20 * 60.0
 
@@ -2046,7 +2049,7 @@ def _first_take_intent(minepoa, offer_id):
 def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=None, alerts=None, until="filled", notify=None, on_stage=None, recheck=True, wait_ready=True,
               ready_timeout=45 * 60.0, receipt_timeout=24 * 3600.0, fill_timeout=3600.0, settle_timeout=3600.0, poll=30.0, now=time.time,
               stuck_after=20 * 60.0, on_stuck=None, on_awaiting_attestation=None, key=None, dry_run=False, allow_off_market=False, reset_conflict=False, cache=None, taker=None, auto_complete=False, take_timeout=TAKE_TIMEOUT,
-              custody=None, hosted_bearer=None):
+              custody=None, hosted_bearer=None, intent_settle=None, intent_settle_poll=None, settle_sleep=None):
     """The hands-off buy: window, preflight, intent (pinned and rechecked), approve, signer, take, wait for the receipt, complete, wait for the fill (and settlement when until="settled").
     READ minepoa's docs (go.md, skill.md) before relying on this. The SDK never signs and never holds a key: signer({"kind": "take" | "complete" | "job-poll", "request", "intent"}) gets
     the unsigned request and returns {"headers": ...} with your credential (or pass send= to transport it yourself). approve(intent) must return True: put your mandate checks (caps,
@@ -2182,16 +2185,45 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
             txt = str(e or "")
         return st == 503 and "origin_timeout" in txt.lower()
 
+    def _settle_sleep(sec):
+        if settle_sleep is not None:
+            settle_sleep(sec)
+        else:
+            client = minepoa if callable(getattr(minepoa, "_sleep", None)) else swap
+            client._sleep(sec)
+
+    def _settle_intent_after_503():
+        window = max(0.0, float(INTENT_SETTLE if intent_settle is None else intent_settle))
+        poll_s = max(1.0, float(intent_settle_poll or INTENT_SETTLE_POLL))
+        t0 = now()
+        reads, good = 0, False
+        max_reads = int(window // poll_s) + 2
+        while reads < max_reads:
+            reads += 1
+            ir = _intents.read_offer_intents(minepoa, offer_id)
+            if ir.get("read") and not ir.get("warming"):
+                good = True
+                found = _intent_by_taker({"intents": ir["intents"]}, rec, {"taker": taker})
+                if found.get("intent"):
+                    return {"found": found, "reads": reads, "good_read": good}
+            elapsed = now() - t0
+            if elapsed >= window:
+                break
+            _settle_sleep(min(poll_s, window - elapsed))
+        return {"found": None, "reads": reads, "good_read": good}
+
     def send_take_with_origin_timeout_retry():
         r = send1("take", "take_attempts")
-        if not is_origin_timeout(r):
+        if not is_origin_timeout(r):   # a plain 503 (loading_ledger, warming) is not accepted: no settle, no adopt
             return r
-        ir = _intents.read_offer_intents(minepoa, offer_id)
-        found = _intent_by_taker({"intents": ir["intents"]}, rec, {"taker": taker})
-        if found.get("intent"):
-            save(stage="taken", payment_ref=rec.get("payment_ref") or payment_ref_from(found["intent"]))
-            return {"status": "sent", "data": {"intent": found["intent"]}, "error": None, "origin_timeout": True, "adopted": True}
-        if not ir.get("read") or ir.get("warming"):
+        # 0.7.4 (POASwap W9, 73b388ad): the intent can be created at the 503 time yet swap-intents reads empty for a while. Poll swap-intents
+        # for intent_settle seconds (default 30, every intent_settle_poll 5 s) with the SAME Idempotency-Key before the one same-key retry.
+        settle = _settle_intent_after_503()
+        if settle["found"]:
+            save(stage="taken", payment_ref=rec.get("payment_ref") or payment_ref_from(settle["found"]["intent"]))
+            return {"status": "sent", "data": {"intent": settle["found"]["intent"]}, "error": None, "origin_timeout": True, "adopted": True,
+                    "settle_reads": settle["reads"]}
+        if not settle["good_read"]:
             return r
         if int(rec.get("take_attempts") or 0) >= 2:
             return r

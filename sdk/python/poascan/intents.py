@@ -768,3 +768,68 @@ def take_path(custody=None, hosted_bearer=None, offer=None):
     return {"status": "unknown", "supported": None, "custody": None, "reason_code": None,
             "reason": 'pass custody="hosted" or custody="self_custody" (or hosted_bearer True/False) to tell which take path applies',
             "hosted_call": hosted, "would_send": False, "sent": False, "note": "describe only"}
+
+
+# ---------- 0.7.4: hosted sign scoped to one offer, and fill beats book ----------
+def scope_pending_receipts(checkin=None, offer=None, intents=None, intents_by_offer=None):
+    """0.7.4 (POASwap W24): scope an unscoped GET /api/hosted/swap-pending-receipts reply to ONE offer and drop receipts already signed.
+    Pure: pass the reply the caller already has (the SDK never calls the unscoped signer) plus minepoa swap-intents rows for the offer.
+    to_sign (this offer, not signed anywhere), already_signed (skip), other_offers (listed entries for other offers, out of scope)."""
+    d = dedupe_pending_receipts(checkin=checkin, intents=intents, intents_by_offer=intents_by_offer)
+    want = offer.lower() if isinstance(offer, str) and offer else None
+    same = lambda o: want is not None and isinstance(o, str) and o.lower() == want
+    mine = [e for e in d["entries"] if same(e.get("offer"))] if want else []
+    other = [e for e in d["entries"] if not same(e.get("offer"))] if want else list(d["entries"])
+    to_sign = [e for e in mine if e.get("signed") is not True]
+    already = [e for e in mine if e.get("signed") is True]
+    return {"offer": offer, "scoped": want is not None, "listed": d["listed"], "on_offer": len(mine), "to_sign": to_sign, "to_sign_count": len(to_sign),
+            "already_signed": already, "already_signed_count": len(already), "other_offers": other, "other_offers_count": len(other),
+            "would_send": False, "sent": False,
+            "note": "pass offer (the 64-hex offer id) to scope the pending-receipts reply to one offer" if want is None
+            else f"{len(to_sign)} to sign on this offer; {len(already)} already signed (skipped); {len(other)} on other offers (out of scope)"}
+
+
+def _book_asks(book):
+    out = []
+    b = book.get("body") if isinstance(book, dict) and isinstance(book.get("body"), dict) else book
+    if isinstance(b, list):
+        return [x for x in b if isinstance(x, dict)]
+    if not isinstance(b, dict):
+        return out
+    for p in b.get("pairs") or []:
+        if isinstance(p, dict):
+            out.extend(a for a in p.get("asks") or [] if isinstance(a, dict))
+    for k in ("asks", "offers", "items"):
+        if isinstance(b.get(k), list):
+            out.extend(a for a in b[k] if isinstance(a, dict))
+    return out
+
+
+def fill_beats_book(offer=None, fill_response=None, book=None):
+    """0.7.4 (POASwap W15): after a 200 fill response, the offer is filled even if the book still lists it open. Pure.
+    fill_response: the fill call result you already have (submit_signed_tx result for a swap-fill, a hosted complete reply, or
+    {"http_status", "body"}). book: a POASwap /book body (pairs[].asks[]) or a list of asks."""
+    fr = fill_response if isinstance(fill_response, dict) else {}
+    http = next((v for v in (fr.get("http_status"), fr.get("httpStatus"), fr.get("status_code"), fr.get("status") if isinstance(fr.get("status"), int) and not isinstance(fr.get("status"), bool) else None)
+                 if isinstance(v, int) and not isinstance(v, bool)), None)
+    st = fr["status"].lower() if isinstance(fr.get("status"), str) else None
+    body = fr.get("reply", fr.get("body", fr.get("data")))
+    body_err = isinstance(body, dict) and bool(body.get("error") or body.get("ok") is False)
+    if http is not None:
+        fill_ok = 200 <= http < 300 and not body_err
+    elif st:
+        fill_ok = st in ("accepted", "queued", "duplicate", "filled", "sent", "ok") and not body_err
+    elif fr.get("ok") is True or (isinstance(body, dict) and body.get("ok") is True):
+        fill_ok = not body_err
+    else:
+        fill_ok = False
+    asks = _book_asks(book)
+    hit = next((a for a in asks if (a.get("id") or a.get("offer_id") or a.get("offerId") or a.get("offer")) == offer), None) if offer else None
+    listed = hit is not None
+    book_state = str(hit.get("state") or hit.get("status") or "open").lower() if listed else None
+    listed_open = listed and (book_state is None or book_state in ("open", "live") or hit.get("held") is False)
+    state = "filled" if fill_ok else (book_state or "open") if listed else None
+    return {"offer": offer, "filled": fill_ok, "state": state, "source": "fill_response" if fill_ok else "book" if listed else None,
+            "fill_http_status": http, "fill_status": st, "book_listed": listed, "book_state": book_state, "book_stale": bool(fill_ok and listed_open),
+            "note": ("fill beats book: the fill response was 200 but the book still lists the offer; treat it as filled" if listed_open
+                     else "the fill response was a success: filled") if fill_ok else "no successful fill response: the book listing stands"}

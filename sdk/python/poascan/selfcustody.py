@@ -10,6 +10,7 @@ import re
 import time
 
 from . import errors as E
+from . import evm as _evm
 from .intents import (read_offer_intents, multi_intent_view, other_taker_intent_check, offer_state_of_row, checkin_outcome)
 
 POA_CHAIN_ID = "poa-mainnet-1"
@@ -669,8 +670,15 @@ def verify_offer_receipt(offer=None, offer_id=None, ref=None, taker=None, receip
     want_to = w.get("to") or o.get("pay_to")
     chain = str(w.get("chain") or "").lower()
     out = {**base, "signer": want_to, "message": message, "chain": chain}
+    if _evm.is_evm_chain(chain):
+        # 0.7.4 ETH leg: EIP-191 personal_sign by the want.to 0x address, verified locally (pure Python secp256k1 recovery).
+        try:
+            ok_e = _evm.verify_eip191(message, sig, str(want_to))
+        except Exception:
+            ok_e = False
+        return {**out, "verified": ok_e, "reason": None if ok_e else "recv_sig does not verify (EIP-191) against the want.to address for this offer, ref and terms"}
     if chain and chain != "solana":
-        return {**out, "verified": None, "reason": f"receipt_verify_unsupported_chain: {chain} receipts are EIP-191; not verified by the SDK"}
+        return {**out, "verified": None, "reason": f"receipt_verify_unsupported_chain: {chain} receipts are not verified by the SDK"}
     try:
         ok = _ed25519_verify(base58_decode(str(want_to)), base58_decode(sig), message.encode("utf-8"))
     except Exception:

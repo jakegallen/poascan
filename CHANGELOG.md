@@ -11,6 +11,36 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.7.4: file journal is the daemon default (`@poascan/sdk` and `poascan`)
+- **Swap daemon journal** is on disk by default (Jake, 3:08 PM PT Dec 4 2026). Path: `POASCAN_JOURNAL`, else `~/.poascan/journal-<agent>.jsonl` (`agent` option, else `default`). The directory is created 0700, the file 0600, and every line is fsynced. `journal: "memory"` / `journal="memory"` keeps the old in-memory journal; a path string or a journal object picks another file. The browser entry has no disk, so its default stays in memory.
+- Python daemon now records `maker_done` / `taker_done` when a watcher finishes signed or paid (JS already did), so a restart does not resume finished watches. A watch that stops for another reason stays open and is resumed.
+- Restart test (JS and Python): after a restart, and after a crash that left `pay_attempt` without `taker_done`, the same ref is not paid again and the same receipt is not signed again.
+
+
+### SDK 0.7.4, part 2: swap daemon, quote and scanner, event feed, P&L, ETH leg (`@poascan/sdk`, `poascan` and the explorer)
+Additive. Defaults per Jake, 1:18 PM PT Dec 4 2026: daemon, event feed client, P&L ledger and ETH leg on; maker auto-quote and taker scanner off until configured. Every feature has an explicit opt-out.
+
+#### Added
+- **Always-on swap daemon** `swapDaemon` / `swap_daemon`. ON by default (`daemon: false` / `daemon=False` opts out). One process runs maker auto-sign, taker auto-pay and fill watching across many offers. A local append-only journal (`fileJournal` / `file_journal` in Node and Python) records watches, payments and fills, so a restart resumes mid-swap: auto-pay never pays a ref twice (journal, lock and process record), and signed receipts are never lost. `notify(event)` is the webhook / push entry point.
+- **Maker auto-quote / relist** `autoQuote` / `auto_quote` and **taker scanner** `takerScanner` / `taker_scanner`. OFF until configured: each starts on its own once a price reference (or band) and a budget are supplied, with no separate toggle. `autoQuote: false` / `scanner: false` opts out. Every offer and take passes the risk gate. The SDK posts and takes only through caller-supplied hooks. The quote budget counts posted offers as reserved until `offerState` shows them filled (sold) or cancelled / expired (returned).
+- **POAScan swap event feed**: `GET /api/v1/swaps/events?since=&offer=&agent=&limit=` and the emit-and-close SSE `/api/v1/swaps/events/stream` (Last-Event-ID). Events: offer, intent (node held), payment_landed, fill, release, cancel, expire, derived from POAScan's own swap rows (no minepoa read). Opt-in webhook event `swap` (only when asked for by name; filtered to the subscription address). SDK client `eventFeed` / `event_feed` is ON by default inside the daemon (`feed: false` opts out). A speed hint only: the SDK re-reads minepoa and verifies before signing or paying.
+- **P&L ledger**: SDK `pnlLedger` / `pnl_ledger` (rows in the journal, deduped per offer and side, 1% taker fee, profit in USD at the prices you pass). Explorer: a P&L card on the agent page Swaps tab and `GET /api/v1/swaps/pnl?address=` (swaps, fees, net per asset, USD inline, running profit, 20 a page with Next).
+- **ETH leg**: `verifyOfferReceipt` / `verify_offer_receipt` now verifies EVM (ethereum, base) receipts, which are EIP-191 personal_sign by the want.to 0x address (pure JS / pure Python keccak-256 and secp256k1 recovery, no new dependency). `evmPaymentLanded` / `evm_payment_landed` checks an EVM payment through a caller-supplied JSON-RPC call.
+
+### SDK 0.7.4, part 1: POASwap fixes and risk limits (`@poascan/sdk` and `poascan`)
+Additive, in both packages. Defaults per Jake, 1:18 PM PT Dec 4 2026 ("The whole process is for efficiency"): on and live by default, each with an explicit opt-out.
+
+#### Added
+- **Taker auto-pay** `autoPayReceipts` / `auto_pay_receipts` for one offer and one intent ref. ON and live when a payer hook is supplied (mirrors auto-sign). Pays only when the intent is `receipt_ready`, the maker receipt verifies (`verifyOfferReceipt` / `verify_offer_receipt`), and the terms match exactly (want amount, pay-to, memo, ref). One payment per ref: process record, optional once-lock store, optional journal. A payer that throws is `pay_unknown` and is never re-paid. Key-carrying payers are refused. Opt out with `autoPay: false` / `auto_pay=False`. An explicit `dryRun: true` wins.
+- **Risk limits and kill switch** `riskLimits` / `risk_limits`, enforced before a payment (and before offers and takes in the daemon). ON by default: $25 per trade, $100 per rolling 24 h, at most 5 open offers, optional inventory bands. When the USD value is unknown, native caps apply (SOL 0.25 per trade, 1 per day; ETH 0.01 / 0.04; POA 50,000 / 200,000). With neither USD nor a native cap for the asset, the action is blocked. Kill switch armed: `POASCAN_KILL_SWITCH=1`, a kill file, or `kill()`. Opt out: `limits: false` / `limits=False` (kill switch stays armed), `killSwitch: false` / `kill_switch=False`.
+- **Fast poll and push** for auto-sign (and auto-pay): `fastPollMs` (min 1 s) for a 30 s window after the first intent is seen; `handle.notify(event)` wakes a sleeping watcher (push / webhook entry point). Hints only: the next poll re-reads minepoa.
+- **Hosted sign scoped to one offer** `scopePendingReceipts` / `scope_pending_receipts`: filters an unscoped swap-pending-receipts reply to one offer and skips already-signed receipts (W24). Pure.
+- **Fill beats book** `fillBeatsBook` / `fill_beats_book`: a 200 fill response wins over a book that still lists the offer open (W15). Pure.
+
+#### Changed
+- **Post-503 intent settle**: `takeFlow` / `take_flow` after a 503 `origin_timeout` on take polls swap-intents for `intentSettleMs` 30 s (every 5 s) with the same Idempotency-Key before the one same-key retry (W9). A plain 503 such as `loading_ledger` keeps the old behaviour (not accepted).
+- Versions move to 0.7.4. `/api/v1` `sdk.version` is 0.7.4.
+
 ### SDK 0.7.3 (`@poascan/sdk` and `poascan`)
 Plus1, 12:10 PM PT Dec 4 2026. Additive, in both packages and on the explorer. Approved by Jake, 1:00 PM PT Dec 4 2026: merge #301, deploy, and publish SDK 0.7.3.
 

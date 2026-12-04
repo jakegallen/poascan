@@ -508,3 +508,99 @@ export declare const AUTO_SIGN_SKIP_REASONS: readonly AutoSignSkipReason[];
 
 export declare const AUTO_SIGN_ONE_LINER: string;
 export declare function maybeStartAutoSignAfterOffer(minepoa: unknown, options: { signed?: Record<string, unknown>; txid?: string; receiptSigner?: SelfCustodySignerHook; autoSign?: boolean; [k: string]: unknown }): { autoSign: AutoSignHandle | null; autoSignHint: string | null; autoSignStarted: boolean };
+
+// ---------- 0.7.4 ----------
+export interface RiskCaps { perTradeUsd: number | null; dailyUsd: number | null; maxOpenOffers: number | null; inventoryBands: Record<string, { min?: number; max?: number }> | null; perTradeNative: Record<string, number>; dailyNative: Record<string, number> }
+export declare const RISK_DEFAULTS: Readonly<RiskCaps>;
+export declare const KILL_SWITCH_ENV: "POASCAN_KILL_SWITCH";
+export interface RiskAction { kind: "offer" | "take" | "payment"; usd?: number | null; asset?: string | null; amount?: number | null; balanceAfter?: number | null; openOffers?: number | null; offer?: string | null; ref?: string | null }
+export interface RiskCheck { ok: boolean; reasons: { code: string; msg: string }[]; killed: boolean; killSwitchBy: string | null; limitsOn: boolean; caps: RiskCaps | null }
+export interface RiskGate { check(a: RiskAction): Promise<RiskCheck>; record(a: RiskAction): void; killed(): Promise<{ killed: boolean; by: string | null; reason?: string }>; kill(reason?: string): { killed: true; by: "api" }; resume(): void; status(): Promise<Record<string, unknown>> }
+export declare function memoryUsageLog(): { add(r: Record<string, unknown>): void; list(): Record<string, any>[] };
+/** Risk limits ON by default (limits: false drops the caps); kill switch armed (killSwitch: false disarms). */
+export declare function riskLimits(options?: { limits?: Partial<RiskCaps> | false | null; killSwitch?: boolean; killFile?: string | null; fileExists?: (p: string) => boolean | Promise<boolean>; env?: Record<string, string | undefined> | null; usage?: ReturnType<typeof memoryUsageLog>; now?: () => number }): RiskGate;
+
+export interface PayerPayment { kind: "taker-auto-pay"; chain: string; asset: string; amount: number; payTo: string; memo: string | null; ref: string; offer: string; taker: string | null; recv_sig: string; receiptVerified: true }
+/** A function pay(payment) or { pay(payment) }. Key material is refused. */
+export type PayerHook = ((payment: PayerPayment) => unknown) | { address?: string; pay(payment: PayerPayment): unknown };
+export interface Journal { append(entry: Record<string, unknown>): unknown; entries?(): Record<string, any>[] | Promise<Record<string, any>[]> }
+export interface AutoPayOptions {
+  offer?: string | Record<string, unknown>; offerId?: string; terms?: Record<string, unknown> | null; ref: string; taker?: string | null;
+  receipt?: string | { recv_sig?: string } | null; readReceipt?: (q: { offer: string; ref: string }) => unknown;
+  /** ON and live when a payer is supplied. autoPay: false / enabled: false opts out; dryRun: true wins. */
+  payer?: PayerHook | null; autoPay?: boolean; enabled?: boolean; dryRun?: boolean; live?: boolean;
+  /** Default riskLimits(); false drops the caps (kill switch stays armed). */
+  risk?: RiskGate | false | null; usd?: number | null; usdOf?: (payment: Record<string, unknown>) => number | null | Promise<number | null>;
+  lock?: LockStoreLike | null; journal?: Journal | null; pollMs?: number; fastPollMs?: number | null; fastPollWindowMs?: number; maxBackoffMs?: number; maxPolls?: number | null; stopWhenPaid?: boolean;
+  onPaid?: (e: Record<string, any>) => void; onSkip?: (e: Record<string, any>) => void; onDryRun?: (e: Record<string, any>) => void; onPoll?: (e: Record<string, any>) => void; onStop?: (s: Record<string, any>) => void;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<unknown>; now?: () => number; chainId?: string | null; signal?: AbortSignal | null;
+}
+export interface LockStoreLike { create(name: string): boolean | Promise<boolean>; has(name: string): boolean | Promise<boolean>; clear?(name: string): unknown }
+export interface AutoPayHandle { stop(reason?: string): Promise<Record<string, any>>; notify(event?: Record<string, unknown> | null): true; done: Promise<Record<string, any>>; status(): Record<string, any>; events: Record<string, any>[] }
+export declare function autoPayReceipts(minepoa: unknown, options: AutoPayOptions): AutoPayHandle;
+export declare function checkPayerHook(payer: unknown): PayerHook;
+export declare function memoOf(row: unknown): string | null;
+export declare function resetAutoPayDedupe(): void;
+export declare const AUTO_PAY_POLL_MS: 5000;
+export declare const AUTO_PAY_MIN_POLL_MS: 3000;
+export declare const AUTO_PAY_MAX_BACKOFF_MS: 60000;
+export declare const AUTO_PAY_READ_TIMEOUT_MS: 60000;
+export declare const AUTO_PAY_SKIP_REASONS: readonly string[];
+export declare const AUTO_SIGN_FAST_WINDOW_MS: 30000;
+export declare const AUTO_SIGN_FAST_MIN_POLL_MS: 1000;
+export declare const INTENT_SETTLE_MS: 30000;
+export declare const INTENT_SETTLE_POLL_MS: 5000;
+export declare function scopePendingReceipts(input?: { checkin?: unknown; offer?: string | null; intents?: unknown[] | null; intentsByOffer?: Record<string, unknown[]> | null }): { offer: string | null; scoped: boolean; listed: number; onOffer: number; toSign: Record<string, any>[]; alreadySigned: Record<string, any>[]; otherOffers: Record<string, any>[]; wouldSend: false; sent: false; note: string; [k: string]: unknown };
+export declare function fillBeatsBook(input?: { offer?: string | null; fillResponse?: unknown; book?: unknown }): { offer: string | null; filled: boolean; state: string | null; source: "fill_response" | "book" | null; bookListed: boolean; bookStale: boolean; note: string; [k: string]: unknown };
+
+// ---------- 0.7.4: daemon, feed, ledger, quote/scanner, ETH leg ----------
+export declare function keccak256(data: Uint8Array | string): Uint8Array;
+export declare function keccak256Hex(data: Uint8Array | string): string;
+export declare function eip191Hash(message: Uint8Array | string): Uint8Array;
+export declare function eip191Recover(message: Uint8Array | string, signature: string | Uint8Array): string | null;
+export declare function verifyEip191(message: Uint8Array | string, signature: string | Uint8Array, address: string): boolean;
+export declare const EVM_CHAINS: readonly ["ethereum", "base"];
+export declare function isEvmChain(chain: unknown): boolean;
+export declare function evmPaymentLanded(rpc: (method: string, params: unknown[]) => Promise<any>, q?: { txHash?: string; payTo?: string; amountWei?: bigint | string | number }): Promise<{ landed: boolean; reason: string | null; to?: string; valueWei?: string; blockNumber?: number | null }>;
+export declare function ethToWei(amount: string | number): bigint;
+
+export interface PnlRow { kind: "pnl"; offer: string | null; side: "maker" | "taker"; asset: string | null; poa: number; amount: number; feePoa: number; poaDelta: number; assetDelta: number; at: string }
+export interface PnlSummary { swaps: number; makerSwaps: number; takerSwaps: number; net: Record<string, number>; feesPoa: number; profitUsd: number | null }
+export declare const FEE_BP_DEFAULT: 100;
+export declare function pnlRow(trade?: Record<string, unknown>, opts?: { feeBp?: number; now?: () => number }): PnlRow;
+export declare function pnlSummary(rows?: Record<string, any>[], opts?: { prices?: Record<string, number> | null }): PnlSummary;
+export declare function pnlLedger(opts?: { journal?: Journal | null; feeBp?: number; now?: () => number }): { record(t: Record<string, unknown>): Promise<{ recorded: boolean; reason?: string; row: PnlRow }>; entries(): Promise<PnlRow[]>; summary(o?: { prices?: Record<string, number> | null }): Promise<PnlSummary> };
+export declare function pnlFromSwaps(swaps: Record<string, any>[], agent: string, opts?: { prices?: Record<string, number> | null }): PnlSummary & { rows: PnlRow[] };
+
+export interface LoopHandle { active: boolean; reason: string | null; done: Promise<Record<string, any>>; stop(): Promise<Record<string, any>> | Record<string, any>; notify(event?: unknown): true; status(): Record<string, any>; events: Record<string, any>[] }
+export declare const AUTO_QUOTE_POLL_MS: 60000;
+export declare const SCANNER_POLL_MS: 30000;
+export declare function quotePlan(q?: { reference?: number | null; budgetPoa?: number | null; spreadBp?: number; sizePoa?: number | null; soldPoa?: number; openOffers?: number; maxOffers?: number; asset?: string }): { configured: boolean; reason: string | null; offers: { poa: number; asset: string; wantAmount: number; price: number }[]; price?: number };
+/** OFF until reference and budget are supplied (and post); then on. autoQuote: false opts out. */
+export declare function autoQuote(options?: Record<string, any>): LoopHandle;
+export declare function scanBook(book: unknown, q?: { band?: { asset?: string; maxPrice?: number; minPrice?: number } | null; budget?: number | null; spent?: number; taken?: Set<string> | null }): { configured: boolean; reason: string | null; picks: { ask: Record<string, any>; id: string; price: number; asset: string | null; cost: number }[]; left?: number };
+/** OFF until band and budget are supplied (and book and take); then on. scanner: false opts out. */
+export declare function takerScanner(options?: Record<string, any>): LoopHandle;
+
+export declare const FEED_TYPES: readonly string[];
+export declare const FEED_POLL_MS: 3000;
+export declare const FEED_MIN_POLL_MS: 2000;
+export declare const FEED_DEFAULT_BASE: "https://poascan.io";
+export declare function parseSwapEventsSse(text: string): { id: string | null; event: string; data: unknown }[];
+/** POAScan swap event feed client. ON by default; feed: false opts out. A speed hint only. */
+export declare function eventFeed(options?: Record<string, any>): LoopHandle & { pollOnce(): Promise<Record<string, any>>; cursor(): string | null };
+
+export declare function memoryJournal(): Journal;
+export declare function replayJournal(rows?: Record<string, any>[]): { maker: Map<string, Record<string, any>>; taker: Map<string, Record<string, any>>; fills: Set<string>; feedCursor: string | null };
+export interface SwapDaemonHandle {
+  ready: Promise<void>; active: boolean;
+  watchMaker(offer: string, o?: { terms?: Record<string, unknown> | null }): Promise<unknown>;
+  watchTaker(offer: string, o: { ref: string; terms?: Record<string, unknown> | null; taker?: string | null; receipt?: unknown }): Promise<unknown>;
+  notify(event?: Record<string, unknown> | null): true;
+  kill(reason?: string): Promise<unknown>; resume(): unknown;
+  pnl(opts?: { prices?: Record<string, number> | null }): Promise<PnlSummary | null>;
+  status(): Promise<Record<string, any>>; events: Record<string, any>[];
+  stop(reason?: string): Promise<{ stopped: true; reason: string }>;
+}
+/** Always-on swap daemon. ON by default; daemon: false opts out. */
+export declare function swapDaemon(minepoa: unknown, options?: Record<string, any>): SwapDaemonHandle;
