@@ -413,7 +413,43 @@ def _approved(approve, payload):
     return a is True or (isinstance(a, dict) and a.get("ok") is True), (a.get("reason") if isinstance(a, dict) else None)
 
 
-def submit_signed_tx(minepoa, signed, approve=None, dry_run=True, send=None):
+#: 0.7.0 (W14): default per-request timeout for a self-custody submit (swap-fill and others): 180 s.
+FILL_SUBMIT_TIMEOUT_S = 180.0
+
+
+def reread_submit_outcome(minepoa, txid=None, offer=None):
+    """0.7.0 (W2): after a submit whose outcome is unknown (client timeout, 5xx), re-read the tx receipt (GET /api/receipt/<txid>) and, for a
+    swap-fill, the offer (GET /api/swaps/<offer>) for the fill id. Read only: never resubmits."""
+    out = {"txid": txid, "receipt_read": False, "receipt": None, "offer": offer, "offer_read": False, "fill_txid": None, "fill_on_offer": None, "resend": False}
+    if txid:
+        r = _read_json(minepoa, f"/api/receipt/{txid}")
+        out["receipt_read"] = r["ok"]
+        out["receipt"] = r["body"] if r["ok"] else None
+    if offer and _HEX64.match(str(offer)):
+        r = _read_json(minepoa, f"/api/swaps/{offer}")
+        out["offer_read"] = r["ok"]
+        if r["ok"]:
+            row = _pick_offer(r["body"], offer)
+            ids = []
+
+            def push(v):
+                if isinstance(v, str) and v and v not in ids:
+                    ids.append(v)
+            row = row if isinstance(row, dict) else {}
+            for f in row.get("fills") if isinstance(row.get("fills"), list) else []:
+                if isinstance(f, str):
+                    push(f)
+                elif isinstance(f, dict):
+                    push(f.get("fill_txid") or f.get("txid") or f.get("id"))
+            for v in row.get("fill_txids") if isinstance(row.get("fill_txids"), list) else []:
+                push(v)
+            push(row.get("fill_txid"))
+            out["fill_txid"] = txid if (txid and txid in ids) else (ids[0] if ids else None)
+            out["fill_on_offer"] = (txid in ids) if txid else bool(ids)
+    return out
+
+
+def submit_signed_tx(minepoa, signed, approve=None, dry_run=True, send=None, timeout=FILL_SUBMIT_TIMEOUT_S):
     """Submit a signed PoA tx: POST /api/submit {kind: "tx", body}. At most once, never retried, only when dry_run=False and approve() allows it.
     On a timeout the outcome is "unknown, poll": read GET /api/receipt/<txid>; never resubmit blind."""
     if not isinstance(signed, dict) or not signed.get("sig"):
@@ -429,7 +465,7 @@ def submit_signed_tx(minepoa, signed, approve=None, dry_run=True, send=None):
     if not ok:
         return {"status": "declined", "txid": txid, "request": request, "poll": poll, "sent": False, "reason": E.clean_text(why or "not approved", 200)}
     try:
-        data = send(request) if send else minepoa.request("POST", "/api/submit", None, request["body"], max_retries=0)
+        data = send(request) if send else minepoa.request("POST", "/api/submit", None, request["body"], max_retries=0, timeout=timeout)
         queued = isinstance(data, dict) and data.get("queued") is True
         status = "duplicate" if isinstance(data, dict) and data.get("duplicate") is True else "queued" if queued else "accepted"
         return {"status": status, "txid": txid, "request": request, "poll": poll, "sent": True, "reply": data, "resend": False}
@@ -437,9 +473,12 @@ def submit_signed_tx(minepoa, signed, approve=None, dry_run=True, send=None):
         st = getattr(e, "status", None)
         body = getattr(e, "body", None)
         rejected = isinstance(st, int) and 400 <= st < 500 and st not in (408, 429)
-        return {"status": "rejected" if rejected else "unknown, poll", "txid": txid, "request": request, "poll": poll, "sent": True,
+        status = "rejected" if rejected else "unknown, poll"
+        reread = reread_submit_outcome(minepoa, txid, signed.get("offer") if signed.get("type") == "swap-fill" else None) if status == "unknown, poll" else None
+        return {"status": status, "txid": txid, "request": request, "poll": poll, "sent": True,
                 "http_status": st, "next_nonce": body.get("next_nonce") if isinstance(body, dict) else None,
                 "reason": E.clean_text(str((body.get("error") if isinstance(body, dict) else None) or e), 200), "resend": False,
+                **({"reread": reread} if reread else {}),
                 "next": f"read GET {poll} before any retry"}
 
 

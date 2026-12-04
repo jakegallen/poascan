@@ -568,6 +568,7 @@ export function takePath({ custody = null, hostedBearer = null, offer = null } =
   };
   if (self) {
     return { status: "unsupported", supported: false, custody: "self_custody", reasonCode: SELF_CUSTODY_TAKE_UNSUPPORTED,
+      message: "hosted only for now",
       reason: "no take path for a self-custody wallet: minepoa's take routes (POST /api/hosted/swap-take, and the coordinated POST /api/hosted/swap-intent) are hosted routes that need a hosted bearer, and no self-custody swap command is documented. Use a hosted Agent for takes until minepoa documents a self-custody take.",
       hostedCall: hosted, wouldSend: false, sent: false,
       experimental: true,

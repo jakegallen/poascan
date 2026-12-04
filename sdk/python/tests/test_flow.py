@@ -1884,7 +1884,7 @@ class Sdk069(unittest.TestCase):
 
     def test_7_timeout_idempotent_reread(self):
         self.assertEqual(F.RECEIPT_READ_TIMEOUT, 120.0)
-        self.assertEqual(F.TAKE_TIMEOUT, 120.0)
+        self.assertEqual(F.TAKE_TIMEOUT, 180.0)
         self.assertGreaterEqual(F.SIGN_CALL_TIMEOUT, 90.0)
         seen = []
 

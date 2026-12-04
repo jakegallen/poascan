@@ -230,3 +230,36 @@ test("#120 buildSelfCustodyFill: requires recv_sig; verifies it when offer terms
   const wrong = await SC.buildSelfCustodyFill(null, { ...base, ref: r.ref + "x", recvSig: r.recvSig, offerRow: r.offer, taker: r.taker });
   assert.equal(wrong.ok, false); assert.equal(wrong.reason, "receipt_not_verified");
 });
+
+test("0.7.0 W25: coalesceTakeReplies and noteTakeRef count a same-ref double take as one", async () => {
+  const F = await import("../src/flow.js");
+  const c = F.coalesceTakeReplies("offerA", [{ ref: "sameRef" }, { data: { ref: "sameRef" } }]);
+  assert.equal(c.duplicateRef, true); assert.equal(c.oneTakeCount, 1); assert.equal(c.reasonCode, "duplicate_ref");
+  const d = F.coalesceTakeReplies("offerB", [{ ref: "r1" }, { ref: "r2" }]);
+  assert.equal(d.duplicateRef, false); assert.equal(d.oneTakeCount, 2);
+  assert.equal(F.noteTakeRef("offerC", "x").duplicateRef, false);
+  const n2 = F.noteTakeRef("offerC", "x");
+  assert.equal(n2.duplicateRef, true); assert.equal(n2.oneTakeCount, 1);
+});
+
+test("0.7.0 W14: default take timeout is at least 180 s", async () => {
+  const F = await import("../src/flow.js");
+  assert.ok(F.TAKE_TIMEOUT_MS >= 180000);
+  assert.ok(SC.FILL_SUBMIT_TIMEOUT_MS >= 180000);
+});
+
+test("0.7.0 W2: submitSignedTx timeout re-reads the tx receipt and the offer for the fill id; never resends", async () => {
+  const f = V.fillWithReceipt.body;
+  const t = new Error("The operation was aborted due to timeout"); t.name = "TimeoutError";
+  const txid = await SC.poaTxid(f);
+  const mp = mockMinepoa({ "POST /api/submit": t, [`/api/receipt/${txid}`]: { status: "included" },
+    [`/api/swaps/${f.offer}`]: { offer_id: f.offer, state: "held", fills: [{ fill_txid: txid }] } });
+  const seenOpts = [];
+  const orig = mp.request;
+  mp.request = async (m, p, o) => { seenOpts.push(o?.timeoutMs); return orig(m, p, o); };
+  const r = await SC.submitSignedTx(mp, f, { dryRun: false, approve: () => true });
+  assert.equal(r.status, "unknown, poll"); assert.equal(r.resend, false);
+  assert.equal(seenOpts[0], 180000);
+  assert.equal(r.reread.fillOnOffer, true); assert.equal(r.reread.fillTxid, txid);
+  assert.equal(mp.seen.filter((x) => x[0] === "POST").length, 1);
+});

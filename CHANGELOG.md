@@ -30,6 +30,11 @@ Additive, in both packages. Self-custody option for the coordinated swap flow, n
 - `selfCustodyBroadcastGate` / `self_custody_broadcast_gate` now requires the taker to HOLD a receipt that verifies against the `want.to` key and the exact offer, ref and terms; otherwise `go: false` with `receipt_not_verified`. A registered intent is no longer required for a self-custody taker (it cannot register one on `/api/hosted/swap-intent`). The 0.6.8 `other_taker_intent` guard stays.
 - `buildSelfCustodyFill` / `build_self_custody_fill`: unsigned self-custody `swap-fill` for `POST /api/submit` that requires `proof.recv_sig` (`recv_sig_required` otherwise; on mainnet a fill without it never releases) and, when the offer terms are passed, checks that it verifies.
 - `takePath` / `take_path`: the self-custody result keeps `self_custody_take_unsupported` and adds `experimental: true` with the experimental self-custody take path from team #120.
+- W25: per-offer client lock in `takeFlow` / `take_flow`. A take reply whose ref an earlier take on the same offer already returned is flagged `duplicateRef` / `duplicate_ref` and counted once (`oneTakeCount`). `coalesceTakeReplies` / `coalesce_take_replies` folds several replies.
+- W8: after HTTP 503 `origin_timeout` on a take, read swap-intents. Adopt an existing intent for this taker, or, if the read succeeded and shows none, retry once with the SAME Idempotency-Key. No retry when the read failed or was warming. Never a new key.
+- W2: an unknown submit or complete outcome (client timeout, 5xx) re-reads the tx receipt and the offer for the fill id. Never resubmit blind.
+- W14: default take timeout and self-custody submit timeout are 180 s.
+- `takePath` / `take_path` for self-custody adds `message: "hosted only for now"` (until minepoa card #2039 ships).
 - README section "Self-custody option (0.7.0)" in both packages.
 
 ### SDK 0.6.9 (`@poascan/sdk` and `poascan`)

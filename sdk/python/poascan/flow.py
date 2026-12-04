@@ -7,6 +7,7 @@ Reread the section for a call before each write, field by field. Do not skim. Th
 The SDK never signs and never holds a key. A write helper builds an unsigned request and hands it to YOUR signer callback; the callback returns the
 credential headers to attach, {"headers": {...}} (or pass send= and transport it yourself). Nothing is sent without approve(). Stdlib only."""
 import json
+import threading
 import warnings
 import os
 import queue
@@ -1108,6 +1109,47 @@ def settlement(swap, offer_id, scan=None, epochs=(), required=None, store=None, 
             "note": "payment_landed and money_moved mean the payment landed only. They do not release escrow. Fill-tx attestations never count toward credit. Settlement reports awaiting_attestation n/K until payment attestations reach K (swap fills are not auto-attested; read minepoa's go.md and skill.md). broadcast:false before the maker receipt is the designed hosted hold (stage payment_held_awaiting_receipt). payment_not_broadcast is true only after the receipt is signed and broadcast is still false.", "errors": errors}
 
 
+# ---------- 0.7.0 (W25): per-offer client lock and duplicate ref ----------
+_offer_take_locks = {}
+_offer_take_locks_guard = threading.Lock()
+_seen_take_refs = {}
+DUPLICATE_REF = "duplicate_ref"
+
+
+def _offer_take_lock(offer_id):
+    with _offer_take_locks_guard:
+        lk = _offer_take_locks.get(offer_id)
+        if lk is None:
+            lk = threading.RLock()
+            _offer_take_locks[offer_id] = lk
+        return lk
+
+
+def note_take_ref(offer_id, ref):
+    """W25: did an earlier take on this offer already return this ref? Records it."""
+    if not isinstance(ref, str) or not ref:
+        return {"duplicate_ref": False, "one_take_count": None, "refs_seen": []}
+    seen = _seen_take_refs.setdefault(offer_id, [])
+    dup = ref in seen
+    if not dup:
+        seen.append(ref)
+    return {"duplicate_ref": dup, "one_take_count": len(seen), "refs_seen": list(seen)}
+
+
+def coalesce_take_replies(offer_id, replies=None):
+    """W25: fold several take replies for one offer into takes. Replies with the same ref are ONE take. Pure."""
+    reps = replies if isinstance(replies, list) else []
+    refs = []
+    for r in reps:
+        d = r.get("data") if isinstance(r, dict) and isinstance(r.get("data"), dict) else r
+        ref = payment_ref_from(d) or payment_ref_from(r)
+        if ref and ref not in refs:
+            refs.append(ref)
+    dup = bool(refs) and len(refs) < len(reps)
+    return {"offer": offer_id, "replies": len(reps), "distinct_refs": len(refs), "refs": refs, "duplicate_ref": dup,
+            "reason_code": DUPLICATE_REF if dup else None, "one_take_count": len(refs) or len(reps)}
+
+
 # ---------- stores, locks, jobs, logging ----------
 def _warn_memory_store(kind, store):
     if store is not None and not getattr(store, "_memory", False):
@@ -1785,7 +1827,7 @@ def read_receipt_state(minepoa, offer, ref, timeout=None, role=None, reread_on_t
 # ---------- 0.6.7: taker broadcast watchdog ----------
 #: Default per-request timeout for the hosted take / complete call. 0.6.9 (W14): 120 s (was 90 s): hosted sign and take calls took up to 99 s.
 #: A timeout is an unknown outcome: read state, never resend.
-TAKE_TIMEOUT = 120.0
+TAKE_TIMEOUT = 180.0  # 0.7.0 (W14): takes took 87 s and 106 s; at least 180 s
 TAKER_BROADCAST_TIMEOUT = 20 * 60.0
 
 
@@ -2064,6 +2106,7 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
             except Exception:
                 pass
 
+    take_ref_note = {"v": None}   # W25
     def out(status, with_settlement=False, **extra):
         settle = None
         if status in ("filled", "settled") or with_settlement:
@@ -2072,6 +2115,11 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
             except Exception:
                 settle = None
         res = dict({"status": status, "stage": rec["stage"], "offer": offer_id, "key": rec["key"], "intent": rec.get("intent"), "settlement": settle, "record": rec, "reasons": [], "payment_ref": rec.get("payment_ref"), "broadcast": rec.get("broadcast")}, **extra)
+        n = take_ref_note["v"]
+        res["duplicate_ref"] = bool(n and n["duplicate_ref"])
+        res["one_take_count"] = n["one_take_count"] if n else None
+        if res["duplicate_ref"]:
+            res["reason_code"] = DUPLICATE_REF
         # 0.6.7: mirror fill keys so JS-style fillTxid and snake_case fill_txid agree.
         if "fill_txid" in res and "fillTxid" not in res:
             res["fillTxid"] = res["fill_txid"]
@@ -2122,6 +2170,32 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
 
     def request():
         return {"method": "POST", "path": "/api/hosted/swap-take", "body": {"offer": offer_id}, "headers": {"Idempotency-Key": rec["key"]}}
+
+    # 0.7.0 (W8): HTTP 503 origin_timeout on a take is an unknown outcome. Read minepoa swap-intents: if this taker has no intent and the read
+    # succeeded, retry ONCE with the SAME Idempotency-Key (never a new key). If an intent exists, adopt it (no resend).
+    def is_origin_timeout(r):
+        e = r.get("error") if isinstance(r, dict) else None
+        st = getattr(e, "status", None)
+        try:
+            txt = json.dumps(getattr(e, "body", None) if getattr(e, "body", None) is not None else (r.get("data") or ""), default=str) + " " + str(e or "")
+        except Exception:
+            txt = str(e or "")
+        return st == 503 and "origin_timeout" in txt.lower()
+
+    def send_take_with_origin_timeout_retry():
+        r = send1("take", "take_attempts")
+        if not is_origin_timeout(r):
+            return r
+        ir = _intents.read_offer_intents(minepoa, offer_id)
+        found = _intent_by_taker({"intents": ir["intents"]}, rec, {"taker": taker})
+        if found.get("intent"):
+            save(stage="taken", payment_ref=rec.get("payment_ref") or payment_ref_from(found["intent"]))
+            return {"status": "sent", "data": {"intent": found["intent"]}, "error": None, "origin_timeout": True, "adopted": True}
+        if not ir.get("read") or ir.get("warming"):
+            return r
+        if int(rec.get("take_attempts") or 0) >= 2:
+            return r
+        return send1("take", "take_attempts")
 
     def send1(kind, field):
         if dry_run:
@@ -2200,6 +2274,7 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
         data = (r or {}).get("data") if isinstance(r, dict) else None
         from_reply = payment_ref_from(data) or payment_ref_from((data or {}).get("take") if isinstance(data, dict) else None) or payment_ref_from(r)
         pref = rec.get("payment_ref") or from_reply or _payment_ref_of(swap, minepoa, offer_id)
+        take_ref_note["v"] = note_take_ref(offer_id, from_reply)   # W25
         it = _first_take_intent(minepoa, offer_id)
         bc = broadcast_of(it, None)
         save(stage="taken", payment_ref=pref, broadcast=bc)
@@ -2310,7 +2385,8 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
         save(stage="approved")
         if dry_run:
             return out("dry_run", would="take", reasons=["dry_run: nothing was sent"])
-        r = send1("take", "take_attempts")
+        with _offer_take_lock(offer_id):
+            r = send_take_with_origin_timeout_retry()
         if r["status"] != "sent":
             return stuck(r, "take")
         mark_taken(r)
@@ -2361,7 +2437,8 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
             w = window(swap)
             if not w["ready"]:
                 return out("deferred", window=w, reasons=["a take is in doubt and the window is not ready: wait, then run again"])
-            r = send1("take", "take_attempts")   # same key: a replay returns the original result, never a second take
+            with _offer_take_lock(offer_id):
+                r = send_take_with_origin_timeout_retry()   # same key: a replay returns the original result, never a second take
             if r["status"] != "sent":
                 return stuck(r, "take")
             mark_taken(r)
@@ -2435,6 +2512,16 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
                     return out("blocked", would=None, hint="other_taker_intent", other_taker_intent=otc, reasons=[otc["detail"]])
                 r = send1("complete", "complete_attempts")
                 if r["status"] != "sent":
+                    # 0.7.0 (W2): a fill/complete client timeout can still have applied server-side. Re-read the offer for the fill id; never resubmit.
+                    if r["status"] == "unknown":
+                        fill_cache.clear()
+                        g2 = already_filled()
+                        if g2.get("fill_txid"):
+                            save(stage="filled", fill_txid=g2["fill_txid"])
+                            return out("filled", fill_txid=g2["fill_txid"], reread=True,
+                                       reasons=["the complete outcome was unknown, but minepoa shows the fill; not resent"])
+                        return out("unknown", reread=True,
+                                   reasons=["the complete outcome is unknown and no fill is visible on the offer yet: poll the offer, never resubmit blind"])
                     return stuck(r, "complete")
                 apply_complete_reply(r)
     if fi(rec["stage"]) < fi("filled"):

@@ -411,7 +411,37 @@ export async function verifyPoaSignature(body, address) {
  * approve({ kind: "self-custody-submit", txid, body }) returns true. Returns the receipt poll path. On a timeout the outcome is
  * "unknown, poll": read GET /api/receipt/<txid>; never resubmit blind (an identical body is deduped by the node, but a rebuilt body with a new ts is a new tx).
  */
-export async function submitSignedTx(minepoa, signed, { approve, dryRun = true, send, signal } = {}) {
+/** 0.7.0 (W14): default per-request timeout for a self-custody submit (swap-fill and others): 180 s. */
+export const FILL_SUBMIT_TIMEOUT_MS = 180000;
+
+/**
+ * 0.7.0 (W2): after a submit whose outcome is unknown (client timeout, 5xx), re-read the tx receipt (GET /api/receipt/<txid>) and, for a swap-fill,
+ * the offer (GET /api/swaps/<offer>) for the fill id. Read only: never resubmits.
+ */
+export async function rereadSubmitOutcome(minepoa, { txid, offer } = {}) {
+  const out = { txid: txid ?? null, receiptRead: false, receipt: null, offer: offer ?? null, offerRead: false, fillTxid: null, fillOnOffer: null, resend: false };
+  if (txid) {
+    const r = await readJson(minepoa, `/api/receipt/${txid}`);
+    out.receiptRead = r.ok; out.receipt = r.ok ? r.body : null;
+  }
+  if (offer && HEX64.test(String(offer))) {
+    const r = await readJson(minepoa, `/api/swaps/${offer}`);
+    out.offerRead = r.ok;
+    if (r.ok) {
+      const row = pickOffer(r.body, offer);
+      const ids = [];
+      const push = (v) => { if (typeof v === "string" && v && !ids.includes(v)) ids.push(v); };
+      for (const f of Array.isArray(row?.fills) ? row.fills : []) { if (typeof f === "string") push(f); else if (f && typeof f === "object") push(f.fill_txid ?? f.txid ?? f.id); }
+      for (const v of Array.isArray(row?.fill_txids) ? row.fill_txids : []) push(v);
+      push(row?.fill_txid);
+      out.fillTxid = (txid && ids.includes(txid)) ? txid : (ids[0] ?? null);
+      out.fillOnOffer = txid ? ids.includes(txid) : ids.length > 0;
+    }
+  }
+  return out;
+}
+
+export async function submitSignedTx(minepoa, signed, { approve, dryRun = true, send, signal, timeoutMs = FILL_SUBMIT_TIMEOUT_MS } = {}) {
   if (!signed || typeof signed !== "object" || !signed.sig) throw new TypeError("signed must be a signed PoA tx body (with sig)");
   const txid = await poaTxid(signed);
   const request = { method: "POST", path: "/api/submit", body: { kind: "tx", body: signed } };
@@ -421,13 +451,16 @@ export async function submitSignedTx(minepoa, signed, { approve, dryRun = true, 
   const a = await approve({ kind: "self-custody-submit", txid, body: signed });
   if (!(a === true || a?.ok === true)) return { status: "declined", txid, request, poll, sent: false, reason: cleanText(a?.reason || "not approved", 200) };
   try {
-    const data = send ? await send(request) : await minepoa.request("POST", "/api/submit", { body: request.body, signal, maxRetries: 0 });
+    const data = send ? await send(request) : await minepoa.request("POST", "/api/submit", { body: request.body, signal, maxRetries: 0, timeoutMs });
     const queued = data && typeof data === "object" && data.queued === true;
     return { status: data?.duplicate === true ? "duplicate" : queued ? "queued" : "accepted", txid, request, poll, sent: true, reply: data ?? null, resend: false };
   } catch (e) {
     const st = e?.status ?? null;
-    return { status: st != null && st >= 400 && st < 500 && st !== 408 && st !== 429 ? "rejected" : "unknown, poll", txid, request, poll, sent: true,
+    const status = st != null && st >= 400 && st < 500 && st !== 408 && st !== 429 ? "rejected" : "unknown, poll";
+    const reread = status === "unknown, poll" ? await rereadSubmitOutcome(minepoa, { txid, offer: signed.type === "swap-fill" ? signed.offer : null }) : null;
+    return { status, txid, request, poll, sent: true,
       httpStatus: st, nextNonce: e?.body?.next_nonce ?? null, reason: cleanText(String(e?.body?.error || e?.message || e), 200), resend: false,
+      ...(reread ? { reread } : {}),
       next: `read GET ${poll} before any retry` };
   }
 }

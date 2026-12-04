@@ -756,6 +756,7 @@ def take_path(custody=None, hosted_bearer=None, offer=None):
               "headers": {"Authorization": "Bearer <your hosted credential; the SDK does not attach it>", "Idempotency-Key": "<one key per take>"}}
     if self_:
         return {"status": "unsupported", "supported": False, "custody": "self_custody", "reason_code": SELF_CUSTODY_TAKE_UNSUPPORTED,
+                "message": "hosted only for now",
                 "reason": "no take path for a self-custody wallet: minepoa's take routes (POST /api/hosted/swap-take, and the coordinated POST /api/hosted/swap-intent) are hosted routes that need a hosted bearer, and no self-custody swap command is documented. Use a hosted Agent for takes until minepoa documents a self-custody take.",
                 "hosted_call": hosted, "would_send": False, "sent": False,
                 "experimental": True,

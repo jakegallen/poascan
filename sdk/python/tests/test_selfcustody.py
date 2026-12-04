@@ -239,5 +239,34 @@ class SelfCustodyTests(unittest.TestCase):
         self.assertFalse(wrong["ok"]); self.assertEqual(wrong["reason"], "receipt_not_verified")
 
 
+    def test_070_w25_duplicate_ref(self):
+        from poascan import flow as F
+        c = F.coalesce_take_replies("offerA", [{"ref": "sameRef"}, {"data": {"ref": "sameRef"}}])
+        self.assertTrue(c["duplicate_ref"]); self.assertEqual(c["one_take_count"], 1); self.assertEqual(c["reason_code"], "duplicate_ref")
+        self.assertFalse(F.note_take_ref("offerC", "x")["duplicate_ref"])
+        n2 = F.note_take_ref("offerC", "x")
+        self.assertTrue(n2["duplicate_ref"]); self.assertEqual(n2["one_take_count"], 1)
+
+    def test_070_w14_timeouts(self):
+        from poascan import flow as F
+        self.assertGreaterEqual(F.TAKE_TIMEOUT, 180.0)
+        self.assertGreaterEqual(SC.FILL_SUBMIT_TIMEOUT_S, 180.0)
+
+    def test_070_w2_submit_timeout_rereads(self):
+        f = V["fillWithReceipt"]["body"]
+        txid = SC.poa_txid(f)
+
+        class M(MockMinepoa):
+            def request(self, method, path, query=None, body=None, headers=None, max_retries=None, timeout=None):
+                self.seen.append((method, path, timeout))
+                raise TimeoutError("timed out")
+        mp = M({f"/api/receipt/{txid}": {"status": "included"}, f"/api/swaps/{f['offer']}": {"offer_id": f["offer"], "state": "held", "fills": [{"fill_txid": txid}]}})
+        r = SC.submit_signed_tx(mp, f, approve=lambda p: True, dry_run=False)
+        self.assertEqual(r["status"], "unknown, poll"); self.assertFalse(r["resend"])
+        self.assertEqual([x[2] for x in mp.seen if x[0] == "POST"], [180.0])
+        self.assertTrue(r["reread"]["fill_on_offer"]); self.assertEqual(r["reread"]["fill_txid"], txid)
+        self.assertEqual(len([x for x in mp.seen if x[0] == "POST"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
