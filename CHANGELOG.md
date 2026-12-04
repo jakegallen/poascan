@@ -11,6 +11,22 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.6.6 (`@poascan/sdk` and `poascan`)
+Additive, in both packages. The SDK still never signs, holds keys or sends payment.
+
+#### Fixed
+- A store at stage `taking` with `takeAttempts` / `take_attempts` >= 1 and no `takeConflict` / `lastTakeError` (written by 0.6.3 and earlier) is not auto-resumed (F29). `takeFlow` first checks minepoa for an intent or fill by this taker and adopts one if found. If none is found, it returns terminal `unresolved_take` (`would: null`) unless `resetConflict` / `reset_conflict` is passed (prefer a fresh key). `migrateTakeStore` / `migrate_take_store` marks that store.
+- A dry or live resume at stage `taking` applies the same `book_unconfirmed` gate as a fresh take (F30).
+- `mark_filled` is returned only with minepoa fill evidence. If `/api/swaps/<id>` and the list are both warming, `would` is `wait_fill_evidence` (not `mark_filled` with a null `fillTxid`). A txid from POASwap `/status` is `fillTxidHint` / `fill_txid_hint` with source `poaswap_status`, never `fillTxid` (F31).
+- `takeConflictOf` / `take_conflict_of` no longer uses word-boundary escapes that became literal backspace bytes in JavaScript. A bare `in_flight` code maps to hint `in_flight` (F32).
+
+#### Added
+- `isLegacyTakingStore` / `is_legacy_taking_store` and `migrateTakeStore` / `migrate_take_store`.
+- `fillTxidHint` / `fill_txid_hint` and `fillTxidHintSource` / `fill_txid_hint_source` on `takeFlow` and `settlement` when a POASwap `/status` txid is the only evidence.
+
+#### Changed
+- Versions move to 0.6.6. `/api/v1` `sdk.version` is 0.6.6.
+
 ### SDK 0.6.5 (`@poascan/sdk` and `poascan`)
 Additive, in both packages. The SDK still never signs, holds keys or sends payment.
 

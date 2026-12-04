@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { SwapClient, PoascanClient, MinepoaClient, PoascanError, Unauthorized, SlotLatched, Conflict, ReauthRequired, FlowStopped, WaitTimeout, parseWarming, classifyError, normalizeFee,
   offerStageOf, paymentRefFrom, broadcastOf, receiptSignedOf, window as tradeWindow, waitUntilReady, waitFor, settlement, refundsFromRecord, refundsByOffer, refundsFromStatus, unwrapSwapRow, reclaim, createOfferSafe, onceLock, pollJob, redact, redactingLogger,
-  releaseOne, receiptGuard, takeFlow, memoryStateStore, fillTxidOf, takeConflictOf, takeErrorOf, redactTakeError, readMinepoaFill, ALERT_TYPES, parseAlert, canonicalJson, alertEvents, alertsReplay, alertsGet, alertsTest, alertsRemove, onEvent, subscribeAlerts, verifyAlertSignature, preflight, makerOfferPlan, fillIdOf, fillConfirmed, attestationsOf, stuckClock, offMarketCheck, askPricePer1M, parseSse } from "../src/index.js";
+  releaseOne, receiptGuard, takeFlow, memoryStateStore, fillTxidOf, takeConflictOf, takeErrorOf, redactTakeError, readMinepoaFill, isLegacyTakingStore, migrateTakeStore, ALERT_TYPES, parseAlert, canonicalJson, alertEvents, alertsReplay, alertsGet, alertsTest, alertsRemove, onEvent, subscribeAlerts, verifyAlertSignature, preflight, makerOfferPlan, fillIdOf, fillConfirmed, attestationsOf, stuckClock, offMarketCheck, askPricePer1M, parseSse } from "../src/index.js";
 
 const ID = "ab".repeat(32), MAKER = "poa1Maker";
 const json = (obj, status = 200, h = {}) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json", ...h } });
@@ -1035,4 +1035,97 @@ test("0.6.5: warming minepoa recheck is book_unconfirmed, not a payout mismatch"
   assert.match(r.reasons.join(" "), /book_unconfirmed/);
   assert.doesNotMatch(r.reasons.join(" "), /differs from the pinned|maker/);
   assert.equal(takes(n).length, 0);
+});
+
+
+test("0.6.6: takeConflictOf maps a bare in_flight code to in_flight", () => {
+  assert.equal(takeConflictOf({ code: "in_flight" }).hint, "in_flight");
+  assert.equal(takeConflictOf({ code: "duplicate_in_flight" }).hint, "in_flight");
+  assert.equal(takeConflictOf({ error: "conflict" }).hint, "unknown");
+  assert.equal(takeConflictOf({ error: "offer is still settling" }).hint, "offer_settling");
+});
+
+test("0.6.6: a legacy taking store is unresolved_take unless minepoa has an intent or fill; migrateTakeStore marks it", async () => {
+  const legacy = { v: 1, offer: ID, key: "legacy-key-063xxxx", stage: "taking", takeAttempts: 1, completeAttempts: 0, history: [], paymentRef: null };
+  assert.equal(isLegacyTakingStore(legacy), true);
+  const mig = await migrateTakeStore({ ...legacy });
+  assert.equal(mig.changed, true);
+  assert.equal(mig.status, "unresolved_take");
+  assert.equal(mig.record.unresolvedTake, true);
+
+  const store = memoryStateStore();
+  await store.set(`take:${ID}`, { ...legacy });
+  const n = takeNet();
+  const r = await takeFlow(mk(n), { offerId: ID, signer: signer(), approve: () => true, store, dryRun: true, pollS: 1 });
+  assert.equal(r.status, "unresolved_take");
+  assert.equal(r.would, null);
+  assert.equal(r.needsReset, true);
+  assert.equal(takes(n).length, 0);
+  const marked = await migrateTakeStore(store, ID);
+  assert.equal(marked.changed, true);
+  assert.equal((await store.get(`take:${ID}`)).unresolvedTake, true);
+
+  const again = await takeFlow(mk(n), { offerId: ID, signer: signer(), approve: () => true, store, dryRun: true, resetConflict: true, pollS: 1 });
+  assert.equal(again.status, "dry_run");
+  assert.equal(again.would, "take");
+
+  const filledStore = memoryStateStore();
+  await filledStore.set(`take:${ID}`, { ...legacy });
+  const nFill = takeNet({ route: async (u) => {
+    if (u.pathname === `/api/swaps/${ID}`) return json({ offer_id: ID, fills: [FILL135] });
+  } });
+  const f = await takeFlow(mk(nFill), { offerId: ID, signer: signer(), approve: () => true, store: filledStore, dryRun: true, pollS: 1 });
+  assert.equal(f.status, "dry_run");
+  assert.equal(f.would, "mark_filled");
+  assert.equal(f.fillTxid, FILL135);
+
+  const intentStore = memoryStateStore();
+  await intentStore.set(`take:${ID}`, { ...legacy, taker: "poa1T" });
+  const nIntent = takeNet({ route: async (u) => {
+    if (u.pathname.startsWith("/api/swap-intents/")) return json([{ ref: "R", taker: "poa1T", receipt_ready: false }]);
+  } });
+  const i = await takeFlow(mk(nIntent), { offerId: ID, signer: signer(), approve: () => true, store: intentStore, dryRun: true, pollS: 1, taker: "poa1T" });
+  assert.equal(i.status, "dry_run");
+  assert.equal(i.would, "mark_taken");
+  assert.equal(takes(nIntent).length, 0);
+});
+
+test("0.6.6: a taking resume applies the book_unconfirmed gate", async () => {
+  const store = memoryStateStore();
+  await store.set(`take:${ID}`, { v: 1, offer: ID, key: "resume-key-065xxxx", stage: "taking", takeAttempts: 1, completeAttempts: 0, history: [], paymentRef: null, lastTakeError: { httpStatus: 500, body: { error: "timeout" } } });
+  const n = takeNet({ route: async (u) => {
+    if (u.pathname === "/api/swaps") return json({ warming: true, retry_after_seconds: 20 }, 503);
+  } });
+  const r = await takeFlow(mk(n), { offerId: ID, signer: signer(), approve: () => true, store, dryRun: true, pollS: 1 });
+  assert.equal(r.status, "blocked");
+  assert.equal(r.would, null);
+  assert.match(r.reasons.join(" "), /book_unconfirmed/);
+  assert.equal(takes(n).length, 0);
+});
+
+test("0.6.6: mark_filled requires minepoa fill evidence; POASwap /status is only a hint", async () => {
+  const store = memoryStateStore();
+  await store.set(`take:${ID}`, { v: 1, offer: ID, key: "complete-key-065xxxx", stage: "completing", takeAttempts: 1, completeAttempts: 1, history: [], paymentRef: "R" });
+  const n = takeNet({ route: async (u) => {
+    if (u.pathname === `/api/swaps/${ID}` || u.pathname === "/api/swaps") return json({ warming: true, retry_after_seconds: 15 }, 503);
+    if (u.pathname.includes("/status/")) return json({ state: "filled", fill_id: FILL135, found: true });
+  } });
+  const r = await takeFlow(mk(n), { offerId: ID, signer: signer(), approve: () => true, store, dryRun: true, pollS: 1 });
+  assert.equal(r.status, "dry_run");
+  assert.equal(r.would, "wait_fill_evidence");
+  assert.equal(r.fillTxid, null);
+  assert.equal(r.fillTxidHint, FILL135);
+  assert.equal(r.fillTxidHintSource, "poaswap_status");
+
+  const n2 = net({
+    status: { state: "filled", fill_id: FILL135, found: true },
+    route: async (u) => {
+      if (u.pathname === `/api/swaps/${ID}` || u.pathname === "/api/swaps") return json({ warming: true, retry_after_seconds: 15 }, 503);
+      if (u.pathname.startsWith("/api/v1/swaps/")) return json({ error: "unknown endpoint" }, 404);
+    },
+  });
+  const s = await settlement(mk(n2), ID);
+  assert.equal(s.fillTxid, null);
+  assert.equal(s.fillTxidHint, FILL135);
+  assert.equal(s.fillTxidHintSource, "poaswap_status");
 });

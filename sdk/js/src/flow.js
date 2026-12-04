@@ -4,7 +4,7 @@
 // The SDK never signs and never holds a key. A write helper builds an unsigned request and hands it to YOUR signer callback; the callback
 // returns the credential headers to attach (or you pass `send` and transport it yourself). Nothing is sent without approve(). Browser safe: no node: imports.
 import { PoascanError, Unauthorized, FlowStopped, WaitTimeout, ReauthRequired, SlotLatched, OutcomeUnknown, classifyError, parseWarming, normalizeFee, cleanText, isMissing } from "./errors.js";
-import { newIdempotencyKey, quoteToTake, preflight, fillConfirmed, fillIdOf, stuckClock, attestationsOf, isIdempotencyKey, awaitingAttestationOf, askPricePer1M, bestSameSideAskPx, offMarketCheck, makerAddr } from "./plan.js";
+import { newIdempotencyKey, quoteToTake, preflight, fillConfirmed, fillIdOf, stuckClock, attestationsOf, isIdempotencyKey, awaitingAttestationOf, askPricePer1M, bestSameSideAskPx, offMarketCheck, makerAddr, bookReadState } from "./plan.js";
 import { alertEvents } from "./alerts.js";
 
 const isHex64 = (s) => /^[0-9a-f]{64}$/i.test(String(s));
@@ -78,15 +78,16 @@ export function fillTxidOf(...objs) {
   return null;
 }
 
-/** Classify a 409 take body: hint is offer_settling, taker_has_open_intent, or unknown. Uses only what the body says. Never auto-retries. */
+/** Classify a 409 take body: hint is in_flight (code duplicate_in_flight or in_flight), offer_settling, taker_has_open_intent, or unknown. Uses only what the body says. Never auto-retries. */
 export function takeConflictOf(body, error) {
   const raw = body != null ? body : (error && typeof error === "object" ? (error.body ?? error.data ?? null) : null);
   const code = (raw && typeof raw === "object" ? (raw.code ?? raw.error ?? raw.reason ?? raw.err) : null) ?? (typeof error?.code === "string" ? error.code : null) ?? null;
   const text = `${typeof raw === "string" ? raw : JSON.stringify(raw ?? "")} ${code ?? ""} ${error?.message ?? ""}`.toLowerCase();
   const codeStr = String(code ?? "").toLowerCase();
   let hint = "unknown", message = "offer busy or taken; do not retry in a loop";
-  // duplicate_in_flight is a known minepoa code: hint in_flight. Unrecognized bodies stay unknown.
-  if (/duplicate[_ ]?in[_ ]?flight|in[_ ]flight/.test(codeStr) || /duplicate[_ ]in[_ ]flight|duplicate in flight/.test(text)) {
+  // duplicate_in_flight / in_flight: hint in_flight. Do not use /\\b/: a regular string would turn it into a backspace byte.
+  // Unrecognized bodies stay unknown.
+  if (/duplicate[_ ]?in[_ ]?flight/.test(codeStr) || codeStr === "in_flight" || /(?:^|[^a-z0-9_])in[_ ]flight(?:$|[^a-z0-9_])/.test(codeStr) || /duplicate[_ ]in[_ ]flight|(?:^|[^a-z0-9_])in[_ ]flight(?:$|[^a-z0-9_])/.test(text)) {
     hint = "in_flight"; message = "a take is already in flight; wait, do not retry";
   } else if (/open[_ ]?intent|existing intent|already.{0,40}(take|intent)|one (open )?take per|taker.{0,40}(pending|open|unsettled)|pending.{0,30}(take|intent)|unsettled (trade|intent|take)/.test(text)) {
     hint = "taker_has_open_intent"; message = "wait for your unsettled trade";
@@ -96,6 +97,104 @@ export function takeConflictOf(body, error) {
   const snap = takeErrorOf(error, { body: raw, httpStatus: 409 });
   return { hint, code: code == null ? null : String(code), body: snap.body, status: 409, httpStatus: snap.httpStatus || 409, message };
 }
+
+const BOOK_UNCONFIRMED = "book_unconfirmed: the book or offer read is warming or unconfirmed; retry later";
+
+/** A <=0.6.3 taking store: a take went out, but no takeConflict flag or lastTakeError was saved. */
+export function isLegacyTakingStore(rec) {
+  if (!rec || typeof rec !== "object") return false;
+  if (rec.stage !== "taking") return false;
+  const attempts = Number(rec.takeAttempts ?? rec.take_attempts ?? 0);
+  if (!(attempts >= 1)) return false;
+  if (rec.takeConflict === true || rec.take_conflict === true || rec.unresolvedTake === true || rec.unresolved_take === true) return false;
+  const err = rec.lastTakeError || rec.last_take_error;
+  return !(err && typeof err === "object");
+}
+
+/**
+ * Mark a legacy taking store as unresolved_take so resume will not auto-send a take.
+ * Pass a record, or (store, offerId) to read and write the flow store. Does not send or sign.
+ * takeFlow still checks minepoa for an intent or fill first and adopts one if found.
+ */
+export async function migrateTakeStore(recOrStore, offerId) {
+  const isStore = recOrStore && typeof recOrStore.get === "function";
+  let rec = recOrStore;
+  let rkey = null;
+  if (isStore) {
+    if (!isHex64(offerId)) throw new TypeError("offerId must be a 64-hex offer id");
+    rkey = `take:${offerId}`;
+    rec = await recOrStore.get(rkey);
+    if (typeof rec === "string") { try { rec = JSON.parse(rec); } catch { rec = null; } }
+  }
+  if (!rec || typeof rec !== "object") return { record: rec, changed: false, status: null, reason: null };
+  if (isLegacyTakingStore(rec)) {
+    const record = { ...rec, unresolvedTake: true, unresolved_take: true };
+    if (isStore && typeof recOrStore.set === "function") await recOrStore.set(rkey, record);
+    return { record, changed: true, status: "unresolved_take", reason: "legacy taking store (no takeConflict or lastTakeError); marked unresolved_take. takeFlow first checks minepoa for an intent or fill by this taker; if none, it stays terminal unless resetConflict is passed (prefer a fresh key)." };
+  }
+  const status = (rec.unresolvedTake === true || rec.unresolved_take === true) ? "unresolved_take" : ((rec.takeConflict === true || rec.take_conflict === true) ? "take_conflict" : null);
+  return { record: rec, changed: false, status, reason: null };
+}
+
+function takerAddrOf(x) {
+  if (!x || typeof x !== "object") return null;
+  const v = x.taker ?? x.taker_addr ?? x.takerAddr ?? x.agent ?? x.addr ?? x.address ?? (x.taker && typeof x.taker === "object" ? (x.taker.addr ?? x.taker.address) : null);
+  return typeof v === "string" && v ? v : null;
+}
+
+function intentsOf(got) {
+  if (!got || typeof got !== "object") return [];
+  if (Array.isArray(got.intents) && got.intents.length) return got.intents.filter((x) => x && typeof x === "object");
+  const fromRow = listOf(got.row?.intents ? got.row.intents : null);
+  if (fromRow.length) return fromRow;
+  return got.intent && typeof got.intent === "object" ? [got.intent] : [];
+}
+
+function intentByTaker(got, rec, opts = {}) {
+  const list = intentsOf(got);
+  if (!list.length) return { intent: null, how: null };
+  const want = takerAddrOf(opts) || takerAddrOf(rec) || takerAddrOf(rec?.intent);
+  if (want) {
+    const hit = list.find((it) => takerAddrOf(it) === want) || null;
+    return { intent: hit, how: hit ? "taker" : null };
+  }
+  const pref = rec?.paymentRef || rec?.payment_ref;
+  if (pref) {
+    const hit = list.find((it) => (it.ref || it.payment_ref || it.paymentRef) === pref);
+    if (hit) return { intent: hit, how: "ref" };
+  }
+  return list.length === 1 ? { intent: list[0], how: "single" } : { intent: null, how: null };
+}
+
+function statusFillHint(st) {
+  const hint = fillTxidOf(st);
+  if (!hint) return {};
+  return { fillTxidHint: hint, fillTxidHintSource: "poaswap_status" };
+}
+
+async function takeBookGate(swap, minepoa, offerId, signal, cache) {
+  try {
+    const book = await swap.book({ signal });
+    const br = bookReadState(book);
+    if (br.unconfirmed) return BOOK_UNCONFIRMED;
+  } catch (e) {
+    const br = bookReadState(e?.body ?? null, e);
+    if (br.unconfirmed || e?.status === 503) return BOOK_UNCONFIRMED;
+    return `could not read the book to confirm a take resume: ${cleanText(e?.message || e, 80)}`;
+  }
+  if (minepoa && typeof minepoa.read === "function") {
+    try {
+      const body = cache?.list?.items ? { swaps: cache.list.items } : await minepoa.read("/api/swaps", minepoaReadOpts(signal));
+      const st = cache?.list && cache.list.items ? { warming: !!cache.list.warming, unconfirmed: !!cache.list.warming } : readStateOf(body);
+      if (st.warming || st.unconfirmed) return BOOK_UNCONFIRMED;
+    } catch (e) {
+      const st = readStateOf(e?.body, e);
+      if (st.warming || st.unconfirmed || e?.status === 503) return BOOK_UNCONFIRMED;
+    }
+  }
+  return null;
+}
+
 
 const SIGISH = /\b[1-9A-HJ-NP-Za-km-z]{86,88}\b/g;
 const TAKE_SECRET_KEYS = /^(authorization|token|secret|signing_secret|password|private_key|privkey|mnemonic|seed|api_key|apikey|bearer|job_id|poll_url|x-poaswap-token|x-poascan-secret|guid|authtoken|signature|signatures|sig|broadcast_sig|signed_tx|signedTx|tx_sig|txSig|payment_sig|credential)$/i;
@@ -285,7 +384,7 @@ export async function readMinepoaFill(minepoa, offerId, signal, opts) {
   const timeoutMs = Number.isFinite(Number(opts.timeoutMs)) && Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : MINEPOA_READ_TIMEOUT_MS;
   const cache = opts.cache || {};
   const ro = minepoaReadOpts(signal, timeoutMs);
-  const out = { row: null, intent: null, fillTxid: null, warming: false, retryAfterSeconds: null, source: null };
+  const out = { row: null, intent: null, intents: [], fillTxid: null, warming: false, retryAfterSeconds: null, source: null };
   if (!minepoa || typeof minepoa.read !== "function") return out;
 
   const loadList = async () => {
@@ -317,24 +416,34 @@ export async function readMinepoaFill(minepoa, offerId, signal, opts) {
   };
 
   const readIntent = async () => {
-    if (cache.intent instanceof Map && cache.intent.has(offerId)) return cache.intent.get(offerId);
-    let intent = null;
+    if (cache.intent instanceof Map && cache.intent.has(offerId)) {
+      const v = cache.intent.get(offerId);
+      return Array.isArray(v) ? v : (v ? [v] : []);
+    }
+    let intents = [];
     try {
       const ir = await minepoa.read(`/api/swap-intents/${offerId}`, ro);
       const st = readStateOf(ir);
-      if (!(st.warming && !listOf(ir?.intents ? ir.intents : ir).length)) intent = listOf(ir?.intents ? ir.intents : ir)[0] ?? null;
+      const list = listOf(ir?.intents ? ir.intents : ir);
+      if (!(st.warming && !list.length)) intents = list;
     } catch { /* intents are optional enrichment */ }
-    (cache.intent ??= new Map()).set(offerId, intent);
-    return intent;
+    (cache.intent ??= new Map()).set(offerId, intents);
+    return intents;
   };
 
-  const [idGot, intent] = await Promise.all([readId(), readIntent()]);
-  out.intent = intent;
+  const [idGot, intents] = await Promise.all([readId(), readIntent()]);
+  out.intents = Array.isArray(intents) ? intents.filter((x) => x && typeof x === "object") : [];
+  out.intent = out.intents[0] ?? null;
   out.row = idGot.row && typeof idGot.row === "object" ? idGot.row : null;
   out.source = idGot.source;
   out.warming = !!idGot.warming;
   out.retryAfterSeconds = idGot.retryAfterSeconds ?? null;
   out.fillTxid = fillTxidOf(out.row, out.row?.offer, out.intent);
+  const rowIntents = listOf(out.row?.intents ? out.row.intents : null);
+  if (rowIntents.length && !out.intents.length) {
+    out.intents = rowIntents;
+    out.intent = out.intents[0] ?? out.intent;
+  }
 
   if (!out.fillTxid && (out.warming || !out.row)) {
     const list = await loadList();
@@ -553,7 +662,7 @@ export async function settlement(swap, offerId, { scan, signal, epochs = [], req
     offer: offerId, found: !!(row || (st && st.found !== false)), stage,
     paymentLanded: landed, paymentLandedDerived: derived, paymentLandedAt: row?.payment_landed_at ?? st?.payment_landed_at ?? null, paymentAttestations: pa, fillAttestations: fa,
     fillAttestationList: faInfo.list, paymentAttestationList: paInfo.list,
-    fillTxid: get("fill_txid") ?? get("fillTxid") ?? fillTxidOf(row, st, intent, mineFill.row, mineFill) ?? storedFill ?? null,
+    fillTxid: mineFill.fillTxid || storedFill || fillTxidOf(row, mineFill.row, mineFill) || null, fillTxidHint: (!(mineFill.fillTxid || storedFill || fillTxidOf(row, mineFill.row, mineFill)) && fillTxidOf(st)) || null, fillTxidHintSource: (!(mineFill.fillTxid || storedFill || fillTxidOf(row, mineFill.row, mineFill)) && fillTxidOf(st)) ? "poaswap_status" : null,
     takerCredit: get("taker_credit") ?? get("takerCredit") ?? null, receiptState: get("receipt_state") ?? st?.receipt?.state ?? null,
     credited, creditTxid: typeof creditTxid === "string" && creditTxid ? creditTxid : null, creditedAt: creditedAt ?? null,
     moneyMoved: landed === true, awaitingAttestation: aw.awaiting, awaitingAttestationReason: aw.reason,
@@ -867,7 +976,8 @@ const TAKEN_STAGES = new Set(["taken", "payment_held_awaiting_receipt", "payment
  * After a take, paymentRef is saved from the take reply. broadcast:false before the maker receipt is the designed hosted hold: stage payment_held_awaiting_receipt, not an error.
  * payment_not_broadcast is returned only if broadcast stays false after the receipt is signed, past the watchdog (stuckAfterMs, default 20 min). Never re-sign or create a new payment; re-broadcast the same signed tx.
  * A store whose last take ended in take_conflict is terminal: dryRun and resume do not report would: take. Pass resetConflict (or reset_conflict) to clear it and try again (prefer a fresh key).
- * Returns { status: "settled" | "filled" | "declined" | "blocked" | "deferred" | "not_accepted" | "waiting" | "unknown" | "ended" | "dry_run" | "payment_not_broadcast" | "take_conflict" | "failed", stage, offer, key, intent, settlement, record, reasons, paymentRef, broadcast }.
+ * A <=0.6.3 store at stage taking with takeAttempts >= 1 and no takeConflict or lastTakeError is not auto-resumed: takeFlow first checks minepoa for an intent or fill by this taker, adopts one if found, and otherwise returns terminal unresolved_take (would: null) unless resetConflict is passed. migrateTakeStore(record) or migrateTakeStore(store, offerId) marks that store. A taking resume (dry or live) applies the same book_unconfirmed gate as a fresh take. mark_filled is returned only with minepoa fill evidence; if /api/swaps/<id> and the list are both warming, would is wait_fill_evidence. A POASwap /status txid is fillTxidHint (source poaswap_status), never fillTxid.
+ * Returns { status: "settled" | "filled" | "declined" | "blocked" | "deferred" | "not_accepted" | "waiting" | "unknown" | "ended" | "dry_run" | "payment_not_broadcast" | "take_conflict" | "failed" | "unresolved_take", stage, offer, key, intent, settlement, record, reasons, paymentRef, broadcast }.
  */
 export async function takeFlow(swap, opts = {}) {
   const { offerId, signer, approve, store = memoryStateStore(), minepoa = swap.minepoa, send, signal, alerts, until = "filled", notify, onStage, recheck = true, waitReady = true,
@@ -904,7 +1014,7 @@ export async function takeFlow(swap, opts = {}) {
   if (!raw) await save({});
   if (takeConflicted()) {
     if (resetTakeConflict) {
-      await save({ takeConflict: false, take_conflict: false, conflict: null, lastTakeError: null, last_take_error: null });
+      await save({ takeConflict: false, take_conflict: false, conflict: null, lastTakeError: null, last_take_error: null, unresolvedTake: false, unresolved_take: false });
     } else {
       return out("take_conflict", { would: null, needsReset: true, conflict: rec.conflict ?? null, lastTakeError: rec.lastTakeError || rec.last_take_error || null, reasons: ["last take ended in take_conflict; pass resetConflict to clear and try again (prefer a fresh key)"] });
     }
@@ -929,6 +1039,7 @@ export async function takeFlow(swap, opts = {}) {
       if (kind === "take" && k.kind !== "reauth" && k.kind !== "latched") {
         return { status: "failed", data: null, error: e, kind: k.kind, retryAfterS: k.retryAfterS ?? null, job: null };
       }
+      if (kind === "take") await rememberTakeError({ error: e, data: null });
       throw e;
     }
   };
@@ -1057,24 +1168,34 @@ export async function takeFlow(swap, opts = {}) {
   // dryRun walks this path read-only (send1 will not send).
   if (rec.stage === "taking") {
     const got = await alreadyFilled();
+    const st = await swap.statusByOfferId(offerId, { signal }).catch(() => null);
+    const hint = statusFillHint(st);
+    const found = intentByTaker(got, rec, opts);
+    const ours = found.intent;
+    const takenVisible = TAKEN_STAGES.has(offerStageOf(st, { fill_txid: got.fillTxid, fills: got.row?.fills }));
+    const adopt = !!(ours && (found.how === "taker" || found.how === "ref" || takenVisible || isLegacyTakingStore(rec) || rec.unresolvedTake === true || rec.unresolved_take === true));
     if (got.fillTxid) {
       if (dryRun) return out("dry_run", { would: "mark_filled", fillTxid: got.fillTxid, reasons: ["dryRun: minepoa already has a fill; would not re-take or re-complete"] });
-    } else {
-      const st = await swap.statusByOfferId(offerId, { signal }).catch(() => null);
-      const extra = got.fillTxid ? { fill_txid: got.fillTxid, fills: got.row?.fills, intent: got.intent } : { intent: got.intent };
-      if (got.fillTxid || TAKEN_STAGES.has(offerStageOf(st))) {
-        if (dryRun) return out("dry_run", { would: "mark_taken", reasons: ["dryRun: a take is already visible; would mark taken and walk receipt/complete"] });
-        await markTaken({ data: st });
-      } else if (dryRun) {
-        return out("dry_run", { would: "take", reasons: ["dryRun: would resume the take (same key); nothing was sent"] });
-      } else if (rec.takeAttempts >= 2) return out("unknown", { reasons: ["two takes were sent with the same key and no take is visible: stop and tell the human"] });
-      else {
-        const w = await window(swap, { signal });
-        if (!w.ready) return out("deferred", { window: w, reasons: ["a take is in doubt and the window is not ready: wait, then run again"] });
-        const r = await send1("take", "takeAttempts");   // same key: a replay returns the original result, never a second take
-        if (r.status !== "sent") return stuck(r, "take");
-        await markTaken(r);
+    } else if (adopt) {
+      if (dryRun) return out("dry_run", { would: "mark_taken", fillTxid: null, ...hint, reasons: ["dryRun: a minepoa intent for this taker is already visible; would mark taken and walk receipt/complete"] });
+      await markTaken({ data: st });
+    } else if ((isLegacyTakingStore(rec) || rec.unresolvedTake === true || rec.unresolved_take === true) && !resetTakeConflict) {
+      if (got.warming) {
+        if (dryRun) return out("dry_run", { would: "wait_fill_evidence", fillTxid: null, ...hint, warming: true, retryAfterSeconds: got.retryAfterSeconds ?? null, reasons: ["dryRun: minepoa intent/fill reads are warming; would not resume a take or mark filled from POASwap /status"] });
+        return out("waiting", { fillTxid: null, ...hint, warming: true, retryAfterSeconds: got.retryAfterSeconds ?? null, reasons: ["minepoa intent/fill reads are warming; retry later, do not resend the take"] });
       }
+      if (!dryRun) await save({ unresolvedTake: true, unresolved_take: true });
+      return out("unresolved_take", { would: null, needsReset: true, fillTxid: null, ...hint, reasons: ["a take was sent (legacy store has no takeConflict or lastTakeError) but minepoa has no intent or fill for this taker on this offer; pass resetConflict to try again (prefer a fresh key)"] });
+    } else {
+      const gated = await takeBookGate(swap, minepoa, offerId, signal, fillCache);
+      if (gated) return out("blocked", { would: null, reasons: [gated] });
+      if (dryRun) return out("dry_run", { would: "take", reasons: ["dryRun: would resume the take (same key); nothing was sent"] });
+      if (rec.takeAttempts >= 2) return out("unknown", { reasons: ["two takes were sent with the same key and no take is visible: stop and tell the human"] });
+      const w = await window(swap, { signal });
+      if (!w.ready) return out("deferred", { window: w, reasons: ["a take is in doubt and the window is not ready: wait, then run again"] });
+      const r = await send1("take", "takeAttempts");   // same key: a replay returns the original result, never a second take
+      if (r.status !== "sent") return stuck(r, "take");
+      await markTaken(r);
     }
   }
   // C. wait for the maker's receipt
@@ -1082,7 +1203,11 @@ export async function takeFlow(swap, opts = {}) {
     if (dryRun) {
       const got = await alreadyFilled();
       const ready = !!got.fillTxid || receiptSignedOf(null, got.intent) || got.intent?.receipt_ready === true;
-      return out("dry_run", { would: got.fillTxid ? "mark_filled" : (ready ? "complete" : "wait_receipt"), fillTxid: got.fillTxid || rec.fillTxid || null, reasons: [got.fillTxid ? "dryRun: minepoa already has a fill; would not re-complete" : (ready ? "dryRun: would send complete; nothing was sent" : "dryRun: would wait for the maker receipt; nothing was sent")] });
+      if (!got.fillTxid && got.warming) {
+        const stHeld = await swap.statusByOfferId(offerId, { signal }).catch(() => null);
+        return out("dry_run", { would: "wait_fill_evidence", fillTxid: null, ...statusFillHint(stHeld), warming: true, retryAfterSeconds: got.retryAfterSeconds ?? null, reasons: ["dryRun: minepoa fill evidence is warming; would not mark filled from POASwap /status"] });
+      }
+      return out("dry_run", { would: got.fillTxid ? "mark_filled" : (ready ? "complete" : "wait_receipt"), fillTxid: got.fillTxid || null, reasons: [got.fillTxid ? "dryRun: minepoa already has a fill; would not re-complete" : (ready ? "dryRun: would send complete; nothing was sent" : "dryRun: would wait for the maker receipt; nothing was sent")] });
     }
     const early = await alreadyFilled();
     if (early.fillTxid) { /* skip receipt wait; already filled */ }
@@ -1100,10 +1225,10 @@ export async function takeFlow(swap, opts = {}) {
       if (dryRun) return out("dry_run", { would: "mark_filled", fillTxid: got.fillTxid, reasons: ["dryRun: minepoa already has a fill; would not re-complete"] });
     } else if (rec.stage === "completing" || rec.stage === "receipt_ready") {
       const st = await swap.statusByOfferId(offerId, { signal }).catch(() => null);
-      if (idx(offerStageOf(st, { fill_txid: got.fillTxid, fills: got.row?.fills, intent: got.intent })) >= idx("filled")) {
-        const fid = fillTxidOf(st, got.row, got.intent, rec) || got.fillTxid || rec.fillTxid || null;
-        if (dryRun) return out("dry_run", { would: "mark_filled", fillTxid: fid, reasons: ["dryRun: minepoa or status already shows a fill; would not re-complete"] });
-        await save({ stage: "filled", fillTxid: fid || rec.fillTxid });
+      const hint = statusFillHint(st);
+      if (got.warming || (idx(offerStageOf(st, { fill_txid: got.fillTxid, fills: got.row?.fills, intent: got.intent })) >= idx("filled") && !got.fillTxid)) {
+        if (dryRun) return out("dry_run", { would: "wait_fill_evidence", fillTxid: null, ...hint, warming: !!got.warming, retryAfterSeconds: got.retryAfterSeconds ?? null, reasons: ["dryRun: minepoa fill evidence is warming or missing; would not mark filled from POASwap /status"] });
+        return out("waiting", { fillTxid: null, ...hint, warming: !!got.warming, retryAfterSeconds: got.retryAfterSeconds ?? null, reasons: ["minepoa fill evidence is warming or missing; retry later, do not re-complete"] });
       } else if (dryRun) {
         return out("dry_run", { would: "complete", reasons: ["dryRun: would send complete; nothing was sent"] });
       } else if (rec.stage === "completing" && rec.completeAttempts >= 2) return out("unknown", { reasons: ["two completes were sent with the same key and no fill is visible: stop and tell the human"] });
