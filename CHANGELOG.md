@@ -11,6 +11,30 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.6.7 (`@poascan/sdk` and `poascan`)
+Additive, in both packages. The SDK still never signs, holds keys or sends payment.
+
+#### Fixed
+- `fillTxidOf` / `fill_txid_of` and `readMinepoaFill` / `read_minepoa_fill` read the `fill_txids` array on minepoa `/api/swaps/<id>` and the list, in addition to `fills`, and the 64-hex `id` inside `fill_attestations` (F33). A completing store whose minepoa row lists `fill_txids` now returns `would: mark_filled` with the fill.
+- A store already at stage `filled` (or `settled`) returns its fill on the result: from the store, else confirmed from minepoa. `fillTxidSource` / `fill_txid_source` says `store` or `minepoa` (F34).
+- minepoa fill evidence always beats an end state (`delisted`, `closed`, `expired`) reported by POASwap `/status` or a POAScan row: the stage is `settled` (taker credited), `attesting` (attestations or payment landed) or `filled` (F35).
+- Taker stall (F36): when the maker receipt is signed and the held payment is not broadcast, the stage is `awaiting_taker_broadcast` (after `receipt_ready`, before `fill_pending`). The hosted complete (re-call `POST /api/hosted/swap-take` with the take's Idempotency-Key) is sent only when the caller opts in with `autoComplete: true` / `auto_complete=True` (and not `dryRun`). By default the result is `would: "complete"` with `completeCall` / `complete_call` describing the hosted call. Past the watchdog (default 20 min) the status is `awaiting_taker_broadcast_timeout`. This covers the paused `taking` store whose minepoa intent shows `receipt_ready` true and `broadcast` false (a780f044 shape). The complete is sent at most once per offer per store and never when minepoa shows a fill.
+- `takeConflictOf` / `take_conflict_of`: a 409 durable-in-flight (the minepoa durable nonce slot holds one build at a time) maps to hint `durable_in_flight`, with `durableBuild` / `durable_build` (build id from the body, offer and free time when the body has them, else null; `ttlSeconds` 900 is the documented BUILD_TTL_S). Never auto-retries (W12).
+
+#### Added
+- `broadcastHeld` / `broadcast_held`: read-only taker broadcast watchdog with opt-in complete.
+- `completeCall` / `complete_call`, `TAKE_TIMEOUT_MS` / `TAKE_TIMEOUT` (90 s, W14: takes took 10 to 52 s), `TAKER_BROADCAST_TIMEOUT_MS` / `TAKER_BROADCAST_TIMEOUT` (20 min).
+- `signReceipt` / `sign_receipt`: minepoa exposes no single-offer receipt signing route, so it returns `status: "unsupported"` with `receiptGuard`'s exactly-one result and the unscoped `swap-pending-receipts` call described (never sent). With a known ref it reads the scoped `GET /api/hosted/swap-receipt?offer&ref`, a read that returns the existing receipt state, so a re-call is idempotent.
+- `preflight` / `preflight`: `solCosts` / `sol_costs` (payment, network fee, nonce refresh 5,000 lamports, nonce rent, total), `nonceAccountKnown` / `nonce_account_known` to leave out rent when you already have a nonce account, and `lastTakeError` / `last_take_error` to add a failed `durable_slot_free` check for a saved 409 durable-in-flight. minepoa exposes no reuse or close route for the nonce account and no read of the open durable build (W13).
+- `consistentStage` / `consistent_stage`: read a stage until two reads in a row agree, bounded (default 3 reads). Reads only (W15).
+- `window` / `window`: `warming`, `epoch` (when reported) and `warm` (phase, elapsed, typical warm, ready ETA, checkpoint) from the same `/swaps/status` read.
+- `createOfferSafe` / `create_offer_safe`: `testRequested` / `test_requested`, `testAccepted` / `test_accepted` and `testMark` / `test_mark`. Accepted is read from the create reply or a POASwap book ask passed to `testMarkOf` / `test_mark_of`; minepoa's `/api/swaps` list has no test field, so it is null when unknown.
+- `settlement`: `attestationProgress` / `attestation_progress` (n of K, remaining, ETA only when an API reports one).
+
+#### Changed
+- Versions move to 0.6.7. `/api/v1` `sdk.version` is 0.6.7.
+- Python `takeFlow` results mirror `fill_txid` and `fillTxid`.
+
 ### SDK 0.6.6 (`@poascan/sdk` and `poascan`)
 Additive, in both packages. The SDK still never signs, holds keys or sends payment.
 

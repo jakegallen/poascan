@@ -694,7 +694,7 @@ class Siblings(unittest.TestCase):
         c = poascan.Client()
         self.assertIsInstance(c.minepoa, MinepoaClient)
         self.assertEqual(c.minepoa.base_url, "https://minepoa.com")
-        self.assertEqual(poascan.__version__, "0.6.6")
+        self.assertEqual(poascan.__version__, "0.6.7")
 
     def test_maker_plan_alerts(self):
         p = poascan.maker_offer_plan("SOL-solana", 5, want_amount=0.1, ttl_seconds=3600, verified_address="So" + "1" * 40)
@@ -929,26 +929,25 @@ class Sdk061(unittest.TestCase):
         state["s"] = "ready"
         state["signed"] = True
         r2 = F.take_flow(e.swap, ID, sig, yes, store=st, poll=1, stuck_after=60)
-        self.assertEqual(r2["status"], "waiting")
+        self.assertEqual(r2["status"], "awaiting_taker_broadcast")  # 0.6.7
+        self.assertEqual(r2["would"], "complete")
         self.assertIs(r2["broadcast"], False)
         self.assertEqual(r2["payment_ref"], "5U1rFke9xxx")
-        self.assertRegex(" ".join(r2["reasons"]), r"designed hosted hold")
         self.assertEqual(calls, ["take"])
 
         rec = st.get(f"take:{ID}")
         rec["receipt_ready_at"] = 0
         st.set(f"take:{ID}", rec)
         r3 = F.take_flow(e.swap, ID, sig, yes, store=st, poll=1, now=lambda: 100, stuck_after=0)
-        self.assertEqual(r3["status"], "payment_not_broadcast")
-        self.assertIs(r3["broadcast"], False)
-        self.assertEqual(r3["payment_ref"], "5U1rFke9xxx")
-        self.assertRegex(" ".join(r3["reasons"]), r"never re-sign")
+        self.assertEqual(r3["status"], "awaiting_taker_broadcast_timeout")  # 0.6.7
+        self.assertTrue(r3["timed_out"])
+        self.assertEqual(r3["would"], "complete")
         self.assertEqual(calls, ["take"])
 
         s3 = F.settlement(e.swap, ID)
         self.assertTrue(s3["payment_not_broadcast"])
         self.assertIs(s3["broadcast"], False)
-        self.assertEqual(s3["stage"], "receipt_ready")
+        self.assertEqual(s3["stage"], "awaiting_taker_broadcast")  # 0.6.7: receipt signed, payment still held
 
     def test_settlement_shows_take_in_progress_from_minepoa_intent(self):
         def route(env, m, h, p, q, hd, b):
@@ -1346,6 +1345,136 @@ class Sdk065(unittest.TestCase):
         self.assertEqual(s.get("fill_txid_hint") or s.get("fillTxidHint"), FILL135)
         self.assertEqual(s.get("fill_txid_hint_source") or s.get("fillTxidHintSource"), "poaswap_status")
 
+
+A780 = "a780f044ecd75373bf46e5c5e78f5dfc0fd79245920decf3138ecba153625c98"
+A780_FILL = "12a8570dc77c9a2deb9f784f1fb47fd99dca122f35cee84bbf19196609ba1982"
+E48_FILL = "5a74d2cf9dc83cea854a91d5053c559f205690ff5c5472772676a745b5a0b19d"
+
+
+def mp_row(id, fill):
+    return {"offer_id": id, "state": "filled", "fill_txids": [fill], "maker": "poa1AesF", "expires_ts": EXP, "stale_age_s": 20}
+
+
+class Sdk067(unittest.TestCase):
+    def test_a_fill_txids_array(self):
+        self.assertEqual(F.fill_txid_of(mp_row(ID, FILL135)), FILL135)
+
+        def route(env, m, h, p, q, hd, b):
+            if p == f"/api/swaps/{ID}":
+                return js(mp_row(ID, FILL135))
+            return take_route({})(env, m, h, p, q, hd, b)
+        e = Env(route)
+        self.assertEqual(F.read_minepoa_fill(e.mp, ID)["fill_txid"], FILL135)
+        st = F.MemoryStateStore()
+        st.set(f"take:{ID}", {"v": 1, "offer": ID, "key": "k-135", "stage": "completing", "take_attempts": 1, "complete_attempts": 1, "history": []})
+        r = F.take_flow(e.swap, ID, signer, yes, store=st, dry_run=True, poll=1)
+        self.assertEqual(r["would"], "mark_filled")
+        self.assertEqual(r["fill_txid"], FILL135)
+        self.assertEqual(r["fillTxid"], FILL135)
+        self.assertEqual([w for w in e.writes if w[2] == "/api/hosted/swap-take"], [])
+
+    def test_b_filled_store_returns_fill(self):
+        def route(env, m, h, p, q, hd, b):
+            if p == f"/api/swaps/{ID}":
+                return js(mp_row(ID, E48_FILL))
+            return take_route({})(env, m, h, p, q, hd, b)
+        e = Env(route)
+        st = F.MemoryStateStore()
+        st.set(f"take:{ID}", {"v": 1, "offer": ID, "key": "k1", "stage": "filled", "take_attempts": 1, "complete_attempts": 1, "history": []})
+        r = F.take_flow(e.swap, ID, signer, yes, store=st, dry_run=True, poll=1)
+        self.assertEqual(r["status"], "filled")
+        self.assertEqual(r["fill_txid"], E48_FILL)
+        self.assertEqual(r["fill_txid_source"], "minepoa")
+        st2 = F.MemoryStateStore()
+        st2.set(f"take:{ID}", {"v": 1, "offer": ID, "key": "k2", "stage": "filled", "take_attempts": 1, "complete_attempts": 1, "history": [], "fill_txid": FILL})
+        r2 = F.take_flow(e.swap, ID, signer, yes, store=st2, dry_run=True, poll=1)
+        self.assertEqual(r2["fill_txid"], FILL)
+        self.assertEqual(r2["fill_txid_source"], "store")
+
+    def test_c_fill_beats_delisted(self):
+        extra = {"minepoa": mp_row(A780, A780_FILL)}
+        for st in ("delisted", "closed", "expired"):
+            stage = F.offer_stage_of({"state": st, "found": True}, extra)
+            self.assertIn(stage, ("filled", "attesting"), st)
+        self.assertEqual(F.offer_stage_of({"state": "delisted", "found": True}, {}), "delisted")
+
+    def test_d_a780_paused_taking_watchdog(self):
+        intent = {"ref": "5U1rFke9a780", "taker": "poa1T", "receipt_ready": True, "broadcast": False}
+        completes = []
+
+        def route(env, m, h, p, q, hd, b):
+            if p == f"/api/swaps/{A780}":
+                return js({"offer_id": A780, "state": "held", "maker": "poa1AesF"})
+            if p.startswith("/api/swap-intents/"):
+                return js([intent])
+            if p == f"/status/{A780}":
+                return js({"state": "held", "receipt_ready": True, "take_pending": True})
+            if p == "/api/hosted/swap-take":
+                completes.append(hd.get("idempotency-key"))
+                return js({"ok": True, "stage": "filled", "fill": {"fill_txid": A780_FILL}})
+            return take_route({})(env, m, h, p, q, hd, b)
+        paused = {"v": 1, "offer": A780, "key": "take-a780-key", "stage": "taking", "take_attempts": 1, "complete_attempts": 0, "history": [],
+                  "payment_ref": "5U1rFke9a780", "taker": "poa1T", "last_take_error": {"http_status": None, "message": "unknown after 31s"}}
+        for dry in (True, False):
+            e = Env(route)
+            st = F.MemoryStateStore()
+            st.set(f"take:{A780}", dict(paused))
+            r = F.take_flow(e.swap, A780, signer, yes, store=st, dry_run=dry, poll=1, taker="poa1T")
+            self.assertEqual(r["would"], "complete", f"dry={dry}")
+            self.assertEqual(r["status"], "dry_run" if dry else "awaiting_taker_broadcast")
+            self.assertEqual(r["stage"], "awaiting_taker_broadcast")
+            self.assertEqual(r["complete_call"]["path"], "/api/hosted/swap-take")
+            self.assertEqual(completes, [])
+        e = Env(route)
+        st = F.MemoryStateStore()
+        st.set(f"take:{A780}", dict(paused))
+        b = F.broadcast_held(e.swap, A780, store=st)
+        self.assertEqual(b["stage"], "awaiting_taker_broadcast")
+        self.assertEqual(b["would"], "complete")
+        self.assertFalse(b["sent"])
+        self.assertEqual(completes, [])
+        c = F.broadcast_held(e.swap, A780, store=st, auto_complete=True, signer=signer, approve=yes)
+        self.assertTrue(c["sent"])
+        self.assertEqual(c["status"], "filled")
+        self.assertEqual(c["fill_txid"], A780_FILL)
+        self.assertEqual(completes, ["take-a780-key"])
+        again = F.broadcast_held(e.swap, A780, store=st, auto_complete=True, signer=signer, approve=yes)
+        self.assertEqual(completes, ["take-a780-key"])
+        self.assertEqual(again["status"], "filled")
+
+    def test_sign_receipt_unsupported(self):
+        def route(env, m, h, p, q, hd, b):
+            if p == "/api/hosted/swap-receipt":
+                return js({"receipt_ready": True, "broadcast": False})
+            return take_route({})(env, m, h, p, q, hd, b)
+        e = Env(route)
+        r = F.sign_receipt(e.swap, ID, ref="ref1")
+        self.assertEqual(r["status"], "unsupported")
+        self.assertFalse(r["sent"])
+        self.assertEqual(r["hosted_call"]["path"], "/api/hosted/swap-pending-receipts")
+        self.assertTrue(r["receipt"]["read"])
+        self.assertTrue(r["receipt"]["receipt_ready"])
+        self.assertEqual(e.calls("/api/hosted/swap-pending-receipts"), [])
+
+    def test_durable_in_flight(self):
+        body = {"error": "409-durable-in-flight: you already have an open durable build (54f6d7cea9b9...) ... the nonce slot is single-occupancy"}
+        c = F.take_conflict_of(body)
+        self.assertEqual(c["hint"], "durable_in_flight")
+        self.assertEqual(c["durable_build"]["build_id"], "54f6d7cea9b9")
+        self.assertEqual(F.take_conflict_of({"code": "in_flight"})["hint"], "in_flight")
+        e = Env(take_route({}))
+        pf = F.preflight(e.swap, offer_id=ID, last_take_error={"body": body})
+        self.assertTrue(any(x["name"] == "durable_slot_free" and not x["ok"] for x in pf["checks"]))
+        self.assertEqual(pf["sol_costs"]["nonce_refresh_lamports"], 5000)
+        self.assertEqual(pf["sol_costs"]["nonce_rent_lamports"], 1000000)
+
+    def test_consistent_window_testmark(self):
+        seq = iter([{"stage": "open"}, {"stage": "filled"}, {"stage": "filled"}])
+        r = F.consistent_stage(lambda: next(seq), gap=0)
+        self.assertEqual((r["stage"], r["consistent"], r["reads"]), ("filled", True, 3))
+        self.assertFalse(F.epoch_warm_of({"trade_window": {"state": "ready"}})["warming"])
+        self.assertTrue(F.test_mark_of(True, {}, {"test": False})["mismatch"])
+        self.assertIsNone(F.test_mark_of(True, {})["accepted"])
 
 
 if __name__ == "__main__":

@@ -20,7 +20,7 @@ from . import alerts as _alerts
 DEFAULT_BASE = "https://poascan.io"
 SWAP_BASE = "https://poaswap.io/api/v1"
 NO_QUERY = {"token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"}
-VERSION = "0.6.6"
+VERSION = "0.6.7"
 MINEPOA_BASE = "https://minepoa.com"
 MINEPOA_ALT_BASE = "https://minepoa.org"
 DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -331,6 +331,14 @@ class SwapClient(_Base, _swap.SwapOps):
     def receipt_guard(self, offer, intent, **opts):
         """Check-only maker receipt guard. See poascan.flow.receipt_guard. The SDK never signs or sends."""
         return _flow.receipt_guard(self, offer, intent, **opts)
+
+    def broadcast_held(self, offer_id, **opts):
+        """0.6.7: taker broadcast watchdog. See poascan.flow.broadcast_held. Read only unless auto_complete=True."""
+        return _flow.broadcast_held(self, offer_id, **opts)
+
+    def sign_receipt(self, offer, **opts):
+        """0.6.7: check-only scoped receipt request. See poascan.flow.sign_receipt. Never signs or sends."""
+        return _flow.sign_receipt(self, offer, **opts)
 
     def release_one(self, offer_id, expected_ref, **opts):
         """CHECK ONLY: verify exactly the expected ref is pending. Never sends; sending waits on the owner's approval. See poascan.flow.release_one."""
