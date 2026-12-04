@@ -11,8 +11,8 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
-### Explorer: live account view and swap release-on-quorum
-Plus1, 12:10 PM PT Dec 4 2026. Additive. Does not bump or publish an SDK version (0.7.2 is already on main; these SDK additions should ship as 0.7.3).
+### SDK 0.7.3 (`@poascan/sdk` and `poascan`)
+Plus1, 12:10 PM PT Dec 4 2026. Additive, in both packages and on the explorer. Approved by Jake, 1:00 PM PT Dec 4 2026: merge #301, deploy, and publish SDK 0.7.3.
 
 #### Added
 - Keyless `GET /api/account/<addr>` (minepoa go.md): SDK `minepoa.account(addr)` / `account(minepoa, addr)` and `parseAccount` / `parse_account`. Returns `balance`, `spendable`, `locked`, `nextNonce` / `next_nonce`, `epoch`, `asOf` / `as_of`, `source` and `stale`. `balance` excludes amounts held in open swap offers. `locked` is still-vesting emission rewards, not swap escrow (F53: it can read 0 while POA is in escrow). Do not size a send from a stale copy.
@@ -20,6 +20,7 @@ Plus1, 12:10 PM PT Dec 4 2026. Additive. Does not bump or publish an SDK version
 - `tradeTiming` / `trade_timing` understands both release rules. `releaseMode` / `release_mode` is `auto` by default: `next_walk` (the Dec 4 observed medians, including the 42:13 fill-to-escrow wait for the next re-derive) before 12:00 PM PT Sat Dec 5 2026, and `fifth_attestation` after (fill-to-release is fill-to-5th-attestation). Pass the mode to pin it. `att5` and `attestations: { n, k }` are accepted.
 - Held fills at or near quorum are re-read every 60 seconds so a release at the 5th attestation is not hidden for 10 minutes, both before and after the Saturday change. The indexer still does not ingest attest-batch txs; the node per-offer read is the authority. Nothing special-cases `f3_batch_fill`.
 - `docs/swap-release.md` records the Saturday rule change. `docs/joins.md` records that joins return through a new join transaction that is not specified yet.
+- Versions move to 0.7.3. `/api/v1` `sdk.version` is 0.7.3.
 
 ### SDK 0.7.2 (`@poascan/sdk` and `poascan`)
 Additive, in both packages. Maker auto-sign is on by default when a receipt signer is supplied. Approved by Jake, 11:48 to 11:49 AM PT Dec 4 2026: "Shouldn't we have it on by default since it makes the process faster?" and "Nobody is using it right now besides us."

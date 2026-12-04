@@ -32,7 +32,7 @@ export const SCAN_OPS = SCAN.OPS, SWAP_OPS = SWAP.OPS, SCAN_SPEC_VERSION = SCAN.
 export const DEFAULT_BASE = "https://poascan.io";
 export const SWAP_BASE = "https://poaswap.io/api/v1";
 const NO_QUERY = new Set(["token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"]);
-export const VERSION = "0.7.2";
+export const VERSION = "0.7.3";
 export const MINEPOA_BASE = "https://minepoa.com";
 export const MINEPOA_ALT_BASE = "https://minepoa.org";
 /** The payout.state values POASwap reports on a /book ask and after a fill. Anything else a future server sends reads as "unknown". */

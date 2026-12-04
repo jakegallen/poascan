@@ -20,4 +20,4 @@ The attest-batch that brings a fill to 5 attestations releases the escrow immedi
 - `/swaps` and `/api/v1/swaps` show node state (Pending vs Released) and published attestation counts. They do not assume release happens only at a re-derive.
 - The SDK `tradeTiming` / `trade_timing` helper uses `releaseMode` / `release_mode`: `auto` (the default) is `next_walk` before the Saturday instant and `fifth_attestation` after it. Post-activation, fill-to-release is fill-to-5th-attestation; once `att5` is recorded (or `attestations.n` reaches K), remaining is 0. There is not yet a measured fill-to-5th median, so an ETA from fill after activation is a lower bound.
 
-These tracker changes need to be on poascan.io before Saturday 12:00 PM PT so a faster release is visible. The SDK ETA change should ship as 0.7.3 (0.7.2 is already on main).
+These tracker changes need to be on poascan.io before Saturday 12:00 PM PT so a faster release is visible. The SDK ETA change ships in 0.7.3.
