@@ -11,6 +11,12 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.7.4: file journal is the daemon default (`@poascan/sdk` and `poascan`)
+- **Swap daemon journal** is on disk by default (Jake, 3:08 PM PT Dec 4 2026). Path: `POASCAN_JOURNAL`, else `~/.poascan/journal-<agent>.jsonl` (`agent` option, else `default`). The directory is created 0700, the file 0600, and every line is fsynced. `journal: "memory"` / `journal="memory"` keeps the old in-memory journal; a path string or a journal object picks another file. The browser entry has no disk, so its default stays in memory.
+- Python daemon now records `maker_done` / `taker_done` when a watcher finishes signed or paid (JS already did), so a restart does not resume finished watches. A watch that stops for another reason stays open and is resumed.
+- Restart test (JS and Python): after a restart, and after a crash that left `pay_attempt` without `taker_done`, the same ref is not paid again and the same receipt is not signed again.
+
+
 ### SDK 0.7.4, part 2: swap daemon, quote and scanner, event feed, P&L, ETH leg (`@poascan/sdk`, `poascan` and the explorer)
 Additive. Defaults per Jake, 1:18 PM PT Dec 4 2026: daemon, event feed client, P&L ledger and ETH leg on; maker auto-quote and taker scanner off until configured. Every feature has an explicit opt-out.
 

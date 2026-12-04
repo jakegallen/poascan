@@ -327,8 +327,9 @@ It pays only when `receipt_ready` is true, the receipt verifies against the want
 
 ```js
 import { swapDaemon } from "@poascan/sdk";
-import { fileJournal } from "@poascan/sdk/keys-file";
-const d = swapDaemon(minepoa, { journal: fileJournal("./swap-journal.jsonl"), signer: receiptSigner, payer: myPayer });
+// The journal is a file by default: POASCAN_JOURNAL, else ~/.poascan/journal-<agent>.jsonl (dir 0700, file 0600, fsync per line).
+const d = swapDaemon(minepoa, { agent: "poa1...", signer: receiptSigner, payer: myPayer });
+// journal: "memory" keeps it in memory (survives nothing); journal: "./swap-journal.jsonl" picks a path.
 await d.watchMaker(offerId, { terms });
 await d.watchTaker(otherOfferId, { ref, terms });
 ```

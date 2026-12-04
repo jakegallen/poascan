@@ -43,8 +43,9 @@ class FileJournal:
         with self._lock:
             d = os.path.dirname(self.path)
             if d:
-                os.makedirs(d, exist_ok=True)
-            with open(self.path, "a", encoding="utf-8") as fh:
+                _ensure_private_dir(d)
+            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as fh:
                 fh.write(line)
                 fh.flush()
                 os.fsync(fh.fileno())
@@ -62,6 +63,35 @@ class FileJournal:
             except ValueError:
                 continue
         return out
+
+
+def _ensure_private_dir(d):
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    try:
+        if os.stat(d).st_mode & 0o077:
+            os.chmod(d, 0o700)
+    except OSError:
+        pass
+
+
+def _safe_name(n):
+    s = re.sub(r"[^A-Za-z0-9._-]", "_", str(n or "default"))[:80]
+    return s or "default"
+
+
+def default_journal_path(agent=None, path=None):
+    """0.7.4: POASCAN_JOURNAL, else ~/.poascan/journal-<agent>.jsonl ("default" when no agent)."""
+    if path:
+        return path
+    env = os.environ.get("POASCAN_JOURNAL")
+    if env:
+        return env
+    return os.path.join(os.path.expanduser("~"), ".poascan", f"journal-{_safe_name(agent)}.jsonl")
+
+
+def default_file_journal(agent=None, path=None):
+    """0.7.4: the daemon's default journal: an append-only file journal on disk (dir 0700, file 0600, fsync per line)."""
+    return FileJournal(default_journal_path(agent, path))
 
 
 def memory_journal():
@@ -101,9 +131,17 @@ def replay_journal(rows):
 class SwapDaemon:
     def __init__(self, minepoa, journal=None, signer=None, payer=None, daemon=None, auto_sign=None, auto_pay=None, risk=None, feed=None,
                  feed_options=None, ledger=None, quote=None, scan=None, fill_check=None, on_event=None, fill_poll_s=30.0, now=None,
-                 auto_sign_options=None, auto_pay_options=None):
+                 auto_sign_options=None, auto_pay_options=None, **options):
+        """journal: None = the default file journal (POASCAN_JOURNAL, else ~/.poascan/journal-<agent>.jsonl); "memory" = in memory
+        (survives nothing); a path string or a journal object ({append, entries})."""
         self.minepoa = minepoa
-        self.journal = journal if journal is not None else MemoryJournal()
+        if journal is None:
+            journal = default_file_journal(options.get("agent"), options.get("journal_path"))
+        elif journal in ("memory", False):
+            journal = MemoryJournal()
+        elif isinstance(journal, str):
+            journal = FileJournal(journal)
+        self.journal = journal
         self.signer, self.payer = signer, payer
         self.off = daemon is False
         self.auto_sign, self.auto_pay = auto_sign, auto_pay
@@ -145,7 +183,19 @@ class SwapDaemon:
         with self._lock:
             if offer in self.maker:
                 return self.maker[offer]
-            h = auto_sign_receipts(self.minepoa, offer=offer, terms=terms, signer=self.signer, auto_sign=self.auto_sign, **self.auto_sign_options)
+            opts = dict(self.auto_sign_options)
+            user_stop = opts.pop("on_stop", None)
+
+            def _maker_stop(s, offer=offer, user_stop=user_stop):
+                reason = (s or {}).get("reason")
+                if reason in ("signed", "already_ready"):
+                    with self._lock:
+                        self.maker.pop(offer, None)
+                    self._write({"kind": "maker_done", "offer": offer, "reason": reason})
+                self._emit({"kind": "maker_stop", "offer": offer, "reason": reason})
+                if callable(user_stop):
+                    user_stop(s)
+            h = auto_sign_receipts(self.minepoa, offer=offer, terms=terms, signer=self.signer, auto_sign=self.auto_sign, on_stop=_maker_stop, **opts)
             self.maker[offer] = h
         return h
 
@@ -155,8 +205,27 @@ class SwapDaemon:
         with self._lock:
             if key in self.taker:
                 return self.taker[key]
+            opts = dict(self.auto_pay_options)
+            user_stop = opts.pop("on_stop", None)
+
+            def _taker_stop(s, offer=offer, ref=ref, key=key, rec=rec, user_stop=user_stop):
+                reason = (s or {}).get("reason")
+                if reason in ("paid", "already_broadcast"):
+                    with self._lock:
+                        self.taker.pop(key, None)
+                    self._write({"kind": "taker_done", "offer": offer, "ref": ref, "reason": reason})
+                    if self.book is not None and rec.get("terms"):
+                        t = rec["terms"].get("body", rec["terms"]) if isinstance(rec["terms"], dict) else {}
+                        try:
+                            self.book.record({"offer": offer, "side": "taker", "poa": t.get("amount", t.get("poa_locked")),
+                                              "asset": (t.get("want") or {}).get("asset"), "amount": (t.get("want") or {}).get("amount")})
+                        except Exception:
+                            pass
+                self._emit({"kind": "taker_stop", "offer": offer, "ref": ref, "reason": reason})
+                if callable(user_stop):
+                    user_stop(s)
             h = auto_pay_receipts(self.minepoa, offer=offer, terms=rec.get("terms"), ref=ref, taker=rec.get("taker"), receipt=rec.get("receipt"),
-                                  payer=self.payer, auto_pay=self.auto_pay, risk=self.gate, journal=self.journal, **self.auto_pay_options)
+                                  payer=self.payer, auto_pay=self.auto_pay, risk=self.gate, journal=self.journal, on_stop=_taker_stop, **opts)
             self.taker[key] = h
         return h
 
@@ -300,7 +369,9 @@ class SwapDaemon:
                     "feed": self.feed.status() if self.feed else {"active": False, "reason": "opted_out" if self.feed_opt_out else None},
                     "quote": {"active": self.quote.configured and not self.quote._stop.is_set(), "reason": self.quote.reason} if self.quote else None,
                     "scanner": {"active": self.scan.configured and not self.scan._stop.is_set(), "reason": self.scan.reason} if self.scan else None,
-                    "risk": self.gate.status()}
+                    "risk": self.gate.status(),
+                    "journal": {"kind": getattr(self.journal, "kind", "file" if isinstance(self.journal, FileJournal) else "memory" if isinstance(self.journal, MemoryJournal) else "custom"),
+                                "path": getattr(self.journal, "path", None)}}
 
     def stop(self, reason="stopped"):
         self.stopped = True

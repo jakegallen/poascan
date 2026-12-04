@@ -10,3 +10,7 @@ export declare function fileLockStore(dir: string): LockStore;
 export declare function nodeFileExists(path: string): boolean;
 /** 0.7.4: append-only JSON-lines journal on disk for swapDaemon. */
 export declare function fileJournal(path: string): { append(entry: Record<string, unknown>): void; entries(): Record<string, any>[] };
+/** 0.7.4: POASCAN_JOURNAL, else ~/.poascan/journal-<agent>.jsonl. */
+export declare function defaultJournalPath(opts?: { agent?: string | null; path?: string | null; env?: Record<string, string | undefined> | null }): string;
+/** 0.7.4: the daemon's default on-disk journal in Node. */
+export declare function defaultFileJournal(opts?: { agent?: string | null; path?: string | null }): { append(entry: Record<string, unknown>): void; entries(): Record<string, any>[]; path: string; kind: "file" };

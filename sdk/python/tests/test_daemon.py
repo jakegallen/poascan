@@ -145,5 +145,143 @@ class Daemon(unittest.TestCase):
         self.assertIsNone(z.watch_maker(O1))
 
 
+# ---- 0.7.4: the file journal is the daemon's default; a restart resumes without a double pay or a double sign
+import stat
+
+from poascan import autopay as P, autosign as A
+from poascan.daemon import default_journal_path, file_journal as _fj
+from poascan.risk import risk_limits
+
+with open(os.path.join(HERE, "fixtures", "selfcustody_vectors.json")) as fh:
+    RV = json.load(fh)["receipt"]
+ROFFER = RV["offerId"]
+
+
+class SwapMock:
+    base_url = "https://minepoa.com"
+
+    def __init__(self, intents=None, offer=None, post=None):
+        self.intents, self.offer, self.post, self.seen = intents, offer, post, []
+
+    @staticmethod
+    def _pick(v):
+        return v() if callable(v) else v
+
+    def read(self, path, **kw):
+        self.seen.append(("GET", path))
+        return self._pick(self.intents if path.startswith("/api/swap-intents/") else self.offer if path.startswith("/api/swaps/") else None)
+
+    def request(self, method, path, query=None, body=None, headers=None, max_retries=None, timeout=None):
+        self.seen.append((method, path, body))
+        r = self._pick(self.post)
+        return r if r is not None else {"ok": True, "offer": ROFFER, "ref": RV["ref"], "receipt_ready": True}
+
+
+class Payer:
+    def __init__(self):
+        self.calls = []
+
+    def pay(self, p):
+        self.calls.append(p)
+        return {"txid": "SIG1"}
+
+
+class Signer:
+    address = RV["signedBy"]
+
+    def __init__(self):
+        self.calls = []
+
+    def sign(self, payload):
+        self.calls.append(payload)
+        return RV["recvSig"]
+
+
+class DefaultJournal(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        self.old = {k: os.environ.get(k) for k in ("HOME", "POASCAN_JOURNAL")}
+        os.environ["HOME"] = self.home
+        os.environ.pop("POASCAN_JOURNAL", None)
+
+    def tearDown(self):
+        for k, v in self.old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def test_default_path_permissions_and_memory_opt_out(self):
+        mp = SwapMock(intents=[], offer=None)
+        d = swap_daemon(mp, agent="poa1agent", feed=False)
+        d.watch_maker(O1)
+        d.stop()
+        p = os.path.join(self.home, ".poascan", "journal-poa1agent.jsonl")
+        self.assertEqual(default_journal_path("poa1agent"), p)
+        with open(p) as fh:
+            self.assertIn("maker_watch", fh.read())
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(p)).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o600)
+        env = os.path.join(self.home, "custom.jsonl")
+        os.environ["POASCAN_JOURNAL"] = env
+        swap_daemon(mp, feed=False).stop()
+        self.assertTrue(os.path.exists(env))
+        os.environ.pop("POASCAN_JOURNAL")
+        m = swap_daemon(mp, journal="memory", feed=False)
+        self.assertEqual(m.status()["journal"]["kind"], "memory")
+        m.stop()
+
+    def test_restart_no_double_pay_or_sign(self):
+        fast = dict(sleep=lambda s: None, poll_s=0.01, max_polls=3)
+        taker_intents = [{"ref": RV["ref"], "taker": RV["taker"], "receipt_ready": True, "broadcast": False, "created": 1796404907, "recv_sig": RV["recvSig"]}]
+        held = {"offer_id": ROFFER, "state": "held", **RV["offer"]}
+        py = Payer()
+        topts = dict(agent="t", feed=False, payer=py, risk=risk_limits(env={}), auto_pay_options=fast)
+        P.reset_auto_pay_dedupe()
+        d1 = swap_daemon(SwapMock(taker_intents, held), **topts)
+        h = d1.watch_taker(ROFFER, RV["ref"], terms=RV["offer"], taker=RV["taker"], receipt=RV["recvSig"])
+        h.wait(5)
+        d1.stop()
+        self.assertEqual(len(py.calls), 1)
+        P.reset_auto_pay_dedupe()   # "restart": only the file journal remains
+        d2 = swap_daemon(SwapMock(taker_intents, held), **topts)
+        self.assertEqual(d2.status()["taker_watchers"], [])
+        d2.stop()
+        self.assertEqual(len(py.calls), 1, "a restart must not pay the same ref again")
+
+        # crash mid-swap: pay_attempt journaled, taker_done never written, so the watch is resumed and must not pay again
+        crash = os.path.join(self.home, "crash.jsonl")
+        cj = _fj(crash)
+        cj.append({"kind": "taker_watch", "offer": ROFFER, "ref": RV["ref"], "terms": RV["offer"], "taker": RV["taker"], "receipt": RV["recvSig"]})
+        cj.append({"kind": "pay_attempt", "offer": ROFFER, "ref": RV["ref"]})
+        P.reset_auto_pay_dedupe()
+        d3 = swap_daemon(SwapMock(taker_intents, held), **{**topts, "journal": crash})
+        self.assertEqual(d3.status()["taker_watchers"], [ROFFER + ":" + RV["ref"]])
+        time.sleep(0.2)
+        d3.stop()
+        self.assertEqual(len(py.calls), 1, "a resumed taker watch must not pay a ref the journal already records")
+
+        # maker: sign once, restart, no second sign
+        A.reset_auto_sign_dedupe()
+        sg = Signer()
+        st = {"ready": False}
+        maker_intents = lambda: [{"ref": RV["ref"], "taker": RV["taker"], "receipt_ready": st["ready"], "broadcast": False, "created": 1796404907}]
+
+        def post():
+            st["ready"] = True
+            return {"ok": True, "offer": ROFFER, "ref": RV["ref"], "receipt_ready": True}
+        mopts = dict(agent="m", feed=False, signer=sg, auto_sign_options=fast)
+        m1 = swap_daemon(SwapMock(maker_intents, {"offer_id": ROFFER, "state": "open", **RV["offer"]}, post), **mopts)
+        mh = m1.watch_maker(ROFFER, terms=RV["offer"])
+        mh.wait(5)
+        m1.stop()
+        self.assertEqual(len(sg.calls), 1)
+        A.reset_auto_sign_dedupe()
+        m2 = swap_daemon(SwapMock(maker_intents, {"offer_id": ROFFER, "state": "open", **RV["offer"]}, post), **mopts)
+        time.sleep(0.2)
+        m2.stop()
+        self.assertEqual(len(sg.calls), 1, "a restart must not sign the same receipt again")
+
+
 if __name__ == "__main__":
     unittest.main()

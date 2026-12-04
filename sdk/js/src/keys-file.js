@@ -1,7 +1,8 @@
 // Node-only: an Idempotency-Key store on disk, so a retry after a crash reuses the same key. Not imported by the browser entry.
 // The file holds keys only (not secrets), written 0600 next to a temp file and renamed.
-import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { readFileSync, writeFileSync, renameSync, mkdirSync, openSync, closeSync, existsSync, unlinkSync, appendFileSync, fsyncSync, chmodSync, statSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { homedir } from "node:os";
 
 export function fileKeyStore(path) {
   const load = () => { try { const j = JSON.parse(readFileSync(path, "utf8")); return j && typeof j === "object" ? j : {}; } catch { return {}; } };
@@ -9,8 +10,6 @@ export function fileKeyStore(path) {
   return { get: (i) => load()[i], set: (i, k) => { const o = load(); o[i] = k; save(o); }, delete: (i) => { const o = load(); delete o[i]; save(o); } };
 }
 
-import { openSync, closeSync, existsSync, unlinkSync, appendFileSync, fsyncSync } from "node:fs";
-import { join } from "node:path";
 
 /** fileKeyStore also holds the take flow's saved stage (ids and stages, never a credential). Alias for clarity. */
 export const fileStateStore = fileKeyStore;
@@ -44,4 +43,26 @@ export function fileJournal(path) {
       return out;
     },
   };
+}
+
+
+
+const safeName = (n) => String(n || "default").replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 80) || "default";
+
+/** 0.7.4: the default daemon journal path: POASCAN_JOURNAL, else ~/.poascan/journal-<agent>.jsonl ("default" when no agent). Node only. */
+export function defaultJournalPath({ agent = null, path = null, env = null } = {}) {
+  if (path) return path;
+  const e = env ?? globalThis["process"]?.env ?? {};
+  if (e.POASCAN_JOURNAL) return e.POASCAN_JOURNAL;
+  return join(homedir(), ".poascan", `journal-${safeName(agent)}.jsonl`);
+}
+
+/** 0.7.4: the daemon's default journal in Node: fileJournal at defaultJournalPath, dir 0700 (tightened if it exists looser). */
+export function defaultFileJournal(opts = {}) {
+  const path = defaultJournalPath(opts);
+  const dir = dirname(path);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try { if ((statSync(dir).mode & 0o077) !== 0) chmodSync(dir, 0o700); } catch { /* ignore */ }
+  const j = fileJournal(path);
+  return { ...j, path, kind: "file" };
 }

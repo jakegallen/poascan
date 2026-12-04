@@ -158,3 +158,126 @@ test("0.7.4 daemon: a fill event from the feed stops the watchers on that offer 
   assert.equal(rep.maker.size, 0);
   await d.stop();
 });
+
+// ---- 0.7.4: the file journal is the daemon's default in Node; a restart resumes without a double pay or a double sign
+import { mkdtempSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join as pjoin } from "node:path";
+import { resetAutoPayDedupe } from "../src/autopay.js";
+import { resetAutoSignDedupe } from "../src/autosign.js";
+import * as NodeEntry from "../src/index.js";
+
+const RV = JSON.parse(readFileSync(new URL("./fixtures/selfcustody_vectors.json", import.meta.url), "utf8")).receipt;
+const ROFFER = RV.offerId;
+const tmpHome = () => mkdtempSync(pjoin(tmpdir(), "poascan-journal-"));
+
+function swapMock({ intents, offer, post }) {
+  const seen = [];
+  const pick = (v) => (typeof v === "function" ? v() : v);
+  return {
+    seen,
+    async read(path) {
+      seen.push(["GET", path]);
+      const r = pick(path.startsWith("/api/swap-intents/") ? intents : path.startsWith("/api/swaps/") ? offer : undefined);
+      if (r === undefined) { const e = new Error("HTTP 404"); e.status = 404; throw e; }
+      return r;
+    },
+    async request(method, path, o = {}) { seen.push([method, path, o.body]); return pick(post) ?? { ok: true, offer: ROFFER, ref: RV.ref, receipt_ready: true }; },
+  };
+}
+const until = async (fn, ms = 3000) => { const end = Date.now() + ms; while (Date.now() < end) { if (await fn()) return true; await tick(); } return false; };
+
+test("0.7.4 daemon default journal: Node writes ~/.poascan/journal-<agent>.jsonl (POASCAN_JOURNAL overrides), dir 0700; journal: \"memory\" opts out", async () => {
+  const home = tmpHome();
+  const oldHome = process.env.HOME, oldJ = process.env.POASCAN_JOURNAL;
+  process.env.HOME = home; delete process.env.POASCAN_JOURNAL;
+  try {
+    const mp = { async read() { return []; } };
+    const d = NodeEntry.swapDaemon(mp, { agent: "poa1agent", feed: false });
+    await d.ready;
+    await d.watchMaker(O1);
+    await d.stop();
+    const p = pjoin(home, ".poascan", "journal-poa1agent.jsonl");
+    assert.ok(readFileSync(p, "utf8").includes("maker_watch"));
+    assert.equal(statSync(pjoin(home, ".poascan")).mode & 0o777, 0o700);
+    assert.equal(statSync(p).mode & 0o777, 0o600);
+    const env = pjoin(home, "custom.jsonl");
+    process.env.POASCAN_JOURNAL = env;
+    const d2 = NodeEntry.swapDaemon(mp, { feed: false });
+    await d2.ready; await d2.stop();
+    assert.ok(readFileSync(env, "utf8").includes("daemon_start"));
+    delete process.env.POASCAN_JOURNAL;
+    const d3 = NodeEntry.swapDaemon(mp, { journal: "memory", feed: false });
+    await d3.ready;
+    assert.equal(d3.journal().kind ?? "memory", "memory");
+    await d3.stop();
+  } finally {
+    if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
+    if (oldJ === undefined) delete process.env.POASCAN_JOURNAL; else process.env.POASCAN_JOURNAL = oldJ;
+  }
+});
+
+test("0.7.4 daemon restart on the default file journal: no double pay, no double sign", async () => {
+  const home = tmpHome();
+  const oldHome = process.env.HOME, oldJ = process.env.POASCAN_JOURNAL;
+  process.env.HOME = home; delete process.env.POASCAN_JOURNAL;
+  const fast = { sleep: instant, pollMs: 1 };
+  try {
+    // taker: pay once
+    resetAutoPayDedupe();
+    const pays = [];
+    const payer = { async pay(p) { pays.push(p); return { txid: "SIG1" }; } };
+    const takerState = { intents: [{ ref: RV.ref, taker: RV.taker, receipt_ready: true, broadcast: false, created: 1796404907, recv_sig: RV.recvSig }], offer: { offer_id: ROFFER, state: "held", ...RV.offer } };
+    const opts = () => ({ agent: "t", feed: false, payer, risk: riskLimits({ env: {} }), autoPayOptions: { ...fast, maxPolls: 3 } });
+    const d1 = NodeEntry.swapDaemon(swapMock(takerState), opts());
+    await d1.ready;
+    const h1 = await d1.watchTaker(ROFFER, { ref: RV.ref, terms: RV.offer, taker: RV.taker, receipt: RV.recvSig });
+    await h1.done;
+    await d1.stop();
+    assert.equal(pays.length, 1);
+    // "restart": the process-wide record is gone, only the file journal remains
+    resetAutoPayDedupe();
+    const d2 = NodeEntry.swapDaemon(swapMock(takerState), opts());
+    await d2.ready;
+    assert.deepEqual((await d2.status()).takerWatchers, [], "a paid ref is closed in the journal and not resumed");
+    await d2.stop();
+    assert.equal(pays.length, 1, "a restart must not pay the same ref again");
+
+    // crash mid-swap: the ref was paid (pay_attempt in the journal) but taker_done was never written, so the watch is resumed
+    const crashPath = pjoin(home, "crash.jsonl");
+    const cj = (await import("../src/keys-file.js")).fileJournal(crashPath);
+    cj.append({ kind: "taker_watch", offer: ROFFER, ref: RV.ref, terms: RV.offer, taker: RV.taker, receipt: RV.recvSig });
+    cj.append({ kind: "pay_attempt", offer: ROFFER, ref: RV.ref });
+    resetAutoPayDedupe();
+    const d3 = NodeEntry.swapDaemon(swapMock(takerState), { ...opts(), journal: crashPath });
+    await d3.ready;
+    assert.deepEqual((await d3.status()).takerWatchers, [`${ROFFER}:${RV.ref}`], "an unfinished taker watch is resumed");
+    await new Promise((r) => setTimeout(r, 60));
+    await d3.stop();
+    assert.equal(pays.length, 1, "a resumed taker watch must not pay a ref the journal already records");
+
+    // maker: sign once
+    resetAutoSignDedupe();
+    const signs = [];
+    const signer = { address: RV.signedBy, async sign(p) { signs.push(p); return RV.recvSig; } };
+    const st = { ready: false };
+    const makerState = { intents: () => [{ ref: RV.ref, taker: RV.taker, receipt_ready: st.ready, broadcast: false, created: 1796404907 }], offer: { offer_id: ROFFER, state: "open", ...RV.offer },
+      post: () => { st.ready = true; return { ok: true, offer: ROFFER, ref: RV.ref, receipt_ready: true }; } };
+    const mopts = () => ({ agent: "m", feed: false, signer, autoSignOptions: { ...fast, maxPolls: 3 } });
+    const m1 = NodeEntry.swapDaemon(swapMock(makerState), mopts());
+    await m1.ready;
+    const mh = await m1.watchMaker(ROFFER, { terms: RV.offer });
+    await mh.done;
+    await m1.stop();
+    assert.equal(signs.length, 1);
+    resetAutoSignDedupe();
+    const m2 = NodeEntry.swapDaemon(swapMock(makerState), mopts());
+    await m2.ready;
+    await new Promise((r) => setTimeout(r, 50));
+    await m2.stop();
+    assert.equal(signs.length, 1, "a restart must not sign the same receipt again");
+  } finally {
+    if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
+    if (oldJ === undefined) delete process.env.POASCAN_JOURNAL; else process.env.POASCAN_JOURNAL = oldJ;
+  }
+});

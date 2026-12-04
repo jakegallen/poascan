@@ -13,10 +13,14 @@ import { eventFeed } from "./feed.js";
 const HEX64 = /^[0-9a-f]{64}$/i;
 const sleepDefault = (ms, signal) => new Promise((r) => { const t = setTimeout(r, ms); signal?.addEventListener?.("abort", () => { clearTimeout(t); r(); }, { once: true }); });
 
-/** In-memory append-only journal ({ append, entries }). Use a file journal in Node to survive a restart. */
+let defaultJournalFactory = null;
+/** Node entry only (index.js): registers the on-disk journal used when the caller passes none. The browser entry registers nothing, so its default stays in memory. */
+export function setDefaultJournalFactory(fn) { defaultJournalFactory = typeof fn === "function" ? fn : null; }
+
+/** In-memory append-only journal ({ append, entries }). Survives nothing: pass journal: "memory" explicitly only for tests or one-off runs. */
 export function memoryJournal() {
   const rows = [];
-  return { append: (r) => { rows.push(JSON.parse(JSON.stringify(r))); }, entries: () => rows.slice() };
+  return { kind: "memory", append: (r) => { rows.push(JSON.parse(JSON.stringify(r))); }, entries: () => rows.slice() };
 }
 
 async function loadRows(journal) {
@@ -46,7 +50,8 @@ export function replayJournal(rows = []) {
 
 /**
  * Start the daemon. Options:
- * - minepoa client; journal ({ append, entries }) (default in memory: survives nothing; pass a file journal to resume after a restart).
+ * - minepoa client; journal: a journal ({ append, entries }), a file path, or "memory". Default (Node): an append-only file journal at
+ *   POASCAN_JOURNAL, else ~/.poascan/journal-<agent>.jsonl (agent option, else "default"), dir 0700, file 0600, fsync per line. Browser: in memory.
  * - signer (maker receipt signer) and payer (taker pay hook): live when supplied. autoSign: false / autoPay: false opt out.
  * - risk: a riskLimits() gate (default one with the default caps). risk: false drops the caps; the kill switch stays armed.
  * - feed: false opts out of the POAScan event feed client; feedOptions { baseUrl, fetch, agent }.
@@ -57,13 +62,26 @@ export function replayJournal(rows = []) {
  * Returns a handle: watchMaker(offer, { terms }), watchTaker(offer, { ref, terms, taker, receipt }), notify(event) (webhook entry point),
  * stop(), status(), pnl({ prices }), kill(reason), resume(), done.
  */
+async function resolveJournal(opt, { agent = null, journalPath = null } = {}) {
+  if (opt === "memory" || opt === false) return memoryJournal();
+  if (opt && typeof opt === "object") return opt;
+  if (typeof opt === "string" && opt) {
+    if (!defaultJournalFactory) throw new Error("a journal file path needs Node; use journal: \"memory\" in the browser");
+    return defaultJournalFactory({ path: opt });
+  }
+  if (journalPath && defaultJournalFactory) return defaultJournalFactory({ path: journalPath });
+  if (defaultJournalFactory) return defaultJournalFactory({ agent });
+  return memoryJournal();
+}
+
 export function swapDaemon(minepoa, options = {}) {
-  const { journal = memoryJournal(), signer = null, payer = null, daemon, autoSign, autoPay, risk, feed, feedOptions = {}, ledger,
+  const { journal: journalOpt, signer = null, payer = null, daemon, autoSign, autoPay, risk, feed, feedOptions = {}, ledger,
     quote = null, scan = null, fillCheck = null, onEvent = null, fillPollMs = 30000, sleep = sleepDefault, now = Date.now, signal = null,
     autoSignOptions = {}, autoPayOptions = {} } = options;
   const off = daemon === false;
   const gate = risk === undefined || risk === null ? riskLimits() : risk === false ? riskLimits({ limits: false }) : risk;
-  const book = ledger === false ? null : pnlLedger({ journal, now });
+  let journal = null;
+  const book = () => (ledger === false || !journal ? null : pnlLedger({ journal, now }));
   const watchers = { maker: new Map(), taker: new Map(), fill: new Map() };
   const events = [];
   let stopped = off, ready = null, feedHandle = null, quoteHandle = null, scanHandle = null;
@@ -91,9 +109,10 @@ export function swapDaemon(minepoa, options = {}) {
       watchers.taker.delete(key);
       if (["paid", "already_broadcast"].includes(s?.reason)) {
         await write({ kind: "taker_done", offer, ref, reason: s.reason });
-        if (book && rec.terms) {
+        const bk = book();
+        if (bk && rec.terms) {
           const t = rec.terms.body ?? rec.terms;
-          try { await book.record({ offer, side: "taker", poa: t.amount ?? t.poa_locked, asset: t.want?.asset, amount: t.want?.amount }); } catch { /* ignore */ }
+          try { await bk.record({ offer, side: "taker", poa: t.amount ?? t.poa_locked, asset: t.want?.asset, amount: t.want?.amount }); } catch { /* ignore */ }
         }
       }
       emit({ kind: "taker_stop", offer, ref, reason: s?.reason });
@@ -141,6 +160,7 @@ export function swapDaemon(minepoa, options = {}) {
 
   ready = (async () => {
     if (off) return;
+    journal = await resolveJournal(journalOpt, { agent: options.agent, journalPath: options.journalPath });
     const rep = replayJournal(await loadRows(journal));
     for (const rec of rep.maker.values()) { if (!HEX64.test(String(rec.offer))) continue; try { startMaker(rec.offer, rec.terms); startFill(rec.offer); } catch (e) { emit({ kind: "resume_failed", offer: rec.offer, detail: String(e?.message || e).slice(0, 160) }); } }
     for (const rec of rep.taker.values()) { if (!HEX64.test(String(rec.offer))) continue; try { startTaker(rec.offer, rec.ref, rec); startFill(rec.offer); } catch (e) { emit({ kind: "resume_failed", offer: rec.offer, detail: String(e?.message || e).slice(0, 160) }); } }
@@ -155,6 +175,8 @@ export function swapDaemon(minepoa, options = {}) {
   const handle = {
     ready,
     active: !off,
+    /** The journal in use (after ready): { kind: "file" | "memory" | "custom", path }. */
+    journal: async () => { await ready; return journal ? { kind: journal.kind ?? "custom", path: journal.path ?? null } : { kind: "none", path: null }; },
     async watchMaker(offer, { terms = null } = {}) {
       if (off) return null;
       if (!HEX64.test(String(offer || ""))) throw new TypeError("offer must be a 64-hex offer id");
@@ -184,10 +206,10 @@ export function swapDaemon(minepoa, options = {}) {
     },
     async kill(reason) { return gate.kill(reason); },
     resume() { return gate.resume(); },
-    async pnl(opts = {}) { return book ? book.summary(opts) : null; },
+    async pnl(opts = {}) { await ready; const bk = book(); return bk ? bk.summary(opts) : null; },
     status: async () => ({ active: !off && !stopped, makerWatchers: [...watchers.maker.keys()], takerWatchers: [...watchers.taker.keys()],
       feed: feedHandle?.status() ?? { active: false, reason: feed === false ? "opted_out" : null }, quote: quoteHandle?.status() ?? null, scanner: scanHandle?.status() ?? null,
-      risk: await gate.status() }),
+      risk: await gate.status(), journal: journal ? { kind: journal.kind ?? "custom", path: journal.path ?? null } : null }),
     events,
     async stop(reason = "stopped") {
       stopped = true;
