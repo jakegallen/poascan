@@ -901,12 +901,16 @@ def swaps_card(a, total, qs):
     return card("Offers", body + pg, X.usd_toggle(), id="swaps")
 
 def pnl_card(a, qs):
-    """0.7.4: P&L for this Agent from POAScan's swap index (filled swaps, local only). Terse labels, USD inline, 20 a page with Next."""
+    """0.7.4: P&L for this Agent from POAScan's swap index (filled swaps, local only). Terse labels, USD inline, 20 a page with Next.
+    Its own pager (?pnl_offset=), so paging it leaves the Offers list alone. No fee column or fee text: the 1% fee is counted
+    inside the P&L numbers and the fee text lives only on /swaps."""
     import importlib
     _P = importlib.import_module("poascan.swap.pnl")
     from .govhub import pager, PAGE
-    from . import apps as _AP
-    off = _AP._off(qs)
+    try:
+        off = max(0, int(((qs or {}).get("pnl_offset") or ["0"])[0]))
+    except (TypeError, ValueError):
+        off = 0
     try:
         d = _P.pnl(a, offset=off, limit=PAGE)
     except Exception:
@@ -924,13 +928,12 @@ def pnl_card(a, qs):
     for r in d["rows"]:
         side = "Maker" if r["side"] == "maker" else "Taker"
         want = f'<span class="num">{plain(r["amount"], 6)}</span> <span class="unit">{E(r["asset"] or "")}</span>'
-        fee = f'<span class="num">{plain(r["fee_poa"], 2)}</span>' if r["fee_poa"] else "···"
-        out.append([f'<a class="mono" href="/offer/{E(r["offer"])}">{E(r["offer"][:8])}</a>', side, poa(r["poa"]), want, fee, usd(r["usd"]), usd(r["running_usd"]), rel(r["ts"])])
-    body = table(["Offer", "Side", "POA", "For", "Fee", "P&amp;L", "Running", "When"], out, cls="wrapt", pri=[1, 5, 6])
+        out.append([f'<a class="mono" href="/offer/{E(r["offer"])}">{E(r["offer"][:8])}</a>', side, poa(r["poa"]), want, usd(r["usd"]), usd(r["running_usd"]), rel(r["ts"])])
+    body = table(["Offer", "Side", "POA", "For", "P&amp;L", "Running", "When"], out, cls="wrapt", pri=[1, 4, 5])
     net = ", ".join(f'{"+" if v > 0 else ""}{plain(v, 6 if k != "POA" else 2)} {E(k)}' for k, v in d["net"].items() if v)
     head = (f'<p class="note">Swaps {d["swaps"]} (maker {d["maker_swaps"]}, taker {d["taker_swaps"]}). '
-            f'Fees {plain(d["fees_poa"], 2)} POA. Net {net or "0"}. Profit {usd(d["profit_usd"])}.</p>')
-    pg = pager(d["total"], off, lambda o: f"/address/{E(a)}?tab=swaps" + (f"&amp;offset={o}" if o else ""))
+            f'Net {net or "0"}. Profit {usd(d["profit_usd"])}.</p>')
+    pg = pager(d["total"], off, lambda o: f"/address/{E(a)}?tab=swaps" + (f"&amp;pnl_offset={o}" if o else ""))
     return card("P&amp;L", head + body + pg, id="pnl")
 
 def atp20_card(a, total, qs):
