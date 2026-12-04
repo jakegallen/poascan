@@ -4,7 +4,7 @@
 // The SDK never receives, stores or logs a private key: a signer object that carries key material is refused.
 // The hosted bearer path (flow.js) is untouched. Browser safe: WebCrypto only, no node: imports.
 import { cleanText } from "./errors.js";
-import { readOfferIntents, multiIntentView, otherTakerIntentCheck, readOfferState, checkinOutcome } from "./intents.js";
+import { readOfferIntents, multiIntentView, otherTakerIntentCheck, offerStateOfRow, checkinOutcome } from "./intents.js";
 
 export const POA_CHAIN_ID = "poa-mainnet-1";
 const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -133,6 +133,116 @@ async function callHook(signer, payload) {
 }
 
 const utf8 = (s) => new TextEncoder().encode(s);
+
+// ---------- pure JS SHA-512 and Ed25519 verify (RFC 8032), for receipt verification on Node 18 and in browsers ----------
+const K = [
+  0x428a2f98d728ae22n, 0x7137449123ef65cdn, 0xb5c0fbcfec4d3b2fn, 0xe9b5dba58189dbbcn, 0x3956c25bf348b538n, 0x59f111f1b605d019n, 0x923f82a4af194f9bn, 0xab1c5ed5da6d8118n,
+  0xd807aa98a3030242n, 0x12835b0145706fben, 0x243185be4ee4b28cn, 0x550c7dc3d5ffb4e2n, 0x72be5d74f27b896fn, 0x80deb1fe3b1696b1n, 0x9bdc06a725c71235n, 0xc19bf174cf692694n,
+  0xe49b69c19ef14ad2n, 0xefbe4786384f25e3n, 0x0fc19dc68b8cd5b5n, 0x240ca1cc77ac9c65n, 0x2de92c6f592b0275n, 0x4a7484aa6ea6e483n, 0x5cb0a9dcbd41fbd4n, 0x76f988da831153b5n,
+  0x983e5152ee66dfabn, 0xa831c66d2db43210n, 0xb00327c898fb213fn, 0xbf597fc7beef0ee4n, 0xc6e00bf33da88fc2n, 0xd5a79147930aa725n, 0x06ca6351e003826fn, 0x142929670a0e6e70n,
+  0x27b70a8546d22ffcn, 0x2e1b21385c26c926n, 0x4d2c6dfc5ac42aedn, 0x53380d139d95b3dfn, 0x650a73548baf63den, 0x766a0abb3c77b2a8n, 0x81c2c92e47edaee6n, 0x92722c851482353bn,
+  0xa2bfe8a14cf10364n, 0xa81a664bbc423001n, 0xc24b8b70d0f89791n, 0xc76c51a30654be30n, 0xd192e819d6ef5218n, 0xd69906245565a910n, 0xf40e35855771202an, 0x106aa07032bbd1b8n,
+  0x19a4c116b8d2d0c8n, 0x1e376c085141ab53n, 0x2748774cdf8eeb99n, 0x34b0bcb5e19b48a8n, 0x391c0cb3c5c95a63n, 0x4ed8aa4ae3418acbn, 0x5b9cca4f7763e373n, 0x682e6ff3d6b2b8a3n,
+  0x748f82ee5defb2fcn, 0x78a5636f43172f60n, 0x84c87814a1f0ab72n, 0x8cc702081a6439ecn, 0x90befffa23631e28n, 0xa4506cebde82bde9n, 0xbef9a3f7b2c67915n, 0xc67178f2e372532bn,
+  0xca273eceea26619cn, 0xd186b8c721c0c207n, 0xeada7dd6cde0eb1en, 0xf57d4f7fee6ed178n, 0x06f067aa72176fban, 0x0a637dc5a2c898a6n, 0x113f9804bef90daen, 0x1b710b35131c471bn,
+  0x28db77f523047d84n, 0x32caab7b40c72493n, 0x3c9ebe0a15c9bebcn, 0x431d67c49c100d4cn, 0x4cc5d4becb3e42b6n, 0x597f299cfc657e2an, 0x5fcb6fab3ad6faecn, 0x6c44198c4a475817n,
+];
+const M = (1n << 64n) - 1n;
+const rotr = (x, n) => ((x >> n) | (x << (64n - n))) & M;
+function sha512(msg) {
+  const len = msg.length;
+  const bitLen = BigInt(len) * 8n;
+  const padLen = ((len + 16 + 128) & ~127) ;
+  const buf = new Uint8Array(padLen);
+  buf.set(msg); buf[len] = 0x80;
+  for (let i = 0; i < 16; i++) buf[padLen - 1 - i] = Number((bitLen >> BigInt(8 * i)) & 0xffn);
+  let H = [0x6a09e667f3bcc908n, 0xbb67ae8584caa73bn, 0x3c6ef372fe94f82bn, 0xa54ff53a5f1d36f1n, 0x510e527fade682d1n, 0x9b05688c2b3e6c1fn, 0x1f83d9abfb41bd6bn, 0x5be0cd19137e2179n];
+  const W = new Array(80);
+  for (let off = 0; off < padLen; off += 128) {
+    for (let i = 0; i < 16; i++) { let w = 0n; for (let j = 0; j < 8; j++) w = (w << 8n) | BigInt(buf[off + i * 8 + j]); W[i] = w; }
+    for (let i = 16; i < 80; i++) {
+      const s0 = rotr(W[i - 15], 1n) ^ rotr(W[i - 15], 8n) ^ (W[i - 15] >> 7n);
+      const s1 = rotr(W[i - 2], 19n) ^ rotr(W[i - 2], 61n) ^ (W[i - 2] >> 6n);
+      W[i] = (W[i - 16] + s0 + W[i - 7] + s1) & M;
+    }
+    let [a, b, c, d, e, f, g, h] = H;
+    for (let i = 0; i < 80; i++) {
+      const S1 = rotr(e, 14n) ^ rotr(e, 18n) ^ rotr(e, 41n);
+      const ch = (e & f) ^ (~e & M & g);
+      const t1 = (h + S1 + ch + K[i] + W[i]) & M;
+      const S0 = rotr(a, 28n) ^ rotr(a, 34n) ^ rotr(a, 39n);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) & M;
+      h = g; g = f; f = e; e = (d + t1) & M; d = c; c = b; b = a; a = (t1 + t2) & M;
+    }
+    H = H.map((x, i) => (x + [a, b, c, d, e, f, g, h][i]) & M);
+  }
+  const out = new Uint8Array(64);
+  H.forEach((x, i) => { for (let j = 0; j < 8; j++) out[i * 8 + j] = Number((x >> BigInt(56 - 8 * j)) & 0xffn); });
+  return out;
+}
+
+const P = (1n << 255n) - 19n;
+const L = (1n << 252n) + 27742317777372353535851937790883648493n;
+const mod = (a, m = P) => ((a % m) + m) % m;
+const pow = (a, e, m = P) => { let r = 1n; a = mod(a, m); while (e > 0n) { if (e & 1n) r = r * a % m; a = a * a % m; e >>= 1n; } return r; };
+const D = mod(-121665n * pow(121666n, P - 2n));
+const SQRT_M1 = pow(2n, (P - 1n) / 4n);
+
+function recoverX(y, sign) {
+  if (y >= P) return null;
+  const xx = mod((y * y - 1n) * pow(mod(D * y * y + 1n), P - 2n));
+  let x = pow(xx, (P + 3n) / 8n);
+  if (mod(x * x - xx) !== 0n) x = mod(x * SQRT_M1);
+  if (mod(x * x - xx) !== 0n) return null;
+  if (x === 0n && sign) return null;
+  if ((x & 1n) !== (sign ? 1n : 0n)) x = P - x;
+  return x;
+}
+const add = (A, B) => {
+  const a = mod((A[1] - A[0]) * (B[1] - B[0]));
+  const b = mod((A[1] + A[0]) * (B[1] + B[0]));
+  const c = mod(2n * A[3] * B[3] * D);
+  const dd = mod(2n * A[2] * B[2]);
+  const e = mod(b - a), f = mod(dd - c), g = mod(dd + c), h = mod(b + a);
+  return [mod(e * f), mod(g * h), mod(f * g), mod(e * h)];
+};
+function mul(s, Pt) {
+  let Q = [0n, 1n, 1n, 0n];
+  while (s > 0n) { if (s & 1n) Q = add(Q, Pt); Pt = add(Pt, Pt); s >>= 1n; }
+  return Q;
+}
+const leToBig = (b) => { let n = 0n; for (let i = b.length - 1; i >= 0; i--) n = (n << 8n) | BigInt(b[i]); return n; };
+function decodePoint(b) {
+  const n = leToBig(b);
+  const sign = (n >> 255n) === 1n;
+  const y = n & ((1n << 255n) - 1n);
+  const x = recoverX(y, sign);
+  if (x === null) return null;
+  return [x, y, 1n, mod(x * y)];
+}
+const negate = (Pt) => [mod(-Pt[0]), Pt[1], Pt[2], mod(-Pt[3])];
+const GY = mod(4n * pow(5n, P - 2n));
+const GX = recoverX(GY, false);
+const G = [GX, GY, 1n, mod(GX * GY)];
+function eq(A, B) {
+  return mod(A[0] * B[2] - B[0] * A[2]) === 0n && mod(A[1] * B[2] - B[1] * A[2]) === 0n;
+}
+/** Verify an Ed25519 signature. pub, sig: Uint8Array; msg: Uint8Array. Returns true/false. */
+function ed25519Verify(pub, sig, msg) {
+  if (!pub || pub.length !== 32 || !sig || sig.length !== 64) return false;
+  const dA = decodePoint(pub);
+  const negA = dA && negate(dA);
+  const R = decodePoint(sig.slice(0, 32));
+  if (!negA || !R) return false;
+  const s = leToBig(sig.slice(32));
+  if (s >= L) return false;
+  const cat = new Uint8Array(64 + msg.length);
+  cat.set(sig.slice(0, 32), 0); cat.set(pub, 32); cat.set(msg, 64);
+  const k = mod(leToBig(sha512(cat)), L);
+  const chk = add(mul(s, G), mul(k, negA));
+  return eq(chk, R);
+}
 
 // ---------- reads: nonce and chain id ----------
 // F51 (Dec 4 2026): a minepoa nonce read took 21.5 s. Self-custody reads use a generous 60 s timeout.
@@ -435,26 +545,86 @@ export function intentRequest({ offer, signedTx } = {}) {
   return { method: "POST", path: "/api/hosted/swap-intent", body: { offer, signed_tx: signedTx } };
 }
 
+// ---------- receipt verification (team #120, minepoa operator, Dec 4 09:03 and 09:14 PT) ----------
+export const RECEIPT_NOT_VERIFIED = "receipt_not_verified";
+export const RECV_SIG_REQUIRED = "recv_sig_required";
+
 /**
- * Taker side, self-custody broadcast gate (0.6.8 other_taker_intent guard). Reads minepoa /api/swap-intents/<offer> and the offer state (read only).
- * go is true only when THIS taker's intent (by ref) shows receipt_ready true, is not broadcast, and no other taker's intent is signed or broadcast.
- * Returns the broadcast request described, never sent: for self-custody the taker broadcasts its own signed external payment on its chain.
+ * Verify a maker release receipt the taker holds (local, no network). The message is rebuilt from the offer terms:
+ * poa-swapfill-v1: + canonical({chain_id, offer, maker, taker, poa_amount, want_chain, want_asset, want_amount, want_to, expires_ts, ref}).
+ * verified is true only when recv_sig is a valid signature by the key behind offer.want.to over exactly that message (Solana ed25519).
+ * EVM (ethereum, base) receipts are EIP-191 and are not verified here: verified null, reason receipt_verify_unsupported_chain.
  */
-export async function selfCustodyBroadcastGate(minepoa, { offer, ref, taker, signal } = {}) {
+export function verifyOfferReceipt({ offer, offerId, ref, taker, receipt, recvSig, chainId = POA_CHAIN_ID } = {}) {
+  const sig = recvSig ?? (typeof receipt === "string" ? receipt : receipt?.recv_sig ?? receipt?.recvSig);
+  const base = { verified: false, reason: null, signer: null, message: null, offer: null, ref: ref ?? null, taker: taker ?? null };
+  const o = offer && typeof offer === "object" ? (offer.body && typeof offer.body === "object" ? offer.body : offer) : null;
+  const id = offerId ?? o?.offer_id ?? o?.id ?? (typeof offer === "string" ? offer : null);
+  base.offer = id ?? null;
+  if (!o) return { ...base, reason: "offer_terms_missing: pass the offer row (maker, amount, want, expires_ts)" };
+  if (!HEX64.test(String(id || ""))) return { ...base, reason: "offerId must be a 64-hex offer id" };
+  if (typeof ref !== "string" || !ref) return { ...base, reason: "ref is required" };
+  if (!POA_ADDR.test(String(taker || ""))) return { ...base, reason: "taker must be a poa1 address" };
+  if (typeof sig !== "string" || !sig) return { ...base, reason: "no receipt: the taker does not hold a recv_sig" };
+  let message;
+  try { message = receiptMessage({ offer: o, offerId: id, taker, ref, chainId }); }
+  catch (e) { return { ...base, reason: `offer_terms_missing: ${cleanText(String(e?.message || e), 120)}` }; }
+  const w = o.want || {};
+  const wantTo = w.to ?? o.pay_to;
+  const chain = String(w.chain || "").toLowerCase();
+  const out = { ...base, signer: wantTo ?? null, message, chain };
+  if (chain && !/^(solana)$/.test(chain)) return { ...out, verified: null, reason: `receipt_verify_unsupported_chain: ${chain} receipts are EIP-191; not verified by the SDK` };
+  let ok = false;
+  try { ok = ed25519Verify(base58Decode(String(wantTo)), base58Decode(sig), utf8(message)); } catch { ok = false; }
+  return { ...out, verified: ok, reason: ok ? null : "recv_sig does not verify against the want.to key for this offer, ref and terms" };
+}
+
+/**
+ * Taker side, self-custody payment gate (0.6.8 other_taker_intent guard, plus receipt verification).
+ * EXPERIMENTAL self-custody take (team #120): a self-custody taker cannot use /api/hosted/swap-intent (hosted credential required). It pays on
+ * the other chain itself, then submits a swap-fill through POST /api/submit with proof.recv_sig (required on mainnet).
+ * go is true only when the taker HOLDS a receipt whose recv_sig verifies against the want.to key and the exact offer, ref and terms,
+ * no other taker's intent is signed or broadcast, and the offer is open. A verifying receipt blocks the maker's cancel and the auto-refund.
+ * Nobody should pay before holding a verifying receipt. Read only; nothing is sent.
+ */
+export async function selfCustodyBroadcastGate(minepoa, { offer, ref, taker, receipt, recvSig, offerRow, chainId, signal } = {}) {
   if (!HEX64.test(String(offer || ""))) throw new TypeError("offer must be a 64-hex offer id");
   if (typeof ref !== "string" || !ref) throw new TypeError("ref is required");
   const ir = await readOfferIntents(minepoa, offer, signal);
-  const offerState = await readOfferState(minepoa, offer, signal);
+  const or = await readJson(minepoa, `/api/swaps/${offer}`);
+  const row = offerRow ?? (or.ok ? pickOffer(or.body, offer) : null);
+  const offerState = offerStateOfRow(or.ok ? or.body : null, offer);
   const otc = otherTakerIntentCheck(ir.intents, { ref, taker, read: ir.read, warming: ir.warming, offerState });
   const mine = ir.intents.find((x) => x.ref === ref) || null;
+  const rv = verifyOfferReceipt({ offer: row, offerId: offer, ref, taker, receipt, recvSig, chainId: chainId ?? POA_CHAIN_ID });
   const reasons = [];
+  if (rv.verified !== true) reasons.push(`${RECEIPT_NOT_VERIFIED}: ${rv.reason || "receipt not verified"}; do not pay before holding a verifying receipt`);
   if (!otc.ok) reasons.push(otc.detail);
-  if (ir.read && !mine) reasons.push("your intent (ref) is not registered on this offer");
-  if (mine && mine.receiptReady !== true) reasons.push("the maker receipt is not ready for your intent: do not broadcast");
   if (mine && mine.broadcast === true) reasons.push("your payment is already broadcast: go to the fill, do not broadcast again");
   const go = reasons.length === 0;
-  return { go, offer, ref, intent: mine, otherTakerIntent: otc, offerState, intentsRead: { read: ir.read, warming: ir.warming },
-    broadcastRequest: { method: "GET", path: "/api/hosted/swap-broadcast", query: { offer, ref }, note: "hosted route; for self-custody, broadcast your own signed external payment only when go is true" },
+  return { go, offer, ref, taker: taker ?? null, receiptVerified: rv.verified === true, receiptCheck: rv, intent: mine, otherTakerIntent: otc, offerState,
+    intentsRead: { read: ir.read, warming: ir.warming }, experimental: true,
+    fill: { method: "POST", path: "/api/submit", note: "after your external payment lands: build the swap-fill with buildSelfCustodyFill (proof.recv_sig required on mainnet), sign with your hook, submit once" },
+    broadcastRequest: { method: "GET", path: "/api/hosted/swap-broadcast", query: { offer, ref }, note: "hosted route only; a self-custody taker broadcasts its own signed external payment on its chain, only when go is true" },
     reasons, sent: false };
 }
 
+/**
+ * Build the unsigned self-custody swap-fill tx for POST /api/submit. proof.recv_sig is REQUIRED (mainnet: without it the fill never releases).
+ * When offer terms are passed (offerRow), recv_sig must verify against the want.to key for this offer, ref and taker, else blocked.
+ * Returns { ok: false, reason: "recv_sig_required" | "receipt_not_verified" } when blocked. Nothing is signed or sent.
+ */
+export async function buildSelfCustodyFill(minepoa, { signer, from, offer, chain, ref, recvSig, receipt, taker, offerRow, nonce, cid, ts, now = Date.now, chainId } = {}) {
+  const sig = recvSig ?? (typeof receipt === "string" ? receipt : receipt?.recv_sig ?? receipt?.recvSig);
+  if (typeof sig !== "string" || !sig) {
+    return { ok: false, reason: RECV_SIG_REQUIRED, unsigned: null,
+      detail: "proof.recv_sig is required on mainnet: without it the fill never releases. Hold the maker's verifying receipt before you pay." };
+  }
+  let receiptCheck = null;
+  if (offerRow) {
+    receiptCheck = verifyOfferReceipt({ offer: offerRow, offerId: offer, ref, taker: taker ?? from ?? signer?.address, recvSig: sig, chainId: chainId ?? POA_CHAIN_ID });
+    if (receiptCheck.verified !== true) return { ok: false, reason: RECEIPT_NOT_VERIFIED, receiptCheck, unsigned: null };
+  }
+  const built = await buildUnsignedTx(minepoa, { type: "swap-fill", signer, from, offer, chain, ref, recvSig: sig, nonce, cid, ts, now });
+  return { ...built, receiptCheck, experimental: true };
+}

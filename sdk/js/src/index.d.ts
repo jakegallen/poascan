@@ -434,7 +434,11 @@ export declare function receiptMessage(options: { offer: Record<string, unknown>
 export declare function signOfferReceipt(minepoa: unknown, options: { offer: string | Record<string, unknown>; offerId?: string; ref: string; taker?: string; receiptSigner: SelfCustodySignerHook; chainId?: string; allowLater?: boolean; intentsRead?: unknown; signal?: AbortSignal }): Promise<Record<string, any>>;
 export declare function postSignedReceipt(minepoa: unknown, receipt: { offer: string; ref: string; recv_sig: string }, options?: { approve?: (p: unknown) => unknown; dryRun?: boolean; send?: (req: unknown) => unknown; signal?: AbortSignal }): Promise<Record<string, any>>;
 export declare function intentRequest(options: { offer: string; signedTx: string }): { method: "POST"; path: "/api/hosted/swap-intent"; body: { offer: string; signed_tx: string } };
-export declare function selfCustodyBroadcastGate(minepoa: unknown, options: { offer: string; ref: string; taker?: string; signal?: AbortSignal }): Promise<Record<string, any>>;
+export declare function selfCustodyBroadcastGate(minepoa: unknown, options: { offer: string; ref: string; taker?: string; receipt?: string | { recv_sig?: string; recvSig?: string }; recvSig?: string; offerRow?: Record<string, unknown>; chainId?: string; signal?: AbortSignal }): Promise<Record<string, any>>;
+export declare const RECEIPT_NOT_VERIFIED: "receipt_not_verified";
+export declare const RECV_SIG_REQUIRED: "recv_sig_required";
+export declare function verifyOfferReceipt(options: { offer?: string | Record<string, unknown>; offerId?: string; ref: string; taker: string; receipt?: string | { recv_sig?: string; recvSig?: string }; recvSig?: string; chainId?: string }): { verified: boolean | null; reason: string | null; signer: string | null; message: string | null; offer: string | null; ref: string | null; taker: string | null; chain?: string };
+export declare function buildSelfCustodyFill(minepoa: unknown, options: { signer?: SelfCustodySignerHook; from?: string; offer: string; chain: string; ref: string; recvSig?: string; receipt?: string | { recv_sig?: string; recvSig?: string }; taker?: string; offerRow?: Record<string, unknown>; nonce?: number; cid?: string; ts?: number; now?: () => number; chainId?: string }): Promise<Record<string, any>>;
 export declare const SELF_CUSTODY_READ_TIMEOUT_MS: 60000;
 export declare const CHAINS_MAP_UNVERIFIED: "chains_map_unverified";
 export declare const CHAINS_UPDATE_NEXT_STEP: string;

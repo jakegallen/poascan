@@ -152,15 +152,14 @@ class SelfCustodyTests(unittest.TestCase):
         self.assertEqual(b["other_taker_intent"]["hint"], "other_taker_intent")
         ok = MockMinepoa({f"/api/swap-intents/{OFFER}": {"intents": [{"ref": r["ref"], "taker": r["taker"], "created": 100, "receipt_ready": True, "broadcast": False}]},
                           f"/api/swaps/{OFFER}": {"offer_id": OFFER, "state": "open"}})
-        g = SC.self_custody_broadcast_gate(ok, OFFER, r["ref"], taker=r["taker"])
+        # #120: the taker must HOLD a receipt that verifies against the want.to key; without it, blocked.
+        self.assertFalse(SC.self_custody_broadcast_gate(ok, OFFER, r["ref"], taker=r["taker"], offer_row=r["offer"])["go"])
+        g = SC.self_custody_broadcast_gate(ok, OFFER, r["ref"], taker=r["taker"], offer_row=r["offer"], recv_sig=r["recvSig"])
         self.assertTrue(g["go"], g["reasons"])
+        self.assertTrue(g["receipt_verified"])
         nr = MockMinepoa({f"/api/swap-intents/{OFFER}": {"intents": [{"ref": r["ref"], "taker": r["taker"], "created": 100, "receipt_ready": False}]}})
         self.assertFalse(SC.self_custody_broadcast_gate(nr, OFFER, r["ref"])["go"])
         self.assertEqual(SC.intent_request(OFFER, "AAAA")["body"], {"offer": OFFER, "signed_tx": "AAAA"})
-
-
-if __name__ == "__main__":
-    unittest.main()
 
     def test_f50_maker_preflight(self):
         want = V["offer"]["body"]["want"]
@@ -204,3 +203,41 @@ if __name__ == "__main__":
         self.assertEqual(SC.SELF_CUSTODY_READ_TIMEOUT_S, 60)
         for kw in seen:
             self.assertEqual(kw.get("timeout"), 60)
+
+    def test_120_verify_offer_receipt(self):
+        r = V["receipt"]
+        ok = SC.verify_offer_receipt(r["offer"], offer_id=r["offerId"], ref=r["ref"], taker=r["taker"], recv_sig=r["recvSig"])
+        self.assertTrue(ok["verified"]); self.assertEqual(ok["message"], r["message"])
+        self.assertFalse(SC.verify_offer_receipt(r["offer"], offer_id=r["offerId"], ref=r["ref"] + "x", taker=r["taker"], recv_sig=r["recvSig"])["verified"])
+        tampered = {**r["offer"], "want": {**r["offer"]["want"], "amount": "0.020000000"}}
+        self.assertFalse(SC.verify_offer_receipt(tampered, offer_id=r["offerId"], ref=r["ref"], taker=r["taker"], recv_sig=r["recvSig"])["verified"])
+        self.assertFalse(SC.verify_offer_receipt(r["offer"], offer_id=r["offerId"], ref=r["ref"], taker=V["maker"], recv_sig=r["recvSig"])["verified"])
+        self.assertIsNone(SC.verify_offer_receipt({**r["offer"], "want": {**r["offer"]["want"], "chain": "ethereum"}}, offer_id=r["offerId"], ref=r["ref"],
+                                                   taker=r["taker"], recv_sig=r["recvSig"])["verified"])
+
+    def test_120_gate_no_intent_needed(self):
+        r = V["receipt"]
+        mp = MockMinepoa({f"/api/swap-intents/{OFFER}": {"intents": []}, f"/api/swaps/{OFFER}": {"offer_id": OFFER, "state": "open"}})
+        g = SC.self_custody_broadcast_gate(mp, OFFER, r["ref"], taker=r["taker"], offer_row=r["offer"], receipt={"recv_sig": r["recvSig"]})
+        self.assertTrue(g["go"], g["reasons"])
+        bad = SC.self_custody_broadcast_gate(mp, OFFER, "anotherRef", taker=r["taker"], offer_row=r["offer"], recv_sig=r["recvSig"])
+        self.assertFalse(bad["go"]); self.assertTrue(any(x.startswith("receipt_not_verified") for x in bad["reasons"]))
+
+    def test_120_fill_builder(self):
+        r = V["receipt"]
+        f = V["fillWithReceipt"]
+        kw = dict(signer={"address": f["body"]["from"]}, offer=f["body"]["offer"], chain=f["body"]["proof"]["chain"], ref=f["body"]["proof"]["ref"],
+                  nonce=f["body"]["nonce"], cid=f["body"]["cid"], ts=f["body"]["ts"])
+        none = SC.build_self_custody_fill(None, **kw)
+        self.assertFalse(none["ok"]); self.assertEqual(none["reason"], "recv_sig_required")
+        built = SC.build_self_custody_fill(None, recv_sig=f["body"]["proof"]["recv_sig"], **kw)
+        self.assertTrue(built["ok"])
+        self.assertEqual(built["unsigned"], {x: y for x, y in f["body"].items() if x != "sig"})
+        ver = SC.build_self_custody_fill(None, recv_sig=r["recvSig"], offer_row=r["offer"], taker=r["taker"], **kw)
+        self.assertTrue(ver["ok"]); self.assertTrue(ver["receipt_check"]["verified"])
+        wrong = SC.build_self_custody_fill(None, recv_sig="3" + r["recvSig"][1:], offer_row=r["offer"], taker=r["taker"], **kw)
+        self.assertFalse(wrong["ok"]); self.assertEqual(wrong["reason"], "receipt_not_verified")
+
+
+if __name__ == "__main__":
+    unittest.main()

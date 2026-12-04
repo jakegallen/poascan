@@ -10,7 +10,7 @@ import re
 import time
 
 from . import errors as E
-from .intents import (read_offer_intents, multi_intent_view, other_taker_intent_check, read_offer_state, checkin_outcome)
+from .intents import (read_offer_intents, multi_intent_view, other_taker_intent_check, offer_state_of_row, checkin_outcome)
 
 POA_CHAIN_ID = "poa-mainnet-1"
 _B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
@@ -151,6 +151,82 @@ def _call_hook(signer, payload):
             return r["signature"]
     raise ValueError("signer.sign must return a base58 signature string (or signature bytes)")
 
+
+# ---------- pure Python Ed25519 verify (RFC 8032), for receipt verification ----------
+_ED_P = 2**255 - 19
+_ED_L = 2**252 + 27742317777372353535851937790883648493
+_ED_D = (-121665 * pow(121666, _ED_P - 2, _ED_P)) % _ED_P
+_ED_I = pow(2, (_ED_P - 1) // 4, _ED_P)
+
+def _ed_recover_x(y, sign):
+    if y >= _ED_P: return None
+    xx = (y * y - 1) * pow(_ED_D * y * y + 1, _ED_P - 2, _ED_P)
+    x = pow(xx, (_ED_P + 3) // 8, _ED_P)
+    if (x * x - xx) % _ED_P != 0:
+        x = (x * _ED_I) % _ED_P
+    if (x * x - xx) % _ED_P != 0: return None
+    if x == 0 and sign: return None
+    if (x & 1) != sign: x = _ED_P - x
+    return x
+
+def _ed_add(P, Q):
+    x1, y1, z1, t1 = P; x2, y2, z2, t2 = Q
+    a = ((y1 - x1) * (y2 - x2)) % _ED_P
+    b = ((y1 + x1) * (y2 + x2)) % _ED_P
+    c = (2 * t1 * t2 * _ED_D) % _ED_P
+    dd = (2 * z1 * z2) % _ED_P
+    e, f, g, h = b - a, dd - c, dd + c, b + a
+    return (e * f % _ED_P, g * h % _ED_P, f * g % _ED_P, e * h % _ED_P)
+
+def _ed_mul(s, P):
+    Q = (0, 1, 1, 0)
+    while s > 0:
+        if s & 1: Q = _ed_add(Q, P)
+        P = _ed_add(P, P)
+        s >>= 1
+    return Q
+
+_gy = 4 * pow(5, _ED_P - 2, _ED_P) % _ED_P
+_gx = _ed_recover_x(_gy, 0)
+_ED_G = (_gx, _gy, 1, _gx * _gy % _ED_P)
+
+def _ed_decode(b):
+    y = int.from_bytes(b, "little")
+    sign = y >> 255
+    y &= (1 << 255) - 1
+    x = _ed_recover_x(y, sign)
+    if x is None: return None
+    return (x, y, 1, _ED_P - x * y % _ED_P)
+
+def _ed_neg_pub(b):
+    pt = _ed_decode(b)
+    if pt is None: return None
+    x, y, z, t = pt
+    return (_ED_P - x, y, z, _ED_P - t) if x else pt
+
+def _ed_encode_neg(P):
+    # encode -P: x negated
+    x, y, z, _ = P
+    zi = pow(z, _ED_P - 2, _ED_P)
+    x = (-x * zi) % _ED_P
+    y = (y * zi) % _ED_P
+    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+def _ed25519_verify(pub, sig, msg):
+    if len(pub) != 32 or len(sig) != 64: return False
+    negA = _ed_neg_pub(pub)
+    R = _ed_decode(sig[:32])
+    if negA is None or R is None: return False
+    s = int.from_bytes(sig[32:], "little")
+    if s >= _ED_L: return False
+    k = int.from_bytes(hashlib.sha512(sig[:32] + pub + msg).digest(), "little") % _ED_L
+    # check [s]B + [k](-A) == R
+    chk = _ed_add(_ed_mul(s, _ED_G), _ed_mul(k, negA))
+    return _ed_encode_neg((chk[0], chk[1], chk[2], chk[3])) == sig[:32] or _ed_eq(chk, R)
+
+def _ed_eq(P, Q):
+    x1, y1, z1, _ = P; x2, y2, z2, _ = Q
+    return (x1 * z2 - x2 * z1) % _ED_P == 0 and (y1 * z2 - y2 * z1) % _ED_P == 0
 
 # ---------- reads ----------
 # F51 (Dec 4 2026): a minepoa nonce read took 21.5 s. Self-custody reads use a generous 60 s timeout.
@@ -507,28 +583,104 @@ def intent_request(offer, signed_tx):
     return {"method": "POST", "path": "/api/hosted/swap-intent", "body": {"offer": offer, "signed_tx": signed_tx}}
 
 
-def self_custody_broadcast_gate(minepoa, offer, ref, taker=None):
-    """Taker side, self-custody broadcast gate (0.6.8 other_taker_intent guard). Read only.
-    go is true only when THIS taker's intent (by ref) shows receipt_ready true, is not broadcast, and no other taker's intent is signed or broadcast."""
+# ---------- receipt verification (team #120, minepoa operator, Dec 4 09:03 and 09:14 PT) ----------
+RECEIPT_NOT_VERIFIED = "receipt_not_verified"
+RECV_SIG_REQUIRED = "recv_sig_required"
+
+
+def verify_offer_receipt(offer=None, offer_id=None, ref=None, taker=None, receipt=None, recv_sig=None, chain_id=POA_CHAIN_ID):
+    """Verify a maker release receipt the taker holds (local, no network). The message is rebuilt from the offer terms:
+    poa-swapfill-v1: + canonical({chain_id, offer, maker, taker, poa_amount, want_chain, want_asset, want_amount, want_to, expires_ts, ref}).
+    verified is True only when recv_sig is a valid signature by the key behind offer.want.to over exactly that message (Solana ed25519).
+    EVM (ethereum, base) receipts are EIP-191 and are not verified here: verified None."""
+    sig = recv_sig
+    if sig is None and isinstance(receipt, str):
+        sig = receipt
+    if sig is None and isinstance(receipt, dict):
+        sig = receipt.get("recv_sig", receipt.get("recvSig"))
+    o = offer if isinstance(offer, dict) else None
+    if o is not None and isinstance(o.get("body"), dict):
+        o = o["body"]
+    oid = offer_id or (o.get("offer_id") or o.get("id") if o else None) or (offer if isinstance(offer, str) else None)
+    base = {"verified": False, "reason": None, "signer": None, "message": None, "offer": oid, "ref": ref, "taker": taker}
+    if o is None:
+        return {**base, "reason": "offer_terms_missing: pass the offer row (maker, amount, want, expires_ts)"}
+    if not _HEX64.match(str(oid or "")):
+        return {**base, "reason": "offerId must be a 64-hex offer id"}
+    if not isinstance(ref, str) or not ref:
+        return {**base, "reason": "ref is required"}
+    if not _POA_ADDR.match(str(taker or "")):
+        return {**base, "reason": "taker must be a poa1 address"}
+    if not isinstance(sig, str) or not sig:
+        return {**base, "reason": "no receipt: the taker does not hold a recv_sig"}
+    try:
+        message = receipt_message(o, offer_id=oid, taker=taker, ref=ref, chain_id=chain_id)
+    except Exception as e:
+        return {**base, "reason": "offer_terms_missing: " + E.clean_text(str(e), 120)}
+    w = o.get("want") or {}
+    want_to = w.get("to") or o.get("pay_to")
+    chain = str(w.get("chain") or "").lower()
+    out = {**base, "signer": want_to, "message": message, "chain": chain}
+    if chain and chain != "solana":
+        return {**out, "verified": None, "reason": f"receipt_verify_unsupported_chain: {chain} receipts are EIP-191; not verified by the SDK"}
+    try:
+        ok = _ed25519_verify(base58_decode(str(want_to)), base58_decode(sig), message.encode("utf-8"))
+    except Exception:
+        ok = False
+    return {**out, "verified": ok, "reason": None if ok else "recv_sig does not verify against the want.to key for this offer, ref and terms"}
+
+
+def self_custody_broadcast_gate(minepoa, offer, ref, taker=None, receipt=None, recv_sig=None, offer_row=None, chain_id=None):
+    """Taker side, self-custody payment gate (0.6.8 other_taker_intent guard, plus receipt verification).
+    EXPERIMENTAL self-custody take (team #120): a self-custody taker cannot use /api/hosted/swap-intent (hosted credential required). It pays on
+    the other chain itself, then submits a swap-fill through POST /api/submit with proof.recv_sig (required on mainnet).
+    go is true only when the taker HOLDS a receipt whose recv_sig verifies against the want.to key and the exact offer, ref and terms,
+    no other taker's intent is signed or broadcast, and the offer is open. Nobody should pay before holding a verifying receipt. Read only."""
     if not _HEX64.match(str(offer or "")):
         raise ValueError("offer must be a 64-hex offer id")
     if not isinstance(ref, str) or not ref:
         raise ValueError("ref is required")
     ir = read_offer_intents(minepoa, offer)
-    offer_state = read_offer_state(minepoa, offer)
+    orr = _read_json(minepoa, f"/api/swaps/{offer}")
+    row = offer_row if offer_row is not None else (_pick_offer(orr["body"], offer) if orr["ok"] else None)
+    offer_state = offer_state_of_row(orr["body"] if orr["ok"] else None, offer)
     otc = other_taker_intent_check(ir["intents"], ref=ref, taker=taker, read=ir["read"], warming=ir["warming"], offer_state=offer_state)
     mine = next((x for x in ir["intents"] if x.get("ref") == ref), None)
+    rv = verify_offer_receipt(row, offer_id=offer, ref=ref, taker=taker, receipt=receipt, recv_sig=recv_sig, chain_id=chain_id or POA_CHAIN_ID)
     reasons = []
+    if rv["verified"] is not True:
+        reasons.append(f"{RECEIPT_NOT_VERIFIED}: {rv['reason'] or 'receipt not verified'}; do not pay before holding a verifying receipt")
     if not otc["ok"]:
         reasons.append(otc["detail"])
-    if ir["read"] and not mine:
-        reasons.append("your intent (ref) is not registered on this offer")
-    if mine and mine.get("receipt_ready", mine.get("receiptReady")) is not True:
-        reasons.append("the maker receipt is not ready for your intent: do not broadcast")
     if mine and mine.get("broadcast") is True:
         reasons.append("your payment is already broadcast: go to the fill, do not broadcast again")
-    return {"go": not reasons, "offer": offer, "ref": ref, "intent": mine, "other_taker_intent": otc, "offer_state": offer_state,
-            "intents_read": {"read": ir["read"], "warming": ir["warming"]},
+    return {"go": not reasons, "offer": offer, "ref": ref, "taker": taker, "receipt_verified": rv["verified"] is True, "receipt_check": rv,
+            "intent": mine, "other_taker_intent": otc, "offer_state": offer_state,
+            "intents_read": {"read": ir["read"], "warming": ir["warming"]}, "experimental": True,
+            "fill": {"method": "POST", "path": "/api/submit",
+                     "note": "after your external payment lands: build the swap-fill with build_self_custody_fill (proof.recv_sig required on mainnet), sign with your hook, submit once"},
             "broadcast_request": {"method": "GET", "path": "/api/hosted/swap-broadcast", "query": {"offer": offer, "ref": ref},
-                                  "note": "hosted route; for self-custody, broadcast your own signed external payment only when go is true"},
+                                  "note": "hosted route only; a self-custody taker broadcasts its own signed external payment on its chain, only when go is true"},
             "reasons": reasons, "sent": False}
+
+
+def build_self_custody_fill(minepoa, signer=None, from_=None, offer=None, chain=None, ref=None, recv_sig=None, receipt=None, taker=None,
+                            offer_row=None, nonce=None, cid=None, ts=None, now=time.time, chain_id=None):
+    """Build the unsigned self-custody swap-fill tx for POST /api/submit. proof.recv_sig is REQUIRED (mainnet: without it the fill never releases).
+    When offer_row is passed, recv_sig must verify against the want.to key for this offer, ref and taker, else blocked. Nothing is signed or sent."""
+    sig = recv_sig
+    if sig is None and isinstance(receipt, str):
+        sig = receipt
+    if sig is None and isinstance(receipt, dict):
+        sig = receipt.get("recv_sig", receipt.get("recvSig"))
+    if not isinstance(sig, str) or not sig:
+        return {"ok": False, "reason": RECV_SIG_REQUIRED, "unsigned": None,
+                "detail": "proof.recv_sig is required on mainnet: without it the fill never releases. Hold the maker's verifying receipt before you pay."}
+    receipt_check = None
+    if offer_row is not None:
+        receipt_check = verify_offer_receipt(offer_row, offer_id=offer, ref=ref, taker=taker or from_ or _hook_parts(signer)[0], recv_sig=sig,
+                                             chain_id=chain_id or POA_CHAIN_ID)
+        if receipt_check["verified"] is not True:
+            return {"ok": False, "reason": RECEIPT_NOT_VERIFIED, "receipt_check": receipt_check, "unsigned": None}
+    built = build_unsigned_tx(minepoa, "swap-fill", from_=from_, signer=signer, nonce=nonce, cid=cid, ts=ts, now=now, offer=offer, chain=chain, ref=ref, recv_sig=sig)
+    return {**built, "receipt_check": receipt_check, "experimental": True}

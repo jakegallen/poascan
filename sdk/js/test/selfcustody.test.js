@@ -130,8 +130,11 @@ test("selfCustodyBroadcastGate: other taker's signed intent blocks; own ready in
   assert.equal(b.otherTakerIntent.hint, "other_taker_intent");
   const okMp = mockMinepoa({ [`/api/swap-intents/${OFFER}`]: { intents: [{ ref: r.ref, taker: r.taker, created: 100, receipt_ready: true, broadcast: false }] },
     [`/api/swaps/${OFFER}`]: { offer_id: OFFER, state: "open" } });
-  const g = await SC.selfCustodyBroadcastGate(okMp, { offer: OFFER, ref: r.ref, taker: r.taker });
+  // #120: the taker must HOLD a receipt that verifies against the want.to key; without it, blocked.
+  assert.equal((await SC.selfCustodyBroadcastGate(okMp, { offer: OFFER, ref: r.ref, taker: r.taker, offerRow: r.offer })).go, false);
+  const g = await SC.selfCustodyBroadcastGate(okMp, { offer: OFFER, ref: r.ref, taker: r.taker, offerRow: r.offer, recvSig: r.recvSig });
   assert.equal(g.go, true, JSON.stringify(g.reasons));
+  assert.equal(g.receiptVerified, true);
   const notReady = mockMinepoa({ [`/api/swap-intents/${OFFER}`]: { intents: [{ ref: r.ref, taker: r.taker, created: 100, receipt_ready: false, broadcast: false }] } });
   assert.equal((await SC.selfCustodyBroadcastGate(notReady, { offer: OFFER, ref: r.ref })).go, false);
   assert.deepEqual(SC.intentRequest({ offer: OFFER, signedTx: "AAAA" }).body, { offer: OFFER, signed_tx: "AAAA" });
@@ -184,4 +187,46 @@ test("F51 self-custody reads pass a 60 s timeout", async () => {
   await SC.selfCustodyMakerPreflight(mp, { maker: V.maker, chain: "solana", wantTo: SOLTO });
   assert.equal(SC.SELF_CUSTODY_READ_TIMEOUT_MS, 60000);
   for (const [, opts] of seen) assert.equal(opts.timeoutMs, 60000);
+});
+
+test("#120 verifyOfferReceipt: verifies against want.to for the exact offer, ref and terms; tampering blocks", () => {
+  const r = V.receipt;
+  const ok = SC.verifyOfferReceipt({ offer: r.offer, offerId: r.offerId, ref: r.ref, taker: r.taker, recvSig: r.recvSig });
+  assert.equal(ok.verified, true); assert.equal(ok.message, r.message); assert.equal(ok.signer, r.signedBy);
+  assert.equal(SC.verifyOfferReceipt({ offer: r.offer, offerId: r.offerId, ref: r.ref + "x", taker: r.taker, recvSig: r.recvSig }).verified, false);
+  assert.equal(SC.verifyOfferReceipt({ offer: { ...r.offer, want: { ...r.offer.want, amount: "0.020000000" } }, offerId: r.offerId, ref: r.ref, taker: r.taker, recvSig: r.recvSig }).verified, false);
+  assert.equal(SC.verifyOfferReceipt({ offer: r.offer, offerId: r.offerId, ref: r.ref, taker: V.maker, recvSig: r.recvSig }).verified, false);
+  const none = SC.verifyOfferReceipt({ offer: r.offer, offerId: r.offerId, ref: r.ref, taker: r.taker });
+  assert.equal(none.verified, false); assert.match(none.reason, /no receipt/);
+  const evm = SC.verifyOfferReceipt({ offer: { ...r.offer, want: { ...r.offer.want, chain: "ethereum" } }, offerId: r.offerId, ref: r.ref, taker: r.taker, recvSig: r.recvSig });
+  assert.equal(evm.verified, null);
+});
+
+test("#120 gate: no held receipt, bad receipt or other taker blocks; no intent needed for a self-custody taker", async () => {
+  const r = V.receipt;
+  const mp = mockMinepoa({ [`/api/swap-intents/${OFFER}`]: { intents: [] }, [`/api/swaps/${OFFER}`]: { offer_id: OFFER, state: "open" } });
+  const g = await SC.selfCustodyBroadcastGate(mp, { offer: OFFER, ref: r.ref, taker: r.taker, offerRow: r.offer, receipt: { recv_sig: r.recvSig } });
+  assert.equal(g.go, true, JSON.stringify(g.reasons));
+  const bad = await SC.selfCustodyBroadcastGate(mp, { offer: OFFER, ref: "anotherRef", taker: r.taker, offerRow: r.offer, recvSig: r.recvSig });
+  assert.equal(bad.go, false); assert.ok(bad.reasons.some((x) => x.startsWith("receipt_not_verified")));
+  const other = "otherTakerRef33333333333333333333333333333333333333333";
+  const contested = mockMinepoa({ [`/api/swap-intents/${OFFER}`]: { intents: [{ ref: other, taker: V.maker, created: 100, receipt_ready: true }] },
+    [`/api/swaps/${OFFER}`]: { offer_id: OFFER, state: "open" } });
+  assert.equal((await SC.selfCustodyBroadcastGate(contested, { offer: OFFER, ref: r.ref, taker: r.taker, offerRow: r.offer, recvSig: r.recvSig })).go, false);
+});
+
+test("#120 buildSelfCustodyFill: requires recv_sig; verifies it when offer terms are passed; matches the CLI vector", async () => {
+  const r = V.receipt;
+  const f = V.fillWithReceipt;
+  const base = { signer: { address: f.body.from }, offer: f.body.offer, chain: f.body.proof.chain, ref: f.body.proof.ref, nonce: f.body.nonce, cid: f.body.cid, ts: f.body.ts };
+  const none = await SC.buildSelfCustodyFill(null, base);
+  assert.equal(none.ok, false); assert.equal(none.reason, "recv_sig_required");
+  const built = await SC.buildSelfCustodyFill(null, { ...base, recvSig: f.body.proof.recv_sig });
+  assert.equal(built.ok, true);
+  const { sig, ...unsigned } = f.body;
+  assert.deepEqual(built.unsigned, unsigned);
+  const ver = await SC.buildSelfCustodyFill(null, { ...base, recvSig: r.recvSig, offerRow: r.offer, taker: r.taker });
+  assert.equal(ver.ok, true); assert.equal(ver.receiptCheck.verified, true);
+  const wrong = await SC.buildSelfCustodyFill(null, { ...base, ref: r.ref + "x", recvSig: r.recvSig, offerRow: r.offer, taker: r.taker });
+  assert.equal(wrong.ok, false); assert.equal(wrong.reason, "receipt_not_verified");
 });

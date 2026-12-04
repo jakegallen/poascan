@@ -24,7 +24,8 @@ from .flow import (OFFER_STAGES, END_STAGES, FLOW_STAGES, offer_stage_of, paymen
 from .selfcustody import (POA_CHAIN_ID, SELF_CUSTODY_RECEIPT_ROUTE, poa_canonical, base58_encode, base58_decode, poa_txid, poa_to_micros, micros_to_poa,
                           check_signer_hook, read_next_nonce, read_chain_id, build_unsigned_tx, sign_tx, submit_signed_tx, receipt_message,
                           sign_offer_receipt, post_signed_receipt, intent_request, self_custody_broadcast_gate,
-                          self_custody_maker_preflight, CHAINS_MAP_UNVERIFIED, CHAINS_UPDATE_NEXT_STEP, SELF_CUSTODY_READ_TIMEOUT_S)
+                          self_custody_maker_preflight, CHAINS_MAP_UNVERIFIED, CHAINS_UPDATE_NEXT_STEP, SELF_CUSTODY_READ_TIMEOUT_S,
+                          verify_offer_receipt, build_self_custody_fill, RECEIPT_NOT_VERIFIED, RECV_SIG_REQUIRED)
 from .webhooks import (verify_signature, parse_event, verify_swap_signature, parse_swap_event, verify_any, SignatureError)
 
 __all__ = ["trade_timing", "TRADE_STEPS", "TRADE_STEP_MEDIANS_S", "receipt_age", "spoken_for_of", "dedupe_pending_receipts", "next_take_ready", "take_path", "SELF_CUSTODY_TAKE_UNSUPPORTED", "Client", "ScanClient", "SwapClient", "DEFAULT_BASE", "SWAP_BASE", "PoascanError", "BadRequest", "Forbidden", "Unauthorized", "NotFound",

@@ -173,8 +173,10 @@ Additive. The hosted bearer path is unchanged and stays the default. The self-cu
 | Maker: sign the receipt for ONE intent | `signOfferReceipt(minepoa, { offer, offerId, ref, receiptSigner })`: builds `poa-swapfill-v1:` + canonical receipt message for that `(offer, ref)` only; blocked before the hook when the ref is not the first taker's or the intents read failed |
 | Maker: post that receipt | `postSignedReceipt(minepoa, receipt, { approve, dryRun })`: `POST /api/swap-receipt`, once; reply classified with `checkinOutcome` |
 | Taker: register the signed external payment | `intentRequest({ offer, signedTx })`: describes `POST /api/hosted/swap-intent { offer, signed_tx }`; the SDK does not send it |
-| Taker: may I broadcast? | `selfCustodyBroadcastGate(minepoa, { offer, ref, taker })`: read only; `go` only when your intent is `receipt_ready`, not broadcast, and no other taker's intent is signed or broadcast (0.6.8 `other_taker_intent`) |
+| Taker: may I pay? (experimental self-custody take) | `selfCustodyBroadcastGate(minepoa, { offer, ref, taker, receipt, offerRow })`: read only; `go` only when the taker holds a receipt whose `recv_sig` verifies against the `want.to` key and the exact offer, ref and terms, and no other taker's intent is signed or broadcast. Nobody pays before holding a verifying receipt |
 | Maker: is my payout address verified? | `selfCustodyMakerPreflight(minepoa, { maker, want })`: read only `GET /api/chains`; `chains_map_unverified` unless `want.to` is the maker's verified on-ledger chains-map address for `want.chain` (or the registry cannot be read). `buildUnsignedTx` runs it for `swap-offer` (`chainsCheck: false` skips it). Next step: a chains-update with ownership proof (minepoa go.md, section LINK) |
+| Taker: does my receipt verify? | `verifyOfferReceipt({ offer, offerId, ref, taker, recvSig })`: local; rebuilds the `poa-swapfill-v1` message from the offer terms and checks `recv_sig` against `want.to` (Solana ed25519) |
+| Taker: build the fill | `buildSelfCustodyFill(minepoa, { signer, offer, chain, ref, recvSig, offerRow })`: unsigned `swap-fill` for `POST /api/submit`; `proof.recv_sig` required (mainnet: without it the fill never releases) |
 
 ```js
 import { buildUnsignedTx, signTx, submitSignedTx, signOfferReceipt } from "@poascan/sdk";
