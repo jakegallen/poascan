@@ -9,3 +9,8 @@ export * from "./selfcustody.js";
 export * from "./autosign.js";
 export * from "./autopay.js";
 export * from "./risk.js";
+export * from "./evm.js";
+export * from "./ledger.js";
+export * from "./quote.js";
+export * from "./feed.js";
+export * from "./daemon.js";

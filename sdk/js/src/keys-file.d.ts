@@ -8,3 +8,5 @@ export interface LockStore { create(name: string): boolean | Promise<boolean>; h
 export declare function fileLockStore(dir: string): LockStore;
 /** 0.7.4: fs.existsSync for riskLimits({ killFile, fileExists: nodeFileExists }). */
 export declare function nodeFileExists(path: string): boolean;
+/** 0.7.4: append-only JSON-lines journal on disk for swapDaemon. */
+export declare function fileJournal(path: string): { append(entry: Record<string, unknown>): void; entries(): Record<string, any>[] };

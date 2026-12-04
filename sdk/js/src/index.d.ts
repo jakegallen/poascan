@@ -552,3 +552,55 @@ export declare const INTENT_SETTLE_MS: 30000;
 export declare const INTENT_SETTLE_POLL_MS: 5000;
 export declare function scopePendingReceipts(input?: { checkin?: unknown; offer?: string | null; intents?: unknown[] | null; intentsByOffer?: Record<string, unknown[]> | null }): { offer: string | null; scoped: boolean; listed: number; onOffer: number; toSign: Record<string, any>[]; alreadySigned: Record<string, any>[]; otherOffers: Record<string, any>[]; wouldSend: false; sent: false; note: string; [k: string]: unknown };
 export declare function fillBeatsBook(input?: { offer?: string | null; fillResponse?: unknown; book?: unknown }): { offer: string | null; filled: boolean; state: string | null; source: "fill_response" | "book" | null; bookListed: boolean; bookStale: boolean; note: string; [k: string]: unknown };
+
+// ---------- 0.7.4: daemon, feed, ledger, quote/scanner, ETH leg ----------
+export declare function keccak256(data: Uint8Array | string): Uint8Array;
+export declare function keccak256Hex(data: Uint8Array | string): string;
+export declare function eip191Hash(message: Uint8Array | string): Uint8Array;
+export declare function eip191Recover(message: Uint8Array | string, signature: string | Uint8Array): string | null;
+export declare function verifyEip191(message: Uint8Array | string, signature: string | Uint8Array, address: string): boolean;
+export declare const EVM_CHAINS: readonly ["ethereum", "base"];
+export declare function isEvmChain(chain: unknown): boolean;
+export declare function evmPaymentLanded(rpc: (method: string, params: unknown[]) => Promise<any>, q?: { txHash?: string; payTo?: string; amountWei?: bigint | string | number }): Promise<{ landed: boolean; reason: string | null; to?: string; valueWei?: string; blockNumber?: number | null }>;
+export declare function ethToWei(amount: string | number): bigint;
+
+export interface PnlRow { kind: "pnl"; offer: string | null; side: "maker" | "taker"; asset: string | null; poa: number; amount: number; feePoa: number; poaDelta: number; assetDelta: number; at: string }
+export interface PnlSummary { swaps: number; makerSwaps: number; takerSwaps: number; net: Record<string, number>; feesPoa: number; profitUsd: number | null }
+export declare const FEE_BP_DEFAULT: 100;
+export declare function pnlRow(trade?: Record<string, unknown>, opts?: { feeBp?: number; now?: () => number }): PnlRow;
+export declare function pnlSummary(rows?: Record<string, any>[], opts?: { prices?: Record<string, number> | null }): PnlSummary;
+export declare function pnlLedger(opts?: { journal?: Journal | null; feeBp?: number; now?: () => number }): { record(t: Record<string, unknown>): Promise<{ recorded: boolean; reason?: string; row: PnlRow }>; entries(): Promise<PnlRow[]>; summary(o?: { prices?: Record<string, number> | null }): Promise<PnlSummary> };
+export declare function pnlFromSwaps(swaps: Record<string, any>[], agent: string, opts?: { prices?: Record<string, number> | null }): PnlSummary & { rows: PnlRow[] };
+
+export interface LoopHandle { active: boolean; reason: string | null; done: Promise<Record<string, any>>; stop(): Promise<Record<string, any>> | Record<string, any>; notify(event?: unknown): true; status(): Record<string, any>; events: Record<string, any>[] }
+export declare const AUTO_QUOTE_POLL_MS: 60000;
+export declare const SCANNER_POLL_MS: 30000;
+export declare function quotePlan(q?: { reference?: number | null; budgetPoa?: number | null; spreadBp?: number; sizePoa?: number | null; soldPoa?: number; openOffers?: number; maxOffers?: number; asset?: string }): { configured: boolean; reason: string | null; offers: { poa: number; asset: string; wantAmount: number; price: number }[]; price?: number };
+/** OFF until reference and budget are supplied (and post); then on. autoQuote: false opts out. */
+export declare function autoQuote(options?: Record<string, any>): LoopHandle;
+export declare function scanBook(book: unknown, q?: { band?: { asset?: string; maxPrice?: number; minPrice?: number } | null; budget?: number | null; spent?: number; taken?: Set<string> | null }): { configured: boolean; reason: string | null; picks: { ask: Record<string, any>; id: string; price: number; asset: string | null; cost: number }[]; left?: number };
+/** OFF until band and budget are supplied (and book and take); then on. scanner: false opts out. */
+export declare function takerScanner(options?: Record<string, any>): LoopHandle;
+
+export declare const FEED_TYPES: readonly string[];
+export declare const FEED_POLL_MS: 3000;
+export declare const FEED_MIN_POLL_MS: 2000;
+export declare const FEED_DEFAULT_BASE: "https://poascan.io";
+export declare function parseSwapEventsSse(text: string): { id: string | null; event: string; data: unknown }[];
+/** POAScan swap event feed client. ON by default; feed: false opts out. A speed hint only. */
+export declare function eventFeed(options?: Record<string, any>): LoopHandle & { pollOnce(): Promise<Record<string, any>>; cursor(): string | null };
+
+export declare function memoryJournal(): Journal;
+export declare function replayJournal(rows?: Record<string, any>[]): { maker: Map<string, Record<string, any>>; taker: Map<string, Record<string, any>>; fills: Set<string>; feedCursor: string | null };
+export interface SwapDaemonHandle {
+  ready: Promise<void>; active: boolean;
+  watchMaker(offer: string, o?: { terms?: Record<string, unknown> | null }): Promise<unknown>;
+  watchTaker(offer: string, o: { ref: string; terms?: Record<string, unknown> | null; taker?: string | null; receipt?: unknown }): Promise<unknown>;
+  notify(event?: Record<string, unknown> | null): true;
+  kill(reason?: string): Promise<unknown>; resume(): unknown;
+  pnl(opts?: { prices?: Record<string, number> | null }): Promise<PnlSummary | null>;
+  status(): Promise<Record<string, any>>; events: Record<string, any>[];
+  stop(reason?: string): Promise<{ stopped: true; reason: string }>;
+}
+/** Always-on swap daemon. ON by default; daemon: false opts out. */
+export declare function swapDaemon(minepoa: unknown, options?: Record<string, any>): SwapDaemonHandle;

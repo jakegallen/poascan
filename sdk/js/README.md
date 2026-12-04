@@ -313,3 +313,24 @@ const pay = autoPayReceipts(minepoa, { offer: offerId, terms: offerTerms, ref, t
 
 It pays only when `receipt_ready` is true, the receipt verifies against the want.to key, and the terms match exactly. One payment per ref.
 Python: `from poascan import auto_pay_receipts, risk_limits, scope_pending_receipts, fill_beats_book`.
+
+## SDK 0.7.4, part 2: daemon, quote and scanner, event feed, P&L, ETH leg
+
+| Feature | Default | Opt out |
+|---|---|---|
+| Swap daemon | on, always | `daemon: false` / `daemon=False` |
+| Event feed client | on | `feed: false` / `feed=False` |
+| P&L ledger | on | `ledger: false` / `ledger=False` |
+| ETH leg (EIP-191 receipt verify) | on | n/a (verify only) |
+| Maker auto-quote / relist | off until reference and budget are supplied, then on | `autoQuote: false` / `auto_quote=False` |
+| Taker scanner | off until band and budget are supplied, then on | `scanner: false` / `scanner=False` |
+
+```js
+import { swapDaemon } from "@poascan/sdk";
+import { fileJournal } from "@poascan/sdk/keys-file";
+const d = swapDaemon(minepoa, { journal: fileJournal("./swap-journal.jsonl"), signer: receiptSigner, payer: myPayer });
+await d.watchMaker(offerId, { terms });
+await d.watchTaker(otherOfferId, { ref, terms });
+```
+
+Event feed (speed hint only): `GET https://poascan.io/api/v1/swaps/events?offer=<id>`, SSE `/api/v1/swaps/events/stream`. P&L: `GET https://poascan.io/api/v1/swaps/pnl?address=poa1...`.

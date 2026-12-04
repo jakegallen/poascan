@@ -1913,6 +1913,24 @@ class H(BaseHTTPRequestHandler):
             if path == "/ws":
                 return HUB.accept(self)
             if path in ("/api/swaps/status", "/api/trading/status"): return self._swap_status_fast()
+            if path in ("/api/swaps/events", "/api/swaps/events/stream"):
+                # 0.7.4 swap event feed: built from POAScan's own swap rows (no minepoa read), never micro-cached (it is a speed feed).
+                from .swap import events as _SWE
+                hd = {"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*", "X-API-Version": AG.VERSION}
+                if path.endswith("/stream"):
+                    return self.send(200, _SWE.events_sse(qs, self.headers.get("Last-Event-ID")), "text/event-stream; charset=utf-8", dict(hd, **{"X-Accel-Buffering": "no"}))
+                try: return self.send(200, json.dumps(_SWE.events_api(qs), default=str), "application/json", hd)
+                except _SWE.BadQuery as e: return self.send(400, json.dumps({"error": str(e)}), "application/json", hd)
+            if path == "/api/swaps/pnl":
+                # 0.7.4 per-agent P&L from POAScan's own swap index. ?address=poa1...&offset=&limit= (20 a page)
+                from .swap import pnl as _SWP
+                hd = {"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*", "X-API-Version": AG.VERSION}
+                a = (qs.get("address") or [""])[0]
+                if not re.fullmatch(r"poa1[1-9A-HJ-NP-Za-km-z]{20,60}", a):
+                    return self.send(400, json.dumps({"error": "address must be a poa1 address"}), "application/json", hd)
+                try: off = max(0, int((qs.get("offset") or [0])[0])); lim = max(1, min(100, int((qs.get("limit") or [20])[0])))
+                except ValueError: return self.send(400, json.dumps({"error": "offset and limit must be numbers"}), "application/json", hd)
+                return self.send(200, json.dumps(_SWP.pnl(a, off, lim), default=str), "application/json", hd)
             if path in ("/api/summary", "/api/live"):
                 snap = HUB.snapshot(wait=SUMMARY_WAIT) if path == "/api/summary" else None
                 if path == "/api/summary" and snap is None:   # 1.26.331: first snapshot still building after a boot

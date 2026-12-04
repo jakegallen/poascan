@@ -9,7 +9,7 @@ export function fileKeyStore(path) {
   return { get: (i) => load()[i], set: (i, k) => { const o = load(); o[i] = k; save(o); }, delete: (i) => { const o = load(); delete o[i]; save(o); } };
 }
 
-import { openSync, closeSync, existsSync, unlinkSync } from "node:fs";
+import { openSync, closeSync, existsSync, unlinkSync, appendFileSync, fsyncSync } from "node:fs";
 import { join } from "node:path";
 
 /** fileKeyStore also holds the take flow's saved stage (ids and stages, never a credential). Alias for clarity. */
@@ -27,3 +27,21 @@ export function fileLockStore(dir) {
 
 /** 0.7.4: fileExists for riskLimits({ killFile, fileExists: nodeFileExists }). Node only. */
 export function nodeFileExists(path) { return existsSync(path); }
+
+/** 0.7.4: append-only JSON-lines journal on disk for swapDaemon (ids and stages, never a credential). Node only. A torn last line is ignored. */
+export function fileJournal(path) {
+  return {
+    append(entry) {
+      mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+      const fd = openSync(path, "a", 0o600);
+      try { appendFileSync(fd, JSON.stringify(entry) + "\n"); fsyncSync(fd); } finally { closeSync(fd); }
+    },
+    entries() {
+      let text;
+      try { text = readFileSync(path, "utf8"); } catch { return []; }
+      const out = [];
+      for (const ln of text.split("\n")) { if (!ln.trim()) continue; try { out.push(JSON.parse(ln)); } catch { /* torn line */ } }
+      return out;
+    },
+  };
+}

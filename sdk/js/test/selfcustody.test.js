@@ -199,7 +199,8 @@ test("#120 verifyOfferReceipt: verifies against want.to for the exact offer, ref
   const none = SC.verifyOfferReceipt({ offer: r.offer, offerId: r.offerId, ref: r.ref, taker: r.taker });
   assert.equal(none.verified, false); assert.match(none.reason, /no receipt/);
   const evm = SC.verifyOfferReceipt({ offer: { ...r.offer, want: { ...r.offer.want, chain: "ethereum" } }, offerId: r.offerId, ref: r.ref, taker: r.taker, recvSig: r.recvSig });
-  assert.equal(evm.verified, null);
+  // 0.7.4 ETH leg: ethereum receipts are verified (EIP-191); a Solana ed25519 signature is not a valid EIP-191 signature
+  assert.equal(evm.verified, false);
 });
 
 test("#120 gate: no held receipt, bad receipt or other taker blocks; no intent needed for a self-custody taker", async () => {

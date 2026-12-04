@@ -4,6 +4,7 @@
 // The SDK never receives, stores or logs a private key: a signer object that carries key material is refused.
 // The hosted bearer path (flow.js) is untouched. Browser safe: WebCrypto only, no node: imports.
 import { cleanText } from "./errors.js";
+import { verifyEip191, isEvmChain } from "./evm.js";
 import { readOfferIntents, multiIntentView, otherTakerIntentCheck, offerStateOfRow, checkinOutcome } from "./intents.js";
 
 export const POA_CHAIN_ID = "poa-mainnet-1";
@@ -601,7 +602,7 @@ export const RECV_SIG_REQUIRED = "recv_sig_required";
  * Verify a maker release receipt the taker holds (local, no network). The message is rebuilt from the offer terms:
  * poa-swapfill-v1: + canonical({chain_id, offer, maker, taker, poa_amount, want_chain, want_asset, want_amount, want_to, expires_ts, ref}).
  * verified is true only when recv_sig is a valid signature by the key behind offer.want.to over exactly that message (Solana ed25519).
- * EVM (ethereum, base) receipts are EIP-191 and are not verified here: verified null, reason receipt_verify_unsupported_chain.
+ * 0.7.4: EVM (ethereum, base) receipts are EIP-191 personal_sign by the want.to 0x address and are verified too. Other chains: verified null.
  */
 export function verifyOfferReceipt({ offer, offerId, ref, taker, receipt, recvSig, chainId = POA_CHAIN_ID } = {}) {
   const sig = recvSig ?? (typeof receipt === "string" ? receipt : receipt?.recv_sig ?? receipt?.recvSig);
@@ -621,7 +622,13 @@ export function verifyOfferReceipt({ offer, offerId, ref, taker, receipt, recvSi
   const wantTo = w.to ?? o.pay_to;
   const chain = String(w.chain || "").toLowerCase();
   const out = { ...base, signer: wantTo ?? null, message, chain };
-  if (chain && !/^(solana)$/.test(chain)) return { ...out, verified: null, reason: `receipt_verify_unsupported_chain: ${chain} receipts are EIP-191; not verified by the SDK` };
+  if (isEvmChain(chain)) {
+    // 0.7.4 ETH leg: EIP-191 personal_sign by the want.to 0x address, verified locally (pure JS secp256k1 recovery).
+    let okE = false;
+    try { okE = verifyEip191(message, sig, String(wantTo)); } catch { okE = false; }
+    return { ...out, verified: okE, reason: okE ? null : "recv_sig does not verify (EIP-191) against the want.to address for this offer, ref and terms" };
+  }
+  if (chain && !/^(solana)$/.test(chain)) return { ...out, verified: null, reason: `receipt_verify_unsupported_chain: ${chain} receipts are not verified by the SDK` };
   let ok = false;
   try { ok = ed25519Verify(base58Decode(String(wantTo)), base58Decode(sig), utf8(message)); } catch { ok = false; }
   return { ...out, verified: ok, reason: ok ? null : "recv_sig does not verify against the want.to key for this offer, ref and terms" };
