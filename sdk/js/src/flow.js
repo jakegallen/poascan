@@ -6,8 +6,8 @@
 import { PoascanError, Unauthorized, FlowStopped, WaitTimeout, ReauthRequired, SlotLatched, OutcomeUnknown, classifyError, parseWarming, normalizeFee, cleanText, isMissing } from "./errors.js";
 import { newIdempotencyKey, quoteToTake, preflight, fillConfirmed, fillIdOf, stuckClock, attestationsOf, isIdempotencyKey, awaitingAttestationOf, askPricePer1M, bestSameSideAskPx, offMarketCheck, makerAddr, bookReadState, swapOf } from "./plan.js";
 import { alertEvents } from "./alerts.js";
-import { readOfferIntents, multiIntentView, otherTakerIntentCheck, orphanPayment as orphanPaymentImpl, reconcileReceiptSigned, SCOPED_RECEIPT_ROUTE, ORPHAN_REFUND_PATH } from "./intents.js";
-export { orderIntents, normalizeIntent, tsSeconds, reconcileReceiptSigned, readOfferState, offerOpenOf, SCOPED_RECEIPT_ROUTE, ORPHAN_REFUND_PATH } from "./intents.js";
+import { readOfferIntents, multiIntentView, otherTakerIntentCheck, orphanPayment as orphanPaymentImpl, reconcileReceiptSigned, fillEvidence, offerStateOfRow, fillOwnerOf, SCOPED_RECEIPT_ROUTE, ORPHAN_REFUND_PATH } from "./intents.js";
+export { orderIntents, normalizeIntent, tsSeconds, reconcileReceiptSigned, readOfferState, offerOpenOf, checkinOutcome, pollCheckinOutcome, fillEvidence, fillOwnerOf, offerStateOfRow, SCOPED_RECEIPT_ROUTE, ORPHAN_REFUND_PATH } from "./intents.js";
 
 const isHex64 = (s) => /^[0-9a-f]{64}$/i.test(String(s));
 const iso = (ms) => new Date(ms).toISOString();
@@ -736,6 +736,9 @@ export async function settlement(swap, offerId, { scan, signal, epochs = [], req
   const takeInProgress = !!(intent || paymentRef);
   const extra = { status: row?.status, node_state: row?.node_state ?? mineFill.row?.state, payment_landed: landed, payment_attestations: pa, fill_attestations: fa, poa_credit: get("poa_credit"), taker_credit: get("taker_credit") ?? get("takerCredit"), intent, broadcast, payment_ref: paymentRef, takeInProgress, fill_txid: mineFill.fillTxid || storedFill || null, fills: mineFill.row?.fills, minepoa: mineFill.row, row: mineFill.row };
   const stage = offerStageOf(st, extra);
+  // Plus1 finding (b85acc2c): fill evidence from any source wins; expose which source answered first.
+  const fillEv = fillEvidence({ minepoaSwaps: mineFill.row, settlement: { stage, fillTxid: fillTxidOf(row, mineFill.row, mineFill) }, poaswapStatus: st, scanRow: row,
+    store: storedFill ? { fillTxid: storedFill } : null });
   const paymentNotBroadcast = receiptSignedOf(st, intent) && broadcast === false;
   const tc = get("taker_credit") ?? get("takerCredit") ?? null;
   const creditState = String((tc && typeof tc === "object" ? (tc.state ?? tc.status) : "") || "").toLowerCase();
@@ -747,6 +750,7 @@ export async function settlement(swap, offerId, { scan, signal, epochs = [], req
     offer: offerId, found: !!(row || (st && st.found !== false)), stage,
     paymentLanded: landed, paymentLandedDerived: derived, paymentLandedAt: row?.payment_landed_at ?? st?.payment_landed_at ?? null, paymentAttestations: pa, fillAttestations: fa,
     fillAttestationList: faInfo.list, paymentAttestationList: paInfo.list,
+    fillEvidence: fillEv, fillEvidenceFirstSource: fillEv.firstSource,
     fillTxid: mineFill.fillTxid || storedFill || fillTxidOf(row, mineFill.row, mineFill) || null, fillTxidHint: (!(mineFill.fillTxid || storedFill || fillTxidOf(row, mineFill.row, mineFill)) && fillTxidOf(st)) || null, fillTxidHintSource: (!(mineFill.fillTxid || storedFill || fillTxidOf(row, mineFill.row, mineFill)) && fillTxidOf(st)) ? "poaswap_status" : null,
     takerCredit: get("taker_credit") ?? get("takerCredit") ?? null, receiptState: get("receipt_state") ?? st?.receipt?.state ?? null,
     credited, creditTxid: typeof creditTxid === "string" && creditTxid ? creditTxid : null, creditedAt: creditedAt ?? null,
@@ -1289,6 +1293,8 @@ export async function takeFlow(swap, opts = {}) {
   const alreadyFilled = async () => {
     const got = await readMinepoaFill(minepoa, offerId, { signal, cache: fillCache, timeoutMs: MINEPOA_READ_TIMEOUT_MS });
     const pref = rec.paymentRef || paymentRefFrom(got.intent);
+    // Plus1 finding (b85acc2c): a fill that went to another taker's broadcast intent is not this taker's fill; never save it as filled.
+    if (got.fillTxid && fillOwnerOf(got.intents, { ref: pref, taker: opts.taker || rec.taker || null }) === "other") return { ...got, fillTxid: null, otherTakerFill: got.fillTxid };
     if (got.fillTxid) {
       if (!dryRun) await save({ stage: "filled", fillTxid: got.fillTxid, paymentRef: pref || rec.paymentRef });
       return got;
@@ -1482,7 +1488,7 @@ export async function takeFlow(swap, opts = {}) {
         {
           let arr = Array.isArray(got.intents) ? got.intents : [], okRead = arr.length > 0, warming = !!got.warming;
           if (!okRead) { const ir = await readOfferIntents(minepoa, offerId, signal); arr = ir.intents; okRead = ir.read; warming = ir.warming; }
-          const otc = otherTakerIntentCheck(arr, { ref: rec.paymentRef || null, taker: opts.taker || rec.taker || null, read: okRead, warming });
+          const otc = otherTakerIntentCheck(arr, { ref: rec.paymentRef || null, taker: opts.taker || rec.taker || null, read: okRead, warming, offerState: offerStateOfRow(got.row, offerId) });
           if (!otc.ok && otc.hint === "other_taker_intent") return out("blocked", { would: null, hint: "other_taker_intent", otherTakerIntent: otc, reasons: [otc.detail] });
         }
         const r = await send1("complete", "completeAttempts");
@@ -1570,9 +1576,16 @@ export async function broadcastHeld(swap, offerId, opts = {}) {
   const base = { offer: offerId, storeStage: rec?.stage ?? null, fillTxid: fill, fillTxidSource: got.fillTxid ? "minepoa" : storedFill ? "store" : null,
     paymentRef: pref, receiptReady: !!receipt, broadcast: bc, intentsSeen: intents.length, warming: !!got.warming, retryAfterSeconds: got.retryAfterSeconds ?? null,
     completeCall: call, sent: false, would: null, key, reasons };
+  // Plus1 finding (b85acc2c): the offer's fill went to another taker's broadcast intent; ours is signed and not broadcast. A late broadcast would be an orphan payment.
+  const otherFill = fill ? fillOwnerOf(intents, { ref: pref, taker: opts.taker || rec?.taker || null }) === "other" : false;
+  if (otherFill) {
+    const otc = otherTakerIntentCheck(intents, { ref: pref, taker: opts.taker || rec?.taker || null, read: true, warming: false, offerState: "filled" });
+    return { ...base, status: "blocked", would: null, hint: "other_taker_intent", otherTakerIntent: otc, orphanRisk: true,
+      reasons: ["the offer's fill went to another taker's intent and your payment is not broadcast: do not broadcast it (it would be an orphan payment)"] };
+  }
   if (fill) return { ...base, status: "filled", stage: "filled", reasons: ["minepoa (or the store) has a fill: nothing to complete"] };
   // 0.6.8: never broadcast when another taker's intent on this offer is signed or broadcast.
-  const otc = otherTakerIntentCheck(intents, { ref: pref, taker: opts.taker || rec?.taker || null, read: !got.warming || intents.length > 0, warming: !!got.warming });
+  const otc = otherTakerIntentCheck(intents, { ref: pref, taker: opts.taker || rec?.taker || null, read: !got.warming || intents.length > 0, warming: !!got.warming, offerState: offerStateOfRow(got.row, offerId) });
   if (!otc.ok && otc.hint === "other_taker_intent") {
     return { ...base, status: "blocked", would: null, hint: "other_taker_intent", otherTakerIntent: otc, reasons: [otc.detail] };
   }

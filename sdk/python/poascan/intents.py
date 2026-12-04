@@ -334,7 +334,11 @@ def orphan_payment(swap, offer, payment_ref=None, ref=None, intent_id=None, inte
 def read_offer_state(minepoa, offer):
     """Read minepoa GET /api/swaps/<offer> once and return its state string (open, held, filled, ...) or None. Never raises."""
     r = _read_json(minepoa, f"/api/swaps/{offer}")
-    b = r["body"]
+    return offer_state_of_row(r["body"], offer)
+
+
+def offer_state_of_row(b, offer=None):
+    """Offer state from a minepoa /api/swaps/<offer> row (pure). A held row that lists fills is reported as filled."""
     row = next((x for x in b if isinstance(x, dict) and (x.get("offer_id") or x.get("id")) == offer), None) if isinstance(b, list) else b
     o = {**row, **row["offer"]} if isinstance(row, dict) and isinstance(row.get("offer"), dict) else row
     if not isinstance(o, dict):
@@ -423,3 +427,118 @@ def reconcile_receipt_signed(offer=None, intents=None, checkin=None, intents_rea
             "checkin_supplied": cl is not None,
             "note": ("the two sources disagree on signed for at least one intent; signed from either source counts as signed" if any_lag else
                      "the sources agree" if cl is not None else "no check-in reply supplied: signed comes from swap-intents only")}
+
+
+# ---------- check-in timeout and fill evidence (Plus1 finding, b85acc2c) ----------
+_FILL_STAGE_RE = re.compile(r"^(filled|attesting|settled|fill_pending)$", re.I)
+
+
+def _ids_from(o, keys):
+    ids = []
+    if not isinstance(o, dict):
+        return ids
+    for k in keys:
+        v = o.get(k)
+        if isinstance(v, str) and _HEX64.fullmatch(v) and v not in ids:
+            ids.append(v)
+        if isinstance(v, list):
+            for f in v:
+                x = f if isinstance(f, str) else (f.get("fill_txid") or f.get("txid") or f.get("id")) if isinstance(f, dict) else None
+                if isinstance(x, str) and _HEX64.fullmatch(x) and x not in ids:
+                    ids.append(x)
+    return ids
+
+
+def fill_evidence(sources=None):
+    """Fill evidence from every source the caller has (Plus1 finding, b85acc2c: minepoa /api/swaps/<id> fill_txids stayed null while settlement, and later the
+    row's fills array, carried 5c446d2e). Sources (any subset): minepoa_swaps (minepoa GET /api/swaps/<offer>), settlement (the SDK settlement result),
+    poaswap_status (POASwap /status/<offer>), scan_row (POAScan /api/v1/swaps/<offer>), store (the saved take record).
+    filled is True when ANY source carries a fill. first_source is the source with the earliest seen_at among those that carry a fill when seen_at is given,
+    else the first in the order above. Pure; no route is called."""
+    sources = sources or {}
+    rows = []
+    for name in ("minepoa_swaps", "settlement", "poaswap_status", "scan_row", "store"):
+        src = sources.get(name)
+        if src is None:
+            continue
+        seen = ts_seconds(src.get("seen_at", src.get("seenAt"))) if isinstance(src, dict) else None
+        body = src.get("body") if isinstance(src, dict) and "body" in src else src
+        o = {**body, **body["offer"]} if isinstance(body, dict) and isinstance(body.get("offer"), dict) else body
+        ids = _ids_from(o, ("fill_txids", "fillTxids", "fills", "fill_txid", "fillTxid", "fill_id"))
+        via = "fill_fields" if ids else None
+        if not ids and isinstance(o, dict) and _FILL_STAGE_RE.match(str(o.get("stage") or "")):
+            via = "stage"
+        rows.append({"source": name, "filled": bool(ids) or via == "stage", "fill_txids": ids, "via": via, "seen_at": seen})
+    with_fill = [r for r in rows if r["filled"]]
+    timed = sorted([r for r in with_fill if r["seen_at"] is not None], key=lambda r: r["seen_at"])
+    first = timed[0] if timed else (with_fill[0] if with_fill else None)
+    all_ids = []
+    for r in with_fill:
+        for x in r["fill_txids"]:
+            if x not in all_ids:
+                all_ids.append(x)
+    return {"filled": bool(with_fill), "fill_txid": all_ids[0] if all_ids else None, "fill_txids": all_ids,
+            "sources": rows, "sources_with_fill": [r["source"] for r in with_fill],
+            "first_source": first["source"] if first else None, "first_source_basis": ("seen_at" if timed else "source_order") if first else None,
+            "note": ("fill evidence from " + ", ".join(r["source"] for r in with_fill) + "; fill evidence from any source wins") if with_fill else "no source carries a fill"}
+
+
+def checkin_outcome(offer=None, reply=None, error=None, timed_out=None, intents=None):
+    """Maker-side result of a check-in (the unscoped GET /api/hosted/swap-pending-receipts) that the caller already sent. Pure; never sends or resends.
+    Plus1 finding, b85acc2c: the check-in timed out at 90 s with no body, yet the server applied both signatures about 1.5 min later.
+    A timeout, an abort, or a missing body is status "unknown, poll" (never "failed"): poll receipt state (minepoa swap-intents) instead of resending.
+    Pass intents (minepoa /api/swap-intents/<offer> rows, already read) to reconcile: signed from the reply or from swap-intents counts as signed."""
+    body = reply.get("response") if isinstance(reply, dict) and isinstance(reply.get("response"), dict) else reply
+    body = body if isinstance(body, dict) else None
+    status = reply.get("status") if isinstance(reply, dict) and isinstance(reply.get("status"), int) and not isinstance(reply.get("status"), bool) else reply if isinstance(reply, int) and not isinstance(reply, bool) else getattr(error, "status", None)
+    text = f"{type(error).__name__ if error is not None else ''} {error if error is not None else ''}"
+    is_timeout = timed_out is True or (status is None and re.search(r"timeout|timed out|abort", text, re.I) is not None)
+    has_body = bool(body) and not (isinstance(reply, dict) and "response" in reply and reply["response"] is None)
+    signed_list = _checkin_list(body) or []
+    signed_refs = [x.get("ref") or x.get("payment_ref") for x in signed_list
+                   if isinstance(x, dict) and (not offer or not x.get("offer") or x.get("offer") == offer) and _signed_flag(x) is True and (x.get("ref") or x.get("payment_ref"))]
+    rec = reconcile_receipt_signed(offer=offer, intents=intents or [], checkin=body) if (intents is not None or signed_list) else None
+    intent_signed = bool(rec) and any(r["intents_signed"] is True for r in rec["intents"])
+    if signed_refs or intent_signed:
+        outcome = "signed"
+        reason = "the check-in reply lists signed receipts" if signed_refs else "swap-intents shows receipt_ready true (the server applied the signature)"
+    elif is_timeout or not has_body:
+        outcome = "unknown, poll"
+        reason = ("the check-in timed out with no usable reply; the server may still apply the signatures: poll receipt state, do not resend" if is_timeout
+                  else "the check-in returned no body; the result is unknown: poll receipt state, do not resend")
+    elif status is not None and status >= 400:
+        outcome = "unknown, poll"
+        reason = f"the check-in answered HTTP {status}; whether it signed is unknown: poll receipt state, do not resend"
+    else:
+        outcome = "not_signed_yet"
+        reason = "the reply lists no signed receipt for this offer; poll receipt state"
+    return {"offer": offer, "outcome": outcome, "status": outcome, "http_status": status, "timed_out": is_timeout, "signed_refs": signed_refs, "signed_reconcile": rec,
+            "resend": False, "poll": outcome != "signed",
+            "next": None if outcome == "signed" else "poll receipt state: read minepoa GET /api/swap-intents/<offer> (receipt_ready) or the scoped GET /api/hosted/swap-receipt?offer&ref; never resend the check-in",
+            "reason": reason, "sent": False}
+
+
+def poll_checkin_outcome(minepoa, offer, reply=None, error=None, timed_out=None):
+    """After a check-in, read minepoa GET /api/swap-intents/<offer> ONCE (read only) and classify the check-in with checkin_outcome.
+    Never sends or resends the check-in. When the outcome is "unknown, poll", the caller polls this read later; the SDK does not loop."""
+    ir = read_offer_intents(minepoa, offer)
+    out = checkin_outcome(offer=offer, reply=reply, error=error, timed_out=timed_out, intents=ir["intents"] if ir.get("read") else None)
+    out["intents_read"] = {"read": ir.get("read"), "warming": ir.get("warming"), "retry_after_seconds": ir.get("retry_after_seconds")}
+    out["intents"] = [{"ref": x["ref"], "taker": x["taker"], "receipt_ready": x["receipt_ready"], "broadcast": x["broadcast"], "created": x["created"]} for x in ir["intents"]]
+    return out
+
+
+
+def fill_owner_of(intents, ref=None, taker=None):
+    """Split a fill on a multi-intent offer by who it belongs to (pure). "mine": our intent (by ref or taker) is broadcast, so the fill is ours.
+    "other": the offer has a fill, our intent is not broadcast, and another intent is broadcast (b85acc2c: 2MnWP1WY broadcast and filled, WPUxLXqZ not).
+    None: cannot tell (single intent, identity unknown, broadcast flags unknown)."""
+    lst = [_normalized(x, i) for i, x in enumerate(intents or []) if isinstance(x, dict)]
+    ours = next((it for it in lst if (ref and it["ref"] == ref) or (taker and it["taker"] and it["taker"] == taker)), None)
+    if ours is None or len(lst) < 2:
+        return None
+    if ours["broadcast"] is True:
+        return "mine"
+    if ours["broadcast"] is False and any(it is not ours and it["broadcast"] is True for it in lst):
+        return "other"
+    return None

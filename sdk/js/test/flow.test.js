@@ -1462,3 +1462,62 @@ test("0.6.8 (d, W16): preflight warns contested on 2+ intents; the one pre-broad
   const pf3 = await preflight(mk(b85Net(one, heldOpen)), { offerId: B85, paymentRef: REF_FIRST });
   assert.ok(!pf3.warnings.some((w) => w.code === "contested"));
 });
+
+// ---------- 0.6.8 Plus1 finding (b85acc2c two signed intents) ----------
+const FILL5C = "5c446d2e2cb48961dfd693f4b7adf0657ba7d747a8aaa04428ada76c6d7a32b1";
+// Live b85acc2c after 7:36 PM PT: both signed; 2MnWP1WY (first taker) broadcast and filled 5c446d2e; WPUxLXqZ signed, not broadcast.
+const b85Late = () => [
+  { ref: REF_FIRST, taker: TAKER_FIRST, receipt_ready: true, broadcast: true, created: 1796350073 },
+  { ref: REF_SECOND, taker: TAKER_SECOND, receipt_ready: true, broadcast: false, created: 1796350665 },
+];
+
+test("0.6.8 (Plus1 1): a check-in timeout is 'unknown, poll', never failed, and never resent", async () => {
+  const { checkinOutcome, pollCheckinOutcome } = await import("../src/index.js");
+  const t = checkinOutcome({ offer: B85, error: Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" }) });
+  assert.equal(t.outcome, "unknown, poll"); assert.equal(t.timedOut, true); assert.equal(t.resend, false); assert.equal(t.poll, true); assert.match(t.next, /never resend/);
+  const none = checkinOutcome({ offer: B85, reply: null });
+  assert.equal(none.outcome, "unknown, poll");
+  // later intents read: both signed (server applied signatures about 1.5 min after the timeout)
+  const n = b85Net(b85Late());
+  const p = await pollCheckinOutcome(mk(n).minepoa, { offer: B85, timedOut: true });
+  assert.equal(p.outcome, "signed"); assert.equal(p.resend, false);
+  assert.equal(n.st.log.filter((l) => l.p === "/api/hosted/swap-pending-receipts").length, 0);
+  // still unsigned after timeout: stays unknown, poll
+  const n2 = b85Net(b85Intents());
+  const p2 = await pollCheckinOutcome(mk(n2).minepoa, { offer: B85, timedOut: true });
+  assert.equal(p2.outcome, "unknown, poll");
+});
+
+test("0.6.8 (Plus1 2): the second taker's late broadcast is blocked (preflight and broadcastHeld), fixture b85acc2c after fill 5c446d2e", async () => {
+  const row = { [`/api/swaps/${B85}`]: () => json({ offer_id: B85, state: "held", fill_txids: null, fills: [FILL5C] }) };
+  const pf = await preflight(mk(b85Net(b85Late(), row)), { offerId: B85, paymentRef: REF_SECOND, taker: TAKER_SECOND });
+  assert.equal(pf.ok, false); assert.ok(pf.hints.includes("other_taker_intent"));
+  const store = memoryStateStore();
+  await store.set(`take:${B85}`, { v: 1, offer: B85, key: "take-b85-key", stage: "receipt_ready", takeAttempts: 1, completeAttempts: 0, history: [], paymentRef: REF_SECOND, taker: TAKER_SECOND });
+  const b = await broadcastHeld(mk(b85Net(b85Late(), row)), B85, { store, autoComplete: true, signer: signer(), approve: () => true });
+  assert.equal(b.status, "blocked"); assert.equal(b.hint, "other_taker_intent"); assert.equal(b.orphanRisk, true);
+  assert.equal(takes(b85Net(b85Late(), row)).length, 0);
+  // the first taker (whose payment filled) is not blocked as an orphan
+  const st1 = memoryStateStore();
+  await st1.set(`take:${B85}`, { v: 1, offer: B85, key: "k1", stage: "receipt_ready", takeAttempts: 1, completeAttempts: 0, history: [], paymentRef: REF_FIRST, taker: TAKER_FIRST });
+  const b1 = await broadcastHeld(mk(b85Net(b85Late(), row)), B85, { store: st1 });
+  assert.equal(b1.status, "filled");
+});
+
+test("0.6.8 (Plus1 3): fill evidence from any source wins and names the source that answered first", async () => {
+  const { fillEvidence } = await import("../src/index.js");
+  const f = fillEvidence({
+    minepoaSwaps: { state: "held", fill_txids: null },
+    settlement: { stage: "attesting", fillTxid: FILL5C, seenAt: "2026-12-04T03:36:00Z" },
+    poaswapStatus: { payment: { state: "none" } },
+  });
+  assert.equal(f.filled, true); assert.equal(f.fillTxid, FILL5C);
+  assert.deepEqual(f.sourcesWithFill, ["settlement"]); assert.equal(f.firstSource, "settlement");
+  const later = fillEvidence({
+    minepoaSwaps: { state: "held", fill_txids: null, fills: [FILL5C], seenAt: "2026-12-04T03:50:00Z" },
+    settlement: { stage: "attesting", seenAt: "2026-12-04T03:36:00Z" },
+  });
+  assert.equal(later.firstSource, "settlement"); assert.equal(later.firstSourceBasis, "seen_at");
+  const s = await settlement(mk(b85Net(b85Late(), { [`/api/swaps/${B85}`]: () => json({ offer_id: B85, state: "held", fill_txids: null, fills: [FILL5C] }) })), B85);
+  assert.equal(s.fillEvidence.filled, true); assert.equal(s.fillEvidenceFirstSource, "minepoa_swaps");
+});

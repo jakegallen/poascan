@@ -227,8 +227,12 @@ export async function orphanPayment(swap, opts = {}) {
 /** Read minepoa GET /api/swaps/<offer> once and return its state string (open, held, filled, ...) or null. Never throws. */
 export async function readOfferState(minepoa, offer, signal) {
   const r = await readJson(minepoa, `/api/swaps/${offer}`, signal);
-  const b = r.body;
-  const row = Array.isArray(b) ? b.find((x) => (x?.offer_id ?? x?.id) === offer) : b;
+  return offerStateOfRow(r.body, offer);
+}
+
+/** Offer state from a minepoa /api/swaps/<offer> row (pure). A held row that lists fills is reported as filled. */
+export function offerStateOfRow(b, offer = null) {
+  const row = Array.isArray(b) ? b.find((x) => (x?.offer_id ?? x?.id) === offer) ?? b[0] : b;
   const o = row && typeof row === "object" ? (row.offer && typeof row.offer === "object" ? { ...row, ...row.offer } : row) : null;
   if (!o) return null;
   const st = o.state ?? o.status ?? null;
@@ -295,3 +299,102 @@ export function reconcileReceiptSigned({ offer = null, intents = [], checkin = n
     note: anyLag ? "the two sources disagree on signed for at least one intent; signed from either source counts as signed" : cl ? "the sources agree" : "no check-in reply supplied: signed comes from swap-intents only" };
 }
 export const W18_OBSERVED_LAG_S = 25;
+
+// ---------- check-in timeout (Plus1 finding, b85acc2c) ----------
+const FILL_STAGE_RE = /^(filled|attesting|settled|fill_pending)$/i;
+function idsFrom(o, keys) {
+  const ids = [];
+  if (!o || typeof o !== "object") return ids;
+  for (const k of keys) {
+    const v = o[k];
+    if (typeof v === "string" && HEX64.test(v) && !ids.includes(v)) ids.push(v);
+    if (Array.isArray(v)) for (const f of v) { const x = typeof f === "string" ? f : f?.fill_txid ?? f?.txid ?? f?.id; if (typeof x === "string" && HEX64.test(x) && !ids.includes(x)) ids.push(x); }
+  }
+  return ids;
+}
+/**
+ * Fill evidence from every source the caller has (Plus1 finding, b85acc2c: minepoa /api/swaps/<id> fill_txids stayed null while settlement, and later the row's fills
+ * array, carried 5c446d2e). Sources (any subset): minepoaSwaps (minepoa GET /api/swaps/<offer>), settlement (the SDK settlement result),
+ * poaswapStatus (POASwap /status/<offer>), scanRow (POAScan /api/v1/swaps/<offer>), store (the saved take record).
+ * filled is true when ANY source carries a fill. firstSource is the source with the earliest seenAt among those that carry a fill when seenAt is given,
+ * else the first in the order above. Pure; no route is called.
+ */
+export function fillEvidence(sources = {}) {
+  const defs = [
+    ["minepoa_swaps", sources.minepoaSwaps ?? sources.minepoa_swaps],
+    ["settlement", sources.settlement],
+    ["poaswap_status", sources.poaswapStatus ?? sources.poaswap_status],
+    ["poascan_swaps_row", sources.scanRow ?? sources.scan_row],
+    ["store", sources.store],
+  ];
+  const rows = [];
+  for (const [name, src] of defs) {
+    if (src == null) continue;
+    const seenAt = src && typeof src === "object" && !Array.isArray(src) ? tsSeconds(src.seenAt ?? src.seen_at ?? null) : null;
+    const body = src && typeof src === "object" && !Array.isArray(src) && "body" in src ? src.body : src;
+    const o = body && typeof body === "object" ? (body.offer && typeof body.offer === "object" ? { ...body, ...body.offer } : body) : body;
+    let ids = idsFrom(o, ["fill_txids", "fillTxids", "fills", "fill_txid", "fillTxid", "fill_id"]);
+    let via = ids.length ? "fill_fields" : null;
+    if (!ids.length && o && typeof o === "object" && FILL_STAGE_RE.test(String(o.stage ?? ""))) { via = "stage"; }
+    rows.push({ source: name, filled: ids.length > 0 || via === "stage", fillTxids: ids, via, seenAt });
+  }
+  const withFill = rows.filter((r) => r.filled);
+  const timed = withFill.filter((r) => r.seenAt != null).sort((a, b) => a.seenAt - b.seenAt);
+  const first = timed[0] ?? withFill[0] ?? null;
+  const allIds = [...new Set(withFill.flatMap((r) => r.fillTxids))];
+  return { filled: withFill.length > 0, fillTxid: allIds[0] ?? null, fillTxids: allIds,
+    sources: rows, sourcesWithFill: withFill.map((r) => r.source),
+    firstSource: first ? first.source : null, firstSourceBasis: first ? (timed.length ? "seen_at" : "source_order") : null,
+    note: withFill.length ? `fill evidence from ${withFill.map((r) => r.source).join(", ")}; fill evidence from any source wins` : "no source carries a fill" };
+}
+
+/**
+ * Maker-side result of a check-in (the unscoped GET /api/hosted/swap-pending-receipts) that the caller already sent. Pure; never sends or resends.
+ * Plus1 finding, b85acc2c: the check-in timed out at 90 s with no body, yet the server applied both signatures about 1.5 min later.
+ * A timeout, an abort, or a missing body is status "unknown, poll" (never "failed"): poll receipt state (minepoa swap-intents) instead of resending.
+ * Pass `intents` (minepoa /api/swap-intents/<offer> rows, already read) to reconcile: signed from the reply or from swap-intents counts as signed.
+ */
+export function checkinOutcome({ offer = null, reply = null, error = null, timedOut = null, intents = null } = {}) {
+  const body = reply && typeof reply === "object" ? (reply.response && typeof reply.response === "object" ? reply.response : reply) : null;
+  const status = reply && typeof reply === "object" && typeof reply.status === "number" ? reply.status : (typeof reply === "number" ? reply : error?.status ?? null);
+  const text = String(error?.name || "") + " " + String(error?.message || error || "");
+  const isTimeout = timedOut === true || (status == null && /timeout|timed out|abort/i.test(text));
+  const hasBody = body != null && typeof body === "object" && Object.keys(body).length > 0 && !(typeof reply === "object" && reply && "response" in reply && reply.response == null);
+  const signedList = checkinList(body) || [];
+  const signedRefs = signedList.filter((x) => x && typeof x === "object" && (!offer || !x.offer || x.offer === offer) && signedFlag(x) === true).map((x) => x.ref ?? x.payment_ref).filter(Boolean);
+  const reconcile = intents != null || signedList.length ? reconcileReceiptSigned({ offer, intents: intents ?? [], checkin: body }) : null;
+  const intentSigned = reconcile ? reconcile.intents.some((r) => r.intentsSigned === true) : false;
+  let outcome, reason;
+  if (signedRefs.length || intentSigned) { outcome = "signed"; reason = signedRefs.length ? "the check-in reply lists signed receipts" : "swap-intents shows receipt_ready true (the server applied the signature)"; }
+  else if (isTimeout || !hasBody) { outcome = "unknown, poll"; reason = isTimeout ? "the check-in timed out with no usable reply; the server may still apply the signatures: poll receipt state, do not resend" : "the check-in returned no body; the result is unknown: poll receipt state, do not resend"; }
+  else if (status != null && status >= 400) { outcome = "unknown, poll"; reason = `the check-in answered HTTP ${status}; whether it signed is unknown: poll receipt state, do not resend`; }
+  else { outcome = "not_signed_yet"; reason = "the reply lists no signed receipt for this offer; poll receipt state"; }
+  return { offer, outcome, status: outcome, httpStatus: status, timedOut: isTimeout, signedRefs, signedReconcile: reconcile,
+    resend: false, poll: outcome !== "signed", next: outcome === "signed" ? null : "poll receipt state: read minepoa GET /api/swap-intents/<offer> (receipt_ready) or the scoped GET /api/hosted/swap-receipt?offer&ref; never resend the check-in",
+    reason, sent: false };
+}
+
+/**
+ * After a check-in, read minepoa GET /api/swap-intents/<offer> ONCE (read only) and classify the check-in with checkinOutcome.
+ * Never sends or resends the check-in. When the outcome is "unknown, poll", the caller polls this read later; the SDK does not loop.
+ */
+export async function pollCheckinOutcome(minepoa, { offer, reply = null, error = null, timedOut = null, signal } = {}) {
+  const ir = await readOfferIntents(minepoa, offer, signal);
+  const out = checkinOutcome({ offer, reply, error, timedOut, intents: ir.read ? ir.intents : null });
+  return { ...out, intentsRead: { read: ir.read, warming: ir.warming, retryAfterSeconds: ir.retryAfterSeconds },
+    intents: ir.intents.map((x) => ({ ref: x.ref, taker: x.taker, receiptReady: x.receiptReady, broadcast: x.broadcast, created: x.created })) };
+}
+
+/**
+ * Split a fill on a multi-intent offer by who it belongs to (pure). mine: our intent (by ref or taker) is broadcast, so the fill is ours.
+ * other: the offer has a fill, our intent is not broadcast, and another intent is broadcast (b85acc2c: 2MnWP1WY broadcast and filled, WPUxLXqZ not).
+ * null: cannot tell (single intent, identity unknown, broadcast flags unknown).
+ */
+export function fillOwnerOf(intents, { ref = null, taker = null } = {}) {
+  const list = (Array.isArray(intents) ? intents : []).map((x, i) => (x && "receiptReady" in x ? x : normalizeIntent(x, i)));
+  const ours = list.find((it) => (ref && it.ref === ref) || (taker && it.taker && it.taker === taker)) || null;
+  if (!ours || list.length < 2) return null;
+  if (ours.broadcast === true) return "mine";
+  if (ours.broadcast === false && list.some((it) => it !== ours && it.broadcast === true)) return "other";
+  return null;
+}

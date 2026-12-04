@@ -1667,3 +1667,55 @@ class Sdk068Round2(unittest.TestCase):
         one = [{"ref": REF_FIRST, "taker": TAKER_FIRST, "receipt_ready": False, "broadcast": False, "created": 1796350073}]
         pf3 = F.preflight(Env(b85_route(one, held_open)).swap, offer_id=B85, payment_ref=REF_FIRST)
         self.assertFalse(any(w.get("code") == "contested" for w in pf3["warnings"]))
+
+
+# ---------- 0.6.8 Plus1 finding (b85acc2c two signed intents) ----------
+FILL5C = "5c446d2e2cb48961dfd693f4b7adf0657ba7d747a8aaa04428ada76c6d7a32b1"
+
+
+def b85_late():
+    return [
+        {"ref": REF_FIRST, "taker": TAKER_FIRST, "receipt_ready": True, "broadcast": True, "created": 1796350073},
+        {"ref": REF_SECOND, "taker": TAKER_SECOND, "receipt_ready": True, "broadcast": False, "created": 1796350665},
+    ]
+
+
+class Sdk068Plus1Finding(unittest.TestCase):
+    def test_checkin_timeout_unknown_poll(self):
+        t = poascan.checkin_outcome(offer=B85, error=TimeoutError("The read operation timed out"))
+        self.assertEqual(t["outcome"], "unknown, poll"); self.assertTrue(t["timed_out"]); self.assertFalse(t["resend"]); self.assertTrue(t["poll"])
+        self.assertIn("never resend", t["next"])
+        self.assertEqual(poascan.checkin_outcome(offer=B85, reply=None)["outcome"], "unknown, poll")
+        e = Env(b85_route(b85_late()))
+        p = poascan.poll_checkin_outcome(e.mp, B85, timed_out=True)
+        self.assertEqual(p["outcome"], "signed"); self.assertFalse(p["resend"])
+        self.assertEqual(e.calls("/api/hosted/swap-pending-receipts"), [])
+        p2 = poascan.poll_checkin_outcome(Env(b85_route(b85_intents())).mp, B85, timed_out=True)
+        self.assertEqual(p2["outcome"], "unknown, poll")
+
+    def test_second_taker_late_broadcast_blocked(self):
+        row = {f"/api/swaps/{B85}": js({"offer_id": B85, "state": "held", "fill_txids": None, "fills": [FILL5C]})}
+        pf = F.preflight(Env(b85_route(b85_late(), row)).swap, offer_id=B85, payment_ref=REF_SECOND, taker=TAKER_SECOND)
+        self.assertFalse(pf["ok"]); self.assertIn("other_taker_intent", pf["hints"])
+        e = Env(b85_route(b85_late(), row))
+        st = F.MemoryStateStore()
+        st.set(f"take:{B85}", {"v": 1, "offer": B85, "key": "take-b85-key", "stage": "receipt_ready", "take_attempts": 1, "complete_attempts": 0, "history": [], "payment_ref": REF_SECOND, "taker": TAKER_SECOND})
+        b = F.broadcast_held(e.swap, B85, store=st, auto_complete=True, signer=signer, approve=yes)
+        self.assertEqual(b["status"], "blocked"); self.assertEqual(b["hint"], "other_taker_intent"); self.assertTrue(b["orphan_risk"])
+        self.assertEqual(e.calls("/api/hosted/swap-take"), [])
+        st1 = F.MemoryStateStore()
+        st1.set(f"take:{B85}", {"v": 1, "offer": B85, "key": "k1", "stage": "receipt_ready", "take_attempts": 1, "complete_attempts": 0, "history": [], "payment_ref": REF_FIRST, "taker": TAKER_FIRST})
+        b1 = F.broadcast_held(Env(b85_route(b85_late(), row)).swap, B85, store=st1)
+        self.assertEqual(b1["status"], "filled")
+
+    def test_fill_evidence_any_source(self):
+        f = poascan.fill_evidence({"minepoa_swaps": {"state": "held", "fill_txids": None},
+                                   "settlement": {"stage": "attesting", "fill_txid": FILL5C, "seen_at": "2026-12-04T03:36:00Z"},
+                                   "poaswap_status": {"payment": {"state": "none"}}})
+        self.assertTrue(f["filled"]); self.assertEqual(f["fill_txid"], FILL5C)
+        self.assertEqual(f["sources_with_fill"], ["settlement"]); self.assertEqual(f["first_source"], "settlement")
+        later = poascan.fill_evidence({"minepoa_swaps": {"state": "held", "fill_txids": None, "fills": [FILL5C], "seen_at": "2026-12-04T03:50:00Z"},
+                                       "settlement": {"stage": "attesting", "seen_at": "2026-12-04T03:36:00Z"}})
+        self.assertEqual(later["first_source"], "settlement"); self.assertEqual(later["first_source_basis"], "seen_at")
+        s = F.settlement(Env(b85_route(b85_late(), {f"/api/swaps/{B85}": js({"offer_id": B85, "state": "held", "fill_txids": None, "fills": [FILL5C]})})).swap, B85)
+        self.assertTrue(s["fill_evidence"]["filled"]); self.assertEqual(s["fill_evidence_first_source"], "minepoa_swaps")

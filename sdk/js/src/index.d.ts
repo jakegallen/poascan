@@ -356,3 +356,10 @@ export declare function readOfferState(minepoa: unknown, offer: string, signal?:
 export declare function offerOpenOf(state: string | null | undefined): boolean | null;
 export declare const OFFER_OPEN_STATES: Set<string>;
 export declare const W18_OBSERVED_LAG_S: 25;
+export interface CheckinOutcome { offer: string | null; outcome: "signed" | "unknown, poll" | "not_signed_yet"; status: "signed" | "unknown, poll" | "not_signed_yet"; httpStatus: number | null; timedOut: boolean; signedRefs: string[]; signedReconcile: SignedReconcile | null; resend: false; poll: boolean; next: string | null; reason: string; sent: false }
+export declare function checkinOutcome(options?: { offer?: string | null; reply?: unknown; error?: unknown; timedOut?: boolean | null; intents?: unknown[] | null }): CheckinOutcome;
+export declare function pollCheckinOutcome(minepoa: unknown, options?: { offer?: string; reply?: unknown; error?: unknown; timedOut?: boolean | null; signal?: AbortSignal }): Promise<CheckinOutcome & { intentsRead: { read: boolean; warming: boolean; retryAfterSeconds: number | null }; intents: IntentCandidate[] }>;
+export interface FillEvidence { filled: boolean; fillTxid: string | null; fillTxids: string[]; sources: Array<{ source: string; filled: boolean; fillTxids: string[]; via: string | null; seenAt: number | null }>; sourcesWithFill: string[]; firstSource: string | null; firstSourceBasis: "seen_at" | "source_order" | null; note: string }
+export declare function fillEvidence(sources?: { minepoaSwaps?: unknown; settlement?: unknown; poaswapStatus?: unknown; scanRow?: unknown; store?: unknown }): FillEvidence;
+export declare function fillOwnerOf(intents: unknown[], options?: { ref?: string | null; taker?: string | null }): "mine" | "other" | null;
+export declare function offerStateOfRow(row: unknown, offer?: string | null): string | null;

@@ -1067,6 +1067,9 @@ def settlement(swap, offer_id, scan=None, epochs=(), required=None, store=None, 
     elif mine_fill.get("row"):
         extra.update(node_state=(mine_fill["row"] or {}).get("state"))
     stage = offer_stage_of(st, extra)
+    # Plus1 finding (b85acc2c): fill evidence from any source wins; expose which source answered first.
+    fill_ev = _intents.fill_evidence({"minepoa_swaps": mine_fill.get("row"), "settlement": {"stage": stage, "fill_txid": fill_txid_of(row, mine_fill.get("row"), mine_fill)},
+                                      "poaswap_status": st, "scan_row": row, "store": {"fill_txid": stored_fill} if stored_fill else None})
     payment_not_broadcast = receipt_signed_of(st, intent) and broadcast is False
     tc = get("taker_credit")
     credit_state = str((tc or {}).get("state") or (tc or {}).get("status") or "").lower() if isinstance(tc, dict) else ""
@@ -1085,6 +1088,7 @@ def settlement(swap, offer_id, scan=None, epochs=(), required=None, store=None, 
     return {"offer": offer_id, "found": bool(row or (st and st.get("found") is not False)), "stage": stage, "payment_landed": landed, "payment_landed_derived": derived,
             "payment_landed_at": (row or {}).get("payment_landed_at") or (st or {}).get("payment_landed_at"), "payment_attestations": pa, "fill_attestations": fa,
             "fill_attestation_list": fa_info["list"], "payment_attestation_list": pa_info["list"],
+            "fill_evidence": fill_ev, "fill_evidence_first_source": fill_ev["first_source"],
             "fill_txid": mine_fill.get("fill_txid") or stored_fill or fill_txid_of(row, mine_fill.get("row"), mine_fill) or None,
             "fill_txid_hint": None if (mine_fill.get("fill_txid") or stored_fill or fill_txid_of(row, mine_fill.get("row"), mine_fill)) else fill_txid_of(st),
             "fillTxidHint": None if (mine_fill.get("fill_txid") or stored_fill or fill_txid_of(row, mine_fill.get("row"), mine_fill)) else fill_txid_of(st),
@@ -1797,11 +1801,17 @@ def broadcast_held(swap, offer_id, store=None, signer=None, approve=None, auto_c
                 d[b] = d[a]
         return d
 
+    # Plus1 finding (b85acc2c): the offer's fill went to another taker's broadcast intent; ours is signed and not broadcast. A late broadcast would be an orphan payment.
+    other_fill = bool(fill) and _intents.fill_owner_of(intents, ref=pref, taker=taker or (rec or {}).get("taker")) == "other"
+    if other_fill:
+        otc = _intents.other_taker_intent_check(intents, ref=pref, taker=taker or (rec or {}).get("taker"), read=True, warming=False, offer_state="filled")
+        return fin(dict(base, status="blocked", would=None, hint="other_taker_intent", other_taker_intent=otc, orphan_risk=True,
+                        reasons=["the offer's fill went to another taker's intent and your payment is not broadcast: do not broadcast it (it would be an orphan payment)"]))
     if fill:
         return fin(dict(base, status="filled", stage="filled", reasons=["minepoa (or the store) has a fill: nothing to complete"]))
     # 0.6.8: never broadcast when another taker's intent on this offer is signed or broadcast.
     otc = _intents.other_taker_intent_check(intents, ref=pref, taker=taker or (rec or {}).get("taker"), read=(not got.get("warming")) or len(intents) > 0,
-                                           warming=bool(got.get("warming")))
+                                           warming=bool(got.get("warming")), offer_state=_intents.offer_state_of_row(got.get("row"), offer_id))
     if not otc["ok"] and otc["hint"] == "other_taker_intent":
         return fin(dict(base, status="blocked", would=None, hint="other_taker_intent", other_taker_intent=otc, reasons=[otc["detail"]]))
     if not intent and not receipt:
@@ -2124,6 +2134,9 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
     def already_filled():
         got = read_minepoa_fill(minepoa, offer_id, cache=fill_cache)
         pref = rec.get("payment_ref") or payment_ref_from(got.get("intent"))
+        # Plus1 finding (b85acc2c): a fill that went to another taker's broadcast intent is not this taker's fill; never save it as filled.
+        if got.get("fill_txid") and _intents.fill_owner_of(got.get("intents"), ref=pref, taker=taker or rec.get("taker")) == "other":
+            return dict(got, fill_txid=None, other_taker_fill=got["fill_txid"])
         if got.get("fill_txid") and not dry_run:
             save(stage="filled", fill_txid=got["fill_txid"], payment_ref=pref or rec.get("payment_ref"))
         return got
@@ -2361,7 +2374,8 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
                 if not ok_read:
                     ir = _intents.read_offer_intents(minepoa, offer_id)
                     arr, ok_read, warming = ir["intents"], ir["read"], ir["warming"]
-                otc = _intents.other_taker_intent_check(arr, ref=rec.get("payment_ref"), taker=taker or rec.get("taker"), read=ok_read, warming=warming)
+                otc = _intents.other_taker_intent_check(arr, ref=rec.get("payment_ref"), taker=taker or rec.get("taker"), read=ok_read, warming=warming,
+                                                        offer_state=_intents.offer_state_of_row(got.get("row"), offer_id))
                 if not otc["ok"] and otc["hint"] == "other_taker_intent":
                     return out("blocked", would=None, hint="other_taker_intent", other_taker_intent=otc, reasons=[otc["detail"]])
                 r = send1("complete", "complete_attempts")
