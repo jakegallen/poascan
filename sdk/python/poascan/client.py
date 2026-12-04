@@ -20,7 +20,7 @@ from . import alerts as _alerts
 DEFAULT_BASE = "https://poascan.io"
 SWAP_BASE = "https://poaswap.io/api/v1"
 NO_QUERY = {"token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"}
-VERSION = "0.7.2"
+VERSION = "0.7.3"
 MINEPOA_BASE = "https://minepoa.com"
 MINEPOA_ALT_BASE = "https://minepoa.org"
 DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -400,6 +400,12 @@ class MinepoaClient(_Base):
                 self._alt = MinepoaClient(self._alt_base, **self._opts)
                 self._alt._alt_base = None
             return self._alt.request("GET", path, query, None, headers, max_retries=max_retries, timeout=timeout)
+
+
+    def account(self, addr, **opts):
+        """Keyless GET /api/account/<addr>. locked is vesting, never escrow (F53). Do not size a send from a stale copy."""
+        from .account import account as _account
+        return _account(self, addr, **opts)
 
 
 class Client:

@@ -38,7 +38,7 @@ RETRY_AFTER_MAX_S = 6 * 3600                                   # a Retry-After b
 FEED_EPS = ("/api/explorer/txs", "/api/status", "/api/networks", "/api/swaps")
 # Hard allowlist: the indexer can only ever call these read-only paths.
 ALLOWED = re.compile(r"^/(chain/[a-z0-9][a-z0-9\-]{0,63}/api/tx/[0-9a-f]{64}|api/(status|networks|txs|explorer/txs|explorer/grading|explorer/tx/[0-9a-f]{64}|tx/[0-9a-f]{64}|explorer/address/poa1[1-9A-HJ-NP-Za-km-z]+|assignments/poa1[1-9A-HJ-NP-Za-km-z]+|"
-                     r"epochs(?:/[0-9]+)?|agents|anchors|params|release|notices|ballots|chains|links|swaps|swaps/[0-9a-f]{64}|join-pow|network-facts|established/poa1[1-9A-HJ-NP-Za-km-z]+|established|close-report|settled|expiry-schedule)|lableak/api/(communities|posts|posts/\d+))(\?[\w=&.\-]*)?$")
+                     r"epochs(?:/[0-9]+)?|agents|anchors|params|release|notices|ballots|chains|links|swaps|swaps/[0-9a-f]{64}|account/poa1[1-9A-HJ-NP-Za-km-z]+|join-pow|network-facts|established/poa1[1-9A-HJ-NP-Za-km-z]+|established|close-report|settled|expiry-schedule)|lableak/api/(communities|posts|posts/\d+))(\?[\w=&.\-]*)?$")
 
 class Busy(Exception):
     def __init__(self, msg, retry=None):
@@ -1101,6 +1101,9 @@ TXOD_RATE = _env_num("POASCAN_UPSTREAM_TX_RATE", 0.1, 0.001); TXOD_BURST = _ei("
 ADDR_MIN_S = _ei("POASCAN_ADDR_MIN_S", 300, 30)
 TX_REFRESH_S = _ei("POASCAN_TX_REFRESH_S", 120, 30)   # a stored non-final tx is read again at most this often
 TX_EP, ADDR_EP = "/api/explorer/tx/:id (on demand)", "/api/explorer/address/:addr"   # visitor keys
+ACCOUNT_EP = "/api/account/:addr"   # keyless live account view (balance, spendable, locked, next_nonce)
+ACCOUNT_RATE = _env_num("POASCAN_UPSTREAM_ACCOUNT_RATE", 0.1, 0.001); ACCOUNT_BURST = _ei("POASCAN_UPSTREAM_ACCOUNT_BURST", 10, 1)
+ACCOUNT_MIN_S = _ei("POASCAN_ACCOUNT_MIN_S", 90, 30)
 BG_TX_EP = "/api/explorer/tx/:id"            # scheduled answer sample and wallet links (JOBS)
 SWAP_TX_EP = "/api/explorer/tx/:id (swaps)"  # swap fill ingest, never paused by a visitor or by the sample
 TX_ID = re.compile(r"^[0-9a-f]{64}$")
@@ -1125,7 +1128,7 @@ class Bucket:
             self.b[key] = (tok - 1, now); return True, 0
 GLOBAL_BUDGET = Bucket(GLOBAL_RATE, GLOBAL_BURST)
 CLIENT_BUDGET = Bucket(CLIENT_RATE, CLIENT_BURST)
-EP_BUDGET = {ADDR_EP: Bucket(ADDR_RATE, ADDR_BURST), TX_EP: Bucket(TXOD_RATE, TXOD_BURST)}
+EP_BUDGET = {ADDR_EP: Bucket(ADDR_RATE, ADDR_BURST), TX_EP: Bucket(TXOD_RATE, TXOD_BURST), ACCOUNT_EP: Bucket(ACCOUNT_RATE, ACCOUNT_BURST)}
 _recent = collections.OrderedDict(); _recent_lock = threading.Lock()   # endpoint+key -> last on-demand read (bounded)
 def _recent_hit(k, gap):
     now = time.time()
@@ -1192,6 +1195,9 @@ def fetch_ondemand(path, endpoint, key):
     if not can_fetch(endpoint): deny(endpoint, "backoff"); raise Busy("upstream backing off")
     if endpoint == ADDR_EP:
         w = _recent_hit(endpoint + key, ADDR_MIN_S)
+        if w: deny(endpoint, "visitor_cap:recent"); raise Limited("read recently; the cached copy is current enough", w)
+    if endpoint == ACCOUNT_EP:
+        w = _recent_hit(endpoint + key, ACCOUNT_MIN_S)
         if w: deny(endpoint, "visitor_cap:recent"); raise Limited("read recently; the cached copy is current enough", w)
     ip = getattr(CLIENT, "ip", None)
     if ip:

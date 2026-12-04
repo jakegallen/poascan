@@ -183,5 +183,16 @@ check("held stays out of volume and price",
       H1 not in {r["offer_id"] for r in SS.swaps_all() if r["status"] == "filled"}
       and F1 in {r["offer_id"] for r in SS.swaps_all() if r["status"] == "filled"})
 
+# Near-quorum recheck (Plus1, Dec 4): a held fill at 4 of 5 is retried every 60 s, not 10 min.
+N4, N0 = "c" * 64, "d" * 64
+offer(N4, status="held", fill_txid="e" * 64, fill_ts=NOW - 80, node_state="held", node_atts=4, node_checked=NOW - 90, qualified_atts=4)
+offer(N0, status="held", fill_txid="f" * 64, fill_ts=NOW - 80, node_state="held", node_atts=1, node_checked=NOW - 90, qualified_atts=1)
+cands = IX.node_candidates(NOW, limit=50)
+cands_later = IX.node_candidates(NOW + IX.NODE_RECHECK_S + 1, limit=50)
+check("near-quorum held fill is due at 60 s, a low-count fill is not",
+      N4 in cands and N0 not in cands
+      and IX.NODE_RECHECK_NEAR_QUORUM_S == 60 and IX.NODE_NEAR_QUORUM == 4)
+check("low-count held fill is due after NODE_RECHECK_S", N0 in cands_later)
+
 print("FAILED: " + ", ".join(fails) if fails else "all ok")
 sys.exit(1 if fails else 0)

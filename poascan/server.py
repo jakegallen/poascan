@@ -300,6 +300,21 @@ def api(path, qs):
                     rewards_rows=[dict(zip(("segment", "epoch"), SG.split_gkey(int(k))), lifetime=int(k), reward=v) for k, v in sorted(p["rewards"].items(), key=lambda kv: int(kv[0]))],
                     carry_correction=_CC.for_address(a), streak=p["streak"], census=p["census"], family_size=(p["family"] or [None, None])[1],
                     forum_name=p["forum_name"], established=a in A.established_set(), addresses=LK.addresses(a), addresses_notice=chains_notice(), wallet_binding=WB.binding(a), kin=KN.kin(a), txs=db.q("SELECT * FROM txs WHERE from_addr=? OR to_addr=? ORDER BY ts DESC LIMIT 500", (a, a)), fetch_error=err, read_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        # Live account is additive. Existing balance, balance_as_of and balance_source stay
+        # as they were (v1 stability; 1.26.212). Skip the minepoa account read when
+        # address_read was skipped because the agent list row is already fresh.
+        from . import accountlive as ALV
+        acc_doc, acc_err = None, None
+        if d is not None or err is not None:
+            acc_doc, acc_err, _acc_at = ALV.account_read(a)
+            out["account"] = {k: acc_doc[k] for k in ("addr", "balance", "spendable", "locked", "next_nonce", "epoch", "as_of", "source", "stale", "warming", "locked_is_vesting", "locked_is_not_escrow", "note") if k in acc_doc} if acc_doc else None
+            if acc_err: out["account_error"] = acc_err
+            md = ALV.merge_display(out.get("balance"), out.get("spendable_est"), out.get("locked_est"), acc_doc)
+            if md["used_account_split"]:
+                out["spendable"] = md["spendable"]
+                out["locked"] = md["locked"]
+            if md["note"]:
+                out["locked_note"] = md["note"]
         AL.remember(dict(address=a, balance=out.get("balance"), spendable_est=out.get("spendable_est"),
                           locked_est=out.get("locked_est"), as_of=out.get("as_of") or out.get("read_at"), read_at=out.get("read_at"),
                           stale=out.get("stale"), balance_as_of=out.get("balance_as_of"),
