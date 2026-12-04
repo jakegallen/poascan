@@ -665,7 +665,7 @@ def spendable_poa(client, address, scan=None):
             "found": bool(found), "warning": warning, "raw": row}
 
 
-def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_off_market=False, address=None, size=None):
+def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_off_market=False, address=None, size=None, last_take_error=None, nonce_account_known=None):
     """One pre-flight: swaps available, the pinned offer still on the book and unheld with a verified payout, time left, and the funding need and
     nonce rent from a read-only compose. Accepts a SwapClient or a Client (uses client.swap). When address is set, checks spendable POA
     against size when a public read is available, otherwise warns. Never invents a balance. Fails closed: anything unreadable is a failed check."""
@@ -682,7 +682,7 @@ def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_o
         add("swaps_available", up, "available" if up else "swaps are not available")
     except Exception as e:  # unreadable is a failed check
         add("swaps_available", False, f"could not read: {e}")
-    ask, pair_key, funding, rent = None, (pair.replace("-", "|") if pair else None), None, None
+    ask, pair_key, funding, rent, sn = None, (pair.replace("-", "|") if pair else None), None, None, {}
     if offer_id:
         _check_hex(offer_id)
         try:
@@ -722,6 +722,7 @@ def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_o
             c = swap.compose(pair=p, side=side, amount=float(amt))
             summ = (c or {}).get("summary") or {}
             rent = (summ.get("sol_needed") or {}).get("nonce_rent")
+            sn = summ.get("sol_needed") if isinstance(summ.get("sol_needed"), dict) else {}
             funding = summ.get("funding")
             ready = (c or {}).get("ready") is True
             add("compose_ready", ready, "ready" if ready else str((c or {}).get("reason") or "not ready"))
@@ -776,9 +777,82 @@ def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_o
             warnings.append({"code": "poa_balance_unreadable", "msg": f"could not read spendable POA: {e}"})
     elif poa_size is not None and side == "sell":
         warnings.append({"code": "poa_balance_unchecked", "msg": "pass address (poa1) to check spendable POA against size; no balance was assumed"})
+    # 0.6.7 (W12): the durable nonce slot is single-occupancy. minepoa exposes no read of the open build, so preflight uses the last take error
+    # (the saved 409 durable-in-flight) when the caller passes it. It never sends a take to find out.
+    durable_build = durable_info_of(last_take_error)
+    if durable_build:
+        exp_s = _iso_s(durable_build.get("expires_at"))
+        still_open = exp_s is None or exp_s > time.time()
+        add("durable_slot_free", not still_open, f"durable_in_flight: an open durable build ({durable_build.get('build_id') or 'id not in body'}) holds the nonce slot; wait for it to free (BUILD_TTL_S 15 min from its create), do not retry in a loop"
+            if still_open else "the saved durable build has expired")
+    # 0.6.7 (W13): Solana cost of a take = payment + network fee + nonce refresh (5,000 lamports) + nonce account rent when a new nonce account is created.
+    pay_l = _lam(_first(sn.get("pay"), amt))
+    fee_l = _lam(sn.get("network_fee"))
+    fee_l = 5000 if fee_l is None else fee_l
+    rent_l = _lam(_first(sn.get("nonce_rent"), rent))
+    refresh_l = NONCE_REFRESH_LAMPORTS
+    new_account = False if nonce_account_known is True else True if nonce_account_known is False else None
+    rent_counted = 0 if new_account is False else (rent_l or 0)
+    total_l = (pay_l or 0) + fee_l + refresh_l + rent_counted
+    sol_costs = {"payment_lamports": pay_l, "network_fee_lamports": fee_l, "nonce_refresh_lamports": refresh_l, "nonce_rent_lamports": rent_l,
+                 "new_nonce_account": new_account, "total_lamports": total_l, "total_sol": total_l / 1e9,
+                 "note": "nonce refresh: a standalone advanceNonce tx (5,000 lamports) runs during a take. Nonce rent (about 1,060,000 lamports) is paid only when a new nonce account is created; pass nonce_account_known=True when you already have one. minepoa exposes no reuse or close route for the nonce account."}
     failed = [c for c in checks if not c["ok"]]
     return {"ok": not failed and bool(checks), "blockers": [f"{c['name']}: {c['detail']}" for c in failed], "checks": checks, "funding_need": funding, "nonce_rent": rent,
-            "warnings": warnings, "defer": defer}
+            "sol_costs": sol_costs, "durable_build": durable_build, "warnings": warnings, "defer": defer}
+
+
+NONCE_REFRESH_LAMPORTS = 5000
+DURABLE_BUILD_TTL_S = 900
+
+
+def _first(*vals):
+    for v in vals:
+        if v is not None:
+            return v
+    return None
+
+
+def _lam(v):
+    try:
+        if isinstance(v, bool) or v is None:
+            return None
+        return round(float(v) * 1e9)
+    except (TypeError, ValueError):
+        return None
+
+
+def _iso_s(v):
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return float(v)
+    if isinstance(v, str):
+        try:
+            from datetime import datetime
+            return datetime.fromisoformat(v.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def durable_info_of(last_take_error):
+    """0.6.7 (W12): when a saved take error (lastTakeError, {"body": ...}, or a raw 409 body/string) is a 409 durable-in-flight, return the open build info; else None."""
+    if last_take_error is None:
+        return None
+    body = last_take_error
+    if isinstance(last_take_error, dict):
+        body = last_take_error.get("body") or (last_take_error.get("lastTakeError") or {}).get("body") or last_take_error
+    msg = str(last_take_error.get("message") or "") if isinstance(last_take_error, dict) else ""
+    text = (body if isinstance(body, str) else json.dumps(body)) + " " + msg
+    if not re.search(r"durable[_ -]?in[_ -]?flight|open durable build|nonce slot is single", text, re.I):
+        return None
+    rb = body if isinstance(body, dict) else {}
+    m = re.search(r"open durable build \(?([0-9a-zA-Z_-]{6,})", text, re.I)
+    build = rb.get("build_id") if isinstance(rb.get("build_id"), str) else rb.get("open_build") if isinstance(rb.get("open_build"), str) else (m.group(1) if m else None)
+    exp = _first(rb.get("expires_at"), rb.get("expiresAt"), rb.get("build_expires_at"), rb.get("free_at"))
+    offer = _first(rb.get("build_offer"), rb.get("open_build_offer"), rb.get("offer"))
+    return {"build_id": build.rstrip(".") if build else None, "offer": offer if isinstance(offer, str) and re.fullmatch(r"[0-9a-fA-F]{64}", offer) else None,
+            "expires_at": exp, "ttl_seconds": DURABLE_BUILD_TTL_S,
+            "note": "minepoa exposes no read of the open build; the id comes from the 409 body. The slot frees after BUILD_TTL_S (15 min from create) via lazyAdvanceExpired on the next swap-take. There is no public cancel route."}
 
 
 def watch_ask(client, offer_id, confirm_s=5.0, verify=True, stop=None, now=time.monotonic):

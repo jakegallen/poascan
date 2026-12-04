@@ -436,7 +436,7 @@ export async function spendablePoa(client, address, { signal, scan } = {}) {
   return { address: addr, poa, spendable, source: source ?? null, asOf, stale, found: !!found, warning: poa == null && spendable == null ? "address response had no spendable or balance field" : null, raw: row };
 }
 
-export async function preflight(client, { offerId, pair, side = "buy", amount, signal, allowOffMarket = false, address, size } = {}) {
+export async function preflight(client, { offerId, pair, side = "buy", amount, signal, allowOffMarket = false, address, size, lastTakeError, nonceAccountKnown = null } = {}) {
   const swap = swapOf(client);
   const checks = []; const warnings = [];
   const add = (name, ok, detail) => checks.push({ name, ok: !!ok, detail });
@@ -477,9 +477,11 @@ export async function preflight(client, { offerId, pair, side = "buy", amount, s
     try {
       const c = await swap.compose({ pair: p, side, amount: Number(amt), signal });
       const sum = c?.summary || {};
-      const rent = sum.sol_needed?.nonce_rent ?? null;
+      const sn = sum.sol_needed && typeof sum.sol_needed === "object" ? sum.sol_needed : {};
+      const rent = sn.nonce_rent ?? null;
       add("compose_ready", c?.ready === true, c?.ready === true ? "ready" : String(c?.reason || "not ready"));
       checks.funding = sum.funding ?? null; checks.nonceRent = rent;
+      checks.solNeeded = sn;
     } catch (e) { add("compose_ready", false, `could not read: ${e?.message || e}`); }
   }
   // 0.6.0: the trade window. Every number comes from the API: safe_min_seconds_left is never a constant. A close (about 15 min) or an upgrade (about 30 min today) stops writes.
@@ -522,8 +524,52 @@ export async function preflight(client, { offerId, pair, side = "buy", amount, s
   } else if (poaSize != null && side === "sell") {
     warnings.push({ code: "poa_balance_unchecked", msg: "pass address (poa1) to check spendable POA against size; no balance was assumed" });
   }
+  // 0.6.7 (W12): the durable nonce slot is single-occupancy. minepoa exposes no read of the open build, so preflight uses the last take error
+  // (the saved 409 durable-in-flight) when the caller passes it. It never sends a take to find out.
+  let durableBuild = null;
+  if (lastTakeError && typeof lastTakeError === "object") {
+    const info = durableInfoOf(lastTakeError);
+    if (info) {
+      durableBuild = info;
+      const expMs = durableBuild?.expiresAt ? Date.parse(durableBuild.expiresAt) : NaN;
+      const stillOpen = !Number.isFinite(expMs) || expMs > Date.now();
+      add("durable_slot_free", !stillOpen, stillOpen ? `durable_in_flight: an open durable build (${durableBuild?.buildId ?? "id not in body"}) holds the nonce slot; wait for it to free (BUILD_TTL_S 15 min from its create), do not retry in a loop` : "the saved durable build has expired");
+    }
+  }
+  // 0.6.7 (W13): Solana cost of a take = payment + network fee + nonce refresh (5,000 lamports) + nonce account rent when a new nonce account is created.
+  const sn = checks.solNeeded || {};
+  const lam = (v) => { const n = typeof v === "string" && v.trim() !== "" ? Number(v) : v; return typeof n === "number" && Number.isFinite(n) ? Math.round(n * 1e9) : null; };
+  const payL = lam(sn.pay ?? amt), feeL = lam(sn.network_fee) ?? 5000, rentL = lam(sn.nonce_rent ?? checks.nonceRent);
+  const refreshL = NONCE_REFRESH_LAMPORTS;
+  const newAccount = nonceAccountKnown === true ? false : nonceAccountKnown === false ? true : null;
+  const rentCounted = newAccount === false ? 0 : (rentL ?? 0);
+  const solCosts = { paymentLamports: payL, networkFeeLamports: feeL, nonceRefreshLamports: refreshL, nonceRentLamports: rentL,
+    newNonceAccount: newAccount, totalLamports: (payL ?? 0) + feeL + refreshL + rentCounted,
+    totalSol: ((payL ?? 0) + feeL + refreshL + rentCounted) / 1e9,
+    note: "nonce refresh: a standalone advanceNonce tx (5,000 lamports) runs during a take. Nonce rent (about 1,060,000 lamports) is paid only when a new nonce account is created; pass nonceAccountKnown: true when you already have one. minepoa exposes no reuse or close route for the nonce account." };
   const failed = checks.filter((c) => !c.ok);
-  return { ok: failed.length === 0 && checks.length > 0, blockers: failed.map((c) => `${c.name}: ${c.detail}`), checks: [...checks], fundingNeed: checks.funding ?? null, nonceRent: checks.nonceRent ?? null, warnings, defer };
+  return { ok: failed.length === 0 && checks.length > 0, blockers: failed.map((c) => `${c.name}: ${c.detail}`), checks: [...checks], fundingNeed: checks.funding ?? null, nonceRent: checks.nonceRent ?? null, solCosts, durableBuild, warnings, defer };
+}
+
+/** Solana fee of one advanceNonce (nonce refresh) tx, in lamports (W13). */
+export const NONCE_REFRESH_LAMPORTS = 5000;
+
+/** minepoa BUILD_TTL_S: a signed durable build holds the single nonce slot for 15 min from create. */
+export const DURABLE_BUILD_TTL_S = 900;
+
+/** 0.6.7 (W12): when a saved take error (lastTakeError, {body}, or a raw 409 body/string) is a 409 durable-in-flight, return the open build info; else null. */
+export function durableInfoOf(lastTakeError) {
+  if (lastTakeError == null) return null;
+  const body = typeof lastTakeError === "object" ? (lastTakeError.body ?? lastTakeError.lastTakeError?.body ?? lastTakeError) : lastTakeError;
+  const text = (typeof body === "string" ? body : JSON.stringify(body)) + " " + (typeof lastTakeError === "object" ? String(lastTakeError.message ?? "") : "");
+  if (!/durable[_ -]?in[_ -]?flight|open durable build|nonce slot is single/i.test(text)) return null;
+  const rb = body && typeof body === "object" ? body : {};
+  const m = text.match(/open durable build \(?([0-9a-zA-Z_-]{6,})/i);
+  const build = (typeof rb.build_id === "string" && rb.build_id) || (typeof rb.open_build === "string" && rb.open_build) || (m ? m[1] : null);
+  const exp = rb.expires_at ?? rb.expiresAt ?? rb.build_expires_at ?? rb.free_at ?? null;
+  const offer = rb.build_offer ?? rb.open_build_offer ?? rb.offer ?? null;
+  return { buildId: build ? String(build).replace(/\.+$/, "") : null, offer: typeof offer === "string" && /^[0-9a-f]{64}$/i.test(offer) ? offer : null, expiresAt: exp ?? null, ttlSeconds: DURABLE_BUILD_TTL_S,
+    note: "minepoa exposes no read of the open build; the id comes from the 409 body. The slot frees after BUILD_TTL_S (15 min from create) via lazyAdvanceExpired on the next swap-take. There is no public cancel route." };
 }
 
 /**
