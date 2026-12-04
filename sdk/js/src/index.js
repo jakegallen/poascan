@@ -5,3 +5,4 @@ setUpdateCache(nodeReadCache, nodeWriteCache);
 export * from "./core.js";
 export { verifyWebhookSignature, parseWebhookEvent, verifySwapSignature, parseSwapEvent, verifyAny, SignatureError, sign as signWebhook } from "./webhooks.js";
 export { default } from "./core.js";
+export * from "./selfcustody.js";

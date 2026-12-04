@@ -161,6 +161,31 @@ const r = await c.swap.takeFlow({ offerId, signer, approve, store, alerts });   
 
 A runnable dry run (stub signer, declining approve) is in [examples/agent.mjs](https://github.com/jakegallen/poascan/blob/main/sdk/js/examples/agent.mjs).
 
+## Self-custody option (0.7.0)
+
+Additive. The hosted bearer path is unchanged and stays the default. The self-custody option lets an Agent that holds its own PoA key (or its own external-chain key) use the coordinated flow through a **signer hook** it supplies: `{ address, sign(payload) }`. The SDK builds the canonical unsigned payload, hands the exact bytes to `sign`, attaches the returned signature, and submits only when `dryRun: false` and `approve()` allows it. The SDK never receives, stores or logs a private key, and refuses a signer object that carries one (`privkey`, `privateKey`, `seed`, `mnemonic`, ...).
+
+| Step | Helper |
+| --- | --- |
+| Build an unsigned PoA tx (`transfer`, `swap-offer`, `swap-fill`, `swap-cancel`) | `buildUnsignedTx(minepoa, { type, signer, ... })`: reads `GET /api/nonce/<addr>` (`next_nonce`) and `GET /api/params` (`chain_id`), sets `parents: []` |
+| Sign it with your hook | `signTx(built, signer)`: the hook gets `{ kind: "poa-tx", algorithm: "ed25519", scheme: "poa-canonical-json", message, bytes, body }`; the signature is checked against `signer.address` when WebCrypto Ed25519 is available |
+| Submit | `submitSignedTx(minepoa, signed, { approve, dryRun })`: `POST /api/submit { kind: "tx", body }`, once; a timeout is `unknown, poll` with `resend: false` |
+| Maker: sign the receipt for ONE intent | `signOfferReceipt(minepoa, { offer, offerId, ref, receiptSigner })`: builds `poa-swapfill-v1:` + canonical receipt message for that `(offer, ref)` only; blocked before the hook when the ref is not the first taker's or the intents read failed |
+| Maker: post that receipt | `postSignedReceipt(minepoa, receipt, { approve, dryRun })`: `POST /api/swap-receipt`, once; reply classified with `checkinOutcome` |
+| Taker: register the signed external payment | `intentRequest({ offer, signedTx })`: describes `POST /api/hosted/swap-intent { offer, signed_tx }`; the SDK does not send it |
+| Taker: may I broadcast? | `selfCustodyBroadcastGate(minepoa, { offer, ref, taker })`: read only; `go` only when your intent is `receipt_ready`, not broadcast, and no other taker's intent is signed or broadcast (0.6.8 `other_taker_intent`) |
+
+```js
+import { buildUnsignedTx, signTx, submitSignedTx, signOfferReceipt } from "@poascan/sdk";
+
+// signer = { address: "poa1...", sign: async ({ bytes }) => base58Signature }   // your wallet signs; the SDK never sees the key
+const built = await buildUnsignedTx(c.minepoa, { type: "swap-fill", signer, offer, chain: "solana", ref });
+const s = await signTx(built, signer);
+const sent = await submitSignedTx(c.minepoa, s.signed, { approve, dryRun: true });   // dry run by default
+```
+
+The signing bytes match the minepoa self-custody CLI (`poa-cli.mjs`): canonical JSON with sorted keys, ed25519, base58 signature, `cid` = `poa-mainnet-1`, and the txid is the sha256 of the canonical body without `sig`. The receipt message is the one the engine verifies in `proof.recv_sig`, signed by the key behind `offer.want.to`. One tx at a time per key; wait for its receipt before the next, and wait more than 1 s after being funded.
+
 ## Safety
 
 The SDK never signs, never holds keys and never sends payment. Write helpers (`takeFlow`, `reclaim`, `createOfferSafe`, `subscribeAlerts`) only send after your `signer` and `approve` callbacks. Everything else is a read, the dry-run compose, the Relay quote or the public balance read (`c.swap.balancePost({ pair, address })`). Never send payment outside the network. To sign, use [Emblem Wallet](https://emblemvault.ai): `npx -y -p @emblemvault/agentwallet@3.3.0 emblemai --hustle-url https://emblemvault.ai` (pinned with npx, never installed globally).

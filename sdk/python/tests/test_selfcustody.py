@@ -1,0 +1,162 @@
+"""0.7.0 self-custody option. Offline: fixtures generated with the minepoa self-custody CLI, a mock minepoa, a test-only dummy signer."""
+import json
+import os
+import unittest
+
+from poascan import selfcustody as SC
+
+HERE = os.path.dirname(__file__)
+with open(os.path.join(HERE, "fixtures", "selfcustody_vectors.json")) as fh:
+    V = json.load(fh)
+OFFER = V["receipt"]["offerId"]
+TX_PAIRS = {V[k]["signingText"]: V[k]["body"]["sig"] for k in ("offer", "fill", "fillWithReceipt", "transfer")}
+
+
+class DummySigner:
+    """Test-only dummy signer: replays fixture signatures. Holds no key."""
+
+    def __init__(self, address, pairs):
+        self.address = address
+        self.pairs = dict(pairs)
+        self.calls = []
+
+    def sign(self, payload):
+        self.calls.append(payload)
+        return self.pairs.get(payload["message"])
+
+
+class HttpErr(Exception):
+    def __init__(self, status, body=None, msg="error"):
+        super().__init__(msg)
+        self.status = status
+        self.body = body
+
+
+class MockMinepoa:
+    base_url = "https://minepoa.com"
+
+    def __init__(self, routes):
+        self.routes = routes
+        self.seen = []
+
+    def read(self, path, **kw):
+        self.seen.append(("GET", path))
+        r = self.routes.get(path)
+        if isinstance(r, Exception):
+            raise r
+        if r is None:
+            raise HttpErr(404, None, "HTTP 404")
+        return r
+
+    def request(self, method, path, query=None, body=None, headers=None, max_retries=None, timeout=None):
+        self.seen.append((method, path, body))
+        r = self.routes.get(f"{method} {path}")
+        if isinstance(r, Exception):
+            raise r
+        return r if r is not None else {"ok": True}
+
+
+class SelfCustodyTests(unittest.TestCase):
+    def test_vectors(self):
+        for k in ("offer", "fill", "fillWithReceipt", "transfer"):
+            b = V[k]["body"]
+            rest = {x: y for x, y in b.items() if x != "sig"}
+            self.assertEqual(SC.poa_canonical(rest), V[k]["signingText"], k)
+            self.assertEqual(SC.poa_txid(b), V[k]["txid"], k)
+        r = V["receipt"]
+        self.assertEqual(SC.receipt_message(r["offer"], offer_id=r["offerId"], taker=r["taker"], ref=r["ref"]), r["message"])
+        self.assertEqual(SC.poa_canonical({"b": "\u00e9", "a": [1, "x\n"]}), '{"a":[1,"x\\n"],"b":"\u00e9"}')
+
+    def test_build_and_sign(self):
+        o = V["offer"]["body"]
+        mp = MockMinepoa({f"/api/nonce/{V['maker']}": {"addr": V["maker"], "nonce": 0, "next_nonce": 1}, "/api/params": {"chain_id": "poa-mainnet-1"}})
+        signer = DummySigner(V["maker"], TX_PAIRS)
+        built = SC.build_unsigned_tx(mp, "swap-offer", signer=signer, amount=o["amount"], want=o["want"], expires_ts=o["expires_ts"], memo="", ts=o["ts"])
+        self.assertTrue(built["ok"])
+        unsigned = {x: y for x, y in o.items() if x != "sig"}
+        self.assertEqual(built["unsigned"], unsigned)
+        s = SC.sign_tx(built, signer)
+        self.assertEqual(s["status"], "signed")
+        self.assertEqual(s["txid"], V["offer"]["txid"])
+        self.assertEqual(s["signed"], o)
+        self.assertEqual(signer.calls[0]["kind"], "poa-tx")
+        self.assertIsInstance(signer.calls[0]["bytes"], bytes)
+
+    def test_hook_guards(self):
+        signer = DummySigner(V["maker"], TX_PAIRS)
+        with self.assertRaises(ValueError):
+            SC.check_signer_hook({"address": V["maker"], "sign": signer.sign, "privkey": "x"})
+        t = V["transfer"]["body"]
+        built = SC.build_unsigned_tx(None, "transfer", from_=V["maker"], to=V["taker"], amount="1.000000", memo=t["memo"], nonce=2, cid="poa-mainnet-1", ts=t["ts"])
+        self.assertEqual(built["signing_text"], V["transfer"]["signingText"])
+        with self.assertRaises(ValueError):
+            SC.sign_tx(built, DummySigner(V["taker"], TX_PAIRS))
+        self.assertEqual(SC.sign_tx(built, DummySigner(V["maker"], {}))["status"], "declined")
+
+    def test_submit(self):
+        signed = V["transfer"]["body"]
+        mp = MockMinepoa({"POST /api/submit": {"ok": True, "id": V["transfer"]["txid"], "queued": True}})
+        self.assertEqual(SC.submit_signed_tx(mp, signed)["status"], "dry_run")
+        self.assertEqual(mp.seen, [])
+        with self.assertRaises(ValueError):
+            SC.submit_signed_tx(mp, signed, dry_run=False)
+        self.assertEqual(SC.submit_signed_tx(mp, signed, approve=lambda p: False, dry_run=False)["status"], "declined")
+        ok = SC.submit_signed_tx(mp, signed, approve=lambda p: True, dry_run=False)
+        self.assertEqual(ok["status"], "queued")
+        self.assertEqual(mp.seen, [("POST", "/api/submit", {"kind": "tx", "body": signed})])
+        slow = MockMinepoa({"POST /api/submit": TimeoutError("timed out")})
+        unk = SC.submit_signed_tx(slow, signed, approve=lambda p: True, dry_run=False)
+        self.assertEqual(unk["status"], "unknown, poll")
+        self.assertFalse(unk["resend"])
+
+    def test_sign_offer_receipt(self):
+        r = V["receipt"]
+        rs = DummySigner(None, {r["message"]: r["recvSig"]})
+        single = {"read": True, "intents": [{"ref": r["ref"], "taker": r["taker"], "created": 100, "receipt_ready": False, "broadcast": False}]}
+        out = SC.sign_offer_receipt(None, r["offer"], offer_id=r["offerId"], ref=r["ref"], receipt_signer=rs, intents_read=single)
+        self.assertEqual(out["status"], "signed")
+        self.assertEqual(out["receipt"]["recv_sig"], r["recvSig"])
+        self.assertEqual(out["message"], r["message"])
+        self.assertEqual(out["request"]["body"], {"offer": r["offerId"], "ref": r["ref"], "recv_sig": r["recvSig"]})
+        later = "laterTakerRef22222222222222222222222222222222222222222"
+        multi = {"read": True, "intents": [{"ref": r["ref"], "taker": r["taker"], "created": 100}, {"ref": later, "taker": V["maker"], "created": 200}]}
+        rs2 = DummySigner(None, {r["message"]: r["recvSig"]})
+        blocked = SC.sign_offer_receipt(None, r["offer"], offer_id=r["offerId"], ref=later, receipt_signer=rs2, intents_read=multi)
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertIs(blocked["multi_intent"], True)
+        self.assertEqual(rs2.calls, [])
+        warming = SC.sign_offer_receipt(None, r["offer"], offer_id=r["offerId"], ref=r["ref"], receipt_signer=rs2, intents_read={"read": False, "warming": True, "intents": []})
+        self.assertEqual(warming["status"], "blocked")
+        unknown = SC.sign_offer_receipt(None, r["offer"], offer_id=r["offerId"], ref="nope", receipt_signer=rs2, intents_read=single)
+        self.assertEqual(unknown["status"], "blocked")
+        self.assertIn("intent_not_on_offer", " ".join(unknown["reasons"]))
+
+    def test_post_receipt(self):
+        receipt = {"offer": OFFER, "ref": V["receipt"]["ref"], "recv_sig": V["receipt"]["recvSig"]}
+        self.assertEqual(SC.post_signed_receipt(MockMinepoa({}), receipt)["status"], "dry_run")
+        slow = MockMinepoa({"POST /api/swap-receipt": TimeoutError("timed out")})
+        out = SC.post_signed_receipt(slow, receipt, approve=lambda p: True, dry_run=False)
+        self.assertEqual(out["status"], "unknown, poll")
+        self.assertFalse(out["resend"])
+
+    def test_broadcast_gate(self):
+        r = V["receipt"]
+        other = "otherTakerRef33333333333333333333333333333333333333333"
+        blocked = MockMinepoa({f"/api/swap-intents/{OFFER}": {"intents": [
+            {"ref": other, "taker": V["maker"], "created": 100, "receipt_ready": True, "broadcast": False},
+            {"ref": r["ref"], "taker": r["taker"], "created": 200, "receipt_ready": True, "broadcast": False}]},
+            f"/api/swaps/{OFFER}": {"offer_id": OFFER, "state": "open"}})
+        b = SC.self_custody_broadcast_gate(blocked, OFFER, r["ref"], taker=r["taker"])
+        self.assertFalse(b["go"])
+        self.assertEqual(b["other_taker_intent"]["hint"], "other_taker_intent")
+        ok = MockMinepoa({f"/api/swap-intents/{OFFER}": {"intents": [{"ref": r["ref"], "taker": r["taker"], "created": 100, "receipt_ready": True, "broadcast": False}]},
+                          f"/api/swaps/{OFFER}": {"offer_id": OFFER, "state": "open"}})
+        g = SC.self_custody_broadcast_gate(ok, OFFER, r["ref"], taker=r["taker"])
+        self.assertTrue(g["go"], g["reasons"])
+        nr = MockMinepoa({f"/api/swap-intents/{OFFER}": {"intents": [{"ref": r["ref"], "taker": r["taker"], "created": 100, "receipt_ready": False}]}})
+        self.assertFalse(SC.self_custody_broadcast_gate(nr, OFFER, r["ref"])["go"])
+        self.assertEqual(SC.intent_request(OFFER, "AAAA")["body"], {"offer": OFFER, "signed_tx": "AAAA"})
+
+
+if __name__ == "__main__":
+    unittest.main()

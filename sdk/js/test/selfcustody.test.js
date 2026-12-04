@@ -1,0 +1,137 @@
+// 0.7.0 self-custody option. Offline: fixtures generated with the minepoa self-custody CLI, a mock minepoa, a test-only dummy signer.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import * as SC from "../src/selfcustody.js";
+
+const V = JSON.parse(readFileSync(new URL("./fixtures/selfcustody_vectors.json", import.meta.url), "utf8"));
+const OFFER = V.receipt.offerId;
+
+// Test-only dummy signer: replays signatures from the fixtures (it holds no key).
+function dummySigner(address, pairs) {
+  const map = new Map(pairs);
+  const calls = [];
+  return { address, calls, async sign(p) { calls.push(p); return map.get(p.message) ?? null; } };
+}
+const txPairs = ["offer", "fill", "fillWithReceipt", "transfer"].map((k) => [V[k].signingText, V[k].body.sig]);
+
+function mockMinepoa(routes) {
+  const seen = [];
+  return {
+    baseUrl: "https://minepoa.com", seen,
+    async read(path) { seen.push(["GET", path]); const r = routes[path]; if (r instanceof Error) throw r; if (r === undefined) { const e = new Error("HTTP 404"); e.status = 404; throw e; } return r; },
+    async request(method, path, o = {}) { seen.push([method, path, o.body]); const r = routes[`${method} ${path}`]; if (r instanceof Error) throw r; return r ?? { ok: true }; },
+  };
+}
+
+test("canonical, txid and receipt message match the minepoa CLI vectors", async () => {
+  for (const k of ["offer", "fill", "fillWithReceipt", "transfer"]) {
+    const { sig, ...rest } = V[k].body;
+    assert.equal(SC.poaCanonical(rest), V[k].signingText, k);
+    assert.equal(await SC.poaTxid(V[k].body), V[k].txid, k);
+    assert.equal(await SC.verifyPoaSignature(V[k].body, V[k].body.from), true, k);
+  }
+  const r = V.receipt;
+  assert.equal(SC.receiptMessage({ offer: r.offer, offerId: r.offerId, taker: r.taker, ref: r.ref }), r.message);
+  assert.equal(await SC.verifyPoaSignature({ ...V.transfer.body, memo: "tampered" }, V.maker), false);
+});
+
+test("buildUnsignedTx builds the CLI body from nonce and chain id reads; signTx attaches the hook signature", async () => {
+  const o = V.offer.body;
+  const mp = mockMinepoa({ [`/api/nonce/${V.maker}`]: { addr: V.maker, nonce: 0, next_nonce: 1 }, "/api/params": { chain_id: "poa-mainnet-1" } });
+  const signer = dummySigner(V.maker, txPairs);
+  const built = await SC.buildUnsignedTx(mp, { type: "swap-offer", signer, amount: o.amount, want: o.want, expiresTs: o.expires_ts, memo: "", ts: o.ts });
+  assert.equal(built.ok, true);
+  const { sig, ...unsigned } = o;
+  assert.deepEqual(built.unsigned, unsigned);
+  const s = await SC.signTx(built, signer);
+  assert.equal(s.status, "signed");
+  assert.equal(s.txid, V.offer.txid);
+  assert.equal(s.verified, true);
+  assert.deepEqual(s.signed, o);
+  assert.equal(signer.calls[0].kind, "poa-tx");
+  assert.ok(signer.calls[0].bytes instanceof Uint8Array);
+});
+
+test("signer hook: key material refused, wrong address refused, bad signature refused, decline", async () => {
+  const signer = dummySigner(V.maker, txPairs);
+  assert.throws(() => SC.checkSignerHook({ ...signer, privkey: "x" }), /key material/);
+  const built = await SC.buildUnsignedTx(null, { type: "transfer", from: V.maker, to: V.taker, amount: "1.000000", memo: "unicode memo \u00e9", nonce: 2, cid: "poa-mainnet-1", ts: V.transfer.body.ts });
+  assert.equal(built.signingText, V.transfer.signingText);
+  await assert.rejects(() => SC.signTx(built, dummySigner(V.taker, txPairs)), /differs/);
+  const bad = { address: V.maker, async sign() { return V.offer.body.sig; } };
+  assert.equal((await SC.signTx(built, bad)).status, "bad_signature");
+  const decline = { address: V.maker, async sign() { return null; } };
+  assert.equal((await SC.signTx(built, decline)).status, "declined");
+});
+
+test("submitSignedTx: dry run by default, approve required, sent once, timeout is unknown-poll", async () => {
+  const signed = V.transfer.body;
+  const mp = mockMinepoa({ "POST /api/submit": { ok: true, id: V.transfer.txid, queued: true } });
+  const dry = await SC.submitSignedTx(mp, signed, {});
+  assert.equal(dry.status, "dry_run"); assert.equal(mp.seen.length, 0);
+  await assert.rejects(() => SC.submitSignedTx(mp, signed, { dryRun: false }), /approve/);
+  const declined = await SC.submitSignedTx(mp, signed, { dryRun: false, approve: () => false });
+  assert.equal(declined.status, "declined"); assert.equal(mp.seen.length, 0);
+  const ok = await SC.submitSignedTx(mp, signed, { dryRun: false, approve: () => true });
+  assert.equal(ok.status, "queued"); assert.equal(mp.seen.length, 1);
+  assert.deepEqual(mp.seen[0][2], { kind: "tx", body: signed });
+  assert.equal(ok.poll, `/api/receipt/${V.transfer.txid}`);
+  const t = new Error("The operation was aborted due to timeout"); t.name = "TimeoutError";
+  const slow = mockMinepoa({ "POST /api/submit": t });
+  const unk = await SC.submitSignedTx(slow, signed, { dryRun: false, approve: () => true });
+  assert.equal(unk.status, "unknown, poll"); assert.equal(unk.resend, false);
+});
+
+test("signOfferReceipt: single-offer receipt via hook; multi-intent later taker blocked before the hook", async () => {
+  const r = V.receipt;
+  const rs = dummySigner(null, [[r.message, r.recvSig]]);
+  const single = { read: true, intents: [{ ref: r.ref, taker: r.taker, created: 100, receipt_ready: false, broadcast: false }] };
+  const out = await SC.signOfferReceipt(null, { offer: r.offer, offerId: r.offerId, ref: r.ref, receiptSigner: rs, intentsRead: single });
+  assert.equal(out.status, "signed");
+  assert.equal(out.receipt.recv_sig, r.recvSig);
+  assert.equal(out.message, r.message);
+  assert.deepEqual(out.request.body, { offer: r.offerId, ref: r.ref, recv_sig: r.recvSig });
+  assert.equal(out.request.path, "/api/swap-receipt");
+  const later = "laterTakerRef22222222222222222222222222222222222222222";
+  const multi = { read: true, intents: [{ ref: r.ref, taker: r.taker, created: 100 }, { ref: later, taker: V.maker, created: 200 }] };
+  const rs2 = dummySigner(null, [[r.message, r.recvSig]]);
+  const blocked = await SC.signOfferReceipt(null, { offer: r.offer, offerId: r.offerId, ref: later, receiptSigner: rs2, intentsRead: multi });
+  assert.equal(blocked.status, "blocked");
+  assert.equal(blocked.multiIntent, true);
+  assert.equal(rs2.calls.length, 0);
+  assert.match(blocked.reasons.join(" "), /multi_intent/);
+  const warming = await SC.signOfferReceipt(null, { offer: r.offer, offerId: r.offerId, ref: r.ref, receiptSigner: rs2, intentsRead: { read: false, warming: true, intents: [] } });
+  assert.equal(warming.status, "blocked"); assert.equal(rs2.calls.length, 0);
+  const unknown = await SC.signOfferReceipt(null, { offer: r.offer, offerId: r.offerId, ref: "nope", receiptSigner: rs2, intentsRead: single });
+  assert.equal(unknown.status, "blocked"); assert.match(unknown.reasons.join(" "), /intent_not_on_offer/);
+});
+
+test("postSignedReceipt: dry run default; timeout reply classified unknown-poll, resend false", async () => {
+  const receipt = { offer: OFFER, ref: V.receipt.ref, recv_sig: V.receipt.recvSig };
+  const mp = mockMinepoa({});
+  assert.equal((await SC.postSignedReceipt(mp, receipt)).status, "dry_run");
+  const t = new Error("timed out");
+  const slow = mockMinepoa({ "POST /api/swap-receipt": t });
+  const out = await SC.postSignedReceipt(slow, receipt, { dryRun: false, approve: () => true });
+  assert.equal(out.status, "unknown, poll"); assert.equal(out.resend, false);
+});
+
+test("selfCustodyBroadcastGate: other taker's signed intent blocks; own ready intent passes", async () => {
+  const r = V.receipt;
+  const other = "otherTakerRef33333333333333333333333333333333333333333";
+  const blockedMp = mockMinepoa({ [`/api/swap-intents/${OFFER}`]: { intents: [
+    { ref: other, taker: V.maker, created: 100, receipt_ready: true, broadcast: false },
+    { ref: r.ref, taker: r.taker, created: 200, receipt_ready: true, broadcast: false }] },
+    [`/api/swaps/${OFFER}`]: { offer_id: OFFER, state: "open" } });
+  const b = await SC.selfCustodyBroadcastGate(blockedMp, { offer: OFFER, ref: r.ref, taker: r.taker });
+  assert.equal(b.go, false);
+  assert.equal(b.otherTakerIntent.hint, "other_taker_intent");
+  const okMp = mockMinepoa({ [`/api/swap-intents/${OFFER}`]: { intents: [{ ref: r.ref, taker: r.taker, created: 100, receipt_ready: true, broadcast: false }] },
+    [`/api/swaps/${OFFER}`]: { offer_id: OFFER, state: "open" } });
+  const g = await SC.selfCustodyBroadcastGate(okMp, { offer: OFFER, ref: r.ref, taker: r.taker });
+  assert.equal(g.go, true, JSON.stringify(g.reasons));
+  const notReady = mockMinepoa({ [`/api/swap-intents/${OFFER}`]: { intents: [{ ref: r.ref, taker: r.taker, created: 100, receipt_ready: false, broadcast: false }] } });
+  assert.equal((await SC.selfCustodyBroadcastGate(notReady, { offer: OFFER, ref: r.ref })).go, false);
+  assert.deepEqual(SC.intentRequest({ offer: OFFER, signedTx: "AAAA" }).body, { offer: OFFER, signed_tx: "AAAA" });
+});
