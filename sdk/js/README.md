@@ -289,3 +289,27 @@ POASwap deliveries carry one shared `POASwap-Signature: t=<unix>,sha256=<hex>` h
 Changes are listed in the [changelog](https://github.com/jakegallen/poascan/blob/main/CHANGELOG.md). `python3 sdk/gen.py` regenerates `src/scan.generated.js` and `src/swap.generated.js` from `sdk/specs/`; `--refresh` re-pins both specs first. `python3 sdk/spec_diff.py --side swap` diffs a live spec against the pin. Tests: `npm test` in `sdk/js`.
 
 MIT licensed.
+
+## SDK 0.7.4, part 1: taker auto-pay, risk limits, speed fixes
+
+Defaults: on and live by default (Jake, 1:18 PM PT Dec 4 2026). Every feature has an opt-out flag.
+
+| Feature | Default | Opt out |
+|---|---|---|
+| Taker auto-pay | on, live, when a payer is supplied | `autoPay: false` / `auto_pay=False` |
+| Risk limits | on: $25 per trade, $100 per 24 h, 5 open offers; native caps if USD unknown | `limits: false` / `limits=False` |
+| Kill switch | armed (env `POASCAN_KILL_SWITCH=1`, kill file, `kill()`) | `killSwitch: false` / `kill_switch=False` |
+| Fast poll / push | fast interval off unless `fastPollMs`; `notify()` always available | n/a |
+| Post-503 settle | on, 30 s of swap-intents reads before the same-key retry | `intentSettleMs: 0` / `intent_settle=0` |
+| Scoped pending receipts, fill beats book | pure helpers, call them when needed | n/a |
+
+Taker auto-pay (JS; Python mirrors it as `auto_pay_receipts`):
+
+```js
+import { autoPayReceipts, riskLimits } from "@poascan/sdk";
+const pay = autoPayReceipts(minepoa, { offer: offerId, terms: offerTerms, ref, taker, receipt: recvSig, payer: myPayer });
+// myPayer.pay({ kind: "taker-auto-pay", chain, asset, amount, payTo, memo, ref, recv_sig, receiptVerified: true })
+```
+
+It pays only when `receipt_ready` is true, the receipt verifies against the want.to key, and the terms match exactly. One payment per ref.
+Python: `from poascan import auto_pay_receipts, risk_limits, scope_pending_receipts, fill_beats_book`.

@@ -536,6 +536,23 @@ class TakeFlow(unittest.TestCase):
             self.run_flow(e)
         self.assertEqual(len(e.calls("/api/hosted/swap-take")), 1)
 
+    def test_074_origin_timeout_settles_and_adopts_late_intent(self):
+        state, keys, reads, slept = {}, [], {"n": 0, "after": None}, []
+        inner = take_route(state, fail_take=lambda env: js({"error": "origin_timeout"}, 503), key_log=keys)
+
+        def route(env, m, h, p, q, hd, b):
+            if p == f"/api/swap-intents/{ID}" and keys:
+                reads["n"] += 1
+                if reads["n"] < 3:
+                    return js([])
+            return inner(env, m, h, p, q, hd, b)
+        e = Env(route)
+        r = self.run_flow(e, store=F.MemoryStateStore(), settle_sleep=slept.append, receipt_timeout=1, fill_timeout=1)
+        self.assertNotEqual(r["status"], "not_accepted")
+        self.assertEqual(len(e.calls("/api/hosted/swap-take")), 1)
+        self.assertGreaterEqual(reads["n"], 3)
+        self.assertTrue(slept and all(x <= 5 for x in slept))
+
     def test_503_not_accepted_then_resume_same_key(self):
         state, keys = {}, []
         first = {"d": True}
@@ -694,7 +711,7 @@ class Siblings(unittest.TestCase):
         c = poascan.Client()
         self.assertIsInstance(c.minepoa, MinepoaClient)
         self.assertEqual(c.minepoa.base_url, "https://minepoa.com")
-        self.assertEqual(poascan.__version__, "0.7.3")
+        self.assertEqual(poascan.__version__, "0.7.4")
 
     def test_maker_plan_alerts(self):
         p = poascan.maker_offer_plan("SOL-solana", 5, want_amount=0.1, ttl_seconds=3600, verified_address="So" + "1" * 40)

@@ -25,6 +25,9 @@ AUTO_SIGN_MIN_POLL_S = 3.0
 AUTO_SIGN_MAX_BACKOFF_S = 60.0
 #: Reads (intents, offer) use a 60 s timeout (F51: minepoa reads have taken 21 s).
 AUTO_SIGN_READ_TIMEOUT_S = 60.0
+#: 0.7.4 fast poll: lowest allowed fast interval 1 s; the fast window is bounded to 30 s after the first intent is seen.
+AUTO_SIGN_FAST_MIN_POLL_S = 1.0
+AUTO_SIGN_FAST_WINDOW_S = 30.0
 
 AUTO_SIGN_SKIP_REASONS = ("no_intent", "multiple_intents", "terms_mismatch", "already_ready", "offer_not_open", "expired",
                           "warming", "intents_unreadable", "offer_unreadable", "no_taker", "duplicate_ref", "signer_mismatch", "signer_declined",
@@ -195,6 +198,7 @@ class AutoSignHandle:
 
     def __init__(self):
         self._stop = threading.Event()
+        self._wake = threading.Event()
         self._thread = None
         self.done = None
         self.events = []
@@ -205,7 +209,14 @@ class AutoSignHandle:
         if self._stop_reason is None:
             self._stop_reason = reason
         self._stop.set()
+        self._wake.set()
         return self
+
+    def notify(self, event=None):
+        """0.7.4 push / webhook entry point: poll now instead of waiting out the interval. A speed hint only: the next poll re-reads
+        minepoa and applies every guard."""
+        self._wake.set()
+        return True
 
     def wait(self, timeout=None):
         if self._thread is not None:
@@ -218,6 +229,7 @@ class AutoSignHandle:
 
 def auto_sign_receipts(minepoa, offer=None, offer_id=None, terms=None, signer=None, enabled=None, auto_sign=None, dry_run=None, live=None, approve=None,
                        poll_s=AUTO_SIGN_POLL_S, max_backoff_s=AUTO_SIGN_MAX_BACKOFF_S, stop_when_signed=True, max_polls=None,
+                       fast_poll_s=None, fast_poll_window_s=30.0,
                        on_signed=None, on_skip=None, on_dry_run=None, on_poll=None, on_stop=None, sleep=None, now=None, send=None,
                        chain_id=None, background=True):
     """0.7.2 maker auto-sign watcher for ONE offer. On by default, live, when a signer is supplied. See JS autoSignReceipts.
@@ -244,10 +256,14 @@ def auto_sign_receipts(minepoa, offer=None, offer_id=None, terms=None, signer=No
     h = AutoSignHandle()
 
     def _sleep(s):
+        if h._wake.is_set():
+            h._wake.clear()
+            return
         if sleep is not None:
-            sleep(s)
+            sleep(s)   # an injected sleep cannot be interrupted by notify(); the next sleep can
         else:
-            h._stop.wait(s)
+            h._wake.wait(s)
+        h._wake.clear()
 
     expected = None
     if isinstance(terms, dict):
@@ -256,7 +272,13 @@ def auto_sign_receipts(minepoa, offer=None, offer_id=None, terms=None, signer=No
         expected = offer_terms_of(offer, oid, chain_id or offer.get("cid") or offer.get("chain_id") or POA_CHAIN_ID)
 
     signed = []
-    st = {"polls": 0, "warm_streak": 0, "next_delay": interval, "last_skip": None}
+    st = {"polls": 0, "warm_streak": 0, "next_delay": interval, "last_skip": None, "intent_seen_at": None}
+    fast = max(AUTO_SIGN_FAST_MIN_POLL_S, float(fast_poll_s)) if fast_poll_s else None
+
+    def delay():
+        if fast and st["intent_seen_at"] is not None and (now() - st["intent_seen_at"]) / 1000 <= fast_poll_window_s and st["warm_streak"] == 0:
+            return fast
+        return st["next_delay"]
     dry_reported = set()
 
     def emit(kind, ev):
@@ -480,6 +502,8 @@ def auto_sign_receipts(minepoa, offer=None, offer_id=None, terms=None, signer=No
             ir, orr = read_both()
             if h._stop.is_set():
                 break
+            if st["intent_seen_at"] is None and ir.get("ok") and not ir.get("warming") and any(isinstance(x, dict) for x in _list_of(ir.get("body"))):
+                st["intent_seen_at"] = now()
             d = decide(ir, orr)
             emit("poll", {"poll": st["polls"], "action": d["action"], "reason": d.get("reason"), "intent_count": d.get("intent_count"), "read_ms": now() - t0})
             if d["action"] == "skip":
@@ -510,7 +534,7 @@ def auto_sign_receipts(minepoa, offer=None, offer_id=None, terms=None, signer=No
                 break
             if h._stop.is_set():
                 break
-            _sleep(st["next_delay"])
+            _sleep(delay())
         h.done = summary(reason or h._stop_reason or "stopped")
 
     def status():

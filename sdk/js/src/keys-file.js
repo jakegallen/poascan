@@ -24,3 +24,6 @@ export function fileLockStore(dir) {
     clear(n) { try { unlinkSync(f(n)); } catch {} },
   };
 }
+
+/** 0.7.4: fileExists for riskLimits({ killFile, fileExists: nodeFileExists }). Node only. */
+export function nodeFileExists(path) { return existsSync(path); }

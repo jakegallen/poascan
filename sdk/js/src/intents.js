@@ -582,3 +582,64 @@ export function takePath({ custody = null, hostedBearer = null, offer = null } =
   return { status: "unknown", supported: null, custody: null, reasonCode: null,
     reason: "pass custody: \"hosted\" or \"self_custody\" (or hostedBearer true/false) to tell which take path applies", hostedCall: hosted, wouldSend: false, sent: false, note: "describe only" };
 }
+
+// ---------- 0.7.4: hosted sign scoped to one offer, and fill beats book ----------
+/**
+ * 0.7.4 (POASwap W24, 73b388ad / 720ea098): scope an unscoped GET /api/hosted/swap-pending-receipts reply to ONE offer and drop receipts that are
+ * already signed. Pure: pass the reply the caller already has (the SDK never calls the unscoped signer) plus minepoa swap-intents rows for the offer.
+ * Returns toSign (this offer, not signed anywhere), alreadySigned (skip), otherOffers (listed entries for other offers, never signed by a scoped sign).
+ */
+export function scopePendingReceipts({ checkin = null, offer = null, intents = null, intentsByOffer = null } = {}) {
+  const d = dedupePendingReceipts({ checkin, intents, intentsByOffer });
+  const want = typeof offer === "string" && offer ? offer.toLowerCase() : null;
+  const same = (o) => want != null && typeof o === "string" && o.toLowerCase() === want;
+  const mine = want ? d.entries.filter((e) => same(e.offer)) : [];
+  const otherOffers = want ? d.entries.filter((e) => !same(e.offer)) : d.entries;
+  const toSign = mine.filter((e) => e.signed !== true);
+  const alreadySigned = mine.filter((e) => e.signed === true);
+  return { offer, scoped: want != null, listed: d.listed, onOffer: mine.length, toSign, toSignCount: toSign.length,
+    alreadySigned, alreadySignedCount: alreadySigned.length, otherOffers, otherOffersCount: otherOffers.length,
+    wouldSend: false, sent: false,
+    note: want == null ? "pass offer (the 64-hex offer id) to scope the pending-receipts reply to one offer"
+      : `${toSign.length} to sign on this offer; ${alreadySigned.length} already signed (skipped); ${otherOffers.length} on other offers (out of scope)` };
+}
+
+const BOOK_OPEN_RE = /^(open|live)$/i;
+function bookAsks(book) {
+  const out = [];
+  const b = book && typeof book === "object" && "body" in book && book.body && typeof book.body === "object" ? book.body : book;
+  if (Array.isArray(b)) { for (const x of b) if (x && typeof x === "object") out.push(x); return out; }
+  if (!b || typeof b !== "object") return out;
+  for (const p of Array.isArray(b.pairs) ? b.pairs : []) for (const a of Array.isArray(p?.asks) ? p.asks : []) if (a && typeof a === "object") out.push(a);
+  for (const k of ["asks", "offers", "items"]) if (Array.isArray(b[k])) for (const a of b[k]) if (a && typeof a === "object") out.push(a);
+  return out;
+}
+const askId = (a) => a?.id ?? a?.offer_id ?? a?.offerId ?? a?.offer ?? null;
+
+/**
+ * 0.7.4 (POASwap W15): after a 200 fill response, the offer is filled even if the book still lists it open. Pure.
+ * fillResponse: the fill call result you already have: submitSignedTx result for a swap-fill ({ status }), a hosted complete reply, or
+ * { httpStatus, body }. A success is HTTP 200 to 299, or status accepted | queued | duplicate | filled | sent with no error status >= 400.
+ * book: a POASwap /book body (pairs[].asks[]) or a list of asks.
+ */
+export function fillBeatsBook({ offer = null, fillResponse = null, book = null } = {}) {
+  const fr = fillResponse && typeof fillResponse === "object" ? fillResponse : {};
+  const http = [fr.httpStatus, fr.http_status, fr.statusCode, typeof fr.status === "number" ? fr.status : null].find((v) => typeof v === "number") ?? null;
+  const st = typeof fr.status === "string" ? fr.status.toLowerCase() : null;
+  const body = fr.reply ?? fr.body ?? fr.data ?? null;
+  const bodyErr = body && typeof body === "object" && (body.error || body.ok === false);
+  let fillOk = false;
+  if (http != null) fillOk = http >= 200 && http < 300 && !bodyErr;
+  else if (st) fillOk = ["accepted", "queued", "duplicate", "filled", "sent", "ok"].includes(st) && !bodyErr;
+  else if (fr.ok === true || (body && typeof body === "object" && body.ok === true)) fillOk = !bodyErr;
+  const asks = bookAsks(book);
+  const hit = offer ? asks.find((a) => askId(a) === offer) ?? null : null;
+  const bookListed = !!hit;
+  const bookState = hit ? String(hit.state ?? hit.status ?? "open").toLowerCase() : null;
+  const bookListedOpen = bookListed && (bookState == null || BOOK_OPEN_RE.test(bookState) || hit?.held === false);
+  const state = fillOk ? "filled" : bookListed ? (bookState ?? "open") : null;
+  return { offer, filled: fillOk, state, source: fillOk ? "fill_response" : bookListed ? "book" : null, fillHttpStatus: http, fillStatus: st,
+    bookListed, bookState, bookStale: fillOk && bookListedOpen,
+    note: fillOk ? (bookListedOpen ? "fill beats book: the fill response was 200 but the book still lists the offer; treat it as filled" : "the fill response was a success: filled")
+      : "no successful fill response: the book listing stands" };
+}

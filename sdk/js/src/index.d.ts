@@ -508,3 +508,47 @@ export declare const AUTO_SIGN_SKIP_REASONS: readonly AutoSignSkipReason[];
 
 export declare const AUTO_SIGN_ONE_LINER: string;
 export declare function maybeStartAutoSignAfterOffer(minepoa: unknown, options: { signed?: Record<string, unknown>; txid?: string; receiptSigner?: SelfCustodySignerHook; autoSign?: boolean; [k: string]: unknown }): { autoSign: AutoSignHandle | null; autoSignHint: string | null; autoSignStarted: boolean };
+
+// ---------- 0.7.4 ----------
+export interface RiskCaps { perTradeUsd: number | null; dailyUsd: number | null; maxOpenOffers: number | null; inventoryBands: Record<string, { min?: number; max?: number }> | null; perTradeNative: Record<string, number>; dailyNative: Record<string, number> }
+export declare const RISK_DEFAULTS: Readonly<RiskCaps>;
+export declare const KILL_SWITCH_ENV: "POASCAN_KILL_SWITCH";
+export interface RiskAction { kind: "offer" | "take" | "payment"; usd?: number | null; asset?: string | null; amount?: number | null; balanceAfter?: number | null; openOffers?: number | null; offer?: string | null; ref?: string | null }
+export interface RiskCheck { ok: boolean; reasons: { code: string; msg: string }[]; killed: boolean; killSwitchBy: string | null; limitsOn: boolean; caps: RiskCaps | null }
+export interface RiskGate { check(a: RiskAction): Promise<RiskCheck>; record(a: RiskAction): void; killed(): Promise<{ killed: boolean; by: string | null; reason?: string }>; kill(reason?: string): { killed: true; by: "api" }; resume(): void; status(): Promise<Record<string, unknown>> }
+export declare function memoryUsageLog(): { add(r: Record<string, unknown>): void; list(): Record<string, any>[] };
+/** Risk limits ON by default (limits: false drops the caps); kill switch armed (killSwitch: false disarms). */
+export declare function riskLimits(options?: { limits?: Partial<RiskCaps> | false | null; killSwitch?: boolean; killFile?: string | null; fileExists?: (p: string) => boolean | Promise<boolean>; env?: Record<string, string | undefined> | null; usage?: ReturnType<typeof memoryUsageLog>; now?: () => number }): RiskGate;
+
+export interface PayerPayment { kind: "taker-auto-pay"; chain: string; asset: string; amount: number; payTo: string; memo: string | null; ref: string; offer: string; taker: string | null; recv_sig: string; receiptVerified: true }
+/** A function pay(payment) or { pay(payment) }. Key material is refused. */
+export type PayerHook = ((payment: PayerPayment) => unknown) | { address?: string; pay(payment: PayerPayment): unknown };
+export interface Journal { append(entry: Record<string, unknown>): unknown; entries?(): Record<string, any>[] | Promise<Record<string, any>[]> }
+export interface AutoPayOptions {
+  offer?: string | Record<string, unknown>; offerId?: string; terms?: Record<string, unknown> | null; ref: string; taker?: string | null;
+  receipt?: string | { recv_sig?: string } | null; readReceipt?: (q: { offer: string; ref: string }) => unknown;
+  /** ON and live when a payer is supplied. autoPay: false / enabled: false opts out; dryRun: true wins. */
+  payer?: PayerHook | null; autoPay?: boolean; enabled?: boolean; dryRun?: boolean; live?: boolean;
+  /** Default riskLimits(); false drops the caps (kill switch stays armed). */
+  risk?: RiskGate | false | null; usd?: number | null; usdOf?: (payment: Record<string, unknown>) => number | null | Promise<number | null>;
+  lock?: LockStoreLike | null; journal?: Journal | null; pollMs?: number; fastPollMs?: number | null; fastPollWindowMs?: number; maxBackoffMs?: number; maxPolls?: number | null; stopWhenPaid?: boolean;
+  onPaid?: (e: Record<string, any>) => void; onSkip?: (e: Record<string, any>) => void; onDryRun?: (e: Record<string, any>) => void; onPoll?: (e: Record<string, any>) => void; onStop?: (s: Record<string, any>) => void;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<unknown>; now?: () => number; chainId?: string | null; signal?: AbortSignal | null;
+}
+export interface LockStoreLike { create(name: string): boolean | Promise<boolean>; has(name: string): boolean | Promise<boolean>; clear?(name: string): unknown }
+export interface AutoPayHandle { stop(reason?: string): Promise<Record<string, any>>; notify(event?: Record<string, unknown> | null): true; done: Promise<Record<string, any>>; status(): Record<string, any>; events: Record<string, any>[] }
+export declare function autoPayReceipts(minepoa: unknown, options: AutoPayOptions): AutoPayHandle;
+export declare function checkPayerHook(payer: unknown): PayerHook;
+export declare function memoOf(row: unknown): string | null;
+export declare function resetAutoPayDedupe(): void;
+export declare const AUTO_PAY_POLL_MS: 5000;
+export declare const AUTO_PAY_MIN_POLL_MS: 3000;
+export declare const AUTO_PAY_MAX_BACKOFF_MS: 60000;
+export declare const AUTO_PAY_READ_TIMEOUT_MS: 60000;
+export declare const AUTO_PAY_SKIP_REASONS: readonly string[];
+export declare const AUTO_SIGN_FAST_WINDOW_MS: 30000;
+export declare const AUTO_SIGN_FAST_MIN_POLL_MS: 1000;
+export declare const INTENT_SETTLE_MS: 30000;
+export declare const INTENT_SETTLE_POLL_MS: 5000;
+export declare function scopePendingReceipts(input?: { checkin?: unknown; offer?: string | null; intents?: unknown[] | null; intentsByOffer?: Record<string, unknown[]> | null }): { offer: string | null; scoped: boolean; listed: number; onOffer: number; toSign: Record<string, any>[]; alreadySigned: Record<string, any>[]; otherOffers: Record<string, any>[]; wouldSend: false; sent: false; note: string; [k: string]: unknown };
+export declare function fillBeatsBook(input?: { offer?: string | null; fillResponse?: unknown; book?: unknown }): { offer: string | null; filled: boolean; state: string | null; source: "fill_response" | "book" | null; bookListed: boolean; bookStale: boolean; note: string; [k: string]: unknown };

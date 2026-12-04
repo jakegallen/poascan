@@ -6,3 +6,5 @@ export declare const fileStateStore: typeof fileKeyStore;
 export interface LockStore { create(name: string): boolean | Promise<boolean>; has(name: string): boolean | Promise<boolean>; clear(name: string): void | Promise<void> }
 /** A once-lock store on disk (Node only) for onceLock(): exclusive file create, survives a restart. */
 export declare function fileLockStore(dir: string): LockStore;
+/** 0.7.4: fs.existsSync for riskLimits({ killFile, fileExists: nodeFileExists }). */
+export declare function nodeFileExists(path: string): boolean;

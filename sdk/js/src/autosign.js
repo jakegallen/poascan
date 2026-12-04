@@ -17,6 +17,9 @@ export const AUTO_SIGN_POLL_MS = 5000;
 export const AUTO_SIGN_MIN_POLL_MS = 3000;
 /** Longest wait after warming or read errors: 60 s. */
 export const AUTO_SIGN_MAX_BACKOFF_MS = 60000;
+/** 0.7.4 fast poll: lowest allowed fast interval 1 s, and the fast window is bounded to 30 s after the first intent is seen. */
+export const AUTO_SIGN_FAST_MIN_POLL_MS = 1000;
+export const AUTO_SIGN_FAST_WINDOW_MS = 30000;
 /** Reads (intents, offer) use a 60 s timeout (F51: minepoa reads have taken 21 s). */
 export const AUTO_SIGN_READ_TIMEOUT_MS = 60000;
 
@@ -149,6 +152,7 @@ function sleepDefault(ms, signal) {
  */
 export function autoSignReceipts(minepoa, options = {}) {
   const { offer, offerId, terms = null, signer = null, enabled, autoSign, dryRun, live, approve = null, pollMs = AUTO_SIGN_POLL_MS,
+    fastPollMs = null, fastPollWindowMs = AUTO_SIGN_FAST_WINDOW_MS,
     maxBackoffMs = AUTO_SIGN_MAX_BACKOFF_MS, stopWhenSigned = true, maxPolls = null, onSigned, onSkip, onDryRun, onPoll, onStop,
     sleep = sleepDefault, now = Date.now, send = null, chainId = null, signal = null } = options;
   const id = offerId ?? (typeof offer === "string" ? offer : offer?.offer_id ?? offer?.id);
@@ -169,7 +173,8 @@ export function autoSignReceipts(minepoa, options = {}) {
   let stopped = false, stopReason = null, polls = 0, warmStreak = 0, nextDelay = interval;
   let lastSkip = null;
   const dryReported = new Set();
-  let wake = null;
+  let wake = null, pendingWake = false, intentSeenAt = null, pushCount = 0;
+  const fast = fastPollMs != null && Number(fastPollMs) > 0 ? Math.max(AUTO_SIGN_FAST_MIN_POLL_MS, Number(fastPollMs)) : null;
   const abort = new AbortController();
   
 
@@ -327,6 +332,11 @@ export function autoSignReceipts(minepoa, options = {}) {
     nextDelay = Math.min(backoffCap, Math.max(interval, ra, expo));
   }
 
+  function delay() {
+    if (fast && intentSeenAt != null && now() - intentSeenAt <= fastPollWindowMs && warmStreak === 0) return fast;
+    return nextDelay;
+  }
+
   async function loop() {
     if (optedOut) {
       skip("opted_out", "maker auto-sign was opted out; omit autoSign: false (or enabled: false) to run. It is on by default when a signer is supplied.");
@@ -342,7 +352,8 @@ export function autoSignReceipts(minepoa, options = {}) {
       const { ir, or } = await readBoth();
       if (stopped) break;
       const d = decide(ir, or);
-      emit("poll", { poll: polls, action: d.action, reason: d.reason ?? null, intentCount: d.intentCount ?? null, readMs: now() - t0 });
+      if (intentSeenAt == null && ir.ok && !ir.warming && listOf(ir.body).some((x) => x && typeof x === "object")) intentSeenAt = now();
+      emit("poll", { poll: polls, action: d.action, reason: d.reason ?? null, intentCount: d.intentCount ?? null, readMs: now() - t0, nextDelayMs: delay() });
       if (d.action === "skip") {
         skip(d.reason, d.detail, { ref: d.ref ?? null, retryAfterSeconds: d.retryAfterSeconds ?? null,
           ...(d.mismatches ? { mismatches: d.mismatches, missing: d.missing } : {}), ...(d.state !== undefined ? { state: d.state } : {}) });
@@ -357,7 +368,10 @@ export function autoSignReceipts(minepoa, options = {}) {
       }
       if (maxPolls != null && polls >= maxPolls) { stopReason = stopReason ?? "max_polls"; break; }
       if (stopped) break;
-      await new Promise((resolve) => { wake = resolve; sleep(nextDelay, abort.signal).then(resolve, resolve); });
+      await new Promise((resolve) => {
+        if (pendingWake) { pendingWake = false; resolve(); return; }
+        wake = resolve; sleep(delay(), abort.signal).then(resolve, resolve);
+      });
       wake = null;
     }
     return summary(stopReason ?? "stopped");
@@ -372,6 +386,14 @@ export function autoSignReceipts(minepoa, options = {}) {
   const done = Promise.resolve().then(loop);
   const handle = {
     stop(reason = "stopped") { stopped = true; stopReason = stopReason ?? reason; try { abort.abort(); } catch { /* ignore */ } if (wake) wake(); return done; },
+    /** 0.7.4 push / webhook entry point: poll now instead of waiting out the interval (for example when a feed pushes an intent or receipt event).
+     * A speed hint only: the next poll re-reads minepoa and applies every guard. */
+    notify(event = null) {
+      pushCount += 1;
+      emit("push", { push: event && typeof event === "object" ? { type: event.type ?? event.kind ?? null } : null });
+      if (wake) { const w = wake; wake = null; w(); } else pendingWake = true;
+      return true;
+    },
     done,
     status: () => ({ offer: id, running: !stopped, polls, dryRun: !posting, nextDelayMs: nextDelay, signedRefs: [...signed] }),
     events,

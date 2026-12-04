@@ -1718,6 +1718,32 @@ test("0.7.0 W8: 503 origin_timeout with an intent already visible adopts it and 
   assert.equal(takes(n).length, 1);
 });
 
+test("0.7.4 W9: after a 503 origin_timeout, swap-intents is polled for the settle window; a late intent is adopted and the take is not resent", async () => {
+  let reads = 0;
+  const n = takeNet({ route: async (u) => {
+    if (u.pathname === "/api/hosted/swap-take") return json({ error: "origin_timeout" }, 503);
+    if (u.pathname.startsWith("/api/swap-intents/")) { reads++; return json(reads >= 3 ? [{ ref: "R-late", receipt_ready: false }] : []); }
+  } });
+  const slept = [];
+  const r = await takeFlow(mk(n), { offerId: ID, signer: signer(), approve: () => true, store: memoryStateStore(), pollS: 1, fillTimeoutMs: 1500, receiptTimeoutMs: 1500,
+    intentSettleMs: 30000, intentSettlePollMs: 5000, settleSleep: async (ms) => { slept.push(ms); } });
+  assert.equal(takes(n).length, 1);
+  assert.ok(reads >= 3);
+  assert.ok(slept.length >= 1 && slept.every((ms) => ms <= 5000), slept.join(","));
+  assert.ok(["taken", "payment_held_awaiting_receipt"].includes(r.stage), r.stage);
+});
+
+test("0.7.4 W9: a plain 503 (loading_ledger) is not accepted: no settle reads, no adopt", async () => {
+  let reads = 0;
+  const n = takeNet({ route: async (u) => {
+    if (u.pathname === "/api/hosted/swap-take") return json({ error: "loading_ledger" }, 503, { "Retry-After": "5" });
+    if (u.pathname.startsWith("/api/swap-intents/")) { reads++; return json([{ ref: "R-someone", receipt_ready: false }]); }
+  } });
+  const r = await takeFlow(mk(n), { offerId: ID, signer: signer(), approve: () => true, store: memoryStateStore(), pollS: 1, fillTimeoutMs: 1500, receiptTimeoutMs: 1500, settleSleep: async () => {} });
+  assert.equal(takes(n).length, 1);
+  assert.notEqual(r.stage, "taken");
+});
+
 test("0.7.0 W25: two concurrent takeFlow calls on one offer are serialized by the per-offer client lock", async () => {
   let inFlight = 0, maxInFlight = 0;
   const n = takeNet({ route: async (u) => {

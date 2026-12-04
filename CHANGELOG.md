@@ -11,6 +11,20 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.7.4, part 1: POASwap fixes and risk limits (`@poascan/sdk` and `poascan`)
+Additive, in both packages. Defaults per Jake, 1:18 PM PT Dec 4 2026 ("The whole process is for efficiency"): on and live by default, each with an explicit opt-out.
+
+#### Added
+- **Taker auto-pay** `autoPayReceipts` / `auto_pay_receipts` for one offer and one intent ref. ON and live when a payer hook is supplied (mirrors auto-sign). Pays only when the intent is `receipt_ready`, the maker receipt verifies (`verifyOfferReceipt` / `verify_offer_receipt`), and the terms match exactly (want amount, pay-to, memo, ref). One payment per ref: process record, optional once-lock store, optional journal. A payer that throws is `pay_unknown` and is never re-paid. Key-carrying payers are refused. Opt out with `autoPay: false` / `auto_pay=False`. An explicit `dryRun: true` wins.
+- **Risk limits and kill switch** `riskLimits` / `risk_limits`, enforced before a payment (and before offers and takes in the daemon). ON by default: $25 per trade, $100 per rolling 24 h, at most 5 open offers, optional inventory bands. When the USD value is unknown, native caps apply (SOL 0.25 per trade, 1 per day; ETH 0.01 / 0.04; POA 50,000 / 200,000). With neither USD nor a native cap for the asset, the action is blocked. Kill switch armed: `POASCAN_KILL_SWITCH=1`, a kill file, or `kill()`. Opt out: `limits: false` / `limits=False` (kill switch stays armed), `killSwitch: false` / `kill_switch=False`.
+- **Fast poll and push** for auto-sign (and auto-pay): `fastPollMs` (min 1 s) for a 30 s window after the first intent is seen; `handle.notify(event)` wakes a sleeping watcher (push / webhook entry point). Hints only: the next poll re-reads minepoa.
+- **Hosted sign scoped to one offer** `scopePendingReceipts` / `scope_pending_receipts`: filters an unscoped swap-pending-receipts reply to one offer and skips already-signed receipts (W24). Pure.
+- **Fill beats book** `fillBeatsBook` / `fill_beats_book`: a 200 fill response wins over a book that still lists the offer open (W15). Pure.
+
+#### Changed
+- **Post-503 intent settle**: `takeFlow` / `take_flow` after a 503 `origin_timeout` on take polls swap-intents for `intentSettleMs` 30 s (every 5 s) with the same Idempotency-Key before the one same-key retry (W9). A plain 503 such as `loading_ledger` keeps the old behaviour (not accepted).
+- Versions move to 0.7.4. `/api/v1` `sdk.version` is 0.7.4.
+
 ### SDK 0.7.3 (`@poascan/sdk` and `poascan`)
 Plus1, 12:10 PM PT Dec 4 2026. Additive, in both packages and on the explorer. Approved by Jake, 1:00 PM PT Dec 4 2026: merge #301, deploy, and publish SDK 0.7.3.
 
