@@ -751,8 +751,12 @@ def address(a):
     if rtag: vest_note += f" <b>Balance is ahead of these figures by {full(rbs['balance_ahead_by'])} POA</b>: {E(rbs['reason'])}. Shown as of the close they stand at, not re-split."
     elif bal is not None and abs(bal - rnet) > 0.01: vest_note += f" <b>Balance differs from reward sum{' less the carry correction' if cca else ''} by {full(bal - rnet)} POA</b> (transfers or swaps; those are spendable immediately), so the split may be off."
     if cca: vest_note += f" Ballot 2464 burned {full(cca)} POA of this Agent's locked at the E{_CC.CLOSE} close; spendable did not change."
+    # Same rule as /api/v1/address: only fetch the live account when a live address read
+    # already ran. A fresh agent list row must still make no upstream call.
     from . import accountlive as ALV
-    acc_doc, acc_err, acc_at = ALV.account_read(a)
+    acc_doc, acc_err = (None, None)
+    if d is not None or err is not None:
+        acc_doc, acc_err, _acc_at = ALV.account_read(a)
     md = ALV.merge_display(bb.get("balance") if bb.get("balance") is not None else (f"{bal:.6f}" if bal is not None else None), sp, lk, acc_doc)
     if md["used_account"] and md["balance"] is not None:
         try:

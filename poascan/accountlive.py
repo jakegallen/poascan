@@ -1,6 +1,6 @@
 """Live account view from minepoa's keyless GET /api/account/<addr> (go.md, Dec 4 2026).
 
-Used on Agent pages for the displayed balance and split. The full /api/v1/address path adds an account object; it does not replace existing balance fields.
+Used on Agent pages and the full /api/v1/address path when a live address read already ran. The API adds an account object; it does not replace existing balance fields.
 Crawler views and the light address path never trigger a read. Cached about 90 s (the edge
 copy is already at most ~90 s old). locked is still-vesting emission rewards, not swap escrow
 (F53: the field can read 0 while POA is in swap escrow). Open-offer escrow is already excluded
