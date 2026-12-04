@@ -1734,3 +1734,68 @@ test("0.7.0 W25: two concurrent takeFlow calls on one offer are serialized by th
   assert.equal(maxInFlight, 1);
   assert.equal(b.duplicateRef || a.duplicateRef, true);
 });
+
+
+// ---------- Plus1 Dec 4: account view and release-on-quorum ETA ----------
+import { account, parseAccount, tradeTiming as tradeTimingRel, TRADE_STEPS as STEPS_REL, SWAP_RELEASE_ON_QUORUM_AT, releaseModeOf, MinepoaClient as MpAcct } from "../src/index.js";
+const ACCT = "poa1J9FxLhrEtVekToMC4r4MBAUahEomEFeMFXPtP7sEbTyA";
+const ACCT_BODY = { addr: ACCT, balance: "4000.000000", spendable: "4000.000000", locked: "0.000000", next_nonce: 3, epoch: 162,
+  as_of: { height: 2458547, tail_ts: 1796409163, push_seq: 1589 }, source: "edge" };
+
+test("parseAccount and minepoa.account: keyless view, locked is not escrow (F53)", async () => {
+  const p = parseAccount(ACCT_BODY);
+  assert.equal(p.addr, ACCT);
+  assert.equal(p.balance, 4000);
+  assert.equal(p.spendable, 4000);
+  assert.equal(p.locked, 0);
+  assert.equal(p.nextNonce, 3);
+  assert.equal(p.source, "edge");
+  assert.equal(p.stale, false);
+  assert.equal(p.lockedIsVesting, true);
+  assert.equal(p.lockedIsNotEscrow, true);
+  assert.ok(p.note.includes("not swap escrow"));
+  assert.ok(p.note.includes("F53"));
+  noDashes(p);
+  const stale = parseAccount({ ...ACCT_BODY, source: "edge-stale", stale: true, next_nonce: null });
+  assert.equal(stale.stale, true); assert.equal(stale.nextNonce, null); assert.equal(stale.sizeSendFrom, false);
+  const seen = [];
+  const mp = new MpAcct({ fetch: async (url) => { seen.push(url); return { ok: true, status: 200, headers: { get: () => null }, json: async () => ACCT_BODY, text: async () => JSON.stringify(ACCT_BODY) }; }, updateCheck: false, maxRetries: 0 });
+  // MinepoaClient uses request() which needs a fetch that matches the client. Use a stub read instead.
+  const stub = { read: async (path) => { seen.push(path); return ACCT_BODY; } };
+  const row = await account(stub, ACCT);
+  assert.equal(row.addr, ACCT);
+  assert.deepEqual(seen, [`/api/account/${ACCT}`]);
+  await assert.rejects(() => account(stub, "not-an-addr"), TypeError);
+});
+
+test("tradeTiming auto uses next_walk before Sat Dec 5 12:00 PM PT and fifth_attestation after", () => {
+  assert.equal(SWAP_RELEASE_ON_QUORUM_AT, 1796500800);
+  assert.equal(releaseModeOf("auto", 1796500799), "next_walk");
+  assert.equal(releaseModeOf("auto", 1796500800), "fifth_attestation");
+  assert.equal(releaseModeOf("fifth_attestation", 1), "fifth_attestation");
+  assert.ok(STEPS_REL.includes("att5"));
+  // existing Dec 4 fill fixture still uses the 42:13 median
+  const pre = tradeTimingRel({ take: "2026-12-04T15:01:27Z", receipt: "2026-12-04T15:02:26Z", landed: "2026-12-04T15:03:16Z", fill: "2026-12-04T15:03:43Z" }, { now: Date.parse("2026-12-04T15:10:00Z") });
+  assert.equal(pre.releaseMode, "next_walk");
+  assert.equal(pre.eta.releaseMode, "next_walk");
+  assert.equal(pre.eta.medianRemainingSeconds, 2533);
+  // after activation, fill-to-release is fill-to-5th (no measured median yet): lower bound only
+  const post = tradeTimingRel({ fill: "2026-12-05T20:01:00Z" }, { now: Date.parse("2026-12-05T20:10:00Z"), releaseMode: "fifth_attestation" });
+  assert.equal(post.releaseMode, "fifth_attestation");
+  assert.equal(post.eta.medianRemainingSeconds, null);
+  assert.equal(post.eta.lowerBound, true);
+  assert.equal(post.eta.lowerBoundSeconds, 1290);
+  assert.ok(post.eta.basis.includes("fill-to-5th"));
+  // att5 recorded: remaining 0
+  const q = tradeTimingRel({ fill: 100, att5: 200 }, { now: 210, releaseMode: "fifth_attestation" });
+  assert.equal(q.eta.anchorStep, "att5");
+  assert.equal(q.eta.medianRemainingSeconds, 0);
+  assert.equal(q.eta.remainingSeconds, 0);
+  assert.equal(q.eta.done, false);
+  // n of K reaches quorum without an att5 timestamp
+  const n = tradeTimingRel({ fill: 100 }, { now: 150, releaseMode: "fifth_attestation", attestations: { n: 5, k: 5 } });
+  assert.equal(n.eta.anchorStep, "att5");
+  assert.equal(n.steps.att5.recorded, false);
+  assert.equal(n.eta.remainingSeconds, 0);
+  noDashes(post); noDashes(q);
+});

@@ -1722,7 +1722,7 @@ class Sdk068Plus1Finding(unittest.TestCase):
 
 
 # ---------- 0.6.9: POASwap Dec 4 findings (timing, W12, W19, W21, W23, W24, W14, spoken_for) ----------
-from poascan import trade_timing, TRADE_STEP_MEDIANS_S, receipt_age, spoken_for_of, dedupe_pending_receipts, next_take_ready, take_path, preflight as preflight_069
+from poascan import trade_timing, TRADE_STEP_MEDIANS_S, TRADE_STEPS, SWAP_RELEASE_ON_QUORUM_AT, release_mode_of, account, parse_account, receipt_age, spoken_for_of, dedupe_pending_receipts, next_take_ready, take_path, preflight as preflight_069
 
 CEA = "2cea5ed3365708b506ed9d3798b0413f49f7c8006a4207991b6514c463722d84"
 REF_CEA = "4Wun1gtp1q1xniUxB6AqirRT1ghpfVJhmFhWgLr5AxDMRvWKCnyLR3ZbicbWGVb6TuJKX2hazq1ZTiSLmYRdKnJB"
@@ -1925,3 +1925,64 @@ class Sdk069(unittest.TestCase):
         pf0 = preflight_069(Env(take_route({})).swap, offer_id=ID)
         self.assertIsNone(pf0["spoken_for"])
         self.assertFalse(any(w["code"] == "spoken_for" for w in pf0["warnings"]))
+
+
+
+class Plus1AccountRelease(unittest.TestCase):
+    ACCT = "poa1J9FxLhrEtVekToMC4r4MBAUahEomEFeMFXPtP7sEbTyA"
+    BODY = {"addr": "poa1J9FxLhrEtVekToMC4r4MBAUahEomEFeMFXPtP7sEbTyA", "balance": "4000.000000", "spendable": "4000.000000",
+            "locked": "0.000000", "next_nonce": 3, "epoch": 162,
+            "as_of": {"height": 2458547, "tail_ts": 1796409163, "push_seq": 1589}, "source": "edge"}
+
+    def test_parse_account_locked_is_not_escrow(self):
+        p = parse_account(self.BODY)
+        self.assertEqual(p["addr"], self.ACCT)
+        self.assertEqual(p["balance"], 4000.0)
+        self.assertEqual(p["locked"], 0.0)
+        self.assertEqual(p["next_nonce"], 3)
+        self.assertTrue(p["locked_is_vesting"])
+        self.assertTrue(p["locked_is_not_escrow"])
+        self.assertIn("not swap escrow", p["note"])
+        self.assertIn("F53", p["note"])
+        _no_dashes(self, p)
+        stale = parse_account({**self.BODY, "source": "edge-stale", "stale": True, "next_nonce": None})
+        self.assertTrue(stale["stale"])
+        self.assertIsNone(stale["next_nonce"])
+        self.assertFalse(stale["size_send_from"])
+
+    def test_account_read(self):
+        seen = []
+        class Stub:
+            def read(self, path, **kw):
+                seen.append(path)
+                return Plus1AccountRelease.BODY
+        row = account(Stub(), self.ACCT)
+        self.assertEqual(row["addr"], self.ACCT)
+        self.assertEqual(seen, ["/api/account/" + self.ACCT])
+        with self.assertRaises(TypeError):
+            account(Stub(), "not-an-addr")
+
+    def test_trade_timing_release_modes(self):
+        self.assertEqual(SWAP_RELEASE_ON_QUORUM_AT, 1796500800)
+        self.assertEqual(release_mode_of("auto", 1796500799), "next_walk")
+        self.assertEqual(release_mode_of("auto", 1796500800), "fifth_attestation")
+        self.assertIn("att5", TRADE_STEPS)
+        pre = trade_timing({"take": "2026-12-04T15:01:27Z", "receipt": "2026-12-04T15:02:26Z", "landed": "2026-12-04T15:03:16Z", "fill": "2026-12-04T15:03:43Z"}, now=1796397000)
+        self.assertEqual(pre["release_mode"], "next_walk")
+        self.assertEqual(pre["eta"]["median_remaining_seconds"], 2533)
+        post = trade_timing({"fill": "2026-12-05T20:01:00Z"}, now=1796501400, release_mode="fifth_attestation")
+        self.assertEqual(post["release_mode"], "fifth_attestation")
+        self.assertIsNone(post["eta"]["median_remaining_seconds"])
+        self.assertTrue(post["eta"]["lower_bound"])
+        self.assertEqual(post["eta"]["lower_bound_seconds"], 1290)
+        self.assertIn("fill-to-5th", post["eta"]["basis"])
+        q = trade_timing({"fill": 100, "att5": 200}, now=210, release_mode="fifth_attestation")
+        self.assertEqual(q["eta"]["anchor_step"], "att5")
+        self.assertEqual(q["eta"]["median_remaining_seconds"], 0)
+        self.assertEqual(q["eta"]["remaining_seconds"], 0)
+        n = trade_timing({"fill": 100}, now=150, release_mode="fifth_attestation", attestations={"n": 5, "k": 5})
+        self.assertEqual(n["eta"]["anchor_step"], "att5")
+        self.assertFalse(n["steps"]["att5"]["recorded"])
+        self.assertEqual(n["eta"]["remaining_seconds"], 0)
+        _no_dashes(self, post)
+        _no_dashes(self, q)

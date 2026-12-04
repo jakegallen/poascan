@@ -70,10 +70,16 @@ def _book_status(exp, now, state=None):
 # GET /api/swaps/<offer_id> is the authority for held (pending: the external payment has not been confirmed, escrow
 # locked) and filled (released). The public book omits both, so known in-flight offers (a swap-fill tx, a filled or held
 # row) are read here, cache-first: NODE_PER_RUN a run, each at most every NODE_RECHECK_S, none after the node says
-# filled. A failed read (503 while tx lookup is degraded) keeps the last good node_state; readers tag it stale.
+# filled. Held offers at or near quorum (payment_attestations >= NODE_NEAR_QUORUM) are rechecked every
+# NODE_RECHECK_NEAR_QUORUM_S so a release at the 5th attestation is not hidden for 10 minutes, both before
+# activation (still waiting on the next re-derive) and after (the attest-batch that reaches 5 releases immediately).
+# Attest-batch txs are not ingested here: the node per-offer read is the authority for counts and state.
+# Nothing special-cases f3_batch_fill (minepoa refuses those batches only until the Saturday Dec 5 2026 change).
+# A failed read (503 while tx lookup is degraded) keeps the last good node_state; readers tag it stale.
 NODE_EP = "/api/swaps/:id"
 NODE_STATES = ("open", "held", "filled", "expired", "cancelled", "refunded")
-NODE_PER_RUN, NODE_RECHECK_S = 3, 600
+NODE_PER_RUN, NODE_RECHECK_S, NODE_RECHECK_NEAR_QUORUM_S = 3, 600, 60
+NODE_NEAR_QUORUM = 4
 NODE_STALE_S = 1800
 LANDED_KEYS = ("payment_landed",)
 # New names first. attestation_count and attestations_count are earlier aliases. qualified_attestations is the dropped name, used only when payment_attestations is absent.
@@ -236,11 +242,14 @@ def apply_node(offer, d, now):
 
 def node_candidates(now, limit=NODE_PER_RUN):
     """Offers to read: a fill was submitted, or POAScan has them filled or held, the node has not said filled yet, and
-    the last attempt is older than NODE_RECHECK_S. Oldest attempt first."""
+    the last attempt is older than NODE_RECHECK_S (NODE_RECHECK_NEAR_QUORUM_S when payment_attestations or
+    qualified_attestations is at least NODE_NEAR_QUORUM). Oldest attempt first."""
     return [r["offer_id"] for r in H.q(
         "SELECT offer_id FROM swaps WHERE COALESCE(node_state,'') <> 'filled' AND (status IN ('filled','held') OR node_state='held' "
         "OR offer_id IN (SELECT offer_id FROM swap_events WHERE kind='swap-fill' AND dropped=0)) "
-        "AND (node_checked IS NULL OR node_checked <= ?) ORDER BY COALESCE(node_checked, 0), offer_id LIMIT ?", (now - NODE_RECHECK_S, int(limit)))]
+        "AND (node_checked IS NULL OR node_checked <= CASE WHEN COALESCE(node_atts, qualified_atts, 0) >= ? THEN ? ELSE ? END) "
+        "ORDER BY COALESCE(node_checked, 0), offer_id LIMIT ?",
+        (NODE_NEAR_QUORUM, now - NODE_RECHECK_NEAR_QUORUM_S, now - NODE_RECHECK_S, int(limit)))]
 
 def job_node_states(now=None):
     now = int(now or time.time())

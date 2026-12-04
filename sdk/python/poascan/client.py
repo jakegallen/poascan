@@ -402,6 +402,12 @@ class MinepoaClient(_Base):
             return self._alt.request("GET", path, query, None, headers, max_retries=max_retries, timeout=timeout)
 
 
+    def account(self, addr, **opts):
+        """Keyless GET /api/account/<addr>. locked is vesting, never escrow (F53). Do not size a send from a stale copy."""
+        from .account import account as _account
+        return _account(self, addr, **opts)
+
+
 class Client:
     """Client().scan.agent_profile("poa1...") and Client().swap.quote(pair="SOL-solana", side="buy", amount=0.1)
 

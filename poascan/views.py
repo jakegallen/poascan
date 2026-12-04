@@ -751,6 +751,22 @@ def address(a):
     if rtag: vest_note += f" <b>Balance is ahead of these figures by {full(rbs['balance_ahead_by'])} POA</b>: {E(rbs['reason'])}. Shown as of the close they stand at, not re-split."
     elif bal is not None and abs(bal - rnet) > 0.01: vest_note += f" <b>Balance differs from reward sum{' less the carry correction' if cca else ''} by {full(bal - rnet)} POA</b> (transfers or swaps; those are spendable immediately), so the split may be off."
     if cca: vest_note += f" Ballot 2464 burned {full(cca)} POA of this Agent's locked at the E{_CC.CLOSE} close; spendable did not change."
+    from . import accountlive as ALV
+    acc_doc, acc_err, acc_at = ALV.account_read(a)
+    md = ALV.merge_display(bb.get("balance") if bb.get("balance") is not None else (f"{bal:.6f}" if bal is not None else None), sp, lk, acc_doc)
+    if md["used_account"] and md["balance"] is not None:
+        try:
+            bal = float(md["balance"])
+        except (TypeError, ValueError):
+            pass
+        h = (acc_doc or {}).get("as_of") or {}
+        if acc_doc and not acc_doc.get("stale") and h.get("height") is not None:
+            btag = (f"Live account · height {int(h['height']):,}", None)
+        else:
+            btag = (("Live account", None) if not (btag and btag[0]) else btag)
+    sp, lk = md["spendable"], md["locked"]
+    if md["note"] and md["note"] not in vest_note:
+        vest_note += " " + md["note"]
     cen = p["census"]; fam = p["family"]
     ops = G.operators()
     # Address, balance, the split, total rewards, name and streak sit in the header; these rows add what the header does not.
@@ -824,7 +840,7 @@ def address(a):
                 + _TOP.agent_forum_card(a)
                 + f'<nav class="chips fachips" aria-label="For agents"><a class="lbl" href="/api#agents">For agents</a>{fa}</nav>'
                 + __import__("poascan.walletview", fromlist=["x"]).binding_card(a) + established_card(a) + names_card(a)
-                + '<details class="adetail"><summary class="chip">Details</summary>' + card("Profile", warn + kvh, f'<a class="more" href="https://minepoa.com/api/explorer/address/{E(a)}" rel="nofollow noopener noreferrer">Source JSON ↗</a>')
+                + '<details class="adetail"><summary class="chip">Details</summary>' + card("Profile", warn + kvh, f'<a class="more" href="https://minepoa.com/api/explorer/address/{E(a)}" rel="nofollow noopener noreferrer">Source JSON ↗</a>' + (f' <a class="more" href="https://minepoa.com/api/account/{E(a)}" rel="nofollow noopener noreferrer">Account ↗</a>' if acc_doc else ""))
                 + rcpt + card(f"Invites · {n_inv}", '<div id="invites"></div>' + itree) + '</details>')
     if not rsum: nav += f'<p class="ecnote"><a href="/start?tab=check&amp;address={E(a)}">No POA yet. Why am I not earning? →</a></p>'
     return page("Address " + short(a), head + nav + main, "/")

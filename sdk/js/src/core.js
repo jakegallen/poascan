@@ -12,12 +12,13 @@ import { scheduleUpdateCheck } from "./update.js";
 import * as PLAN from "./plan.js";
 import * as FLOW from "./flow.js";
 import * as ALERTS from "./alerts.js";
+import { account as accountRead } from "./account.js";
 export { SWAP_STAGES, OFFER_STATES, POA_UNIT, OFFER_TTL, poa, stageOf, quoteResult, newIdempotencyKey, isIdempotencyKey, memoryKeyStore, idempotencyKeys,
   isUnknownWriteOutcome, makerOfferPlan, quoteToTake, preflight, watchAsk, waitForOffer, fillIdOf, fillConfirmed, attestationsOf, stuckClock, awaitingAttestationOf, awaitingAttestationReason, askPricePer1M, bestSameSideAskPx, offMarketCheck, makerAddr, swapOf, scanOf, spendablePoa, bookReadState, durableInfoOf, NONCE_REFRESH_LAMPORTS } from "./plan.js";
 export { OFFER_STAGES, END_STAGES, FLOW_STAGES, offerStageOf, paymentRefFrom, broadcastOf, receiptSignedOf, window, waitUntilReady, waitFor, settlement, refundsByOffer, refundsFromRecord, refundsFromStatus, unwrapSwapRow, reclaim, createOfferSafe, onceLock, memoryLockStore,
   memoryStateStore, pollJob, redact, redactValue, redactingLogger, releaseOne, receiptGuard, takeFlow, noteTakeRef, coalesceTakeReplies, DUPLICATE_REF, fillTxidOf, takeConflictOf, takeErrorOf, redactTakeError, readMinepoaFill, MINEPOA_READ_TIMEOUT_MS, isLegacyTakingStore, migrateTakeStore,
   broadcastHeld, completeCall, signReceipt, readReceiptState, orphanPayment, orderIntents, normalizeIntent, reconcileReceiptSigned, readOfferState, offerOpenOf, checkinOutcome, pollCheckinOutcome, fillEvidence, fillOwnerOf, offerStateOfRow, consistentStage, epochWarmOf, testMarkOf, TAKE_TIMEOUT_MS, TAKER_BROADCAST_TIMEOUT_MS, DURABLE_BUILD_TTL_S,
-  receiptAge, spokenForOf, dedupePendingReceipts, nextTakeReady, takePath, DURABLE_SLOT_TTL_S, DURABLE_SLOT_OBSERVED_MAX_S, SELF_CUSTODY_TAKE_UNSUPPORTED, tradeTiming, TRADE_STEPS, TRADE_STEP_MEDIANS_S,
+  receiptAge, spokenForOf, dedupePendingReceipts, nextTakeReady, takePath, DURABLE_SLOT_TTL_S, DURABLE_SLOT_OBSERVED_MAX_S, SELF_CUSTODY_TAKE_UNSUPPORTED, tradeTiming, TRADE_STEPS, TRADE_STEP_MEDIANS_S, TRADE_RELEASE_MODES, SWAP_RELEASE_ON_QUORUM_AT, releaseModeOf,
   RECEIPT_READ_TIMEOUT_MS, SIGN_CALL_TIMEOUT_MS, SIGN_CALL_MIN_TIMEOUT_MS } from "./flow.js";
 export { ALERT_TYPES, parseAlert, canonicalJson, alertSubscriptionBody, subscribeAlerts, alertsReplay, alertsPending, alertsGet, alertsTest, alertsRemove, verifyAlertSignature, alertEvents, onEvent } from "./alerts.js";
 export { parseSemver, isNewerRelease, updateNotice, checkForUpdate, scheduleUpdateCheck, resetUpdateCheck, isUpdateCheckDisabled } from "./update.js";
@@ -25,6 +26,7 @@ export { PoascanError, BadRequest, Forbidden, Unauthorized, NotFound, RateLimite
   Conflict, SlotLatched, ReauthRequired, OutcomeUnknown, WaitTimeout, FlowStopped, isLatched, parseWarming, classifyError, normalizeFee,
   cleanText, isMissing, isWarming, warmingInfo, orNull };
 export { parseSse, judgeFill, FillTimeout, STREAMS, DEFAULT_MAX_MESSAGE_BYTES };
+export { account, parseAccount, ACCOUNT_PATH, ADDR_RE as ACCOUNT_ADDR_RE } from "./account.js";
 export const SCAN_OPS = SCAN.OPS, SWAP_OPS = SWAP.OPS, SCAN_SPEC_VERSION = SCAN.SPEC_VERSION, SWAP_SPEC_VERSION = SWAP.SPEC_VERSION;
 
 export const DEFAULT_BASE = "https://poascan.io";
@@ -253,6 +255,8 @@ export class MinepoaClient extends BaseClient {
       return this._alt.request("GET", path, opts);
     }
   }
+  /** Keyless GET /api/account/<addr>. locked is vesting, never escrow (F53). Do not size a send from a stale copy. */
+  account(addr, opts = {}) { return accountRead(this, addr, opts); }
 }
 
 Object.defineProperty(SwapClient.prototype, "minepoa", { get() { return (this._minepoa ??= new MinepoaClient({ ...this._opts })); }, configurable: true });

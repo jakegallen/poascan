@@ -216,7 +216,7 @@ export default PoascanClient;
 // READ FIRST: minepoa's own docs (https://minepoa.com/go.md, https://minepoa.com/skill.md) before each write, then https://poaswap.io/docs/sdk/.
 export declare const MINEPOA_BASE: string;
 export declare const MINEPOA_ALT_BASE: string;
-export declare class MinepoaClient extends BaseClient { constructor(options?: ClientOptions); read(path: string, init?: { query?: Record<string, unknown>; headers?: Record<string, string>; signal?: AbortSignal }): Promise<any>; }
+export declare class MinepoaClient extends BaseClient { constructor(options?: ClientOptions); read(path: string, init?: { query?: Record<string, unknown>; headers?: Record<string, string>; signal?: AbortSignal }): Promise<any>; account(addr: string, init?: { query?: Record<string, unknown>; headers?: Record<string, string>; signal?: AbortSignal; failover?: boolean }): Promise<AccountView>; }
 export declare class Conflict extends PoascanError {}
 export declare class SlotLatched extends PoascanError {}
 export declare class ReauthRequired extends Unauthorized {}
@@ -365,20 +365,37 @@ export declare function fillOwnerOf(intents: unknown[], options?: { ref?: string
 export declare function offerStateOfRow(row: unknown, offer?: string | null): string | null;
 
 // ---------- 0.6.9 ----------
-export type TradeStep = "take" | "receipt" | "broadcast" | "landed" | "fill" | "att1" | "released";
+export type TradeStep = "take" | "receipt" | "broadcast" | "landed" | "fill" | "att1" | "att5" | "released";
 export type TimeInput = number | string | null;
+export type TradeReleaseMode = "auto" | "next_walk" | "fifth_attestation";
 export interface TradeTiming {
   steps: Record<TradeStep, { at: number | null; atIso: string | null; recorded: boolean }>;
   order: TradeStep[]; latestStep: TradeStep | null;
-  durations: Record<"takeToReceipt" | "receiptToBroadcast" | "receiptToLanded" | "broadcastToLanded" | "landedToFill" | "takeToFill" | "fillToAtt1" | "fillToReleased" | "takeToBothPaid", number | null>;
+  durations: Record<"takeToReceipt" | "receiptToBroadcast" | "receiptToLanded" | "broadcastToLanded" | "landedToFill" | "takeToFill" | "fillToAtt1" | "fillToAtt5" | "att1ToAtt5" | "att5ToReleased" | "fillToReleased" | "takeToBothPaid", number | null>;
   medians: { takeToReceipt: number; receiptToLanded: number; landedToFill: number; fillToAtt1: number; fillToReleased: number; takeToBothPaid: number };
-  eta: { target: "both_paid"; done: boolean; anchorStep: TradeStep | null; anchorAt: number | null; medianRemainingSeconds: number | null; etaAt: number | null; etaAtIso: string | null; elapsedSinceAnchorSeconds: number | null; remainingSeconds: number | null; overdue: boolean | null; basis: string };
-  outOfOrder: string[]; now: number; readOnly: true; note: string;
+  eta: { target: "both_paid"; done: boolean; anchorStep: TradeStep | null; anchorAt: number | null; medianRemainingSeconds: number | null; etaAt: number | null; etaAtIso: string | null; elapsedSinceAnchorSeconds: number | null; remainingSeconds: number | null; overdue: boolean | null; lowerBound: boolean; releaseMode: "next_walk" | "fifth_attestation"; basis: string; lowerBoundSeconds?: number | null; lowerBoundAt?: number | null; lowerBoundAtIso?: string | null };
+  outOfOrder: string[]; releaseMode: "next_walk" | "fifth_attestation"; now: number; readOnly: true; note: string;
 }
-/** 0.6.9: per-step timestamps and an ETA for "both paid" from the observed medians. Pure. */
-export declare function tradeTiming(steps?: Partial<Record<TradeStep, TimeInput>> & Record<string, unknown>, options?: { now?: number | (() => number) }): TradeTiming;
+/** 0.6.9: per-step timestamps and an ETA for "both paid". releaseMode auto (default) uses next_walk before 12:00 PM PT Sat Dec 5 2026 and fifth_attestation after. Pure. */
+export declare function tradeTiming(steps?: Partial<Record<TradeStep, TimeInput>> & Record<string, unknown>, options?: { now?: number | (() => number); releaseMode?: TradeReleaseMode; attestations?: { n?: number; k?: number; paymentAttestations?: number; attestationsNeeded?: number }; activationAt?: number }): TradeTiming;
 export declare const TRADE_STEPS: readonly TradeStep[];
 export declare const TRADE_STEP_MEDIANS_S: Readonly<TradeTiming["medians"]>;
+export declare const TRADE_RELEASE_MODES: readonly TradeReleaseMode[];
+export declare const SWAP_RELEASE_ON_QUORUM_AT: 1796500800;
+export declare function releaseModeOf(releaseMode: TradeReleaseMode | null | undefined, nowS: number, activationAt?: number): "next_walk" | "fifth_attestation";
+
+export interface AccountView {
+  addr: string | null; balance: number | null; spendable: number | null; locked: number | null;
+  nextNonce: number | null; epoch: number | null;
+  asOf: { height: number | null; tailTs: number | null; pushSeq: number | null; live: boolean } | null;
+  source: string | null; stale: boolean; warming: boolean;
+  lockedIsVesting: true; lockedIsNotEscrow: true; sizeSendFrom: boolean; note: string; raw: any;
+}
+/** Normalize a GET /api/account/<addr> body. locked is vesting, never escrow (F53). */
+export declare function parseAccount(body: unknown, options?: { addr?: string }): AccountView;
+/** Keyless GET /api/account/<addr>. Throws TypeError on a bad address. */
+export declare function account(minepoa: MinepoaClient | { read: Function } | { request: Function }, addr: string, opts?: Record<string, unknown>): Promise<AccountView>;
+export declare const ACCOUNT_PATH: "/api/account/";
 export interface Warning { code: string; msg: string }
 /** 0.6.9 (W19): age of a signed receipt that was never broadcast. Pure. */
 export declare function receiptAge(intents: unknown[], options?: { ref?: string | null; taker?: string | null; signedAt?: TimeInput; now?: number | (() => number); offer?: string | null }): {

@@ -10,7 +10,7 @@ import { readOfferIntents, multiIntentView, otherTakerIntentCheck, orphanPayment
   receiptAge, dedupePendingReceipts, takePath } from "./intents.js";
 export { orderIntents, normalizeIntent, tsSeconds, reconcileReceiptSigned, readOfferState, offerOpenOf, checkinOutcome, pollCheckinOutcome, fillEvidence, fillOwnerOf, offerStateOfRow, SCOPED_RECEIPT_ROUTE, ORPHAN_REFUND_PATH,
   receiptAge, spokenForOf, dedupePendingReceipts, nextTakeReady, takePath, DURABLE_SLOT_TTL_S, DURABLE_SLOT_OBSERVED_MAX_S, SELF_CUSTODY_TAKE_UNSUPPORTED } from "./intents.js";
-export { tradeTiming, TRADE_STEPS, TRADE_STEP_MEDIANS_S } from "./timing.js";
+export { tradeTiming, TRADE_STEPS, TRADE_STEP_MEDIANS_S, TRADE_RELEASE_MODES, SWAP_RELEASE_ON_QUORUM_AT, releaseModeOf } from "./timing.js";
 
 const isHex64 = (s) => /^[0-9a-f]{64}$/i.test(String(s));
 const iso = (ms) => new Date(ms).toISOString();

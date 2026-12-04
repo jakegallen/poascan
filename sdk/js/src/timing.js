@@ -1,18 +1,28 @@
 // 0.6.9: trade timing helper (POASwap Dec 4 timings, 11 fills). Read only and pure: it records the per-step timestamps the caller
 // already has and estimates when the trade reaches "both paid" from the observed medians. No route is called.
 // Nothing here signs, holds a key or sends payment. Browser safe: no node: imports.
+// Plus1, 12:10 PM PT Dec 4: from 12:00 PM PT Sat Dec 5 (20:00 UTC) the attest-batch that brings a fill to 5 attestations
+// releases escrow immediately, instead of waiting for the next full re-derive. The ETA model supports both rules.
 import { tsSeconds } from "./intents.js";
 
 const isoOf = (s) => (s == null ? null : new Date(s * 1000).toISOString().replace(/\.\d{3}Z$/, "Z"));
 const round1 = (x) => Math.round(x * 10) / 10;
 
-/** The steps of one trade, in order. broadcast and landed are the taker's payment on Solana (TIMINGS.md logs one column for both). */
-export const TRADE_STEPS = Object.freeze(["take", "receipt", "broadcast", "landed", "fill", "att1", "released"]);
+/** The steps of one trade, in order. broadcast and landed are the taker's payment on Solana (TIMINGS.md logs one column for both).
+ *  att5 is the 5th qualifying attestation (the quorum that releases escrow). */
+export const TRADE_STEPS = Object.freeze(["take", "receipt", "broadcast", "landed", "fill", "att1", "att5", "released"]);
+
+/** Unix seconds when release-on-5th-attestation activates: 2026-12-05 20:00 UTC, 12:00 PM PT. Used only when releaseMode is "auto". */
+export const SWAP_RELEASE_ON_QUORUM_AT = 1796500800;
+
+/** Release rules the ETA can use. auto picks next_walk before SWAP_RELEASE_ON_QUORUM_AT and fifth_attestation at or after it. */
+export const TRADE_RELEASE_MODES = Object.freeze(["auto", "next_walk", "fifth_attestation"]);
 
 /**
  * Observed medians in seconds (POASwap TIMINGS.md, 11 fills, as of 07:45 PT Dec 4):
  * take to receipt 1:57, receipt to SOL landed 0:50, landed to fill 0:35, fill to first attestation 21:30,
  * fill to escrow/credit 42:13, take to both paid 1:18:45. The attestation and escrow steps are first-seen upper bounds (W6).
+ * fillToReleased includes the wait for the next full re-derive after the 5th attestation (the pre-activation rule).
  */
 export const TRADE_STEP_MEDIANS_S = Object.freeze({
   takeToReceipt: 117,
@@ -30,29 +40,49 @@ const ALIASES = {
   landed: ["landed", "solLanded", "sol_landed", "paymentLanded", "payment_landed", "landedAt", "landed_at"],
   fill: ["fill", "fillRecorded", "fill_recorded", "filled", "fillAt", "fill_at"],
   att1: ["att1", "firstAttestation", "first_attestation", "atts1", "att1At", "att1_at"],
+  att5: ["att5", "fifthAttestation", "fifth_attestation", "atts5", "att5At", "att5_at", "quorumAt", "quorum_at"],
   released: ["released", "escrowReleased", "escrow_released", "credited", "poaCredited", "poa_credited", "bothPaid", "both_paid", "releasedAt", "released_at"],
 };
 
 const pick = (o, keys) => { for (const k of keys) if (o[k] !== undefined && o[k] !== null && o[k] !== "") return o[k]; return null; };
 
+/** Resolve the release rule. Unknown or omitted releaseMode is auto. */
+export function releaseModeOf(releaseMode, nowS, activationAt = SWAP_RELEASE_ON_QUORUM_AT) {
+  const m = releaseMode == null || releaseMode === "" ? "auto" : String(releaseMode);
+  if (m === "next_walk" || m === "fifth_attestation") return m;
+  return nowS >= activationAt ? "fifth_attestation" : "next_walk";
+}
+
 /**
- * tradeTiming({ take, receipt, broadcast, landed, fill, att1, released }, { now }): per-step timestamps, the observed durations between
- * steps, and an ETA for "both paid" (released: the seller has the SOL and the buyer has the POA). Pure.
+ * tradeTiming({ take, receipt, broadcast, landed, fill, att1, att5, released }, { now, releaseMode, attestations, activationAt }):
+ * per-step timestamps, the observed durations between steps, and an ETA for "both paid" (released: the seller has the SOL and the buyer has the POA). Pure.
  * Each step accepts unix seconds, unix ms or an ISO string; aliases such as takeAccepted, receiptSigned, solLanded, fillRecorded,
- * firstAttestation and escrowReleased are accepted. eta: from the latest recorded step, add the median chain to released
- * (take -> both paid uses the end-to-end median 1:18:45; later steps use receipt to landed 0:50, landed to fill 0:35 and
- * fill to escrow/credit 42:13). elapsedSinceAnchorSeconds and overdue say how far past the median the trade already is.
+ * firstAttestation, fifthAttestation and escrowReleased are accepted.
+ * releaseMode: "next_walk" (release at the next full re-derive after the 5th attestation; the Dec 4 observed medians),
+ * "fifth_attestation" (post-activation: fill-to-release is fill-to-5th-attestation; once att5 is recorded, remaining is 0),
+ * or "auto" (the default): next_walk before 12:00 PM PT Sat Dec 5 2026, fifth_attestation at or after that instant.
+ * attestations: { n, k } (or paymentAttestations / attestationsNeeded). When n >= k (k defaults to 5) and att5 is not recorded, att5 is treated as reached at `now` for the ETA only, no timestamp is invented in steps.
  */
-export function tradeTiming(steps = {}, { now = Date.now } = {}) {
+export function tradeTiming(steps = {}, { now = Date.now, releaseMode, attestations, activationAt = SWAP_RELEASE_ON_QUORUM_AT } = {}) {
   const o = steps && typeof steps === "object" ? steps : {};
   const nowRaw = o.now ?? (typeof now === "function" ? now() : now);
   const nowS = tsSeconds(nowRaw) ?? Date.now() / 1000;
+  const mode = releaseModeOf(o.releaseMode ?? releaseMode, nowS, o.activationAt ?? activationAt);
   const at = {};
   for (const s of TRADE_STEPS) at[s] = tsSeconds(pick(o, ALIASES[s]));
+  const attIn = attestations && typeof attestations === "object" ? attestations : o.attestations;
+  const n = Number(attIn?.n ?? attIn?.paymentAttestations ?? attIn?.payment_attestations);
+  const kRaw = attIn?.k ?? attIn?.attestationsNeeded ?? attIn?.attestations_needed;
+  const k = kRaw == null || kRaw === "" ? 5 : Number(kRaw);
+  let att5Inferred = false;
+  if (at.att5 == null && Number.isFinite(n) && Number.isFinite(k) && k > 0 && n >= k) {
+    at.att5 = nowS;
+    att5Inferred = true;
+  }
   const stepsOut = {};
-  for (const s of TRADE_STEPS) stepsOut[s] = { at: at[s], atIso: isoOf(at[s]), recorded: at[s] != null };
+  for (const s of TRADE_STEPS) stepsOut[s] = { at: s === "att5" && att5Inferred ? null : at[s], atIso: s === "att5" && att5Inferred ? null : isoOf(at[s]), recorded: s === "att5" && att5Inferred ? false : at[s] != null };
 
-  const dur = (a, b) => (at[a] != null && at[b] != null ? round1(at[b] - at[a]) : null);
+  const dur = (a, b) => (at[a] != null && at[b] != null && !(a === "att5" && att5Inferred) && !(b === "att5" && att5Inferred) ? round1(at[b] - at[a]) : null);
   const durations = {
     takeToReceipt: dur("take", "receipt"),
     receiptToBroadcast: dur("receipt", "broadcast"),
@@ -61,13 +91,28 @@ export function tradeTiming(steps = {}, { now = Date.now } = {}) {
     landedToFill: dur("landed", "fill"),
     takeToFill: dur("take", "fill"),
     fillToAtt1: dur("fill", "att1"),
+    fillToAtt5: dur("fill", "att5"),
+    att1ToAtt5: dur("att1", "att5"),
+    att5ToReleased: dur("att5", "released"),
     fillToReleased: dur("fill", "released"),
     takeToBothPaid: dur("take", "released"),
   };
 
   const M = TRADE_STEP_MEDIANS_S;
-  const TO_RELEASED = {
+  const onQuorum = mode === "fifth_attestation";
+  const TO_RELEASED = onQuorum ? {
     released: 0,
+    att5: 0,
+    att1: null,
+    fill: null,
+    landed: null,
+    broadcast: null,
+    receipt: null,
+    take: M.takeToBothPaid,
+  } : {
+    released: 0,
+    // att5 is known, but release still waits for the next full re-derive; no bake-interval median is published.
+    att5: null,
     att1: M.fillToReleased - M.fillToAtt1,
     fill: M.fillToReleased,
     landed: M.landedToFill + M.fillToReleased,
@@ -80,26 +125,50 @@ export function tradeTiming(steps = {}, { now = Date.now } = {}) {
   let eta;
   if (at.released != null) {
     eta = { target: "both_paid", done: true, anchorStep: "released", anchorAt: at.released, medianRemainingSeconds: 0, etaAt: at.released, etaAtIso: isoOf(at.released),
-      elapsedSinceAnchorSeconds: round1(Math.max(0, nowS - at.released)), remainingSeconds: 0, overdue: false, basis: "released recorded" };
+      elapsedSinceAnchorSeconds: round1(Math.max(0, nowS - at.released)), remainingSeconds: 0, overdue: false, lowerBound: false, releaseMode: mode,
+      basis: "released recorded" };
   } else if (anchor == null) {
     eta = { target: "both_paid", done: false, anchorStep: null, anchorAt: null, medianRemainingSeconds: null, etaAt: null, etaAtIso: null,
-      elapsedSinceAnchorSeconds: null, remainingSeconds: null, overdue: null, basis: "no step recorded" };
+      elapsedSinceAnchorSeconds: null, remainingSeconds: null, overdue: null, lowerBound: false, releaseMode: mode, basis: "no step recorded" };
+  } else if (onQuorum && (anchor === "att5" || att5Inferred)) {
+    const elapsed = Math.max(0, nowS - at.att5);
+    eta = { target: "both_paid", done: false, anchorStep: "att5", anchorAt: att5Inferred ? null : at.att5, anchorAtIso: att5Inferred ? null : isoOf(at.att5),
+      medianRemainingSeconds: 0, etaAt: att5Inferred ? nowS : at.att5, etaAtIso: isoOf(att5Inferred ? nowS : at.att5),
+      elapsedSinceAnchorSeconds: round1(elapsed), remainingSeconds: 0, overdue: false, lowerBound: false, releaseMode: mode,
+      basis: att5Inferred ? "quorum reached (n of K); release is at the 5th attestation" : "5th attestation recorded; release is at the 5th attestation" };
   } else {
     const med = TO_RELEASED[anchor];
     const elapsed = Math.max(0, nowS - at[anchor]);
-    const etaAt = at[anchor] + med;
-    eta = { target: "both_paid", done: false, anchorStep: anchor, anchorAt: at[anchor], anchorAtIso: isoOf(at[anchor]), medianRemainingSeconds: med, etaAt, etaAtIso: isoOf(etaAt),
-      elapsedSinceAnchorSeconds: round1(elapsed), remainingSeconds: round1(Math.max(0, med - elapsed)), overdue: elapsed > med,
-      basis: anchor === "take" ? "observed median take to both paid (1:18:45)" : anchor === "att1" ? "derived: fill to escrow/credit median minus fill to first attestation median"
-        : `observed medians chained from ${anchor} to escrow/credit` };
+    if (med == null) {
+      const preWalk = !onQuorum && anchor === "att5";
+      const lower = onQuorum && anchor !== "att1" && anchor !== "take" && anchor !== "att5"
+        ? M.fillToAtt1 + (anchor === "fill" ? 0 : anchor === "landed" || anchor === "broadcast" ? M.landedToFill : anchor === "receipt" ? M.receiptToLanded + M.landedToFill : 0)
+        : null;
+      const lowerAt = lower == null ? null : at[anchor] + lower;
+      eta = { target: "both_paid", done: false, anchorStep: anchor, anchorAt: at[anchor], anchorAtIso: isoOf(at[anchor]),
+        medianRemainingSeconds: null, etaAt: null, etaAtIso: null, elapsedSinceAnchorSeconds: round1(elapsed),
+        remainingSeconds: null, overdue: null, lowerBound: lower != null, lowerBoundSeconds: lower, lowerBoundAt: lowerAt, lowerBoundAtIso: isoOf(lowerAt),
+        releaseMode: mode,
+        basis: preWalk
+          ? "5th attestation recorded; release is at the next full re-derive (no bake-interval median)"
+          : "post-activation: fill-to-release is fill-to-5th-attestation; no fill-to-5th median yet (the 42:13 figure included the re-derive wait)" };
+    } else {
+      const etaAt = at[anchor] + med;
+      eta = { target: "both_paid", done: false, anchorStep: anchor, anchorAt: at[anchor], anchorAtIso: isoOf(at[anchor]), medianRemainingSeconds: med, etaAt, etaAtIso: isoOf(etaAt),
+        elapsedSinceAnchorSeconds: round1(elapsed), remainingSeconds: round1(Math.max(0, med - elapsed)), overdue: elapsed > med, lowerBound: false, releaseMode: mode,
+        basis: anchor === "take" ? (onQuorum ? "pre-activation end-to-end median take to both paid (1:18:45); post-activation trades should be shorter once fill-to-5th is measured" : "observed median take to both paid (1:18:45)")
+          : anchor === "att1" ? "derived: fill to escrow/credit median minus fill to first attestation median"
+          : `observed medians chained from ${anchor} to escrow/credit` };
+    }
   }
   const outOfOrder = [];
   let prev = null;
   for (const s of TRADE_STEPS) {
-    if (at[s] == null) continue;
+    if (at[s] == null || (s === "att5" && att5Inferred)) continue;
     if (prev && at[s] < at[prev]) outOfOrder.push(`${s} is before ${prev}`);
     prev = s;
   }
-  return { steps: stepsOut, order: [...TRADE_STEPS], latestStep: anchor, durations, medians: { ...M }, eta, outOfOrder,
-    now: nowS, readOnly: true, note: "medians from POASwap TIMINGS.md (11 fills); attestation and escrow figures are first-seen upper bounds (W6). Pure: no route is called." };
+  return { steps: stepsOut, order: [...TRADE_STEPS], latestStep: att5Inferred && anchor === "att5" ? (at.att1 != null ? "att1" : at.fill != null ? "fill" : anchor) : anchor,
+    durations, medians: { ...M }, eta, outOfOrder, releaseMode: mode, now: nowS, readOnly: true,
+    note: "medians from POASwap TIMINGS.md (11 fills); attestation and escrow figures are first-seen upper bounds (W6). From 12:00 PM PT Sat Dec 5 2026, release is at the 5th attestation (releaseMode fifth_attestation). Pure: no route is called." };
 }

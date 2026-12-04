@@ -1,0 +1,173 @@
+"""Live account view from minepoa's keyless GET /api/account/<addr> (go.md, Dec 4 2026).
+
+Used on Agent pages and the full /api/v1/address path for balance, spendable and locked.
+Crawler views and the light address path never trigger a read. Cached about 90 s (the edge
+copy is already at most ~90 s old). locked is still-vesting emission rewards, not swap escrow
+(F53: the field can read 0 while POA is in swap escrow). Open-offer escrow is already excluded
+from balance.
+"""
+import threading, time
+from . import indexer as I
+
+ACCOUNT_EP = "/api/account/:addr"
+ACCOUNT_TTL = 90
+ACCOUNT_STALE_S = 15 * 60
+ADDR_RX = I.ADDR_ID
+LOCKED_NOTE = ("Locked is vesting rewards, not swap escrow. Open-offer escrow is already excluded from balance. "
+               "A locked value of 0 does not mean no escrow.")
+
+_lock = threading.Lock()
+_cache = {}   # addr -> (fresh_until, doc, read_at, err)
+_inflight = {}
+ACCOUNT_MAX = 4096
+
+
+def _num(v):
+    if v is None or v == "" or isinstance(v, bool):
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _int(v):
+    if v is None or v == "" or isinstance(v, bool):
+        return None
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def parse(d, addr=None):
+    """Normalize an /api/account body. None when it is not a usable object."""
+    if not isinstance(d, dict):
+        return None
+    a = d["addr"] if isinstance(d.get("addr"), str) and d["addr"] else addr
+    source = d["source"] if isinstance(d.get("source"), str) and d["source"] else ("live" if d.get("as_of") == "live" else None)
+    stale = d.get("stale") is True or source == "edge-stale"
+    warming = d.get("warming") is True
+    raw_as = d.get("as_of")
+    if isinstance(raw_as, dict):
+        as_of = {"height": _int(raw_as.get("height")), "tail_ts": _int(raw_as.get("tail_ts")),
+                 "push_seq": _int(raw_as.get("push_seq")), "live": False}
+        as_of_ts = as_of["tail_ts"]
+    elif raw_as == "live":
+        as_of = {"height": None, "tail_ts": None, "push_seq": None, "live": True}
+        as_of_ts = None
+    else:
+        as_of, as_of_ts = None, None
+    raw_nonce = d.get("next_nonce")
+    next_nonce = None if stale and raw_nonce is None else _int(raw_nonce)
+    return {
+        "addr": a,
+        "balance": (None if d.get("balance") is None else (d["balance"] if isinstance(d.get("balance"), str) else (f"{float(d['balance']):.6f}" if _num(d.get("balance")) is not None else None))),
+        "balance_n": _num(d.get("balance")),
+        "spendable": _num(d.get("spendable")),
+        "locked": _num(d.get("locked")),
+        "next_nonce": next_nonce,
+        "epoch": _int(d.get("epoch")),
+        "as_of": as_of,
+        "as_of_ts": as_of_ts,
+        "source": source or "account",
+        "stale": stale,
+        "warming": warming,
+        "locked_is_vesting": True,
+        "locked_is_not_escrow": True,
+        "note": LOCKED_NOTE,
+    }
+
+
+def _sweep(now):
+    for k in [k for k, v in _cache.items() if now - v[2] >= ACCOUNT_STALE_S]:
+        _cache.pop(k, None)
+    while len(_cache) > ACCOUNT_MAX:
+        oldest = min(_cache.items(), key=lambda kv: kv[1][2])[0]
+        _cache.pop(oldest, None)
+
+
+def _load(a):
+    try:
+        raw = I.fetch_ondemand(f"/api/account/{a}", ACCOUNT_EP, a)
+        doc = parse(raw, a)
+        err = None if doc else "empty account view"
+        with _lock:
+            now = time.time()
+            _cache[a] = (now + ACCOUNT_TTL, doc, now, err)
+            _sweep(now)
+        return doc, err, now
+    except Exception as e:
+        return None, str(e), None
+    finally:
+        with _lock:
+            ev = _inflight.pop(a, None)
+        if ev:
+            ev.set()
+
+
+def account_read(a, force=False):
+    """(doc, error, read_at) for one poa1 address. A crawler never triggers a read. Cached ACCOUNT_TTL s.
+    A copy older than ACCOUNT_STALE_S is dropped. Missing or failed reads return (None, err, at)."""
+    a = (a or "").strip()
+    if not ADDR_RX.match(a):
+        return None, "not a poa1 address", None
+    if I.crawler() and not force:
+        return None, None, None
+    now = time.time()
+    with _lock:
+        hit = _cache.get(a)
+        if hit and now - hit[2] >= ACCOUNT_STALE_S:
+            _cache.pop(a, None)
+            hit = None
+        ev = _inflight.get(a)
+        if hit and now < hit[0] and not force:
+            return hit[1], hit[3], hit[2]
+        mine = ev is None
+        if mine:
+            ev = _inflight[a] = threading.Event()
+    if hit and not force:
+        return hit[1], hit[3], hit[2]
+    if not mine:
+        ev.wait(I.VISITOR_WAIT)
+        with _lock:
+            hit2 = _cache.get(a)
+        if hit2:
+            return hit2[1], hit2[3], hit2[2]
+        return (hit[1] if hit else None), "upstream fetch failed", (hit[2] if hit else None)
+    doc, err, at = _load(a)
+    if err and hit:
+        return hit[1], err, hit[2]
+    return doc, err, at if at else now
+
+
+def merge_display(balance, spendable, locked, account):
+    """Pick display balance/spendable/locked from a live account view plus vest-derived spendable/locked.
+
+    Prefer a fresh account balance (it already excludes open-offer escrow). Prefer account spendable/locked
+    when they look consistent. If account.locked is 0 and vest locked is greater, keep the vest split
+    (F53: locked can read 0 while POA is in escrow; a 0 must not wipe a real vesting amount).
+    Never treats locked as escrow. Returns dict(balance, spendable, locked, used_account, used_account_split, note).
+    """
+    note = None
+    used = False
+    used_split = False
+    bal, sp, lk = balance, spendable, locked
+    if not account or account.get("stale") or account.get("warming"):
+        return dict(balance=bal, spendable=sp, locked=lk, used_account=False, used_account_split=False, note=None)
+    if account.get("balance") is not None:
+        bal = account["balance"]
+        used = True
+    acc_sp, acc_lk = account.get("spendable"), account.get("locked")
+    vest_lk = 0 if locked is None else locked
+    if acc_lk is not None and acc_sp is not None:
+        if acc_lk == 0 and vest_lk > 0.01:
+            # keep vest split; still use live balance when present
+            note = LOCKED_NOTE
+        else:
+            sp, lk = acc_sp, acc_lk
+            used_split = True
+            note = LOCKED_NOTE
+    elif used:
+        note = LOCKED_NOTE
+    return dict(balance=bal, spendable=sp, locked=lk, used_account=used, used_account_split=used_split, note=note)
