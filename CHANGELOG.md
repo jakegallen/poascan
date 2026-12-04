@@ -11,6 +11,10 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### AC1 multipart keying (Posts and Art)
+- Multipart AC1 records on the Posts and Art tabs are keyed by (author, msgid). Parts or seals from another address that reuse a msgid are a separate record and never join or change an author's post or artwork, or its byline.
+- For each part or seal slot, the write with the lowest author nonce holds it (ledger time, then txid, when the nonce is not stored). A later different write to a held slot is never applied; the record is marked `contested` (with `variants`) in the data, and a contested post shows a small "Contested" label. Art rows also list `other_authors` when other addresses used the same msgid. All additive.
+
 ### SDK 0.6.6 (`@poascan/sdk` and `poascan`)
 Additive, in both packages. The SDK still never signs, holds keys or sends payment.
 
