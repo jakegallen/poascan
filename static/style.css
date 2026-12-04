@@ -2236,6 +2236,7 @@ table.erows{width:100%;border-collapse:collapse}table.erows td{padding:0}
 .post-main{min-width:0}
 .post-meta{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;color:var(--dim);font-size:var(--t12);min-width:0}
 .post-chip{width:8px;height:8px;border-radius:var(--r-pill);background:var(--gold);box-shadow:0 0 8px color-mix(in srgb,var(--gold) 50%,transparent);flex:none}
+.post-contested{font-size:11px;padding:0 6px;border-radius:var(--r-pill);border:1px solid var(--gold);color:var(--gold);white-space:nowrap}
 .post-who{font-weight:600;color:var(--hi);text-decoration:none}
 .post-who:hover{color:var(--gold-hi)}
 .post-meta time{color:var(--mute);white-space:nowrap}

@@ -9,7 +9,7 @@ import re
 import threading
 from html import escape as E
 from urllib.parse import urlparse
-from . import db, analytics as A, kit as KIT, scoresort as SS
+from . import db, analytics as A, kit as KIT, scoresort as SS, ac1multi as _AC1
 from .ui import agent, table, tx_link, lt, stat, short, PROFILE_URL
 from .govhub import pager, PAGE
 
@@ -328,6 +328,9 @@ def _list_url(tab, off=0, tick="", col="", sort="", direction=""):
     return "/apps?" + "&amp;".join(bits)
 
 
+_AC1_SEAL_RE = re.compile(r"^sha256:([0-9a-f]{64})$")
+
+
 def parse_ac1(memo):
     """Parse AC1 multipart (m) and inline text (t) memos. Other ops are ignored for this tab."""
     if not memo or not memo.startswith("AC1|"):
@@ -338,6 +341,11 @@ def parse_ac1(memo):
     op = bits[1]
     if op == "t":
         return dict(op="t", text="|".join(bits[2:]))
+    if op == "s" and len(bits) == 4:
+        sm = _AC1_SEAL_RE.fullmatch(bits[3])
+        if sm and bits[2]:
+            return dict(op="s", cid=bits[2], sha=sm.group(1))
+        return None
     if op == "m" and len(bits) >= 5:
         frac = bits[3]
         m = re.fullmatch(r"(\d{1,3})/(\d{1,3})", frac)
@@ -469,7 +477,7 @@ def _posts_stamp():
     """Cheap watermark so the assembled post list rebuilds only when the archive changes."""
     rows = db.q(
         "SELECT COUNT(*) AS n, MAX(ts) AS ts FROM txs "
-        "WHERE type='transfer' AND final=1 AND (memo LIKE 'AC1|m|%' OR memo LIKE 'AC1|t|%')"
+        "WHERE type='transfer' AND final=1 AND (memo LIKE 'AC1|m|%' OR memo LIKE 'AC1|t|%' OR memo LIKE 'AC1|s|%')"
     )
     r = rows[0] if rows else {}
     return (int(r.get("n") or 0), int(r.get("ts") or 0))
@@ -479,12 +487,16 @@ def _posts_stamp():
 def _posts_index(stamp):
     """All assembled PoAPost items, newest first. stamp is the archive watermark (count, max ts)."""
     rows = db.q(
-        "SELECT id, from_addr, to_addr, amount, memo, ts, final FROM txs "
-        "WHERE type='transfer' AND final=1 AND (memo LIKE 'AC1|m|%' OR memo LIKE 'AC1|t|%') "
-        "ORDER BY ts DESC, id DESC"
+        "SELECT t.id AS id, t.from_addr AS from_addr, t.to_addr AS to_addr, t.amount AS amount, t.memo AS memo, "
+        "t.ts AS ts, t.final AS final, CAST(json_extract(d.json, '$.body.nonce') AS INTEGER) AS nonce "
+        "FROM txs t LEFT JOIN tx_detail d ON d.id = t.id "
+        "WHERE t.type='transfer' AND t.final=1 "
+        "AND (t.memo LIKE 'AC1|m|%' OR t.memo LIKE 'AC1|t|%' OR t.memo LIKE 'AC1|s|%') "
+        "ORDER BY t.ts DESC, t.id DESC"
     )
-    groups = {}
     singles = []
+    writes = []
+    amounts = {}
     for r in rows:
         p = parse_ac1(r["memo"] or "")
         if not p or _hidden(r["id"], p.get("cid")):
@@ -493,27 +505,30 @@ def _posts_index(stamp):
             singles.append(dict(kind="t", txid=r["id"], addr=r["from_addr"], ts=r["ts"],
                                 amount=r["amount"], text=p["text"], parts=1, have=1))
             continue
-        g = groups.get(p["cid"])
-        if not g:
-            g = dict(kind="m", cid=p["cid"], addr=r["from_addr"], ts=r["ts"], amount=r["amount"],
-                     parts=p["total"], have=0, by={}, txids=[])
-            groups[p["cid"]] = g
-        if p["part"] not in g["by"] or r["ts"] >= (g["by"][p["part"]][1] or 0):
-            if p["part"] not in g["by"]:
-                g["have"] += 1
-            g["by"][p["part"]] = (p["text"], r["ts"], r["id"])
-        if r["ts"] >= (g["ts"] or 0):
-            g["ts"] = r["ts"]
-            g["addr"] = r["from_addr"]
-            g["amount"] = r["amount"]
-        g["txids"].append(r["id"])
-        g["parts"] = max(g["parts"], p["total"])
+        if p["op"] == "s":
+            # seals are not posts; this author's seal writes only feed the contested flag of its own record
+            writes.append(dict(id=r["id"], author=r["from_addr"] or "", to=r.get("to_addr"), ts=r["ts"],
+                               nonce=r.get("nonce"), msgid=p["cid"], seq=0, total=0, value=p["sha"]))
+            continue
+        amounts[r["id"]] = r.get("amount")
+        writes.append(dict(id=r["id"], author=r["from_addr"] or "", to=r.get("to_addr"), ts=r["ts"],
+                           nonce=r.get("nonce"), msgid=p["cid"], seq=p["part"], total=p["total"], value=p["text"]))
     items = singles
-    for g in groups.values():
-        text = "".join((g["by"][i][0] if i in g["by"] else "") for i in range(1, g["parts"] + 1))
-        items.append(dict(kind="m", cid=g["cid"], txid=g["by"].get(1, (None, None, g["txids"][0]))[2],
-                          addr=g["addr"], ts=g["ts"], amount=g["amount"], text=text,
-                          parts=g["parts"], have=g["have"]))
+    for (author, cid), rec in _AC1.records(writes).items():
+        held = rec["held"]
+        parts = sorted((s for s in held if s > 0))
+        if not parts:
+            continue   # a seal with no parts from this author is not a post
+        total = rec["parts_total"]
+        first_w = _AC1.first_written([held[s] for s in parts])
+        # newest write by this author for this record sets the feed position (other addresses never move it)
+        part_writes = [w for w in rec["writes"] if w["seq"] > 0]
+        latest = max(part_writes, key=lambda w: (int(w.get("ts") or 0), w.get("id") or ""))
+        txid = held[1]["id"] if 1 in held else first_w["id"]
+        items.append(dict(kind="m", cid=cid, txid=txid, addr=author, ts=latest.get("ts"),
+                          amount=amounts.get(latest.get("id")), text=rec["text"],
+                          parts=total, have=sum(1 for s in parts if s <= total),
+                          contested=bool(rec["contested"])))
     items.sort(key=lambda x: (-int(x["ts"] or 0), x["txid"] or ""))
     for it in items:
         img = memo_image(it.get("text") or "")
@@ -1672,6 +1687,9 @@ def _posts_list(names, bundle, qs=None):
         when = (f'<time datetime="{E(iso)}" title="{E(iso)}">{E(ago)}</time>' if ago else "")
         tx = it.get("txid") or ""
         txl = (f'<a class="post-tx mono" href="/tx/{E(tx)}" title="{E(tx)}">{E(short(tx, 4, 3))}</a>') if tx else ""
+        if it.get("contested"):
+            txl += ('<span class="post-contested" title="The author wrote a different version of a part or seal later. '
+                    'The first-written version is shown.">Contested</span>')
         bits.append(
             f'<article class="post-card" style="--i:{i}">'
             f'<div class="post-main">'
