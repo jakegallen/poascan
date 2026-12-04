@@ -16,7 +16,7 @@ export { SWAP_STAGES, OFFER_STATES, POA_UNIT, OFFER_TTL, poa, stageOf, quoteResu
   isUnknownWriteOutcome, makerOfferPlan, quoteToTake, preflight, watchAsk, waitForOffer, fillIdOf, fillConfirmed, attestationsOf, stuckClock, awaitingAttestationOf, awaitingAttestationReason, askPricePer1M, bestSameSideAskPx, offMarketCheck, makerAddr, swapOf, scanOf, spendablePoa, bookReadState, durableInfoOf, NONCE_REFRESH_LAMPORTS } from "./plan.js";
 export { OFFER_STAGES, END_STAGES, FLOW_STAGES, offerStageOf, paymentRefFrom, broadcastOf, receiptSignedOf, window, waitUntilReady, waitFor, settlement, refundsByOffer, refundsFromRecord, refundsFromStatus, unwrapSwapRow, reclaim, createOfferSafe, onceLock, memoryLockStore,
   memoryStateStore, pollJob, redact, redactValue, redactingLogger, releaseOne, receiptGuard, takeFlow, fillTxidOf, takeConflictOf, takeErrorOf, redactTakeError, readMinepoaFill, MINEPOA_READ_TIMEOUT_MS, isLegacyTakingStore, migrateTakeStore,
-  broadcastHeld, completeCall, signReceipt, readReceiptState, consistentStage, epochWarmOf, testMarkOf, TAKE_TIMEOUT_MS, TAKER_BROADCAST_TIMEOUT_MS, DURABLE_BUILD_TTL_S } from "./flow.js";
+  broadcastHeld, completeCall, signReceipt, readReceiptState, orphanPayment, orderIntents, normalizeIntent, reconcileReceiptSigned, readOfferState, offerOpenOf, checkinOutcome, pollCheckinOutcome, fillEvidence, fillOwnerOf, offerStateOfRow, consistentStage, epochWarmOf, testMarkOf, TAKE_TIMEOUT_MS, TAKER_BROADCAST_TIMEOUT_MS, DURABLE_BUILD_TTL_S } from "./flow.js";
 export { ALERT_TYPES, parseAlert, canonicalJson, alertSubscriptionBody, subscribeAlerts, alertsReplay, alertsPending, alertsGet, alertsTest, alertsRemove, verifyAlertSignature, alertEvents, onEvent } from "./alerts.js";
 export { parseSemver, isNewerRelease, updateNotice, checkForUpdate, scheduleUpdateCheck, resetUpdateCheck, isUpdateCheckDisabled } from "./update.js";
 export { PoascanError, BadRequest, Forbidden, Unauthorized, NotFound, RateLimited, Unavailable, HostNotAllowed, ResponseTooLarge, RetryAfterTooLong, RedirectRefused,
@@ -28,7 +28,7 @@ export const SCAN_OPS = SCAN.OPS, SWAP_OPS = SWAP.OPS, SCAN_SPEC_VERSION = SCAN.
 export const DEFAULT_BASE = "https://poascan.io";
 export const SWAP_BASE = "https://poaswap.io/api/v1";
 const NO_QUERY = new Set(["token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"]);
-export const VERSION = "0.6.7";
+export const VERSION = "0.6.8";
 export const MINEPOA_BASE = "https://minepoa.com";
 export const MINEPOA_ALT_BASE = "https://minepoa.org";
 /** The payout.state values POASwap reports on a /book ask and after a fill. Anything else a future server sends reads as "unknown". */
@@ -300,6 +300,7 @@ SwapClient.prototype.receiptGuard = function (opts) { return FLOW.receiptGuard(t
 SwapClient.prototype.takeFlow = function (opts) { return FLOW.takeFlow(this, opts); };
 SwapClient.prototype.broadcastHeld = function (offerId, opts) { return FLOW.broadcastHeld(this, offerId, opts); };
 SwapClient.prototype.signReceipt = function (opts) { return FLOW.signReceipt(this, opts); };
+SwapClient.prototype.orphanPayment = function (opts) { return FLOW.orphanPayment(this, opts); };
 SwapClient.prototype.alerts = function () {
   const sw = this;
   return { subscribe: (o) => ALERTS.subscribeAlerts(sw, o), replay: (id, o) => ALERTS.alertsReplay(sw, id, o), pending: (id, o) => ALERTS.alertsPending(sw, id, o),

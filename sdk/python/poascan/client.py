@@ -20,7 +20,7 @@ from . import alerts as _alerts
 DEFAULT_BASE = "https://poascan.io"
 SWAP_BASE = "https://poaswap.io/api/v1"
 NO_QUERY = {"token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"}
-VERSION = "0.6.7"
+VERSION = "0.6.8"
 MINEPOA_BASE = "https://minepoa.com"
 MINEPOA_ALT_BASE = "https://minepoa.org"
 DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -335,6 +335,10 @@ class SwapClient(_Base, _swap.SwapOps):
     def broadcast_held(self, offer_id, **opts):
         """0.6.7: taker broadcast watchdog. See poascan.flow.broadcast_held. Read only unless auto_complete=True."""
         return _flow.broadcast_held(self, offer_id, **opts)
+
+    def orphan_payment(self, offer, **opts):
+        """0.6.8: orphan-payment detection (read only). See poascan.intents.orphan_payment. The SDK never moves funds."""
+        return _flow.orphan_payment(self, offer, **opts)
 
     def sign_receipt(self, offer, **opts):
         """0.6.7: check-only scoped receipt request. See poascan.flow.sign_receipt. Never signs or sends."""

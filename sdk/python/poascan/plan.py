@@ -665,7 +665,7 @@ def spendable_poa(client, address, scan=None):
             "found": bool(found), "warning": warning, "raw": row}
 
 
-def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_off_market=False, address=None, size=None, last_take_error=None, nonce_account_known=None):
+def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_off_market=False, address=None, size=None, last_take_error=None, nonce_account_known=None, taker=None, payment_ref=None, minepoa=None):
     """One pre-flight: swaps available, the pinned offer still on the book and unheld with a verified payout, time left, and the funding need and
     nonce rent from a read-only compose. Accepts a SwapClient or a Client (uses client.swap). When address is set, checks spendable POA
     against size when a public read is available, otherwise warns. Never invents a balance. Fails closed: anything unreadable is a failed check."""
@@ -797,9 +797,26 @@ def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_o
     sol_costs = {"payment_lamports": pay_l, "network_fee_lamports": fee_l, "nonce_refresh_lamports": refresh_l, "nonce_rent_lamports": rent_l,
                  "new_nonce_account": new_account, "total_lamports": total_l, "total_sol": total_l / 1e9,
                  "note": "nonce refresh: a standalone advanceNonce tx (5,000 lamports) runs during a take. Nonce rent (about 1,060,000 lamports) is paid only when a new nonce account is created; pass nonce_account_known=True when you already have one. minepoa exposes no reuse or close route for the nonce account."}
+    # 0.6.8 (b85acc2c): taker side. Refuse to broadcast when another taker's intent on this offer is already signed (receipt_ready) or broadcast.
+    # Pass payment_ref (your intent's ref) or taker (your poa1) so your own intent is not counted as another taker's.
+    other_taker = None
+    if offer_id:
+        from . import intents as _intents
+        mp = minepoa or getattr(swap, "minepoa", None) or getattr(client, "minepoa", None)
+        ir = _intents.read_offer_intents(mp, offer_id)
+        offer_state = _intents.read_offer_state(mp, offer_id)
+        other_taker = _intents.other_taker_intent_check(ir["intents"], ref=payment_ref, taker=taker, read=ir["read"], warming=ir["warming"], offer_state=offer_state)
+        other_taker["retry_after_seconds"] = ir.get("retry_after_seconds")
+        checks.append({"name": "other_taker_intent", "ok": bool(other_taker["ok"]), "detail": other_taker["detail"], "hint": other_taker["hint"]})
+        if other_taker.get("contested"):
+            warnings.append({"code": "contested", "msg": other_taker["contested_warning"]})
     failed = [c for c in checks if not c["ok"]]
-    return {"ok": not failed and bool(checks), "blockers": [f"{c['name']}: {c['detail']}" for c in failed], "checks": checks, "funding_need": funding, "nonce_rent": rent,
-            "sol_costs": sol_costs, "durable_build": durable_build, "warnings": warnings, "defer": defer}
+    hints = []
+    for c in failed:
+        if c.get("hint") and c["hint"] not in hints:
+            hints.append(c["hint"])
+    return {"ok": not failed and bool(checks), "blockers": [f"{c['name']}: {c['detail']}" for c in failed], "checks": checks, "hints": hints, "funding_need": funding, "nonce_rent": rent,
+            "sol_costs": sol_costs, "durable_build": durable_build, "other_taker_intent": other_taker, "warnings": warnings, "defer": defer}
 
 
 NONCE_REFRESH_LAMPORTS = 5000
