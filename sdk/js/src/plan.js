@@ -1,7 +1,7 @@
 // Planning and watching helpers for POASwap. Read only: they return plans as data and read public endpoints.
 // Nothing here signs, holds keys or sends payment, and no step runs by itself. Browser safe: no node: imports.
 import { PoascanError, parseWarming } from "./errors.js";
-import { readOfferIntents, otherTakerIntentCheck, readOfferState } from "./intents.js";
+import { readOfferIntents, otherTakerIntentCheck, readOfferState, receiptAge, spokenForOf, nextTakeReady } from "./intents.js";
 
 /** The stages /track reports, in order. A swap moves through them; the middle ones are not exposed publicly until a fill. */
 export const SWAP_STAGES = Object.freeze(["offered", "taken", "intent", "payment_held", "receipt", "broadcast", "fill_pending", "filled"]);
@@ -344,6 +344,9 @@ export async function quoteToTake(client, offerId, { signal, allowOffMarket = fa
   if (hit) {
     const { ask, pair } = hit;
     if (ask.held) reasons.push({ code: "held", msg: "the offer is held: a take is pending, not takeable" });
+    // 0.6.9: POASwap 1.1.21 spoken_for / reason_code (additive; absent on older POASwap). Warning only.
+    const sf = spokenForOf(ask);
+    if (sf.spokenFor === true) warnings.push({ code: "spoken_for", msg: `spoken_for: POASwap marks this offer spoken for${sf.reasonCode ? ` (${sf.reasonCode})` : ""}; another taker may hold the live receipt` });
     if (!payoutVerified(ask.payout)) reasons.push({ code: "payout_not_verified", msg: ask.payout?.state === "verified" && ask.payout?.routable === false ? "payout is verified but not routable" : `payout is ${ask.payout?.state ?? "not reported"}, not verified` });
     const om = offMarketCheck(askPricePer1M(ask), bestSameSideAskPx(book, pair.key, { excludeId: offerId }), { allowOffMarket });
     if (om.block) reasons.push({ code: "off_market", msg: om.reason });
@@ -356,8 +359,9 @@ export async function quoteToTake(client, offerId, { signal, allowOffMarket = fa
   }
   const ok = reasons.length === 0;
   const p = hit ? hit.pair.key.replace("|", "-") : null;
+  const spokenInfo = spokenForOf(hit?.ask ?? null);
   return {
-    ok, blocked: !ok, reasons, warnings, offer: hit ? { id: offerId, pair: p, poa: hit.ask.poa, want: hit.ask.want, amount: hit.ask.want, payTo: hit.ask.payout?.address ?? hit.ask.pay_to ?? hit.ask.to ?? null, pay_to: hit.ask.payout?.address ?? hit.ask.pay_to ?? hit.ask.to ?? null, expiresTs: hit.ask.exp ?? hit.ask.expires_ts ?? null, held: !!hit.ask.held, payoutState: hit.ask.payout?.state ?? "unknown", maker: makerAddr(hit.ask) } : null,
+    ok, blocked: !ok, reasons, warnings, spokenFor: spokenInfo.spokenFor, reasonCode: spokenInfo.reasonCode, offer: hit ? { id: offerId, pair: p, poa: hit.ask.poa, want: hit.ask.want, amount: hit.ask.want, payTo: hit.ask.payout?.address ?? hit.ask.pay_to ?? hit.ask.to ?? null, pay_to: hit.ask.payout?.address ?? hit.ask.pay_to ?? hit.ask.to ?? null, expiresTs: hit.ask.exp ?? hit.ask.expires_ts ?? null, held: !!hit.ask.held, payoutState: hit.ask.payout?.state ?? "unknown", maker: makerAddr(hit.ask) } : null,
     quote, result,
     steps: ok ? [
       { n: 1, kind: "read", step: "pre-flight", note: "preflight(client, { offerId }) right before you sign" },
@@ -437,7 +441,7 @@ export async function spendablePoa(client, address, { signal, scan } = {}) {
   return { address: addr, poa, spendable, source: source ?? null, asOf, stale, found: !!found, warning: poa == null && spendable == null ? "address response had no spendable or balance field" : null, raw: row };
 }
 
-export async function preflight(client, { offerId, pair, side = "buy", amount, signal, allowOffMarket = false, address, size, lastTakeError, nonceAccountKnown = null, taker = null, paymentRef = null, minepoa = null } = {}) {
+export async function preflight(client, { offerId, pair, side = "buy", amount, signal, allowOffMarket = false, address, size, lastTakeError, nonceAccountKnown = null, taker = null, paymentRef = null, minepoa = null, lastTakeAt = null, now = Date.now } = {}) {
   const swap = swapOf(client);
   const checks = []; const warnings = [];
   const add = (name, ok, detail) => checks.push({ name, ok: !!ok, detail });
@@ -527,7 +531,10 @@ export async function preflight(client, { offerId, pair, side = "buy", amount, s
   }
   // 0.6.7 (W12): the durable nonce slot is single-occupancy. minepoa exposes no read of the open build, so preflight uses the last take error
   // (the saved 409 durable-in-flight) when the caller passes it. It never sends a take to find out.
+  // 0.6.9 (W12): also from lastTakeAt (the taker's previous take): next_take_ready_at = last take + BUILD_TTL_S (15 min), and durable_in_flight
+  // is surfaced early as a warning and a failed durable_slot_free check before a take is tried.
   let durableBuild = null;
+  let slot = null;
   if (lastTakeError && typeof lastTakeError === "object") {
     const info = durableInfoOf(lastTakeError);
     if (info) {
@@ -535,8 +542,20 @@ export async function preflight(client, { offerId, pair, side = "buy", amount, s
       const expMs = durableBuild?.expiresAt ? Date.parse(durableBuild.expiresAt) : NaN;
       const stillOpen = !Number.isFinite(expMs) || expMs > Date.now();
       add("durable_slot_free", !stillOpen, stillOpen ? `durable_in_flight: an open durable build (${durableBuild?.buildId ?? "id not in body"}) holds the nonce slot; wait for it to free (BUILD_TTL_S 15 min from its create), do not retry in a loop` : "the saved durable build has expired");
+      if (stillOpen) { const c = checks[checks.length - 1]; c.hint = "durable_in_flight"; }
     }
   }
+  if (lastTakeAt != null || (durableBuild && !checks.some((c) => c.name === "durable_slot_free"))) {
+    slot = nextTakeReady({ lastTakeAt, durableBuild, now });
+    if (lastTakeAt != null && !checks.some((c) => c.name === "durable_slot_free")) {
+      const busy = slot.durableInFlight === true;
+      add("durable_slot_free", !busy, busy ? `durable_in_flight: this taker's previous take still holds the durable nonce slot; next take ready at ${slot.nextTakeReadyAtIso} (BUILD_TTL_S 15 min from the take), at the latest ${slot.latestReadyAtIso}` : `the durable nonce slot is free since ${slot.nextTakeReadyAtIso}`);
+      if (busy) checks[checks.length - 1].hint = "durable_in_flight";
+    }
+  } else if (durableBuild) {
+    slot = nextTakeReady({ durableBuild, now });
+  }
+  if (slot?.warning && !warnings.some((w) => w.code === "durable_in_flight")) warnings.push(slot.warning);
   // 0.6.7 (W13): Solana cost of a take = payment + network fee + nonce refresh (5,000 lamports) + nonce account rent when a new nonce account is created.
   const sn = checks.solNeeded || {};
   const lam = (v) => { const n = typeof v === "string" && v.trim() !== "" ? Number(v) : v; return typeof n === "number" && Number.isFinite(n) ? Math.round(n * 1e9) : null; };
@@ -551,9 +570,11 @@ export async function preflight(client, { offerId, pair, side = "buy", amount, s
   // 0.6.8 (b85acc2c): taker side. Refuse to broadcast when another taker's intent on this offer is already signed (receipt_ready) or broadcast.
   // Pass paymentRef (your intent's ref) or taker (your poa1) so your own intent is not counted as another taker's.
   let otherTaker = null;
+  let irShared = null;
   if (offerId) {
     const mp = minepoa || swap?.minepoa || (client && client.minepoa) || null;
     const ir = await readOfferIntents(mp, offerId, signal);
+    irShared = ir;
     const offerState = await readOfferState(mp, offerId, signal);
     otherTaker = otherTakerIntentCheck(ir.intents, { ref: paymentRef, taker, read: ir.read, warming: ir.warming, offerState });
     otherTaker.retryAfterSeconds = ir.retryAfterSeconds ?? null;
@@ -562,9 +583,23 @@ export async function preflight(client, { offerId, pair, side = "buy", amount, s
     c.hint = otherTaker.hint;
     if (otherTaker.contested) warnings.push({ code: "contested", msg: otherTaker.contestedWarning });
   }
+  // 0.6.9 (W19): a signed receipt that was never broadcast keeps the offer spoken for; expose its age.
+  let receipt = null;
+  if (offerId && irShared) {
+    receipt = receiptAge(irShared.read ? irShared.intents : [], { ref: paymentRef, taker, now, offer: offerId });
+    if (!irShared.read) receipt = { ...receipt, signed: null, signedNotBroadcast: null, receiptAgeSeconds: null, warning: null };
+    if (receipt.warning) warnings.push(receipt.warning);
+  }
+  // 0.6.9: POASwap 1.1.21 spoken_for / reason_code on the book ask (absent on older POASwap: spokenFor null). Warning only.
+  const spoken = spokenForOf(ask);
+  if (spoken.spokenFor === true) warnings.push({ code: "spoken_for", msg: `spoken_for: POASwap marks this offer spoken for${spoken.reasonCode ? ` (${spoken.reasonCode})` : ""}; another taker may hold the live receipt` });
   const failed = checks.filter((c) => !c.ok);
   const hints = [...new Set(failed.map((c) => c.hint).filter(Boolean))];
-  return { ok: failed.length === 0 && checks.length > 0, blockers: failed.map((c) => `${c.name}: ${c.detail}`), checks: [...checks], hints, fundingNeed: checks.funding ?? null, nonceRent: checks.nonceRent ?? null, solCosts, durableBuild, otherTakerIntent: otherTaker, warnings, defer };
+  return { ok: failed.length === 0 && checks.length > 0, blockers: failed.map((c) => `${c.name}: ${c.detail}`), checks: [...checks], hints, fundingNeed: checks.funding ?? null, nonceRent: checks.nonceRent ?? null, solCosts, durableBuild, otherTakerIntent: otherTaker,
+    nextTakeReadyAt: slot?.nextTakeReadyAt ?? null, nextTakeReadyAtIso: slot?.nextTakeReadyAtIso ?? null, durableSlot: slot,
+    receiptAgeSeconds: receipt?.receiptAgeSeconds ?? null, receiptAge: receipt,
+    spokenFor: spoken.spokenFor, reasonCode: spoken.reasonCode, spokenForInfo: spoken,
+    warnings, defer };
 }
 
 /** Solana fee of one advanceNonce (nonce refresh) tx, in lamports (W13). */

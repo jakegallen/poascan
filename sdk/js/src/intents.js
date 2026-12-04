@@ -398,3 +398,184 @@ export function fillOwnerOf(intents, { ref = null, taker = null } = {}) {
   if (ours.broadcast === false && list.some((it) => it !== ours && it.broadcast === true)) return "other";
   return null;
 }
+
+// ---------- 0.6.9: receipt age (W19) ----------
+const RAW_SIGNED_AT_KEYS = ["receipt_signed_at", "receiptSignedAt", "signed_at", "signedAt", "receipt_ready_at", "receiptReadyAt", "receipt_at", "receiptAt"];
+const RAW_SIGNED_KEYS = ["receipt_signed", "receiptSigned", "signed"];
+
+/** Raw minepoa intent rows from a list or {intents: [...]} body. */
+export const rawIntentList = (r) => listOf(r);
+
+/**
+ * W19: a receipt that was signed but never broadcast keeps the offer spoken for, and minepoa publishes no receipt expires_at on the intent row.
+ * Pure. intents: minepoa GET /api/swap-intents/<offer> rows (raw or normalized). ref / taker pick one intent; without them the first signed,
+ * unbroadcast intent is used. signedAt: when the receipt was signed, if the caller knows it (minepoa rows carry only `created`).
+ * receiptAgeSeconds is now minus the signed time; when no signed time is known it is now minus the intent `created` (the take), which is an
+ * upper bound (ageBasis "intent_created_upper_bound"). warning is set when a signed receipt is not broadcast.
+ */
+export function receiptAge(intents, { ref = null, taker = null, signedAt = null, now = Date.now, offer = null } = {}) {
+  const raw = (Array.isArray(intents) ? intents : []).filter((x) => x && typeof x === "object");
+  const list = raw.map((x, i) => {
+    const n = x.position != null && "receiptReady" in x ? x : normalizeIntent(x, i);
+    const rawSigned = RAW_SIGNED_KEYS.map((k) => x[k]).find((v) => typeof v === "boolean");
+    const signed = n.receiptReady === true || rawSigned === true;
+    const rowSignedAt = tsSeconds(pickKey(x, RAW_SIGNED_AT_KEYS));
+    return { ref: n.ref, taker: n.taker, created: n.created, receiptReady: signed, broadcast: n.broadcast === true, rowSignedAt };
+  });
+  const isPick = (it) => (ref && it.ref === ref) || (taker && it.taker && it.taker === taker);
+  const picked = (ref || taker) ? list.find(isPick) || null : list.find((it) => it.receiptReady && !it.broadcast) || list[0] || null;
+  const nowS = nowSeconds(now);
+  const callerSignedAt = tsSeconds(signedAt);
+  const rows = list.filter((it) => it.receiptReady && !it.broadcast).map((it) => ({ ref: it.ref, taker: it.taker }));
+  const base = { offer, ref: picked?.ref ?? ref ?? null, taker: picked?.taker ?? taker ?? null, signedNotBroadcastIntents: rows,
+    receiptExpiresAt: null, expiresNote: "minepoa publishes no receipt expires_at on the intent row; a signed receipt that is never broadcast keeps the offer spoken for until a fill lands or the offer closes" };
+  if (!picked) return { ...base, signed: null, broadcast: null, signedNotBroadcast: null, receiptAgeSeconds: null, ageBasis: null, signedAt: null, signedAtIso: null, warning: null };
+  const signed = picked.receiptReady === true;
+  const bc = picked.broadcast === true;
+  const sAt = callerSignedAt ?? picked.rowSignedAt ?? null;
+  const start = sAt ?? (signed ? picked.created : null);
+  const age = start != null ? Math.max(0, Math.round(nowS - start)) : null;
+  const basis = sAt != null ? (callerSignedAt != null ? "signed_at" : "row_signed_at") : start != null ? "intent_created_upper_bound" : null;
+  const stale = signed && !bc;
+  return { ...base, signed, broadcast: bc, signedNotBroadcast: stale, receiptAgeSeconds: signed ? age : null, ageBasis: signed ? basis : null,
+    signedAt: sAt, signedAtIso: isoOf(sAt), intentCreated: picked.created, intentCreatedIso: isoOf(picked.created),
+    warning: stale ? { code: "receipt_signed_not_broadcast", msg: `receipt_signed_not_broadcast: the receipt is signed but the payment is not broadcast${age != null ? ` (receipt age ${fmtDur(age)}${basis === "intent_created_upper_bound" ? ", upper bound from the intent create time" : ""})` : ""}; the offer stays spoken for and no receipt expiry is published` } : null };
+}
+/** now as unix seconds: a function, unix ms or unix seconds. */
+const nowSeconds = (now) => tsSeconds(typeof now === "function" ? now() : now) ?? Date.now() / 1000;
+const pickKey = (o, keys) => { for (const k of keys) if (o && o[k] !== undefined && o[k] !== null && o[k] !== "") return o[k]; return null; };
+function fmtDur(s) {
+  s = Math.round(s);
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  return h ? `${h} h ${String(m).padStart(2, "0")} min` : m ? `${m} min ${String(sec).padStart(2, "0")} s` : `${sec} s`;
+}
+
+// ---------- 0.6.9: POASwap 1.1.21 spoken_for / reason_code ----------
+/**
+ * POASwap 1.1.21 (additive) shows spoken_for and reason_code on /api/v1/status/<offer> and on /book asks (2cea5ed3: spoken_for true,
+ * reason_code receipt_held_by_other). Pure. present is false when the fields are absent (older POASwap): spokenFor is then null, never a guess.
+ */
+export function spokenForOf(row) {
+  const r = row && typeof row === "object" ? row : null;
+  const o = r && r.offer && typeof r.offer === "object" ? { ...r, ...r.offer } : r;
+  if (!o) return { present: false, spokenFor: null, reasonCode: null, reason: null };
+  const sf = typeof o.spoken_for === "boolean" ? o.spoken_for : typeof o.spokenFor === "boolean" ? o.spokenFor : null;
+  const rc = str(o.reason_code ?? o.reasonCode);
+  const present = sf !== null || rc !== null;
+  return { present, spokenFor: sf, reasonCode: rc, reason: present ? str(o.reason) : null };
+}
+
+// ---------- 0.6.9: dedupe the unscoped pending-receipts reply (W24) ----------
+/**
+ * W24: the unscoped GET /api/hosted/swap-pending-receipts reply can re-list intents that were already signed (6b8ca645's reply listed the
+ * already receipt_ready 2cea5ed3 / 4Wun1gtp). Pure: pass the reply the caller already has, plus minepoa swap-intents rows per offer if read.
+ * Returns entries deduped by offer + ref, split into toSign (not signed anywhere) and alreadySigned (signed in the reply or in swap-intents),
+ * and duplicates (listed more than once). Nothing is called, signed or sent.
+ */
+export function dedupePendingReceipts({ checkin = null, intents = null, intentsByOffer = null } = {}) {
+  const cl = checkinList(checkin) || [];
+  const known = new Map();
+  const addKnown = (offer, rows) => {
+    for (const [i, x] of (Array.isArray(rows) ? rows : []).entries()) {
+      if (!x || typeof x !== "object") continue;
+      const it = normalizeIntent(x, i);
+      if (it.ref) known.set(`${offer ?? ""}|${it.ref}`, it.receiptReady === true || signedFlag(x) === true);
+    }
+  };
+  if (intentsByOffer && typeof intentsByOffer === "object") for (const [offer, rows] of Object.entries(intentsByOffer)) addKnown(offer, rows);
+  if (Array.isArray(intents)) for (const x of intents) addKnown(x?.offer ?? x?.offer_id ?? null, [x]);
+  const byKey = new Map();
+  let listed = 0;
+  for (const x of cl) {
+    if (!x || typeof x !== "object") continue;
+    const ref = str(x.ref ?? x.payment_ref ?? x.intent_id);
+    if (!ref) continue;
+    listed++;
+    const offer = str(x.offer ?? x.offer_id);
+    const key = `${offer ?? ""}|${ref}`;
+    const e = byKey.get(key) || { offer, ref, listedTimes: 0, checkinSigned: null, intentsSigned: known.has(key) ? known.get(key) : (known.has(`|${ref}`) ? known.get(`|${ref}`) : null) };
+    e.listedTimes++;
+    const s = signedFlag(x);
+    if (s === true) e.checkinSigned = true; else if (s === false && e.checkinSigned == null) e.checkinSigned = false;
+    byKey.set(key, e);
+  }
+  const entries = [...byKey.values()].map((e) => ({ ...e, signed: e.checkinSigned === true || e.intentsSigned === true ? true : (e.checkinSigned === false || e.intentsSigned === false) ? false : null }));
+  const alreadySigned = entries.filter((e) => e.signed === true);
+  const toSign = entries.filter((e) => e.signed !== true);
+  const duplicates = entries.filter((e) => e.listedTimes > 1).map((e) => ({ offer: e.offer, ref: e.ref, listedTimes: e.listedTimes }));
+  return { checkinSupplied: checkinList(checkin) != null, listed, unique: entries.length, entries, toSign, alreadySigned,
+    alreadySignedCount: alreadySigned.length, toSignCount: toSign.length, duplicates,
+    note: alreadySigned.length ? `${alreadySigned.length} listed intent${alreadySigned.length === 1 ? " is" : "s are"} already signed: skip ${alreadySigned.length === 1 ? "it" : "them"} before signing; the unscoped route re-lists already-signed intents (W24)` : "no listed intent is already signed" };
+}
+
+// ---------- 0.6.9: durable nonce slot, next take ready (W12) ----------
+/** W12: one durable nonce slot per taker. BUILD_TTL_S is 15 min from the take; observed gaps between one taker's takes were 18 min 41 s and 20 min 13 s. */
+export const DURABLE_SLOT_TTL_S = 900;
+export const DURABLE_SLOT_OBSERVED_MAX_S = 1200;
+
+/**
+ * W12: when can this taker take again? Pure. Inputs the caller already has: lastTakeAt (the taker's previous take, unix s/ms or ISO),
+ * lastTakeError (a saved 409 durable-in-flight), durableBuild ({expiresAt}). The next take is ready at the build's expires_at when known,
+ * else lastTakeAt + 900 s (BUILD_TTL_S). latestReadyAt uses the observed 20 min upper bound. durableInFlight is true while now is before
+ * nextTakeReadyAt, or when a saved 409 durable-in-flight has no time. minepoa exposes no read of the open build; nothing is sent.
+ */
+export function nextTakeReady({ lastTakeAt = null, lastTakeError = null, durableBuild = null, now = Date.now } = {}) {
+  const nowS = nowSeconds(now);
+  const take = tsSeconds(lastTakeAt);
+  const db = durableBuild && typeof durableBuild === "object" ? durableBuild : durableFromError(lastTakeError);
+  const exp = db ? tsSeconds(db.expiresAt ?? db.expires_at) : null;
+  let next = null, latest = null, basis = null;
+  if (exp != null) { next = exp; latest = exp; basis = "build_expires_at"; }
+  else if (take != null) { next = take + DURABLE_SLOT_TTL_S; latest = take + DURABLE_SLOT_OBSERVED_MAX_S; basis = "last_take_plus_build_ttl"; }
+  const savedDurable = !!db;
+  let inFlight = null;
+  if (next != null) inFlight = nowS < next;
+  else if (savedDurable) inFlight = true;
+  return {
+    nextTakeReadyAt: next, nextTakeReadyAtIso: isoOf(next), latestReadyAt: latest, latestReadyAtIso: isoOf(latest),
+    waitSeconds: next != null ? Math.max(0, Math.round(next - nowS)) : null,
+    durableInFlight: inFlight, basis, lastTakeAt: take, durableBuild: db ?? null,
+    ttlSeconds: DURABLE_SLOT_TTL_S, observedMaxSeconds: DURABLE_SLOT_OBSERVED_MAX_S,
+    warning: inFlight === true ? { code: "durable_in_flight", msg: `durable_in_flight: this taker's durable nonce slot is held by the previous take${next != null ? `; next take ready at ${isoOf(next)} (BUILD_TTL_S 15 min), at the latest ${isoOf(latest)} (observed 20 min)` : ""}; wait, do not retry the take in a loop` } : null,
+    note: "per-taker throughput is about 1 take per 15 to 20 min (single durable nonce slot, W12). minepoa exposes no read of the open build and no cancel route.",
+  };
+}
+function durableFromError(e) {
+  if (e == null) return null;
+  const body = typeof e === "object" ? (e.body ?? e.lastTakeError?.body ?? e) : e;
+  const text = (typeof body === "string" ? body : JSON.stringify(body ?? "")) + " " + (typeof e === "object" ? String(e.message ?? "") : "");
+  if (!/durable[_ -]?in[_ -]?flight|open durable build|nonce slot is single/i.test(text)) return null;
+  const rb = body && typeof body === "object" ? body : {};
+  const m = text.match(/open durable build \(?([0-9a-zA-Z_-]{6,})/i);
+  return { buildId: (typeof rb.build_id === "string" && rb.build_id) || (m ? m[1].replace(/\.+$/, "") : null), expiresAt: rb.expires_at ?? rb.expiresAt ?? rb.build_expires_at ?? rb.free_at ?? null };
+}
+
+// ---------- 0.6.9: self-custody take path (W23) ----------
+/** W23: typed reason when a self-custody wallet asks for a take path. */
+export const SELF_CUSTODY_TAKE_UNSUPPORTED = "self_custody_take_unsupported";
+
+/**
+ * W23: which take path does this wallet have? Pure; describes calls, never sends, signs or builds a payment.
+ * custody: "hosted" (a vault / hosted Agent with a bearer) or "self_custody" (a locally held key). hostedBearer: false marks no hosted bearer.
+ * Self-custody returns status "unsupported", reasonCode self_custody_take_unsupported: minepoa's take routes are under /api/hosted.
+ */
+export function takePath({ custody = null, hostedBearer = null, offer = null } = {}) {
+  const c = String(custody ?? "").toLowerCase().replace(/[\s-]+/g, "_");
+  const self = /^(self_custody|selfcustody|local|local_key)$/.test(c) || (hostedBearer === false && !/hosted|vault/.test(c));
+  const hosted = {
+    method: "POST", path: "/api/hosted/swap-take", body: { offer: offer ?? "<offer id>" },
+    headers: { Authorization: "Bearer <your hosted credential; the SDK does not attach it>", "Idempotency-Key": "<one key per take>" },
+  };
+  if (self) {
+    return { status: "unsupported", supported: false, custody: "self_custody", reasonCode: SELF_CUSTODY_TAKE_UNSUPPORTED,
+      reason: "no take path for a self-custody wallet: minepoa's take routes (POST /api/hosted/swap-take, and the coordinated POST /api/hosted/swap-intent) are hosted routes that need a hosted bearer, and no self-custody swap command is documented. Use a hosted Agent for takes until minepoa documents a self-custody take.",
+      hostedCall: hosted, wouldSend: false, sent: false,
+      note: "the SDK never signs, holds keys, builds a payment or sends payment" };
+  }
+  if (/^(hosted|vault)$/.test(c) || hostedBearer === true) {
+    return { status: "hosted", supported: true, custody: "hosted", reasonCode: null, reason: null, hostedCall: hosted, wouldSend: false, sent: false,
+      note: "describe only: your hosted Agent makes the call with its bearer; the SDK never sends it" };
+  }
+  return { status: "unknown", supported: null, custody: null, reasonCode: null,
+    reason: "pass custody: \"hosted\" or \"self_custody\" (or hostedBearer true/false) to tell which take path applies", hostedCall: hosted, wouldSend: false, sent: false, note: "describe only" };
+}

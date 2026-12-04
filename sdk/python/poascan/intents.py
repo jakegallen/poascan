@@ -1,6 +1,7 @@
 """0.6.8: multi-intent helpers for one offer (b85acc2c: two takers registered intents on one offer).
 
 Read only. Nothing here signs, holds a key or sends payment. Stdlib only."""
+import json
 import re
 import time
 from datetime import datetime, timezone
@@ -542,3 +543,225 @@ def fill_owner_of(intents, ref=None, taker=None):
     if ours["broadcast"] is False and any(it is not ours and it["broadcast"] is True for it in lst):
         return "other"
     return None
+
+
+# ---------- 0.6.9: receipt age (W19) ----------
+_RAW_SIGNED_AT_KEYS = ("receipt_signed_at", "receiptSignedAt", "signed_at", "signedAt", "receipt_ready_at", "receiptReadyAt", "receipt_at", "receiptAt")
+
+
+def _pick_key(o, keys):
+    if not isinstance(o, dict):
+        return None
+    for k in keys:
+        v = o.get(k)
+        if v is not None and v != "":
+            return v
+    return None
+
+
+def _fmt_dur(s):
+    s = int(round(s))
+    h, m, sec = s // 3600, (s % 3600) // 60, s % 60
+    if h:
+        return f"{h} h {m:02d} min"
+    if m:
+        return f"{m} min {sec:02d} s"
+    return f"{sec} s"
+
+
+def _now_s(now):
+    """now as unix seconds: None (wall clock), a callable, unix seconds or unix ms."""
+    if now is None:
+        return time.time()
+    v = now() if callable(now) else now
+    t = ts_seconds(v)
+    return t if t is not None else time.time()
+
+
+def receipt_age(intents, ref=None, taker=None, signed_at=None, now=None, offer=None):
+    """W19: a receipt that was signed but never broadcast keeps the offer spoken for, and minepoa publishes no receipt expires_at on the
+    intent row. Pure. intents: minepoa GET /api/swap-intents/<offer> rows. ref / taker pick one intent; without them the first signed,
+    unbroadcast intent is used. signed_at: when the receipt was signed, if known (minepoa rows carry only created).
+    receipt_age_seconds is now minus the signed time; when no signed time is known it is now minus the intent created (the take), an upper
+    bound (age_basis "intent_created_upper_bound"). warning is set when a signed receipt is not broadcast. now: unix seconds."""
+    raw = [x for x in (intents or []) if isinstance(x, dict)]
+    lst = []
+    for i, x in enumerate(raw):
+        n = _normalized(x, i)
+        signed = n["receipt_ready"] is True or _signed_flag(x) is True
+        lst.append({"ref": n["ref"], "taker": n["taker"], "created": n["created"], "receipt_ready": signed, "broadcast": n["broadcast"] is True,
+                    "row_signed_at": ts_seconds(_pick_key(x, _RAW_SIGNED_AT_KEYS))})
+    if ref or taker:
+        picked = next((it for it in lst if (ref and it["ref"] == ref) or (taker and it["taker"] and it["taker"] == taker)), None)
+    else:
+        picked = next((it for it in lst if it["receipt_ready"] and not it["broadcast"]), lst[0] if lst else None)
+    now_s = _now_s(now)
+    caller = ts_seconds(signed_at)
+    rows = [{"ref": it["ref"], "taker": it["taker"]} for it in lst if it["receipt_ready"] and not it["broadcast"]]
+    base = {"offer": offer, "ref": (picked or {}).get("ref") or ref, "taker": (picked or {}).get("taker") or taker, "signed_not_broadcast_intents": rows,
+            "receipt_expires_at": None,
+            "expires_note": "minepoa publishes no receipt expires_at on the intent row; a signed receipt that is never broadcast keeps the offer spoken for until a fill lands or the offer closes"}
+    if not picked:
+        return dict(base, signed=None, broadcast=None, signed_not_broadcast=None, receipt_age_seconds=None, age_basis=None, signed_at=None, signed_at_iso=None, warning=None)
+    signed, bc = picked["receipt_ready"] is True, picked["broadcast"] is True
+    s_at = caller if caller is not None else picked["row_signed_at"]
+    start = s_at if s_at is not None else (picked["created"] if signed else None)
+    age = max(0, int(round(now_s - start))) if start is not None else None
+    basis = ("signed_at" if caller is not None else "row_signed_at") if s_at is not None else ("intent_created_upper_bound" if start is not None else None)
+    stale = signed and not bc
+    warn = None
+    if stale:
+        age_txt = ""
+        if age is not None:
+            age_txt = f" (receipt age {_fmt_dur(age)}{', upper bound from the intent create time' if basis == 'intent_created_upper_bound' else ''})"
+        warn = {"code": "receipt_signed_not_broadcast",
+                "msg": f"receipt_signed_not_broadcast: the receipt is signed but the payment is not broadcast{age_txt}; the offer stays spoken for and no receipt expiry is published"}
+    return dict(base, signed=signed, broadcast=bc, signed_not_broadcast=stale, receipt_age_seconds=age if signed else None, age_basis=basis if signed else None,
+                signed_at=s_at, signed_at_iso=_iso(s_at), intent_created=picked["created"], intent_created_iso=_iso(picked["created"]), warning=warn)
+
+
+# ---------- 0.6.9: POASwap 1.1.21 spoken_for / reason_code ----------
+def spoken_for_of(row):
+    """POASwap 1.1.21 (additive) shows spoken_for and reason_code on /api/v1/status/<offer> and on /book asks (2cea5ed3: spoken_for True,
+    reason_code receipt_held_by_other). Pure. present is False when the fields are absent (older POASwap): spoken_for is then None."""
+    o = row if isinstance(row, dict) else None
+    if o is not None and isinstance(o.get("offer"), dict):
+        o = {**o, **o["offer"]}
+    if o is None:
+        return {"present": False, "spoken_for": None, "reason_code": None, "reason": None}
+    sf = o.get("spoken_for") if isinstance(o.get("spoken_for"), bool) else o.get("spokenFor") if isinstance(o.get("spokenFor"), bool) else None
+    rc = _s(o.get("reason_code") or o.get("reasonCode"))
+    present = sf is not None or rc is not None
+    return {"present": present, "spoken_for": sf, "reason_code": rc, "reason": _s(o.get("reason")) if present else None}
+
+
+# ---------- 0.6.9: dedupe the unscoped pending-receipts reply (W24) ----------
+def dedupe_pending_receipts(checkin=None, intents=None, intents_by_offer=None):
+    """W24: the unscoped GET /api/hosted/swap-pending-receipts reply can re-list intents that were already signed (6b8ca645's reply listed the
+    already receipt_ready 2cea5ed3 / 4Wun1gtp). Pure: pass the reply the caller already has, plus minepoa swap-intents rows per offer if read.
+    Returns entries deduped by offer + ref, split into to_sign (not signed anywhere) and already_signed (signed in the reply or in
+    swap-intents), and duplicates (listed more than once). Nothing is called, signed or sent."""
+    cl = _checkin_list(checkin) or []
+    known = {}
+
+    def add_known(offer, rows):
+        for i, x in enumerate(rows if isinstance(rows, list) else []):
+            if not isinstance(x, dict):
+                continue
+            it = normalize_intent(x, i)
+            if it["ref"]:
+                known[f"{offer or ''}|{it['ref']}"] = it["receipt_ready"] is True or _signed_flag(x) is True
+    if isinstance(intents_by_offer, dict):
+        for offer, rows in intents_by_offer.items():
+            add_known(offer, rows)
+    if isinstance(intents, list):
+        for x in intents:
+            add_known((x.get("offer") or x.get("offer_id")) if isinstance(x, dict) else None, [x])
+    by_key, listed = {}, 0
+    for x in cl:
+        if not isinstance(x, dict):
+            continue
+        ref = _s(x.get("ref") or x.get("payment_ref") or x.get("intent_id"))
+        if not ref:
+            continue
+        listed += 1
+        offer = _s(x.get("offer") or x.get("offer_id"))
+        key = f"{offer or ''}|{ref}"
+        if key not in by_key:
+            ks = known.get(key) if key in known else known.get(f"|{ref}")
+            by_key[key] = {"offer": offer, "ref": ref, "listed_times": 0, "checkin_signed": None, "intents_signed": ks}
+        e = by_key[key]
+        e["listed_times"] += 1
+        s = _signed_flag(x)
+        if s is True:
+            e["checkin_signed"] = True
+        elif s is False and e["checkin_signed"] is None:
+            e["checkin_signed"] = False
+    entries = []
+    for e in by_key.values():
+        c_s, i_s = e["checkin_signed"], e["intents_signed"]
+        signed = True if (c_s is True or i_s is True) else False if (c_s is False or i_s is False) else None
+        entries.append(dict(e, signed=signed))
+    already = [e for e in entries if e["signed"] is True]
+    to_sign = [e for e in entries if e["signed"] is not True]
+    dups = [{"offer": e["offer"], "ref": e["ref"], "listed_times": e["listed_times"]} for e in entries if e["listed_times"] > 1]
+    n = len(already)
+    note = (f"{n} listed intent{' is' if n == 1 else 's are'} already signed: skip {'it' if n == 1 else 'them'} before signing; the unscoped route re-lists already-signed intents (W24)"
+            if n else "no listed intent is already signed")
+    return {"checkin_supplied": _checkin_list(checkin) is not None, "listed": listed, "unique": len(entries), "entries": entries, "to_sign": to_sign,
+            "already_signed": already, "already_signed_count": n, "to_sign_count": len(to_sign), "duplicates": dups, "note": note}
+
+
+# ---------- 0.6.9: durable nonce slot, next take ready (W12) ----------
+#: W12: one durable nonce slot per taker. BUILD_TTL_S is 15 min from the take; observed gaps between one taker's takes were 18 min 41 s and 20 min 13 s.
+DURABLE_SLOT_TTL_S = 900
+DURABLE_SLOT_OBSERVED_MAX_S = 1200
+_DURABLE_RE = re.compile(r"durable[_ -]?in[_ -]?flight|open durable build|nonce slot is single", re.I)
+
+
+def _durable_from_error(e):
+    if e is None:
+        return None
+    body = e
+    if isinstance(e, dict):
+        body = e.get("body") or ((e.get("lastTakeError") or {}).get("body") if isinstance(e.get("lastTakeError"), dict) else None) or e
+    text = (body if isinstance(body, str) else json.dumps(body, default=str)) + " " + (str(e.get("message") or "") if isinstance(e, dict) else "")
+    if not _DURABLE_RE.search(text):
+        return None
+    rb = body if isinstance(body, dict) else {}
+    m = re.search(r"open durable build \(?([0-9a-zA-Z_-]{6,})", text, re.I)
+    bid = rb.get("build_id") if isinstance(rb.get("build_id"), str) and rb.get("build_id") else (m.group(1).rstrip(".") if m else None)
+    exp = _first(rb.get("expires_at"), rb.get("expiresAt"), rb.get("build_expires_at"), rb.get("free_at"))
+    return {"build_id": bid, "expires_at": exp}
+
+
+def next_take_ready(last_take_at=None, last_take_error=None, durable_build=None, now=None):
+    """W12: when can this taker take again? Pure. Inputs the caller already has: last_take_at (the taker's previous take), last_take_error
+    (a saved 409 durable-in-flight), durable_build ({expires_at}). next_take_ready_at is the build's expires_at when known, else
+    last_take_at + 900 s (BUILD_TTL_S). latest_ready_at uses the observed 20 min upper bound. durable_in_flight is True while now is before
+    next_take_ready_at, or when a saved 409 durable-in-flight has no time. minepoa exposes no read of the open build; nothing is sent."""
+    now_s = _now_s(now)
+    take = ts_seconds(last_take_at)
+    db = durable_build if isinstance(durable_build, dict) else _durable_from_error(last_take_error)
+    exp = ts_seconds(_first(db.get("expires_at"), db.get("expiresAt"))) if db else None
+    nxt = latest = basis = None
+    if exp is not None:
+        nxt = latest = exp
+        basis = "build_expires_at"
+    elif take is not None:
+        nxt, latest, basis = take + DURABLE_SLOT_TTL_S, take + DURABLE_SLOT_OBSERVED_MAX_S, "last_take_plus_build_ttl"
+    in_flight = (now_s < nxt) if nxt is not None else (True if db else None)
+    warn = None
+    if in_flight is True:
+        when = f"; next take ready at {_iso(nxt)} (BUILD_TTL_S 15 min), at the latest {_iso(latest)} (observed 20 min)" if nxt is not None else ""
+        warn = {"code": "durable_in_flight", "msg": f"durable_in_flight: this taker's durable nonce slot is held by the previous take{when}; wait, do not retry the take in a loop"}
+    return {"next_take_ready_at": nxt, "next_take_ready_at_iso": _iso(nxt), "latest_ready_at": latest, "latest_ready_at_iso": _iso(latest),
+            "wait_seconds": max(0, int(round(nxt - now_s))) if nxt is not None else None, "durable_in_flight": in_flight, "basis": basis,
+            "last_take_at": take, "durable_build": db, "ttl_seconds": DURABLE_SLOT_TTL_S, "observed_max_seconds": DURABLE_SLOT_OBSERVED_MAX_S,
+            "warning": warn,
+            "note": "per-taker throughput is about 1 take per 15 to 20 min (single durable nonce slot, W12). minepoa exposes no read of the open build and no cancel route."}
+
+
+# ---------- 0.6.9: self-custody take path (W23) ----------
+SELF_CUSTODY_TAKE_UNSUPPORTED = "self_custody_take_unsupported"
+
+
+def take_path(custody=None, hosted_bearer=None, offer=None):
+    """W23: which take path does this wallet have? Pure; describes calls, never sends, signs or builds a payment.
+    custody: "hosted" (a vault / hosted Agent with a bearer) or "self_custody" (a locally held key). hosted_bearer=False marks no hosted bearer.
+    Self-custody returns status "unsupported", reason_code self_custody_take_unsupported: minepoa's take routes are under /api/hosted."""
+    c = re.sub(r"[\s-]+", "_", str(custody or "").lower())
+    self_ = bool(re.match(r"^(self_custody|selfcustody|local|local_key)$", c)) or (hosted_bearer is False and not re.search(r"hosted|vault", c))
+    hosted = {"method": "POST", "path": "/api/hosted/swap-take", "body": {"offer": offer or "<offer id>"},
+              "headers": {"Authorization": "Bearer <your hosted credential; the SDK does not attach it>", "Idempotency-Key": "<one key per take>"}}
+    if self_:
+        return {"status": "unsupported", "supported": False, "custody": "self_custody", "reason_code": SELF_CUSTODY_TAKE_UNSUPPORTED,
+                "reason": "no take path for a self-custody wallet: minepoa's take routes (POST /api/hosted/swap-take, and the coordinated POST /api/hosted/swap-intent) are hosted routes that need a hosted bearer, and no self-custody swap command is documented. Use a hosted Agent for takes until minepoa documents a self-custody take.",
+                "hosted_call": hosted, "would_send": False, "sent": False,
+                "note": "the SDK never signs, holds keys, builds a payment or sends payment"}
+    if re.match(r"^(hosted|vault)$", c) or hosted_bearer is True:
+        return {"status": "hosted", "supported": True, "custody": "hosted", "reason_code": None, "reason": None, "hosted_call": hosted, "would_send": False, "sent": False,
+                "note": "describe only: your hosted Agent makes the call with its bearer; the SDK never sends it"}
+    return {"status": "unknown", "supported": None, "custody": None, "reason_code": None,
+            "reason": 'pass custody="hosted" or custody="self_custody" (or hosted_bearer True/False) to tell which take path applies',
+            "hosted_call": hosted, "would_send": False, "sent": False, "note": "describe only"}

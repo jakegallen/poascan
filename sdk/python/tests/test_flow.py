@@ -694,7 +694,7 @@ class Siblings(unittest.TestCase):
         c = poascan.Client()
         self.assertIsInstance(c.minepoa, MinepoaClient)
         self.assertEqual(c.minepoa.base_url, "https://minepoa.com")
-        self.assertEqual(poascan.__version__, "0.6.8")
+        self.assertEqual(poascan.__version__, "0.6.9")
 
     def test_maker_plan_alerts(self):
         p = poascan.maker_offer_plan("SOL-solana", 5, want_amount=0.1, ttl_seconds=3600, verified_address="So" + "1" * 40)
@@ -1719,3 +1719,209 @@ class Sdk068Plus1Finding(unittest.TestCase):
         self.assertEqual(later["first_source"], "settlement"); self.assertEqual(later["first_source_basis"], "seen_at")
         s = F.settlement(Env(b85_route(b85_late(), {f"/api/swaps/{B85}": js({"offer_id": B85, "state": "held", "fill_txids": None, "fills": [FILL5C]})})).swap, B85)
         self.assertTrue(s["fill_evidence"]["filled"]); self.assertEqual(s["fill_evidence_first_source"], "minepoa_swaps")
+
+
+# ---------- 0.6.9: POASwap Dec 4 findings (timing, W12, W19, W21, W23, W24, W14, spoken_for) ----------
+from poascan import trade_timing, TRADE_STEP_MEDIANS_S, receipt_age, spoken_for_of, dedupe_pending_receipts, next_take_ready, take_path, preflight as preflight_069
+
+CEA = "2cea5ed3365708b506ed9d3798b0413f49f7c8006a4207991b6514c463722d84"
+REF_CEA = "4Wun1gtp1q1xniUxB6AqirRT1ghpfVJhmFhWgLr5AxDMRvWKCnyLR3ZbicbWGVb6TuJKX2hazq1ZTiSLmYRdKnJB"
+SIX = "6b8ca64532a07a7c4c283a40a489fbc502386b8aa1ecd73f48d9be98778ac6e5"
+
+
+def cea_intents():
+    return [{"ref": REF_CEA, "taker": "poa169z9r55C33n8bhwUXJwTnMutdATCV8sVR7Lm2SMXXZBC", "receipt_ready": True, "broadcast": False, "created": 1796355584}]
+
+
+def cea_route(extra=None):
+    extra = extra or {}
+
+    def route(env, m, h, p, q, hd, b):
+        if p == f"/api/swap-intents/{CEA}":
+            return js(cea_intents())
+        if p in extra:
+            return extra[p]
+        return take_route({})(env, m, h, p, q, hd, b)
+    return route
+
+
+def _no_dashes(tc, v):
+    tc.assertFalse(any(ch in json.dumps(v, default=str) for ch in ("\u2013", "\u2014")), "no em or en dashes")
+
+
+class Sdk069(unittest.TestCase):
+    def test_1_trade_timing(self):
+        self.assertEqual(TRADE_STEP_MEDIANS_S, {"take_to_receipt": 117, "receipt_to_landed": 50, "landed_to_fill": 35, "fill_to_att1": 1290,
+                                                "fill_to_released": 2533, "take_to_both_paid": 4725})
+        r = trade_timing({"take": "2026-12-04T15:01:27Z", "receipt": "2026-12-04T15:02:26Z", "landed": "2026-12-04T15:03:16Z", "fill": "2026-12-04T15:03:43Z"}, now=1796397000)
+        self.assertEqual(r["durations"]["take_to_receipt"], 59)
+        self.assertEqual(r["durations"]["receipt_to_landed"], 50)
+        self.assertEqual(r["durations"]["landed_to_fill"], 27)
+        self.assertEqual(r["steps"]["fill"]["at_iso"], "2026-12-04T15:03:43Z")
+        self.assertFalse(r["steps"]["att1"]["recorded"])
+        self.assertEqual(r["latest_step"], "fill")
+        self.assertEqual(r["eta"]["median_remaining_seconds"], 2533)
+        self.assertEqual(r["eta"]["eta_at_iso"], "2026-12-04T15:45:56Z")
+        self.assertEqual(r["eta"]["remaining_seconds"], 2156)
+        self.assertFalse(r["eta"]["overdue"])
+        t = trade_timing({"take_accepted": 1796396487}, now=1796396487 + 6000)
+        self.assertEqual(t["eta"]["median_remaining_seconds"], 4725)
+        self.assertTrue(t["eta"]["overdue"])
+        d = trade_timing({"take": 100, "released": 4000}, now=5000)
+        self.assertTrue(d["eta"]["done"])
+        self.assertEqual(d["durations"]["take_to_both_paid"], 3900)
+        self.assertEqual(trade_timing({})["eta"]["basis"], "no step recorded")
+        self.assertEqual(trade_timing({"take": 200, "receipt": 100})["out_of_order"], ["receipt is before take"])
+        _no_dashes(self, r)
+
+    def test_2_next_take_ready_and_preflight(self):
+        now = 1796397000
+        a = next_take_ready(last_take_at="2026-12-04T15:01:27Z", now=now)
+        self.assertEqual(a["next_take_ready_at_iso"], "2026-12-04T15:16:27Z")
+        self.assertEqual(a["latest_ready_at_iso"], "2026-12-04T15:21:27Z")
+        self.assertTrue(a["durable_in_flight"])
+        self.assertEqual(a["wait_seconds"], 387)
+        self.assertEqual(a["warning"]["code"], "durable_in_flight")
+        self.assertFalse(next_take_ready(last_take_at="2026-12-04T15:01:27Z", now=1796397600)["durable_in_flight"])
+        c = next_take_ready(last_take_error={"body": "409-durable-in-flight: you already have an open durable build (54f6d7cea9b9)"}, now=now)
+        self.assertTrue(c["durable_in_flight"])
+        self.assertEqual(c["durable_build"]["build_id"], "54f6d7cea9b9")
+        self.assertIsNone(next_take_ready(now=now)["durable_in_flight"])
+        e = Env(take_route({}))
+        pf = preflight_069(e.swap, offer_id=ID, last_take_at=time.time() - 300)
+        chk = next(x for x in pf["checks"] if x["name"] == "durable_slot_free")
+        self.assertFalse(chk["ok"])
+        self.assertEqual(chk["hint"], "durable_in_flight")
+        self.assertIn("durable_in_flight", pf["hints"])
+        self.assertTrue(any(w["code"] == "durable_in_flight" for w in pf["warnings"]))
+        self.assertGreater(pf["next_take_ready_at"], time.time())
+        self.assertFalse(pf["ok"])
+        pf2 = preflight_069(e.swap, offer_id=ID, last_take_at=time.time() - 1800)
+        self.assertTrue(next(x for x in pf2["checks"] if x["name"] == "durable_slot_free")["ok"])
+        self.assertFalse(any(w["code"] == "durable_in_flight" for w in pf2["warnings"]))
+        _no_dashes(self, pf)
+
+    def test_3_receipt_age(self):
+        now = 1796394720  # 6:32 AM PT Dec 4
+        a = receipt_age(cea_intents(), now=now)
+        self.assertTrue(a["signed_not_broadcast"])
+        self.assertEqual(a["receipt_age_seconds"], 39136)
+        self.assertEqual(a["age_basis"], "intent_created_upper_bound")
+        self.assertEqual(a["warning"]["code"], "receipt_signed_not_broadcast")
+        self.assertIn("10 h 52 min", a["warning"]["msg"])
+        self.assertIsNone(a["receipt_expires_at"])
+        b = receipt_age(cea_intents(), now=now, signed_at=1796355645)
+        self.assertEqual(b["age_basis"], "signed_at")
+        self.assertEqual(b["receipt_age_seconds"], 39075)
+        self.assertIsNone(receipt_age([{"ref": "x", "receipt_ready": True, "broadcast": True, "created": 1}], now=now)["warning"])
+        e = Env(cea_route())
+        g = F.receipt_guard(e.swap, offer=CEA, intent=REF_CEA, offers=[CEA], now=now)
+        self.assertTrue(g["signed_not_broadcast"])
+        self.assertEqual(g["receipt_age_seconds"], 39136)
+        self.assertTrue(any(w["code"] == "receipt_signed_not_broadcast" for w in g["warnings"]))
+        pf = preflight_069(e.swap, offer_id=CEA, minepoa=e.mp, now=now)
+        self.assertEqual(pf["receipt_age_seconds"], 39136)
+        self.assertTrue(any(w["code"] == "receipt_signed_not_broadcast" for w in pf["warnings"]))
+        _no_dashes(self, g)
+
+    def test_4_maker_receipt_read_uses_swap_intents(self):
+        seen = []
+
+        def route(env, m, h, p, q, hd, b):
+            seen.append(p)
+            if p == "/api/hosted/swap-receipt":
+                return js({"error": "not your intent"}, 403)
+            if p == f"/api/swap-intents/{CEA}":
+                return js(cea_intents())
+            return js({}, 404)
+        e = Env(route)
+        maker = F.read_receipt_state(e.mp, CEA, REF_CEA, role="maker")
+        self.assertEqual(maker["source"], "swap_intents")
+        self.assertTrue(maker["receipt_ready"])
+        self.assertFalse(maker["broadcast"])
+        self.assertNotIn("/api/hosted/swap-receipt", seen)
+        seen.clear()
+        fb = F.read_receipt_state(e.mp, CEA, REF_CEA)
+        self.assertEqual(fb["source"], "swap_intents")
+        self.assertEqual(fb["swap_receipt_status"], 403)
+        self.assertTrue(fb["receipt_ready"])
+        self.assertEqual(fb["maker_read"]["path"], f"/api/swap-intents/{CEA}")
+        _no_dashes(self, fb)
+
+    def test_5_self_custody_take_unsupported(self):
+        t = take_path(custody="self-custody")
+        self.assertEqual(t["status"], "unsupported")
+        self.assertEqual(t["reason_code"], "self_custody_take_unsupported")
+        self.assertFalse(t["sent"])
+        self.assertEqual(take_path(hosted_bearer=False)["status"], "unsupported")
+        self.assertTrue(take_path(custody="hosted")["supported"])
+        self.assertEqual(take_path()["status"], "unknown")
+        e = Env(take_route({}))
+        r = F.take_flow(e.swap, ID, None, None, custody="self_custody")
+        self.assertEqual(r["status"], "unsupported")
+        self.assertEqual(r["reason_code"], "self_custody_take_unsupported")
+        self.assertEqual(e.log, [])
+        _no_dashes(self, r)
+
+    def test_6_dedupe_pending_receipts(self):
+        checkin = {"receipts_signed": [{"offer": CEA, "ref": REF_CEA, "signed": True}, {"offer": SIX, "ref": "3j5XBNsbhtUz", "signed": True}]}
+        d = dedupe_pending_receipts(checkin=checkin, intents_by_offer={CEA: cea_intents()})
+        self.assertEqual(d["listed"], 2)
+        self.assertEqual(d["unique"], 2)
+        self.assertEqual(sorted(x["ref"][:8] for x in d["already_signed"]), ["3j5XBNsb", "4Wun1gtp"])
+        self.assertEqual(d["to_sign_count"], 0)
+        dup = dedupe_pending_receipts(checkin={"receipts_signed": [{"offer": SIX, "ref": "new1", "signed": False}, {"offer": SIX, "ref": "new1", "signed": False}]})
+        self.assertEqual(dup["unique"], 1)
+        self.assertEqual(dup["duplicates"][0]["listed_times"], 2)
+        self.assertEqual(dup["to_sign_count"], 1)
+        lag = dedupe_pending_receipts(checkin={"receipts_signed": [{"offer": CEA, "ref": REF_CEA, "signed": False}]}, intents_by_offer={CEA: cea_intents()})
+        self.assertEqual(lag["already_signed_count"], 1)
+        e = Env(cea_route())
+        g = F.receipt_guard(e.swap, offer=CEA, intent=REF_CEA, offers=[CEA], checkin=checkin)
+        self.assertEqual(g["pending_receipts"]["already_signed_count"], 2)
+        self.assertEqual(g["sign_timeout_s"], 120.0)
+        _no_dashes(self, d)
+
+    def test_7_timeout_idempotent_reread(self):
+        self.assertEqual(F.RECEIPT_READ_TIMEOUT, 120.0)
+        self.assertEqual(F.TAKE_TIMEOUT, 120.0)
+        self.assertGreaterEqual(F.SIGN_CALL_TIMEOUT, 90.0)
+        seen = []
+
+        class MP:
+            def read(self, path, **kw):
+                seen.append(path)
+                if path.startswith("/api/hosted/swap-receipt"):
+                    self.timeout = kw.get("timeout")
+                    raise TimeoutError("The read operation timed out")
+                if path == f"/api/swap-intents/{CEA}":
+                    return cea_intents()
+                return []
+        mp = MP()
+        r = F.read_receipt_state(mp, CEA, REF_CEA)
+        self.assertEqual(mp.timeout, 120.0)
+        self.assertTrue(r["timed_out"])
+        self.assertEqual(r["source"], "swap_intents")
+        self.assertTrue(r["receipt_ready"])
+        self.assertFalse(r["resend"])
+        self.assertIn("idempotent", r["reread"])
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(seen[1].startswith("/api/swap-intents/"))
+
+    def test_8_spoken_for(self):
+        self.assertEqual(spoken_for_of({"spoken_for": True, "reason_code": "receipt_held_by_other", "reason": "Another agent holds this offer."}),
+                         {"present": True, "spoken_for": True, "reason_code": "receipt_held_by_other", "reason": "Another agent holds this offer."})
+        self.assertEqual(spoken_for_of({"id": "x"}), {"present": False, "spoken_for": None, "reason_code": None, "reason": None})
+        book_sf = {"pairs": [{"key": "SOL|solana", "asks": [dict(ASK, id=CEA, offer_id=CEA, spoken_for=True, reason_code="receipt_held_by_other")]}]}
+
+        def route(env, m, h, p, q, hd, b):
+            if p == "/book":
+                return js(book_sf)
+            return cea_route()(env, m, h, p, q, hd, b)
+        pf = preflight_069(Env(route).swap, offer_id=CEA)
+        self.assertTrue(pf["spoken_for"])
+        self.assertEqual(pf["reason_code"], "receipt_held_by_other")
+        self.assertTrue(any(w["code"] == "spoken_for" for w in pf["warnings"]))
+        pf0 = preflight_069(Env(take_route({})).swap, offer_id=ID)
+        self.assertIsNone(pf0["spoken_for"])
+        self.assertFalse(any(w["code"] == "spoken_for" for w in pf0["warnings"]))
