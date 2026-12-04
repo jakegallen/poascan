@@ -406,3 +406,40 @@ export declare const SELF_CUSTODY_TAKE_UNSUPPORTED: "self_custody_take_unsupport
 export declare const RECEIPT_READ_TIMEOUT_MS: number;
 export declare const SIGN_CALL_TIMEOUT_MS: number;
 export declare const SIGN_CALL_MIN_TIMEOUT_MS: number;
+
+// 0.7.0: additive self-custody option (selfcustody.js). The signer hook is supplied by the caller; the SDK never holds keys.
+export interface SelfCustodySignerHook {
+  /** The signer's PUBLIC poa1 address (PoA txs). Optional for a receipt signer (the key behind offer.want.to). */
+  address?: string;
+  algorithm?: "ed25519" | "eip191";
+  sign(payload: SelfCustodySignPayload): string | Uint8Array | { signature: string } | null | Promise<string | Uint8Array | { signature: string } | null>;
+}
+export interface SelfCustodySignPayload { kind: "poa-tx" | "swap-receipt"; algorithm: string; scheme: "poa-canonical-json" | "poa-swapfill-v1"; encoding: "utf8"; message: string; bytes: Uint8Array; body?: Record<string, unknown>; offer?: string; ref?: string; taker?: string | null }
+export declare const POA_CHAIN_ID: "poa-mainnet-1";
+export declare const SELF_CUSTODY_RECEIPT_ROUTE: { method: "POST"; path: "/api/swap-receipt"; documented: true; inOpenapi: false; bodyConfirmed: false; signedBy: string; message: string };
+export declare function poaCanonical(value: unknown): string;
+export declare function base58Encode(bytes: Uint8Array): string;
+export declare function base58Decode(s: string): Uint8Array;
+export declare function poaTxid(body: Record<string, unknown>): string;
+export declare function poaToMicros(amount: string | number): string;
+export declare function microsToPoa(micros: string | number | bigint): string;
+export declare function checkSignerHook(signer: SelfCustodySignerHook, options?: { needAddress?: boolean }): SelfCustodySignerHook;
+export declare function readNextNonce(minepoa: unknown, address: string): Promise<{ read: boolean; nextNonce: number | null; nonce: unknown; reason: string | null }>;
+export declare function readChainId(minepoa: unknown): Promise<{ read: boolean; chainId: string | null; reason: string | null }>;
+export declare function buildUnsignedTx(minepoa: unknown, options: { type: "transfer" | "swap-offer" | "swap-fill" | "swap-cancel"; from?: string; signer?: SelfCustodySignerHook; nonce?: number; cid?: string; ts?: number; now?: () => number; chainsCheck?: boolean; [field: string]: unknown }): Promise<Record<string, any>>;
+export declare function signTx(built: Record<string, any>, signer: SelfCustodySignerHook): Promise<{ status: "signed" | "declined" | "bad_signature"; signed: Record<string, unknown> | null; txid: string | null; verified?: boolean | null; reason?: string }>;
+export declare function verifyPoaSignature(body: Record<string, unknown>, address: string): Promise<boolean | null>;
+export declare function submitSignedTx(minepoa: unknown, signed: Record<string, unknown>, options?: { approve?: (p: unknown) => unknown; dryRun?: boolean; send?: (req: unknown) => unknown; signal?: AbortSignal }): Promise<Record<string, any>>;
+export declare function receiptMessage(options: { offer: Record<string, unknown>; offerId?: string; taker: string; ref: string; chainId?: string; amountMicros?: string | number }): string;
+export declare function signOfferReceipt(minepoa: unknown, options: { offer: string | Record<string, unknown>; offerId?: string; ref: string; taker?: string; receiptSigner: SelfCustodySignerHook; chainId?: string; allowLater?: boolean; intentsRead?: unknown; signal?: AbortSignal }): Promise<Record<string, any>>;
+export declare function postSignedReceipt(minepoa: unknown, receipt: { offer: string; ref: string; recv_sig: string }, options?: { approve?: (p: unknown) => unknown; dryRun?: boolean; send?: (req: unknown) => unknown; signal?: AbortSignal }): Promise<Record<string, any>>;
+export declare function intentRequest(options: { offer: string; signedTx: string }): { method: "POST"; path: "/api/hosted/swap-intent"; body: { offer: string; signed_tx: string } };
+export declare function selfCustodyBroadcastGate(minepoa: unknown, options: { offer: string; ref: string; taker?: string; receipt?: string | { recv_sig?: string; recvSig?: string }; recvSig?: string; offerRow?: Record<string, unknown>; chainId?: string; signal?: AbortSignal }): Promise<Record<string, any>>;
+export declare const RECEIPT_NOT_VERIFIED: "receipt_not_verified";
+export declare const RECV_SIG_REQUIRED: "recv_sig_required";
+export declare function verifyOfferReceipt(options: { offer?: string | Record<string, unknown>; offerId?: string; ref: string; taker: string; receipt?: string | { recv_sig?: string; recvSig?: string }; recvSig?: string; chainId?: string }): { verified: boolean | null; reason: string | null; signer: string | null; message: string | null; offer: string | null; ref: string | null; taker: string | null; chain?: string };
+export declare function buildSelfCustodyFill(minepoa: unknown, options: { signer?: SelfCustodySignerHook; from?: string; offer: string; chain: string; ref: string; recvSig?: string; receipt?: string | { recv_sig?: string; recvSig?: string }; taker?: string; offerRow?: Record<string, unknown>; nonce?: number; cid?: string; ts?: number; now?: () => number; chainId?: string }): Promise<Record<string, any>>;
+export declare const SELF_CUSTODY_READ_TIMEOUT_MS: 60000;
+export declare const CHAINS_MAP_UNVERIFIED: "chains_map_unverified";
+export declare const CHAINS_UPDATE_NEXT_STEP: string;
+export declare function selfCustodyMakerPreflight(minepoa: unknown, options: { maker?: string; from?: string; want?: { chain?: string; to?: string; [k: string]: unknown }; chain?: string; wantTo?: string }): Promise<{ ok: boolean; reason: "chains_map_unverified" | null; detail: string | null; maker: string; chain: string; wantTo: string; mapped: string | null; verified: boolean; registryRead: boolean; nextStep: string | null }>;

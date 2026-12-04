@@ -11,6 +11,32 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.7.0 (`@poascan/sdk` and `poascan`)
+Additive, in both packages. Self-custody option for the coordinated swap flow, next to the hosted bearer path, which is unchanged and stays the default. The SDK still never signs, holds keys or sends payment: it builds canonical unsigned payloads and hands the exact bytes to a signer hook the caller supplies.
+
+#### Added
+- New module `selfcustody` (JS `sdk/js/src/selfcustody.js`, Python `poascan.selfcustody`). Signer hook: `{ address, sign(payload) }`. `sign` receives `{ kind, algorithm, scheme, encoding, message, bytes, body }` and returns a base58 signature. A signer object that carries key material (`privkey`, `privateKey`, `seed`, `mnemonic`, ...) is refused.
+- `poaCanonical` / `poa_canonical`, `poaTxid` / `poa_txid`, `base58Encode` / `base58_encode`: the same canonical JSON, txid and base58 as the minepoa self-custody CLI. Test fixtures are generated with that CLI.
+- `buildUnsignedTx` / `build_unsigned_tx`: unsigned `transfer`, `swap-offer`, `swap-fill` (with optional `proof.recv_sig`) and `swap-cancel` bodies `{ ...fields, from, nonce: next_nonce, parents: [], ts, cid }`. Reads `GET /api/nonce/<addr>` and `GET /api/params` unless nonce and cid are passed.
+- `signTx` / `sign_tx`: calls the hook once and attaches `sig`. JS also checks the signature against `signer.address` (WebCrypto Ed25519) and returns `bad_signature` when it does not verify.
+- `submitSignedTx` / `submit_signed_tx`: `POST /api/submit { kind: "tx", body }`, sent once, never retried, only with `dryRun: false` and `approve()`. A timeout is `unknown, poll` with `resend: false` and the receipt poll path.
+- `receiptMessage` / `receipt_message`: the maker release receipt message `poa-swapfill-v1:` + canonical `{ chain_id, offer, maker, taker, poa_amount, want_chain, want_asset, want_amount, want_to, expires_ts, ref }`, the message the engine verifies in `proof.recv_sig`. Signed by the key behind `offer.want.to`.
+- `signOfferReceipt` / `sign_offer_receipt`: single-offer receipt path for self-custody makers. Signs the receipt for exactly one named `(offer, ref)` through the receipt signer hook. 0.6.8 guards: reads `/api/swap-intents/<offer>` once, orders candidates by first taker, and is `blocked` before the hook is called when the ref is not on the offer, is not the first taker's (unless `allowLater`), or the intents read failed or was warming. Never calls the unscoped `GET /api/hosted/swap-pending-receipts`.
+- `postSignedReceipt` / `post_signed_receipt`: `POST /api/swap-receipt` for one signed receipt, once, only with `dryRun: false` and `approve()`. The reply is classified with `checkinOutcome` (`resend: false`). The route is documented in go.md; its body fields are not in openapi.yaml (unconfirmed).
+- `intentRequest` / `intent_request` (describes `POST /api/hosted/swap-intent { offer, signed_tx }`, never sent) and `selfCustodyBroadcastGate` / `self_custody_broadcast_gate` (read only taker gate with the 0.6.8 `other_taker_intent` check).
+- `selfCustodyMakerPreflight` / `self_custody_maker_preflight` (F50): maker-side self-custody preflight. Reads minepoa `GET /api/chains` and blocks with `chains_map_unverified` unless `want.to` is the maker's verified on-ledger chains-map address for `want.chain`, and also when the registry cannot be read. Points to the chains-update step (go.md, section LINK). `buildUnsignedTx` / `build_unsigned_tx` runs it before building a `swap-offer` (`chainsCheck: false` / `chains_check=False` skips it).
+- Self-custody reads (nonce, chain id, chains map, offer) use a 60 s timeout (F51: a nonce read took 21 s).
+- `verifyOfferReceipt` / `verify_offer_receipt` (team #120): local check that a maker release receipt the taker holds verifies. Rebuilds the receipt message from the offer terms and checks `recv_sig` against the key behind `offer.want.to` with a pure Ed25519 verify (Node 18, browsers and Python, no new dependency). EVM receipts (EIP-191) return `verified: null`.
+- `selfCustodyBroadcastGate` / `self_custody_broadcast_gate` now requires the taker to HOLD a receipt that verifies against the `want.to` key and the exact offer, ref and terms; otherwise `go: false` with `receipt_not_verified`. A registered intent is no longer required for a self-custody taker (it cannot register one on `/api/hosted/swap-intent`). The 0.6.8 `other_taker_intent` guard stays.
+- `buildSelfCustodyFill` / `build_self_custody_fill`: unsigned self-custody `swap-fill` for `POST /api/submit` that requires `proof.recv_sig` (`recv_sig_required` otherwise; on mainnet a fill without it never releases) and, when the offer terms are passed, checks that it verifies.
+- `takePath` / `take_path`: the self-custody result keeps `self_custody_take_unsupported` and adds `experimental: true` with the experimental self-custody take path from team #120.
+- W25: per-offer client lock in `takeFlow` / `take_flow`. A take reply whose ref an earlier take on the same offer already returned is flagged `duplicateRef` / `duplicate_ref` and counted once (`oneTakeCount`). `coalesceTakeReplies` / `coalesce_take_replies` folds several replies.
+- W8: after HTTP 503 `origin_timeout` on a take, read swap-intents. Adopt an existing intent for this taker, or, if the read succeeded and shows none, retry once with the SAME Idempotency-Key. No retry when the read failed or was warming. Never a new key.
+- W2: an unknown submit or complete outcome (client timeout, 5xx) re-reads the tx receipt and the offer for the fill id. Never resubmit blind.
+- W14: default take timeout and self-custody submit timeout are 180 s.
+- `takePath` / `take_path` for self-custody adds `message: "hosted only for now"` (until minepoa card #2039 ships).
+- README section "Self-custody option (0.7.0)" in both packages.
+
 ### SDK 0.6.9 (`@poascan/sdk` and `poascan`)
 Additive, in both packages. POASwap's Dec 4 test findings: trade timing, durable nonce slot readiness, receipt age, maker receipt reads, self-custody takes, pending-receipts dedupe and sign timeouts. All read only. The SDK still never signs, holds keys or sends payment.
 

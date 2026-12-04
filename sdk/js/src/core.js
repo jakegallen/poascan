@@ -15,7 +15,7 @@ import * as ALERTS from "./alerts.js";
 export { SWAP_STAGES, OFFER_STATES, POA_UNIT, OFFER_TTL, poa, stageOf, quoteResult, newIdempotencyKey, isIdempotencyKey, memoryKeyStore, idempotencyKeys,
   isUnknownWriteOutcome, makerOfferPlan, quoteToTake, preflight, watchAsk, waitForOffer, fillIdOf, fillConfirmed, attestationsOf, stuckClock, awaitingAttestationOf, awaitingAttestationReason, askPricePer1M, bestSameSideAskPx, offMarketCheck, makerAddr, swapOf, scanOf, spendablePoa, bookReadState, durableInfoOf, NONCE_REFRESH_LAMPORTS } from "./plan.js";
 export { OFFER_STAGES, END_STAGES, FLOW_STAGES, offerStageOf, paymentRefFrom, broadcastOf, receiptSignedOf, window, waitUntilReady, waitFor, settlement, refundsByOffer, refundsFromRecord, refundsFromStatus, unwrapSwapRow, reclaim, createOfferSafe, onceLock, memoryLockStore,
-  memoryStateStore, pollJob, redact, redactValue, redactingLogger, releaseOne, receiptGuard, takeFlow, fillTxidOf, takeConflictOf, takeErrorOf, redactTakeError, readMinepoaFill, MINEPOA_READ_TIMEOUT_MS, isLegacyTakingStore, migrateTakeStore,
+  memoryStateStore, pollJob, redact, redactValue, redactingLogger, releaseOne, receiptGuard, takeFlow, noteTakeRef, coalesceTakeReplies, DUPLICATE_REF, fillTxidOf, takeConflictOf, takeErrorOf, redactTakeError, readMinepoaFill, MINEPOA_READ_TIMEOUT_MS, isLegacyTakingStore, migrateTakeStore,
   broadcastHeld, completeCall, signReceipt, readReceiptState, orphanPayment, orderIntents, normalizeIntent, reconcileReceiptSigned, readOfferState, offerOpenOf, checkinOutcome, pollCheckinOutcome, fillEvidence, fillOwnerOf, offerStateOfRow, consistentStage, epochWarmOf, testMarkOf, TAKE_TIMEOUT_MS, TAKER_BROADCAST_TIMEOUT_MS, DURABLE_BUILD_TTL_S,
   receiptAge, spokenForOf, dedupePendingReceipts, nextTakeReady, takePath, DURABLE_SLOT_TTL_S, DURABLE_SLOT_OBSERVED_MAX_S, SELF_CUSTODY_TAKE_UNSUPPORTED, tradeTiming, TRADE_STEPS, TRADE_STEP_MEDIANS_S,
   RECEIPT_READ_TIMEOUT_MS, SIGN_CALL_TIMEOUT_MS, SIGN_CALL_MIN_TIMEOUT_MS } from "./flow.js";
@@ -30,7 +30,7 @@ export const SCAN_OPS = SCAN.OPS, SWAP_OPS = SWAP.OPS, SCAN_SPEC_VERSION = SCAN.
 export const DEFAULT_BASE = "https://poascan.io";
 export const SWAP_BASE = "https://poaswap.io/api/v1";
 const NO_QUERY = new Set(["token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"]);
-export const VERSION = "0.6.9";
+export const VERSION = "0.7.0";
 export const MINEPOA_BASE = "https://minepoa.com";
 export const MINEPOA_ALT_BASE = "https://minepoa.org";
 /** The payout.state values POASwap reports on a /book ask and after a fill. Anything else a future server sends reads as "unknown". */

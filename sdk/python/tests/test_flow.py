@@ -694,7 +694,7 @@ class Siblings(unittest.TestCase):
         c = poascan.Client()
         self.assertIsInstance(c.minepoa, MinepoaClient)
         self.assertEqual(c.minepoa.base_url, "https://minepoa.com")
-        self.assertEqual(poascan.__version__, "0.6.9")
+        self.assertEqual(poascan.__version__, "0.7.0")
 
     def test_maker_plan_alerts(self):
         p = poascan.maker_offer_plan("SOL-solana", 5, want_amount=0.1, ttl_seconds=3600, verified_address="So" + "1" * 40)
@@ -1884,7 +1884,7 @@ class Sdk069(unittest.TestCase):
 
     def test_7_timeout_idempotent_reread(self):
         self.assertEqual(F.RECEIPT_READ_TIMEOUT, 120.0)
-        self.assertEqual(F.TAKE_TIMEOUT, 120.0)
+        self.assertEqual(F.TAKE_TIMEOUT, 180.0)
         self.assertGreaterEqual(F.SIGN_CALL_TIMEOUT, 90.0)
         seen = []
 

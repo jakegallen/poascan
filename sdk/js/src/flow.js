@@ -768,6 +768,46 @@ export async function settlement(swap, offerId, { scan, signal, epochs = [], req
   };
 }
 
+// ---------- 0.7.0 (W25): per-offer client lock and duplicate ref ----------
+// POASwap W25 (bb6fc835, 08:56 PT Dec 4): two concurrent takes from one wallet, distinct Idempotency-Keys, both 200 with the SAME ref.
+// Takes on the same offer from this client run one at a time. A later take that gets a ref an earlier take already got is flagged
+// duplicateRef and counts as ONE take (oneTakeCount), never two.
+const offerTakeChains = new Map();
+async function withOfferTakeLock(offerId, fn) {
+  const prev = offerTakeChains.get(offerId) || Promise.resolve();
+  let release;
+  const mine = new Promise((res) => { release = res; });
+  const chained = prev.then(() => mine, () => mine);
+  offerTakeChains.set(offerId, chained);
+  await prev.catch(() => {});
+  try { return await fn(); } finally { release(); if (offerTakeChains.get(offerId) === chained) offerTakeChains.delete(offerId); }
+}
+const seenTakeRefs = new Map();   // offer -> Set(ref)
+export const DUPLICATE_REF = "duplicate_ref";
+
+/** W25: did an earlier take on this offer already return this ref? Records it. { duplicateRef, oneTakeCount, refsSeen }. */
+export function noteTakeRef(offerId, ref) {
+  if (typeof ref !== "string" || !ref) return { duplicateRef: false, oneTakeCount: null, refsSeen: [] };
+  const set = seenTakeRefs.get(offerId) || new Set();
+  const dup = set.has(ref);
+  set.add(ref);
+  seenTakeRefs.set(offerId, set);
+  return { duplicateRef: dup, oneTakeCount: set.size, refsSeen: [...set] };
+}
+
+/** W25: fold several take replies for one offer into takes. Replies with the same ref are ONE take. Pure. */
+export function coalesceTakeReplies(offerId, replies = []) {
+  const refs = [];
+  for (const r of Array.isArray(replies) ? replies : []) {
+    const ref = paymentRefFrom(r?.data ?? r) || paymentRefFrom(r);
+    if (ref && !refs.includes(ref)) refs.push(ref);
+  }
+  const n = Array.isArray(replies) ? replies.length : 0;
+  const duplicateRef = refs.length > 0 && refs.length < n;
+  return { offer: offerId, replies: n, distinctRefs: refs.length, refs, duplicateRef, reasonCode: duplicateRef ? DUPLICATE_REF : null,
+    oneTakeCount: refs.length || n };
+}
+
 // ---------- stores, locks, jobs, logging ----------
 /** In-memory state store { get, set, delete }. Pass your own (sync or async) to survive a restart; Node has fileKeyStore from "@poascan/sdk/keys-file". Holds ids and stages, never credentials. */
 export function memoryStateStore() { const m = new Map(); return { _memory: true, get: (k) => m.get(k), set: (k, v) => { m.set(k, v); }, delete: (k) => { m.delete(k); } }; }
@@ -1258,10 +1298,13 @@ export async function takeFlow(swap, opts = {}) {
   const takeSent = () => (Number(rec.takeAttempts) > 0) || !!(rec.paymentRef) || fi(rec.stage) >= fi("taking");
   const say = (kind, line) => { try { notify?.({ kind, line, offer: offerId }); } catch {} };
   const fillCache = opts.cache || {};
+  let takeRefNote = null;   // W25
   const out = async (status, extra = {}) => {
     let settle = null;
     if (["filled", "settled"].includes(status) || extra.withSettlement) settle = await settlement(swap, offerId, { signal, store, cache: fillCache }).catch(() => null);
-    return { status, stage: rec.stage, offer: offerId, key: rec.key, intent: rec.intent ?? null, settlement: settle, record: rec, reasons: [], paymentRef: rec.paymentRef ?? null, broadcast: rec.broadcast ?? null, ...extra };
+    return { status, stage: rec.stage, offer: offerId, key: rec.key, intent: rec.intent ?? null, settlement: settle, record: rec, reasons: [], paymentRef: rec.paymentRef ?? null, broadcast: rec.broadcast ?? null, ...extra,
+      duplicateRef: takeRefNote ? takeRefNote.duplicateRef : false, oneTakeCount: takeRefNote ? takeRefNote.oneTakeCount : null,
+      ...(takeRefNote?.duplicateRef ? { reasonCode: DUPLICATE_REF } : {}) }
   };
   const takeConflicted = () => {
     if (rec.takeConflict === true || rec.take_conflict === true) return true;
@@ -1289,6 +1332,27 @@ export async function takeFlow(swap, opts = {}) {
   const waitOpts = { alerts, pollS, signal, now };
   const request = (kind) => ({ method: "POST", path: "/api/hosted/swap-take", body: { offer: offerId }, headers: { "Idempotency-Key": rec.key } });
 
+  // 0.7.0 (W8): a take that gets HTTP 503 origin_timeout has an unknown outcome. Read minepoa swap-intents: if this taker has no intent on the
+  // offer and the read succeeded, retry ONCE with the SAME Idempotency-Key (never a new key). If an intent exists, adopt it (no resend).
+  const isOriginTimeout = (r) => {
+    const st = r?.error?.status ?? null;
+    const txt = (() => { try { return JSON.stringify(r?.error?.body ?? r?.data ?? "") + " " + String(r?.error?.message || ""); } catch { return ""; } })();
+    return st === 503 && /origin_timeout/i.test(txt);
+  };
+  const sendTakeWithOriginTimeoutRetry = async () => {
+    const r = await send1("take", "takeAttempts");
+    if (!isOriginTimeout(r)) return r;
+    const ir = await readOfferIntents(minepoa, offerId, signal);
+    const found = intentByTaker({ intents: ir.intents }, rec, opts);
+    if (found.intent) {
+      await save({ stage: "taken", paymentRef: rec.paymentRef || paymentRefFrom(found.intent) || null });
+      return { status: "sent", data: { intent: found.intent }, error: null, originTimeout: true, adopted: true };
+    }
+    if (!ir.read || ir.warming) return r;   // cannot tell applied from not applied: no retry
+    if (rec.takeAttempts >= 2) return r;
+    say("exception", "take got 503 origin_timeout and no intent is visible: one retry with the same Idempotency-Key");
+    return send1("take", "takeAttempts");
+  };
   const send1 = async (kind, attemptsField) => {
     if (dryRun) return { status: "dry_run", data: null, would: kind, error: null };
     await save({ stage: kind === "take" ? "taking" : "completing", [attemptsField]: rec[attemptsField] + 1 });
@@ -1356,6 +1420,7 @@ export async function takeFlow(swap, opts = {}) {
   };
   const markTaken = async (r) => {
     const fromReply = paymentRefFrom(r?.data) || paymentRefFrom(r?.data?.take) || paymentRefFrom(r);
+    takeRefNote = noteTakeRef(offerId, fromReply);   // W25
     const pref = rec.paymentRef || fromReply || await paymentRefOf(swap, minepoa, offerId, signal);
     const it = await firstTakeIntent(minepoa, offerId, signal);
     const bc = broadcastOf(it, null);
@@ -1437,7 +1502,7 @@ export async function takeFlow(swap, opts = {}) {
     if (!ap.ok) return out("declined", { reasons: [ap.reason] });
     await save({ stage: "approved" });
     if (dryRun) return out("dry_run", { would: "take", reasons: ["dryRun: nothing was sent"] });
-    const r = await send1("take", "takeAttempts");
+    const r = await withOfferTakeLock(offerId, () => sendTakeWithOriginTimeoutRetry());
     if (r.status !== "sent") return stuck(r, "take");
     await markTaken(r);
   }
@@ -1478,7 +1543,7 @@ export async function takeFlow(swap, opts = {}) {
       if (rec.takeAttempts >= 2) return out("unknown", { reasons: ["two takes were sent with the same key and no take is visible: stop and tell the human"] });
       const w = await window(swap, { signal });
       if (!w.ready) return out("deferred", { window: w, reasons: ["a take is in doubt and the window is not ready: wait, then run again"] });
-      const r = await send1("take", "takeAttempts");   // same key: a replay returns the original result, never a second take
+      const r = await withOfferTakeLock(offerId, () => sendTakeWithOriginTimeoutRetry());   // same key: a replay returns the original result, never a second take
       if (r.status !== "sent") return stuck(r, "take");
       await markTaken(r);
     }
@@ -1545,7 +1610,16 @@ export async function takeFlow(swap, opts = {}) {
           if (!otc.ok && otc.hint === "other_taker_intent") return out("blocked", { would: null, hint: "other_taker_intent", otherTakerIntent: otc, reasons: [otc.detail] });
         }
         const r = await send1("complete", "completeAttempts");
-        if (r.status !== "sent") return stuck(r, "complete");
+        if (r.status !== "sent") {
+          // 0.7.0 (W2): a fill/complete client timeout can still have applied server-side (953918c6). Re-read the offer for the fill id; never resubmit.
+          if (r.status === "unknown") {
+            fillCache && Object.keys(fillCache).forEach((k) => { delete fillCache[k]; });
+            const g2 = await alreadyFilled();
+            if (g2.fillTxid) { await save({ stage: "filled", fillTxid: g2.fillTxid }); return out("filled", { fillTxid: g2.fillTxid, reread: true, reasons: ["the complete outcome was unknown, but minepoa shows the fill; not resent"] }); }
+            return out("unknown", { reread: true, reasons: ["the complete outcome is unknown and no fill is visible on the offer yet: poll the offer, never resubmit blind"] });
+          }
+          return stuck(r, "complete");
+        }
         await applyCompleteReply(r);
       }
     }
@@ -1575,7 +1649,7 @@ export async function takeFlow(swap, opts = {}) {
 
 // ---------- 0.6.7: taker broadcast watchdog ----------
 /** Default per-request timeout for the hosted take / complete call. 0.6.9 (W14): 120 s (was 90 s): hosted sign and take calls took up to 99 s. A timeout is an unknown outcome: read state, never resend. */
-export const TAKE_TIMEOUT_MS = 120000;
+export const TAKE_TIMEOUT_MS = 180000;   // 0.7.0 (W14): takes took 87 s and 106 s; at least 180 s
 /** Default watchdog for awaiting_taker_broadcast: the maker receipt is signed but the taker's held payment is not broadcast. */
 export const TAKER_BROADCAST_TIMEOUT_MS = 20 * 60 * 1000;
 

@@ -1666,7 +1666,7 @@ test("0.6.9 (6, W24): dedupe an unscoped pending-receipts reply that re-lists al
 
 test("0.6.9 (7, W14): receipt read timeout default is 120 s; a timeout does one idempotent swap-intents re-read and never resends", async () => {
   const { readReceiptState, RECEIPT_READ_TIMEOUT_MS, TAKE_TIMEOUT_MS, SIGN_CALL_TIMEOUT_MS } = await import("../src/flow.js");
-  assert.equal(RECEIPT_READ_TIMEOUT_MS, 120000); assert.equal(TAKE_TIMEOUT_MS, 120000); assert.ok(SIGN_CALL_TIMEOUT_MS >= 90000);
+  assert.equal(RECEIPT_READ_TIMEOUT_MS, 120000); assert.equal(TAKE_TIMEOUT_MS, 180000); assert.ok(SIGN_CALL_TIMEOUT_MS >= 90000);
   const seen = [];
   const mp = { read: async (p, o) => {
     seen.push(p);
@@ -1694,4 +1694,43 @@ test("0.6.9: POASwap 1.1.21 spoken_for and reason_code are read from the book as
   const pf0 = await preflight069(mk(net()), { offerId: ID });
   assert.equal(pf0.spokenFor, null);
   assert.ok(!pf0.warnings.some((w) => w.code === "spoken_for"));
+});
+
+test("0.7.0 W8: 503 origin_timeout on take reads swap-intents and retries once with the SAME Idempotency-Key when no intent exists", async () => {
+  let takes503 = 0;
+  const n = takeNet({ route: async (u) => {
+    if (u.pathname === "/api/hosted/swap-take") { takes503++; return takes503 === 1 ? json({ error: "origin_timeout" }, 503) : json({ ok: true, ref: "R-after-retry" }); }
+    if (u.pathname.startsWith("/api/swap-intents/")) return json([]);
+  } });
+  const r = await takeFlow(mk(n), { offerId: ID, signer: signer(), approve: () => true, store: memoryStateStore(), pollS: 1, fillTimeoutMs: 1500, receiptTimeoutMs: 1500 });
+  const t = takes(n);
+  assert.equal(t.length, 2);
+  assert.equal(t[0].h["Idempotency-Key"], t[1].h["Idempotency-Key"]);
+  assert.ok(["taken", "payment_held_awaiting_receipt"].includes(r.stage), r.stage);
+});
+
+test("0.7.0 W8: 503 origin_timeout with an intent already visible adopts it and does not resend", async () => {
+  const n = takeNet({ route: async (u) => {
+    if (u.pathname === "/api/hosted/swap-take") return json({ error: "origin_timeout" }, 503);
+    if (u.pathname.startsWith("/api/swap-intents/")) return json([{ ref: "R-applied", receipt_ready: false }]);
+  } });
+  await takeFlow(mk(n), { offerId: ID, signer: signer(), approve: () => true, store: memoryStateStore(), pollS: 1, fillTimeoutMs: 1500, receiptTimeoutMs: 1500 });
+  assert.equal(takes(n).length, 1);
+});
+
+test("0.7.0 W25: two concurrent takeFlow calls on one offer are serialized by the per-offer client lock", async () => {
+  let inFlight = 0, maxInFlight = 0;
+  const n = takeNet({ route: async (u) => {
+    if (u.pathname === "/api/hosted/swap-take") {
+      inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((res) => setTimeout(res, 30));
+      inFlight--;
+      return json({ ok: true, ref: "sameRef" });
+    }
+    if (u.pathname.startsWith("/api/swap-intents/")) return json([]);
+  } });
+  const o = () => ({ offerId: ID, signer: signer(), approve: () => true, store: memoryStateStore(), pollS: 1, fillTimeoutMs: 1500, receiptTimeoutMs: 1500 });
+  const [a, b] = await Promise.all([takeFlow(mk(n), o()), takeFlow(mk(n), o())]);
+  assert.equal(maxInFlight, 1);
+  assert.equal(b.duplicateRef || a.duplicateRef, true);
 });
