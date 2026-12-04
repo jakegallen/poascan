@@ -1,0 +1,28 @@
+// Maker auto-sign (SDK 0.7.1) for self-custody makers: watch ONE offer and sign and post the release receipt when exactly one intent is on it.
+// Dry run by default: reports the receipt it would sign and signs and posts nothing. Add --live to sign and post.
+// node examples/maker-autosign.mjs <offer_id> [--live]
+// The signer hook below is a stub that declines. Replace it with your wallet's hook for the key behind offer.want.to.
+// Never put a private key in this file or pass one to the SDK.
+import { MinepoaClient, autoSignReceipts } from "../src/index.js";
+
+const offer = process.argv[2];
+const live = process.argv.includes("--live");
+if (!/^[0-9a-f]{64}$/i.test(offer || "")) { console.error("usage: node examples/maker-autosign.mjs <offer_id> [--live]"); process.exit(2); }
+
+const signer = {
+  // address: "<your want.to address>",
+  async sign(payload) {
+    console.log("signer stub: declining to sign", payload.kind, payload.ref);
+    return null;   // return a base58 signature from your wallet here
+  },
+};
+
+const mp = new MinepoaClient({ baseUrl: "https://minepoa.com" });
+const log = (e) => console.log(JSON.stringify({ kind: e.kind, reason: e.reason ?? null, ref: e.ref ?? null, detail: e.detail ?? null }));
+const w = autoSignReceipts(mp, {
+  offer, signer, enabled: true, live,
+  onDryRun: log, onSkip: log, onSigned: log,
+  onStop: (s) => console.log(JSON.stringify({ stopped: s.reason, polls: s.polls, signedRefs: s.signedRefs })),
+});
+process.on("SIGINT", () => w.stop("sigint"));
+await w.done;

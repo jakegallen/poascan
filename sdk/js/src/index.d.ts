@@ -443,3 +443,46 @@ export declare const SELF_CUSTODY_READ_TIMEOUT_MS: 60000;
 export declare const CHAINS_MAP_UNVERIFIED: "chains_map_unverified";
 export declare const CHAINS_UPDATE_NEXT_STEP: string;
 export declare function selfCustodyMakerPreflight(minepoa: unknown, options: { maker?: string; from?: string; want?: { chain?: string; to?: string; [k: string]: unknown }; chain?: string; wantTo?: string }): Promise<{ ok: boolean; reason: "chains_map_unverified" | null; detail: string | null; maker: string; chain: string; wantTo: string; mapped: string | null; verified: boolean; registryRead: boolean; nextStep: string | null }>;
+
+// 0.7.1: maker opt-in auto-sign of the release receipt when exactly one intent is on the offer (autosign.js).
+export type AutoSignSkipReason = "no_intent" | "multiple_intents" | "terms_mismatch" | "already_ready" | "offer_not_open" | "expired" | "warming" | "intents_unreadable"
+  | "offer_unreadable" | "no_taker" | "duplicate_ref" | "signer_mismatch" | "signer_declined" | "bad_signature" | "post_declined" | "post_rejected" | "post_unknown" | "opt_in_required";
+export interface AutoSignEvent { kind: "signed" | "skip" | "dry_run" | "poll"; at: string; offer: string; dryRun: boolean; reason?: AutoSignSkipReason | null; detail?: string; ref?: string | null; [k: string]: unknown }
+export interface AutoSignSummary { offer: string; stopped: true; reason: string; polls: number; dryRun: boolean; signedRefs: string[]; events: number }
+export interface AutoSignHandle { stop(reason?: string): Promise<AutoSignSummary>; done: Promise<AutoSignSummary>; status(): { offer: string; running: boolean; polls: number; dryRun: boolean; nextDelayMs: number; signedRefs: string[] }; events: AutoSignEvent[] }
+export interface AutoSignOptions {
+  offer: string | Record<string, unknown>;
+  offerId?: string;
+  terms?: Record<string, unknown> | null;
+  signer?: SelfCustodySignerHook | null;
+  /** Default false. true opts in. */
+  enabled?: boolean;
+  /** Default true. Signs and posts nothing. An explicit true always wins over live. */
+  dryRun?: boolean;
+  /** Default false. true turns on signing and posting. */
+  live?: boolean;
+  approve?: (event: { kind: "maker-auto-sign-receipt"; offer: string; ref: string; taker: string; message: string }) => unknown;
+  pollMs?: number;
+  maxBackoffMs?: number;
+  stopWhenSigned?: boolean;
+  maxPolls?: number | null;
+  onSigned?: (e: AutoSignEvent) => void;
+  onSkip?: (e: AutoSignEvent) => void;
+  onDryRun?: (e: AutoSignEvent) => void;
+  onPoll?: (e: AutoSignEvent) => void;
+  onStop?: (s: AutoSignSummary) => void;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<unknown>;
+  now?: () => number;
+  send?: (request: { method: "POST"; path: "/api/swap-receipt"; body: { offer: string; ref: string; recv_sig: string } }) => unknown;
+  chainId?: string | null;
+  signal?: AbortSignal | null;
+}
+export declare function autoSignReceipts(minepoa: unknown, options?: AutoSignOptions): AutoSignHandle;
+export declare function offerTermsOf(row: unknown, offerId?: string | null, chainId?: string | null): Record<string, unknown>;
+export declare function compareOfferTerms(live: Record<string, unknown>, expected: Record<string, unknown>): { match: boolean; mismatches: string[]; missing: string[] };
+export declare function resetAutoSignDedupe(): void;
+export declare const AUTO_SIGN_POLL_MS: 5000;
+export declare const AUTO_SIGN_MIN_POLL_MS: 3000;
+export declare const AUTO_SIGN_MAX_BACKOFF_MS: 60000;
+export declare const AUTO_SIGN_READ_TIMEOUT_MS: 60000;
+export declare const AUTO_SIGN_SKIP_REASONS: readonly AutoSignSkipReason[];

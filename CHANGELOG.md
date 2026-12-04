@@ -11,6 +11,22 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.7.1 (`@poascan/sdk` and `poascan`)
+Additive, in both packages. Maker opt-in auto-sign of the release receipt when exactly one intent is on the offer. Approved by Jake, 10:56 AM PT Dec 4 2026. Motivation: in the Dec 4 maker test, take to receipt took about 21 min, mostly waiting on the maker to sign.
+
+#### Added
+- `autoSignReceipts(minepoa, { offer, terms, signer, ... })` / `auto_sign_receipts(...)`: a watcher for ONE offer. Default OFF (`enabled: true` opts in). Dry run by default: it reports the receipt it would sign (offer, ref, taker, receipt message) and signs and posts nothing. Signing and posting turn on with `live: true`, or with `dryRun: false` plus an `approve()` that returns true. An explicit `dryRun: true` always wins.
+- Signs only when all hold: the swap-intents read succeeded and is not warming; exactly ONE intent is on the offer; that intent is not `receipt_ready`; the offer is open and unexpired; the live offer terms equal the expected terms (offer id, maker, POA amount, want chain, asset, amount and to, `expires_ts`, chain id). Otherwise it skips and calls `onSkip` with a reason code: `no_intent`, `multiple_intents`, `terms_mismatch`, `already_ready`, `offer_not_open`, `expired`, `warming`, `intents_unreadable`, `offer_unreadable`, `no_taker`, `duplicate_ref`, `signer_mismatch`, `signer_declined`, `bad_signature`, `post_declined`, `post_rejected`, `post_unknown`, `opt_in_required`. Repeated identical skips are reported once.
+- Expected terms: pass `terms`, or pass the offer row as `offer`. With only an offer id, the terms of the first good offer read are pinned.
+- The signer hook is the caller's, for the key behind `offer.want.to`. A signer that carries key material is refused, and a `signer.address` that is not `want.to` skips with `signer_mismatch`. A Solana signature that does not verify is not posted (`bad_signature`).
+- Intents are re-read right before signing and again right before posting (as in the Dec 4 maker test). If the state changed, nothing is posted.
+- Dedupe per process: one ref is signed at most once and posted at most once. A receipt signed but not posted is kept and posted later without signing again.
+- Unknown post outcome (timeout, 5xx): re-reads `GET /api/swap-intents/<offer>` for `receipt_ready` and never re-posts.
+- Polling: 5 s while the offer is open (never below 3 s). On warming or read errors it backs off exponentially and honors `retry_after`, capped at 60 s. Reads use a 60 s timeout. Aim: receipt posted within about 15 s of the intent becoming visible.
+- Hooks: `onSigned`, `onSkip`, `onDryRun`, `onPoll`, `onStop`. Handle: `stop()`, `done` (JS promise; Python `wait()`), `status()`, `events`. Python runs in a background thread by default (`background=False` runs inline).
+- It never pays, cancels or submits a tx. The only write is `POST /api/swap-receipt { offer, ref, recv_sig }` (body confirmed in the Dec 4 maker test: HTTP 200 `{ ok, offer, ref, receipt_ready }`).
+- Example for self-custody makers: `sdk/js/examples/maker-autosign.mjs` and `sdk/python/examples/maker_autosign.py` (dry run unless `--live`).
+
 ### SDK 0.7.0 (`@poascan/sdk` and `poascan`)
 Additive, in both packages. Self-custody option for the coordinated swap flow, next to the hosted bearer path, which is unchanged and stays the default. The SDK still never signs, holds keys or sends payment: it builds canonical unsigned payloads and hands the exact bytes to a signer hook the caller supplies.
 
