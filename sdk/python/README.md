@@ -194,35 +194,37 @@ sent = submit_signed_tx(MinepoaClient(), s["signed"], approve=approve, dry_run=T
 
 The signing bytes match the minepoa self-custody CLI (`poa-cli.mjs`): canonical JSON with sorted keys, ed25519, base58 signature, `cid` = `poa-mainnet-1`, and the txid is the sha256 of the canonical body without `sig`. The receipt message is the one the engine verifies in `proof.recv_sig`, signed by the key behind `offer.want.to`. One tx at a time per key; wait for its receipt before the next, and wait more than 1 s after being funded. Self-custody reads use a 60 s timeout, because a nonce read has taken 21 s.
 
-## Maker auto-sign (0.7.1)
+## Maker auto-sign (0.7.2)
 
-Opt in to have the SDK watch ONE of your offers and sign and post the release receipt as soon as exactly one intent is on it. Default off. Dry run by default.
+On by default when you supply a signer for the key behind `offer.want.to`. The watcher watches ONE offer and signs and posts the release receipt as soon as exactly one intent matches the offer's exact terms. Opt out with `auto_sign=False`. An explicit `dry_run=True` still wins and posts nothing.
 
 ```python
-from poascan import MinepoaClient, auto_sign_receipts
+from poascan import MinepoaClient, auto_sign_receipts, submit_signed_tx
 
 mp = MinepoaClient(base_url="https://minepoa.com")
-# signer = your hook {address: "<your want.to address>", sign(payload) -> base58 signature}; the SDK never sees the key
-w = auto_sign_receipts(mp, offer=offer_id, terms=offer_terms, signer=signer, enabled=True,
-                       on_dry_run=lambda e: print("would sign", e["ref"]),
-                       on_skip=lambda e: print("skip", e["reason"], e["detail"]),
-                       on_signed=lambda e: print("receipt posted", e["ref"]))
-# later, to post for real: w.stop(); auto_sign_receipts(mp, offer=offer_id, terms=offer_terms, signer=signer, enabled=True, live=True)
+# receipt_signer = your hook {address: "<your want.to address>", sign(payload) -> base58 signature}; the SDK never sees the key
+
+# After you post a self-custody swap-offer, pass receipt_signer and the watcher starts on its own:
+sent = submit_signed_tx(mp, signed_offer, approve=approve, dry_run=False, receipt_signer=receipt_signer)
+# sent["auto_sign"] is the handle; call sent["auto_sign"].stop() to stop it.
+# If you posted the offer without a receipt signer, start it in one line:
+w = auto_sign_receipts(mp, offer=offer_id, terms=offer_terms, signer=receipt_signer)
 ```
 
 | Rule | Behavior |
 | --- | --- |
-| Opt in | Nothing runs unless `enabled=True` (`opt_in_required`) |
-| Dry run | Default. Reports the receipt it would sign and signs and posts nothing. `live=True`, or `dry_run=False` with an `approve()` that returns true, turns on signing and posting. `dry_run=True` always wins |
+| Default on | When a signer is supplied, the watcher is enabled and live. No signer: skip `no_signer` |
+| Opt out | `auto_sign=False` or `enabled=False`. `dry_run=True` reports what it would sign and posts nothing |
 | Exactly one intent | Signs only when swap-intents read ok (not warming), exactly one intent, not `receipt_ready`, offer open and unexpired, and live offer terms equal the expected terms |
-| Skip reasons | `no_intent`, `multiple_intents`, `terms_mismatch`, `already_ready`, `offer_not_open`, `expired`, `warming`, `intents_unreadable`, `offer_unreadable`, `duplicate_ref`, `signer_mismatch`, and others in `AUTO_SIGN_SKIP_REASONS` |
+| Skip reasons | `no_intent`, `multiple_intents`, `terms_mismatch`, `already_ready`, `offer_not_open`, `expired`, `warming`, `no_signer`, `opted_out`, and others in `AUTO_SIGN_SKIP_REASONS` |
 | Signer | Your hook for the key behind `offer.want.to`. Key material refused. A `signer.address` that is not `want.to` skips |
 | Once per ref | One ref is signed at most once and posted at most once per process. Unknown post outcome: re-reads swap-intents for `receipt_ready`, never re-posts |
 | Polling | 5 s while open (min 3 s). Warming or read errors back off, honoring `retry_after`, up to 60 s. Reads time out at 60 s |
 | Writes | Only `POST /api/swap-receipt {offer, ref, recv_sig}`. Never pays, cancels or submits a tx |
+| After an offer post | `submit_signed_tx(..., receipt_signer=...)` starts the watcher and returns `auto_sign` (the handle). Opt out with `auto_sign=False`. Without a receipt signer, `auto_sign_hint` is the one-line start |
 | Stop | `w.stop()`. `w.wait()` returns the summary. Runs in a background thread unless `background=False` |
 
-Example: [examples/maker_autosign.py](https://github.com/jakegallen/poascan/blob/main/sdk/python/examples/maker_autosign.py).
+Example: [examples/maker_autosign.py](https://github.com/jakegallen/poascan/blob/main/sdk/python/examples/maker_autosign.py) (live by default; pass `--dry-run` to report only).
 
 ## Safety
 

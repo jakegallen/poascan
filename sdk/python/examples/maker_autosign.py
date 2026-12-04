@@ -1,6 +1,6 @@
 """Maker auto-sign (SDK 0.7.1) for self-custody makers: watch ONE offer and sign and post the release receipt when exactly one intent is on it.
-Dry run by default: reports the receipt it would sign and signs and posts nothing. Add --live to sign and post.
-python examples/maker_autosign.py <offer_id> [--live]
+Live by default: signs and posts the receipt when exactly one matching intent is on the offer. Add --dry-run to report only, nothing posted.
+python examples/maker_autosign.py <offer_id> [--dry-run]
 The signer hook below is a stub that declines. Replace it with your wallet's hook for the key behind offer.want.to.
 Never put a private key in this file or pass one to the SDK."""
 import json
@@ -21,7 +21,7 @@ def main():
     args = [a for a in sys.argv[1:] if a != "--live"]
     live = "--live" in sys.argv[1:]
     if not args or not re.match(r"^[0-9a-fA-F]{64}$", args[0]):
-        print("usage: python examples/maker_autosign.py <offer_id> [--live]", file=sys.stderr)
+        print("usage: python examples/maker_autosign.py <offer_id> [--dry-run]", file=sys.stderr)
         return 2
     mp = MinepoaClient(base_url="https://minepoa.com")
     log = lambda e: print(json.dumps({"kind": e["kind"], "reason": e.get("reason"), "ref": e.get("ref"), "detail": e.get("detail")}))

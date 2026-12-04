@@ -449,37 +449,46 @@ def reread_submit_outcome(minepoa, txid=None, offer=None):
     return out
 
 
-def submit_signed_tx(minepoa, signed, approve=None, dry_run=True, send=None, timeout=FILL_SUBMIT_TIMEOUT_S):
+def submit_signed_tx(minepoa, signed, approve=None, dry_run=True, send=None, timeout=FILL_SUBMIT_TIMEOUT_S, receipt_signer=None, auto_sign=None, auto_sign_options=None):
     """Submit a signed PoA tx: POST /api/submit {kind: "tx", body}. At most once, never retried, only when dry_run=False and approve() allows it.
-    On a timeout the outcome is "unknown, poll": read GET /api/receipt/<txid>; never resubmit blind."""
+    After an accepted self-custody swap-offer, starts the 0.7.2 auto-sign watcher when receipt_signer (the key behind want.to) is supplied;
+    opt out with auto_sign=False; the handle is result["auto_sign"] (call stop()). If no receipt signer is passed, result["auto_sign_hint"]
+    is the one-line start. On a timeout the outcome is "unknown, poll": read GET /api/receipt/<txid>; never resubmit blind."""
     if not isinstance(signed, dict) or not signed.get("sig"):
         raise ValueError("signed must be a signed PoA tx body (with sig)")
     txid = poa_txid(signed)
     request = {"method": "POST", "path": "/api/submit", "body": {"kind": "tx", "body": signed}}
     poll = f"/api/receipt/{txid}"
+    offer_hint = ({"auto_sign": None, "auto_sign_hint": "auto_sign_receipts(minepoa, offer=txid, terms=signed_offer, signer=receipt_signer)",
+                   "auto_sign_started": False} if signed.get("type") == "swap-offer" and auto_sign is not False else {})
     if dry_run is not False:
-        return {"status": "dry_run", "txid": txid, "request": request, "poll": poll, "sent": False}
+        return {"status": "dry_run", "txid": txid, "request": request, "poll": poll, "sent": False, **offer_hint}
     if not callable(approve):
         raise ValueError("approve is required to submit: nothing is sent without it")
     ok, why = _approved(approve, {"kind": "self-custody-submit", "txid": txid, "body": signed})
     if not ok:
-        return {"status": "declined", "txid": txid, "request": request, "poll": poll, "sent": False, "reason": E.clean_text(why or "not approved", 200)}
+        return {"status": "declined", "txid": txid, "request": request, "poll": poll, "sent": False, "reason": E.clean_text(why or "not approved", 200), **offer_hint}
     try:
         data = send(request) if send else minepoa.request("POST", "/api/submit", None, request["body"], max_retries=0, timeout=timeout)
         queued = isinstance(data, dict) and data.get("queued") is True
         status = "duplicate" if isinstance(data, dict) and data.get("duplicate") is True else "queued" if queued else "accepted"
-        return {"status": status, "txid": txid, "request": request, "poll": poll, "sent": True, "reply": data, "resend": False}
+        result = {"status": status, "txid": txid, "request": request, "poll": poll, "sent": True, "reply": data, "resend": False}
     except Exception as e:
         st = getattr(e, "status", None)
         body = getattr(e, "body", None)
         rejected = isinstance(st, int) and 400 <= st < 500 and st not in (408, 429)
         status = "rejected" if rejected else "unknown, poll"
         reread = reread_submit_outcome(minepoa, txid, signed.get("offer") if signed.get("type") == "swap-fill" else None) if status == "unknown, poll" else None
-        return {"status": status, "txid": txid, "request": request, "poll": poll, "sent": True,
+        result = {"status": status, "txid": txid, "request": request, "poll": poll, "sent": True,
                 "http_status": st, "next_nonce": body.get("next_nonce") if isinstance(body, dict) else None,
                 "reason": E.clean_text(str((body.get("error") if isinstance(body, dict) else None) or e), 200), "resend": False,
                 **({"reread": reread} if reread else {}),
                 "next": f"read GET {poll} before any retry"}
+    if signed.get("type") == "swap-offer" and result.get("sent") and result.get("status") in ("accepted", "queued", "duplicate"):
+        from .autosign import maybe_start_auto_sign_after_offer
+        attached = maybe_start_auto_sign_after_offer(minepoa, signed=signed, txid=txid, receipt_signer=receipt_signer, auto_sign=auto_sign, **(auto_sign_options or {}))
+        return {**result, **attached}
+    return {**result, **offer_hint}
 
 
 # ---------- maker release receipt (single offer, single ref) ----------

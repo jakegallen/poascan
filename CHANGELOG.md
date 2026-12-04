@@ -11,6 +11,15 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.7.2 (`@poascan/sdk` and `poascan`)
+Additive, in both packages. Maker auto-sign is on by default when a receipt signer is supplied. Approved by Jake, 11:48 to 11:49 AM PT Dec 4 2026: "Shouldn't we have it on by default since it makes the process faster?" and "Nobody is using it right now besides us."
+
+#### Changed
+- `autoSignReceipts` / `auto_sign_receipts` default to enabled and live when a signer is supplied. With no signer they skip with `no_signer` and do not post.
+- Opt out with `autoSign: false` / `auto_sign=False`, or `enabled: false`. An explicit `dryRun: true` / `dry_run=True` still wins and posts nothing.
+- After an accepted self-custody `swap-offer`, `submitSignedTx` / `submit_signed_tx` starts the watcher automatically when `receiptSigner` / `receipt_signer` (the key behind `want.to`) is supplied. The handle is `result.autoSign` / `result["auto_sign"]` (call `stop()`). Opt out with `autoSign: false` / `auto_sign=False`. If no receipt signer is passed, `autoSignHint` / `auto_sign_hint` is the one-line start: `autoSignReceipts(minepoa, { offer: txid, terms: signedOffer, signer: receiptSigner })`.
+- Every 0.7.1 guard stays: exactly one intent matching the exact terms, the offer open and unexpired, signer address equal to `want.to`, the key-carrying refusal, per-ref dedupe, no blind re-post, the only write being `POST /api/swap-receipt { offer, ref, recv_sig }`, and never paying, cancelling or submitting a tx.
+
 ### SDK 0.7.1 (`@poascan/sdk` and `poascan`)
 Additive, in both packages. Maker opt-in auto-sign of the release receipt when exactly one intent is on the offer. Approved by Jake, 10:56 AM PT Dec 4 2026. Motivation: in the Dec 4 maker test, take to receipt took about 21 min, mostly waiting on the maker to sign.
 

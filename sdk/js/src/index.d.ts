@@ -429,7 +429,7 @@ export declare function readChainId(minepoa: unknown): Promise<{ read: boolean; 
 export declare function buildUnsignedTx(minepoa: unknown, options: { type: "transfer" | "swap-offer" | "swap-fill" | "swap-cancel"; from?: string; signer?: SelfCustodySignerHook; nonce?: number; cid?: string; ts?: number; now?: () => number; chainsCheck?: boolean; [field: string]: unknown }): Promise<Record<string, any>>;
 export declare function signTx(built: Record<string, any>, signer: SelfCustodySignerHook): Promise<{ status: "signed" | "declined" | "bad_signature"; signed: Record<string, unknown> | null; txid: string | null; verified?: boolean | null; reason?: string }>;
 export declare function verifyPoaSignature(body: Record<string, unknown>, address: string): Promise<boolean | null>;
-export declare function submitSignedTx(minepoa: unknown, signed: Record<string, unknown>, options?: { approve?: (p: unknown) => unknown; dryRun?: boolean; send?: (req: unknown) => unknown; signal?: AbortSignal }): Promise<Record<string, any>>;
+export declare function submitSignedTx(minepoa: unknown, signed: Record<string, unknown>, options?: { approve?: (p: unknown) => unknown; dryRun?: boolean; send?: (req: unknown) => unknown; signal?: AbortSignal; receiptSigner?: SelfCustodySignerHook; autoSign?: boolean; autoSignOptions?: AutoSignOptions }): Promise<Record<string, any>>;
 export declare function receiptMessage(options: { offer: Record<string, unknown>; offerId?: string; taker: string; ref: string; chainId?: string; amountMicros?: string | number }): string;
 export declare function signOfferReceipt(minepoa: unknown, options: { offer: string | Record<string, unknown>; offerId?: string; ref: string; taker?: string; receiptSigner: SelfCustodySignerHook; chainId?: string; allowLater?: boolean; intentsRead?: unknown; signal?: AbortSignal }): Promise<Record<string, any>>;
 export declare function postSignedReceipt(minepoa: unknown, receipt: { offer: string; ref: string; recv_sig: string }, options?: { approve?: (p: unknown) => unknown; dryRun?: boolean; send?: (req: unknown) => unknown; signal?: AbortSignal }): Promise<Record<string, any>>;
@@ -444,9 +444,9 @@ export declare const CHAINS_MAP_UNVERIFIED: "chains_map_unverified";
 export declare const CHAINS_UPDATE_NEXT_STEP: string;
 export declare function selfCustodyMakerPreflight(minepoa: unknown, options: { maker?: string; from?: string; want?: { chain?: string; to?: string; [k: string]: unknown }; chain?: string; wantTo?: string }): Promise<{ ok: boolean; reason: "chains_map_unverified" | null; detail: string | null; maker: string; chain: string; wantTo: string; mapped: string | null; verified: boolean; registryRead: boolean; nextStep: string | null }>;
 
-// 0.7.1: maker opt-in auto-sign of the release receipt when exactly one intent is on the offer (autosign.js).
+// 0.7.2: maker auto-sign of the release receipt, on by default when a signer is supplied (autosign.js).
 export type AutoSignSkipReason = "no_intent" | "multiple_intents" | "terms_mismatch" | "already_ready" | "offer_not_open" | "expired" | "warming" | "intents_unreadable"
-  | "offer_unreadable" | "no_taker" | "duplicate_ref" | "signer_mismatch" | "signer_declined" | "bad_signature" | "post_declined" | "post_rejected" | "post_unknown" | "opt_in_required";
+  | "offer_unreadable" | "no_taker" | "duplicate_ref" | "signer_mismatch" | "signer_declined" | "bad_signature" | "post_declined" | "post_rejected" | "post_unknown" | "opt_in_required" | "opted_out" | "no_signer";
 export interface AutoSignEvent { kind: "signed" | "skip" | "dry_run" | "poll"; at: string; offer: string; dryRun: boolean; reason?: AutoSignSkipReason | null; detail?: string; ref?: string | null; [k: string]: unknown }
 export interface AutoSignSummary { offer: string; stopped: true; reason: string; polls: number; dryRun: boolean; signedRefs: string[]; events: number }
 export interface AutoSignHandle { stop(reason?: string): Promise<AutoSignSummary>; done: Promise<AutoSignSummary>; status(): { offer: string; running: boolean; polls: number; dryRun: boolean; nextDelayMs: number; signedRefs: string[] }; events: AutoSignEvent[] }
@@ -455,11 +455,13 @@ export interface AutoSignOptions {
   offerId?: string;
   terms?: Record<string, unknown> | null;
   signer?: SelfCustodySignerHook | null;
-  /** Default false. true opts in. */
+  /** Default on. false opts out. */
   enabled?: boolean;
-  /** Default true. Signs and posts nothing. An explicit true always wins over live. */
+  /** Default on. false opts out. Same as enabled: false. */
+  autoSign?: boolean;
+  /** Default false (live). true reports what it would sign and posts nothing. An explicit true always wins. */
   dryRun?: boolean;
-  /** Default false. true turns on signing and posting. */
+  /** Default true. false is a dry run unless dryRun is also false. */
   live?: boolean;
   approve?: (event: { kind: "maker-auto-sign-receipt"; offer: string; ref: string; taker: string; message: string }) => unknown;
   pollMs?: number;
@@ -486,3 +488,6 @@ export declare const AUTO_SIGN_MIN_POLL_MS: 3000;
 export declare const AUTO_SIGN_MAX_BACKOFF_MS: 60000;
 export declare const AUTO_SIGN_READ_TIMEOUT_MS: 60000;
 export declare const AUTO_SIGN_SKIP_REASONS: readonly AutoSignSkipReason[];
+
+export declare const AUTO_SIGN_ONE_LINER: string;
+export declare function maybeStartAutoSignAfterOffer(minepoa: unknown, options: { signed?: Record<string, unknown>; txid?: string; receiptSigner?: SelfCustodySignerHook; autoSign?: boolean; [k: string]: unknown }): { autoSign: AutoSignHandle | null; autoSignHint: string | null; autoSignStarted: boolean };

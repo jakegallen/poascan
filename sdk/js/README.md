@@ -189,40 +189,37 @@ const sent = await submitSignedTx(c.minepoa, s.signed, { approve, dryRun: true }
 
 The signing bytes match the minepoa self-custody CLI (`poa-cli.mjs`): canonical JSON with sorted keys, ed25519, base58 signature, `cid` = `poa-mainnet-1`, and the txid is the sha256 of the canonical body without `sig`. The receipt message is the one the engine verifies in `proof.recv_sig`, signed by the key behind `offer.want.to`. One tx at a time per key; wait for its receipt before the next, and wait more than 1 s after being funded. Self-custody reads use a 60 s timeout, because a nonce read has taken 21 s.
 
-## Maker auto-sign (0.7.1)
+## Maker auto-sign (0.7.2)
 
-Opt in to have the SDK watch ONE of your offers and sign and post the release receipt as soon as exactly one intent is on it. Default off. Dry run by default.
+On by default when you supply a signer for the key behind `offer.want.to`. The watcher watches ONE offer and signs and posts the release receipt as soon as exactly one intent matches the offer's exact terms. Opt out with `autoSign: false`. An explicit `dryRun: true` still wins and posts nothing.
 
 ```js
-import { MinepoaClient, autoSignReceipts } from "@poascan/sdk";
+import { MinepoaClient, autoSignReceipts, submitSignedTx } from "@poascan/sdk";
 
 const mp = new MinepoaClient({ baseUrl: "https://minepoa.com" });
-// signer = { address: "<your want.to address>", sign: async ({ message }) => base58Signature }   // your wallet; the SDK never sees the key
-const w = autoSignReceipts(mp, {
-  offer: offerId,                 // or the offer row with its terms
-  terms: offerTerms,              // { maker, amount, want: { chain, asset, amount, to }, expires_ts }
-  signer,
-  enabled: true,                  // opt in (default false)
-  onDryRun: (e) => console.log("would sign", e.ref, e.message),
-  onSkip: (e) => console.log("skip", e.reason, e.detail),
-  onSigned: (e) => console.log("receipt posted", e.ref),
-});
-// later, to post for real: w.stop(); autoSignReceipts(mp, { offer: offerId, terms: offerTerms, signer, enabled: true, live: true });
+// receiptSigner = { address: "<your want.to address>", sign: async ({ message }) => base58Signature }   // your wallet; the SDK never sees the key
+
+// After you post a self-custody swap-offer, pass receiptSigner and the watcher starts on its own:
+const sent = await submitSignedTx(mp, signedOffer, { approve, dryRun: false, receiptSigner });
+// sent.autoSign is the handle; call sent.autoSign.stop() to stop it.
+// If you posted the offer without a receipt signer, start it in one line:
+const w = autoSignReceipts(mp, { offer: offerId, terms: offerTerms, signer: receiptSigner });
 ```
 
 | Rule | Behavior |
 | --- | --- |
-| Opt in | Nothing runs unless `enabled: true` (`opt_in_required`) |
-| Dry run | Default. Reports the receipt it would sign and signs and posts nothing. `live: true`, or `dryRun: false` with an `approve()` that returns true, turns on signing and posting. `dryRun: true` always wins |
+| Default on | When a signer is supplied, the watcher is enabled and live. No signer: skip `no_signer` |
+| Opt out | `autoSign: false` or `enabled: false`. `dryRun: true` reports what it would sign and posts nothing |
 | Exactly one intent | Signs only when swap-intents read ok (not warming), exactly one intent, not `receipt_ready`, offer open and unexpired, and live offer terms equal the expected terms |
-| Skip reasons | `no_intent`, `multiple_intents`, `terms_mismatch`, `already_ready`, `offer_not_open`, `expired`, `warming`, `intents_unreadable`, `offer_unreadable`, `duplicate_ref`, `signer_mismatch`, and others in `AUTO_SIGN_SKIP_REASONS` |
+| Skip reasons | `no_intent`, `multiple_intents`, `terms_mismatch`, `already_ready`, `offer_not_open`, `expired`, `warming`, `no_signer`, `opted_out`, and others in `AUTO_SIGN_SKIP_REASONS` |
 | Signer | Your hook for the key behind `offer.want.to`. Key material refused. A `signer.address` that is not `want.to` skips |
 | Once per ref | One ref is signed at most once and posted at most once per process. Unknown post outcome: re-reads swap-intents for `receipt_ready`, never re-posts |
 | Polling | 5 s while open (min 3 s). Warming or read errors back off, honoring `retry_after`, up to 60 s. Reads time out at 60 s |
 | Writes | Only `POST /api/swap-receipt { offer, ref, recv_sig }`. Never pays, cancels or submits a tx |
+| After an offer post | `submitSignedTx(..., { receiptSigner })` starts the watcher and returns `autoSign` (the handle). Opt out with `autoSign: false`. Without a receipt signer, `autoSignHint` is the one-line start |
 | Stop | `w.stop()`. `await w.done` gives the summary |
 
-Example: [examples/maker-autosign.mjs](https://github.com/jakegallen/poascan/blob/main/sdk/js/examples/maker-autosign.mjs).
+Example: [examples/maker-autosign.mjs](https://github.com/jakegallen/poascan/blob/main/sdk/js/examples/maker-autosign.mjs) (live by default; pass `--dry-run` to report only).
 
 ## Safety
 

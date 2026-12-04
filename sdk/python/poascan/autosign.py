@@ -1,8 +1,8 @@
-"""0.7.1: maker opt-in auto-sign of the release receipt when exactly one intent is on the offer.
+"""0.7.2: maker auto-sign of the release receipt when exactly one intent is on the offer. On by default when a signer is supplied.
 
-Approved by Jake, 10:56 AM PT Dec 4 2026 ("Yes dude. I think the auto sign is really important.").
-Default OFF (enabled=True opts in). Dry run by default: it reports what it would sign and posts nothing until live=True or an approve()
-that returns True. The signer hook is supplied by the caller (the key behind offer.want.to); the SDK never holds keys.
+0.7.1 approval: Jake, 10:56 AM PT Dec 4 2026. Default-on: Jake, 11:48 to 11:49 AM PT Dec 4 ("Shouldn't we have it on by default";
+"Nobody is using it right now besides us"). Opt out with auto_sign=False or enabled=False. An explicit dry_run=True still wins
+(signs and posts nothing). The signer hook is supplied by the caller (the key behind offer.want.to); the SDK never holds keys.
 It never pays, cancels or submits a tx. The only write is POST /api/swap-receipt {offer, ref, recv_sig}, at most once per ref.
 Stdlib only."""
 import re
@@ -28,7 +28,7 @@ AUTO_SIGN_READ_TIMEOUT_S = 60.0
 
 AUTO_SIGN_SKIP_REASONS = ("no_intent", "multiple_intents", "terms_mismatch", "already_ready", "offer_not_open", "expired",
                           "warming", "intents_unreadable", "offer_unreadable", "no_taker", "duplicate_ref", "signer_mismatch", "signer_declined",
-                          "bad_signature", "post_declined", "post_rejected", "post_unknown", "opt_in_required")
+                          "bad_signature", "post_declined", "post_rejected", "post_unknown", "opt_in_required", "opted_out", "no_signer")
 
 # Process-wide dedupe: one ref on one offer is signed and posted at most once per process, across watcher instances.
 _SIGNED_REFS = {}   # (offer, ref) -> {"signed_at", "posted", "outcome", "sig"}
@@ -216,16 +216,16 @@ class AutoSignHandle:
         return dict(self._status or {})
 
 
-def auto_sign_receipts(minepoa, offer=None, offer_id=None, terms=None, signer=None, enabled=False, dry_run=None, live=False, approve=None,
+def auto_sign_receipts(minepoa, offer=None, offer_id=None, terms=None, signer=None, enabled=None, auto_sign=None, dry_run=None, live=None, approve=None,
                        poll_s=AUTO_SIGN_POLL_S, max_backoff_s=AUTO_SIGN_MAX_BACKOFF_S, stop_when_signed=True, max_polls=None,
                        on_signed=None, on_skip=None, on_dry_run=None, on_poll=None, on_stop=None, sleep=None, now=None, send=None,
                        chain_id=None, background=True):
-    """0.7.1 maker opt-in auto-sign watcher for ONE offer. See the JS autoSignReceipts for the same rules.
+    """0.7.2 maker auto-sign watcher for ONE offer. On by default, live, when a signer is supplied. See JS autoSignReceipts.
 
-    Signs and posts only when enabled=True, and (live=True or dry_run=False); an explicit dry_run=True always wins. Signs only when the
-    intents read succeeded (not warming), exactly ONE intent is on the offer, it is not receipt_ready, the offer is open and unexpired, and the
-    live offer terms equal the expected terms. Runs in a background thread unless background=False (then it runs inline until it stops).
-    Returns an AutoSignHandle with stop(), wait(), status() and events."""
+    Opt out with auto_sign=False or enabled=False. An explicit dry_run=True always wins (signs and posts nothing). With no signer the
+    watcher skips with no_signer. Signs only when the intents read succeeded (not warming), exactly ONE intent is on the offer, it is not
+    receipt_ready, the offer is open and unexpired, and the live offer terms equal the expected terms. Runs in a background thread unless
+    background=False (then it runs inline until it stops). Returns an AutoSignHandle with stop(), wait(), status() and events."""
     oid = offer_id or (offer if isinstance(offer, str) else (offer.get("offer_id") or offer.get("id")) if isinstance(offer, dict) else None)
     if not _HEX64.match(str(oid or "")):
         raise ValueError("offer must be a 64-hex offer id or an offer row with offer_id")
@@ -235,7 +235,9 @@ def auto_sign_receipts(minepoa, offer=None, offer_id=None, terms=None, signer=No
         leak = [k for k in _SECRET_KEYS if hasattr(signer, k)]   # class attributes too, not only instance attributes
         if leak:
             raise ValueError(f"signer must not carry key material ({', '.join(leak)}); pass only {{address, sign}}")
-    posting = dry_run is not True and (live is True or dry_run is False)
+    opted_out = auto_sign is False or enabled is False
+    explicit_dry = dry_run is True or (live is False and dry_run is not False)
+    posting = (not opted_out) and (not explicit_dry)
     interval = max(AUTO_SIGN_MIN_POLL_S, float(poll_s or AUTO_SIGN_POLL_S))
     backoff_cap = max(interval, float(max_backoff_s or AUTO_SIGN_MAX_BACKOFF_S))
     now = now or (lambda: time.time() * 1000)
@@ -356,7 +358,7 @@ def auto_sign_receipts(minepoa, offer=None, offer_id=None, terms=None, signer=No
                 dry_reported.add(d["ref"])
                 emit("dry_run", {**base, "would_sign": True, "signed": False, "posted": False,
                                  "request": {"method": "POST", "path": "/api/swap-receipt", "body": {"offer": oid, "ref": d["ref"], "recv_sig": "<signature from your signer>"}},
-                                 "detail": "dry run: would sign and post this receipt; nothing signed or posted. Start again with live=True or approve() to post."})
+                                 "detail": "dry run: would sign and post this receipt; nothing signed or posted. Omit dry_run (or pass live=True) to post."})
             return {"done": False}
         if signer is None:
             skip("signer_declined", "no signer hook supplied", **base)
@@ -369,9 +371,6 @@ def auto_sign_receipts(minepoa, offer=None, offer_id=None, terms=None, signer=No
             if not (a is True or (isinstance(a, dict) and a.get("ok") is True)):
                 skip("post_declined", "approve() did not allow this receipt", **base)
                 return {"done": False}
-        elif live is not True:
-            skip("post_declined", "posting needs live=True or an approve()", **base)
-            return {"done": False}
         pre_i, pre_o = read_both()
         again = decide(pre_i, pre_o)
         if again["action"] != "sign" or again["ref"] != d["ref"]:
@@ -467,9 +466,13 @@ def auto_sign_receipts(minepoa, offer=None, offer_id=None, terms=None, signer=No
 
     def loop():
         reason = None
-        if enabled is not True:
-            skip("opt_in_required", "maker auto-sign is off by default; pass enabled=True to opt in")
+        if opted_out:
+            skip("opted_out", "maker auto-sign was opted out; omit auto_sign=False (or enabled=False) to run. It is on by default when a signer is supplied.")
             h.done = summary("disabled")
+            return
+        if posting and signer is None:
+            skip("no_signer", "no receipt signer hook supplied; auto-sign cannot post. Pass signer for the key behind offer.want.to, or auto_sign=False to opt out.")
+            h.done = summary("no_signer")
             return
         while not h._stop.is_set():
             st["polls"] += 1
@@ -522,3 +525,21 @@ def auto_sign_receipts(minepoa, offer=None, offer_id=None, terms=None, signer=No
     else:
         loop()
     return h
+
+AUTO_SIGN_ONE_LINER = "auto_sign_receipts(minepoa, offer=txid, terms=signed_offer, signer=receipt_signer)"
+
+
+def maybe_start_auto_sign_after_offer(minepoa, signed=None, txid=None, receipt_signer=None, auto_sign=None, **watch_opts):
+    """After a self-custody swap-offer is accepted, start the auto-sign watcher when a receipt signer (the key behind want.to) is supplied.
+    Opt out with auto_sign=False. When no receipt signer is given, returns a one-line hint and does not start a watcher."""
+    hint = AUTO_SIGN_ONE_LINER
+    if not isinstance(signed, dict) or signed.get("type") != "swap-offer":
+        return {"auto_sign": None, "auto_sign_hint": None, "auto_sign_started": False}
+    if auto_sign is False:
+        return {"auto_sign": None, "auto_sign_hint": hint, "auto_sign_started": False}
+    if receipt_signer is None:
+        return {"auto_sign": None, "auto_sign_hint": hint, "auto_sign_started": False}
+    oid = txid or signed.get("offer_id") or signed.get("id")
+    handle = auto_sign_receipts(minepoa, offer={**signed, "offer_id": oid, "id": oid}, offer_id=oid, terms=signed, signer=receipt_signer, **watch_opts)
+    return {"auto_sign": handle, "auto_sign_hint": None, "auto_sign_started": True}
+
