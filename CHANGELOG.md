@@ -11,6 +11,26 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.6.8 (`@poascan/sdk` and `poascan`)
+Additive, in both packages. Multi-intent receipt protections. The SDK still never signs, holds keys or sends payment.
+
+#### Added
+- `receiptGuard` / `receipt_guard` and `signReceipt` / `sign_receipt` report the multi-intent case: `multiIntent` / `multi_intent` (true for 2 or more intents on the offer, false for 0 or 1, null when the intents read failed or was warming), `intentCount` / `intent_count`, and `candidates` ordered by first taker (earliest intent `created` on minepoa `/api/swap-intents/<offer>`, then list order). `recommend` is `sign_first_only` and names the first candidate. When the expected intent is not the first taker's, a `multi_intent` reason is added and `go` stays false.
+- `signReceipt({ offerId, intentId })` / `sign_receipt(offer, intent_id=...)`: `unsupported` until minepoa exposes a scoped single-intent signer. `scopedRoute` / `scoped_route` (`detected: false`) describes the missing route precisely. It never calls the unscoped `swap-pending-receipts`.
+- Taker side: `preflight` adds the check `other_taker_intent`, which fails (and adds hint `other_taker_intent` to the new `hints` list) when another taker's intent on the offer is signed (`receipt_ready`) or broadcast. Pass `paymentRef` / `payment_ref` or `taker` to identify your own intent; with no identity and 2 or more intents it fails closed. A warming or failed intents read fails with `intents_warming` / `intents_unreadable`.
+- `broadcastHeld` / `broadcast_held` and the complete step of `takeFlow` / `take_flow` return `blocked` with `hint: "other_taker_intent"` and send nothing in that case, even with `autoComplete`.
+- `orphanPayment` / `orphan_payment`: read-only orphan-payment detection. `orphan` is true when your payment was broadcast but the offer's fill cites another intent's ref, false when the fill cites yours or your payment is not broadcast, and null when unknown. Evidence: minepoa intents, `/api/swaps/<offer>` `fill_txids`, the fill tx `GET /api/explorer/tx/<fill>` (`body.proof.ref`), and POAScan's swaps row (`ext_ref`) when available. `refundPath` / `refund_path` states that the refund is a request to the maker or the minepoa operator; the SDK never moves funds.
+- `orderIntents` / `order_intents`, `normalizeIntent` / `normalize_intent`, `SCOPED_RECEIPT_ROUTE`, `ORPHAN_REFUND_PATH`.
+- `reconcileReceiptSigned({ offer, intents, checkin, intentsReadAt, checkinReadAt })` / `reconcile_receipt_signed(...)` (W18): reconciles the signed state of each intent from minepoa `swap-intents` (`receipt_ready`) and a check-in reply the caller already has (`receipts_signed: [{offer, ref, signed}]`). Signed from either source counts as signed. When the sources disagree, `receiptLagSeconds` / `receipt_lag_seconds` is the gap between the two read times when both are given, else the observed 25 s (`lagEstimated: true`), with a note. `receiptGuard` / `receipt_guard` returns it as `signedReconcile` / `signed_reconcile` when `checkin` is passed. No route is called; the SDK never calls `swap-pending-receipts`.
+- Preflight warning `contested` (in `warnings`) when 2 or more intents are registered on the offer (W16).
+- `readOfferState` / `read_offer_state` and `offerOpenOf` / `offer_open_of`.
+
+#### Changed
+- `readReceiptState` / `read_receipt_state` (round 2 a): warming is reported only on an explicit warming body, a 503, or a retry_after on a 5xx. A route that answers (200 with `receipt_ready: false`, or 401) is not warming. The per-request timeout is 60 s, so slow 20 s+ replies fit. Returns `timedOut` / `timed_out`.
+- `window()` (round 2 b): reads the live window from the swap side even when the caller passes a PoascanClient / Client, so `receiptGuard` no longer says "window is unknown" while the window is ready.
+- The preflight check `other_taker_intent` (round 2 d, one combined pre-broadcast check with item 3): it also reads minepoa `/api/swaps/<offer>` and fails when the offer is not open (filled, delisted, expired, or a held row that lists fills). "held" without fills is a take in progress and stays open.
+- Versions move to 0.6.8. `/api/v1` `sdk.version` is 0.6.8.
+
 ### AC1 multipart keying (Posts and Art)
 - Multipart AC1 records on the Posts and Art tabs are keyed by (author, msgid). Parts or seals from another address that reuse a msgid are a separate record and never join or change an author's post or artwork, or its byline.
 - For each part or seal slot, the write with the lowest author nonce holds it (ledger time, then txid, when the nonce is not stored). A later different write to a held slot is never applied; the record is marked `contested` (with `variants`) in the data, and a contested post shows a small "Contested" label. Art rows also list `other_authors` when other addresses used the same msgid. All additive.

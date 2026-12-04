@@ -18,9 +18,10 @@ import urllib.parse
 from . import errors as E
 from . import stream as _stream
 from .alerts import alert_events
+from . import intents as _intents
 from concurrent.futures import ThreadPoolExecutor
 
-from .plan import new_idempotency_key, quote_to_take, preflight, fill_confirmed, fill_id_of, stuck_clock, attestations_of, is_idempotency_key, awaiting_attestation_of, ask_price_per_1m, best_same_side_ask_px, off_market_check, maker_addr, book_read_state
+from .plan import new_idempotency_key, quote_to_take, preflight, fill_confirmed, fill_id_of, stuck_clock, attestations_of, is_idempotency_key, awaiting_attestation_of, ask_price_per_1m, best_same_side_ask_px, off_market_check, maker_addr, book_read_state, swap_of
 
 OFFER_STAGES = ("open", "taken", "payment_held_awaiting_receipt", "payment_held", "pending_receipt", "receipt_ready", "awaiting_taker_broadcast", "fill_pending", "filled", "attesting", "settled")
 END_STAGES = ("expired", "cancelled", "refunded", "delisted")
@@ -528,7 +529,8 @@ def window(swap, notices=False):
          # 0.6.7 (item 4): epoch / warm state, from the same /swaps/status read (no extra calls).
          "warming": None, "epoch": None, "warm": None}
     try:
-        st = swap.swaps_status() or {}
+        # 0.6.8 (round 2 b): read the live window from the swap side even when the caller passes a Client (which has .swap, not swaps_status).
+        st = swap_of(swap).swaps_status() or {}
         w["available"] = True if st.get("available") is True else False if st.get("available") is False else None
         w.update(epoch_warm_of(st))
         tw = st.get("trade_window")
@@ -1590,7 +1592,7 @@ def release_one(swap, offer_id, expected_ref, offers=None, agent=None, minepoa=N
             "note": "check only: the release (swap-pending-receipts) is unscoped and waits on the owner's approval"}
 
 
-def receipt_guard(swap, offer, intent, offers=None, agent=None, minepoa=None, check_window=True):
+def receipt_guard(swap, offer, intent, offers=None, agent=None, minepoa=None, check_window=True, intents_read=None, checkin=None, intents_read_at=None, checkin_read_at=None):
     """Run the release_one check and return go only when exactly one pending intent exists and it matches the expected
     offer and intent. Otherwise no-go, with reasons. Returns the exact hosted call for the caller to make.
     The SDK never signs or sends: swap-pending-receipts is unscoped and would sign every pending intent on every offer the maker owns."""
@@ -1616,16 +1618,30 @@ def receipt_guard(swap, offer, intent, offers=None, agent=None, minepoa=None, ch
     }
     pending = check.get("pending") or []
     go = (check.get("ok") is True and len(pending) == 1 and pending[0].get("offer") == offer and pending[0].get("ref") == expected)
+    # 0.6.8 (b85acc2c): multi-intent view of this offer. Candidates ordered by first taker (earliest intent create time).
+    ir = intents_read or _intents.read_offer_intents(mp, offer)
+    mv = _intents.multi_intent_view(ir)
+    first_ref = (mv["first_taker"] or {}).get("ref")
+    reasons = [] if go else (check.get("reasons") or ["release_one did not confirm exactly one matching pending intent"])
+    if mv["multi_intent"] is True and first_ref and first_ref != expected and not any("first taker" in r for r in reasons):
+        reasons.append(f"multi_intent: the expected intent is not the first taker's (first: {first_ref[:8]})")
     return {
         "go": go,
-        "reasons": [] if go else (check.get("reasons") or ["release_one did not confirm exactly one matching pending intent"]),
+        "reasons": reasons,
         "offer": offer, "intent": expected, "pending": pending, "checked_offers": check.get("checked_offers"),
-        "check": check, "hosted_call": hosted_call, "would_send": False, "sent": False,
-        "note": "check only: the SDK never signs or sends the hosted call",
+        "check": check,
+        "multi_intent": mv["multi_intent"], "intent_count": mv["intent_count"], "candidates": mv["candidates"], "first_taker": mv["first_taker"],
+        "recommend": mv["recommend"], "expected_is_first": (first_ref == expected) if first_ref else None, "order_basis": mv["order_basis"],
+        "intents_read": {"read": bool(ir.get("read")), "warming": bool(ir.get("warming")), "retry_after_seconds": ir.get("retry_after_seconds")},
+        # 0.6.8 (round 2 c, W18): signed from either swap-intents or a caller-supplied check-in reply; lag surfaced.
+        "signed_reconcile": _intents.reconcile_receipt_signed(offer=offer, intents=ir.get("intents") if ir.get("read") else [], checkin=checkin,
+                                                             intents_read_at=intents_read_at, checkin_read_at=checkin_read_at),
+        "hosted_call": hosted_call, "scoped_route": _intents.SCOPED_RECEIPT_ROUTE, "would_send": False, "sent": False,
+        "note": "check only: the SDK never signs or sends the hosted call. With several intents, sign only the first taker's.",
     }
 
 
-def sign_receipt(swap, offer, intent=None, ref=None, offers=None, agent=None, minepoa=None, check_window=True):
+def sign_receipt(swap, offer, intent=None, ref=None, offers=None, agent=None, minepoa=None, check_window=True, intent_id=None):
     """0.6.7 (item 2): signReceipt(offerId). minepoa's hosted docs and OpenAPI list no single-offer receipt signing route: the only hosted signer is
     GET /api/hosted/swap-pending-receipts, which signs every pending intent on every offer you own. So this returns status "unsupported" together with
     receipt_guard's exactly-one check and that hosted call described (never sent). It never calls the unscoped route. When a ref is known, it also reads
@@ -1633,13 +1649,16 @@ def sign_receipt(swap, offer, intent=None, ref=None, offers=None, agent=None, mi
     if not (isinstance(offer, str) and re.fullmatch(r"[0-9a-fA-F]{64}", offer)):
         raise ValueError("offer must be a 64-hex offer id")
     mp = minepoa or getattr(swap, "minepoa", None)
-    expected = str(intent.get("ref") or intent.get("payment_ref") or "") if isinstance(intent, dict) else str(intent or ref or "")
+    expected = str(intent.get("ref") or intent.get("payment_ref") or "") if isinstance(intent, dict) else str(intent or intent_id or ref or "")
+    # 0.6.8: one read of this offer's intents, shared by the ref fallback, receipt_guard and the multi-intent view.
+    ir = _intents.read_offer_intents(mp, offer)
+    mv = _intents.multi_intent_view(ir)
     if not expected:
-        expected = _payment_ref_of(swap, mp, offer) or ""
+        expected = ((mv["first_taker"] or {}).get("ref")) or _payment_ref_of(swap, mp, offer) or ""
     guard = None
     if expected:
         try:
-            guard = receipt_guard(swap, offer, expected, offers=offers, agent=agent, minepoa=mp, check_window=check_window)
+            guard = receipt_guard(swap, offer, expected, offers=offers, agent=agent, minepoa=mp, check_window=check_window, intents_read=ir)
         except Exception as e:
             guard = {"go": False, "reasons": [f"receipt_guard could not check: {E.clean_text(str(e))}"]}
     host = str(getattr(mp, "base_url", None) or "https://minepoa.com").rstrip("/")
@@ -1648,26 +1667,68 @@ def sign_receipt(swap, offer, intent=None, ref=None, offers=None, agent=None, mi
                 "note": "unscoped: signs every pending intent on every offer you own. The SDK never sends it."}
     receipt = read_receipt_state(mp, offer, expected) if expected else {"read": False, "reason": "no payment ref known for this offer"}
     go = (guard or {}).get("go") is True
+    cand = next((c for c in mv["candidates"] if c["ref"] == expected), None)
     return {
-        "status": "unsupported", "supported": False, "offer": offer, "intent": expected or None,
-        "reason": "minepoa exposes no single-offer receipt signing route (checked go.md, skill.md and openapi.yaml); the only hosted signer is the unscoped swap-pending-receipts",
+        "status": "unsupported", "supported": False, "offer": offer, "intent": expected or None, "intent_id": expected or None,
+        "reason": _intents.SCOPED_RECEIPT_ROUTE["description"], "scoped_route": _intents.SCOPED_RECEIPT_ROUTE,
         "guard": {"go": go, "exactly_one": go, "exactlyOne": go, "reasons": (guard or {}).get("reasons") or [], "pending": (guard or {}).get("pending")},
+        "multi_intent": mv["multi_intent"], "intent_count": mv["intent_count"], "candidates": mv["candidates"], "first_taker": mv["first_taker"], "recommend": mv["recommend"],
+        "requested_rank": cand["rank"] if cand else None, "requested_is_first": (cand["rank"] == 1) if cand else None,
         "hosted_call": unscoped, "hostedCall": unscoped,
         "scoped_read": {"method": "GET", "path": "/api/hosted/swap-receipt", "query": {"offer": offer, "ref": expected}} if expected else None,
         "receipt": receipt, "would_send": False, "sent": False,
-        "note": "check only: the SDK never signs or sends a receipt call",
+        "note": "unsupported until minepoa exposes a scoped route: the SDK never signs, holds keys, sends payment or calls the unscoped receipt signer",
     }
 
 
-def read_receipt_state(minepoa, offer, ref):
-    """0.6.7 (W14): read the scoped GET /api/hosted/swap-receipt?offer&ref. A read: returns the existing receipt state; a re-call reads the same state. Never signs."""
+def orphan_payment(swap, offer, **opts):
+    """0.6.8: orphan-payment detection (read only). See poascan.intents.orphan_payment."""
+    return _intents.orphan_payment(swap, offer, **opts)
+
+
+RECEIPT_READ_TIMEOUT = 60.0
+
+
+def explicit_warming(body, error=None):
+    """0.6.8 (round 2 a): explicit warming only: a warming flag or phase in the body, a 503, or a retry_after on a 5xx. A route that answers is never warming."""
+    w = E.parse_warming(error if error is not None else body) or {}
+    b = body if isinstance(body, dict) else (getattr(error, "body", None) if isinstance(getattr(error, "body", None), dict) else None)
+    retry = w.get("retry_after_seconds")
+    if retry is None and b is not None and isinstance(b.get("retry_after_seconds"), (int, float)):
+        retry = b.get("retry_after_seconds")
+    if retry is None and isinstance(getattr(error, "retry_after", None), (int, float)):
+        retry = error.retry_after
+    flagged = bool(b) and (b.get("warming") is True or bool(b.get("node_warming")) or bool((b.get("meta") or {}).get("node_warming") if isinstance(b.get("meta"), dict) else False)
+                           or (isinstance(b.get("node"), dict) and b["node"].get("warming") is True) or str(b.get("phase") or "").lower() in ("loading_ledger", "warming"))
+    status = getattr(error, "status", None)
+    warming = bool(flagged or status == 503 or (retry is not None and isinstance(status, int) and status >= 500))
+    return {"warming": warming, "retry_after_seconds": retry}
+
+
+def read_receipt_state(minepoa, offer, ref, timeout=None):
+    """0.6.7 (W14): read the scoped GET /api/hosted/swap-receipt?offer&ref. A read: returns the existing receipt state; a re-call reads the same state. Never signs.
+    0.6.8 (round 2 a): warming is reported only on an explicit warming body, a 503 or a retry_after. A 401 or a slow answer is not warming. Per-request timeout
+    default 60 s, so a slow hosted read (22.6 s seen at 7:31 PM PT Dec 3) completes."""
+    t = timeout if isinstance(timeout, (int, float)) and timeout > 0 else RECEIPT_READ_TIMEOUT
     try:
-        r = minepoa.read("/api/hosted/swap-receipt?" + urllib.parse.urlencode({"offer": offer, "ref": ref}))
-        return {"read": True, "receipt_ready": receipt_signed_of(r) is True, "broadcast": broadcast_of(r), "state": r if isinstance(r, dict) else None}
+        try:
+            r = minepoa.read("/api/hosted/swap-receipt?" + urllib.parse.urlencode({"offer": offer, "ref": ref}), max_retries=0, timeout=t, failover=False)
+        except TypeError:
+            r = minepoa.read("/api/hosted/swap-receipt?" + urllib.parse.urlencode({"offer": offer, "ref": ref}))
+        w = explicit_warming(r)
+        if w["warming"]:
+            return {"read": False, "status": 200, "warming": True, "retry_after_seconds": w["retry_after_seconds"], "receipt_ready": None, "broadcast": None,
+                    "state": r if isinstance(r, dict) else None, "reason": "swap-receipt answered with a warming body; retry later"}
+        return {"read": True, "status": 200, "warming": False, "retry_after_seconds": None, "receipt_ready": receipt_signed_of(r) is True, "broadcast": broadcast_of(r),
+                "state": r if isinstance(r, dict) else None}
     except Exception as e:
-        w = E.parse_warming(getattr(e, "body", None)) or E.parse_warming(e)
-        return {"read": False, "status": getattr(e, "status", None), "warming": bool(w),
-                "reason": "swap-receipt is warming; retry later" if w else E.clean_text(str(e))}
+        w = explicit_warming(getattr(e, "body", None), e)
+        status = getattr(e, "status", None)
+        timed_out = status is None and bool(re.search(r"timeout|timed out", type(e).__name__ + " " + str(e), re.I))
+        reason = ("swap-receipt is warming; retry later" if w["warming"] else
+                  "swap-receipt needs your hosted bearer (401): the route answered, not warming" if status == 401 else
+                  f"swap-receipt did not answer within {round(t)} s (client timeout, not warming)" if timed_out else E.clean_text(str(e)))
+        return {"read": False, "status": status, "warming": w["warming"], "retry_after_seconds": w["retry_after_seconds"], "timed_out": timed_out, "receipt_ready": None, "reason": reason}
 
 
 # ---------- 0.6.7: taker broadcast watchdog ----------
@@ -1738,6 +1799,11 @@ def broadcast_held(swap, offer_id, store=None, signer=None, approve=None, auto_c
 
     if fill:
         return fin(dict(base, status="filled", stage="filled", reasons=["minepoa (or the store) has a fill: nothing to complete"]))
+    # 0.6.8: never broadcast when another taker's intent on this offer is signed or broadcast.
+    otc = _intents.other_taker_intent_check(intents, ref=pref, taker=taker or (rec or {}).get("taker"), read=(not got.get("warming")) or len(intents) > 0,
+                                           warming=bool(got.get("warming")))
+    if not otc["ok"] and otc["hint"] == "other_taker_intent":
+        return fin(dict(base, status="blocked", would=None, hint="other_taker_intent", other_taker_intent=otc, reasons=[otc["detail"]]))
     if not intent and not receipt:
         if got.get("warming"):
             return fin(dict(base, status="waiting", stage=(rec or {}).get("stage") or "unknown", would="wait_fill_evidence", reasons=["minepoa reads are warming; retry later, do not complete"]))
@@ -2289,6 +2355,15 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
                             return out("deferred", window=e.body, reasons=["the receipt is ready but the window is not: run again"])
                     else:
                         return out("deferred", window=w, reasons=["a complete is in doubt and the window is not ready: wait, then run again"])
+                # 0.6.8: never complete (broadcast the held payment) when another taker's intent on this offer is signed or broadcast.
+                arr = got.get("intents") if isinstance(got.get("intents"), list) else []
+                ok_read, warming = len(arr) > 0, bool(got.get("warming"))
+                if not ok_read:
+                    ir = _intents.read_offer_intents(minepoa, offer_id)
+                    arr, ok_read, warming = ir["intents"], ir["read"], ir["warming"]
+                otc = _intents.other_taker_intent_check(arr, ref=rec.get("payment_ref"), taker=taker or rec.get("taker"), read=ok_read, warming=warming)
+                if not otc["ok"] and otc["hint"] == "other_taker_intent":
+                    return out("blocked", would=None, hint="other_taker_intent", other_taker_intent=otc, reasons=[otc["detail"]])
                 r = send1("complete", "complete_attempts")
                 if r["status"] != "sent":
                     return stuck(r, "complete")

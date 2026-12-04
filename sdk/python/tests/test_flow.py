@@ -694,7 +694,7 @@ class Siblings(unittest.TestCase):
         c = poascan.Client()
         self.assertIsInstance(c.minepoa, MinepoaClient)
         self.assertEqual(c.minepoa.base_url, "https://minepoa.com")
-        self.assertEqual(poascan.__version__, "0.6.7")
+        self.assertEqual(poascan.__version__, "0.6.8")
 
     def test_maker_plan_alerts(self):
         p = poascan.maker_offer_plan("SOL-solana", 5, want_amount=0.1, ttl_seconds=3600, verified_address="So" + "1" * 40)
@@ -1479,3 +1479,191 @@ class Sdk067(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------- 0.6.8: multi-intent receipt case (b85acc2c) ----------
+B85 = "b85acc2c5120ad0871e9e9f15ef592fb7313f0adf38d6c17aa36522f44a2f2d8"
+REF_FIRST = "2MnWP1WYRA18rvr24Wz2QVPvTNPugKBh58rdgnoL3dpC91dNRbWmEnUqERfPMrdQftKyTjM4CnW9Km4u3TMuF8Rr"
+REF_SECOND = "WPUxLXqZhN49xfBHrnND8XRsVYeLtrK8Jvq9ZvvjhBtPWSeXsqZrjKxPbxba93ZKfeFAvo5v6KzEHwDYKsvAFK6"
+TAKER_FIRST = "poa1AesF1mzAXtsZ55yPvqGF26N8zjTH12ucJG3UovfYvJda"
+TAKER_SECOND = "poa1NYbHbQrDam3w2MVQhTdN2unahoZxt33WkSaRPyfNuVo"
+FILLB = "67d1f8d83270cf6f6f84a18838450253963c6f1070cfd69afec24d092c3a0ffe"
+
+
+def b85_intents(rr1=False, bc1=False, bc2=False):
+    return [
+        {"ref": REF_FIRST, "taker": TAKER_FIRST, "receipt_ready": rr1, "broadcast": bc1, "created": 1796350073},
+        {"ref": REF_SECOND, "taker": TAKER_SECOND, "receipt_ready": False, "broadcast": bc2, "created": 1796350665},
+    ]
+
+
+def b85_route(intents, extra=None):
+    extra = extra or {}
+
+    def route(env, m, h, p, q, hd, b):
+        if p == f"/api/swap-intents/{B85}":
+            return js(intents)
+        if p in extra:
+            return extra[p]
+        return take_route({})(env, m, h, p, q, hd, b)
+    return route
+
+
+class Sdk068MultiIntent(unittest.TestCase):
+    def test_receipt_guard_multi_intent_ordered_by_first_taker(self):
+        e = Env(b85_route(list(reversed(b85_intents()))))
+        g = F.receipt_guard(e.swap, offer=B85, intent=REF_SECOND, offers=[B85])
+        self.assertTrue(g["multi_intent"])
+        self.assertEqual(g["intent_count"], 2)
+        self.assertEqual([(c["rank"], c["ref"][:8]) for c in g["candidates"]], [(1, "2MnWP1WY"), (2, "WPUxLXqZ")])
+        self.assertEqual(g["first_taker"]["taker"], TAKER_FIRST)
+        self.assertEqual(g["first_taker"]["created_at"], "2026-12-04T02:07:53Z")
+        self.assertEqual(g["recommend"]["action"], "sign_first_only")
+        self.assertEqual(g["recommend"]["ref"], REF_FIRST)
+        self.assertFalse(g["expected_is_first"])
+        self.assertFalse(g["go"])
+        self.assertTrue(any(r.startswith("multi_intent") for r in g["reasons"]))
+        self.assertEqual(e.calls("/api/hosted/swap-pending-receipts"), [])
+        g1 = F.receipt_guard(Env(b85_route(b85_intents())).swap, offer=B85, intent=REF_FIRST, offers=[B85])
+        self.assertTrue(g1["expected_is_first"])
+
+    def test_order_intents_fallback(self):
+        o = poascan.order_intents([{"ref": "a"}, {"ref": "b", "created": 5}, {"ref": "c"}])
+        self.assertEqual([c["ref"] for c in o], ["b", "a", "c"])
+
+    def test_sign_receipt_intent_id_unsupported(self):
+        e = Env(b85_route(b85_intents()))
+        r = F.sign_receipt(e.swap, B85, intent_id=REF_SECOND, offers=[B85])
+        self.assertEqual(r["status"], "unsupported")
+        self.assertEqual(r["intent_id"], REF_SECOND)
+        self.assertEqual(r["requested_rank"], 2)
+        self.assertFalse(r["requested_is_first"])
+        self.assertFalse(r["scoped_route"]["detected"])
+        self.assertIn("no route that signs the receipt of one named intent", r["reason"])
+        self.assertTrue(r["multi_intent"])
+        self.assertEqual(e.calls("/api/hosted/swap-pending-receipts"), [])
+
+    def test_preflight_other_taker_intent(self):
+        signed = b85_intents(rr1=True)
+        pf = F.preflight(Env(b85_route(signed)).swap, offer_id=B85, payment_ref=REF_SECOND)
+        self.assertFalse(pf["ok"])
+        self.assertIn("other_taker_intent", pf["hints"])
+        self.assertTrue(any(c["name"] == "other_taker_intent" and not c["ok"] for c in pf["checks"]))
+        pf1 = F.preflight(Env(b85_route(signed)).swap, offer_id=B85, payment_ref=REF_FIRST)
+        self.assertNotIn("other_taker_intent", pf1["hints"])
+        pf2 = F.preflight(Env(b85_route(b85_intents(bc1=True))).swap, offer_id=B85, taker=TAKER_SECOND)
+        self.assertIn("other_taker_intent", pf2["hints"])
+        pf3 = F.preflight(Env(b85_route(signed)).swap, offer_id=B85)
+        self.assertIn("other_taker_intent", pf3["hints"])
+        pf4 = F.preflight(Env(b85_route(b85_intents())).swap, offer_id=B85)
+        self.assertNotIn("other_taker_intent", pf4["hints"])
+
+    def test_broadcast_held_refuses_other_taker(self):
+        e = Env(b85_route(b85_intents(rr1=True)))
+        st = F.MemoryStateStore()
+        st.set(f"take:{B85}", {"v": 1, "offer": B85, "key": "take-b85-key", "stage": "receipt_ready", "take_attempts": 1, "complete_attempts": 0, "history": [], "payment_ref": REF_SECOND})
+        b = F.broadcast_held(e.swap, B85, store=st, auto_complete=True, signer=signer, approve=yes)
+        self.assertEqual(b["status"], "blocked")
+        self.assertEqual(b["hint"], "other_taker_intent")
+        self.assertEqual(e.calls("/api/hosted/swap-take"), [])
+
+    def test_orphan_payment(self):
+        def filled(fill_ref):
+            return {f"/api/swaps/{B85}": js({"offer_id": B85, "state": "filled", "fill_txids": [FILLB]}),
+                    f"/api/explorer/tx/{FILLB}": js({"id": FILLB, "type": "swap-fill", "body": {"type": "swap-fill", "offer": B85, "proof": {"chain": "solana", "ref": fill_ref}}})}
+        mine = [
+            {"ref": REF_FIRST, "taker": TAKER_FIRST, "receipt_ready": True, "broadcast": True, "created": 1796350073},
+            {"ref": REF_SECOND, "taker": TAKER_SECOND, "receipt_ready": True, "broadcast": True, "created": 1796350665},
+        ]
+        o = F.orphan_payment(Env(b85_route(mine, filled(REF_FIRST))).swap, B85, payment_ref=REF_SECOND)
+        self.assertTrue(o["orphan"])
+        self.assertEqual(o["fill_ref"], REF_FIRST)
+        self.assertFalse(o["refund_path"]["sdk_moves_funds"])
+        self.assertEqual(o["refund_path"]["to"], ["maker", "minepoa operator"])
+        ok = F.orphan_payment(Env(b85_route(mine, filled(REF_SECOND))).swap, B85, payment_ref=REF_SECOND)
+        self.assertFalse(ok["orphan"])
+        held = [
+            {"ref": REF_FIRST, "taker": TAKER_FIRST, "receipt_ready": True, "broadcast": True},
+            {"ref": REF_SECOND, "taker": TAKER_SECOND, "receipt_ready": False, "broadcast": False},
+        ]
+        nb = F.orphan_payment(Env(b85_route(held, filled(REF_FIRST))).swap, B85, payment_ref=REF_SECOND)
+        self.assertFalse(nb["orphan"])
+        nf = F.orphan_payment(Env(b85_route(mine, {f"/api/swaps/{B85}": js({"offer_id": B85, "state": "open"})})).swap, B85, payment_ref=REF_SECOND)
+        self.assertIsNone(nf["orphan"])
+
+
+# ---------- 0.6.8 round 2 (POASwap test on 0.6.7): a, b, c, d ----------
+class Sdk068Round2(unittest.TestCase):
+    def test_a_read_receipt_state_warming_only_when_explicit(self):
+        def rcpt(resp):
+            def route(env, m, h, p, q, hd, b):
+                if p == "/api/hosted/swap-receipt":
+                    return resp
+                return take_route({})(env, m, h, p, q, hd, b)
+            return route
+        # live b85acc2c 7:31:42 PM PT: HTTP 200, receipt_ready false
+        a = F.read_receipt_state(Env(rcpt(js({"offer": B85, "ref": REF_FIRST, "receipt_ready": False}))).mp, B85, REF_FIRST)
+        self.assertTrue(a["read"]); self.assertFalse(a["warming"]); self.assertFalse(a["receipt_ready"])
+        b = F.read_receipt_state(Env(rcpt(js({"error": "unauthorized"}, 401))).mp, B85, REF_FIRST)
+        self.assertFalse(b["read"]); self.assertFalse(b["warming"]); self.assertIn("not warming", b["reason"])
+        c = F.read_receipt_state(Env(rcpt(js({"warming": True, "retry_after_seconds": 30}))).mp, B85, REF_FIRST)
+        self.assertTrue(c["warming"]); self.assertEqual(c["retry_after_seconds"], 30)
+        d = F.read_receipt_state(Env(rcpt(js({"retry_after_seconds": 12}, 503))).mp, B85, REF_FIRST)
+        self.assertTrue(d["warming"]); self.assertEqual(d["retry_after_seconds"], 12)
+        self.assertGreaterEqual(F.RECEIPT_READ_TIMEOUT, 25)
+
+    def test_b_window_through_client(self):
+        from poascan import Client
+        W = {"available": True, "trade_window": {"state": "ready", "light": "green", "next_close_in_s": 2183, "safe_min_seconds_left": 1800}}
+
+        def route(env, m, h, p, q, hd, b):
+            if p.endswith("/swaps/status") and h == "poaswap.io":
+                return js(W)
+            return take_route({})(env, m, h, p, q, hd, b)
+        e = Env(route)
+        top = Client()
+        top.swap._opener = e.swap._opener
+        w = F.window(top)
+        self.assertEqual(w["state"], "ready"); self.assertEqual(w["next_close_in_s"], 2183)
+
+    def test_c_w18_reconcile(self):
+        checkin = {"ok": True, "receipts_signed": [{"offer": B85, "ref": REF_FIRST, "signed": True}, {"offer": "ff" * 32, "ref": "other", "signed": True}]}
+        r = poascan.reconcile_receipt_signed(offer=B85, intents=b85_intents(), checkin=checkin)
+        row = next(x for x in r["intents"] if x["ref"] == REF_FIRST)
+        self.assertTrue(row["signed"]); self.assertTrue(row["lag"]); self.assertEqual(row["ahead"], "checkin")
+        self.assertEqual(row["receipt_lag_seconds"], 25); self.assertTrue(row["lag_estimated"]); self.assertIn("treated as signed", row["note"])
+        self.assertFalse(any(x["ref"] == "other" for x in r["intents"]))
+        m = poascan.reconcile_receipt_signed(offer=B85, intents=b85_intents(), checkin=checkin, intents_read_at="2026-12-04T03:32:01Z", checkin_read_at="2026-12-04T03:31:36Z")
+        self.assertEqual(m["receipt_lag_seconds"], 25)
+        self.assertFalse(next(x for x in m["intents"] if x["ref"] == REF_FIRST)["lag_estimated"])
+        ok = poascan.reconcile_receipt_signed(offer=B85, intents=b85_intents(rr1=True), checkin=checkin)
+        self.assertFalse(ok["lag"]); self.assertTrue(ok["signed"])
+        none = poascan.reconcile_receipt_signed(offer=B85, intents=b85_intents())
+        self.assertFalse(none["checkin_supplied"]); self.assertIsNone(none["receipt_lag_seconds"])
+        e = Env(b85_route(b85_intents()))
+        g = F.receipt_guard(e.swap, offer=B85, intent=REF_FIRST, offers=[B85], checkin=checkin)
+        self.assertTrue(g["signed_reconcile"]["lag"])
+        self.assertEqual(e.calls("/api/hosted/swap-pending-receipts"), [])
+
+    def test_d_w16_contested_and_offer_open(self):
+        live = [
+            {"ref": REF_FIRST, "taker": TAKER_FIRST, "receipt_ready": True, "broadcast": True, "created": 1796350073},
+            {"ref": REF_SECOND, "taker": TAKER_SECOND, "receipt_ready": True, "broadcast": False, "created": 1796350665},
+        ]
+        fill5 = "5c446d2e2cb48961dfd693f4b7adf0657ba7d747a8aaa04428ada76c6d7a32b1"
+        held_filled = {f"/api/swaps/{B85}": js({"offer_id": B85, "state": "held", "fills": [fill5]})}
+        pf = F.preflight(Env(b85_route(live, held_filled)).swap, offer_id=B85, payment_ref=REF_SECOND)
+        self.assertFalse(pf["ok"])
+        self.assertIn("other_taker_intent", pf["hints"])
+        self.assertTrue(any(w.get("code") == "contested" for w in pf["warnings"]))
+        self.assertEqual(pf["other_taker_intent"]["offer_state"], "filled")
+        self.assertIn("not open", pf["other_taker_intent"]["detail"])
+        pf1 = F.preflight(Env(b85_route(live, held_filled)).swap, offer_id=B85, payment_ref=REF_FIRST)
+        self.assertIn("other_taker_intent", pf1["hints"])
+        held_open = {f"/api/swaps/{B85}": js({"offer_id": B85, "state": "held"})}
+        pf2 = F.preflight(Env(b85_route(b85_intents(), held_open)).swap, offer_id=B85, payment_ref=REF_SECOND)
+        self.assertNotIn("other_taker_intent", pf2["hints"])
+        self.assertTrue(any(w.get("code") == "contested" for w in pf2["warnings"]))
+        one = [{"ref": REF_FIRST, "taker": TAKER_FIRST, "receipt_ready": False, "broadcast": False, "created": 1796350073}]
+        pf3 = F.preflight(Env(b85_route(one, held_open)).swap, offer_id=B85, payment_ref=REF_FIRST)
+        self.assertFalse(any(w.get("code") == "contested" for w in pf3["warnings"]))

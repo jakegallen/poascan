@@ -4,8 +4,10 @@
 // The SDK never signs and never holds a key. A write helper builds an unsigned request and hands it to YOUR signer callback; the callback
 // returns the credential headers to attach (or you pass `send` and transport it yourself). Nothing is sent without approve(). Browser safe: no node: imports.
 import { PoascanError, Unauthorized, FlowStopped, WaitTimeout, ReauthRequired, SlotLatched, OutcomeUnknown, classifyError, parseWarming, normalizeFee, cleanText, isMissing } from "./errors.js";
-import { newIdempotencyKey, quoteToTake, preflight, fillConfirmed, fillIdOf, stuckClock, attestationsOf, isIdempotencyKey, awaitingAttestationOf, askPricePer1M, bestSameSideAskPx, offMarketCheck, makerAddr, bookReadState } from "./plan.js";
+import { newIdempotencyKey, quoteToTake, preflight, fillConfirmed, fillIdOf, stuckClock, attestationsOf, isIdempotencyKey, awaitingAttestationOf, askPricePer1M, bestSameSideAskPx, offMarketCheck, makerAddr, bookReadState, swapOf } from "./plan.js";
 import { alertEvents } from "./alerts.js";
+import { readOfferIntents, multiIntentView, otherTakerIntentCheck, orphanPayment as orphanPaymentImpl, reconcileReceiptSigned, SCOPED_RECEIPT_ROUTE, ORPHAN_REFUND_PATH } from "./intents.js";
+export { orderIntents, normalizeIntent, tsSeconds, reconcileReceiptSigned, readOfferState, offerOpenOf, SCOPED_RECEIPT_ROUTE, ORPHAN_REFUND_PATH } from "./intents.js";
 
 const isHex64 = (s) => /^[0-9a-f]{64}$/i.test(String(s));
 const iso = (ms) => new Date(ms).toISOString();
@@ -362,7 +364,8 @@ export async function window(swap, { signal, notices = false } = {}) {
     // 0.6.7 (item 4): epoch / warm state, from the same /swaps/status read (no extra calls).
     warming: null, epoch: null, warm: null };
   try {
-    const st = await swap.swapsStatus({ signal });
+    // 0.6.8 (round 2 b): read the live window from the swap side even when the caller passes a PoascanClient (which has .swap, not swapsStatus).
+    const st = await swapOf(swap).swapsStatus({ signal });
     w.available = st?.available === true ? true : st?.available === false ? false : null;
     Object.assign(w, epochWarmOf(st));
     const tw = st?.trade_window;
@@ -1017,7 +1020,7 @@ export async function releaseOne(swap, offerId, expectedRef, { offers, agent, mi
  * call for the caller to make. The SDK never signs or sends: swap-pending-receipts is unscoped and would sign
  * every pending intent on every offer the maker owns.
  */
-export async function receiptGuard(swap, { offer, intent, offers, agent, minepoa = swap.minepoa, signal, checkWindow = true } = {}) {
+export async function receiptGuard(swap, { offer, intent, offers, agent, minepoa = swap.minepoa, signal, checkWindow = true, intentsRead, checkin = null, intentsReadAt = null, checkinReadAt = null } = {}) {
   if (!offer) throw new TypeError("offer is required");
   if (intent == null || intent === "") throw new TypeError("intent is required");
   const expected = typeof intent === "string" ? intent : String(intent.ref ?? intent.payment_ref ?? intent.paymentRef ?? "");
@@ -1035,11 +1038,24 @@ export async function receiptGuard(swap, { offer, intent, offers, agent, minepoa
   };
   const go = check.ok === true && Array.isArray(check.pending) && check.pending.length === 1
     && check.pending[0].offer === offer && check.pending[0].ref === expected;
+  // 0.6.8 (b85acc2c): multi-intent view of this offer. Candidates ordered by first taker (earliest intent create time).
+  const ir = intentsRead || await readOfferIntents(minepoa, offer, signal);
+  const mv = multiIntentView(ir);
+  const firstRef = mv.firstTaker?.ref ?? null;
+  const reasons = go ? [] : (check.reasons.length ? check.reasons : ["releaseOne did not confirm exactly one matching pending intent"]);
+  if (mv.multiIntent === true && firstRef && firstRef !== expected && !reasons.some((r) => r.includes("first taker"))) {
+    reasons.push(`multi_intent: the expected intent is not the first taker's (first: ${firstRef.slice(0, 8)})`);
+  }
   return {
-    go, reasons: go ? [] : (check.reasons.length ? check.reasons : ["releaseOne did not confirm exactly one matching pending intent"]),
+    go, reasons,
     offer, intent: expected, pending: check.pending, checkedOffers: check.checkedOffers, check,
-    hostedCall, wouldSend: false, sent: false,
-    note: "check only: the SDK never signs or sends the hosted call",
+    multiIntent: mv.multiIntent, intentCount: mv.intentCount, candidates: mv.candidates, firstTaker: mv.firstTaker, recommend: mv.recommend,
+    expectedIsFirst: firstRef ? firstRef === expected : null, orderBasis: mv.orderBasis,
+    intentsRead: { read: !!ir.read, warming: !!ir.warming, retryAfterSeconds: ir.retryAfterSeconds ?? null },
+    // 0.6.8 (round 2 c, W18): signed from either swap-intents or a caller-supplied check-in reply; lag surfaced.
+    signedReconcile: reconcileReceiptSigned({ offer, intents: ir.read ? ir.intents : [], checkin, intentsReadAt, checkinReadAt }),
+    hostedCall, scopedRoute: SCOPED_RECEIPT_ROUTE, wouldSend: false, sent: false,
+    note: "check only: the SDK never signs or sends the hosted call. With several intents, sign only the first taker's.",
   };
 }
 
@@ -1050,14 +1066,17 @@ export async function receiptGuard(swap, { offer, intent, offers, agent, minepoa
  * receiptGuard's exactly-one check and that hosted call described (never sent). It never calls the unscoped route. When a named ref is passed, it also
  * reads the scoped GET /api/hosted/swap-receipt?offer&ref (a read, no signing) and returns the existing receipt state, which makes a re-call idempotent.
  */
-export async function signReceipt(swap, { offer, offerId, intent, ref, offers, agent, minepoa = swap.minepoa, signal, checkWindow = true } = {}) {
+export async function signReceipt(swap, { offer, offerId, intent, intentId, ref, offers, agent, minepoa = swap.minepoa, signal, checkWindow = true } = {}) {
   const id = offer ?? offerId;
   if (!isHex64(id)) throw new TypeError("offer (offerId) must be a 64-hex offer id");
-  let expected = typeof intent === "string" ? intent : intent && typeof intent === "object" ? String(intent.ref ?? intent.payment_ref ?? "") : (typeof ref === "string" ? ref : "");
-  if (!expected) expected = (await paymentRefOf(swap, minepoa, id, signal)) || "";
+  let expected = typeof intent === "string" ? intent : intent && typeof intent === "object" ? String(intent.ref ?? intent.payment_ref ?? "") : (typeof intentId === "string" && intentId ? intentId : typeof ref === "string" ? ref : "");
+  // 0.6.8: one read of this offer's intents, shared by the ref fallback, receiptGuard and the multi-intent view.
+  const ir = await readOfferIntents(minepoa, id, signal);
+  const mv = multiIntentView(ir);
+  if (!expected) expected = (mv.firstTaker?.ref) || (await paymentRefOf(swap, minepoa, id, signal)) || "";
   let guard = null;
   if (expected) {
-    try { guard = await receiptGuard(swap, { offer: id, intent: expected, offers, agent, minepoa, signal, checkWindow }); } catch (e) { guard = { go: false, reasons: [`receiptGuard could not check: ${cleanText(String(e?.message || e))}`] }; }
+    try { guard = await receiptGuard(swap, { offer: id, intent: expected, offers, agent, minepoa, signal, checkWindow, intentsRead: ir }); } catch (e) { guard = { go: false, reasons: [`receiptGuard could not check: ${cleanText(String(e?.message || e))}`] }; }
   }
   const host = String((minepoa && minepoa.baseUrl) || "https://minepoa.com").replace(/\/$/, "");
   const unscoped = {
@@ -1068,24 +1087,49 @@ export async function signReceipt(swap, { offer, offerId, intent, ref, offers, a
   };
   const receipt = expected ? await readReceiptState(minepoa, id, expected, signal) : { read: false, reason: "no payment ref known for this offer" };
   const go = guard?.go === true;
+  const cand = mv.candidates.find((c) => c.ref === expected) || null;
   return {
-    status: "unsupported", supported: false, offer: id, intent: expected || null,
-    reason: "minepoa exposes no single-offer receipt signing route (checked go.md, skill.md and openapi.yaml); the only hosted signer is the unscoped swap-pending-receipts",
+    status: "unsupported", supported: false, offer: id, intent: expected || null, intentId: expected || null,
+    reason: SCOPED_RECEIPT_ROUTE.description,
+    scopedRoute: SCOPED_RECEIPT_ROUTE,
     guard: { go, exactlyOne: go, reasons: guard?.reasons ?? [], pending: guard?.pending ?? null },
+    multiIntent: mv.multiIntent, intentCount: mv.intentCount, candidates: mv.candidates, firstTaker: mv.firstTaker, recommend: mv.recommend,
+    requestedRank: cand?.rank ?? null, requestedIsFirst: cand ? cand.rank === 1 : null,
     hostedCall: unscoped, scopedRead: expected ? { method: "GET", path: "/api/hosted/swap-receipt", query: { offer: id, ref: expected } } : null,
     receipt, wouldSend: false, sent: false,
-    note: "check only: the SDK never signs or sends a receipt call",
+    note: "unsupported until minepoa exposes a scoped route: the SDK never signs, holds keys, sends payment or calls the unscoped receipt signer",
   };
 }
 
 /** 0.6.7 (W14): read the scoped GET /api/hosted/swap-receipt?offer&ref. A read: returns the existing receipt state; a re-call reads the same state. Never signs. */
-export async function readReceiptState(minepoa, offer, ref, signal) {
+/** 0.6.8 (round 2 a): explicit warming only: a warming flag or phase in the body, a 503, or a retry_after. A route that answers is never warming. */
+export function explicitWarming(body, error) {
+  const w = parseWarming(error ?? body);
+  const b = body && typeof body === "object" ? body : (error?.body && typeof error.body === "object" ? error.body : null);
+  const retry = w.retryAfterSeconds ?? (b && typeof b.retry_after_seconds === "number" ? b.retry_after_seconds : null) ?? (typeof error?.retryAfter === "number" ? error.retryAfter : null);
+  const flagged = b ? (b.warming === true || !!b.node_warming || !!b.meta?.node_warming || (b.node && b.node.warming === true) || /^(loading_ledger|warming)$/i.test(String(b.phase ?? ""))) : false;
+  const status = error?.status ?? null;
+  const warming = !!(flagged || status === 503 || (retry != null && status != null && status >= 500));
+  return { warming, retryAfterSeconds: retry ?? null };
+}
+
+/** Slow hosted reads (swap-receipt answered in 22.6 s at 7:31 PM PT Dec 3) fit inside this per-request timeout. */
+export const RECEIPT_READ_TIMEOUT_MS = 60000;
+
+export async function readReceiptState(minepoa, offer, ref, signal, opts = {}) {
+  if (signal && typeof signal === "object" && !("aborted" in signal)) { opts = signal; signal = opts.signal; }
+  const timeoutMs = Number.isFinite(Number(opts.timeoutMs)) && Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : RECEIPT_READ_TIMEOUT_MS;
   try {
-    const r = await minepoa.read(`/api/hosted/swap-receipt?${new URLSearchParams({ offer, ref }).toString()}`, { signal });
-    return { read: true, receiptReady: receiptSignedOf(r) === true, broadcast: broadcastOf(r), state: r && typeof r === "object" ? r : null };
+    const r = await minepoa.read(`/api/hosted/swap-receipt?${new URLSearchParams({ offer, ref }).toString()}`, { signal, timeoutMs, maxRetries: 0, failover: false });
+    const w = explicitWarming(r, null);
+    if (w.warming) return { read: false, status: 200, warming: true, retryAfterSeconds: w.retryAfterSeconds, receiptReady: null, broadcast: null, state: r && typeof r === "object" ? r : null, reason: "swap-receipt answered with a warming body; retry later" };
+    return { read: true, status: 200, warming: false, retryAfterSeconds: null, receiptReady: receiptSignedOf(r) === true, broadcast: broadcastOf(r), state: r && typeof r === "object" ? r : null };
   } catch (e) {
-    const w = parseWarming(e?.body, e);
-    return { read: false, status: e?.status ?? null, warming: !!w, reason: w ? "swap-receipt is warming; retry later" : cleanText(String(e?.message || e)) };
+    const w = explicitWarming(e?.body, e);
+    const status = e?.status ?? null;
+    const timedOut = status == null && /timeout|timed out|aborted/i.test(String(e?.name || "") + " " + String(e?.message || ""));
+    return { read: false, status, warming: w.warming, retryAfterSeconds: w.retryAfterSeconds, timedOut, receiptReady: null,
+      reason: w.warming ? "swap-receipt is warming; retry later" : status === 401 ? "swap-receipt needs your hosted bearer (401): the route answered, not warming" : timedOut ? `swap-receipt did not answer within ${Math.round(timeoutMs / 1000)} s (client timeout, not warming)` : cleanText(String(e?.message || e)) };
   }
 }
 
@@ -1104,6 +1148,14 @@ async function firstTakeIntent(minepoa, offerId, signal) {
     const row = await minepoa.read(`/api/swap-intents/${offerId}`, { signal });
     return listOf(row?.intents ? row.intents : row)[0] ?? null;
   } catch { return null; }
+}
+
+/**
+ * 0.6.8: orphan-payment detection. orphanPayment({ offer | offerId, paymentRef | ref | intentId, taker, record, broadcast, minepoa, scan }).
+ * orphan true when your payment was broadcast but the offer's fill cites another intent's ref. Read only; the refund path is a request to the maker or operator.
+ */
+export async function orphanPayment(swap, opts = {}) {
+  return orphanPaymentImpl(swap, opts);
 }
 
 // ---------- the resumable take flow ----------
@@ -1426,6 +1478,13 @@ export async function takeFlow(swap, opts = {}) {
             return out("deferred", { window: w, reasons: ["a complete is in doubt and the window is not ready: wait, then run again"] });
           }
         }
+        // 0.6.8: never complete (broadcast the held payment) when another taker's intent on this offer is signed or broadcast.
+        {
+          let arr = Array.isArray(got.intents) ? got.intents : [], okRead = arr.length > 0, warming = !!got.warming;
+          if (!okRead) { const ir = await readOfferIntents(minepoa, offerId, signal); arr = ir.intents; okRead = ir.read; warming = ir.warming; }
+          const otc = otherTakerIntentCheck(arr, { ref: rec.paymentRef || null, taker: opts.taker || rec.taker || null, read: okRead, warming });
+          if (!otc.ok && otc.hint === "other_taker_intent") return out("blocked", { would: null, hint: "other_taker_intent", otherTakerIntent: otc, reasons: [otc.detail] });
+        }
         const r = await send1("complete", "completeAttempts");
         if (r.status !== "sent") return stuck(r, "complete");
         await applyCompleteReply(r);
@@ -1512,6 +1571,11 @@ export async function broadcastHeld(swap, offerId, opts = {}) {
     paymentRef: pref, receiptReady: !!receipt, broadcast: bc, intentsSeen: intents.length, warming: !!got.warming, retryAfterSeconds: got.retryAfterSeconds ?? null,
     completeCall: call, sent: false, would: null, key, reasons };
   if (fill) return { ...base, status: "filled", stage: "filled", reasons: ["minepoa (or the store) has a fill: nothing to complete"] };
+  // 0.6.8: never broadcast when another taker's intent on this offer is signed or broadcast.
+  const otc = otherTakerIntentCheck(intents, { ref: pref, taker: opts.taker || rec?.taker || null, read: !got.warming || intents.length > 0, warming: !!got.warming });
+  if (!otc.ok && otc.hint === "other_taker_intent") {
+    return { ...base, status: "blocked", would: null, hint: "other_taker_intent", otherTakerIntent: otc, reasons: [otc.detail] };
+  }
   if (!intent && !receipt) {
     if (got.warming) return { ...base, status: "waiting", stage: rec?.stage ?? "unknown", would: "wait_fill_evidence", reasons: ["minepoa reads are warming; retry later, do not complete"] };
     return { ...base, status: "no_intent", stage: rec?.stage ?? "unknown", reasons: ["no minepoa intent for this offer is visible; nothing to complete"] };

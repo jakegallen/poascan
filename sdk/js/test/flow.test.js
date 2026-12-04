@@ -1262,3 +1262,203 @@ test("0.6.7: consistentStage stops on two agreeing reads, bounded; window expose
   assert.equal(testMarkOf(true, {}, { test: false }).mismatch, true);
   assert.equal(testMarkOf(true, {}).accepted, null);
 });
+
+// ---------- 0.6.8: multi-intent receipt case (b85acc2c) ----------
+const B85 = "b85acc2c5120ad0871e9e9f15ef592fb7313f0adf38d6c17aa36522f44a2f2d8";
+const REF_FIRST = "2MnWP1WYRA18rvr24Wz2QVPvTNPugKBh58rdgnoL3dpC91dNRbWmEnUqERfPMrdQftKyTjM4CnW9Km4u3TMuF8Rr";
+const REF_SECOND = "WPUxLXqZhN49xfBHrnND8XRsVYeLtrK8Jvq9ZvvjhBtPWSeXsqZrjKxPbxba93ZKfeFAvo5v6KzEHwDYKsvAFK6";
+const TAKER_FIRST = "poa1AesF1mzAXtsZ55yPvqGF26N8zjTH12ucJG3UovfYvJda";
+const TAKER_SECOND = "poa1NYbHbQrDam3w2MVQhTdN2unahoZxt33WkSaRPyfNuVo";
+const b85Intents = (rr1 = false, bc1 = false) => [
+  { ref: REF_FIRST, taker: TAKER_FIRST, receipt_ready: rr1, broadcast: bc1, created: 1796350073 },
+  { ref: REF_SECOND, taker: TAKER_SECOND, receipt_ready: false, broadcast: false, created: 1796350665 },
+];
+const b85Net = (intents, extra = {}) => takeNet({ route: async (u) => {
+  if (u.pathname === `/api/swap-intents/${B85}`) return json(intents);
+  if (extra[u.pathname]) return extra[u.pathname]();
+} });
+
+test("0.6.8 (2): receiptGuard reports multi_intent with candidates ordered by first taker (b85acc2c live shape)", async () => {
+  // list order reversed: ordering must come from `created`, not list position
+  const n = b85Net([...b85Intents()].reverse());
+  const g = await receiptGuard(mk(n), { offer: B85, intent: REF_SECOND, offers: [B85] });
+  assert.equal(g.multiIntent, true);
+  assert.equal(g.intentCount, 2);
+  assert.deepEqual(g.candidates.map((c) => [c.rank, c.ref.slice(0, 8)]), [[1, "2MnWP1WY"], [2, "WPUxLXqZ"]]);
+  assert.equal(g.firstTaker.taker, TAKER_FIRST);
+  assert.equal(g.firstTaker.createdAt, "2026-12-04T02:07:53Z");
+  assert.equal(g.recommend.action, "sign_first_only");
+  assert.equal(g.recommend.ref, REF_FIRST);
+  assert.equal(g.expectedIsFirst, false);
+  assert.equal(g.go, false);
+  assert.ok(g.reasons.some((r) => r.startsWith("multi_intent")));
+  assert.equal(g.sent, false);
+  assert.equal(n.st.log.filter((l) => l.p === "/api/hosted/swap-pending-receipts").length, 0);
+  const g1 = await receiptGuard(mk(b85Net(b85Intents())), { offer: B85, intent: REF_FIRST, offers: [B85] });
+  assert.equal(g1.expectedIsFirst, true);
+});
+
+test("0.6.8 (2): orderIntents falls back to list order without create times and puts timed intents first", async () => {
+  const { orderIntents } = await import("../src/index.js");
+  const o = orderIntents([{ ref: "a" }, { ref: "b", created: 5 }, { ref: "c" }]);
+  assert.deepEqual(o.map((c) => c.ref), ["b", "a", "c"]);
+  assert.deepEqual(orderIntents([{ ref: "x" }, { ref: "y" }]).map((c) => c.ref), ["x", "y"]);
+});
+
+test("0.6.8 (1): signReceipt({ offerId, intentId }) is unsupported with a precise scoped-route description; never signs", async () => {
+  const n = b85Net(b85Intents());
+  const r = await signReceipt(mk(n), { offerId: B85, intentId: REF_SECOND, offers: [B85] });
+  assert.equal(r.status, "unsupported");
+  assert.equal(r.intentId, REF_SECOND);
+  assert.equal(r.requestedRank, 2);
+  assert.equal(r.requestedIsFirst, false);
+  assert.equal(r.scopedRoute.detected, false);
+  assert.match(r.reason, /no route that signs the receipt of one named intent/);
+  assert.equal(r.multiIntent, true);
+  assert.equal(r.sent, false);
+  assert.equal(n.st.log.filter((l) => l.p === "/api/hosted/swap-pending-receipts").length, 0);
+});
+
+test("0.6.8 (3): preflight fails with hint other_taker_intent when another taker's intent is signed or broadcast", async () => {
+  const signed = b85Intents(true, false);
+  const pf = await preflight(mk(b85Net(signed)), { offerId: B85, paymentRef: REF_SECOND });
+  assert.equal(pf.ok, false);
+  assert.ok(pf.hints.includes("other_taker_intent"));
+  assert.ok(pf.checks.some((c) => c.name === "other_taker_intent" && !c.ok && c.hint === "other_taker_intent"));
+  // the first taker checking its own signed intent is fine
+  const pf1 = await preflight(mk(b85Net(signed)), { offerId: B85, paymentRef: REF_FIRST });
+  assert.ok(!pf1.hints.includes("other_taker_intent"));
+  // by taker address
+  const pf2 = await preflight(mk(b85Net(b85Intents(false, true))), { offerId: B85, taker: TAKER_SECOND });
+  assert.ok(pf2.hints.includes("other_taker_intent"));
+  // no identity, several intents, one signed: fail closed
+  const pf3 = await preflight(mk(b85Net(signed)), { offerId: B85 });
+  assert.ok(pf3.hints.includes("other_taker_intent"));
+  // live b85acc2c at 7:3x PM PT: both unsigned, not broadcast
+  const pf4 = await preflight(mk(b85Net(b85Intents())), { offerId: B85 });
+  assert.ok(!pf4.hints.includes("other_taker_intent"));
+});
+
+test("0.6.8 (3): broadcastHeld refuses the complete (even autoComplete) when another taker's intent is signed", async () => {
+  const n = b85Net(b85Intents(true, false));
+  const store = memoryStateStore();
+  await store.set(`take:${B85}`, { v: 1, offer: B85, key: "take-b85-key", stage: "receipt_ready", takeAttempts: 1, completeAttempts: 0, history: [], paymentRef: REF_SECOND });
+  const b = await broadcastHeld(mk(n), B85, { store, autoComplete: true, signer: signer(), approve: () => true });
+  assert.equal(b.status, "blocked");
+  assert.equal(b.hint, "other_taker_intent");
+  assert.equal(takes(n).length, 0);
+});
+
+test("0.6.8 (4): orphanPayment flags a broadcast payment whose offer's fill cites another intent", async () => {
+  const { orphanPayment } = await import("../src/index.js");
+  const FILLB = "67d1f8d83270cf6f6f84a18838450253963c6f1070cfd69afec24d092c3a0ffe";
+  const route = (fillRef) => ({
+    [`/api/swaps/${B85}`]: () => json({ offer_id: B85, state: "filled", fill_txids: [FILLB] }),
+    [`/api/explorer/tx/${FILLB}`]: () => json({ id: FILLB, type: "swap-fill", body: { type: "swap-fill", offer: B85, proof: { chain: "solana", ref: fillRef } } }),
+  });
+  const mine = [{ ref: REF_FIRST, taker: TAKER_FIRST, receipt_ready: true, broadcast: true, created: 1796350073 }, { ref: REF_SECOND, taker: TAKER_SECOND, receipt_ready: true, broadcast: true, created: 1796350665 }];
+  const o = await orphanPayment(mk(b85Net(mine, route(REF_FIRST))), { offerId: B85, paymentRef: REF_SECOND });
+  assert.equal(o.orphan, true);
+  assert.equal(o.fillRef, REF_FIRST);
+  assert.equal(o.refundPath.sdkMovesFunds, false);
+  assert.deepEqual(o.refundPath.to, ["maker", "minepoa operator"]);
+  const ok = await orphanPayment(mk(b85Net(mine, route(REF_SECOND))), { offerId: B85, paymentRef: REF_SECOND });
+  assert.equal(ok.orphan, false);
+  // not broadcast: not an orphan
+  const held = [{ ref: REF_FIRST, taker: TAKER_FIRST, receipt_ready: true, broadcast: true }, { ref: REF_SECOND, taker: TAKER_SECOND, receipt_ready: false, broadcast: false }];
+  const nb = await orphanPayment(mk(b85Net(held, route(REF_FIRST))), { offerId: B85, paymentRef: REF_SECOND });
+  assert.equal(nb.orphan, false);
+  // no fill yet
+  const nf = await orphanPayment(mk(b85Net(mine, { [`/api/swaps/${B85}`]: () => json({ offer_id: B85, state: "open" }) })), { offerId: B85, paymentRef: REF_SECOND });
+  assert.equal(nf.orphan, null);
+});
+
+// ---------- 0.6.8 round 2 (POASwap test on 0.6.7): a, b, c, d ----------
+test("0.6.8 (a): readReceiptState is warming only on an explicit warming body or retry_after; an answering route is not warming", async () => {
+  const { readReceiptState } = await import("../src/index.js");
+  const mkRcpt = (resp) => takeNet({ route: async (u) => (u.pathname === "/api/hosted/swap-receipt" ? resp() : undefined) });
+  // live b85acc2c 7:31:42 PM PT: HTTP 200 in 22.6 s, receipt_ready false
+  const a = await readReceiptState(mk(mkRcpt(() => json({ offer: B85, ref: REF_FIRST, receipt_ready: false }))).minepoa, B85, REF_FIRST);
+  assert.equal(a.read, true); assert.equal(a.warming, false); assert.equal(a.receiptReady, false); assert.equal(a.status, 200);
+  // 401: the route answered
+  const b = await readReceiptState(mk(mkRcpt(() => json({ error: "unauthorized" }, 401))).minepoa, B85, REF_FIRST);
+  assert.equal(b.read, false); assert.equal(b.warming, false); assert.equal(b.status, 401); assert.match(b.reason, /not warming/);
+  // explicit warming body
+  const c = await readReceiptState(mk(mkRcpt(() => json({ warming: true, retry_after_seconds: 30 }))).minepoa, B85, REF_FIRST);
+  assert.equal(c.warming, true); assert.equal(c.retryAfterSeconds, 30);
+  // 503 with retry_after
+  const d = await readReceiptState(mk(mkRcpt(() => json({ retry_after_seconds: 12 }, 503))).minepoa, B85, REF_FIRST);
+  assert.equal(d.warming, true); assert.equal(d.retryAfterSeconds, 12);
+});
+
+test("0.6.8 (a): a slow 20 s+ swap-receipt fits the read timeout", async () => {
+  const { RECEIPT_READ_TIMEOUT_MS } = await import("../src/flow.js");
+  assert.ok(RECEIPT_READ_TIMEOUT_MS >= 25000);
+  let seen = null;
+  const fake = { read: async (p, o) => { seen = o.timeoutMs; return { receipt_ready: false }; } };
+  const { readReceiptState } = await import("../src/index.js");
+  const r = await readReceiptState(fake, B85, REF_FIRST);
+  assert.equal(seen, RECEIPT_READ_TIMEOUT_MS); assert.equal(r.warming, false);
+});
+
+test("0.6.8 (b): window() and receiptGuard read the live window through a PoascanClient (ask 2cea5ed3 shape)", async () => {
+  const W = { available: true, trade_window: { state: "ready", light: "green", next_close_in_s: 2183, safe_min_seconds_left: 1800 } };
+  const n = net({ swapsStatus: W });
+  const top = new PoascanClient({ fetch: n.f, updateCheck: false });
+  const w = await tradeWindow(top);
+  assert.equal(w.state, "ready"); assert.equal(w.nextCloseInS, 2183);
+});
+
+test("0.6.8 (c, W18): signed from either source counts as signed; the lag is surfaced as receiptLagSeconds", async () => {
+  const { reconcileReceiptSigned } = await import("../src/index.js");
+  // check-in reply says signed, swap-intents does not yet (about 25 s later)
+  const checkin = { ok: true, receipts_signed: [{ offer: B85, ref: REF_FIRST, signed: true }, { offer: "ff".repeat(32), ref: "other", signed: true }] };
+  const r = reconcileReceiptSigned({ offer: B85, intents: b85Intents(false, false), checkin });
+  const row = r.intents.find((x) => x.ref === REF_FIRST);
+  assert.equal(row.signed, true); assert.equal(row.lag, true); assert.equal(row.ahead, "checkin");
+  assert.equal(row.receiptLagSeconds, 25); assert.equal(row.lagEstimated, true); assert.match(row.note, /treated as signed/);
+  assert.equal(r.lag, true); assert.equal(r.receiptLagSeconds, 25);
+  assert.ok(!r.intents.some((x) => x.ref === "other"), "other offers in the check-in reply are ignored");
+  // measured gap from the two read times
+  const m = reconcileReceiptSigned({ offer: B85, intents: b85Intents(false), checkin, intentsReadAt: "2026-12-04T03:32:01Z", checkinReadAt: "2026-12-04T03:31:36Z" });
+  assert.equal(m.receiptLagSeconds, 25); assert.equal(m.intents.find((x) => x.ref === REF_FIRST).lagEstimated, false);
+  // both agree
+  const ok = reconcileReceiptSigned({ offer: B85, intents: b85Intents(true), checkin });
+  assert.equal(ok.lag, false); assert.equal(ok.signed, true);
+  // no check-in supplied
+  const none = reconcileReceiptSigned({ offer: B85, intents: b85Intents(false) });
+  assert.equal(none.checkinSupplied, false); assert.equal(none.receiptLagSeconds, null);
+  // through receiptGuard, with no call to the unscoped signer
+  const n = b85Net(b85Intents(false));
+  const g = await receiptGuard(mk(n), { offer: B85, intent: REF_FIRST, offers: [B85], checkin });
+  assert.equal(g.signedReconcile.lag, true);
+  assert.equal(n.st.log.filter((l) => l.p === "/api/hosted/swap-pending-receipts").length, 0);
+});
+
+test("0.6.8 (d, W16): preflight warns contested on 2+ intents; the one pre-broadcast check fails when the offer is not open", async () => {
+  // live b85acc2c after fill 5c446d2e: both intents signed, 2MnWP1WY broadcast, WPUxLXqZ not; row held with fills
+  const live = [
+    { ref: REF_FIRST, taker: TAKER_FIRST, receipt_ready: true, broadcast: true, created: 1796350073 },
+    { ref: REF_SECOND, taker: TAKER_SECOND, receipt_ready: true, broadcast: false, created: 1796350665 },
+  ];
+  const FILL5 = "5c446d2e2cb48961dfd693f4b7adf0657ba7d747a8aaa04428ada76c6d7a32b1";
+  const heldFilled = { [`/api/swaps/${B85}`]: () => json({ offer_id: B85, state: "held", fills: [FILL5] }) };
+  const pf = await preflight(mk(b85Net(live, heldFilled)), { offerId: B85, paymentRef: REF_SECOND });
+  assert.equal(pf.ok, false);
+  assert.ok(pf.hints.includes("other_taker_intent"));
+  assert.ok(pf.warnings.some((w) => w.code === "contested"));
+  assert.equal(pf.otherTakerIntent.offerState, "filled");
+  assert.match(pf.otherTakerIntent.detail, /not open/);
+  // even the first taker's check fails once the offer is filled
+  const pf1 = await preflight(mk(b85Net(live, heldFilled)), { offerId: B85, paymentRef: REF_FIRST });
+  assert.ok(pf1.hints.includes("other_taker_intent"));
+  // held without a fill is a take in progress: open for the intent check; contested warning still shown
+  const heldOpen = { [`/api/swaps/${B85}`]: () => json({ offer_id: B85, state: "held" }) };
+  const pf2 = await preflight(mk(b85Net(b85Intents(), heldOpen)), { offerId: B85, paymentRef: REF_SECOND });
+  assert.ok(!pf2.hints.includes("other_taker_intent"));
+  assert.ok(pf2.warnings.some((w) => w.code === "contested"));
+  // single intent: no contested warning
+  const one = [{ ref: REF_FIRST, taker: TAKER_FIRST, receipt_ready: false, broadcast: false, created: 1796350073 }];
+  const pf3 = await preflight(mk(b85Net(one, heldOpen)), { offerId: B85, paymentRef: REF_FIRST });
+  assert.ok(!pf3.warnings.some((w) => w.code === "contested"));
+});

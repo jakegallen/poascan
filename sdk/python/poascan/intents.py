@@ -1,0 +1,425 @@
+"""0.6.8: multi-intent helpers for one offer (b85acc2c: two takers registered intents on one offer).
+
+Read only. Nothing here signs, holds a key or sends payment. Stdlib only."""
+import re
+import time
+from datetime import datetime, timezone
+
+from . import errors as E
+
+_HEX64 = re.compile(r"[0-9a-fA-F]{64}")
+
+ORPHAN_REFUND_PATH = ("The refund is a request to the maker or the minepoa operator, citing the offer id, your payment ref and the fill txid. "
+                      "The SDK never moves funds, and minepoa documents no refund route for a taker's external payment.")
+
+SCOPED_RECEIPT_ROUTE = {
+    "detected": False,
+    "route": None,
+    "checked": ["minepoa openapi.yaml", "go.md", "skill.md"],
+    "description": ("minepoa has no route that signs the receipt of one named intent on one named offer. The only hosted signer, GET /api/hosted/swap-pending-receipts, "
+                    "takes no offer or ref parameter and signs every pending receipt on every offer the maker owns. GET /api/hosted/swap-receipt?offer&ref is scoped to one "
+                    "intent but only reads its receipt state. A scoped signer would take offer and ref (intent id), sign only that intent, and refuse when the ref is not an "
+                    "intent on that offer, when the caller is not the maker, or when an earlier intent on the same offer is already signed."),
+}
+
+
+def _list_of(r):
+    if isinstance(r, list):
+        return r
+    if isinstance(r, dict) and isinstance(r.get("intents"), list):
+        return r["intents"]
+    return []
+
+
+def _s(v):
+    return v if isinstance(v, str) and v else None
+
+
+def _addr(v):
+    if isinstance(v, str) and v:
+        return v
+    if isinstance(v, dict):
+        return _s(v.get("addr") or v.get("address"))
+    return None
+
+
+def ts_seconds(v):
+    """Seconds since epoch from unix seconds, unix ms or an ISO string; None when absent or unreadable."""
+    if v is None or v == "" or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return (v / 1000.0 if v >= 1e11 else float(v)) if v > 0 else None
+    if isinstance(v, str):
+        s = v.strip()
+        if re.fullmatch(r"\d+(\.\d+)?", s):
+            n = float(s)
+            return (n / 1000.0 if n >= 1e11 else n) if n > 0 else None
+        try:
+            d = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            if d.tzinfo is None:
+                d = d.replace(tzinfo=timezone.utc)
+            return d.timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _iso(s):
+    return None if s is None else datetime.fromtimestamp(s, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _first(*vals):
+    for v in vals:
+        if v is not None:
+            return v
+    return None
+
+
+def normalize_intent(it, position=0):
+    """One minepoa intent row, normalized. position is its index in the minepoa list (tie-break when no create time is known)."""
+    o = it if isinstance(it, dict) else {}
+    created = ts_seconds(_first(o.get("created"), o.get("created_ts"), o.get("created_at"), o.get("createdTs"), o.get("createdAt"), o.get("intent_ts"), o.get("ts")))
+    rr = o.get("receipt_ready") is True or o.get("receiptReady") is True or o.get("receipt_seen") is True
+    bc = o.get("broadcast") is True or o.get("broadcasted") is True
+    return {"ref": str(o.get("ref") or o.get("payment_ref") or o.get("paymentRef") or ""), "taker": _addr(_first(o.get("taker"), o.get("taker_addr"), o.get("takerAddr"))),
+            "created": created, "created_at": _iso(created), "receipt_ready": rr, "broadcast": bc, "signed": rr, "position": position}
+
+
+def _normalized(x, i):
+    return x if isinstance(x, dict) and "receipt_ready" in x and "position" in x else normalize_intent(x, i)
+
+
+def order_intents(intents):
+    """Order the intents on one offer by first taker: earliest create time (created, unix seconds on minepoa /api/swap-intents/<offer>), then list
+    position. Intents without a create time go after those with one, in list order. Returns candidates with rank (1 = first)."""
+    lst = [_normalized(x, i) for i, x in enumerate(intents or []) if isinstance(x, dict)]
+
+    def key(pair):
+        i, x = pair
+        c = x.get("created")
+        return (0, c, x.get("position", 0), i) if c is not None else (1, 0, x.get("position", 0), i)
+    out = []
+    for rank, (_, x) in enumerate(sorted(enumerate(lst), key=key), start=1):
+        out.append({"rank": rank, "ref": x["ref"], "taker": x["taker"], "created": x["created"], "created_at": x["created_at"], "receipt_ready": x["receipt_ready"],
+                    "broadcast": x["broadcast"], "position": x["position"]})
+    return out
+
+
+def _warm(body, err=None):
+    w = E.parse_warming(err) if err is not None else {}
+    if not w:
+        w = E.parse_warming(body) or {}
+    warming = bool(w.get("warming") or (isinstance(body, dict) and body.get("warming") is True) or getattr(err, "status", None) == 503)
+    retry = w.get("retry_after_seconds")
+    if retry is None:
+        retry = w.get("ready_eta_seconds")
+    if retry is None and isinstance(body, dict) and isinstance(body.get("retry_after_seconds"), (int, float)):
+        retry = body.get("retry_after_seconds")
+    return warming, retry
+
+
+def _read_json(client, path):
+    if client is None or not callable(getattr(client, "read", None)):
+        return {"ok": False, "body": None, "warming": False, "retry_after_seconds": None, "status": None, "reason": "no client"}
+    try:
+        try:
+            body = client.read(path, max_retries=0, timeout=8.0, failover=False)
+        except TypeError:
+            body = client.read(path)
+        warming, retry = _warm(body)
+        return {"ok": not warming, "body": body, "warming": warming, "retry_after_seconds": retry, "status": 200, "reason": "warming" if warming else None}
+    except Exception as e:  # never throws
+        warming, retry = _warm(getattr(e, "body", None), e)
+        not_found = getattr(e, "status", None) == 404
+        return {"ok": not_found, "body": [] if not_found else getattr(e, "body", None), "not_found": not_found, "warming": warming, "retry_after_seconds": retry, "status": getattr(e, "status", None),
+                "reason": "not_found" if not_found else "warming" if warming else E.clean_text(str(e), 100)}
+
+
+def read_offer_intents(minepoa, offer):
+    """Read minepoa GET /api/swap-intents/<offer> once (no retries, no failover). Never raises."""
+    r = _read_json(minepoa, f"/api/swap-intents/{offer}")
+    raw = _list_of(r["body"]) if not r["warming"] else []
+    return {"read": r["ok"], "intents": [normalize_intent(x, i) for i, x in enumerate(raw) if isinstance(x, dict)], "warming": r["warming"],
+            "retry_after_seconds": r["retry_after_seconds"], "reason": r["reason"], "not_found": bool(r.get("not_found"))}
+
+
+def multi_intent_view(read):
+    """The multi-intent view of one offer. candidates ordered by first taker (earliest create time). multi_intent is True for 2+ intents, False
+    for 0 or 1, None when the intents read failed or was warming."""
+    candidates = order_intents((read or {}).get("intents") or [])
+    multi = (len(candidates) >= 2) if (read or {}).get("read") else None
+    first = candidates[0] if candidates else None
+    recommend = None
+    if first:
+        recommend = {"action": "sign_first_only", "ref": first["ref"], "taker": first["taker"], "created": first["created"], "created_at": first["created_at"],
+                     "reason": "several intents are on this offer: sign only the first taker's intent (earliest create time)" if multi else "one intent: it is the first taker"}
+    return {"multi_intent": multi, "intent_count": len(candidates) if (read or {}).get("read") else None, "candidates": candidates, "first_taker": first,
+            "signed_count": len([c for c in candidates if c["receipt_ready"]]), "recommend": recommend,
+            "order_basis": "created" if any(c["created"] is not None for c in candidates) else ("list_order" if candidates else None)}
+
+
+def other_taker_intent_check(intents, ref=None, taker=None, read=True, warming=False, offer_state=None):
+    """Pure check. Blocks (hint other_taker_intent) when another taker's intent is signed (receipt_ready) or broadcast. When ours (ref / taker) is
+    unknown, a single intent is taken as ours; with 2 or more intents and no identity the check fails closed."""
+    if not read:
+        return {"ok": False, "checked": False, "hint": "intents_warming" if warming else "intents_unreadable", "others": [], "contested": None, "intent_count": None,
+                "detail": "minepoa intents read is warming; retry later, do not broadcast" if warming else "could not read minepoa intents; do not broadcast until they are read"}
+    lst = [_normalized(x, i) for i, x in enumerate(intents or []) if isinstance(x, dict)]
+
+    def is_ours(it):
+        return bool((ref and it["ref"] == ref) or (taker and it["taker"] and it["taker"] == taker))
+    known = bool(ref or taker)
+    hot = [it for it in lst if it["receipt_ready"] or it["broadcast"]]
+    if known:
+        others = [it for it in hot if not is_ours(it)]
+    elif len(lst) <= 1:
+        others = []
+    else:
+        others = hot
+    slim = lambda it: {"ref": it["ref"], "taker": it["taker"], "receipt_ready": it["receipt_ready"], "broadcast": it["broadcast"], "created": it["created"]}
+    # 0.6.8 (round 2 d): the same check also requires the offer to still be open (or unknown) and that no other intent has broadcast.
+    st = str(offer_state).lower() if offer_state not in (None, "") else None
+    offer_closed = offer_open_of(st) is False
+    n = len(lst)
+    contested = n >= 2
+    base = {"contested": contested, "intent_count": n, "offer_state": st, "identity_known": known,
+            "contested_warning": f"contested: {n} intents are registered on this offer; only one can fill it" if contested else None}
+    if others or offer_closed:
+        parts = []
+        if others:
+            parts.append("another taker's intent on this offer is signed or broadcast" if known else
+                         "the offer has several intents and one is signed or broadcast, and your own intent is not identified (pass payment_ref or taker)")
+        if offer_closed:
+            parts.append(f"the offer is {st}, not open")
+        return dict(base, ok=False, checked=True, hint="other_taker_intent", others=[slim(x) for x in others],
+                    detail=f"other_taker_intent: {'; '.join(parts)}; do not broadcast your payment")
+    return dict(base, ok=True, checked=True, hint=None, others=[],
+                detail="no intents on this offer" if n == 0 else f"no other taker's intent is signed or broadcast ({n} intent{'' if n == 1 else 's'})")
+
+
+def _fill_ids(o):
+    ids = []
+    if not isinstance(o, dict):
+        return ids
+    for k in ("fill_txids", "fillTxids", "fills"):
+        for f in (o.get(k) if isinstance(o.get(k), list) else []):
+            v = f if isinstance(f, str) else (f.get("fill_txid") or f.get("txid") or f.get("id")) if isinstance(f, dict) else None
+            if isinstance(v, str) and _HEX64.fullmatch(v) and v not in ids:
+                ids.append(v)
+    for k in ("fill_txid", "fillTxid"):
+        v = o.get(k)
+        if isinstance(v, str) and _HEX64.fullmatch(v) and v not in ids:
+            ids.append(v)
+    return ids
+
+
+def _fill_refs_from(row):
+    out = []
+    if not isinstance(row, dict):
+        return out
+    o = dict(row)
+    if isinstance(row.get("offer"), dict):
+        o.update(row["offer"])
+    for f in (o.get("fills") if isinstance(o.get("fills"), list) else []):
+        if isinstance(f, dict):
+            proof = f.get("proof") if isinstance(f.get("proof"), dict) else {}
+            ref = proof.get("ref") or f.get("ref") or f.get("ext_ref") or f.get("payment_ref")
+            if isinstance(ref, str) and ref:
+                fid = f.get("fill_txid") or f.get("txid") or f.get("id")
+                out.append({"ref": ref, "source": "minepoa_fills", "fill_txid": fid if isinstance(fid, str) and fid else None})
+    proof = o.get("proof") if isinstance(o.get("proof"), dict) else {}
+    if isinstance(proof.get("ref"), str) and proof.get("ref"):
+        out.append({"ref": proof["ref"], "source": "minepoa_proof", "fill_txid": None})
+    return out
+
+
+def orphan_payment(swap, offer, payment_ref=None, ref=None, intent_id=None, intent=None, taker=None, broadcast=None, record=None, minepoa=None, scan=None):
+    """Orphan-payment detection (read only). An orphan payment is a taker's payment that was broadcast against an offer whose fill went to another
+    intent (another ref). Evidence: minepoa /api/swap-intents/<offer> (your intent's broadcast flag), minepoa /api/swaps/<offer> (fill ids, and a fill's
+    proof.ref when listed), the minepoa fill tx GET /api/explorer/tx/<fill> (body.proof.ref), and POAScan's swaps row (ext_ref) when available.
+    orphan is True / False, or None when unknown (no fill yet, your broadcast unknown, or the fill's ref not readable).
+    The refund path is a request to the maker or operator; the SDK never moves funds."""
+    if not (isinstance(offer, str) and _HEX64.fullmatch(offer)):
+        raise ValueError("offer must be a 64-hex offer id")
+    mp = minepoa or getattr(swap, "minepoa", None) or swap
+    sc = scan or getattr(swap, "scan_client", None) or getattr(swap, "_scan", None) or getattr(swap, "scan", None)
+    rec = record if isinstance(record, dict) else None
+    my_ref = _s(payment_ref) or _s(ref) or _s(intent_id) or (_s(intent.get("ref")) if isinstance(intent, dict) else _s(intent)) or (_s(rec.get("payment_ref") or rec.get("paymentRef")) if rec else None)
+    taker = _s(taker) or (_s(rec.get("taker")) if rec else None)
+    evidence = []
+    ir = read_offer_intents(mp, offer)
+    intents = ir["intents"]
+    mine = None
+    if my_ref:
+        mine = next((x for x in intents if x["ref"] == my_ref), None)
+    elif taker:
+        hits = [x for x in intents if x["taker"] == taker]
+        if len(hits) == 1:
+            mine, my_ref = hits[0], hits[0]["ref"]
+    my_bc = broadcast if isinstance(broadcast, bool) else (mine["broadcast"] if mine else None)
+    if my_bc is None and rec and isinstance(rec.get("broadcast"), bool):
+        my_bc = rec["broadcast"]
+    slim = lambda x: {"ref": x["ref"], "taker": x["taker"], "receipt_ready": x["receipt_ready"], "broadcast": x["broadcast"], "created": x["created"]}
+    evidence.append({"source": "minepoa_intents", "read": ir["read"], "warming": ir["warming"], "retry_after_seconds": ir["retry_after_seconds"], "intents": [slim(x) for x in intents]})
+
+    fill_refs, fill_ids = [], []
+    sr = _read_json(mp, f"/api/swaps/{offer}")
+    body = sr["body"]
+    srow = body if isinstance(body, dict) else next((x for x in body if isinstance(x, dict) and (x.get("offer_id") or x.get("id")) == offer), None) if isinstance(body, list) else None
+    if srow:
+        fill_ids += [i for i in _fill_ids(srow) if i not in fill_ids]
+        fill_refs += _fill_refs_from(srow)
+    evidence.append({"source": "minepoa_swaps", "read": sr["ok"], "warming": sr["warming"], "state": (srow or {}).get("state"), "fill_txids": list(fill_ids)})
+
+    for fid in fill_ids[:3]:
+        if any(f.get("fill_txid") == fid for f in fill_refs):
+            continue
+        tx = _read_json(mp, f"/api/explorer/tx/{fid}")
+        tb = tx["body"] if isinstance(tx["body"], dict) else {}
+        b = tb.get("body") if isinstance(tb.get("body"), dict) else tb
+        proof = b.get("proof") if isinstance(b.get("proof"), dict) else {}
+        pref = _s(proof.get("ref"))
+        if pref:
+            fill_refs.append({"ref": pref, "source": "minepoa_fill_tx", "fill_txid": fid})
+        evidence.append({"source": "minepoa_fill_tx", "fill_txid": fid, "read": tx["ok"], "proof_ref": pref})
+    if sc is not None and callable(getattr(sc, "request", None)) and not fill_refs:
+        try:
+            row = sc.request("GET", f"/api/v1/swaps/{offer}")
+            o = row.get("offer") if isinstance(row, dict) and isinstance(row.get("offer"), dict) else row
+            o = o if isinstance(o, dict) else {}
+            ext = _s(o.get("ext_ref"))
+            fill_ids += [i for i in _fill_ids(o) if i not in fill_ids]
+            if ext:
+                fill_refs.append({"ref": ext, "source": "poascan_swaps_row", "fill_txid": _s(o.get("fill_txid"))})
+            evidence.append({"source": "poascan_swaps_row", "read": True, "ext_ref": ext, "taker": _addr(o.get("taker"))})
+        except Exception as e:
+            evidence.append({"source": "poascan_swaps_row", "read": False, "reason": E.clean_text(str(e), 80)})
+    uniq = []
+    for f in fill_refs:
+        if f["ref"] not in uniq:
+            uniq.append(f["ref"])
+    orphan, reasons = None, []
+    if not my_ref:
+        reasons.append("your payment ref is not known: pass payment_ref (or a store record that saved it)")
+    elif not fill_ids and not uniq:
+        reasons.append("minepoa is warming: no fill evidence yet" if sr["warming"] else "no fill on this offer yet: not an orphan (yet)")
+    elif not uniq:
+        reasons.append("the offer has a fill but the fill's payment ref is not readable from minepoa or POAScan")
+    elif my_bc is not True:
+        if my_ref in uniq:
+            orphan = False
+            reasons.append("the fill cites your ref")
+        else:
+            if my_bc is False:
+                orphan = False
+                reasons.append("your payment is not broadcast: nothing was paid, so it is not an orphan")
+            else:
+                reasons.append("your payment's broadcast state is unknown")
+    elif my_ref in uniq:
+        orphan = False
+        reasons.append("the fill cites your payment ref: your payment is the one that filled the offer")
+    else:
+        orphan = True
+        reasons.append("your payment was broadcast, but the fill cites another intent's ref")
+    fill_ref = uniq[0] if len(uniq) == 1 else None
+    return {
+        "offer": offer, "payment_ref": my_ref, "taker": taker, "my_broadcast": my_bc, "orphan": orphan,
+        "fill_txids": fill_ids, "fill_refs": fill_refs, "fill_ref": fill_ref, "intents": [slim(x) for x in intents],
+        "evidence": evidence, "reasons": reasons,
+        "refund_path": {"kind": "request", "to": ["maker", "minepoa operator"], "sdk_moves_funds": False, "text": ORPHAN_REFUND_PATH,
+                        "cite": {"offer": offer, "payment_ref": my_ref, "fill_txids": fill_ids, "fill_ref": fill_ref}},
+    }
+
+
+def read_offer_state(minepoa, offer):
+    """Read minepoa GET /api/swaps/<offer> once and return its state string (open, held, filled, ...) or None. Never raises."""
+    r = _read_json(minepoa, f"/api/swaps/{offer}")
+    b = r["body"]
+    row = next((x for x in b if isinstance(x, dict) and (x.get("offer_id") or x.get("id")) == offer), None) if isinstance(b, list) else b
+    o = {**row, **row["offer"]} if isinstance(row, dict) and isinstance(row.get("offer"), dict) else row
+    if not isinstance(o, dict):
+        return None
+    st = o.get("state") or o.get("status")
+    # "held" is a take in progress, but a held row that lists fills (b85acc2c after 5c446d2e) is settled by a fill: report it as filled.
+    if _fill_ids(o) and not (isinstance(st, str) and re.search(r"filled|settled|attested", st, re.I)):
+        return "filled"
+    return st if isinstance(st, str) and st else None
+
+
+OFFER_OPEN_STATES = {"open", "live", "held", "taken", "pending_receipt", "receipt_ready", "payment_held", "payment_held_awaiting_receipt"}
+
+
+def offer_open_of(st):
+    return None if st in (None, "") else str(st).lower() in OFFER_OPEN_STATES
+
+
+# ---------- receipt signed reconciliation (W18) ----------
+W18_OBSERVED_LAG_S = 25
+
+
+def _signed_flag(x):
+    if not isinstance(x, dict):
+        return None
+    for k in ("signed", "receipt_ready", "receiptReady", "receipt_signed", "receiptSigned"):
+        if isinstance(x.get(k), bool):
+            return x[k]
+    return None
+
+
+def _checkin_list(checkin):
+    if checkin is None:
+        return None
+    b = checkin.get("response") if isinstance(checkin, dict) and isinstance(checkin.get("response"), dict) else checkin
+    if isinstance(b, list):
+        return b
+    if isinstance(b, dict):
+        for k in ("receipts_signed", "receiptsSigned", "signed", "receipts", "pending"):
+            if isinstance(b.get(k), list):
+                return b[k]
+    return None
+
+
+def reconcile_receipt_signed(offer=None, intents=None, checkin=None, intents_read_at=None, checkin_read_at=None):
+    """W18: reconcile the signed state of each intent on one offer from two sources: minepoa GET /api/swap-intents/<offer> (receipt_ready) and a
+    check-in reply the caller already has ({receipts_signed: [{offer, ref, signed}]}). Never calls any route; the SDK never calls the unscoped
+    signer swap-pending-receipts.
+    signed = True when either source says signed. receipt_lag_seconds is set when the sources disagree: the absolute gap between the two read
+    times when both are given, else the observed W18 figure (25 s) as an estimate."""
+    by_ref = {}
+    for i, x in enumerate(intents or []):
+        it = _normalized(x, i)
+        if it.get("ref"):
+            by_ref[it["ref"]] = {"ref": it["ref"], "intents_signed": _signed_flag(x), "checkin_signed": None}
+    cl = _checkin_list(checkin)
+    for x in cl or []:
+        if not isinstance(x, dict):
+            continue
+        if offer and x.get("offer") and x["offer"] != offer:
+            continue
+        ref = x.get("ref") or x.get("payment_ref") or x.get("intent_id")
+        if not isinstance(ref, str) or not ref:
+            continue
+        e = by_ref.setdefault(ref, {"ref": ref, "intents_signed": None, "checkin_signed": None})
+        e["checkin_signed"] = _signed_flag(x)
+    a, b_ = ts_seconds(intents_read_at), ts_seconds(checkin_read_at)
+    measured = int(round(abs(a - b_))) if a is not None and b_ is not None else None
+    rows = []
+    for e in by_ref.values():
+        i_s, c_s = e["intents_signed"], e["checkin_signed"]
+        signed = True if (i_s is True or c_s is True) else False if (i_s is False or c_s is False) else None
+        both = i_s is not None and c_s is not None
+        lag = both and i_s != c_s
+        ahead = ("checkin" if c_s else "swap_intents") if lag else None
+        rows.append(dict(e, signed=signed, lag=bool(lag), ahead=ahead,
+                         receipt_lag_seconds=(measured if measured is not None else W18_OBSERVED_LAG_S) if lag else (0 if both else None),
+                         lag_estimated=(measured is None) if lag else False,
+                         note=(f"{'the check-in reply' if ahead == 'checkin' else 'swap-intents'} shows signed while {'swap-intents' if ahead == 'checkin' else 'the check-in reply'} does not yet "
+                               f"(W18 lag{', about 25 s observed' if measured is None else ''}); treated as signed") if lag else None))
+    any_lag = any(r["lag"] for r in rows)
+    all_signed = [r["signed"] for r in rows]
+    return {"offer": offer, "intents": rows,
+            "signed": True if True in all_signed else False if rows and all(s is False for s in all_signed) else None,
+            "lag": any_lag, "receipt_lag_seconds": (measured if measured is not None else W18_OBSERVED_LAG_S) if any_lag else (0 if cl is not None else None),
+            "checkin_supplied": cl is not None,
+            "note": ("the two sources disagree on signed for at least one intent; signed from either source counts as signed" if any_lag else
+                     "the sources agree" if cl is not None else "no check-in reply supplied: signed comes from swap-intents only")}

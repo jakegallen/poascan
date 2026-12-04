@@ -1,6 +1,7 @@
 // Planning and watching helpers for POASwap. Read only: they return plans as data and read public endpoints.
 // Nothing here signs, holds keys or sends payment, and no step runs by itself. Browser safe: no node: imports.
 import { PoascanError, parseWarming } from "./errors.js";
+import { readOfferIntents, otherTakerIntentCheck, readOfferState } from "./intents.js";
 
 /** The stages /track reports, in order. A swap moves through them; the middle ones are not exposed publicly until a fill. */
 export const SWAP_STAGES = Object.freeze(["offered", "taken", "intent", "payment_held", "receipt", "broadcast", "fill_pending", "filled"]);
@@ -436,7 +437,7 @@ export async function spendablePoa(client, address, { signal, scan } = {}) {
   return { address: addr, poa, spendable, source: source ?? null, asOf, stale, found: !!found, warning: poa == null && spendable == null ? "address response had no spendable or balance field" : null, raw: row };
 }
 
-export async function preflight(client, { offerId, pair, side = "buy", amount, signal, allowOffMarket = false, address, size, lastTakeError, nonceAccountKnown = null } = {}) {
+export async function preflight(client, { offerId, pair, side = "buy", amount, signal, allowOffMarket = false, address, size, lastTakeError, nonceAccountKnown = null, taker = null, paymentRef = null, minepoa = null } = {}) {
   const swap = swapOf(client);
   const checks = []; const warnings = [];
   const add = (name, ok, detail) => checks.push({ name, ok: !!ok, detail });
@@ -547,8 +548,23 @@ export async function preflight(client, { offerId, pair, side = "buy", amount, s
     newNonceAccount: newAccount, totalLamports: (payL ?? 0) + feeL + refreshL + rentCounted,
     totalSol: ((payL ?? 0) + feeL + refreshL + rentCounted) / 1e9,
     note: "nonce refresh: a standalone advanceNonce tx (5,000 lamports) runs during a take. Nonce rent (about 1,060,000 lamports) is paid only when a new nonce account is created; pass nonceAccountKnown: true when you already have one. minepoa exposes no reuse or close route for the nonce account." };
+  // 0.6.8 (b85acc2c): taker side. Refuse to broadcast when another taker's intent on this offer is already signed (receipt_ready) or broadcast.
+  // Pass paymentRef (your intent's ref) or taker (your poa1) so your own intent is not counted as another taker's.
+  let otherTaker = null;
+  if (offerId) {
+    const mp = minepoa || swap?.minepoa || (client && client.minepoa) || null;
+    const ir = await readOfferIntents(mp, offerId, signal);
+    const offerState = await readOfferState(mp, offerId, signal);
+    otherTaker = otherTakerIntentCheck(ir.intents, { ref: paymentRef, taker, read: ir.read, warming: ir.warming, offerState });
+    otherTaker.retryAfterSeconds = ir.retryAfterSeconds ?? null;
+    add("other_taker_intent", otherTaker.ok, otherTaker.detail);
+    const c = checks[checks.length - 1];
+    c.hint = otherTaker.hint;
+    if (otherTaker.contested) warnings.push({ code: "contested", msg: otherTaker.contestedWarning });
+  }
   const failed = checks.filter((c) => !c.ok);
-  return { ok: failed.length === 0 && checks.length > 0, blockers: failed.map((c) => `${c.name}: ${c.detail}`), checks: [...checks], fundingNeed: checks.funding ?? null, nonceRent: checks.nonceRent ?? null, solCosts, durableBuild, warnings, defer };
+  const hints = [...new Set(failed.map((c) => c.hint).filter(Boolean))];
+  return { ok: failed.length === 0 && checks.length > 0, blockers: failed.map((c) => `${c.name}: ${c.detail}`), checks: [...checks], hints, fundingNeed: checks.funding ?? null, nonceRent: checks.nonceRent ?? null, solCosts, durableBuild, otherTakerIntent: otherTaker, warnings, defer };
 }
 
 /** Solana fee of one advanceNonce (nonce refresh) tx, in lamports (W13). */

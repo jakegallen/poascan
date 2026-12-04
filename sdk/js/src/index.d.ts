@@ -48,7 +48,7 @@ export interface MakerOfferPlan { ok: boolean; blocked: boolean; reasons: PlanRe
 export declare function makerOfferPlan(options: { pair: string; poa: number; wantAmount?: number; pricePer1M?: number; ttlSeconds?: number; verifiedAddress?: string; idempotencyKey?: string }): MakerOfferPlan;
 export interface TakePlan { ok: boolean; blocked: boolean; reasons: PlanReason[]; warnings: PlanReason[]; offer: { id: string; pair: string; poa: number; want: number; held: boolean; payoutState: string; amount?: number; payTo?: string | null; pay_to?: string | null; expiresTs?: number | null } | null; quote: any; result: QuoteResult | null; steps: PlanStep[]; custody: string }
 export declare function quoteToTake(client: SwapClient, offerId: string, options?: { signal?: AbortSignal; allowOffMarket?: boolean }): Promise<TakePlan>;
-export interface PreflightResult { ok: boolean; blockers: string[]; warnings?: string[]; defer?: boolean; checks: Array<{ name: string; ok: boolean; detail: string }>; fundingNeed: unknown; nonceRent: unknown; solCosts?: { paymentLamports: number | null; networkFeeLamports: number; nonceRefreshLamports: number; nonceRentLamports: number | null; newNonceAccount: boolean | null; totalLamports: number; totalSol: number; note: string }; durableBuild?: DurableBuild | null }
+export interface PreflightResult { ok: boolean; blockers: string[]; hints?: string[]; otherTakerIntent?: OtherTakerIntentCheck | null; warnings?: Array<string | { code: string; msg: string }>; defer?: boolean; checks: Array<{ name: string; ok: boolean; detail: string }>; fundingNeed: unknown; nonceRent: unknown; solCosts?: { paymentLamports: number | null; networkFeeLamports: number; nonceRefreshLamports: number; nonceRentLamports: number | null; newNonceAccount: boolean | null; totalLamports: number; totalSol: number; note: string }; durableBuild?: DurableBuild | null }
 export declare function swapOf(client: SwapClient | PoascanClient | { swap?: SwapClient }): SwapClient | unknown;
 export declare function scanOf(client: ScanClient | PoascanClient | SwapClient | { scan?: ScanClient }): ScanClient | null;
 export interface SpendablePoa {
@@ -145,7 +145,8 @@ export declare class SwapClient extends BaseClient {
   receiptGuard(options: { offer: string; intent: string | { ref?: string; payment_ref?: string; paymentRef?: string }; offers?: string[]; agent?: string; signal?: AbortSignal; checkWindow?: boolean }): Promise<ReceiptGuard>;
   takeFlow(options: TakeFlowOptions): Promise<TakeFlowResult>;
   /** 0.6.7 */ broadcastHeld(offerId: string, options?: { store?: any; signer?: (ctx: any) => Promise<{ headers: Record<string, string> }>; approve?: (x: any) => boolean | Promise<boolean>; autoComplete?: boolean; dryRun?: boolean; timeoutMs?: number; takeTimeoutMs?: number; key?: string; send?: (req: any) => Promise<any>; signal?: AbortSignal; now?: () => number; lock?: any; taker?: string }): Promise<Record<string, any>>;
-  /** 0.6.7 */ signReceipt(options: { offer?: string; offerId?: string; intent?: string | { ref?: string; payment_ref?: string }; ref?: string; offers?: string[]; agent?: string; signal?: AbortSignal; checkWindow?: boolean }): Promise<Record<string, any>>;
+  /** 0.6.7 */ signReceipt(options: { offer?: string; offerId?: string; intent?: string | { ref?: string; payment_ref?: string }; intentId?: string; ref?: string; offers?: string[]; agent?: string; signal?: AbortSignal; checkWindow?: boolean }): Promise<Record<string, any>>;
+  /** 0.6.8: orphan-payment detection (read only). */ orphanPayment(options?: Parameters<typeof orphanPayment>[1]): Promise<Record<string, any>>;
   alerts(): AlertsApi;
   /** Follow a public stream, read only: "book", "fills" (optional pair), "track" (offer required) or "agent" (token required, Authorization header only). */
   stream(name: "book" | "fills" | "track" | "agent", options?: StreamOptions & { pair?: string; offer?: string; token?: string }): AsyncGenerator<StreamEvent, void, void>;
@@ -197,7 +198,7 @@ export declare class PoascanClient {
   scan: ScanClient;
   swap: SwapClient;
   minepoa: MinepoaClient;
-  preflight(options?: { offerId?: string; pair?: string; side?: "buy" | "sell"; amount?: number; signal?: AbortSignal; allowOffMarket?: boolean; address?: string; size?: number }): Promise<PreflightResult>;
+  preflight(options?: { offerId?: string; pair?: string; side?: "buy" | "sell"; amount?: number; signal?: AbortSignal; allowOffMarket?: boolean; address?: string; size?: number; taker?: string | null; paymentRef?: string | null; minepoa?: unknown }): Promise<PreflightResult>;
   spendablePoa(address: string, options?: { signal?: AbortSignal; scan?: ScanClient }): Promise<SpendablePoa>;
   receiptGuard(options: { offer: string; intent: string | { ref?: string; payment_ref?: string; paymentRef?: string }; offers?: string[]; agent?: string; signal?: AbortSignal; checkWindow?: boolean }): Promise<ReceiptGuard>;
 }
@@ -292,7 +293,7 @@ export interface ReleaseReport { ok: boolean; offer: string; expectedRef: string
 /** CHECK ONLY. Never calls swap-pending-receipts and never signs: sending waits on the owner's approval. Passing send throws FlowStopped. */
 export declare function releaseOne(client: SwapClient, offerId: string, expectedRef: string, options?: { offers?: string[]; agent?: string; signal?: AbortSignal; checkWindow?: boolean }): Promise<ReleaseReport>;
 export interface HostedCall { method: "GET"; path: string; query: Record<string, string>; url: string; headers: Record<string, string>; note: string }
-export interface ReceiptGuard { go: boolean; reasons: string[]; offer: string; intent: string; pending: ReleaseReport["pending"]; checkedOffers: string[]; check: ReleaseReport; hostedCall: HostedCall; wouldSend: false; sent: false; note: string }
+export interface ReceiptGuard { go: boolean; reasons: string[]; multiIntent?: boolean | null; intentCount?: number | null; candidates?: IntentCandidate[]; firstTaker?: IntentCandidate | null; recommend?: { action: "sign_first_only"; ref: string; taker: string | null; created: number | null; createdAt: string | null; reason: string } | null; expectedIsFirst?: boolean | null; orderBasis?: "created" | "list_order" | null; offer: string; intent: string; pending: ReleaseReport["pending"]; checkedOffers: string[]; check: ReleaseReport; hostedCall: HostedCall; wouldSend: false; sent: false; note: string }
 /** Runs releaseOne. go only when exactly one pending intent matches offer and intent. Returns the hosted call; the SDK never signs or sends. */
 export declare function receiptGuard(client: SwapClient, options: { offer: string; intent: string | { ref?: string; payment_ref?: string; paymentRef?: string }; offers?: string[]; agent?: string; signal?: AbortSignal; checkWindow?: boolean }): Promise<ReceiptGuard>;
 export interface TakeFlowOptions extends WriteOptions { offerId: string; alerts?: { id: string; token: string; since?: number }; until?: "filled" | "settled"; /** Plan and approve without sending or writing to the store. Default false. */ dryRun?: boolean; allowOffMarket?: boolean; /** Caller-supplied Idempotency-Key. Reused on resume. */ key?: string; stuckAfterMs?: number; onStuck?: (e: { offer: string; elapsedMs: number; stage: string }) => void; notify?: (n: { kind: "filled" | "settled" | "exception" | "stuck"; line: string; offer: string }) => void; onStage?: (e: { stage: string; offer: string; at: string }) => void; recheck?: boolean; waitReady?: boolean; readyTimeoutMs?: number; receiptTimeoutMs?: number; fillTimeoutMs?: number; settleTimeoutMs?: number; pollS?: number; /** Clear a terminal take_conflict or unresolved_take store so a later run can proceed (prefer a fresh key). */ resetConflict?: boolean; reset_conflict?: boolean; /** Taker address used to match a minepoa intent on a legacy taking resume. */ taker?: string; /** 0.6.7: send the hosted complete (re-call swap-take, same key) when the maker receipt is signed and the held payment is not broadcast. Default false: returns would "complete". */ autoComplete?: boolean; /** 0.6.7: per-request timeout for take / complete (default 90000 ms). */ takeTimeoutMs?: number }
@@ -328,10 +329,30 @@ export declare function completeCall(minepoa: unknown, offerId: string, key?: st
 /** Taker broadcast watchdog (paused taking store + intent receipt_ready true, broadcast false). Read only unless autoComplete is true. */
 export declare function broadcastHeld(client: SwapClient, offerId: string, options?: { store?: any; signer?: (ctx: any) => Promise<{ headers: Record<string, string> }>; approve?: (x: any) => boolean | Promise<boolean>; autoComplete?: boolean; dryRun?: boolean; timeoutMs?: number; takeTimeoutMs?: number; key?: string; send?: (req: any) => Promise<any>; signal?: AbortSignal; now?: () => number; lock?: any; taker?: string; onStuck?: (e: any) => void }): Promise<Record<string, any>>;
 /** 0.6.7: returns status "unsupported" (minepoa has no single-offer receipt signing route) with receiptGuard's exactly-one result and the unscoped hosted call described, never sent. */
-export declare function signReceipt(client: SwapClient, options: { offer?: string; offerId?: string; intent?: string | { ref?: string; payment_ref?: string }; ref?: string; offers?: string[]; agent?: string; signal?: AbortSignal; checkWindow?: boolean }): Promise<Record<string, any>>;
+export declare function signReceipt(client: SwapClient, options: { offer?: string; offerId?: string; intent?: string | { ref?: string; payment_ref?: string }; intentId?: string; ref?: string; offers?: string[]; agent?: string; signal?: AbortSignal; checkWindow?: boolean }): Promise<Record<string, any>>;
 export declare function readReceiptState(minepoa: unknown, offer: string, ref: string, signal?: AbortSignal): Promise<{ read: boolean; receiptReady?: boolean; broadcast?: boolean | null; state?: unknown; status?: number | null; warming?: boolean; reason?: string }>;
 /** 0.6.7 (W15): read until two reads in a row agree, bounded by maxReads (default 3). Reads only. */
 export declare function consistentStage(read: () => Promise<any>, options?: { maxReads?: number; gapMs?: number; sleep?: (ms: number) => Promise<void> }): Promise<{ stage: any; consistent: boolean; reads: number; values: any[]; warming: boolean }>;
 export declare function epochWarmOf(status: unknown): { warming: boolean | null; epoch: number | null; warm: unknown };
 export declare function testMarkOf(requested: boolean, reply: unknown, bookAsk?: unknown): { requested: boolean; accepted: boolean | null; source: "create_reply" | "poaswap_book" | null; mismatch: boolean; note: string | null };
 export declare function durableInfoOf(lastTakeError: unknown): DurableBuild | null;
+
+/** 0.6.8: one intent on an offer, ordered by first taker (rank 1 = earliest create time). */
+export interface IntentCandidate { rank: number; ref: string; taker: string | null; created: number | null; createdAt: string | null; receiptReady: boolean; broadcast: boolean; position: number }
+export interface OtherTakerIntentCheck { ok: boolean; checked: boolean; hint: "other_taker_intent" | "intents_warming" | "intents_unreadable" | null; others: Array<{ ref: string; taker: string | null; receiptReady: boolean; broadcast: boolean; created: number | null }>; identityKnown?: boolean; detail: string; retryAfterSeconds?: number | null; contested?: boolean | null; intentCount?: number | null; offerState?: string | null; contestedWarning?: string | null }
+export interface ScopedReceiptRoute { detected: false; route: null; checked: readonly string[]; description: string }
+export declare const SCOPED_RECEIPT_ROUTE: ScopedReceiptRoute;
+export declare const ORPHAN_REFUND_PATH: string;
+export declare function orderIntents(intents: unknown[]): IntentCandidate[];
+export declare function normalizeIntent(intent: unknown, position?: number): Omit<IntentCandidate, "rank"> & { signed: boolean };
+/** 0.6.8: orphan-payment detection (read only). orphan is true when your broadcast payment's offer was filled by another intent's ref; null when unknown. */
+export declare function orphanPayment(client: SwapClient, options?: { offer?: string; offerId?: string; paymentRef?: string; ref?: string; intentId?: string; intent?: string | { ref?: string }; taker?: string; broadcast?: boolean; record?: Record<string, any>; minepoa?: unknown; scan?: unknown; signal?: AbortSignal }): Promise<Record<string, any>>;
+
+/** W18: signed state of one intent, reconciled from swap-intents and a caller-supplied check-in reply. */
+export interface SignedReconcileRow { ref: string; intentsSigned: boolean | null; checkinSigned: boolean | null; signed: boolean | null; lag: boolean; ahead: "checkin" | "swap_intents" | null; receiptLagSeconds: number | null; lagEstimated: boolean; note: string | null }
+export interface SignedReconcile { offer: string | null; intents: SignedReconcileRow[]; signed: boolean | null; lag: boolean; receiptLagSeconds: number | null; checkinSupplied: boolean; note: string }
+export declare function reconcileReceiptSigned(options?: { offer?: string | null; intents?: unknown[]; checkin?: unknown; intentsReadAt?: number | string | null; checkinReadAt?: number | string | null }): SignedReconcile;
+export declare function readOfferState(minepoa: unknown, offer: string, signal?: AbortSignal): Promise<string | null>;
+export declare function offerOpenOf(state: string | null | undefined): boolean | null;
+export declare const OFFER_OPEN_STATES: Set<string>;
+export declare const W18_OBSERVED_LAG_S: 25;
