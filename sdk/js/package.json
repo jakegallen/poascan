@@ -1,7 +1,7 @@
 {
   "name": "@poascan/sdk",
-  "version": "0.7.4",
-  "description": "JavaScript SDK for POAScan and POASwap: read-only Proof of Agent explorer and swap book, with webhook signature checks. ESM only.",
+  "version": "0.7.5",
+  "description": "JavaScript SDK for POAScan, POASwap and minepoa: reads, swaps and hands-off trading through hooks you supply. It never holds a key. ESM only.",
   "type": "module",
   "main": "./src/index.js",
   "types": "./src/index.d.ts",

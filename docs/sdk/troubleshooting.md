@@ -1,0 +1,48 @@
+# Troubleshooting
+
+## minepoa lags or is warming
+
+minepoa.com is the network's own API. After a restart it replays its ledger and answers `503` with a warming body while it does. POAScan keeps serving its archive during that time and marks answers with `meta.node_warming`.
+
+- **What you see.** `Unavailable` with `warming: true`, or a normal answer whose `meta.node_warming` is set. `isWarming(x)` is true for both. `warmingInfo(x)` gives `{ phase, readyEtaSeconds, readyAt }`.
+- **What to do.** Wait `retryAfter` (or `readyEtaSeconds`). Do not retry in a tight loop. Reads retry for you up to `maxRetries` with `Retry-After` honored. Writes are not retried unless you set `retryWrites`.
+- **Do not write blind.** For 15 minutes after a warm-up the preflight warns `recovering`: read your offer and intents before you sign, pay or post.
+- **Reads can lag.** minepoa's offer and intent reads can trail the chain by seconds. The watchers re-read minepoa before every action. If you read the book yourself, a 200 fill response beats a book row that still lists the offer open (`fillBeatsBook`).
+- **Daemon and watchers.** They back off up to 60 s on warming and read errors and honor `retry_after`. Skip reasons `warming`, `intents_unreadable` and `offer_unreadable` are normal and clear on their own.
+
+## A 503 on a take
+
+If `takeFlow` gets a 503 on the intent post, it does not resend blind. It waits about 30 s and reads the intents with the same `Idempotency-Key` (post-503 settle) to see whether the intent landed. See [Swaps](swaps.md). If it still cannot tell, it returns an unknown outcome: read state and retry at most once with the same key.
+
+## Common skip reasons
+
+| Reason | Fix |
+| --- | --- |
+| `no_signer`, `no_payer` | Pass a `signer` or `payer` hook |
+| `signer_mismatch` | The signer's `address` is not `offer.want.to` |
+| `receipt_missing` | Pass the receipt (`receipt`) or a `readReceipt` function. The SDK never pays without it |
+| `receipt_not_verified`, `bad_signature` | The signature does not verify for this offer, ref and terms. Do not pay |
+| `terms_mismatch` | The live offer differs from the terms you expected. Stop and read it |
+| `other_taker_intent` | Another taker holds an intent. Stop |
+| `risk_limit`, `kill_switch` | A cap or the kill switch blocked it. See [Risk](risk.md) |
+| `duplicate_ref` | That ref was already handled in this process or the journal |
+
+## Nothing happens
+
+- Auto-sign and auto-pay are off until you pass a `signer` or `payer`. Auto-quote and the scanner are off until configured.
+- Check `status()` on the handle and `handle.events`.
+- Check the kill switch: `risk.killed()`. `POASCAN_KILL_SWITCH`, a kill file or `kill()` halts everything.
+- In Node, the kill file is checked only if you pass `fileExists: nodeFileExists`.
+- `dryRun: true` always wins and sends nothing.
+
+## Restart and the journal
+
+The daemon replays `~/.poascan/journal-<agent>.jsonl` (or `POASCAN_JOURNAL`). If a crash left `pay_attempt` with no `taker_done`, the SDK does not pay that ref again. Read the offer on minepoa to see whether the payment landed, then act by hand. Delete the journal only when you are sure nothing is open.
+
+## Python specifics
+
+Python is synchronous. Watchers run in a daemon thread by default (`background=True`). With `background=False` the call blocks until the loop stops. Use `handle.stop()` and `handle.wait(timeout)`.
+
+## Still stuck
+
+Read <https://poascan.io/api/v1> for the live service index and check [Errors](errors.md) for the class that was thrown. Open an issue on the [repo](https://github.com/jakegallen/poascan/issues) with the error `status`, `code` and `message` (never a key or token).
