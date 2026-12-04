@@ -1,7 +1,7 @@
-// 0.7.1: maker opt-in auto-sign of the release receipt when exactly one intent is on the offer.
-// Approved by Jake, 10:56 AM PT Dec 4 2026 ("Yes dude. I think the auto sign is really important.").
-// Default OFF (enabled: true opts in). Dry run by default: it reports what it would sign and posts nothing until live: true or an approve()
-// that returns true. The signer hook is supplied by the caller (the key behind offer.want.to); the SDK never holds keys.
+// 0.7.2: maker auto-sign of the release receipt when exactly one intent is on the offer. On by default when a signer is supplied.
+// 0.7.1 approval: Jake, 10:56 AM PT Dec 4 2026. Default-on: Jake, 11:48 to 11:49 AM PT Dec 4 ("Shouldn't we have it on by default"; "Nobody is using it right now besides us").
+// Opt out with autoSign: false or enabled: false. An explicit dryRun: true still wins (signs and posts nothing). The signer hook is supplied
+// by the caller (the key behind offer.want.to); the SDK never holds keys.
 // It never pays, cancels or submits a tx. The only write is POST /api/swap-receipt { offer, ref, recv_sig }, at most once per ref.
 // Browser safe: no node: imports.
 import { parseWarming, cleanText } from "./errors.js";
@@ -23,7 +23,7 @@ export const AUTO_SIGN_READ_TIMEOUT_MS = 60000;
 /** Skip reason codes reported to onSkip. */
 export const AUTO_SIGN_SKIP_REASONS = Object.freeze(["no_intent", "multiple_intents", "terms_mismatch", "already_ready", "offer_not_open", "expired",
   "warming", "intents_unreadable", "offer_unreadable", "no_taker", "duplicate_ref", "signer_mismatch", "signer_declined", "bad_signature", "post_declined",
-  "post_rejected", "post_unknown", "opt_in_required"]);
+  "post_rejected", "post_unknown", "opt_in_required", "opted_out", "no_signer"]);
 
 // Process-wide dedupe: one ref on one offer is signed and posted at most once per process, across watcher instances.
 const SIGNED_REFS = new Map();   // `${offer}:${ref}` -> { signedAt, posted, outcome }
@@ -127,17 +127,18 @@ function sleepDefault(ms, signal) {
 }
 
 /**
- * 0.7.1 maker opt-in auto-sign watcher for ONE offer.
+ * 0.7.2 maker auto-sign watcher for ONE offer. On by default, live, when a signer is supplied.
  *
  * Options:
  * - offer: 64-hex offer id, or the offer row / tx body with terms.
  * - terms: expected offer terms { maker, amount | poa_locked, want: { chain, asset, amount, to }, expires_ts, chain_id? }. When omitted and
  *   offer is a row, that row is the expectation. When omitted and offer is an id, the terms of the first successful offer read are pinned.
  * - signer: caller-supplied receipt signer hook { address?, sign(payload) } for the key behind offer.want.to. Key material is refused.
- * - enabled: false (default). true opts in.
- * - dryRun: true (default) reports what it would sign and signs and posts nothing. dryRun: false with live: true or approve() turns on signing
- *   and posting. An explicit dryRun: true always wins.
- * - live: false. approve(event): called once per receipt before signing; true or { ok: true } allows it.
+ *   With no signer, the watcher skips with no_signer (it cannot post).
+ * - autoSign / enabled: on by default. Pass autoSign: false or enabled: false to opt out.
+ * - dryRun: false (default). dryRun: true reports what it would sign and signs and posts nothing. An explicit dryRun: true always wins.
+ * - live: true (default). live: false is a dry run, unless dryRun is also false (dryRun: false forces live).
+ * - approve(event): optional; when passed, called once per receipt before signing; true or { ok: true } allows it.
  * - pollMs 5000 (never below 3000), maxBackoffMs 60000, stopWhenSigned true, maxPolls null.
  * - onSigned(event), onSkip(event with reason), onDryRun(event), onPoll(event), onStop(summary).
  * - sleep(ms, signal), now() for tests. send(request) to replace the POST.
@@ -147,13 +148,14 @@ function sleepDefault(ms, signal) {
  * { stop(), done, status(), signedRefs, events }. done resolves with the summary.
  */
 export function autoSignReceipts(minepoa, options = {}) {
-  const { offer, offerId, terms = null, signer = null, enabled = false, dryRun, live = false, approve = null, pollMs = AUTO_SIGN_POLL_MS,
+  const { offer, offerId, terms = null, signer = null, enabled, autoSign, dryRun, live, approve = null, pollMs = AUTO_SIGN_POLL_MS,
     maxBackoffMs = AUTO_SIGN_MAX_BACKOFF_MS, stopWhenSigned = true, maxPolls = null, onSigned, onSkip, onDryRun, onPoll, onStop,
     sleep = sleepDefault, now = Date.now, send = null, chainId = null, signal = null } = options;
   const id = offerId ?? (typeof offer === "string" ? offer : offer?.offer_id ?? offer?.id);
   if (!HEX64.test(String(id || ""))) throw new TypeError("offer must be a 64-hex offer id or an offer row with offer_id");
-  const explicitDry = dryRun === true;
-  const posting = !explicitDry && (live === true || dryRun === false);
+  const optedOut = autoSign === false || enabled === false;
+  const explicitDry = dryRun === true || (live === false && dryRun !== false);
+  const posting = !optedOut && !explicitDry;
   if (signer) checkSignerHook(signer, { needAddress: false });
 
   const interval = Math.max(AUTO_SIGN_MIN_POLL_MS, Number(pollMs) || AUTO_SIGN_POLL_MS);
@@ -253,7 +255,7 @@ export function autoSignReceipts(minepoa, options = {}) {
         dryReported.add(d.ref);
         emit("dry_run", { ...base, wouldSign: true, signed: false, posted: false,
           request: { method: "POST", path: "/api/swap-receipt", body: { offer: id, ref: d.ref, recv_sig: "<signature from your signer>" } },
-          detail: "dry run: would sign and post this receipt; nothing signed or posted. Start again with live: true or approve() to post." });
+          detail: "dry run: would sign and post this receipt; nothing signed or posted. Omit dryRun (or pass live: true) to post." });
       }
       return { done: false };
     }
@@ -262,8 +264,6 @@ export function autoSignReceipts(minepoa, options = {}) {
       let a;
       try { a = await approve({ kind: "maker-auto-sign-receipt", offer: id, ref: d.ref, taker: d.taker, message: d.message }); } catch { a = false; }
       if (!(a === true || a?.ok === true)) { skip("post_declined", "approve() did not allow this receipt", base); return { done: false }; }
-    } else if (live !== true) {
-      skip("post_declined", "posting needs live: true or an approve()", base); return { done: false };
     }
     // Re-read right before signing: still exactly one intent, same ref, not ready.
     const pre = await readBoth();
@@ -328,9 +328,13 @@ export function autoSignReceipts(minepoa, options = {}) {
   }
 
   async function loop() {
-    if (enabled !== true) {
-      skip("opt_in_required", "maker auto-sign is off by default; pass enabled: true to opt in");
+    if (optedOut) {
+      skip("opted_out", "maker auto-sign was opted out; omit autoSign: false (or enabled: false) to run. It is on by default when a signer is supplied.");
       return summary("disabled");
+    }
+    if (posting && !signer) {
+      skip("no_signer", "no receipt signer hook supplied; auto-sign cannot post. Pass signer for the key behind offer.want.to, or autoSign: false to opt out.");
+      return summary("no_signer");
     }
     while (!stopped) {
       polls += 1;
@@ -378,3 +382,20 @@ export function autoSignReceipts(minepoa, options = {}) {
 
 /** Test helper: clear the process-wide per-ref dedupe. */
 export function resetAutoSignDedupe() { SIGNED_REFS.clear(); }
+
+/** One-line start when the offer-post path does not have the want.to signer. */
+export const AUTO_SIGN_ONE_LINER = "autoSignReceipts(minepoa, { offer: txid, terms: signedOffer, signer: receiptSigner })";
+
+/**
+ * After a self-custody swap-offer is accepted, start the auto-sign watcher when a receipt signer (the key behind want.to) is supplied.
+ * Opt out with autoSign: false. When no receipt signer is given, returns a one-line hint and does not start a watcher.
+ */
+export function maybeStartAutoSignAfterOffer(minepoa, { signed, txid, receiptSigner, autoSign, ...watchOpts } = {}) {
+  const hint = AUTO_SIGN_ONE_LINER;
+  if (!signed || signed.type !== "swap-offer") return { autoSign: null, autoSignHint: null, autoSignStarted: false };
+  if (autoSign === false) return { autoSign: null, autoSignHint: hint, autoSignStarted: false };
+  if (!receiptSigner) return { autoSign: null, autoSignHint: hint, autoSignStarted: false };
+  const id = txid ?? signed.offer_id ?? signed.id;
+  const handle = autoSignReceipts(minepoa, { offer: { ...signed, offer_id: id, id }, offerId: id, terms: signed, signer: receiptSigner, ...watchOpts });
+  return { autoSign: handle, autoSignHint: null, autoSignStarted: true };
+}

@@ -1,4 +1,4 @@
-"""0.7.1 maker opt-in auto-sign. Offline: fixture offer terms and receipt signature from the minepoa self-custody CLI vectors, a mock minepoa."""
+"""0.7.2 maker auto-sign (on by default when a signer is supplied). Offline: fixture offer terms and receipt signature from the minepoa self-custody CLI vectors, a mock minepoa."""
 import json
 import os
 import unittest
@@ -78,12 +78,36 @@ class AutoSignTests(unittest.TestCase):
     def setUp(self):
         A.reset_auto_sign_dedupe()
 
-    def test_off_by_default(self):
+    def test_on_by_default_when_signer_supplied(self):
+        mp = MockMinepoa([intent()], offer_row())
+        sg = DummySigner()
+        signed = []
+        h = A.auto_sign_receipts(mp, offer=OFFER, terms=R["offer"], signer=sg, sleep=lambda s: None, now=lambda: NOW, max_polls=5, background=False, on_signed=signed.append)
+        self.assertEqual(h.done["reason"], "signed")
+        self.assertFalse(h.done["dry_run"])
+        self.assertEqual(len(sg.calls), 1)
+        self.assertEqual(len(posts(mp)), 1)
+        self.assertEqual(len(signed), 1)
+
+    def test_opt_out(self):
+        skips = []
+        mp = MockMinepoa([intent()], offer_row())
+        h = A.auto_sign_receipts(mp, **{**BASE, "auto_sign": False}, on_skip=lambda e: skips.append(e["reason"]))
+        self.assertEqual(h.done["reason"], "disabled")
+        self.assertEqual(skips, ["opted_out"])
+        self.assertEqual(mp.seen, [])
+        mp2 = MockMinepoa([intent()], offer_row())
+        skips2 = []
+        A.auto_sign_receipts(mp2, **{**BASE, "enabled": False}, on_skip=lambda e: skips2.append(e["reason"]))
+        self.assertEqual(skips2, ["opted_out"])
+        self.assertEqual(mp2.seen, [])
+
+    def test_no_signer(self):
         mp = MockMinepoa([intent()], offer_row())
         skips = []
-        h = A.auto_sign_receipts(mp, **{**BASE, "enabled": False}, on_skip=lambda e: skips.append(e["reason"]))
-        self.assertEqual(h.done["reason"], "disabled")
-        self.assertEqual(skips, ["opt_in_required"])
+        h = A.auto_sign_receipts(mp, offer=OFFER, terms=R["offer"], sleep=lambda s: None, now=lambda: NOW, max_polls=1, background=False, on_skip=lambda e: skips.append(e["reason"]))
+        self.assertEqual(h.done["reason"], "no_signer")
+        self.assertEqual(skips, ["no_signer"])
         self.assertEqual(mp.seen, [])
 
     def test_exactly_one_signs_once(self):
@@ -110,7 +134,7 @@ class AutoSignTests(unittest.TestCase):
         mp = MockMinepoa([intent()], offer_row())
         sg = DummySigner()
         dry = []
-        h = A.auto_sign_receipts(mp, **{**BASE, "max_polls": 3}, signer=sg, on_dry_run=dry.append)
+        h = A.auto_sign_receipts(mp, **{**BASE, "max_polls": 3, "dry_run": True}, signer=sg, on_dry_run=dry.append)
         self.assertTrue(h.done["dry_run"])
         self.assertEqual(sg.calls, [])
         self.assertEqual(posts(mp), [])
@@ -189,6 +213,37 @@ class AutoSignTests(unittest.TestCase):
         h.wait(5)
         self.assertEqual(h.done["reason"], "stopped")
         self.assertLessEqual(h.done["polls"], 3)
+
+
+    def test_submit_signed_offer_auto_starts_watcher(self):
+        from poascan import selfcustody as SC
+        offer = V["offer"]["body"]
+        row = {"offer_id": V["offer"]["txid"], "state": "open", "maker": offer["from"], "amount": offer["amount"],
+               "want": offer["want"], "expires_ts": offer["expires_ts"], "cid": offer["cid"]}
+        mp = MockMinepoa([], row)
+
+        def request(method, path, query=None, body=None, headers=None, max_retries=None, timeout=None):
+            mp.seen.append((method, path, body))
+            if path == "/api/submit":
+                return {"ok": True, "id": V["offer"]["txid"]}
+            return {"ok": True}
+
+        mp.request = request
+        r = SC.submit_signed_tx(mp, offer, approve=lambda p: True, dry_run=False, receipt_signer=DummySigner(),
+                                auto_sign_options={"max_polls": 1, "dry_run": True, "sleep": lambda s: None, "now": lambda: NOW, "background": False})
+        self.assertEqual(r["status"], "accepted")
+        self.assertTrue(r["auto_sign_started"])
+        self.assertTrue(hasattr(r["auto_sign"], "stop"))
+        summary = r["auto_sign"].done
+        self.assertTrue(summary["dry_run"])
+        self.assertGreaterEqual(summary["polls"], 1)
+        self.assertEqual([x for x in mp.seen if x[0] == "POST" and x[1] == "/api/swap-receipt"], [])
+        skipped = SC.submit_signed_tx(mp, offer, approve=lambda p: True, dry_run=False, receipt_signer=DummySigner(), auto_sign=False)
+        self.assertFalse(skipped["auto_sign_started"])
+        self.assertIsNone(skipped["auto_sign"])
+        no_signer = SC.submit_signed_tx(mp, offer, approve=lambda p: True, dry_run=False)
+        self.assertFalse(no_signer["auto_sign_started"])
+        self.assertIn("auto_sign_receipts", no_signer["auto_sign_hint"])
 
 
 if __name__ == "__main__":

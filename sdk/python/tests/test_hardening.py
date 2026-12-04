@@ -110,9 +110,9 @@ class H(unittest.TestCase):
         cls.srv.shutdown()
 
     def test_version(self):
-        self.assertEqual(poascan.__version__, "0.7.1")
+        self.assertEqual(poascan.__version__, "0.7.2")
         with open(os.path.join(HERE, "..", "pyproject.toml")) as f:
-            self.assertIn('version = "0.7.1"', f.read())
+            self.assertIn('version = "0.7.2"', f.read())
 
     # 1. host pinning
     def test_pin_refuses_paths_that_leave_the_host(self):

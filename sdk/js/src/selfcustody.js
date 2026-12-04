@@ -408,7 +408,7 @@ export async function verifyPoaSignature(body, address) {
 
 /**
  * Submit a signed PoA tx: POST /api/submit { kind: "tx", body }. Sent at most once, never retried, and only when dryRun is false and
- * approve({ kind: "self-custody-submit", txid, body }) returns true. Returns the receipt poll path. On a timeout the outcome is
+ * approve({ kind: "self-custody-submit", txid, body }) returns true. After an accepted self-custody swap-offer, starts the 0.7.2 auto-sign watcher when receiptSigner (the key behind want.to) is supplied; opt out with autoSign: false; the handle is result.autoSign (call stop()). If no receipt signer is passed, result.autoSignHint is the one-line start. Returns the receipt poll path. On a timeout the outcome is
  * "unknown, poll": read GET /api/receipt/<txid>; never resubmit blind (an identical body is deduped by the node, but a rebuilt body with a new ts is a new tx).
  */
 /** 0.7.0 (W14): default per-request timeout for a self-custody submit (swap-fill and others): 180 s. */
@@ -441,28 +441,43 @@ export async function rereadSubmitOutcome(minepoa, { txid, offer } = {}) {
   return out;
 }
 
-export async function submitSignedTx(minepoa, signed, { approve, dryRun = true, send, signal, timeoutMs = FILL_SUBMIT_TIMEOUT_MS } = {}) {
+async function attachAutoSignAfterOffer(minepoa, signed, txid, opts) {
+  // Lazy import avoids a cycle (autosign.js imports this module). The watcher starts only after a swap-offer is accepted.
+  const { maybeStartAutoSignAfterOffer, AUTO_SIGN_ONE_LINER } = await import("./autosign.js");
+  return maybeStartAutoSignAfterOffer(minepoa, { signed, txid, receiptSigner: opts?.receiptSigner, autoSign: opts?.autoSign, ...(opts?.autoSignOptions || {}) })
+    ?? { autoSign: null, autoSignHint: AUTO_SIGN_ONE_LINER, autoSignStarted: false };
+}
+
+export async function submitSignedTx(minepoa, signed, { approve, dryRun = true, send, signal, timeoutMs = FILL_SUBMIT_TIMEOUT_MS, receiptSigner, autoSign, autoSignOptions } = {}) {
   if (!signed || typeof signed !== "object" || !signed.sig) throw new TypeError("signed must be a signed PoA tx body (with sig)");
   const txid = await poaTxid(signed);
   const request = { method: "POST", path: "/api/submit", body: { kind: "tx", body: signed } };
   const poll = `/api/receipt/${txid}`;
-  if (dryRun !== false) return { status: "dry_run", txid, request, poll, sent: false };
+  const offerHint = signed.type === "swap-offer" && autoSign !== false
+    ? { autoSign: null, autoSignHint: "autoSignReceipts(minepoa, { offer: txid, terms: signedOffer, signer: receiptSigner })", autoSignStarted: false }
+    : {};
+  if (dryRun !== false) return { status: "dry_run", txid, request, poll, sent: false, ...offerHint };
   if (typeof approve !== "function") throw new TypeError("approve is required to submit: nothing is sent without it");
   const a = await approve({ kind: "self-custody-submit", txid, body: signed });
-  if (!(a === true || a?.ok === true)) return { status: "declined", txid, request, poll, sent: false, reason: cleanText(a?.reason || "not approved", 200) };
+  if (!(a === true || a?.ok === true)) return { status: "declined", txid, request, poll, sent: false, reason: cleanText(a?.reason || "not approved", 200), ...offerHint };
+  let result;
   try {
     const data = send ? await send(request) : await minepoa.request("POST", "/api/submit", { body: request.body, signal, maxRetries: 0, timeoutMs });
     const queued = data && typeof data === "object" && data.queued === true;
-    return { status: data?.duplicate === true ? "duplicate" : queued ? "queued" : "accepted", txid, request, poll, sent: true, reply: data ?? null, resend: false };
+    result = { status: data?.duplicate === true ? "duplicate" : queued ? "queued" : "accepted", txid, request, poll, sent: true, reply: data ?? null, resend: false };
   } catch (e) {
     const st = e?.status ?? null;
     const status = st != null && st >= 400 && st < 500 && st !== 408 && st !== 429 ? "rejected" : "unknown, poll";
     const reread = status === "unknown, poll" ? await rereadSubmitOutcome(minepoa, { txid, offer: signed.type === "swap-fill" ? signed.offer : null }) : null;
-    return { status, txid, request, poll, sent: true,
+    result = { status, txid, request, poll, sent: true,
       httpStatus: st, nextNonce: e?.body?.next_nonce ?? null, reason: cleanText(String(e?.body?.error || e?.message || e), 200), resend: false,
       ...(reread ? { reread } : {}),
       next: `read GET ${poll} before any retry` };
   }
+  if (signed.type === "swap-offer" && result.sent && (result.status === "accepted" || result.status === "queued" || result.status === "duplicate")) {
+    return { ...result, ...(await attachAutoSignAfterOffer(minepoa, signed, txid, { receiptSigner, autoSign, autoSignOptions })) };
+  }
+  return { ...result, ...offerHint };
 }
 
 // ---------- maker release receipt (single offer, single ref) ----------

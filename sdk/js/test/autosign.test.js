@@ -1,4 +1,4 @@
-// 0.7.1 maker opt-in auto-sign. Offline: fixture offer terms and receipt signature from the minepoa self-custody CLI vectors, a mock minepoa.
+// 0.7.2 maker auto-sign (on by default when a signer is supplied). Offline: fixture offer terms and receipt signature from the minepoa self-custody CLI vectors, a mock minepoa.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -36,14 +36,44 @@ function signer(sig = R.recvSig) { const calls = []; return { address: R.signedB
 const instantSleep = () => Promise.resolve();
 const base = { offer: OFFER, terms: R.offer, enabled: true, sleep: instantSleep, now: () => NOW, maxPolls: 1 };
 
-test("0.7.1 auto-sign is off by default: no reads, opt_in_required", async () => {
+test("0.7.2 auto-sign is on by default when a signer is supplied: signs and posts live", async () => {
+  A.resetAutoSignDedupe();
+  const mp = mockMinepoa({ intents: [intent()], offer: offerRow() });
+  const sg = signer();
+  const signed = [];
+  const h = A.autoSignReceipts(mp, { offer: OFFER, terms: R.offer, signer: sg, sleep: instantSleep, now: () => NOW, maxPolls: 5, onSigned: (e) => signed.push(e) });
+  const s = await h.done;
+  assert.equal(s.reason, "signed");
+  assert.equal(s.dryRun, false);
+  assert.equal(sg.calls.length, 1);
+  assert.equal(posts(mp).length, 1);
+  assert.equal(signed.length, 1);
+});
+
+test("0.7.2 opt-out: autoSign: false and enabled: false do no reads", async () => {
+  A.resetAutoSignDedupe();
+  const skips = [];
+  const mp = mockMinepoa({ intents: [intent()], offer: offerRow() });
+  const h = A.autoSignReceipts(mp, { ...base, autoSign: false, onSkip: (e) => skips.push(e.reason) });
+  const s = await h.done;
+  assert.equal(s.reason, "disabled");
+  assert.deepEqual(skips, ["opted_out"]);
+  assert.equal(mp.seen.length, 0);
+  const mp2 = mockMinepoa({ intents: [intent()], offer: offerRow() });
+  const skips2 = [];
+  await A.autoSignReceipts(mp2, { ...base, enabled: false, onSkip: (e) => skips2.push(e.reason) }).done;
+  assert.deepEqual(skips2, ["opted_out"]);
+  assert.equal(mp2.seen.length, 0);
+});
+
+test("0.7.2 no signer: skip no_signer and do no reads when live", async () => {
   A.resetAutoSignDedupe();
   const mp = mockMinepoa({ intents: [intent()], offer: offerRow() });
   const skips = [];
-  const h = A.autoSignReceipts(mp, { ...base, enabled: false, onSkip: (e) => skips.push(e.reason) });
+  const h = A.autoSignReceipts(mp, { offer: OFFER, terms: R.offer, sleep: instantSleep, now: () => NOW, maxPolls: 1, onSkip: (e) => skips.push(e.reason) });
   const s = await h.done;
-  assert.equal(s.reason, "disabled");
-  assert.deepEqual(skips, ["opt_in_required"]);
+  assert.equal(s.reason, "no_signer");
+  assert.deepEqual(skips, ["no_signer"]);
   assert.equal(mp.seen.length, 0);
 });
 
@@ -71,12 +101,12 @@ test("0.7.1 exactly one intent: signs once and posts once (live)", async () => {
   assert.deepEqual(skips, ["duplicate_ref"]);
 });
 
-test("0.7.1 dry run (default when opted in) signs nothing and posts nothing", async () => {
+test("0.7.2 dryRun: true still signs nothing and posts nothing", async () => {
   A.resetAutoSignDedupe();
   const mp = mockMinepoa({ intents: [intent()], offer: offerRow() });
   const sg = signer();
   const dry = [];
-  const h = A.autoSignReceipts(mp, { ...base, maxPolls: 3, signer: sg, onDryRun: (e) => dry.push(e) });
+  const h = A.autoSignReceipts(mp, { ...base, maxPolls: 3, signer: sg, dryRun: true, onDryRun: (e) => dry.push(e) });
   const s = await h.done;
   assert.equal(s.dryRun, true);
   assert.equal(sg.calls.length, 0);
@@ -164,4 +194,31 @@ test("0.7.1 signer carrying key material is refused; stop() ends the loop", asyn
   const s = await h.done;
   assert.equal(s.reason, "stopped");
   assert.ok(s.polls <= 3);
+});
+
+test("0.7.2 submitSignedTx auto-starts the watcher after an accepted swap-offer when receiptSigner is supplied", async () => {
+  A.resetAutoSignDedupe();
+  const { submitSignedTx } = await import("../src/selfcustody.js");
+  const offer = V.offer.body;
+  const mp = mockMinepoa({
+    "POST /api/submit": { ok: true, id: V.offer.txid },
+    intents: [intent()],
+    offer: { offer_id: V.offer.txid, state: "open", maker: offer.from, amount: offer.amount, want: offer.want, expires_ts: offer.expires_ts, cid: offer.cid },
+  });
+  const sg = signer();
+  const r = await submitSignedTx(mp, offer, { dryRun: false, approve: () => true, receiptSigner: sg, autoSignOptions: { sleep: instantSleep, now: () => NOW, maxPolls: 1, dryRun: true } });
+  assert.equal(r.status, "accepted");
+  assert.equal(r.autoSignStarted, true);
+  assert.ok(r.autoSign && typeof r.autoSign.stop === "function");
+  const summary = await r.autoSign.done;
+  assert.equal(summary.dryRun, true);
+  assert.ok(summary.polls >= 1);
+  assert.equal(posts(mp).filter((x) => x[1] === "/api/swap-receipt").length, 0);
+  r.autoSign.stop();
+  const skipped = await submitSignedTx(mp, offer, { dryRun: false, approve: () => true, receiptSigner: sg, autoSign: false });
+  assert.equal(skipped.autoSignStarted, false);
+  assert.equal(skipped.autoSign, null);
+  const noSigner = await submitSignedTx(mp, offer, { dryRun: false, approve: () => true });
+  assert.equal(noSigner.autoSignStarted, false);
+  assert.match(noSigner.autoSignHint, /autoSignReceipts/);
 });
