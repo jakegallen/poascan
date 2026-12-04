@@ -361,7 +361,7 @@ def scan(now=None):
     try:
         subs = _subs_for("swap")
         if subs:
-            from .swap import events as SWE
+            from . import swapclient as SWE   # the explorer reads swaps only through the swap module's API
             cur = _st("swap_cursor")
             d = SWE.events(since=cur or None, limit=200) if cur is not None else None
             if d:
@@ -371,9 +371,9 @@ def scan(now=None):
                         n += bool(enqueue(sub, "swap", dict(e, url=f"{BASE}/api/v1/swaps/{e['offer']}")))
                 if d["next"]: _put("swap_cursor", d["next"])
             elif cur is None:
-                last = SWE.events(limit=SWE.LIMIT_MAX)
+                last = SWE.events(limit=500)
                 while last.get("more"):
-                    last = SWE.events(since=last["next"], limit=SWE.LIMIT_MAX)
+                    last = SWE.events(since=last["next"], limit=500)
                 _put("swap_cursor", last["next"] or "")   # start from now: no backlog on the first scan
     except Exception as e: log.warning("webhook swap scan: %s", type(e).__name__)
     # standing_change

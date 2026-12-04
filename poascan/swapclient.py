@@ -94,3 +94,19 @@ def book():
     except Exception:
         return dict(asks=[], last={}, bids=[])
 
+
+def events(**params):
+    """/api/v1/swaps/events: swap events (offer, intent, payment_landed, fill, release, cancel, expire) from the swap index, since a cursor (0.7.4).
+    Read live, never cached: it is a speed hint for agents, and a stale 30 s copy would defeat it."""
+    q = {k: (v if isinstance(v, list) else [v]) for k, v in params.items() if v is not None}
+    if REMOTE:
+        from urllib.parse import urlencode
+        path = "/swaps/events" + ("?" + urlencode({k: v[0] for k, v in q.items()}) if q else "")
+        try:
+            req = urllib.request.Request(REMOTE + path, headers={"User-Agent": "POAScan/1 (+https://poascan.io/about)", "Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as r: d = json.loads(r.read(5_000_000))
+            if isinstance(d, dict): d.pop("meta", None)
+            return d
+        except Exception: return None
+    from .swap import events as _E
+    return _E.events(**{k: v[0] for k, v in q.items()})
