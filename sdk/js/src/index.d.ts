@@ -420,7 +420,7 @@ export declare const SELF_CUSTODY_RECEIPT_ROUTE: { method: "POST"; path: "/api/s
 export declare function poaCanonical(value: unknown): string;
 export declare function base58Encode(bytes: Uint8Array): string;
 export declare function base58Decode(s: string): Uint8Array;
-export declare function poaTxid(body: Record<string, unknown>): Promise<string>;
+export declare function poaTxid(body: Record<string, unknown>): string;
 export declare function poaToMicros(amount: string | number): string;
 export declare function microsToPoa(micros: string | number | bigint): string;
 export declare function checkSignerHook(signer: SelfCustodySignerHook, options?: { needAddress?: boolean }): SelfCustodySignerHook;
