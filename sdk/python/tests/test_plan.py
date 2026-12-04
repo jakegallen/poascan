@@ -10,7 +10,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import poascan  # noqa: E402
-from poascan import (SwapClient, SWAP_STAGES, OFFER_STATES, POA_UNIT, OFFER_TTL, poa, stage_of, quote_result, new_idempotency_key, is_idempotency_key,
+from poascan import (MinepoaClient, SwapClient, SWAP_STAGES, OFFER_STATES, POA_UNIT, OFFER_TTL, poa, stage_of, quote_result, new_idempotency_key, is_idempotency_key,
                      IdempotencyKeys, FileKeyStore, FileStateStore, is_unknown_write_outcome, maker_offer_plan, judge_fill, PoascanError, book_read_state)  # noqa: E402
 from test_hardening import FakeOpener  # noqa: E402
 from test_stream import Clock, W, ID, js, sse, ev  # noqa: E402
@@ -173,7 +173,11 @@ class PlanTests(unittest.TestCase):
             mk(route(book([]))).quote_to_take("zz")
 
     def test_preflight(self):
-        ok = mk(route(book([ask()]))).preflight(offer_id=ID)
+        # Hermetic: preflight reads minepoa swap-intents / swaps for other_taker_intent (0.6.8). Stub it so the test does not
+        # depend on minepoa.com being up (it answers 503 while the chain is indexing after a close).
+        mp = MinepoaClient()
+        mp._opener = FakeOpener(lambda n, req: (200, [], {}) if "swap-intents" in req.full_url else (200, {"state": "open"}, {}))
+        ok = mk(route(book([ask()]))).preflight(offer_id=ID, minepoa=mp)
         self.assertTrue(ok["ok"])
         self.assertEqual((ok["funding_need"]["need"], ok["nonce_rent"], ok["blockers"]), (0.012, 0.00106, []))
         self.assertIn("not_held", " ".join(mk(route(book([ask(held=True)]))).preflight(offer_id=ID)["blockers"]))
