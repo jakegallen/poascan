@@ -1521,3 +1521,177 @@ test("0.6.8 (Plus1 3): fill evidence from any source wins and names the source t
   const s = await settlement(mk(b85Net(b85Late(), { [`/api/swaps/${B85}`]: () => json({ offer_id: B85, state: "held", fill_txids: null, fills: [FILL5C] }) })), B85);
   assert.equal(s.fillEvidence.filled, true); assert.equal(s.fillEvidenceFirstSource, "minepoa_swaps");
 });
+
+// ---------- 0.6.9: POASwap Dec 4 findings (timing, W12, W19, W21, W23, W24, W14, spoken_for) ----------
+import { tradeTiming, TRADE_STEP_MEDIANS_S, receiptAge, spokenForOf, dedupePendingReceipts, nextTakeReady, takePath, preflight as preflight069 } from "../src/index.js";
+const CEA = "2cea5ed3365708b506ed9d3798b0413f49f7c8006a4207991b6514c463722d84";
+const REF_CEA = "4Wun1gtp1q1xniUxB6AqirRT1ghpfVJhmFhWgLr5AxDMRvWKCnyLR3ZbicbWGVb6TuJKX2hazq1ZTiSLmYRdKnJB";
+const ceaIntents = () => [{ ref: REF_CEA, taker: "poa169z9r55C33n8bhwUXJwTnMutdATCV8sVR7Lm2SMXXZBC", receipt_ready: true, broadcast: false, created: 1796355584 }];
+const noDashes = (v) => assert.ok(!/[\u2013\u2014]/.test(JSON.stringify(v)), "no em or en dashes");
+
+test("0.6.9 (1): tradeTiming records per-step timestamps, durations and an ETA from the observed medians (pure)", () => {
+  assert.deepEqual({ ...TRADE_STEP_MEDIANS_S }, { takeToReceipt: 117, receiptToLanded: 50, landedToFill: 35, fillToAtt1: 1290, fillToReleased: 2533, takeToBothPaid: 4725 });
+  // 6b8ca645: take 07:01:27, receipt 07:02:26, landed 07:03:16, fill 07:03:43 PT Dec 4
+  const r = tradeTiming({ take: "2026-12-04T15:01:27Z", receipt: "2026-12-04T15:02:26Z", landed: "2026-12-04T15:03:16Z", fill: "2026-12-04T15:03:43Z" }, { now: Date.parse("2026-12-04T15:10:00Z") });
+  assert.equal(r.durations.takeToReceipt, 59);
+  assert.equal(r.durations.receiptToLanded, 50);
+  assert.equal(r.durations.landedToFill, 27);
+  assert.equal(r.steps.fill.atIso, "2026-12-04T15:03:43Z");
+  assert.equal(r.steps.att1.recorded, false);
+  assert.equal(r.latestStep, "fill");
+  assert.equal(r.eta.anchorStep, "fill");
+  assert.equal(r.eta.medianRemainingSeconds, 2533);
+  assert.equal(r.eta.etaAtIso, "2026-12-04T15:45:56Z");
+  assert.equal(r.eta.remainingSeconds, 2156);
+  assert.equal(r.eta.overdue, false);
+  // only the take: end-to-end median 1:18:45
+  const t = tradeTiming({ takeAccepted: 1796396487 }, { now: 1796396487 + 6000 });
+  assert.equal(t.eta.medianRemainingSeconds, 4725);
+  assert.equal(t.eta.overdue, true);
+  assert.equal(t.eta.remainingSeconds, 0);
+  // released: done
+  const d = tradeTiming({ take: 100, released: 4000 }, { now: 5000 });
+  assert.equal(d.eta.done, true); assert.equal(d.durations.takeToBothPaid, 3900);
+  // nothing recorded
+  assert.equal(tradeTiming({}).eta.basis, "no step recorded");
+  // out of order flagged
+  assert.deepEqual(tradeTiming({ take: 200, receipt: 100 }).outOfOrder, ["receipt is before take"]);
+  noDashes(r);
+});
+
+test("0.6.9 (2, W12): nextTakeReady and preflight expose next_take_ready_at and surface durable_in_flight early", async () => {
+  const now = Date.parse("2026-12-04T15:10:00Z");
+  const a = nextTakeReady({ lastTakeAt: "2026-12-04T15:01:27Z", now });
+  assert.equal(a.nextTakeReadyAtIso, "2026-12-04T15:16:27Z");
+  assert.equal(a.latestReadyAtIso, "2026-12-04T15:21:27Z");
+  assert.equal(a.durableInFlight, true);
+  assert.equal(a.waitSeconds, 387);
+  assert.equal(a.warning.code, "durable_in_flight");
+  const b = nextTakeReady({ lastTakeAt: "2026-12-04T15:01:27Z", now: Date.parse("2026-12-04T15:20:00Z") });
+  assert.equal(b.durableInFlight, false); assert.equal(b.warning, null);
+  const c = nextTakeReady({ lastTakeError: { body: "409-durable-in-flight: you already have an open durable build (54f6d7cea9b9)" }, now });
+  assert.equal(c.durableInFlight, true); assert.equal(c.durableBuild.buildId, "54f6d7cea9b9");
+  assert.equal(nextTakeReady({ now }).durableInFlight, null);
+  // preflight: early warning and failed durable_slot_free from lastTakeAt alone (no 409 saved)
+  const n = net();
+  const pf = await preflight069(mk(n), { offerId: ID, lastTakeAt: Math.floor(Date.now() / 1000) - 300 });
+  const chk = pf.checks.find((x) => x.name === "durable_slot_free");
+  assert.ok(chk && chk.ok === false); assert.equal(chk.hint, "durable_in_flight");
+  assert.ok(pf.hints.includes("durable_in_flight"));
+  assert.ok(pf.warnings.some((w) => w.code === "durable_in_flight"));
+  assert.ok(pf.nextTakeReadyAt > Date.now() / 1000);
+  assert.equal(pf.ok, false);
+  const pf2 = await preflight069(mk(n), { offerId: ID, lastTakeAt: Math.floor(Date.now() / 1000) - 1800 });
+  assert.equal(pf2.checks.find((x) => x.name === "durable_slot_free").ok, true);
+  assert.ok(!pf2.warnings.some((w) => w.code === "durable_in_flight"));
+  noDashes(pf);
+});
+
+test("0.6.9 (3, W19): receipt age of a signed, unbroadcast receipt; warning in receiptGuard and preflight (2cea5ed3 fixture)", async () => {
+  const now = Date.parse("2026-12-04T14:32:00Z"); // 6:32 AM PT
+  const a = receiptAge(ceaIntents(), { now });
+  assert.equal(a.signedNotBroadcast, true);
+  assert.equal(a.receiptAgeSeconds, 39136);
+  assert.equal(a.ageBasis, "intent_created_upper_bound");
+  assert.equal(a.warning.code, "receipt_signed_not_broadcast");
+  assert.ok(a.warning.msg.includes("10 h 52 min"));
+  assert.equal(a.receiptExpiresAt, null);
+  const b = receiptAge(ceaIntents(), { now, signedAt: 1796355645 });
+  assert.equal(b.ageBasis, "signed_at"); assert.equal(b.receiptAgeSeconds, 39075);
+  assert.equal(receiptAge([{ ref: "x", receipt_ready: true, broadcast: true, created: 1 }], { now }).warning, null);
+  const n = takeNet({ route: async (u) => { if (u.pathname === `/api/swap-intents/${CEA}`) return json(ceaIntents()); } });
+  const g = await receiptGuard(mk(n), { offer: CEA, intent: REF_CEA, offers: [CEA], now });
+  assert.equal(g.signedNotBroadcast, true);
+  assert.equal(g.receiptAgeSeconds, 39136);
+  assert.ok(g.warnings.some((w) => w.code === "receipt_signed_not_broadcast"));
+  const pf = await preflight069(mk(n), { offerId: CEA, minepoa: mk(n).minepoa, now });
+  assert.equal(pf.receiptAgeSeconds, 39136);
+  assert.ok(pf.warnings.some((w) => w.code === "receipt_signed_not_broadcast"));
+  noDashes(g);
+});
+
+test("0.6.9 (4, W21): maker receipt read uses swap-intents; a 403 from swap-receipt falls back to it", async () => {
+  const { readReceiptState } = await import("../src/flow.js");
+  const seen = [];
+  const mp = { read: async (p) => {
+    seen.push(p);
+    if (p.startsWith("/api/hosted/swap-receipt")) { const e = new Error("HTTP 403"); e.status = 403; e.body = { error: "not your intent" }; throw e; }
+    if (p === `/api/swap-intents/${CEA}`) return ceaIntents();
+    return [];
+  } };
+  const maker = await readReceiptState(mp, CEA, REF_CEA, undefined, { role: "maker" });
+  assert.equal(maker.source, "swap_intents"); assert.equal(maker.receiptReady, true); assert.equal(maker.broadcast, false);
+  assert.ok(!seen.some((p) => p.startsWith("/api/hosted/swap-receipt")), "maker never calls swap-receipt");
+  seen.length = 0;
+  const fb = await readReceiptState(mp, CEA, REF_CEA);
+  assert.equal(fb.source, "swap_intents"); assert.equal(fb.swapReceiptStatus, 403); assert.equal(fb.receiptReady, true);
+  assert.equal(fb.makerRead.path, `/api/swap-intents/${CEA}`);
+  noDashes(fb);
+});
+
+test("0.6.9 (5, W23): self-custody take path is a typed unsupported; takeFlow returns it without reading or sending", async () => {
+  const t = takePath({ custody: "self-custody" });
+  assert.equal(t.status, "unsupported"); assert.equal(t.reasonCode, "self_custody_take_unsupported"); assert.equal(t.sent, false);
+  assert.equal(takePath({ hostedBearer: false }).status, "unsupported");
+  assert.equal(takePath({ custody: "hosted" }).supported, true);
+  assert.equal(takePath({}).status, "unknown");
+  const n = net();
+  const r = await takeFlow(mk(n), { offerId: ID, custody: "self_custody" });
+  assert.equal(r.status, "unsupported"); assert.equal(r.reasonCode, "self_custody_take_unsupported");
+  assert.equal(n.st.log.length, 0);
+  noDashes(r);
+});
+
+test("0.6.9 (6, W24): dedupe an unscoped pending-receipts reply that re-lists already-signed intents (6b8ca645 fixture)", async () => {
+  const SIX = "6b8ca64532a07a7c4c283a40a489fbc502386b8aa1ecd73f48d9be98778ac6e5";
+  const checkin = { receipts_signed: [
+    { offer: CEA, ref: REF_CEA, signed: true },
+    { offer: SIX, ref: "3j5XBNsbhtUz", signed: true },
+  ] };
+  const d = dedupePendingReceipts({ checkin, intentsByOffer: { [CEA]: ceaIntents() } });
+  assert.equal(d.listed, 2); assert.equal(d.unique, 2);
+  assert.deepEqual(d.alreadySigned.map((e) => e.ref.slice(0, 8)).sort(), ["3j5XBNsb", "4Wun1gtp"]);
+  assert.equal(d.toSignCount, 0);
+  const dup = dedupePendingReceipts({ checkin: { receipts_signed: [{ offer: SIX, ref: "new1", signed: false }, { offer: SIX, ref: "new1", signed: false }] } });
+  assert.equal(dup.unique, 1); assert.equal(dup.duplicates[0].listedTimes, 2); assert.equal(dup.toSignCount, 1);
+  // swap-intents says signed while the reply says not signed: already signed
+  const lag = dedupePendingReceipts({ checkin: { receipts_signed: [{ offer: CEA, ref: REF_CEA, signed: false }] }, intentsByOffer: { [CEA]: ceaIntents() } });
+  assert.equal(lag.alreadySignedCount, 1);
+  const n = takeNet({ route: async (u) => { if (u.pathname === `/api/swap-intents/${CEA}`) return json(ceaIntents()); } });
+  const g = await receiptGuard(mk(n), { offer: CEA, intent: REF_CEA, offers: [CEA], checkin });
+  assert.equal(g.pendingReceipts.alreadySignedCount, 2);
+  assert.equal(g.signTimeoutMs, 120000);
+  noDashes(d);
+});
+
+test("0.6.9 (7, W14): receipt read timeout default is 120 s; a timeout does one idempotent swap-intents re-read and never resends", async () => {
+  const { readReceiptState, RECEIPT_READ_TIMEOUT_MS, TAKE_TIMEOUT_MS, SIGN_CALL_TIMEOUT_MS } = await import("../src/flow.js");
+  assert.equal(RECEIPT_READ_TIMEOUT_MS, 120000); assert.equal(TAKE_TIMEOUT_MS, 120000); assert.ok(SIGN_CALL_TIMEOUT_MS >= 90000);
+  const seen = [];
+  const mp = { read: async (p, o) => {
+    seen.push(p);
+    if (p.startsWith("/api/hosted/swap-receipt")) { assert.equal(o.timeoutMs, 120000); const e = new Error("The operation was aborted due to timeout"); e.name = "TimeoutError"; throw e; }
+    if (p === `/api/swap-intents/${CEA}`) return ceaIntents();
+    return [];
+  } };
+  const r = await readReceiptState(mp, CEA, REF_CEA);
+  assert.equal(r.timedOut, true);
+  assert.equal(r.source, "swap_intents"); assert.equal(r.receiptReady, true);
+  assert.equal(r.resend, false);
+  assert.ok(r.reread.includes("idempotent"));
+  assert.deepEqual(seen, [`/api/hosted/swap-receipt?offer=${CEA}&ref=${REF_CEA}`, `/api/swap-intents/${CEA}`]);
+});
+
+test("0.6.9: POASwap 1.1.21 spoken_for and reason_code are read from the book ask; absence is tolerated", async () => {
+  assert.deepEqual(spokenForOf({ spoken_for: true, reason_code: "receipt_held_by_other", reason: "Another agent holds this offer." }),
+    { present: true, spokenFor: true, reasonCode: "receipt_held_by_other", reason: "Another agent holds this offer." });
+  assert.deepEqual(spokenForOf({ id: "x" }), { present: false, spokenFor: null, reasonCode: null, reason: null });
+  const BOOK_SF = { pairs: [{ key: "SOL|solana", asks: [askRow({ id: CEA, spoken_for: true, reason_code: "receipt_held_by_other" })] }] };
+  const n = net({ route: async (u) => { if (u.pathname.endsWith("/book")) return json(BOOK_SF); } });
+  const pf = await preflight069(mk(n), { offerId: CEA });
+  assert.equal(pf.spokenFor, true); assert.equal(pf.reasonCode, "receipt_held_by_other");
+  assert.ok(pf.warnings.some((w) => w.code === "spoken_for"));
+  const pf0 = await preflight069(mk(net()), { offerId: ID });
+  assert.equal(pf0.spokenFor, null);
+  assert.ok(!pf0.warnings.some((w) => w.code === "spoken_for"));
+});

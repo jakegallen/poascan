@@ -363,3 +363,46 @@ export interface FillEvidence { filled: boolean; fillTxid: string | null; fillTx
 export declare function fillEvidence(sources?: { minepoaSwaps?: unknown; settlement?: unknown; poaswapStatus?: unknown; scanRow?: unknown; store?: unknown }): FillEvidence;
 export declare function fillOwnerOf(intents: unknown[], options?: { ref?: string | null; taker?: string | null }): "mine" | "other" | null;
 export declare function offerStateOfRow(row: unknown, offer?: string | null): string | null;
+
+// ---------- 0.6.9 ----------
+export type TradeStep = "take" | "receipt" | "broadcast" | "landed" | "fill" | "att1" | "released";
+export type TimeInput = number | string | null;
+export interface TradeTiming {
+  steps: Record<TradeStep, { at: number | null; atIso: string | null; recorded: boolean }>;
+  order: TradeStep[]; latestStep: TradeStep | null;
+  durations: Record<"takeToReceipt" | "receiptToBroadcast" | "receiptToLanded" | "broadcastToLanded" | "landedToFill" | "takeToFill" | "fillToAtt1" | "fillToReleased" | "takeToBothPaid", number | null>;
+  medians: { takeToReceipt: number; receiptToLanded: number; landedToFill: number; fillToAtt1: number; fillToReleased: number; takeToBothPaid: number };
+  eta: { target: "both_paid"; done: boolean; anchorStep: TradeStep | null; anchorAt: number | null; medianRemainingSeconds: number | null; etaAt: number | null; etaAtIso: string | null; elapsedSinceAnchorSeconds: number | null; remainingSeconds: number | null; overdue: boolean | null; basis: string };
+  outOfOrder: string[]; now: number; readOnly: true; note: string;
+}
+/** 0.6.9: per-step timestamps and an ETA for "both paid" from the observed medians. Pure. */
+export declare function tradeTiming(steps?: Partial<Record<TradeStep, TimeInput>> & Record<string, unknown>, options?: { now?: number | (() => number) }): TradeTiming;
+export declare const TRADE_STEPS: readonly TradeStep[];
+export declare const TRADE_STEP_MEDIANS_S: Readonly<TradeTiming["medians"]>;
+export interface Warning { code: string; msg: string }
+/** 0.6.9 (W19): age of a signed receipt that was never broadcast. Pure. */
+export declare function receiptAge(intents: unknown[], options?: { ref?: string | null; taker?: string | null; signedAt?: TimeInput; now?: number | (() => number); offer?: string | null }): {
+  offer: string | null; ref: string | null; taker: string | null; signed: boolean | null; broadcast: boolean | null; signedNotBroadcast: boolean | null;
+  receiptAgeSeconds: number | null; ageBasis: "signed_at" | "row_signed_at" | "intent_created_upper_bound" | null; signedAt: number | null; signedAtIso: string | null;
+  signedNotBroadcastIntents: Array<{ ref: string; taker: string | null }>; receiptExpiresAt: null; expiresNote: string; warning: Warning | null };
+/** 0.6.9: POASwap 1.1.21 spoken_for / reason_code (absent: present false, spokenFor null). Pure. */
+export declare function spokenForOf(row: unknown): { present: boolean; spokenFor: boolean | null; reasonCode: string | null; reason: string | null };
+/** 0.6.9 (W24): dedupe an unscoped pending-receipts reply the caller already has. Pure. */
+export declare function dedupePendingReceipts(options?: { checkin?: unknown; intents?: unknown[] | null; intentsByOffer?: Record<string, unknown[]> | null }): {
+  checkinSupplied: boolean; listed: number; unique: number; entries: Array<Record<string, unknown>>; toSign: Array<Record<string, unknown>>; alreadySigned: Array<Record<string, unknown>>;
+  alreadySignedCount: number; toSignCount: number; duplicates: Array<{ offer: string | null; ref: string; listedTimes: number }>; note: string };
+/** 0.6.9 (W12): next_take_ready_at for the taker's durable nonce slot. Pure. */
+export declare function nextTakeReady(options?: { lastTakeAt?: TimeInput; lastTakeError?: unknown; durableBuild?: unknown; now?: number | (() => number) }): {
+  nextTakeReadyAt: number | null; nextTakeReadyAtIso: string | null; latestReadyAt: number | null; latestReadyAtIso: string | null; waitSeconds: number | null;
+  durableInFlight: boolean | null; basis: "build_expires_at" | "last_take_plus_build_ttl" | null; lastTakeAt: number | null; durableBuild: unknown;
+  ttlSeconds: number; observedMaxSeconds: number; warning: Warning | null; note: string };
+export declare const DURABLE_SLOT_TTL_S: 900;
+export declare const DURABLE_SLOT_OBSERVED_MAX_S: 1200;
+/** 0.6.9 (W23): take path by custody; self-custody is status "unsupported", reasonCode self_custody_take_unsupported. Pure; never signs or sends. */
+export declare function takePath(options?: { custody?: "hosted" | "vault" | "self_custody" | string | null; hostedBearer?: boolean | null; offer?: string | null }): {
+  status: "hosted" | "unsupported" | "unknown"; supported: boolean | null; custody: "hosted" | "self_custody" | null; reasonCode: string | null; reason: string | null;
+  hostedCall: { method: "POST"; path: string; body: Record<string, unknown>; headers: Record<string, string> }; wouldSend: false; sent: false; note: string };
+export declare const SELF_CUSTODY_TAKE_UNSUPPORTED: "self_custody_take_unsupported";
+export declare const RECEIPT_READ_TIMEOUT_MS: number;
+export declare const SIGN_CALL_TIMEOUT_MS: number;
+export declare const SIGN_CALL_MIN_TIMEOUT_MS: number;

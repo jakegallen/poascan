@@ -560,6 +560,11 @@ def quote_to_take(client, offer_id, allow_off_market=False):
         ask, pair = hit
         if ask.get("held"):
             reasons.append({"code": "held", "msg": "the offer is held: a take is pending, not takeable"})
+        # 0.6.9: POASwap 1.1.21 spoken_for / reason_code (additive; absent on older POASwap). Warning only.
+        from . import intents as _intents_sf
+        _sf = _intents_sf.spoken_for_of(ask)
+        if _sf["spoken_for"] is True:
+            warnings.append({"code": "spoken_for", "msg": "spoken_for: POASwap marks this offer spoken for" + (f" ({_sf['reason_code']})" if _sf["reason_code"] else "") + "; another taker may hold the live receipt"})
         payout = ask.get("payout") if isinstance(ask.get("payout"), dict) else {}
         if not _verified(ask.get("payout")):
             msg = "payout is verified but not routable" if payout.get("state") == "verified" and payout.get("routable") is False else f"payout is {payout.get('state') or 'not reported'}, not verified"
@@ -577,8 +582,11 @@ def quote_to_take(client, offer_id, allow_off_market=False):
         if result["kind"] != "route":
             reasons.append({"code": result["kind"], "msg": result["message"]})
     ok = not reasons
+    from . import intents as _intents_sf2
+    _spoken = _intents_sf2.spoken_for_of(hit[0] if hit else None)
     return {
         "ok": ok, "blocked": not ok, "reasons": reasons, "warnings": warnings,
+        "spoken_for": _spoken["spoken_for"], "reason_code": _spoken["reason_code"],
         "offer": _quote_offer(offer_id, hit) if hit else None,
         "quote": quote, "result": result,
         "steps": [
@@ -665,7 +673,8 @@ def spendable_poa(client, address, scan=None):
             "found": bool(found), "warning": warning, "raw": row}
 
 
-def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_off_market=False, address=None, size=None, last_take_error=None, nonce_account_known=None, taker=None, payment_ref=None, minepoa=None):
+def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_off_market=False, address=None, size=None, last_take_error=None, nonce_account_known=None, taker=None, payment_ref=None, minepoa=None,
+              last_take_at=None, now=None):
     """One pre-flight: swaps available, the pinned offer still on the book and unheld with a verified payout, time left, and the funding need and
     nonce rent from a read-only compose. Accepts a SwapClient or a Client (uses client.swap). When address is set, checks spendable POA
     against size when a public read is available, otherwise warns. Never invents a balance. Fails closed: anything unreadable is a failed check."""
@@ -785,6 +794,25 @@ def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_o
         still_open = exp_s is None or exp_s > time.time()
         add("durable_slot_free", not still_open, f"durable_in_flight: an open durable build ({durable_build.get('build_id') or 'id not in body'}) holds the nonce slot; wait for it to free (BUILD_TTL_S 15 min from its create), do not retry in a loop"
             if still_open else "the saved durable build has expired")
+    # 0.6.9 (W12): also from last_take_at (the taker's previous take): next_take_ready_at = last take + BUILD_TTL_S (15 min), and durable_in_flight is
+    # surfaced early as a warning and a failed durable_slot_free check before a take is tried.
+    from . import intents as _intents_w12
+    slot = None
+    if last_take_at is not None or (durable_build and not any(c["name"] == "durable_slot_free" for c in checks)):
+        slot = _intents_w12.next_take_ready(last_take_at=last_take_at, durable_build=durable_build, now=now)
+        if last_take_at is not None and not any(c["name"] == "durable_slot_free" for c in checks):
+            busy = slot["durable_in_flight"] is True
+            checks.append({"name": "durable_slot_free", "ok": not busy, "hint": "durable_in_flight" if busy else None,
+                           "detail": (f"durable_in_flight: this taker's previous take still holds the durable nonce slot; next take ready at {slot['next_take_ready_at_iso']} (BUILD_TTL_S 15 min from the take), at the latest {slot['latest_ready_at_iso']}"
+                                      if busy else f"the durable nonce slot is free since {slot['next_take_ready_at_iso']}")})
+    elif durable_build:
+        slot = _intents_w12.next_take_ready(durable_build=durable_build, now=now)
+    if durable_build and any(c["name"] == "durable_slot_free" and not c["ok"] for c in checks):
+        for c in checks:
+            if c["name"] == "durable_slot_free":
+                c.setdefault("hint", "durable_in_flight")
+    if slot and slot.get("warning") and not any(w.get("code") == "durable_in_flight" for w in warnings):
+        warnings.append(slot["warning"])
     # 0.6.7 (W13): Solana cost of a take = payment + network fee + nonce refresh (5,000 lamports) + nonce account rent when a new nonce account is created.
     pay_l = _lam(_first(sn.get("pay"), amt))
     fee_l = _lam(sn.get("network_fee"))
@@ -800,23 +828,43 @@ def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_o
     # 0.6.8 (b85acc2c): taker side. Refuse to broadcast when another taker's intent on this offer is already signed (receipt_ready) or broadcast.
     # Pass payment_ref (your intent's ref) or taker (your poa1) so your own intent is not counted as another taker's.
     other_taker = None
+    ir_shared = None
     if offer_id:
         from . import intents as _intents
         mp = minepoa or getattr(swap, "minepoa", None) or getattr(client, "minepoa", None)
         ir = _intents.read_offer_intents(mp, offer_id)
+        ir_shared = ir
         offer_state = _intents.read_offer_state(mp, offer_id)
         other_taker = _intents.other_taker_intent_check(ir["intents"], ref=payment_ref, taker=taker, read=ir["read"], warming=ir["warming"], offer_state=offer_state)
         other_taker["retry_after_seconds"] = ir.get("retry_after_seconds")
         checks.append({"name": "other_taker_intent", "ok": bool(other_taker["ok"]), "detail": other_taker["detail"], "hint": other_taker["hint"]})
         if other_taker.get("contested"):
             warnings.append({"code": "contested", "msg": other_taker["contested_warning"]})
+    # 0.6.9 (W19): a signed receipt that was never broadcast keeps the offer spoken for; expose its age.
+    receipt = None
+    if offer_id and ir_shared is not None:
+        from . import intents as _intents_w19
+        receipt = _intents_w19.receipt_age(ir_shared["intents"] if ir_shared.get("read") else [], ref=payment_ref, taker=taker, now=now, offer=offer_id)
+        if not ir_shared.get("read"):
+            receipt = dict(receipt, signed=None, signed_not_broadcast=None, receipt_age_seconds=None, warning=None)
+        if receipt.get("warning"):
+            warnings.append(receipt["warning"])
+    # 0.6.9: POASwap 1.1.21 spoken_for / reason_code on the book ask (absent on older POASwap: spoken_for None). Warning only.
+    from . import intents as _intents_sf
+    spoken = _intents_sf.spoken_for_of(ask)
+    if spoken["spoken_for"] is True:
+        warnings.append({"code": "spoken_for", "msg": "spoken_for: POASwap marks this offer spoken for" + (f" ({spoken['reason_code']})" if spoken["reason_code"] else "") + "; another taker may hold the live receipt"})
     failed = [c for c in checks if not c["ok"]]
     hints = []
     for c in failed:
         if c.get("hint") and c["hint"] not in hints:
             hints.append(c["hint"])
     return {"ok": not failed and bool(checks), "blockers": [f"{c['name']}: {c['detail']}" for c in failed], "checks": checks, "hints": hints, "funding_need": funding, "nonce_rent": rent,
-            "sol_costs": sol_costs, "durable_build": durable_build, "other_taker_intent": other_taker, "warnings": warnings, "defer": defer}
+            "sol_costs": sol_costs, "durable_build": durable_build, "other_taker_intent": other_taker,
+            "next_take_ready_at": (slot or {}).get("next_take_ready_at"), "next_take_ready_at_iso": (slot or {}).get("next_take_ready_at_iso"), "durable_slot": slot,
+            "receipt_age_seconds": (receipt or {}).get("receipt_age_seconds"), "receipt_age": receipt,
+            "spoken_for": spoken["spoken_for"], "reason_code": spoken["reason_code"], "spoken_for_info": spoken,
+            "warnings": warnings, "defer": defer}
 
 
 NONCE_REFRESH_LAMPORTS = 5000

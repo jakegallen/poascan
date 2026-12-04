@@ -6,8 +6,11 @@
 import { PoascanError, Unauthorized, FlowStopped, WaitTimeout, ReauthRequired, SlotLatched, OutcomeUnknown, classifyError, parseWarming, normalizeFee, cleanText, isMissing } from "./errors.js";
 import { newIdempotencyKey, quoteToTake, preflight, fillConfirmed, fillIdOf, stuckClock, attestationsOf, isIdempotencyKey, awaitingAttestationOf, askPricePer1M, bestSameSideAskPx, offMarketCheck, makerAddr, bookReadState, swapOf } from "./plan.js";
 import { alertEvents } from "./alerts.js";
-import { readOfferIntents, multiIntentView, otherTakerIntentCheck, orphanPayment as orphanPaymentImpl, reconcileReceiptSigned, fillEvidence, offerStateOfRow, fillOwnerOf, SCOPED_RECEIPT_ROUTE, ORPHAN_REFUND_PATH } from "./intents.js";
-export { orderIntents, normalizeIntent, tsSeconds, reconcileReceiptSigned, readOfferState, offerOpenOf, checkinOutcome, pollCheckinOutcome, fillEvidence, fillOwnerOf, offerStateOfRow, SCOPED_RECEIPT_ROUTE, ORPHAN_REFUND_PATH } from "./intents.js";
+import { readOfferIntents, multiIntentView, otherTakerIntentCheck, orphanPayment as orphanPaymentImpl, reconcileReceiptSigned, fillEvidence, offerStateOfRow, fillOwnerOf, SCOPED_RECEIPT_ROUTE, ORPHAN_REFUND_PATH,
+  receiptAge, dedupePendingReceipts, takePath } from "./intents.js";
+export { orderIntents, normalizeIntent, tsSeconds, reconcileReceiptSigned, readOfferState, offerOpenOf, checkinOutcome, pollCheckinOutcome, fillEvidence, fillOwnerOf, offerStateOfRow, SCOPED_RECEIPT_ROUTE, ORPHAN_REFUND_PATH,
+  receiptAge, spokenForOf, dedupePendingReceipts, nextTakeReady, takePath, DURABLE_SLOT_TTL_S, DURABLE_SLOT_OBSERVED_MAX_S, SELF_CUSTODY_TAKE_UNSUPPORTED } from "./intents.js";
+export { tradeTiming, TRADE_STEPS, TRADE_STEP_MEDIANS_S } from "./timing.js";
 
 const isHex64 = (s) => /^[0-9a-f]{64}$/i.test(String(s));
 const iso = (ms) => new Date(ms).toISOString();
@@ -1024,7 +1027,7 @@ export async function releaseOne(swap, offerId, expectedRef, { offers, agent, mi
  * call for the caller to make. The SDK never signs or sends: swap-pending-receipts is unscoped and would sign
  * every pending intent on every offer the maker owns.
  */
-export async function receiptGuard(swap, { offer, intent, offers, agent, minepoa = swap.minepoa, signal, checkWindow = true, intentsRead, checkin = null, intentsReadAt = null, checkinReadAt = null } = {}) {
+export async function receiptGuard(swap, { offer, intent, offers, agent, minepoa = swap.minepoa, signal, checkWindow = true, intentsRead, checkin = null, intentsReadAt = null, checkinReadAt = null, receiptSignedAt = null, now = Date.now } = {}) {
   if (!offer) throw new TypeError("offer is required");
   if (intent == null || intent === "") throw new TypeError("intent is required");
   const expected = typeof intent === "string" ? intent : String(intent.ref ?? intent.payment_ref ?? intent.paymentRef ?? "");
@@ -1058,11 +1061,23 @@ export async function receiptGuard(swap, { offer, intent, offers, agent, minepoa
     intentsRead: { read: !!ir.read, warming: !!ir.warming, retryAfterSeconds: ir.retryAfterSeconds ?? null },
     // 0.6.8 (round 2 c, W18): signed from either swap-intents or a caller-supplied check-in reply; lag surfaced.
     signedReconcile: reconcileReceiptSigned({ offer, intents: ir.read ? ir.intents : [], checkin, intentsReadAt, checkinReadAt }),
+    // 0.6.9 (W19): age of a signed receipt that was never broadcast; warning receipt_signed_not_broadcast.
+    ...guardReceiptAge(ir, expected, receiptSignedAt, now, offer),
+    // 0.6.9 (W24): dedupe the unscoped pending-receipts reply the caller already has; already-signed intents are listed in alreadySigned.
+    pendingReceipts: checkin != null ? dedupePendingReceipts({ checkin, intentsByOffer: ir.read ? { [offer]: ir.intents } : null }) : null,
+    signTimeoutMs: SIGN_CALL_TIMEOUT_MS,
     hostedCall, scopedRoute: SCOPED_RECEIPT_ROUTE, wouldSend: false, sent: false,
     note: "check only: the SDK never signs or sends the hosted call. With several intents, sign only the first taker's.",
   };
 }
 
+
+/** 0.6.9 (W19): receipt age view for receiptGuard: the expected intent's signed, broadcast, receiptAgeSeconds and a warning when signed and not broadcast. */
+function guardReceiptAge(ir, expected, receiptSignedAt, now, offer) {
+  const ra = receiptAge(ir?.read ? ir.intents : [], { ref: expected, signedAt: receiptSignedAt, now, offer });
+  return { receiptSigned: ra.signed, receiptBroadcast: ra.broadcast, signedNotBroadcast: ra.signedNotBroadcast, receiptAgeSeconds: ra.receiptAgeSeconds, receiptAgeBasis: ra.ageBasis,
+    receiptAgeWarning: ra.warning, receiptExpiresAt: null, warnings: ra.warning ? [ra.warning] : [] };
+}
 
 /**
  * 0.6.7 (item 2): signReceipt(offerId). minepoa's hosted docs and OpenAPI list no single-offer receipt signing route: the only hosted signer is
@@ -1070,7 +1085,7 @@ export async function receiptGuard(swap, { offer, intent, offers, agent, minepoa
  * receiptGuard's exactly-one check and that hosted call described (never sent). It never calls the unscoped route. When a named ref is passed, it also
  * reads the scoped GET /api/hosted/swap-receipt?offer&ref (a read, no signing) and returns the existing receipt state, which makes a re-call idempotent.
  */
-export async function signReceipt(swap, { offer, offerId, intent, intentId, ref, offers, agent, minepoa = swap.minepoa, signal, checkWindow = true } = {}) {
+export async function signReceipt(swap, { offer, offerId, intent, intentId, ref, offers, agent, minepoa = swap.minepoa, signal, checkWindow = true, role = null } = {}) {
   const id = offer ?? offerId;
   if (!isHex64(id)) throw new TypeError("offer (offerId) must be a 64-hex offer id");
   let expected = typeof intent === "string" ? intent : intent && typeof intent === "object" ? String(intent.ref ?? intent.payment_ref ?? "") : (typeof intentId === "string" && intentId ? intentId : typeof ref === "string" ? ref : "");
@@ -1089,7 +1104,8 @@ export async function signReceipt(swap, { offer, offerId, intent, intentId, ref,
     headers: { Authorization: "Bearer <your credential; the SDK does not attach it>" },
     note: "unscoped: signs every pending intent on every offer you own. The SDK never sends it.",
   };
-  const receipt = expected ? await readReceiptState(minepoa, id, expected, signal) : { read: false, reason: "no payment ref known for this offer" };
+  // 0.6.9 (W21): a maker's receipt read uses swap-intents (swap-receipt answers 403 to makers).
+  const receipt = expected ? await readReceiptState(minepoa, id, expected, signal, { role }) : { read: false, reason: "no payment ref known for this offer" };
   const go = guard?.go === true;
   const cand = mv.candidates.find((c) => c.ref === expected) || null;
   return {
@@ -1117,23 +1133,57 @@ export function explicitWarming(body, error) {
   return { warming, retryAfterSeconds: retry ?? null };
 }
 
-/** Slow hosted reads (swap-receipt answered in 22.6 s at 7:31 PM PT Dec 3) fit inside this per-request timeout. */
-export const RECEIPT_READ_TIMEOUT_MS = 60000;
+/** 0.6.9 (W14): sign calls took up to 99 s (aa17a7a4, 07:20:26 to 07:22:05 PT Dec 4). The default per-request timeout for receipt reads is 120 s
+ * (was 60 s in 0.6.8). On a timeout the SDK does one idempotent re-read of public swap-intents; it never resends a sign. */
+export const RECEIPT_READ_TIMEOUT_MS = 120000;
+/** 0.6.9 (W14): recommended client timeout for a maker sign / check-in the caller sends itself (at least 90 s; 120 s preferred). The SDK never sends it. */
+export const SIGN_CALL_TIMEOUT_MS = 120000;
+export const SIGN_CALL_MIN_TIMEOUT_MS = 90000;
 
+const fromIntents = (ir, ref, extra = {}) => {
+  const it = ir.read ? ir.intents.find((x) => x.ref === ref) || null : null;
+  return { read: !!ir.read && !!it, source: "swap_intents", warming: !!ir.warming, retryAfterSeconds: ir.retryAfterSeconds ?? null,
+    receiptReady: it ? it.receiptReady === true : null, broadcast: it ? it.broadcast === true : null, intent: it ? { ref: it.ref, taker: it.taker, created: it.created } : null,
+    reason: !ir.read ? (ir.warming ? "swap-intents is warming; retry later" : "could not read swap-intents") : !it ? "swap-intents lists no intent with this ref" : null, ...extra };
+};
+
+/**
+ * Read the receipt state of one intent. Default: the scoped GET /api/hosted/swap-receipt?offer&ref (a read; a re-call reads the same state; never signs).
+ * 0.6.8 (round 2 a): warming only on an explicit warming body, a 503, or a retry_after on a 5xx.
+ * 0.6.9 (W21): swap-receipt is taker-only and answers 403 "not your intent" to the maker. With role: "maker" the read goes straight to public
+ * minepoa GET /api/swap-intents/<offer> (receipt_ready / broadcast of the ref); a 403 from swap-receipt also falls back to that read.
+ * 0.6.9 (W14): default timeout 120 s. When swap-receipt times out, one idempotent re-read of swap-intents is done (reread); nothing is resent.
+ * Options: timeoutMs, role ("maker" | "taker"), signal, rereadOnTimeout (default true).
+ */
 export async function readReceiptState(minepoa, offer, ref, signal, opts = {}) {
   if (signal && typeof signal === "object" && !("aborted" in signal)) { opts = signal; signal = opts.signal; }
   const timeoutMs = Number.isFinite(Number(opts.timeoutMs)) && Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : RECEIPT_READ_TIMEOUT_MS;
+  const role = typeof opts.role === "string" ? opts.role.toLowerCase() : null;
+  const makerRead = { method: "GET", path: `/api/swap-intents/${offer}`, note: "maker-side read: public, no bearer; swap-receipt is taker-only (403 for makers, W21)" };
+  if (role === "maker") {
+    const ir = await readOfferIntents(minepoa, offer, signal);
+    return { ...fromIntents(ir, ref), status: null, timedOut: false, role: "maker", makerRead, swapReceipt: "skipped: swap-receipt is taker-only (403 for makers)" };
+  }
   try {
     const r = await minepoa.read(`/api/hosted/swap-receipt?${new URLSearchParams({ offer, ref }).toString()}`, { signal, timeoutMs, maxRetries: 0, failover: false });
     const w = explicitWarming(r, null);
-    if (w.warming) return { read: false, status: 200, warming: true, retryAfterSeconds: w.retryAfterSeconds, receiptReady: null, broadcast: null, state: r && typeof r === "object" ? r : null, reason: "swap-receipt answered with a warming body; retry later" };
-    return { read: true, status: 200, warming: false, retryAfterSeconds: null, receiptReady: receiptSignedOf(r) === true, broadcast: broadcastOf(r), state: r && typeof r === "object" ? r : null };
+    if (w.warming) return { read: false, status: 200, source: "swap_receipt", warming: true, retryAfterSeconds: w.retryAfterSeconds, receiptReady: null, broadcast: null, state: r && typeof r === "object" ? r : null, reason: "swap-receipt answered with a warming body; retry later" };
+    return { read: true, status: 200, source: "swap_receipt", warming: false, retryAfterSeconds: null, receiptReady: receiptSignedOf(r) === true, broadcast: broadcastOf(r), state: r && typeof r === "object" ? r : null };
   } catch (e) {
     const w = explicitWarming(e?.body, e);
     const status = e?.status ?? null;
     const timedOut = status == null && /timeout|timed out|aborted/i.test(String(e?.name || "") + " " + String(e?.message || ""));
-    return { read: false, status, warming: w.warming, retryAfterSeconds: w.retryAfterSeconds, timedOut, receiptReady: null,
-      reason: w.warming ? "swap-receipt is warming; retry later" : status === 401 ? "swap-receipt needs your hosted bearer (401): the route answered, not warming" : timedOut ? `swap-receipt did not answer within ${Math.round(timeoutMs / 1000)} s (client timeout, not warming)` : cleanText(String(e?.message || e)) };
+    const forbidden = status === 403;
+    const base = { read: false, status, source: "swap_receipt", warming: w.warming, retryAfterSeconds: w.retryAfterSeconds, timedOut, receiptReady: null,
+      reason: w.warming ? "swap-receipt is warming; retry later" : forbidden ? "swap-receipt is taker-only (403, not your intent): makers read receipt state from swap-intents" : status === 401 ? "swap-receipt needs your hosted bearer (401): the route answered, not warming" : timedOut ? `swap-receipt did not answer within ${Math.round(timeoutMs / 1000)} s (client timeout, not warming)` : cleanText(String(e?.message || e)) };
+    if (forbidden || (timedOut && opts.rereadOnTimeout !== false)) {
+      const ir = await readOfferIntents(minepoa, offer, signal);
+      const fb = fromIntents(ir, ref);
+      return { ...base, ...fb, status, swapReceiptStatus: status, timedOut, reread: timedOut ? "idempotent re-read of swap-intents after the swap-receipt timeout; nothing resent" : null,
+        makerRead: forbidden ? makerRead : null, resend: false,
+        reason: fb.read ? (forbidden ? base.reason : `${base.reason}; read from swap-intents instead`) : `${base.reason}; swap-intents: ${fb.reason}` };
+    }
+    return base;
   }
 }
 
@@ -1189,6 +1239,9 @@ export async function takeFlow(swap, opts = {}) {
     stuckAfterMs = 20 * 60 * 1000, onStuck, key, dryRun = false, allowOffMarket = false, resetConflict = false, autoComplete = false, takeTimeoutMs = TAKE_TIMEOUT_MS } = opts;
   const resetTakeConflict = resetConflict === true || opts.reset_conflict === true;
   if (!isHex64(offerId)) throw new TypeError("offerId must be a 64-hex offer id");
+  // 0.6.9 (W23): no take path for a self-custody wallet. Typed unsupported, before any read or write.
+  const tp = takePath({ custody: opts.custody ?? null, hostedBearer: opts.hostedBearer ?? null, offer: offerId });
+  if (tp.status === "unsupported") return { status: "unsupported", stage: "new", offer: offerId, key: null, intent: null, settlement: null, record: null, reasons: [tp.reason], paymentRef: null, broadcast: null, would: null, takePath: tp, reasonCode: tp.reasonCode };
   if (typeof signer !== "function") throw new TypeError("signer is required: a function that returns { headers } with your credential");
   needApprove(approve);
   warnIfMemoryStore("takeFlow", store);
@@ -1521,8 +1574,8 @@ export async function takeFlow(swap, opts = {}) {
 }
 
 // ---------- 0.6.7: taker broadcast watchdog ----------
-/** Default per-request timeout for the hosted take / complete call. W14: takes took 10 to 52 s, so 90 s covers the slow end. */
-export const TAKE_TIMEOUT_MS = 90000;
+/** Default per-request timeout for the hosted take / complete call. 0.6.9 (W14): 120 s (was 90 s): hosted sign and take calls took up to 99 s. A timeout is an unknown outcome: read state, never resend. */
+export const TAKE_TIMEOUT_MS = 120000;
 /** Default watchdog for awaiting_taker_broadcast: the maker receipt is signed but the taker's held payment is not broadcast. */
 export const TAKER_BROADCAST_TIMEOUT_MS = 20 * 60 * 1000;
 

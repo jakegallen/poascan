@@ -1596,7 +1596,8 @@ def release_one(swap, offer_id, expected_ref, offers=None, agent=None, minepoa=N
             "note": "check only: the release (swap-pending-receipts) is unscoped and waits on the owner's approval"}
 
 
-def receipt_guard(swap, offer, intent, offers=None, agent=None, minepoa=None, check_window=True, intents_read=None, checkin=None, intents_read_at=None, checkin_read_at=None):
+def receipt_guard(swap, offer, intent, offers=None, agent=None, minepoa=None, check_window=True, intents_read=None, checkin=None, intents_read_at=None, checkin_read_at=None,
+                  receipt_signed_at=None, now=None):
     """Run the release_one check and return go only when exactly one pending intent exists and it matches the expected
     offer and intent. Otherwise no-go, with reasons. Returns the exact hosted call for the caller to make.
     The SDK never signs or sends: swap-pending-receipts is unscoped and would sign every pending intent on every offer the maker owns."""
@@ -1640,12 +1641,24 @@ def receipt_guard(swap, offer, intent, offers=None, agent=None, minepoa=None, ch
         # 0.6.8 (round 2 c, W18): signed from either swap-intents or a caller-supplied check-in reply; lag surfaced.
         "signed_reconcile": _intents.reconcile_receipt_signed(offer=offer, intents=ir.get("intents") if ir.get("read") else [], checkin=checkin,
                                                              intents_read_at=intents_read_at, checkin_read_at=checkin_read_at),
+        # 0.6.9 (W19): age of a signed receipt that was never broadcast; warning receipt_signed_not_broadcast.
+        **_guard_receipt_age(ir, expected, receipt_signed_at, now, offer),
+        # 0.6.9 (W24): dedupe the unscoped pending-receipts reply the caller already has.
+        "pending_receipts": _intents.dedupe_pending_receipts(checkin=checkin, intents_by_offer={offer: ir.get("intents") or []} if ir.get("read") else None) if checkin is not None else None,
+        "sign_timeout_s": SIGN_CALL_TIMEOUT,
         "hosted_call": hosted_call, "scoped_route": _intents.SCOPED_RECEIPT_ROUTE, "would_send": False, "sent": False,
         "note": "check only: the SDK never signs or sends the hosted call. With several intents, sign only the first taker's.",
     }
 
 
-def sign_receipt(swap, offer, intent=None, ref=None, offers=None, agent=None, minepoa=None, check_window=True, intent_id=None):
+def _guard_receipt_age(ir, expected, receipt_signed_at, now, offer):
+    """0.6.9 (W19): receipt age view for receipt_guard."""
+    ra = _intents.receipt_age(ir.get("intents") if ir.get("read") else [], ref=expected, signed_at=receipt_signed_at, now=now, offer=offer)
+    return {"receipt_signed": ra["signed"], "receipt_broadcast": ra["broadcast"], "signed_not_broadcast": ra["signed_not_broadcast"], "receipt_age_seconds": ra["receipt_age_seconds"],
+            "receipt_age_basis": ra["age_basis"], "receipt_age_warning": ra["warning"], "receipt_expires_at": None, "warnings": [ra["warning"]] if ra["warning"] else []}
+
+
+def sign_receipt(swap, offer, intent=None, ref=None, offers=None, agent=None, minepoa=None, check_window=True, intent_id=None, role=None):
     """0.6.7 (item 2): signReceipt(offerId). minepoa's hosted docs and OpenAPI list no single-offer receipt signing route: the only hosted signer is
     GET /api/hosted/swap-pending-receipts, which signs every pending intent on every offer you own. So this returns status "unsupported" together with
     receipt_guard's exactly-one check and that hosted call described (never sent). It never calls the unscoped route. When a ref is known, it also reads
@@ -1669,7 +1682,8 @@ def sign_receipt(swap, offer, intent=None, ref=None, offers=None, agent=None, mi
     unscoped = {"method": "GET", "path": "/api/hosted/swap-pending-receipts", "url": host + "/api/hosted/swap-pending-receipts",
                 "headers": {"Authorization": "Bearer <your credential; the SDK does not attach it>"},
                 "note": "unscoped: signs every pending intent on every offer you own. The SDK never sends it."}
-    receipt = read_receipt_state(mp, offer, expected) if expected else {"read": False, "reason": "no payment ref known for this offer"}
+    # 0.6.9 (W21): a maker's receipt read uses swap-intents (swap-receipt answers 403 to makers).
+    receipt = read_receipt_state(mp, offer, expected, role=role) if expected else {"read": False, "reason": "no payment ref known for this offer"}
     go = (guard or {}).get("go") is True
     cand = next((c for c in mv["candidates"] if c["ref"] == expected), None)
     return {
@@ -1690,9 +1704,6 @@ def orphan_payment(swap, offer, **opts):
     return _intents.orphan_payment(swap, offer, **opts)
 
 
-RECEIPT_READ_TIMEOUT = 60.0
-
-
 def explicit_warming(body, error=None):
     """0.6.8 (round 2 a): explicit warming only: a warming flag or phase in the body, a 503, or a retry_after on a 5xx. A route that answers is never warming."""
     w = E.parse_warming(error if error is not None else body) or {}
@@ -1709,11 +1720,36 @@ def explicit_warming(body, error=None):
     return {"warming": warming, "retry_after_seconds": retry}
 
 
-def read_receipt_state(minepoa, offer, ref, timeout=None):
-    """0.6.7 (W14): read the scoped GET /api/hosted/swap-receipt?offer&ref. A read: returns the existing receipt state; a re-call reads the same state. Never signs.
-    0.6.8 (round 2 a): warming is reported only on an explicit warming body, a 503 or a retry_after. A 401 or a slow answer is not warming. Per-request timeout
-    default 60 s, so a slow hosted read (22.6 s seen at 7:31 PM PT Dec 3) completes."""
+# 0.6.9 (W14): sign calls took up to 99 s (aa17a7a4, 07:20:26 to 07:22:05 PT Dec 4). The default per-request timeout for receipt reads is
+# 120 s (was 60 s in 0.6.8). On a timeout the SDK does one idempotent re-read of public swap-intents; it never resends a sign.
+RECEIPT_READ_TIMEOUT = 120.0
+#: 0.6.9 (W14): recommended client timeout for a maker sign / check-in the caller sends itself (at least 90 s; 120 s preferred). The SDK never sends it.
+SIGN_CALL_TIMEOUT = 120.0
+SIGN_CALL_MIN_TIMEOUT = 90.0
+
+
+def _from_intents(ir, ref):
+    it = next((x for x in ir.get("intents") or [] if x.get("ref") == ref), None) if ir.get("read") else None
+    return {"read": bool(ir.get("read")) and it is not None, "source": "swap_intents", "warming": bool(ir.get("warming")),
+            "retry_after_seconds": ir.get("retry_after_seconds"), "receipt_ready": (it.get("receipt_ready") is True) if it else None,
+            "broadcast": (it.get("broadcast") is True) if it else None,
+            "intent": {"ref": it.get("ref"), "taker": it.get("taker"), "created": it.get("created")} if it else None,
+            "reason": ("swap-intents is warming; retry later" if ir.get("warming") else "could not read swap-intents") if not ir.get("read")
+            else ("swap-intents lists no intent with this ref" if it is None else None)}
+
+
+def read_receipt_state(minepoa, offer, ref, timeout=None, role=None, reread_on_timeout=True):
+    """Read the receipt state of one intent. Default: the scoped GET /api/hosted/swap-receipt?offer&ref (a read; a re-call reads the same state; never signs).
+    0.6.8 (round 2 a): warming is reported only on an explicit warming body, a 503 or a retry_after. A 401 or a slow answer is not warming.
+    0.6.9 (W21): swap-receipt is taker-only and answers 403 "not your intent" to the maker. With role="maker" the read goes straight to public
+    minepoa GET /api/swap-intents/<offer>; a 403 from swap-receipt also falls back to that read.
+    0.6.9 (W14): default timeout 120 s. When swap-receipt times out, one idempotent re-read of swap-intents is done ("reread"); nothing is resent."""
     t = timeout if isinstance(timeout, (int, float)) and timeout > 0 else RECEIPT_READ_TIMEOUT
+    maker_read = {"method": "GET", "path": f"/api/swap-intents/{offer}", "note": "maker-side read: public, no bearer; swap-receipt is taker-only (403 for makers, W21)"}
+    if isinstance(role, str) and role.lower() == "maker":
+        ir = _intents.read_offer_intents(minepoa, offer)
+        return dict(_from_intents(ir, ref), status=None, timed_out=False, role="maker", maker_read=maker_read,
+                    swap_receipt="skipped: swap-receipt is taker-only (403 for makers)")
     try:
         try:
             r = minepoa.read("/api/hosted/swap-receipt?" + urllib.parse.urlencode({"offer": offer, "ref": ref}), max_retries=0, timeout=t, failover=False)
@@ -1721,22 +1757,35 @@ def read_receipt_state(minepoa, offer, ref, timeout=None):
             r = minepoa.read("/api/hosted/swap-receipt?" + urllib.parse.urlencode({"offer": offer, "ref": ref}))
         w = explicit_warming(r)
         if w["warming"]:
-            return {"read": False, "status": 200, "warming": True, "retry_after_seconds": w["retry_after_seconds"], "receipt_ready": None, "broadcast": None,
+            return {"read": False, "status": 200, "source": "swap_receipt", "warming": True, "retry_after_seconds": w["retry_after_seconds"], "receipt_ready": None, "broadcast": None,
                     "state": r if isinstance(r, dict) else None, "reason": "swap-receipt answered with a warming body; retry later"}
-        return {"read": True, "status": 200, "warming": False, "retry_after_seconds": None, "receipt_ready": receipt_signed_of(r) is True, "broadcast": broadcast_of(r),
+        return {"read": True, "status": 200, "source": "swap_receipt", "warming": False, "retry_after_seconds": None, "receipt_ready": receipt_signed_of(r) is True, "broadcast": broadcast_of(r),
                 "state": r if isinstance(r, dict) else None}
     except Exception as e:
         w = explicit_warming(getattr(e, "body", None), e)
         status = getattr(e, "status", None)
         timed_out = status is None and bool(re.search(r"timeout|timed out", type(e).__name__ + " " + str(e), re.I))
+        forbidden = status == 403
         reason = ("swap-receipt is warming; retry later" if w["warming"] else
+                  "swap-receipt is taker-only (403, not your intent): makers read receipt state from swap-intents" if forbidden else
                   "swap-receipt needs your hosted bearer (401): the route answered, not warming" if status == 401 else
                   f"swap-receipt did not answer within {round(t)} s (client timeout, not warming)" if timed_out else E.clean_text(str(e)))
-        return {"read": False, "status": status, "warming": w["warming"], "retry_after_seconds": w["retry_after_seconds"], "timed_out": timed_out, "receipt_ready": None, "reason": reason}
+        base = {"read": False, "status": status, "source": "swap_receipt", "warming": w["warming"], "retry_after_seconds": w["retry_after_seconds"], "timed_out": timed_out,
+                "receipt_ready": None, "reason": reason}
+        if forbidden or (timed_out and reread_on_timeout):
+            fb = _from_intents(_intents.read_offer_intents(minepoa, offer), ref)
+            fb_reason = fb.pop("reason", None)
+            return dict(base, **fb, status=status, swap_receipt_status=status, timed_out=timed_out,
+                        reread="idempotent re-read of swap-intents after the swap-receipt timeout; nothing resent" if timed_out else None,
+                        maker_read=maker_read if forbidden else None, resend=False,
+                        reason=((reason if forbidden else f"{reason}; read from swap-intents instead") if fb["read"] else f"{reason}; swap-intents: {fb_reason}"))
+        return base
 
 
 # ---------- 0.6.7: taker broadcast watchdog ----------
-TAKE_TIMEOUT = 90.0
+#: Default per-request timeout for the hosted take / complete call. 0.6.9 (W14): 120 s (was 90 s): hosted sign and take calls took up to 99 s.
+#: A timeout is an unknown outcome: read state, never resend.
+TAKE_TIMEOUT = 120.0
 TAKER_BROADCAST_TIMEOUT = 20 * 60.0
 
 
@@ -1954,7 +2003,8 @@ def _first_take_intent(minepoa, offer_id):
 
 def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=None, alerts=None, until="filled", notify=None, on_stage=None, recheck=True, wait_ready=True,
               ready_timeout=45 * 60.0, receipt_timeout=24 * 3600.0, fill_timeout=3600.0, settle_timeout=3600.0, poll=30.0, now=time.time,
-              stuck_after=20 * 60.0, on_stuck=None, on_awaiting_attestation=None, key=None, dry_run=False, allow_off_market=False, reset_conflict=False, cache=None, taker=None, auto_complete=False, take_timeout=TAKE_TIMEOUT):
+              stuck_after=20 * 60.0, on_stuck=None, on_awaiting_attestation=None, key=None, dry_run=False, allow_off_market=False, reset_conflict=False, cache=None, taker=None, auto_complete=False, take_timeout=TAKE_TIMEOUT,
+              custody=None, hosted_bearer=None):
     """The hands-off buy: window, preflight, intent (pinned and rechecked), approve, signer, take, wait for the receipt, complete, wait for the fill (and settlement when until="settled").
     READ minepoa's docs (go.md, skill.md) before relying on this. The SDK never signs and never holds a key: signer({"kind": "take" | "complete" | "job-poll", "request", "intent"}) gets
     the unsigned request and returns {"headers": ...} with your credential (or pass send= to transport it yourself). approve(intent) must return True: put your mandate checks (caps,
@@ -1970,6 +2020,11 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
     Returns {status: settled | filled | declined | blocked | deferred | not_accepted | waiting | unknown | ended | dry_run | payment_not_broadcast | take_conflict | failed | unresolved_take, stage, offer, key, intent, settlement, record, reasons, payment_ref, broadcast}."""
     if not _hex(offer_id):
         raise ValueError("offer_id must be a 64-hex offer id")
+    # 0.6.9 (W23): no take path for a self-custody wallet. Typed unsupported, before any read or write.
+    tp = _intents.take_path(custody=custody, hosted_bearer=hosted_bearer, offer=offer_id)
+    if tp["status"] == "unsupported":
+        return {"status": "unsupported", "stage": "new", "offer": offer_id, "key": None, "intent": None, "settlement": None, "record": None, "reasons": [tp["reason"]],
+                "payment_ref": None, "broadcast": None, "would": None, "take_path": tp, "reason_code": tp["reason_code"]}
     if not callable(signer):
         raise TypeError("signer is required: a function that returns {'headers': ...} with your credential")
     _need_approve(approve)

@@ -11,6 +11,23 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.6.9 (`@poascan/sdk` and `poascan`)
+Additive, in both packages. POASwap's Dec 4 test findings: trade timing, durable nonce slot readiness, receipt age, maker receipt reads, self-custody takes, pending-receipts dedupe and sign timeouts. All read only. The SDK still never signs, holds keys or sends payment.
+
+#### Added
+- `tradeTiming({ take, receipt, broadcast, landed, fill, att1, released })` / `trade_timing(...)`: records per-step timestamps and returns `durations` between steps and an `eta` for "both paid", from the observed medians over 11 fills (take to receipt 1:57, receipt to SOL landed 0:50, landed to fill 0:35, fill to first attestation 21:30, fill to escrow/credit 42:13, take to both paid 1:18:45). `overdue` is true once the trade is past the median. Pure.
+- `nextTakeReady({ lastTakeAt, lastTakeError, durableBuild })` / `next_take_ready(...)` (W12): `nextTakeReadyAt` / `next_take_ready_at` for the taker's single durable nonce slot (the build's `expires_at`, else the previous take plus BUILD_TTL_S 15 min) and `latestReadyAt` (observed 20 min upper bound). `preflight` accepts `lastTakeAt` / `last_take_at`, returns `nextTakeReadyAt`, and when the slot is still held fails `durable_slot_free` with hint `durable_in_flight` and adds the warning `durable_in_flight`, before any take is tried.
+- `receiptAge(intents, { ref, taker, signedAt })` / `receipt_age(...)` (W19): `receiptAgeSeconds` / `receipt_age_seconds` and the warning `receipt_signed_not_broadcast` for a signed receipt that was never broadcast. Without a signed time the age counts from the intent `created` and is an upper bound. `receiptGuard` / `receipt_guard` and `preflight` include it. `receiptExpiresAt` is null: minepoa publishes none on the intent row.
+- `readReceiptState` / `read_receipt_state` and `signReceipt` / `sign_receipt` accept `role: "maker"` (W21): the maker's receipt read uses public minepoa `GET /api/swap-intents/<offer>`, because `swap-receipt` is taker-only and answers 403 "not your intent" to the maker. A 403 from `swap-receipt` falls back to the same read.
+- `takePath({ custody })` / `take_path(custody=...)` (W23): for a self-custody wallet, status `unsupported` with reasonCode `self_custody_take_unsupported` (minepoa's take routes are hosted routes that need a hosted bearer). `takeFlow({ custody: "self_custody" })` / `take_flow(..., custody="self_custody")` returns it before any read or write.
+- `dedupePendingReceipts({ checkin, intentsByOffer })` / `dedupe_pending_receipts(...)` (W24): dedupes an unscoped `swap-pending-receipts` reply the caller already has by offer and ref, split into `toSign` / `to_sign` and `alreadySigned` / `already_signed`, with `duplicates`. `receiptGuard` returns it as `pendingReceipts` when `checkin` is passed.
+- `spokenForOf(row)` / `spoken_for_of(row)`: reads POASwap 1.1.21's additive `spoken_for` and `reason_code` on `/api/v1/status/<offer>` and `/book` asks; absent fields give null. `preflight` and `quoteToTake` expose them and add the warning `spoken_for`.
+- Constants `TRADE_STEPS`, `TRADE_STEP_MEDIANS_S`, `DURABLE_SLOT_TTL_S`, `DURABLE_SLOT_OBSERVED_MAX_S`, `SELF_CUSTODY_TAKE_UNSUPPORTED`, `SIGN_CALL_TIMEOUT_MS` / `SIGN_CALL_TIMEOUT`, `SIGN_CALL_MIN_TIMEOUT_MS` / `SIGN_CALL_MIN_TIMEOUT`.
+
+#### Changed
+- Timeouts (W14): the default receipt read timeout is 120 s (was 60 s), and the default hosted take / complete timeout is 120 s (was 90 s), because sign calls took up to 99 s. When `swap-receipt` times out, `readReceiptState` does one idempotent re-read of `swap-intents` (`reread`); `resend` is false.
+- Versions move to 0.6.9. `/api/v1` `sdk.version` is 0.6.9.
+
 ### SDK 0.6.8 (`@poascan/sdk` and `poascan`)
 Additive, in both packages. Multi-intent receipt protections. The SDK still never signs, holds keys or sends payment.
 
