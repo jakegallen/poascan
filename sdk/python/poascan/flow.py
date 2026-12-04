@@ -1677,7 +1677,7 @@ TAKER_BROADCAST_TIMEOUT = 20 * 60.0
 
 def complete_call(minepoa, offer_id, key=None):
     """The hosted complete call for a taker: POST /api/hosted/swap-take with the SAME offer and the SAME Idempotency-Key as the take.
-    minepoa (go.md, openapi swapTake): "re-call after the maker signs to get stage filled with broadcast_sig + fill_txid ... Safe to re-call (re-entrant)".
+    minepoa go.md and openapi (swapTake) describe this re-call after the maker signs as the step that broadcasts the held payment. A second take can broadcast the held payment, so the SDK sends it at most once and only with autoComplete.
     The SDK never signs: your signer returns the credential header."""
     host = str(getattr(minepoa, "base_url", None) or "https://minepoa.com").rstrip("/")
     return {"method": "POST", "path": "/api/hosted/swap-take", "body": {"offer": offer_id}, "headers": {"Idempotency-Key": key or "<the take's Idempotency-Key>"},
