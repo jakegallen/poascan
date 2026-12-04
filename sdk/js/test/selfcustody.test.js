@@ -38,7 +38,8 @@ test("canonical, txid and receipt message match the minepoa CLI vectors", async 
 
 test("buildUnsignedTx builds the CLI body from nonce and chain id reads; signTx attaches the hook signature", async () => {
   const o = V.offer.body;
-  const mp = mockMinepoa({ [`/api/nonce/${V.maker}`]: { addr: V.maker, nonce: 0, next_nonce: 1 }, "/api/params": { chain_id: "poa-mainnet-1" } });
+  const mp = mockMinepoa({ [`/api/nonce/${V.maker}`]: { addr: V.maker, nonce: 0, next_nonce: 1 }, "/api/params": { chain_id: "poa-mainnet-1" },
+    "/api/chains": { [V.maker]: { [o.want.chain]: { addr: o.want.to, verified: true } } } });
   const signer = dummySigner(V.maker, txPairs);
   const built = await SC.buildUnsignedTx(mp, { type: "swap-offer", signer, amount: o.amount, want: o.want, expiresTs: o.expires_ts, memo: "", ts: o.ts });
   assert.equal(built.ok, true);
@@ -134,4 +135,53 @@ test("selfCustodyBroadcastGate: other taker's signed intent blocks; own ready in
   const notReady = mockMinepoa({ [`/api/swap-intents/${OFFER}`]: { intents: [{ ref: r.ref, taker: r.taker, created: 100, receipt_ready: false, broadcast: false }] } });
   assert.equal((await SC.selfCustodyBroadcastGate(notReady, { offer: OFFER, ref: r.ref })).go, false);
   assert.deepEqual(SC.intentRequest({ offer: OFFER, signedTx: "AAAA" }).body, { offer: OFFER, signed_tx: "AAAA" });
+});
+
+const SOLTO = V.offer.body.want.to;
+const chainsReg = (entry) => ({ [V.maker]: entry === undefined ? {} : { solana: entry } });
+
+test("F50 selfCustodyMakerPreflight: verified chains-map address passes; missing, unverified, other or unread blocks", async () => {
+  const want = V.offer.body.want;
+  const ok = await SC.selfCustodyMakerPreflight(mockMinepoa({ "/api/chains": chainsReg({ addr: SOLTO, verified: true }) }), { maker: V.maker, want });
+  assert.equal(ok.ok, true); assert.equal(ok.reason, null); assert.equal(ok.nextStep, null);
+  for (const routes of [
+    { "/api/chains": chainsReg(undefined) },
+    { "/api/chains": chainsReg({ addr: SOLTO, verified: false }) },
+    { "/api/chains": chainsReg({ addr: "11111111111111111111111111111111", verified: true }) },
+    { "/api/chains": {} },
+    { "/api/chains": new Error("The operation was aborted due to timeout") },
+  ]) {
+    const r = await SC.selfCustodyMakerPreflight(mockMinepoa(routes), { maker: V.maker, want });
+    assert.equal(r.ok, false); assert.equal(r.reason, "chains_map_unverified"); assert.match(r.nextStep, /chains-update/); assert.match(r.nextStep, /LINK/);
+  }
+  const evm = await SC.selfCustodyMakerPreflight(mockMinepoa({ "/api/chains": { [V.maker]: { ethereum: { addr: "0xABCDEF0000000000000000000000000000000001", verified: true } } } }),
+    { maker: V.maker, chain: "ethereum", wantTo: "0xabcdef0000000000000000000000000000000001" });
+  assert.equal(evm.ok, true);
+});
+
+test("F50 buildUnsignedTx swap-offer runs the chains-map preflight; chainsCheck false skips it", async () => {
+  const o = V.offer.body;
+  const base = { [`/api/nonce/${V.maker}`]: { next_nonce: 1 }, "/api/params": { chain_id: "poa-mainnet-1" } };
+  const signer = dummySigner(V.maker, txPairs);
+  const args = { type: "swap-offer", signer, amount: o.amount, want: o.want, expiresTs: o.expires_ts, memo: "", ts: o.ts };
+  const blocked = await SC.buildUnsignedTx(mockMinepoa(base), args);
+  assert.equal(blocked.ok, false); assert.equal(blocked.reason, "chains_map_unverified"); assert.equal(blocked.unsigned, null);
+  const mp = mockMinepoa({ ...base, "/api/chains": chainsReg({ addr: SOLTO, verified: true }) });
+  const built = await SC.buildUnsignedTx(mp, args);
+  assert.equal(built.ok, true);
+  const { sig, ...unsigned } = o;
+  assert.deepEqual(built.unsigned, unsigned);
+  assert.ok(mp.seen.some((x) => x[1] === "/api/chains"));
+  const skip = mockMinepoa(base);
+  assert.equal((await SC.buildUnsignedTx(skip, { ...args, chainsCheck: false })).ok, true);
+  assert.ok(!skip.seen.some((x) => x[1] === "/api/chains"));
+});
+
+test("F51 self-custody reads pass a 60 s timeout", async () => {
+  const seen = [];
+  const mp = { async read(path, opts) { seen.push([path, opts]); if (path === "/api/chains") return {}; if (path.startsWith("/api/nonce/")) return { next_nonce: 1 }; return { chain_id: "poa-mainnet-1" }; } };
+  await SC.readNextNonce(mp, V.maker);
+  await SC.selfCustodyMakerPreflight(mp, { maker: V.maker, chain: "solana", wantTo: SOLTO });
+  assert.equal(SC.SELF_CUSTODY_READ_TIMEOUT_MS, 60000);
+  for (const [, opts] of seen) assert.equal(opts.timeoutMs, 60000);
 });

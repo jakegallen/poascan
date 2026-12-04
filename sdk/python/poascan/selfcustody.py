@@ -153,14 +153,21 @@ def _call_hook(signer, payload):
 
 
 # ---------- reads ----------
+# F51 (Dec 4 2026): a minepoa nonce read took 21.5 s. Self-custody reads use a generous 60 s timeout.
+SELF_CUSTODY_READ_TIMEOUT_S = 60
+
+
 def _read_json(client, path):
     if client is None or not hasattr(client, "read"):
         return {"ok": False, "body": None, "reason": "no client"}
     try:
         try:
-            body = client.read(path, max_retries=0, failover=False)
+            body = client.read(path, max_retries=0, failover=False, timeout=SELF_CUSTODY_READ_TIMEOUT_S)
         except TypeError:
-            body = client.read(path)
+            try:
+                body = client.read(path, max_retries=0, failover=False)
+            except TypeError:
+                body = client.read(path)
         return {"ok": True, "body": body, "reason": None}
     except Exception as e:
         return {"ok": False, "body": getattr(e, "body", None), "status": getattr(e, "status", None), "reason": E.clean_text(str(e), 120)}
@@ -183,6 +190,61 @@ def read_chain_id(minepoa):
     cid = r["body"].get("chain_id") if isinstance(r["body"], dict) else None
     ok = r["ok"] and isinstance(cid, str) and len(cid) > 0
     return {"read": ok, "chain_id": cid if ok else None, "reason": None if ok else r["reason"]}
+
+
+# ---------- F50: maker chains-map preflight ----------
+CHAINS_MAP_UNVERIFIED = "chains_map_unverified"
+CHAINS_UPDATE_NEXT_STEP = ("Submit a chains-update with an ownership proof for the external address first (minepoa go.md, section LINK), "
+                           "wait for it to be included, then offer. Check GET /api/chains. A chains-update replaces the whole map, so send the full map.")
+
+
+def _same_external_addr(chain, a, b):
+    if not (isinstance(a, str) and isinstance(b, str) and a and b):
+        return False
+    if str(chain).lower() in ("ethereum", "base") and a.startswith("0x") and b.startswith("0x"):
+        return a.lower() == b.lower()
+    return a == b
+
+
+def self_custody_maker_preflight(minepoa, maker=None, want=None, chain=None, want_to=None, from_=None):
+    """F50 maker-side self-custody preflight (read only). Reads minepoa GET /api/chains (the on-ledger chains map) and checks that
+    want.to is the maker's verified address for want.chain. Blocks with reason "chains_map_unverified" otherwise, and when the
+    registry cannot be read (fail closed). Nothing is signed or sent."""
+    addr = maker or from_
+    if not _POA_ADDR.match(str(addr or "")):
+        raise ValueError("maker must be a poa1 address")
+    w = want if isinstance(want, dict) else {}
+    ch = str(chain or w.get("chain") or "").lower()
+    to = want_to if want_to is not None else w.get("to")
+    if not ch or not isinstance(to, str) or not to:
+        raise ValueError("want {chain, to} is required")
+    r = _read_json(minepoa, "/api/chains")
+    reg = r["body"] if r["ok"] and isinstance(r["body"], dict) else None
+    row = reg.get(addr) if reg is not None and isinstance(reg.get(addr), dict) else None
+    e = row.get(ch) if row is not None else None
+    if isinstance(e, str):
+        mapped = e
+    elif isinstance(e, dict):
+        mapped = e.get("addr", e.get("address"))
+    else:
+        mapped = None
+    verified = isinstance(e, dict) and e.get("verified") is True
+    matches = _same_external_addr(ch, mapped, to)
+    ok = reg is not None and verified and matches
+    if reg is None:
+        detail = "could not read /api/chains" + (f": {r['reason']}" if r.get("reason") else "")
+    elif row is None:
+        detail = "the maker has no chains-map entry"
+    elif mapped is None:
+        detail = f"the maker's chains map has no {ch} address"
+    elif not matches:
+        detail = f"want.to differs from the maker's chains-map {ch} address"
+    elif not verified:
+        detail = f"the maker's chains-map {ch} address is not verified"
+    else:
+        detail = None
+    return {"ok": ok, "reason": None if ok else CHAINS_MAP_UNVERIFIED, "detail": detail, "maker": addr, "chain": ch, "want_to": to,
+            "mapped": mapped, "verified": verified, "registry_read": reg is not None, "next_step": None if ok else CHAINS_UPDATE_NEXT_STEP}
 
 
 # ---------- unsigned PoA txs ----------
@@ -220,13 +282,18 @@ def _fields_for(type_, f):
     raise ValueError("unsupported self-custody tx type: " + E.clean_text(str(type_), 30))
 
 
-def build_unsigned_tx(minepoa, type, from_=None, signer=None, nonce=None, cid=None, ts=None, now=time.time, **fields):
+def build_unsigned_tx(minepoa, type, from_=None, signer=None, nonce=None, cid=None, ts=None, now=time.time, chains_check=True, **fields):
     """Build the canonical UNSIGNED PoA tx body, exactly as the minepoa self-custody CLI netBuild does:
     {...fields, from, nonce: next_nonce, parents: [], ts, cid}. Reads nonce and chain id unless passed. Nothing is signed or sent."""
     addr = from_ or (_hook_parts(signer)[0] if signer is not None else None)
     if not _POA_ADDR.match(str(addr or "")):
         raise ValueError("from_ (or signer.address) must be a poa1 address")
     f = _fields_for(type, fields)
+    # F50: a self-custody swap-offer is refused by the node unless want.to is the maker's verified chains-map address.
+    if type == "swap-offer" and chains_check is not False:
+        pre = self_custody_maker_preflight(minepoa, maker=addr, want=f["want"])
+        if not pre["ok"]:
+            return {"ok": False, "reason": pre["reason"], "preflight": pre, "unsigned": None, "next_step": pre["next_step"]}
     next_nonce = nonce
     if next_nonce is None:
         n = read_next_nonce(minepoa, addr)

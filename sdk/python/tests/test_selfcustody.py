@@ -69,7 +69,8 @@ class SelfCustodyTests(unittest.TestCase):
 
     def test_build_and_sign(self):
         o = V["offer"]["body"]
-        mp = MockMinepoa({f"/api/nonce/{V['maker']}": {"addr": V["maker"], "nonce": 0, "next_nonce": 1}, "/api/params": {"chain_id": "poa-mainnet-1"}})
+        mp = MockMinepoa({f"/api/nonce/{V['maker']}": {"addr": V["maker"], "nonce": 0, "next_nonce": 1}, "/api/params": {"chain_id": "poa-mainnet-1"},
+                         "/api/chains": {V["maker"]: {o["want"]["chain"]: {"addr": o["want"]["to"], "verified": True}}}})
         signer = DummySigner(V["maker"], TX_PAIRS)
         built = SC.build_unsigned_tx(mp, "swap-offer", signer=signer, amount=o["amount"], want=o["want"], expires_ts=o["expires_ts"], memo="", ts=o["ts"])
         self.assertTrue(built["ok"])
@@ -160,3 +161,46 @@ class SelfCustodyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_f50_maker_preflight(self):
+        want = V["offer"]["body"]["want"]
+        ok = SC.self_custody_maker_preflight(MockMinepoa({"/api/chains": {V["maker"]: {"solana": {"addr": want["to"], "verified": True}}}}), maker=V["maker"], want=want)
+        self.assertTrue(ok["ok"]); self.assertIsNone(ok["reason"])
+        cases = [
+            {"/api/chains": {V["maker"]: {}}},
+            {"/api/chains": {V["maker"]: {"solana": {"addr": want["to"], "verified": False}}}},
+            {"/api/chains": {V["maker"]: {"solana": {"addr": "11111111111111111111111111111111", "verified": True}}}},
+            {"/api/chains": {}},
+            {"/api/chains": RuntimeError("timed out")},
+        ]
+        for routes in cases:
+            r = SC.self_custody_maker_preflight(MockMinepoa(routes), maker=V["maker"], want=want)
+            self.assertFalse(r["ok"]); self.assertEqual(r["reason"], "chains_map_unverified")
+            self.assertIn("chains-update", r["next_step"]); self.assertIn("LINK", r["next_step"])
+
+    def test_f50_build_runs_preflight(self):
+        o = V["offer"]["body"]
+        base = {f"/api/nonce/{V['maker']}": {"next_nonce": 1}, "/api/params": {"chain_id": "poa-mainnet-1"}}
+        kw = dict(signer=DummySigner(V["maker"], TX_PAIRS), amount=o["amount"], want=o["want"], expires_ts=o["expires_ts"], memo="", ts=o["ts"])
+        blocked = SC.build_unsigned_tx(MockMinepoa(base), "swap-offer", **kw)
+        self.assertFalse(blocked["ok"]); self.assertEqual(blocked["reason"], "chains_map_unverified"); self.assertIsNone(blocked["unsigned"])
+        mp = MockMinepoa({**base, "/api/chains": {V["maker"]: {"solana": {"addr": o["want"]["to"], "verified": True}}}})
+        built = SC.build_unsigned_tx(mp, "swap-offer", **kw)
+        self.assertTrue(built["ok"])
+        self.assertEqual(built["unsigned"], {x: y for x, y in o.items() if x != "sig"})
+        skip = MockMinepoa(base)
+        self.assertTrue(SC.build_unsigned_tx(skip, "swap-offer", chains_check=False, **kw)["ok"])
+        self.assertNotIn(("GET", "/api/chains"), skip.seen)
+
+    def test_f51_read_timeout(self):
+        seen = []
+
+        class T:
+            def read(self, path, **kw):
+                seen.append(kw)
+                return {"next_nonce": 1, "/x": 0} if "nonce" in path else {}
+        SC.read_next_nonce(T(), V["maker"])
+        SC.self_custody_maker_preflight(T(), maker=V["maker"], chain="solana", want_to="abc")
+        self.assertEqual(SC.SELF_CUSTODY_READ_TIMEOUT_S, 60)
+        for kw in seen:
+            self.assertEqual(kw.get("timeout"), 60)

@@ -426,7 +426,7 @@ export declare function microsToPoa(micros: string | number | bigint): string;
 export declare function checkSignerHook(signer: SelfCustodySignerHook, options?: { needAddress?: boolean }): SelfCustodySignerHook;
 export declare function readNextNonce(minepoa: unknown, address: string): Promise<{ read: boolean; nextNonce: number | null; nonce: unknown; reason: string | null }>;
 export declare function readChainId(minepoa: unknown): Promise<{ read: boolean; chainId: string | null; reason: string | null }>;
-export declare function buildUnsignedTx(minepoa: unknown, options: { type: "transfer" | "swap-offer" | "swap-fill" | "swap-cancel"; from?: string; signer?: SelfCustodySignerHook; nonce?: number; cid?: string; ts?: number; now?: () => number; [field: string]: unknown }): Promise<Record<string, any>>;
+export declare function buildUnsignedTx(minepoa: unknown, options: { type: "transfer" | "swap-offer" | "swap-fill" | "swap-cancel"; from?: string; signer?: SelfCustodySignerHook; nonce?: number; cid?: string; ts?: number; now?: () => number; chainsCheck?: boolean; [field: string]: unknown }): Promise<Record<string, any>>;
 export declare function signTx(built: Record<string, any>, signer: SelfCustodySignerHook): Promise<{ status: "signed" | "declined" | "bad_signature"; signed: Record<string, unknown> | null; txid: string | null; verified?: boolean | null; reason?: string }>;
 export declare function verifyPoaSignature(body: Record<string, unknown>, address: string): Promise<boolean | null>;
 export declare function submitSignedTx(minepoa: unknown, signed: Record<string, unknown>, options?: { approve?: (p: unknown) => unknown; dryRun?: boolean; send?: (req: unknown) => unknown; signal?: AbortSignal }): Promise<Record<string, any>>;
@@ -435,3 +435,7 @@ export declare function signOfferReceipt(minepoa: unknown, options: { offer: str
 export declare function postSignedReceipt(minepoa: unknown, receipt: { offer: string; ref: string; recv_sig: string }, options?: { approve?: (p: unknown) => unknown; dryRun?: boolean; send?: (req: unknown) => unknown; signal?: AbortSignal }): Promise<Record<string, any>>;
 export declare function intentRequest(options: { offer: string; signedTx: string }): { method: "POST"; path: "/api/hosted/swap-intent"; body: { offer: string; signed_tx: string } };
 export declare function selfCustodyBroadcastGate(minepoa: unknown, options: { offer: string; ref: string; taker?: string; signal?: AbortSignal }): Promise<Record<string, any>>;
+export declare const SELF_CUSTODY_READ_TIMEOUT_MS: 60000;
+export declare const CHAINS_MAP_UNVERIFIED: "chains_map_unverified";
+export declare const CHAINS_UPDATE_NEXT_STEP: string;
+export declare function selfCustodyMakerPreflight(minepoa: unknown, options: { maker?: string; from?: string; want?: { chain?: string; to?: string; [k: string]: unknown }; chain?: string; wantTo?: string }): Promise<{ ok: boolean; reason: "chains_map_unverified" | null; detail: string | null; maker: string; chain: string; wantTo: string; mapped: string | null; verified: boolean; registryRead: boolean; nextStep: string | null }>;

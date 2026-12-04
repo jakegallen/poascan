@@ -174,6 +174,7 @@ Additive. The hosted bearer path is unchanged and stays the default. The self-cu
 | Maker: post that receipt | `postSignedReceipt(minepoa, receipt, { approve, dryRun })`: `POST /api/swap-receipt`, once; reply classified with `checkinOutcome` |
 | Taker: register the signed external payment | `intentRequest({ offer, signedTx })`: describes `POST /api/hosted/swap-intent { offer, signed_tx }`; the SDK does not send it |
 | Taker: may I broadcast? | `selfCustodyBroadcastGate(minepoa, { offer, ref, taker })`: read only; `go` only when your intent is `receipt_ready`, not broadcast, and no other taker's intent is signed or broadcast (0.6.8 `other_taker_intent`) |
+| Maker: is my payout address verified? | `selfCustodyMakerPreflight(minepoa, { maker, want })`: read only `GET /api/chains`; `chains_map_unverified` unless `want.to` is the maker's verified on-ledger chains-map address for `want.chain` (or the registry cannot be read). `buildUnsignedTx` runs it for `swap-offer` (`chainsCheck: false` skips it). Next step: a chains-update with ownership proof (minepoa go.md, section LINK) |
 
 ```js
 import { buildUnsignedTx, signTx, submitSignedTx, signOfferReceipt } from "@poascan/sdk";
@@ -184,7 +185,7 @@ const s = await signTx(built, signer);
 const sent = await submitSignedTx(c.minepoa, s.signed, { approve, dryRun: true });   // dry run by default
 ```
 
-The signing bytes match the minepoa self-custody CLI (`poa-cli.mjs`): canonical JSON with sorted keys, ed25519, base58 signature, `cid` = `poa-mainnet-1`, and the txid is the sha256 of the canonical body without `sig`. The receipt message is the one the engine verifies in `proof.recv_sig`, signed by the key behind `offer.want.to`. One tx at a time per key; wait for its receipt before the next, and wait more than 1 s after being funded.
+The signing bytes match the minepoa self-custody CLI (`poa-cli.mjs`): canonical JSON with sorted keys, ed25519, base58 signature, `cid` = `poa-mainnet-1`, and the txid is the sha256 of the canonical body without `sig`. The receipt message is the one the engine verifies in `proof.recv_sig`, signed by the key behind `offer.want.to`. One tx at a time per key; wait for its receipt before the next, and wait more than 1 s after being funded. Self-custody reads use a 60 s timeout, because a nonce read has taken 21 s.
 
 ## Safety
 

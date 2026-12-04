@@ -135,8 +135,11 @@ async function callHook(signer, payload) {
 const utf8 = (s) => new TextEncoder().encode(s);
 
 // ---------- reads: nonce and chain id ----------
+// F51 (Dec 4 2026): a minepoa nonce read took 21.5 s. Self-custody reads use a generous 60 s timeout.
+export const SELF_CUSTODY_READ_TIMEOUT_MS = 60000;
+
 async function readJson(client, path) {
-  try { return { ok: true, body: await client.read(path, { maxRetries: 0, failover: false }) }; }
+  try { return { ok: true, body: await client.read(path, { maxRetries: 0, failover: false, timeoutMs: SELF_CUSTODY_READ_TIMEOUT_MS }) }; }
   catch (e) { return { ok: false, status: e?.status ?? null, reason: cleanText(String(e?.message || e), 120) }; }
 }
 
@@ -153,6 +156,46 @@ export async function readChainId(minepoa) {
   const r = await readJson(minepoa, "/api/params");
   const cid = r.body && typeof r.body === "object" ? r.body.chain_id : null;
   return { read: r.ok && typeof cid === "string" && cid.length > 0, chainId: typeof cid === "string" && cid ? cid : null, reason: r.ok ? null : r.reason };
+}
+
+// ---------- F50: maker chains-map preflight ----------
+export const CHAINS_MAP_UNVERIFIED = "chains_map_unverified";
+export const CHAINS_UPDATE_NEXT_STEP = "Submit a chains-update with an ownership proof for the external address first (minepoa go.md, section LINK), wait for it to be included, then offer. Check GET /api/chains. A chains-update replaces the whole map, so send the full map.";
+
+function sameExternalAddr(chain, a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || !a || !b) return false;
+  if (/^(ethereum|base)$/i.test(String(chain)) && a.startsWith("0x") && b.startsWith("0x")) return a.toLowerCase() === b.toLowerCase();
+  return a === b;
+}
+
+/**
+ * F50 maker-side self-custody preflight (read only). Reads minepoa GET /api/chains (the on-ledger chains map) and checks that
+ * want.to is the maker's verified address for want.chain. Blocks with reason "chains_map_unverified" otherwise, and when the
+ * registry cannot be read (fail closed). Nothing is signed or sent.
+ * Returns { ok, reason, maker, chain, wantTo, mapped, verified, registryRead, nextStep }.
+ */
+export async function selfCustodyMakerPreflight(minepoa, { maker, from, want, chain, wantTo } = {}) {
+  const addr = maker ?? from;
+  if (!POA_ADDR.test(String(addr || ""))) throw new TypeError("maker must be a poa1 address");
+  const ch = String(chain ?? want?.chain ?? "").toLowerCase();
+  const to = wantTo ?? want?.to;
+  if (!ch || typeof to !== "string" || !to) throw new TypeError("want { chain, to } is required");
+  const r = await readJson(minepoa, "/api/chains");
+  const reg = r.ok && r.body && typeof r.body === "object" && !Array.isArray(r.body) ? r.body : null;
+  const row = reg && reg[addr] && typeof reg[addr] === "object" ? reg[addr] : null;
+  const e = row ? row[ch] : null;
+  const mapped = typeof e === "string" ? e : (e && typeof e === "object" ? (e.addr ?? e.address ?? null) : null);
+  const verified = !!(e && typeof e === "object" && e.verified === true);
+  const matches = sameExternalAddr(ch, mapped, to);
+  const ok = !!reg && verified && matches;
+  let detail = null;
+  if (!reg) detail = `could not read /api/chains${r.reason ? ": " + r.reason : ""}`;
+  else if (!row) detail = "the maker has no chains-map entry";
+  else if (mapped == null) detail = `the maker's chains map has no ${ch} address`;
+  else if (!matches) detail = `want.to differs from the maker's chains-map ${ch} address`;
+  else if (!verified) detail = `the maker's chains-map ${ch} address is not verified`;
+  return { ok, reason: ok ? null : CHAINS_MAP_UNVERIFIED, detail, maker: addr, chain: ch, wantTo: to, mapped, verified, registryRead: !!reg,
+    nextStep: ok ? null : CHAINS_UPDATE_NEXT_STEP };
 }
 
 // ---------- unsigned PoA txs ----------
@@ -192,10 +235,15 @@ function fieldsFor(type, f) {
  * { ...fields, from, nonce: next_nonce, parents: [], ts, cid }. Reads nonce (GET /api/nonce/<from>) and chain id (GET /api/params) unless passed.
  * Returns { unsigned, signingText, signingBytes, from, nonce, cid, txidPreview: null }. Nothing is signed or sent.
  */
-export async function buildUnsignedTx(minepoa, { type, from, signer, nonce, cid, ts, now = Date.now, ...fields } = {}) {
+export async function buildUnsignedTx(minepoa, { type, from, signer, nonce, cid, ts, now = Date.now, chainsCheck = true, ...fields } = {}) {
   const addr = from ?? signer?.address;
   if (!POA_ADDR.test(String(addr || ""))) throw new TypeError("from (or signer.address) must be a poa1 address");
   const f = fieldsFor(type, fields);
+  // F50: a self-custody swap-offer is refused by the node unless want.to is the maker's verified chains-map address.
+  if (type === "swap-offer" && chainsCheck !== false) {
+    const pre = await selfCustodyMakerPreflight(minepoa, { maker: addr, want: f.want });
+    if (!pre.ok) return { ok: false, reason: pre.reason, preflight: pre, unsigned: null, nextStep: pre.nextStep };
+  }
   let nextNonce = nonce, chainId = cid;
   if (nextNonce == null) {
     const n = await readNextNonce(minepoa, addr);
