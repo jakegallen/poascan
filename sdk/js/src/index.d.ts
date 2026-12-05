@@ -377,16 +377,22 @@ export interface TradeTiming {
   outOfOrder: string[]; releaseMode: "next_walk" | "fifth_attestation"; releaseRule: ReleaseRule; now: number; readOnly: true; note: string;
 }
 /** 0.6.9: per-step timestamps and an ETA for "both paid". releaseMode auto (default) uses next_walk before 12:00 PM PT Sat Dec 5 2026 and fifth_attestation after. Pure. */
-export declare function tradeTiming(steps?: Partial<Record<TradeStep, TimeInput>> & Record<string, unknown>, options?: { now?: number | (() => number); releaseMode?: TradeReleaseMode; attestations?: { n?: number; k?: number; paymentAttestations?: number; attestationsNeeded?: number }; activationAt?: number }): TradeTiming;
+export declare function tradeTiming(steps?: Partial<Record<TradeStep, TimeInput>> & Record<string, unknown>, options?: { now?: number | (() => number); releaseMode?: TradeReleaseMode; attestations?: { n?: number; k?: number; paymentAttestations?: number; attestationsNeeded?: number }; activationAt?: number; quorumVia?: QuorumVia }): TradeTiming;
 export declare const TRADE_STEPS: readonly TradeStep[];
 export declare const TRADE_STEP_MEDIANS_S: Readonly<TradeTiming["medians"]>;
 export declare const TRADE_RELEASE_MODES: readonly TradeReleaseMode[];
 export declare const SWAP_RELEASE_ON_QUORUM_AT: 1796500800;
+/** 0.7.7: how the 5th attestation was sent: an attest-batch entry, or a single (loose {kind:"att"} or the hosted attest-fill route). Only batch entries release at the batch. */
+export type QuorumVia = "batch" | "single";
+/** 0.7.7: normalize a route name (batch, attest-batch, single, loose, hosted, attest-fill) to "batch", "single" or null. */
+export declare function quorumViaOf(v: unknown): QuorumVia | null;
+/** 0.7.7: minepoa att_loose_off_from_epoch (v0.155-w1205): loose attestations end when epoch 167 opens, about 2:16 PM PT Sat Dec 5 2026. */
+export declare const LOOSE_ATTESTATION_OFF_FROM_EPOCH: 167;
 /** Resolve the release rule. 0.7.6: in auto, a recorded quorumAt (the 5th attestation batch stamp) decides: before activation is next_walk (pre-activation quorum releases the old way). */
-export declare function releaseModeOf(releaseMode: TradeReleaseMode | null | undefined, nowS: number, activationAt?: number, opts?: { quorumAt?: number | null }): "next_walk" | "fifth_attestation";
+export declare function releaseModeOf(releaseMode: TradeReleaseMode | null | undefined, nowS: number, activationAt?: number, opts?: { quorumAt?: number | null; quorumVia?: QuorumVia | null }): "next_walk" | "fifth_attestation";
 /** 0.7.6: where a release is read: minepoa GET /api/swaps/<id> (state filled with its fill txids), never close records. */
 export declare const RELEASE_SOURCE: Readonly<{ path: "/api/swaps/<id>"; filledState: "filled"; fields: string[]; openListLeaveSeconds: number; nodeRestartLagSeconds: number; notFrom: string }>;
-export interface ReleaseRule { mode: "next_walk" | "fifth_attestation"; auto: boolean; activationAt: number; activationAtIso: string | null; quorumAt: number | null; quorumAtIso: string | null; preActivationQuorum: boolean | null; source: string; note: string }
+export interface ReleaseRule { mode: "next_walk" | "fifth_attestation"; auto: boolean; activationAt: number; activationAtIso: string | null; quorumAt: number | null; quorumAtIso: string | null; preActivationQuorum: boolean | null; source: string; quorumVia: QuorumVia | null; batchOnly: true; looseOffFromEpoch: 167; note: string; viaNote: string }
 export interface ReleaseView { offer: string | null; released: boolean | null; state: string | null; fillTxids: string[]; attestations: number | null; source: "minepoa_swaps" | "close_record" | null; confirmed: boolean; note: string }
 /** 0.7.6: is the offer released? Reads only a minepoa GET /api/swaps/<id> reply (state filled, fill txids). A close record is refused (released null). Pure. */
 export declare function releaseOf(reply: unknown, opts?: { offer?: string | null }): ReleaseView;

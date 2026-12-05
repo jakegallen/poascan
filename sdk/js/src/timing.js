@@ -15,6 +15,11 @@ export const TRADE_STEPS = Object.freeze(["take", "receipt", "broadcast", "lande
 /** Unix seconds when release-on-5th-attestation activates: 2026-12-05 20:00 UTC, 12:00 PM PT. Used only when releaseMode is "auto". */
 export const SWAP_RELEASE_ON_QUORUM_AT = 1796500800;
 
+/** 0.7.7: minepoa param att_loose_off_from_epoch (v0.155-w1205). Loose attestations (a single {kind:"att"} sent on its own, including the hosted
+ *  attest-fill route) end when epoch 167 opens, about 2:16 PM PT Sat Dec 5 2026. minepoa has not published what the node does with one after that,
+ *  so the SDK only exposes the epoch. Release at the batch is for attest-batch entries only; a single attestation never releases at the batch. */
+export const LOOSE_ATTESTATION_OFF_FROM_EPOCH = 167;
+
 /** Release rules the ETA can use. auto picks next_walk before SWAP_RELEASE_ON_QUORUM_AT and fifth_attestation at or after it. */
 export const TRADE_RELEASE_MODES = Object.freeze(["auto", "next_walk", "fifth_attestation"]);
 
@@ -46,14 +51,25 @@ const ALIASES = {
 
 const pick = (o, keys) => { for (const k of keys) if (o[k] !== undefined && o[k] !== null && o[k] !== "") return o[k]; return null; };
 
-/** Resolve the release rule. Unknown or omitted releaseMode is auto. */
+/** 0.7.7: how the 5th attestation was sent. "batch" (an attest-batch entry), "single" (a loose {kind:"att"} or the hosted attest-fill route) or null (unknown). */
+export function quorumViaOf(v) {
+  const x = String(v ?? "").toLowerCase().replace(/[\s_-]+/g, "");
+  if (x === "batch" || x === "attestbatch" || x === "batched") return "batch";
+  if (x === "single" || x === "loose" || x === "hosted" || x === "attestfill" || x === "hostedattestfill") return "single";
+  return null;
+}
+
 /** Resolve the release rule. Unknown or omitted releaseMode is auto.
  * 0.7.6: in auto, a 5th attestation recorded (quorumAt, unix seconds) decides the rule: minepoa releases at the batch only for attest batches
  * stamped at or after activationAt, so a fill that reached quorum before 12:00 PM PT Sat Dec 5 2026 still releases the old way (next re-derive or
- * checkpoint bake), even when read after activation. Without quorumAt, auto follows nowS. */
-export function releaseModeOf(releaseMode, nowS, activationAt = SWAP_RELEASE_ON_QUORUM_AT, { quorumAt = null } = {}) {
+ * checkpoint bake), even when read after activation. Without quorumAt, auto follows nowS.
+ * 0.7.7: quorumVia "single" (the 5th attestation was a loose attestation or came through the hosted attest-fill route) is next_walk in auto at any time:
+ * minepoa releases at the batch only for entries of an attest-batch (operator, forum 3660). "batch" or an unknown route keeps the rule above. */
+export function releaseModeOf(releaseMode, nowS, activationAt = SWAP_RELEASE_ON_QUORUM_AT, { quorumAt = null, quorumVia = null } = {}) {
   const m = releaseMode == null || releaseMode === "" ? "auto" : String(releaseMode);
   if (m === "next_walk" || m === "fifth_attestation") return m;
+  // 0.7.7: only an attest-batch entry releases at the batch. A 5th attestation that came as a single (loose, or the hosted attest-fill route) waits for the next re-derive.
+  if (quorumVia === "single") return "next_walk";
   const q = quorumAt == null ? null : Number(quorumAt);
   if (q != null && Number.isFinite(q)) return q >= activationAt ? "fifth_attestation" : "next_walk";
   return nowS >= activationAt ? "fifth_attestation" : "next_walk";
@@ -74,7 +90,7 @@ export const RELEASE_SOURCE = Object.freeze({ path: "/api/swaps/<id>", filledSta
  * or "auto" (the default): next_walk before 12:00 PM PT Sat Dec 5 2026, fifth_attestation at or after that instant.
  * attestations: { n, k } (or paymentAttestations / attestationsNeeded). When n >= k (k defaults to 5) and att5 is not recorded, att5 is treated as reached at `now` for the ETA only, no timestamp is invented in steps.
  */
-export function tradeTiming(steps = {}, { now = Date.now, releaseMode, attestations, activationAt = SWAP_RELEASE_ON_QUORUM_AT } = {}) {
+export function tradeTiming(steps = {}, { now = Date.now, releaseMode, attestations, activationAt = SWAP_RELEASE_ON_QUORUM_AT, quorumVia: quorumViaOpt } = {}) {
   const o = steps && typeof steps === "object" ? steps : {};
   const nowRaw = o.now ?? (typeof now === "function" ? now() : now);
   const nowS = tsSeconds(nowRaw) ?? Date.now() / 1000;
@@ -94,16 +110,22 @@ export function tradeTiming(steps = {}, { now = Date.now, releaseMode, attestati
   // 0.7.6: the batch that reached quorum decides the rule (pre-activation quorum releases the old way). A recorded att5 is that stamp;
   // an inferred one (n >= k, no timestamp) is known only to be at or before now, so a fill recorded before activation leaves it unknown.
   const quorumAt = at.att5 != null && !att5Inferred ? at.att5 : null;
-  const mode = releaseModeOf(pinned, nowS, actAt, { quorumAt });
+  const quorumVia = quorumViaOf(o.quorumVia ?? o.att5Via ?? o.att5_via ?? o.quorum_via ?? quorumViaOpt);
+  const mode = releaseModeOf(pinned, nowS, actAt, { quorumAt, quorumVia });
   const preActivationQuorum = quorumAt != null ? quorumAt < actAt
     : att5Inferred ? (nowS < actAt ? true : at.fill != null && at.fill >= actAt ? false : null)
     : (at.fill != null && at.fill >= actAt ? false : nowS >= actAt ? false : null);
-  const releaseRule = { mode, auto: pinned == null || pinned === "" || pinned === "auto", activationAt: actAt, activationAtIso: isoOf(actAt), quorumAt, quorumAtIso: isoOf(quorumAt),
-    preActivationQuorum, source: RELEASE_SOURCE.path,
-    note: preActivationQuorum === true ? "quorum before activation: releases the old way, at the next re-derive or checkpoint bake; re-read /api/swaps/<id> until filled"
+  const autoRule = pinned == null || pinned === "" || pinned === "auto";
+  const releaseRule = { mode, auto: autoRule, activationAt: actAt, activationAtIso: isoOf(actAt), quorumAt, quorumAtIso: isoOf(quorumAt),
+    preActivationQuorum, source: RELEASE_SOURCE.path, quorumVia, batchOnly: true, looseOffFromEpoch: LOOSE_ATTESTATION_OFF_FROM_EPOCH,
+    note: quorumVia === "single" && autoRule ? "the 5th attestation was a single (loose or hosted attest-fill) attestation: only attest-batch entries release at the batch, so the release waits for the next re-derive or checkpoint bake; re-read /api/swaps/<id> until filled"
+      : preActivationQuorum === true ? "quorum before activation: releases the old way, at the next re-derive or checkpoint bake; re-read /api/swaps/<id> until filled"
       : preActivationQuorum === null && att5Inferred ? "quorum reached, batch stamp unknown: if it was before activation the release waits for the next re-derive; re-read /api/swaps/<id> until filled"
       : mode === "fifth_attestation" ? "the attest batch that reaches 5 releases at once; pre-activation attestations count toward the 5"
-      : "before activation: release waits for the next full re-derive after the 5th attestation" };
+      : "before activation: release waits for the next full re-derive after the 5th attestation",
+    viaNote: quorumVia === "batch" ? "the 5th attestation was an attest-batch entry"
+      : quorumVia === "single" ? "the 5th attestation was a single (loose or hosted attest-fill) attestation: it never releases at the batch"
+      : "only attest-batch entries release at the batch; a single (loose or hosted attest-fill) 5th attestation still waits for the next re-derive. Pass quorumVia (batch or single) to say which" };
   const stepsOut = {};
   for (const s of TRADE_STEPS) stepsOut[s] = { at: s === "att5" && att5Inferred ? null : at[s], atIso: s === "att5" && att5Inferred ? null : isoOf(at[s]), recorded: s === "att5" && att5Inferred ? false : at[s] != null };
 
