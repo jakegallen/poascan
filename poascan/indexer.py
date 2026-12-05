@@ -1602,10 +1602,14 @@ def start(seed_dir=None):
         from . import atp721 as _ATP721
         _ATP721.backfill()
     except Exception as e: log.warning("atp721 backfill: %s", type(e).__name__)
-    try:
-        from . import ac1art as _ART
-        _ART.backfill()
-    except Exception as e: log.warning("ac1art backfill: %s", type(e).__name__)
+    def _ac1art_boot():
+        # 2026-12-05: a blocking backfill held start() for 15+ min after a restart, so the live job loop never began
+        # and /api/health stayed Stale. Run it in the background; job_ac1art still refreshes on the slow loop.
+        try:
+            from . import ac1art as _ART
+            _ART.backfill()
+        except Exception as e: log.warning("ac1art backfill: %s", type(e).__name__)
+    threading.Thread(target=_ac1art_boot, daemon=True, name="ac1art-backfill").start()
     try: log.info("join labels repaired: %d", repair_join_labels())
     except Exception as e: log.warning("join label repair: %s", type(e).__name__)
     threading.Thread(target=_purge_keys, daemon=True, name="keyscrub").start()

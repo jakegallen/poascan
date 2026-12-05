@@ -66,6 +66,8 @@ import inspect
 src = inspect.getsource(I.start)
 check("indexer start() starts the write thread before the boot backfills",
       0 <= src.find("start_writes()") < src.find("backfill()") and "indexer-writes" not in src)
+check("indexer start() does not block the live loops on ac1art.backfill",
+      0 <= src.find('name="ac1art-backfill"') < src.find('name="indexer-fast"') and "join(" not in src)
 ssrc = open(os.path.join(ROOT, "poascan", "server.py"), encoding="utf-8").read()
 i_listen = ssrc.find('log.info("POASCAN listening'); i_sw = ssrc.find("I.start_writes()"); i_micro = ssrc.find('timed("txs_micro"')
 check("server starts the write thread right after listening, before txs_micro and the indexer", 0 < i_listen < i_sw < i_micro)
