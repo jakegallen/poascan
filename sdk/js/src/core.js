@@ -27,12 +27,16 @@ export { PoascanError, BadRequest, Forbidden, Unauthorized, NotFound, RateLimite
   cleanText, isMissing, isWarming, warmingInfo, orNull };
 export { parseSse, judgeFill, FillTimeout, STREAMS, DEFAULT_MAX_MESSAGE_BYTES };
 export { account, parseAccount, ACCOUNT_PATH, ADDR_RE as ACCOUNT_ADDR_RE } from "./account.js";
+// 0.7.6: exported at runtime (declared in index.d.ts since 0.7.4; Python already exported them), plus JS parity for multiIntentView and otherTakerIntentCheck.
+export { scopePendingReceipts, fillBeatsBook, releaseOf, multiIntentView, otherTakerIntentCheck, OFFER_OPEN_STATES, W18_OBSERVED_LAG_S, SCOPED_RECEIPT_ROUTE, ORPHAN_REFUND_PATH } from "./intents.js";
+export { INTENT_SETTLE_MS, INTENT_SETTLE_POLL_MS } from "./flow.js";
+export { RELEASE_SOURCE } from "./timing.js";
 export const SCAN_OPS = SCAN.OPS, SWAP_OPS = SWAP.OPS, SCAN_SPEC_VERSION = SCAN.SPEC_VERSION, SWAP_SPEC_VERSION = SWAP.SPEC_VERSION;
 
 export const DEFAULT_BASE = "https://poascan.io";
 export const SWAP_BASE = "https://poaswap.io/api/v1";
 const NO_QUERY = new Set(["token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"]);
-export const VERSION = "0.7.5";
+export const VERSION = "0.7.6";
 export const MINEPOA_BASE = "https://minepoa.com";
 export const MINEPOA_ALT_BASE = "https://minepoa.org";
 /** The payout.state values POASwap reports on a /book ask and after a fill. Anything else a future server sends reads as "unknown". */

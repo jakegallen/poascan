@@ -15,6 +15,7 @@ from .risk import risk_limits
 from .ledger import pnl_ledger
 from .quote import auto_quote, taker_scanner
 from .feed import event_feed
+from .intents import fill_beats_book, release_of
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -131,9 +132,14 @@ def replay_journal(rows):
 class SwapDaemon:
     def __init__(self, minepoa, journal=None, signer=None, payer=None, daemon=None, auto_sign=None, auto_pay=None, risk=None, feed=None,
                  feed_options=None, ledger=None, quote=None, scan=None, fill_check=None, on_event=None, fill_poll_s=30.0, now=None,
-                 auto_sign_options=None, auto_pay_options=None, **options):
+                 auto_sign_options=None, auto_pay_options=None, pending_receipts=None, **options):
         """journal: None = the default file journal (POASCAN_JOURNAL, else ~/.poascan/journal-<agent>.jsonl); "memory" = in memory
-        (survives nothing); a path string or a journal object ({append, entries})."""
+        (survives nothing); a path string or a journal object ({append, entries}).
+        fill_check(offer) may return a state string, a minepoa /api/swaps/<id> reply (read with release_of) or {"fill_response", "book"} (read with
+        fill_beats_book). 0.7.6 default: the daemon reads minepoa GET /api/swaps/<id> every fill_poll_s (30 s) for each followed offer, only while
+        no auto-sign or auto-pay watcher runs on it (those already read that row). A release is that row filled with its fill txids; close
+        records are never read as a release. fill_check=False turns fill watching off. pending_receipts (an unscoped hosted pending-receipts
+        reply, or a function returning one) is passed to every maker watcher and scoped there to one offer."""
         self.minepoa = minepoa
         if journal is None:
             journal = default_file_journal(options.get("agent"), options.get("journal_path"))
@@ -150,7 +156,9 @@ class SwapDaemon:
         self.feed_opt_out = feed is False
         self.feed_options = dict(feed_options or {})
         self.quote_opts, self.scan_opts = quote, scan
-        self.fill_check = fill_check
+        self.fill_check = None if fill_check is False else fill_check if callable(fill_check) else self._default_fill_check
+        self.pending_receipts = pending_receipts
+        self.maker_terms, self.filled = {}, set()
         self.on_event = on_event
         self.fill_poll_s = float(fill_poll_s)
         self.now = now or time.time
@@ -192,9 +200,15 @@ class SwapDaemon:
                     with self._lock:
                         self.maker.pop(offer, None)
                     self._write({"kind": "maker_done", "offer": offer, "reason": reason})
+                    if reason == "signed":
+                        self._record_maker(offer)
                 self._emit({"kind": "maker_stop", "offer": offer, "reason": reason})
                 if callable(user_stop):
                     user_stop(s)
+            if self.pending_receipts is not None:
+                opts.setdefault("pending_receipts", self.pending_receipts)
+            if terms:
+                self.maker_terms[offer] = terms
             h = auto_sign_receipts(self.minepoa, offer=offer, terms=terms, signer=self.signer, auto_sign=self.auto_sign, on_stop=_maker_stop, **opts)
             self.maker[offer] = h
         return h
@@ -222,12 +236,58 @@ class SwapDaemon:
                         except Exception:
                             pass
                 self._emit({"kind": "taker_stop", "offer": offer, "ref": ref, "reason": reason})
+                if ((s or {}).get("fill") or {}).get("filled"):
+                    self._on_filled(offer, "fill_response")   # 0.7.6 (W15): a 200 fill beats a stale book
                 if callable(user_stop):
                     user_stop(s)
             h = auto_pay_receipts(self.minepoa, offer=offer, terms=rec.get("terms"), ref=ref, taker=rec.get("taker"), receipt=rec.get("receipt"),
                                   payer=self.payer, auto_pay=self.auto_pay, risk=self.gate, journal=self.journal, on_stop=_taker_stop, **opts)
             self.taker[key] = h
         return h
+
+    def _record_maker(self, offer):
+        """0.7.6: the ledger records maker rows too (maker sells POA, receives the want asset); one row per offer and side."""
+        terms = self.maker_terms.get(offer)
+        if self.book is None or not isinstance(terms, dict):
+            return
+        t = terms.get("body", terms) if isinstance(terms.get("body"), dict) else terms
+        try:
+            self.book.record({"offer": offer, "side": "maker", "poa": t.get("amount", t.get("poa_locked")),
+                              "asset": (t.get("want") or {}).get("asset"), "amount": (t.get("want") or {}).get("amount")})
+        except Exception:
+            pass
+
+    def _watching(self, offer):
+        """True while an auto-sign or auto-pay watcher on the offer is still running (it reads /api/swaps/<id> itself)."""
+        with self._lock:
+            hs = ([self.maker[offer]] if offer in self.maker else []) + [h for k, h in self.taker.items() if k.startswith(offer + ":")]
+        return any(getattr(h, "done", None) is None for h in hs)
+
+    def _default_fill_check(self, offer):
+        """0.7.6: minepoa GET /api/swaps/<id>, skipped while a watcher on the offer already reads that row."""
+        if self._watching(offer) or self.minepoa is None or not hasattr(self.minepoa, "read"):
+            return None
+        try:
+            return self.minepoa.read(f"/api/swaps/{offer}", max_retries=0, failover=False, timeout=60)
+        except TypeError:
+            try:
+                return self.minepoa.read(f"/api/swaps/{offer}")
+            except Exception:
+                return None
+        except Exception:
+            return None
+
+    def _filled_state_of(self, offer, st):
+        if st is None:
+            return None
+        if isinstance(st, str):
+            return st if re.match(r"^(filled|settled|released)$", st, re.I) else None
+        if isinstance(st, dict) and ("fill_response" in st or "fillResponse" in st):
+            f = fill_beats_book(offer=offer, fill_response=st.get("fill_response", st.get("fillResponse")), book=st.get("book"))
+            return "fill_response" if f["filled"] else None
+        if isinstance(st, (dict, list)):
+            return "released" if release_of(st, offer=offer)["released"] is True else None
+        return None
 
     def _start_fill(self, offer):
         if not callable(self.fill_check):
@@ -244,14 +304,20 @@ class SwapDaemon:
                     st = self.fill_check(offer)
                 except Exception:
                     st = None
-                if st and re.match(r"^(filled|settled|released)$", str(st), re.I):
-                    self._on_filled(offer, str(st))
+                filled = self._filled_state_of(offer, st)
+                if filled:
+                    self._on_filled(offer, filled)
                     return
                 stop.wait(self.fill_poll_s)
         threading.Thread(target=run, name="poascan-fill", daemon=True).start()
 
     def _on_filled(self, offer, state):
+        with self._lock:
+            if offer in self.filled:
+                return
+            self.filled.add(offer)
         self._write({"kind": "fill", "offer": offer, "state": state})
+        self._record_maker(offer)
         with self._lock:
             m = self.maker.pop(offer, None)
             ts = [self.taker.pop(k) for k in list(self.taker) if k.startswith(offer + ":")]
@@ -344,6 +410,12 @@ class SwapDaemon:
         """Webhook / push entry point (for example a POAScan "swap" webhook POST). A speed hint only."""
         event = event if isinstance(event, dict) else {}
         offer = event.get("offer") or event.get("offer_id")
+        # 0.7.6 (W15): a pushed fill call result ({"type": "fill_response", "offer", "fill_response", "book"}) marks the offer filled when it beats the book.
+        fr = event.get("fill_response", event.get("fillResponse"))
+        if offer and (event.get("type") == "fill_response" or fr):
+            if fill_beats_book(offer=offer, fill_response=fr, book=event.get("book"))["filled"]:
+                self._on_filled(offer, "fill_response")
+                return True
         with self._lock:
             ms = [h for o, h in self.maker.items() if not offer or o == offer]
             ts = [h for k, h in self.taker.items() if not offer or k.startswith(offer + ":")]

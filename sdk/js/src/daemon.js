@@ -9,6 +9,7 @@ import { riskLimits } from "./risk.js";
 import { pnlLedger } from "./ledger.js";
 import { autoQuote, takerScanner } from "./quote.js";
 import { eventFeed } from "./feed.js";
+import { fillBeatsBook, releaseOf } from "./intents.js";
 
 const HEX64 = /^[0-9a-f]{64}$/i;
 const sleepDefault = (ms, signal) => new Promise((r) => { const t = setTimeout(r, ms); signal?.addEventListener?.("abort", () => { clearTimeout(t); r(); }, { once: true }); });
@@ -57,7 +58,12 @@ export function replayJournal(rows = []) {
  * - feed: false opts out of the POAScan event feed client; feedOptions { baseUrl, fetch, agent }.
  * - ledger: false opts out of the P&L ledger.
  * - quote: { post, listOpen, reference, budget, spreadBp, ... } for maker auto-quote; scan: { book, take, band, budget, ... } for the scanner.
- * - fillCheck(offer) -> state string, optional; otherwise fills come from the feed (fill / release) and journal.
+ * - fillCheck(offer) -> a state string, a minepoa /api/swaps/<id> reply (read with releaseOf), or { fillResponse, book } (read with fillBeatsBook).
+ *   0.7.6 default: the daemon reads minepoa GET /api/swaps/<id> every fillPollMs (30 s) for each followed offer, only while no auto-sign or
+ *   auto-pay watcher is running on it (those already read the same row). A release is that row filled with its fill txids; close records are
+ *   never read as a release. fillCheck: false turns fill watching off (fills then come from the feed and the journal only).
+ * - pendingReceipts: an unscoped hosted pending-receipts reply (or a function returning it), passed to every maker watcher, scoped there to one
+ *   offer with scopePendingReceipts.
  * - onEvent(event), fillPollMs 30000, sleep, now, signal.
  * Returns a handle: watchMaker(offer, { terms }), watchTaker(offer, { ref, terms, taker, receipt }), notify(event) (webhook entry point),
  * stop(), status(), pnl({ prices }), kill(reason), resume(), done.
@@ -77,12 +83,13 @@ async function resolveJournal(opt, { agent = null, journalPath = null } = {}) {
 export function swapDaemon(minepoa, options = {}) {
   const { journal: journalOpt, signer = null, payer = null, daemon, autoSign, autoPay, risk, feed, feedOptions = {}, ledger,
     quote = null, scan = null, fillCheck = null, onEvent = null, fillPollMs = 30000, sleep = sleepDefault, now = Date.now, signal = null,
-    autoSignOptions = {}, autoPayOptions = {} } = options;
+    autoSignOptions = {}, autoPayOptions = {}, pendingReceipts = null } = options;
   const off = daemon === false;
   const gate = risk === undefined || risk === null ? riskLimits() : risk === false ? riskLimits({ limits: false }) : risk;
   let journal = null;
   const book = () => (ledger === false || !journal ? null : pnlLedger({ journal, now }));
   const watchers = { maker: new Map(), taker: new Map(), fill: new Map() };
+  const makerTerms = new Map(), filledOffers = new Set();
   const events = [];
   let stopped = off, ready = null, feedHandle = null, quoteHandle = null, scanHandle = null;
   const abort = new AbortController();
@@ -91,14 +98,26 @@ export function swapDaemon(minepoa, options = {}) {
 
   function startMaker(offer, terms) {
     if (watchers.maker.has(offer)) return watchers.maker.get(offer);
-    const h = autoSignReceipts(minepoa, { offer, terms: terms ?? undefined, signer, autoSign, risk: gate, ...autoSignOptions });
+    const h = autoSignReceipts(minepoa, { offer, terms: terms ?? undefined, signer, autoSign, risk: gate, pendingReceipts: pendingReceipts ?? undefined, ...autoSignOptions });
     watchers.maker.set(offer, h);
+    if (terms) makerTerms.set(offer, terms);
     h.done.then(async (s) => {
       watchers.maker.delete(offer);
-      if (["signed", "already_ready"].includes(s?.reason)) await write({ kind: "maker_done", offer, reason: s.reason });
+      if (["signed", "already_ready"].includes(s?.reason)) {
+        await write({ kind: "maker_done", offer, reason: s.reason });
+        if (s.reason === "signed") await recordMaker(offer);
+      }
       emit({ kind: "maker_stop", offer, reason: s?.reason });
     });
     return h;
+  }
+  // 0.7.6: the ledger records maker rows too (maker sells POA, receives the want asset). One row per offer and side (the ledger dedupes).
+  async function recordMaker(offer) {
+    const bk = book();
+    const terms = makerTerms.get(offer);
+    if (!bk || !terms) return;
+    const t = terms.body ?? terms;
+    try { await bk.record({ offer, side: "maker", poa: t.amount ?? t.poa_locked, asset: t.want?.asset, amount: t.want?.amount }); } catch { /* ignore */ }
   }
   function startTaker(offer, ref, rec = {}) {
     const key = `${offer}:${ref}`;
@@ -116,24 +135,45 @@ export function swapDaemon(minepoa, options = {}) {
         }
       }
       emit({ kind: "taker_stop", offer, ref, reason: s?.reason });
+      if (s?.fill?.filled) await onFilled(offer, "fill_response");   // 0.7.6 (W15): a 200 fill beats a stale book
     });
     return h;
   }
+  const watching = (offer) => watchers.maker.has(offer) || [...watchers.taker.keys()].some((k) => k.startsWith(offer + ":"));
+  // 0.7.6 default fill check: minepoa GET /api/swaps/<id>, read with releaseOf. Skipped while a watcher on the offer already reads that row.
+  async function defaultFillCheck(offer) {
+    if (watching(offer) || !minepoa || typeof minepoa.read !== "function") return null;
+    try { return await minepoa.read(`/api/swaps/${offer}`, { signal: abort.signal, maxRetries: 0, failover: false, timeoutMs: 60000 }); } catch { return null; }
+  }
+  const check = fillCheck === false ? null : typeof fillCheck === "function" ? fillCheck : defaultFillCheck;
+  /** Read one fillCheck answer: a state string, a /api/swaps/<id> reply, or { fillResponse, book }. Returns the filled state or null. */
+  function filledStateOf(offer, st) {
+    if (st == null) return null;
+    if (typeof st === "string") return /^(filled|settled|released)$/i.test(st) ? st : null;
+    if (typeof st !== "object") return null;
+    if ("fillResponse" in st || "fill_response" in st) { const f = fillBeatsBook({ offer, fillResponse: st.fillResponse ?? st.fill_response, book: st.book ?? null }); return f.filled ? "fill_response" : null; }
+    const r = releaseOf(st, { offer });
+    return r.released === true ? "released" : null;
+  }
   function startFill(offer) {
-    if (typeof fillCheck !== "function" || watchers.fill.has(offer)) return;
+    if (!check || watchers.fill.has(offer)) return;
     let stoppedFill = false;
     watchers.fill.set(offer, { stop: () => { stoppedFill = true; } });
     (async () => {
       while (!stoppedFill && !stopped) {
         let st = null;
-        try { st = await fillCheck(offer); } catch { st = null; }
-        if (st && /^(filled|settled|released)$/i.test(String(st))) { await onFilled(offer, String(st)); break; }
+        try { st = await check(offer); } catch { st = null; }
+        const filled = filledStateOf(offer, st);
+        if (filled) { await onFilled(offer, filled); break; }
         await sleep(fillPollMs, abort.signal);
       }
     })();
   }
   async function onFilled(offer, state) {
+    if (filledOffers.has(offer)) return;
+    filledOffers.add(offer);
     await write({ kind: "fill", offer, state });
+    await recordMaker(offer);
     watchers.maker.get(offer)?.stop("filled");
     for (const [key, h] of watchers.taker) if (key.startsWith(offer + ":")) h.stop("filled");
     watchers.fill.get(offer)?.stop(); watchers.fill.delete(offer);
@@ -199,6 +239,11 @@ export function swapDaemon(minepoa, options = {}) {
     /** Webhook / push entry point (for example a POAScan "swap" webhook POST). A speed hint only. */
     notify(event = null) {
       const offer = event?.offer ?? event?.offer_id ?? null;
+      // 0.7.6 (W15): a pushed fill call result ({ type: "fill_response", offer, fillResponse, book }) marks the offer filled when it beats the book.
+      if (offer && event && (event.type === "fill_response" || event.fillResponse || event.fill_response)) {
+        const f = fillBeatsBook({ offer, fillResponse: event.fillResponse ?? event.fill_response, book: event.book ?? null });
+        if (f.filled) { onFilled(offer, "fill_response"); return true; }
+      }
       if (!offer) { for (const h of watchers.maker.values()) h.notify(event); for (const h of watchers.taker.values()) h.notify(event); return true; }
       watchers.maker.get(offer)?.notify(event);
       for (const [key, h] of watchers.taker) if (key.startsWith(offer + ":")) h.notify(event);

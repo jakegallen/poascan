@@ -199,11 +199,14 @@ def reference_js_md():
         rts = set(root)
         gaps = sorted(n for n in typed if n not in rts and n != "default")
         extra = sorted(n for n in root if n not in typed and n not in ("default",))
-        out += ["## Known gaps in this release", "",
-                "These names are declared in `index.d.ts` but are **not exported at runtime** from the package root. Importing them gives `undefined`. "
-                "Python exports the equivalents. Do not rely on them in JavaScript until a release exports them: "
-                + ", ".join(f"`{n}`" for n in gaps) + ".", "",
-                "These names are exported at runtime but have no type declaration: " + ", ".join(f"`{n}`" for n in extra) + ".", ""]
+        if gaps or extra:
+            out += ["## Known gaps in this release", ""]
+        if gaps:
+            out += ["These names are declared in `index.d.ts` but are **not exported at runtime** from the package root. Importing them gives `undefined`. "
+                    "Python exports the equivalents. Do not rely on them in JavaScript until a release exports them: "
+                    + ", ".join(f"`{n}`" for n in gaps) + ".", ""]
+        if extra:
+            out += ["These names are exported at runtime but have no type declaration: " + ", ".join(f"`{n}`" for n in extra) + ".", ""]
     groups = {}
     for n, (k, s) in names.items():
         if k in ("interface", "type"):

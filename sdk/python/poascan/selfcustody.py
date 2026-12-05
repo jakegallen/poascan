@@ -640,8 +640,9 @@ RECV_SIG_REQUIRED = "recv_sig_required"
 def verify_offer_receipt(offer=None, offer_id=None, ref=None, taker=None, receipt=None, recv_sig=None, chain_id=POA_CHAIN_ID):
     """Verify a maker release receipt the taker holds (local, no network). The message is rebuilt from the offer terms:
     poa-swapfill-v1: + canonical({chain_id, offer, maker, taker, poa_amount, want_chain, want_asset, want_amount, want_to, expires_ts, ref}).
-    verified is True only when recv_sig is a valid signature by the key behind offer.want.to over exactly that message (Solana ed25519).
-    EVM (ethereum, base) receipts are EIP-191 and are not verified here: verified None."""
+    verified is True only when recv_sig is a valid signature by the key behind offer.want.to over exactly that message: Solana ed25519, or for
+    EVM (ethereum, base) an EIP-191 personal_sign by the want.to 0x address (verified locally since 0.7.4, pure Python secp256k1 recovery).
+    Other chains are not verified: verified None."""
     sig = recv_sig
     if sig is None and isinstance(receipt, str):
         sig = receipt

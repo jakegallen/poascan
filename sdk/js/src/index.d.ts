@@ -374,7 +374,7 @@ export interface TradeTiming {
   durations: Record<"takeToReceipt" | "receiptToBroadcast" | "receiptToLanded" | "broadcastToLanded" | "landedToFill" | "takeToFill" | "fillToAtt1" | "fillToAtt5" | "att1ToAtt5" | "att5ToReleased" | "fillToReleased" | "takeToBothPaid", number | null>;
   medians: { takeToReceipt: number; receiptToLanded: number; landedToFill: number; fillToAtt1: number; fillToReleased: number; takeToBothPaid: number };
   eta: { target: "both_paid"; done: boolean; anchorStep: TradeStep | null; anchorAt: number | null; medianRemainingSeconds: number | null; etaAt: number | null; etaAtIso: string | null; elapsedSinceAnchorSeconds: number | null; remainingSeconds: number | null; overdue: boolean | null; lowerBound: boolean; releaseMode: "next_walk" | "fifth_attestation"; basis: string; lowerBoundSeconds?: number | null; lowerBoundAt?: number | null; lowerBoundAtIso?: string | null };
-  outOfOrder: string[]; releaseMode: "next_walk" | "fifth_attestation"; now: number; readOnly: true; note: string;
+  outOfOrder: string[]; releaseMode: "next_walk" | "fifth_attestation"; releaseRule: ReleaseRule; now: number; readOnly: true; note: string;
 }
 /** 0.6.9: per-step timestamps and an ETA for "both paid". releaseMode auto (default) uses next_walk before 12:00 PM PT Sat Dec 5 2026 and fifth_attestation after. Pure. */
 export declare function tradeTiming(steps?: Partial<Record<TradeStep, TimeInput>> & Record<string, unknown>, options?: { now?: number | (() => number); releaseMode?: TradeReleaseMode; attestations?: { n?: number; k?: number; paymentAttestations?: number; attestationsNeeded?: number }; activationAt?: number }): TradeTiming;
@@ -382,7 +382,14 @@ export declare const TRADE_STEPS: readonly TradeStep[];
 export declare const TRADE_STEP_MEDIANS_S: Readonly<TradeTiming["medians"]>;
 export declare const TRADE_RELEASE_MODES: readonly TradeReleaseMode[];
 export declare const SWAP_RELEASE_ON_QUORUM_AT: 1796500800;
-export declare function releaseModeOf(releaseMode: TradeReleaseMode | null | undefined, nowS: number, activationAt?: number): "next_walk" | "fifth_attestation";
+/** Resolve the release rule. 0.7.6: in auto, a recorded quorumAt (the 5th attestation batch stamp) decides: before activation is next_walk (pre-activation quorum releases the old way). */
+export declare function releaseModeOf(releaseMode: TradeReleaseMode | null | undefined, nowS: number, activationAt?: number, opts?: { quorumAt?: number | null }): "next_walk" | "fifth_attestation";
+/** 0.7.6: where a release is read: minepoa GET /api/swaps/<id> (state filled with its fill txids), never close records. */
+export declare const RELEASE_SOURCE: Readonly<{ path: "/api/swaps/<id>"; filledState: "filled"; fields: string[]; openListLeaveSeconds: number; nodeRestartLagSeconds: number; notFrom: string }>;
+export interface ReleaseRule { mode: "next_walk" | "fifth_attestation"; auto: boolean; activationAt: number; activationAtIso: string | null; quorumAt: number | null; quorumAtIso: string | null; preActivationQuorum: boolean | null; source: string; note: string }
+export interface ReleaseView { offer: string | null; released: boolean | null; state: string | null; fillTxids: string[]; attestations: number | null; source: "minepoa_swaps" | "close_record" | null; confirmed: boolean; note: string }
+/** 0.7.6: is the offer released? Reads only a minepoa GET /api/swaps/<id> reply (state filled, fill txids). A close record is refused (released null). Pure. */
+export declare function releaseOf(reply: unknown, opts?: { offer?: string | null }): ReleaseView;
 
 export interface AccountView {
   addr: string | null; balance: number | null; spendable: number | null; locked: number | null;
@@ -466,7 +473,7 @@ export type AutoSignSkipReason = "no_intent" | "multiple_intents" | "terms_misma
   | "offer_unreadable" | "no_taker" | "duplicate_ref" | "signer_mismatch" | "signer_declined" | "bad_signature" | "post_declined" | "post_rejected" | "post_unknown" | "opt_in_required" | "opted_out" | "no_signer";
 export interface AutoSignEvent { kind: "signed" | "skip" | "dry_run" | "poll"; at: string; offer: string; dryRun: boolean; reason?: AutoSignSkipReason | null; detail?: string; ref?: string | null; [k: string]: unknown }
 export interface AutoSignSummary { offer: string; stopped: true; reason: string; polls: number; dryRun: boolean; signedRefs: string[]; events: number }
-export interface AutoSignHandle { stop(reason?: string): Promise<AutoSignSummary>; done: Promise<AutoSignSummary>; status(): { offer: string; running: boolean; polls: number; dryRun: boolean; nextDelayMs: number; signedRefs: string[] }; events: AutoSignEvent[] }
+export interface AutoSignHandle { stop(reason?: string): Promise<AutoSignSummary>; done: Promise<AutoSignSummary>; notify(event?: Record<string, unknown> | null): true; status(): { offer: string; running: boolean; polls: number; dryRun: boolean; nextDelayMs: number; signedRefs: string[]; scope: { toSign: number; alreadySigned: number; otherOffers: number } | null }; events: AutoSignEvent[] }
 export interface AutoSignOptions {
   offer: string | Record<string, unknown>;
   offerId?: string;
@@ -495,6 +502,8 @@ export interface AutoSignOptions {
   send?: (request: { method: "POST"; path: "/api/swap-receipt"; body: { offer: string; ref: string; recv_sig: string } }) => unknown;
   chainId?: string | null;
   signal?: AbortSignal | null;
+  /** 0.7.6: an unscoped hosted swap-pending-receipts reply (or a function returning one). Scoped to this offer with scopePendingReceipts; a ref it lists as already signed is never signed. */
+  pendingReceipts?: unknown | ((q: { offer: string }) => unknown);
 }
 export declare function autoSignReceipts(minepoa: unknown, options?: AutoSignOptions): AutoSignHandle;
 export declare function offerTermsOf(row: unknown, offerId?: string | null, chainId?: string | null): Record<string, unknown>;
@@ -534,6 +543,8 @@ export interface AutoPayOptions {
   lock?: LockStoreLike | null; journal?: Journal | null; pollMs?: number; fastPollMs?: number | null; fastPollWindowMs?: number; maxBackoffMs?: number; maxPolls?: number | null; stopWhenPaid?: boolean;
   onPaid?: (e: Record<string, any>) => void; onSkip?: (e: Record<string, any>) => void; onDryRun?: (e: Record<string, any>) => void; onPoll?: (e: Record<string, any>) => void; onStop?: (s: Record<string, any>) => void;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<unknown>; now?: () => number; chainId?: string | null; signal?: AbortSignal | null;
+  /** 0.7.6: a POASwap /book body (or a function returning one), read only when the payer returns fillResponse; fillBeatsBook then sets fill on the paid event and summary. */
+  book?: unknown | ((q: { offer: string }) => unknown);
 }
 export interface LockStoreLike { create(name: string): boolean | Promise<boolean>; has(name: string): boolean | Promise<boolean>; clear?(name: string): unknown }
 export interface AutoPayHandle { stop(reason?: string): Promise<Record<string, any>>; notify(event?: Record<string, unknown> | null): true; done: Promise<Record<string, any>>; status(): Record<string, any>; events: Record<string, any>[] }
@@ -572,15 +583,18 @@ export declare function pnlSummary(rows?: Record<string, any>[], opts?: { prices
 export declare function pnlLedger(opts?: { journal?: Journal | null; feeBp?: number; now?: () => number }): { record(t: Record<string, unknown>): Promise<{ recorded: boolean; reason?: string; row: PnlRow }>; entries(): Promise<PnlRow[]>; summary(o?: { prices?: Record<string, number> | null }): Promise<PnlSummary> };
 export declare function pnlFromSwaps(swaps: Record<string, any>[], agent: string, opts?: { prices?: Record<string, number> | null }): PnlSummary & { rows: PnlRow[] };
 
-export interface LoopHandle { active: boolean; reason: string | null; done: Promise<Record<string, any>>; stop(): Promise<Record<string, any>> | Record<string, any>; notify(event?: unknown): true; status(): Record<string, any>; events: Record<string, any>[] }
+/** A background loop handle (event feed). */
+export interface LoopHandle { active: boolean; reason: string | null; done: Promise<Record<string, any>>; stop(): Promise<Record<string, any>> | Record<string, any>; status(): Record<string, any>; events: Record<string, any>[] }
+/** Maker auto-quote and taker scanner handles also take a push: notify(event) wakes the loop (a speed hint only). */
+export interface NotifiableLoopHandle extends LoopHandle { notify(event?: unknown): true }
 export declare const AUTO_QUOTE_POLL_MS: 60000;
 export declare const SCANNER_POLL_MS: 30000;
 export declare function quotePlan(q?: { reference?: number | null; budgetPoa?: number | null; spreadBp?: number; sizePoa?: number | null; soldPoa?: number; openOffers?: number; maxOffers?: number; asset?: string }): { configured: boolean; reason: string | null; offers: { poa: number; asset: string; wantAmount: number; price: number }[]; price?: number };
 /** OFF until reference and budget are supplied (and post); then on. autoQuote: false opts out. */
-export declare function autoQuote(options?: Record<string, any>): LoopHandle;
+export declare function autoQuote(options?: Record<string, any>): NotifiableLoopHandle;
 export declare function scanBook(book: unknown, q?: { band?: { asset?: string; maxPrice?: number; minPrice?: number } | null; budget?: number | null; spent?: number; taken?: Set<string> | null }): { configured: boolean; reason: string | null; picks: { ask: Record<string, any>; id: string; price: number; asset: string | null; cost: number }[]; left?: number };
 /** OFF until band and budget are supplied (and book and take); then on. scanner: false opts out. */
-export declare function takerScanner(options?: Record<string, any>): LoopHandle;
+export declare function takerScanner(options?: Record<string, any>): NotifiableLoopHandle;
 
 export declare const FEED_TYPES: readonly string[];
 export declare const FEED_POLL_MS: 3000;
@@ -604,3 +618,31 @@ export interface SwapDaemonHandle {
 }
 /** Always-on swap daemon. ON by default; daemon: false opts out. */
 export declare function swapDaemon(minepoa: unknown, options?: Record<string, any>): SwapDaemonHandle;
+
+// ---------- 0.7.6: types for names exported at runtime without declarations, and JS parity for multiIntentView / otherTakerIntentCheck ----------
+/** The poa1 address pattern the account read accepts. */
+export declare const ACCOUNT_ADDR_RE: RegExp;
+/** Largest SSE message the stream reader accepts: 1 MiB. */
+export declare const DEFAULT_MAX_MESSAGE_BYTES: number;
+/** Reason code for a take reply that repeats a ref already seen on the offer (W25). */
+export declare const DUPLICATE_REF: "duplicate_ref";
+/** A 0x EVM address (40 hex). */
+export declare const EVM_ADDR: RegExp;
+/** Per-request timeout for a self-custody swap-fill submit: 180 s. A timeout is an unknown outcome: re-read, never resend. */
+export declare const FILL_SUBMIT_TIMEOUT_MS: 180000;
+/** The 0x address of a secp256k1 public key point [x, y] (keccak-256 of the 64-byte key, last 20 bytes). */
+export declare function addressOfPoint(point: [bigint, bigint]): string;
+/** secp256k1 public key recovery from a 32-byte hash and (r, s, recid). null when the signature is invalid. Pure; no key is held. */
+export declare function secp256k1Recover(hash: Uint8Array | bigint, r: bigint, s: bigint, recid: number): [bigint, bigint] | null;
+/** W25: fold several take replies for one offer into takes; replies with the same ref are one take. Pure. */
+export declare function coalesceTakeReplies(offerId: string, replies?: unknown[]): { offer: string; replies: number; distinctRefs: number; refs: string[]; duplicateRef: boolean; reasonCode: "duplicate_ref" | null; oneTakeCount: number };
+/** W25: did an earlier take on this offer already return this ref? Records it (process memory). */
+export declare function noteTakeRef(offerId: string, ref: string | null | undefined): { duplicateRef: boolean; oneTakeCount: number | null; refsSeen: string[] };
+/** 0.7.0 (W2): after an unknown submit outcome, re-read the tx receipt and, for a swap-fill, the offer's fill ids. Read only: never resubmits. */
+export declare function rereadSubmitOutcome(minepoa: unknown, opts?: { txid?: string | null; offer?: string | null }): Promise<{ txid: string | null; receiptRead: boolean; receipt: unknown; offer: string | null; offerRead: boolean; fillTxid: string | null; fillOnOffer: boolean | null; resend: false }>;
+/** Node entry only: register the on-disk journal factory the daemon uses when no journal is passed. The browser entry registers none (memory). */
+export declare function setDefaultJournalFactory(fn: ((opts: { agent?: string | null; path?: string }) => Journal) | null): void;
+/** The multi-intent view of one offer from a readOfferIntents result: candidates by first taker, multiIntent (null when unread), recommend sign_first_only. Pure. */
+export declare function multiIntentView(read: { read?: boolean; intents?: unknown[] } | null | undefined): { multiIntent: boolean | null; intentCount: number | null; candidates: Record<string, any>[]; firstTaker: Record<string, any> | null; signedCount: number; recommend: { action: "sign_first_only"; ref: string; taker: string | null; created: number | null; createdAt: string | null; reason: string } | null; orderBasis: "created" | "list_order" | null };
+/** Taker guard: blocks (hint other_taker_intent) when another taker's intent on the offer is signed or broadcast, or the offer is not open. Fails closed when unread. Pure. */
+export declare function otherTakerIntentCheck(intents: unknown[] | null | undefined, opts?: { ref?: string | null; taker?: string | null; read?: boolean; warming?: boolean; offerState?: string | null }): { ok: boolean; checked: boolean; hint: string | null; others: Record<string, any>[]; contested: boolean | null; intentCount: number | null; detail: string; [k: string]: unknown };

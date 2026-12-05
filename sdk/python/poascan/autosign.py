@@ -11,7 +11,7 @@ import time
 from datetime import datetime, timezone
 
 from . import errors as E
-from .intents import normalize_intent, order_intents, offer_state_of_row, offer_open_of, ts_seconds
+from .intents import normalize_intent, order_intents, offer_state_of_row, offer_open_of, ts_seconds, scope_pending_receipts
 from .selfcustody import POA_CHAIN_ID, receipt_message, verify_offer_receipt, check_signer_hook, base58_encode, base58_decode, _hook_parts
 
 _HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -231,13 +231,15 @@ def auto_sign_receipts(minepoa, offer=None, offer_id=None, terms=None, signer=No
                        poll_s=AUTO_SIGN_POLL_S, max_backoff_s=AUTO_SIGN_MAX_BACKOFF_S, stop_when_signed=True, max_polls=None,
                        fast_poll_s=None, fast_poll_window_s=30.0,
                        on_signed=None, on_skip=None, on_dry_run=None, on_poll=None, on_stop=None, sleep=None, now=None, send=None,
-                       chain_id=None, background=True):
+                       chain_id=None, background=True, pending_receipts=None):
     """0.7.2 maker auto-sign watcher for ONE offer. On by default, live, when a signer is supplied. See JS autoSignReceipts.
 
     Opt out with auto_sign=False or enabled=False. An explicit dry_run=True always wins (signs and posts nothing). With no signer the
     watcher skips with no_signer. Signs only when the intents read succeeded (not warming), exactly ONE intent is on the offer, it is not
     receipt_ready, the offer is open and unexpired, and the live offer terms equal the expected terms. Runs in a background thread unless
-    background=False (then it runs inline until it stops). Returns an AutoSignHandle with stop(), wait(), status() and events."""
+    background=False (then it runs inline until it stops). Returns an AutoSignHandle with stop(), wait(), status() and events.
+    0.7.6: pending_receipts is an unscoped hosted swap-pending-receipts reply the caller already has (or a function returning it). It is
+    scoped to this offer with scope_pending_receipts, and a ref it lists as already signed is never signed. The SDK never calls the hosted signer."""
     oid = offer_id or (offer if isinstance(offer, str) else (offer.get("offer_id") or offer.get("id")) if isinstance(offer, dict) else None)
     if not _HEX64.match(str(oid or "")):
         raise ValueError("offer must be a 64-hex offer id or an offer row with offer_id")
@@ -299,8 +301,22 @@ def auto_sign_receipts(minepoa, offer=None, offer_id=None, terms=None, signer=No
         st["last_skip"] = k
         return emit("skip", {"reason": reason, "detail": detail, **extra})
 
+    last_scope = {"v": None}
+
+    def read_pending():
+        if pending_receipts is None:
+            return None
+        try:
+            return pending_receipts(offer=oid) if callable(pending_receipts) else pending_receipts
+        except Exception:
+            return None
+
     def read_both():
-        return _read_json(minepoa, f"/api/swap-intents/{oid}"), _read_json(minepoa, f"/api/swaps/{oid}")
+        ir = _read_json(minepoa, f"/api/swap-intents/{oid}")
+        orr = _read_json(minepoa, f"/api/swaps/{oid}")
+        if pending_receipts is not None:
+            ir = dict(ir, pending=read_pending())
+        return ir, orr
 
     def intents_of(ir):
         return [x for x in (normalize_intent(r, i) for i, r in enumerate(_list_of(ir.get("body"))) if isinstance(r, dict)) if x["ref"]]
@@ -341,6 +357,12 @@ def auto_sign_receipts(minepoa, offer=None, offer_id=None, terms=None, signer=No
                     "mismatches": cmp["mismatches"], "missing": cmp["missing"], "ref": only["ref"]}
         if only["receipt_ready"]:
             return {"action": "skip", "reason": "already_ready", "detail": "the one intent is already receipt_ready", "ref": only["ref"], "stop": stop_when_signed}
+        if ir.get("pending") is not None:
+            raw = [r for r in _list_of(ir.get("body")) if isinstance(r, dict)]
+            sc = scope_pending_receipts(checkin=ir["pending"], offer=oid, intents_by_offer={oid: raw})
+            last_scope["v"] = {"to_sign": sc["to_sign_count"], "already_signed": sc["already_signed_count"], "other_offers": sc["other_offers_count"]}
+            if any(e.get("ref") == only["ref"] for e in sc["already_signed"]):
+                return {"action": "skip", "reason": "already_ready", "detail": "the scoped pending-receipts reply lists this ref as already signed", "ref": only["ref"], "stop": stop_when_signed}
         with _SIGNED_LOCK:
             prev = _SIGNED_REFS.get((oid, only["ref"]))
         if prev and (prev.get("posted") or not prev.get("sig")):
@@ -539,7 +561,7 @@ def auto_sign_receipts(minepoa, offer=None, offer_id=None, terms=None, signer=No
 
     def status():
         return {"offer": oid, "running": not h._stop.is_set() and h.done is None, "polls": st["polls"], "dry_run": not posting,
-                "next_delay_s": st["next_delay"], "signed_refs": list(signed)}
+                "next_delay_s": st["next_delay"], "signed_refs": list(signed), "scope": last_scope["v"]}
     h.status = status
 
     if background:

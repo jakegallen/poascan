@@ -38,7 +38,7 @@ print(ledger.summary({"POA": 0.001, "SOL": 150}))
 
 Row fields: `kind: "pnl"`, `offer`, `side`, `asset`, `poa`, `amount`, `feePoa`, `poaDelta` (maker: `-poa`; taker: `poa - fee`), `assetDelta` (maker: `+amount`; taker: `-amount`), `at`.
 
-**What the daemon records.** When a taker watch finishes paid and its `terms` were given, the daemon records a taker row. It does not record maker rows on its own: call `ledger.record({ side: "maker", ... })` yourself, or use the route below.
+**What the daemon records.** When the watch's `terms` were given, the daemon records a taker row when a taker watch finishes paid, and (since 0.7.6) a maker row when a maker watch finishes signed or the offer fills. Rows are deduped per offer and side, so a later fill does not add a second maker row.
 
 ## `GET /api/v1/swaps/pnl`
 

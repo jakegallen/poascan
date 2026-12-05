@@ -194,5 +194,20 @@ check("near-quorum held fill is due at 60 s, a low-count fill is not",
       and IX.NODE_RECHECK_NEAR_QUORUM_S == 60 and IX.NODE_NEAR_QUORUM == 4)
 check("low-count held fill is due after NODE_RECHECK_S", N0 in cands_later)
 
+# 0.7.6 (minepoa v0.154-e161): a fill that reached 5 attestations before 12:00 PM PT Dec 5 releases the old way (next re-derive or
+# checkpoint bake), so after activation it is still held at 5. The near-quorum recheck keeps reading the node row every 60 s until
+# /api/swaps/<id> says filled; close records are not read for a release.
+Q5 = "9" * 64
+offer(Q5, status="held", fill_txid="8" * 64, fill_ts=NOW - 3000, node_state="held", node_atts=5, node_checked=NOW - 61, qualified_atts=5)
+check("a pre-activation quorum fill still held at 5 is rechecked at 60 s", Q5 in IX.node_candidates(NOW, limit=50))
+IX.apply_node(Q5, {"state": "held", "payment_attestations": 5}, NOW)
+check("still held after a read: due again 60 s later, not 10 min", Q5 not in IX.node_candidates(NOW + 1, limit=50)
+      and Q5 in IX.node_candidates(NOW + IX.NODE_RECHECK_NEAR_QUORUM_S + 1, limit=50))
+IX.apply_node(Q5, {"state": "filled", "payment_attestations": 5, "fill_txids": ["8" * 64]}, NOW + 70)
+check("once /api/swaps/<id> says filled the offer is not read again", Q5 not in IX.node_candidates(NOW + 10 * IX.NODE_RECHECK_S, limit=50))
+import inspect
+check("release detection reads the node per-offer row, not close records", "/api/swaps/" in inspect.getsource(IX.job_node_states)
+      and "escrow_refunds" not in inspect.getsource(IX.job_node_states))
+
 print("FAILED: " + ", ".join(fails) if fails else "all ok")
 sys.exit(1 if fails else 0)

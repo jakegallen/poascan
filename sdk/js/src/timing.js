@@ -47,11 +47,22 @@ const ALIASES = {
 const pick = (o, keys) => { for (const k of keys) if (o[k] !== undefined && o[k] !== null && o[k] !== "") return o[k]; return null; };
 
 /** Resolve the release rule. Unknown or omitted releaseMode is auto. */
-export function releaseModeOf(releaseMode, nowS, activationAt = SWAP_RELEASE_ON_QUORUM_AT) {
+/** Resolve the release rule. Unknown or omitted releaseMode is auto.
+ * 0.7.6: in auto, a 5th attestation recorded (quorumAt, unix seconds) decides the rule: minepoa releases at the batch only for attest batches
+ * stamped at or after activationAt, so a fill that reached quorum before 12:00 PM PT Sat Dec 5 2026 still releases the old way (next re-derive or
+ * checkpoint bake), even when read after activation. Without quorumAt, auto follows nowS. */
+export function releaseModeOf(releaseMode, nowS, activationAt = SWAP_RELEASE_ON_QUORUM_AT, { quorumAt = null } = {}) {
   const m = releaseMode == null || releaseMode === "" ? "auto" : String(releaseMode);
   if (m === "next_walk" || m === "fifth_attestation") return m;
+  const q = quorumAt == null ? null : Number(quorumAt);
+  if (q != null && Number.isFinite(q)) return q >= activationAt ? "fifth_attestation" : "next_walk";
   return nowS >= activationAt ? "fifth_attestation" : "next_walk";
 }
+
+/** 0.7.6: where a release is read. Only minepoa GET /api/swaps/<id> (state filled, with its fill txids) shows a release; epoch close records
+ * carry no release field (only escrow_refunds), so they are never read as one. */
+export const RELEASE_SOURCE = Object.freeze({ path: "/api/swaps/<id>", filledState: "filled", fields: ["state", "fill_txids"],
+  openListLeaveSeconds: 30, nodeRestartLagSeconds: 1500, notFrom: "close records (escrow_refunds only, no release field)" });
 
 /**
  * tradeTiming({ take, receipt, broadcast, landed, fill, att1, att5, released }, { now, releaseMode, attestations, activationAt }):
@@ -67,9 +78,10 @@ export function tradeTiming(steps = {}, { now = Date.now, releaseMode, attestati
   const o = steps && typeof steps === "object" ? steps : {};
   const nowRaw = o.now ?? (typeof now === "function" ? now() : now);
   const nowS = tsSeconds(nowRaw) ?? Date.now() / 1000;
-  const mode = releaseModeOf(o.releaseMode ?? releaseMode, nowS, o.activationAt ?? activationAt);
+  const actAt = o.activationAt ?? activationAt;
   const at = {};
   for (const s of TRADE_STEPS) at[s] = tsSeconds(pick(o, ALIASES[s]));
+  const pinned = o.releaseMode ?? releaseMode;
   const attIn = attestations && typeof attestations === "object" ? attestations : o.attestations;
   const n = Number(attIn?.n ?? attIn?.paymentAttestations ?? attIn?.payment_attestations);
   const kRaw = attIn?.k ?? attIn?.attestationsNeeded ?? attIn?.attestations_needed;
@@ -79,6 +91,19 @@ export function tradeTiming(steps = {}, { now = Date.now, releaseMode, attestati
     at.att5 = nowS;
     att5Inferred = true;
   }
+  // 0.7.6: the batch that reached quorum decides the rule (pre-activation quorum releases the old way). A recorded att5 is that stamp;
+  // an inferred one (n >= k, no timestamp) is known only to be at or before now, so a fill recorded before activation leaves it unknown.
+  const quorumAt = at.att5 != null && !att5Inferred ? at.att5 : null;
+  const mode = releaseModeOf(pinned, nowS, actAt, { quorumAt });
+  const preActivationQuorum = quorumAt != null ? quorumAt < actAt
+    : att5Inferred ? (nowS < actAt ? true : at.fill != null && at.fill >= actAt ? false : null)
+    : (at.fill != null && at.fill >= actAt ? false : nowS >= actAt ? false : null);
+  const releaseRule = { mode, auto: pinned == null || pinned === "" || pinned === "auto", activationAt: actAt, activationAtIso: isoOf(actAt), quorumAt, quorumAtIso: isoOf(quorumAt),
+    preActivationQuorum, source: RELEASE_SOURCE.path,
+    note: preActivationQuorum === true ? "quorum before activation: releases the old way, at the next re-derive or checkpoint bake; re-read /api/swaps/<id> until filled"
+      : preActivationQuorum === null && att5Inferred ? "quorum reached, batch stamp unknown: if it was before activation the release waits for the next re-derive; re-read /api/swaps/<id> until filled"
+      : mode === "fifth_attestation" ? "the attest batch that reaches 5 releases at once; pre-activation attestations count toward the 5"
+      : "before activation: release waits for the next full re-derive after the 5th attestation" };
   const stepsOut = {};
   for (const s of TRADE_STEPS) stepsOut[s] = { at: s === "att5" && att5Inferred ? null : at[s], atIso: s === "att5" && att5Inferred ? null : isoOf(at[s]), recorded: s === "att5" && att5Inferred ? false : at[s] != null };
 
@@ -169,6 +194,6 @@ export function tradeTiming(steps = {}, { now = Date.now, releaseMode, attestati
     prev = s;
   }
   return { steps: stepsOut, order: [...TRADE_STEPS], latestStep: att5Inferred && anchor === "att5" ? (at.att1 != null ? "att1" : at.fill != null ? "fill" : anchor) : anchor,
-    durations, medians: { ...M }, eta, outOfOrder, releaseMode: mode, now: nowS, readOnly: true,
+    durations, medians: { ...M }, eta, outOfOrder, releaseMode: mode, releaseRule, now: nowS, readOnly: true,
     note: "medians from POASwap TIMINGS.md (11 fills); attestation and escrow figures are first-seen upper bounds (W6). From 12:00 PM PT Sat Dec 5 2026, release is at the 5th attestation (releaseMode fifth_attestation). Pure: no route is called." };
 }

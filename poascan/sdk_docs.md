@@ -463,21 +463,29 @@ A take that gets HTTP 503 `origin_timeout` has an unknown outcome. `takeFlow` po
 
 | Helper | What it does |
 | --- | --- |
-| `orderIntents(intents)`, `normalizeIntent(it)`, `multiIntentView(read)` (Python only: `multi_intent_view`) | Order the intents on an offer by first taker (earliest create time, then list position) |
-| `otherTakerIntentCheck(intents, { ref, taker })` (Python only: `other_taker_intent_check`; JavaScript uses it inside `takeFlow` and auto-pay) | Blocks when another taker's intent is signed or broadcast |
+| `orderIntents(intents)`, `normalizeIntent(it)`, `multiIntentView(read)` (Python `multi_intent_view`) | Order the intents on an offer by first taker (earliest create time, then list position) |
+| `otherTakerIntentCheck(intents, { ref, taker })` (Python `other_taker_intent_check`; also used inside `takeFlow` and auto-pay) | Blocks when another taker's intent is signed or broadcast |
 | `reconcileReceiptSigned`, `checkinOutcome`, `pollCheckinOutcome` | Merge signed state from swap-intents and a check-in reply. A timed-out check-in is `unknown, poll`, never `failed` |
 | `fillEvidence(sources)`, `fillOwnerOf(intents, { ref, taker })` | Is there a fill, from which source, whose is it |
 | `receiptAge(intents, ...)` | Age of a signed but unbroadcast receipt (it keeps the offer spoken for) |
 | `nextTakeReady({ lastTakeAt, lastTakeError, durableBuild })` | When a taker's durable nonce slot frees up (`DURABLE_SLOT_TTL_S` 900, observed max 1200) |
 | `dedupePendingReceipts({ checkin, intents, intentsByOffer })` | Dedupe an unscoped pending-receipts reply |
-| `scopePendingReceipts({ checkin, offer, intents, intentsByOffer })` (Python `scope_pending_receipts(..., intents_by_offer=)`) | Scope that reply to ONE offer and skip already-signed receipts. Python exports it from `poascan`. In JavaScript 0.7.5 it is declared in the types but not exported from the package root (known gap, see the [JavaScript reference](#javascript-reference-every-public-export-of-poascansdk)) |
-| `fillBeatsBook({ offer, fillResponse, book })` (Python `fill_beats_book(offer, fill_response, book)`) | After a 200 fill, the offer is filled even if the book still lists it open. Same JavaScript gap as above |
+| `scopePendingReceipts({ checkin, offer, intents, intentsByOffer })` (Python `scope_pending_receipts(..., intents_by_offer=)`) | Scope that reply to ONE offer and skip already-signed receipts. Exported from `@poascan/sdk` and `poascan` |
+| `fillBeatsBook({ offer, fillResponse, book })` (Python `fill_beats_book(offer, fill_response, book)`) | After a 200 fill, the offer is filled even if the book still lists it open. Exported from both packages |
+| `releaseOf(reply, { offer })` (Python `release_of(reply, offer=)`) | Is the offer released? Reads only a minepoa `GET /api/swaps/<id>` reply: state `filled` with its fill txids. A close record is refused (`released: null`, `source: "close_record"`). `RELEASE_SOURCE` documents the rule |
 | `fillConfirmed(x)`, `fillIdOf(x)`, `fillTxidOf(...)`, `attestationsOf(x)`, `awaitingAttestationOf(x)` | Read fill and attestation state. A "filled" claim with no fill id, payment landed, attestation or verified payout is not confirmed |
 | `paymentRefFrom`, `broadcastOf`, `receiptSignedOf`, `memoOf` | Read one field out of an intent, status or row |
 | `takeConflictOf(body)`, `takeErrorOf(error)`, `redactTakeError(v)` | Classify a 409 take body (`offer_settling`, `taker_has_open_intent`, `in_flight`) and keep a redacted copy |
 | `readMinepoaFill`, `readOfferState`, `readReceiptState`, `refundsFromRecord`, `refundsFromStatus`, `unwrapSwapRow` | minepoa reads and row shaping |
 
-`scopePendingReceipts` and `fillBeatsBook` are pure helpers. The SDK's own loops do not call them: use them when you handle a pending-receipts reply or a fill response yourself. Never sign from an unscoped pending-receipts reply.
+`scopePendingReceipts`, `fillBeatsBook` and `releaseOf` are pure helpers. Since 0.7.6 the SDK's loops call them too: auto-sign scopes a `pendingReceipts` reply to its offer, auto-pay and the daemon apply `fillBeatsBook` to a `fillResponse`, and the daemon fill watch reads releases with `releaseOf`. Never sign from an unscoped pending-receipts reply.
+
+## Release detection (minepoa, from 12:00 PM PT Sat Dec 5 2026)
+
+- From 12:00 PM PT Sat Dec 5 2026 (20:00 UTC, `SWAP_RELEASE_ON_QUORUM_AT`), the attest batch that brings a fill to 5 attestations releases the escrow at once. This applies only to attest batches stamped at or after that instant.
+- A fill that reached quorum before then releases the old way, at the next full re-derive or checkpoint bake. Attestations made before activation still count toward the 5.
+- A release is keyless and shows on minepoa `GET /api/swaps/<id>`: state `filled` with its fill txids. The offer leaves the open list within about 30 s. After a node restart, filled rows can lag about 25 min, so keep re-reading instead of giving up.
+- Close records have no release field (only `escrow_refunds`). Never read a release from them. `releaseOf` refuses one.
 
 ## Settlement
 
@@ -493,7 +501,8 @@ POASwap swap alerts: `swap.subscribeAlerts({ agent, offer, url, signer })`, `swa
 
 `tradeTiming(steps, { now, releaseMode, attestations, activationAt })` (Python `trade_timing(steps, now, release_mode, attestations, activation_at)`) is pure. Give it the timestamps you already have (`take`, `receipt`, `broadcast`, `landed`, `fill`, `att1`, `att5`, `released`; aliases such as `receipt_ready` and `payment_landed` work) and it returns durations, observed medians (`TRADE_STEP_MEDIANS_S`) and an ETA to both paid.
 
-- `releaseMode`: `auto` (default) picks `next_walk` before `SWAP_RELEASE_ON_QUORUM_AT` and `fifth_attestation` at or after it; or pin `next_walk` or `fifth_attestation`. `releaseModeOf(mode, nowS, activationAt)` resolves it. `TRADE_RELEASE_MODES` lists them.
+- `releaseMode`: `auto` (default) picks `next_walk` before `SWAP_RELEASE_ON_QUORUM_AT` and `fifth_attestation` at or after it; or pin `next_walk` or `fifth_attestation`. Since 0.7.6, when `att5` is recorded, auto follows the stamp of that 5th attestation instead of the clock: a quorum reached before activation stays `next_walk` even when read after it. `releaseModeOf(mode, nowS, activationAt, { quorumAt })` (Python `release_mode_of(mode, now_s, activation_at, quorum_at=)`) resolves it. `TRADE_RELEASE_MODES` lists them.
+- `releaseRule` / `release_rule` on the result: `{ mode, auto, activationAt, quorumAt, preActivationQuorum, source, note }`. `preActivationQuorum` is true when the quorum came before activation, false when after, and null when unknown (for example `n >= k` read after activation for a fill made before it): then re-read `/api/swaps/<id>` until it shows filled.
 - `attestations: { n, k }` (k defaults to 5). When `n >= k` and `att5` is not recorded, `att5` counts as reached now for the ETA only.
 - Medians (11 fills, Dec 4): take to receipt 1:57, receipt to landed 0:50, landed to fill 0:35, fill to first attestation 21:30, fill to escrow 42:13, take to both paid 1:18:45. The attestation and escrow figures are first-seen upper bounds.
 - `stuckClock({ stuckAfterMs, onStuck, onAwaitingAttestation })` fires a one-time warning when a watch stays in one stage too long. It never retries a write.
@@ -737,6 +746,7 @@ It signs only when all of these hold: the `swap-intents` read succeeded (not war
 | `send(request)` | `send` | the real POST | Replace the POST (tests, your own transport) |
 | `sleep`, `now`, `signal` | `sleep`, `now` | real | Injection for tests, abort signal |
 | `chainId` | `chain_id` | `poa-mainnet-1` | Chain id the receipt binds |
+| `pendingReceipts` | `pending_receipts` | none | An unscoped hosted `GET /api/hosted/swap-pending-receipts` reply you already have, or a function returning one. Each poll scopes it to this offer with `scopePendingReceipts` / `scope_pending_receipts`; a ref it lists as already signed is skipped (`already_ready`) and never signed again. Entries for other offers are ignored. The SDK never calls the hosted signer itself |
 
 Reads time out at 60 s (`AUTO_SIGN_READ_TIMEOUT_MS`; minepoa reads have taken 21 s). Constants: `AUTO_SIGN_POLL_MS` 5000, `AUTO_SIGN_MIN_POLL_MS` 3000, `AUTO_SIGN_MAX_BACKOFF_MS` 60000, `AUTO_SIGN_FAST_MIN_POLL_MS` 1000, `AUTO_SIGN_FAST_WINDOW_MS` 30000 (Python: `_S` names in seconds).
 
@@ -746,7 +756,7 @@ Reads time out at 60 s (`AUTO_SIGN_READ_TIMEOUT_MS`; minepoa reads have taken 21
 | --- | --- | --- |
 | `stop(reason)` | `stop(reason)` | Stop; JavaScript returns a promise of the summary |
 | `done` | `done` (summary or `None` while running), `wait(timeout)` | Result |
-| `status()` | `status()` | `{ offer, running, polls, dryRun, nextDelayMs, signedRefs }` |
+| `status()` | `status()` | `{ offer, running, polls, dryRun, nextDelayMs, signedRefs, scope }`. `scope` is `{ toSign, alreadySigned, otherOffers }` from the last scoped pending-receipts reply, or null |
 | `events` | `events` | Event log |
 | `notify(event)` | `notify(event)` | Wake a sleeping watcher now (push or webhook entry point). A speed hint: the next poll re-reads minepoa and applies every guard |
 
@@ -840,6 +850,7 @@ Right before calling the payer it re-reads minepoa and re-checks all of the abov
 | `risk` | `risk` | `riskLimits()` | A risk gate. `false` drops the caps; the kill switch stays armed |
 | `usd`, `usdOf(payment)` | `usd`, `usd_of` | none | USD value of the payment for the caps. With neither, native caps apply (SOL 0.25 per trade) |
 | `lock` | `lock` | none | Once-lock store `{ create, has, clear? }` (for example `fileLockStore(dir)`) |
+| `book` | `book` | none | A POASwap `/book` body, or a function returning one. Read only when the payer returns `fillResponse` / `fill_response` (the fill call result, for example a hosted complete reply). `fillBeatsBook` / `fill_beats_book` then sets `fill` on the `paid` event and on the summary: a 200 fill wins over a book that still lists the offer open. A plain payment result (a txid) is never read as a fill |
 | `journal` | `journal` | none | `{ append, entries? }`; records `pay_attempt`, `pay_done`, `pay_unknown`, `pay_declined` |
 | `pollMs` | `poll_s` | 5 s, never below 3 s | Poll interval |
 | `fastPollMs`, `fastPollWindowMs` | `fast_poll_s`, `fast_poll_window_s` | off, window 30 s | Faster interval (min 1 s) after the first intent is seen |
@@ -994,9 +1005,12 @@ d.stop()
 ## What it does
 
 - **Maker watches** run [auto-sign](#maker-auto-sign); **taker watches** run [auto-pay](#taker-auto-pay). Both use the daemon's one [risk gate](#risk-limits-and-kill-switch).
-- **Fills.** A watch ends when the offer fills or releases. Fills are learned from the event feed (`fill`, `release`), from your optional `fillCheck(offer)` (polled every `fillPollMs` 30 s; return a state string such as `filled`), and from the journal. A `cancel` or `expire` event stops the maker watch.
+- **Fills and releases.** A watch ends when the offer fills or releases. Fills are learned from the event feed (`fill`, `release`), from the fill watch, from a fill response (below), and from the journal. A `cancel` or `expire` event stops the maker watch.
+- **Fill watch (on by default since 0.7.6).** For each followed offer the daemon reads minepoa `GET /api/swaps/<id>` every `fillPollMs` (30 s), and only while no auto-sign or auto-pay watcher runs on that offer (those already read the same row every poll). A release is that row in state `filled` with its fill txids (`releaseOf` / `release_of`). Epoch close records carry no release field (only `escrow_refunds`), so they are never read as a release. Pass your own `fillCheck(offer)` to replace the read (return a state string such as `filled`, a `/api/swaps/<id>` reply, or `{ fillResponse, book }`), or `fillCheck: false` / `fill_check=False` to turn the fill watch off.
+- **Fill beats book.** When the payer returns `fillResponse` (the fill call result), or you push `notify({ type: "fill_response", offer, fillResponse, book })`, the daemon runs `fillBeatsBook`: a 200 fill marks the offer filled even when the book still lists it open.
+- **Scoped hosted signing.** `pendingReceipts` (an unscoped hosted pending-receipts reply, or a function returning one) is passed to every maker watcher, which scopes it to its own offer with `scopePendingReceipts` and never signs a ref already signed.
 - **Feed as a speed hint.** Each feed event wakes the matching watcher early. The watcher still re-reads minepoa and applies every guard before it signs or pays.
-- **Ledger.** When a taker watch finishes paid and its `terms` were given, the daemon records a taker row in the [P&L ledger](#pl-ledger). **It does not record maker rows on its own.** For maker P&L call `ledger.record({ side: "maker", ... })` yourself, or read `GET /api/v1/swaps/pnl`, which covers both sides from POAScan's swap index.
+- **Ledger.** The daemon records both sides in the [P&L ledger](#pl-ledger) when the watch's `terms` were given: a taker row when a taker watch finishes paid, and (since 0.7.6) a maker row when a maker watch finishes signed or the offer fills. One row per offer and side. `GET /api/v1/swaps/pnl` covers both sides from POAScan's swap index.
 - **Relist.** A fill wakes [auto-quote](#auto-quote-and-taker-scanner) so it can repost.
 - **Resume.** On start the daemon replays the journal and restarts every open watch (maker and taker) and the feed from its saved cursor.
 
@@ -1036,9 +1050,10 @@ Journal helpers: `memoryJournal()`, `replayJournal(rows)` (the open work: `maker
 | `ledger` | `ledger` | on | `false` opts out of the P&L ledger |
 | `quote` | `quote` | none | Options for auto-quote: `{ post, listOpen, reference, budget, ... }` |
 | `scan` | `scan` | none | Options for the taker scanner: `{ book, take, band, budget, ... }` |
-| `fillCheck(offer)` | `fill_check` | none | Optional state read for fills |
+| `fillCheck(offer)` | `fill_check` | minepoa `/api/swaps/<id>` | The fill watch read. `false` turns the fill watch off |
+| `pendingReceipts` | `pending_receipts` | none | Unscoped hosted pending-receipts reply (or a function) for the maker watchers, scoped per offer |
 | `onEvent(event)` | `on_event` | none | Called for every daemon event |
-| `fillPollMs` | `fill_poll_s` | 30 s | How often `fillCheck` runs |
+| `fillPollMs` | `fill_poll_s` | 30 s | How often the fill watch reads |
 | `sleep`, `now`, `signal` | `now` | real | Injection. `signal` aborts the daemon (JavaScript) |
 
 ## Handle
@@ -1049,7 +1064,7 @@ Journal helpers: `memoryJournal()`, `replayJournal(rows)` (the open work: `maker
 | `active` | `off` / `stopped` | Whether the daemon is on |
 | `watchMaker(offer, { terms })` | `watch_maker(offer, terms=None)` | Start a maker watch |
 | `watchTaker(offer, { ref, terms, taker, receipt })` | `watch_taker(offer, ref, terms=None, taker=None, receipt=None)` | Start a taker watch |
-| `notify(event)` | `notify(event)` | The webhook and push entry point: wakes the watchers for `event.offer` (all watchers if there is none). A speed hint |
+| `notify(event)` | `notify(event)` | The webhook and push entry point: wakes the watchers for `event.offer` (all watchers if there is none). A speed hint. A `{ type: "fill_response", offer, fillResponse, book }` event marks the offer filled when the fill beats the book |
 | `kill(reason)`, `resume()` | `kill(reason)`, `resume()` | Trip or clear the kill switch |
 | `pnl({ prices })` | `pnl(prices=None)` | P&L summary, or null if the ledger is off |
 | `status()` | `status()` | Watchers, feed, quote, scanner, risk and journal state |
@@ -1190,7 +1205,7 @@ print(ledger.summary({"POA": 0.001, "SOL": 150}))
 
 Row fields: `kind: "pnl"`, `offer`, `side`, `asset`, `poa`, `amount`, `feePoa`, `poaDelta` (maker: `-poa`; taker: `poa - fee`), `assetDelta` (maker: `+amount`; taker: `-amount`), `at`.
 
-**What the daemon records.** When a taker watch finishes paid and its `terms` were given, the daemon records a taker row. It does not record maker rows on its own: call `ledger.record({ side: "maker", ... })` yourself, or use the route below.
+**What the daemon records.** When the watch's `terms` were given, the daemon records a taker row when a taker watch finishes paid, and (since 0.7.6) a maker row when a maker watch finishes signed or the offer fills. Rows are deduped per offer and side, so a later fill does not add a second maker row.
 
 ## `GET /api/v1/swaps/pnl`
 
@@ -1675,6 +1690,7 @@ minepoa.com is the network's own API. After a restart it replays its ledger and 
 - **What to do.** Wait `retryAfter` (or `readyEtaSeconds`). Do not retry in a tight loop. Reads retry for you up to `maxRetries` with `Retry-After` honored. Writes are not retried unless you set `retryWrites`.
 - **Do not write blind.** For 15 minutes after a warm-up the preflight warns `recovering`: read your offer and intents before you sign, pay or post.
 - **Reads can lag.** minepoa's offer and intent reads can trail the chain by seconds. The watchers re-read minepoa before every action. If you read the book yourself, a 200 fill response beats a book row that still lists the offer open (`fillBeatsBook`).
+- **A release looks late.** Read minepoa `GET /api/swaps/<id>`, never a close record (close records carry only `escrow_refunds`). From 12:00 PM PT Sat Dec 5 2026 a release shows there as `filled` with its fill txids within about 30 s of the attest batch that reaches 5, but only for batches stamped after that instant: a fill that reached 5 before it waits for the next re-derive or checkpoint bake. After a minepoa node restart, filled rows can lag about 25 min. Keep re-reading; the daemon fill watch does this every 30 s.
 - **Daemon and watchers.** They back off up to 60 s on warming and read errors and honor `retry_after`. Skip reasons `warming`, `intents_unreadable` and `offer_unreadable` are normal and clear on their own.
 
 ## A 503 on a take
@@ -1741,6 +1757,7 @@ Anything that makes a swap faster or safer is on. Anything that starts a trade b
 | Event feed client | on | offers or an agent to follow | `feed: false` |
 | P&L ledger | on | nothing | `ledger: false` |
 | ETH receipt verify | on | nothing | n/a |
+| Daemon fill watch (minepoa `/api/swaps/<id>`) | on | a followed offer with no running watcher | `fillCheck: false` / `fill_check=False` |
 | Fast poll | off | `fastPollMs` / `fast_poll_s` | already off |
 | Maker auto-quote | off | `reference`, `budget`, `post` | `autoQuote: false` / `auto_quote=False` |
 | Taker scanner | off | `band`, `budget`, `book`, `take` | `scanner: false` / `scanner=False` |
@@ -1759,7 +1776,7 @@ Anything that makes a swap faster or safer is on. Anything that starts a trade b
 | Auto-pay read timeout | 60 s |
 | Event feed poll | 3 s, minimum 2 s, backoff up to 60 s |
 | Event feed request timeout | 10 s |
-| Daemon fill check poll | 30 s |
+| Daemon fill watch poll | 30 s (no read while a watcher on the offer runs) |
 | Auto-quote poll | 60 s, minimum 10 s |
 | Scanner poll | 30 s, minimum 10 s |
 | Auto-quote spread | 100 bp (1%) |
@@ -2001,22 +2018,16 @@ Spec version `1.1.13`, 48 operations. Base URL `https://poaswap.io`.
 
 Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `@poascan/sdk`; Node disk helpers come from `@poascan/sdk/keys-file`. `client.scan` and `client.swap` methods are in [Operations](#operations-every-clientscan-and-clientswap-method). The Guide column says where the feature is explained. Python has the same features under snake_case names: see the [Python reference](#python-reference-every-public-name-of-poascan).
 
-## Known gaps in this release
-
-These names are declared in `index.d.ts` but are **not exported at runtime** from the package root. Importing them gives `undefined`. Python exports the equivalents. Do not rely on them in JavaScript until a release exports them: `INTENT_SETTLE_MS`, `INTENT_SETTLE_POLL_MS`, `OFFER_OPEN_STATES`, `ORPHAN_REFUND_PATH`, `SCOPED_RECEIPT_ROUTE`, `W18_OBSERVED_LAG_S`, `fillBeatsBook`, `scopePendingReceipts`.
-
-These names are exported at runtime but have no type declaration: `ACCOUNT_ADDR_RE`, `DEFAULT_MAX_MESSAGE_BYTES`, `DUPLICATE_REF`, `EVM_ADDR`, `FILL_SUBMIT_TIMEOUT_MS`, `addressOfPoint`, `coalesceTakeReplies`, `noteTakeRef`, `rereadSubmitOutcome`, `secp256k1Recover`, `setDefaultJournalFactory`.
-
 ## Clients
 
 | Name | Kind | Signature | What it does |
 | --- | --- | --- | --- |
 | `account` | function | `(minepoa: MinepoaClient \| { read: Function } \| { request: Function }, addr: string, opts?: Record<string, unknown>): Promise<AccountView>` | account(minepoa, addr): GET /api/account/<addr> (keyless) and return parseAccount. |
-| `ACCOUNT_ADDR_RE` | const | `(not in the type declarations)` | Pattern a poa1 address must match. |
+| `ACCOUNT_ADDR_RE` | const | `RegExp` | Pattern a poa1 address must match. |
 | `ACCOUNT_PATH` | const | `"/api/account/"` | The minepoa account route, /api/account/<addr>. |
 | `checkForUpdate` | function | `(options?: Record<string, unknown>): Promise<string \| null>` | Look up the advertised version (cache first, then the network) and print one line if it is newer. |
 | `DEFAULT_BASE` | const | `string` | Default POAScan base URL, https://poascan.io. |
-| `DEFAULT_MAX_MESSAGE_BYTES` | const | `(not in the type declarations)` | Default cap on one streamed message, 1 MiB. |
+| `DEFAULT_MAX_MESSAGE_BYTES` | const | `number` | Default cap on one streamed message, 1 MiB. |
 | `DEFAULT_MAX_RESPONSE_BYTES` | const | `number` | Default cap on one API answer, in bytes. |
 | `FillTimeout` | class | `class extends PoascanError { result: FillResult }` | watchFill ran out of time before the fill was confirmed. |
 | `isNewerRelease` | function | `(latest: unknown, current: unknown): boolean` | True only when latest is a stable release newer than current. |
@@ -2071,19 +2082,19 @@ These names are exported at runtime but have no type declaration: `ACCOUNT_ADDR_
 | `broadcastOf` | function | `(intent: unknown, status?: unknown): boolean \| null` | true / false / null. |
 | `canonicalJson` | function | `(v: unknown): string` | Canonical JSON for a signature: keys sorted at every level, no spaces. |
 | `checkinOutcome` | function | `(options?: { offer?: string \| null; reply?: unknown; error?: unknown; timedOut?: boolean \| null; intents?: unknown[] \| null }): CheckinOutcome` | Maker-side result of a check-in (the unscoped GET /api/hosted/swap-pending-receipts) that the caller already sent. |
-| `coalesceTakeReplies` | const | `(not in the type declarations)` | W25: fold several take replies for one offer into takes. |
+| `coalesceTakeReplies` | function | `(offerId: string, replies?: unknown[]): { offer: string; replies: number; distinctRefs: number; refs: string[]; duplicateRef: boolean; reasonCode:...` | W25: fold several take replies for one offer into takes. |
 | `completeCall` | function | `(minepoa: unknown, offerId: string, key?: string \| null): CompleteCall` | The hosted complete call for a taker: POST /api/hosted/swap-take with the SAME offer and the SAME Idempotency-Key as the take. |
 | `consistentStage` | function | `(read: () => Promise<any>, options?: { maxReads?: number; gapMs?: number; sleep?: (ms: number) => Promise<void> }): Promise<{ stage: any; consisten...` | (W15/W9): reads lag writes. |
 | `createOfferSafe` | function | `(client: SwapClient, options: WriteOptions & { plan: MakerOfferPlan; agent: string; retryOnce?: boolean; minWaitS?: number; test?: boolean; allowOf...` | Create an offer without ever retrying blind. |
 | `dedupePendingReceipts` | function | `(options?: { checkin?: unknown; intents?: unknown[] \| null; intentsByOffer?: Record<string, unknown[]> \| null }): {` | W24: the unscoped GET /api/hosted/swap-pending-receipts reply can re-list intents that were already signed (6b8ca645's reply listed the already receipt_ready 2cea5ed3 / 4Wun1gtp). |
-| `DUPLICATE_REF` | const | `(not in the type declarations)` | The code for a ref that was already handled: duplicate_ref. |
+| `DUPLICATE_REF` | const | `"duplicate_ref"` | The code for a ref that was already handled: duplicate_ref. |
 | `DURABLE_BUILD_TTL_S` | const | `number` | minepoa BUILD_TTL_S: a signed durable build occupies the nonce slot for 15 min from create (documented by the operator; no read exposes it). |
 | `DURABLE_SLOT_OBSERVED_MAX_S` | const | `1200` | Longest observed durable slot hold in seconds (1200). |
 | `DURABLE_SLOT_TTL_S` | const | `900` | W12: one durable nonce slot per taker. |
 | `durableInfoOf` | function | `(lastTakeError: unknown): DurableBuild \| null` | (W12): when a saved take error (lastTakeError, {body}, or a raw 409 body/string) is a 409 durable-in-flight, return the open build info; else null. |
 | `END_STAGES` | const | `readonly EndStage[]` | Stages that end an offer without a fill. |
 | `epochWarmOf` | function | `(status: unknown): { warming: boolean \| null; epoch: number \| null; warm: unknown }` | (item 4): epoch / warm state from a POASwap /swaps/status body: warming flag, epoch (epochs_closed or epoch, if reported), and the warm-up phase detail. |
-| `fillBeatsBook` | function | `(input?: { offer?: string \| null; fillResponse?: unknown; book?: unknown }): { offer: string \| null; filled: boolean; state: string \| null; sour...` | (POASwap W15): after a 200 fill response, the offer is filled even if the book still lists it open. (types only, see Known gaps) |
+| `fillBeatsBook` | function | `(input?: { offer?: string \| null; fillResponse?: unknown; book?: unknown }): { offer: string \| null; filled: boolean; state: string \| null; sour...` | (POASwap W15): after a 200 fill response, the offer is filled even if the book still lists it open. |
 | `fillConfirmed` | function | `(x: unknown): boolean` | True when a fill has landed: a fill id is present, payment_landed is true, payment_attestations > 0, payout.state is verified, or an offer.filled / offer.settled alert carries a fill id. |
 | `fillEvidence` | function | `(sources?: { minepoaSwaps?: unknown; settlement?: unknown; poaswapStatus?: unknown; scanRow?: unknown; store?: unknown }): FillEvidence` | Fill evidence from every source the caller has (Plus1 finding, b85acc2c: minepoa /api/swaps/<id> fill_txids stayed null while settlement, and later the row's fills array, carried 5c446d2e). |
 | `fillIdOf` | function | `(x: unknown): string \| null` | A fill transaction id from a take/fill reply, a /api/swaps row (the fills list), or an offer.filled / offer.settled alert. |
@@ -2091,8 +2102,8 @@ These names are exported at runtime but have no type declaration: `ACCOUNT_ADDR_
 | `fillTxidOf` | function | `(...objs: unknown[]): string \| null` | A fill transaction id from a minepoa swap row, intent, complete reply or status. |
 | `FLOW_STAGES` | const | `readonly string[]` | The stages a take flow saves, in order. |
 | `idempotencyKeys` | function | `(store?: KeyStore, options?: { label?: string }): { keyFor(intent: string): Promise<string>; done(intent: string): Promise<void> }` | Crash-safe Idempotency-Key helper. |
-| `INTENT_SETTLE_MS` | const | `30000` | (W9): after a 503 / origin_timeout on take, poll swap-intents this long before the one same-key retry. (types only, see Known gaps) |
-| `INTENT_SETTLE_POLL_MS` | const | `5000` | Post-503 settle poll interval in ms (5000). Declared in the types, not exported at runtime. (types only, see Known gaps) |
+| `INTENT_SETTLE_MS` | const | `30000` | (W9): after a 503 / origin_timeout on take, poll swap-intents this long before the one same-key retry. |
+| `INTENT_SETTLE_POLL_MS` | const | `5000` | Post-503 settle poll interval in ms (5000). |
 | `isIdempotencyKey` | function | `(k: unknown): boolean` | True for a valid Idempotency-Key. |
 | `isLegacyTakingStore` | function | `(rec?: unknown): boolean` | A <=0.6.3 taking store: a take went out, but no takeConflict flag or lastTakeError was saved. |
 | `isUnknownWriteOutcome` | function | `(e: unknown): boolean` | True for an error after which a write may or may not have landed (timeout, network, 5xx, 524). |
@@ -2103,12 +2114,13 @@ These names are exported at runtime but have no type declaration: `ACCOUNT_ADDR_
 | `memoryStateStore` | function | `(): StateStore` | In-memory state store { get, set, delete }. |
 | `migrateTakeStore` | function | `(recOrStore: any, offerId?: string): Promise<{ record: any; changed: boolean; status: "unresolved_take" \| "take_conflict" \| null; reason: string...` | Mark a legacy taking store as unresolved_take so resume will not auto-send a take. |
 | `MINEPOA_READ_TIMEOUT_MS` | const | `number` | Per-request timeout (ms) for minepoa enrichment reads. |
+| `multiIntentView` | function | `(read: { read?: boolean; intents?: unknown[] } \| null \| undefined): { multiIntent: boolean \| null; intentCount: number \| null; candidates: Reco...` | The multi-intent view of one offer. |
 | `newIdempotencyKey` | function | `(label?: string): string` | A valid Idempotency-Key (1 to 128 of letters, digits, . |
 | `nextTakeReady` | function | `(options?: { lastTakeAt?: TimeInput; lastTakeError?: unknown; durableBuild?: unknown; now?: number \| (() => number) }): {` | W12: when can this taker take again? |
 | `NONCE_REFRESH_LAMPORTS` | const | `number` | Solana fee of one advanceNonce (nonce refresh) tx, in lamports (W13). |
 | `normalizeIntent` | function | `(intent: unknown, position?: number): Omit<IntentCandidate, "rank"> & { signed: boolean }` | One minepoa intent row, normalized. |
-| `noteTakeRef` | const | `(not in the type declarations)` | W25: did an earlier take on this offer already return this ref? |
-| `OFFER_OPEN_STATES` | const | `Set<string>` | States in which a minepoa offer still accepts a payment. (types only, see Known gaps) |
+| `noteTakeRef` | function | `(offerId: string, ref: string \| null \| undefined): { duplicateRef: boolean; oneTakeCount: number \| null; refsSeen: string[] }` | W25: did an earlier take on this offer already return this ref? |
+| `OFFER_OPEN_STATES` | const | `Set<string>` | States in which a minepoa offer still accepts a payment. |
 | `OFFER_STAGES` | const | `readonly OfferStage[]` | The offer stages the SDK reports, in order. |
 | `OFFER_STATES` | const | `readonly OfferState[]` | offer_state values on /swaps and /get_swap_offer. |
 | `OFFER_TTL` | const | `{ readonly default: 86400; readonly recommended: 86400; readonly shortBelow: 21600; readonly min: 60; readonly max: 2592000 }` | Offer lifetime limits in seconds: default and recommended 86400, min 60, max 2592000. |
@@ -2119,8 +2131,9 @@ These names are exported at runtime but have no type declaration: `ACCOUNT_ADDR_
 | `onceLock` | function | `(store?: { create(n: string): boolean \| Promise<boolean>; has(n: string): boolean \| Promise<boolean>; clear(n: string): void \| Promise<void> }):...` | A once-lock: one step runs one time. |
 | `onEvent` | function | `(client: SwapClient, id: string, handler: (e: SwapAlert \| any) => unknown, options: { token: string; since?: number; signal?: AbortSignal } & Stre...` | Subscribe to one alert's events and call a handler for each. |
 | `orderIntents` | function | `(intents: unknown[]): IntentCandidate[]` | Order the intents on one offer by first taker: earliest intent create time ('created', unix seconds on minepoa /api/swap-intents/<offer>), then list position. |
-| `ORPHAN_REFUND_PATH` | const | `string` | The refund path text shared by the orphan helper and the README. (types only, see Known gaps) |
+| `ORPHAN_REFUND_PATH` | const | `string` | The refund path text shared by the orphan helper and the README. |
 | `orphanPayment` | function | `(client: SwapClient, options?: { offer?: string; offerId?: string; paymentRef?: string; ref?: string; intentId?: string; intent?: string \| { ref?:...` | orphan-payment detection. |
+| `otherTakerIntentCheck` | function | `(intents: unknown[] \| null \| undefined, opts?: { ref?: string \| null; taker?: string \| null; read?: boolean; warming?: boolean; offerState?: st...` | Pure check. |
 | `parseAlert` | function | `(raw: unknown): SwapAlert \| null` | One alert as a typed event: { id, seq, type, known, offerId, role, agent, time, secondsLeft, actionNeeded, nextStep, reminder, offer, terminal, network, raw }. |
 | `paymentRefFrom` | function | `(obj: unknown): string \| null` | Payment / take ref from a status row, take reply, or minepoa intent. |
 | `poa` | function | `(amount: number): { amount: number; unit: "POA" }` | poa(25000) is { amount: 25000, unit: "POA" }. |
@@ -2146,11 +2159,13 @@ These names are exported at runtime but have no type declaration: `ACCOUNT_ADDR_
 | `refundsByOffer` | function | `(client: SwapClient, offerId: string, options?: { epochs?: number[]; scan?: ScanClient; signal?: AbortSignal }): Promise<RefundsResult>` | Refunds for one offer. |
 | `refundsFromRecord` | function | `(record: unknown, offerId: string, epoch?: number \| null): RefundRow[]` | Refund rows for one offer from a close record (basis.escrow_refunds, or the same key at the top). |
 | `refundsFromStatus` | function | `(status: unknown, offerId: string): RefundRow[]` | Cancel and other refunds carried on POASwap /status.refund (txid included when the node sends one). |
-| `releaseModeOf` | function | `(releaseMode: TradeReleaseMode \| null \| undefined, nowS: number, activationAt?: number): "next_walk" \| "fifth_attestation"` | Resolve the release rule. |
+| `RELEASE_SOURCE` | const | `Readonly<{ path: "/api/swaps/<id>"; filledState: "filled"; fields: string[]; openListLeaveSeconds: number; nodeRestartLagSeconds: number; notFrom:...` | where a release is read. |
+| `releaseModeOf` | function | `(releaseMode: TradeReleaseMode \| null \| undefined, nowS: number, activationAt?: number, opts?: { quorumAt?: number \| null }): "next_walk" \| "fi...` | Resolve the release rule. |
+| `releaseOf` | function | `(reply: unknown, opts?: { offer?: string \| null }): ReleaseView` | is the offer released? |
 | `releaseOne` | function | `(client: SwapClient, offerId: string, expectedRef: string, options?: { offers?: string[]; agent?: string; signal?: AbortSignal; checkWindow?: boole...` | releaseOne(offer, expectedRef): CHECK ONLY. |
 | `scanOf` | function | `(client: ScanClient \| PoascanClient \| SwapClient \| { scan?: ScanClient }): ScanClient \| null` | The ScanClient used for documented public address reads: a ScanClient, or client.scan / swap._scan. |
-| `SCOPED_RECEIPT_ROUTE` | const | `ScopedReceiptRoute` | Scoped single-intent receipt signing: what minepoa would need to expose. (types only, see Known gaps) |
-| `scopePendingReceipts` | function | `(input?: { checkin?: unknown; offer?: string \| null; intents?: unknown[] \| null; intentsByOffer?: Record<string, unknown[]> \| null }): { offer:...` | (POASwap W24, 73b388ad / 720ea098): scope an unscoped GET /api/hosted/swap-pending-receipts reply to ONE offer and drop receipts that are already signed. (types only, see Known gaps) |
+| `SCOPED_RECEIPT_ROUTE` | const | `ScopedReceiptRoute` | Scoped single-intent receipt signing: what minepoa would need to expose. |
+| `scopePendingReceipts` | function | `(input?: { checkin?: unknown; offer?: string \| null; intents?: unknown[] \| null; intentsByOffer?: Record<string, unknown[]> \| null }): { offer:...` | (POASwap W24, 73b388ad / 720ea098): scope an unscoped GET /api/hosted/swap-pending-receipts reply to ONE offer and drop receipts that are already signed. |
 | `SELF_CUSTODY_TAKE_UNSUPPORTED` | const | `"self_custody_take_unsupported"` | W23: typed reason when a self-custody wallet asks for a take path. |
 | `settlement` | function | `(client: SwapClient, offerId: string, options?: { scan?: ScanClient; signal?: AbortSignal; epochs?: number[]; store?: StateStore; cache?: any; fill...` | The settlement view of one offer: payment_landed, payment_attestations, fill_attestations and refunds by offer. |
 | `SIGN_CALL_MIN_TIMEOUT_MS` | const | `number` | Shortest time a signer hook call is given, in ms. |
@@ -2177,7 +2192,7 @@ These names are exported at runtime but have no type declaration: `ACCOUNT_ADDR_
 | `tradeTiming` | function | `(steps?: Partial<Record<TradeStep, TimeInput>> & Record<string, unknown>, options?: { now?: number \| (() => number); releaseMode?: TradeReleaseMod...` | tradeTiming({ take, receipt, broadcast, landed, fill, att1, att5, released }, { now, releaseMode, attestations, activationAt }): per-step timestamps, the observed durations between steps, and an ETA for "both paid" (rele... |
 | `unwrapSwapRow` | function | `(x: unknown): any` | Unwrap POAScan's { offer, events, meta } envelope so payment fields, fill_txid and taker_credit are on the row. |
 | `verifyAlertSignature` | function | `(secret: string, rawBody: string \| Uint8Array, headers: Hdrs, options?: WOpts): Promise<SwapAlert \| null>` | Check a webhook delivery and return the typed alert. |
-| `W18_OBSERVED_LAG_S` | const | `25` | Observed receipt lag in seconds (25) used when none is measured. (types only, see Known gaps) |
+| `W18_OBSERVED_LAG_S` | const | `25` | Observed receipt lag in seconds (25) used when none is measured. |
 | `waitFor` | function | `(client: SwapClient, offerId: string, stage: OfferStage \| EndStage, options?: WaitForOptions): Promise<WaitForResult>` | Wait until an offer reaches a stage or ends. |
 | `waitForOffer` | function | `(client: SwapClient, options: { pair: string; maker?: string; timeoutMs?: number; diagnoseAfterMs?: number; minIntervalS?: number; readMakerChains?...` | Wait for a new ask from a maker (or any new ask on a pair), reading /book gently (at most once per minIntervalS). |
 | `waitUntilReady` | function | `(client: SwapClient, options?: WaitReadyOptions): Promise<TradeWindow \| { ready: false; window: TradeWindow }>` | Wait until the window is ready (a close, an upgrade or a warm-up is over). |
@@ -2195,7 +2210,7 @@ These names are exported at runtime but have no type declaration: `ACCOUNT_ADDR_
 | `CHAINS_MAP_UNVERIFIED` | const | `"chains_map_unverified"` | ---------- F50: maker chains-map preflight ---------- |
 | `CHAINS_UPDATE_NEXT_STEP` | const | `string` | The next step to tell an Agent whose chains map is unverified. |
 | `checkSignerHook` | function | `(signer: SelfCustodySignerHook, options?: { needAddress?: boolean }): SelfCustodySignerHook` | Validate a caller-supplied signer hook: { address, sign(payload) }. |
-| `FILL_SUBMIT_TIMEOUT_MS` | const | `(not in the type declarations)` | (W14): default per-request timeout for a self-custody submit (swap-fill and others): 180 s. |
+| `FILL_SUBMIT_TIMEOUT_MS` | const | `180000` | (W14): default per-request timeout for a self-custody submit (swap-fill and others): 180 s. |
 | `intentRequest` | function | `(options: { offer: string; signedTx: string }): { method: "POST"; path: "/api/hosted/swap-intent"; body: { offer: string; signed_tx: string } }` | Step 1 request: register the taker's SIGNED (not broadcast) external payment. |
 | `microsToPoa` | function | `(micros: string \| number \| bigint): string` | Convert micro-POA to a whole POA string. |
 | `POA_CHAIN_ID` | const | `"poa-mainnet-1"` | The chain id used in receipts and transactions, poa-mainnet-1. |
@@ -2208,7 +2223,7 @@ These names are exported at runtime but have no type declaration: `ACCOUNT_ADDR_
 | `RECEIPT_NOT_VERIFIED` | const | `"receipt_not_verified"` | ---------- receipt verification (team #120, minepoa operator, Dec 4 09:03 and 09:14 PT) ---------- |
 | `receiptMessage` | function | `(options: { offer: Record<string, unknown>; offerId?: string; taker: string; ref: string; chainId?: string; amountMicros?: string \| number }): string` | The maker release receipt message, exactly as the engine verifies it (poa-cli externalReceiptMsg): "poa-swapfill-v1:" + canonical({ chain_id, offer, maker, taker, poa_amount, want_chain, want_asset, want_amount, want_to,... |
 | `RECV_SIG_REQUIRED` | const | `"recv_sig_required"` | The code recv_sig_required: a mainnet fill must carry the receipt signature. |
-| `rereadSubmitOutcome` | const | `(not in the type declarations)` | (W2): after a submit whose outcome is unknown (client timeout, 5xx), re-read the tx receipt (GET /api/receipt/<txid>) and, for a swap-fill, the offer (GET /api/swaps/<offer>) for the fill id. |
+| `rereadSubmitOutcome` | function | `(minepoa: unknown, opts?: { txid?: string \| null; offer?: string \| null }): Promise<{ txid: string \| null; receiptRead: boolean; receipt: unknow...` | (W2): after a submit whose outcome is unknown (client timeout, 5xx), re-read the tx receipt (GET /api/receipt/<txid>) and, for a swap-fill, the offer (GET /api/swaps/<offer>) for the fill id. |
 | `SELF_CUSTODY_READ_TIMEOUT_MS` | const | `60000` | ---------- reads: nonce and chain id ---------- F51 (Dec 4 2026): a minepoa nonce read took 21.5 s. |
 | `SELF_CUSTODY_RECEIPT_ROUTE` | const | `{ method: "POST"; path: "/api/swap-receipt"; documented: true; inOpenapi: false; bodyConfirmed: false; signedBy: string; message: string }` | The documented self-custody receipt route (go.md: "self-custody makers POST a locally-signed receipt to /api/swap-receipt"). |
 | `selfCustodyBroadcastGate` | function | `(minepoa: unknown, options: { offer: string; ref: string; taker?: string; receipt?: string \| { recv_sig?: string; recvSig?: string }; recvSig?: st...` | Taker side, self-custody payment gate (0.6.8 other_taker_intent guard, plus receipt verification). |
@@ -2266,7 +2281,7 @@ These names are exported at runtime but have no type declaration: `ACCOUNT_ADDR_
 | --- | --- | --- | --- |
 | `memoryJournal` | function | `(): Journal` | In-memory append-only journal ({ append, entries }). |
 | `replayJournal` | function | `(rows?: Record<string, any>[]): { maker: Map<string, Record<string, any>>; taker: Map<string, Record<string, any>>; fills: Set<string>; feedCursor:...` | Replay the journal into the open work. |
-| `setDefaultJournalFactory` | const | `(not in the type declarations)` | Node entry only (index.js): registers the on-disk journal used when the caller passes none. |
+| `setDefaultJournalFactory` | function | `(fn: ((opts: { agent?: string \| null; path?: string }) => Journal) \| null): void` | Node entry only (index.js): registers the on-disk journal used when the caller passes none. |
 | `swapDaemon` | function | `(minepoa: unknown, options?: Record<string, any>): SwapDaemonHandle` | Start the swap daemon: auto-sign, auto-pay, fill watching, feed and ledger with a restartable journal. |
 
 ## Event feed
@@ -2294,17 +2309,17 @@ These names are exported at runtime but have no type declaration: `ACCOUNT_ADDR_
 
 | Name | Kind | Signature | What it does |
 | --- | --- | --- | --- |
-| `addressOfPoint` | const | `(not in the type declarations)` | Ethereum address (0x + 40 lowercase hex) of an uncompressed public key point. |
+| `addressOfPoint` | function | `(point: [bigint, bigint]): string` | Ethereum address (0x + 40 lowercase hex) of an uncompressed public key point. |
 | `eip191Hash` | function | `(message: Uint8Array \| string): Uint8Array` | EIP-191 personal_sign digest: keccak256("\x19Ethereum Signed Message:\n" + len + message). |
 | `eip191Recover` | function | `(message: Uint8Array \| string, signature: string \| Uint8Array): string \| null` | Recover the signer address of an EIP-191 signature (65 bytes r//s//v, hex with or without 0x, or base58). |
 | `ethToWei` | function | `(amount: string \| number): bigint` | Convert a decimal ETH amount string/number to wei (BigInt), exact for up to 18 decimals. |
-| `EVM_ADDR` | const | `(not in the type declarations)` | Pattern a 0x EVM address must match. |
+| `EVM_ADDR` | const | `RegExp` | Pattern a 0x EVM address must match. |
 | `EVM_CHAINS` | const | `readonly ["ethereum", "base"]` | Chains whose receipts are EIP-191 and whose pay-to is a 0x address. |
 | `evmPaymentLanded` | function | `(rpc: (method: string, params: unknown[]) => Promise<any>, q?: { txHash?: string; payTo?: string; amountWei?: bigint \| string \| number }): Promis...` | Check that an EVM native payment landed: reads the tx and its receipt through a caller-supplied JSON-RPC call(method, params). |
 | `isEvmChain` | function | `(chain: unknown): boolean` | True for ethereum and base. |
 | `keccak256` | function | `(data: Uint8Array \| string): Uint8Array` | keccak-256 (Ethereum, pre-NIST padding) of bytes or a UTF-8 string. |
 | `keccak256Hex` | function | `(data: Uint8Array \| string): string` | Keccak-256 as a hex string. |
-| `secp256k1Recover` | const | `(not in the type declarations)` | Recover the uncompressed public key (x, y) from a 32-byte hash and r, s, recid. |
+| `secp256k1Recover` | function | `(hash: Uint8Array \| bigint, r: bigint, s: bigint, recid: number): [bigint, bigint] \| null` | Recover the uncompressed public key (x, y) from a 32-byte hash and r, s, recid. |
 | `verifyEip191` | function | `(message: Uint8Array \| string, signature: string \| Uint8Array, address: string): boolean` | True when signature is a valid EIP-191 signature over message by address (case-insensitive compare). |
 
 ## Auto-quote and scanner
@@ -2312,11 +2327,11 @@ These names are exported at runtime but have no type declaration: `ACCOUNT_ADDR_
 | Name | Kind | Signature | What it does |
 | --- | --- | --- | --- |
 | `AUTO_QUOTE_POLL_MS` | const | `60000` | Default auto-quote poll interval, 60000 ms. |
-| `autoQuote` | function | `(options?: Record<string, any>): LoopHandle` | Maker auto-quote and relist. |
+| `autoQuote` | function | `(options?: Record<string, any>): NotifiableLoopHandle` | Maker auto-quote and relist. |
 | `quotePlan` | function | `(q?: { reference?: number \| null; budgetPoa?: number \| null; spreadBp?: number; sizePoa?: number \| null; soldPoa?: number; openOffers?: number;...` | Pure quote plan. |
 | `scanBook` | function | `(book: unknown, q?: { band?: { asset?: string; maxPrice?: number; minPrice?: number } \| null; budget?: number \| null; spent?: number; taken?: Set...` | Pure book scan. |
 | `SCANNER_POLL_MS` | const | `30000` | Default taker scanner poll interval, 30000 ms. |
-| `takerScanner` | function | `(options?: Record<string, any>): LoopHandle` | Taker scanner: watch the book and take offers inside the band and budget, through take(ask). |
+| `takerScanner` | function | `(options?: Record<string, any>): NotifiableLoopHandle` | Taker scanner: watch the book and take offers inside the band and budget, through take(ask). |
 
 ## Errors
 
@@ -2353,7 +2368,7 @@ These names are exported at runtime but have no type declaration: `ACCOUNT_ADDR_
 
 Declared in `index.d.ts`. They have no runtime value.
 
-`AccountView`, `AlertType`, `AlertsApi`, `AutoPayHandle`, `AutoPayOptions`, `AutoSignEvent`, `AutoSignHandle`, `AutoSignOptions`, `AutoSignSkipReason`, `AutoSignSummary`, `BookPayoutState`, `BookReadState`, `CheckinOutcome`, `ClientOptions`, `CompleteCall`, `DurableBuild`, `EndStage`, `ErrorClass`, `Fee`, `FillEvidence`, `FillResult`, `HostedCall`, `IntentCandidate`, `Journal`, `KeyStore`, `LockStore`, `LockStoreLike`, `LoopHandle`, `MakerOfferPlan`, `OfferStage`, `OfferState`, `OnceLock`, `OtherTakerIntentCheck`, `PayerHook`, `PayerPayment`, `PlanReason`, `PlanStep`, `PnlRow`, `PnlSummary`, `PreflightResult`, `QuoteResult`, `ReceiptGuard`, `RefundRow`, `RefundsResult`, `ReleaseReport`, `RiskAction`, `RiskCaps`, `RiskCheck`, `RiskGate`, `ScanClient`, `ScopedReceiptRoute`, `SelfCustodySignPayload`, `SelfCustodySignerHook`, `Settlement`, `SignedReconcile`, `SignedReconcileRow`, `Signer`, `SpendablePoa`, `StageEvent`, `StateStore`, `StreamEvent`, `StreamOptions`, `SwapAlert`, `SwapAlertBase`, `SwapClient`, `SwapDaemonHandle`, `SwapStage`, `TakeConflict`, `TakeConflictHint`, `TakeErrorSnap`, `TakeFlowOptions`, `TakeFlowResult`, `TakePlan`, `TimeInput`, `TradeReleaseMode`, `TradeStep`, `TradeTiming`, `TradeWindow`, `UnsignedWrite`, `WaitForOfferResult`, `WaitForOptions`, `WaitForResult`, `WaitReadyOptions`, `Warming`, `Warning`, `WatchFillOptions`, `WindowOptions`, `WriteOptions`
+`AccountView`, `AlertType`, `AlertsApi`, `AutoPayHandle`, `AutoPayOptions`, `AutoSignEvent`, `AutoSignHandle`, `AutoSignOptions`, `AutoSignSkipReason`, `AutoSignSummary`, `BookPayoutState`, `BookReadState`, `CheckinOutcome`, `ClientOptions`, `CompleteCall`, `DurableBuild`, `EndStage`, `ErrorClass`, `Fee`, `FillEvidence`, `FillResult`, `HostedCall`, `IntentCandidate`, `Journal`, `KeyStore`, `LockStore`, `LockStoreLike`, `LoopHandle`, `MakerOfferPlan`, `NotifiableLoopHandle`, `OfferStage`, `OfferState`, `OnceLock`, `OtherTakerIntentCheck`, `PayerHook`, `PayerPayment`, `PlanReason`, `PlanStep`, `PnlRow`, `PnlSummary`, `PreflightResult`, `QuoteResult`, `ReceiptGuard`, `RefundRow`, `RefundsResult`, `ReleaseReport`, `ReleaseRule`, `ReleaseView`, `RiskAction`, `RiskCaps`, `RiskCheck`, `RiskGate`, `ScanClient`, `ScopedReceiptRoute`, `SelfCustodySignPayload`, `SelfCustodySignerHook`, `Settlement`, `SignedReconcile`, `SignedReconcileRow`, `Signer`, `SpendablePoa`, `StageEvent`, `StateStore`, `StreamEvent`, `StreamOptions`, `SwapAlert`, `SwapAlertBase`, `SwapClient`, `SwapDaemonHandle`, `SwapStage`, `TakeConflict`, `TakeConflictHint`, `TakeErrorSnap`, `TakeFlowOptions`, `TakeFlowResult`, `TakePlan`, `TimeInput`, `TradeReleaseMode`, `TradeStep`, `TradeTiming`, `TradeWindow`, `UnsignedWrite`, `WaitForOfferResult`, `WaitForOptions`, `WaitForResult`, `WaitReadyOptions`, `Warming`, `Warning`, `WatchFillOptions`, `WindowOptions`, `WriteOptions`
 
 ## `@poascan/sdk/keys-file` (Node only)
 
@@ -2377,7 +2392,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 
 | Name | Kind | Signature or value | What it does |
 | --- | --- | --- | --- |
-| `__version__` | constant | `'0.7.5'` | The installed package version. |
+| `__version__` | constant | `'0.7.6'` | The installed package version. |
 | `account` | function | `(minepoa, addr, **opts)` | account(minepoa, addr): GET /api/account/<addr> (keyless) and return parse_account. |
 | `ALERT_TYPES` | constant | `tuple` | Every POASwap alert type. |
 | `AUTO_PAY_MAX_BACKOFF_S` | constant | `60.0` | Longest auto-pay wait after errors, 60 s. |
@@ -2411,6 +2426,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `MinepoaClient` | class | `(base_url='https://minepoa.com', **kw)` | minepoa.com, the network's own API: the reads the hosted flow needs and the writes your own signer authorizes (poascan.flow). |
 | `models` | module |  | Typed models generated from the POASwap spec. |
 | `NONCE_REFRESH_LAMPORTS` | constant | `5000` | Lamports (5000) a nonce refresh costs, used by the take plan to check the taker can afford it. |
+| `OFFER_OPEN_STATES` | constant | `set` | Offer states that count as still open (open, live, held, taken, pending_receipt, receipt_ready, payment_held, payment_held_awaiting_receipt). |
 | `OFFER_STAGES` | constant | `tuple` | Stages an offer moves through, from open to filled. |
 | `OFFER_STATES` | constant | `tuple` | The offer states the book reports. |
 | `OFFER_TTL` | constant | `dict` | Offer lifetime limits in seconds: default and recommended 86400, min 60, max 2592000. |
@@ -2425,6 +2441,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `PAYOUT_STATES` | constant | `('verified', 'unverified', 'unknown')` | Payout address states: verified, unverified, unknown. |
 | `POA_CHAIN_ID` | constant | `'poa-mainnet-1'` | The chain id used in receipts and transactions, poa-mainnet-1. |
 | `POA_UNIT` | constant | `dict` | Says POA amounts are whole POA, not base units. |
+| `RELEASE_SOURCE` | constant | `dict` | Where a release is read: minepoa /api/swaps/<id> (state filled with its fill txids), never close records (they carry only escrow_refunds). |
 | `RISK_DEFAULTS` | constant | `dict` | The default risk limits: per trade, per 24 h, open offers and native caps. |
 | `ScanClient` | class | `(base_url='https://poascan.io', **kw)` | POAScan: the read-only explorer for Proof of Agent. |
 | `SCANNER_POLL_S` | constant | `30.0` | Default taker scanner poll interval, 30 s. |
@@ -2447,6 +2464,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `verify_any` | function | `(secret, body, headers, tolerance=300, now=None)` | Verify a delivery from either side by its headers. |
 | `verify_signature` | function | `(secret, body, signature, timestamp, tolerance=300, now=None)` | True when signature matches the raw body and timestamp is within tolerance seconds. |
 | `verify_swap_signature` | function | `(secret, body, signature, timestamp=None, tolerance=300, now=None)` | True for a valid POASwap delivery (either signature form); raises SignatureError otherwise. |
+| `W18_OBSERVED_LAG_S` | constant | `25` | Observed receipt lag in seconds (25) used when none is measured. |
 
 ## Swaps
 
@@ -2523,7 +2541,8 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `refunds_by_offer` | function | `(swap, offer_id, epochs=(), scan=None)` | Refunds for one offer. |
 | `refunds_from_record` | function | `(record, offer_id, epoch=None)` | Refund rows for one offer from a close record (basis.escrow_refunds, or the same key at the top). |
 | `refunds_from_status` | function | `(status, offer_id)` | Cancel and other refunds carried on POASwap /status.refund (txid included when the node sends one). |
-| `release_mode_of` | function | `(release_mode, now_s, activation_at=1796500800)` | Resolve the release rule. |
+| `release_mode_of` | function | `(release_mode, now_s, activation_at=1796500800, quorum_at=None)` | Resolve the release rule. |
+| `release_of` | function | `(reply, offer=None)` | is the offer released? |
 | `release_one` | function | `(swap, offer_id, expected_ref, offers=None, agent=None, minepoa=None, check_window=True, send=None)` | release_one(offer, expected_ref): CHECK ONLY. |
 | `scan_of` | function | `(client)` | The ScanClient used for documented public address reads. |
 | `scope_pending_receipts` | function | `(checkin=None, offer=None, intents=None, intents_by_offer=None)` | (POASwap W24): scope an unscoped GET /api/hosted/swap-pending-receipts reply to ONE offer and drop receipts already signed. |

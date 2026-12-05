@@ -9,7 +9,7 @@ import time
 from datetime import datetime, timezone
 
 from . import errors as E
-from .intents import normalize_intent, offer_state_of_row, offer_open_of, other_taker_intent_check
+from .intents import normalize_intent, offer_state_of_row, offer_open_of, other_taker_intent_check, fill_beats_book
 from .selfcustody import POA_CHAIN_ID, verify_offer_receipt
 from .autosign import offer_terms_of, compare_offer_terms, _read_json, _list_of, _pick_offer
 from .risk import risk_limits, _num as _num_or_none
@@ -139,8 +139,10 @@ def auto_pay_receipts(minepoa, offer=None, offer_id=None, terms=None, ref=None, 
                       auto_pay=None, enabled=None, dry_run=None, live=None, risk=None, usd=None, usd_of=None, lock=None, journal=None,
                       poll_s=AUTO_PAY_POLL_S, fast_poll_s=None, fast_poll_window_s=30.0, max_backoff_s=AUTO_PAY_MAX_BACKOFF_S, max_polls=None,
                       stop_when_paid=True, on_paid=None, on_skip=None, on_dry_run=None, on_poll=None, on_stop=None, sleep=None, now=None,
-                      chain_id=None, background=True):
-    """0.7.4 taker auto-pay watcher for ONE offer and ONE intent (ref). See JS autoPayReceipts."""
+                      chain_id=None, background=True, book=None):
+    """0.7.4 taker auto-pay watcher for ONE offer and ONE intent (ref). See JS autoPayReceipts.
+    0.7.6: book (a POASwap /book body, or a function returning one) is read only when the payer returns fill_response; fill_beats_book then
+    reports the fill on the paid event and the summary ("fill"), so a 200 fill wins over a stale book. A plain payment result is never a fill."""
     oid = offer_id or (offer if isinstance(offer, str) else (offer.get("offer_id") or offer.get("id")) if isinstance(offer, dict) else None)
     if not _HEX64.match(str(oid or "")):
         raise ValueError("offer must be a 64-hex offer id or an offer row with offer_id")
@@ -365,7 +367,16 @@ def auto_pay_receipts(minepoa, offer=None, offer_id=None, terms=None, ref=None, 
             if gate is not False:
                 gate.record({"kind": "payment", "usd": usd_value(payment), "asset": payment["asset"], "amount": _num_or_none(payment.get("amount")), "offer": oid, "ref": ref})
             jlog({"kind": "pay_done", "payment": payment})
-            emit("paid", {**base, "paid": True, "result": result})
+            fr = (result.get("fill_response") or result.get("fillResponse")) if isinstance(result, dict) else None
+            if fr:
+                try:
+                    bk = book(offer=oid) if callable(book) else book
+                except Exception:
+                    bk = None
+                st["fill"] = fill_beats_book(offer=oid, fill_response=fr, book=bk)
+                if st["fill"]["filled"]:
+                    jlog({"kind": "fill_hint", "source": "fill_response", "book_stale": st["fill"]["book_stale"]})
+            emit("paid", {**base, "paid": True, "result": result, "fill": st.get("fill")})
             return {"done": stop_when_paid, "reason": "paid"}
         jlog({"kind": "pay_unknown" if state == "unknown" else "pay_declined"})
         if state == "unknown":
@@ -386,7 +397,7 @@ def auto_pay_receipts(minepoa, offer=None, offer_id=None, terms=None, ref=None, 
 
     def summary(reason):
         s = {"offer": oid, "ref": ref, "stopped": True, "reason": reason, "polls": st["polls"], "dry_run": not paying, "paid_refs": list(paid),
-             "events": len(h.events), "pushes": st["pushes"]}
+             "events": len(h.events), "pushes": st["pushes"], "fill": st.get("fill")}
         if callable(on_stop):
             try:
                 on_stop(s)
@@ -440,7 +451,7 @@ def auto_pay_receipts(minepoa, offer=None, offer_id=None, terms=None, ref=None, 
 
     def status():
         return {"offer": oid, "ref": ref, "running": not h._stop.is_set() and h.done is None, "polls": st["polls"], "dry_run": not paying,
-                "next_delay_s": delay(), "paid_refs": list(paid)}
+                "next_delay_s": delay(), "paid_refs": list(paid), "fill": st.get("fill")}
     h.status = status
 
     orig_notify = h.notify

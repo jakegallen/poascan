@@ -5,7 +5,7 @@
 // It never pays, cancels or submits a tx. The only write is POST /api/swap-receipt { offer, ref, recv_sig }, at most once per ref.
 // Browser safe: no node: imports.
 import { parseWarming, cleanText } from "./errors.js";
-import { normalizeIntent, orderIntents, offerStateOfRow, offerOpenOf, tsSeconds } from "./intents.js";
+import { normalizeIntent, orderIntents, offerStateOfRow, offerOpenOf, tsSeconds, scopePendingReceipts } from "./intents.js";
 import { POA_CHAIN_ID, receiptMessage, verifyOfferReceipt, checkSignerHook, base58Encode, base58Decode } from "./selfcustody.js";
 
 const HEX64 = /^[0-9a-f]{64}$/i;
@@ -154,7 +154,7 @@ export function autoSignReceipts(minepoa, options = {}) {
   const { offer, offerId, terms = null, signer = null, enabled, autoSign, dryRun, live, approve = null, pollMs = AUTO_SIGN_POLL_MS,
     fastPollMs = null, fastPollWindowMs = AUTO_SIGN_FAST_WINDOW_MS,
     maxBackoffMs = AUTO_SIGN_MAX_BACKOFF_MS, stopWhenSigned = true, maxPolls = null, onSigned, onSkip, onDryRun, onPoll, onStop,
-    sleep = sleepDefault, now = Date.now, send = null, chainId = null, signal = null } = options;
+    sleep = sleepDefault, now = Date.now, send = null, chainId = null, signal = null, pendingReceipts = null } = options;
   const id = offerId ?? (typeof offer === "string" ? offer : offer?.offer_id ?? offer?.id);
   if (!HEX64.test(String(id || ""))) throw new TypeError("offer must be a 64-hex offer id or an offer row with offer_id");
   const optedOut = autoSign === false || enabled === false;
@@ -194,14 +194,23 @@ export function autoSignReceipts(minepoa, options = {}) {
     return emit("skip", { reason, detail, ...rest });
   };
 
+  // 0.7.6: pendingReceipts is an unscoped hosted GET /api/hosted/swap-pending-receipts reply the caller already has (or a function returning it).
+  // The watcher scopes it to THIS offer with scopePendingReceipts and never signs a ref it lists as already signed. The SDK never calls the
+  // unscoped hosted signer itself.
+  let lastScope = null;
+  async function readPending() {
+    if (pendingReceipts == null) return null;
+    try { return typeof pendingReceipts === "function" ? await pendingReceipts({ offer: id }) : pendingReceipts; } catch { return null; }
+  }
   async function readBoth() {
     const ir = await readJson(minepoa, `/api/swap-intents/${id}`, abort.signal);
     const or = await readJson(minepoa, `/api/swaps/${id}`, abort.signal);
-    return { ir, or };
+    const pending = await readPending();
+    return { ir, or, pending };
   }
 
   /** Pure decision for one poll. */
-  function decide(ir, or) {
+  function decide(ir, or, pending = null) {
     const retry = Math.max(ir.retryAfterSeconds ?? 0, or.retryAfterSeconds ?? 0) || null;
     if (ir.warming || or.warming) return { action: "skip", reason: "warming", detail: "minepoa is warming (503); backing off", retryAfterSeconds: retry };
     if (!ir.ok) return { action: "skip", reason: "intents_unreadable", detail: `could not read swap-intents: ${ir.reason ?? "unknown"}`, retryAfterSeconds: retry };
@@ -224,6 +233,11 @@ export function autoSignReceipts(minepoa, options = {}) {
     if (!cmp.match) return { action: "skip", reason: "terms_mismatch", detail: `offer terms differ from the expected terms (${[...cmp.mismatches, ...cmp.missing.map((m) => m + " missing")].join(", ")})`,
       mismatches: cmp.mismatches, missing: cmp.missing, ref: only.ref };
     if (only.receiptReady) return { action: "skip", reason: "already_ready", detail: "the one intent is already receipt_ready", ref: only.ref, stop: stopWhenSigned };
+    if (pending != null) {
+      const sc = scopePendingReceipts({ checkin: pending, offer: id, intentsByOffer: { [id]: listOf(ir.body).filter((x) => x && typeof x === "object") } });
+      lastScope = { toSign: sc.toSignCount, alreadySigned: sc.alreadySignedCount, otherOffers: sc.otherOffersCount };
+      if (sc.alreadySigned.some((e) => e.ref === only.ref)) return { action: "skip", reason: "already_ready", detail: "the scoped pending-receipts reply lists this ref as already signed", ref: only.ref, stop: stopWhenSigned };
+    }
     const prev = SIGNED_REFS.get(keyOf(id, only.ref));
     if (prev && (prev.posted || !prev.sig)) return { action: "skip", reason: "duplicate_ref", detail: "this process already posted (or attempted to post) a receipt for this ref; never signs or posts twice",
       ref: only.ref, stop: stopWhenSigned };
@@ -272,7 +286,7 @@ export function autoSignReceipts(minepoa, options = {}) {
     }
     // Re-read right before signing: still exactly one intent, same ref, not ready.
     const pre = await readBoth();
-    const again = decide(pre.ir, pre.or);
+    const again = decide(pre.ir, pre.or, pre.pending);
     if (again.action !== "sign" || again.ref !== d.ref) {
       if (again.action === "skip") skip(again.reason, `changed before signing: ${again.detail}`, { ref: d.ref });
       return { done: false };
@@ -349,9 +363,9 @@ export function autoSignReceipts(minepoa, options = {}) {
     while (!stopped) {
       polls += 1;
       const t0 = now();
-      const { ir, or } = await readBoth();
+      const { ir, or, pending } = await readBoth();
       if (stopped) break;
-      const d = decide(ir, or);
+      const d = decide(ir, or, pending);
       if (intentSeenAt == null && ir.ok && !ir.warming && listOf(ir.body).some((x) => x && typeof x === "object")) intentSeenAt = now();
       emit("poll", { poll: polls, action: d.action, reason: d.reason ?? null, intentCount: d.intentCount ?? null, readMs: now() - t0, nextDelayMs: delay() });
       if (d.action === "skip") {
@@ -395,7 +409,7 @@ export function autoSignReceipts(minepoa, options = {}) {
       return true;
     },
     done,
-    status: () => ({ offer: id, running: !stopped, polls, dryRun: !posting, nextDelayMs: nextDelay, signedRefs: [...signed] }),
+    status: () => ({ offer: id, running: !stopped, polls, dryRun: !posting, nextDelayMs: nextDelay, signedRefs: [...signed], scope: lastScope }),
     events,
   };
   if (signal) { if (signal.aborted) handle.stop("signal"); else signal.addEventListener("abort", () => handle.stop("signal"), { once: true }); }

@@ -23,6 +23,7 @@ Anything that makes a swap faster or safer is on. Anything that starts a trade b
 | Event feed client | on | offers or an agent to follow | `feed: false` |
 | P&L ledger | on | nothing | `ledger: false` |
 | ETH receipt verify | on | nothing | n/a |
+| Daemon fill watch (minepoa `/api/swaps/<id>`) | on | a followed offer with no running watcher | `fillCheck: false` / `fill_check=False` |
 | Fast poll | off | `fastPollMs` / `fast_poll_s` | already off |
 | Maker auto-quote | off | `reference`, `budget`, `post` | `autoQuote: false` / `auto_quote=False` |
 | Taker scanner | off | `band`, `budget`, `book`, `take` | `scanner: false` / `scanner=False` |
@@ -41,7 +42,7 @@ Anything that makes a swap faster or safer is on. Anything that starts a trade b
 | Auto-pay read timeout | 60 s |
 | Event feed poll | 3 s, minimum 2 s, backoff up to 60 s |
 | Event feed request timeout | 10 s |
-| Daemon fill check poll | 30 s |
+| Daemon fill watch poll | 30 s (no read while a watcher on the offer runs) |
 | Auto-quote poll | 60 s, minimum 10 s |
 | Scanner poll | 30 s, minimum 10 s |
 | Auto-quote spread | 100 bp (1%) |

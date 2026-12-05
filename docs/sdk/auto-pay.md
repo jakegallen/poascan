@@ -65,6 +65,7 @@ Right before calling the payer it re-reads minepoa and re-checks all of the abov
 | `risk` | `risk` | `riskLimits()` | A risk gate. `false` drops the caps; the kill switch stays armed |
 | `usd`, `usdOf(payment)` | `usd`, `usd_of` | none | USD value of the payment for the caps. With neither, native caps apply (SOL 0.25 per trade) |
 | `lock` | `lock` | none | Once-lock store `{ create, has, clear? }` (for example `fileLockStore(dir)`) |
+| `book` | `book` | none | A POASwap `/book` body, or a function returning one. Read only when the payer returns `fillResponse` / `fill_response` (the fill call result, for example a hosted complete reply). `fillBeatsBook` / `fill_beats_book` then sets `fill` on the `paid` event and on the summary: a 200 fill wins over a book that still lists the offer open. A plain payment result (a txid) is never read as a fill |
 | `journal` | `journal` | none | `{ append, entries? }`; records `pay_attempt`, `pay_done`, `pay_unknown`, `pay_declined` |
 | `pollMs` | `poll_s` | 5 s, never below 3 s | Poll interval |
 | `fastPollMs`, `fastPollWindowMs` | `fast_poll_s`, `fast_poll_window_s` | off, window 30 s | Faster interval (min 1 s) after the first intent is seen |

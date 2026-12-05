@@ -50,12 +50,27 @@ def _r1(x):
     return round(x * 10) / 10
 
 
-def release_mode_of(release_mode, now_s, activation_at=SWAP_RELEASE_ON_QUORUM_AT):
-    """Resolve the release rule. Unknown or omitted release_mode is auto."""
+def release_mode_of(release_mode, now_s, activation_at=SWAP_RELEASE_ON_QUORUM_AT, quorum_at=None):
+    """Resolve the release rule. Unknown or omitted release_mode is auto.
+    0.7.6: in auto, a recorded 5th attestation (quorum_at, unix seconds) decides the rule: minepoa releases at the batch only for attest batches
+    stamped at or after activation_at, so a fill that reached quorum before 12:00 PM PT Sat Dec 5 2026 still releases the old way (next re-derive
+    or checkpoint bake), even when read after activation. Without quorum_at, auto follows now_s."""
     m = "auto" if release_mode is None or release_mode == "" else str(release_mode)
     if m in ("next_walk", "fifth_attestation"):
         return m
+    if quorum_at is not None:
+        try:
+            q = float(quorum_at)
+            return "fifth_attestation" if q >= activation_at else "next_walk"
+        except (TypeError, ValueError):
+            pass
     return "fifth_attestation" if now_s >= activation_at else "next_walk"
+
+
+#: 0.7.6: where a release is read. Only minepoa GET /api/swaps/<id> (state filled, with its fill txids) shows a release; epoch close records
+#: carry no release field (only escrow_refunds), so they are never read as one.
+RELEASE_SOURCE = {"path": "/api/swaps/<id>", "filled_state": "filled", "fields": ["state", "fill_txids"], "open_list_leave_seconds": 30,
+                  "node_restart_lag_seconds": 1500, "not_from": "close records (escrow_refunds only, no release field)"}
 
 
 def trade_timing(steps=None, now=None, release_mode=None, attestations=None, activation_at=SWAP_RELEASE_ON_QUORUM_AT):
@@ -72,7 +87,8 @@ def trade_timing(steps=None, now=None, release_mode=None, attestations=None, act
     now_s = ts_seconds(o.get("now"))
     if now_s is None:
         now_s = float(now) if isinstance(now, (int, float)) and not isinstance(now, bool) else time.time()
-    mode = release_mode_of(o.get("release_mode", release_mode), now_s, o.get("activation_at", activation_at))
+    act_at = o.get("activation_at", activation_at)
+    pinned = o.get("release_mode", release_mode)
     at = {s: ts_seconds(_pick(o, _ALIASES[s])) for s in TRADE_STEPS}
     att_in = attestations if isinstance(attestations, dict) else o.get("attestations")
     n = k = None
@@ -91,6 +107,22 @@ def trade_timing(steps=None, now=None, release_mode=None, attestations=None, act
         if at["att5"] is None and n is not None and k is not None and k > 0 and n >= k:
             at["att5"] = now_s
             att5_inferred = True
+    # 0.7.6: the batch that reached quorum decides the rule (pre-activation quorum releases the old way).
+    quorum_at = at["att5"] if at["att5"] is not None and not att5_inferred else None
+    mode = release_mode_of(pinned, now_s, act_at, quorum_at=quorum_at)
+    fill_post = at["fill"] is not None and at["fill"] >= act_at
+    if quorum_at is not None:
+        pre_q = quorum_at < act_at
+    elif att5_inferred:
+        pre_q = True if now_s < act_at else (False if fill_post else None)
+    else:
+        pre_q = False if (fill_post or now_s >= act_at) else None
+    note = ("quorum before activation: releases the old way, at the next re-derive or checkpoint bake; re-read /api/swaps/<id> until filled" if pre_q is True
+            else "quorum reached, batch stamp unknown: if it was before activation the release waits for the next re-derive; re-read /api/swaps/<id> until filled" if pre_q is None and att5_inferred
+            else "the attest batch that reaches 5 releases at once; pre-activation attestations count toward the 5" if mode == "fifth_attestation"
+            else "before activation: release waits for the next full re-derive after the 5th attestation")
+    release_rule = {"mode": mode, "auto": pinned in (None, "", "auto"), "activation_at": act_at, "activation_at_iso": _iso(act_at), "quorum_at": quorum_at,
+                    "quorum_at_iso": _iso(quorum_at), "pre_activation_quorum": pre_q, "source": RELEASE_SOURCE["path"], "note": note}
     steps_out = {}
     for s in TRADE_STEPS:
         hide = s == "att5" and att5_inferred
@@ -175,5 +207,5 @@ def trade_timing(steps=None, now=None, release_mode=None, attestations=None, act
     if att5_inferred and anchor == "att5":
         latest = "att1" if at["att1"] is not None else ("fill" if at["fill"] is not None else anchor)
     return {"steps": steps_out, "order": list(TRADE_STEPS), "latest_step": latest, "durations": durations, "medians": dict(m), "eta": eta,
-            "out_of_order": out_of_order, "release_mode": mode, "now": now_s, "read_only": True,
+            "out_of_order": out_of_order, "release_mode": mode, "release_rule": release_rule, "now": now_s, "read_only": True,
             "note": "medians from POASwap TIMINGS.md (11 fills); attestation and escrow figures are first-seen upper bounds (W6). From 12:00 PM PT Sat Dec 5 2026, release is at the 5th attestation (release_mode fifth_attestation). Pure: no route is called."}
