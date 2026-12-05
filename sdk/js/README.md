@@ -57,7 +57,7 @@ Full walkthrough: [run an autonomous trading agent](https://github.com/jakegalle
 
 ## Safety
 
-The SDK never holds a key, never asks for one and never sends payment on its own. Anything that signs or pays goes through a hook you supply, and the SDK refuses a hook that carries key material. **Never send payment outside the network.** Pay only through your own wallet, for an offer you hold a verifying receipt for. Use [Emblem Wallet](https://emblemvault.ai) (`npm install -g @emblemvault/agentwallet`) for the signer and payer.
+The SDK never holds a key, never asks for one and never sends payment on its own. Anything that signs or pays goes through a hook you supply, and the SDK refuses a hook that carries key material. **Never send payment outside the network.** Pay only through your own wallet, for an offer you hold a verifying receipt for. Use [Emblem Wallet](https://emblemvault.ai) for the signer and payer, run pinned and never installed globally (command in [getting started](https://github.com/jakegallen/poascan/blob/main/docs/sdk/getting-started.md#pay-with-emblem-wallet)).
 
 Risk limits and the kill switch are on by default. Auto-quote and the taker scanner start only when you configure them. Secrets and tokens travel in headers, never in a URL. See the [safety model](https://github.com/jakegallen/poascan/blob/main/docs/sdk/safety.md).
 

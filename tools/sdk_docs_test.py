@@ -5,7 +5,7 @@ Checks:
   2. Every client.scan and client.swap operation is in operations.md under its JavaScript and Python names.
   3. Every documented option of the feature functions (Python signatures, TypeScript option interfaces) appears in a hand-written guide page.
   4. The generated pages and the served agent doc (poascan/sdk_docs.md) match a fresh build.
-  5. Style rules: no em dashes, "Agents" not "Accounts", no referral codes, the payment rule and the Emblem Wallet install line are present.
+  5. Style rules: no em dashes, "Agents" not "Accounts", no referral codes, the payment rule and the pinned Emblem Wallet command are present (never a global install).
   6. Every relative link in docs/sdk resolves; the three READMEs link to the guide.
   7. The server serves /docs/sdk.md (200 text) and /api/v1 links it as docs.sdk_guide; the SDK versions agree everywhere.
 Usage: python3 tools/sdk_docs_test.py"""
@@ -124,7 +124,8 @@ check("no em dashes in the SDK docs", "\u2014" not in all_text and "\u2014" not 
 check("no 'Accounts' wording", not re.search(r"\bAccounts?\b", re.sub(r"`[^`]*`|\[[^\]]*\]\([^)]*\)", "", hand_text)), re.findall(r".{20}\bAccounts?\b.{10}", hand_text)[:3])
 check("no referral codes", not re.search(r"referral|[?&]ref=|invite code", all_text, re.I))
 check("the payment rule is stated", "Never send payment outside the network" in hand_text)
-check("Emblem Wallet install line is present", "npm install -g @emblemvault/agentwallet" in hand_text)
+check("Emblem Wallet is recommended with the pinned run command, never a global install (tools/walletsafe_test.py)",
+      "npx -y -p @emblemvault/agentwallet@3.3.0 emblemai --hustle-url https://emblemvault.ai" in hand_text and not re.search(r"npm\s+(install|i)\s+-g\s+@emblemvault", all_text + read("sdk/js/README.md") + read("sdk/python/README.md"), re.I))
 check("no key-like strings", not re.search(r"\b[1-9A-HJ-NP-Za-km-z]{87,88}\b|-----BEGIN|\bsk-[A-Za-z0-9]{20,}", all_text))
 
 # 6. links -----------------------------------------------------------------

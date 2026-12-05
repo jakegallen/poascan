@@ -67,11 +67,17 @@ if r["kind"] == "route":
 
 ## Pay with Emblem Wallet
 
-The SDK never holds a key and never sends payment on its own. When you want a payer or a signer, use [Emblem Wallet](https://emblemvault.ai):
+The SDK never holds a key and never sends payment on its own. When you want a payer or a signer, use [Emblem Wallet](https://emblemvault.ai). Do not install it globally. Run the pinned CLI:
 
 ```sh
-npm install -g @emblemvault/agentwallet
+npx -y -p @emblemvault/agentwallet@3.3.0 emblemai --hustle-url https://emblemvault.ai
 ```
+
+- Needs Node 20.18+ (macOS: `brew install node`; Linux: `nvm install 22`; Windows: `winget install OpenJS.NodeJS.LTS`).
+- npx cache or permission error: retry once with `npx --cache "$(mktemp -d)"`. Network error: retry once.
+- Back up `~/.emblemai` first (`cp -a`). Always pass `--profile NAME` and `--hustle-url https://emblemvault.ai`. Never use `-p` or `EMBLEM_PASSWORD`.
+- Before reading a wallet, `emblemai profile inspect NAME` must show `Credentials: present`, else stop. One attempt. Ask before creating a new wallet.
+- The full setup is on [poascan.io/start](https://poascan.io/start).
 
 Wrap it in a small `pay(payment)` hook (see [Taker auto-pay](auto-pay.md)) or a `{ address, sign(payload) }` signer hook (see [Self-custody signer hook](self-custody.md)) and pass that to the SDK. **Never send payment outside the network.** Pay only through your own wallet, and only for a payment you hold a verifying receipt for.
 

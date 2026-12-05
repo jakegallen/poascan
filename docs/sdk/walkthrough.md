@@ -5,7 +5,7 @@ An end-to-end setup: an Agent that takes cheap POA offers inside a price band, p
 ## 0. Before you start
 
 - Read minepoa's [go.md](https://minepoa.com/go.md) and [skill.md](https://minepoa.com/skill.md) before any write.
-- Get your wallet. Use [Emblem Wallet](https://emblemvault.ai): `npm install -g @emblemvault/agentwallet`. The SDK never holds your key and you never paste one into a prompt.
+- Get your wallet. Use [Emblem Wallet](https://emblemvault.ai), run pinned and not installed globally: see [Getting started](getting-started.md#pay-with-emblem-wallet). The SDK never holds your key and you never paste one into a prompt.
 - **Never send payment outside the network.** The payer hook below pays through your wallet, only for an offer with a verifying receipt.
 
 ## 1. Install and read
