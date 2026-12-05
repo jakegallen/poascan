@@ -11,6 +11,13 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### Ops: 8 GB machine, memory guard no longer wedges, boot art backfill off the start path (2026-12-05)
+Sat Dec 5 morning outage: the machine hung at about 7:00 AM PT (RSS 3486 MB on the 4 GB VM, over the 3200 MB exit cap) and Fly saw no healthy instance. Jake (10:46 AM PT Dec 5): "Yes, ship the 8 GB memory fix now".
+- `fly.toml`: `[[vm]]` memory 8gb and `POASCAN_RSS_EXIT_MB = "6400"` (was 4gb and 3200).
+- Memory guard: over `RSS_EXIT_MB` it no longer runs a last-chance full `gc.collect()` or trim (that call wedged the process before the second over-cap check could exit). It counts the check and exits on the second.
+- `indexer.start()`: the boot `ac1art.backfill` runs on its own daemon thread, so the live job loops start at once instead of waiting 15+ minutes after a restart.
+- Tests: `tools/incident_test.py` (no forced gc over the cap, watch loop skips trim over the cap), `tools/bootwrite451_test.py` (start does not block on the art backfill).
+
 ### SDK 0.7.6: loose ends before the 5th-attestation release (`@poascan/sdk` and `poascan`)
 Approved by Jake, Dec 4 2026 ("knock those out first and then we'll do testing"). Additive, in both packages. No live fund-moving test was run.
 
