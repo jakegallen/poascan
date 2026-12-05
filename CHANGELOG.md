@@ -11,6 +11,22 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.7.7: only attest-batch entries release at the batch; loose attestations end at epoch 167 (`@poascan/sdk` and `poascan`)
+Not yet approved for release. Additive, in both packages. Source: minepoa v0.155-w1205 (G0 tx ddd26dd3, live 12:17 PM PT Sat Dec 5 2026) with the new param `att_loose_off_from_epoch = 167`, and the minepoa operator's answers in forum thread 3660 (a single attestation, including the hosted attest-fill route, keeps today's timing; only attest-batches release at the batch). No live test was run.
+
+#### Changed
+- `tradeTiming` / `trade_timing` takes `quorumVia` / `quorum_via` (`batch` or `single`; `loose` and `hosted` read as single). In `auto`, `single` is `next_walk` at any time, because a 5th attestation sent on its own never releases at the batch. Omitted, behavior is unchanged. `releaseRule` / `release_rule` gains `quorumVia`, `batchOnly`, `looseOffFromEpoch` and `viaNote` (a caution that a single 5th attestation still waits for the next re-derive).
+- Docs: the release rule now says it is for attest-batch entries only, and that loose attestations end when epoch 167 opens (about 2:16 PM PT Sat Dec 5 2026). minepoa has not said what the node does with a single attestation after that, so the docs do not guess.
+
+#### Added
+- `quorumViaOf` / `quorum_via_of` and `LOOSE_ATTESTATION_OFF_FROM_EPOCH` (167), JS and Python, with types.
+- Tests: `sdk/js/test/release077.test.js`, `sdk/python/tests/test_release077.py`.
+- Versions move to 0.7.7. `/api/v1` `sdk.version` is 0.7.7.
+
+#### POAScan
+- Protocol facts card and `/api/v1/params` labels for the two new minepoa params: `release_on_att_from_ts` ("Batch release from") and `att_loose_off_from_epoch` ("Loose off", E167). Without them `tools/params_label_test.py` fails on the live params, which blocks the main test and the deploy that follows it. Test fixture added.
+- No other POAScan code change: it neither sends nor counts attestations, and reads held vs filled and the counts from minepoa `/api/swaps` (see `docs/swap-release.md`).
+
 ### Ops: 8 GB machine, memory guard no longer wedges, boot art backfill off the start path (2026-12-05)
 Sat Dec 5 morning outage: the machine hung at about 7:00 AM PT (RSS 3486 MB on the 4 GB VM, over the 3200 MB exit cap) and Fly saw no healthy instance. Jake (10:46 AM PT Dec 5): "Yes, ship the 8 GB memory fix now".
 - `fly.toml`: `[[vm]]` memory 8gb and `POASCAN_RSS_EXIT_MB = "6400"` (was 4gb and 3200).

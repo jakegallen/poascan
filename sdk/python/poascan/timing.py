@@ -5,6 +5,7 @@ Nothing here signs, holds a key or sends payment.
 Plus1, 12:10 PM PT Dec 4: from 12:00 PM PT Sat Dec 5 (20:00 UTC) the attest-batch that brings a fill to 5 attestations
 releases escrow immediately, instead of waiting for the next full re-derive. The ETA model supports both rules.
 """
+import re
 import time
 
 from .intents import ts_seconds, _iso
@@ -15,6 +16,11 @@ TRADE_STEPS = ("take", "receipt", "broadcast", "landed", "fill", "att1", "att5",
 
 #: Unix seconds when release-on-5th-attestation activates: 2026-12-05 20:00 UTC, 12:00 PM PT. Used only when release_mode is "auto".
 SWAP_RELEASE_ON_QUORUM_AT = 1796500800
+
+#: 0.7.7: minepoa param att_loose_off_from_epoch (v0.155-w1205). Loose attestations (a single {kind:"att"} sent on its own, including the hosted
+#: attest-fill route) end when epoch 167 opens, about 2:16 PM PT Sat Dec 5 2026. minepoa has not published what the node does with one after that,
+#: so the SDK only exposes the epoch. Release at the batch is for attest-batch entries only; a single attestation never releases at the batch.
+LOOSE_ATTESTATION_OFF_FROM_EPOCH = 167
 
 #: Release rules the ETA can use. auto picks next_walk before SWAP_RELEASE_ON_QUORUM_AT and fifth_attestation at or after it.
 TRADE_RELEASE_MODES = ("auto", "next_walk", "fifth_attestation")
@@ -50,14 +56,28 @@ def _r1(x):
     return round(x * 10) / 10
 
 
-def release_mode_of(release_mode, now_s, activation_at=SWAP_RELEASE_ON_QUORUM_AT, quorum_at=None):
+def quorum_via_of(v):
+    """0.7.7: how the 5th attestation was sent. "batch" (an attest-batch entry), "single" (a loose {kind:"att"} or the hosted attest-fill route) or None (unknown)."""
+    x = re.sub(r"[\s_-]+", "", str(v if v is not None else "").lower())
+    if x in ("batch", "attestbatch", "batched"):
+        return "batch"
+    if x in ("single", "loose", "hosted", "attestfill", "hostedattestfill"):
+        return "single"
+    return None
+
+
+def release_mode_of(release_mode, now_s, activation_at=SWAP_RELEASE_ON_QUORUM_AT, quorum_at=None, quorum_via=None):
     """Resolve the release rule. Unknown or omitted release_mode is auto.
     0.7.6: in auto, a recorded 5th attestation (quorum_at, unix seconds) decides the rule: minepoa releases at the batch only for attest batches
     stamped at or after activation_at, so a fill that reached quorum before 12:00 PM PT Sat Dec 5 2026 still releases the old way (next re-derive
-    or checkpoint bake), even when read after activation. Without quorum_at, auto follows now_s."""
+    or checkpoint bake), even when read after activation. Without quorum_at, auto follows now_s.
+    0.7.7: quorum_via "single" (the 5th attestation was a loose attestation or came through the hosted attest-fill route) is next_walk in auto at any
+    time: minepoa releases at the batch only for entries of an attest-batch (operator, forum 3660). "batch" or an unknown route keeps the rule above."""
     m = "auto" if release_mode is None or release_mode == "" else str(release_mode)
     if m in ("next_walk", "fifth_attestation"):
         return m
+    if quorum_via == "single":
+        return "next_walk"
     if quorum_at is not None:
         try:
             q = float(quorum_at)
@@ -73,7 +93,7 @@ RELEASE_SOURCE = {"path": "/api/swaps/<id>", "filled_state": "filled", "fields":
                   "node_restart_lag_seconds": 1500, "not_from": "close records (escrow_refunds only, no release field)"}
 
 
-def trade_timing(steps=None, now=None, release_mode=None, attestations=None, activation_at=SWAP_RELEASE_ON_QUORUM_AT):
+def trade_timing(steps=None, now=None, release_mode=None, attestations=None, activation_at=SWAP_RELEASE_ON_QUORUM_AT, quorum_via=None):
     """trade_timing({take, receipt, broadcast, landed, fill, att1, att5, released}, now=..., release_mode=..., attestations=...):
     per-step timestamps, the observed durations between steps, and an eta for "both paid" (released: the seller has the SOL and the buyer has the POA). Pure.
     Each step accepts unix seconds, unix ms or an ISO string, plus aliases (take_accepted, receipt_signed, sol_landed, fill_recorded,
@@ -82,6 +102,8 @@ def trade_timing(steps=None, now=None, release_mode=None, attestations=None, act
     "fifth_attestation" (post-activation: fill-to-release is fill-to-5th-attestation; once att5 is recorded, remaining is 0),
     or "auto" (the default): next_walk before 12:00 PM PT Sat Dec 5 2026, fifth_attestation at or after that instant.
     attestations: {n, k} (or payment_attestations / attestations_needed). When n >= k (k defaults to 5) and att5 is not recorded, att5 is treated as reached at now for the ETA only; no timestamp is invented in steps.
+    quorum_via: "batch" or "single" (0.7.7): how the 5th attestation was sent. Only attest-batch entries release at the batch; "single" (a loose attestation or the
+    hosted attest-fill route) is next_walk in auto. Omitted: unknown, see release_rule["via_note"].
     now: unix seconds."""
     o = steps if isinstance(steps, dict) else {}
     now_s = ts_seconds(o.get("now"))
@@ -109,7 +131,9 @@ def trade_timing(steps=None, now=None, release_mode=None, attestations=None, act
             att5_inferred = True
     # 0.7.6: the batch that reached quorum decides the rule (pre-activation quorum releases the old way).
     quorum_at = at["att5"] if at["att5"] is not None and not att5_inferred else None
-    mode = release_mode_of(pinned, now_s, act_at, quorum_at=quorum_at)
+    q_via = quorum_via_of(o.get("quorum_via", o.get("quorumVia", o.get("att5_via", o.get("att5Via", quorum_via)))))
+    mode = release_mode_of(pinned, now_s, act_at, quorum_at=quorum_at, quorum_via=q_via)
+    auto_rule = pinned in (None, "", "auto")
     fill_post = at["fill"] is not None and at["fill"] >= act_at
     if quorum_at is not None:
         pre_q = quorum_at < act_at
@@ -117,12 +141,17 @@ def trade_timing(steps=None, now=None, release_mode=None, attestations=None, act
         pre_q = True if now_s < act_at else (False if fill_post else None)
     else:
         pre_q = False if (fill_post or now_s >= act_at) else None
-    note = ("quorum before activation: releases the old way, at the next re-derive or checkpoint bake; re-read /api/swaps/<id> until filled" if pre_q is True
+    note = ("the 5th attestation was a single (loose or hosted attest-fill) attestation: only attest-batch entries release at the batch, so the release waits for the next re-derive or checkpoint bake; re-read /api/swaps/<id> until filled" if q_via == "single" and auto_rule
+            else "quorum before activation: releases the old way, at the next re-derive or checkpoint bake; re-read /api/swaps/<id> until filled" if pre_q is True
             else "quorum reached, batch stamp unknown: if it was before activation the release waits for the next re-derive; re-read /api/swaps/<id> until filled" if pre_q is None and att5_inferred
             else "the attest batch that reaches 5 releases at once; pre-activation attestations count toward the 5" if mode == "fifth_attestation"
             else "before activation: release waits for the next full re-derive after the 5th attestation")
     release_rule = {"mode": mode, "auto": pinned in (None, "", "auto"), "activation_at": act_at, "activation_at_iso": _iso(act_at), "quorum_at": quorum_at,
-                    "quorum_at_iso": _iso(quorum_at), "pre_activation_quorum": pre_q, "source": RELEASE_SOURCE["path"], "note": note}
+                    "quorum_at_iso": _iso(quorum_at), "pre_activation_quorum": pre_q, "source": RELEASE_SOURCE["path"], "quorum_via": q_via, "batch_only": True,
+                    "loose_off_from_epoch": LOOSE_ATTESTATION_OFF_FROM_EPOCH, "note": note,
+                    "via_note": ("the 5th attestation was an attest-batch entry" if q_via == "batch"
+                                 else "the 5th attestation was a single (loose or hosted attest-fill) attestation: it never releases at the batch" if q_via == "single"
+                                 else "only attest-batch entries release at the batch; a single (loose or hosted attest-fill) 5th attestation still waits for the next re-derive. Pass quorum_via (batch or single) to say which")}
     steps_out = {}
     for s in TRADE_STEPS:
         hide = s == "att5" and att5_inferred

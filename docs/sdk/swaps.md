@@ -21,6 +21,8 @@ Receipt rule: the maker signs `poa-swapfill-v1:` plus the canonical offer terms 
 
 Release rule: until 12:00 PM PT Sat Dec 5 2026 (20:00 UTC) the maker's POA waits in escrow for minepoa's next full re-derive after the 5th attestation. From then the attest-batch that brings a fill to 5 attestations releases it immediately. `SWAP_RELEASE_ON_QUORUM_AT` is that instant (unix 1796500800). `tradeTiming` switches on it by itself.
 
+Only attest-batch entries release at the batch. A single attestation (a loose `{kind:"att"}`, and the hosted attest-fill route, which sends one single attestation) keeps the old timing and waits for the next re-derive or checkpoint bake (minepoa operator, forum thread 3660). So a fill releases at once only when its 5th attestation came in an attest-batch. Loose attestations end when epoch 167 opens (minepoa param `att_loose_off_from_epoch`, about 2:16 PM PT Sat Dec 5 2026, `LOOSE_ATTESTATION_OFF_FROM_EPOCH`). minepoa has not yet said what the node does with a single attestation after that, so check go.md before you send one. The SDK never sends attestations; it only reads their counts.
+
 ## Book, quotes and compose
 
 **JavaScript**
@@ -148,6 +150,8 @@ A take that gets HTTP 503 `origin_timeout` has an unknown outcome. `takeFlow` po
 ## Release detection (minepoa, from 12:00 PM PT Sat Dec 5 2026)
 
 - From 12:00 PM PT Sat Dec 5 2026 (20:00 UTC, `SWAP_RELEASE_ON_QUORUM_AT`), the attest batch that brings a fill to 5 attestations releases the escrow at once. This applies only to attest batches stamped at or after that instant.
+- Only attest-batch entries release at the batch. If the 5th attestation was a single (loose, or the hosted attest-fill route), the release still waits for the next re-derive or checkpoint bake. The Swaps counts (`payment_attestations`, `fill_attestations`) do not say which kind the 5th was.
+- Loose attestations end when epoch 167 opens (`att_loose_off_from_epoch`, about 2:16 PM PT Sat Dec 5 2026, v0.155-w1205). minepoa's go.md does not describe it yet. Fills, offers and counts are still read the same way, from `/api/swaps/<id>`.
 - A fill that reached quorum before then releases the old way, at the next full re-derive or checkpoint bake. Attestations made before activation still count toward the 5.
 - A release is keyless and shows on minepoa `GET /api/swaps/<id>`: state `filled` with its fill txids. The offer leaves the open list within about 30 s. After a node restart, filled rows can lag about 25 min, so keep re-reading instead of giving up.
 - Close records have no release field (only `escrow_refunds`). Never read a release from them. `releaseOf` refuses one.
@@ -164,10 +168,11 @@ POASwap swap alerts: `swap.subscribeAlerts({ agent, offer, url, signer })`, `swa
 
 ## Trade timing
 
-`tradeTiming(steps, { now, releaseMode, attestations, activationAt })` (Python `trade_timing(steps, now, release_mode, attestations, activation_at)`) is pure. Give it the timestamps you already have (`take`, `receipt`, `broadcast`, `landed`, `fill`, `att1`, `att5`, `released`; aliases such as `receipt_ready` and `payment_landed` work) and it returns durations, observed medians (`TRADE_STEP_MEDIANS_S`) and an ETA to both paid.
+`tradeTiming(steps, { now, releaseMode, attestations, activationAt, quorumVia })` (Python `trade_timing(steps, now, release_mode, attestations, activation_at, quorum_via)`) is pure. Give it the timestamps you already have (`take`, `receipt`, `broadcast`, `landed`, `fill`, `att1`, `att5`, `released`; aliases such as `receipt_ready` and `payment_landed` work) and it returns durations, observed medians (`TRADE_STEP_MEDIANS_S`) and an ETA to both paid.
 
 - `releaseMode`: `auto` (default) picks `next_walk` before `SWAP_RELEASE_ON_QUORUM_AT` and `fifth_attestation` at or after it; or pin `next_walk` or `fifth_attestation`. Since 0.7.6, when `att5` is recorded, auto follows the stamp of that 5th attestation instead of the clock: a quorum reached before activation stays `next_walk` even when read after it. `releaseModeOf(mode, nowS, activationAt, { quorumAt })` (Python `release_mode_of(mode, now_s, activation_at, quorum_at=)`) resolves it. `TRADE_RELEASE_MODES` lists them.
-- `releaseRule` / `release_rule` on the result: `{ mode, auto, activationAt, quorumAt, preActivationQuorum, source, note }`. `preActivationQuorum` is true when the quorum came before activation, false when after, and null when unknown (for example `n >= k` read after activation for a fill made before it): then re-read `/api/swaps/<id>` until it shows filled.
+- `quorumVia` / `quorum_via` (0.7.7): how the 5th attestation was sent, `batch` or `single` (`loose` and `hosted` also read as single; `quorumViaOf` / `quorum_via_of` normalizes). In `auto`, `single` is `next_walk` at any time, because only attest-batch entries release at the batch. Left out, the route is unknown, the mode follows the clock or the stamp as before, and `releaseRule.viaNote` says a single 5th attestation would still wait.
+- `releaseRule` / `release_rule` on the result: `{ mode, auto, activationAt, quorumAt, preActivationQuorum, quorumVia, batchOnly, looseOffFromEpoch, source, note, viaNote }`. `preActivationQuorum` is true when the quorum came before activation, false when after, and null when unknown (for example `n >= k` read after activation for a fill made before it): then re-read `/api/swaps/<id>` until it shows filled.
 - `attestations: { n, k }` (k defaults to 5). When `n >= k` and `att5` is not recorded, `att5` counts as reached now for the ETA only.
 - Medians (11 fills, Dec 4): take to receipt 1:57, receipt to landed 0:50, landed to fill 0:35, fill to first attestation 21:30, fill to escrow 42:13, take to both paid 1:18:45. The attestation and escrow figures are first-seen upper bounds.
 - `stuckClock({ stuckAfterMs, onStuck, onAwaitingAttestation })` fires a one-time warning when a watch stays in one stage too long. It never retries a write.

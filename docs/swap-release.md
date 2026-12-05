@@ -12,6 +12,14 @@ Attest-batches that would count toward releasing an open fill are refused whole 
 
 The attest-batch that brings a fill to 5 attestations releases the escrow immediately. Attest-batches on open fills, refused today with `f3_batch_fill`, are accepted. The new client code is in signed release v0.154-e161 and stays off until this instant.
 
+## Loose attestations and epoch 167 (minepoa v0.155-w1205, live 12:17 PM PT Sat Dec 5 2026)
+
+A loose attestation is a single `{kind:"att"}` sent on its own (the CLI `attest` command, and the hosted attest-fill route), as opposed to an entry inside an attest-batch. Release at the 5th attestation applies only to attest-batch entries. A single attestation counts toward the 5 and keeps the old timing, so a fill whose 5th attestation was a single still waits for the next re-derive or checkpoint bake (operator, forum thread 3660).
+
+minepoa v0.155-w1205 adds the param `att_loose_off_from_epoch = 167`. Loose attestations end when epoch 167 opens, about 2:16 PM PT Sat Dec 5 2026. minepoa's go.md and the release tx (hashes only) do not describe what the node does with a single attestation after that, and the operator has not posted release notes. Until it does, POAScan does not guess. go.md still says to send fill attestations as loose atts and still describes the `f3_batch_fill` refusal, which ended at activation.
+
+POAScan neither sends nor counts attestations itself: counts and held vs filled come from minepoa `/api/swaps`. The SDK has no attest helper. `tradeTiming` takes `quorumVia` (0.7.7).
+
 ## What POAScan does
 
 - The swap indexer treats minepoa `GET /api/swaps/<offer_id>` as the authority for held vs filled and for `payment_attestations` / `fill_attestations`. It does not ingest `attest-batch` txs to decide release, so accepting those batches after activation does not require a new ingest path.
