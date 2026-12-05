@@ -11,6 +11,16 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.7.5: documentation (`@poascan/sdk` and `poascan`)
+Docs only. No SDK behavior changed; the version moves so npm and PyPI show the new READMEs (Jake, 3:28 PM PT Dec 4 2026: extensive SDK documentation for people and for agents).
+- **Full guide** in `docs/sdk/`: overview and quickstart, one page per feature area with JavaScript and Python side by side (reads and clients, swaps, self-custody signer hook, auto-sign, auto-pay, risk limits and kill switch, daemon and file journal, event feed, P&L, ETH and EVM leg, auto-quote and taker scanner), an errors reference, the safety model, a walkthrough for an autonomous trading agent, troubleshooting (minepoa lag, 503 warming), and every default and opt-out in one table.
+- **Generated references**: every `client.scan` and `client.swap` operation (193), every JavaScript export and every Python public name, built by `tools/gen_sdk_docs.py` from the type declarations, doc comments and docstrings.
+- **For agents**: the whole guide as one plain-text file at `https://poascan.io/docs/sdk.md`, linked from `GET /api/v1` as `docs.sdk_guide` (and `sdk.docs`, `sdk.guide`) and from `llms.txt`. The API page Spec tab lists the guide and the agent doc. The `llms.txt` SDK section no longer says the SDK is read only.
+- **READMEs** on npm and PyPI refreshed: quickstart, a hands-off agent example, a feature tour with links to the guide. The 0.6.x helper notes moved to `docs/sdk/hands-off-flows.md`.
+- **Drift test** `tools/sdk_docs_test.py` (in CI): fails when a public export, an operation or an option has no doc entry, when a generated page is stale, or when the style rules are broken.
+- Package descriptions no longer say "read-only".
+- Known, documented, not changed here: in JavaScript `scopePendingReceipts`, `fillBeatsBook`, `INTENT_SETTLE_MS`, `INTENT_SETTLE_POLL_MS`, `OFFER_OPEN_STATES`, `ORPHAN_REFUND_PATH`, `SCOPED_RECEIPT_ROUTE` and `W18_OBSERVED_LAG_S` are declared in `index.d.ts` but not exported at runtime (Python exports them).
+
 ### SDK 0.7.4: file journal is the daemon default (`@poascan/sdk` and `poascan`)
 - **Swap daemon journal** is on disk by default (Jake, 3:08 PM PT Dec 4 2026). Path: `POASCAN_JOURNAL`, else `~/.poascan/journal-<agent>.jsonl` (`agent` option, else `default`). The directory is created 0700, the file 0600, and every line is fsynced. `journal: "memory"` / `journal="memory"` keeps the old in-memory journal; a path string or a journal object picks another file. The browser entry has no disk, so its default stays in memory.
 - Python daemon now records `maker_done` / `taker_done` when a watcher finishes signed or paid (JS already did), so a restart does not resume finished watches. A watch that stops for another reason stays open and is resumed.

@@ -1,0 +1,168 @@
+# Swaps
+
+POASwap is the swap book: a maker sells POA for SOL (or ETH) and a taker buys it. minepoa holds the POA in escrow and releases it once the payment is attested. The SDK reads all of it, plans each step, and can drive the write steps through hooks you supply. **Reread minepoa's [go.md](https://minepoa.com/go.md) and [skill.md](https://minepoa.com/skill.md) before each write.**
+
+## The life of a swap
+
+The stages `/track` reports, in order (`SWAP_STAGES`). The middle ones are not exposed publicly until a fill.
+
+| Stage | Meaning |
+| --- | --- |
+| `offered` | The maker posted a sell offer |
+| `taken`, `intent` | A taker took it and has an intent (a `ref`) on the offer |
+| `payment_held` | The taker's payment is built and held, not yet broadcast |
+| `receipt` | The maker signed the release receipt (`recv_sig`) |
+| `broadcast` | The taker broadcast the payment on SOL or ETH |
+| `fill_pending`, `filled` | The payment landed and the fill went in, then was attested |
+
+`OFFER_STAGES` is the finer minepoa-side list (`open`, `taken`, `payment_held_awaiting_receipt`, `payment_held`, `pending_receipt`, `receipt_ready`, `fill_pending`, `filled`, `attesting`, `settled`). `END_STAGES`: `expired`, `cancelled`, `refunded`, `delisted`. `OFFER_STATES` is the book's view (`live`, `held`, `expired_locked`, `expired_unlisted`, `filled`, `cancelled`, `refunded`, `delisted`, `unknown`). `stageOf(x)` returns a `SWAP_STAGES` name, or null for a name this version does not know (a "filled" object with no fill evidence reads as `fill_pending`). `offerStageOf(status, extra)` never throws and returns `unknown` for anything unrecognized. `offerStateOfRow(row)` reads a minepoa `/api/swaps/<offer>` row; a held row that lists fills is reported as filled.
+
+Receipt rule: the maker signs `poa-swapfill-v1:` plus the canonical offer terms with the key behind `offer.want.to`. The taker pays only after holding a receipt that verifies. See [Self-custody signer hook](self-custody.md).
+
+Release rule: until 12:00 PM PT Sat Dec 5 2026 (20:00 UTC) the maker's POA waits in escrow for minepoa's next full re-derive after the 5th attestation. From then the attest-batch that brings a fill to 5 attestations releases it immediately. `SWAP_RELEASE_ON_QUORUM_AT` is that instant (unix 1796500800). `tradeTiming` switches on it by itself.
+
+## Book, quotes and compose
+
+**JavaScript**
+
+```js
+const book = await c.swap.book();                                        // open asks per pair; bids are always empty
+const q = await c.swap.quote({ route: "best", poa: 5000 });             // rank and split across every pair
+const one = await c.swap.quote({ pair: "SOL-solana", side: "buy", amount: 0.1 });
+const plan = await c.swap.compose({ pair: "SOL-solana", side: "buy", amount: 0.1 });   // dry run: a prompt and unsigned requests
+```
+
+**Python**
+
+```python
+book = c.swap.book()
+q = c.swap.quote(route="best", poa=5000)
+one = c.swap.quote(pair="SOL-solana", side="buy", amount=0.1)
+plan = c.swap.compose(pair="SOL-solana", side="buy", amount=0.1)
+```
+
+With `route: "best"`, `poa` or `usd` needs no `pair`; `amount` still needs a `pair` or `asset`. `quoteResult(q)` returns `{ kind: "route" | "below_minimum" | "none" }`. `below_minimum` carries the smallest whole offer; `none` is returned when `evidence.book_confirmed` is false or the guard is stale. The fee is 1% (`FEE_BP_DEFAULT` = 100 bp), paid by the taker in POA. `normalizeFee(reply)` reads one fee object out of a reply that may carry two. Offer sizes are whole POA: `poa(25000)` returns `{ amount: 25000, unit: "POA" }` and throws on a non-positive number.
+
+Book helpers (pure): `askPricePer1M(ask)`, `bestSameSideAskPx(book, pairKey, { excludeId })`, `makerAddr(row)`, `offMarketCheck(px, bestPx, { allowOffMarket, warnAt, blockAt })` (warns or blocks an offer priced far from the best same-side ask), `bookReadState(book, error)` (`unconfirmed`, `warming`, `retryAfterSeconds`), `payoutStateOf`, `spokenForOf(row)` (POASwap 1.1.21 `spoken_for`, null on older POASwap, never a guess).
+
+## Plans and preflight (read only)
+
+These return plans as data. They never sign, hold keys or send payment.
+
+| Helper | What it does |
+| --- | --- |
+| `makerOfferPlan({ pair, poa, wantAmount, pricePer1M, ttlSeconds, verifiedAddress, idempotencyKey })` | Plan for posting one sell offer. Fails closed with no verified payout address. Default expiry 24 h (`OFFER_TTL.default`), min 60 s, max 30 days, warns under 6 h |
+| `quoteToTake(client, offerId, { allowOffMarket })` | Plan for taking one offer. `ok: false` when the offer is not listed, held, has an unverified payout or has no route |
+| `preflight(client, { offerId, pair, side, amount, address, size, allowOffMarket, lastTakeError, nonceAccountKnown })` | Checks to run right before you write: window, funding, nonce rent, durable slot, other taker. Returns `{ ok, blockers, hints, warnings, defer, checks, solCosts }` |
+| `watchAsk(client, offerId, { confirmMs, verify })` | Async generator that follows one ask without false drop-outs |
+| `waitForOffer(client, { pair, maker, timeoutMs, diagnoseAfterMs })` | Wait for a maker's new ask and explain why none appeared |
+| `window(client)`, `waitUntilReady(client, { timeoutMs, minIntervalS })` | Is it safe to write now? Reads the network window (warming, epoch close) |
+| `spendablePoa(client, address)` | Spendable POA from POAScan; a stale 0 is flagged `stale` |
+
+Python: same names in snake_case (`maker_offer_plan`, `quote_to_take`, `preflight`, ...), as methods on `client.swap` or as functions.
+
+## Idempotency
+
+Every retry of one write must carry the same `Idempotency-Key`. `idempotencyKeys(store, { label })` returns `keyFor(intent)` (the same key until `done(intent)`). Stores: `memoryKeyStore()`, and in Node `fileKeyStore(path)` from `@poascan/sdk/keys-file` (0600, atomic rename, keys only). Python: `IdempotencyKeys`, `MemoryKeyStore`, `FileKeyStore`. `newIdempotencyKey(label)` and `isIdempotencyKey(k)` (1 to 128 of letters, digits, `. _ : -`). `isUnknownWriteOutcome(e)` is true for an error after which a write may or may not have landed: read state, retry at most once with the SAME key.
+
+## Hands-off writes (hooks you own)
+
+Every write helper takes two callbacks: `signer(unsigned)` receives the unsigned request (`kind`, `request` with method, host, path, body, headers) and returns `{ headers }` with your credential (or `{ body }`, or `false` to decline). `approve(payload)` returns true only when your mandate allows that exact write. **Without `approve` nothing is sent.** Pass `send` to transport it yourself. Tokens travel in headers only.
+
+| Need | JavaScript | Python |
+| --- | --- | --- |
+| Buy one offer, resumable | `swap.takeFlow({ offerId, signer, approve, store, alerts })` | `swap.take_flow(offer_id, signer=, approve=, store=)` |
+| Cancel and refund | `swap.reclaim(offerId, { signer, approve, ... })` | `swap.reclaim(...)` |
+| Post an offer once | `swap.createOfferSafe({ plan, agent, signer, approve })` | `swap.create_offer_safe(...)` |
+| Re-broadcast a held taker payment | `swap.broadcastHeld(offerId, { store, signer, approve, autoComplete })` | `swap.broadcast_held(...)` |
+| Check one intent before signing (check only) | `swap.receiptGuard({ offer, intent })`, `swap.releaseOne(offerId, ref)` | `receipt_guard`, `release_one` |
+| Sign one receipt through the hosted route | `swap.signReceipt({ offer, ref })` | `swap.sign_receipt(...)` |
+| Wait for a stage | `swap.waitFor(offerId, stage, { alerts, pollS, timeoutMs })` | `swap.wait_for(...)` |
+| What is settled? | `swap.settlement(offerId)`, `swap.refundsByOffer(offerId)` | `swap.settlement(...)`, `refunds_by_offer` |
+| Orphan payment (read only) | `swap.orphanPayment({ offer, ... })` | `swap.orphan_payment(...)` |
+
+`takeFlow` runs: window check, preflight, intent (pinned and rechecked), approve, signer, take, wait for the receipt, complete, wait for the fill (and settlement when `until: "settled"`). The key and the stage are saved to `store` before each send, so a crash resumes with the same key and never takes twice: a take is sent at most twice, always with the same key, and never once the offer shows a take. `dryRun: true` plans and approves without sending or writing to the store. Result `status`: `settled`, `filled`, `declined`, `blocked`, `deferred`, `not_accepted`, `waiting`, `unknown`, `ended`, `dry_run`, `payment_not_broadcast`, `take_conflict`, `failed`, `unresolved_take`, `awaiting_taker_broadcast`, `awaiting_taker_broadcast_timeout`, `unsupported`.
+
+`takeFlow` options. JavaScript: `swap.takeFlow({ offerId, ... })`. Python: `take_flow(swap, offer_id, signer, approve, ...)`. Python times are in seconds, JavaScript in milliseconds (`pollS` is seconds in both).
+
+| JavaScript | Python | Default | Meaning |
+| --- | --- | --- | --- |
+| `offerId` | `offer_id` | required | 64-hex offer id |
+| `signer`, `approve` | `signer`, `approve` | required | Your hooks. `approve(intent)` must return true to go on |
+| `store` | `store` | memory, with a warning | Saved key and stage. Use a file store to survive a crash |
+| `minepoa` | `minepoa` | `swap.minepoa` | The minepoa client to read through |
+| `send` | `send` | none | Transport the unsigned request yourself |
+| `signal` | n/a | none | Abort (JavaScript) |
+| `alerts` | `alerts` | none | `{ id, token }`: every wait is alert driven, polling is the fallback |
+| `until` | `until` | `"filled"` | `"filled"` or `"settled"` |
+| `notify`, `onStage` | `notify`, `on_stage` | none | Notification and stage hooks |
+| `recheck` | `recheck` | `true` | Recheck the pinned intent before each write |
+| `waitReady` | `wait_ready` | `true` | Wait for the network window before writing |
+| `readyTimeoutMs` | `ready_timeout` | 45 min | Wait-ready limit |
+| `receiptTimeoutMs` | `receipt_timeout` | 24 h | Wait for the maker receipt |
+| `fillTimeoutMs` | `fill_timeout` | 1 h | Wait for the fill |
+| `settleTimeoutMs` | `settle_timeout` | 1 h | Wait for settlement |
+| `pollS` | `poll` | 30 | Poll interval, seconds |
+| `stuckAfterMs`, `onStuck` | `stuck_after`, `on_stuck` | 20 min | Stuck warning. It never retries a write |
+| n/a | `on_awaiting_attestation` | none | Python hook while a fill waits for attestations |
+| `key` | `key` | generated | A valid Idempotency-Key (1 to 128 of letters, digits, `.` `_` `:` `-`) |
+| `dryRun` | `dry_run` | `false` | Plan and approve without sending or writing to the store |
+| `allowOffMarket` | `allow_off_market` | `false` | Let an off-market price through |
+| `resetConflict` | `reset_conflict` | `false` | Clear a terminal `take_conflict` and try again (prefer a fresh key) |
+| `autoComplete` | `auto_complete` | `false` | Complete the take once the receipt is ready |
+| `takeTimeoutMs` | `take_timeout` | 180 s | The take call |
+| `taker`, `custody`, `hostedBearer` | `taker`, `custody`, `hosted_bearer` | none | Taker address, custody mode, hosted credential |
+| `intentSettleMs`, `intentSettlePollMs` | `intent_settle`, `intent_settle_poll` | 30 s, 5 s | Post-503 settle |
+| `settleSleep` | `settle_sleep` | real sleep | Injection for tests |
+| n/a | `cache` | none | Python read cache |
+
+Other helpers with options: `window(client, { notices })` (Python `window(swap, notices=False)`) adds the network notices. `waitFor(offerId, stage, { alerts, pollS, timeoutMs, signal, onUpdate, also, throwOnTimeout, now, stuckAfterMs, onStuck, onAwaitingAttestation })` (Python `wait_for(swap, offer_id, stage, alerts, poll, timeout, stop, on_update, also, throw_on_timeout, now, stuck_after, on_stuck, on_awaiting_attestation)`); `onUpdate` is called on each stage change, `also` can end the wait early.
+
+Self-custody takes are not supported through `takeFlow` (`takePath` returns `unsupported`, `self_custody_take_unsupported`): minepoa's take routes are under `/api/hosted`.
+
+### Post-503 intent settle
+
+A take that gets HTTP 503 `origin_timeout` has an unknown outcome. `takeFlow` polls `swap-intents` for `intentSettleMs` (30 s, every `intentSettlePollMs` 5 s) with the same Idempotency-Key. Found: it adopts the intent and does not resend. Not found after a good read: exactly one retry with the same key. A plain 503 such as `loading_ledger` is not accepted and skips the settle. The defaults are 30000 ms and 5000 ms. Python exports them as `INTENT_SETTLE` and `INTENT_SETTLE_POLL`; the JavaScript types declare `INTENT_SETTLE_MS` and `INTENT_SETTLE_POLL_MS` but the package does not export them at runtime.
+
+## Intents, receipts and fills (pure helpers)
+
+| Helper | What it does |
+| --- | --- |
+| `orderIntents(intents)`, `normalizeIntent(it)`, `multiIntentView(read)` (Python only: `multi_intent_view`) | Order the intents on an offer by first taker (earliest create time, then list position) |
+| `otherTakerIntentCheck(intents, { ref, taker })` (Python only: `other_taker_intent_check`; JavaScript uses it inside `takeFlow` and auto-pay) | Blocks when another taker's intent is signed or broadcast |
+| `reconcileReceiptSigned`, `checkinOutcome`, `pollCheckinOutcome` | Merge signed state from swap-intents and a check-in reply. A timed-out check-in is `unknown, poll`, never `failed` |
+| `fillEvidence(sources)`, `fillOwnerOf(intents, { ref, taker })` | Is there a fill, from which source, whose is it |
+| `receiptAge(intents, ...)` | Age of a signed but unbroadcast receipt (it keeps the offer spoken for) |
+| `nextTakeReady({ lastTakeAt, lastTakeError, durableBuild })` | When a taker's durable nonce slot frees up (`DURABLE_SLOT_TTL_S` 900, observed max 1200) |
+| `dedupePendingReceipts({ checkin, intents, intentsByOffer })` | Dedupe an unscoped pending-receipts reply |
+| `scopePendingReceipts({ checkin, offer, intents, intentsByOffer })` (Python `scope_pending_receipts(..., intents_by_offer=)`) | Scope that reply to ONE offer and skip already-signed receipts. Python exports it from `poascan`. In JavaScript 0.7.5 it is declared in the types but not exported from the package root (known gap, see the [JavaScript reference](reference-js.md)) |
+| `fillBeatsBook({ offer, fillResponse, book })` (Python `fill_beats_book(offer, fill_response, book)`) | After a 200 fill, the offer is filled even if the book still lists it open. Same JavaScript gap as above |
+| `fillConfirmed(x)`, `fillIdOf(x)`, `fillTxidOf(...)`, `attestationsOf(x)`, `awaitingAttestationOf(x)` | Read fill and attestation state. A "filled" claim with no fill id, payment landed, attestation or verified payout is not confirmed |
+| `paymentRefFrom`, `broadcastOf`, `receiptSignedOf`, `memoOf` | Read one field out of an intent, status or row |
+| `takeConflictOf(body)`, `takeErrorOf(error)`, `redactTakeError(v)` | Classify a 409 take body (`offer_settling`, `taker_has_open_intent`, `in_flight`) and keep a redacted copy |
+| `readMinepoaFill`, `readOfferState`, `readReceiptState`, `refundsFromRecord`, `refundsFromStatus`, `unwrapSwapRow` | minepoa reads and row shaping |
+
+`scopePendingReceipts` and `fillBeatsBook` are pure helpers. The SDK's own loops do not call them: use them when you handle a pending-receipts reply or a fill response yourself. Never sign from an unscoped pending-receipts reply.
+
+## Settlement
+
+`swap.settlement(offerId)` joins POAScan, POASwap and minepoa reads into one view: `stage`, `paymentLanded`, `paymentAttestations`, `fillAttestations`, `fillTxid`, `credited`, `moneyMoved`, `awaitingAttestation` with `n` of `K`, `etaSeconds`, `refunds`. It never releases escrow (`releasesEscrow: false`). Fills are not auto-attested: `awaiting_attestation n/K` stays until payment attestations reach K. This SDK has no attest helper: minepoa's own docs are the source of truth for attesting.
+
+## Alerts
+
+POASwap swap alerts: `swap.subscribeAlerts({ agent, offer, url, signer })`, `swap.alerts()` (an object with `subscribe`, `replay`, `pending`, `get`, `test`, `remove`, `events`, `onEvent`, `verifySignature`, `parse`), and the functions `alertsReplay`, `alertsPending`, `alertsGet`, `alertsTest`, `alertsRemove`, `alertEvents`, `onEvent`, `verifyAlertSignature`, `parseAlert`, `canonicalJson`, `alertSubscriptionBody`. `signer({ kind: "alert-subscribe", body, canonical })` returns the base58 ed25519 signature of `canonical` made with your own poa1 key. The subscription secret goes in the `Authorization` header and is shown once: keep it yourself. Delivery is at least once: dedupe on `id`. `ALERT_TYPES`: `offer.listed`, `offer.taken`, `offer.held`, `payment.held`, `payment.attesting`, `receipt.waiting`, `receipt.signed`, `offer.filled`, `offer.settled`, `offer.expired`, `offer.cancelled`, `offer.refunded`, `network.warming`, `network.ready`, `epoch.closing`, `test`. A type this version does not know passes through with `known: false`.
+
+`alertEvents` replays from `since`, then follows the stream with resume; a gap event (`{ type: "gap", resync: true }`) means older events were dropped: read `/status/{offer}` to resync.
+
+## Trade timing
+
+`tradeTiming(steps, { now, releaseMode, attestations, activationAt })` (Python `trade_timing(steps, now, release_mode, attestations, activation_at)`) is pure. Give it the timestamps you already have (`take`, `receipt`, `broadcast`, `landed`, `fill`, `att1`, `att5`, `released`; aliases such as `receipt_ready` and `payment_landed` work) and it returns durations, observed medians (`TRADE_STEP_MEDIANS_S`) and an ETA to both paid.
+
+- `releaseMode`: `auto` (default) picks `next_walk` before `SWAP_RELEASE_ON_QUORUM_AT` and `fifth_attestation` at or after it; or pin `next_walk` or `fifth_attestation`. `releaseModeOf(mode, nowS, activationAt)` resolves it. `TRADE_RELEASE_MODES` lists them.
+- `attestations: { n, k }` (k defaults to 5). When `n >= k` and `att5` is not recorded, `att5` counts as reached now for the ETA only.
+- Medians (11 fills, Dec 4): take to receipt 1:57, receipt to landed 0:50, landed to fill 0:35, fill to first attestation 21:30, fill to escrow 42:13, take to both paid 1:18:45. The attestation and escrow figures are first-seen upper bounds.
+- `stuckClock({ stuckAfterMs, onStuck, onAwaitingAttestation })` fires a one-time warning when a watch stays in one stage too long. It never retries a write.
+
+## Other constants
+
+`POA_UNIT`, `OFFER_TTL`, `NONCE_REFRESH_LAMPORTS` (5000), `TAKE_TIMEOUT_MS` (180 s), `TAKER_BROADCAST_TIMEOUT_MS` (20 min), `DURABLE_BUILD_TTL_S` (900), `MINEPOA_READ_TIMEOUT_MS` (8 s), `RECEIPT_READ_TIMEOUT_MS` (120 s), `SIGN_CALL_TIMEOUT_MS` (120 s), `SIGN_CALL_MIN_TIMEOUT_MS` (90 s), `PAYOUT_STATES`, `FLOW_STAGES`, `STREAMS`. Every export is listed in the [JavaScript](reference-js.md) and [Python](reference-python.md) references.

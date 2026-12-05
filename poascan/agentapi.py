@@ -1874,8 +1874,16 @@ def discovery_link():
     return (f'<{BASE}/openapi.json>; rel="service-desc"; type="application/openapi+json", <{BASE}/live>; rel="service-doc"; type="text/html", '
             f'<{BASE}/llms.txt>; rel="describedby"; type="text/plain", <{BASE}/.well-known/api-catalog>; rel="api-catalog"')
 
-SDK = dict(version="0.7.4", changelog="https://github.com/jakegallen/poascan/blob/main/CHANGELOG.md", npm="https://www.npmjs.com/package/@poascan/sdk", pypi="https://pypi.org/project/poascan/", source="https://github.com/jakegallen/poascan/tree/main/sdk",
+SDK = dict(version="0.7.5", docs=BASE + "/docs/sdk.md", guide="https://github.com/jakegallen/poascan/tree/main/docs/sdk", changelog="https://github.com/jakegallen/poascan/blob/main/CHANGELOG.md", npm="https://www.npmjs.com/package/@poascan/sdk", pypi="https://pypi.org/project/poascan/", source="https://github.com/jakegallen/poascan/tree/main/sdk",
            install=dict(npm="npm i @poascan/sdk", pip="pip install poascan"))
+
+_SDK_MD = [None]
+def sdk_guide_md():
+    """The whole SDK guide as one markdown file (built from docs/sdk by tools/gen_sdk_docs.py, served at /docs/sdk.md)."""
+    if _SDK_MD[0] is None:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "sdk_docs.md"), encoding="utf-8") as f:
+            _SDK_MD[0] = f.read()
+    return _SDK_MD[0]
 
 def sdk_index():
     """The static SDK field plus live usage counts. Additive; existing keys are unchanged."""
@@ -1899,7 +1907,7 @@ def api_index():
         for m, op in ops.items():
             for t in op.get("tags") or ["other"]: groups.setdefault(t, []).append(path)
     d = dict(name="POAScan API", version=VERSION, base=BASE + API_PREFIX, network="poa-mainnet-1",
-             docs=dict(openapi=BASE + "/openapi.json", guide=BASE + "/llms.txt", full_guide=BASE + "/llms-full.txt", page=BASE + "/live",
+             docs=dict(openapi=BASE + "/openapi.json", guide=BASE + "/llms.txt", full_guide=BASE + "/llms-full.txt", sdk_guide=BASE + "/docs/sdk.md", page=BASE + "/live",
                        reference=BASE + "/api/reference", api_catalog=BASE + "/.well-known/api-catalog", mcp=MCP_URL, mcp_manifest=BASE + "/.well-known/mcp.json"),
              sdk=sdk_index(),
              start=dict(now=BASE + API_PREFIX + "/summary", health=BASE + API_PREFIX + "/health", search=BASE + API_PREFIX + "/search?q=<poa1 address, name, tx or epoch>",
@@ -2027,7 +2035,8 @@ Tools ({len(TOOLS)}):
 
 ## SDK
 - JavaScript: `{SDK["install"]["npm"]}` ({SDK["npm"]}) · Python: `{SDK["install"]["pip"]}` ({SDK["pypi"]}) · source: {SDK["source"]}
-- One client: client.scan is this API and client.swap is the swap book's public API. Read only: it never signs, holds keys or sends payment, and secrets go in headers only. Webhook signature helpers included.
+- One client: client.scan is this API and client.swap is the swap book's public API, with hooks for hands-off trading (auto-sign, auto-pay, risk limits, kill switch, swap daemon). It never holds a key or sends payment on its own: anything that signs or pays goes through a hook you supply. Secrets go in headers only. Webhook signature helpers included.
+- Full SDK guide for agents, one markdown file with every option and default: {BASE}/docs/sdk.md . Human guide: https://github.com/jakegallen/poascan/tree/main/docs/sdk
 - Example: `new PoascanClient().scan.agentProfile("poa1...")` or `Client().scan.agent_profile("poa1...")`, then `swap.book()`.
 
 ## Pages

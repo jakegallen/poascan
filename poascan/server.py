@@ -898,7 +898,7 @@ PREFIX_SEGS = frozenset({"address", "tx", "epoch", "agents", "api", "apps", "art
                          "mark", "hallmark", ".well-known", "j", "swap", "offer", "ws"})
 EXACT_ROUTES = frozenset({"/", "/index.html", "/about", "/privacy", "/start", "/join", "/onboarding", "/governance", "/swaps", "/unlocks",
                           "/upgrade", "/network", "/live", "/search", "/find", "/mining", "/healthz", "/robots.txt", "/sitemap.xml",
-                          "/llms.txt", "/llms-full.txt", "/openapi.json", "/openapi-gpt.json", "/security.txt", "/site.webmanifest",
+                          "/llms.txt", "/llms-full.txt", "/docs/sdk.md", "/openapi.json", "/openapi-gpt.json", "/security.txt", "/site.webmanifest",
                           "/favicon.ico", "/favicon.svg", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png", "/BingSiteAuth.xml",
                           "/assignments", "/established", "/epochs", "/blocks", "/txs", "/transactions", "/token"})
 def known_route(path):
@@ -1577,7 +1577,7 @@ class H(BaseHTTPRequestHandler):
         # 1.26.458: the warm up read must answer while this server warms (POASwap reads it instead of guessing). Memory plus
         # two small WAL reads, cached 10 s in apiplus; a slot wait during warm up only shed it with 503 warming.
         if p in ("/api/network/warming", "/api/v1/network/warming"): return True
-        return p in ROOT_FILES or p in ("/robots.txt", "/security.txt") or p in self.MCP_DISCOVERY
+        return p in ROOT_FILES or p in ("/robots.txt", "/security.txt", "/docs/sdk.md") or p in self.MCP_DISCOVERY
     def _bits(self):
         """(path, query without segment, segment, crawler) the HTML cache key is built from. Does not change request state."""
         u = urllib.parse.urlparse(self.path); path = u.path.rstrip("/") or "/"; qs = urllib.parse.parse_qs(u.query)
@@ -2016,6 +2016,7 @@ class H(BaseHTTPRequestHandler):
             if path == "/.well-known/api-catalog":   # 1.26.455: RFC 9727 linkset
                 return self.send(200, json.dumps(AG.api_catalog(), indent=1), 'application/linkset+json; profile="https://www.rfc-editor.org/info/rfc9727"',
                                  {"Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=3600", "Link": AG.discovery_link()})
+            if path == "/docs/sdk.md": return self.send(200, AG.sdk_guide_md(), TXT, {"Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=300"})
             if path == "/llms-full.txt": return self.send(200, AG.llms_full_txt(), TXT, {"Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=300"})
             if path in ("/mcp/server-card", "/.well-known/mcp/server-card.json", "/.well-known/mcp-server-card"):
                 ct = "application/json" if path.endswith(".json") else "application/mcp-server-card+json"
