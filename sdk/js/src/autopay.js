@@ -5,7 +5,7 @@
 // The SDK never holds keys: it only calls the caller-supplied payer hook, and refuses a payer that carries key material.
 // Browser safe: no node: imports.
 import { parseWarming, cleanText } from "./errors.js";
-import { normalizeIntent, offerStateOfRow, offerOpenOf, otherTakerIntentCheck } from "./intents.js";
+import { normalizeIntent, offerStateOfRow, offerOpenOf, otherTakerIntentCheck, fillBeatsBook } from "./intents.js";
 import { POA_CHAIN_ID, verifyOfferReceipt } from "./selfcustody.js";
 import { offerTermsOf, compareOfferTerms } from "./autosign.js";
 import { riskLimits } from "./risk.js";
@@ -94,12 +94,14 @@ function sleepDefault(ms, signal) {
  * payer, autoPay / enabled (opt out with false), dryRun, live, risk (a riskLimits() gate; default one with the default caps),
  * usd (value of the payment in USD for the caps, or usdOf(payment)), lock (once-lock store { create, has }), journal ({ append }),
  * pollMs, fastPollMs, fastPollWindowMs, maxBackoffMs, maxPolls, stopWhenPaid, onPaid, onSkip, onDryRun, onPoll, onStop, sleep, now, signal.
+ * 0.7.6: book (a POASwap /book body, or a function returning one) is read only when the payer returns fillResponse; fillBeatsBook then reports
+ * the fill on the paid event and the summary (fill), so a 200 fill wins over a stale book.
  */
 export function autoPayReceipts(minepoa, options = {}) {
   const { offer, offerId, terms = null, ref = null, taker = null, receipt = null, readReceipt = null, payer = null, autoPay, enabled, dryRun, live,
     risk = undefined, usd = null, usdOf = null, lock = null, journal = null, pollMs = AUTO_PAY_POLL_MS, fastPollMs = null, fastPollWindowMs = 30000,
     maxBackoffMs = AUTO_PAY_MAX_BACKOFF_MS, maxPolls = null, stopWhenPaid = true, onPaid, onSkip, onDryRun, onPoll, onStop, sleep = sleepDefault,
-    now = Date.now, chainId = null, signal = null } = options;
+    now = Date.now, chainId = null, signal = null, book = null } = options;
   const id = offerId ?? (typeof offer === "string" ? offer : offer?.offer_id ?? offer?.id);
   if (!HEX64.test(String(id || ""))) throw new TypeError("offer must be a 64-hex offer id or an offer row with offer_id");
   if (typeof ref !== "string" || !ref) throw new TypeError("ref (the taker's intent payment ref) is required: auto-pay pays for exactly one intent");
@@ -123,7 +125,7 @@ export function autoPayReceipts(minepoa, options = {}) {
   const events = [];
   const paid = [];
   let stopped = false, stopReason = null, polls = 0, warmStreak = 0, nextDelay = interval, lastSkip = null, wake = null;
-  let intentSeenAt = null, pushCount = 0, pendingWake = false;
+  let intentSeenAt = null, pushCount = 0, pendingWake = false, fill = null;
   const dryReported = new Set();
   const abort = new AbortController();
 
@@ -269,7 +271,16 @@ export function autoPayReceipts(minepoa, options = {}) {
       paid.push(ref);
       if (gate) gate.record({ kind: "payment", usd: typeof usdOf === "function" ? await usdOf(payment).catch(() => null) : usd, asset: payment.asset, amount: Number(payment.amount), offer: id, ref });
       await jlog({ kind: "pay_done", payment, result: result && typeof result === "object" ? { txid: result.txid ?? result.signature ?? null } : null });
-      emit("paid", { ...base, paid: true, result: result ?? null });
+      // 0.7.6 (W15): when the payer hands back the fill call result (fillResponse, for example a hosted complete reply), a 200 fill beats a
+      // book that still lists the offer open. A plain payment result is never read as a fill.
+      const fr = result && typeof result === "object" ? (result.fillResponse ?? result.fill_response ?? null) : null;
+      if (fr) {
+        let bk = null;
+        try { bk = typeof book === "function" ? await book({ offer: id }) : book; } catch { bk = null; }
+        fill = fillBeatsBook({ offer: id, fillResponse: fr, book: bk });
+        if (fill.filled) await jlog({ kind: "fill_hint", source: "fill_response", bookStale: fill.bookStale });
+      }
+      emit("paid", { ...base, paid: true, result: result ?? null, fill });
       return { done: stopWhenPaid, reason: "paid" };
     }
     await jlog({ kind: state === "unknown" ? "pay_unknown" : "pay_declined" });
@@ -319,7 +330,7 @@ export function autoPayReceipts(minepoa, options = {}) {
     return summary(stopReason ?? "stopped");
   }
   function summary(reason) {
-    const s = { offer: id, ref, stopped: true, reason, polls, dryRun: !paying, paidRefs: [...paid], events: events.length, pushes: pushCount };
+    const s = { offer: id, ref, stopped: true, reason, polls, dryRun: !paying, paidRefs: [...paid], events: events.length, pushes: pushCount, fill };
     if (typeof onStop === "function") { try { onStop(s); } catch { /* ignore */ } }
     return s;
   }
@@ -329,7 +340,7 @@ export function autoPayReceipts(minepoa, options = {}) {
     /** Push / webhook entry point: wake the watcher now (for example when POAScan or minepoa pushes receipt_ready). A speed hint only: the next poll re-reads minepoa and re-verifies. */
     notify(event = null) { pushCount += 1; emit("push", { push: event && typeof event === "object" ? { type: event.type ?? event.kind ?? null } : null }); if (wake) { const w = wake; wake = null; w(); } else pendingWake = true; return true; },
     done,
-    status: () => ({ offer: id, ref, running: !stopped, polls, dryRun: !paying, nextDelayMs: delay(), paidRefs: [...paid] }),
+    status: () => ({ offer: id, ref, running: !stopped, polls, dryRun: !paying, nextDelayMs: delay(), paidRefs: [...paid], fill }),
     events,
   };
   if (signal) { if (signal.aborted) handle.stop("signal"); else signal.addEventListener("abort", () => handle.stop("signal"), { once: true }); }

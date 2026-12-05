@@ -57,6 +57,7 @@ It signs only when all of these hold: the `swap-intents` read succeeded (not war
 | `send(request)` | `send` | the real POST | Replace the POST (tests, your own transport) |
 | `sleep`, `now`, `signal` | `sleep`, `now` | real | Injection for tests, abort signal |
 | `chainId` | `chain_id` | `poa-mainnet-1` | Chain id the receipt binds |
+| `pendingReceipts` | `pending_receipts` | none | An unscoped hosted `GET /api/hosted/swap-pending-receipts` reply you already have, or a function returning one. Each poll scopes it to this offer with `scopePendingReceipts` / `scope_pending_receipts`; a ref it lists as already signed is skipped (`already_ready`) and never signed again. Entries for other offers are ignored. The SDK never calls the hosted signer itself |
 
 Reads time out at 60 s (`AUTO_SIGN_READ_TIMEOUT_MS`; minepoa reads have taken 21 s). Constants: `AUTO_SIGN_POLL_MS` 5000, `AUTO_SIGN_MIN_POLL_MS` 3000, `AUTO_SIGN_MAX_BACKOFF_MS` 60000, `AUTO_SIGN_FAST_MIN_POLL_MS` 1000, `AUTO_SIGN_FAST_WINDOW_MS` 30000 (Python: `_S` names in seconds).
 
@@ -66,7 +67,7 @@ Reads time out at 60 s (`AUTO_SIGN_READ_TIMEOUT_MS`; minepoa reads have taken 21
 | --- | --- | --- |
 | `stop(reason)` | `stop(reason)` | Stop; JavaScript returns a promise of the summary |
 | `done` | `done` (summary or `None` while running), `wait(timeout)` | Result |
-| `status()` | `status()` | `{ offer, running, polls, dryRun, nextDelayMs, signedRefs }` |
+| `status()` | `status()` | `{ offer, running, polls, dryRun, nextDelayMs, signedRefs, scope }`. `scope` is `{ toSign, alreadySigned, otherOffers }` from the last scoped pending-receipts reply, or null |
 | `events` | `events` | Event log |
 | `notify(event)` | `notify(event)` | Wake a sleeping watcher now (push or webhook entry point). A speed hint: the next poll re-reads minepoa and applies every guard |
 

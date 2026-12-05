@@ -11,6 +11,25 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.7.6: loose ends before the 5th-attestation release (`@poascan/sdk` and `poascan`)
+Approved by Jake, Dec 4 2026 ("knock those out first and then we'll do testing"). Additive, in both packages. No live fund-moving test was run.
+
+#### Changed
+- **Wired into the loops.** Auto-sign takes `pendingReceipts` / `pending_receipts` (an unscoped hosted pending-receipts reply, or a function returning one), scopes it to its offer with `scopePendingReceipts` / `scope_pending_receipts`, and never signs a ref it lists as already signed; `status().scope` reports the counts. Auto-pay reads `fillResponse` / `fill_response` from the payer result and applies `fillBeatsBook` / `fill_beats_book` against `book` (`fill` on the paid event and summary). The swap daemon passes `pendingReceipts` to every maker watcher, marks an offer filled when a taker's fill response beats the book, and accepts `notify({ type: "fill_response", offer, fillResponse, book })`.
+- **Daemon fill watch on by default.** For each followed offer the daemon reads minepoa `GET /api/swaps/<id>` every 30 s, only while no auto-sign or auto-pay watcher runs on it (those already read that row). `fillCheck: false` / `fill_check=False` opts out; a custom `fillCheck` may now return a `/api/swaps/<id>` reply or `{ fillResponse, book }`.
+- **Maker rows in the P&L ledger.** The daemon records a maker row when a maker watch finishes signed or the offer fills (it recorded only taker rows before). One row per offer and side.
+- **Pre-activation quorum.** `tradeTiming` / `trade_timing` in `auto` follows the recorded `att5` stamp: a fill that reached 5 attestations before 12:00 PM PT Sat Dec 5 2026 stays `next_walk` (next re-derive or checkpoint bake) even when read after activation; attestations before activation still count toward the 5. New `releaseRule` / `release_rule` (`preActivationQuorum` true, false or null). `releaseModeOf` / `release_mode_of` take `quorumAt` / `quorum_at`.
+
+#### Added
+- `releaseOf` / `release_of` and `RELEASE_SOURCE`: a release is read only from minepoa `GET /api/swaps/<id>` (state `filled` with its fill txids). A close record (only `escrow_refunds`, no release field) is refused. Explorer test: a held fill at 5 from before activation keeps its 60 s node recheck until the node says filled.
+- JavaScript runtime exports for names that were declared but not exported: `scopePendingReceipts`, `fillBeatsBook`, `INTENT_SETTLE_MS`, `INTENT_SETTLE_POLL_MS`, `OFFER_OPEN_STATES`, `ORPHAN_REFUND_PATH`, `SCOPED_RECEIPT_ROUTE`, `W18_OBSERVED_LAG_S`. JavaScript parity for `multiIntentView` and `otherTakerIntentCheck` (exported and typed). Python exports `OFFER_OPEN_STATES` and `W18_OBSERVED_LAG_S` from `poascan`.
+- Type declarations for exports that had none: `ACCOUNT_ADDR_RE`, `DEFAULT_MAX_MESSAGE_BYTES`, `DUPLICATE_REF`, `EVM_ADDR`, `FILL_SUBMIT_TIMEOUT_MS`, `addressOfPoint`, `coalesceTakeReplies`, `noteTakeRef`, `rereadSubmitOutcome`, `secp256k1Recover`, `setDefaultJournalFactory`.
+
+#### Fixed
+- The JavaScript `LoopHandle` type no longer declares `notify()` on the event feed handle (it has none). Auto-quote and the taker scanner return `NotifiableLoopHandle`, which keeps `notify()`.
+- The Python `verify_offer_receipt` docstring no longer says EVM receipts are unverified: ethereum and base receipts are verified locally (EIP-191) since 0.7.4.
+- Versions move to 0.7.6. `/api/v1` `sdk.version` is 0.7.6.
+
 ### SDK 0.7.5: documentation (`@poascan/sdk` and `poascan`)
 Docs only. No SDK behavior changed; the version moves so npm and PyPI show the new READMEs (Jake, 3:28 PM PT Dec 4 2026: extensive SDK documentation for people and for agents).
 - **Full guide** in `docs/sdk/`: overview and quickstart, one page per feature area with JavaScript and Python side by side (reads and clients, swaps, self-custody signer hook, auto-sign, auto-pay, risk limits and kill switch, daemon and file journal, event feed, P&L, ETH and EVM leg, auto-quote and taker scanner), an errors reference, the safety model, a walkthrough for an autonomous trading agent, troubleshooting (minepoa lag, 503 warming), and every default and opt-out in one table.

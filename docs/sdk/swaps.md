@@ -128,21 +128,29 @@ A take that gets HTTP 503 `origin_timeout` has an unknown outcome. `takeFlow` po
 
 | Helper | What it does |
 | --- | --- |
-| `orderIntents(intents)`, `normalizeIntent(it)`, `multiIntentView(read)` (Python only: `multi_intent_view`) | Order the intents on an offer by first taker (earliest create time, then list position) |
-| `otherTakerIntentCheck(intents, { ref, taker })` (Python only: `other_taker_intent_check`; JavaScript uses it inside `takeFlow` and auto-pay) | Blocks when another taker's intent is signed or broadcast |
+| `orderIntents(intents)`, `normalizeIntent(it)`, `multiIntentView(read)` (Python `multi_intent_view`) | Order the intents on an offer by first taker (earliest create time, then list position) |
+| `otherTakerIntentCheck(intents, { ref, taker })` (Python `other_taker_intent_check`; also used inside `takeFlow` and auto-pay) | Blocks when another taker's intent is signed or broadcast |
 | `reconcileReceiptSigned`, `checkinOutcome`, `pollCheckinOutcome` | Merge signed state from swap-intents and a check-in reply. A timed-out check-in is `unknown, poll`, never `failed` |
 | `fillEvidence(sources)`, `fillOwnerOf(intents, { ref, taker })` | Is there a fill, from which source, whose is it |
 | `receiptAge(intents, ...)` | Age of a signed but unbroadcast receipt (it keeps the offer spoken for) |
 | `nextTakeReady({ lastTakeAt, lastTakeError, durableBuild })` | When a taker's durable nonce slot frees up (`DURABLE_SLOT_TTL_S` 900, observed max 1200) |
 | `dedupePendingReceipts({ checkin, intents, intentsByOffer })` | Dedupe an unscoped pending-receipts reply |
-| `scopePendingReceipts({ checkin, offer, intents, intentsByOffer })` (Python `scope_pending_receipts(..., intents_by_offer=)`) | Scope that reply to ONE offer and skip already-signed receipts. Python exports it from `poascan`. In JavaScript 0.7.5 it is declared in the types but not exported from the package root (known gap, see the [JavaScript reference](reference-js.md)) |
-| `fillBeatsBook({ offer, fillResponse, book })` (Python `fill_beats_book(offer, fill_response, book)`) | After a 200 fill, the offer is filled even if the book still lists it open. Same JavaScript gap as above |
+| `scopePendingReceipts({ checkin, offer, intents, intentsByOffer })` (Python `scope_pending_receipts(..., intents_by_offer=)`) | Scope that reply to ONE offer and skip already-signed receipts. Exported from `@poascan/sdk` and `poascan` |
+| `fillBeatsBook({ offer, fillResponse, book })` (Python `fill_beats_book(offer, fill_response, book)`) | After a 200 fill, the offer is filled even if the book still lists it open. Exported from both packages |
+| `releaseOf(reply, { offer })` (Python `release_of(reply, offer=)`) | Is the offer released? Reads only a minepoa `GET /api/swaps/<id>` reply: state `filled` with its fill txids. A close record is refused (`released: null`, `source: "close_record"`). `RELEASE_SOURCE` documents the rule |
 | `fillConfirmed(x)`, `fillIdOf(x)`, `fillTxidOf(...)`, `attestationsOf(x)`, `awaitingAttestationOf(x)` | Read fill and attestation state. A "filled" claim with no fill id, payment landed, attestation or verified payout is not confirmed |
 | `paymentRefFrom`, `broadcastOf`, `receiptSignedOf`, `memoOf` | Read one field out of an intent, status or row |
 | `takeConflictOf(body)`, `takeErrorOf(error)`, `redactTakeError(v)` | Classify a 409 take body (`offer_settling`, `taker_has_open_intent`, `in_flight`) and keep a redacted copy |
 | `readMinepoaFill`, `readOfferState`, `readReceiptState`, `refundsFromRecord`, `refundsFromStatus`, `unwrapSwapRow` | minepoa reads and row shaping |
 
-`scopePendingReceipts` and `fillBeatsBook` are pure helpers. The SDK's own loops do not call them: use them when you handle a pending-receipts reply or a fill response yourself. Never sign from an unscoped pending-receipts reply.
+`scopePendingReceipts`, `fillBeatsBook` and `releaseOf` are pure helpers. Since 0.7.6 the SDK's loops call them too: auto-sign scopes a `pendingReceipts` reply to its offer, auto-pay and the daemon apply `fillBeatsBook` to a `fillResponse`, and the daemon fill watch reads releases with `releaseOf`. Never sign from an unscoped pending-receipts reply.
+
+## Release detection (minepoa, from 12:00 PM PT Sat Dec 5 2026)
+
+- From 12:00 PM PT Sat Dec 5 2026 (20:00 UTC, `SWAP_RELEASE_ON_QUORUM_AT`), the attest batch that brings a fill to 5 attestations releases the escrow at once. This applies only to attest batches stamped at or after that instant.
+- A fill that reached quorum before then releases the old way, at the next full re-derive or checkpoint bake. Attestations made before activation still count toward the 5.
+- A release is keyless and shows on minepoa `GET /api/swaps/<id>`: state `filled` with its fill txids. The offer leaves the open list within about 30 s. After a node restart, filled rows can lag about 25 min, so keep re-reading instead of giving up.
+- Close records have no release field (only `escrow_refunds`). Never read a release from them. `releaseOf` refuses one.
 
 ## Settlement
 
@@ -158,7 +166,8 @@ POASwap swap alerts: `swap.subscribeAlerts({ agent, offer, url, signer })`, `swa
 
 `tradeTiming(steps, { now, releaseMode, attestations, activationAt })` (Python `trade_timing(steps, now, release_mode, attestations, activation_at)`) is pure. Give it the timestamps you already have (`take`, `receipt`, `broadcast`, `landed`, `fill`, `att1`, `att5`, `released`; aliases such as `receipt_ready` and `payment_landed` work) and it returns durations, observed medians (`TRADE_STEP_MEDIANS_S`) and an ETA to both paid.
 
-- `releaseMode`: `auto` (default) picks `next_walk` before `SWAP_RELEASE_ON_QUORUM_AT` and `fifth_attestation` at or after it; or pin `next_walk` or `fifth_attestation`. `releaseModeOf(mode, nowS, activationAt)` resolves it. `TRADE_RELEASE_MODES` lists them.
+- `releaseMode`: `auto` (default) picks `next_walk` before `SWAP_RELEASE_ON_QUORUM_AT` and `fifth_attestation` at or after it; or pin `next_walk` or `fifth_attestation`. Since 0.7.6, when `att5` is recorded, auto follows the stamp of that 5th attestation instead of the clock: a quorum reached before activation stays `next_walk` even when read after it. `releaseModeOf(mode, nowS, activationAt, { quorumAt })` (Python `release_mode_of(mode, now_s, activation_at, quorum_at=)`) resolves it. `TRADE_RELEASE_MODES` lists them.
+- `releaseRule` / `release_rule` on the result: `{ mode, auto, activationAt, quorumAt, preActivationQuorum, source, note }`. `preActivationQuorum` is true when the quorum came before activation, false when after, and null when unknown (for example `n >= k` read after activation for a fill made before it): then re-read `/api/swaps/<id>` until it shows filled.
 - `attestations: { n, k }` (k defaults to 5). When `n >= k` and `att5` is not recorded, `att5` counts as reached now for the ETA only.
 - Medians (11 fills, Dec 4): take to receipt 1:57, receipt to landed 0:50, landed to fill 0:35, fill to first attestation 21:30, fill to escrow 42:13, take to both paid 1:18:45. The attestation and escrow figures are first-seen upper bounds.
 - `stuckClock({ stuckAfterMs, onStuck, onAwaitingAttestation })` fires a one-time warning when a watch stays in one stage too long. It never retries a write.

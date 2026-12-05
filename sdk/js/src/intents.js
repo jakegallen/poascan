@@ -643,3 +643,28 @@ export function fillBeatsBook({ offer = null, fillResponse = null, book = null }
     note: fillOk ? (bookListedOpen ? "fill beats book: the fill response was 200 but the book still lists the offer; treat it as filled" : "the fill response was a success: filled")
       : "no successful fill response: the book listing stands" };
 }
+
+// ---------- 0.7.6: release detection (minepoa 5th-attestation release, 12:00 PM PT Sat Dec 5 2026) ----------
+const isCloseRecord = (b) => !!(b && typeof b === "object" && !Array.isArray(b) && ("escrow_refunds" in b || "escrowRefunds" in b
+  || (("rewards" in b || "closes" in b) && "epoch" in b && !("offer_id" in b) && !("state" in b))));
+/**
+ * 0.7.6: is the offer released? Reads only a minepoa GET /api/swaps/<id> reply. A release shows there as state filled with its fill txids
+ * (keyless; the offer also leaves the open list within about 30 s). Epoch close records carry no release field (only escrow_refunds), so a
+ * close record is refused: released is null with source close_record. A held row reports its payment attestations; a fill that reached 5
+ * before activation releases at the next re-derive or checkpoint bake, so keep re-reading. Filled rows can lag about 25 min after a node restart. Pure.
+ */
+export function releaseOf(reply, { offer = null } = {}) {
+  const b = reply && typeof reply === "object" && "body" in reply && reply.body && typeof reply.body === "object" && !("state" in reply) ? reply.body : reply;
+  if (isCloseRecord(b)) return { offer, released: null, state: null, fillTxids: [], attestations: null, source: "close_record", confirmed: false,
+    note: "close records carry no release field (only escrow_refunds); read minepoa /api/swaps/<id>" };
+  if (!b || typeof b !== "object") return { offer, released: null, state: null, fillTxids: [], attestations: null, source: null, confirmed: false, note: "no /api/swaps/<id> reply" };
+  const row = Array.isArray(b) ? b.find((x) => (x?.offer_id ?? x?.id) === offer) ?? null : b.offer && typeof b.offer === "object" ? { ...b, ...b.offer } : b;
+  const state = offerStateOfRow(b, offer);
+  const fillTxids = row ? fillIdsOf(row) : [];
+  const n = Number(row?.payment_attestations ?? row?.paymentAttestations ?? row?.attestation_count ?? row?.qualified_attestations);
+  const released = state == null ? null : String(state).toLowerCase() === "filled";
+  return { offer: offer ?? row?.offer_id ?? row?.id ?? null, released, state, fillTxids, attestations: Number.isFinite(n) ? n : null, source: "minepoa_swaps",
+    confirmed: released === true && fillTxids.length > 0,
+    note: released ? (fillTxids.length ? "released: filled with fill txids" : "filled; fill txids not listed yet")
+      : state == null ? "no state on the row" : `not released: state ${state}` };
+}

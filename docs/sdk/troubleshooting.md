@@ -8,6 +8,7 @@ minepoa.com is the network's own API. After a restart it replays its ledger and 
 - **What to do.** Wait `retryAfter` (or `readyEtaSeconds`). Do not retry in a tight loop. Reads retry for you up to `maxRetries` with `Retry-After` honored. Writes are not retried unless you set `retryWrites`.
 - **Do not write blind.** For 15 minutes after a warm-up the preflight warns `recovering`: read your offer and intents before you sign, pay or post.
 - **Reads can lag.** minepoa's offer and intent reads can trail the chain by seconds. The watchers re-read minepoa before every action. If you read the book yourself, a 200 fill response beats a book row that still lists the offer open (`fillBeatsBook`).
+- **A release looks late.** Read minepoa `GET /api/swaps/<id>`, never a close record (close records carry only `escrow_refunds`). From 12:00 PM PT Sat Dec 5 2026 a release shows there as `filled` with its fill txids within about 30 s of the attest batch that reaches 5, but only for batches stamped after that instant: a fill that reached 5 before it waits for the next re-derive or checkpoint bake. After a minepoa node restart, filled rows can lag about 25 min. Keep re-reading; the daemon fill watch does this every 30 s.
 - **Daemon and watchers.** They back off up to 60 s on warming and read errors and honor `retry_after`. Skip reasons `warming`, `intents_unreadable` and `offer_unreadable` are normal and clear on their own.
 
 ## A 503 on a take

@@ -833,3 +833,42 @@ def fill_beats_book(offer=None, fill_response=None, book=None):
             "fill_http_status": http, "fill_status": st, "book_listed": listed, "book_state": book_state, "book_stale": bool(fill_ok and listed_open),
             "note": ("fill beats book: the fill response was 200 but the book still lists the offer; treat it as filled" if listed_open
                      else "the fill response was a success: filled") if fill_ok else "no successful fill response: the book listing stands"}
+
+
+# ---------- 0.7.6: release detection (minepoa 5th-attestation release, 12:00 PM PT Sat Dec 5 2026) ----------
+def _is_close_record(b):
+    return isinstance(b, dict) and ("escrow_refunds" in b or "escrowRefunds" in b
+                                    or (("rewards" in b or "closes" in b) and "epoch" in b and "offer_id" not in b and "state" not in b))
+
+
+def release_of(reply, offer=None):
+    """0.7.6: is the offer released? Reads only a minepoa GET /api/swaps/<id> reply. A release shows there as state filled with its fill txids
+    (keyless; the offer also leaves the open list within about 30 s). Epoch close records carry no release field (only escrow_refunds), so a
+    close record is refused: released is None with source close_record. A held row reports its payment attestations; a fill that reached 5
+    before activation releases at the next re-derive or checkpoint bake, so keep re-reading. Filled rows can lag about 25 min after a node restart. Pure."""
+    b = reply
+    if isinstance(reply, dict) and isinstance(reply.get("body"), dict) and "state" not in reply:
+        b = reply["body"]
+    if _is_close_record(b):
+        return {"offer": offer, "released": None, "state": None, "fill_txids": [], "attestations": None, "source": "close_record", "confirmed": False,
+                "note": "close records carry no release field (only escrow_refunds); read minepoa /api/swaps/<id>"}
+    if not isinstance(b, (dict, list)):
+        return {"offer": offer, "released": None, "state": None, "fill_txids": [], "attestations": None, "source": None, "confirmed": False, "note": "no /api/swaps/<id> reply"}
+    if isinstance(b, list):
+        row = next((x for x in b if isinstance(x, dict) and (x.get("offer_id") or x.get("id")) == offer), None)
+    else:
+        row = {**b, **b["offer"]} if isinstance(b.get("offer"), dict) else b
+    state = offer_state_of_row(b, offer)
+    fill_ids = _fill_ids(row) if isinstance(row, dict) else []
+    n = None
+    for k in ("payment_attestations", "paymentAttestations", "attestation_count", "qualified_attestations"):
+        v = (row or {}).get(k) if isinstance(row, dict) else None
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            n = v
+            break
+    released = None if state is None else str(state).lower() == "filled"
+    oid = offer or ((row or {}).get("offer_id") or (row or {}).get("id") if isinstance(row, dict) else None)
+    note = (("released: filled with fill txids" if fill_ids else "filled; fill txids not listed yet") if released
+            else "no state on the row" if state is None else f"not released: state {state}")
+    return {"offer": oid, "released": released, "state": state, "fill_txids": fill_ids, "attestations": n, "source": "minepoa_swaps",
+            "confirmed": bool(released) and len(fill_ids) > 0, "note": note}
