@@ -22,6 +22,9 @@ def unlabeled(p):
 # fixture: a new key with no label fails, a labeled or baseline key passes
 check("a new unlabeled key is caught", unlabeled({"K": 5, "brand_new_from_epoch": 140}) == ["brand_new_from_epoch"])
 check("baseline and labeled keys pass", unlabeled({"K": 5, "att_disk_guard_from_height": 1756020, "att_cap_skip_verifiers": []}) == [])
+_rl = {x["key"]: x for x in NF.params_extra({"release_on_att_from_ts": 1796500800, "att_loose_off_from_epoch": 167})}
+check("v0.155 keys are labeled (batch release time, loose off epoch)", set(_rl) == {"release_on_att_from_ts", "att_loose_off_from_epoch"} and _rl["att_loose_off_from_epoch"]["text"] == "E167" and _rl["release_on_att_from_ts"]["text"] == "Dec 05 20:00 UTC")
+check("v0.155 keys ignore a non-number", not NF.params_extra({"release_on_att_from_ts": "x", "att_loose_off_from_epoch": True}))
 check("FOLDED keys point at a labeled key", all(v in {x["key"] for x in NF.params_extra({v: 1})} for v in NF.FOLDED.values()))
 check("baseline holds no labeled key", not (BASE & {x["key"] for x in NF.params_extra({k: 1 for k in BASE})}))
 

@@ -174,6 +174,15 @@ def params_extra(p=None):
     ol = p.get("att_open_log_from_epoch")   # 1.26.438: minepoa v0.142, att records kept only in the open epoch log plus unpacked seals from this epoch (#1724)
     if isinstance(ol, int) and not isinstance(ol, bool):
         out.append(dict(key="att_open_log_from_epoch", label="Open records", value=ol, text=f"E{ol}"))
+    # minepoa v0.155-w1205 (live 12:17 PM PT Dec 5 2026): the attest-batch that brings a fill to 5 qualifying attestations releases its escrow (forum 3660),
+    # and loose (single, non-batch) attestations end when epoch att_loose_off_from_epoch opens. minepoa has not published what the node does with a
+    # single attestation after that, so the label only states the boundary.
+    rb = p.get("release_on_att_from_ts")
+    if isinstance(rb, (int, float)) and not isinstance(rb, bool):
+        out.append(dict(key="release_on_att_from_ts", label="Batch release from", value=int(rb), text=_plain_ts(rb)))
+    lo = p.get("att_loose_off_from_epoch")
+    if isinstance(lo, int) and not isinstance(lo, bool):
+        out.append(dict(key="att_loose_off_from_epoch", label="Loose off", value=lo, text=f"E{lo}"))
     return out
 
 
