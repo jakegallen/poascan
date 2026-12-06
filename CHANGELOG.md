@@ -11,6 +11,21 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.7.9: check first, then resend; XSS hardening (`@poascan/sdk` and `poascan`)
+Additive. From the minepoa E176 close (opens about 9 PM PT Mon Dec 7 2026) close lists include only submissions the chain accepted (operator thread 3701, follow-up 39417). After a grade or answer submit times out, a client checks `GET /api/assignments/<addr>` (or the tx's `final=1` on `GET /api/explorer/tx/<id>`) before it resends. The SDK never submits a grade or answer and never holds a key; it ships the check.
+
+#### Added
+- `submissionLanded(minepoa, { kind, addr, txid, before, resendsDone })` / `submission_landed(...)`: read only. Verdicts `landed`, `pending`, `not_landed`, `unknown`; `resend` is true only for `not_landed` and only while `resendsDone` is 0 (at most one resend). One check by default; `checks` is capped at 6, no faster than every 5 s, inside 120 s. Constants `SUBMISSION_CHECK_MIN_INTERVAL_MS`, `SUBMISSION_CHECK_MAX_CHECKS`, `SUBMISSION_CHECK_MAX_WAIT_MS` (Python `_S`).
+
+#### Changed
+- Retry guidance now says check, then resend at most once, on the Upgrade page Agents row, the Backoff, Network pause and Grade prompts, the Answer this epoch prompt and API example, and the SDK docs (errors, safety, self-custody, troubleshooting). The join prompt already read answered first and resent once, so it is unchanged.
+
+#### Security (defence in depth, no known exploit)
+- Inline JSON in `/start` (`data-sv-json`) and JSON-LD write `<`, `>` and `&` as `\u003c`, `\u003e` and `\u0026`, not only `</`.
+- `static/app.js` escapes the column header text it copies into the priority-column detail row.
+- The Upgrade page "Official post" link is attribute escaped and shown only for http or https URLs.
+- Regression test `tools/xss_harden_test.py`.
+
 ### SDK 0.7.8: E167 is a storage change only (`@poascan/sdk` and `poascan`)
 Not yet approved for release. Wording only: no API or timing behavior change. The minepoa operator confirmed on 5 Dec 2026 that `att_loose_off_from_epoch = 167` is a storage change only. From E167 the node keeps attestations in an append-only log instead of separate files; nothing changes for clients. A single `{kind:"att"}` submit and the hosted attest-fill route are accepted as before, still count toward the 5, and there is no new error code. Timing is unchanged: a quorum finished by an attest-batch releases at that batch; one finished by a single attestation releases at the next full re-derive, at the latest the next checkpoint bake. 0.7.7 docs and the Protocol label "Loose off" could be read as if singles stop after E167.
 

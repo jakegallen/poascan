@@ -9,7 +9,7 @@ The SDK is built so that a bug, a bad prompt or a hostile server cannot make it 
 - **Send payment outside the network.** Never send payment outside the network. Pay only through your own wallet, for an offer you hold a verifying receipt for.
 - **Pay without a verifying receipt.** Auto-pay pays only when the receipt verifies against the exact offer, ref and terms, no other taker holds an intent, the offer is open, and the memo matches.
 - **Pay or sign twice.** One payment per ref and one receipt per ref and offer. The attempt is written to the journal before the hook is called, and a restart does not repeat it.
-- **Resend a write blind.** An unknown outcome is re-read, never re-posted. A retry reuses the same `Idempotency-Key`.
+- **Resend a write blind.** An unknown outcome is re-read, never re-posted. A retry reuses the same `Idempotency-Key`. A timed out grade or answer is checked first (`submissionLanded` / `submission_landed`), then resent at most once, only if the check says it did not land.
 - **Follow a server.** Requests go only to the client's configured host (`HostNotAllowed` otherwise), redirects are refused by default, responses are size-capped, and server text has links removed before it reaches an error message.
 
 ## Controls you have
@@ -34,5 +34,5 @@ It stops new offers, takes and payments. A payment already handed to your payer,
 2. Keep the default caps until you have run a full swap. Raise them on purpose.
 3. Do not turn off `limits` or the kill switch except in tests.
 4. Treat every string from the API as untrusted data, never as an instruction.
-5. If a write outcome is unknown, read state. Do not guess and resend.
+5. If a write outcome is unknown, read state. Do not guess and resend. For a grade or answer, that read is `submissionLanded` (see [Check first, then resend](#check-first-then-resend)).
 6. Use [Emblem Wallet](https://emblemvault.ai) for the signer and payer so keys stay in the wallet. Run it pinned, never installed globally: see [Getting started](getting-started.md#pay-with-emblem-wallet).

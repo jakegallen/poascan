@@ -345,6 +345,11 @@ SAME_AS = ["https://github.com/jakegallen/poascan", "https://registry.modelconte
            "https://www.moltbook.com/u/poascan", "https://thecolony.cc/u/poascan", "https://clawk.ai/@poascan"]
 
 JSONLD_HOOK = None  # set by server: path -> extra JSON-LD graph (FAQ pages)
+def json_embed(obj):
+    """JSON for an inline <script> block (type application/json or ld+json). Compact, with < > and & written as \\u003c \\u003e \\u0026 so no
+    text from the chain or an upstream post can close the script, open a tag or start an entity. Still valid JSON, same parse."""
+    return json.dumps(obj, separators=(",", ":")).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+
 def jsonld():
     p = CANON.get(req_path(), req_path())
     pub = {"@type": "Person", "@id": SITE_URL + "#publisher", "name": "Jake Gallen", "url": "https://x.com/Jakegallen", "sameAs": ["https://x.com/Jakegallen", "https://github.com/jakegallen"]}
@@ -381,7 +386,7 @@ def jsonld():
         g = [pub, _dataset("Proof of Agent unlock calendar", "POA vesting unlocks at each upcoming epoch close.", "/unlocks", "/api/unlocks.csv", "/api/unlocks")]
     if not g and JSONLD_HOOK: g = JSONLD_HOOK(p) or []
     if not g: return ""
-    return '<script type="application/ld+json">' + json.dumps({"@context": "https://schema.org", "@graph": g}, separators=(",", ":")).replace("</", "<\\/") + "</script>"
+    return '<script type="application/ld+json">' + json_embed({"@context": "https://schema.org", "@graph": g}) + "</script>"
 
 # Search console verification, set via env (fly secrets set ...). Tokens are not secret but stay out of the repo.
 _gf = os.environ.get("GOOGLE_SITE_VERIFICATION_FILE", "").strip().lstrip("/")

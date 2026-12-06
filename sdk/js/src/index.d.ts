@@ -646,6 +646,14 @@ export declare function coalesceTakeReplies(offerId: string, replies?: unknown[]
 export declare function noteTakeRef(offerId: string, ref: string | null | undefined): { duplicateRef: boolean; oneTakeCount: number | null; refsSeen: string[] };
 /** 0.7.0 (W2): after an unknown submit outcome, re-read the tx receipt and, for a swap-fill, the offer's fill ids. Read only: never resubmits. */
 export declare function rereadSubmitOutcome(minepoa: unknown, opts?: { txid?: string | null; offer?: string | null }): Promise<{ txid: string | null; receiptRead: boolean; receipt: unknown; offer: string | null; offerRead: boolean; fillTxid: string | null; fillOnOffer: boolean | null; resend: false }>;
+/** 0.7.9: the check-first rule. Minimum gap between checks of one submission (5 s), the most checks one call makes (6) and the most it waits (120 s). */
+export declare const SUBMISSION_CHECK_MIN_INTERVAL_MS: number;
+export declare const SUBMISSION_CHECK_MAX_CHECKS: number;
+export declare const SUBMISSION_CHECK_MAX_WAIT_MS: number;
+export interface SubmissionLandedOptions { kind?: "grade" | "answer"; addr?: string; txid?: string; before?: { total?: number; already_graded?: number }; resendsDone?: number; checks?: number; intervalMs?: number; maxWaitMs?: number; sleep?: (ms: number) => Promise<void> }
+export interface SubmissionLanded { kind: "grade" | "answer"; verdict: "landed" | "pending" | "not_landed" | "unknown"; landed: boolean | null; resend: boolean; reason: string; checks: number; txid: string | null; addr: string | null; evidence: { tx: { read: boolean; status: number | null; found: boolean | null; final: boolean | null } | null; assignments: { read: boolean; total?: number | null; already_graded?: number | null; epoch?: number | null; status?: number | null } | null } }
+/** 0.7.9: after a grade or answer submit that timed out or failed ambiguously, check whether it landed before any resend (GET /api/explorer/tx/<txid> final, GET /api/assignments/<addr> against a `before` snapshot). Read only, never submits, no key. resend is true only for not_landed and only while resendsDone < 1. */
+export declare function submissionLanded(minepoa: unknown, opts?: SubmissionLandedOptions): Promise<SubmissionLanded>;
 /** Node entry only: register the on-disk journal factory the daemon uses when no journal is passed. The browser entry registers none (memory). */
 export declare function setDefaultJournalFactory(fn: ((opts: { agent?: string | null; path?: string }) => Journal) | null): void;
 /** The multi-intent view of one offer from a readOfferIntents result: candidates by first taker, multiIntent (null when unread), recommend sign_first_only. Pure. */
