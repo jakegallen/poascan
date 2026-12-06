@@ -386,7 +386,7 @@ export declare const SWAP_RELEASE_ON_QUORUM_AT: 1796500800;
 export type QuorumVia = "batch" | "single";
 /** 0.7.7: normalize a route name (batch, attest-batch, single, loose, hosted, attest-fill) to "batch", "single" or null. */
 export declare function quorumViaOf(v: unknown): QuorumVia | null;
-/** 0.7.7: minepoa att_loose_off_from_epoch (v0.155-w1205): loose attestations end when epoch 167 opens, about 2:16 PM PT Sat Dec 5 2026. */
+/** 0.7.8: minepoa att_loose_off_from_epoch (v0.155-w1205): from epoch 167 the node stores attestations in an append-only log instead of separate files. Clients are unchanged: singles and the hosted attest-fill route still count; only release timing differs (batch at the batch, single at the next re-derive). */
 export declare const LOOSE_ATTESTATION_OFF_FROM_EPOCH: 167;
 /** Resolve the release rule. 0.7.6: in auto, a recorded quorumAt (the 5th attestation batch stamp) decides: before activation is next_walk (pre-activation quorum releases the old way). */
 export declare function releaseModeOf(releaseMode: TradeReleaseMode | null | undefined, nowS: number, activationAt?: number, opts?: { quorumAt?: number | null; quorumVia?: QuorumVia | null }): "next_walk" | "fifth_attestation";

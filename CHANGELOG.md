@@ -11,12 +11,21 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
-### SDK 0.7.7: only attest-batch entries release at the batch; loose attestations end at epoch 167 (`@poascan/sdk` and `poascan`)
-Not yet approved for release. Additive, in both packages. Source: minepoa v0.155-w1205 (G0 tx ddd26dd3, live 12:17 PM PT Sat Dec 5 2026) with the new param `att_loose_off_from_epoch = 167`, and the minepoa operator's answers in forum thread 3660 (a single attestation, including the hosted attest-fill route, keeps today's timing; only attest-batches release at the batch). No live test was run.
+### SDK 0.7.8: E167 is a storage change only (`@poascan/sdk` and `poascan`)
+Not yet approved for release. Wording only: no API or timing behavior change. The minepoa operator confirmed on 5 Dec 2026 that `att_loose_off_from_epoch = 167` is a storage change only. From E167 the node keeps attestations in an append-only log instead of separate files; nothing changes for clients. A single `{kind:"att"}` submit and the hosted attest-fill route are accepted as before, still count toward the 5, and there is no new error code. Timing is unchanged: a quorum finished by an attest-batch releases at that batch; one finished by a single attestation releases at the next full re-derive, at the latest the next checkpoint bake. 0.7.7 docs and the Protocol label "Loose off" could be read as if singles stop after E167.
+
+#### Changed
+- Protocol facts label for `att_loose_off_from_epoch` is "Log store" (E167), not "Loose off".
+- SDK docs, typings, Python comments, generated references, and `docs/swap-release.md` describe E167 as a storage change. Single attestations still count.
+- The constant `LOOSE_ATTESTATION_OFF_FROM_EPOCH` keeps the minepoa param name; its docs no longer say loose attestations end.
+- Versions move to 0.7.8. `/api/v1` `sdk.version` is 0.7.8.
+
+### SDK 0.7.7: only attest-batch entries release at the batch (`@poascan/sdk` and `poascan`)
+Shipped 12:47 PM PT Sat Dec 5 2026 (PR #306). Additive, in both packages. Source: minepoa v0.155-w1205 (G0 tx ddd26dd3, live 12:17 PM PT Sat Dec 5 2026) with the new param `att_loose_off_from_epoch = 167`, and the minepoa operator's answers in forum thread 3660 (a single attestation, including the hosted attest-fill route, keeps today's timing; only attest-batches release at the batch). No live test was run.
 
 #### Changed
 - `tradeTiming` / `trade_timing` takes `quorumVia` / `quorum_via` (`batch` or `single`; `loose` and `hosted` read as single). In `auto`, `single` is `next_walk` at any time, because a 5th attestation sent on its own never releases at the batch. Omitted, behavior is unchanged. `releaseRule` / `release_rule` gains `quorumVia`, `batchOnly`, `looseOffFromEpoch` and `viaNote` (a caution that a single 5th attestation still waits for the next re-derive).
-- Docs: the release rule now says it is for attest-batch entries only, and that loose attestations end when epoch 167 opens (about 2:16 PM PT Sat Dec 5 2026). minepoa has not said what the node does with a single attestation after that, so the docs do not guess.
+- Docs: the release rule now says it is for attest-batch entries only. The first 0.7.7 wording treated E167 as the end of loose attestations because that was unpublished at ship time; 0.7.8 corrects it (storage change only).
 
 #### Added
 - `quorumViaOf` / `quorum_via_of` and `LOOSE_ATTESTATION_OFF_FROM_EPOCH` (167), JS and Python, with types.
@@ -24,7 +33,7 @@ Not yet approved for release. Additive, in both packages. Source: minepoa v0.155
 - Versions move to 0.7.7. `/api/v1` `sdk.version` is 0.7.7.
 
 #### POAScan
-- Protocol facts card and `/api/v1/params` labels for the two new minepoa params: `release_on_att_from_ts` ("Batch release from") and `att_loose_off_from_epoch` ("Loose off", E167). Without them `tools/params_label_test.py` fails on the live params, which blocks the main test and the deploy that follows it. Test fixture added.
+- Protocol facts card and `/api/v1/params` labels for the two new minepoa params: `release_on_att_from_ts` ("Batch release from") and `att_loose_off_from_epoch` (shipped as "Loose off", E167; relabeled "Log store" in 0.7.8). Without them `tools/params_label_test.py` fails on the live params, which blocks the main test and the deploy that follows it. Test fixture added.
 - No other POAScan code change: it neither sends nor counts attestations, and reads held vs filled and the counts from minepoa `/api/swaps` (see `docs/swap-release.md`).
 
 ### Ops: 8 GB machine, memory guard no longer wedges, boot art backfill off the start path (2026-12-05)

@@ -17,9 +17,10 @@ TRADE_STEPS = ("take", "receipt", "broadcast", "landed", "fill", "att1", "att5",
 #: Unix seconds when release-on-5th-attestation activates: 2026-12-05 20:00 UTC, 12:00 PM PT. Used only when release_mode is "auto".
 SWAP_RELEASE_ON_QUORUM_AT = 1796500800
 
-#: 0.7.7: minepoa param att_loose_off_from_epoch (v0.155-w1205). Loose attestations (a single {kind:"att"} sent on its own, including the hosted
-#: attest-fill route) end when epoch 167 opens, about 2:16 PM PT Sat Dec 5 2026. minepoa has not published what the node does with one after that,
-#: so the SDK only exposes the epoch. Release at the batch is for attest-batch entries only; a single attestation never releases at the batch.
+#: 0.7.8: minepoa param att_loose_off_from_epoch (v0.155-w1205). From epoch 167 (about 2:16 PM PT Sat Dec 5 2026) the node stores attestations
+#: in an append-only log instead of separate files. Nothing changes for clients: a single {kind:"att"} and the hosted attest-fill route are
+#: accepted as before, still count toward the 5, and there is no new error code. Release at the batch is for attest-batch entries only; a single
+#: attestation never releases at the batch (it waits for the next re-derive).
 LOOSE_ATTESTATION_OFF_FROM_EPOCH = 167
 
 #: Release rules the ETA can use. auto picks next_walk before SWAP_RELEASE_ON_QUORUM_AT and fifth_attestation at or after it.

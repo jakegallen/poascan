@@ -1,5 +1,5 @@
 """0.7.7: only attest-batch entries release at the batch. quorum_via "single" (a loose attestation or the hosted attest-fill route) stays next_walk in auto;
-loose attestations end when epoch 167 opens (minepoa v0.155-w1205). Offline."""
+from epoch 167 minepoa stores attestations in an append-only log (storage only; clients unchanged). Offline."""
 import unittest
 
 import poascan
@@ -21,7 +21,7 @@ class Release077(unittest.TestCase):
         self.assertEqual(LOOSE_ATTESTATION_OFF_FROM_EPOCH, 167)
         self.assertEqual(poascan.LOOSE_ATTESTATION_OFF_FROM_EPOCH, 167)
         self.assertEqual(poascan.quorum_via_of("loose"), "single")
-        self.assertEqual(poascan.__version__, "0.7.7")
+        self.assertEqual(poascan.__version__, "0.7.8")
 
     def test_release_mode_of(self):
         self.assertEqual(release_mode_of("auto", ACT + 3600, ACT, quorum_at=ACT + 60, quorum_via="single"), "next_walk")
