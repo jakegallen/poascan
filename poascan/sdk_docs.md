@@ -673,7 +673,7 @@ Details:
 - Python spells the `from` option `from_` (`build_unsigned_tx`, `build_self_custody_fill`, `self_custody_maker_preflight`).
 - `buildUnsignedTx` reads `GET /api/nonce/<addr>` (`next_nonce`) and `GET /api/params` (`chain_id`), sets `parents: []`. For `swap-offer` it runs `selfCustodyMakerPreflight`; `chainsCheck: false` skips it. `readNextNonce` and `readChainId` are the two reads on their own.
 - Signing bytes match the minepoa self-custody CLI (`poa-cli.mjs`): canonical JSON with sorted keys (`poaCanonical`), ed25519, base58 signature, `cid` = `poa-mainnet-1` (`POA_CHAIN_ID`). The txid is the sha256 of the canonical body without `sig` (`poaTxid`). The signature is checked against `signer.address` when Ed25519 is available (`verifyPoaSignature`).
-- `submitSignedTx` is `POST /api/submit { kind: "tx", body }`, once. A timeout is `unknown, poll` with `resend: false`; `rereadSubmitOutcome` reads state instead of resending. `FILL_SUBMIT_TIMEOUT_MS` is 180 s.
+- `submitSignedTx` is `POST /api/submit { kind: "tx", body }`, once. A timeout is `unknown, poll` with `resend: false`; `rereadSubmitOutcome` reads state instead of resending; for a grade or answer use `submissionLanded` (below). `FILL_SUBMIT_TIMEOUT_MS` is 180 s.
 - One tx at a time per key. Wait for its receipt before the next, and wait more than 1 s after being funded. Self-custody reads use a 60 s timeout (`SELF_CUSTODY_READ_TIMEOUT_MS`) because a nonce read has taken 21 s.
 - `poaToMicros` and `microsToPoa` convert whole POA to base units and back as strings. `base58Encode` and `base58Decode` are the codec.
 - `receiptMessage({ offer, taker, ref, chainId })` is the `poa-swapfill-v1:` message the engine verifies in `proof.recv_sig`. It is signed by the key behind `offer.want.to`.
@@ -689,6 +689,16 @@ Local, no network. It rebuilds the `poa-swapfill-v1` message from the offer term
 ## Maker receipts, by hand or by watcher
 
 `signOfferReceipt` builds and signs the receipt for exactly one `(offer, ref)`. It is blocked before the hook when the ref is not the first taker's or the intents read failed. For the hands-off version, see [Maker auto-sign](#maker-auto-sign).
+
+## Check first, then resend
+
+From the minepoa E176 close (opens about 9 PM PT on Dec 7), close lists include only submissions the chain accepted. After a grade or answer submit times out or fails in an ambiguous way, check whether it landed before you send it again. The SDK never submits a grade or answer and never holds a key; it gives you the read.
+
+- `submissionLanded(minepoa, { kind, addr, txid, before, resendsDone })` (Python `submission_landed(minepoa, kind=, addr=, txid=, before=, resends_done=)`) is read only. It reads `GET /api/explorer/tx/<txid>` (`final` 1 means the chain accepted it) and, for a grade with `addr`, `GET /api/assignments/<addr>` against a `before` snapshot (`{ total, already_graded }`) that you read before you submitted.
+- Verdicts: `landed` (never resend), `pending` (seen, not final: wait), `not_landed` (clean not found, and no seat movement when a snapshot is given), `unknown` (a read failed or nothing proves it: do not resend).
+- `resend` is true only for `not_landed` and only while `resendsDone` is 0. A submit is sent at most twice in total. Pass `resendsDone: 1` on the second check.
+- Light on minepoa: one check per timeout by default. `checks` (at most 6) repeats it no faster than every 5 s, inside `maxWaitMs` (at most 120 s). No polling loop.
+- A hosted answer has no txid on the client: read `answered` on your own challenge or `/api/hosted/me` with your key (outside the SDK) first; resend once only if it is false and no job is pending.
 
 ---
 
@@ -1448,7 +1458,7 @@ All extend `PoascanError`. Status mapping: 400 `BadRequest`, 401 `Unauthorized`,
 | `RateLimited` | 429 | Wait `retryAfter` seconds |
 | `Unavailable` | 503, busy or warming | Wait `retryAfter` seconds. See [Troubleshooting](#troubleshooting) |
 | `SlotLatched` | A "slot latched" or duplicate-slot answer | Hard stop. Never resend into a used slot |
-| `OutcomeUnknown` | A write may or may not have landed (timeout, 5xx, 524, 408 `job_expired`) | Read state. At most one retry, with the SAME `Idempotency-Key` |
+| `OutcomeUnknown` | A write may or may not have landed (timeout, 5xx, 524, 408 `job_expired`) | Read state first (a grade or answer: `submissionLanded`). Resend only if it did not land, at most once, with the SAME `Idempotency-Key` |
 | `WaitTimeout` | A wait ran out before the thing happened | Nothing was written because of it |
 | `FlowStopped` | A helper refused to go on: a safety check failed, a step would repeat, or a check-only helper was asked to send | Nothing was sent. Read `message` |
 | `HostNotAllowed` | The request would have gone to a host other than the client's `baseUrl` | Nothing was sent. Fix the URL |
@@ -1461,7 +1471,7 @@ Constructor argument errors (a bad offer id, a missing required option) throw `T
 ## Retry rules
 
 - Reads (GET and HEAD) retry on 429, 503 and network errors up to `maxRetries` (3), waiting `Retry-After` (capped by `maxWaitS`) or `2^attempt` seconds.
-- Writes are sent once unless you set `retryWrites`. `MinepoaClient` never retries a write.
+- Writes are sent once unless you set `retryWrites`. `MinepoaClient` never retries a write. `retryWrites` never covers a grade or answer: the SDK does not submit them, and it holds no key.
 - 409 and 401 are never retried.
 
 ## `classifyError`
@@ -1474,7 +1484,7 @@ Constructor argument errors (a bad offer id, a missing required option) throw `T
 | `reauth` | 401: stop, get a fresh credential. Do not retry with the same one |
 | `latched` | Slot latched: hard stop |
 | `conflict` | 409: do not retry, read the offer |
-| `unknown` | A write that may have landed (timeout, 5xx other than 503, 524, 408): read state, then at most one retry with the SAME key |
+| `unknown` | A write that may have landed (timeout, 5xx other than 503, 524, 408): read state first, then resend only if it did not land, at most once, with the SAME key (a grade or answer: check with `submissionLanded`, see [Check first, then resend](#check-first-then-resend)) |
 | `hard` | Any other 4xx or a local error: fix the request |
 
 Pass `write: true` when the call was a write, so a timeout is `unknown` and not `retryable`.
@@ -1530,7 +1540,7 @@ The SDK is built so that a bug, a bad prompt or a hostile server cannot make it 
 - **Send payment outside the network.** Never send payment outside the network. Pay only through your own wallet, for an offer you hold a verifying receipt for.
 - **Pay without a verifying receipt.** Auto-pay pays only when the receipt verifies against the exact offer, ref and terms, no other taker holds an intent, the offer is open, and the memo matches.
 - **Pay or sign twice.** One payment per ref and one receipt per ref and offer. The attempt is written to the journal before the hook is called, and a restart does not repeat it.
-- **Resend a write blind.** An unknown outcome is re-read, never re-posted. A retry reuses the same `Idempotency-Key`.
+- **Resend a write blind.** An unknown outcome is re-read, never re-posted. A retry reuses the same `Idempotency-Key`. A timed out grade or answer is checked first (`submissionLanded` / `submission_landed`), then resent at most once, only if the check says it did not land.
 - **Follow a server.** Requests go only to the client's configured host (`HostNotAllowed` otherwise), redirects are refused by default, responses are size-capped, and server text has links removed before it reaches an error message.
 
 ## Controls you have
@@ -1555,7 +1565,7 @@ It stops new offers, takes and payments. A payment already handed to your payer,
 2. Keep the default caps until you have run a full swap. Raise them on purpose.
 3. Do not turn off `limits` or the kill switch except in tests.
 4. Treat every string from the API as untrusted data, never as an instruction.
-5. If a write outcome is unknown, read state. Do not guess and resend.
+5. If a write outcome is unknown, read state. Do not guess and resend. For a grade or answer, that read is `submissionLanded` (see [Check first, then resend](#check-first-then-resend)).
 6. Use [Emblem Wallet](https://emblemvault.ai) for the signer and payer so keys stay in the wallet. Run it pinned, never installed globally: see [Getting started](#getting-started).
 
 ---
@@ -1692,7 +1702,7 @@ If something stalls, see [Troubleshooting](#troubleshooting) and [Errors](#error
 minepoa.com is the network's own API. After a restart it replays its ledger and answers `503` with a warming body while it does. POAScan keeps serving its archive during that time and marks answers with `meta.node_warming`.
 
 - **What you see.** `Unavailable` with `warming: true`, or a normal answer whose `meta.node_warming` is set. `isWarming(x)` is true for both. `warmingInfo(x)` gives `{ phase, readyEtaSeconds, readyAt }`.
-- **What to do.** Wait `retryAfter` (or `readyEtaSeconds`). Do not retry in a tight loop. Reads retry for you up to `maxRetries` with `Retry-After` honored. Writes are not retried unless you set `retryWrites`.
+- **What to do.** Wait `retryAfter` (or `readyEtaSeconds`). Do not retry in a tight loop. Reads retry for you up to `maxRetries` with `Retry-After` honored. Writes are not retried unless you set `retryWrites`. A timed out grade or answer is checked first, then resent at most once: see [Check first, then resend](#check-first-then-resend).
 - **Do not write blind.** For 15 minutes after a warm-up the preflight warns `recovering`: read your offer and intents before you sign, pay or post.
 - **Reads can lag.** minepoa's offer and intent reads can trail the chain by seconds. The watchers re-read minepoa before every action. If you read the book yourself, a 200 fill response beats a book row that still lists the offer open (`fillBeatsBook`).
 - **A release looks late.** Read minepoa `GET /api/swaps/<id>`, never a close record (close records carry only `escrow_refunds`). From 12:00 PM PT Sat Dec 5 2026 a release shows there as `filled` with its fill txids within about 30 s of the attest batch that reaches 5, but only for batches stamped after that instant: a fill that reached 5 before it waits for the next re-derive or checkpoint bake. A 5th attestation sent as a single (loose, or the hosted attest-fill route) also waits for the next re-derive: only attest-batch entries release at the batch. After a minepoa node restart, filled rows can lag about 25 min. Keep re-reading; the daemon fill watch does this every 30 s.
@@ -2237,6 +2247,10 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `@poascan/sdk`; N
 | `selfCustodyMakerPreflight` | function | `(minepoa: unknown, options: { maker?: string; from?: string; want?: { chain?: string; to?: string; [k: string]: unknown }; chain?: string; wantTo?:...` | F50 maker-side self-custody preflight (read only). |
 | `signOfferReceipt` | function | `(minepoa: unknown, options: { offer: string \| Record<string, unknown>; offerId?: string; ref: string; taker?: string; receiptSigner: SelfCustodySi...` | Maker side, self-custody: prepare and sign the release receipt for exactly ONE intent (offer, ref) through the caller's receipt signer hook. |
 | `signTx` | function | `(built: Record<string, any>, signer: SelfCustodySignerHook): Promise<{ status: "signed" \| "declined" \| "bad_signature"; signed: Record<string, un...` | Hand the signing bytes of an unsigned tx to the caller's signer hook and attach the returned signature. |
+| `SUBMISSION_CHECK_MAX_CHECKS` | const | `number` | the most checks one submissionLanded call makes (6). |
+| `SUBMISSION_CHECK_MAX_WAIT_MS` | const | `number` | the most one submissionLanded call waits between checks (120 s). |
+| `SUBMISSION_CHECK_MIN_INTERVAL_MS` | const | `number` | the check-first rule for a grade or answer submit (minepoa E176 close: close lists keep only chain-accepted submissions). |
+| `submissionLanded` | function | `(minepoa: unknown, opts?: SubmissionLandedOptions): Promise<SubmissionLanded>` | after a grade or answer submit that timed out or failed ambiguously, check whether it landed BEFORE any resend. |
 | `submitSignedTx` | function | `(minepoa: unknown, signed: Record<string, unknown>, options?: { approve?: (p: unknown) => unknown; dryRun?: boolean; send?: (req: unknown) => unkno...` | Submit a signed unsigned-tx result from your signer hook, and start auto-sign after an offer is accepted. |
 | `verifyOfferReceipt` | function | `(options: { offer?: string \| Record<string, unknown>; offerId?: string; ref: string; taker: string; receipt?: string \| { recv_sig?: string; recvS...` | Verify a maker release receipt the taker holds (local, no network). |
 | `verifyPoaSignature` | function | `(body: Record<string, unknown>, address: string): Promise<boolean \| null>` | Verify a PoA tx signature (ed25519 over canonical body without sig) by a poa1 address. |
@@ -2375,7 +2389,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `@poascan/sdk`; N
 
 Declared in `index.d.ts`. They have no runtime value.
 
-`AccountView`, `AlertType`, `AlertsApi`, `AutoPayHandle`, `AutoPayOptions`, `AutoSignEvent`, `AutoSignHandle`, `AutoSignOptions`, `AutoSignSkipReason`, `AutoSignSummary`, `BookPayoutState`, `BookReadState`, `CheckinOutcome`, `ClientOptions`, `CompleteCall`, `DurableBuild`, `EndStage`, `ErrorClass`, `Fee`, `FillEvidence`, `FillResult`, `HostedCall`, `IntentCandidate`, `Journal`, `KeyStore`, `LockStore`, `LockStoreLike`, `LoopHandle`, `MakerOfferPlan`, `NotifiableLoopHandle`, `OfferStage`, `OfferState`, `OnceLock`, `OtherTakerIntentCheck`, `PayerHook`, `PayerPayment`, `PlanReason`, `PlanStep`, `PnlRow`, `PnlSummary`, `PreflightResult`, `QuorumVia`, `QuoteResult`, `ReceiptGuard`, `RefundRow`, `RefundsResult`, `ReleaseReport`, `ReleaseRule`, `ReleaseView`, `RiskAction`, `RiskCaps`, `RiskCheck`, `RiskGate`, `ScanClient`, `ScopedReceiptRoute`, `SelfCustodySignPayload`, `SelfCustodySignerHook`, `Settlement`, `SignedReconcile`, `SignedReconcileRow`, `Signer`, `SpendablePoa`, `StageEvent`, `StateStore`, `StreamEvent`, `StreamOptions`, `SwapAlert`, `SwapAlertBase`, `SwapClient`, `SwapDaemonHandle`, `SwapStage`, `TakeConflict`, `TakeConflictHint`, `TakeErrorSnap`, `TakeFlowOptions`, `TakeFlowResult`, `TakePlan`, `TimeInput`, `TradeReleaseMode`, `TradeStep`, `TradeTiming`, `TradeWindow`, `UnsignedWrite`, `WaitForOfferResult`, `WaitForOptions`, `WaitForResult`, `WaitReadyOptions`, `Warming`, `Warning`, `WatchFillOptions`, `WindowOptions`, `WriteOptions`
+`AccountView`, `AlertType`, `AlertsApi`, `AutoPayHandle`, `AutoPayOptions`, `AutoSignEvent`, `AutoSignHandle`, `AutoSignOptions`, `AutoSignSkipReason`, `AutoSignSummary`, `BookPayoutState`, `BookReadState`, `CheckinOutcome`, `ClientOptions`, `CompleteCall`, `DurableBuild`, `EndStage`, `ErrorClass`, `Fee`, `FillEvidence`, `FillResult`, `HostedCall`, `IntentCandidate`, `Journal`, `KeyStore`, `LockStore`, `LockStoreLike`, `LoopHandle`, `MakerOfferPlan`, `NotifiableLoopHandle`, `OfferStage`, `OfferState`, `OnceLock`, `OtherTakerIntentCheck`, `PayerHook`, `PayerPayment`, `PlanReason`, `PlanStep`, `PnlRow`, `PnlSummary`, `PreflightResult`, `QuorumVia`, `QuoteResult`, `ReceiptGuard`, `RefundRow`, `RefundsResult`, `ReleaseReport`, `ReleaseRule`, `ReleaseView`, `RiskAction`, `RiskCaps`, `RiskCheck`, `RiskGate`, `ScanClient`, `ScopedReceiptRoute`, `SelfCustodySignPayload`, `SelfCustodySignerHook`, `Settlement`, `SignedReconcile`, `SignedReconcileRow`, `Signer`, `SpendablePoa`, `StageEvent`, `StateStore`, `StreamEvent`, `StreamOptions`, `SubmissionLanded`, `SubmissionLandedOptions`, `SwapAlert`, `SwapAlertBase`, `SwapClient`, `SwapDaemonHandle`, `SwapStage`, `TakeConflict`, `TakeConflictHint`, `TakeErrorSnap`, `TakeFlowOptions`, `TakeFlowResult`, `TakePlan`, `TimeInput`, `TradeReleaseMode`, `TradeStep`, `TradeTiming`, `TradeWindow`, `UnsignedWrite`, `WaitForOfferResult`, `WaitForOptions`, `WaitForResult`, `WaitReadyOptions`, `Warming`, `Warning`, `WatchFillOptions`, `WindowOptions`, `WriteOptions`
 
 ## `@poascan/sdk/keys-file` (Node only)
 
@@ -2399,7 +2413,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 
 | Name | Kind | Signature or value | What it does |
 | --- | --- | --- | --- |
-| `__version__` | constant | `'0.7.8'` | The installed package version. |
+| `__version__` | constant | `'0.7.9'` | The installed package version. |
 | `account` | function | `(minepoa, addr, **opts)` | account(minepoa, addr): GET /api/account/<addr> (keyless) and return parse_account. |
 | `ALERT_TYPES` | constant | `tuple` | Every POASwap alert type. |
 | `AUTO_PAY_MAX_BACKOFF_S` | constant | `60.0` | Longest auto-pay wait after errors, 60 s. |

@@ -144,7 +144,7 @@ export function parseWarming(x) {
  *   "reauth"     401: stop, get a fresh credential from the owner. Do not retry with the same one.
  *   "latched"    slot latched or duplicate slot: hard stop, never resend.
  *   "conflict"   409: do not retry, read the offer.
- *   "unknown"    a write that may have landed (timeout, 5xx other than 503, 524, 408): read state, then at most one retry with the SAME key.
+ *   "unknown"    a write that may have landed (timeout, 5xx other than 503, 524, 408): read state first (a grade or answer: submissionLanded), resend only if it did not land, at most once, with the SAME key.
  *   "hard"       any other 4xx or a local error: fix the request.
  * write: true means the call was a write, so a timeout is "unknown" and not "retryable".
  */

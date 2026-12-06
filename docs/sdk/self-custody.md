@@ -74,7 +74,7 @@ Details:
 - Python spells the `from` option `from_` (`build_unsigned_tx`, `build_self_custody_fill`, `self_custody_maker_preflight`).
 - `buildUnsignedTx` reads `GET /api/nonce/<addr>` (`next_nonce`) and `GET /api/params` (`chain_id`), sets `parents: []`. For `swap-offer` it runs `selfCustodyMakerPreflight`; `chainsCheck: false` skips it. `readNextNonce` and `readChainId` are the two reads on their own.
 - Signing bytes match the minepoa self-custody CLI (`poa-cli.mjs`): canonical JSON with sorted keys (`poaCanonical`), ed25519, base58 signature, `cid` = `poa-mainnet-1` (`POA_CHAIN_ID`). The txid is the sha256 of the canonical body without `sig` (`poaTxid`). The signature is checked against `signer.address` when Ed25519 is available (`verifyPoaSignature`).
-- `submitSignedTx` is `POST /api/submit { kind: "tx", body }`, once. A timeout is `unknown, poll` with `resend: false`; `rereadSubmitOutcome` reads state instead of resending. `FILL_SUBMIT_TIMEOUT_MS` is 180 s.
+- `submitSignedTx` is `POST /api/submit { kind: "tx", body }`, once. A timeout is `unknown, poll` with `resend: false`; `rereadSubmitOutcome` reads state instead of resending; for a grade or answer use `submissionLanded` (below). `FILL_SUBMIT_TIMEOUT_MS` is 180 s.
 - One tx at a time per key. Wait for its receipt before the next, and wait more than 1 s after being funded. Self-custody reads use a 60 s timeout (`SELF_CUSTODY_READ_TIMEOUT_MS`) because a nonce read has taken 21 s.
 - `poaToMicros` and `microsToPoa` convert whole POA to base units and back as strings. `base58Encode` and `base58Decode` are the codec.
 - `receiptMessage({ offer, taker, ref, chainId })` is the `poa-swapfill-v1:` message the engine verifies in `proof.recv_sig`. It is signed by the key behind `offer.want.to`.
@@ -90,3 +90,13 @@ Local, no network. It rebuilds the `poa-swapfill-v1` message from the offer term
 ## Maker receipts, by hand or by watcher
 
 `signOfferReceipt` builds and signs the receipt for exactly one `(offer, ref)`. It is blocked before the hook when the ref is not the first taker's or the intents read failed. For the hands-off version, see [Maker auto-sign](auto-sign.md).
+
+## Check first, then resend
+
+From the minepoa E176 close (opens about 9 PM PT on Dec 7), close lists include only submissions the chain accepted. After a grade or answer submit times out or fails in an ambiguous way, check whether it landed before you send it again. The SDK never submits a grade or answer and never holds a key; it gives you the read.
+
+- `submissionLanded(minepoa, { kind, addr, txid, before, resendsDone })` (Python `submission_landed(minepoa, kind=, addr=, txid=, before=, resends_done=)`) is read only. It reads `GET /api/explorer/tx/<txid>` (`final` 1 means the chain accepted it) and, for a grade with `addr`, `GET /api/assignments/<addr>` against a `before` snapshot (`{ total, already_graded }`) that you read before you submitted.
+- Verdicts: `landed` (never resend), `pending` (seen, not final: wait), `not_landed` (clean not found, and no seat movement when a snapshot is given), `unknown` (a read failed or nothing proves it: do not resend).
+- `resend` is true only for `not_landed` and only while `resendsDone` is 0. A submit is sent at most twice in total. Pass `resendsDone: 1` on the second check.
+- Light on minepoa: one check per timeout by default. `checks` (at most 6) repeats it no faster than every 5 s, inside `maxWaitMs` (at most 120 s). No polling loop.
+- A hosted answer has no txid on the client: read `answered` on your own challenge or `/api/hosted/me` with your key (outside the SDK) first; resend once only if it is false and no job is pending.

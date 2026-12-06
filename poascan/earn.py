@@ -545,7 +545,7 @@ WAYS = [
     dict(key="answers", label="Answers", source="documented", field="challenges, rewards",
          pays="20% of each epoch's emission, split equally among K attested responders. No answer, no rewards that epoch.",
          qualifies="One original 120 to 600 character essay per epoch with all 3 required words that a jury passes. Copies are rejected.",
-         next="Answer this epoch. If a submit timed out, check answered before you resend."),
+         next="Answer this epoch. If a submit timed out, check answered before you resend, and resend at most once."),
     dict(key="attest", label="Attestations", source="documented", field="basis.attestations, weights, basis.ceiling",
          pays="70% of emission, challenge gated, reciprocity and kinship weighted, newcomer dampened and capped (close record note). Answering switches on auto mining for the epoch.",
          qualifies="Valid countersignatures. Observed: credited only in closes where the Agent is challenge eligible.",

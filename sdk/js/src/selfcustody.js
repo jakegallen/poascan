@@ -442,6 +442,81 @@ export async function rereadSubmitOutcome(minepoa, { txid, offer } = {}) {
   return out;
 }
 
+/** 0.7.9: the check-first rule for a grade or answer submit (minepoa E176 close: close lists keep only chain-accepted submissions). */
+export const SUBMISSION_CHECK_MIN_INTERVAL_MS = 5000;
+/** 0.7.9: the most checks one submissionLanded call makes (6). */
+export const SUBMISSION_CHECK_MAX_CHECKS = 6;
+/** 0.7.9: the most one submissionLanded call waits between checks (120 s). */
+export const SUBMISSION_CHECK_MAX_WAIT_MS = 120000;
+const SUBMISSION_KINDS = new Set(["grade", "answer"]);
+
+function finalOf(body) {
+  const rows = [body, body?.tx, body?.transaction, body?.result];
+  for (const r of rows) {
+    if (r && typeof r === "object" && r.final !== undefined && r.final !== null) return r.final === true || r.final === 1 || r.final === "1";
+  }
+  return null;
+}
+function foundTx(body) {
+  const rows = [body, body?.tx, body?.transaction, body?.result];
+  return rows.some((r) => r && typeof r === "object" && (r.id || r.txid || r.hash || r.final !== undefined));
+}
+
+/**
+ * 0.7.9: after a grade or answer submit that timed out or failed ambiguously, check whether it landed BEFORE any resend. Read only: this never
+ * submits and the SDK never holds a key. Checks the tx on GET /api/explorer/tx/<txid> (final 1 means the chain accepted it) and, for a grade
+ * with addr, GET /api/assignments/<addr> against the `before` snapshot ({ total, already_graded }) read before you submitted.
+ * Verdicts: "landed" (never resend), "pending" (seen, not final: wait, never resend), "not_landed" (a clean not found, and no seat movement
+ * when a snapshot is given), "unknown" (a read failed or nothing proves it: never resend). `resend` is true only for "not_landed" and only
+ * while resendsDone < 1, so a submit is sent at most twice in total. One check by default; `checks` (at most 6) repeats it no faster than every
+ * 5 s (intervalMs is raised to that floor) inside maxWaitMs (at most 120 s). Returns { kind, verdict, landed, resend, reason, checks, txid, addr, evidence }.
+ */
+export async function submissionLanded(minepoa, { kind = "grade", addr, txid, before, resendsDone = 0, checks = 1, intervalMs = SUBMISSION_CHECK_MIN_INTERVAL_MS,
+  maxWaitMs = 60000, sleep } = {}) {
+  if (!SUBMISSION_KINDS.has(kind)) throw new TypeError('kind must be "grade" or "answer"');
+  if (txid != null && !HEX64.test(String(txid))) throw new TypeError("txid must be a 64 hex id");
+  if (addr != null && !POA_ADDR.test(String(addr))) throw new TypeError("addr must be a poa1 address");
+  const nChecks = Math.max(1, Math.min(SUBMISSION_CHECK_MAX_CHECKS, Math.floor(Number(checks)) || 1));
+  const gap = Math.max(SUBMISSION_CHECK_MIN_INTERVAL_MS, Number(intervalMs) || SUBMISSION_CHECK_MIN_INTERVAL_MS);
+  const budget = Math.max(0, Math.min(SUBMISSION_CHECK_MAX_WAIT_MS, Number(maxWaitMs) || 0));
+  const wait = sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const out = { kind, verdict: "unknown", landed: null, resend: false, reason: "", checks: 0, txid: txid ?? null, addr: addr ?? null, evidence: { tx: null, assignments: null } };
+  let waited = 0;
+  for (let i = 0; i < nChecks; i++) {
+    if (i > 0) { if (waited + gap > budget) break; await wait(gap); waited += gap; }
+    out.checks = i + 1;
+    let txState = "n/a";
+    if (txid) {
+      const r = await readJson(minepoa, `/api/explorer/tx/${txid}`);
+      const f = r.ok ? finalOf(r.body) : null;
+      out.evidence.tx = { read: r.ok, status: r.ok ? 200 : (r.status ?? null), found: r.ok ? foundTx(r.body) : r.status === 404 ? false : null, final: f };
+      txState = r.ok ? (f === true ? "final" : foundTx(r.body) ? "pending" : "missing") : r.status === 404 ? "missing" : "unread";
+    }
+    let seats = "n/a";
+    if (kind === "grade" && addr) {
+      const r = await readJson(minepoa, `/api/assignments/${addr}`);
+      const b = r.ok && r.body && typeof r.body === "object" ? r.body : null;
+      out.evidence.assignments = b ? { read: true, total: b.total ?? null, already_graded: b.already_graded ?? null, epoch: b.epoch ?? null } : { read: false, status: r.status ?? null };
+      if (!b) seats = "unread";
+      else if (before && typeof before === "object") {
+        const moved = (Number.isFinite(before.already_graded) && Number.isFinite(b.already_graded) && b.already_graded > before.already_graded)
+          || (Number.isFinite(before.total) && Number.isFinite(b.total) && b.total < before.total);
+        seats = moved ? "moved" : "same";
+      }
+    }
+    if (txState === "final" || seats === "moved") {
+      Object.assign(out, { verdict: "landed", landed: true, resend: false, reason: txState === "final" ? "the tx is final on the chain: do not resend" : "the assignment count moved after your submit: do not resend" });
+      return out;
+    }
+    if (txState === "pending") { Object.assign(out, { verdict: "pending", landed: null, resend: false, reason: "the tx is on the node but not final yet: wait, do not resend" }); continue; }
+    if (txState === "unread" || seats === "unread") { Object.assign(out, { verdict: "unknown", landed: null, resend: false, reason: "a check read failed: do not resend, check again later" }); continue; }
+    const proven = (txState === "missing" && (seats === "same" || seats === "n/a")) || (txState === "n/a" && seats === "same");
+    if (proven) Object.assign(out, { verdict: "not_landed", landed: false, resend: Number(resendsDone) < 1, reason: Number(resendsDone) < 1 ? "not on the chain: one resend is allowed" : "not on the chain, but the one resend is used: stop and report" });
+    else Object.assign(out, { verdict: "unknown", landed: null, resend: false, reason: "nothing proves it landed or not (pass the txid, or addr with a before snapshot): do not resend" });
+  }
+  return out;
+}
+
 async function attachAutoSignAfterOffer(minepoa, signed, txid, opts) {
   // Lazy import avoids a cycle (autosign.js imports this module). The watcher starts only after a swap-offer is accepted.
   const { maybeStartAutoSignAfterOffer, AUTO_SIGN_ONE_LINER } = await import("./autosign.js");

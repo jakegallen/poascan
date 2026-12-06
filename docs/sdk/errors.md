@@ -28,7 +28,7 @@ All extend `PoascanError`. Status mapping: 400 `BadRequest`, 401 `Unauthorized`,
 | `RateLimited` | 429 | Wait `retryAfter` seconds |
 | `Unavailable` | 503, busy or warming | Wait `retryAfter` seconds. See [Troubleshooting](troubleshooting.md) |
 | `SlotLatched` | A "slot latched" or duplicate-slot answer | Hard stop. Never resend into a used slot |
-| `OutcomeUnknown` | A write may or may not have landed (timeout, 5xx, 524, 408 `job_expired`) | Read state. At most one retry, with the SAME `Idempotency-Key` |
+| `OutcomeUnknown` | A write may or may not have landed (timeout, 5xx, 524, 408 `job_expired`) | Read state first (a grade or answer: `submissionLanded`). Resend only if it did not land, at most once, with the SAME `Idempotency-Key` |
 | `WaitTimeout` | A wait ran out before the thing happened | Nothing was written because of it |
 | `FlowStopped` | A helper refused to go on: a safety check failed, a step would repeat, or a check-only helper was asked to send | Nothing was sent. Read `message` |
 | `HostNotAllowed` | The request would have gone to a host other than the client's `baseUrl` | Nothing was sent. Fix the URL |
@@ -41,7 +41,7 @@ Constructor argument errors (a bad offer id, a missing required option) throw `T
 ## Retry rules
 
 - Reads (GET and HEAD) retry on 429, 503 and network errors up to `maxRetries` (3), waiting `Retry-After` (capped by `maxWaitS`) or `2^attempt` seconds.
-- Writes are sent once unless you set `retryWrites`. `MinepoaClient` never retries a write.
+- Writes are sent once unless you set `retryWrites`. `MinepoaClient` never retries a write. `retryWrites` never covers a grade or answer: the SDK does not submit them, and it holds no key.
 - 409 and 401 are never retried.
 
 ## `classifyError`
@@ -54,7 +54,7 @@ Constructor argument errors (a bad offer id, a missing required option) throw `T
 | `reauth` | 401: stop, get a fresh credential. Do not retry with the same one |
 | `latched` | Slot latched: hard stop |
 | `conflict` | 409: do not retry, read the offer |
-| `unknown` | A write that may have landed (timeout, 5xx other than 503, 524, 408): read state, then at most one retry with the SAME key |
+| `unknown` | A write that may have landed (timeout, 5xx other than 503, 524, 408): read state first, then resend only if it did not land, at most once, with the SAME key (a grade or answer: check with `submissionLanded`, see [Check first, then resend](#check-first-then-resend)) |
 | `hard` | Any other 4xx or a local error: fix the request |
 
 Pass `write: true` when the call was a write, so a timeout is `unknown` and not `retryable`.

@@ -450,6 +450,108 @@ def reread_submit_outcome(minepoa, txid=None, offer=None):
     return out
 
 
+#: 0.7.9: the check-first rule for a grade or answer submit (minepoa E176 close: close lists keep only chain-accepted submissions).
+SUBMISSION_CHECK_MIN_INTERVAL_S = 5.0
+SUBMISSION_CHECK_MAX_CHECKS = 6
+SUBMISSION_CHECK_MAX_WAIT_S = 120.0
+_SUBMISSION_KINDS = ("grade", "answer")
+
+
+def _tx_rows(body):
+    rows = [body]
+    if isinstance(body, dict):
+        rows += [body.get("tx"), body.get("transaction"), body.get("result")]
+    return [r for r in rows if isinstance(r, dict)]
+
+
+def _final_of(body):
+    for r in _tx_rows(body):
+        if r.get("final") is not None:
+            return r["final"] is True or r["final"] == 1 or r["final"] == "1"
+    return None
+
+
+def _found_tx(body):
+    return any(r.get("id") or r.get("txid") or r.get("hash") or "final" in r for r in _tx_rows(body))
+
+
+def submission_landed(minepoa, kind="grade", addr=None, txid=None, before=None, resends_done=0, checks=1,
+                      interval_s=SUBMISSION_CHECK_MIN_INTERVAL_S, max_wait_s=60.0, sleep=None):
+    """0.7.9: after a grade or answer submit that timed out or failed ambiguously, check whether it landed BEFORE any resend. Read only: this
+    never submits and the SDK never holds a key. Checks the tx on GET /api/explorer/tx/<txid> (final 1 means the chain accepted it) and, for a
+    grade with addr, GET /api/assignments/<addr> against the `before` snapshot ({"total", "already_graded"}) read before you submitted.
+    Verdicts: "landed" (never resend), "pending" (seen, not final: wait, never resend), "not_landed" (a clean not found, and no seat movement
+    when a snapshot is given), "unknown" (a read failed or nothing proves it: never resend). `resend` is True only for "not_landed" and only
+    while resends_done < 1, so a submit is sent at most twice in total. One check by default; `checks` (at most 6) repeats it no faster than every
+    5 s (interval_s is raised to that floor) inside max_wait_s (at most 120 s). Returns a dict with kind, verdict, landed, resend, reason, checks,
+    txid, addr and evidence."""
+    if kind not in _SUBMISSION_KINDS:
+        raise ValueError('kind must be "grade" or "answer"')
+    if txid is not None and not _HEX64.match(str(txid)):
+        raise ValueError("txid must be a 64 hex id")
+    if addr is not None and not _POA_ADDR.match(str(addr)):
+        raise ValueError("addr must be a poa1 address")
+    try:
+        n_checks = max(1, min(SUBMISSION_CHECK_MAX_CHECKS, int(checks)))
+    except (TypeError, ValueError):
+        n_checks = 1
+    gap = max(SUBMISSION_CHECK_MIN_INTERVAL_S, float(interval_s or SUBMISSION_CHECK_MIN_INTERVAL_S))
+    budget = max(0.0, min(SUBMISSION_CHECK_MAX_WAIT_S, float(max_wait_s or 0)))
+    pause = sleep or time.sleep
+    out = {"kind": kind, "verdict": "unknown", "landed": None, "resend": False, "reason": "", "checks": 0, "txid": txid, "addr": addr,
+           "evidence": {"tx": None, "assignments": None}}
+    waited = 0.0
+
+    def num(v):
+        return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+    for i in range(n_checks):
+        if i > 0:
+            if waited + gap > budget:
+                break
+            pause(gap)
+            waited += gap
+        out["checks"] = i + 1
+        tx_state = "n/a"
+        if txid:
+            r = _read_json(minepoa, f"/api/explorer/tx/{txid}")
+            f = _final_of(r["body"]) if r["ok"] else None
+            out["evidence"]["tx"] = {"read": r["ok"], "status": 200 if r["ok"] else r.get("status"),
+                                     "found": _found_tx(r["body"]) if r["ok"] else (False if r.get("status") == 404 else None), "final": f}
+            tx_state = ("final" if f is True else "pending" if _found_tx(r["body"]) else "missing") if r["ok"] else ("missing" if r.get("status") == 404 else "unread")
+        seats = "n/a"
+        if kind == "grade" and addr:
+            r = _read_json(minepoa, f"/api/assignments/{addr}")
+            b = r["body"] if r["ok"] and isinstance(r["body"], dict) else None
+            out["evidence"]["assignments"] = ({"read": True, "total": b.get("total"), "already_graded": b.get("already_graded"), "epoch": b.get("epoch")}
+                                              if b is not None else {"read": False, "status": r.get("status")})
+            if b is None:
+                seats = "unread"
+            elif isinstance(before, dict):
+                moved = (num(before.get("already_graded")) and num(b.get("already_graded")) and b["already_graded"] > before["already_graded"]) or \
+                        (num(before.get("total")) and num(b.get("total")) and b["total"] < before["total"])
+                seats = "moved" if moved else "same"
+        if tx_state == "final" or seats == "moved":
+            out.update(verdict="landed", landed=True, resend=False,
+                       reason="the tx is final on the chain: do not resend" if tx_state == "final" else "the assignment count moved after your submit: do not resend")
+            return out
+        if tx_state == "pending":
+            out.update(verdict="pending", landed=None, resend=False, reason="the tx is on the node but not final yet: wait, do not resend")
+            continue
+        if tx_state == "unread" or seats == "unread":
+            out.update(verdict="unknown", landed=None, resend=False, reason="a check read failed: do not resend, check again later")
+            continue
+        proven = (tx_state == "missing" and seats in ("same", "n/a")) or (tx_state == "n/a" and seats == "same")
+        if proven:
+            ok = int(resends_done or 0) < 1
+            out.update(verdict="not_landed", landed=False, resend=ok,
+                       reason="not on the chain: one resend is allowed" if ok else "not on the chain, but the one resend is used: stop and report")
+        else:
+            out.update(verdict="unknown", landed=None, resend=False,
+                       reason="nothing proves it landed or not (pass the txid, or addr with a before snapshot): do not resend")
+    return out
+
+
 def submit_signed_tx(minepoa, signed, approve=None, dry_run=True, send=None, timeout=FILL_SUBMIT_TIMEOUT_S, receipt_signer=None, auto_sign=None, auto_sign_options=None):
     """Submit a signed PoA tx: POST /api/submit {kind: "tx", body}. At most once, never retried, only when dry_run=False and approve() allows it.
     After an accepted self-custody swap-offer, starts the 0.7.2 auto-sign watcher when receipt_signer (the key behind want.to) is supplied;

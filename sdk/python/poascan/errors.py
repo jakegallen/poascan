@@ -237,7 +237,7 @@ def classify_error(e, write=False):
     """Sort an error into what to do next. Returns {"kind", "retry", "retry_after_s", "reason"}; kind is one of:
     "retryable" (503 warming, loading_ledger, epoch_closing, 429, a read timeout: wait retry_after_s, try again; nothing was accepted),
     "reauth" (401: stop, get a fresh credential), "latched" (slot latched: hard stop, never resend), "conflict" (409: read the offer),
-    "unknown" (a write that may have landed: timeout, 5xx other than 503, 524, 408: read state, then at most one retry with the SAME key),
+    "unknown" (a write that may have landed: timeout, 5xx other than 503, 524, 408: read state first (a grade or answer: submission_landed), resend only if it did not land, at most once, with the SAME key),
     "hard" (any other 4xx or a local error: fix the request). write=True makes a timeout "unknown" instead of "retryable"."""
     def out(kind, reason, **extra):
         return dict({"kind": kind, "retry": kind == "retryable", "retry_after_s": None, "reason": reason}, **extra)
