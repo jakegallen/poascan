@@ -1,5 +1,5 @@
 // 0.7.7: only attest-batch entries release at the batch. quorumVia "single" (a loose attestation or the hosted attest-fill route) stays next_walk in auto;
-// loose attestations end when epoch 167 opens (minepoa v0.155-w1205). Offline.
+// from epoch 167 minepoa stores attestations in an append-only log (storage only; clients unchanged). Offline.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as SDK from "../src/index.js";
@@ -17,7 +17,7 @@ test("epoch 167 constant is exported from index and browser entry", () => {
   assert.equal(SDK.LOOSE_ATTESTATION_OFF_FROM_EPOCH, 167);
   assert.equal(BROWSER.LOOSE_ATTESTATION_OFF_FROM_EPOCH, 167);
   assert.equal(SDK.quorumViaOf("loose"), "single");
-  assert.equal(SDK.VERSION, "0.7.7");
+  assert.equal(SDK.VERSION, "0.7.8");
 });
 
 test("releaseModeOf: single is next_walk in auto at any time; a pinned mode is never overridden", () => {

@@ -47,7 +47,7 @@ DESC = {
     "STREAMS": "The SSE stream paths: book, fills, track, agent.", "TRADE_STEPS": "The steps of a trade, from take to released.",
     "TRADE_STEP_MEDIANS_S": "Median seconds each trade step took.", "TRADE_RELEASE_MODES": "Release modes: auto, next_walk, fifth_attestation.",
     "SWAP_RELEASE_ON_QUORUM_AT": "Unix time (12:00 PM PT, Sat Dec 5 2026) when release moves from the next walk to the fifth attestation.",
-    "LOOSE_ATTESTATION_OFF_FROM_EPOCH": "Epoch (167) when minepoa loose attestations end, about 2:16 PM PT Sat Dec 5 2026 (att_loose_off_from_epoch).",
+    "LOOSE_ATTESTATION_OFF_FROM_EPOCH": "Epoch (167) when minepoa starts storing attestations in an append-only log instead of separate files (att_loose_off_from_epoch). Clients are unchanged.",
     "quorum_via_of": "Normalize how the 5th attestation was sent to batch, single or None. Only attest-batch entries release at the batch.",
     "EVM_ADDR": "Pattern a 0x EVM address must match.", "EVM_CHAINS": "Chains whose receipts are EIP-191: ethereum and base.",
     "BookPayoutState": "Type of a payout state.", "OfferState": "Type of an offer state.", "SwapStage": "Type of a swap stage.",
