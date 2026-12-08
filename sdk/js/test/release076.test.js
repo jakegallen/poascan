@@ -18,6 +18,8 @@ const instant = () => Promise.resolve();
 const tick = () => new Promise((r) => setTimeout(r, 5));
 const until = async (fn, ms = 3000) => { const end = Date.now() + ms; while (Date.now() < end) { if (await fn()) return true; await tick(); } return false; };
 const TX = "e".repeat(64);
+const NOW = 1796500000_000;   // pinned clock, before the fixture offer expires_ts 1796600000 (Dec 6 2026 3:33 PM PT)
+const CLOCK = { now: () => NOW };
 
 function mock({ intents, offer, post }) {
   const seen = [];
@@ -92,7 +94,7 @@ test("0.7.6 auto-sign: a hosted pending-receipts reply is scoped to this offer; 
   const signs = [];
   const signer = { address: RV.signedBy, async sign(p) { signs.push(p); return RV.recvSig; } };
   const st = { ready: false };
-  const h = autoSignReceipts(mock(makerState(st)), { offer: ROFFER, terms: RV.offer, signer, sleep: instant, pollMs: 1, maxPolls: 2,
+  const h = autoSignReceipts(mock(makerState(st)), { offer: ROFFER, terms: RV.offer, signer, sleep: instant, pollMs: 1, maxPolls: 2, ...CLOCK,
     pendingReceipts: { receipts: [{ offer: ROFFER, ref: RV.ref, signed: true }] } });
   const s = await h.done;
   assert.equal(signs.length, 0); assert.equal(s.reason, "already_ready");
@@ -100,7 +102,7 @@ test("0.7.6 auto-sign: a hosted pending-receipts reply is scoped to this offer; 
   // entries for other offers are out of scope: this offer's single intent still signs
   resetAutoSignDedupe();
   const st2 = { ready: false };
-  const h2 = autoSignReceipts(mock(makerState(st2)), { offer: ROFFER, terms: RV.offer, signer, sleep: instant, pollMs: 1, maxPolls: 3,
+  const h2 = autoSignReceipts(mock(makerState(st2)), { offer: ROFFER, terms: RV.offer, signer, sleep: instant, pollMs: 1, maxPolls: 3, ...CLOCK,
     pendingReceipts: async () => ({ receipts: [{ offer: "f".repeat(64), ref: RV.ref, signed: true }] }) });
   await h2.done;
   assert.equal(signs.length, 1);
@@ -115,12 +117,12 @@ test("0.7.6 auto-pay: a 200 fill response from the payer beats a book that still
   const book = { pairs: [{ asks: [{ id: ROFFER, state: "open" }] }] };
   const payer = { async pay() { return { txid: "SIG1", fillResponse: { httpStatus: 200, body: { ok: true } } }; } };
   const h = autoPayReceipts(mock(takerState), { offer: ROFFER, terms: RV.offer, ref: RV.ref, taker: RV.taker, receipt: RV.recvSig, payer,
-    risk: riskLimits({ env: {} }), sleep: instant, pollMs: 1, maxPolls: 3, book });
+    risk: riskLimits({ env: {} }), sleep: instant, pollMs: 1, maxPolls: 3, ...CLOCK, book });
   const s = await h.done;
   assert.equal(s.reason, "paid"); assert.equal(s.fill.filled, true); assert.equal(s.fill.bookStale, true);
   resetAutoPayDedupe();
   const h2 = autoPayReceipts(mock(takerState), { offer: ROFFER, terms: RV.offer, ref: RV.ref, taker: RV.taker, receipt: RV.recvSig,
-    payer: { async pay() { return { ok: true, txid: "SIG2" }; } }, risk: riskLimits({ env: {} }), sleep: instant, pollMs: 1, maxPolls: 3, book });
+    payer: { async pay() { return { ok: true, txid: "SIG2" }; } }, risk: riskLimits({ env: {} }), sleep: instant, pollMs: 1, maxPolls: 3, ...CLOCK, book });
   const s2 = await h2.done;
   assert.equal(s2.reason, "paid"); assert.equal(s2.fill, null);
 });
@@ -129,7 +131,7 @@ test("0.7.6 daemon: maker rows in the P&L ledger; the taker fill response marks 
   resetAutoSignDedupe();
   const j = memoryJournal();
   const signer = { address: RV.signedBy, async sign() { return RV.recvSig; } };
-  const d = swapDaemon(mock(makerState({ ready: false })), { journal: j, feed: false, fillCheck: false, signer, autoSignOptions: { sleep: instant, pollMs: 1, maxPolls: 3 } });
+  const d = swapDaemon(mock(makerState({ ready: false })), { journal: j, feed: false, fillCheck: false, signer, autoSignOptions: { sleep: instant, pollMs: 1, maxPolls: 3, ...CLOCK } });
   const h = await d.watchMaker(ROFFER, { terms: RV.offer });
   await h.done;
   assert.ok(await until(async () => (await d.pnl())?.makerSwaps === 1));
@@ -140,7 +142,7 @@ test("0.7.6 daemon: maker rows in the P&L ledger; the taker fill response marks 
   resetAutoPayDedupe();
   const j2 = memoryJournal();
   const payer = { async pay() { return { txid: "SIG1", fillResponse: { httpStatus: 200 } }; } };
-  const d2 = swapDaemon(mock(takerState), { journal: j2, feed: false, fillCheck: false, payer, risk: riskLimits({ env: {} }), autoPayOptions: { sleep: instant, pollMs: 1, maxPolls: 3 } });
+  const d2 = swapDaemon(mock(takerState), { journal: j2, feed: false, fillCheck: false, payer, risk: riskLimits({ env: {} }), autoPayOptions: { sleep: instant, pollMs: 1, maxPolls: 3, ...CLOCK } });
   const h2 = await d2.watchTaker(ROFFER, { ref: RV.ref, terms: RV.offer, taker: RV.taker, receipt: RV.recvSig });
   await h2.done;
   assert.ok(await until(() => j2.entries().some((r) => r.kind === "fill" && r.state === "fill_response")));
