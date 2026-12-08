@@ -221,7 +221,7 @@ test("0.7.4 daemon restart on the default file journal: no double pay, no double
   const home = tmpHome();
   const oldHome = process.env.HOME, oldJ = process.env.POASCAN_JOURNAL;
   process.env.HOME = home; delete process.env.POASCAN_JOURNAL;
-  const fast = { sleep: instant, pollMs: 1 };
+  const fast = { sleep: instant, pollMs: 1, now: () => 1796500000_000 };   // pinned clock, before the fixture offer expires_ts 1796600000 (Dec 6 2026 3:33 PM PT)
   try {
     // taker: pay once
     resetAutoPayDedupe();

@@ -17,7 +17,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_daemon import SwapMock, Signer, RV, ROFFER
 
 TX = "e" * 64
-FAST = dict(sleep=lambda s: None, poll_s=0.01, max_polls=3)
+NOW = 1796500000_000   # pinned clock, before the fixture offer expires_ts 1796600000 (Dec 6 2026 3:33 PM PT)
+FAST = dict(sleep=lambda s: None, poll_s=0.01, max_polls=3, now=lambda: NOW)
 
 
 def until(fn, s=3.0):

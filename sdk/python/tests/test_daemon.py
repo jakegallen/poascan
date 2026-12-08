@@ -232,7 +232,7 @@ class DefaultJournal(unittest.TestCase):
         m.stop()
 
     def test_restart_no_double_pay_or_sign(self):
-        fast = dict(sleep=lambda s: None, poll_s=0.01, max_polls=3)
+        fast = dict(sleep=lambda s: None, poll_s=0.01, max_polls=3, now=lambda: 1796500000_000)   # pinned clock, before the fixture offer expires_ts 1796600000 (Dec 6 2026 3:33 PM PT)
         taker_intents = [{"ref": RV["ref"], "taker": RV["taker"], "receipt_ready": True, "broadcast": False, "created": 1796404907, "recv_sig": RV["recvSig"]}]
         held = {"offer_id": ROFFER, "state": "held", **RV["offer"]}
         py = Payer()
