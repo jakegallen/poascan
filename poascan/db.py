@@ -329,7 +329,7 @@ def _regroup_reindex(CS):
     """pend_ix for kinds _regroup_closes moved (cannot run under db.init's write lock)."""
     kinds = list(dict.fromkeys(_REGROUP_REINDEX)); _REGROUP_REINDEX.clear()
     for k in kinds:
-        CS._index(k)
+        CS._index(k, full=True)   # regrouped rows: never incremental
 
 def _records_of_kind(c, CS, k):
     """Full close records of one kind: close_rows when present (raw sha/bytes kept), else a leftover list blob."""
