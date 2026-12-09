@@ -2,6 +2,8 @@
 uses a JSDoc or docstring first and falls back to this table; tools/sdk_docs_test.py fails when a public name has neither, so a new
 export cannot ship undocumented. Keys are the JavaScript name or the Python name. No em dashes."""
 DESC = {
+    # 0.8.1 Stuck and contested verdict
+    "offer_status_verdict": "Pure. The take verdict for one offer from POASwap /status/{offer_id}: stuck (stuck.flag or label Stuck) or contested (status or book row) gives a blocker {code, msg}.",
     # 0.8.0 swap takes and maker records
     "NO_RESOLVED_TAKES": "The label for a maker with no resolved takes in the window. Show it, never 0%.",
     "TAKE_PATHS": "The take paths a held or filled swap row can carry: hosted, node or self_custody.",

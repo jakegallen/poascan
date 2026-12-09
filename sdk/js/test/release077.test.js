@@ -17,7 +17,7 @@ test("epoch 167 constant is exported from index and browser entry", () => {
   assert.equal(SDK.LOOSE_ATTESTATION_OFF_FROM_EPOCH, 167);
   assert.equal(BROWSER.LOOSE_ATTESTATION_OFF_FROM_EPOCH, 167);
   assert.equal(SDK.quorumViaOf("loose"), "single");
-  assert.equal(SDK.VERSION, "0.8.0");
+  assert.equal(SDK.VERSION, "0.8.1");
 });
 
 test("releaseModeOf: single is next_walk in auto at any time; a pinned mode is never overridden", () => {

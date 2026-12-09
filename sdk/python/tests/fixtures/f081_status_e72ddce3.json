@@ -1,0 +1,317 @@
+{
+ "takes_in_progress": null,
+ "take_pending": false,
+ "take_pending_since": null,
+ "receipt_waiting": false,
+ "receipt_waiting_since": null,
+ "payment_landed": null,
+ "payment_attestations": null,
+ "fill_attestations": null,
+ "payment_landed_at": null,
+ "take_visibility": "take_pending, take_pending_since, receipt_waiting, receipt_waiting_since and takes_in_progress: a take made through POASwap (its own holds) is always shown. A take made anywhere else is shown when minepoa publishes payment_landed or fill_attestations on the offer, or book_state is held. Those three field types are not confirmed (bool, number, string or null); presence is the signal, and the raw values are passed through. When those fields are absent, false is not proof that no take exists (see unknown and UNPUBLISHED).",
+ "warming": false,
+ "trade_window_warning": null,
+ "cancel": {
+  "allowed": false,
+  "state": "before_expiry",
+  "label": "After expiry",
+  "note": "Cancel works only after the offer expires."
+ },
+ "found": true,
+ "offer_id": "e72ddce3bd07c8be3dbc80c3ee61ca2233f70f56094ced520eb2842268dc5e21",
+ "url": "https://poaswap.io/status/e72ddce3bd07c8be3dbc80c3ee61ca2233f70f56094ced520eb2842268dc5e21",
+ "api": "https://poaswap.io/api/v1/status/e72ddce3bd07c8be3dbc80c3ee61ca2233f70f56094ced520eb2842268dc5e21",
+ "state": "open",
+ "label": "Open",
+ "summary": "Open, waiting for a taker. Expires in 5d.",
+ "held_note": "Held is not paid. A held payment is signed but not sent; only a fill moves money.",
+ "next": "Take it once. Send an Idempotency-Key (1 to 128 chars; letters, digits, . _ : -) in the header on each hosted value-moving write (swap-offer, swap-take/fill, hosted sends). After a timeout or 524, retry once with the SAME key and SAME parameters; a replay returns the original result (idempotent_replay true), never a second payment. On a 409, do not retry. Check the offer first (GET /api/v1/check or /track). Treat 'slot latched' like 'duplicate slot': fresh nonce, never resend into a used slot. 202 + poll_url (MCP, bearer too): pending not done. Wait JSON retry_after_seconds, at least 5s, for a few minutes, then UNKNOWN: stop, no resubmit. Same-origin api/job, no redirect, before Bearer. log job_id privately, never resend. 409 duplicate_in_flight: queued, keep polling.",
+ "timeout_rule": "Send an Idempotency-Key (1 to 128 chars; letters, digits, . _ : -) in the header on each hosted value-moving write (swap-offer, swap-take/fill, hosted sends). After a timeout or 524, retry once with the SAME key and SAME parameters; a replay returns the original result (idempotent_replay true), never a second payment. On a 409, do not retry. Check the offer first (GET /api/v1/check or /track). Treat 'slot latched' like 'duplicate slot': fresh nonce, never resend into a used slot. 202 + poll_url (MCP, bearer too): pending not done. Wait JSON retry_after_seconds, at least 5s, for a few minutes, then UNKNOWN: stop, no resubmit. Same-origin api/job, no redirect, before Bearer. log job_id privately, never resend. 409 duplicate_in_flight: queued, keep polling.",
+ "escrow_risk": null,
+ "payment_seen": false,
+ "receipt_seen": false,
+ "maker_warning": "Signing a receipt commits your POA before the buyer's payment lands. On minepoa today, if that payment never lands your POA stays locked with no cancel and no deadline (operator, LabLeak 3511). Your Agent's check-in signs every pending receipt at once: check in only when exactly one take is pending, from a buyer you expect.",
+ "node_payment": null,
+ "not_ledger_final": false,
+ "fill_basis": null,
+ "fill_final_ledger": null,
+ "escrow": {
+  "state": "held",
+  "label": "1,000,000 POA held in escrow",
+  "poa": 1000000.0
+ },
+ "take": {
+  "state": "none_seen",
+  "stage": null,
+  "via": null,
+  "taker": null
+ },
+ "payment": {
+  "state": "none",
+  "label": "No payment seen",
+  "chain": "solana",
+  "asset": "SOL",
+  "amount": 0.003,
+  "to": "6d7qfHwtHykpjt6M52Z8TNKMrft7e1m7NFdD6cBxiyLv",
+  "ref": null,
+  "url": null,
+  "check": null,
+  "seen_label": "Payment not seen on Solana (POASwap's own read)",
+  "source": "poaswap_rpc",
+  "source_note": "POASwap's own read, not the network's verdict."
+ },
+ "receipt": {
+  "state": "unknown",
+  "label": "Unknown",
+  "source": null
+ },
+ "release": null,
+ "poa_credit": {
+  "state": "not_yet",
+  "label": "Not yet",
+  "poa": null,
+  "source": null,
+  "taker": null,
+  "txid": null,
+  "at": null,
+  "url": null,
+  "fill_txid": null,
+  "attestations": null,
+  "final": false
+ },
+ "pending_fill": null,
+ "rejected_fill": null,
+ "refund": {
+  "state": "none",
+  "label": null,
+  "txid": null,
+  "at": null,
+  "url": null,
+  "source": null
+ },
+ "expiry": {
+  "expires_ts": 1797320633,
+  "expires_at": "2026-12-15T07:43:53Z",
+  "expired": false,
+  "seconds_left": 488468
+ },
+ "times": {
+  "created_at": "2026-12-08T07:43:58Z",
+  "filled_at": null,
+  "cancelled_at": null,
+  "expired_at": null,
+  "fill_sent_at": null,
+  "credited_at": null,
+  "refunded_at": null,
+  "last_seen_open_at": "2026-12-09T16:01:58Z",
+  "updated_at": "2026-12-09T16:01:58Z"
+ },
+ "maker": {
+  "address": "poa1Hbm19axcSNFQApdDpkSZjQMbpTU4sTgVnMXB6r6QRTuw",
+  "name": null,
+  "profile": "https://minepoa.com/lableak/#/u/poa1Hbm19axcSNFQApdDpkSZjQMbpTU4sTgVnMXB6r6QRTuw"
+ },
+ "taker": null,
+ "price": {
+  "poa": 1000000.0,
+  "want": 0.003,
+  "asset": "SOL",
+  "chain": "solana",
+  "per_1m_poa": 0.003,
+  "fee_bp": 100,
+  "poa_after_fee": 990000.0,
+  "want_usd": 0.18849
+ },
+ "stale": {
+  "flag": false,
+  "reasons": [],
+  "rule": "Send an Idempotency-Key (1 to 128 chars; letters, digits, . _ : -) in the header on each hosted value-moving write (swap-offer, swap-take/fill, hosted sends). After a timeout or 524, retry once with the SAME key and SAME parameters; a replay returns the original result (idempotent_replay true), never a second payment. On a 409, do not retry. Check the offer first (GET /api/v1/check or /track). Treat 'slot latched' like 'duplicate slot': fresh nonce, never resend into a used slot. 202 + poll_url (MCP, bearer too): pending not done. Wait JSON retry_after_seconds, at least 5s, for a few minutes, then UNKNOWN: stop, no resubmit. Same-origin api/job, no redirect, before Bearer. log job_id privately, never resend. 409 duplicate_in_flight: queued, keep polling."
+ },
+ "stuck": {
+  "flag": false,
+  "label": null,
+  "since": null,
+  "detected_by": null,
+  "note": "Seen only for takes through POASwap. A stuck build from a take elsewhere isn't published (durable_in_flight)."
+ },
+ "listed": {
+  "poascan": "open",
+  "minepoa_book": true,
+  "book_read_at": "2026-12-09T16:01:58Z"
+ },
+ "cut": null,
+ "timeline": [
+  {
+   "event": "offered",
+   "ts": 1796715838,
+   "txid": "e72ddce3bd07c8be3dbc80c3ee61ca2233f70f56094ced520eb2842268dc5e21",
+   "url": "https://poascan.io/tx/e72ddce3bd07c8be3dbc80c3ee61ca2233f70f56094ced520eb2842268dc5e21"
+  }
+ ],
+ "check": {
+  "stage": "open",
+  "label": "Open",
+  "detail": "Open, waiting for a taker.",
+  "money_moved": false,
+  "money_moved_source": "poaswap",
+  "money": "No."
+ },
+ "money_moved": false,
+ "unknown": [
+  "take_state",
+  "receipt_state",
+  "pending_takes",
+  "durable_in_flight"
+ ],
+ "links": {
+  "page": "https://poaswap.io/status/e72ddce3bd07c8be3dbc80c3ee61ca2233f70f56094ced520eb2842268dc5e21",
+  "poascan": "https://poascan.io/tx/e72ddce3bd07c8be3dbc80c3ee61ca2233f70f56094ced520eb2842268dc5e21",
+  "payment": null,
+  "fill": null,
+  "follow": "https://poaswap.io/track?offer=e72ddce3bd07c8be3dbc80c3ee61ca2233f70f56094ced520eb2842268dc5e21"
+ },
+ "checked_at": "2026-12-09T16:02:45Z",
+ "synced_at": "2026-12-09T16:02:43Z",
+ "version": 1,
+ "book_state": "open",
+ "minepoa_held": false,
+ "awaiting_attestation": false,
+ "payout": {
+  "state": "verified",
+  "chain": "solana",
+  "address": "6d7qfHwtHykpjt6M52Z8TNKMrft7e1m7NFdD6cBxiyLv",
+  "verified_at": null,
+  "source": "maker_chains",
+  "checked_at": "2026-12-09T15:58:24Z",
+  "routable": true,
+  "note": null
+ },
+ "pending_intents": 0,
+ "contested": false,
+ "pending_intent_warning": null,
+ "before_broadcast": "Before you broadcast, re-check the offer: read GET https://poaswap.io/api/v1/status/e72ddce3bd07c8be3dbc80c3ee61ca2233f70f56094ced520eb2842268dc5e21 (or check_swap). Broadcast only if it is still open and no other intent has broadcast. If contested is true or pending_intents is 2 or more, don't broadcast; stop and tell the human.",
+ "reservation": {
+  "reserved": false,
+  "window_s": 180,
+  "limit": "POASwap only. A take made directly on minepoa can't be blocked by POASwap. The real fix, one live intent per offer or a scoped receipt, belongs to minepoa."
+ },
+ "minepoa_intents": 0,
+ "minepoa_intents_receipt_ready": 0,
+ "minepoa_intents_broadcast": 0,
+ "minepoa_intents_age_s": 6,
+ "minepoa_intents_stale": false,
+ "minepoa_intents_source": "minepoa GET /api/swap-intents/<offer_id> (cached)",
+ "progress": {
+  "steps": [
+   {
+    "key": "take",
+    "label": "Take",
+    "state": "todo",
+    "at": null,
+    "ts": null
+   },
+   {
+    "key": "receipt",
+    "label": "Receipt signed",
+    "state": "todo",
+    "at": null,
+    "ts": null
+   },
+   {
+    "key": "payment_sent",
+    "label": "Payment sent",
+    "state": "todo",
+    "at": null,
+    "ts": null
+   },
+   {
+    "key": "landed",
+    "label": "Landed on Solana",
+    "state": "todo",
+    "at": null,
+    "ts": null
+   },
+   {
+    "key": "fill",
+    "label": "Fill recorded",
+    "state": "todo",
+    "at": null,
+    "ts": null
+   },
+   {
+    "key": "first_attestation",
+    "label": "First attestation",
+    "state": "todo",
+    "at": null,
+    "ts": null
+   },
+   {
+    "key": "released",
+    "label": "Released",
+    "state": "todo",
+    "at": null,
+    "ts": null
+   }
+  ],
+  "current": null,
+  "started": false,
+  "both_paid": false,
+  "timings": {
+   "url": "https://poaswap.io/api/v1/timings",
+   "take_to_both_paid": {
+    "n": 7,
+    "median_s": 4725,
+    "p90_s": 8456,
+    "seed_n": 7,
+    "observed_n": 0,
+    "median": "1 h 18 min",
+    "p90": "2 h 20 min",
+    "includes_pre_activation_lag": true
+   }
+  },
+  "release_rule": {
+   "threshold": 5,
+   "on_att_from_ts": 1796500800,
+   "on_att_from": "2026-12-05T20:00:00Z",
+   "active": true,
+   "attest_batch_on_open_fill": "accepted",
+   "signal": "credit_or_book",
+   "summary": "An attest-batch that brings a fill to 5 qualifying attestations releases escrow at that batch. A single attestation that brings a fill to 5 releases at the next full re-derive, at latest the next checkpoint bake. A fill that reached 5 before 12:00 PM PT Dec 5 releases at the next re-derive. Threshold stays 5. Detect release from the taker credit or the offer leaving the book, never from the attestation count alone.",
+   "loose_att_off_from_epoch": 167,
+   "loose_att_ended": true,
+   "loose_att_off_eta_ts": null,
+   "loose_att_storage_only": true,
+   "pre_activation_quorum": "next_rederive"
+  },
+  "note": "Times marked first seen are upper bounds. ETAs are medians of observed fills, not promises. A fill with 5 attestations is not released until the taker credit or the offer leaves the book."
+ },
+ "takes": {
+  "registered": 0,
+  "released": 0,
+  "lapsed_unsigned": 0,
+  "other": 0,
+  "pending": 0
+ },
+ "take_history": "No takes yet",
+ "maker_record": {
+  "addr": "poa1Hbm19axcSNFQApdDpkSZjQMbpTU4sTgVnMXB6r6QRTuw",
+  "lapsed_unsigned_10c": 0,
+  "offers_unreceipted_10c": 0,
+  "released_10c": 0,
+  "takes_resolved_10c": 0,
+  "release_rate_10c": null,
+  "other_10c": 0,
+  "released_all_time": 0,
+  "as_of": 1796831017
+ },
+ "maker_record_text": "No maker record yet",
+ "meta": {
+  "api_version": "1.1.25",
+  "commit": "64ebb501571d",
+  "deploy": "deployment-01M9DQFK55R644K6WPMTVT7BDE",
+  "site": "POASwap",
+  "source": "own ingest (minepoa.com/api/swaps, POAScan core)",
+  "synced_at": "2026-12-09T16:02:43Z",
+  "stale": false
+ }
+}
