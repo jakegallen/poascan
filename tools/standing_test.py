@@ -96,6 +96,9 @@ def main():
             except Exception: time.sleep(0.2)
         c, j = get(f"/api/v1/address/{FRESH}/established"); d = json.loads(j)
         check(f"API established ({c}): established_expires_epoch_est 16 with basis", c == 200 and d.get("established_expires_epoch_est") == 16 and "estimate" in (d.get("established_expires_basis") or ""))
+        c, j = get(f"/api/v1/address/{FRESH}"); d2 = json.loads(j)
+        check(f"REST /api/v1/address ({c}): established_until_epoch 16, established_warn, established_warn_closes 8",
+              c == 200 and d2.get("established_until_epoch") == 16 and d2.get("established_expires_epoch_est") == 16 and "established_warn" in d2 and d2.get("established_warn_closes") == 8)
         c, j = get(f"/api/v1/address/{SEATONLY}/established"); d = json.loads(j)
         check(f"API established ({c}): null when unknown (keys present)", c == 200 and "established_expires_epoch_est" in d and d["established_expires_epoch_est"] is None and d["established_expires_basis"] is None)
         H = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}

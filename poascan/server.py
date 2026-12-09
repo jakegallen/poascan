@@ -161,6 +161,16 @@ def _params_mirror():
     elif _PARAMS_LAST: d = dict(_PARAMS_LAST)
     return d
 
+def _estab_until(a):
+    """established_expires_* plus established_until_epoch, established_warn, established_warn_closes (analytics.established_expiry_est). All None/False when unknown; never raises."""
+    try:
+        x = A.established_expiry_est(a)
+        return {k: x.get(k) for k in ("established_expires_epoch_est", "established_expires_closes_left", "established_expires_ts_est", "established_expires_basis",
+                                      "established_until_epoch", "established_warn", "established_warn_closes")}
+    except Exception:
+        return {}
+
+
 def api(path, qs):
     """Return (rows_or_obj, is_list). Raises KeyError for unknown routes."""
     m = re.match(r"^/api/established/(poa1\w+)$", path)   # 1.26.456: alias a live client calls; same body as /api/address/<a>/established
@@ -335,7 +345,9 @@ def api(path, qs):
                     rewards_key="lifetime close number: segment 1 E0 to E14 are 0 to 14, segment 2 E0 is 15",
                     rewards_rows=[dict(zip(("segment", "epoch"), SG.split_gkey(int(k))), lifetime=int(k), reward=v) for k, v in sorted(p["rewards"].items(), key=lambda kv: int(kv[0]))],
                     carry_correction=_CC.for_address(a), streak=p["streak"], census=p["census"], family_size=(p["family"] or [None, None])[1],
-                    forum_name=p["forum_name"], established=a in A.established_set(), addresses=LK.addresses(a), addresses_notice=chains_notice(), wallet_binding=WB.binding(a), kin=KN.kin(a), txs=db.q("SELECT * FROM txs WHERE from_addr=? OR to_addr=? ORDER BY ts DESC LIMIT 500", (a, a)), fetch_error=err, read_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+                    forum_name=p["forum_name"], established=a in A.established_set(), addresses=LK.addresses(a),
+                    **_estab_until(a),   # Dec 9 follow-up: the Established until fields, as on /established, /standing and MCP get_address
+ addresses_notice=chains_notice(), wallet_binding=WB.binding(a), kin=KN.kin(a), txs=db.q("SELECT * FROM txs WHERE from_addr=? OR to_addr=? ORDER BY ts DESC LIMIT 500", (a, a)), fetch_error=err, read_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
         # Live account is additive. Existing balance, balance_as_of and balance_source stay
         # as they were (v1 stability; 1.26.212). Skip the minepoa account read when
         # address_read was skipped because the agent list row is already fresh.
@@ -2426,6 +2438,8 @@ def main():
     and the rest of the boot runs beside it. Each phase is timed into BOOT (shown on /api/health as boot)."""
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(name)s %(levelname)s %(message)s")
     KS.install_log_filter()   # every log line: keys and credential parameters redacted
+    from . import holdmode as HOLD
+    HOLD.hold_if_marked()   # Dec 9 2026: /data/MAINT_HOLD present = open no database until it is removed (compaction runbook)
     ph = BOOT["phases"]
     def timed(name, fn):
         t0 = time.time()
