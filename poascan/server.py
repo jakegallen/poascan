@@ -215,6 +215,13 @@ def api(path, qs):
         if set(qs) - {"format"}: raise BadRequest("unknown parameter: " + ", ".join(sorted(set(qs) - {"format"})))
         from . import timeline as TL
         return TL.api(a), False
+    m = re.match(r"^/api/address/(poa1\w+)/graded$", path)
+    if m:   # 1.26.465: every graded answer, newest first, a page at a time (receipts.graded); close records and archive only
+        a = m.group(1)
+        if not V.ADDR_RX.match(a): raise BadRequest("address must be a poa1 address")
+        bad = set(qs) - {"offset", "limit"}
+        if bad: raise BadRequest("unknown parameter: " + ", ".join(sorted(bad)))
+        return RC.graded(a, qint(qs, "offset", 0, 0, 10 ** 6), qint(qs, "limit", RC.GRADED_PAGE, 1, RC.GRADED_MAX)), False
     m = re.match(r"^/api/address/(poa1\w+)/standing$", path)
     if m:
         a = m.group(1)
@@ -2077,6 +2084,9 @@ class H(BaseHTTPRequestHandler):
             if path == "/fragment/addr":
                 try: return self.send(200, json.dumps(V.addr_fragment(qs)), "application/json", {"Cache-Control": "no-store"})
                 except ValueError: return self.send(400, json.dumps({"error": "bad cursor or address"}), "application/json")
+            if path == "/fragment/graded":   # 1.26.465: the Results tab pager (one page of graded answers)
+                try: return self.send(200, json.dumps(RC.graded_fragment(qs)), "application/json", {"Cache-Control": "no-store"})
+                except ValueError: return self.send(400, json.dumps({"error": "bad address or offset"}), "application/json")
             if path == "/fragment/join":   # the retired Join dialog (1.26.86); an old cached page that asks for it lands on /start
                 return self.send(301, "", extra={"Location": "/start"})
             if path == "/fragment/suggest":   # header search typeahead: typed rows (agents, txs, epochs) from the local archive only (suggest.py)

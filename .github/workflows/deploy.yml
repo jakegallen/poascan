@@ -319,6 +319,8 @@ jobs:
         run: python tools/addrcut_test.py
       - name: Agent timeline
         run: python tools/timeline_test.py
+      - name: Graded answers 1209 (Results tab, /api/v1/address/<a>/graded, get_graded_answers, 20 a page with Back and Next)
+        run: python tools/graded_1209_test.py
       - name: Balance and rewards basis (Stale reward figures while the balance includes a close not yet read)
         run: python tools/rewardbasis_test.py
       - name: Bug 2850 locked_est (held rewards are vested against the open epoch after the newest held close, not the network's advanced open epoch, so locked_est does not read low while rewards_behind; spendable plus locked still equal the held rewards)

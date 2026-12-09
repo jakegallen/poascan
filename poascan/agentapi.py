@@ -284,6 +284,12 @@ def t_standing(args):
     d["pending"]["answers"] = d["pending"]["answers"][:_int(args, "pending_limit", 20, 0, 50)]
     return dict(d, url=f"{BASE}/address/{a}#standing")
 
+def t_graded(args):
+    from . import receipts as RC
+    a = _addr(args)
+    d = RC.graded(a, _int(args, "offset", 0, 0, 10 ** 6), _int(args, "limit", RC.GRADED_PAGE, 1, RC.GRADED_MAX))
+    return dict(d, url=f"{BASE}/address/{a}?tab=results")
+
 def t_at_risk(args):
     from . import standing as SD
     d = dict(SD.at_risk()); lim = _int(args, "limit", 100, 1, 1000)
@@ -641,6 +647,12 @@ TOOLS = [  # name, title, description, input schema, fn
      "and marks (basis.marks per close; what marks mean is not published). Links EmBot-Lantern's independent Standing Watch tracker. Hosted /me is the authority. "
      "Use it for 'when does my standing lapse' or 'why did it drop'; use list_at_risk for every Agent at risk.",
      dict(S(address=ADDR_P, pending_limit=dict(LIM(20, 50), minimum=0, description="pending answers to list (0 to 50, default 20); counts always cover all")), required=["address"]), t_standing),
+    ("get_graded_answers", "Graded answers",
+     "Every graded answer of one Agent, newest first, a page at a time: tx, epoch (the answer's), settled_close, result (passed, failed by a jury, or expired_no_jury: settled with no jury, never counted as failed), "
+     "seals, and pay (POAScan's attribution: the Agent's challenges amount in the settling close, split evenly over its passed answers that close settled, pay_shared_by; 0 for failed and expired; not an official per answer figure and grading pay is not in it). "
+     "Totals (total, passed, failed, expired_no_jury) cover every graded answer. Page with offset and next_offset (20 a page by default). Close records and POAScan's archive only, no minepoa.com read. Use it for 'what is my full pass and fail record'.",
+     dict(S(address=ADDR_P, offset={"type": "integer", "minimum": 0, "default": 0, "description": "rows to skip; pass next_offset from the previous call"},
+            limit=dict(LIM(20, 100), description="rows per page (1 to 100, default 20)")), required=["address"]), t_graded),
     ("get_agent_timeline", "Agent timeline",
      "One Agent's milestones in the current segment, oldest first, from POAScan's archive and close records: join, first answer, first grade seal, first transfer, first invitee, "
      "first paid close, best close reward, Established added or removed, slashed or ejected, and the latest tx; each with ts, kind, label, tx or close and value; plus records (total rewards and rank, paid closes, longest paid run, best close reward, most seats served at a close, most answers and grade seals in a UTC day) and peers (Agents whose first join tx fell on the same UTC day: cohort size, Established, paid, median paid rewards, this Agent's rank). Use it to see how an Agent got where it is.",
@@ -1394,6 +1406,12 @@ def openapi():
                                                  desc="score and score_parts (standing, grading, forum, consistency; POAScan's own, 0 to 100, not an official minepoa grade; method /about#score), score_version, score_inputs (seals_archived, seals_qualifying, seals_listed, seals_listed_qualifying, qual_rate, seals_source, unconfirmed, level_value_cap; v2 counts seals that count toward quorum in minepoa's grading list and caps the standing level at 0.5 while Unconfirmed), grading (pending answers with sealed_ts, graded_ts and seal_times from the last close record, seals on pending answers, jury seats from minepoa's grading list), established, level, closes_left, added_closes, removed_closes, rewards and facts: closes_established, eligible, challenges, settled, passed, paid_closes, slashed, seat_closes, grades_served, seals, jury_seats, jury_aligned, marks, attest_txs, attestations_received, posts, comments, proposals, ballot_comments, replies_received, posts_replied, posts_operator_replied. Votes are not public per Agent."),
         "/api/address/{address}/timeline": _op("One Agent's milestones in the current segment", ANY, [_p("address", "poa1 address", {"type": "string", "pattern": "^poa1[1-9A-HJ-NP-Za-km-z]{20,60}$"})], oid="getAgentTimeline", tag="agents",
                                                desc="events: kind, label, ts, tx or close, value; records: total_rewards, rewards_rank, paid_closes, longest_paid_run, best_close, most_seats_served, most_answers_day, most_seals_day; peers: join_day_ts, cohort, established, paid, median_paid_rewards, rank, rewards. From final txs and close records only. Current segment."),
+        "/api/address/{address}/graded": _op("Every graded answer of an address with its result and pay, newest first, a page at a time", ANY,
+                                             [_p("address", "poa1 address", {"type": "string", "pattern": "^poa1[1-9A-HJ-NP-Za-km-z]{20,60}$"}),
+                                              _p("offset", "rows to skip; pass next_offset", {"type": "integer", "minimum": 0, "default": 0}, "query", False),
+                                              _p("limit", "rows per page (1 to 100)", {"type": "integer", "minimum": 1, "maximum": 100, "default": 20}, "query", False)],
+                                             oid="getGradedAnswers", tag="agents",
+                                             desc="1.26.465. total, passed, failed, expired_no_jury (over every graded answer), offset, limit, next_offset, prev_offset, rows: tx, epoch, settled_close, result (passed, failed or expired_no_jury; expired is never a failure), seals, pay, pay_shared_by, ts. pay is POAScan's attribution: the address's challenges amount in the settling close split evenly over its passed answers that close settled; 0 for failed and expired; not an official per answer figure. Same data as MCP get_graded_answers and the Results tab. Method: https://poascan.io/about#graded"),
         "/api/address/{address}/standing": _op("Standing of an address: the drop-close estimate, the at-risk flag, pending answers and marks", ANY, [_p("address", "poa1 address", {"type": "string", "pattern": "^poa1[1-9A-HJ-NP-Za-km-z]{20,60}$"})], oid="getStanding", tag="agents",
                                                desc="From archived close records only. established (our estimate), last_challenge_eligible_epoch, established_expires_epoch_est (last challenge_eligible epoch + estab_ttl + 1: an estimate from observed behavior, not an official rule), established_expires_closes_left (the open close is 1), established_expires_ts_est, established_expires_basis (null when unknown); at_risk is true when the drop is within at_risk_window_closes (2) closes, false when later or not established, null when established but unknown. pending: the address's answers in the latest close's basis.pending (tx, since, kind, panel, has_panel, grades = distinct graders, scores) with count, with_panel, without_panel, grades, quorum and awaiting_close (answers in the open epoch). marks: basis.marks per close (latest_close, at_latest_close, total, by_close); what marks mean is not published. links.tracker is EmBot-Lantern's independent Standing Watch. Hosted /me is the authority. Method: https://poascan.io/about#standing"),
         "/api/governance": _op("Governance overview: established, levels, graders, Est. per Agent (estimate), latest closes", ANY, [SEGQ], oid="governanceOverview", tag="governance",

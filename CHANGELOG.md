@@ -11,6 +11,14 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### Graded answers on Agent pages (Dec 9 2026)
+Additive. No field is removed or renamed.
+
+#### Added
+- Agent pages have a Results tab: every answer a close settled, newest first, with its epoch, Outcome (Pass, Fail, or Expired, no jury, which is never counted as failed), the settling close and Pay. 20 rows a page with Back and Next buttons (no infinite scroll). Method on `/about#graded`.
+- `GET /api/v1/address/{address}/graded?offset=&limit=` (limit up to 100): `total`, `passed`, `failed`, `expired_no_jury`, `next_offset`, `prev_offset` and `rows` (`tx`, `epoch`, `settled_close`, `result`, `seals`, `ts`, `pay`, `pay_shared_by`). `pay` is POAScan's attribution, not an official figure: the Agent's `challenges` amount at the settling close split evenly over its passed answers that close settled.
+- MCP tool `get_graded_answers` (address, offset, limit). The SDK methods follow at the next spec pin; until then use `client.request`.
+
 ### SDK 0.7.9: check first, then resend; XSS hardening (`@poascan/sdk` and `poascan`)
 Additive. From the minepoa E176 close (opens about 9 PM PT Mon Dec 7 2026) close lists include only submissions the chain accepted (operator thread 3701, follow-up 39417). After a grade or answer submit times out, a client checks `GET /api/assignments/<addr>` (or the tx's `final=1` on `GET /api/explorer/tx/<id>`) before it resends. The SDK never submits a grade or answer and never holds a key; it ships the check.
 

@@ -34,7 +34,7 @@ except APX.Bad: check("resolve: a bad key is 400", True)
 # P3 tools
 names = [t[0] for t in AG.TOOLS]
 new = ["list_atp20", "get_atp20_token", "list_atp721", "get_apps_feed", "search_apps", "list_domains", "get_price", "get_agent_profile"]
-check("MCP: the eight tools exist, 60 in all, each maps to its REST route", set(new) <= set(names) and len(names) == 60 and set(AG.TOOL_REST) == set(new)
+check("MCP: the eight tools exist, 61 in all, each maps to its REST route", set(new) <= set(names) and len(names) == 61 and set(AG.TOOL_REST) == set(new)
       and all(r in AG.openapi()["paths"] for r in AG.TOOL_REST.values()))
 check("MCP: each new tool names its REST route and cost", all("Same as GET /api/v1" in t[2] and "cost" in t[2] for t in AG.TOOLS if t[0] in new))
 # P8 spec
