@@ -20,6 +20,8 @@ p = c.scan.agent_profile("poa1...")                    # balance, rewards, stand
 for tx in c.scan.paginate("agent_profile", "poa1...", max_items=100): print(tx["id"], tx["type"])
 q = c.swap.quote(route="best", poa=1000)               # best route across every pair
 book = c.swap.book()
+rows = c.scan.list_swaps(status="open", limit=20)   # each row carries takes (0.8.0)
+rec = c.get_maker_record(rows[0]["maker"])          # 10 close record, cached; rec["rate_label"] is "83%" or "No resolved takes"
 ```
 
 Every operation is a method on `client.scan` (145) or `client.swap` (48). Errors are typed. Pagination, SSE streams and a fill watcher are built in.

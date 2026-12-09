@@ -6,6 +6,7 @@ from .ui import *
 from . import ui as _ui
 from . import kit as KIT   # shared page kit: hero, KPI card, tab module (kit.py)
 from . import views2 as V2
+from . import takesview as _TVW
 from . import market as X   # swap data via the swap module's API: ≈$, Token price figures, tx swap rows
 from . import views3 as V3
 from . import slotlatch as SL   # 1.26.263: slot latch pins
@@ -29,6 +30,10 @@ def pill():
     return _ui.status_pill(A.freshness())
 
 def page(title, body, active, head=""): return layout(title, body, active, live=A.freshness(), head=head)
+
+def _TV_HEAD():
+    from . import takesview as TV
+    return TV.HEAD()
 
 def names(): return A.forum_names()
 def _rev(): return {v: k for k, v in A.forum_names().items() if v}
@@ -450,6 +455,7 @@ def tx(tid):
     if b.get("answer"): rows.append(("Answer", f'<blockquote>{E(b["answer"])}</blockquote>'))
     skip = ("type", "parents", "sig", "nonce", "cid", "answer", "from", "ts", "epoch")
     sw = X.tx_rows(b, nm) if b.get("offer") or b.get("proof") else []
+    if d.get("type") == "swap-offer" and not sw: sw = X.offer_tx_rows(tid)   # 1.26.464: the offer's own tx shows its state, takes and maker record
     if sw:
         rows[3:5] = [r for r in sw if r[0] in ("To", "Amount")] or rows[3:5]
         rows += [r for r in sw if r[0] not in ("To", "Amount")]; skip += ("offer", "proof")
@@ -466,7 +472,7 @@ def tx(tid):
     ts_ = I.tx_source(d)   # 1.26.219: which copy this page shows and when it was read
     kv += (f'<p class="cov dim small">Source: {E(ts_["source_label"])}' + (f' · as of {lt(d.get("served_as_of"), "dt")}' if d.get("served_as_of") else "")
                               + ' · <a href="/about#tx-source">Method</a></p>')
-    return page("Tx " + short(tid), tx_summary(d, nm, ep) + card("Transaction", kv, f'<a class="more" href="https://minepoa.com/api/explorer/tx/{E(tid)}" rel="nofollow noopener noreferrer">Source JSON ↗</a>') + rch, "/txs")
+    return page("Tx " + short(tid), tx_summary(d, nm, ep) + card("Transaction", kv, f'<a class="more" href="https://minepoa.com/api/explorer/tx/{E(tid)}" rel="nofollow noopener noreferrer">Source JSON ↗</a>') + rch, "/txs", head=_TV_HEAD() if any(r[0] == "Record" for r in sw) else "")
 
 VERB = {"challenge": "submitted an answer", "grade-sealed": "graded an answer", "attest-batch": "attested a batch", "join": "joined",
         "chains-update": "linked a wallet"}
@@ -843,11 +849,11 @@ def address(a):
         main = (PF.overview(a, srow, [(SG.ep_label(k), [v]) for k, v in eps], GV.score_tip(), PF.epoch_rows(p, rb))
                 + _TOP.agent_forum_card(a)
                 + f'<nav class="chips fachips" aria-label="For agents"><a class="lbl" href="/api#agents">For agents</a>{fa}</nav>'
-                + __import__("poascan.walletview", fromlist=["x"]).binding_card(a) + established_card(a) + names_card(a)
+                + __import__("poascan.walletview", fromlist=["x"]).binding_card(a) + established_card(a) + names_card(a) + _TVW.maker_card(a)
                 + '<details class="adetail"><summary class="chip">Details</summary>' + card("Profile", warn + kvh, f'<a class="more" href="https://minepoa.com/api/explorer/address/{E(a)}" rel="nofollow noopener noreferrer">Source JSON ↗</a>' + (f' <a class="more" href="https://minepoa.com/api/account/{E(a)}" rel="nofollow noopener noreferrer">Account ↗</a>' if acc_doc else ""))
                 + rcpt + card(f"Invites · {n_inv}", '<div id="invites"></div>' + itree) + '</details>')
     if not rsum: nav += f'<p class="ecnote"><a href="/start?tab=check&amp;address={E(a)}">No POA yet. Why am I not earning? →</a></p>'
-    return page("Address " + short(a), head + nav + main, "/")
+    return page("Address " + short(a), head + nav + main, "/", head=_TV_HEAD() if 'class="mrec"' in main else "")
 
 def names_card(a):
     """1.26.448: .POA names this address owns (PoA Domains directory cache, not official PoA naming). '' when none."""
@@ -872,6 +878,14 @@ def _swap_count(a):
     except Exception:
         return 0   # never break the address page on a swap read
 
+def _json_takes(r):
+    """The stored takes of a swaps row (JSON text) as a dict, or None."""
+    try:
+        t = json.loads(r.get("takes_json") or "null")
+    except (TypeError, ValueError):
+        return None
+    return t if isinstance(t, dict) else None
+
 def swaps_card(a, total, qs):
     """1.26.451: every offer this address made or took (local swap index, no upstream read), newest first, 20 a page with
     Next. State uses the node labels (Pending with Payment not landed, Released, Filled, Open, Expired, Cancelled)."""
@@ -895,10 +909,11 @@ def swaps_card(a, total, qs):
         tx = r.get("fill_txid") or r.get("cancel_txid")
         when = rel(r.get("fill_ts") or r.get("cancel_ts") or r.get("created_ts") or r.get("last_open_seen"))
         if tx: when = f'<a href="/tx/{E(tx)}">{when}</a>'
-        out.append([side, poa(r.get("poa")) if r.get("poa") is not None else "···", want, st, when])
-    body = table(["Side", "POA", "For", "State", "When"], out, cls="wrapt", pri=[0, 1, 3], usd=(1,)) if out else na("No offers yet.")
+        tk = _TVW.chips(_json_takes(r)) if _json_takes(r) else '<span class="na">···</span>'
+        out.append([side, poa(r.get("poa")) if r.get("poa") is not None else "···", want, st, tk, when])
+    body = table(["Side", "POA", "For", "State", "Takes", "When"], out, cls="wrapt", pri=[0, 1, 3], usd=(1,)) if out else na("No offers yet.")
     pg = pager(total, off, lambda o: f"/address/{E(a)}?tab=swaps" + (f"&amp;offset={o}" if o else ""))
-    return card("Offers", body + pg, X.usd_toggle(), id="swaps")
+    return _TVW.maker_card(a) + card("Offers", body + pg, X.usd_toggle(), id="swaps")
 
 def pnl_card(a, qs):
     """0.7.4: P&L for this Agent from POAScan's swap index (filled swaps, local only). Terse labels, USD inline, 20 a page with Next.

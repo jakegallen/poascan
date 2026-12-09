@@ -2,6 +2,12 @@
 uses a JSDoc or docstring first and falls back to this table; tools/sdk_docs_test.py fails when a public name has neither, so a new
 export cannot ship undocumented. Keys are the JavaScript name or the Python name. No em dashes."""
 DESC = {
+    # 0.8.0 swap takes and maker records
+    "NO_RESOLVED_TAKES": "The label for a maker with no resolved takes in the window. Show it, never 0%.",
+    "TAKE_PATHS": "The take paths a held or filled swap row can carry: hosted, node or self_custody.",
+    "MAKER_ADDR_RE": "A poa1 address, the only input getMakerRecord accepts.", "MAKER_PATH": "The POAScan path of a maker record, without the address.",
+    "SWAPS_PATH": "The POAScan path of the swap offer rows.", "MAKER_FRESH_S": "Seconds a cached maker record is served without a request (300).",
+    "MAKER_RETRY_S": "Seconds to wait after a failed maker read that gave no Retry-After (30).",
     # constants and bases
     "VERSION": "The installed package version.", "__version__": "The installed package version.",
     "DEFAULT_BASE": "Default POAScan base URL, https://poascan.io.", "SWAP_BASE": "Default POASwap API base URL, https://poaswap.io/api/v1.",
