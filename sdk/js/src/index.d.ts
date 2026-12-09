@@ -30,7 +30,7 @@ export type QuoteResult =
   | { kind: "route"; belowMinimum: false; route: string; count: number; quote: any }
   | { kind: "below_minimum"; belowMinimum: true; smallest: number | null; unit: string | null; message: string; quote: any }
   | { kind: "none"; belowMinimum: false; message: string; quote: any };
-/** Read /quote output as a result. below_minimum carries the smallest whole offer. kind is "none" when evidence.book_confirmed is false or the guard is stale. */
+/** Read /quote output as a result. below_minimum carries the smallest whole offer: from the structured quote.min_poa (unit "POA") when present, else from the below_min message, exponent notation such as "1e+06" included (0.8.1). kind is "none" when evidence.book_confirmed is false or the guard is stale. */
 export declare function quoteResult(q: any): QuoteResult;
 export declare function newIdempotencyKey(label?: string): string;
 export declare function isIdempotencyKey(k: unknown): boolean;
@@ -46,9 +46,13 @@ export interface MakerOfferPlan { ok: boolean; blocked: boolean; reasons: PlanRe
   params: { amount: number; chain: string; asset: string; want_amount: number; to: string; ttl: number } | null; steps: PlanStep[]; idempotencyKey: string | null; custody: string }
 /** Plan for posting one sell offer, as data. Pure. Fails closed with no verified payout address. Default expiry 24 h, max 30 days; warns under 6 h. */
 export declare function makerOfferPlan(options: { pair: string; poa: number; wantAmount?: number; pricePer1M?: number; ttlSeconds?: number; verifiedAddress?: string; idempotencyKey?: string }): MakerOfferPlan;
-export interface TakePlan { ok: boolean; blocked: boolean; reasons: PlanReason[]; warnings: PlanReason[]; offer: { id: string; pair: string; poa: number; want: number; held: boolean; payoutState: string; amount?: number; payTo?: string | null; pay_to?: string | null; expiresTs?: number | null } | null; quote: any; result: QuoteResult | null; steps: PlanStep[]; custody: string }
+/** 0.8.1: the take verdict from POASwap GET /status/{offer_id} (the source of the /status page label). stuck or contested gives a blocker. */
+export interface OfferStatusVerdict { source: "poaswap_status"; read: boolean; label: string | null; stuck: boolean | null; stuckSince: string | null; contested: boolean | null; pendingIntents: number | null; blockers: PlanReason[]; warnings: PlanReason[] }
+/** 0.8.1: The take verdict (pure) for one offer from POASwap /status/{offer_id}: stuck (stuck.flag or label Stuck) or contested (status or book row) gives a blocker { code, msg }. */
+export declare function offerStatusVerdict(status: unknown, bookAsk?: unknown): OfferStatusVerdict;
+export interface TakePlan { ok: boolean; blocked: boolean; reasons: PlanReason[]; warnings: PlanReason[]; statusVerdict?: OfferStatusVerdict; offer: { id: string; pair: string; poa: number; want: number; held: boolean; payoutState: string; amount?: number; payTo?: string | null; pay_to?: string | null; expiresTs?: number | null } | null; quote: any; result: QuoteResult | null; steps: PlanStep[]; custody: string }
 export declare function quoteToTake(client: SwapClient, offerId: string, options?: { signal?: AbortSignal; allowOffMarket?: boolean }): Promise<TakePlan>;
-export interface PreflightResult { ok: boolean; blockers: string[]; hints?: string[]; otherTakerIntent?: OtherTakerIntentCheck | null; warnings?: Array<string | { code: string; msg: string }>; defer?: boolean; checks: Array<{ name: string; ok: boolean; detail: string }>; fundingNeed: unknown; nonceRent: unknown; solCosts?: { paymentLamports: number | null; networkFeeLamports: number; nonceRefreshLamports: number; nonceRentLamports: number | null; newNonceAccount: boolean | null; totalLamports: number; totalSol: number; note: string }; durableBuild?: DurableBuild | null }
+export interface PreflightResult { ok: boolean; blockers: string[]; statusVerdict?: OfferStatusVerdict | null; hints?: string[]; otherTakerIntent?: OtherTakerIntentCheck | null; warnings?: Array<string | { code: string; msg: string }>; defer?: boolean; checks: Array<{ name: string; ok: boolean; detail: string }>; fundingNeed: unknown; nonceRent: unknown; solCosts?: { paymentLamports: number | null; networkFeeLamports: number; nonceRefreshLamports: number; nonceRentLamports: number | null; newNonceAccount: boolean | null; totalLamports: number; totalSol: number; note: string }; durableBuild?: DurableBuild | null }
 export declare function swapOf(client: SwapClient | PoascanClient | { swap?: SwapClient }): SwapClient | unknown;
 export declare function scanOf(client: ScanClient | PoascanClient | SwapClient | { scan?: ScanClient }): ScanClient | null;
 export interface SpendablePoa {

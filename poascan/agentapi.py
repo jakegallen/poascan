@@ -1925,7 +1925,7 @@ def discovery_link():
     return (f'<{BASE}/openapi.json>; rel="service-desc"; type="application/openapi+json", <{BASE}/live>; rel="service-doc"; type="text/html", '
             f'<{BASE}/llms.txt>; rel="describedby"; type="text/plain", <{BASE}/.well-known/api-catalog>; rel="api-catalog"')
 
-SDK = dict(version="0.8.0", docs=BASE + "/docs/sdk.md", guide="https://github.com/jakegallen/poascan/tree/main/docs/sdk", changelog="https://github.com/jakegallen/poascan/blob/main/CHANGELOG.md", npm="https://www.npmjs.com/package/@poascan/sdk", pypi="https://pypi.org/project/poascan/", source="https://github.com/jakegallen/poascan/tree/main/sdk",
+SDK = dict(version="0.8.1", docs=BASE + "/docs/sdk.md", guide="https://github.com/jakegallen/poascan/tree/main/docs/sdk", changelog="https://github.com/jakegallen/poascan/blob/main/CHANGELOG.md", npm="https://www.npmjs.com/package/@poascan/sdk", pypi="https://pypi.org/project/poascan/", source="https://github.com/jakegallen/poascan/tree/main/sdk",
            install=dict(npm="npm i @poascan/sdk", pip="pip install poascan"))
 
 _SDK_MD = [None]
