@@ -2438,6 +2438,8 @@ def main():
     and the rest of the boot runs beside it. Each phase is timed into BOOT (shown on /api/health as boot)."""
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(name)s %(levelname)s %(message)s")
     KS.install_log_filter()   # every log line: keys and credential parameters redacted
+    from . import holdmode as HOLD
+    HOLD.hold_if_marked()   # Dec 9 2026: /data/MAINT_HOLD present = open no database until it is removed (compaction runbook)
     ph = BOOT["phases"]
     def timed(name, fn):
         t0 = time.time()
@@ -2470,10 +2472,11 @@ def main():
         timed("load_pages", HC.load_disk)   # 1.26.451: every other rendered page from the last checkpoint, served while it refreshes
     host = os.environ.get("HOST", "0.0.0.0"); port = int(os.environ.get("PORT", "8080"))
     HUB.start()
-    db.start_wal_checkpointer()
+    db.start_index_cleanup()   # Dec 9 2026: drops txs_from and txs_to (prefixes of txs_from_k and txs_to_k) 3 min after boot
+    db.start_wal_checkpointer()   # 1.26.464: keeps the SQLite WAL bounded (it reached 1.7 GB on Dec 8 2026 and filled the volume)
     try:
         from . import closestore as _CSZ; _CSZ.start_closez()   # Dec 9 2026: old close rows to zlib, one row every 5 s, 4 min after boot
-    except Exception as e: log.warning("closez start: %s", type(e).__name__)   # 1.26.464: keeps the SQLite WAL bounded (it reached 1.7 GB on Dec 8 2026 and filled the volume)
+    except Exception as e: log.warning("closez start: %s", type(e).__name__)
     srv = Server((host, port), H)
     GD.start(port)
     st = __import__("threading").Thread(target=srv.serve_forever, daemon=True, name="serve"); st.start()

@@ -1,0 +1,18 @@
+[
+"SELECT * FROM txs WHERE from_addr=? OR to_addr=? ORDER BY ts DESC LIMIT ?",
+"SELECT ? AS x FROM txs WHERE (from_addr=? OR to_addr=?) AND ts>=? AND type NOT IN (?) LIMIT ?",
+"SELECT ? AS x FROM txs WHERE from_addr=? AND ts>=? AND type NOT IN (?) LIMIT ?",
+"SELECT ? AS x FROM txs WHERE from_addr=? LIMIT ?",
+"SELECT ? AS x FROM txs WHERE from_addr=? OR to_addr=? LIMIT ?",
+"SELECT COUNT(*) AS n FROM txs WHERE to_addr = ? AND (from_addr IS NULL OR from_addr != ?)",
+"SELECT COUNT(*) AS n, MIN(ts) AS lo, MAX(ts) AS hi FROM txs WHERE from_addr = ?",
+"SELECT MAX(ts) AS t FROM txs WHERE from_addr=?",
+"SELECT MAX(ts) AS t FROM txs WHERE to_addr=?",
+"SELECT MAX(ts) AS ts, COUNT(*) AS n FROM txs WHERE from_addr=? OR to_addr=?",
+"SELECT MIN(ts) AS t FROM txs WHERE from_addr=?",
+"SELECT MIN(ts) AS t FROM txs WHERE from_addr=? OR to_addr=?",
+"SELECT MIN(ts) AS t FROM txs WHERE to_addr=?",
+"SELECT segment, COUNT(*) AS n, MIN(ts) AS lo, MAX(ts) AS hi FROM txs WHERE from_addr = ? GROUP BY segment",
+"SELECT t.segment AS segment, MAX(CAST(json_extract(d.json, ?) AS INTEGER)) AS m FROM txs t JOIN tx_detail d ON d.id = t.id WHERE t.from_addr = ? GROUP BY t.segment",
+"SELECT type, COUNT(*) AS n FROM (SELECT id, type FROM txs WHERE from_addr = ? UNION SELECT id, type FROM txs WHERE to_addr = ?) GROUP BY type ORDER BY n DESC"
+]
