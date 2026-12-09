@@ -118,7 +118,10 @@ def sqlite():
     or pragma failure cannot break the report."""
     try:
         from . import db
-        d = db.conn_stats(); d["wal"] = db.wal_stats()   # 1.26.464: WAL size and checkpoint counters
+        d = db.conn_stats(); d["wal"] = db.wal_stats()
+        try:
+            from . import closestore as _CS; d["closez"] = dict(_CS.ZSTATS)
+        except Exception: pass   # 1.26.464: WAL size and checkpoint counters
         return d
     except Exception as e:
         return {"err": type(e).__name__}

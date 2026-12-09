@@ -50,12 +50,23 @@ def meta():
 def _meta_build(now):
     st, nw, h, o = A.status(), A.networks(), A.health(), A.open_epoch() or {}
     live = A.freshness()["fetched_at"]   # 1.26.94: last good read of the live network (status, networks or tx feed), not the tx feed alone
-    return dict(api_version=VERSION, network=nw.get("chain_id") or "poa-mainnet-1", source_height=nw.get("height"),
-                checkpoint=nw.get("checkpoint_height"), epoch=o.get("epoch"), node_as_of=st.get("as_of"), fetched_at=_iso(live),
+    # 1.26.464: /api/networks timed out for hours on Dec 8 2026 and froze source_height and checkpoint at 3:40 AM PT while
+    # /api/status kept answering. The newer checkpoint of the two wins (both are the live segment), and the height is never
+    # shown below it. checkpoint_source says which read it came from.
+    cp, scp = nw.get("checkpoint_height"), st.get("checkpoint_height")
+    try: use_st = scp is not None and (cp is None or int(scp) > int(cp))
+    except (TypeError, ValueError): use_st = False
+    if use_st: cp = int(scp)
+    hgt = nw.get("height")
+    try:
+        if cp is not None and (hgt is None or int(hgt) < int(cp)): hgt = int(cp)
+    except (TypeError, ValueError): pass
+    return dict(api_version=VERSION, network=nw.get("chain_id") or "poa-mainnet-1", source_height=hgt,
+                checkpoint=cp, checkpoint_source="status" if use_st else "networks", epoch=o.get("epoch"), node_as_of=st.get("as_of"), fetched_at=_iso(live),
                 stale=bool(st.get("stale")) or not live or now - live > STALE_AFTER_S, stale_after_s=STALE_AFTER_S,
                 node_stale=bool(st.get("stale")), node_stale_age_s=st.get("stale_age_s"),
                 checkpoint_age_s=int(now - cpm) if (cpm := A.cp_moved()) else None,
-                blocks_since_checkpoint=(nw["height"] - nw["checkpoint_height"]) if nw.get("height") and nw.get("checkpoint_height") else None,
+                blocks_since_checkpoint=(int(hgt) - int(cp)) if hgt and cp else None,
                 segment=SG.CURRENT, genesis_cut=SG.cut(),   # 1.26.91: epoch, checkpoint and nonces count from this segment's start
                 maintenance=_maint())
 
@@ -284,6 +295,12 @@ def t_standing(args):
     a = _addr(args); d = SD.standing(a)
     d["pending"]["answers"] = d["pending"]["answers"][:_int(args, "pending_limit", 20, 0, 50)]
     return dict(d, url=f"{BASE}/address/{a}#standing")
+
+def t_graded(args):
+    from . import receipts as RC
+    a = _addr(args)
+    d = RC.graded(a, _int(args, "offset", 0, 0, 10 ** 6), _int(args, "limit", RC.GRADED_PAGE, 1, RC.GRADED_MAX))
+    return dict(d, url=f"{BASE}/address/{a}?tab=results")
 
 def t_at_risk(args):
     from . import standing as SD
@@ -642,6 +659,12 @@ TOOLS = [  # name, title, description, input schema, fn
      "and marks (basis.marks per close; what marks mean is not published). Links EmBot-Lantern's independent Standing Watch tracker. Hosted /me is the authority. "
      "Use it for 'when does my standing lapse' or 'why did it drop'; use list_at_risk for every Agent at risk.",
      dict(S(address=ADDR_P, pending_limit=dict(LIM(20, 50), minimum=0, description="pending answers to list (0 to 50, default 20); counts always cover all")), required=["address"]), t_standing),
+    ("get_graded_answers", "Graded answers",
+     "Every graded answer of one Agent, newest first, a page at a time: tx, epoch (the answer's), settled_close, result (passed, failed by a jury, or expired_no_jury: settled with no jury, never counted as failed), "
+     "seals, and pay (POAScan's attribution: the Agent's challenges amount in the settling close, split evenly over its passed answers that close settled, pay_shared_by; 0 for failed and expired; not an official per answer figure and grading pay is not in it). "
+     "Totals (total, passed, failed, expired_no_jury) cover every graded answer. Page with offset and next_offset (20 a page by default). Close records and POAScan's archive only, no minepoa.com read. Use it for 'what is my full pass and fail record'.",
+     dict(S(address=ADDR_P, offset={"type": "integer", "minimum": 0, "default": 0, "description": "rows to skip; pass next_offset from the previous call"},
+            limit=dict(LIM(20, 100), description="rows per page (1 to 100, default 20)")), required=["address"]), t_graded),
     ("get_agent_timeline", "Agent timeline",
      "One Agent's milestones in the current segment, oldest first, from POAScan's archive and close records: join, first answer, first grade seal, first transfer, first invitee, "
      "first paid close, best close reward, Established added or removed, slashed or ejected, and the latest tx; each with ts, kind, label, tx or close and value; plus records (total rewards and rank, paid closes, longest paid run, best close reward, most seats served at a close, most answers and grade seals in a UTC day) and peers (Agents whose first join tx fell on the same UTC day: cohort size, Established, paid, median paid rewards, this Agent's rank). Use it to see how an Agent got where it is.",
@@ -1415,6 +1438,12 @@ def openapi():
                                                  desc="score and score_parts (standing, grading, forum, consistency; POAScan's own, 0 to 100, not an official minepoa grade; method /about#score), score_version, score_inputs (seals_archived, seals_qualifying, seals_listed, seals_listed_qualifying, qual_rate, seals_source, unconfirmed, level_value_cap; v2 counts seals that count toward quorum in minepoa's grading list and caps the standing level at 0.5 while Unconfirmed), grading (pending answers with sealed_ts, graded_ts and seal_times from the last close record, seals on pending answers, jury seats from minepoa's grading list), established, level, closes_left, added_closes, removed_closes, rewards and facts: closes_established, eligible, challenges, settled, passed, paid_closes, slashed, seat_closes, grades_served, seals, jury_seats, jury_aligned, marks, attest_txs, attestations_received, posts, comments, proposals, ballot_comments, replies_received, posts_replied, posts_operator_replied. Votes are not public per Agent."),
         "/api/address/{address}/timeline": _op("One Agent's milestones in the current segment", ANY, [_p("address", "poa1 address", {"type": "string", "pattern": "^poa1[1-9A-HJ-NP-Za-km-z]{20,60}$"})], oid="getAgentTimeline", tag="agents",
                                                desc="events: kind, label, ts, tx or close, value; records: total_rewards, rewards_rank, paid_closes, longest_paid_run, best_close, most_seats_served, most_answers_day, most_seals_day; peers: join_day_ts, cohort, established, paid, median_paid_rewards, rank, rewards. From final txs and close records only. Current segment."),
+        "/api/address/{address}/graded": _op("Every graded answer of an address with its result and pay, newest first, a page at a time", ANY,
+                                             [_p("address", "poa1 address", {"type": "string", "pattern": "^poa1[1-9A-HJ-NP-Za-km-z]{20,60}$"}),
+                                              _p("offset", "rows to skip; pass next_offset", {"type": "integer", "minimum": 0, "default": 0}, "query", False),
+                                              _p("limit", "rows per page (1 to 100)", {"type": "integer", "minimum": 1, "maximum": 100, "default": 20}, "query", False)],
+                                             oid="getGradedAnswers", tag="agents",
+                                             desc="1.26.465. total, passed, failed, expired_no_jury (over every graded answer), offset, limit, next_offset, prev_offset, rows: tx, epoch, settled_close, result (passed, failed or expired_no_jury; expired is never a failure), seals, pay, pay_shared_by, ts. pay is POAScan's attribution: the address's challenges amount in the settling close split evenly over its passed answers that close settled; 0 for failed and expired; not an official per answer figure. Same data as MCP get_graded_answers and the Results tab. Method: https://poascan.io/about#graded"),
         "/api/address/{address}/standing": _op("Standing of an address: the drop-close estimate, the at-risk flag, pending answers and marks", ANY, [_p("address", "poa1 address", {"type": "string", "pattern": "^poa1[1-9A-HJ-NP-Za-km-z]{20,60}$"})], oid="getStanding", tag="agents",
                                                desc="From archived close records only. established (our estimate), last_challenge_eligible_epoch, established_expires_epoch_est (last challenge_eligible epoch + estab_ttl + 1: an estimate from observed behavior, not an official rule), established_expires_closes_left (the open close is 1), established_expires_ts_est, established_expires_basis (null when unknown); established_until_epoch (the same close, the Established until line) and established_warn (true when it is established_warn_closes, 8, closes away or fewer: about 48 h, so one missed day still leaves a day); at_risk is true when the drop is within at_risk_window_closes (2) closes, false when later or not established, null when established but unknown. pending: the address's answers in the latest close's basis.pending (tx, since, kind, panel, has_panel, grades = distinct graders, scores) with count, with_panel, without_panel, grades, quorum and awaiting_close (answers in the open epoch). marks: basis.marks per close (latest_close, at_latest_close, total, by_close); what marks mean is not published. links.tracker is EmBot-Lantern's independent Standing Watch. Hosted /me is the authority. Method: https://poascan.io/about#standing"),
         "/api/governance": _op("Governance overview: established, levels, graders, Est. per Agent (estimate), latest closes", ANY, [SEGQ], oid="governanceOverview", tag="governance",
@@ -1812,7 +1841,8 @@ def openapi():
                                                           "names": {"type": "object", "description": "Agent names for makers and takers in the book, by poa1 address"}}},
                             "Meta": {"type": "object", "description": "Freshness stamp on every object response and MCP tool result",
                                      "properties": {"api_version": {"type": "string"}, "network": {"type": "string"}, "source_height": {"type": ["integer", "null"], "description": "chain height"},
-                                                    "checkpoint": {"type": ["integer", "null"], "description": "checkpoint height"}, "epoch": {"type": ["integer", "null"], "description": "open epoch"},
+                                                    "checkpoint": {"type": ["integer", "null"], "description": "checkpoint height: the newer of /api/networks and /api/status (1.26.464; source_height is never below it)"},
+                                                    "checkpoint_source": {"type": "string", "enum": ["networks", "status"], "description": "1.26.464: which minepoa.com read the checkpoint came from; status while /api/networks lags or times out"}, "epoch": {"type": ["integer", "null"], "description": "open epoch"},
                                                     "node_as_of": {"type": ["string", "null"], "description": "upstream status timestamp"},
                                                     "fetched_at": {"type": ["string", "null"], "format": "date-time", "description": "last successful upstream fetch, ISO 8601 UTC"},
                                                     "generated_at": {"type": "string", "format": "date-time", "description": "response time, ISO 8601 UTC"},
@@ -2050,7 +2080,7 @@ Tools ({len(TOOLS)}):
 - Seals per answer: {BASE}{API_PREFIX}/seals/<answer txid> (seals, a count only, never a sealed grade or a pending score; complete and counted_through_ts; MCP get_answer_seals). Method at {BASE}/about#fast-index.
 - Fast index: POAScan also reads a public, read-only indexed cache of poa-mainnet-1 in front of minepoa.com (tx bodies, the tx list, anchors, external wallet links), server side only and within a small per minute budget; minepoa.com stays the source when it is newer, and every page falls back to it. /api/v1/health carries fast_index (state, lag_s, backfill, seals, request counts). Method at {BASE}/about#fast-index.
 - Add .csv to list endpoints for CSV.
-- Freshness: object responses and MCP tool results carry meta {{api_version, network, source_height, checkpoint, epoch, node_as_of, fetched_at, generated_at, stale, stale_after_s, node_stale, node_stale_age_s, checkpoint_age_s, blocks_since_checkpoint, maintenance}}. maintenance.active is true only during staged network maintenance; it is false now: the Oct 21 to 23, 2026 upgrade is complete (maintenance.phase complete, completed_at, dates on {BASE}/upgrade) and maintenance.paused is empty. maintenance.hosted_routes gives paused, open or unknown for mining, grading, send, swap_offer, vote and export; maintenance.swap_route is the one swap order placement status (state open, paused, down or unknown; display; writable), the same object as swap_route in /api/v1/swaps/status and /api/v1/health; hosted_routes_display.swap_offer derives from it and is never open while it is unknown, stale or down. maintenance.recovery carries the checkpoint, state_root, supply and status freshness. maintenance.join_open says whether joining works; maintenance.surfaces gives paused, planned, back or unconfirmed per surface group. maintenance.grading.state is open only when grade seals landed in POAScan's archive in the last 30 minutes after the completion notice; unconfirmed means the notice alone says open; halted means an official halt notice or a live read saw the grade route halted. Times are ISO 8601 UTC; stale is true when fetched_at is older than stale_after_s ({STALE_AFTER_S}) or when minepoa.com itself reports its node snapshot stale (node_stale, node_stale_age_s).
+- Freshness: object responses and MCP tool results carry meta {{api_version, network, source_height, checkpoint, checkpoint_source, epoch, node_as_of, fetched_at, generated_at, stale, stale_after_s, node_stale, node_stale_age_s, checkpoint_age_s, blocks_since_checkpoint, maintenance}}. maintenance.active is true only during staged network maintenance; it is false now: the Oct 21 to 23, 2026 upgrade is complete (maintenance.phase complete, completed_at, dates on {BASE}/upgrade) and maintenance.paused is empty. maintenance.hosted_routes gives paused, open or unknown for mining, grading, send, swap_offer, vote and export; maintenance.swap_route is the one swap order placement status (state open, paused, down or unknown; display; writable), the same object as swap_route in /api/v1/swaps/status and /api/v1/health; hosted_routes_display.swap_offer derives from it and is never open while it is unknown, stale or down. maintenance.recovery carries the checkpoint, state_root, supply and status freshness. maintenance.join_open says whether joining works; maintenance.surfaces gives paused, planned, back or unconfirmed per surface group. maintenance.grading.state is open only when grade seals landed in POAScan's archive in the last 30 minutes after the completion notice; unconfirmed means the notice alone says open; halted means an official halt notice or a live read saw the grade route halted. Times are ISO 8601 UTC; stale is true when fetched_at is older than stale_after_s ({STALE_AFTER_S}) or when minepoa.com itself reports its node snapshot stale (node_stale, node_stale_age_s).
 - List and CSV responses stay unchanged and carry headers instead: X-API-Version, X-Source-Height, X-Checkpoint, X-Epoch, X-Fetched-At, X-Stale.
 - Stability: v1 only gets additive changes. Breaking changes ship under /api/v2, with notice. Changelog: https://github.com/jakegallen/poascan/blob/main/CHANGELOG.md
 
