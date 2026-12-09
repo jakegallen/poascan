@@ -1093,6 +1093,9 @@ VISITOR_WAIT = float(os.environ.get("POASCAN_VISITOR_WAIT", "2"))   # how long a
 GLOBAL_RATE = float(os.environ.get("POASCAN_UPSTREAM_RATE", "0.25")); GLOBAL_BURST = int(os.environ.get("POASCAN_UPSTREAM_BURST", "20"))
 CLIENT_RATE = float(os.environ.get("POASCAN_UPSTREAM_CLIENT_RATE", "0.2")); CLIENT_BURST = int(os.environ.get("POASCAN_UPSTREAM_CLIENT_BURST", "20"))
 NEG_TTL = _ei("POASCAN_NEG_TTL", 600, 60); NEG_ERR_TTL = _ei("POASCAN_NEG_ERR_TTL", 300, 30); NEG_MAX = 5000
+# 1.26.464: a visitor's unknown tx id is remembered 60 s, not NEG_TTL (10 min). A miner checking its own just-sent answer
+# got a cached 404 for 10 minutes after the tx landed (minepoa's own negative cache is 60 s). The tx budgets still apply.
+NEG_TX_TTL = _ei("POASCAN_NEG_TX_TTL", 60, 30)
 NEG_BG_TTL = _ei("POASCAN_NEG_BG_TTL", 6 * 3600, 600)   # a scheduled job's unknown tx id (e.g. rolled back by the upgrade)
 # Per-endpoint on-demand budgets inside the global one, and the shortest gap between two reads of the same address
 # (the page serves its cached copy meanwhile). With these the visitor-driven ceiling is GLOBAL_RATE*3600 per hour.
@@ -1213,7 +1216,7 @@ def fetch_ondemand(path, endpoint, key):
         if endpoint == TX_EP: d = fetch_tx(key, endpoint, ONDEMAND_TIMEOUT)
         else: d = fetch(path, timeout=ONDEMAND_TIMEOUT, endpoint=endpoint, soft=True)
         return d
-    except Missing: neg_put(endpoint + key, True); raise
+    except Missing: neg_put(endpoint + key, True, NEG_TX_TTL if endpoint == TX_EP else None); raise
     except Limited: raise
     except Shed as e: neg_put(endpoint + key, False, max(NEG_SHED_TTL, int(e.retry or 0)), cls=Shed); raise
     except Busy: neg_put(endpoint + key, False); raise
@@ -1431,6 +1434,7 @@ JOBS = [  # name, fn, interval seconds, endpoint key used for backoff
     ("hourly_retry", job_hourly_retry, 300, None),
     ("release_nudge", lambda: __import__("poascan.protocol", fromlist=["x"]).release_nudge(), 300, None),   # 1.26.226: an indexed G0 release tx not yet in /api/release triggers one early read   # health-fix 1026: a failed hourly read retried after its backoff
     ("forum", job_forum, FORUM_S, "/lableak/api/communities"),
+    ("atp_flush", lambda: __import__("poascan.atpreplay", fromlist=["x"]).flush(), 30, None),   # 1.26.464: one replay for ATP ops a page or API read stored (deferred off the request path); local only
     ("atp20", job_atp20, 300, None),   # unofficial ATP-20 replay from the local txs table; no minepoa traffic
     ("atp721", job_atp721, 300, None),   # unofficial ATP-721 replay from the local txs table; no minepoa traffic
     ("ac1art", job_ac1art, 300, None),   # unofficial AC1 artwork from the local txs table; no minepoa traffic

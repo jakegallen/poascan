@@ -11,6 +11,16 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### Reliability fixes (Dec 9 2026, from a miner's report of 503s, 404s and Degraded health)
+Additive. No field is removed or renamed.
+
+#### Fixed
+- Tx page and address reads no longer rebuild the unofficial ATP-20 and ATP-721 tables inline. The stuck and spike dumps on Dec 9 showed tx page renders queued on that rebuild with every heavy slot held, so `/api/v1/tx/<hash>`, address txs, receipts and Agent pages answered 503 `busy`. A new `atp_flush` indexer job (every 30 s, local database only) runs the one rebuild instead.
+- A tx id minepoa.com did not know yet is remembered for 60 s, not 10 minutes, so checking a just-sent answer no longer returns a cached 404 for 10 minutes after it lands.
+- `/api/v1/summary` after a restart: until the first live snapshot is built, the last good summary (kept on the volume, at most 6 h old) is served as a 200 with `X-Stale: true`, `X-POAScan-Copy: last-good`, `served: "last_good"` and `served_as_of`, instead of a 503 for minutes. It is never kept at the edge. Without a copy the 503 with Retry-After is unchanged.
+- `/api/v1/health` sends `CDN-Cache-Control: no-store`, so the edge cannot answer it with an old OK copy while origin reports Partial.
+- Two new minepoa params (`close_open_lists_from_epoch`, `open_grades_from_epoch`) are listed raw on the Protocol card until their meaning is published.
+
 ### SDK 0.7.9: check first, then resend; XSS hardening (`@poascan/sdk` and `poascan`)
 Additive. From the minepoa E176 close (opens about 9 PM PT Mon Dec 7 2026) close lists include only submissions the chain accepted (operator thread 3701, follow-up 39417). After a grade or answer submit times out, a client checks `GET /api/assignments/<addr>` (or the tx's `final=1` on `GET /api/explorer/tx/<id>`) before it resends. The SDK never submits a grade or answer and never holds a key; it ships the check.
 
