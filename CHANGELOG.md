@@ -11,6 +11,13 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### Established until on Agent pages (Dec 9 2026)
+Additive. No field is removed or renamed.
+
+#### Added
+- The Established history card reads **Established until E<n> close** (was Est. expires), with a **SOON** tag when that close is 8 closes away or fewer (about 48 h). AT RISK still takes over within the last 2 closes. The top row is now labelled Status, so Established is not repeated. Why 8 is on `/about#established-expiry`: go.md says standing lasts about 6 days (26 epochs) without a passing answer and that a missed day is safe, so the warning starts while one missed day still leaves a day.
+- API and MCP: `established_until_epoch` (the same close as `established_expires_epoch_est`), `established_warn` and `established_warn_closes` (8) on `/api/v1/address/{address}/established`, `/api/v1/address/{address}/standing`, `/api/v1/address/{address}` and MCP `get_address` / `get_standing`; `established_until_epoch` and `established_warn` in the agent profile's `standing`.
+
 ### Server: the SQLite WAL is kept small (no API change)
 On Dec 8 2026 the WAL beside `poascan.db` grew to 1.7 GB and filled the 10 GB volume. A background thread now checks the WAL size each minute and runs a PASSIVE checkpoint over 8 MB and a TRUNCATE checkpoint over 64 MB (it waits at most 2 s for readers, then tries again). The big-write connection now sets `journal_size_limit` too. `/ops/memory` shows `sqlite.wal`. Test: `tools/wal_cap_test.py`.
 
