@@ -39,6 +39,10 @@ jobs:
         run: python tools/xss_harden_test.py
       - name: WAL cap (checkpoint pass, TRUNCATE over the hard size, pinned reader, journal_size_limit)
         run: python tools/wal_cap_test.py
+      - name: Incremental pend_ix equals a full rebuild (append, finalize, changed close, shrink, seed)
+        run: python tools/pendix_incr_test.py
+      - name: Compressed close rows read the same as text rows; background conversion
+        run: python tools/closez_test.py
       - name: Unknown address is a 404 not-found state; real and archived Agents render; search rows carry balance and last activity
         run: python tools/notfound_test.py
       - name: Joining state (open, paused, derived pause)
@@ -121,6 +125,8 @@ jobs:
         run: python tools/slotlatch_test.py
       - name: ATP-20 unofficial memo replay (local transfer memos, fixtures, upsert hook, no upstream)
         run: python tools/atp20_test.py
+      - name: Reliability 1209 (request path ATP replay deferred to atp_flush, 60 s tx miss memory, last good summary after a boot, health never kept at the edge)
+        run: python tools/reliability_1209_test.py
       - name: ATP-20 unofficial read API (keyset pages, unofficial labels, coverage, no upstream)
         run: python tools/atp20_api_test.py
       - name: ATP-20 balances per address (API A to Z keyset 20, unofficial, indexed; address page ATP-20 tab only when held, 20 with Next)

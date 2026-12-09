@@ -331,7 +331,7 @@ def _regroup_reindex(CS):
     """pend_ix for kinds _regroup_closes moved (cannot run under db.init's write lock)."""
     kinds = list(dict.fromkeys(_REGROUP_REINDEX)); _REGROUP_REINDEX.clear()
     for k in kinds:
-        CS._index(k)
+        CS._index(k, full=True)   # regrouped rows: never incremental
 
 def _records_of_kind(c, CS, k):
     """Full close records of one kind: close_rows when present (raw sha/bytes kept), else a leftover list blob."""
@@ -339,7 +339,7 @@ def _records_of_kind(c, CS, k):
     if rows:
         out = []
         for slim, pending, ppos, raw_sha, raw_b in rows:
-            e = CS.join(json.loads(slim), json.loads(pending) if pending is not None else None, ppos)
+            e = CS.join(json.loads(CS._txt(slim)), json.loads(CS._txt(pending)) if pending is not None else None, ppos)
             if raw_sha or raw_b is not None:
                 if not isinstance(e, dict): e = {"_val": e}
                 e = dict(e); e["_raw"] = (raw_sha, raw_b)
@@ -539,7 +539,7 @@ def add_snap(kind, obj, ts=None):
 # This thread checks the file size every WAL_CKPT_S: over WAL_SOFT it runs a PASSIVE checkpoint, over WAL_HARD a
 # TRUNCATE one (waits up to WAL_BUSY_MS for readers, then gives up and tries again next round). It holds no lock of
 # ours, never reads a table, and never runs while the WAL is small.
-WAL_CKPT_S = int(os.environ.get("POASCAN_WAL_CKPT_S", "60"))
+WAL_CKPT_S = int(os.environ.get("POASCAN_WAL_CKPT_S", "30"))   # Dec 9 2026: 60 -> 30 s (peaks of 256 MB at 60 s)
 WAL_SOFT = 8 * 1024 * 1024
 WAL_HARD = 64 * 1024 * 1024
 WAL_BUSY_MS = 2000

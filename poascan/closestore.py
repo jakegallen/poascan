@@ -22,6 +22,9 @@ CREATE TABLE IF NOT EXISTS close_rows(kind TEXT NOT NULL, pos INTEGER NOT NULL, 
 CREATE TABLE IF NOT EXISTS close_meta(kind TEXT PRIMARY KEY, src_ts INTEGER, src_len INTEGER, n INTEGER NOT NULL, ver INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS pend_ix(kind TEXT NOT NULL, tx TEXT NOT NULL, pos0 INTEGER NOT NULL, pos1 INTEGER NOT NULL, v TEXT NOT NULL,
   PRIMARY KEY(kind, tx, pos0)) WITHOUT ROWID;
+-- 1.26.465: how far pend_ix is known good: rows at pos < n were indexed, the last of them had sig last_sig. Written in the
+-- same transaction as pend_ix. A new close then updates only the runs open at n-1 plus the new closes (see _index).
+CREATE TABLE IF NOT EXISTS pend_ix_meta(kind TEXT PRIMARY KEY, n INTEGER NOT NULL, last_sig TEXT);
 """
 VER = 1
 STUB_V = 2   # 1.26.325: close_rows are canonical; the blobs row is a stub, not the close list
@@ -78,11 +81,28 @@ def _row(kind, pos, e, raw_sha256=None, raw_bytes=None):
             raw_sha256 = raw_sha256 or raw[0]; raw_bytes = raw_bytes if raw_bytes is not None else raw[1]
     full = json.dumps(e); slim, pend, ppos = split(e); cb = RR.canonical(e)
     ep = e.get("epoch") if isinstance(e, dict) else None; ts = e.get("ts") if isinstance(e, dict) else None
-    return (kind, pos, int(ep) if isinstance(ep, (int, float)) else None, int(ts) if isinstance(ts, (int, float)) else None, slim, pend, ppos,
+    return (kind, pos, int(ep) if isinstance(ep, (int, float)) else None, int(ts) if isinstance(ts, (int, float)) else None, _z(slim), _z(pend), ppos,
             RR.sha256(cb), len(cb), hashlib.sha1(full.encode("utf-8", "surrogatepass")).hexdigest(),
             (str(raw_sha256).lower() if raw_sha256 else None), (int(raw_bytes) if raw_bytes is not None else None))
 
 def sig_of(e): return hashlib.sha1(json.dumps(e).encode("utf-8", "surrogatepass")).hexdigest()
+
+# ---------------------------------------------------------------- compressed text (Dec 9 2026)
+# slim and pending are stored as a zlib BLOB (level 6, about 2.2x for slim and 3.2x for pending on prod) instead of TEXT.
+# A str value is old uncompressed text and reads as is, so every row reads the same either way; closez_step() converts
+# old rows one at a time in the background. The text is redacted (keysafe) before it is compressed, because db._clean
+# only redacts str values. POASCAN_CLOSE_Z=0 writes plain text again.
+import zlib as _zlib, os as _os
+ZWRITE = _os.environ.get("POASCAN_CLOSE_Z", "1") != "0"
+
+def _z(t):
+    if t is None or not ZWRITE: return t
+    return _zlib.compress(db._clean(t).encode("utf-8", "surrogatepass"), 6)
+
+def _txt(v):
+    """The stored text of slim or pending: a str as is, a zlib BLOB decompressed, None as None."""
+    if isinstance(v, (bytes, bytearray, memoryview)): return _zlib.decompress(bytes(v)).decode("utf-8", "surrogatepass")
+    return v
 
 # ---------------------------------------------------------------- the blob copy rows are built from
 def blob_src(kind):
@@ -163,6 +183,7 @@ def rebuild(kind):
                 _finish(kind, src, n, ver=STUB_V)
                 return False
         c = db.conn(); n = 0; have = {r["pos"]: r["sig"] for r in db.q("SELECT pos, sig FROM close_rows WHERE kind=?", (kind,))}
+        _invalidate(kind)   # a rebuild may rewrite any position: the next _index is a full one
         for e in iter_blob(kind):
             if have.get(n) != sig_of(e):
                 with db._wlock: c.execute(INS, db._clean(_row(kind, n, e))); c.commit()
@@ -176,11 +197,14 @@ def write(kind, rows):
     with _lock:
         have = {r["pos"]: r["sig"] for r in db.q("SELECT pos, sig FROM close_rows WHERE kind=?", (kind,))}
         ch = [_row(kind, i, e) for i, e in enumerate(rows) if have.get(i) != sig_of(e)]
+        if any(r[1] in have for r in ch) or len(rows) < len(have): _invalidate(kind)   # an existing close changed or the list shrank: full reindex
         if ch: db.write(INS, ch, many=True)
         put_stub(kind, len(rows))
         _finish(kind, blob_src(kind), len(rows), ver=STUB_V)
 
 def _finish(kind, src, n, ver=None):
+    m = _ix_meta(kind)
+    if m and m[0] > n: _invalidate(kind)   # rows are cut below what pend_ix covers
     db.write_tx([("DELETE FROM close_rows WHERE kind=? AND pos>=?", (kind, n), False)])
     _index(kind)
     ver = VER if ver is None else ver
@@ -207,28 +231,94 @@ def _write_row(row):
     finally:
         c.close()
 
-def _index(kind):
+def _ix_meta(kind):
+    try: r = db.q1("SELECT n, last_sig FROM pend_ix_meta WHERE kind=?", (kind,))
+    except Exception: return None
+    return (int(r["n"]), r["last_sig"]) if r else None
+
+def _invalidate(kind):
+    """The next _index of this kind is a full rebuild (an existing close row is about to change)."""
+    db.write("DELETE FROM pend_ix_meta WHERE kind=?", (kind,))
+
+STATS = {"full": 0, "incr": 0, "noop": 0, "last_rows": 0, "last_mode": None}
+
+def _index(kind, full=False):
     """pend_ix: for each answer, the runs of consecutive closes where its pending row is unchanged (rows grow with distinct
-    rows, not with closes times answers). Rebuilt from the rows, one close's pending at a time.
+    rows, not with closes times answers).
+    1.26.465: incremental when pend_ix_meta says rows at pos < n are already indexed and close n-1 is unchanged (same sig).
+    Then only the runs still open at n-1 are reread (by primary key, from close n-1's pending answers) and only those runs
+    and the closes from n on are written. A full rebuild (every close, one transaction) rewrote about 550 MB per close and
+    was the likely source of the 1.7 GB WAL on Dec 8 2026. Any other change to an existing close row invalidates the
+    meta first (rebuild, write, _finish cut, the db.py regroup), so the result always equals a full rebuild."""
+    c = db.conn()
+    cnt = (c.execute("SELECT COUNT(*) FROM close_rows WHERE kind=?", (kind,)).fetchone() or [0])[0]
+    m = None if full else _ix_meta(kind)
+    if m and 0 < m[0] <= cnt:
+        r = c.execute("SELECT sig FROM close_rows WHERE kind=? AND pos=?", (kind, m[0] - 1)).fetchone()
+        if not r or r[0] != m[1]: m = None
+    elif m and m[0] == 0 and cnt >= 0: pass
+    else: m = None
+    if m is None: return _index_full(kind, cnt)
+    L = m[0]
+    if L == cnt:
+        STATS["noop"] += 1; STATS["last_mode"] = "noop"; return 0
+    run = {}
+    if L > 0:
+        r = c.execute("SELECT pending FROM close_rows WHERE kind=? AND pos=?", (kind, L - 1)).fetchone()
+        p = json.loads(_txt(r[0])) if r and r[0] else {}; txs = list(p) if isinstance(p, dict) else []
+        for i in range(0, len(txs), 500):
+            ch = txs[i:i + 500]
+            for t, p0, p1, v in c.execute(f"SELECT tx, pos0, pos1, v FROM pend_ix WHERE kind=? AND pos0<=? AND pos1>=? AND tx IN ({','.join('?' * len(ch))})",
+                                          (kind, L - 1, L - 1, *ch)):
+                run[t] = [p0, L - 1, v]
+    out = []
+    def emit(t, o): out.append((kind, t, o[0], o[1], o[2]))
+    last_sig = None
+    for r in c.execute("SELECT pos, pending, sig FROM close_rows WHERE kind=? AND pos>=? ORDER BY pos", (kind, L)):
+        run = _step(run, r[0], r[1], emit); last_sig = r[2]
+    for t, o in run.items(): emit(t, o)
+    w = db._big_conn()
+    try:
+        with db._wlock:
+            db.GEN[0] += 1
+            try:
+                w.execute("BEGIN IMMEDIATE")
+                for i in range(0, len(out), 300):
+                    w.executemany("INSERT OR REPLACE INTO pend_ix(kind, tx, pos0, pos1, v) VALUES(?,?,?,?,?)", [db._clean(x) for x in out[i:i + 300]])
+                w.execute("INSERT OR REPLACE INTO pend_ix_meta(kind, n, last_sig) VALUES(?,?,?)", (kind, cnt, last_sig))
+                w.commit()
+            except Exception:
+                w.rollback(); raise
+    finally:
+        w.close()
+    STATS["incr"] += 1; STATS["last_rows"] = len(out); STATS["last_mode"] = "incr"
+    return len(out)
+
+def _step(run, pos, pending_text, emit):
+    """One close of the run fold: returns the runs open after `pos`, emitting the ones that ended at pos-1."""
+    p = json.loads(_txt(pending_text)) if pending_text else {}; p = p if isinstance(p, dict) else {}; nxt = {}
+    for t, v in p.items():
+        vt = json.dumps(v); o = run.get(t)
+        if o and o[1] == pos - 1 and o[2] == vt: o[1] = pos; nxt[t] = o
+        else:
+            if o: emit(t, o)
+            nxt[t] = [pos, pos, vt]
+    for t, o in run.items():
+        if t not in nxt: emit(t, o)
+    return nxt
+
+def _index_full(kind, cnt=None):
+    """Every close, one transaction (the pre-1.26.465 path; now only when the meta is missing or invalid).
     1.26.271: completed runs spill to a temp file and insert in batches, so the JSON of every historical pending row
     is not one Python list on top of the close just parsed."""
     import os, tempfile
-    c = db.conn(); run = {}
+    c = db.conn(); run = {}; last_sig = None; n = 0
     fd, path = tempfile.mkstemp(prefix="poa-pend-", suffix=".jsonl"); os.close(fd)
     try:
         with open(path, "w", encoding="utf-8") as f:
             def emit(t, o): f.write(json.dumps([kind, t, o[0], o[1], o[2]], separators=(",", ":")) + "\n")
-            for r in c.execute("SELECT pos, pending FROM close_rows WHERE kind=? ORDER BY pos", (kind,)):   # 1.26.236: one row at a time (fetchall held every close's pending text at once)
-                p = json.loads(r[1]) if r[1] else {}; p = p if isinstance(p, dict) else {}; pos = r[0]; nxt = {}
-                for t, v in p.items():
-                    vt = json.dumps(v); o = run.get(t)
-                    if o and o[1] == pos - 1 and o[2] == vt: o[1] = pos; nxt[t] = o
-                    else:
-                        if o: emit(t, o)
-                        nxt[t] = [pos, pos, vt]
-                for t, o in run.items():
-                    if t not in nxt: emit(t, o)
-                run = nxt
+            for r in c.execute("SELECT pos, pending, sig FROM close_rows WHERE kind=? ORDER BY pos", (kind,)):   # 1.26.236: one row at a time
+                run = _step(run, r[0], r[1], emit); last_sig = r[2]; n += 1
             for t, o in run.items(): emit(t, o)
         w = db._big_conn()
         try:
@@ -244,6 +334,7 @@ def _index(kind):
                             if len(buf) >= 300:
                                 w.executemany("INSERT OR REPLACE INTO pend_ix(kind, tx, pos0, pos1, v) VALUES(?,?,?,?,?)", buf); buf.clear()
                     if buf: w.executemany("INSERT OR REPLACE INTO pend_ix(kind, tx, pos0, pos1, v) VALUES(?,?,?,?,?)", buf)
+                    w.execute("INSERT OR REPLACE INTO pend_ix_meta(kind, n, last_sig) VALUES(?,?,?)", (kind, n, last_sig))
                     w.commit()
                 except Exception:
                     w.rollback(); raise
@@ -252,7 +343,7 @@ def _index(kind):
     finally:
         try: os.unlink(path)
         except OSError: pass
-
+    STATS["full"] += 1; STATS["last_mode"] = "full"
 
 def put_stub(kind, n):
     """Replace the blobs row with a small pointer at close_rows. Never writes the close list."""
@@ -339,7 +430,31 @@ def migrate():
     for k in kinds():
         if rebuild(k): done.append(k)
     done.extend(prune_raw_blobs())
+    for k in kinds():
+        try: seed_meta(k)
+        except Exception: pass
     return done
+
+def seed_meta(kind):
+    """1.26.465 upgrade: adopt a pend_ix built by the full path before pend_ix_meta existed, so the first close after
+    the deploy is already incremental. Only when close_meta says the last _finish covered every row (close_meta.n equals
+    the row count) and every answer in the last close's pending list has the matching pend_ix run. Else: no meta, and
+    the next _index is a full rebuild."""
+    if _ix_meta(kind): return False
+    c = db.conn(); m = meta(kind)
+    cnt = (c.execute("SELECT COUNT(*) FROM close_rows WHERE kind=?", (kind,)).fetchone() or [0])[0]
+    if not m or int(m["n"]) != cnt or cnt == 0: return False
+    r = c.execute("SELECT pending, sig FROM close_rows WHERE kind=? AND pos=?", (kind, cnt - 1)).fetchone()
+    if not r: return False
+    p = json.loads(_txt(r[0])) if r[0] else {}; p = p if isinstance(p, dict) else {}
+    txs = list(p); got = {}
+    for i in range(0, len(txs), 500):
+        ch = txs[i:i + 500]
+        for t, v in c.execute(f"SELECT tx, v FROM pend_ix WHERE kind=? AND pos0<=? AND pos1>=? AND tx IN ({','.join('?' * len(ch))})", (kind, cnt - 1, cnt - 1, *ch)):
+            got[t] = v
+    if any(got.get(t) != json.dumps(v) for t, v in p.items()): return False
+    db.write("INSERT OR REPLACE INTO pend_ix_meta(kind, n, last_sig) VALUES(?,?,?)", (kind, cnt, r[1]))
+    return True
 
 # ---------------------------------------------------------------- reads
 def ver(kind): return _ver[kind]
@@ -381,7 +496,7 @@ def slim(kind):
         key = (r["pos"], r["sig"], r["ppos"]); v = prev.get(key)
         if v is None:
             t = db.q1("SELECT slim FROM close_rows WHERE kind=? AND pos=?", (kind, r["pos"]))
-            v = _compact(json.loads(t["slim"]), pool) if t else None
+            v = _compact(json.loads(_txt(t["slim"])), pool) if t else None
             if isinstance(v, dict): v = Close(v)
         if isinstance(v, Close): v.loc = (kind, r["pos"], r["ppos"], _ver[kind]); nxt[key] = v
         out.append(v)
@@ -401,7 +516,7 @@ def pending(kind, pos, ver=None):
         hit = _lru.get(k)
         if hit is not None: _lru.move_to_end(k); return hit[0]
     r = db.q1("SELECT pending, ppos FROM close_rows WHERE kind=? AND pos=?", (kind, pos))
-    v = _interned(json.loads(r["pending"])) if r and r["pending"] is not None else None
+    v = _interned(json.loads(_txt(r["pending"]))) if r and r["pending"] is not None else None
     with _lock:
         _lru[k] = (v,)
         while len(_lru) > LRU_MAX: _lru.popitem(last=False)
@@ -430,3 +545,42 @@ def pending_get(kind, pos, txs):
 def canon(kind):
     """[(pos, sha256, nbytes)] of one segment (records.index without a parse)."""
     return [(r["pos"], r["sha256"], r["nbytes"]) for r in db.q("SELECT pos, sha256, nbytes FROM close_rows WHERE kind=? ORDER BY pos", (kind,))]
+
+
+# ---------------------------------------------------------------- background conversion of old text rows (Dec 9 2026)
+ZSTATS = {"converted": 0, "saved_bytes": 0, "left": None, "done": False, "errors": 0}
+
+def closez_step():
+    """Compress one close row still stored as text. One small transaction; skipped when the row changed meanwhile
+    (sig check). Returns True when a row was converted, False when none is left."""
+    r = db.q1("SELECT kind, pos FROM close_rows WHERE typeof(slim)='text' OR typeof(pending)='text' LIMIT 1")
+    if not r: ZSTATS["done"] = True; ZSTATS["left"] = 0; return False
+    with _lock:
+        row = db.q1("SELECT slim, pending, sig FROM close_rows WHERE kind=? AND pos=?", (r["kind"], r["pos"]))
+        if not row: return True
+        s0, p0 = row["slim"], row["pending"]
+        s1 = _z(_txt(s0)) if isinstance(s0, str) else s0
+        p1 = _z(_txt(p0)) if isinstance(p0, str) else p0
+        if _txt(s1) != _txt(s0) or _txt(p1) != _txt(p0): raise ValueError("close row does not round trip")
+        before = len((s0 if isinstance(s0, str) else "").encode("utf-8", "surrogatepass")) + len((p0 if isinstance(p0, str) else "").encode("utf-8", "surrogatepass"))
+        after = (len(s1) if isinstance(s0, str) else 0) + (len(p1) if isinstance(p0, str) and p1 is not None else 0)
+        db.write("UPDATE close_rows SET slim=?, pending=? WHERE kind=? AND pos=? AND sig=?", (s1, p1, r["kind"], r["pos"], row["sig"]))
+    ZSTATS["converted"] += 1; ZSTATS["saved_bytes"] += max(0, before - after)
+    return True
+
+def start_closez(pause_s=None):
+    """Convert every old text row, one every pause_s seconds (default 5), in a daemon thread. Off with POASCAN_CLOSE_Z=0."""
+    import threading as _th, time as _t, logging as _lg
+    if not ZWRITE: return None
+    pause_s = float(_os.environ.get("POASCAN_CLOSEZ_PAUSE_S", "5")) if pause_s is None else pause_s
+    def run():
+        _t.sleep(240)
+        while True:
+            try:
+                if not closez_step():
+                    _lg.getLogger("poascan.closez").info("close rows compressed: %d rows, %d MB saved", ZSTATS["converted"], ZSTATS["saved_bytes"] >> 20); return
+            except Exception as e:
+                ZSTATS["errors"] += 1; _lg.getLogger("poascan.closez").warning("closez: %s", type(e).__name__)
+                if ZSTATS["errors"] > 20: return
+            _t.sleep(pause_s)
+    t = _th.Thread(target=run, daemon=True, name="closez"); t.start(); return t

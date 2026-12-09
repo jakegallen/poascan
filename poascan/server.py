@@ -43,6 +43,35 @@ _HEALTH_ONLY = threading.local()   # 1.26.424: True when a thread came from the 
 SUMMARY_WAIT = float(os.environ.get("POASCAN_SUMMARY_WAIT_S", "3.0"))
 _SUMMARY_LAST = {"swaps": None, "concentration": None}
 _SUMMARY_LOCK = threading.Lock()
+# 1.26.464: the last good /api/summary body, kept on the volume. After a restart the first live snapshot can take minutes
+# (the Dec 8 2026 7:20 AM PT outage answered 503 for that whole window and POASwap had no good read). Until the first
+# snapshot is built, or while swaps and concentration are not ready, this copy is served as a 200 marked
+# served "last_good" with X-Stale true. Never cached at the edge. Written at most every SUMMARY_DISK_EVERY seconds.
+SUMMARY_DISK = os.path.join(os.path.dirname(os.environ.get("POASCAN_DB", "/data/poascan.db")) or "/data", "summary-last.json")
+SUMMARY_DISK_EVERY = 60
+SUMMARY_DISK_MAX_AGE = 6 * 3600
+_SUMMARY_DISK = {"saved": 0.0}
+
+def summary_disk_save(body, now=None):
+    now = now or time.time()
+    if now - _SUMMARY_DISK["saved"] < SUMMARY_DISK_EVERY: return False
+    _SUMMARY_DISK["saved"] = now
+    try:
+        tmp = SUMMARY_DISK + ".tmp"
+        with open(tmp, "w") as f: f.write(body)
+        os.replace(tmp, SUMMARY_DISK); return True
+    except OSError: return False
+
+def summary_disk_load(now=None):
+    """(body, saved_ts) of the last good summary, marked served last_good, or None when missing or over SUMMARY_DISK_MAX_AGE."""
+    try:
+        at = os.path.getmtime(SUMMARY_DISK)
+        if (now or time.time()) - at > SUMMARY_DISK_MAX_AGE: return None
+        with open(SUMMARY_DISK) as f: d = json.load(f)
+    except (OSError, ValueError): return None
+    if not isinstance(d, dict): return None
+    d.update(served="last_good", served_as_of=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(at))), stale=True)
+    return json.dumps(d, default=str), at
 COMMIT = os.environ.get("GIT_SHA") or None   # deployed git SHA (Dockerfile ENV from the deploy build-arg); None in local builds
 # Process start/restart count, persisted in a DB blob on the Fly volume so it survives restarts (the guard exits the
 # process on a hang or an OOM, Fly restarts it, and the next boot bumps this). boot_at is this process's start time;
@@ -1852,6 +1881,13 @@ class H(BaseHTTPRequestHandler):
         GD.note_shed(kind=self._kind())
         if warming(): return self.send(503, "warming up after a restart, retry shortly\n", TXT, {"Retry-After": "10", "Cache-Control": "no-store", "X-POAScan-Warming": "1"})
         return self.send(503, "server busy, retry shortly\n", TXT, {"Retry-After": "15", "Cache-Control": "no-store"})
+    def _summary_fallback(self):
+        """1.26.464: the last good summary from the volume (200, X-Stale true, never kept at the edge), else the 503."""
+        got = summary_disk_load()
+        if not got:
+            return self.send(503, "server busy, retry shortly\n", TXT, {"Retry-After": "10", "Cache-Control": "no-store"})
+        return self.send(200, got[0], "application/json", {"Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "Access-Control-Allow-Origin": "*",
+                         "X-API-Version": AG.VERSION, "X-Stale": "true", "X-POAScan-Copy": "last-good"})
     def _swap_status_fast(self):
         """Pinned swaps/status. No SQLite and no meta rebuild on this path (both can wait out a 30 s lock)."""
         from .swap import hoststatus as SS
@@ -1948,7 +1984,7 @@ class H(BaseHTTPRequestHandler):
             if path in ("/api/summary", "/api/live"):
                 snap = HUB.snapshot(wait=SUMMARY_WAIT) if path == "/api/summary" else None
                 if path == "/api/summary" and snap is None:   # 1.26.331: first snapshot still building after a boot
-                    return self.send(503, "server busy, retry shortly\n", TXT, {"Retry-After": "10", "Cache-Control": "no-store"})
+                    return self._summary_fallback()
                 try:
                     with A.fast(wait=SUMMARY_WAIT):
                         m = AG.meta(); d = json.loads(snap) if path == "/api/summary" else dict(HUB.stats())
@@ -1964,11 +2000,11 @@ class H(BaseHTTPRequestHandler):
                     with _SUMMARY_LOCK:
                         sw = _SUMMARY_LAST["swaps"]; conc = _SUMMARY_LAST["concentration"]
                     if sw is None or conc is None:
-                        return self.send(503, "server busy, retry shortly\n", TXT, {"Retry-After": "10", "Cache-Control": "no-store"})
+                        return self._summary_fallback()
                     try:
                         with A.fast(wait=SUMMARY_WAIT): m = AG.meta()
                     except A.Busy:
-                        return self.send(503, "server busy, retry shortly\n", TXT, {"Retry-After": "10", "Cache-Control": "no-store"})
+                        return self._summary_fallback()
                     d = json.loads(snap)
                     if isinstance(d, dict):
                         d["swaps"] = sw; d["concentration"] = conc
@@ -1981,7 +2017,9 @@ class H(BaseHTTPRequestHandler):
                     if isinstance(d.get("pill"), dict): d["pill"] = {k: v for k, v in d["pill"].items() if k != "pop"}
                     d["lite"] = True
                 if path == "/api/summary" and not lite: hd["CDN-Cache-Control"] = self.SUMMARY_CDN   # refresh the edge copy; a 503 must not revive an old epoch
-                return self.send(200, json.dumps(d, default=str), "application/json", dict(AG.meta_headers(m), **hd))
+                body = json.dumps(d, default=str)
+                if path == "/api/summary" and not lite: summary_disk_save(body)
+                return self.send(200, body, "application/json", dict(AG.meta_headers(m), **hd))
             if self._norm() == "/api/apps/feed/stream":
                 # Emit-and-close SSE catch-up (poll/reconnect style): never holds a request slot open.
                 leid = self.headers.get("Last-Event-ID")
@@ -2220,7 +2258,7 @@ class H(BaseHTTPRequestHandler):
                     mh = dict(mh, **{"X-Next-Cursor": data["next_cursor"], "Access-Control-Expose-Headers": mh["Access-Control-Expose-Headers"] + ", X-Next-Cursor"})
                 if not is_list and isinstance(data, dict) and fmt != "csv": data = dict(data); data.setdefault("meta", m)
                 if p == "/api/health" and fmt != "csv":   # for uptime monitors; Fly checks /healthz so stale upstream data never pulls the machine
-                    return self.send(200 if data["ok"] else 503, json.dumps(data, default=str), "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"}))
+                    return self.send(200 if data["ok"] else 503, json.dumps(data, default=str), "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store", "CDN-Cache-Control": "no-store"}))   # 1.26.464: Cloudflare served a 5 h old OK copy of /api/v1/health on Dec 9 while origin said Partial
                 if fmt == "csv":
                     rows = data if is_list else data.get("records") if p == "/api/notices/verified" else (data.get("txs") if isinstance(data, dict) and "txs" in data else data.get("rows") if p.endswith("/assignments") or p in ("/api/agents/calibration", "/api/cohorts", "/api/reconcile", "/api/agents/at-risk", "/api/governance/at-risk", "/api/governance/directory", "/api/governance/proposals", "/api/governance/established", "/api/governance/queue", "/api/governance/grade-history", "/api/governance/grader-patterns", "/api/governance/settlement", "/api/governance/standing-changes", "/api/governance/never-established", "/api/governance/pending-horizon", "/api/governance/settle-age", "/api/governance/intake", "/api/protocol") else [data])
                     if p == "/api/governance/grader-patterns":
@@ -2420,7 +2458,10 @@ def main():
         timed("load_pages", HC.load_disk)   # 1.26.451: every other rendered page from the last checkpoint, served while it refreshes
     host = os.environ.get("HOST", "0.0.0.0"); port = int(os.environ.get("PORT", "8080"))
     HUB.start()
-    db.start_wal_checkpointer()   # 1.26.464: keeps the SQLite WAL bounded (it reached 1.7 GB on Dec 8 2026 and filled the volume)
+    db.start_wal_checkpointer()
+    try:
+        from . import closestore as _CSZ; _CSZ.start_closez()   # Dec 9 2026: old close rows to zlib, one row every 5 s, 4 min after boot
+    except Exception as e: log.warning("closez start: %s", type(e).__name__)   # 1.26.464: keeps the SQLite WAL bounded (it reached 1.7 GB on Dec 8 2026 and filled the volume)
     srv = Server((host, port), H)
     GD.start(port)
     st = __import__("threading").Thread(target=srv.serve_forever, daemon=True, name="serve"); st.start()

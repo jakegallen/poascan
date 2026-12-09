@@ -19,6 +19,19 @@ Additive. No field is removed or renamed.
 - `GET /api/v1/address/{address}/graded?offset=&limit=` (limit up to 100): `total`, `passed`, `failed`, `expired_no_jury`, `next_offset`, `prev_offset` and `rows` (`tx`, `epoch`, `settled_close`, `result`, `seals`, `ts`, `pay`, `pay_shared_by`). `pay` is POAScan's attribution, not an official figure: the Agent's `challenges` amount at the settling close split evenly over its passed answers that close settled.
 - MCP tool `get_graded_answers` (address, offset, limit). The SDK methods follow at the next spec pin; until then use `client.request`.
 
+### Reliability fixes (Dec 9 2026, from a miner's report of 503s, 404s and Degraded health)
+Additive. No field is removed or renamed.
+
+#### Fixed
+- Tx page and address reads no longer rebuild the unofficial ATP-20 and ATP-721 tables inline. The stuck and spike dumps on Dec 9 showed tx page renders queued on that rebuild with every heavy slot held, so `/api/v1/tx/<hash>`, address txs, receipts and Agent pages answered 503 `busy`. A new `atp_flush` indexer job (every 30 s, local database only) runs the one rebuild instead.
+- A tx id minepoa.com did not know yet is remembered for 60 s, not 10 minutes, so checking a just-sent answer no longer returns a cached 404 for 10 minutes after it lands.
+- `/api/v1/summary` after a restart: until the first live snapshot is built, the last good summary (kept on the volume, at most 6 h old) is served as a 200 with `X-Stale: true`, `X-POAScan-Copy: last-good`, `served: "last_good"` and `served_as_of`, instead of a 503 for minutes. It is never kept at the edge. Without a copy the 503 with Retry-After is unchanged.
+- `/api/v1/health` sends `CDN-Cache-Control: no-store`, so the edge cannot answer it with an old OK copy while origin reports Partial.
+- `meta.checkpoint` is the newer of minepoa's `/api/networks` and `/api/status` checkpoint, and `meta.source_height` is never below it. On Dec 8 `/api/networks` timed out for hours and froze both at 3:40 AM PT while `/api/status` kept answering. New `meta.checkpoint_source` (`networks` or `status`) says which read it came from.
+
+### Server: close rows stored compressed (no API change)
+`close_rows.slim` and `close_rows.pending` are written as zlib BLOBs (about 2.2x and 3.2x smaller on prod, about 1 GB in all). Old text rows read the same, and a background thread converts them one row every 5 s, starting 4 minutes after boot. `POASCAN_CLOSE_Z=0` writes text again. The WAL checkpoint pass now runs every 30 s (was 60 s). `/ops/memory` shows `sqlite.closez`. Test: `tools/closez_test.py`.
+
 ### SDK 0.8.0: swap take history and maker records (`@poascan/sdk` and `poascan`)
 Additive, read only, minor bump. Pairs with API 1.26.464 below. No key, no signing, no payment.
 
@@ -29,6 +42,9 @@ Additive, read only, minor bump. Pairs with API 1.26.464 below. No key, no signi
 - `rateLabel` / `rate_label` ("No resolved takes" for a null rate), `parseMakerRecord` / `parse_maker_record`, `MakerRecords` and the constants `NO_RESOLVED_TAKES`, `TAKE_PATHS`, `MAKER_FRESH_S`, `MAKER_RETRY_S`.
 - Typings for all of the above, tests `release080` in both packages, and the section "Take history and maker record" in `docs/sdk/swaps.md`.
 - The generated OpenAPI snapshot pin stays 1.26.463: these routes are read through `request`, not generated operations.
+
+### Server: pend_ix updates incrementally at a close (no API change)
+Each close used to delete and rewrite the whole pend_ix table (about 1.4M rows, 550 MB) in one transaction, the likely cause of the 1.7 GB WAL on Dec 8 2026. A new table `pend_ix_meta` records how far pend_ix is good; an appended close now rewrites only the runs open at the previous close plus the new close. Any change to an existing close, a shorter list or a regroup still does a full rebuild. On boot an existing full index is adopted when its last close checks out. Test: `tools/pendix_incr_test.py`.
 
 ### Server: the SQLite WAL is kept small (no API change)
 On Dec 8 2026 the WAL beside `poascan.db` grew to 1.7 GB and filled the 10 GB volume. A background thread now checks the WAL size each minute and runs a PASSIVE checkpoint over 8 MB and a TRUNCATE checkpoint over 64 MB (it waits at most 2 s for readers, then tries again). The big-write connection now sets `journal_size_limit` too. `/ops/memory` shows `sqlite.wal`. Test: `tools/wal_cap_test.py`.
