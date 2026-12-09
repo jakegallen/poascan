@@ -11,6 +11,9 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### Server: close rows stored compressed (no API change)
+`close_rows.slim` and `close_rows.pending` are written as zlib BLOBs (about 2.2x and 3.2x smaller on prod, about 1 GB in all). Old text rows read the same, and a background thread converts them one row every 5 s, starting 4 minutes after boot. `POASCAN_CLOSE_Z=0` writes text again. The WAL checkpoint pass now runs every 30 s (was 60 s). `/ops/memory` shows `sqlite.closez`. Test: `tools/closez_test.py`.
+
 ### SDK 0.8.0: swap take history and maker records (`@poascan/sdk` and `poascan`)
 Additive, read only, minor bump. Pairs with API 1.26.464 below. No key, no signing, no payment.
 
