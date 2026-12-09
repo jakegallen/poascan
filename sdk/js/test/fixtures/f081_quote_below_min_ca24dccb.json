@@ -1,0 +1,354 @@
+{
+ "quote_id": "q_f251ea40d3a9277f",
+ "created_at": "2026-12-09T15:57:07Z",
+ "expires_at": "2026-12-09T15:58:07Z",
+ "expires_ts": 1796831887,
+ "ttl_s": 60,
+ "book_version": 38,
+ "pair": {
+  "key": "best",
+  "base": "POA",
+  "asset": "SOL",
+  "chain": "solana",
+  "chain_name": "Solana"
+ },
+ "side": "buy",
+ "mode": "poa",
+ "size": 1000.0,
+ "size_unit": "POA",
+ "amount": 1000.0,
+ "unit_in": "POA",
+ "unit_out": "POA",
+ "min_poa": 1000000.0,
+ "min_poa_out": 990000.0,
+ "evidence": {
+  "book_age_s": 22,
+  "book_age_text": "22 s",
+  "book_confirmed": true,
+  "offer_expiry_ts": 1797319724,
+  "offer_expiry_at": "2026-12-15T07:28:44Z",
+  "expiring": false,
+  "payout": {
+   "verified": 1,
+   "unverified": 0,
+   "unknown": 0,
+   "all_routed_verified": true
+  }
+ },
+ "route": {
+  "type": "best",
+  "label": "Best of 2",
+  "considered": 2,
+  "legs": [
+   {
+    "pair": "SOL|solana",
+    "asset": "SOL",
+    "chain": "solana",
+    "chain_name": "Solana",
+    "pay": 0.003,
+    "pay_usd": 0.18825,
+    "network_fee": {
+     "estimate": true,
+     "amount": 5e-06,
+     "asset": "SOL",
+     "payments": 1,
+     "usd": 0.00031375,
+     "basis": "Solana base fee, 5,000 lamports per payment (the first mainnet fill paid exactly this)"
+    },
+    "price_per_1m_poa": 0.003,
+    "last_fill": 100.0,
+    "offers": [
+     {
+      "offer_id": "ca24dccbe081fb4d6168826c86affe86b2542ee3de6b69c3038de1ead48a96dd",
+      "poa": 1000000.0,
+      "pay": 0.003,
+      "asset": "SOL",
+      "chain": "solana",
+      "price_per_1m_poa": 0.003,
+      "expires_ts": 1797319724,
+      "expires_at": "2026-12-15T07:28:44Z",
+      "maker": {
+       "addr": "poa1Hbm19axcSNFQApdDpkSZjQMbpTU4sTgVnMXB6r6QRTuw",
+       "name": null,
+       "profile_url": null,
+       "explorer_url": "https://poascan.io/address/poa1Hbm19axcSNFQApdDpkSZjQMbpTU4sTgVnMXB6r6QRTuw"
+      },
+      "pending_intents": 1,
+      "contested": false,
+      "minepoa_intents": 1,
+      "minepoa_intents_receipt_ready": 0,
+      "minepoa_intents_broadcast": 0,
+      "minepoa_intents_age_s": 160,
+      "minepoa_intents_stale": false,
+      "minepoa_intents_source": "minepoa GET /api/swap-intents/<offer_id> (cached)",
+      "spoken_for": false,
+      "test": false
+     }
+    ],
+    "ask_only": false,
+    "last_label": null
+   }
+  ],
+  "offers": [
+   {
+    "offer_id": "ca24dccbe081fb4d6168826c86affe86b2542ee3de6b69c3038de1ead48a96dd",
+    "poa": 1000000.0,
+    "pay": 0.003,
+    "asset": "SOL",
+    "chain": "solana",
+    "price_per_1m_poa": 0.003,
+    "expires_ts": 1797319724,
+    "expires_at": "2026-12-15T07:28:44Z",
+    "maker": {
+     "addr": "poa1Hbm19axcSNFQApdDpkSZjQMbpTU4sTgVnMXB6r6QRTuw",
+     "name": null,
+     "profile_url": null,
+     "explorer_url": "https://poascan.io/address/poa1Hbm19axcSNFQApdDpkSZjQMbpTU4sTgVnMXB6r6QRTuw"
+    },
+    "pending_intents": 1,
+    "contested": false,
+    "minepoa_intents": 1,
+    "minepoa_intents_receipt_ready": 0,
+    "minepoa_intents_broadcast": 0,
+    "minepoa_intents_age_s": 160,
+    "minepoa_intents_stale": false,
+    "minepoa_intents_source": "minepoa GET /api/swap-intents/<offer_id> (cached)",
+    "spoken_for": false,
+    "test": false
+   }
+  ],
+  "count": 1,
+  "whole_offers_only": true,
+  "ranked": [
+   {
+    "kind": "pair",
+    "pairs": [
+     "SOL|solana"
+    ],
+    "offers": [
+     "ca24dccbe081fb4d6168826c86affe86b2542ee3de6b69c3038de1ead48a96dd"
+    ],
+    "count": 1,
+    "poa_out": 990000.0,
+    "cost": 0.188564,
+    "cost_unit": "USD",
+    "per_1m_poa": 0.190468,
+    "best": true
+   },
+   {
+    "kind": "pair",
+    "pairs": [
+     "ETH|ethereum"
+    ],
+    "offers": [
+     "2215e13f4861382484da69fa80efbf03f7c90fa19911ee41c5c7aa6bac2a9736"
+    ],
+    "count": 1,
+    "poa_out": 4950000.0,
+    "cost": 11.6315,
+    "cost_unit": "USD",
+    "per_1m_poa": 2.34979,
+    "best": false
+   }
+  ],
+  "ranked_by": "USD cost incl. estimated network fee per POA received after the swap fee"
+ },
+ "ranked": [
+  {
+   "kind": "pair",
+   "pairs": [
+    "SOL|solana"
+   ],
+   "offers": [
+    "ca24dccbe081fb4d6168826c86affe86b2542ee3de6b69c3038de1ead48a96dd"
+   ],
+   "count": 1,
+   "poa_out": 990000.0,
+   "cost": 0.188564,
+   "cost_unit": "USD",
+   "per_1m_poa": 0.190468,
+   "best": true
+  },
+  {
+   "kind": "pair",
+   "pairs": [
+    "ETH|ethereum"
+   ],
+   "offers": [
+    "2215e13f4861382484da69fa80efbf03f7c90fa19911ee41c5c7aa6bac2a9736"
+   ],
+   "count": 1,
+   "poa_out": 4950000.0,
+   "cost": 11.6315,
+   "cost_unit": "USD",
+   "per_1m_poa": 2.34979,
+   "best": false
+  }
+ ],
+ "pay_with": null,
+ "impact": {
+  "vs_last_fill_x": 0.0,
+  "basis": "The route's highest offer price over its pair's last fill (PS-019); the card and Review show a plain note at 2x and up or 0.5x and under, never a warning",
+  "ask_only": true
+ },
+ "expected": {
+  "pay_usd": 0.18825,
+  "network_fee_usd": 0.00031375,
+  "total_usd": 0.188564,
+  "pay": [
+   {
+    "asset": "SOL",
+    "chain": "solana",
+    "amount": 0.003
+   }
+  ],
+  "poa_gross": 1000000.0,
+  "poa_out": 990000.0,
+  "receive": 990000.0
+ },
+ "price": {
+  "per_1m_poa_usd": 0.190469,
+  "ask_only": true,
+  "last_label": "Ask only",
+  "basis": {
+   "has_basis": false,
+   "ask_only": true,
+   "basis_px": null,
+   "label": "Ask only",
+   "note": "No trade recently, so no basis to compare. The number shown is the lowest open ask."
+  }
+ },
+ "fee": {
+  "bp": 100,
+  "pct": 1.0,
+  "poa": 10000.0,
+  "usd": 0.019,
+  "paid_by": "taker",
+  "basis": "Taken once from the POA the escrow releases, at release"
+ },
+ "usd": {
+  "shown": true,
+  "thin": true,
+  "pay": 0.188564,
+  "receive": 1.881,
+  "premium_pct": -90.0,
+  "usd_per_poa": 1.9e-06,
+  "rates": {
+   "SOL": 62.75,
+   "ETH": 1536.52,
+   "USDC": 1.0
+  },
+  "hidden_reason": null,
+  "few_trades": true
+ },
+ "thin": true,
+ "thin_reasons": [
+  "reference",
+  "depth"
+ ],
+ "guard": {
+  "level": "caution",
+  "ok": false,
+  "confirm": false,
+  "flags": [
+   {
+    "code": "below_min",
+    "level": "caution",
+    "msg": "Smallest offer is 1e+06 POA listed (990000 POA after the fee); offers fill whole"
+   },
+   {
+    "code": "impact",
+    "level": "info",
+    "msg": "SOL on Solana: 3e-05x last sale"
+   },
+   {
+    "code": "thin",
+    "level": "caution",
+    "msg": "Few trades so far"
+   },
+   {
+    "code": "intent_pending",
+    "level": "caution",
+    "msg": "Offer ca24dccb: Another intent is pending on this offer. Don't pay until it ends. If it isn't yours, pick another offer."
+   }
+  ],
+  "thresholds": {
+   "impact_pct": {
+    "caution": 50.0,
+    "high": 200.0,
+    "extreme": 1000.0
+   },
+   "impact_note": {
+    "at_or_above_x": 2,
+    "at_or_below_x": 0.5,
+    "level": "info",
+    "blocks": false
+   },
+   "thin_min_offers": 3,
+   "thin_min_depth_usd": 100.0,
+   "thin_reference": "POAScan rule: under 5 fills or under $100 volume in 7 days",
+   "fx_stale_s": 1800,
+   "expiring_s": 600,
+   "provisional": true
+  }
+ },
+ "state": "available",
+ "swaps_live": true,
+ "pause_notice": null,
+ "safety": "Never send payment outside the network. Pay the exact amount. Overpaying holds the fill.",
+ "note": "Estimate from the mirrored book across every pair. Takes run on minepoa.com through your own Agent; POASwap never signs or holds funds.",
+ "best_fill": {
+  "side": "buy",
+  "size": 1000.0,
+  "size_unit": "POA",
+  "pair": "POA/SOL",
+  "chain": "solana",
+  "price": 0.003,
+  "price_unit": "SOL per 1M POA",
+  "usd_per_1m_poa": 0.190469,
+  "usd_shown": true,
+  "thin": true,
+  "poa_gross": 1000000.0,
+  "poa_out": 990000.0,
+  "pay": [
+   {
+    "asset": "SOL",
+    "chain": "solana",
+    "amount": 0.003
+   }
+  ],
+  "receive": 990000.0,
+  "fee": {
+   "pct": 1.0,
+   "poa": 10000.0,
+   "applied": "once",
+   "basis": "Taken once from the POA the escrow releases, at release"
+  },
+  "offers": 1,
+  "route": "best",
+  "takeable": true,
+  "test": false,
+  "quote_id": "q_f251ea40d3a9277f",
+  "expires_ts": 1796831887,
+  "book_version": 38,
+  "few_trades": true
+ },
+ "few_trades": true,
+ "few_trades_reasons": [
+  "reference",
+  "depth"
+ ],
+ "meta": {
+  "api_version": "1.1.25",
+  "commit": "64ebb501571d",
+  "deploy": "deployment-01M9DQFK55R644K6WPMTVT7BDE",
+  "site": "POASwap",
+  "source": "own ingest (minepoa.com/api/swaps, POAScan core)",
+  "synced_at": "2026-12-09T15:56:55Z",
+  "stale": false
+ },
+ "notice": "PoA chain issues. Swaps may fail.",
+ "notice_source": "poascan",
+ "notice_since": "2026-12-09T15:46:48Z",
+ "notice_detail": "Chain data stale"
+}

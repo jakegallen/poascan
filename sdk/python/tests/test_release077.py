@@ -21,7 +21,7 @@ class Release077(unittest.TestCase):
         self.assertEqual(LOOSE_ATTESTATION_OFF_FROM_EPOCH, 167)
         self.assertEqual(poascan.LOOSE_ATTESTATION_OFF_FROM_EPOCH, 167)
         self.assertEqual(poascan.quorum_via_of("loose"), "single")
-        self.assertEqual(poascan.__version__, "0.8.0")
+        self.assertEqual(poascan.__version__, "0.8.1")
 
     def test_release_mode_of(self):
         self.assertEqual(release_mode_of("auto", ACT + 3600, ACT, quorum_at=ACT + 60, quorum_via="single"), "next_walk")
