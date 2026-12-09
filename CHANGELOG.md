@@ -11,6 +11,17 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.8.0: swap take history and maker records (`@poascan/sdk` and `poascan`)
+Additive, read only, minor bump. Pairs with API 1.26.464 below. No key, no signing, no payment.
+
+#### Added
+- `client.scan.listSwaps({ status, offset, limit })` / `client.scan.list_swaps(...)`: the swap offer rows from `GET /api/v1/swaps`, each with `takes` and `take_path` where POAScan has them.
+- `swapTakes(row)` / `swap_takes(row)`: the normalized take history. A row without `takes` is unknown (`known` false, counts `null`), never 0.
+- `client.scan.getMakerRecord(addr)` / `client.scan.get_maker_record(addr)` (also on the top client): a maker's release record over the last 10 closes from `GET /api/v1/swaps/maker/<poa1>`. Cached 300 s per client, one request per address at a time, `Retry-After` honored, and the last good record returned with `stale` true and `retryAfterS` when minepoa or POAScan answers 503 or 429 and keeps failing.
+- `rateLabel` / `rate_label` ("No resolved takes" for a null rate), `parseMakerRecord` / `parse_maker_record`, `MakerRecords` and the constants `NO_RESOLVED_TAKES`, `TAKE_PATHS`, `MAKER_FRESH_S`, `MAKER_RETRY_S`.
+- Typings for all of the above, tests `release080` in both packages, and the section "Take history and maker record" in `docs/sdk/swaps.md`.
+- The generated OpenAPI snapshot pin stays 1.26.463: these routes are read through `request`, not generated operations.
+
 ### Server: the SQLite WAL is kept small (no API change)
 On Dec 8 2026 the WAL beside `poascan.db` grew to 1.7 GB and filled the 10 GB volume. A background thread now checks the WAL size each minute and runs a PASSIVE checkpoint over 8 MB and a TRUNCATE checkpoint over 64 MB (it waits at most 2 s for readers, then tries again). The big-write connection now sets `journal_size_limit` too. `/ops/memory` shows `sqlite.wal`. Test: `tools/wal_cap_test.py`.
 

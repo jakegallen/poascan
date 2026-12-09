@@ -191,27 +191,57 @@ An offer nobody has taken still carries `takes` with zeros and a `null` `last_ta
 
 POAScan caches each maker for 10 minutes, makes at most one budgeted minepoa read per address, and honours minepoa's `503` with `Retry-After 30` after a restart by waiting and serving the last good copy with `stale: true`. With no copy yet the route answers `503` with `Retry-After`: wait, then ask again. Do not read it once per offer row: group by `maker`, one call per distinct address.
 
+**SDK (0.8.0).** Read only getters in both packages. They call POAScan, never minepoa, and they keep the last good record for you.
+
+| JavaScript | Python | Returns |
+| --- | --- | --- |
+| `client.scan.listSwaps({ status, offset, limit })` | `client.scan.list_swaps(status=, offset=, limit=)` | the offer rows, each with `takes` (and `take_path` on held and filled rows) |
+| `swapTakes(row)` | `swap_takes(row)` | the row's take history: `known`, `registered`, `released`, `lapsedUnsigned` / `lapsed_unsigned`, `other`, `pending`, `lastTakeTs` / `last_take_ts`, `takePath` / `take_path`. A row without `takes` gives `known` false and every count `null`: unknown, never 0 |
+| `client.scan.getMakerRecord(addr)` | `client.scan.get_maker_record(addr)` | the maker's record (below). `client.getMakerRecord` and `client.get_maker_record` call the same |
+| `rateLabel(rate)` | `rate_label(rate)` | `"83%"`, or `"No resolved takes"` for `null`. Never `0%` for none |
+| `parseMakerRecord(body)` | `parse_maker_record(body)` | the same normalizing, for a body you read yourself |
+
+A record carries `rate` (0 to 1 or `null`), `rateLabel` / `rate_label`, `released`, `lapsedUnsigned` / `lapsed_unsigned`, `resolved`, `other`, `unreceiptedOffers` / `unreceipted_offers`, `releasedAllTime` / `released_all_time`, `windowEpochs` / `window_epochs`, `byOrigin` / `by_origin` (`hosted`, `node`, `self_custody`), `asOf`, `readAt`, `stale`, `fromCache` and `retryAfterS` / `retry_after_s`. A count the API leaves out is `null`.
+
+How a read behaves:
+
+- A record younger than 300 s comes from the SDK's own cache with no request (`fromCache` true). Pass `maxAgeS` / `max_age_s` to change that, or `force` to skip it. POAScan caches a maker for 10 minutes on top.
+- A `503` or `429` with `Retry-After` is waited out by the client, up to `maxWaitS` / `max_wait` (60 s), like any read. minepoa answers `503` with `Retry-After 30` right after a restart.
+- When the read still fails, you get the last good record with `stale` true and `retryAfterS` set, and that address is not asked again until the wait is over (at least 30 s). With no earlier record the error is raised (`Unavailable`, `RateLimited` or the network error). A `400` is never swallowed.
+- One request per address at a time, so a loop over offer rows costs one read per distinct maker. Group by `maker`.
+- A last good copy is kept 7 days, for at most 512 addresses.
+
 **JavaScript**
 
 ```js
-const rows = await c.request("GET", "/api/v1/swaps", { query: { status: "open", limit: 20 } });
-const makers = [...new Set(rows.map((r) => r.maker))];
-for (const m of makers) {
-  const rec = await c.request("GET", `/api/v1/swaps/maker/${m}`);
-  const rate = rec.release_rate_10c === null ? "No resolved takes" : `${Math.round(rec.release_rate_10c * 100)}%`;
-  console.log(m, rate, rec.released, rec.lapsed_unsigned, rec.unreceipted_offers);
+import PoascanClient, { swapTakes } from "@poascan/sdk";
+const c = new PoascanClient();
+const rows = await c.scan.listSwaps({ status: "open", limit: 20 });
+for (const row of rows) {
+  const t = swapTakes(row);
+  console.log(row.offer_id, t.known ? `${t.registered} taken, ${t.pending} open` : "takes unknown", t.takePath ?? "");
+}
+for (const m of new Set(rows.map((r) => r.maker))) {
+  const rec = await c.getMakerRecord(m);   // cached, last good copy on a 503
+  console.log(m, rec.rateLabel, rec.released, rec.lapsedUnsigned, rec.unreceiptedOffers, rec.stale ? `stale, retry in ${rec.retryAfterS}s` : "");
 }
 ```
 
 **Python**
 
 ```python
-rows = c.request("GET", "/api/v1/swaps", query={"status": "open", "limit": 20})
+from poascan import Client, swap_takes
+c = Client()
+rows = c.scan.list_swaps(status="open", limit=20)
+for row in rows:
+    t = swap_takes(row)
+    print(row["offer_id"], f"{t['registered']} taken, {t['pending']} open" if t["known"] else "takes unknown", t["take_path"] or "")
 for m in sorted({r["maker"] for r in rows}):
-    rec = c.request("GET", f"/api/v1/swaps/maker/{m}")
-    rate = "No resolved takes" if rec["release_rate_10c"] is None else f"{round(rec['release_rate_10c'] * 100)}%"
-    print(m, rate, rec["released"], rec["lapsed_unsigned"], rec["unreceipted_offers"])
+    rec = c.get_maker_record(m)   # cached, last good copy on a 503
+    print(m, rec["rate_label"], rec["released"], rec["lapsed_unsigned"], rec["unreceipted_offers"], f"stale, retry in {rec['retry_after_s']}s" if rec["stale"] else "")
 ```
+
+Without the SDK the same reads are `GET /api/v1/swaps` and `GET /api/v1/swaps/maker/<poa1 address>` (`c.request` in either client).
 
 MCP: `list_swaps` (status, offset, limit) and `get_swap_maker` (address). Pages: `/swaps` (History card and a Record column), `/tx/<offer_id>` (Takes and Record rows) and the Record card on a maker's address page. Use the record to choose a maker; a maker with lapsed unsigned takes or unreceipted offers is slow to sign, so a take can lapse before you pay. The payment rule does not change: never pay before you hold the maker's signed receipt for your own payment.
 

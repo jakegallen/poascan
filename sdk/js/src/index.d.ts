@@ -126,7 +126,13 @@ declare class BaseClient {
   stability(opId: string): "stable" | "beta" | "unstable";
 }
 export declare interface ScanClient extends ScanOps {}
-export declare class ScanClient extends BaseClient { constructor(options?: ClientOptions); }
+export declare class ScanClient extends BaseClient {
+  constructor(options?: ClientOptions);
+  /** 0.8.0: the swap offer rows from GET /api/v1/swaps, each with takes (and take_path on held and filled rows). Read only. */
+  listSwaps(options?: ListSwapsOptions): Promise<SwapRow[]>;
+  /** 0.8.0: one maker's release record over the last 10 closes (GET /api/v1/swaps/maker/<poa1>), cached. Honors Retry-After; resolves to the last good copy with stale: true when the read keeps failing. */
+  getMakerRecord(addr: string, options?: MakerRecordOptions): Promise<MakerRecord>;
+}
 export declare interface SwapClient extends SwapOps {}
 export declare class SwapClient extends BaseClient {
   constructor(options?: ClientOptions);
@@ -198,6 +204,10 @@ export declare class PoascanClient {
   scan: ScanClient;
   swap: SwapClient;
   minepoa: MinepoaClient;
+  /** 0.8.0: a maker's 10 close release record from POAScan (see ScanClient.getMakerRecord). */
+  getMakerRecord(addr: string, options?: MakerRecordOptions): Promise<MakerRecord>;
+  /** 0.8.0: swap offer rows with takes from POAScan (see ScanClient.listSwaps). */
+  listSwaps(options?: ListSwapsOptions): Promise<SwapRow[]>;
   preflight(options?: { offerId?: string; pair?: string; side?: "buy" | "sell"; amount?: number; signal?: AbortSignal; allowOffMarket?: boolean; address?: string; size?: number; taker?: string | null; paymentRef?: string | null; minepoa?: unknown }): Promise<PreflightResult>;
   spendablePoa(address: string, options?: { signal?: AbortSignal; scan?: ScanClient }): Promise<SpendablePoa>;
   receiptGuard(options: { offer: string; intent: string | { ref?: string; payment_ref?: string; paymentRef?: string }; offers?: string[]; agent?: string; signal?: AbortSignal; checkWindow?: boolean }): Promise<ReceiptGuard>;
@@ -660,3 +670,50 @@ export declare function setDefaultJournalFactory(fn: ((opts: { agent?: string | 
 export declare function multiIntentView(read: { read?: boolean; intents?: unknown[] } | null | undefined): { multiIntent: boolean | null; intentCount: number | null; candidates: Record<string, any>[]; firstTaker: Record<string, any> | null; signedCount: number; recommend: { action: "sign_first_only"; ref: string; taker: string | null; created: number | null; createdAt: string | null; reason: string } | null; orderBasis: "created" | "list_order" | null };
 /** Taker guard: blocks (hint other_taker_intent) when another taker's intent on the offer is signed or broadcast, or the offer is not open. Fails closed when unread. Pure. */
 export declare function otherTakerIntentCheck(intents: unknown[] | null | undefined, opts?: { ref?: string | null; taker?: string | null; read?: boolean; warming?: boolean; offerState?: string | null }): { ok: boolean; checked: boolean; hint: string | null; others: Record<string, any>[]; contested: boolean | null; intentCount: number | null; detail: string; [k: string]: unknown };
+
+// ---- 0.8.0: swap take history and maker records (read only) ----
+export type TakePath = "hosted" | "node" | "self_custody";
+/** A swap row from GET /api/v1/swaps. takes is left out when POAScan has not read it (unknown, never 0); take_path only on held and filled rows. */
+export interface SwapRow { offer_id?: string; maker?: string; status?: string; takes?: { registered?: number; released?: number; lapsed_unsigned?: number; other?: number; pending?: number; last_take_ts?: number | null }; take_path?: TakePath; [k: string]: any }
+export interface SwapTakes { known: boolean; registered: number | null; released: number | null; lapsedUnsigned: number | null; other: number | null; pending: number | null; lastTakeTs: number | null; takePath: TakePath | null }
+export interface MakerOriginCounts { released: number | null; lapsedUnsigned: number | null; other: number | null }
+export interface MakerRecord {
+  address: string | null;
+  /** Released over resolved takes in the last 10 closes, 0 to 1. null when nothing resolved. */
+  rate: number | null;
+  /** "83%", or "No resolved takes" when rate is null. Never 0% for none. */
+  rateLabel: string;
+  released: number | null; lapsedUnsigned: number | null; resolved: number | null; other: number | null; unreceiptedOffers: number | null; releasedAllTime: number | null;
+  windowEpochs: [number | null, number | null] | null;
+  byOrigin: Partial<Record<TakePath, MakerOriginCounts>> | null;
+  asOf: string | number | null;
+  /** When POAScan read it from minepoa. */
+  readAt: string | null;
+  /** True when this is the last good copy because the read keeps failing. */
+  stale: boolean;
+  raw: any;
+  fromCache?: boolean;
+  /** Seconds to wait before the next real read, 0 unless the last read failed. */
+  retryAfterS?: number;
+}
+export interface MakerRecordOptions { maxAgeS?: number; force?: boolean; signal?: AbortSignal }
+export interface ListSwapsOptions { status?: string; offset?: number; limit?: number; signal?: AbortSignal }
+export declare const NO_RESOLVED_TAKES: "No resolved takes";
+export declare const TAKE_PATHS: readonly TakePath[];
+export declare const MAKER_ADDR_RE: RegExp;
+export declare const MAKER_PATH: string;
+export declare const SWAPS_PATH: string;
+export declare const MAKER_FRESH_S: number;
+export declare const MAKER_RETRY_S: number;
+export declare const MAKER_KEEP_S: number;
+/** The take history of one swap row. Missing is unknown (known: false, counts null), never 0. */
+export declare function swapTakes(row: SwapRow | null | undefined): SwapTakes;
+/** "83%" from a release rate (0 to 1), "No resolved takes" for null. */
+export declare function rateLabel(rate: number | null | undefined): string;
+export declare function parseMakerRecord(body: unknown, addr?: string): MakerRecord;
+export declare class MakerRecords {
+  constructor(options?: { freshS?: number; keepS?: number; clock?: () => number });
+  forget(addr?: string): void;
+  get(scan: { request: BaseClient["request"] }, addr: string, options?: MakerRecordOptions): Promise<MakerRecord>;
+}
+export declare function listSwaps(scan: { request: BaseClient["request"] }, options?: ListSwapsOptions): Promise<SwapRow[]>;
