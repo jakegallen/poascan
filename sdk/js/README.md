@@ -18,6 +18,8 @@ const p = await c.scan.agentProfile("poa1...");        // balance, rewards, stan
 for await (const tx of c.scan.paginate("agentProfile", ["poa1..."], { maxItems: 100 })) console.log(tx.id, tx.type);
 const q = await c.swap.quote({ route: "best", poa: 1000 });   // best route across every pair
 const book = await c.swap.book();
+const rows = await c.scan.listSwaps({ status: "open", limit: 20 });   // each row carries takes (0.8.0)
+const rec = await c.getMakerRecord(rows[0].maker);                     // 10 close record, cached; rec.rateLabel is "83%" or "No resolved takes"
 ```
 
 Every operation is a method on `client.scan` (145) or `client.swap` (48). Errors are typed. Pagination, SSE streams and a fill watcher are built in.

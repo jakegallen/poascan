@@ -247,9 +247,11 @@ def fills_card(offset=0, names=None):
     def when(r):
         t = r.get("fill_ts") or r.get("created_ts")
         return rel(int(t)) if t else "···"
-    body = table(["Offer", "Maker", "POA", "State", "When"],
+    from . import takesview as TV, makerrec as MR
+    body = table(["Offer", "Maker", "POA", "State", "Takes", "Path", "Record", "When"],
                  [[offer(r), addr_link(r.get("maker"), names, (6, 4)) if r.get("maker") else "···",
-                   poa(r["poa"]) if r.get("poa") is not None else "···", state_html(r), when(r)] for r in rows],
+                   poa(r["poa"]) if r.get("poa") is not None else "···", state_html(r), TV.chips(r.get("takes")),
+                   TV.path_html(r.get("take_path")), MR.html(r["maker"], "rate") if r.get("maker") else "···", when(r)] for r in rows],
                  cls="wrapt", pri=[0, 2, 3], usd=(2,))
     pg = pager(total, off, lambda o: "/swaps" + (f"?offset={o}" if o else "") + "#fills")
     return card("Fills", body + pg, id="fills")
@@ -338,8 +340,14 @@ def page_html(qs=None):
         roff = max(0, int(((qs or {}).get("roffset") or ["0"])[0]))
     except (TypeError, ValueError):
         roff = 0
-    return head + fills_card(off, names) + refunds_card(roff)
+    try:
+        toff = max(0, int(((qs or {}).get("toffset") or ["0"])[0]))
+    except (TypeError, ValueError):
+        toff = 0
+    from . import takesview as TV, swapclient as SC
+    return head + fills_card(off, names) + TV.takes_card(SC.offers() or [], toff, names) + refunds_card(roff)
 
 def page(qs=None):
     from . import views as V
-    return V.page("Swaps", '<div class="sechead"><h1>Swaps</h1></div>' + page_html(qs), "/network")
+    from . import takesview as TV
+    return V.page("Swaps", '<div class="sechead"><h1>Swaps</h1></div>' + page_html(qs), "/network", head=TV.HEAD())

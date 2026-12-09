@@ -58,6 +58,26 @@ def _ext(chain, addr, tx=False):
     if not e: return f'<span class="mono">{E(short(addr, 6, 4))}</span>'
     return f'<a class="mono" href="{e[1 if tx else 0]}{E(addr)}" target="_blank" rel="noopener noreferrer">{E(short(addr, 6, 4))} ↗</a>'
 
+def take_rows(o):
+    """1.26.464: Takes (counts, last take, take_path when published) and the maker's 10-close Record, for one offer row."""
+    from . import takesview as TV, makerrec as MR
+    rows = TV.detail_rows(o)
+    if o.get("maker"): rows.append(("Record", MR.html(o["maker"], "chips")))
+    return rows
+
+def offer_tx_rows(oid):
+    """1.26.464: the Offer, Takes and Record rows for a swap-offer tx itself (/tx/<offer id>); [] when POAScan has no row for it."""
+    o = ((SC.offer(oid) or {}).get("offer")) if oid else None
+    if not o: return []
+    from .swaprefund import state_html, held_detail_rows
+    ch = (o["chain"] or "").lower(); asset = E(o["asset"] or "")
+    held = o.get("status") == "held" or o.get("state_label") == "Pending"
+    o2 = dict(o)
+    if held and (o.get("payment_landed") is not None or o.get("payment_landed_at")): o2.pop("warning", None)
+    out = [("Offer", f'{net_logo(ch)}<b>POA / {asset}</b> {state_html(o2, counts=not held)}')]
+    if held: out.extend(held_detail_rows(o))
+    return out + take_rows(o)
+
 def tx_rows(b, nm=None):
     """Offer and payment-proof rows for swap txs on /tx: pair, amounts, maker and the external-chain payment."""
     out = []; oid = b.get("offer") or ""; pr = b.get("proof") or {}
@@ -78,6 +98,7 @@ def tx_rows(b, nm=None):
                     f'<div class="mono wrap small">{E(oid)}</div>'))
         if held:
             out.extend(held_detail_rows(o))
+        out.extend(take_rows(o))
     elif oid:
         out.append(("Offer", f'<span class="mono wrap">{E(oid)}</span>'))
     if pr.get("ref"):
