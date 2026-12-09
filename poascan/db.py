@@ -5,6 +5,7 @@ import os, re, sqlite3, threading, json, time
 DB_PATH = os.environ.get("POASCAN_DB", os.path.join(os.path.dirname(__file__), "..", "data", "poascan.db"))
 _local = threading.local()
 _wlock = threading.Lock()
+WAL_LIMIT = 16 * 1024 * 1024   # journal_size_limit: the WAL file is cut back to this after a checkpoint resets it
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS txs(
@@ -114,7 +115,7 @@ def conn():
         c.row_factory = sqlite3.Row
         c.execute("PRAGMA journal_mode=WAL")
         c.execute("PRAGMA synchronous=NORMAL")
-        c.execute("PRAGMA journal_size_limit=16777216")   # 1.26.161: the WAL file is cut back to 16 MB after a checkpoint (it had grown to 77 MB)
+        c.execute("PRAGMA journal_size_limit=%d" % WAL_LIMIT)   # 1.26.161: the WAL file is cut back to 16 MB after a checkpoint (it had grown to 77 MB)
         _local.c = c
         with _conn_lock: _conn_live += 1
         _local.h = _Closer(c)   # replaces (and closes) any earlier holder on this thread
@@ -434,6 +435,7 @@ def _big_conn():
     writer thread after every close."""
     c = sqlite3.connect(DB_PATH, timeout=30, check_same_thread=False)
     c.execute("PRAGMA synchronous=NORMAL")
+    c.execute("PRAGMA journal_size_limit=%d" % WAL_LIMIT)   # 1.26.464: this connection runs the biggest transactions (pend_ix rebuild), so it must also cut the WAL back when it restarts it
     return c
 
 def write(sql, args=(), many=False):
@@ -529,3 +531,72 @@ def get_blob(kind):
 
 def add_snap(kind, obj, ts=None):
     write("INSERT INTO snaps(kind, ts, json) VALUES(?,?,?)", (kind, int(ts or time.time()), json.dumps(obj)))
+
+
+# ---- 1.26.464: bounded WAL. On Dec 8 2026 the WAL reached 1.7 GB beside a 7.7 GB DB on a 10 GB volume and the disk filled.
+# A WAL only shrinks when a checkpoint has copied every frame back AND no reader still pins an older snapshot; with
+# many overlapping request threads the automatic PASSIVE checkpoint can go a long time without that quiet moment.
+# This thread checks the file size every WAL_CKPT_S: over WAL_SOFT it runs a PASSIVE checkpoint, over WAL_HARD a
+# TRUNCATE one (waits up to WAL_BUSY_MS for readers, then gives up and tries again next round). It holds no lock of
+# ours, never reads a table, and never runs while the WAL is small.
+WAL_CKPT_S = int(os.environ.get("POASCAN_WAL_CKPT_S", "60"))
+WAL_SOFT = 8 * 1024 * 1024
+WAL_HARD = 64 * 1024 * 1024
+WAL_BUSY_MS = 2000
+WAL_WARN = 256 * 1024 * 1024
+_wal = {"runs": 0, "truncates": 0, "busy": 0, "last_ts": None, "last_mode": None, "size_before": None, "size_after": None, "max_seen": 0}
+_wal_thread = None
+
+def wal_size():
+    try: return os.path.getsize(DB_PATH + "-wal")
+    except OSError: return 0
+
+def wal_checkpoint_once(soft=None, hard=None):
+    """One pass: nothing when the WAL is below `soft`, PASSIVE below `hard`, TRUNCATE at or above it.
+    Returns (mode, busy, size_before, size_after); mode None when it did nothing. Never raises."""
+    soft = WAL_SOFT if soft is None else soft; hard = WAL_HARD if hard is None else hard
+    before = wal_size()
+    _wal["max_seen"] = max(_wal["max_seen"], before)
+    if before < soft: return (None, 0, before, before)
+    mode = "TRUNCATE" if before >= hard else "PASSIVE"
+    busy = 0
+    try:
+        c = sqlite3.connect(DB_PATH, timeout=WAL_BUSY_MS / 1000.0, isolation_level=None)
+        try:
+            c.execute("PRAGMA busy_timeout=%d" % WAL_BUSY_MS)
+            c.execute("PRAGMA journal_size_limit=%d" % WAL_LIMIT)
+            busy = c.execute("PRAGMA wal_checkpoint(%s)" % mode).fetchone()[0]
+        finally:
+            c.close()
+    except sqlite3.Error:
+        busy = 1
+    after = wal_size()
+    _wal.update(runs=_wal["runs"] + 1, last_ts=int(time.time()), last_mode=mode, size_before=before, size_after=after)
+    if mode == "TRUNCATE": _wal["truncates"] += 1
+    if busy: _wal["busy"] += 1
+    return (mode, busy, before, after)
+
+def _wal_loop():
+    import logging
+    log = logging.getLogger("poascan.wal")
+    last_warn = 0
+    while True:
+        time.sleep(WAL_CKPT_S)
+        try:
+            mode, busy, before, after = wal_checkpoint_once()
+            if after >= WAL_WARN and time.time() - last_warn > 600:
+                last_warn = time.time()
+                log.warning("WAL %d MB after a %s checkpoint (busy=%s): a reader or a long write is holding it open", after >> 20, mode, busy)
+        except Exception:
+            pass
+
+def start_wal_checkpointer():
+    """Start the checkpoint thread once (server main). Safe to call twice."""
+    global _wal_thread
+    if _wal_thread is not None and _wal_thread.is_alive(): return _wal_thread
+    _wal_thread = threading.Thread(target=_wal_loop, daemon=True, name="walckpt"); _wal_thread.start()
+    return _wal_thread
+
+def wal_stats():
+    d = dict(_wal); d["wal_bytes"] = wal_size(); d["limit_bytes"] = WAL_LIMIT; d["every_s"] = WAL_CKPT_S
+    return d
