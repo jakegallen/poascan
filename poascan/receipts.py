@@ -222,3 +222,97 @@ def list_html(rs):
     return table(["Answer", "Status", f"Seals / {q}" if q else "Seals", "Paid"],
                  [[f'<span class="ep dim">{_e(r, r["epoch"])}</span> <a class="mono hash" href="/tx/{E(r["tx"])}" title="{E(r["tx"])}">{E(short(r["tx"], 4, 4))}</a>',
                    status_tag(r, True), sl(r), pd(r)] for r in rs], cls="rcpt")
+
+# ---------------------------------------------------------------- graded answers (1.26.465)
+# Every graded answer of one address: the answers a close settled (basis.settled), newest first, 20 a page by default.
+# Result is passed, failed (a jury failed it) or expired_no_jury (settled with no jury: never counted as failed). Pay is
+# POAScan's attribution from public close records: the address's `challenges` amount in the close that settled the answer,
+# split evenly over its passed answers that close settled (pay_shared_by). Rewards are published per address, so this is
+# not an official per answer figure, and grading pay is not in it. Close records and the archive only, no upstream read.
+GRADED_PAGE = 20
+GRADED_MAX = 100
+
+def _graded_all(a):
+    L = _light(); st = L["settled"]
+    w, wa = S.sql()
+    rows = db.q("SELECT id, epoch, ts FROM txs WHERE from_addr=? AND type='challenge'" + w + " ORDER BY ts DESC, id DESC", (a,) + wa)
+    out = []
+    for r in rows:
+        s = st.get(r["id"]) or st.get((r["id"] or "").lower())
+        if not s: continue
+        oc = s.get("outcome") or (O.PASSED if s["passed"] else O.FAILED)
+        out.append(dict(tx=r["id"], epoch=r["epoch"], settled_close=s["close"], result=oc, seals=s.get("seals"), ts=r["ts"]))
+    passes = {}
+    for x in out:
+        if x["result"] == O.PASSED: passes[x["settled_close"]] = passes.get(x["settled_close"], 0) + 1
+    for x in out:
+        x["pay"] = None; x["pay_shared_by"] = None
+        if x["result"] != O.PASSED: x["pay"] = 0.0; continue
+        e = L["by"].get(x["settled_close"]) or {}
+        v = _num((e.get("challenges") or {}).get(a))
+        n = passes.get(x["settled_close"], 1)
+        if v is not None: x["pay"] = round(v / n, 6); x["pay_shared_by"] = n
+    return out
+
+def graded(a, offset=0, limit=GRADED_PAGE):
+    """{address, total, passed, failed, expired_no_jury, offset, limit, next_offset, prev_offset, rows, ...} for one address."""
+    offset = max(0, int(offset)); limit = max(1, min(GRADED_MAX, int(limit)))
+    allr = _graded_all(a)
+    n = len(allr); page = allr[offset:offset + limit]
+    cnt = lambda k: sum(1 for x in allr if x["result"] == k)
+    return dict(address=a, total=n, passed=cnt(O.PASSED), failed=cnt(O.FAILED), expired_no_jury=cnt(O.EXPIRED),
+                offset=offset, limit=limit, next_offset=offset + limit if offset + limit < n else None,
+                prev_offset=max(0, offset - limit) if offset > 0 else None, rows=page, segment=S.selected(),
+                pay_basis="challenges amount in the settling close, split over that close's passed answers; not an official per answer figure",
+                method="https://poascan.io/about#graded")
+
+RESULT_LABEL = {O.PASSED: "Pass", O.FAILED: "Fail", O.EXPIRED: "Expired, no jury"}
+RESULT_TAG = {O.PASSED: "ok", O.FAILED: "bad", O.EXPIRED: ""}
+
+def _graded_cells(g):
+    from .ui import poa
+    out = []
+    for x in g["rows"]:
+        sg = {"segment": g.get("segment")}
+        res = f'<span class="tag {RESULT_TAG[x["result"]]}">{RESULT_LABEL[x["result"]]}</span>'
+        if x["result"] != O.PASSED: pay = '<span class="dim">·</span>'
+        else:
+            pay = poa(x["pay"], mined=True) if x["pay"] is not None else UNK
+            if (x.get("pay_shared_by") or 1) > 1: pay += f' <span class="dim" title="Split evenly over the {x["pay_shared_by"]} passed answers that close settled">÷{x["pay_shared_by"]}</span>'
+        out.append([f'<span class="ep dim">{_e(sg, x["epoch"])}</span> <a class="mono hash" href="/tx/{E(x["tx"])}" title="{E(x["tx"])}">{E(short(x["tx"], 4, 4))}</a>',
+                    res, f'<a href="/epoch/{int(x["settled_close"])}">{_e(sg, x["settled_close"])}</a>', pay])
+    return out
+
+def graded_table(g):
+    return table(["Answer", "Outcome", "Settled", "Pay"], _graded_cells(g), cls="rcpt graded", pri=(0, 1, 3), usd=(3,))
+
+def graded_rows_html(g):
+    """The tbody rows of one page (the pager swaps them in place)."""
+    t = graded_table(g); i = t.find("<tbody>"); j = t.rfind("</tbody>")
+    return t[i + 7:j] if i >= 0 and j > i else ""
+
+def graded_pager(g):
+    """'21 to 40 of 121' with Back and Next buttons. One page at a time, never infinite scroll."""
+    if not g["total"]: return ""
+    a = E(g["address"]); lo = g["offset"] + 1; hi = g["offset"] + len(g["rows"])
+    def b(lbl, o):
+        if o is None: return f'<button type="button" class="btn ghost" disabled>{lbl}</button>'
+        return f'<button type="button" class="btn ghost pg-btn" data-pg="/fragment/graded?address={a}&amp;offset={int(o)}">{lbl}</button>'
+    return f'<div class="pager"><span class="dim pg-at">{lo:,} to {hi:,} of {g["total"]:,}</span>' + b("Back", g["prev_offset"]) + b("Next", g["next_offset"]) + '</div>'
+
+def graded_card_html(g):
+    """The Graded card body: totals, one page of rows and the pager."""
+    if not g["total"]: return '<p class="na">No graded answers yet.</p>'
+    tot = (f'<div class="gsum"><span>Pass <b class="num">{g["passed"]:,}</b></span><span>Fail <b class="num">{g["failed"]:,}</b></span>'
+           f'<span>Expired, no jury <b class="num">{g["expired_no_jury"]:,}</b></span></div>')
+    return tot + graded_table(g) + graded_pager(g)
+
+def graded_fragment(qs):
+    """/fragment/graded: {html, pager} for one page. ValueError on a bad address or offset."""
+    import re as _re
+    a = (qs.get("address") or [""])[0]
+    if not _re.fullmatch(r"poa1[1-9A-HJ-NP-Za-km-z]{20,60}", a): raise ValueError("address")
+    o = int((qs.get("offset") or ["0"])[0])
+    if o < 0 or o > 10 ** 6: raise ValueError("offset")
+    g = graded(a, o, GRADED_PAGE)
+    return dict(html=graded_rows_html(g), pager=graded_pager(g), offset=g["offset"], total=g["total"])
