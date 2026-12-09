@@ -125,6 +125,8 @@ jobs:
         run: python tools/slotlatch_test.py
       - name: ATP-20 unofficial memo replay (local transfer memos, fixtures, upsert hook, no upstream)
         run: python tools/atp20_test.py
+      - name: Reliability 1209 (request path ATP replay deferred to atp_flush, 60 s tx miss memory, last good summary after a boot, health never kept at the edge)
+        run: python tools/reliability_1209_test.py
       - name: ATP-20 unofficial read API (keyset pages, unofficial labels, coverage, no upstream)
         run: python tools/atp20_api_test.py
       - name: ATP-20 balances per address (API A to Z keyset 20, unofficial, indexed; address page ATP-20 tab only when held, 20 with Next)

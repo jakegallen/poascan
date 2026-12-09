@@ -10,6 +10,29 @@ from . import atp20 as T20
 from . import atp721 as T721
 
 LOCK = threading.Lock()
+# 1.26.464: a page or API read that stores one tx (a tx page, an address read, the fast index) used to run the full
+# combined replay inline, under LOCK, while holding a heavy slot. On Dec 9 2026 the stuck and spike dumps showed tx page
+# renders queued on LOCK and the db write lock with every heavy slot held, so /api/v1/tx, address txs and receipts shed
+# 503. Those sources now only mark the tables dirty; the "atp_flush" indexer job replays once within FLUSH_S.
+DEFER_SOURCES = ("explorer/tx", "explorer/address", "fast-index")
+FLUSH_S = 30
+_DIRTY = threading.Event()
+
+def defer():
+    """Mark ATP-20 and ATP-721 state for one replay by the background flush (no work on the caller's thread)."""
+    _DIRTY.set()
+
+def dirty():
+    return _DIRTY.is_set()
+
+def flush():
+    """The background job: one combined replay when a deferred ingest changed an op. Local database only."""
+    if not _DIRTY.is_set(): return 0
+    _DIRTY.clear()
+    try: return replay()
+    except Exception:
+        _DIRTY.set(); raise
+
 FEE_DEBIT = "minter"
 FEE_NOTE = ("On a valid ATP-721 mint, the fee in fee_tick is debited from the minter's unofficial "
             "ATP-20 balance, burn_pct is burned, and the rest is credited to the collection deployer. "

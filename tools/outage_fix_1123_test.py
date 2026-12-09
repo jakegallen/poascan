@@ -147,6 +147,13 @@ try:
     dt = time.time() - t0
     ok(caught and 0.18 <= dt < 1.0, f"cold swap/api waiter fails fast with SW.Busy after ~BUILD_WAIT ({dt*1000:.0f}ms)")
 
+    # 1.26.464: with a last good copy on the volume the cold summary is a fast 200 marked last-good; without one, the 503
+    have = os.path.exists(SV.SUMMARY_DISK)
+    if have:
+        t0 = time.time(); st, hd, body = http_get("/api/summary", timeout=2.0); dt = time.time() - t0
+        ok(st == 200 and hd.get("x-poascan-copy") == "last-good" and hd.get("cdn-cache-control") == "no-store" and json.loads(body).get("served") == "last_good" and dt < 1.0,
+           f"cold /api/summary with a copy on the volume serves it fast ({st}, {dt*1000:.0f}ms)")
+        os.remove(SV.SUMMARY_DISK)
     for ep in ("/api/summary", "/api/v1/summary"):
         t0 = time.time()
         st, hd, body = http_get(ep, timeout=2.0)
@@ -208,6 +215,8 @@ try:
     with SV._SUMMARY_LOCK:
         SV._SUMMARY_LAST["swaps"] = None
         SV._SUMMARY_LAST["concentration"] = None
+    try: os.remove(SV.SUMMARY_DISK)
+    except OSError: pass
     t0 = time.time()
     st3, hd3, _ = http_get("/api/summary", timeout=2.0)
     dt3 = time.time() - t0
