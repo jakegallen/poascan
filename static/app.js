@@ -592,6 +592,14 @@ paintIds();times();charts();sortables();pris();usdInit();tick();
 (function clk(){setTimeout(function(){tick();clk()},1000-Date.now()%1000+8)})();   /* on the second, so the last minute ticks evenly */
 if($("#score")){scoreSlide();setInterval(scoreSlide,BM.on&&!RM?1000:5000);benchInit()}
 if(BM.demo)D.addEventListener("poa:demo",function(e){var d=e.detail||{};if(d.score)scoreIngest(d.score);if(d.snap)apply(d.snap)});   /* dev only: the server sets data-demo only with POASCAN_DEV_DEMO=1 */
+/* Graded pager (1.26.465): Back and Next swap one page of rows in place; never infinite scroll */
+D.addEventListener("click",function(e){var b=e.target.closest&&e.target.closest(".pg-btn");if(!b||b.disabled)return;e.preventDefault();
+ var cb=b.closest(".cb"),tb=cb&&$("tbody",cb),pg=b.closest(".pager");if(!tb||!pg)return;b.disabled=true;
+ fetch(b.dataset.pg,{headers:{Accept:"application/json"}}).then(function(r){if(!r.ok)throw 0;return r.json()}).then(function(d){
+  tb.innerHTML=d.html;paintIds(tb);times(tb);pris(cb);if($(".utog"))usdApply(usdOn());
+  var t=D.createElement("div");t.innerHTML=d.pager;var np=t.firstElementChild;if(np)pg.replaceWith(np);
+  var r=cb.getBoundingClientRect();if(r.top<0)cb.scrollIntoView({block:"start"})})
+ .catch(function(){b.disabled=false;b.textContent="Retry"})});
 /* Load more: appends the next keyset page to the card's table; the button carries the next cursor */
 D.addEventListener("click",function(e){var b=e.target.closest&&e.target.closest(".more-btn");if(!b||b.disabled)return;e.preventDefault();
  var tb=$("tbody",b.closest(".cb"));if(!tb)return;b.disabled=true;b.textContent="Loading";

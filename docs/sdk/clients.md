@@ -54,7 +54,7 @@ Options on `Client` and `PoascanClient` apply to all three clients.
 
 ## Per-call options
 
-JavaScript operations take `{ signal, secret, token, ...query }` as their last argument (`OpOptions`). `signal` is an `AbortSignal`. `secret` is sent as `X-POAScan-Secret`; `token` as `X-POASwap-Token` or `Authorization: Bearer`. `client.request(method, path, { query, body, headers, signal })` is the raw call (same safety rules).
+JavaScript operations take `{ signal, secret, token, ...query }` as their last argument (`OpOptions`). `signal` is an `AbortSignal`. `secret` is sent as `X-POAScan-Secret`; `token` as `X-POASwap-Token` or `Authorization: Bearer`. `client.request(method, path, { query, body, headers, signal })` is the raw call (same safety rules). Endpoints newer than the SDK's pinned spec, such as `GET /api/v1/address/{address}/graded` (every graded answer with Outcome and Pay, 20 a page, `offset` and `limit`), go through `client.request` until the next SDK release.
 
 ## Pagination
 
