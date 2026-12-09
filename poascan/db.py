@@ -13,8 +13,6 @@ CREATE TABLE IF NOT EXISTS txs(
   invited_by TEXT, epoch INTEGER, ts INTEGER, atts INTEGER, k INTEGER, final INTEGER,
   first_seen INTEGER, last_seen INTEGER, source TEXT);
 CREATE INDEX IF NOT EXISTS txs_ts ON txs(ts DESC);
-CREATE INDEX IF NOT EXISTS txs_from ON txs(from_addr, ts DESC);
-CREATE INDEX IF NOT EXISTS txs_to ON txs(to_addr, ts DESC);
 CREATE INDEX IF NOT EXISTS txs_type ON txs(type, ts DESC);
 CREATE INDEX IF NOT EXISTS txs_from_k ON txs(from_addr, ts DESC, id DESC);
 CREATE INDEX IF NOT EXISTS txs_from_type ON txs(from_addr, type, ts DESC);   -- 1.26.235: one Agent's txs of one type (grading tab, answer counts) without scanning every tx of that type
@@ -600,3 +598,29 @@ def start_wal_checkpointer():
 def wal_stats():
     d = dict(_wal); d["wal_bytes"] = wal_size(); d["limit_bytes"] = WAL_LIMIT; d["every_s"] = WAL_CKPT_S
     return d
+
+
+# ---- Dec 9 2026: txs_from(from_addr, ts DESC) and txs_to(to_addr, ts DESC) were strict prefixes of txs_from_k and
+# txs_to_k (same columns in the same order, plus id DESC), so every lookup they served is served the same way by the
+# longer index. Together about 411 MB on prod. Dropped off the boot path (a DROP walks every page), from a thread.
+REDUNDANT_INDEXES = ("txs_from", "txs_to")
+
+def drop_redundant_indexes():
+    """Drop each index in REDUNDANT_INDEXES that still exists. Idempotent. Returns the names dropped."""
+    out = []
+    for ix in REDUNDANT_INDEXES:
+        if q1("SELECT name FROM sqlite_master WHERE type='index' AND name=?", (ix,)):
+            write(f"DROP INDEX IF EXISTS {ix}"); out.append(ix)
+    return out
+
+def start_index_cleanup(delay_s=None):
+    delay_s = int(os.environ.get("POASCAN_IXDROP_DELAY_S", "180")) if delay_s is None else delay_s
+    def run():
+        import logging
+        time.sleep(delay_s)
+        try:
+            d = drop_redundant_indexes()
+            if d: logging.getLogger("poascan.db").info("dropped redundant indexes: %s", ", ".join(d))
+        except Exception as e:
+            logging.getLogger("poascan.db").warning("index cleanup: %s", type(e).__name__)
+    t = threading.Thread(target=run, daemon=True, name="ixdrop"); t.start(); return t
