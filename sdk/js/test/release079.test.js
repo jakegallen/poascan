@@ -16,7 +16,7 @@ function fake(routes) {
 const noSleep = () => { const waits = []; const f = async (ms) => { waits.push(ms); }; f.waits = waits; return f; };
 
 test("exports, version and typings", () => {
-  assert.equal(SDK.VERSION, "0.7.9");
+  assert.equal(SDK.VERSION, "0.8.0");
   for (const m of [SDK, BROWSER]) assert.equal(typeof m.submissionLanded, "function");
   assert.equal(SDK.SUBMISSION_CHECK_MIN_INTERVAL_MS, 5000);
   const dts = readFileSync(new URL("../src/index.d.ts", import.meta.url), "utf8");

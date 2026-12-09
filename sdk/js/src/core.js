@@ -13,6 +13,7 @@ import * as PLAN from "./plan.js";
 import * as FLOW from "./flow.js";
 import * as ALERTS from "./alerts.js";
 import { account as accountRead } from "./account.js";
+import { MakerRecords, listSwaps as listSwapsRead } from "./takes.js";
 export { SWAP_STAGES, OFFER_STATES, POA_UNIT, OFFER_TTL, poa, stageOf, quoteResult, newIdempotencyKey, isIdempotencyKey, memoryKeyStore, idempotencyKeys,
   isUnknownWriteOutcome, makerOfferPlan, quoteToTake, preflight, watchAsk, waitForOffer, fillIdOf, fillConfirmed, attestationsOf, stuckClock, awaitingAttestationOf, awaitingAttestationReason, askPricePer1M, bestSameSideAskPx, offMarketCheck, makerAddr, swapOf, scanOf, spendablePoa, bookReadState, durableInfoOf, NONCE_REFRESH_LAMPORTS } from "./plan.js";
 export { OFFER_STAGES, END_STAGES, FLOW_STAGES, offerStageOf, paymentRefFrom, broadcastOf, receiptSignedOf, window, waitUntilReady, waitFor, settlement, refundsByOffer, refundsFromRecord, refundsFromStatus, unwrapSwapRow, reclaim, createOfferSafe, onceLock, memoryLockStore,
@@ -26,6 +27,8 @@ export { PoascanError, BadRequest, Forbidden, Unauthorized, NotFound, RateLimite
   Conflict, SlotLatched, ReauthRequired, OutcomeUnknown, WaitTimeout, FlowStopped, isLatched, parseWarming, classifyError, normalizeFee,
   cleanText, isMissing, isWarming, warmingInfo, orNull };
 export { parseSse, judgeFill, FillTimeout, STREAMS, DEFAULT_MAX_MESSAGE_BYTES };
+export { swapTakes, rateLabel, parseMakerRecord, MakerRecords, MAKER_ADDR_RE, MAKER_PATH, SWAPS_PATH, MAKER_FRESH_S, MAKER_RETRY_S, MAKER_KEEP_S, NO_RESOLVED_TAKES, TAKE_PATHS } from "./takes.js";
+export { listSwapsRead as listSwaps };
 export { account, parseAccount, ACCOUNT_PATH, ADDR_RE as ACCOUNT_ADDR_RE } from "./account.js";
 // 0.7.6: exported at runtime (declared in index.d.ts since 0.7.4; Python already exported them), plus JS parity for multiIntentView and otherTakerIntentCheck.
 export { scopePendingReceipts, fillBeatsBook, releaseOf, multiIntentView, otherTakerIntentCheck, OFFER_OPEN_STATES, W18_OBSERVED_LAG_S, SCOPED_RECEIPT_ROUTE, ORPHAN_REFUND_PATH } from "./intents.js";
@@ -36,7 +39,7 @@ export const SCAN_OPS = SCAN.OPS, SWAP_OPS = SWAP.OPS, SCAN_SPEC_VERSION = SCAN.
 export const DEFAULT_BASE = "https://poascan.io";
 export const SWAP_BASE = "https://poaswap.io/api/v1";
 const NO_QUERY = new Set(["token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"]);
-export const VERSION = "0.7.9";
+export const VERSION = "0.8.0";
 export const MINEPOA_BASE = "https://minepoa.com";
 export const MINEPOA_ALT_BASE = "https://minepoa.org";
 /** The payout.state values POASwap reports on a /book ask and after a fill. Anything else a future server sends reads as "unknown". */
@@ -233,7 +236,12 @@ function itemsOf(page) {
 
 /** POAScan: the read-only explorer for Proof of Agent. */
 export class ScanClient extends BaseClient {
-  constructor({ baseUrl = DEFAULT_BASE, ...o } = {}) { super({ baseUrl, ...o }); }
+  constructor({ baseUrl = DEFAULT_BASE, ...o } = {}) { super({ baseUrl, ...o }); this._makers = new MakerRecords(); }
+  /** 0.8.0: the swap offer rows from GET /api/v1/swaps, each with takes (and take_path on held and filled rows). Read only. */
+  listSwaps(opts = {}) { return listSwapsRead(this, opts); }
+  /** 0.8.0: one maker's release record over the last 10 closes (GET /api/v1/swaps/maker/<poa1>), cached. Honors Retry-After and resolves
+   *  to the last good copy with stale: true when the read keeps failing. See takes.js. */
+  getMakerRecord(addr, opts = {}) { return this._makers.get(this, addr, opts); }
 }
 ScanClient.OPS = SCAN.OPS; ScanClient.STABILITY = SCAN.STABILITY; ScanClient.SPEC_VERSION = SCAN.SPEC_VERSION;
 SCAN.installScanOps(ScanClient);
@@ -330,5 +338,9 @@ export class PoascanClient {
   preflight(opts) { return PLAN.preflight(this, opts); }
   spendablePoa(address, opts) { return PLAN.spendablePoa(this, address, opts); }
   receiptGuard(opts) { return FLOW.receiptGuard(this.swap, opts); }
+  /** 0.8.0: a maker's 10 close release record from POAScan, cached, last good copy on a 503. See ScanClient.getMakerRecord. */
+  getMakerRecord(addr, opts) { return this.scan.getMakerRecord(addr, opts); }
+  /** 0.8.0: swap offer rows with takes from POAScan. See ScanClient.listSwaps. */
+  listSwaps(opts) { return this.scan.listSwaps(opts); }
 }
 export default PoascanClient;

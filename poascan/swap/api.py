@@ -47,6 +47,11 @@ def enrich(rows):
         r.update(settle(r, r["offer_id"] in rs, r["offer_id"] in fs))
         nf = node_fields(r)
         r.update(nf)
+        tk = r.pop("takes_json", None); tp = r.pop("take_path", None)
+        if tk:
+            try: r["takes"] = json.loads(tk)
+            except ValueError: pass
+        if tp: r["take_path"] = tp
         for k in ("node_state_ts", "node_checked", "node_err", "node_atts", "node_phase", "qualified_atts", "node_fill_atts", "payment_landed_at"): r.pop(k, None)
         if "payment_landed" in r and r["payment_landed"] is None: r.pop("payment_landed")
         if nf.get("payment_landed_at"):
