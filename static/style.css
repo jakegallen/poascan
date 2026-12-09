@@ -243,6 +243,7 @@ td>.ag,li>.ag,.fw>.ag{max-width:100%}
 .chip.on,.chip:hover{border-color:var(--gold-edge);color:var(--amber);text-decoration:none;background:color-mix(in srgb,var(--gold) 5%,transparent)}.chip small{color:var(--dim);font:400 var(--t12) var(--mono)}
 .pager{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:flex-end;margin-top:12px;font-size:var(--t14)}
 .pager a{display:inline-flex;align-items:center;min-height:36px;padding:0 10px;border:1px solid var(--line2);border-radius:var(--r-md)}.pager a:hover{text-decoration:none;border-color:var(--gold-edge)}.pager span{color:var(--lbl)}
+.pager button{display:inline-flex;align-items:center;min-height:36px;padding:0 10px;border:1px solid var(--line2);border-radius:var(--r-md);background:transparent;color:inherit;font:inherit;cursor:pointer}.pager button:hover:not(:disabled){border-color:var(--gold-edge)}.pager button:disabled{opacity:.4;cursor:default}.pager .pg-at{margin-right:auto}
 .kv{display:grid;grid-template-columns:240px minmax(0,1fr);gap:14px;padding:12px 0;border-bottom:1px solid var(--row);font-size:var(--t14);align-items:center}
 .kv>span{color:var(--lbl);font-size:var(--t12);font-weight:600;letter-spacing:var(--track-label);text-transform:uppercase}
 .kv .wrap{word-break:break-all;max-width:none;margin:0;padding:0}.kv .mono{word-break:break-all}
@@ -343,7 +344,7 @@ h3{font-size:var(--t14);font-weight:600;letter-spacing:var(--track-label);text-t
  /* tipfix: the pinned column never covers the whole table (tags after an Agent wrap under it), so every column and its ? stays reachable */
  .tw td:first-child{white-space:normal}
  td,th{padding:12px 10px}
- .chip{min-height:44px;padding:0 14px}.pager a{min-height:44px;padding:0 14px}.more{min-height:44px}
+ .chip{min-height:44px;padding:0 14px}.pager a,.pager button{min-height:44px;padding:0 14px}.more{min-height:44px}
  .cp{width:32px;height:32px}
  
  

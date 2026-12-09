@@ -291,7 +291,9 @@ def ingest(rows, source=""):
                w["meta_cid"], w["mint_auth"], w["memo"], w["ts"], w["nonce"], w["anchor_height"], w["final"],
                w["source"], w["valid"], w["reason"]) for w in writes], many=True)
     if changed or any(not known.get(w["txid"]) for w in writes):
-        replay()
+        from . import atpreplay as AR   # 1.26.464: a request path source defers to the atp_flush job
+        if source in AR.DEFER_SOURCES: AR.defer()
+        else: AR.replay()
     return len(writes)
 
 
