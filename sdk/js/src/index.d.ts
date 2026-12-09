@@ -698,13 +698,21 @@ export interface MakerRecord {
 }
 export interface MakerRecordOptions { maxAgeS?: number; force?: boolean; signal?: AbortSignal }
 export interface ListSwapsOptions { status?: string; offset?: number; limit?: number; signal?: AbortSignal }
+/** The label for a maker with no resolved takes in the window ("No resolved takes"). Show it, never 0%. */
 export declare const NO_RESOLVED_TAKES: "No resolved takes";
+/** The take paths a held or filled swap row can carry: hosted, node or self_custody. */
 export declare const TAKE_PATHS: readonly TakePath[];
+/** A poa1 address, the only input getMakerRecord accepts. */
 export declare const MAKER_ADDR_RE: RegExp;
+/** The POAScan path of a maker record, without the address: /api/v1/swaps/maker/. */
 export declare const MAKER_PATH: string;
+/** The POAScan path of the swap offer rows: /api/v1/swaps. */
 export declare const SWAPS_PATH: string;
+/** Seconds a cached maker record is served without a request (300). */
 export declare const MAKER_FRESH_S: number;
+/** Seconds to wait after a failed maker read that gave no Retry-After (30). */
 export declare const MAKER_RETRY_S: number;
+/** Seconds a last good maker record is kept (7 days). */
 export declare const MAKER_KEEP_S: number;
 /** The take history of one swap row. Missing is unknown (known: false, counts null), never 0. */
 export declare function swapTakes(row: SwapRow | null | undefined): SwapTakes;

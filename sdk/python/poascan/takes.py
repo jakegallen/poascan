@@ -28,7 +28,9 @@ MAKER_RETRY_S = 30.0
 #: A last good copy is kept this long (7 days) and at most this many addresses.
 MAKER_KEEP_S = 7 * 24 * 3600.0
 MAKER_MAX_ENTRIES = 512
+#: The label for a maker with no resolved takes in the window ("No resolved takes"). Show it, never 0%.
 NO_RESOLVED_TAKES = "No resolved takes"
+#: The take paths a held or filled swap row can carry: hosted, node or self_custody.
 TAKE_PATHS = ("hosted", "node", "self_custody")
 _TAKE_KEYS = ("registered", "released", "lapsed_unsigned", "other", "pending")
 
