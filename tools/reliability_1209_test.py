@@ -36,6 +36,20 @@ check("deferred op is in the replayed state", "SEAL" in toks)
 check("atp_flush is a 30 s indexer job with no endpoint", any(j[0] == "atp_flush" and j[2] == 30 and j[3] is None for j in IX.JOBS))
 check("visitor tx miss remembered 60 s", IX.NEG_TX_TTL == 60 and IX.NEG_TTL == 600)
 
+from poascan import agentapi as AG, analytics as A2
+_st, _nw = A2.status, A2.networks
+A2.status = lambda: {"checkpoint_height": 2870000, "as_of": "2026-12-09T12:45:53Z"}
+A2.networks = lambda: {"chain_id": "poa-mainnet-1", "height": 2866000, "checkpoint_height": 2865844}
+m = AG._meta_build(time.time())
+check("networks behind status: checkpoint from status, height never below it", m["checkpoint"] == 2870000 and m["checkpoint_source"] == "status" and m["source_height"] == 2870000 and m["blocks_since_checkpoint"] == 0)
+A2.networks = lambda: {"chain_id": "poa-mainnet-1", "height": 2872707, "checkpoint_height": 2875000}
+m = AG._meta_build(time.time())
+check("networks current: unchanged", m["checkpoint"] == 2875000 and m["checkpoint_source"] == "networks" and m["source_height"] == 2875000)
+A2.networks = lambda: {"chain_id": "poa-mainnet-1", "height": 2880000, "checkpoint_height": 2875000}
+m = AG._meta_build(time.time())
+check("normal shape: height and gap as before", m["source_height"] == 2880000 and m["blocks_since_checkpoint"] == 5000)
+A2.status, A2.networks = _st, _nw
+
 from poascan import server as S
 S.SUMMARY_DISK = os.path.join(tempfile.mkdtemp(), "summary-last.json"); S._SUMMARY_DISK["saved"] = 0
 check("no copy: fallback load is None", S.summary_disk_load() is None)

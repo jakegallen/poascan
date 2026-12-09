@@ -19,6 +19,7 @@ Additive. No field is removed or renamed.
 - A tx id minepoa.com did not know yet is remembered for 60 s, not 10 minutes, so checking a just-sent answer no longer returns a cached 404 for 10 minutes after it lands.
 - `/api/v1/summary` after a restart: until the first live snapshot is built, the last good summary (kept on the volume, at most 6 h old) is served as a 200 with `X-Stale: true`, `X-POAScan-Copy: last-good`, `served: "last_good"` and `served_as_of`, instead of a 503 for minutes. It is never kept at the edge. Without a copy the 503 with Retry-After is unchanged.
 - `/api/v1/health` sends `CDN-Cache-Control: no-store`, so the edge cannot answer it with an old OK copy while origin reports Partial.
+- `meta.checkpoint` is the newer of minepoa's `/api/networks` and `/api/status` checkpoint, and `meta.source_height` is never below it. On Dec 8 `/api/networks` timed out for hours and froze both at 3:40 AM PT while `/api/status` kept answering. New `meta.checkpoint_source` (`networks` or `status`) says which read it came from.
 - Two new minepoa params (`close_open_lists_from_epoch`, `open_grades_from_epoch`) are listed raw on the Protocol card until their meaning is published.
 
 ### SDK 0.7.9: check first, then resend; XSS hardening (`@poascan/sdk` and `poascan`)
