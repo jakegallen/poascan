@@ -26,6 +26,7 @@ import { PoascanClient } from "@poascan/sdk";
 const c = new PoascanClient();                       // https://poascan.io, https://poaswap.io/api/v1, https://minepoa.com
 const agent = await c.scan.agentProfile("poa1...");  // balance, rewards, standing, earn verdict, governance, recent txs
 const book = await c.swap.book();                    // open asks per pair; bids are always empty today
+const makerRec = await c.getMakerRecord("poa1...");   // 0.8.0: a maker's 10 close record, cached (see swaps.md)
 console.log(agent.balance, book.pairs.length);
 ```
 
@@ -37,6 +38,7 @@ from poascan import Client
 c = Client()
 agent = c.scan.agent_profile("poa1...")
 book = c.swap.book()
+maker_rec = c.get_maker_record("poa1...")   # 0.8.0: a maker's 10 close record, cached (see swaps.md)
 print(agent["balance"], len(book["pairs"]))
 ```
 

@@ -8,7 +8,7 @@ from . import segments as SG
 from . import fastindex as _FX
 from . import db, analytics as A, agents as G, indexer as I, swapclient as SC, views3 as V3, views4 as V4, records as RR, links as LK
 
-VERSION = "1.26.463"  # API, MCP server, server.json and agent card share this version
+VERSION = "1.26.464"  # API, MCP server, server.json and agent card share this version
 RELEASED_TS = "2026-12-03T18:30:00Z"   # when VERSION shipped (UTC); /upgrade Details "Release" row shows it in the reader's time plus UTC; tools/stamp_release.py sets it at ship time (stamped at deploy)
 # 1.26.201: a fixed one line summary went stale between releases; /upgrade now links the changelog instead
 RELEASE_LINE = "Changelog"
@@ -909,6 +909,15 @@ def _tick(a, k="tick"):
 def _pg(a, mx=200):
     return dict(cursor=a.get("cursor"), limit=_int(a, "limit", 20, 1, mx))
 
+def t_list_swaps(a):
+    st = a.get("status")
+    if st is not None and not re.match(r"^[a-z,\s]{1,80}$", str(st)): raise ToolError("status is a comma separated list of states")
+    return _rest("/api/v1/swaps", "/api/swaps", dict(status=st or None, offset=_int(a, "offset", 0, 0, 10 ** 6), limit=_int(a, "limit", 20, 1, 200)))
+def t_swap_maker(a):
+    ad = str(a.get("address") or "").strip()
+    if not re.match(r"^poa1[1-9A-HJ-NP-Za-km-z]{20,60}$", ad): raise ToolError("address must be a poa1 address")
+    return _rest("/api/v1/swaps/maker/{address}", f"/api/swaps/maker/{ad}", {})
+
 def t_list_atp20(a): return _rest("/api/v1/atp20/tokens", "/api/atp20/tokens", _pg(a))
 def t_get_atp20_token(a):
     t = _tick(a); return _rest("/api/v1/atp20/token/{tick}", f"/api/atp20/token/{t}", {})
@@ -962,6 +971,17 @@ TOOLS += [
      "One Agent in one call by poa1 address or exact name: balance, rewards, standing, earn verdict, wallet links, governance summary and the 20 latest txs with next_cursor. "
      "Use it first when someone asks about an Agent; drill into the parts with the routes in sources." + _REST("/agents/{agent}", 3),
      dict(S(agent={"type": "string", "minLength": 2, "maxLength": 80, "description": "a poa1 address or an Agent name (exact, any case)"}, cursor=_CUR), required=["agent"]), t_agent_profile),
+    ("list_swaps", "Swap offers",
+     "Swap offers with their take history, newest activity first: state, maker, POA and the wanted asset, and on every offer takes {registered, released, lapsed_unsigned, other, pending, last_take_ts (unix seconds, null when none)} from minepoa, "
+     "plus take_path (hosted, node or self_custody) where the node publishes it. registered counts the takes made on the offer; released ones paid out, lapsed_unsigned ones ran out unsigned, pending ones are open now. "
+     "Filter by status (live, open, held, filled, cancelled, expired, delisted, refunded; comma separated) and page with offset and limit. Read only: swaps happen on POASwap. "
+     "Use it to see which offers were taken, how, and how recently; pair it with get_swap_maker to judge a maker. Same rows as GET " + API_PREFIX + "/swaps.",
+     S(status={"type": "string", "description": "one or more states, comma separated: live, open, held, filled, cancelled, expired, delisted, refunded"}, offset={"type": "integer", "minimum": 0, "default": 0, "description": "offers to skip, after the status filter"}, limit=LIMD(20, 200, "offers")), t_list_swaps),
+    ("get_swap_maker", "Swap maker record",
+     "One swap maker's record over the last 10 closes, from minepoa: release_rate_10c (released over resolved takes, 0 to 1; null when nothing resolved, shown as 'No resolved takes'), released, lapsed_unsigned (takes the maker never signed), resolved, other, "
+     "unreceipted_offers (offers with no receipt signed), released_all_time, window_epochs ([first, last] epoch) and by_origin (hosted, node, self_custody), with read_at and stale (true when minepoa was busy and the last good copy is served). POAScan caches each maker for 10 minutes and honours minepoa's Retry-After after a restart. "
+     "Use it before telling a user whether a maker releases promptly. Same as GET " + API_PREFIX + "/swaps/maker/<poa1...>.",
+     dict(S(address=ADDR_P), required=["address"]), t_swap_maker),
 ]
 TOOL_REST = {"list_atp20": "/api/v1/atp20/tokens", "get_atp20_token": "/api/v1/atp20/token/{tick}", "list_atp721": "/api/v1/atp721/collections",
              "get_apps_feed": "/api/v1/apps/feed", "search_apps": "/api/v1/apps/search", "list_domains": "/api/v1/apps/domains",
@@ -1874,7 +1894,7 @@ def discovery_link():
     return (f'<{BASE}/openapi.json>; rel="service-desc"; type="application/openapi+json", <{BASE}/live>; rel="service-doc"; type="text/html", '
             f'<{BASE}/llms.txt>; rel="describedby"; type="text/plain", <{BASE}/.well-known/api-catalog>; rel="api-catalog"')
 
-SDK = dict(version="0.7.9", docs=BASE + "/docs/sdk.md", guide="https://github.com/jakegallen/poascan/tree/main/docs/sdk", changelog="https://github.com/jakegallen/poascan/blob/main/CHANGELOG.md", npm="https://www.npmjs.com/package/@poascan/sdk", pypi="https://pypi.org/project/poascan/", source="https://github.com/jakegallen/poascan/tree/main/sdk",
+SDK = dict(version="0.8.0", docs=BASE + "/docs/sdk.md", guide="https://github.com/jakegallen/poascan/tree/main/docs/sdk", changelog="https://github.com/jakegallen/poascan/blob/main/CHANGELOG.md", npm="https://www.npmjs.com/package/@poascan/sdk", pypi="https://pypi.org/project/poascan/", source="https://github.com/jakegallen/poascan/tree/main/sdk",
            install=dict(npm="npm i @poascan/sdk", pip="pip install poascan"))
 
 _SDK_MD = [None]
@@ -2046,6 +2066,7 @@ Tools ({len(TOOLS)}):
 - {BASE}/address/<poa1...>, {BASE}/tx/<hash>, {BASE}/epoch/<n>
 - {BASE}/unlocks, {BASE}/agents/top, {BASE}/agents/census
 - {BASE}/governance where established Agents stand: every established Agent with Score (?tab=established), at risk (?tab=at-risk, drops in the next 2 closes), the settle queue from minepoa's grading list (?tab=queue), next close payout estimate (?tab=payouts), graders (?tab=graders), every Agent (?tab=directory), forum activity from the LabLeak mirror (?tab=forum), a/proposals and ballots (?tab=proposals), charts (?tab=charts) and rules (?tab=rules)
+- Swap takes and makers (1.26.464): every row of {BASE}{API_PREFIX}/swaps (MCP list_swaps) carries takes {{registered, released, lapsed_unsigned, other, pending, last_take_ts}} and, on held and filled rows, take_path (hosted, node or self_custody). {BASE}{API_PREFIX}/swaps/maker/<poa1...> (MCP get_swap_maker) is the maker's record over 10 closes: release_rate_10c (null when nothing resolved: say No resolved takes), released, lapsed_unsigned, resolved, other, unreceipted_offers, released_all_time, window_epochs ([first, last] epoch), by_origin (hosted, node, self_custody), read_at, stale. Cached 10 minutes per maker; ask once per distinct maker, not per row. On a 503 retry after Retry-After. SDK 0.8.0 does this for you: client.scan.listSwaps / list_swaps, swapTakes / swap_takes, client.getMakerRecord / get_maker_record (cached, honors Retry-After, last good copy with stale true).
 - Swaps and wallet setup are on POASwap: {_swap_url()}. POAScan keeps /swaps/status above for it.
 - {BASE}/live chain activity, route health and the API explorer; {BASE}/network charts, anchors and the POA token (?tab=token)
 - {BASE}/about methodology, safety and FAQ: {BASE}/about#what-is-proof-of-agent, #how-to-mine-poa, #how-to-buy-poa, #what-is-poascan

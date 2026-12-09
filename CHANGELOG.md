@@ -11,6 +11,16 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.8.0: swap take history and maker records (`@poascan/sdk` and `poascan`)
+Additive, read only, minor bump. Pairs with API 1.26.464 below. No key, no signing, no payment.
+
+#### Added
+- `client.scan.listSwaps({ status, offset, limit })` / `client.scan.list_swaps(...)`: the swap offer rows from `GET /api/v1/swaps`, each with `takes` and `take_path` where POAScan has them.
+- `swapTakes(row)` / `swap_takes(row)`: the normalized take history. A row without `takes` is unknown (`known` false, counts `null`), never 0.
+- `client.scan.getMakerRecord(addr)` / `client.scan.get_maker_record(addr)` (also on the top client): a maker's release record over the last 10 closes from `GET /api/v1/swaps/maker/<poa1>`. Cached 300 s per client, one request per address at a time, `Retry-After` honored, and the last good record returned with `stale` true and `retryAfterS` when minepoa or POAScan answers 503 or 429 and keeps failing.
+- `rateLabel` / `rate_label` ("No resolved takes" for a null rate), `parseMakerRecord` / `parse_maker_record`, `MakerRecords` and the constants `NO_RESOLVED_TAKES`, `TAKE_PATHS`, `MAKER_FRESH_S`, `MAKER_RETRY_S`.
+- Typings for all of the above, tests `release080` in both packages, and the section "Take history and maker record" in `docs/sdk/swaps.md`.
+- The generated OpenAPI snapshot pin stays 1.26.463: these routes are read through `request`, not generated operations.
 ### Server: pend_ix updates incrementally at a close (no API change)
 Each close used to delete and rewrite the whole pend_ix table (about 1.4M rows, 550 MB) in one transaction, the likely cause of the 1.7 GB WAL on Dec 8 2026. A new table `pend_ix_meta` records how far pend_ix is good; an appended close now rewrites only the runs open at the previous close plus the new close. Any change to an existing close, a shorter list or a regroup still does a full rebuild. On boot an existing full index is adopted when its last close checks out. Test: `tools/pendix_incr_test.py`.
 
@@ -467,6 +477,18 @@ Hardening, in both languages. Existing method names and answer shapes are unchan
 - POST, PUT, PATCH and DELETE are no longer retried on their own on 429, 503 or a network error; only GET and HEAD are. `retryWrites` (`retry_writes`) opts back in. Before, a POST was retried on 429 and 503.
 - A server's error message is untrusted: links and URLs are stripped from `error.message` (`str(error)`). `error.body` stays the raw answer.
 - A `Retry-After` above the cap used to be waited for at the cap and retried; it now raises `RetryAfterTooLong`.
+
+## [1.26.464] - 2026-12-09
+Swap take history and maker records.
+
+Additive. minepoa (Dec 9 2026) now publishes each offer's takes and each maker's 10-close record; POAScan shows both read only (swaps still happen on POASwap).
+
+#### Added
+- `takes` on every `/api/v1/swaps` row (and `/swaps/<offer_id>`): `{registered, released, lapsed_unsigned, other, pending, last_take_ts}`; `take_path` (`hosted`, `node` or `self_custody`) on rows where minepoa publishes it. A row with no read leaves the field out. A thinner book row never clears an earlier read.
+- `GET /api/v1/swaps/maker/<poa1 address>`: `release_rate_10c` (null when nothing resolved), `released`, `lapsed_unsigned`, `resolved`, `unreceipted_offers`, `window_epochs`, `read_at`, `stale`. Cached 10 minutes per maker; at most one budgeted minepoa read per address (8 burst, then 1 per 5 s across all makers); a `503` with `Retry-After` from minepoa is honoured (30 s at least) and the last good copy is served with `stale: true`. A crawler's page view never triggers a read.
+- MCP `list_swaps` and `get_swap_maker` (62 tools).
+- `/swaps` gains a History card (offers with a take on record, newest take first, 20 a page) and Takes, Path and Record columns on Fills. `/tx/<offer id>` shows Takes and Record rows. The address page shows a Record card for makers (Overview and Swaps tab) and a Takes column on the Offers list. Maker records fill in one at a time after the page loads (`static/mrec.js`); a maker with no resolved takes reads "No resolved takes".
+- Docs: SDK guide (swaps page), the agent guide `/docs/sdk.md` and `llms.txt`.
 
 ## [1.26.463] - 2026-12-03
 

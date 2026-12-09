@@ -228,12 +228,52 @@ def _node_doc(d):
         atts = qatts
     return st, landed, atts, fatts, phase, qatts
 
+TAKE_KEYS = ("registered", "released", "lapsed_unsigned", "other", "pending")
+TAKE_PATHS = ("hosted", "node", "self_custody")
+
+def _take_ts(v):
+    """last_take_ts as unix seconds: an int or float in the plausible range, or an ISO time. Anything else is None."""
+    if isinstance(v, bool) or v is None: return None
+    if isinstance(v, (int, float)):
+        return int(v) if math.isfinite(v) and 1_000_000_000 <= v <= 4_000_000_000 else None
+    if isinstance(v, str) and v.strip():
+        try:
+            d = datetime.datetime.fromisoformat(v.strip().replace("Z", "+00:00").replace(" ", "T"))
+            if d.tzinfo is None: d = d.replace(tzinfo=datetime.timezone.utc)
+            return int(d.timestamp())
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None
+    return None
+
+def _takes_doc(d):
+    """(takes, take_path) from a book or per-offer body (minepoa, Dec 9 2026): takes is {registered, released, lapsed_unsigned,
+    other, pending, last_take_ts}, counts are real ints of 0 or more, last_take_ts is unix seconds or None. take_path is
+    hosted, node or self_custody. A missing or malformed field is None, never 0, so a thinner row never clears a richer one."""
+    if not isinstance(d, dict): return None, None
+    o = d.get("offer") if isinstance(d.get("offer"), dict) else d
+    t = o.get("takes")
+    takes = None
+    if isinstance(t, dict):
+        takes = {k: _as_int(t.get(k)) for k in TAKE_KEYS}
+        takes["last_take_ts"] = _take_ts(t.get("last_take_ts"))
+        if all(v is None for v in takes.values()): takes = None
+    tp = o.get("take_path")
+    tp = tp.strip().lower() if isinstance(tp, str) else None
+    return takes, (tp if tp in TAKE_PATHS else None)
+
+def _write_takes(offer, d, now):
+    """Store takes and take_path from one body, only the parts it carries."""
+    takes, tp = _takes_doc(d)
+    if takes is not None: H.write("UPDATE swaps SET takes_json=? WHERE offer_id=?", (json.dumps(takes, separators=(",", ":")), offer))
+    if tp is not None: H.write("UPDATE swaps SET take_path=? WHERE offer_id=?", (tp, offer))
+
 def apply_node(offer, d, now):
     """Store one good per-offer read. Returns the node state or None when the body has none.
     payment_landed, payment_attestations, fill_attestations, and the older phase and
     qualified_attestations, are written from this body only (None when missing)."""
     st, landed, atts, fatts, phase, qatts = _node_doc(d)
     _, landed_at = _landed_pair(d)
+    _write_takes(offer, d, now)
     if not st:
         H.write("UPDATE swaps SET node_checked=?, node_err=? WHERE offer_id=?", (now, "no state", offer)); return None
     H.write("UPDATE swaps SET node_state=?, node_state_ts=?, node_checked=?, node_err=NULL, payment_landed=?, payment_landed_at=?, node_atts=?, node_fill_atts=?, node_phase=?, qualified_atts=?, updated=? WHERE offer_id=?",
@@ -337,6 +377,7 @@ def apply_book(d, now):
             sets.append("qualified_atts=?"); args.append(qatts)
         if sets:
             H.write("UPDATE swaps SET " + ", ".join(sets) + ", updated=? WHERE offer_id=?", (*args, now, o["offer_id"]))
+        _write_takes(o["offer_id"], o, now)
     listed = {o["offer_id"] for o in d if isinstance(o, dict) and o.get("offer_id")}
     for k in list(_miss):
         if k in listed: _miss.pop(k, None)

@@ -2424,3 +2424,10 @@ table.erows{width:100%;border-collapse:collapse}table.erows td{padding:0}
 /* 1.26.451: one empty state look. A lone p.na line matches .empty and .naBox; source notes use .note */
 p.na{margin:0;padding:var(--s5) var(--s4);text-align:center;color:var(--bone-3);font-size:var(--t13)}
 .app-empty p.na{padding:0}
+
+/* 1.26.464: maker records (makerrec.py, static/mrec.js). Four figures on the address page; the script hides a count it has no number for. */
+.mrec [data-mf]:empty{display:none}
+.mrec .mrate{font-weight:600;color:var(--hi)}
+.mrec.kit-figs{grid-template-columns:repeat(4,minmax(0,1fr));margin:0}
+.mrec.kit-figs b{font-size:var(--t16);line-height:1.3;overflow-wrap:anywhere}
+@media(max-width:900px){.mrec.kit-figs{grid-template-columns:repeat(2,minmax(0,1fr))}.mrec.kit-figs>div:nth-child(3n+1){border-left:var(--hair)}.mrec.kit-figs>div:nth-child(odd){border-left:0}.mrec.kit-figs>div:nth-child(n+3){border-top:var(--hair)}.mrec.kit-figs>div:nth-child(n+4){border-top:var(--hair)}}

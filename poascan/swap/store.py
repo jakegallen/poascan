@@ -20,7 +20,9 @@ def init(conn):
     # NULL unless the node publishes them. payment_landed_at is a unix time when the node sends a timestamp (ISO or epoch), else NULL. node_fill_atts holds fill_attestations (an int or a JSON list; not the ledger fill_atts field). node_phase and
     # qualified_atts stay NULL unless the older phase or qualified_attestations names are still present (missing is
     # unknown, never 0 or false).
-    for c in ("node_state TEXT", "node_state_ts INTEGER", "node_checked INTEGER", "node_err TEXT", "payment_landed INTEGER", "payment_landed_at INTEGER", "node_atts INTEGER", "node_phase TEXT", "qualified_atts INTEGER", "node_fill_atts TEXT"):
+    for c in ("node_state TEXT", "node_state_ts INTEGER", "node_checked INTEGER", "node_err TEXT", "payment_landed INTEGER", "payment_landed_at INTEGER", "node_atts INTEGER", "node_phase TEXT", "qualified_atts INTEGER", "node_fill_atts TEXT",
+              "takes_json TEXT", "take_path TEXT"):   # takes_json: minepoa's per-offer take counts; take_path: hosted, node or self_custody (NULL until the node publishes them)
+
         if c.split()[0] not in scols:
             conn.execute("ALTER TABLE swaps ADD COLUMN " + c)
     cols = {r[1] for r in conn.execute("PRAGMA table_info(swap_events)")}

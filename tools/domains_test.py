@@ -294,7 +294,7 @@ check("a filled Domains page is pinned and is not the empty body",
       HC.last(k) == filled and "195" in filled and "No recent mints" not in filled
       and ">Next<" in filled)
 # Restore the long list? not needed.
-check("version is 1.26.463", AG.VERSION == "1.26.463")
+check("version is 1.26.464", AG.VERSION == "1.26.464")
 
 print()
 if fails:

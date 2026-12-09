@@ -16,11 +16,12 @@ from . import update as _update
 from . import plan as _plan
 from . import flow as _flow
 from . import alerts as _alerts
+from . import takes as _takes
 
 DEFAULT_BASE = "https://poascan.io"
 SWAP_BASE = "https://poaswap.io/api/v1"
 NO_QUERY = {"token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"}
-VERSION = "0.7.9"
+VERSION = "0.8.0"
 MINEPOA_BASE = "https://minepoa.com"
 MINEPOA_ALT_BASE = "https://minepoa.org"
 DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -213,6 +214,17 @@ class ScanClient(_Base, _scan.ScanOps):
 
     def __init__(self, base_url=DEFAULT_BASE, **kw):
         super().__init__(base_url, **kw)
+        self._makers = _takes.MakerRecords()
+
+    def list_swaps(self, status=None, offset=None, limit=None, **opts):
+        """0.8.0: the swap offer rows from GET /api/v1/swaps, each with takes (and take_path on held and filled rows). Read only.
+        See poascan.takes.list_swaps and poascan.swap_takes."""
+        return _takes.list_swaps(self, status, offset, limit, **opts)
+
+    def get_maker_record(self, addr, max_age_s=None, force=False, **opts):
+        """0.8.0: one maker's release record over the last 10 closes (GET /api/v1/swaps/maker/<poa1>), cached. Honors Retry-After and
+        returns the last good copy with stale=True when the read keeps failing. See poascan.takes."""
+        return self._makers.get(self, addr, max_age_s=max_age_s, force=force, **opts)
 
 
 class SwapClient(_Base, _swap.SwapOps):
@@ -422,6 +434,14 @@ class Client:
         self.swap = SwapClient(swap_base, **kw)
         self.minepoa = MinepoaClient(minepoa_base, **kw)
         self.swap._scan, self.swap._minepoa = self.scan, self.minepoa   # the helpers in flow.py find their siblings here
+
+    def get_maker_record(self, addr, **opts):
+        """0.8.0: a maker's 10 close release record from POAScan, cached, last good copy on a 503. See ScanClient.get_maker_record."""
+        return self.scan.get_maker_record(addr, **opts)
+
+    def list_swaps(self, **opts):
+        """0.8.0: swap offer rows with takes from POAScan. See ScanClient.list_swaps."""
+        return self.scan.list_swaps(**opts)
 
     def preflight(self, **opts):
         """One read only pre-flight. Accepts this Client or client.swap."""
