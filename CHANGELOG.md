@@ -19,6 +19,9 @@ Additive. No field is removed or renamed.
 - `GET /api/v1/address/{address}/graded?offset=&limit=` (limit up to 100): `total`, `passed`, `failed`, `expired_no_jury`, `next_offset`, `prev_offset` and `rows` (`tx`, `epoch`, `settled_close`, `result`, `seals`, `ts`, `pay`, `pay_shared_by`). `pay` is POAScan's attribution, not an official figure: the Agent's `challenges` amount at the settling close split evenly over its passed answers that close settled.
 - MCP tool `get_graded_answers` (address, offset, limit). The SDK methods follow at the next spec pin; until then use `client.request`.
 
+### Server: the SQLite WAL is kept small (no API change)
+On Dec 8 2026 the WAL beside `poascan.db` grew to 1.7 GB and filled the 10 GB volume. A background thread now checks the WAL size each minute and runs a PASSIVE checkpoint over 8 MB and a TRUNCATE checkpoint over 64 MB (it waits at most 2 s for readers, then tries again). The big-write connection now sets `journal_size_limit` too. `/ops/memory` shows `sqlite.wal`. Test: `tools/wal_cap_test.py`.
+
 ### SDK 0.7.9: check first, then resend; XSS hardening (`@poascan/sdk` and `poascan`)
 Additive. From the minepoa E176 close (opens about 9 PM PT Mon Dec 7 2026) close lists include only submissions the chain accepted (operator thread 3701, follow-up 39417). After a grade or answer submit times out, a client checks `GET /api/assignments/<addr>` (or the tx's `final=1` on `GET /api/explorer/tx/<id>`) before it resends. The SDK never submits a grade or answer and never holds a key; it ships the check.
 
