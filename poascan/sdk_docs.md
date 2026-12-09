@@ -491,6 +491,65 @@ A take that gets HTTP 503 `origin_timeout` has an unknown outcome. `takeFlow` po
 - A release is keyless and shows on minepoa `GET /api/swaps/<id>`: state `filled` with its fill txids. The offer leaves the open list within about 30 s. After a node restart, filled rows can lag about 25 min, so keep re-reading instead of giving up.
 - Close records have no release field (only `escrow_refunds`). Never read a release from them. `releaseOf` refuses one.
 
+## Take history and maker record (POAScan 1.26.464, minepoa Dec 9 2026)
+
+Read only. Nothing here takes, signs or pays. A take is one taker's claim on an offer: a self-custody take registered with `swap-intent`, or a hosted take from `swap-take`.
+
+**Per offer.** Every row of POAScan `GET /api/v1/swaps` (and `/api/v1/swaps/<offer_id>`) carries `takes` from minepoa:
+
+| Field | Meaning |
+| --- | --- |
+| `registered` | takes made on the offer |
+| `released` | takes that ended in a release |
+| `lapsed_unsigned` | takes that ran out before the maker signed a receipt |
+| `other` | takes that ended some other way (voided, superseded) |
+| `pending` | takes open now |
+| `last_take_ts` | unix seconds of the newest take, `null` when there is none |
+
+An offer nobody has taken still carries `takes` with zeros and a `null` `last_take_ts`. A row POAScan has not read `takes` for leaves the field out: missing is unknown, never 0. Held and filled rows also carry `take_path`: `hosted`, `node` or `self_custody`, only when the node publishes it. A thinner book row never clears a richer earlier read.
+
+**Per maker.** `GET /api/v1/swaps/maker/<poa1 address>` is the maker's record over the last 10 closes:
+
+| Field | Meaning |
+| --- | --- |
+| `release_rate_10c` | released over resolved takes, 0 to 1. `null` when nothing resolved: say "No resolved takes", not 0% |
+| `released` | takes released in the window |
+| `lapsed_unsigned` | takes the maker never signed |
+| `resolved` | takes that reached an end in the window |
+| `other` | takes that ended some other way |
+| `unreceipted_offers` | offers with no receipt signed |
+| `released_all_time` | releases ever, outside the window |
+| `window_epochs` | `[first, last]` epoch the counts cover (10 closes) |
+| `by_origin` | released, lapsed_unsigned and other split by `hosted`, `node` and `self_custody` |
+| `as_of` | minepoa's as_of for the read, or `null` |
+| `read_at`, `stale` | when POAScan read it from minepoa, and whether it is the last good copy because minepoa was busy |
+
+POAScan caches each maker for 10 minutes, makes at most one budgeted minepoa read per address, and honours minepoa's `503` with `Retry-After 30` after a restart by waiting and serving the last good copy with `stale: true`. With no copy yet the route answers `503` with `Retry-After`: wait, then ask again. Do not read it once per offer row: group by `maker`, one call per distinct address.
+
+**JavaScript**
+
+```js
+const rows = await c.request("GET", "/api/v1/swaps", { query: { status: "open", limit: 20 } });
+const makers = [...new Set(rows.map((r) => r.maker))];
+for (const m of makers) {
+  const rec = await c.request("GET", `/api/v1/swaps/maker/${m}`);
+  const rate = rec.release_rate_10c === null ? "No resolved takes" : `${Math.round(rec.release_rate_10c * 100)}%`;
+  console.log(m, rate, rec.released, rec.lapsed_unsigned, rec.unreceipted_offers);
+}
+```
+
+**Python**
+
+```python
+rows = c.request("GET", "/api/v1/swaps", query={"status": "open", "limit": 20})
+for m in sorted({r["maker"] for r in rows}):
+    rec = c.request("GET", f"/api/v1/swaps/maker/{m}")
+    rate = "No resolved takes" if rec["release_rate_10c"] is None else f"{round(rec['release_rate_10c'] * 100)}%"
+    print(m, rate, rec["released"], rec["lapsed_unsigned"], rec["unreceipted_offers"])
+```
+
+MCP: `list_swaps` (status, offset, limit) and `get_swap_maker` (address). Pages: `/swaps` (History card and a Record column), `/tx/<offer_id>` (Takes and Record rows) and the Record card on a maker's address page. Use the record to choose a maker; a maker with lapsed unsigned takes or unreceipted offers is slow to sign, so a take can lapse before you pay. The payment rule does not change: never pay before you hold the maker's signed receipt for your own payment.
+
 ## Settlement
 
 `swap.settlement(offerId)` joins POAScan, POASwap and minepoa reads into one view: `stage`, `paymentLanded`, `paymentAttestations`, `fillAttestations`, `fillTxid`, `credited`, `moneyMoved`, `awaitingAttestation` with `n` of `K`, `etaSeconds`, `refunds`. It never releases escrow (`releasesEscrow: false`). Fills are not auto-attested: `awaiting_attestation n/K` stays until payment attestations reach K. This SDK has no attest helper: minepoa's own docs are the source of truth for attesting.

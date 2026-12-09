@@ -465,6 +465,18 @@ Hardening, in both languages. Existing method names and answer shapes are unchan
 - A server's error message is untrusted: links and URLs are stripped from `error.message` (`str(error)`). `error.body` stays the raw answer.
 - A `Retry-After` above the cap used to be waited for at the cap and retried; it now raises `RetryAfterTooLong`.
 
+## [1.26.464] - 2026-12-09
+Swap take history and maker records.
+
+Additive. minepoa (Dec 9 2026) now publishes each offer's takes and each maker's 10-close record; POAScan shows both read only (swaps still happen on POASwap).
+
+#### Added
+- `takes` on every `/api/v1/swaps` row (and `/swaps/<offer_id>`): `{registered, released, lapsed_unsigned, other, pending, last_take_ts}`; `take_path` (`hosted`, `node` or `self_custody`) on rows where minepoa publishes it. A row with no read leaves the field out. A thinner book row never clears an earlier read.
+- `GET /api/v1/swaps/maker/<poa1 address>`: `release_rate_10c` (null when nothing resolved), `released`, `lapsed_unsigned`, `resolved`, `unreceipted_offers`, `window_epochs`, `read_at`, `stale`. Cached 10 minutes per maker; at most one budgeted minepoa read per address (8 burst, then 1 per 5 s across all makers); a `503` with `Retry-After` from minepoa is honoured (30 s at least) and the last good copy is served with `stale: true`. A crawler's page view never triggers a read.
+- MCP `list_swaps` and `get_swap_maker` (62 tools).
+- `/swaps` gains a History card (offers with a take on record, newest take first, 20 a page) and Takes, Path and Record columns on Fills. `/tx/<offer id>` shows Takes and Record rows. The address page shows a Record card for makers (Overview and Swaps tab) and a Takes column on the Offers list. Maker records fill in one at a time after the page loads (`static/mrec.js`); a maker with no resolved takes reads "No resolved takes".
+- Docs: SDK guide (swaps page), the agent guide `/docs/sdk.md` and `llms.txt`.
+
 ## [1.26.463] - 2026-12-03
 
 ### Added
