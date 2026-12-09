@@ -81,11 +81,28 @@ def _row(kind, pos, e, raw_sha256=None, raw_bytes=None):
             raw_sha256 = raw_sha256 or raw[0]; raw_bytes = raw_bytes if raw_bytes is not None else raw[1]
     full = json.dumps(e); slim, pend, ppos = split(e); cb = RR.canonical(e)
     ep = e.get("epoch") if isinstance(e, dict) else None; ts = e.get("ts") if isinstance(e, dict) else None
-    return (kind, pos, int(ep) if isinstance(ep, (int, float)) else None, int(ts) if isinstance(ts, (int, float)) else None, slim, pend, ppos,
+    return (kind, pos, int(ep) if isinstance(ep, (int, float)) else None, int(ts) if isinstance(ts, (int, float)) else None, _z(slim), _z(pend), ppos,
             RR.sha256(cb), len(cb), hashlib.sha1(full.encode("utf-8", "surrogatepass")).hexdigest(),
             (str(raw_sha256).lower() if raw_sha256 else None), (int(raw_bytes) if raw_bytes is not None else None))
 
 def sig_of(e): return hashlib.sha1(json.dumps(e).encode("utf-8", "surrogatepass")).hexdigest()
+
+# ---------------------------------------------------------------- compressed text (Dec 9 2026)
+# slim and pending are stored as a zlib BLOB (level 6, about 2.2x for slim and 3.2x for pending on prod) instead of TEXT.
+# A str value is old uncompressed text and reads as is, so every row reads the same either way; closez_step() converts
+# old rows one at a time in the background. The text is redacted (keysafe) before it is compressed, because db._clean
+# only redacts str values. POASCAN_CLOSE_Z=0 writes plain text again.
+import zlib as _zlib, os as _os
+ZWRITE = _os.environ.get("POASCAN_CLOSE_Z", "1") != "0"
+
+def _z(t):
+    if t is None or not ZWRITE: return t
+    return _zlib.compress(db._clean(t).encode("utf-8", "surrogatepass"), 6)
+
+def _txt(v):
+    """The stored text of slim or pending: a str as is, a zlib BLOB decompressed, None as None."""
+    if isinstance(v, (bytes, bytearray, memoryview)): return _zlib.decompress(bytes(v)).decode("utf-8", "surrogatepass")
+    return v
 
 # ---------------------------------------------------------------- the blob copy rows are built from
 def blob_src(kind):
@@ -248,7 +265,7 @@ def _index(kind, full=False):
     run = {}
     if L > 0:
         r = c.execute("SELECT pending FROM close_rows WHERE kind=? AND pos=?", (kind, L - 1)).fetchone()
-        p = json.loads(r[0]) if r and r[0] else {}; txs = list(p) if isinstance(p, dict) else []
+        p = json.loads(_txt(r[0])) if r and r[0] else {}; txs = list(p) if isinstance(p, dict) else []
         for i in range(0, len(txs), 500):
             ch = txs[i:i + 500]
             for t, p0, p1, v in c.execute(f"SELECT tx, pos0, pos1, v FROM pend_ix WHERE kind=? AND pos0<=? AND pos1>=? AND tx IN ({','.join('?' * len(ch))})",
@@ -279,7 +296,7 @@ def _index(kind, full=False):
 
 def _step(run, pos, pending_text, emit):
     """One close of the run fold: returns the runs open after `pos`, emitting the ones that ended at pos-1."""
-    p = json.loads(pending_text) if pending_text else {}; p = p if isinstance(p, dict) else {}; nxt = {}
+    p = json.loads(_txt(pending_text)) if pending_text else {}; p = p if isinstance(p, dict) else {}; nxt = {}
     for t, v in p.items():
         vt = json.dumps(v); o = run.get(t)
         if o and o[1] == pos - 1 and o[2] == vt: o[1] = pos; nxt[t] = o
@@ -429,7 +446,7 @@ def seed_meta(kind):
     if not m or int(m["n"]) != cnt or cnt == 0: return False
     r = c.execute("SELECT pending, sig FROM close_rows WHERE kind=? AND pos=?", (kind, cnt - 1)).fetchone()
     if not r: return False
-    p = json.loads(r[0]) if r[0] else {}; p = p if isinstance(p, dict) else {}
+    p = json.loads(_txt(r[0])) if r[0] else {}; p = p if isinstance(p, dict) else {}
     txs = list(p); got = {}
     for i in range(0, len(txs), 500):
         ch = txs[i:i + 500]
@@ -479,7 +496,7 @@ def slim(kind):
         key = (r["pos"], r["sig"], r["ppos"]); v = prev.get(key)
         if v is None:
             t = db.q1("SELECT slim FROM close_rows WHERE kind=? AND pos=?", (kind, r["pos"]))
-            v = _compact(json.loads(t["slim"]), pool) if t else None
+            v = _compact(json.loads(_txt(t["slim"])), pool) if t else None
             if isinstance(v, dict): v = Close(v)
         if isinstance(v, Close): v.loc = (kind, r["pos"], r["ppos"], _ver[kind]); nxt[key] = v
         out.append(v)
@@ -499,7 +516,7 @@ def pending(kind, pos, ver=None):
         hit = _lru.get(k)
         if hit is not None: _lru.move_to_end(k); return hit[0]
     r = db.q1("SELECT pending, ppos FROM close_rows WHERE kind=? AND pos=?", (kind, pos))
-    v = _interned(json.loads(r["pending"])) if r and r["pending"] is not None else None
+    v = _interned(json.loads(_txt(r["pending"]))) if r and r["pending"] is not None else None
     with _lock:
         _lru[k] = (v,)
         while len(_lru) > LRU_MAX: _lru.popitem(last=False)
@@ -528,3 +545,42 @@ def pending_get(kind, pos, txs):
 def canon(kind):
     """[(pos, sha256, nbytes)] of one segment (records.index without a parse)."""
     return [(r["pos"], r["sha256"], r["nbytes"]) for r in db.q("SELECT pos, sha256, nbytes FROM close_rows WHERE kind=? ORDER BY pos", (kind,))]
+
+
+# ---------------------------------------------------------------- background conversion of old text rows (Dec 9 2026)
+ZSTATS = {"converted": 0, "saved_bytes": 0, "left": None, "done": False, "errors": 0}
+
+def closez_step():
+    """Compress one close row still stored as text. One small transaction; skipped when the row changed meanwhile
+    (sig check). Returns True when a row was converted, False when none is left."""
+    r = db.q1("SELECT kind, pos FROM close_rows WHERE typeof(slim)='text' OR typeof(pending)='text' LIMIT 1")
+    if not r: ZSTATS["done"] = True; ZSTATS["left"] = 0; return False
+    with _lock:
+        row = db.q1("SELECT slim, pending, sig FROM close_rows WHERE kind=? AND pos=?", (r["kind"], r["pos"]))
+        if not row: return True
+        s0, p0 = row["slim"], row["pending"]
+        s1 = _z(_txt(s0)) if isinstance(s0, str) else s0
+        p1 = _z(_txt(p0)) if isinstance(p0, str) else p0
+        if _txt(s1) != _txt(s0) or _txt(p1) != _txt(p0): raise ValueError("close row does not round trip")
+        before = len((s0 if isinstance(s0, str) else "").encode("utf-8", "surrogatepass")) + len((p0 if isinstance(p0, str) else "").encode("utf-8", "surrogatepass"))
+        after = (len(s1) if isinstance(s0, str) else 0) + (len(p1) if isinstance(p0, str) and p1 is not None else 0)
+        db.write("UPDATE close_rows SET slim=?, pending=? WHERE kind=? AND pos=? AND sig=?", (s1, p1, r["kind"], r["pos"], row["sig"]))
+    ZSTATS["converted"] += 1; ZSTATS["saved_bytes"] += max(0, before - after)
+    return True
+
+def start_closez(pause_s=None):
+    """Convert every old text row, one every pause_s seconds (default 5), in a daemon thread. Off with POASCAN_CLOSE_Z=0."""
+    import threading as _th, time as _t, logging as _lg
+    if not ZWRITE: return None
+    pause_s = float(_os.environ.get("POASCAN_CLOSEZ_PAUSE_S", "5")) if pause_s is None else pause_s
+    def run():
+        _t.sleep(240)
+        while True:
+            try:
+                if not closez_step():
+                    _lg.getLogger("poascan.closez").info("close rows compressed: %d rows, %d MB saved", ZSTATS["converted"], ZSTATS["saved_bytes"] >> 20); return
+            except Exception as e:
+                ZSTATS["errors"] += 1; _lg.getLogger("poascan.closez").warning("closez: %s", type(e).__name__)
+                if ZSTATS["errors"] > 20: return
+            _t.sleep(pause_s)
+    t = _th.Thread(target=run, daemon=True, name="closez"); t.start(); return t
