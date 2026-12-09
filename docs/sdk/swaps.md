@@ -74,6 +74,34 @@ Python: same names in snake_case (`maker_offer_plan`, `quote_to_take`, `prefligh
 
 Both results carry `statusVerdict` / `status_verdict`: `{ source: "poaswap_status", read, label, stuck, stuckSince, contested, pendingIntents, blockers, warnings }`. `offerStatusVerdict(status, bookAsk)` / `offer_status_verdict(status, book_ask)` is the pure form. If `/status` cannot be read, Stuck is unknown (`stuck: null`) and a `status_unreadable` warning is added; it does not block on its own, while contested is still read from the book row. The read is one extra request per call, with no extra retries beyond the client's normal GET retries.
 
+### Stuck and contested offers in quote and compose (SDK 0.8.2)
+
+POASwap `GET /quote` and `GET /compose` can route an offer that POASwap `GET /status/{offer_id}` marks Stuck (POA Tools F16: 21aeb74d). `quoteResult()` only classifies the quote body, so it returns `kind: route` with no flag. `quoteChecked` and `composeChecked` add the same `/status` verdict that `quoteToTake` and `preflight` use since 0.8.1:
+
+```js
+const r = await swap.quoteChecked({ pair: "SOL-solana", side: "buy", amount: 0.003 });
+if (!r.ok) console.log(r.blockers); // [{ code: "stuck", msg: "stuck: ... Don't take it.", offerId: "21aeb74d..." }]
+const c = await swap.composeChecked({ pair: "SOL-solana", side: "buy", amount: 0.003 });
+```
+
+```python
+r = swap.quote_checked(pair="SOL-solana", side="buy", amount=0.003)
+if not r["ok"]:
+    print(r["blockers"])  # [{"code": "stuck", "msg": ..., "offer_id": "21aeb74d..."}]
+```
+
+| Field | Meaning |
+| --- | --- |
+| `ok`, `blocked` | `ok: false` (`blocked: true`) when any routed offer is Stuck or contested |
+| `blockers`, `warnings` | From the `/status` verdict, each with `offerId` / `offer_id` |
+| `guard.legs` | One entry per distinct routed offer: `offerId`, `stuck`, `contested`, `label`, `verdict` |
+| `guard.stuckOfferIds`, `guard.contestedOfferIds` | The routed offers that block |
+| `statusReads` / `status_reads` | Extra POASwap reads: one `/status` read per distinct routed offer |
+| `quote`, `result` | The raw quote and `quoteResult(quote)` (`quoteChecked` only) |
+| `compose`, `ready` | The raw compose and its `ready` flag (`composeChecked` only); `ok` does not depend on `ready` |
+
+Routed offers are read from `route.offers`, `route.legs[].offers` and compose `summary.offers`. Ranked alternatives are not routed, so they are not checked. Pass `{ quote }` or `{ compose }` to check a body you already have, and `{ checkStatus: false }` to skip the `/status` reads. If `/status` cannot be read, the leg gets a `status_unreadable` warning and Stuck stays unknown; it does not block. Nothing is taken, signed or sent.
+
 ## Idempotency
 
 Every retry of one write must carry the same `Idempotency-Key`. `idempotencyKeys(store, { label })` returns `keyFor(intent)` (the same key until `done(intent)`). Stores: `memoryKeyStore()`, and in Node `fileKeyStore(path)` from `@poascan/sdk/keys-file` (0600, atomic rename, keys only). Python: `IdempotencyKeys`, `MemoryKeyStore`, `FileKeyStore`. `newIdempotencyKey(label)` and `isIdempotencyKey(k)` (1 to 128 of letters, digits, `. _ : -`). `isUnknownWriteOutcome(e)` is true for an error after which a write may or may not have landed: read state, retry at most once with the SAME key.

@@ -1123,3 +1123,117 @@ def wait_for_offer(client, pair, maker=None, timeout=1800.0, diagnose_after=300.
             emit({"stage": "diagnosis", "at": _iso(), "elapsed_s": el, "diagnosis": diagnosis})
         if el >= timeout:
             return {"found": False, "ask": None, "diagnosis": diagnosis}
+
+
+# ---------------------------------------------------------------------------
+# 0.8.2 (POA Tools F16): POASwap /quote and /compose can route an offer that POASwap /status marks Stuck (21aeb74d) or contested.
+# These helpers call quote / compose once, then read /status once per distinct routed offer and apply the 0.8.1 verdict.
+
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$", re.I)
+
+
+def _offer_id_of(o):
+    if isinstance(o, str):
+        return o
+    if isinstance(o, dict):
+        for k in ("offer_id", "offerId", "id"):
+            if o.get(k) is not None:
+                return o.get(k)
+    return None
+
+
+def _dict(v):
+    return v if isinstance(v, dict) else {}
+
+
+def _list(v):
+    return v if isinstance(v, list) else []
+
+
+def routed_offer_ids(body):
+    """0.8.2: The offer ids a POASwap /quote or /compose body routes to (pure), in route order, each once.
+    Reads route.offers, route.legs[].offers (best routes) and compose summary.offers. Ranked alternatives are not routed, so they are not read."""
+    out = []
+
+    def add(o):
+        oid = _offer_id_of(o)
+        if isinstance(oid, str) and _HEX64_RE.match(oid) and oid.lower() not in out:
+            out.append(oid.lower())
+
+    route = _dict(_dict(body).get("route"))
+    for o in _list(route.get("offers")):
+        add(o)
+    for leg in _list(route.get("legs")):
+        for o in _list(_dict(leg).get("offers")):
+            add(o)
+    for o in _list(_dict(_dict(body).get("summary")).get("offers")):
+        add(o)
+    return out
+
+
+def _routed_leg(oid, status):
+    v = offer_status_verdict(status)
+    tag = lambda lst: [dict(b, offer_id=oid) for b in lst]
+    return {"offer_id": oid, "stuck": v["stuck"], "contested": v["contested"], "label": v["label"], "verdict": v,
+            "blockers": tag(v["blockers"]), "warnings": tag(v["warnings"])}
+
+
+def _guard_summary(kind, legs):
+    blockers, warnings = [], []
+    for l in legs:
+        blockers.extend(l["blockers"])
+        warnings.extend(l["warnings"])
+    return {"kind": kind, "ok": not blockers, "blocked": bool(blockers), "legs": legs, "blockers": blockers, "warnings": warnings,
+            "stuck_offer_ids": [l["offer_id"] for l in legs if l["stuck"] is True],
+            "contested_offer_ids": [l["offer_id"] for l in legs if l["contested"] is True],
+            "unreadable_offer_ids": [l["offer_id"] for l in legs if l["verdict"]["read"] is not True],
+            "status_reads": len(legs), "source": "poaswap_status"}
+
+
+def routed_offer_guard(body, statuses=None, kind="quote"):
+    """0.8.2: Apply the POASwap /status verdict to every offer a quote or compose body routes to (pure).
+    statuses: a dict of offer id -> /status body (None or missing: unreadable, warn only). One entry per distinct routed offer."""
+    st = statuses if isinstance(statuses, dict) else {}
+    return _guard_summary(kind, [_routed_leg(oid, st.get(oid)) for oid in routed_offer_ids(body)])
+
+
+def _guard_routed(swap, body, kind, check_status=True):
+    ids = routed_offer_ids(body) if check_status else []
+    # One /status read per distinct routed offer, one at a time.
+    g = _guard_summary(kind, [_routed_leg(oid, _read_offer_status(swap, oid)) for oid in ids])
+    if not check_status:
+        g["status_reads"] = 0
+    return g
+
+
+def _split_guard_opts(options, key):
+    opts = dict(options or {})
+    given = opts.pop(key, None)
+    check_status = opts.pop("check_status", True)
+    return given, check_status, opts
+
+
+def quote_checked(client, **options):
+    """0.8.2: GET /quote, then one POASwap /status read per distinct routed offer. Read only; nothing is taken.
+    Returns {"ok", "blocked", "quote", "result", "guard", "blockers", "warnings", "status_reads"}. "ok" is False when a routed offer is Stuck or contested.
+    Pass quote=<body> to check a quote you already have (no quote call). check_status=False skips the /status reads."""
+    given, check_status, params = _split_guard_opts(options, "quote")
+    swap = swap_of(client)
+    quote = given if given is not None else swap.quote(**params)
+    result = quote_result(quote)
+    guard = _guard_routed(swap, quote, "quote", check_status)
+    return {"ok": guard["ok"], "blocked": guard["blocked"], "quote": quote, "result": result, "guard": guard,
+            "blockers": guard["blockers"], "warnings": guard["warnings"], "status_reads": guard["status_reads"]}
+
+
+def compose_checked(client, **options):
+    """0.8.2: GET /compose, then one POASwap /status read per distinct offer in compose summary.offers. Read only; nothing is signed or sent.
+    Returns {"ok", "blocked", "compose", "ready", "guard", "blockers", "warnings", "status_reads"}. "ok" is the Stuck and contested guard only; compose ready is reported as "ready".
+    Pass compose=<body> to check a compose you already have. check_status=False skips the /status reads."""
+    given, check_status, params = _split_guard_opts(options, "compose")
+    swap = swap_of(client)
+    compose = given if given is not None else swap.compose(**params)
+    guard = _guard_routed(swap, compose, "compose", check_status)
+    ready = compose.get("ready") if isinstance(compose, dict) and isinstance(compose.get("ready"), bool) else None
+    return {"ok": guard["ok"], "blocked": guard["blocked"], "compose": compose, "ready": ready, "guard": guard,
+            "blockers": guard["blockers"], "warnings": guard["warnings"], "status_reads": guard["status_reads"]}

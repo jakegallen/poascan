@@ -31,7 +31,7 @@ class Fake:
 
 class Release079(unittest.TestCase):
     def test_exports_and_version(self):
-        self.assertEqual(poascan.__version__, "0.8.1")
+        self.assertEqual(poascan.__version__, "0.8.2")
         self.assertIs(poascan.submission_landed, submission_landed)
         self.assertEqual(poascan.SUBMISSION_CHECK_MIN_INTERVAL_S, 5.0)
 

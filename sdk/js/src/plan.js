@@ -753,3 +753,91 @@ export async function waitForOffer(client, { pair, maker, timeoutMs = 30 * 60000
     if (el >= timeoutMs) return { found: false, ask: null, diagnosis };
   }
 }
+
+// ---------------------------------------------------------------------------
+// 0.8.2 (POA Tools F16): POASwap /quote and /compose can route an offer that POASwap /status marks Stuck (21aeb74d) or contested.
+// These helpers call quote / compose once, then read /status once per distinct routed offer and apply the 0.8.1 verdict.
+
+const HEX64_RE = /^[0-9a-f]{64}$/i;
+const offerIdOf = (o) => (typeof o === "string" ? o : o && typeof o === "object" ? (o.offer_id ?? o.offerId ?? o.id) : null);
+
+/**
+ * 0.8.2: The offer ids a POASwap /quote or /compose body routes to (pure), in route order, each once.
+ * Reads route.offers, route.legs[].offers (best routes) and compose summary.offers. Ranked alternatives are not routed, so they are not read.
+ */
+export function routedOfferIds(body) {
+  const out = [];
+  const add = (o) => { const id = offerIdOf(o); if (typeof id === "string" && HEX64_RE.test(id) && !out.includes(id.toLowerCase())) out.push(id.toLowerCase()); };
+  const route = body?.route && typeof body.route === "object" ? body.route : null;
+  for (const o of Array.isArray(route?.offers) ? route.offers : []) add(o);
+  for (const leg of Array.isArray(route?.legs) ? route.legs : []) for (const o of Array.isArray(leg?.offers) ? leg.offers : []) add(o);
+  const summary = body?.summary && typeof body.summary === "object" ? body.summary : null;
+  for (const o of Array.isArray(summary?.offers) ? summary.offers : []) add(o);
+  return out;
+}
+
+function routedLeg(id, status) {
+  const v = offerStatusVerdict(status);
+  const tag = (list) => list.map((b) => ({ ...b, offerId: id }));
+  return { offerId: id, stuck: v.stuck, contested: v.contested, label: v.label, verdict: v, blockers: tag(v.blockers), warnings: tag(v.warnings) };
+}
+
+function guardSummary(kind, legs) {
+  const blockers = [], warnings = [];
+  for (const l of legs) { blockers.push(...l.blockers); warnings.push(...l.warnings); }
+  const stuckOfferIds = legs.filter((l) => l.stuck === true).map((l) => l.offerId);
+  const contestedOfferIds = legs.filter((l) => l.contested === true).map((l) => l.offerId);
+  const unreadableOfferIds = legs.filter((l) => l.verdict.read !== true).map((l) => l.offerId);
+  return { kind, ok: blockers.length === 0, blocked: blockers.length > 0, legs, blockers, warnings, stuckOfferIds, contestedOfferIds, unreadableOfferIds,
+    statusReads: legs.length, source: "poaswap_status" };
+}
+
+/**
+ * 0.8.2: Apply the POASwap /status verdict to every offer a quote or compose body routes to (pure).
+ * statuses: a Map or object of offer id -> /status body (null or missing: unreadable, warn only). One entry per distinct routed offer.
+ */
+export function routedOfferGuard(body, statuses = null, kind = "quote") {
+  const get = (id) => (statuses instanceof Map ? statuses.get(id) : statuses && typeof statuses === "object" ? statuses[id] : undefined) ?? null;
+  return guardSummary(kind, routedOfferIds(body).map((id) => routedLeg(id, get(id))));
+}
+
+async function guardRouted(swap, body, kind, signal) {
+  const ids = routedOfferIds(body);
+  // One /status read per distinct routed offer, in parallel.
+  const statuses = await Promise.all(ids.map((id) => readOfferStatus(swap, id, signal)));
+  return guardSummary(kind, ids.map((id, i) => routedLeg(id, statuses[i])));
+}
+
+const splitGuardOpts = (options, key) => {
+  const { [key]: given, checkStatus = true, signal, ...params } = options || {};
+  return { given, checkStatus, signal, params };
+};
+
+/**
+ * 0.8.2: GET /quote, then one POASwap /status read per distinct routed offer. Read only; nothing is taken.
+ * Returns { ok, blocked, quote, result, guard, blockers, warnings, statusReads }. ok is false when a routed offer is Stuck or contested.
+ * Pass { quote } to check a quote you already have (no quote call). { checkStatus: false } skips the /status reads.
+ */
+export async function quoteChecked(client, options = {}) {
+  const { given, checkStatus, signal, params } = splitGuardOpts(options, "quote");
+  const swap = swapOf(client);
+  const quote = given ?? await swap.quote({ ...params, ...(signal ? { signal } : {}) });
+  const result = quoteResult(quote);
+  const guard = checkStatus ? await guardRouted(swap, quote, "quote", signal) : guardSummary("quote", []);
+  if (!checkStatus) guard.statusReads = 0;
+  return { ok: guard.ok, blocked: guard.blocked, quote, result, guard, blockers: guard.blockers, warnings: guard.warnings, statusReads: guard.statusReads };
+}
+
+/**
+ * 0.8.2: GET /compose, then one POASwap /status read per distinct offer in compose summary.offers. Read only; nothing is signed or sent.
+ * Returns { ok, blocked, compose, ready, guard, blockers, warnings, statusReads }. ok is the Stuck and contested guard only; compose.ready is reported as `ready`.
+ * Pass { compose } to check a compose you already have. { checkStatus: false } skips the /status reads.
+ */
+export async function composeChecked(client, options = {}) {
+  const { given, checkStatus, signal, params } = splitGuardOpts(options, "compose");
+  const swap = swapOf(client);
+  const compose = given ?? await swap.compose({ ...params, ...(signal ? { signal } : {}) });
+  const guard = checkStatus ? await guardRouted(swap, compose, "compose", signal) : guardSummary("compose", []);
+  if (!checkStatus) guard.statusReads = 0;
+  return { ok: guard.ok, blocked: guard.blocked, compose, ready: typeof compose?.ready === "boolean" ? compose.ready : null, guard, blockers: guard.blockers, warnings: guard.warnings, statusReads: guard.statusReads };
+}
