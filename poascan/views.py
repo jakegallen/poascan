@@ -981,7 +981,7 @@ def _ep_link(n):
     return f'<a href="/epoch/{n}">E{n}</a>' if o is not None and n <= o else f"E{n}"
 
 def _last_cleared(h):
-    """The Agent's last challenge_eligible epoch (Gate A: K attestations at that close), the clock behind Est. expires
+    """The Agent's last challenge_eligible epoch (Gate A: K attestations at that close), the clock behind Established until
     (LabLeak 1357 c3553). Shown whenever it is known, also when no expiry estimate applies; 'Never' when the Agent answered
     but no close lists it."""
     L = h.get("last_challenge_eligible_epoch"); k = A.params().get("K")
@@ -990,7 +990,7 @@ def _last_cleared(h):
     return f'Never <span class="dim">· no close lists it as clearing {bar}</span>' if h["answers"] else "···"
 
 def _closes_left(h):
-    """'in 6 closes, ~33h · ' for the Est. expires row: closes from now (the open epoch's close is 1) and the estimated time
+    """'in 6 closes, ~33h · ' for the Established until row: closes from now (the open epoch's close is 1) and the estimated time
     left (open close plus auto_epoch_seconds per later close; tooltip gives UTC and local). Empty when unknown."""
     n = h.get("established_expires_closes_left")
     if not n: return ""
@@ -1020,7 +1020,7 @@ def established_card(a):
         if wl: tag += f' <span class="tag warn" title="Eligible at the E{wl["close"]} close, not admitted (draw {wl["draw"]}). Keeps its place to the E{wl["keeps_until"]} close.">WAITLIST</span>'
     if h.get("readmitted"): tag += ' <span class="tag warn" title="Back in established_after one close after removal, with no challenge_eligible record at either close">RE-ADMITTED</span>'
     w = h["window"]; t = h["window_closes"]
-    rows = [("Established", f'{tag} {E(why)} <span class="dim">· our estimate</span>'),
+    rows = [("Status", f'{tag} {E(why)} <span class="dim">· our estimate</span>'),
             ("First seen", _pt_day(h["first_seen_ts"]) if h["first_seen_ts"] else "···"),
             ("Answers", f'{h["answers"]:,} in {h["epochs_submitted"]} epoch{"" if h["epochs_submitted"] == 1 else "s"}'
                         + (f' <span class="dim">· E{h["first_submitted_epoch"]} to E{h["last_submitted_epoch"]}</span>' if h["epochs_submitted"] > 1 else "") if h["answers"] else "···"),
@@ -1031,7 +1031,7 @@ def established_card(a):
             ("Re-admitted", (f'<a href="/epoch/{h["readmitted_epoch"]}">E{h["readmitted_epoch"]} close</a> <span class="dim">· removed at E{h["readmitted_epoch"] - 1}, '
                              f'no eligibility record</span>') if h.get("readmitted_epoch") is not None else "···"),
             ("Last cleared", _last_cleared(h)),
-            ("Est. expires", (_risk_tag(h) + f'<span title="{E(A.STANDING_NOTE)}">{_ep_link(h["established_expires_epoch_est"])} close '
+            ("Established until", (_risk_tag(h) + f'<span title="{E(A.STANDING_NOTE)}">{_ep_link(h["established_expires_epoch_est"])} close '
                               f'<span class="dim">· {_closes_left(h)}last cleared + {EC.estab_ttl() + 1}, <a href="/about#established-expiry">estimate</a></span></span>')
                              if h["established_expires_epoch_est"] is not None else "···")]
     from . import netfacts as NF   # authoritative per-address chip from the cached /api/established set, cross checked against our estimate (fails soft)
@@ -1051,10 +1051,16 @@ def established_card(a):
                 f'<a class="more" href="/api/v1/address/{E(a)}/established">API →</a>', id="established")
 
 def _risk_tag(h):
-    """AT RISK tag on Est. expires when the estimated drop is the open epoch's close or the next (standing.AT_RISK_CLOSES)."""
+    """Tag on Established until: AT RISK when the estimated drop is the open epoch's close or the next (standing.AT_RISK_CLOSES),
+    SOON when it is A.ESTAB_WARN_CLOSES closes away or fewer (about 48 h; method on /about#established-expiry)."""
     n = h.get("established_expires_closes_left")
-    return (f'<a class="tag warn" href="{SD.PAGE}" title="Estimated drop within the next {SD.AT_RISK_CLOSES} closes">AT RISK</a> '
-            if n is not None and n <= SD.AT_RISK_CLOSES else "")
+    if n is None: return ""
+    if n <= SD.AT_RISK_CLOSES:
+        return f'<a class="tag warn" href="{SD.PAGE}" title="Estimated drop within the next {SD.AT_RISK_CLOSES} closes">AT RISK</a> '
+    if n <= A.ESTAB_WARN_CLOSES:
+        return (f'<a class="tag warn" href="/about#established-expiry" title="Estimated drop within {A.ESTAB_WARN_CLOSES} closes, about 48 h. '
+                f'A close that clears the attestation bar moves it out">SOON</a> ')
+    return ""
 
 def _pending_txt(pd):
     """'3 · 1 with panel · 2 grades' for the answers in the latest close's basis.pending."""
@@ -1829,7 +1835,7 @@ def about():
     from . import faq as FQ
     safety = card("Official links &amp; safety", V2.safety_html()) + '<div class="lzs">' + FQ.about_html(card) + "</div>"
     comm = card("Community tools", V2.community_html())
-    real = card("Is it real? · method", '''<div id="real"></div><p id="established"><b>Established</b>: minepoa\'s engine rule (<code>establishedAt</code> in poa.mjs). The segment starts from the Agents its genesis import flags established (segment 2: 81 of 4,941 in <a href="https://minepoa.com/api/genesis-import" target="_blank" rel="nofollow noopener noreferrer">/api/genesis-import</a>, pinned by sha256 in <code>poascan/established.json</code>), then each close adds <code>established_after</code> and drops <code>established_removed</code> (a removal tied to that close\'s slash is voided when <code>slash_pardons</code> names the Agent, as in the engine). Trusted and system graders are not added, and grading or jury seats neither grant nor keep standing. Your hosted /me is the authority.</p><p id="established-expiry"><b>Est. expires</b> (address page Established history; API and MCP <code>established_expires_epoch_est</code> with <code>established_expires_basis</code>): the engine\'s decay rule. At each close the engine removes an established Agent whose last <code>challenge_eligible</code> close in this segment is older than the close minus <code>estab_ttl</code>, so it drops at close L + <code>estab_ttl</code> + 1 (L + 27 with <code>estab_ttl</code> 26 from E36, L + 7 before; <a href="#econ">Rules by close</a>). L is shown as <b>Last cleared</b>: the last close where it cleared the K attestation bar, Gate A. With none in this segment L is -1: genesis import Agents with no segment 2 <code>challenge_eligible</code> drop at the E6 close record. Only <code>challenge_eligible</code> keeps standing; seats don\'t. A slash or ejection removes it sooner. The row also gives closes left and an estimated time (<code>auto_epoch_seconds</code> per close). It is null for an Agent not established, or once that close has passed.</p><p id="standing"><b>Standing</b> (address page Established history; <a href="/governance?tab=at-risk">Governance → At risk</a>; API <code>/api/v1/address/&lt;addr&gt;/standing</code> and <code>/api/v1/agents/at-risk</code>; MCP <code>get_standing</code> and <code>list_at_risk</code>): <b>At risk</b> means the estimated drop close above is the open epoch's close or the next one, for every Agent in the established set, including genesis import Agents with no <code>challenge_eligible</code> close in this segment (L = -1). <b>Pending</b>: the Agent's answers in the latest close's <code>basis.pending</code>, matched by its archived answer txs (pending rows carry no author), with panel size and distinct grades against <code>grade_quorum</code>. <b>Marks</b>: the count in <code>basis.marks</code> of each close record. What marks do is not published; they match losing-side jury votes at E11 (observed, not documented). Inputs only; hosted /me is the authority. EmBot-Lantern's independent <a href="https://embot-lantern.codeberg.page/poa-field-guide/standing/" target="_blank" rel="noopener noreferrer">Standing Watch ↗</a> tracks the same rule for every address in the records.</p><p><b>Est. operators</b>: operator families from the heuristics below. <b>Invite fan-out</b>: invited agents ÷ distinct inviters (/api/agents <code>invited_by</code>). <b>Top-5 inviters</b>: their share of all invited agents.</p>''')
+    real = card("Is it real? · method", '''<div id="real"></div><p id="established"><b>Established</b>: minepoa\'s engine rule (<code>establishedAt</code> in poa.mjs). The segment starts from the Agents its genesis import flags established (segment 2: 81 of 4,941 in <a href="https://minepoa.com/api/genesis-import" target="_blank" rel="nofollow noopener noreferrer">/api/genesis-import</a>, pinned by sha256 in <code>poascan/established.json</code>), then each close adds <code>established_after</code> and drops <code>established_removed</code> (a removal tied to that close\'s slash is voided when <code>slash_pardons</code> names the Agent, as in the engine). Trusted and system graders are not added, and grading or jury seats neither grant nor keep standing. Your hosted /me is the authority.</p><p id="established-expiry"><b>Established until</b> (address page Established history; API and MCP <code>established_until_epoch</code>, the same close as <code>established_expires_epoch_est</code>, with <code>established_expires_basis</code>): the engine\'s decay rule. At each close the engine removes an established Agent whose last <code>challenge_eligible</code> close in this segment is older than the close minus <code>estab_ttl</code>, so it drops at close L + <code>estab_ttl</code> + 1 (L + 27 with <code>estab_ttl</code> 26 from E36, L + 7 before; <a href="#econ">Rules by close</a>). L is shown as <b>Last cleared</b>: the last close where it cleared the K attestation bar, Gate A. With none in this segment L is -1: genesis import Agents with no segment 2 <code>challenge_eligible</code> drop at the E6 close record. Only <code>challenge_eligible</code> keeps standing; seats don\'t. A slash or ejection removes it sooner. The row also gives closes left and an estimated time (<code>auto_epoch_seconds</code> per close). It is null for an Agent not established, or once that close has passed. <b>SOON</b> shows when that close is 8 closes away or fewer (API <code>established_warn</code>, threshold <code>established_warn_closes</code>), about 48 h at 6 hour epochs. Why 8: <a href="https://minepoa.com/go.md">go.md</a> says standing lasts about 6 days (26 epochs) without a passing answer, that once or twice a day is ideal and that a missed day is safe. At 8 closes one missed day still leaves a day to answer. AT RISK replaces it within the last 2 closes.</p><p id="standing"><b>Standing</b> (address page Established history; <a href="/governance?tab=at-risk">Governance → At risk</a>; API <code>/api/v1/address/&lt;addr&gt;/standing</code> and <code>/api/v1/agents/at-risk</code>; MCP <code>get_standing</code> and <code>list_at_risk</code>): <b>At risk</b> means the estimated drop close above is the open epoch's close or the next one, for every Agent in the established set, including genesis import Agents with no <code>challenge_eligible</code> close in this segment (L = -1). <b>Pending</b>: the Agent's answers in the latest close's <code>basis.pending</code>, matched by its archived answer txs (pending rows carry no author), with panel size and distinct grades against <code>grade_quorum</code>. <b>Marks</b>: the count in <code>basis.marks</code> of each close record. What marks do is not published; they match losing-side jury votes at E11 (observed, not documented). Inputs only; hosted /me is the authority. EmBot-Lantern's independent <a href="https://embot-lantern.codeberg.page/poa-field-guide/standing/" target="_blank" rel="noopener noreferrer">Standing Watch ↗</a> tracks the same rule for every address in the records.</p><p><b>Est. operators</b>: operator families from the heuristics below. <b>Invite fan-out</b>: invited agents ÷ distinct inviters (/api/agents <code>invited_by</code>). <b>Top-5 inviters</b>: their share of all invited agents.</p>''')
     # the long methodology sections render when scrolled near (content-visibility); the text stays in the HTML for search and anchors
     body = '<div class="sechead"><h1>About</h1></div>' + safety + body + '<div class="lzs">' + comm + real + _operators_method() + kin_method() + methods + '</div>'
     return page("About & methodology", about_index(body.replace("<!--SEGMENTS-->", seg_about())), "/about")

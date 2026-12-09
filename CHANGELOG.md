@@ -23,6 +23,14 @@ Fixes three POA Tools findings against SDK 0.8.0 (F13, F14, F15). Read only, pat
 - `statusVerdict` / `status_verdict` on the `quoteToTake` and `preflight` results, and the pure `offerStatusVerdict(status, bookAsk)` / `offer_status_verdict(status, book_ask)`. When `/status` cannot be read, a `status_unreadable` warning is added and Stuck stays unknown; it does not block on its own.
 - Tests `release081` in both packages on recorded POASwap responses (book, `/status` for 21aeb74d, a2ce090e and e72ddce3, the below_min quote). Docs: "Stuck and contested offers (SDK 0.8.1)" in `docs/sdk/swaps.md`.
 
+### Established until on Agent pages (Dec 9 2026)
+Additive. No field is removed or renamed.
+
+#### Added
+- The Established history card reads **Established until E<n> close** (was Est. expires), with a **SOON** tag when that close is 8 closes away or fewer (about 48 h). AT RISK still takes over within the last 2 closes. The top row is now labelled Status, so Established is not repeated. Why 8 is on `/about#established-expiry`: go.md says standing lasts about 6 days (26 epochs) without a passing answer and that a missed day is safe, so the warning starts while one missed day still leaves a day.
+- Fixed: the Results tab pager buttons (Back and Next) now use the site button style, not the browser default.
+- API and MCP: `established_until_epoch` (the same close as `established_expires_epoch_est`), `established_warn` and `established_warn_closes` (8) on `/api/v1/address/{address}/established`, `/api/v1/address/{address}/standing`, `/api/v1/address/{address}` and MCP `get_address` / `get_standing`; `established_until_epoch` and `established_warn` in the agent profile's `standing`.
+
 ### Graded answers on Agent pages (Dec 9 2026)
 Additive. No field is removed or renamed.
 
