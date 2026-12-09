@@ -43,7 +43,7 @@ one = c.swap.quote(pair="SOL-solana", side="buy", amount=0.1)
 plan = c.swap.compose(pair="SOL-solana", side="buy", amount=0.1)
 ```
 
-With `route: "best"`, `poa` or `usd` needs no `pair`; `amount` still needs a `pair` or `asset`. `quoteResult(q)` returns `{ kind: "route" | "below_minimum" | "none" }`. `below_minimum` carries the smallest whole offer; `none` is returned when `evidence.book_confirmed` is false or the guard is stale. The fee is 1% (`FEE_BP_DEFAULT` = 100 bp), paid by the taker in POA. `normalizeFee(reply)` reads one fee object out of a reply that may carry two. Offer sizes are whole POA: `poa(25000)` returns `{ amount: 25000, unit: "POA" }` and throws on a non-positive number.
+With `route: "best"`, `poa` or `usd` needs no `pair`; `amount` still needs a `pair` or `asset`. `quoteResult(q)` returns `{ kind: "route" | "below_minimum" | "none" }`. `below_minimum` carries the smallest whole offer (0.8.1: from the structured `quote.min_poa`, unit `POA`, when present; otherwise from the `below_min` message, which may use exponent notation such as `1e+06`); `none` is returned when `evidence.book_confirmed` is false or the guard is stale. The fee is 1% (`FEE_BP_DEFAULT` = 100 bp), paid by the taker in POA. `normalizeFee(reply)` reads one fee object out of a reply that may carry two. Offer sizes are whole POA: `poa(25000)` returns `{ amount: 25000, unit: "POA" }` and throws on a non-positive number.
 
 Book helpers (pure): `askPricePer1M(ask)`, `bestSameSideAskPx(book, pairKey, { excludeId })`, `makerAddr(row)`, `offMarketCheck(px, bestPx, { allowOffMarket, warnAt, blockAt })` (warns or blocks an offer priced far from the best same-side ask), `bookReadState(book, error)` (`unconfirmed`, `warming`, `retryAfterSeconds`), `payoutStateOf`, `spokenForOf(row)` (POASwap 1.1.21 `spoken_for`, null on older POASwap, never a guess).
 
@@ -54,14 +54,25 @@ These return plans as data. They never sign, hold keys or send payment.
 | Helper | What it does |
 | --- | --- |
 | `makerOfferPlan({ pair, poa, wantAmount, pricePer1M, ttlSeconds, verifiedAddress, idempotencyKey })` | Plan for posting one sell offer. Fails closed with no verified payout address. Default expiry 24 h (`OFFER_TTL.default`), min 60 s, max 30 days, warns under 6 h |
-| `quoteToTake(client, offerId, { allowOffMarket })` | Plan for taking one offer. `ok: false` when the offer is not listed, held, has an unverified payout or has no route |
-| `preflight(client, { offerId, pair, side, amount, address, size, allowOffMarket, lastTakeError, nonceAccountKnown })` | Checks to run right before you write: window, funding, nonce rent, durable slot, other taker. Returns `{ ok, blockers, hints, warnings, defer, checks, solCosts }` |
+| `quoteToTake(client, offerId, { allowOffMarket })` | Plan for taking one offer. `ok: false` when the offer is not listed, held, has an unverified payout, has no route, or (0.8.1) POASwap `/status/{offer_id}` marks it Stuck or contested |
+| `preflight(client, { offerId, pair, side, amount, address, size, allowOffMarket, lastTakeError, nonceAccountKnown })` | Checks to run right before you write: window, funding, nonce rent, durable slot, other taker, and (0.8.1) the `/status` verdict (`not_stuck`, `not_contested`). Returns `{ ok, blockers, hints, warnings, defer, checks, solCosts, statusVerdict }` |
 | `watchAsk(client, offerId, { confirmMs, verify })` | Async generator that follows one ask without false drop-outs |
 | `waitForOffer(client, { pair, maker, timeoutMs, diagnoseAfterMs })` | Wait for a maker's new ask and explain why none appeared |
 | `window(client)`, `waitUntilReady(client, { timeoutMs, minIntervalS })` | Is it safe to write now? Reads the network window (warming, epoch close) |
 | `spendablePoa(client, address)` | Spendable POA from POAScan; a stale 0 is flagged `stale` |
 
 Python: same names in snake_case (`maker_offer_plan`, `quote_to_take`, `preflight`, ...), as methods on `client.swap` or as functions.
+
+### Stuck and contested offers (SDK 0.8.1)
+
+`quoteToTake` and `preflight` read POASwap `GET /status/{offer_id}` once, the same source the `/status` page uses for its label, and apply its verdict:
+
+| /status field | Meaning | Result |
+| --- | --- | --- |
+| `stuck.flag: true` or `label: "Stuck"` | An earlier take timed out. The page says "Don't take it." | `ok: false`; `quoteToTake` reason `{ code: "stuck" }`; preflight failed check `not_stuck` (hint `stuck`) |
+| `contested: true` (or the book row's `contested: true`), or 2+ `pending_intents` when no flag is reported | Two or more intents are pending; only the first payment gets the POA | `ok: false`; `quoteToTake` reason `{ code: "contested" }`; preflight failed check `not_contested` (hint `contested`) |
+
+Both results carry `statusVerdict` / `status_verdict`: `{ source: "poaswap_status", read, label, stuck, stuckSince, contested, pendingIntents, blockers, warnings }`. `offerStatusVerdict(status, bookAsk)` / `offer_status_verdict(status, book_ask)` is the pure form. If `/status` cannot be read, Stuck is unknown (`stuck: null`) and a `status_unreadable` warning is added; it does not block on its own, while contested is still read from the book row. The read is one extra request per call, with no extra retries beyond the client's normal GET retries.
 
 ## Idempotency
 

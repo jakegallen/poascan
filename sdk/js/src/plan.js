@@ -198,6 +198,13 @@ export function offMarketCheck(px, bestPx, { allowOffMarket = false, warnAt = 3,
   return { multiple, bestPx, px, warn, block, reason };
 }
 
+const SMALLEST_MSG_RE = /smallest offer is\s+([+-]?(?:\d[\d,]*(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*([A-Za-z][A-Za-z0-9_%-]*)?/i;
+const finiteNum = (v) => {
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  if (typeof v === "string" && v.trim() !== "") { const n = Number(v.replace(/,/g, "").trim()); return Number.isFinite(n) ? n : null; }
+  return null;
+};
+
 /** Read /quote output as a result: { kind: "route" | "below_minimum" | "none", ... }. below_minimum carries the smallest whole offer. */
 export function quoteResult(q) {
   const flags = Array.isArray(q?.guard?.flags) ? q.guard.flags : [];
@@ -212,8 +219,14 @@ export function quoteResult(q) {
   const below = flags.find((f) => f && f.code === "below_min");
   const route = q?.route?.type, count = Number(q?.route?.count ?? (q?.route?.offers?.length ?? 0));
   if (below) {
-    const m = /smallest offer is\s+([0-9.,]+)\s*([A-Za-z0-9]+)?/i.exec(String(below.msg || ""));
-    return { kind: "below_minimum", belowMinimum: true, smallest: m ? Number(m[1].replace(/,/g, "")) : null, unit: m?.[2] || q?.pair?.asset || null,
+    // 0.8.1 (POA Tools F13): the structured quote.min_poa (whole POA) wins; the message is only a fallback and may use exponent
+    // notation ("Smallest offer is 1e+06 POA"), which the old regex read as smallest 1, unit "e".
+    const m = SMALLEST_MSG_RE.exec(String(below.msg || ""));
+    const structured = finiteNum(q?.min_poa) ?? finiteNum(below.min_poa);
+    const fromMsg = m ? finiteNum(m[1].replace(/,/g, "")) : null;
+    const smallest = structured ?? fromMsg;
+    const unit = structured != null ? "POA" : (m?.[2] || q?.pair?.asset || null);
+    return { kind: "below_minimum", belowMinimum: true, smallest, unit,
       message: String(below.msg || "below the smallest whole offer"), quote: q };
   }
   if (!route || route === "none" || !count) return { kind: "none", belowMinimum: false, message: "no route", quote: q };
@@ -314,6 +327,50 @@ const findAsk = (book, id) => { for (const p of book?.pairs || []) for (const a 
 const isHex64 = (s) => /^[0-9a-f]{64}$/i.test(String(s));
 const payoutVerified = (p) => p && typeof p === "object" && p.state === "verified" && p.routable !== false;
 
+// ---------- 0.8.1 (POA Tools F14, F15): the offer verdict POASwap /status shows ----------
+/**
+ * 0.8.1: The take verdict (pure) for one offer, from the same source the /status page uses: POASwap GET /status/{offer_id}.
+ * stuck: status.stuck.flag === true, or status.label "Stuck". contested: status.contested === true (or the book ask's contested === true),
+ * or 2 or more pending intents when no contested flag is reported. Each one blocks a take: ok false with a blocker { code, msg }.
+ * read is false when /status could not be read; then stuck is unknown (null) unless the book says otherwise, and a status_unreadable warning is added.
+ */
+export function offerStatusVerdict(status, bookAsk = null) {
+  const s = status && typeof status === "object" && !Array.isArray(status) ? status : null;
+  const read = !!s && s.found !== false && ("stuck" in s || "label" in s || "contested" in s || "state" in s);
+  const ask = bookAsk && typeof bookAsk === "object" ? bookAsk : null;
+  const stuckObj = s?.stuck && typeof s.stuck === "object" ? s.stuck : null;
+  const label = typeof s?.label === "string" ? s.label : null;
+  const stuckFlag = stuckObj ? stuckObj.flag === true : (s?.stuck === true);
+  const stuck = stuckFlag || (label != null && label.trim().toLowerCase() === "stuck");
+  const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : typeof v === "string" && v.trim() !== "" && Number.isFinite(Number(v)) ? Number(v) : null);
+  const pendingStatus = num(s?.pending_intents), pendingBook = num(ask?.pending_intents);
+  const pending = pendingStatus ?? pendingBook;
+  const flagKnown = typeof s?.contested === "boolean" || typeof ask?.contested === "boolean";
+  const contested = s?.contested === true || ask?.contested === true || (!flagKnown && pending != null && pending >= 2);
+  const blockers = [], warnings = [];
+  if (stuck) {
+    const text = typeof stuckObj?.label === "string" && stuckObj.label ? stuckObj.label : "POASwap marks this offer Stuck: an earlier take timed out.";
+    const body = text.replace(/^stuck:\s*/i, "");
+    blockers.push({ code: "stuck", msg: `stuck: ${body}${/don't take it/i.test(body) ? "" : " Don't take it."}` });
+  }
+  if (contested) {
+    const w = typeof s?.pending_intent_warning === "string" && s.pending_intent_warning
+      ? s.pending_intent_warning
+      : `contested: ${pending ?? "several"} intents are pending on this offer; only the first payment gets the POA. Don't pay.`;
+    blockers.push({ code: "contested", msg: w });
+  }
+  if (!read) warnings.push({ code: "status_unreadable", msg: "could not read POASwap /status for this offer; Stuck is unchecked" });
+  return { source: "poaswap_status", read, label, stuck: read || stuck ? stuck : null, stuckSince: stuckObj?.since ?? null,
+    contested: read || flagKnown || pending != null ? contested : null, pendingIntents: pending, blockers, warnings };
+}
+
+/** One read of POASwap /status/{offer_id}. Never throws. */
+async function readOfferStatus(swap, offerId, signal) {
+  if (!swap || typeof swap.statusByOfferId !== "function") return null;
+  try { const s = await swap.statusByOfferId(offerId, { signal }); return s && typeof s === "object" ? s : null; }
+  catch (e) { if (signal?.aborted) throw e; return null; }
+}
+
 /**
  * Plan for taking one open offer, as data. Reads /swaps/status, /book and one pinned /quote. Fails closed: ok is false unless the offer is on
  * the book, not held, its payout is verified, and the quote routes it. Nothing is taken. Returns { ok, reasons, warnings, offer, quote, result, steps }.
@@ -321,9 +378,10 @@ const payoutVerified = (p) => p && typeof p === "object" && p.state === "verifie
 export async function quoteToTake(client, offerId, { signal, allowOffMarket = false } = {}) {
   if (!isHex64(offerId)) throw new TypeError("offerId must be a 64-hex offer id");
   const reasons = [], warnings = [];
-  let status = null, book = null;
+  let status = null, book = null, offerStatus = null;
   try {
-    [status, book] = await Promise.all([client.swapsStatus({ signal }), client.book({ signal })]);
+    // 0.8.1: one extra read of POASwap /status/{offer_id}, the verdict source for Stuck and contested (F14, F15).
+    [status, book, offerStatus] = await Promise.all([client.swapsStatus({ signal }), client.book({ signal }), readOfferStatus(swapOf(client), offerId, signal)]);
   } catch (e) {
     const br = bookReadState(e?.body ?? null, e);
     if (br.unconfirmed || e?.status === 503) {
@@ -357,11 +415,14 @@ export async function quoteToTake(client, offerId, { signal, allowOffMarket = fa
     result = quoteResult(quote);
     if (result.kind !== "route") reasons.push({ code: result.kind, msg: result.message });
   }
+  const verdict = offerStatusVerdict(offerStatus, hit?.ask ?? null);
+  for (const b of verdict.blockers) reasons.push(b);
+  for (const w of verdict.warnings) if (!warnings.some((x) => x.code === w.code)) warnings.push(w);
   const ok = reasons.length === 0;
   const p = hit ? hit.pair.key.replace("|", "-") : null;
   const spokenInfo = spokenForOf(hit?.ask ?? null);
   return {
-    ok, blocked: !ok, reasons, warnings, spokenFor: spokenInfo.spokenFor, reasonCode: spokenInfo.reasonCode, offer: hit ? { id: offerId, pair: p, poa: hit.ask.poa, want: hit.ask.want, amount: hit.ask.want, payTo: hit.ask.payout?.address ?? hit.ask.pay_to ?? hit.ask.to ?? null, pay_to: hit.ask.payout?.address ?? hit.ask.pay_to ?? hit.ask.to ?? null, expiresTs: hit.ask.exp ?? hit.ask.expires_ts ?? null, held: !!hit.ask.held, payoutState: hit.ask.payout?.state ?? "unknown", maker: makerAddr(hit.ask) } : null,
+    ok, blocked: !ok, reasons, warnings, statusVerdict: verdict, spokenFor: spokenInfo.spokenFor, reasonCode: spokenInfo.reasonCode, offer: hit ? { id: offerId, pair: p, poa: hit.ask.poa, want: hit.ask.want, amount: hit.ask.want, payTo: hit.ask.payout?.address ?? hit.ask.pay_to ?? hit.ask.to ?? null, pay_to: hit.ask.payout?.address ?? hit.ask.pay_to ?? hit.ask.to ?? null, expiresTs: hit.ask.exp ?? hit.ask.expires_ts ?? null, held: !!hit.ask.held, payoutState: hit.ask.payout?.state ?? "unknown", maker: makerAddr(hit.ask) } : null,
     quote, result,
     steps: ok ? [
       { n: 1, kind: "read", step: "pre-flight", note: "preflight(client, { offerId }) right before you sign" },
@@ -593,12 +654,20 @@ export async function preflight(client, { offerId, pair, side = "buy", amount, s
   // 0.6.9: POASwap 1.1.21 spoken_for / reason_code on the book ask (absent on older POASwap: spokenFor null). Warning only.
   const spoken = spokenForOf(ask);
   if (spoken.spokenFor === true) warnings.push({ code: "spoken_for", msg: `spoken_for: POASwap marks this offer spoken for${spoken.reasonCode ? ` (${spoken.reasonCode})` : ""}; another taker may hold the live receipt` });
+  // 0.8.1 (POA Tools F14, F15): the /status verdict. Stuck or contested blocks the take.
+  let verdict = null;
+  if (offerId) {
+    verdict = offerStatusVerdict(await readOfferStatus(swap, offerId, signal), ask);
+    if (verdict.stuck === true) { add("not_stuck", false, verdict.blockers.find((b) => b.code === "stuck").msg); checks[checks.length - 1].hint = "stuck"; }
+    if (verdict.contested === true) { add("not_contested", false, verdict.blockers.find((b) => b.code === "contested").msg); checks[checks.length - 1].hint = "contested"; }
+    for (const w of verdict.warnings) if (!warnings.some((x) => x.code === w.code)) warnings.push(w);
+  }
   const failed = checks.filter((c) => !c.ok);
   const hints = [...new Set(failed.map((c) => c.hint).filter(Boolean))];
   return { ok: failed.length === 0 && checks.length > 0, blockers: failed.map((c) => `${c.name}: ${c.detail}`), checks: [...checks], hints, fundingNeed: checks.funding ?? null, nonceRent: checks.nonceRent ?? null, solCosts, durableBuild, otherTakerIntent: otherTaker,
     nextTakeReadyAt: slot?.nextTakeReadyAt ?? null, nextTakeReadyAtIso: slot?.nextTakeReadyAtIso ?? null, durableSlot: slot,
     receiptAgeSeconds: receipt?.receiptAgeSeconds ?? null, receiptAge: receipt,
-    spokenFor: spoken.spokenFor, reasonCode: spoken.reasonCode, spokenForInfo: spoken,
+    spokenFor: spoken.spokenFor, reasonCode: spoken.reasonCode, spokenForInfo: spoken, statusVerdict: verdict,
     warnings, defer };
 }
 

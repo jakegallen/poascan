@@ -1,6 +1,6 @@
 {
   "name": "@poascan/sdk",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "JavaScript SDK for POAScan, POASwap and minepoa: reads, swaps and hands-off trading through hooks you supply. It never holds a key. ESM only.",
   "type": "module",
   "main": "./src/index.js",
