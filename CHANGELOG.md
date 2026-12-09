@@ -55,6 +55,9 @@ Additive. No field is removed or renamed.
 ### Server: two redundant txs indexes dropped (no API change)
 `txs_from` and `txs_to` were strict prefixes of `txs_from_k` and `txs_to_k`. They are no longer created, and an existing DB drops them from a thread 3 minutes after boot (about 411 MB on prod, returned to the free list for reuse). An EXPLAIN check over the 16 address lookups that used them shows each still on an index with no full scan or extra sort. Test: `tools/ixdrop_test.py`.
 
+### Server: maintenance hold for the database compaction (no API change)
+With `/data/MAINT_HOLD` present at boot the server opens no database: `/healthz` answers 200 and every other path 503 with Retry-After 120, until the file is removed; then it re-executes itself and boots normally. `tools/compact_db.py` (precheck, measure, compact, swap, rollback, cleanup) runs on the machine and refuses to compact or swap unless the hold is on and nothing holds the database open. Test: `tools/compact_hold_test.py`.
+
 ### SDK 0.8.0: swap take history and maker records (`@poascan/sdk` and `poascan`)
 Additive, read only, minor bump. Pairs with API 1.26.464 below. No key, no signing, no payment.
 

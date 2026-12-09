@@ -2426,6 +2426,8 @@ def main():
     and the rest of the boot runs beside it. Each phase is timed into BOOT (shown on /api/health as boot)."""
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(name)s %(levelname)s %(message)s")
     KS.install_log_filter()   # every log line: keys and credential parameters redacted
+    from . import holdmode as HOLD
+    HOLD.hold_if_marked()   # Dec 9 2026: /data/MAINT_HOLD present = open no database until it is removed (compaction runbook)
     ph = BOOT["phases"]
     def timed(name, fn):
         t0 = time.time()
