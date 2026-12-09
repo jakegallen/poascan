@@ -11,6 +11,9 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### Server: two redundant txs indexes dropped (no API change)
+`txs_from` and `txs_to` were strict prefixes of `txs_from_k` and `txs_to_k`. They are no longer created, and an existing DB drops them from a thread 3 minutes after boot (about 411 MB on prod, returned to the free list for reuse). An EXPLAIN check over the 16 address lookups that used them shows each still on an index with no full scan or extra sort. Test: `tools/ixdrop_test.py`.
+
 ### SDK 0.8.0: swap take history and maker records (`@poascan/sdk` and `poascan`)
 Additive, read only, minor bump. Pairs with API 1.26.464 below. No key, no signing, no payment.
 
