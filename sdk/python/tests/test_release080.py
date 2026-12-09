@@ -34,7 +34,7 @@ def busy(ra=30):
 
 class Release080(unittest.TestCase):
     def test_version_and_exports(self):
-        self.assertEqual(poascan.__version__, "0.8.0")
+        self.assertEqual(poascan.__version__, "0.8.1")
         for n in ("swap_takes", "parse_maker_record", "MakerRecords", "rate_label", "list_swaps"):
             self.assertTrue(hasattr(poascan, n), n)
         c = poascan.Client(update_check=False)

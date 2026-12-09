@@ -11,6 +11,18 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.8.1: below_min size, Stuck and contested offers block a take (`@poascan/sdk` and `poascan`)
+Fixes three POA Tools findings against SDK 0.8.0 (F13, F14, F15). Read only, patch bump. Not published.
+
+#### Fixed
+- F13: `quoteResult()` / `quote_result()` read the below_min message "Smallest offer is 1e+06 POA listed" as `smallest` 1, `unit` "e". It now uses the structured `quote.min_poa` (unit `POA`) when present, and the message fallback accepts exponent notation.
+- F14: offer 21aeb74d is marked Stuck ("Don't take it") on POASwap `/status`, but `quoteToTake` and `preflight` returned `ok: true`. Both now read POASwap `GET /status/{offer_id}` once and return `ok: false` with a `stuck` blocker (preflight check `not_stuck`).
+- F15: offer a2ce090e is contested (2 pending intents, "Don't pay"), but `preflight` and `quoteToTake` returned `ok: true`. Both now return `ok: false` with a `contested` blocker (preflight check `not_contested`). Contested comes from `/status` `contested`, the book row's `contested`, or 2+ `pending_intents` when no flag is reported.
+
+#### Added
+- `statusVerdict` / `status_verdict` on the `quoteToTake` and `preflight` results, and the pure `offerStatusVerdict(status, bookAsk)` / `offer_status_verdict(status, book_ask)`. When `/status` cannot be read, a `status_unreadable` warning is added and Stuck stays unknown; it does not block on its own.
+- Tests `release081` in both packages on recorded POASwap responses (book, `/status` for 21aeb74d, a2ce090e and e72ddce3, the below_min quote). Docs: "Stuck and contested offers (SDK 0.8.1)" in `docs/sdk/swaps.md`.
+
 ### Server: close rows stored compressed (no API change)
 `close_rows.slim` and `close_rows.pending` are written as zlib BLOBs (about 2.2x and 3.2x smaller on prod, about 1 GB in all). Old text rows read the same, and a background thread converts them one row every 5 s, starting 4 minutes after boot. `POASCAN_CLOSE_Z=0` writes text again. The WAL checkpoint pass now runs every 30 s (was 60 s). `/ops/memory` shows `sqlite.closez`. Test: `tools/closez_test.py`.
 

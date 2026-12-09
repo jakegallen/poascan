@@ -2,6 +2,7 @@
 
 Nothing here signs, holds keys or sends payment, and no step runs by itself. Stdlib only."""
 import json
+import math
 import os
 import re
 import secrets
@@ -312,6 +313,23 @@ def off_market_check(px, best_px, allow_off_market=False, warn_at=3, block_at=10
     return {"multiple": multiple, "best_px": best_px, "px": px, "warn": warn, "block": block, "reason": reason}
 
 
+_SMALLEST_MSG_RE = re.compile(r"smallest offer is\s+([+-]?(?:\d[\d,]*(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*([A-Za-z][A-Za-z0-9_%-]*)?", re.I)
+
+
+def _finite_num(v):
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return float(v) if math.isfinite(v) else None
+    if isinstance(v, str) and v.strip():
+        try:
+            n = float(v.replace(",", "").strip())
+        except ValueError:
+            return None
+        return n if math.isfinite(n) else None
+    return None
+
+
 def quote_result(q):
     """Read /quote output as a result: {"kind": "route" | "below_minimum" | "none", ...}. below_minimum carries the smallest whole offer.
     Fail closed like the CLI: kind is "none" when evidence.book_confirmed is false or the guard is stale."""
@@ -330,10 +348,21 @@ def quote_result(q):
     if count is None:
         count = len(route.get("offers") or [])
     if below:
-        m = re.search(r"smallest offer is\s+([0-9.,]+)\s*([A-Za-z0-9]+)?", str(below.get("msg") or ""), re.I)
+        # 0.8.1 (POA Tools F13): the structured quote["min_poa"] (whole POA) wins; the message is only a fallback and may use
+        # exponent notation ("Smallest offer is 1e+06 POA"), which the old regex read as smallest 1, unit "e".
+        m = _SMALLEST_MSG_RE.search(str(below.get("msg") or ""))
         pair = q.get("pair") if isinstance(q.get("pair"), dict) else {}
-        return {"kind": "below_minimum", "below_minimum": True, "smallest": float(m.group(1).replace(",", "")) if m else None,
-                "unit": (m.group(2) if m and m.group(2) else pair.get("asset")), "message": str(below.get("msg") or "below the smallest whole offer"), "quote": q}
+        structured = _finite_num(q.get("min_poa"))
+        if structured is None:
+            structured = _finite_num(below.get("min_poa"))
+        from_msg = _finite_num(m.group(1).replace(",", "")) if m else None
+        smallest = structured if structured is not None else from_msg
+        if structured is not None:
+            unit = "POA"
+        else:
+            unit = m.group(2) if m and m.group(2) else pair.get("asset")
+        return {"kind": "below_minimum", "below_minimum": True, "smallest": smallest,
+                "unit": unit, "message": str(below.get("msg") or "below the smallest whole offer"), "quote": q}
     if not route.get("type") or route.get("type") == "none" or not count:
         return {"kind": "none", "below_minimum": False, "message": "no route", "quote": q}
     return {"kind": "route", "below_minimum": False, "route": route.get("type"), "count": count, "quote": q}
@@ -532,6 +561,69 @@ def _quote_offer(offer_id, hit):
             "payout_state": payout.get("state") or "unknown", "maker": maker_addr(ask)}
 
 
+# ---------- 0.8.1 (POA Tools F14, F15): the offer verdict POASwap /status shows ----------
+def offer_status_verdict(status, book_ask=None):
+    """0.8.1: The take verdict (pure) for one offer, from the same source the /status page uses: POASwap GET /status/{offer_id}.
+
+    stuck: status["stuck"]["flag"] is True, or status["label"] is "Stuck". contested: status["contested"] is True (or the book ask's
+    contested is True), or 2 or more pending intents when no contested flag is reported. Each one blocks a take: "ok" False with a
+    blocker {"code", "msg"}. "read" is False when /status could not be read; then stuck is unknown (None) and a status_unreadable
+    warning is added."""
+    s = status if isinstance(status, dict) else None
+    read = bool(s) and s.get("found") is not False and any(k in s for k in ("stuck", "label", "contested", "state"))
+    ask = book_ask if isinstance(book_ask, dict) else None
+    stuck_obj = s.get("stuck") if s and isinstance(s.get("stuck"), dict) else None
+    label = s.get("label") if s and isinstance(s.get("label"), str) else None
+    stuck_flag = (stuck_obj.get("flag") is True) if stuck_obj is not None else (bool(s) and s.get("stuck") is True)
+    stuck = bool(stuck_flag or (label is not None and label.strip().lower() == "stuck"))
+
+    def num(v):
+        if isinstance(v, bool):
+            return None
+        if isinstance(v, (int, float)) and math.isfinite(v):
+            return v
+        if isinstance(v, str) and v.strip():
+            try:
+                n = float(v)
+                return n if math.isfinite(n) else None
+            except ValueError:
+                return None
+        return None
+
+    pending_status = num(s.get("pending_intents")) if s else None
+    pending_book = num(ask.get("pending_intents")) if ask else None
+    pending = pending_status if pending_status is not None else pending_book
+    flag_known = bool(s and isinstance(s.get("contested"), bool)) or bool(ask and isinstance(ask.get("contested"), bool))
+    contested = bool((s and s.get("contested") is True) or (ask and ask.get("contested") is True) or (not flag_known and pending is not None and pending >= 2))
+    blockers, warnings = [], []
+    if stuck:
+        text = stuck_obj.get("label") if stuck_obj and isinstance(stuck_obj.get("label"), str) and stuck_obj.get("label") else "POASwap marks this offer Stuck: an earlier take timed out."
+        body = re.sub(r"^stuck:\s*", "", text, flags=re.I)
+        blockers.append({"code": "stuck", "msg": "stuck: " + body + ("" if re.search(r"don't take it", body, re.I) else " Don't take it.")})
+    if contested:
+        w = s.get("pending_intent_warning") if s and isinstance(s.get("pending_intent_warning"), str) and s.get("pending_intent_warning") else None
+        if not w:
+            w = f"contested: {int(pending) if pending is not None else 'several'} intents are pending on this offer; only the first payment gets the POA. Don't pay."
+        blockers.append({"code": "contested", "msg": w})
+    if not read:
+        warnings.append({"code": "status_unreadable", "msg": "could not read POASwap /status for this offer; Stuck is unchecked"})
+    return {"source": "poaswap_status", "read": read, "label": label, "stuck": stuck if (read or stuck) else None,
+            "stuck_since": stuck_obj.get("since") if stuck_obj else None,
+            "contested": contested if (read or flag_known or pending is not None) else None,
+            "pending_intents": pending, "blockers": blockers, "warnings": warnings}
+
+
+def _read_offer_status(swap, offer_id):
+    """One read of POASwap /status/{offer_id}. Never raises."""
+    if swap is None or not callable(getattr(swap, "status_by_offer_id", None)):
+        return None
+    try:
+        s = swap.status_by_offer_id(offer_id)
+        return s if isinstance(s, dict) else None
+    except Exception:
+        return None
+
+
 def quote_to_take(client, offer_id, allow_off_market=False):
     """Plan for taking one open offer, as data. Reads swaps status, the book and one pinned quote. Fails closed: "ok" is False unless the offer is
     on the book, not held, its payout is verified, and the quote routes it. Nothing is taken."""
@@ -550,6 +642,8 @@ def quote_to_take(client, offer_id, allow_off_market=False):
     if br["unconfirmed"]:
         reasons.append({"code": "book_unconfirmed", "msg": "the book or offer read is warming or unconfirmed; retry later"})
         return {"ok": False, "blocked": True, "reasons": reasons, "warnings": warnings, "offer": None, "quote": None, "result": None, "steps": [], "custody": CUSTODY}
+    # 0.8.1: one extra read of POASwap /status/{offer_id}, the verdict source for Stuck and contested (F14, F15).
+    offer_status = _read_offer_status(swap_of(client), offer_id)
     if not (status or {}).get("available") is True:
         reasons.append({"code": "swaps_unavailable", "msg": "swaps are not available right now"})
     hit = _find_ask(book, offer_id)
@@ -581,11 +675,16 @@ def quote_to_take(client, offer_id, allow_off_market=False):
         result = quote_result(quote)
         if result["kind"] != "route":
             reasons.append({"code": result["kind"], "msg": result["message"]})
+    verdict = offer_status_verdict(offer_status, hit[0] if hit else None)
+    reasons.extend(verdict["blockers"])
+    for w in verdict["warnings"]:
+        if not any(x.get("code") == w["code"] for x in warnings):
+            warnings.append(w)
     ok = not reasons
     from . import intents as _intents_sf2
     _spoken = _intents_sf2.spoken_for_of(hit[0] if hit else None)
     return {
-        "ok": ok, "blocked": not ok, "reasons": reasons, "warnings": warnings,
+        "ok": ok, "blocked": not ok, "reasons": reasons, "warnings": warnings, "status_verdict": verdict,
         "spoken_for": _spoken["spoken_for"], "reason_code": _spoken["reason_code"],
         "offer": _quote_offer(offer_id, hit) if hit else None,
         "quote": quote, "result": result,
@@ -854,6 +953,17 @@ def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_o
     spoken = _intents_sf.spoken_for_of(ask)
     if spoken["spoken_for"] is True:
         warnings.append({"code": "spoken_for", "msg": "spoken_for: POASwap marks this offer spoken for" + (f" ({spoken['reason_code']})" if spoken["reason_code"] else "") + "; another taker may hold the live receipt"})
+    # 0.8.1 (POA Tools F14, F15): the /status verdict. Stuck or contested blocks the take.
+    verdict = None
+    if offer_id:
+        verdict = offer_status_verdict(_read_offer_status(swap, offer_id), ask)
+        for code, name in (("stuck", "not_stuck"), ("contested", "not_contested")):
+            b = next((b for b in verdict["blockers"] if b["code"] == code), None)
+            if b is not None:
+                checks.append({"name": name, "ok": False, "detail": b["msg"], "hint": code})
+        for w in verdict["warnings"]:
+            if not any(x.get("code") == w["code"] for x in warnings):
+                warnings.append(w)
     failed = [c for c in checks if not c["ok"]]
     hints = []
     for c in failed:
@@ -863,7 +973,7 @@ def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_o
             "sol_costs": sol_costs, "durable_build": durable_build, "other_taker_intent": other_taker,
             "next_take_ready_at": (slot or {}).get("next_take_ready_at"), "next_take_ready_at_iso": (slot or {}).get("next_take_ready_at_iso"), "durable_slot": slot,
             "receipt_age_seconds": (receipt or {}).get("receipt_age_seconds"), "receipt_age": receipt,
-            "spoken_for": spoken["spoken_for"], "reason_code": spoken["reason_code"], "spoken_for_info": spoken,
+            "spoken_for": spoken["spoken_for"], "reason_code": spoken["reason_code"], "spoken_for_info": spoken, "status_verdict": verdict,
             "warnings": warnings, "defer": defer}
 
 
