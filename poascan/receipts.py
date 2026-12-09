@@ -275,7 +275,7 @@ def _graded_cells(g):
     for x in g["rows"]:
         sg = {"segment": g.get("segment")}
         res = f'<span class="tag {RESULT_TAG[x["result"]]}">{RESULT_LABEL[x["result"]]}</span>'
-        if x["result"] != O.PASSED: pay = '<span class="dim">·</span>'
+        if x["result"] != O.PASSED: pay = ""   # Dec 9 follow-up: a Fail or expired row leaves Pay empty, not a lone dot
         else:
             pay = poa(x["pay"], mined=True) if x["pay"] is not None else UNK
             if (x.get("pay_shared_by") or 1) > 1: pay += f' <span class="dim" title="Split evenly over the {x["pay_shared_by"]} passed answers that close settled">÷{x["pay_shared_by"]}</span>'

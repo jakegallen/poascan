@@ -135,7 +135,7 @@ def main():
           and rec["derived_size"] == 2 and rec["authoritative_size"] == 2)
     row = NF.addr_row(A1, True)
     check("A1 chip: authoritative YES, since and expires shown, no drift (agrees with derivation)",
-          row[0] == "Established (authoritative)" and "since E3" in row[1] and "expires after E10" in row[1] and "Drift" not in row[1] and ">YES<" in row[1])
+          row[0] == "Network read" and "since E3" in row[1] and "until the E11 close" in row[1] and "Drift" not in row[1] and ">YES<" in row[1])
     check("A3 chip: authoritative YES but derived False is a Drift", "Drift" in NF.addr_row(A3, False)[1])
     check("A2 chip: authoritative NO but derived True is a Drift", "Drift" in NF.addr_row(A2, True)[1] and ">NO<" in NF.addr_row(A2, True)[1])
     html = NF.render_card()
