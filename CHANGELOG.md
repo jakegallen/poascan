@@ -21,6 +21,7 @@ Additive, read only, minor bump. Pairs with API 1.26.464 below. No key, no signi
 - `rateLabel` / `rate_label` ("No resolved takes" for a null rate), `parseMakerRecord` / `parse_maker_record`, `MakerRecords` and the constants `NO_RESOLVED_TAKES`, `TAKE_PATHS`, `MAKER_FRESH_S`, `MAKER_RETRY_S`.
 - Typings for all of the above, tests `release080` in both packages, and the section "Take history and maker record" in `docs/sdk/swaps.md`.
 - The generated OpenAPI snapshot pin stays 1.26.463: these routes are read through `request`, not generated operations.
+
 ### Server: pend_ix updates incrementally at a close (no API change)
 Each close used to delete and rewrite the whole pend_ix table (about 1.4M rows, 550 MB) in one transaction, the likely cause of the 1.7 GB WAL on Dec 8 2026. A new table `pend_ix_meta` records how far pend_ix is good; an appended close now rewrites only the runs open at the previous close plus the new close. Any change to an existing close, a shorter list or a regroup still does a full rebuild. On boot an existing full index is adopted when its last close checks out. Test: `tools/pendix_incr_test.py`.
 
