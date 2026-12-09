@@ -11,6 +11,16 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### Reliability fixes (Dec 9 2026, from a miner's report of 503s, 404s and Degraded health)
+Additive. No field is removed or renamed.
+
+#### Fixed
+- Tx page and address reads no longer rebuild the unofficial ATP-20 and ATP-721 tables inline. The stuck and spike dumps on Dec 9 showed tx page renders queued on that rebuild with every heavy slot held, so `/api/v1/tx/<hash>`, address txs, receipts and Agent pages answered 503 `busy`. A new `atp_flush` indexer job (every 30 s, local database only) runs the one rebuild instead.
+- A tx id minepoa.com did not know yet is remembered for 60 s, not 10 minutes, so checking a just-sent answer no longer returns a cached 404 for 10 minutes after it lands.
+- `/api/v1/summary` after a restart: until the first live snapshot is built, the last good summary (kept on the volume, at most 6 h old) is served as a 200 with `X-Stale: true`, `X-POAScan-Copy: last-good`, `served: "last_good"` and `served_as_of`, instead of a 503 for minutes. It is never kept at the edge. Without a copy the 503 with Retry-After is unchanged.
+- `/api/v1/health` sends `CDN-Cache-Control: no-store`, so the edge cannot answer it with an old OK copy while origin reports Partial.
+- `meta.checkpoint` is the newer of minepoa's `/api/networks` and `/api/status` checkpoint, and `meta.source_height` is never below it. On Dec 8 `/api/networks` timed out for hours and froze both at 3:40 AM PT while `/api/status` kept answering. New `meta.checkpoint_source` (`networks` or `status`) says which read it came from.
+
 ### Server: close rows stored compressed (no API change)
 `close_rows.slim` and `close_rows.pending` are written as zlib BLOBs (about 2.2x and 3.2x smaller on prod, about 1 GB in all). Old text rows read the same, and a background thread converts them one row every 5 s, starting 4 minutes after boot. `POASCAN_CLOSE_Z=0` writes text again. The WAL checkpoint pass now runs every 30 s (was 60 s). `/ops/memory` shows `sqlite.closez`. Test: `tools/closez_test.py`.
 
