@@ -398,6 +398,13 @@ def api(path, qs):
         return dict(_SIG.feed(), upstream_notice=notices_notice()), False
     if path == "/api/swaps":   # 1.26.201 opt-in filters (status, include_expired) + 1.26.347 paging (offset, limit); the default list is unchanged
         rows, lst = SW.api(path, qs); return swap_page(swap_filter(rows, qs), qs), lst
+    m = re.match(r"^/api/swaps/maker/(poa1[1-9A-HJ-NP-Za-km-z]{20,60})$", path)
+    if m:   # 1.26.464: one maker's 10-close record (cache first, one budgeted minepoa read, last good copy kept on a 503)
+        from . import makerrec as MR
+        if qs: raise BadRequest("no parameters")
+        d, retry = MR.api(m.group(1))
+        if d is None: raise Unavailable("maker record not available yet, retry in %ds" % (retry or 30))
+        return d, False
     if path == "/api/price" or path.startswith("/api/swaps/"): return SW.api(path, qs)   # the swap module's other routes (price, status, price-history, the per-offer detail)
     if path == "/api/agents/new-per-day": return G.new_per_day(), True
     if path == "/api/concentration": return A.concentration(), False
