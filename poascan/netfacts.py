@@ -653,10 +653,16 @@ def addr_row(a, derived_established):
     tag = '<span class="tag ok">YES</span>' if auth else '<span class="tag">NO</span>'
     bits = []
     if info["since"] is not None: bits.append(f'since E{E(str(info["since"]))}')
-    if info["expires"] is not None: bits.append(f'expires after E{E(str(info["expires"]))}')
+    if info["expires"] is not None:
+        # Dec 9 follow-up: minepoa's expires_after_epoch is the last close the Agent stays established; the engine drops it at
+        # the next close (drop = L + estab_ttl + 1, analytics/estfold). Say it as "until the E<n> close", the same close as the
+        # Established until row, so the two rows agree in wording.
+        try: until = int(info["expires"]) + 1
+        except (TypeError, ValueError): until = None
+        if until is not None: bits.append(f'<span title="minepoa\'s expires_after_epoch {E(str(info["expires"]))}: the last close it stays established; dropped at the next close">until the E{until} close</span>')
     det = (' <span class="dim">· ' + " · ".join(bits) + "</span>") if bits else ""
     drift = flag("Drift", "POAScan's derivation disagrees with the authoritative set for this address.", tone="bad") if auth != bool(derived_established) else ""
-    return ("Established (authoritative)", f'{tag}{det} {drift}')
+    return ("Network read", f'{tag}{det} {drift}')   # Dec 9 follow-up: was "Established (authoritative)", which repeated Established on the card
 
 
 # ---------------------------------------------------------------- close report card (Network > Overview)
