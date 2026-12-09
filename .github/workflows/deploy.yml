@@ -39,6 +39,8 @@ jobs:
         run: python tools/xss_harden_test.py
       - name: WAL cap (checkpoint pass, TRUNCATE over the hard size, pinned reader, journal_size_limit)
         run: python tools/wal_cap_test.py
+      - name: Maintenance hold and the compaction script (refuse, compact, swap, rollback)
+        run: python tools/compact_hold_test.py
       - name: Unknown address is a 404 not-found state; real and archived Agents render; search rows carry balance and last activity
         run: python tools/notfound_test.py
       - name: Joining state (open, paused, derived pause)

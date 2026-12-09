@@ -11,6 +11,9 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### Server: maintenance hold for the database compaction (no API change)
+With `/data/MAINT_HOLD` present at boot the server opens no database: `/healthz` answers 200 and every other path 503 with Retry-After 120, until the file is removed; then it re-executes itself and boots normally. `tools/compact_db.py` (precheck, measure, compact, swap, rollback, cleanup) runs on the machine and refuses to compact or swap unless the hold is on and nothing holds the database open. Test: `tools/compact_hold_test.py`.
+
 ### SDK 0.8.0: swap take history and maker records (`@poascan/sdk` and `poascan`)
 Additive, read only, minor bump. Pairs with API 1.26.464 below. No key, no signing, no payment.
 
