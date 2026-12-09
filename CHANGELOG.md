@@ -11,6 +11,16 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.8.2: Stuck and contested offers flagged in quote and compose (`@poascan/sdk` and `poascan`)
+Fixes POA Tools finding F16. Read only, patch bump. Not published.
+
+#### Added
+- F16: POASwap `GET /quote` and `GET /compose` can route offer 21aeb74d, which POASwap `/status` marks Stuck ("Don't take it"), and `quoteResult()` returns `kind: route` with no flag. New helpers `quoteChecked(client, options)` and `composeChecked(client, options)` (Python `quote_checked`, `compose_checked`; also methods on `SwapClient`) call `/quote` or `/compose` once, then read POASwap `GET /status/{offer_id}` once per distinct routed offer and apply the 0.8.1 verdict (`offerStatusVerdict`). A Stuck or contested routed offer gives `ok: false`, `blocked: true` and a blocker `{ code: "stuck" | "contested", msg, offerId }`. The result also lists `guard.stuckOfferIds`, `guard.contestedOfferIds` and `guard.legs` (one per routed offer, with its verdict). `composeChecked` reports `compose.ready` separately as `ready`; `ok` is the Stuck and contested guard only.
+- Routed offers come from `route.offers`, `route.legs[].offers` and compose `summary.offers` (each once). Ranked alternatives are not routed and are not read. Pass `{ quote }` / `{ compose }` to check a body you already have (no quote or compose call); `{ checkStatus: false }` skips the `/status` reads.
+- Pure forms `routedOfferIds(body)` and `routedOfferGuard(body, statuses, kind)` (Python `routed_offer_ids`, `routed_offer_guard`).
+- When `/status` cannot be read, the leg gets a `status_unreadable` warning and Stuck stays unknown (`stuck: null`); it does not block. Same warn-only rule as 0.8.1.
+- Tests `release082` in both packages on recorded POASwap responses from 10:49 AM PT, 9 December 2026 (the SOL buy quote and compose routing 21aeb74d, `/status` for 21aeb74d and a2ce090e). Docs: "Stuck and contested offers in quote and compose (SDK 0.8.2)" in `docs/sdk/swaps.md`.
+
 ### Agent page follow-ups (Dec 9 2026)
 Additive. No field is removed or renamed.
 

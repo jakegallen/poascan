@@ -30,7 +30,7 @@ function scan(script, extra = {}) {
 const clock = () => { const f = () => f.t; f.t = 1000; return f; };
 
 test("exports, version and typings", () => {
-  assert.equal(SDK.VERSION, "0.8.1");
+  assert.equal(SDK.VERSION, "0.8.2");
   for (const m of [SDK, BROWSER]) for (const n of ["swapTakes", "parseMakerRecord", "rateLabel", "MakerRecords", "listSwaps"]) assert.ok(m[n], n);
   const c = new SDK.PoascanClient({ updateCheck: false });
   assert.equal(typeof c.scan.getMakerRecord, "function"); assert.equal(typeof c.scan.listSwaps, "function"); assert.equal(typeof c.getMakerRecord, "function");

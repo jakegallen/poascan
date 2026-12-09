@@ -21,7 +21,7 @@ from . import takes as _takes
 DEFAULT_BASE = "https://poascan.io"
 SWAP_BASE = "https://poaswap.io/api/v1"
 NO_QUERY = {"token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"}
-VERSION = "0.8.1"
+VERSION = "0.8.2"
 MINEPOA_BASE = "https://minepoa.com"
 MINEPOA_ALT_BASE = "https://minepoa.org"
 DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -273,6 +273,16 @@ class SwapClient(_Base, _swap.SwapOps):
     def preflight(self, **opts):
         """One read only pre-flight before you sign. See poascan.plan.preflight. Accepts a SwapClient or a Client."""
         return _plan.preflight(self, **opts)
+
+    def quote_checked(self, **opts):
+        """0.8.2: GET /quote plus one POASwap /status read per distinct routed offer; ok is False when a routed offer is Stuck or contested.
+        See poascan.plan.quote_checked. Read only."""
+        return _plan.quote_checked(self, **opts)
+
+    def compose_checked(self, **opts):
+        """0.8.2: GET /compose plus one POASwap /status read per distinct offer in summary.offers; ok is False when a routed offer is Stuck or contested.
+        See poascan.plan.compose_checked. Read only."""
+        return _plan.compose_checked(self, **opts)
 
     def spendable_poa(self, address, **opts):
         """Spendable POA from the documented public /api/v1/address endpoint. Never invents a balance."""
