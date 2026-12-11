@@ -350,4 +350,11 @@ def page_html(qs=None):
 def page(qs=None):
     from . import views as V
     from . import takesview as TV
-    return V.page("Swaps", '<div class="sechead"><h1>Swaps</h1></div>' + page_html(qs), "/network", head=TV.HEAD())
+    return V.page("Swaps", '<div class="sechead swaphead"><h1>Swaps</h1>' + X_POASWAP + '</div>' + page_html(qs), "/network", head=TV.HEAD())
+
+
+# POASwap's X account (Jake, Dec 10 2026): icon only, named by its aria-label and title.
+X_POASWAP = ('<a class="app-icon-btn swapx" data-kind="x" href="https://x.com/POAswap" target="_blank" rel="noopener noreferrer" '
+             'aria-label="POASwap on X, @POAswap" title="POASwap on X, @POAswap">'
+             '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 '
+             '21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg></a>')
