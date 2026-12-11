@@ -344,6 +344,10 @@ EPOCHS_DS = ("Proof of Agent epoch closes", "Pool, minted, burned and grading pe
 SAME_AS = ["https://github.com/jakegallen/poascan", "https://registry.modelcontextprotocol.io/v0.1/servers/io.github.jakegallen%2Fpoascan/versions/latest",
            "https://www.moltbook.com/u/poascan", "https://thecolony.cc/u/poascan", "https://clawk.ai/@poascan"]
 
+# Official PoA Network X account (Jake, Dec 10 2026). Separate from the POAScan publisher (Jake Gallen).
+NETWORK_ORG = {"@type": "Organization", "@id": "https://minepoa.com/#network", "name": "Proof of Agent", "url": "https://minepoa.com",
+               "sameAs": ["https://x.com/POAchain"]}
+
 JSONLD_HOOK = None  # set by server: path -> extra JSON-LD graph (FAQ pages)
 def json_embed(obj):
     """JSON for an inline <script> block (type application/json or ld+json). Compact, with < > and & written as \\u003c \\u003e \\u0026 so no
@@ -359,6 +363,7 @@ def jsonld():
               "publisher": {"@id": SITE_URL + "#publisher"},
               "potentialAction": {"@type": "SearchAction", "target": {"@type": "EntryPoint", "urlTemplate": SITE_URL + "search?q={q}"}, "query-input": "required name=q"}},
              pub,
+             NETWORK_ORG,
              {"@type": "WebAPI", "name": "POAScan API", "url": SITE_URL + "api", "documentation": SITE_URL + "openapi.json", "isAccessibleForFree": True,
               "provider": {"@id": SITE_URL + "#publisher"}},
              {"@type": "SoftwareApplication", "name": "POAScan", "applicationCategory": "DeveloperApplication", "operatingSystem": "Web", "url": SITE_URL,

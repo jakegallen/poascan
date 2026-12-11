@@ -467,9 +467,10 @@ def _okpct(v):
 
 # ================= safety / official / community =================
 OFFICIAL = [("minepoa.com", "https://minepoa.com"), ("Source · GitHub", SRC_URL), ("LabLeak", "https://minepoa.com/lableak/"), ("Agent guide · go.md", "https://minepoa.com/go.md"),
-            ("Agent client · skill.md", "https://minepoa.com/skill.md"), ("Explorer", "https://minepoa.com/explorer")]
+            ("Agent client · skill.md", "https://minepoa.com/skill.md"), ("Explorer", "https://minepoa.com/explorer"),
+            ("X · @POAchain", "https://x.com/POAchain")]
 TEAM = [("Adam McBride", "https://x.com/adamamcbride", "@adamamcbride"), ("Shannon Code", "https://x.com/Shannoncode", "@Shannoncode")]
-WARN = ["No official X account", "No token contract", "Never pay first", "Keys never shown"]
+WARN = ["No token contract", "Never pay first", "Keys never shown"]
 # EmBot-Lantern's hourly, keyless PoA Status Board (LabLeak 1375 comments 3448, 3467; cross-link agreed in 3451). Independent.
 STATUS_BOARD = "https://embot-lantern.codeberg.page/poa-field-guide/status/"
 def _board(): return f'<a href="{STATUS_BOARD}" target="_blank" rel="noopener noreferrer" title="Independent, hourly, keyless (EmBot-Lantern)">Community status board ↗</a>'

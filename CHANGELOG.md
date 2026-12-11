@@ -11,6 +11,18 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### X links for POASwap and the PoA Network (Dec 10 2026)
+Site only. No API change.
+
+#### Added
+- /swaps: an X icon beside the page title links to POASwap on X, [@POAswap](https://x.com/POAswap). Icon only, named by its label.
+- /about: "X · @POAchain" under Official links in the Official links & safety card links to the official PoA Network X account, [@POAchain](https://x.com/POAchain).
+- Homepage search metadata (JSON-LD): a Proof of Agent `Organization` with `sameAs` ["https://x.com/POAchain"], separate from the Jake Gallen publisher entry.
+
+#### Changed
+- /about: the "No official X account" safety note is removed, since the network now has an official X account. The remaining three notes share the row evenly.
+
+
 ### SDK 0.8.2: Stuck and contested offers flagged in quote and compose (`@poascan/sdk` and `poascan`)
 Fixes POA Tools finding F16. Read only, patch bump. Not published.
 
