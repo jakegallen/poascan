@@ -17,6 +17,7 @@ from . import plan as _plan
 from . import flow as _flow
 from . import alerts as _alerts
 from . import takes as _takes
+from . import taker as _taker
 
 DEFAULT_BASE = "https://poascan.io"
 SWAP_BASE = "https://poaswap.io/api/v1"
@@ -299,6 +300,33 @@ class SwapClient(_Base, _swap.SwapOps):
     def wait_for_offer(self, **opts):
         """Wait for a new ask, with a diagnosis when none appears. See poascan.plan.wait_for_offer."""
         return _plan.wait_for_offer(self, **opts)
+
+    def stash_take(self, offer=None, taker=None, ref=None, payment_b64=None, intent=None, **opts):
+        """S5: stash a wallet take so you can finish the swap later from any device with the same wallet (item 19a). Unsigned only:
+        pass the wallet's OWN already-signed payment in payment_b64; this never signs or holds a key. Returns the normalized stash
+        reply {"ref", "status", "hold_until", "expires_ts", "terminal", "raw"} (status waiting_seller on success). NotFound when
+        POASWAP_TAKE_FINISH is off on this POASwap; BadRequest (422) when the payment or ref does not match; Conflict (409) when the
+        offer is gone or not open; Unavailable (503) when the orders store is off. See poascan.taker."""
+        req = _taker.build_take_stash(offer=offer, taker=taker, ref=ref, payment_b64=payment_b64, intent=intent)
+        return _taker.parse_take_stash(self.request(req["method"], req["path"], body=req["body"], **opts))
+
+    def take_stash_status(self, ref, **opts):
+        """S5: read the status of one stashed take (items 18 and 24, My Swaps and pending-take). Status only, never a payment,
+        receipt or key. NotFound when the ref is unknown or POASWAP_TAKE_FINISH is off on this POASwap. See poascan.taker."""
+        r = ref.strip() if isinstance(ref, str) and ref.strip() else None
+        if not r:
+            raise TypeError("ref is required")
+        from urllib.parse import quote as _q
+        return _taker.parse_take_stash(self.request("GET", _taker.TAKE_STASH_PATH + "/" + _q(r, safe=""), **opts))
+
+    def cancel_take_stash(self, ref, **opts):
+        """S5: cancel (delete) a pending stashed take (item 25, DELETE /take/stash/<ref>). Returns the normalized reply; a terminal
+        status (revoked) means it is gone. NotFound when the ref is unknown or the routes are off on this POASwap. See poascan.taker."""
+        r = ref.strip() if isinstance(ref, str) and ref.strip() else None
+        if not r:
+            raise TypeError("ref is required")
+        from urllib.parse import quote as _q
+        return _taker.parse_take_stash(self.request("DELETE", _taker.TAKE_STASH_PATH + "/" + _q(r, safe=""), **opts))
 
     def _auth(self, op_id, headers):
         tok = headers.get("Authorization")

@@ -14,6 +14,7 @@ import * as FLOW from "./flow.js";
 import * as ALERTS from "./alerts.js";
 import { account as accountRead } from "./account.js";
 import { MakerRecords, listSwaps as listSwapsRead } from "./takes.js";
+import { buildTakeStash, parseTakeStash, TAKE_STASH_PATH } from "./taker.js";
 export { SWAP_STAGES, OFFER_STATES, POA_UNIT, OFFER_TTL, poa, stageOf, quoteResult, newIdempotencyKey, isIdempotencyKey, memoryKeyStore, idempotencyKeys,
   isUnknownWriteOutcome, makerOfferPlan, quoteToTake, preflight, offerStatusVerdict, quoteChecked, composeChecked, routedOfferIds, routedOfferGuard, watchAsk, waitForOffer, fillIdOf, fillConfirmed, attestationsOf, stuckClock, awaitingAttestationOf, awaitingAttestationReason, askPricePer1M, bestSameSideAskPx, offMarketCheck, makerAddr, swapOf, scanOf, spendablePoa, bookReadState, durableInfoOf, NONCE_REFRESH_LAMPORTS } from "./plan.js";
 export { OFFER_STAGES, END_STAGES, FLOW_STAGES, offerStageOf, paymentRefFrom, broadcastOf, receiptSignedOf, window, waitUntilReady, waitFor, settlement, refundsByOffer, refundsFromRecord, refundsFromStatus, unwrapSwapRow, reclaim, createOfferSafe, onceLock, memoryLockStore,
@@ -29,6 +30,7 @@ export { PoascanError, BadRequest, Forbidden, Unauthorized, NotFound, RateLimite
 export { parseSse, judgeFill, FillTimeout, STREAMS, DEFAULT_MAX_MESSAGE_BYTES };
 export { swapTakes, rateLabel, parseMakerRecord, MakerRecords, MAKER_ADDR_RE, MAKER_PATH, SWAPS_PATH, MAKER_FRESH_S, MAKER_RETRY_S, MAKER_KEEP_S, NO_RESOLVED_TAKES, TAKE_PATHS } from "./takes.js";
 export { listSwapsRead as listSwaps };
+export { buildTakeStash, parseTakeStash, isStashTerminal, TAKE_STASH_PATH, TAKE_STASH_STATES, TAKE_STASH_TERMINAL } from "./taker.js";
 export { account, parseAccount, ACCOUNT_PATH, ADDR_RE as ACCOUNT_ADDR_RE } from "./account.js";
 // 0.7.6: exported at runtime (declared in index.d.ts since 0.7.4; Python already exported them), plus JS parity for multiIntentView and otherTakerIntentCheck.
 export { scopePendingReceipts, fillBeatsBook, releaseOf, multiIntentView, otherTakerIntentCheck, OFFER_OPEN_STATES, W18_OBSERVED_LAG_S, SCOPED_RECEIPT_ROUTE, ORPHAN_REFUND_PATH } from "./intents.js";
@@ -322,6 +324,30 @@ SwapClient.prototype.takeFlow = function (opts) { return FLOW.takeFlow(this, opt
 SwapClient.prototype.broadcastHeld = function (offerId, opts) { return FLOW.broadcastHeld(this, offerId, opts); };
 SwapClient.prototype.signReceipt = function (opts) { return FLOW.signReceipt(this, opts); };
 SwapClient.prototype.orphanPayment = function (opts) { return FLOW.orphanPayment(this, opts); };
+
+/** S5: stash a wallet take so you can finish the swap later from any device with the same wallet (item 19a). Unsigned only: pass the
+ *  wallet's OWN already-signed payment in paymentB64; this never signs or holds a key. Resolves to the normalized stash reply
+ *  { ref, status, holdUntil, expiresTs, terminal, raw } (status waiting_seller on success). NotFound when POASWAP_TAKE_FINISH is off
+ *  on this POASwap; BadRequest (422) when the payment or ref does not match the prepared payment; Conflict (409) when the offer is
+ *  gone or not open; Unavailable (503) when the orders store is off. */
+SwapClient.prototype.stashTake = async function (args, opts = {}) {
+  const { method, path, body } = buildTakeStash(args);
+  return parseTakeStash(await this.request(method, path, { ...opts, body }));
+};
+/** S5: read the status of one stashed take (items 18 and 24, My Swaps and pending-take). Status only, never a payment, receipt or key.
+ *  Resolves to the normalized stash reply. NotFound when the ref is unknown or POASWAP_TAKE_FINISH is off on this POASwap. */
+SwapClient.prototype.takeStashStatus = async function (ref, opts = {}) {
+  const r = typeof ref === "string" && ref.trim() ? ref.trim() : null;
+  if (!r) throw new TypeError("ref is required");
+  return parseTakeStash(await this.request("GET", `${TAKE_STASH_PATH}/${encodeURIComponent(r)}`, opts));
+};
+/** S5: cancel (delete) a pending stashed take (item 25, DELETE /take/stash/{ref}). Resolves to the normalized reply; a terminal
+ *  status (revoked) means it is gone. NotFound when the ref is unknown or the routes are off on this POASwap. */
+SwapClient.prototype.cancelTakeStash = async function (ref, opts = {}) {
+  const r = typeof ref === "string" && ref.trim() ? ref.trim() : null;
+  if (!r) throw new TypeError("ref is required");
+  return parseTakeStash(await this.request("DELETE", `${TAKE_STASH_PATH}/${encodeURIComponent(r)}`, opts));
+};
 SwapClient.prototype.alerts = function () {
   const sw = this;
   return { subscribe: (o) => ALERTS.subscribeAlerts(sw, o), replay: (id, o) => ALERTS.alertsReplay(sw, id, o), pending: (id, o) => ALERTS.alertsPending(sw, id, o),
