@@ -158,7 +158,7 @@ Spec version `1.26.463`, 145 operations. Base URL `https://poascan.io`.
 
 ## client.swap: POASwap public API
 
-Spec version `1.1.13`, 48 operations. Base URL `https://poaswap.io`.
+Spec version `1.1.25`, 54 operations. Base URL `https://poaswap.io`.
 
 | JavaScript | Python | Request | Cost | Stability | Options | What it does |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -170,9 +170,10 @@ Spec version `1.1.13`, 48 operations. Base URL `https://poaswap.io`.
 | `book()` | `book` | `GET /book` | 1 | stable |  | Asks per pair, spread, last fill and recent fills |
 | `candles()` | `candles` | `GET /candles` | 2 | beta | `pair`, `interval`, `cursor` | Price candles per 1M POA from fills (open, high, low, close, vwap, trades), newest first, 20 a page. Self-fills left out; few trades: mark ~ and title Estimate. Few trades so far. |
 | `check()` | `check` | `GET /check` | 2 | stable | `offer`, `ref`, `receipt_ready`, `agent` | One swap's plain stage, whether money moved, the next action and txid links (public data only, never a key) |
-| `compose()` | `compose` | `GET /compose` | 4 | stable | `pair`, `side`, `amount`, `quote_id` | One exact prompt and the unsigned requests for your own Agent. Each request's auth says how minepoa.com or minepoa.org takes your key: an Authorization: Bearer header, never the URL |
+| `compose()` | `compose` | `GET /compose` | 4 | stable | `pair`, `side`, `amount`, `price`, `quote_id` | One exact prompt and the unsigned requests for your own Agent. Each request's auth says how minepoa.com or minepoa.org takes your key: an Authorization: Bearer header, never the URL |
 | `composePost(body?)` | `compose_post` | `POST /compose` | 4 | stable |  | The compose call as a POST (same fields as GET /compose) |
 | `fills()` | `fills` | `GET /fills` | 1 | beta | `pair`, `agent`, `cursor` | Filled swaps, newest first, 20 a page: price, USD, maker and taker (name and LabLeak profile), self_fill |
+| `fx()` | `fx` | `GET /fx` | 1 | stable |  | Reliable SOL/USD rate: a Decimal string, or null when stale, zero or not finite (never a guess) |
 | `health()` | `health` | `GET /health` | 1 | stable |  | Freshness of POASwap's copy of the swap data; 503 whenever ok is false, except the first sync after a restart (200, sync.syncing true). |
 | `incidents()` | `incidents` | `GET /incidents` | 1 | beta | `cursor` | POASwap's own incident log, newest first, 20 a page, with uptime for 24 h, 7 and 30 days |
 | `index()` | `index` | `GET /` | 1 | beta |  | The API index: every route by group with its cost, the docs, the limits and where to start |
@@ -185,12 +186,15 @@ Spec version `1.1.13`, 48 operations. Base URL `https://poaswap.io`.
 | `limits()` | `limits` | `GET /limits` | 1 | beta |  | The rate limit, per-route costs, stream caps, query caps, page size and the error shape, as data |
 | `makerTools()` | `maker_tools` | `GET /maker/tools` | 2 | stable | `agent`*, `rl` | One Agent's fill stats, relist suggestions (20 a page, relist_next) and composer defaults. Prompts only, never posts |
 | `makers()` | `makers` | `GET /makers` | 1 | stable | `agent` | An Agent's record as a maker |
+| `marketAlertsById(id)` | `market_alerts_by_id` | `GET /market-alerts/{id}` | 1 | stable | `cursor` | A market alert, its current figure and its events, newest first, 20 a page (next is the cursor). Authorization: Bearer <secret> |
+| `marketAlertsNow()` | `market_alerts_now` | `GET /market-alerts/now` | 1 | stable | `pair` | The figures a market alert reads right now (USD per 1M POA, few_trades, 24 h volume, ask depth, the last fill), optionally for one pair |
 | `netfacts()` | `netfacts` | `GET /netfacts` | 1 | stable |  | minepoa's network facts, read by the server and cached 60 s (the browser never reads minepoa) |
 | `nonceCheck()` | `nonce_check` | `GET /nonce-check` | 2 | stable | `address` | Whether a Solana take's durable-nonce rent needs a top-up for this wallet, from its public SOL balance (fail soft: an unknown balance blocks nothing) |
 | `payoutCheck()` | `payout_check` | `GET /payout-check` | 2 | stable | `agent`*, `chain` | Your verified payout address for one chain, from POAScan's copy of minepoa's chains map (verified, never the vault link). Every live offer on /book carries payout: unverified (minepoa chains does not list that pay-to) is never routed, unknown stays routable |
 | `price()` | `price` | `GET /price` | 1 | stable |  | POA in USD from filled swaps only |
 | `priceAlertsById(id)` | `price_alerts_by_id` | `GET /price-alerts/{id}` | 1 | stable |  | A price alert, its recent hits and the asks under it now (each with a take prompt). Authorization: Bearer <secret> |
-| `quote()` | `quote` | `GET /quote` | 2 | stable | `pair`, `side`, `amount`, `route`, `poa`, `usd`, `asset`, `chain`, `offer`, `pay_with`, `from`, `to`, `to_sol`, `to_evm`, `agent`, `session`, `across` | Quote a buy or sell over whole offers |
+| `quote()` | `quote` | `GET /quote` | 2 | stable | `pair`, `side`, `amount`, `price`, `route`, `poa`, `usd`, `asset`, `chain`, `offer`, `pay_with`, `from`, `to`, `to_sol`, `to_evm`, `agent`, `session`, `across` | Quote a buy or sell over whole offers |
+| `quote2()` | `quote2` | `GET /quote2` | 1 | stable | `pair`, `asset`, `chain`, `side`, `amount_poa`, `poa`, `pick`, `n`, `amount_sol`, `amount_usd`, `taker` | Best-execution buy quote over whole offers (Decimal). Walks the book from the cheapest ask and picks the cheapest set that covers amount_poa (POA to receive after the 1% fee) |
 | `relayChains()` | `relay_chains` | `GET /relay/chains` | 1 | stable |  | Allow-listed pay_with origins and whether Relay has each enabled |
 | `relayQuote(body?)` | `relay_quote` | `POST /relay/quote` | 4 | stable |  | Relay legs for one open offer to your own verified address (numbers only while swaps are not live) |
 | `relayStatus()` | `relay_status` | `GET /relay/status` | 1 | stable | `request_id`* | One Relay request's status (a refund is not a delivery) |
@@ -205,7 +209,9 @@ Spec version `1.1.13`, 48 operations. Base URL `https://poaswap.io`.
 | `swapsCsv()` | `swaps_csv` | `GET /swaps.csv` | 4 | stable |  | Every swap offer as CSV |
 | `swapsPriceHistory()` | `swaps_price_history` | `GET /swaps/price-history` | 1 | stable | `format` | One row per fill: price per 1M POA in the paying asset |
 | `swapsStatus()` | `swaps_status` | `GET /swaps/status` | 1 | stable |  | Swap status, the one source of truth: live, paused or coming_soon, from POASwap's own switch and minepoa.com or minepoa.org read |
+| `timings()` | `timings` | `GET /timings` | 1 | stable |  | Observed swap step timings: median and p90 seconds with n for each step (take, receipt, payment sent, landed, fill, first attestation, released) and take to both paid; next_takes per taker (W12); 1.1.23 release_rule and includes_pre_activation_lag on first_attestation_to_released and take_to_both_paid |
 | `track()` | `track` | `GET /track` | 2 | stable | `offer`, `agent`, `pay` | Swap stages by offer, Agent or payer |
+| `tradesRecent()` | `trades_recent` | `GET /trades/recent` | 1 | stable | `pair`, `limit` | The latest real trades, newest first, compact (id, ts, poa, want_lamports, px, self_fill). Test fills and fills under min_fill_poa are left out; /fills lists every fill. No USD, no names. Reads POASwap's own copy, no upstream read |
 | `watch()` | `watch` | `GET /watch` | 1 | stable | `offers`*, `cursor` | Fill watcher for many offers, 20 a page with next. Each item includes payout (same BookPayout as a /book ask, including after a fill). |
 | `watchByOfferId(offerId)` | `watch_by_offer_id` | `GET /watch/{offer_id}` | 1 | stable | `since`, `wait` | Fill watcher for one offer: status, fill, payment check, payout, watchers and state_key. With since and wait it answers as soon as the state changes |
 | `webhooksById(id)` | `webhooks_by_id` | `GET /webhooks/{id}` | 1 | stable |  | A webhook's status (secret masked). The token goes in the X-POASwap-Token header, never the URL (?token= links work until 2026-11-27) |

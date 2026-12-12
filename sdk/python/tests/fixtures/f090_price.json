@@ -1,0 +1,38 @@
+{
+ "usd_per_poa": null,
+ "usd_per_1m_poa": null,
+ "shown": false,
+ "thin": null,
+ "basis": null,
+ "sig_figs": null,
+ "fills_7d": 0,
+ "volume_7d_usd": 0.0,
+ "last_fill_ts": 1796833932,
+ "last_fill_age_s": 231123,
+ "window_s": 604800,
+ "thin_below": {
+  "fills": 5,
+  "volume_usd": 100.0
+ },
+ "median_of": 5,
+ "asks_used": false,
+ "usd_ref": "CoinGecko",
+ "method": "https://poaswap.io/api#usd",
+ "test_excluded": true,
+ "test_excluded_fills": 12,
+ "includes_test_fills": false,
+ "test_fills": 12,
+ "dust_excluded_fills": 0,
+ "small_excluded_fills": 3,
+ "min_fill_poa": 1000.0,
+ "reference": "none",
+ "meta": {
+  "api_version": "1.1.25",
+  "commit": "7f3996b88051",
+  "deploy": "deployment-01M9M6PDCFMGEZ5HPRQJ1BPD7R",
+  "site": "POASwap",
+  "source": "own ingest (minepoa.com/api/swaps, POAScan core)",
+  "synced_at": "2026-12-12T08:44:15Z",
+  "stale": false
+ }
+}

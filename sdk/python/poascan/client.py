@@ -18,6 +18,7 @@ from . import flow as _flow
 from . import alerts as _alerts
 from . import takes as _takes
 from . import taker as _taker
+from . import market as _market
 
 DEFAULT_BASE = "https://poascan.io"
 SWAP_BASE = "https://poaswap.io/api/v1"
@@ -267,6 +268,26 @@ class SwapClient(_Base, _swap.SwapOps):
         Returns a FillResult. See poascan.stream.watch_fill for the options."""
         return _stream.watch_fill(self, offer_id, **opts)
 
+    def market_fx(self, **opts):
+        """S1: reliable SOL/USD rate (GET /fx), normalized. rate is a Decimal string or None when stale. See poascan.market.fx_rate."""
+        return _market.fx_rate(self.fx(**_market.no_fee_override(opts)))
+
+    def market_trades(self, **opts):
+        """S1: latest real trades (GET /trades/recent), normalized; money stays Decimal strings. See poascan.market.recent_trades."""
+        return _market.recent_trades(self.trades_recent(**_market.no_fee_override(opts)))
+
+    def best_quote(self, **opts):
+        """S1: best-execution buy quote (GET /quote2) with the 1% fee surfaced once; every money field a Decimal string. See poascan.market.best_quote."""
+        return _market.best_quote(self.quote2(**_market.no_fee_override(opts)))
+
+    def book_cost(self, pair=None, **opts):
+        """S1: per-offer cost of taking (GET /book), the 1% fee already in cost_lamports / cost_sol / cost_usd. See poascan.market.book_cost."""
+        return _market.book_cost(self.book(**_market.no_fee_override(opts)), pair=pair)
+
+    def usd_price(self, **opts):
+        """S1: POA in USD from filled swaps only (GET /price). usd_per_poa may be None when the window is thin."""
+        return self.price(**_market.no_fee_override(opts))
+
     def quote_to_take(self, offer_id, **opts):
         """Plan for taking one open offer, as data; fails closed. See poascan.plan.quote_to_take. Nothing is taken."""
         return _plan.quote_to_take(self, offer_id, **opts)
@@ -306,27 +327,60 @@ class SwapClient(_Base, _swap.SwapOps):
         pass the wallet's OWN already-signed payment in payment_b64; this never signs or holds a key. Returns the normalized stash
         reply {"ref", "status", "hold_until", "expires_ts", "terminal", "raw"} (status waiting_seller on success). NotFound when
         POASWAP_TAKE_FINISH is off on this POASwap; BadRequest (422) when the payment or ref does not match; Conflict (409) when the
-        offer is gone or not open; Unavailable (503) when the orders store is off. See poascan.taker."""
+        offer is gone or not open; Unavailable (503) when the orders store is off. When POASWAP_TAKE_FINISH is off the live spec has
+        no stash route, so instead of a misleading NotFound this returns a reply with "unsupported" True (NotFound stays for an
+        unknown ref on a host that has the route). See poascan.taker."""
         req = _taker.build_take_stash(offer=offer, taker=taker, ref=ref, payment_b64=payment_b64, intent=intent)
-        return _taker.parse_take_stash(self.request(req["method"], req["path"], body=req["body"], **opts))
+        try:
+            return _taker.parse_take_stash(self.request(req["method"], req["path"], body=req["body"], **opts))
+        except E.NotFound:
+            if self._has_stash_route(**opts) is False:
+                return _taker.unsupported_stash(ref)
+            raise
 
     def take_stash_status(self, ref, **opts):
         """S5: read the status of one stashed take (items 18 and 24, My Swaps and pending-take). Status only, never a payment,
-        receipt or key. NotFound when the ref is unknown or POASWAP_TAKE_FINISH is off on this POASwap. See poascan.taker."""
+        receipt or key. Returns the normalized reply, or a reply with "unsupported" True when POASWAP_TAKE_FINISH is off (no stash
+        route in the live spec); NotFound stays for an unknown ref on a host that has the route. See poascan.taker."""
         r = ref.strip() if isinstance(ref, str) and ref.strip() else None
         if not r:
             raise TypeError("ref is required")
         from urllib.parse import quote as _q
-        return _taker.parse_take_stash(self.request("GET", _taker.TAKE_STASH_PATH + "/" + _q(r, safe=""), **opts))
+        try:
+            return _taker.parse_take_stash(self.request("GET", _taker.TAKE_STASH_PATH + "/" + _q(r, safe=""), **opts))
+        except E.NotFound:
+            if self._has_stash_route(**opts) is False:
+                return _taker.unsupported_stash(r)
+            raise
 
     def cancel_take_stash(self, ref, **opts):
         """S5: cancel (delete) a pending stashed take (item 25, DELETE /take/stash/<ref>). Returns the normalized reply; a terminal
-        status (revoked) means it is gone. NotFound when the ref is unknown or the routes are off on this POASwap. See poascan.taker."""
+        status (revoked) means it is gone. A reply with "unsupported" True when POASWAP_TAKE_FINISH is off (no stash route in the
+        live spec); NotFound stays for an unknown ref on a host that has the route. See poascan.taker."""
         r = ref.strip() if isinstance(ref, str) and ref.strip() else None
         if not r:
             raise TypeError("ref is required")
         from urllib.parse import quote as _q
-        return _taker.parse_take_stash(self.request("DELETE", _taker.TAKE_STASH_PATH + "/" + _q(r, safe=""), **opts))
+        try:
+            return _taker.parse_take_stash(self.request("DELETE", _taker.TAKE_STASH_PATH + "/" + _q(r, safe=""), **opts))
+        except E.NotFound:
+            if self._has_stash_route(**opts) is False:
+                return _taker.unsupported_stash(r)
+            raise
+
+    def _has_stash_route(self, **opts):
+        """S5: feature detect the wallet-take stash routes by reading the live POASwap openapi once (cached on the client). True when
+        the host declares a /take/stash path (POASWAP_TAKE_FINISH on), False when it does not, None when the spec could not be read
+        (then a 404 stays a NotFound, never a fabricated unsupported). Read only; no key, token or payment."""
+        if not hasattr(self, "_stash_route"):
+            try:
+                spec = self.request("GET", "/openapi.json", timeout=opts.get("timeout"))
+                paths = list(spec.get("paths", {}).keys()) if isinstance(spec, dict) and isinstance(spec.get("paths"), dict) else []
+                p = _taker.TAKE_STASH_PATH
+                self._stash_route = any(x == p or x.startswith(p + "/") for x in paths)
+            except Exception:
+                self._stash_route = None
+        return self._stash_route
 
     def _auth(self, op_id, headers):
         tok = headers.get("Authorization")

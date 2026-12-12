@@ -1,0 +1,20 @@
+{
+  "note": "Cross-language parity vectors for the POAScan SDK. Each case names one pure, deterministic, read-only export present in both sdk/js and sdk/python, and either inline args/kwargs or a fixture body. The JS and Python runners evaluate the same case and must return the same value once key casing (camelCase vs snake_case) is normalized. Inputs use API shape (snake_case) because that is what both SDKs read; kwargs use snake_case and the JS runner maps them to the camelCase option names. Fixtures are the recorded POASwap bodies also used by the release082 tests. No network, no keys, no money moved.",
+  "cases": [
+    { "id": "poa_whole", "fn": "poa", "args": [25000] },
+    { "id": "poa_fractional", "fn": "poa", "args": [1.5] },
+    { "id": "stage_offered", "fn": "stage_of", "args": ["offered"] },
+    { "id": "stage_filled_pending", "fn": "stage_of", "args": [{ "stage": "filled" }] },
+    { "id": "stage_unknown", "fn": "stage_of", "args": ["banana"] },
+    { "id": "book_unconfirmed", "fn": "book_read_state", "args": [{ "book_confirmed": false }] },
+    { "id": "book_warming", "fn": "book_read_state", "args": [{ "warming": true, "retry_after_seconds": 5 }] },
+    { "id": "book_ok", "fn": "book_read_state", "args": [{ "book_confirmed": true }] },
+    { "id": "quote_sol_one_offer", "fn": "quote_plan", "kwargs": { "reference": 0.0001, "budget_poa": 100000, "spread_bp": 100, "asset": "SOL" } },
+    { "id": "quote_eth_three_offers", "fn": "quote_plan", "kwargs": { "reference": 0.0001, "budget_poa": 120000, "size_poa": 40000, "max_offers": 3, "asset": "ETH" } },
+    { "id": "quote_unconfigured", "fn": "quote_plan", "kwargs": { "reference": 0, "budget_poa": 100 } },
+    { "id": "routed_ids_quote", "fn": "routed_offer_ids", "fixture": "f082_quote_sol_buy_0.003" },
+    { "id": "routed_ids_compose", "fn": "routed_offer_ids", "fixture": "f082_compose_sol_buy" },
+    { "id": "routed_ids_best", "fn": "routed_offer_ids", "fixture": "f082_quote_best_poa1000" },
+    { "id": "routed_guard_best", "fn": "routed_offer_guard", "fixture": "f082_quote_best_poa1000" }
+  ]
+}

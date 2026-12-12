@@ -78,3 +78,10 @@ def parse_take_stash(body):
         "terminal": status is not None and is_stash_terminal(status),
         "raw": d,
     }
+
+
+def unsupported_stash(ref=None):
+    """S5: the normalized reply for a stash call on a POASwap where POASWAP_TAKE_FINISH is off (the /take/stash route is absent from
+    the live spec): the stash reply shape with "unsupported" True, so callers branch on reply["unsupported"] without a raised NotFound."""
+    return {"ref": ref if isinstance(ref, str) and ref else None, "status": None, "hold_until": None,
+            "expires_ts": None, "terminal": False, "unsupported": True, "raw": {}}

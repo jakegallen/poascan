@@ -65,3 +65,9 @@ export function parseTakeStash(body) {
     raw: d,
   };
 }
+
+/** S5: the normalized reply for a stash call on a POASwap where POASWAP_TAKE_FINISH is off (the /take/stash route is absent from the
+ *  live spec): the same shape as a stash reply with unsupported true, so callers branch on reply.unsupported without a thrown NotFound. */
+export function unsupportedStash(ref) {
+  return { ref: typeof ref === "string" && ref ? ref : null, status: null, holdUntil: null, expiresTs: null, terminal: false, unsupported: true, raw: {} };
+}

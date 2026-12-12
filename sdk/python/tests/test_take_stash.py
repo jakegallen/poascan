@@ -8,7 +8,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 sys.path.insert(0, HERE)
 import poascan  # noqa: E402
-from poascan import (SwapClient, NotFound, build_take_stash, parse_take_stash, is_stash_terminal,  # noqa: E402
+from poascan import (SwapClient, NotFound, build_take_stash, parse_take_stash, unsupported_stash, is_stash_terminal,  # noqa: E402
                      TAKE_STASH_PATH, TAKE_STASH_STATES, TAKE_STASH_TERMINAL)
 from test_hardening import FakeOpener  # noqa: E402
 
@@ -25,6 +25,23 @@ def net(reply=None, status=200):
     def fn(n, req):
         body = json.loads(req.data) if req.data else None
         log.append({"method": req.get_method(), "path": req.full_url.split("?")[0], "body": body})
+        return status, reply
+
+    swap = SwapClient(update_check=False)
+    swap._opener = FakeOpener(fn)
+    swap._sleep = lambda s: None
+    return swap, log
+
+
+def routed(spec, reply, status):
+    """A fake opener that answers /openapi.json from `spec` (or a 500 when spec is None) and every other path with reply/status."""
+    log = []
+
+    def fn(n, req):
+        path = req.full_url.split("?")[0]
+        log.append({"method": req.get_method(), "path": path})
+        if path.endswith("/openapi.json"):
+            return (200, spec) if spec is not None else (500, {"error": "boom"})
         return status, reply
 
     swap = SwapClient(update_check=False)
@@ -103,13 +120,46 @@ class TakeStash(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "ref is required"):
             swap.cancel_take_stash("")
 
-    def test_feature_detected_404(self):
-        swap, _ = net({"error": "not found"}, 404)
+    def test_feature_off_404_unsupported(self):
+        swap, log = routed({"paths": {"/quote": {}, "/compose": {}}}, {"error": "not found"}, 404)
+        r = swap.take_stash_status(REF)
+        self.assertTrue(r["unsupported"])
+        self.assertEqual(r["ref"], REF)
+        self.assertIsNone(r["status"])
+        self.assertFalse(r["terminal"])
+        r2 = swap.stash_take(offer=OFFER, taker="poa1m", ref=REF, payment_b64=PAY)
+        self.assertTrue(r2["unsupported"])
+        r3 = swap.cancel_take_stash(REF)
+        self.assertTrue(r3["unsupported"])
+        # the live spec is read at most once per client, on the error path only
+        self.assertEqual(len([e for e in log if e["path"].endswith("/openapi.json")]), 1)
+
+    def test_feature_on_404_notfound(self):
+        swap, _ = routed({"paths": {"/take/stash": {}, "/take/stash/{ref}": {}}}, {"error": "unknown ref"}, 404)
         with self.assertRaises(NotFound):
             swap.take_stash_status(REF)
-        swap2, _ = net({"error": "not found"}, 404)
+        swap2, _ = routed({"paths": {"/take/stash": {}}}, {"error": "unknown ref"}, 404)
         with self.assertRaises(NotFound):
             swap2.stash_take(offer=OFFER, taker="poa1m", ref=REF, payment_b64=PAY)
+
+    def test_feature_unknown_spec_unreadable_404_notfound(self):
+        swap, _ = routed(None, {"error": "not found"}, 404)
+        with self.assertRaises(NotFound):
+            swap.take_stash_status(REF)
+
+    def test_failure_never_leaks_payment(self):
+        for status in (422, 409):
+            swap, _ = net({"error": "bad", "echo": "no payment here"}, status)
+            with self.assertRaises(Exception) as cm:
+                swap.stash_take(offer=OFFER, taker="poa1m", ref=REF, payment_b64=PAY)
+            self.assertNotIn(PAY, str(cm.exception))
+            self.assertNotIn(PAY, json.dumps(getattr(cm.exception, "body", {}) or {}))
+
+    def test_unsupported_stash_helper(self):
+        self.assertEqual(unsupported_stash(REF), {"ref": REF, "status": None, "hold_until": None,
+                         "expires_ts": None, "terminal": False, "unsupported": True, "raw": {}})
+        self.assertIsNone(unsupported_stash(None)["ref"])
+        self.assertIsNone(unsupported_stash("")["ref"])
 
 
 if __name__ == "__main__":

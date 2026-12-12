@@ -1,7 +1,7 @@
 // S5 (spec jakegallen/poascan#323): wallet-take stash helpers. Offline: a fake fetch records method, path and body. Nothing signs.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { SwapClient, NotFound, buildTakeStash, parseTakeStash, isStashTerminal, TAKE_STASH_PATH, TAKE_STASH_STATES, TAKE_STASH_TERMINAL } from "../src/index.js";
+import { SwapClient, NotFound, buildTakeStash, parseTakeStash, unsupportedStash, isStashTerminal, TAKE_STASH_PATH, TAKE_STASH_STATES, TAKE_STASH_TERMINAL } from "../src/index.js";
 
 const OFFER = "a".repeat(64);
 const REF = "take:ref:abc123";
@@ -83,9 +83,61 @@ test("cancelTakeStash: DELETE the ref", async () => {
   await assert.rejects(() => swap.cancelTakeStash(""), /ref is required/);
 });
 
-test("feature detected: a 404 means POASWAP_TAKE_FINISH is off on this host", async () => {
-  const { swap } = net({ error: "not found" }, 404);
+// A fetch stub that answers /openapi.json from `spec` and every other path with `reply`/`status`.
+function routed(spec, reply, status) {
+  const log = [];
+  const f = async (u, init) => {
+    const path = new URL(String(u)).pathname;
+    log.push({ method: init.method, path });
+    if (path.endsWith("/openapi.json")) return json(spec || { error: "boom" }, spec ? 200 : 500);
+    return json(reply, status);
+  };
+  return { swap: new SwapClient({ fetch: f, sleep: async () => {}, updateCheck: false }), log };
+}
+
+test("feature detected off: a 404 and no /take/stash in the live spec resolves to unsupported, not NotFound", async () => {
+  const { swap, log } = routed({ paths: { "/quote": {}, "/compose": {} } }, { error: "not found" }, 404);
+  const r = await swap.takeStashStatus(REF);
+  assert.equal(r.unsupported, true);
+  assert.equal(r.ref, REF);
+  assert.equal(r.status, null);
+  assert.equal(r.terminal, false);
+  const r2 = await swap.stashTake({ offer: OFFER, taker: "poa1m", ref: REF, paymentB64: PAY });
+  assert.equal(r2.unsupported, true);
+  const r3 = await swap.cancelTakeStash(REF);
+  assert.equal(r3.unsupported, true);
+  // the live spec is read at most once per client, on the error path only
+  assert.equal(log.filter((e) => e.path.endsWith("/openapi.json")).length, 1);
+});
+
+test("feature detected on: a 404 with /take/stash in the live spec stays NotFound (unknown ref)", async () => {
+  const { swap } = routed({ paths: { "/take/stash": {}, "/take/stash/{ref}": {} } }, { error: "unknown ref" }, 404);
   await assert.rejects(() => swap.takeStashStatus(REF), NotFound);
-  const n2 = net({ error: "not found" }, 404);
+  const n2 = routed({ paths: { "/take/stash": {} } }, { error: "unknown ref" }, 404);
   await assert.rejects(() => n2.swap.stashTake({ offer: OFFER, taker: "poa1m", ref: REF, paymentB64: PAY }), NotFound);
+});
+
+test("feature unknown: a 404 when the live spec cannot be read stays NotFound, never a fabricated unsupported", async () => {
+  const { swap } = routed(null, { error: "not found" }, 404);
+  await assert.rejects(() => swap.takeStashStatus(REF), NotFound);
+});
+
+test("stashTake failure never leaks the signed payment (422, 409)", async () => {
+  for (const status of [422, 409]) {
+    const f = async (u, init) => json({ error: "bad", echo: "no payment here" }, status);
+    const swap = new SwapClient({ fetch: f, sleep: async () => {}, updateCheck: false });
+    let err;
+    try { await swap.stashTake({ offer: OFFER, taker: "poa1m", ref: REF, paymentB64: PAY }); } catch (e) { err = e; }
+    assert.ok(err, "expected an error");
+    assert.ok(!String(err.message || "").includes(PAY), "payment leaked into message");
+    assert.ok(!String(err.stack || "").includes(PAY), "payment leaked into stack");
+    assert.ok(!JSON.stringify(err.body || {}).includes(PAY), "payment leaked into error body");
+  }
+});
+
+test("unsupportedStash: pure helper shape", () => {
+  const u = unsupportedStash(REF);
+  assert.deepEqual(u, { ref: REF, status: null, holdUntil: null, expiresTs: null, terminal: false, unsupported: true, raw: {} });
+  assert.equal(unsupportedStash(null).ref, null);
+  assert.equal(unsupportedStash("").ref, null);
 });
