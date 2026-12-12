@@ -85,6 +85,32 @@ check("not eligible below k", V2.release_eligible(2, P) is False)
 check("non-int count not eligible", V2.release_eligible(None, P) is False)
 check("bool count not eligible", V2.release_eligible(True, P) is False)
 
+# ---------------- swap-fill v2 parse and payer binding (spec 7a) ----------------
+tc = {"solana": "SoLtakerAddr11111111111111111111111111111", "ethereum": "0xtaker0000000000000000000000000000000000"}
+fill = {"proof": {"chain": "solana", "ref": "5xSig", "raw": {"slot": 42, "sig": "5xSig"}}}
+pf = V2.parse_fill(fill, tc)
+check("fill proof chain", pf["chain"] == "solana")
+check("fill proof ref", pf["ref"] == "5xSig")
+check("fill proof raw passes through", pf["raw"] == {"slot": 42, "sig": "5xSig"})
+check("payer bound from taker chains-map", pf["payer"] == tc["solana"])
+# no recv_sig on a v2 fill must not fail (the receipt sig is the v1 model)
+check("v2 fill without recv_sig still parses", "recv_sig" not in fill["proof"] and V2.parse_fill(fill, tc) is not None)
+# an eth fill binds the eth payer
+eth_fill = {"proof": {"chain": "ethereum", "ref": "0xdeadbeef", "raw": "0xdeadbeef"}}
+check("eth payer bound", V2.parse_fill(eth_fill, tc)["payer"] == tc["ethereum"])
+# payer is None, never guessed, when the map lacks the proof chain or is absent
+check("payer None when chain not in map", V2.parse_fill({"proof": {"chain": "base", "ref": "0xr"}}, tc)["payer"] is None)
+check("payer None when no taker_chains", V2.parse_fill(fill, None)["payer"] is None)
+check("payer None when taker_chains not a dict", V2.parse_fill(fill, "nope")["payer"] is None)
+# partial or blank proof fields read as absent, parse still returns a dict (receipt model is v1 only)
+blank = V2.parse_fill({"proof": {"chain": "", "ref": None}}, tc)
+check("blank proof chain -> None", blank["chain"] is None)
+check("blank proof ref -> None", blank["ref"] is None and blank["raw"] is None and blank["payer"] is None)
+# nothing to read -> None
+check("no proof dict -> None", V2.parse_fill({"ref": "top-level"}, tc) is None)
+check("non-dict body -> None", V2.parse_fill(None, tc) is None)
+check("non-dict proof -> None", V2.parse_fill({"proof": "nope"}, tc) is None)
+
 # ---------------- flag parity: 146 paths, 63 tools, off and on ----------------
 from poascan import agentapi as AG
 def counts():

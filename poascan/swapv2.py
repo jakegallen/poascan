@@ -88,3 +88,31 @@ def release_eligible(qualifying_count, params):
     if not isinstance(qualifying_count, int) or isinstance(qualifying_count, bool):
         return False
     return qualifying_count >= external_final_k(params)
+
+
+def _s(v):
+    """A non-empty string, else None (so a blank or non-string proof field reads as absent, never guessed)."""
+    return v if isinstance(v, str) and v else None
+
+
+def parse_fill(body, taker_chains=None):
+    """Read-only proof and payer for a v2 attested swap-fill tx body, or None when there is nothing to read.
+
+    A v2 fill settles external-chain and carries proof {"chain", "ref", "raw"} and no recv_sig: the receipt
+    signature is the v1 model, so its absence must not fail this parse. Returns
+    dict(chain, ref, raw, payer) when body is a dict with a proof dict, else None. chain and ref read as a
+    non-empty string or None; raw passes through as stored (a string or dict reference to the on-chain payment),
+    None when absent. payer is the taker's verified chains-map address on the proof chain when taker_chains is a
+    {chain: address} map that has that chain, else None (never inferred from anything but the map)."""
+    if not isinstance(body, dict):
+        return None
+    proof = body.get("proof")
+    if not isinstance(proof, dict):
+        return None
+    chain = _s(proof.get("chain"))
+    ref = _s(proof.get("ref"))
+    raw = proof.get("raw")
+    payer = None
+    if chain and isinstance(taker_chains, dict):
+        payer = _s(taker_chains.get(chain))
+    return dict(chain=chain, ref=ref, raw=raw, payer=payer)
