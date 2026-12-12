@@ -10,6 +10,10 @@ DESC = {
     "MAKER_ADDR_RE": "A poa1 address, the only input getMakerRecord accepts.", "MAKER_PATH": "The POAScan path of a maker record, without the address.",
     "SWAPS_PATH": "The POAScan path of the swap offer rows.", "MAKER_FRESH_S": "Seconds a cached maker record is served without a request (300).",
     "MAKER_RETRY_S": "Seconds to wait after a failed maker read that gave no Retry-After (30).",
+    # S6 maker ladder
+    "LADDER_CURVES": "The price curves ladder_plan can lay out between the low and high price per 1,000,000 POA (linear, geometric).",
+    "LADDER_MAX_STEPS": "The most rungs one ladder_plan will build (50). More than this fails closed.",
+    "POA_MICROS": "POA base units in one whole POA (1,000,000; six decimals).",
     # constants and bases
     "VERSION": "The installed package version.", "__version__": "The installed package version.",
     "DEFAULT_BASE": "Default POAScan base URL, https://poascan.io.", "SWAP_BASE": "Default POASwap API base URL, https://poaswap.io/api/v1.",

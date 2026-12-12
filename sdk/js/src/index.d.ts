@@ -46,6 +46,24 @@ export interface MakerOfferPlan { ok: boolean; blocked: boolean; reasons: PlanRe
   params: { amount: number; chain: string; asset: string; want_amount: number; to: string; ttl: number } | null; steps: PlanStep[]; idempotencyKey: string | null; custody: string }
 /** Plan for posting one sell offer, as data. Pure. Fails closed with no verified payout address. Default expiry 24 h, max 30 days; warns under 6 h. */
 export declare function makerOfferPlan(options: { pair: string; poa: number; wantAmount?: number; pricePer1M?: number; ttlSeconds?: number; verifiedAddress?: string; idempotencyKey?: string }): MakerOfferPlan;
+/** S6: a ladder rung, a makerOfferPlan with its index, exact six-decimal poa size string and price per 1,000,000 POA. */
+export interface LadderRung extends MakerOfferPlan { rung: number; poa: string; pricePer1M: string }
+/** S6: a ladder of maker sell offers. ok false with reasons on a bad size, step count, price band or expiry. rungs are makerOfferPlans whose poa strings sum to totalPoa exactly. */
+export interface LadderPlan { ok: boolean; blocked: boolean; reasons: PlanReason[]; warnings: PlanReason[]; pair: string; unit: "POA"; curve: string; steps: number | null; totalPoa: string | null; priceLow: string | null; priceHigh: string | null; ttlSeconds: number; rungs: LadderRung[] }
+/** S6: split one whole-POA sell into stepped maker offers across a price band, as data. Pure: no reads, no writes, never signs. The rung poa strings sum to the total exactly (integer base units, no float). */
+export declare function ladderPlan(options: { pair: string; poa: string | number; steps: number; lowPricePer1M?: string | number; highPricePer1M?: string | number; curve?: "linear" | "geometric"; ttlSeconds?: number; verifiedAddress?: string; idempotencyKey?: string }): LadderPlan;
+/** S6: normalize a server GET /ladder body (client.swap.ladder) into { rungs, totalPoa, raw }. Defensive; UNVERIFIED shape. */
+export declare function parseLadder(body: unknown): { rungs: Record<string, unknown>[]; totalPoa: string | null; raw: Record<string, unknown> };
+/** S6: split total base units (BigInt) into steps positive parts that sum to the total exactly. null when steps or the total is bad. */
+export declare function splitMicros(totalMicros: bigint, steps: number): bigint[] | null;
+/** S6: steps prices per 1,000,000 POA from low to high (linear or geometric), ends pinned. null on a bad band or curve. */
+export declare function rungPrices(low: string | number, high: string | number, steps: number, curve?: "linear" | "geometric"): number[] | null;
+/** S6: the price curves ladderPlan can lay out between the low and high price per 1,000,000 POA. */
+export declare const LADDER_CURVES: readonly ["linear", "geometric"];
+/** S6: the most rungs one ladderPlan will build. */
+export declare const LADDER_MAX_STEPS: 50;
+/** S6: POA base units in one whole POA (six decimals). */
+export declare const POA_MICROS: 1000000;
 /** 0.8.1: the take verdict from POASwap GET /status/{offer_id} (the source of the /status page label). stuck or contested gives a blocker. */
 export interface OfferStatusVerdict { source: "poaswap_status"; read: boolean; label: string | null; stuck: boolean | null; stuckSince: string | null; contested: boolean | null; pendingIntents: number | null; blockers: PlanReason[]; warnings: PlanReason[] }
 /** 0.8.1: The take verdict (pure) for one offer from POASwap /status/{offer_id}: stuck (stuck.flag or label Stuck) or contested (status or book row) gives a blocker { code, msg }. */
