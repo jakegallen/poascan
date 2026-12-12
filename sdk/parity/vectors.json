@@ -15,6 +15,8 @@
     { "id": "routed_ids_quote", "fn": "routed_offer_ids", "fixture": "f082_quote_sol_buy_0.003" },
     { "id": "routed_ids_compose", "fn": "routed_offer_ids", "fixture": "f082_compose_sol_buy" },
     { "id": "routed_ids_best", "fn": "routed_offer_ids", "fixture": "f082_quote_best_poa1000" },
-    { "id": "routed_guard_best", "fn": "routed_offer_guard", "fixture": "f082_quote_best_poa1000" }
+    { "id": "routed_guard_best", "fn": "routed_offer_guard", "fixture": "f082_quote_best_poa1000" },
+    { "id": "best_offer_covers", "fn": "best_offer", "fixture": "f091_quote2_best_offer" },
+    { "id": "best_offers_list", "fn": "best_offers", "fixture": "f091_quote2_best_offers" }
   ]
 }

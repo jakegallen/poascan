@@ -86,3 +86,19 @@ test("client methods refuse a fee-override parameter before any request", () => 
   assert.throws(() => swap.bestOffers({ pair: "SOL-solana", fee_bps: 0 }), /anchored server-side/);
   assert.equal(log.length, 0);   // refused client-side: nothing left for the server
 });
+
+test("client methods return { unsupported: true } when the host answers 400 or 404 for pick", async () => {
+  for (const status of [400, 404]) {
+    const f = async () => json({ error: "pick not supported" }, status);
+    const swap = new SwapClient({ fetch: f, sleep: async () => {}, updateCheck: false });
+    assert.deepEqual(await swap.bestOffer({ pair: "SOL-solana", amount_poa: "1000000" }), { unsupported: true });
+    assert.deepEqual(await swap.bestOffers({ pair: "SOL-solana", amount_poa: "1000000" }), { unsupported: true });
+  }
+});
+
+test("client methods rethrow on other error statuses (not swallowed as unsupported)", async () => {
+  const f = async () => json({ error: "boom" }, 500);
+  const swap = new SwapClient({ fetch: f, sleep: async () => {}, updateCheck: false });
+  await assert.rejects(() => swap.bestOffer({ pair: "SOL-solana", amount_poa: "1000000" }));
+  await assert.rejects(() => swap.bestOffers({ pair: "SOL-solana", amount_poa: "1000000" }));
+});

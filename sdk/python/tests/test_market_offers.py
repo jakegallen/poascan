@@ -10,6 +10,7 @@ sys.path.insert(0, os.path.join(HERE, ".."))
 sys.path.insert(0, HERE)
 import poascan  # noqa: E402
 from poascan import SwapClient, best_offer, best_offers  # noqa: E402
+from poascan.errors import PoascanError  # noqa: E402
 from test_hardening import FakeOpener  # noqa: E402
 
 
@@ -99,6 +100,23 @@ class MarketOffers(unittest.TestCase):
         with self.assertRaises(ValueError):
             swap.best_offers(pair="SOL-solana", fee_bps=0)
         self.assertEqual(log, [])
+
+    def test_client_methods_unsupported_on_400_404(self):
+        for status in (400, 404):
+            swap = SwapClient(update_check=False)
+            swap._opener = FakeOpener(lambda n, req, s=status: (s, {"error": "pick not supported"}))
+            swap._sleep = lambda s: None
+            self.assertEqual(swap.best_offer(pair="SOL-solana", amount_poa="1000000"), {"unsupported": True})
+            self.assertEqual(swap.best_offers(pair="SOL-solana", amount_poa="1000000"), {"unsupported": True})
+
+    def test_client_methods_raise_on_other_status(self):
+        swap = SwapClient(update_check=False)
+        swap._opener = FakeOpener(lambda n, req: (500, {"error": "boom"}))
+        swap._sleep = lambda s: None
+        with self.assertRaises(PoascanError):
+            swap.best_offer(pair="SOL-solana", amount_poa="1000000")
+        with self.assertRaises(PoascanError):
+            swap.best_offers(pair="SOL-solana", amount_poa="1000000")
 
 
 if __name__ == "__main__":

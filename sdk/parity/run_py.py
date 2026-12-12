@@ -26,6 +26,8 @@ FNS = {
     "quote_plan": lambda c: poascan.quote_plan(**c.get("kwargs", {})),
     "routed_offer_ids": lambda c: poascan.routed_offer_ids(fixture(c["fixture"])),
     "routed_offer_guard": lambda c: poascan.routed_offer_guard(fixture(c["fixture"])),
+    "best_offer": lambda c: poascan.best_offer(fixture(c["fixture"])),
+    "best_offers": lambda c: poascan.best_offers(fixture(c["fixture"])),
 }
 
 

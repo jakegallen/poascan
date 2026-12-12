@@ -186,10 +186,10 @@ export declare class SwapClient extends BaseClient {
   bookCost(options?: OpOptions & { pair?: string }): Promise<BookCost>;
   /** S1: POA in USD from filled swaps only (GET /price). usd_per_poa may be null when the window is thin. */
   usdPrice(options?: OpOptions): Promise<Record<string, unknown>>;
-  /** S4 (WS16): the single cheapest whole offer that covers the amount (GET /quote2?pick=best_offer); 1% fee surfaced once, covers false when no one offer covers it. */
-  bestOffer(options?: OpOptions & { pair?: string; asset?: string; chain?: string; amount_poa?: string | number; poa?: string | number; amount_sol?: string | number }): Promise<BestOffer>;
-  /** S4 (WS23): the n cheapest whole offers that each fully cover the amount (GET /quote2?pick=best_offers); USD sizing (amount_usd) echoed in conversion. */
-  bestOffers(options?: OpOptions & { pair?: string; asset?: string; chain?: string; amount_poa?: string | number; poa?: string | number; amount_sol?: string | number; amount_usd?: string | number; n?: number; taker?: string }): Promise<BestOffers>;
+  /** S4 (WS16): the single cheapest whole offer that covers the amount (GET /quote2?pick=best_offer); 1% fee surfaced once, covers false when no one offer covers it. Resolves to { unsupported: true } when the host answers 400 or 404 for pick. Amounts are money: pass a string (or bigint for lamports), never a float. */
+  bestOffer(options?: OpOptions & { pair?: string; asset?: string; chain?: string; amount_poa?: string | bigint; poa?: string | bigint; amount_sol?: string | bigint }): Promise<BestOffer | Unsupported>;
+  /** S4 (WS23): the n cheapest whole offers that each fully cover the amount (GET /quote2?pick=best_offers); USD sizing (amount_usd) echoed in conversion. Resolves to { unsupported: true } when the host answers 400 or 404 for pick. Amounts are money: pass a string (or bigint for lamports), never a float. */
+  bestOffers(options?: OpOptions & { pair?: string; asset?: string; chain?: string; amount_poa?: string | bigint; poa?: string | bigint; amount_sol?: string | bigint; amount_usd?: string | bigint; n?: number; taker?: string }): Promise<BestOffers | Unsupported>;
 }
 /** The 1% swap fee in basis points. POASwap sets and applies it once, server-side; the SDK only mirrors it. */
 export declare const SWAP_FEE_BP: 100;
@@ -212,6 +212,8 @@ export interface BookCost { v: number | null; synced_at: string | null; stale: b
 export interface OfferCandidate { offer_id: string | null; poa: string | null; pay: string | null; pay_atomic: string | null; price_per_1m_poa: string | null; asset: string | null; chain: string | null; total_lamports: string | null; cost_lamports: string | null; fully_payable: boolean | null; fee_leg: Record<string, unknown> | null; test: boolean }
 export interface BestOffer { quote_id: string | null; side: string | null; pick: "best_offer"; amount_poa: string | null; covers: boolean; shortfall_poa: string | null; offer: OfferCandidate | null; fee: QuoteFee; avg_price_per_1m: string | null; best_ask_per_1m: string | null; route_hint: Record<string, unknown> | null; thin: boolean; expires_ts: number | null; book_version: number | null }
 export interface BestOffers { quote_id: string | null; side: string | null; pick: "best_offers"; amount_poa: string | null; offers: OfferCandidate[]; count: number; fee: QuoteFee; avg_price_per_1m: string | null; best_ask_per_1m: string | null; route_hint: Record<string, unknown> | null; conversion: { usd: string | null; sol: string | null; rate: string | null; as_of: string | null } | null; thin: boolean; expires_ts: number | null; book_version: number | null }
+/** Returned by the pick=best_offer / pick=best_offers client methods when the host (an older POASwap) answers 400 or 404 for pick. */
+export interface Unsupported { unsupported: true }
 export interface StreamEvent { event: string; id?: string; data: any }
 export interface StreamOptions {
   signal?: AbortSignal; lastEventId?: string;

@@ -30,6 +30,13 @@ const money = (v) => {
 };
 const flag = (v) => v === true;
 
+// Feature detection (SDK rule): a host on an older POASwap that does not know the pick param answers 400 or 404. Return
+// { unsupported: true } for those two, the same shape the S5 to S7 helpers use, instead of throwing; rethrow anything else.
+function pickUnsupported(e) {
+  if (e && (e.status === 400 || e.status === 404)) return { unsupported: true };
+  throw e;
+}
+
 /** GET /fx normalized. rate is the Decimal SOL/USD string, or null when the server marks it stale (never a guess). */
 export function fxRate(fx) {
   const f = fx && typeof fx === "object" ? fx : {};
@@ -194,8 +201,8 @@ export function installMarket(Cls) {
   Cls.prototype.bookCost = function (options = {}) { const { pair, ...rest } = options || {}; return this.book(noFeeOverride(rest)).then((b) => bookCost(b, { pair })); };
   /** POA in USD from filled swaps only (GET /price). Passed through: usd_per_poa may be null when the window is thin. */
   Cls.prototype.usdPrice = function (options = {}) { return this.price(noFeeOverride(options)); };
-  /** S4 WS16: the single cheapest whole offer that covers the amount (GET /quote2?pick=best_offer), 1% fee surfaced once. */
-  Cls.prototype.bestOffer = function (options = {}) { return this.quote2({ ...noFeeOverride(options), pick: "best_offer" }).then(bestOffer); };
-  /** S4 WS23: the n cheapest whole offers that each fully cover the amount (GET /quote2?pick=best_offers); USD sizing (amount_usd) echoed in conversion. */
-  Cls.prototype.bestOffers = function (options = {}) { return this.quote2({ ...noFeeOverride(options), pick: "best_offers" }).then(bestOffers); };
+  /** S4 WS16: the single cheapest whole offer that covers the amount (GET /quote2?pick=best_offer), 1% fee surfaced once. Returns { unsupported: true } when the host answers 400 or 404 for pick. */
+  Cls.prototype.bestOffer = function (options = {}) { return this.quote2({ ...noFeeOverride(options), pick: "best_offer" }).then(bestOffer, pickUnsupported); };
+  /** S4 WS23: the n cheapest whole offers that each fully cover the amount (GET /quote2?pick=best_offers); USD sizing (amount_usd) echoed in conversion. Returns { unsupported: true } when the host answers 400 or 404 for pick. */
+  Cls.prototype.bestOffers = function (options = {}) { return this.quote2({ ...noFeeOverride(options), pick: "best_offers" }).then(bestOffers, pickUnsupported); };
 }
