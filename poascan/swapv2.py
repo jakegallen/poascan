@@ -1,0 +1,89 @@
+"""Swap v2 (attested release) read helpers (proposal workstream 9, POASCAN_SWAP_V2, off by default).
+
+Pure, read-only building blocks for recognizing minepoa's attested swap v2 and computing its deadlines from
+/api/params. Nothing here reads the database, calls minepoa or touches the public surface: it is wired into the swap
+indexer and /api/v1/swaps behind POASCAN_SWAP_V2 in later commits on this branch. Because the module is not yet wired,
+the 146 OpenAPI paths and 63 MCP tools are unchanged whether the flag is off or on.
+
+Live contract (minepoa v0.158.3-winb, swap_v2_from_ts 1797024600):
+  * An offer is v2 when its swap-offer tx body carries "v": 2 and "release": "attested", for native SOL on solana or
+    native ETH on ethereum or base only. /api/swaps rows carry no v and no release label, so detection reads the body.
+  * Release needs external_final_k (3) distinct established attesters (neither maker nor taker), through attest-batch
+    entries that are external-final. A loose {"kind": "att"} attestation never counts for v2.
+  * Deadlines come from /api/params: fill by expires + settle_grace; attest by that + attest_window (D); a dead fill
+    (fewer than k qualifying attestations by D) refunds to the maker after D + att_skew.
+"""
+import os
+
+OFF = ("", "0", "off", "false", "no")
+
+
+def swap_v2_on():
+    """POASCAN_SWAP_V2 on. Off by default keeps /api/v1/swaps byte-identical and adds no version or release_mode field."""
+    return str(os.environ.get("POASCAN_SWAP_V2") or "").strip().lower() not in OFF
+
+
+# Native pay assets a v2 attested offer is allowed on: (asset, chain).
+V2_PAIRS = frozenset({("SOL", "solana"), ("ETH", "ethereum"), ("ETH", "base")})
+
+
+def detect_version(body):
+    """(version, release_mode) for a swap-offer tx body: version 2 and release_mode "attested" when the body says
+    "v": 2 and "release": "attested" for a native SOL or ETH pair (want.asset / want.chain), else version 1 and
+    "receipt". A non-dict body, a non-native pair or a missing marker all read v1, never guessed up to v2."""
+    if not isinstance(body, dict):
+        return (1, "receipt")
+    want = body.get("want") if isinstance(body.get("want"), dict) else {}
+    pair = (want.get("asset"), want.get("chain"))
+    if body.get("v") == 2 and body.get("release") == "attested" and pair in V2_PAIRS:
+        return (2, "attested")
+    return (1, "receipt")
+
+
+def is_v2(body):
+    """True when the swap-offer tx body is an attested v2 offer."""
+    return detect_version(body)[0] == 2
+
+
+def _i(params, key):
+    """A numeric /api/params value, or None (a bool is not a number)."""
+    v = params.get(key) if isinstance(params, dict) else None
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def external_final_k(params):
+    """Distinct external-final attesters a v2 release needs: external_final_k from /api/params, default 3 when absent."""
+    k = _i(params, "external_final_k")
+    return int(k) if k is not None else 3
+
+
+def deadlines(expires_ts, params):
+    """v2 timing from an offer's expires_ts and /api/params, or None when expires_ts is missing:
+      fill_deadline_ts         = expires_ts + swap_v2_settle_grace_s
+      attest_deadline_ts (D)   = fill_deadline_ts + swap_v2_attest_window_s
+      deadfill_refund_after_ts = D + swap_v2_att_skew_s
+    A missing param leaves its field and everything downstream of it None (never guessed)."""
+    if not isinstance(expires_ts, (int, float)) or isinstance(expires_ts, bool):
+        return None
+    exp = int(expires_ts)
+    grace = _i(params, "swap_v2_settle_grace_s")
+    window = _i(params, "swap_v2_attest_window_s")
+    skew = _i(params, "swap_v2_att_skew_s")
+    fill = exp + int(grace) if grace is not None else None
+    d = fill + int(window) if (fill is not None and window is not None) else None
+    refund = d + int(skew) if (d is not None and skew is not None) else None
+    return dict(fill_deadline_ts=fill, attest_deadline_ts=d, deadfill_refund_after_ts=refund)
+
+
+def is_external_final(att):
+    """A v2 payment attestation that counts toward release: an attest-batch entry whose kind is external-final. A loose
+    {"kind": "att"} attestation, or anything that is not a dict, does not count."""
+    return isinstance(att, dict) and att.get("kind") == "external-final"
+
+
+def release_eligible(qualifying_count, params):
+    """True when the count of distinct qualifying external-final attesters reaches external_final_k. A non-int or
+    negative count is never eligible."""
+    if not isinstance(qualifying_count, int) or isinstance(qualifying_count, bool):
+        return False
+    return qualifying_count >= external_final_k(params)
