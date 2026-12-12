@@ -128,6 +128,11 @@ def swap_v2_parse_fill(body, taker_chains=None):
     payer binds only from the taker's verified chains-map on the proof chain, never guessed elsewhere."""
     from .. import swapv2 as _V2
     return _V2.parse_fill(body, taker_chains)
+def swap_v2_release_view(expires_ts, params, qualifying_count=None):
+    """WS9: read-only v2 release summary (external_final_k, the deadline block, release_eligible only when a qualifying
+    external-final count is known) from the shared helper. Pure, no DB and no upstream read."""
+    from .. import swapv2 as _V2
+    return _V2.release_view(expires_ts, params, qualifying_count)
 def fetch_log(endpoint):
     """Last ok / last error of the host's scheduled read of an upstream endpoint (no extra upstream call)."""
     return _db.q1("SELECT last_ok, last_err, err, fails FROM fetch_log WHERE endpoint=?", (endpoint,)) or {}

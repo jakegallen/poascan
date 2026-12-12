@@ -187,15 +187,27 @@ def _apply_fill_proof(offer, body):
     if p: offer["proof"] = p
     if proof.get("payer"): offer["payer"] = proof["payer"]
 
+def _apply_release(offer, params, qualifying_count=None):
+    """WS9 (POASCAN_SWAP_V2) per-offer detail only: on a v2 attested offer, add a read-only release block
+    {external_final_k, deadlines, release_eligible?} from the offer's expires_ts and /api/params via the host's shared
+    helper. release_eligible is included only when a qualifying external-final attester count is known (an attest-batch
+    ingest sets it); until then it is left out, never guessed. Skipped for a v1 or untagged offer, so a v1 detail stays
+    byte-identical. Pure over the offer dict and the params map (no database, no upstream read)."""
+    if offer.get("version") != 2: return   # version is set by _apply_versions in enrich only when the flag is on
+    view = H.swap_v2_release_view(offer.get("expires_ts"), params or {}, qualifying_count)
+    if view: offer["release"] = view
+
 def offer_json(oid):
     """One offer with its fill and cancel events, or None."""
     r = S.offer(oid)
     if not r: return None
     ev = [{k: e[k] for k in ("txid", "kind", "addr", "ts", "final")} for e in S.events(oid) if not e["dropped"]]
     offer = enrich([r])[0]
-    on = getattr(H, "swap_v2_on", None)   # WS9: proof/payer on the detail only when on; off by default keeps it byte-identical
+    on = getattr(H, "swap_v2_on", None)   # WS9: proof/payer and release block on the detail only when on; off by default keeps it byte-identical
     if on and on():
         _apply_fill_proof(offer, S.fill_body(oid))
+        pr = getattr(H, "params", None)
+        _apply_release(offer, pr() if pr else {})   # qualifying_count stays unset until the attest-batch ingest lands (carried forward)
     return dict(offer=offer, events=ev)
 
 # Response cache (SC-004): each swap route's data is built once per data version and reused for at most CACHE_TTL s.

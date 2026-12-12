@@ -90,6 +90,21 @@ def release_eligible(qualifying_count, params):
     return qualifying_count >= external_final_k(params)
 
 
+def release_view(expires_ts, params, qualifying_count=None):
+    """Read-only v2 release summary for the per-offer detail: the external_final_k threshold a release needs, the
+    deadline block (deadlines()), and release_eligible only when a qualifying external-final attester count is known.
+
+    external_final_k always reads (default 3 when /api/params omits it). deadlines is the fill/attest/dead-fill block,
+    None when expires_ts is missing and None in any field whose param is absent (never guessed). release_eligible is
+    added only when qualifying_count is a real int (an attest-batch ingest sets it); until that count exists it is left
+    out, never sent as false, so a client cannot read a missing count as "not eligible". Pure: no database, no upstream
+    read, so it is testable with a synthetic expires_ts and params map."""
+    out = dict(external_final_k=external_final_k(params), deadlines=deadlines(expires_ts, params))
+    if isinstance(qualifying_count, int) and not isinstance(qualifying_count, bool):
+        out["release_eligible"] = release_eligible(qualifying_count, params)
+    return out
+
+
 def _s(v):
     """A non-empty string, else None (so a blank or non-string proof field reads as absent, never guessed)."""
     return v if isinstance(v, str) and v else None
