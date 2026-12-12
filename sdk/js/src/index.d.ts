@@ -171,6 +171,12 @@ export declare class SwapClient extends BaseClient {
   /** 0.6.7 */ broadcastHeld(offerId: string, options?: { store?: any; signer?: (ctx: any) => Promise<{ headers: Record<string, string> }>; approve?: (x: any) => boolean | Promise<boolean>; autoComplete?: boolean; dryRun?: boolean; timeoutMs?: number; takeTimeoutMs?: number; key?: string; send?: (req: any) => Promise<any>; signal?: AbortSignal; now?: () => number; lock?: any; taker?: string }): Promise<Record<string, any>>;
   /** 0.6.7 */ signReceipt(options: { offer?: string; offerId?: string; intent?: string | { ref?: string; payment_ref?: string }; intentId?: string; ref?: string; offers?: string[]; agent?: string; signal?: AbortSignal; checkWindow?: boolean }): Promise<Record<string, any>>;
   /** 0.6.8: orphan-payment detection (read only). */ orphanPayment(options?: Parameters<typeof orphanPayment>[1]): Promise<Record<string, any>>;
+  /** S5: stash a wallet take to finish later (item 19a). Unsigned only; pass the wallet's own signed payment in paymentB64. */
+  stashTake(args: TakeStashArgs, options?: { signal?: AbortSignal; headers?: Record<string, string> }): Promise<TakeStashReply>;
+  /** S5: read one stashed take's status (items 18 and 24). Status only. */
+  takeStashStatus(ref: string, options?: { signal?: AbortSignal; headers?: Record<string, string> }): Promise<TakeStashReply>;
+  /** S5: cancel a pending stashed take (item 25). */
+  cancelTakeStash(ref: string, options?: { signal?: AbortSignal; headers?: Record<string, string> }): Promise<TakeStashReply>;
   alerts(): AlertsApi;
   /** Follow a public stream, read only: "book", "fills" (optional pair), "track" (offer required) or "agent" (token required, Authorization header only). */
   stream(name: "book" | "fills" | "track" | "agent", options?: StreamOptions & { pair?: string; offer?: string; token?: string }): AsyncGenerator<StreamEvent, void, void>;
@@ -743,3 +749,18 @@ export declare class MakerRecords {
   get(scan: { request: BaseClient["request"] }, addr: string, options?: MakerRecordOptions): Promise<MakerRecord>;
 }
 export declare function listSwaps(scan: { request: BaseClient["request"] }, options?: ListSwapsOptions): Promise<SwapRow[]>;
+export type TakeStashState = "waiting_seller" | "receipt_ready" | "broadcast" | "claim_ready" | "filled" | "expired" | "revoked";
+export interface TakeStashArgs { offer: string; taker: string; ref: string; paymentB64: string; intent?: string | Record<string, any> }
+export interface TakeStashReply { ref: string | null; status: TakeStashState | null; holdUntil: number | null; expiresTs: number | null; terminal: boolean; raw: any }
+/** The POASwap path of the wallet-take stash, relative to the /api/v1 base: /take/stash. */
+export declare const TAKE_STASH_PATH: string;
+/** The states a stashed take moves through, in order. */
+export declare const TAKE_STASH_STATES: readonly TakeStashState[];
+/** The stash states that end a take: filled, expired, revoked. */
+export declare const TAKE_STASH_TERMINAL: readonly TakeStashState[];
+/** true when a stash status is terminal (filled, expired or revoked). */
+export declare function isStashTerminal(status: string | null | undefined): boolean;
+/** Build the unsigned POST that stashes a wallet take. Pure: no network, nothing signed, no key held. */
+export declare function buildTakeStash(args: TakeStashArgs): { method: "POST"; path: string; body: Record<string, any> };
+/** Normalize a stash reply (POST or GET) into { ref, status, holdUntil, expiresTs, terminal, raw }. Status only. */
+export declare function parseTakeStash(body: unknown): TakeStashReply;

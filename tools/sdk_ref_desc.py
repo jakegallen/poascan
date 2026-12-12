@@ -4,6 +4,10 @@ export cannot ship undocumented. Keys are the JavaScript name or the Python name
 DESC = {
     # 0.8.1 Stuck and contested verdict
     "offer_status_verdict": "Pure. The take verdict for one offer from POASwap /status/{offer_id}: stuck (stuck.flag or label Stuck) or contested (status or book row) gives a blocker {code, msg}.",
+    # S5 wallet-take stash helpers
+    "TAKE_STASH_PATH": "The POASwap path of the wallet-take stash, relative to the /api/v1 base: /take/stash.",
+    "TAKE_STASH_STATES": "The states a stashed take moves through: waiting_seller, receipt_ready, broadcast, claim_ready, filled, expired, revoked.",
+    "TAKE_STASH_TERMINAL": "The stash states that end a take: filled, expired and revoked.",
     # 0.8.0 swap takes and maker records
     "NO_RESOLVED_TAKES": "The label for a maker with no resolved takes in the window. Show it, never 0%.",
     "TAKE_PATHS": "The take paths a held or filled swap row can carry: hosted, node or self_custody.",
