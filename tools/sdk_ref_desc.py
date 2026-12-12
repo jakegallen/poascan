@@ -4,12 +4,20 @@ export cannot ship undocumented. Keys are the JavaScript name or the Python name
 DESC = {
     # 0.8.1 Stuck and contested verdict
     "offer_status_verdict": "Pure. The take verdict for one offer from POASwap /status/{offer_id}: stuck (stuck.flag or label Stuck) or contested (status or book row) gives a blocker {code, msg}.",
+    # S5 wallet-take stash helpers
+    "TAKE_STASH_PATH": "The POASwap path of the wallet-take stash, relative to the /api/v1 base: /take/stash.",
+    "TAKE_STASH_STATES": "The states a stashed take moves through: waiting_seller, receipt_ready, broadcast, claim_ready, filled, expired, revoked.",
+    "TAKE_STASH_TERMINAL": "The stash states that end a take: filled, expired and revoked.",
     # 0.8.0 swap takes and maker records
     "NO_RESOLVED_TAKES": "The label for a maker with no resolved takes in the window. Show it, never 0%.",
     "TAKE_PATHS": "The take paths a held or filled swap row can carry: hosted, node or self_custody.",
     "MAKER_ADDR_RE": "A poa1 address, the only input getMakerRecord accepts.", "MAKER_PATH": "The POAScan path of a maker record, without the address.",
     "SWAPS_PATH": "The POAScan path of the swap offer rows.", "MAKER_FRESH_S": "Seconds a cached maker record is served without a request (300).",
     "MAKER_RETRY_S": "Seconds to wait after a failed maker read that gave no Retry-After (30).",
+    # S6 maker ladder
+    "LADDER_CURVES": "The price curves ladder_plan can lay out between the low and high price per 1,000,000 POA (linear, geometric).",
+    "LADDER_MAX_STEPS": "The most rungs one ladder_plan will build (50). More than this fails closed.",
+    "POA_MICROS": "POA base units in one whole POA (1,000,000; six decimals).",
     # constants and bases
     "VERSION": "The installed package version.", "__version__": "The installed package version.",
     "DEFAULT_BASE": "Default POAScan base URL, https://poascan.io.", "SWAP_BASE": "Default POASwap API base URL, https://poaswap.io/api/v1.",
@@ -23,6 +31,7 @@ DESC = {
     "POA_CHAIN_ID": "The chain id used in receipts and transactions, poa-mainnet-1.", "POA_UNIT": "Says POA amounts are whole POA, not base units.",
     "OFFER_TTL": "Offer lifetime limits in seconds: default and recommended 86400, min 60, max 2592000.",
     "FEE_BP_DEFAULT": "The taker fee in basis points the ledger assumes (100 = 1%).",
+    "SWAP_FEE_BP": "The 1% POASwap swap fee in basis points (100 = 1%); POASwap sets and applies it once server-side and the SDK only mirrors it, not configurable from here.",
     "KILL_SWITCH_ENV": "The environment variable that halts every new offer, take and payment: POASCAN_KILL_SWITCH.",
     "RISK_DEFAULTS": "The default risk limits: per trade, per 24 h, open offers and native caps.",
     "FEED_TYPES": "The event types the feed delivers: offer, intent, payment_landed, fill, release, cancel, expire.",

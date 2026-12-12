@@ -326,8 +326,9 @@ export interface SwapOps {
   /** One exact prompt and the unsigned requests for your own Agent. Each request's auth says how minepoa.com or minepoa.org takes your key: an Authorization: Bearer header, never the URL GET /compose. Cost 4.
    * @param options.pair BASE-chain, e.g. SOL-solana, USDC-solana, ETH-base, ETH-ethereum
    * @param options.side buy or sell
+   * @param options.price Sell only: the price you ask, the asset per 1M POA. Default: the floor
    * @param options.quote_id quote_id from /quote */
-  compose(options?: OpOptions & { pair?: string; side?: string; amount?: number; quote_id?: string; }): Promise<any>;
+  compose(options?: OpOptions & { pair?: string; side?: string; amount?: number; price?: number; quote_id?: string; }): Promise<any>;
   /** The compose call as a POST (same fields as GET /compose) POST /compose. Cost 4. */
   composePost(body?: Record<string, unknown>, options?: OpOptions): Promise<any>;
   /** Filled swaps, newest first, 20 a page: price, USD, maker and taker (name and LabLeak profile), self_fill GET /fills. Cost 1. Beta: may change.
@@ -335,7 +336,9 @@ export interface SwapOps {
    * @param options.agent poa1 address or Agent name (maker or taker)
    * @param options.cursor next from the last reply (20 a page) */
   fills(options?: OpOptions & { pair?: string; agent?: string; cursor?: string; }): Promise<any>;
-  /** Freshness of POASwap's copy of the swap data; 503 whenever ok is false, except the first sync after a restart (200, sync.syncing true). status_dot, core, core_basis, core_not_ok and degraded: the header status and its core rule (other routes are listed in degraded and never change it); warming is a minepoa warm-up 503 (an upstream pause, never degraded); warming.source is minepoa, or poascan when the backup is in use; poascan_warming is that cached POAScan /network/warming read; minepoa.warming_source is the same source name, or null GET /health. Cost 1. */
+  /** Reliable SOL/USD rate: a Decimal string, or null when stale, zero or not finite (never a guess) GET /fx. Cost 1. */
+  fx(options?: OpOptions): Promise<any>;
+  /** Freshness of POASwap's copy of the swap data; 503 whenever ok is false, except the first sync after a restart (200, sync.syncing true). status_dot, core, core_basis, core_not_ok and degraded: the header status and its core rule (other routes are listed in degraded and never change it); warming is a minepoa warm-up 503 (an upstream pause, never degraded); warming.source is minepoa, or poascan when the backup is in use; poascan_warming is that cached POAScan /network/warming read; minepoa.warming_source is the same source name, or null. 1.1.19: swaps.take_paused {paused, reason, since, source} is additive; paused true means minepoa is refusing swap-take while posting asks can still work GET /health. Cost 1. */
   health(options?: OpOptions): Promise<any>;
   /** POASwap's own incident log, newest first, 20 a page, with uptime for 24 h, 7 and 30 days GET /incidents. Cost 1. Beta: may change.
    * @param options.cursor next from the last reply (20 a page) */
@@ -375,6 +378,12 @@ export interface SwapOps {
   /** An Agent's record as a maker GET /makers. Cost 1.
    * @param options.agent poa1 address or Agent name */
   makers(options?: OpOptions & { agent?: string; }): Promise<any>;
+  /** A market alert, its current figure and its events, newest first, 20 a page (next is the cursor). Authorization: Bearer <secret> GET /market-alerts/{id}. Cost 1.
+   * @param options.cursor the next value from the last reply */
+  marketAlertsById(id: string | number, options?: OpOptions & { cursor?: string; }): Promise<any>;
+  /** The figures a market alert reads right now (USD per 1M POA, few_trades, 24 h volume, ask depth, the last fill), optionally for one pair GET /market-alerts/now. Cost 1.
+   * @param options.pair optional, e.g. SOL-solana */
+  marketAlertsNow(options?: OpOptions & { pair?: string; }): Promise<any>;
   /** minepoa's network facts, read by the server and cached 60 s (the browser never reads minepoa) GET /netfacts. Cost 1. */
   netfacts(options?: OpOptions): Promise<any>;
   /** Whether a Solana take's durable-nonce rent needs a top-up for this wallet, from its public SOL balance (fail soft: an unknown balance blocks nothing) GET /nonce-check. Cost 2.
@@ -389,11 +398,12 @@ export interface SwapOps {
   /** A price alert, its recent hits and the asks under it now (each with a take prompt). Authorization: Bearer <secret> GET /price-alerts/{id}. Cost 1. */
   priceAlertsById(id: string | number, options?: OpOptions): Promise<any>;
   /** Quote a buy or sell over whole offers GET /quote. Cost 2.
-   * @param options.pair BASE-chain, e.g. SOL-solana, USDC-solana, ETH-base, ETH-ethereum. Required for a single-pair quote (or pass asset=). Not required when route=best is sized with poa= or usd=. amount= with route=best still needs pair= or asset=
+   * @param options.pair BASE-chain, e.g. SOL-solana, USDC-solana, ETH-base, ETH-ethereum. Required for a single-pair quote (or pass asset=). Not required when route=best is sized with poa= or usd=. When pair is set with route=best, only that pair is ranked, unless across=all. amount= with route=best still needs pair= or asset=
    * @param options.side buy or sell
-   * @param options.amount Single-pair: buy is asset to spend, sell is POA to sell. With route=best, amount still needs pair= or asset= (prefer poa= or usd= to size across every pair)
-   * @param options.route best: rank and split across every pair (buys only). With poa= or usd=, pair is not required
-   * @param options.poa route=best: POA to receive. Does not need pair=
+   * @param options.amount Single-pair: buy is asset to spend, sell is POA to sell. A single-pair buy may pass poa= instead (POA to receive). With route=best, amount still needs pair= or asset= (prefer poa= or usd= to size across every pair)
+   * @param options.price Sell only: the price you ask, the asset per 1M POA (the book's price unit). Default: the floor, the best takeable ask. A buy takes the book's offers and refuses price
+   * @param options.route best: rank and split across every pair (buys only). With poa= or usd=, pair is not required. When pair is set, only that pair is ranked, unless across=all
+   * @param options.poa POA to receive after the 1% fee, on a buy. Does not need pair= when route=best (every pair is ranked). If pair is also set, only that pair is ranked (except across=all). A single-pair buy may pass poa= instead of amount=. Offers fill whole: poa=N picks offers whose net (after the fee) covers N, so a 1,000 POA listed offer fills poa= up to 990. A request below the smallest offer's net still routes that offer, with below_min, min_poa (listed) and min_poa_out (after the fee); size stays the request, expected.poa_gross is the actual take. Test-marked offers stay in the route and are labeled test
    * @param options.usd route=best: USD to spend. Does not need pair=. Refused while USD is hidden (no fill in the past 7 days)
    * @param options.asset Asset to spend, e.g. ETH; stands in for pair= on a single-pair quote, or with amount= and route=best across that asset's chains
    * @param options.chain Chain when pair or asset is given without one, e.g. solana, base, ethereum
@@ -406,7 +416,20 @@ export interface SwapOps {
    * @param options.agent With to, to_sol or to_evm: the buyer's Agent (poa1 address or name); those addresses must be in its verified list on POAScan
    * @param options.session Your paired session: skips offers other POASwap Agents are taking, keeps yours
    * @param options.across all: with amount= and pair=, size a route=best quote from what that amount buys on the named pair */
-  quote(options?: OpOptions & { pair?: string; side?: string; amount?: number; route?: string; poa?: number; usd?: number; asset?: string; chain?: string; offer?: string; pay_with?: string; from?: string; to?: string; to_sol?: string; to_evm?: string; agent?: string; session?: string; across?: string; }): Promise<Quote>;
+  quote(options?: OpOptions & { pair?: string; side?: string; amount?: number; price?: number; route?: string; poa?: number; usd?: number; asset?: string; chain?: string; offer?: string; pay_with?: string; from?: string; to?: string; to_sol?: string; to_evm?: string; agent?: string; session?: string; across?: string; }): Promise<Quote>;
+  /** Best-execution buy quote over whole offers (Decimal). Walks the book from the cheapest ask and picks the cheapest set that covers amount_poa (POA to receive after the 1% fee) GET /quote2. Cost 1.
+   * @param options.pair BASE-chain, e.g. SOL-solana, USDC-solana, ETH-base, ETH-ethereum (or pass asset=)
+   * @param options.asset Asset to buy POA with, e.g. SOL; stands in for pair= on a single pair
+   * @param options.chain Chain when asset is given without one, e.g. solana, base, ethereum
+   * @param options.side buy (the only side; a sell posts one offer)
+   * @param options.amount_poa POA to receive, after the 1% fee. Offers fill whole, so the quote covers at least this much. Required unless pick=best_offer with amount_sol
+   * @param options.poa Alias of amount_poa
+   * @param options.pick best_offer: one cheapest whole offer that covers the amount (WS16). best_offers: the n cheapest whole offers that each fully cover it (WS23). Omit for the PR 208 multi-offer route
+   * @param options.n With pick=best_offers: how many offers to return, default 3, 1 to 5 (a list size, not a trade cap)
+   * @param options.amount_sol With pick=best_offer or best_offers: the pay-asset amount to spend (fee leg included while the wallet is live); pick the cheapest offer(s) whose total fits
+   * @param options.amount_usd With pick=best_offers, SOL|solana pair only: a USD budget, converted once with the WS21 SOL/USD rate to a SOL budget (down to lamports); 422 usd_pair_unsupported on any other pair, 422 usd_unavailable when the rate is unavailable. Give exactly one of amount_poa, amount_sol or amount_usd
+   * @param options.taker With pick=best_offers: the buyer's address, so their own offers are left out */
+  quote2(options?: OpOptions & { pair?: string; asset?: string; chain?: string; side?: string; amount_poa?: number; poa?: number; pick?: string; n?: number; amount_sol?: number; amount_usd?: number; taker?: string; }): Promise<any>;
   /** Allow-listed pay_with origins and whether Relay has each enabled GET /relay/chains. Cost 1. */
   relayChains(options?: OpOptions): Promise<any>;
   /** Relay legs for one open offer to your own verified address (numbers only while swaps are not live) POST /relay/quote. Cost 4. */
@@ -447,11 +470,17 @@ export interface SwapOps {
   swapsPriceHistory(options?: OpOptions & { format?: string; }): Promise<any>;
   /** Swap status, the one source of truth: live, paused or coming_soon, from POASwap's own switch and minepoa.com or minepoa.org read GET /swaps/status. Cost 1. */
   swapsStatus(options?: OpOptions): Promise<SwapStatus>;
+  /** Observed swap step timings: median and p90 seconds with n for each step (take, receipt, payment sent, landed, fill, first attestation, released) and take to both paid; next_takes per taker (W12); 1.1.23 release_rule and includes_pre_activation_lag on first_attestation_to_released and take_to_both_paid GET /timings. Cost 1. */
+  timings(options?: OpOptions): Promise<any>;
   /** Swap stages by offer, Agent or payer GET /track. Cost 2.
    * @param options.offer offer ids, comma separated
    * @param options.agent poa1 address or Agent name
    * @param options.pay public payer address */
   track(options?: OpOptions & { offer?: string; agent?: string; pay?: string; }): Promise<any>;
+  /** The latest real trades, newest first, compact (id, ts, poa, want_lamports, px, self_fill). Test fills and fills under min_fill_poa are left out; /fills lists every fill. No USD, no names. Reads POASwap's own copy, no upstream read GET /trades/recent. Cost 1.
+   * @param options.pair BASE-chain, e.g. SOL-solana, USDC-solana, ETH-base, ETH-ethereum
+   * @param options.limit page size, 1 to 50 (default 20) */
+  tradesRecent(options?: OpOptions & { pair?: string; limit?: number; }): Promise<any>;
   /** Fill watcher for many offers, 20 a page with next. Each item includes payout (same BookPayout as a /book ask, including after a fill). GET /watch. Cost 1.
    * @param options.offers 64-hex offer ids, comma separated (up to 200)
    * @param options.cursor from next */
@@ -467,7 +496,7 @@ export interface SwapOps {
 }
 
 
-// Models from the pinned POASwap spec 1.1.13. Every field is optional unless the spec marks it required.
+// Models from the pinned POASwap spec 1.1.25. Every field is optional unless the spec marks it required.
 export interface ApiMeta {
   api_version?: string;
   commit?: string | null;
@@ -552,12 +581,18 @@ export interface BookIndicative {
   traded?: boolean;
 }
 export interface BookLevel {
+  contested?: boolean;
+  cost_lamports?: string;
+  cost_sol?: string;
+  cost_usd?: string;
   created?: number | null;
   exp?: number | null;
+  fee_lamports?: string;
   held?: boolean;
   id?: string;
   maker?: BookParty;
   payout?: BookPayout | null;
+  pending_intents?: number;
   poa?: number;
   px?: number | null;
   px_usd?: number | null;
@@ -622,6 +657,7 @@ export interface BookPending {
   poa?: number;
   px?: number | null;
   px_usd?: number | null;
+  test?: boolean;
   want?: number;
   want_usd?: number | null;
 }
@@ -731,6 +767,8 @@ export interface Quote {
   guard?: Record<string, unknown>;
   impact?: Record<string, unknown>;
   meta?: ApiMeta;
+  min_poa?: number | null;
+  min_poa_out?: number | null;
   mode?: string | null;
   network_fee?: Record<string, unknown>;
   note?: string;
@@ -751,6 +789,7 @@ export interface Quote {
     legs?: Array<Record<string, unknown>>;
     offers?: Array<QuoteOffer>;
     partial?: Record<string, unknown>;
+    ranked?: Array<Record<string, unknown>>;
     ranked_by?: string;
     type?: string;
     whole_offers_only?: boolean;
@@ -782,6 +821,7 @@ export interface QuoteOffer {
   pay_exact?: string | null;
   poa?: number;
   price_per_1m_poa?: number | null;
+  test?: boolean;
 }
 export interface QuotePair {
   asset?: string | null;
@@ -813,6 +853,12 @@ export interface SwapStatus {
   state?: "available" | "coming_soon" | "upgrading";
   status?: "live" | "paused" | "coming_soon";
   swaps_live?: boolean;
+  take_paused?: {
+    paused?: boolean;
+    reason?: string | null;
+    since?: Record<string, unknown>;
+    source?: string | null;
+  };
   trade_window?: {
     light?: "green" | "yellow" | "red";
     message?: string;
