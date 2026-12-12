@@ -25,22 +25,28 @@ class SplitTests(unittest.TestCase):
 
 
 class PriceTests(unittest.TestCase):
-    def test_linear_ends_pinned(self):
+    def test_linear_ends_pinned_in_micros(self):
         p = rung_prices("1.80", "2.40", 4, "linear")
-        self.assertEqual([p[0], p[-1]], [Decimal("1.80"), Decimal("2.40")])
+        self.assertEqual([p[0], p[-1]], [1800000, 2400000])   # integer micros, not a float
         self.assertTrue(all(p[i] <= p[i + 1] for i in range(len(p) - 1)))
 
-    def test_geometric_monotone(self):
+    def test_geometric_monotone_in_micros(self):
         p = rung_prices("1", "8", 4, "geometric")
-        self.assertEqual([p[0], p[-1]], [Decimal("1"), Decimal("8")])
+        self.assertEqual(p, [1000000, 2000000, 4000000, 8000000])
         self.assertTrue(all(p[i] < p[i + 1] for i in range(len(p) - 1)))
 
     def test_one_step_and_bad_band(self):
-        self.assertEqual(rung_prices("2", "2", 1, "linear"), [Decimal("2")])
+        self.assertEqual(rung_prices("2", "2", 1, "linear"), [2000000])
         self.assertIsNone(rung_prices("3", "2", 4, "linear"))   # high below low
         self.assertIsNone(rung_prices("0", "2", 4, "linear"))   # non-positive
         self.assertIsNone(rung_prices("1", "2", 4, "spline"))   # unknown curve
         self.assertIn("linear", LADDER_CURVES)
+
+    def test_matches_js_reference_on_parity_repros(self):
+        # reviewer repro 1: linear, 7 steps, 47.637 to 77.80528699999999; rung 3 is 62.721143 in both languages, not 62.721144
+        self.assertEqual(rung_prices("47.637", "77.80528699999999", 7, "linear")[3], 62721143)
+        # reviewer repro 2: low 0.0000014999999999 rounds to 1 micro (0.000001), not 2 (no toFixed double rounding)
+        self.assertEqual(rung_prices("0.0000014999999999", "1", 2, "linear")[0], 1)
 
 
 class LadderPlanTests(unittest.TestCase):
@@ -91,6 +97,17 @@ class LadderPlanTests(unittest.TestCase):
         p = ladder_plan("SOL-solana", "1.1234567", 2, low_price_per_1m="1", high_price_per_1m="2")
         self.assertFalse(p["ok"])
         self.assertTrue(any(r["code"] == "bad_size" for r in p["reasons"]))
+
+    def test_zero_price_rung_is_bad_price(self):
+        # reviewer repro: lo == hi == 0.0000004 rounds to 0 micros; a signable offer with want_amount 0 gives POA away for nothing
+        lin = ladder_plan("SOL-solana", "1000", 2, low_price_per_1m="0.0000004", high_price_per_1m="0.0000004", verified_address=ADDR)
+        self.assertFalse(lin["ok"])
+        self.assertTrue(any(r["code"] == "bad_price" for r in lin["reasons"]))
+        # reviewer repro: geometric 0.0000001 to 0.0000009 rounds the low end to 0 micros too
+        geo = ladder_plan("SOL-solana", "1000", 2, low_price_per_1m="0.0000001", high_price_per_1m="0.0000009",
+                          curve="geometric", verified_address=ADDR)
+        self.assertFalse(geo["ok"])
+        self.assertTrue(any(r["code"] == "bad_price" for r in geo["reasons"]))
 
 
 class ParseLadderTests(unittest.TestCase):

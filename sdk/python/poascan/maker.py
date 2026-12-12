@@ -14,7 +14,8 @@ Money stays whole-POA strings split on integer micros, never a float, so the run
 Decimal per 1,000,000 POA. UNVERIFIED: the server /ladder body shape is read defensively; confirm its field names against a live
 POASwap 1.1.25 response. The maker management, fill and expiry events and the orders sign-in envelope (POASwap 4, 6 and 12) are
 the remaining S6 parts, not in this file."""
-from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN
+import re
+from decimal import Decimal, InvalidOperation
 
 from .plan import maker_offer_plan, OFFER_TTL
 
@@ -49,20 +50,71 @@ def _poa(micros):
     return f"{micros // POA_MICROS}.{micros % POA_MICROS:06d}"
 
 
-def _dec(v):
-    if isinstance(v, bool) or v is None:
-        return None
-    try:
-        d = Decimal(str(v).strip())
-    except (InvalidOperation, ValueError):
-        return None
-    return d if d.is_finite() else None
+# A non-negative decimal literal (no sign, no exponent). Prices are read from the exact string, never through float, so the
+# JS and Python SDKs round the same rung to the same micros.
+_POS_DEC = re.compile(r"^\d+(\.\d+)?$")
 
 
-def _price_micros(d):
-    """The one rounding rule for a rung price, shared with the JS SDK: the price per 1,000,000 POA to six decimals, round half to
-    even, as integer micros, so nothing downstream touches a float."""
-    return int((d * POA_MICROS).quantize(Decimal(1), rounding=ROUND_HALF_EVEN))
+def _frac_len(s):
+    i = s.find(".")
+    return 0 if i < 0 else len(s) - i - 1
+
+
+def _scaled_exact(s, scale):
+    """Exact value of a _POS_DEC string as an integer over 10**scale (scale >= its own decimals, so no precision is lost)."""
+    w, _, f = s.partition(".")
+    return int(w) * 10 ** scale + int(((f + "0" * scale)[:scale]) or "0")
+
+
+def _round_div_he(num, den):
+    """num / den to the nearest integer, ties to even. num >= 0, den > 0. The one rounding rule shared with JS."""
+    q, r = divmod(num, den)
+    twice = r * 2
+    if twice > den:
+        return q + 1
+    if twice < den:
+        return q
+    return q if q % 2 == 0 else q + 1
+
+
+def _iroot_floor(x, n):
+    """Floor of the integer n-th root of x (x >= 0, n >= 1), by Newton with an integer-bound fix-up. Identical to the JS
+    version, so geometric rungs land on the same micros in both languages."""
+    if n <= 1:
+        return x
+    if x < 2:
+        return x
+    g = 1 << -(-x.bit_length() // n)   # ceil(bit_length / n)
+    if g < 1:
+        g = 1
+    while True:
+        t = ((n - 1) * g + x // g ** (n - 1)) // n
+        if t >= g:
+            break
+        g = t
+    while g ** n > x:
+        g -= 1
+    while (g + 1) ** n <= x:
+        g += 1
+    return g
+
+
+def _price_micros_from_scaled(x_w, w):
+    """lo or hi (as an integer over 10**w) rounded to micros per 1,000,000 POA, half to even."""
+    return _round_div_he(x_w, 10 ** (w - 6))
+
+
+def _rung_micros(lo_w, hi_w, w, i, n, curve):
+    """Rung i price in micros for the band [lo_w, hi_w] (integers over 10**w), interval count n (= steps - 1). linear
+    interpolates the band and rounds once; geometric is (lo**(n-i) * hi**i)**(1/n) via an integer n-th root with four guard
+    digits then one round. Pure integer math, no float, so both languages match."""
+    if curve == "linear":
+        num = (lo_w * n + (hi_w - lo_w) * i) * 1000000
+        return _round_div_he(num, n * 10 ** w)
+    g = 4
+    p = lo_w ** (n - i) * hi_w ** i
+    a = _iroot_floor(p * 10 ** (n * g), n)   # floor(price_i * 10**(w+g))
+    return _round_div_he(a, 10 ** (g + w - 6))
 
 
 def _fixed_str(num, decimals):
@@ -72,10 +124,6 @@ def _fixed_str(num, decimals):
     base = 10 ** decimals
     frac = str(n % base).rjust(decimals, "0").rstrip("0")
     return ("-" if neg else "") + str(n // base) + ("." + frac if frac else "")
-
-
-def _price_str(d):
-    return _fixed_str(_price_micros(d), 6)
 
 
 def split_micros(total_micros, steps):
@@ -91,25 +139,25 @@ def split_micros(total_micros, steps):
 
 
 def rung_prices(low, high, steps, curve="linear"):
-    """steps prices per 1,000,000 POA from low to high as Decimals. linear steps evenly; geometric steps by a constant ratio
-    (both ends positive). One step is [low]. Returns None on a bad band or curve."""
-    lo, hi = _dec(low), _dec(high)
-    if lo is None or hi is None or lo <= 0 or hi <= 0 or hi < lo:
-        return None
+    """steps prices per 1,000,000 POA from low to high, each as integer micros (six decimals). linear steps evenly; geometric
+    steps by a constant ratio (both ends positive). One step is [low]. Every price comes from one shared integer algorithm (no
+    float, prices parsed from their exact strings), so the JS SDK returns the same micros. Returns None on a bad band or curve."""
     if curve not in LADDER_CURVES:
         return None
+    if not isinstance(steps, int) or isinstance(steps, bool) or steps < 1 or steps > LADDER_MAX_STEPS:
+        return None
+    lo = None if low is None or isinstance(low, bool) else str(low).strip()
+    hi = None if high is None or isinstance(high, bool) else str(high).strip()
+    if lo is None or hi is None or not _POS_DEC.match(lo) or not _POS_DEC.match(hi):
+        return None
+    w = max(6, _frac_len(lo), _frac_len(hi))
+    lo_w, hi_w = _scaled_exact(lo, w), _scaled_exact(hi, w)
+    if lo_w <= 0 or hi_w <= 0 or hi_w < lo_w:
+        return None
     if steps == 1:
-        return [lo]
-    out = []
+        return [_price_micros_from_scaled(lo_w, w)]
     n = steps - 1
-    if curve == "linear":
-        gap = (hi - lo) / n
-        out = [lo + gap * i for i in range(steps)]
-    else:
-        ratio = (hi / lo) ** (Decimal(1) / Decimal(n))
-        out = [lo * (ratio ** i) for i in range(steps)]
-    out[0], out[-1] = lo, hi   # pin the ends exactly
-    return out
+    return [_rung_micros(lo_w, hi_w, w, i, n, curve) for i in range(steps)]
 
 
 def ladder_plan(pair, poa, steps, *, low_price_per_1m=None, high_price_per_1m=None, curve="linear",
@@ -140,14 +188,19 @@ def ladder_plan(pair, poa, steps, *, low_price_per_1m=None, high_price_per_1m=No
 
     rungs = []
     if parts is not None and prices is not None and not reasons:
-        for i, (part, price) in enumerate(zip(parts, prices)):
+        for i, (part, pm) in enumerate(zip(parts, prices)):   # pm is the rung price in micros, half to even, the same rule as JS
+            if pm < 1:
+                # after rounding, the rung price is below one micro per 1,000,000 POA: a signable offer whose want_amount is 0,
+                # giving POA away for nothing. Fail closed; do not emit the rung.
+                reasons.append({"code": "bad_price", "msg": "rung price rounds below 0.000001 per 1,000,000 POA (want_amount would be 0); widen the band or use fewer steps", "rung": i})
+                continue
             key = f"{idempotency_key}-{i}" if idempotency_key else None
-            rung = maker_offer_plan(pair, _poa(part), price_per_1m=str(price), ttl_seconds=ttl_seconds,
+            p_str = _fixed_str(pm, 6)
+            rung = maker_offer_plan(pair, _poa(part), price_per_1m=p_str, ttl_seconds=ttl_seconds,
                                     verified_address=verified_address, idempotency_key=key)
             rung["rung"] = i
             rung["poa"] = _poa(part)   # the exact six-decimal size string, so rungs add back to the total without a float
-            pm = _price_micros(price)  # the rung price rounded to micros, the same rule as JS
-            rung["price_per_1m"] = _fixed_str(pm, 6)
+            rung["price_per_1m"] = p_str
             # the payload the wallet signs is exact: amount is the six-decimal size string, want_amount is size times the
             # rounded price in fixed-point (part micros times price micros over 1e18), as a decimal string, never a float
             if rung.get("params"):
@@ -170,8 +223,8 @@ def ladder_plan(pair, poa, steps, *, low_price_per_1m=None, high_price_per_1m=No
         "curve": curve,
         "steps": len(rungs) if rungs else (steps if isinstance(steps, int) else None),
         "total_poa": _poa(total) if total is not None else None,
-        "price_low": _price_str(prices[0]) if prices else None,
-        "price_high": _price_str(prices[-1]) if prices else None,
+        "price_low": _fixed_str(prices[0], 6) if prices else None,
+        "price_high": _fixed_str(prices[-1], 6) if prices else None,
         "ttl_seconds": ttl_seconds if ttl_seconds is not None else OFFER_TTL["default"],
         "rungs": rungs,
     }

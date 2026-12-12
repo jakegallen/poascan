@@ -39,10 +39,60 @@ function fromMicros(micros) {
   return `${whole}.${frac}`;
 }
 
-function toDec(v) {
-  if (typeof v === "boolean" || v === null || v === undefined) return null;
-  const n = Number(String(v).trim());
-  return Number.isFinite(n) ? n : null;
+// A non-negative decimal literal (no sign, no exponent). Prices are read from the exact string, never through Number, so the
+// JS and Python SDKs round the same rung to the same micros.
+const POS_DEC = /^\d+(\.\d+)?$/;
+
+function fracLen(s) { const i = s.indexOf("."); return i < 0 ? 0 : s.length - i - 1; }
+
+// Exact value of a POS_DEC string as an integer over 10**scale (scale >= its own decimals, so no precision is lost). BigInt.
+function scaledExact(s, scale) {
+  const [w, f = ""] = s.split(".");
+  return BigInt(w) * 10n ** BigInt(scale) + BigInt((f + "0".repeat(scale)).slice(0, scale) || "0");
+}
+
+// num / den to the nearest integer, ties to even. num >= 0, den > 0, both BigInt. The one rounding rule shared with Python.
+function roundDivHE(num, den) {
+  const q = num / den, twice = (num % den) * 2n;
+  if (twice > den) return q + 1n;
+  if (twice < den) return q;
+  return q % 2n === 0n ? q : q + 1n;
+}
+
+// Floor of the integer n-th root of x (x >= 0, n >= 1), by Newton with an integer-bound fix-up. Identical to the Python version,
+// so geometric rungs land on the same micros in both languages.
+function irootFloor(x, n) {
+  if (n <= 1) return x;
+  if (x < 2n) return x;
+  const N = BigInt(n);
+  let g = 1n << BigInt(Math.ceil(x.toString(2).length / n));
+  if (g < 1n) g = 1n;
+  for (;;) {
+    const t = ((N - 1n) * g + x / g ** (N - 1n)) / N;
+    if (t >= g) break;
+    g = t;
+  }
+  while (g ** N > x) g -= 1n;
+  while ((g + 1n) ** N <= x) g += 1n;
+  return g;
+}
+
+// A value held as integer micros-per-1,000,000-POA (six decimals), rounded half to even from one shared integer algorithm, so the
+// JS and Python SDKs agree micro for micro. xW is lo or hi as an integer over 10**W.
+function priceMicrosFromScaled(xW, W) { return roundDivHE(xW, 10n ** BigInt(W - 6)); }
+
+// Rung i price in micros for the band [loW, hiW] (integers over 10**W), with interval count n (= steps - 1). linear interpolates
+// the band and rounds once; geometric is price_i = (lo**(n-i) * hi**i)**(1/n), taken as an integer n-th root with four guard digits
+// then rounded once. Pure integer math, no float, so both languages match.
+function rungMicros(loW, hiW, W, i, n, curve) {
+  if (curve === "linear") {
+    const num = (loW * BigInt(n) + (hiW - loW) * BigInt(i)) * 1000000n;
+    return roundDivHE(num, BigInt(n) * 10n ** BigInt(W));
+  }
+  const G = 4n;
+  const P = loW ** BigInt(n - i) * hiW ** BigInt(i);
+  const A = irootFloor(P * 10n ** (BigInt(n) * G), n);   // floor(price_i * 10**(W+G))
+  return roundDivHE(A, 10n ** (G + BigInt(W) - 6n));
 }
 
 /** Split total base units (BigInt) into steps positive parts that sum to the total exactly, as even as possible with the remainder
@@ -57,38 +107,21 @@ export function splitMicros(totalMicros, steps) {
   return Array.from({ length: steps }, (_, i) => base + (i >= steps - rem ? 1n : 0n));
 }
 
-/** steps prices per 1,000,000 POA from low to high as numbers. linear steps evenly; geometric steps by a constant ratio (both ends
- *  positive). One step is [low]. Returns null on a bad band or curve. */
+/** steps prices per 1,000,000 POA from low to high, each as integer micros (six decimals, BigInt). linear steps evenly; geometric
+ *  steps by a constant ratio (both ends positive). One step is [low]. Every price comes from one shared integer algorithm (no
+ *  float, prices parsed from their exact strings), so the Python SDK returns the same micros. Returns null on a bad band or curve. */
 export function rungPrices(low, high, steps, curve = "linear") {
-  const lo = toDec(low), hi = toDec(high);
-  if (lo === null || hi === null || lo <= 0 || hi <= 0 || hi < lo) return null;
   if (!LADDER_CURVES.includes(curve)) return null;
-  if (steps === 1) return [lo];
+  if (!Number.isInteger(steps) || steps < 1 || steps > LADDER_MAX_STEPS) return null;
+  const lo = low == null || typeof low === "boolean" ? null : String(low).trim();
+  const hi = high == null || typeof high === "boolean" ? null : String(high).trim();
+  if (lo === null || hi === null || !POS_DEC.test(lo) || !POS_DEC.test(hi)) return null;
+  const W = Math.max(6, fracLen(lo), fracLen(hi));
+  const loW = scaledExact(lo, W), hiW = scaledExact(hi, W);
+  if (loW <= 0n || hiW <= 0n || hiW < loW) return null;
+  if (steps === 1) return [priceMicrosFromScaled(loW, W)];
   const n = steps - 1;
-  let out;
-  if (curve === "linear") {
-    const gap = (hi - lo) / n;
-    out = Array.from({ length: steps }, (_, i) => lo + gap * i);
-  } else {
-    const ratio = Math.pow(hi / lo, 1 / n);
-    out = Array.from({ length: steps }, (_, i) => lo * Math.pow(ratio, i));
-  }
-  out[0] = lo; out[out.length - 1] = hi;   // pin the ends exactly
-  return out;
-}
-
-// The one rounding rule for a rung price, shared with the Python SDK: round the price per 1,000,000 POA to six decimals,
-// round half to even. Returns the price as integer micros (BigInt), so nothing downstream touches a float.
-function priceMicros(n) {
-  const s = Number(n).toFixed(9);                 // nine decimals kills double noise below the sixth before we round
-  const neg = s.startsWith("-");
-  const [w, f = ""] = (neg ? s.slice(1) : s).split(".");
-  const d9 = BigInt(w) * 1000000000n + BigInt((f + "000000000").slice(0, 9));   // value times 1e9
-  const q = d9 / 1000n, rem = d9 % 1000n;         // drop the last three digits to land on micros
-  let r = q;
-  if (rem > 500n) r = q + 1n;
-  else if (rem === 500n) r = q % 2n === 0n ? q : q + 1n;   // half to even
-  return neg ? -r : r;
+  return Array.from({ length: steps }, (_, i) => rungMicros(loW, hiW, W, i, n, curve));
 }
 
 // A non-negative fixed-point integer over 10**decimals as a decimal string, trailing zeros trimmed. No float.
@@ -99,11 +132,6 @@ function fixedStr(num, decimals) {
   const whole = n / base;
   let frac = (n % base).toString().padStart(decimals, "0").replace(/0+$/, "");
   return (neg ? "-" : "") + whole.toString() + (frac ? "." + frac : "");
-}
-
-// a rung price as a clean six-decimal string, rounded half to even, no trailing zeros
-function priceStr(n) {
-  return fixedStr(priceMicros(n), 6);
 }
 
 /** Plan a ladder of maker sell offers for one pair, as data. Pure: no reads, no writes. Each rung is a makerOfferPlan.
@@ -129,12 +157,19 @@ export function ladderPlan(opts = {}) {
   const rungs = [];
   if (parts && prices && reasons.length === 0) {
     for (let i = 0; i < parts.length; i++) {
+      const pm = prices[i];                   // the rung price in micros, half to even, the same rule as Python
+      if (pm < 1n) {
+        // after rounding, the rung price is below one micro per 1,000,000 POA: a signable offer whose want_amount is 0, giving POA
+        // away for nothing. Fail closed; do not emit the rung.
+        reasons.push({ code: "bad_price", msg: "rung price rounds below 0.000001 per 1,000,000 POA (want_amount would be 0); widen the band or use fewer steps", rung: i });
+        continue;
+      }
       const key = idempotencyKey ? `${idempotencyKey}-${i}` : undefined;
-      const rung = makerOfferPlan({ pair, poa: Number(fromMicros(parts[i])), pricePer1M: prices[i], ttlSeconds, verifiedAddress, idempotencyKey: key });
+      const pStr = fixedStr(pm, 6);
+      const rung = makerOfferPlan({ pair, poa: Number(fromMicros(parts[i])), pricePer1M: pStr, ttlSeconds, verifiedAddress, idempotencyKey: key });
       rung.rung = i;
       rung.poa = fromMicros(parts[i]);        // the exact six-decimal size string, so rungs add back to the total without a float
-      const pm = priceMicros(prices[i]);      // the rung price rounded to micros, the same rule as Python
-      rung.pricePer1M = fixedStr(pm, 6);
+      rung.pricePer1M = pStr;
       // the payload the wallet signs is exact: amount is the six-decimal size string, want_amount is size times the
       // rounded price in fixed-point (part micros times price micros over 1e18), as a decimal string, never a float
       if (rung.params) {
@@ -152,8 +187,8 @@ export function ladderPlan(opts = {}) {
     ok, blocked: !ok, reasons, warnings, pair, unit: "POA", curve,
     steps: rungs.length || (stepsOk ? steps : null),
     totalPoa: total !== null ? fromMicros(total) : null,
-    priceLow: prices ? priceStr(prices[0]) : null,
-    priceHigh: prices ? priceStr(prices[prices.length - 1]) : null,
+    priceLow: prices ? fixedStr(prices[0], 6) : null,
+    priceHigh: prices ? fixedStr(prices[prices.length - 1], 6) : null,
     ttlSeconds: ttlSeconds !== undefined ? ttlSeconds : OFFER_TTL.default,
     rungs,
   };

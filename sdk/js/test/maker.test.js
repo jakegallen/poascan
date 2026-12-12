@@ -20,17 +20,36 @@ test("splitMicros rejects bad input", () => {
   assert.equal(splitMicros(5, 2), null);   // a plain number is not base units
 });
 
-test("rungPrices pins the ends and stays monotone", () => {
+test("rungPrices returns micros, pins the ends and stays monotone", () => {
   const lin = rungPrices("1.80", "2.40", 4, "linear");
-  assert.deepEqual([lin[0], lin[3]], [1.8, 2.4]);
+  assert.deepEqual([lin[0], lin[3]], [1800000n, 2400000n]);   // integer micros, not a float
   assert.ok(lin.every((v, i) => i === 0 || v >= lin[i - 1]));
   const geo = rungPrices("1", "8", 4, "geometric");
-  assert.deepEqual([geo[0], geo[3]], [1, 8]);
+  assert.deepEqual([geo[0], geo[3]], [1000000n, 8000000n]);
+  assert.deepEqual(geo, [1000000n, 2000000n, 4000000n, 8000000n]);
   assert.ok(geo.every((v, i) => i === 0 || v > geo[i - 1]));
-  assert.deepEqual(rungPrices("2", "2", 1, "linear"), [2]);
+  assert.deepEqual(rungPrices("2", "2", 1, "linear"), [2000000n]);
   assert.equal(rungPrices("3", "2", 4, "linear"), null);
   assert.equal(rungPrices("1", "2", 4, "spline"), null);
   assert.ok(LADDER_CURVES.includes("geometric"));
+});
+
+test("rungPrices matches the Python reference on the parity repros (no float, no toFixed double rounding)", () => {
+  // reviewer repro 1: linear, 7 steps, 47.637 to 77.80528699999999; rung 3 is 62.721143 in both languages, not 62.721144
+  assert.equal(rungPrices("47.637", "77.80528699999999", 7, "linear")[3], 62721143n);
+  // reviewer repro 2: low 0.0000014999999999 rounds to 1 micro (0.000001), not 2 (the old toFixed(9) double-rounded to 0.0000015)
+  assert.equal(rungPrices("0.0000014999999999", "1", 2, "linear")[0], 1n);
+});
+
+test("ladderPlan rejects a rung that rounds to a zero price (bad_price funds guard)", () => {
+  // reviewer repro: lo == hi == 0.0000004 rounds to 0 micros; a signable offer with want_amount 0 gives POA away for nothing
+  const lin = ladderPlan({ pair: "SOL-solana", poa: "1000", steps: 2, lowPricePer1M: "0.0000004", highPricePer1M: "0.0000004", verifiedAddress: ADDR });
+  assert.equal(lin.ok, false);
+  assert.ok(lin.reasons.some((r) => r.code === "bad_price"));
+  // reviewer repro: geometric 0.0000001 to 0.0000009 rounds the low end to 0 micros too
+  const geo = ladderPlan({ pair: "SOL-solana", poa: "1000", steps: 2, lowPricePer1M: "0.0000001", highPricePer1M: "0.0000009", curve: "geometric", verifiedAddress: ADDR });
+  assert.equal(geo.ok, false);
+  assert.ok(geo.reasons.some((r) => r.code === "bad_price"));
 });
 
 test("ladderPlan rungs sum to the total exactly and carry prices", () => {

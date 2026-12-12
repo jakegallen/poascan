@@ -57,7 +57,7 @@ export declare function parseLadder(body: unknown): { rungs: Record<string, unkn
 /** S6: split total base units (BigInt) into steps positive parts that sum to the total exactly. null when steps or the total is bad. */
 export declare function splitMicros(totalMicros: bigint, steps: number): bigint[] | null;
 /** S6: steps prices per 1,000,000 POA from low to high (linear or geometric), ends pinned. null on a bad band or curve. */
-export declare function rungPrices(low: string | number, high: string | number, steps: number, curve?: "linear" | "geometric"): number[] | null;
+export declare function rungPrices(low: string | number, high: string | number, steps: number, curve?: "linear" | "geometric"): bigint[] | null;
 /** S6: the price curves ladderPlan can lay out between the low and high price per 1,000,000 POA. */
 export declare const LADDER_CURVES: readonly ["linear", "geometric"];
 /** S6: the most rungs one ladderPlan will build. */
