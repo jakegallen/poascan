@@ -117,5 +117,32 @@ check("local_fills usd is the exact Decimal product 0.01 (not the float 0.010000
       bool(_lf) and _lf[0]["usd"] == Decimal("0.01") and isinstance(_lf[0]["usd"], Decimal))
 check("local_fills poa is a Decimal too", isinstance(_lf[0]["poa"], Decimal))
 
+# ---- job list: with the flag on the host still schedules fx (the earlier bug dropped it) plus pxref, and swaps stays
+# first. The swap module carries an extra job (pxref) when the flag is on, so selecting swaps/fx by index shifted fx
+# out; the host now selects by name and splices pxref in before fx. ----
+from poascan import indexer as _IDX   # noqa: E402  (flag is on from the env set at the top of this file)
+_names = [j[0] for j in _IDX.JOBS]
+check("flag on: host schedules swaps", "swaps" in _names)
+check("flag on: host still schedules fx (not dropped by the extra swap job)", "fx" in _names)
+check("flag on: host schedules pxref", "pxref" in _names)
+check("flag on: pxref runs just before fx", "pxref" in _names and "fx" in _names and _names.index("pxref") == _names.index("fx") - 1)
+check("flag on: swaps still has SWAPS_S interval", next(j for j in _IDX.JOBS if j[0] == "swaps")[2] == _IDX.SWAPS_S)
+_swap_names = [j[0] for j in _IDX._SWAP_JOBS]
+check("flag on: swap module keeps swaps at index 0 and fx at index 1", _swap_names[0] == "swaps" and _swap_names[1] == "fx")
+
+# flag off, isolated process: pxref absent, fx present, job names byte-identical to the flag-off baseline.
+import subprocess as _sp   # noqa: E402
+_probe = ("import os,sys; sys.path.insert(0, %r);"
+          "from poascan import indexer as I;"
+          "n=[j[0] for j in I.JOBS];"
+          "assert 'pxref' not in n, 'pxref leaked with flag off';"
+          "assert 'fx' in n and 'swaps' in n;"
+          "print('OFF_OK')" % ROOT)
+_env = dict(os.environ); _env["POASCAN_PRICE_PARITY"] = "0"
+_r = _sp.run([sys.executable, "-I", "-c", _probe], capture_output=True, text=True, env=_env)
+check("flag off: no pxref job, fx and swaps present (isolated process)", _r.returncode == 0 and "OFF_OK" in _r.stdout)
+if _r.returncode != 0:
+    print(_r.stderr.strip()[-400:])
+
 print(("\nFAILED: " + ", ".join(fails)) if fails else "\nall ok")
 sys.exit(1 if fails else 0)

@@ -1401,6 +1401,7 @@ EVERY = {"/api/explorer/txs": TXLIST_S, "/api/status": STATUS_S, "/api/networks"
          "/api/network-facts": 3600, "/api/established": 3600, "/api/close-report": 3600, "/api/settled": 3600, "/api/expiry-schedule": 3600}   # grading.py reads every 10 min (5 near a close) and backs off to 30 min: Down after 45 min without a good read
 
 _SWAP_JOBS = __import__("poascan.swap.indexer", fromlist=["x"]).JOBS   # the swap module's jobs, at their old slots
+_SWAP_BY_NAME = {j[0]: j for j in _SWAP_JOBS}   # selected by name so an extra swap job (pxref) never shifts swaps/fx
 def job_atp20():
     """Refresh unofficial ATP-20 state from transfer memos already in txs. Local only; no upstream."""
     from . import atp20 as _ATP
@@ -1418,9 +1419,9 @@ def job_ac1art():
 
 JOBS = [  # name, fn, interval seconds, endpoint key used for backoff
     ("live", job_live, live_every, None),   # LIVE_S, or LIVE_DEGRADED_S while upstream is degraded; each read backs off on its own
-    _SWAP_JOBS[0][:2] + (SWAPS_S,) + _SWAP_JOBS[0][3:],   # swaps: open-offer book, SWAPS_S (60 s)
+    _SWAP_BY_NAME["swaps"][:2] + (SWAPS_S,) + _SWAP_BY_NAME["swaps"][3:],   # swaps: open-offer book, SWAPS_S (60 s)
     ("probe", job_probe, 600, None),
-    _SWAP_JOBS[1],   # fx: SOL/ETH USD reference, 15 min
+    _SWAP_BY_NAME["fx"],   # fx: SOL/ETH USD reference, 15 min
     ("window", job_window, 600, "/api/txs"),
     ("meta", job_meta, META_S, None),
     ("epochs", job_epochs, 300, "/api/epochs"),
@@ -1456,6 +1457,11 @@ JOBS = [  # name, fn, interval seconds, endpoint key used for backoff
     ("routewatch", lambda: __import__("poascan.routewatch", fromlist=["x"]).job(), 60, None),   # 1.26.188: route halts from the reads above; no upstream call
     ("milestones", lambda: __import__("poascan.milestones", fromlist=["x"]).job(), 300, None),   # upgrade milestones from live state; no upstream call   # one keyless GET per hosted route, only while maintenance is on
 ]
+
+# POASCAN_PRICE_PARITY only: splice pxref in just before fx (which reads the copy it refreshes). The swap module only
+# carries pxref when the flag is on, so with the flag off JOBS is byte-identical to before.
+if "pxref" in _SWAP_BY_NAME:
+    JOBS.insert(JOBS.index(_SWAP_BY_NAME["fx"]), _SWAP_BY_NAME["pxref"])
 
 # Jobs that drive the Live pill and swap freshness run in their own thread, so a slow forum, epochs or /api/txs read
 # never holds them back (SC-025). The swap read keeps a fixed phase SWAP_PHASE_S after the live read plus a little

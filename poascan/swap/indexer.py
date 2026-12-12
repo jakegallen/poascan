@@ -530,8 +530,9 @@ def job_pxref():
 
 # name, fn, interval seconds, upstream endpoint key for the host's backoff
 JOBS = [("swaps", job_swaps, 60, C.SWAPS_EP)]
-# The POASwap reference refresh runs just before fx (which reads it), at the reference POLL_S cadence. Only when the
-# flag is on, so with POASCAN_PRICE_PARITY off the job list is byte-identical to before.
+JOBS.append(("fx", job_fx, 900, None))
+# pxref is appended last (only when the flag is on) so "swaps" stays index 0 and "fx" index 1 for the host, which
+# splices those two slots by index and reinserts pxref just before fx in its own list. With POASCAN_PRICE_PARITY off
+# the job list is byte-identical to before.
 if C.PRICE_PARITY:
     JOBS.append(("pxref", job_pxref, 60, None))
-JOBS.append(("fx", job_fx, 900, None))
