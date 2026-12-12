@@ -18,3 +18,4 @@ export * from "./quote.js";
 export * from "./feed.js";
 export * from "./daemon.js";
 export * from "./maker.js";
+export * from "./makerevents.js";

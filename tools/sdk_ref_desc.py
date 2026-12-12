@@ -14,6 +14,11 @@ DESC = {
     "LADDER_CURVES": "The price curves ladder_plan can lay out between the low and high price per 1,000,000 POA (linear, geometric).",
     "LADDER_MAX_STEPS": "The most rungs one ladder_plan will build (50). More than this fails closed.",
     "POA_MICROS": "POA base units in one whole POA (1,000,000; six decimals).",
+    # S6 part 2 maker events (read only, pure)
+    "MAKER_EVENT_TYPES": "The maker event names POASwap emits, in listing order (listing_partial, listing_filled, listing_expiring, listing_expired, relist_ready).",
+    "MAKER_EVENT_TERMINAL": "The events that mean the listing is done (listing_filled, listing_expired); relist_ready is a draft hint, not terminal.",
+    "MAKER_EVENTS_PATH": "The maker events poll path after the base; behind POASWAP_MAKER_EVENTS, a NotFound means the feature is off.",
+    "MAKER_EVENTS_STREAM_PATH": "The maker events SSE stream path (frames snapshot, event, ping).",
     # constants and bases
     "VERSION": "The installed package version.", "__version__": "The installed package version.",
     "DEFAULT_BASE": "Default POAScan base URL, https://poascan.io.", "SWAP_BASE": "Default POASwap API base URL, https://poaswap.io/api/v1.",
