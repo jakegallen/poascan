@@ -1,0 +1,63 @@
+{
+ "quote_id": "q2bo_3f91a2c0d4e5b678",
+ "created_at": "2026-12-12T08:44:30Z",
+ "expires_at": "2026-12-12T08:45:30Z",
+ "expires_ts": 1797065130,
+ "ttl_s": 60,
+ "book_version": 397,
+ "pair": {
+  "key": "SOL|solana",
+  "base": "POA",
+  "asset": "SOL",
+  "chain": "solana",
+  "chain_name": "Solana"
+ },
+ "side": "buy",
+ "pick": "best_offer",
+ "amount_poa": "1000000.000000",
+ "unit": "POA",
+ "covers": true,
+ "shortfall_poa": null,
+ "offer": {
+  "offer_id": "ca926c4021a7e815e517de67d0f8fca479891666263cccfe9e892f9706a0697a",
+  "poa": "1000000.000000",
+  "pay": "0.003",
+  "pay_atomic": "3000000",
+  "price_per_1m_poa": "0.003",
+  "asset": "SOL",
+  "chain": "solana",
+  "total_lamports": "3030000",
+  "fee_leg": null,
+  "maker": {
+   "addr": "poa1Hbm19axcSNFQApdDpkSZjQMbpTU4sTgVnMXB6r6QRTuw",
+   "name": null,
+   "profile_url": null,
+   "explorer_url": "https://poascan.io/address/poa1Hbm19axcSNFQApdDpkSZjQMbpTU4sTgVnMXB6r6QRTuw"
+  },
+  "expires_ts": 1797320000,
+  "expires_at": "2026-12-15T07:33:20Z"
+ },
+ "fee": {
+  "bp": 100,
+  "pct": 1.0,
+  "poa": "10000.000000",
+  "applied": "once",
+  "paid_by": "taker",
+  "basis": "Taken once from the POA the escrow releases, at release; the buyer receives receive_poa"
+ },
+ "avg_price_per_1m": "0.003",
+ "best_ask_per_1m": "0.003",
+ "route_hint": null,
+ "thin": true,
+ "swaps_live": true,
+ "note": "WS16: the single cheapest whole offer that covers the amount; its own take on minepoa.com through your own Agent. POASwap never signs, holds funds or matches.",
+ "meta": {
+  "api_version": "1.1.25",
+  "commit": "7f3996b88051",
+  "deploy": "deployment-01M9M6PDCFMGEZ5HPRQJ1BPD7R",
+  "site": "POASwap",
+  "source": "own ingest (minepoa.com/api/swaps, POAScan core)",
+  "synced_at": "2026-12-12T08:44:15Z",
+  "stale": false
+ }
+}

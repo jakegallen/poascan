@@ -287,6 +287,14 @@ class SwapClient(_Base, _swap.SwapOps):
         """S1: POA in USD from filled swaps only (GET /price). usd_per_poa may be None when the window is thin."""
         return self.price(**_market.no_fee_override(opts))
 
+    def best_offer(self, **opts):
+        """S4 WS16: the single cheapest whole offer that covers the amount (GET /quote2?pick=best_offer), 1% fee surfaced once. See poascan.market.best_offer."""
+        return _market.best_offer(self.quote2(pick="best_offer", **_market.no_fee_override(opts)))
+
+    def best_offers(self, **opts):
+        """S4 WS23: the n cheapest whole offers that each fully cover the amount (GET /quote2?pick=best_offers); USD sizing (amount_usd) echoed in conversion. See poascan.market.best_offers."""
+        return _market.best_offers(self.quote2(pick="best_offers", **_market.no_fee_override(opts)))
+
     def quote_to_take(self, offer_id, **opts):
         """Plan for taking one open offer, as data; fails closed. See poascan.plan.quote_to_take. Nothing is taken."""
         return _plan.quote_to_take(self, offer_id, **opts)
