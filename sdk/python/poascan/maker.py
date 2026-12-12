@@ -14,7 +14,7 @@ Money stays whole-POA strings split on integer micros, never a float, so the run
 Decimal per 1,000,000 POA. UNVERIFIED: the server /ladder body shape is read defensively; confirm its field names against a live
 POASwap 1.1.25 response. The maker management, fill and expiry events and the orders sign-in envelope (POASwap 4, 6 and 12) are
 the remaining S6 parts, not in this file."""
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN
 
 from .plan import maker_offer_plan, OFFER_TTL
 
@@ -57,6 +57,25 @@ def _dec(v):
     except (InvalidOperation, ValueError):
         return None
     return d if d.is_finite() else None
+
+
+def _price_micros(d):
+    """The one rounding rule for a rung price, shared with the JS SDK: the price per 1,000,000 POA to six decimals, round half to
+    even, as integer micros, so nothing downstream touches a float."""
+    return int((d * POA_MICROS).quantize(Decimal(1), rounding=ROUND_HALF_EVEN))
+
+
+def _fixed_str(num, decimals):
+    """A fixed-point integer over 10**decimals as a decimal string, trailing zeros trimmed. No float."""
+    neg = num < 0
+    n = -num if neg else num
+    base = 10 ** decimals
+    frac = str(n % base).rjust(decimals, "0").rstrip("0")
+    return ("-" if neg else "") + str(n // base) + ("." + frac if frac else "")
+
+
+def _price_str(d):
+    return _fixed_str(_price_micros(d), 6)
 
 
 def split_micros(total_micros, steps):
@@ -127,7 +146,13 @@ def ladder_plan(pair, poa, steps, *, low_price_per_1m=None, high_price_per_1m=No
                                     verified_address=verified_address, idempotency_key=key)
             rung["rung"] = i
             rung["poa"] = _poa(part)   # the exact six-decimal size string, so rungs add back to the total without a float
-            rung["price_per_1m"] = str(price)
+            pm = _price_micros(price)  # the rung price rounded to micros, the same rule as JS
+            rung["price_per_1m"] = _fixed_str(pm, 6)
+            # the payload the wallet signs is exact: amount is the six-decimal size string, want_amount is size times the
+            # rounded price in fixed-point (part micros times price micros over 1e18), as a decimal string, never a float
+            if rung.get("params"):
+                rung["params"]["amount"] = _poa(part)
+                rung["params"]["want_amount"] = _fixed_str(part * pm, 18)
             rungs.append(rung)
             for r in rung.get("reasons", []):
                 reasons.append(dict(r, rung=i))
@@ -145,8 +170,8 @@ def ladder_plan(pair, poa, steps, *, low_price_per_1m=None, high_price_per_1m=No
         "curve": curve,
         "steps": len(rungs) if rungs else (steps if isinstance(steps, int) else None),
         "total_poa": _poa(total) if total is not None else None,
-        "price_low": str(prices[0]) if prices else None,
-        "price_high": str(prices[-1]) if prices else None,
+        "price_low": _price_str(prices[0]) if prices else None,
+        "price_high": _price_str(prices[-1]) if prices else None,
         "ttl_seconds": ttl_seconds if ttl_seconds is not None else OFFER_TTL["default"],
         "rungs": rungs,
     }

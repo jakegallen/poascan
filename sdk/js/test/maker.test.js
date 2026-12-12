@@ -44,6 +44,25 @@ test("ladderPlan rungs sum to the total exactly and carry prices", () => {
   assert.equal(p.rungs[0].pricePer1M, "1.8");
 });
 
+test("ladderPlan signs an exact want_amount that matches the rounded price", () => {
+  // linear 1.8 to 2.4 over four 250000-POA rungs: want is 0.25 times the rounded price, exact, no float
+  const p = ladderPlan({ pair: "SOL-solana", poa: "1000000", steps: 4, lowPricePer1M: "1.80", highPricePer1M: "2.40", verifiedAddress: ADDR });
+  assert.deepEqual(p.rungs.map((r) => r.pricePer1M), ["1.8", "2", "2.2", "2.4"]);
+  const wants = p.rungs.map((r) => r.params.want_amount);
+  assert.deepEqual(wants, ["0.45", "0.5", "0.55", "0.6"]);
+  assert.deepEqual(p.rungs.map((r) => r.params.amount), ["250000.000000", "250000.000000", "250000.000000", "250000.000000"]);
+  // the signed wants sum back exactly: parse each to micros (six decimals) and add as BigInt, no float
+  const toMicros6 = (s) => { const [w, f = ""] = s.split("."); return BigInt(w) * 1000000n + BigInt((f + "000000").slice(0, 6)); };
+  const sum = wants.reduce((a, w) => a + toMicros6(w), 0n);
+  assert.equal(sum, 2100000n);   // 2.1 want token
+});
+
+test("ladderPlan rounds a geometric middle rung to six decimals like Python", () => {
+  const p = ladderPlan({ pair: "SOL-solana", poa: "1000000.000001", steps: 3, lowPricePer1M: "0.1", highPricePer1M: "0.3", curve: "geometric", verifiedAddress: ADDR });
+  assert.ok(p.ok, JSON.stringify(p.reasons));
+  assert.equal(p.rungs[1].pricePer1M, "0.173205");
+});
+
 test("ladderPlan suffixes idempotency keys per rung", () => {
   const p = ladderPlan({ pair: "SOL-solana", poa: "100", steps: 3, lowPricePer1M: "1", highPricePer1M: "2", verifiedAddress: ADDR, idempotencyKey: "abc" });
   assert.deepEqual(p.rungs.map((r) => r.idempotencyKey), ["abc-0", "abc-1", "abc-2"]);

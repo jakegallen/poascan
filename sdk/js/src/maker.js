@@ -77,11 +77,33 @@ export function rungPrices(low, high, steps, curve = "linear") {
   return out;
 }
 
-// trim a price number to at most 6 significant decimals without trailing zeros, so a rung price reads clean
+// The one rounding rule for a rung price, shared with the Python SDK: round the price per 1,000,000 POA to six decimals,
+// round half to even. Returns the price as integer micros (BigInt), so nothing downstream touches a float.
+function priceMicros(n) {
+  const s = Number(n).toFixed(9);                 // nine decimals kills double noise below the sixth before we round
+  const neg = s.startsWith("-");
+  const [w, f = ""] = (neg ? s.slice(1) : s).split(".");
+  const d9 = BigInt(w) * 1000000000n + BigInt((f + "000000000").slice(0, 9));   // value times 1e9
+  const q = d9 / 1000n, rem = d9 % 1000n;         // drop the last three digits to land on micros
+  let r = q;
+  if (rem > 500n) r = q + 1n;
+  else if (rem === 500n) r = q % 2n === 0n ? q : q + 1n;   // half to even
+  return neg ? -r : r;
+}
+
+// A non-negative fixed-point integer over 10**decimals as a decimal string, trailing zeros trimmed. No float.
+function fixedStr(num, decimals) {
+  const neg = num < 0n;
+  let n = neg ? -num : num;
+  const base = 10n ** BigInt(decimals);
+  const whole = n / base;
+  let frac = (n % base).toString().padStart(decimals, "0").replace(/0+$/, "");
+  return (neg ? "-" : "") + whole.toString() + (frac ? "." + frac : "");
+}
+
+// a rung price as a clean six-decimal string, rounded half to even, no trailing zeros
 function priceStr(n) {
-  let s = n.toFixed(6);
-  if (s.includes(".")) s = s.replace(/0+$/, "").replace(/\.$/, "");
-  return s;
+  return fixedStr(priceMicros(n), 6);
 }
 
 /** Plan a ladder of maker sell offers for one pair, as data. Pure: no reads, no writes. Each rung is a makerOfferPlan.
@@ -111,7 +133,14 @@ export function ladderPlan(opts = {}) {
       const rung = makerOfferPlan({ pair, poa: Number(fromMicros(parts[i])), pricePer1M: prices[i], ttlSeconds, verifiedAddress, idempotencyKey: key });
       rung.rung = i;
       rung.poa = fromMicros(parts[i]);        // the exact six-decimal size string, so rungs add back to the total without a float
-      rung.pricePer1M = priceStr(prices[i]);
+      const pm = priceMicros(prices[i]);      // the rung price rounded to micros, the same rule as Python
+      rung.pricePer1M = fixedStr(pm, 6);
+      // the payload the wallet signs is exact: amount is the six-decimal size string, want_amount is size times the
+      // rounded price in fixed-point (part micros times price micros over 1e18), as a decimal string, never a float
+      if (rung.params) {
+        rung.params.amount = rung.poa;
+        rung.params.want_amount = fixedStr(parts[i] * pm, 18);
+      }
       rungs.push(rung);
       for (const r of rung.reasons || []) reasons.push({ ...r, rung: i });
       for (const w of rung.warnings || []) warnings.push(typeof w === "object" ? { ...w, rung: i } : { msg: String(w), rung: i });

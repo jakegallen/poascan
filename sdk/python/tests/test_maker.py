@@ -51,8 +51,25 @@ class LadderPlanTests(unittest.TestCase):
         total = sum(int(Decimal(r["poa"]) * 1000000) for r in p["rungs"])
         self.assertEqual(total, 1000000 * 1000000)       # exact split back to the total
         self.assertEqual(p["total_poa"], "1000000.000000")
-        self.assertEqual([p["price_low"], p["price_high"]], ["1.80", "2.40"])
-        self.assertEqual([r["price_per_1m"] for r in p["rungs"]][0], "1.80")
+        self.assertEqual([p["price_low"], p["price_high"]], ["1.8", "2.4"])   # canonical six-decimal strings, trailing zeros trimmed
+        self.assertEqual([r["price_per_1m"] for r in p["rungs"]][0], "1.8")
+
+    def test_want_amount_exact_and_matches_rounded_price(self):
+        # linear 1.8 to 2.4 over four 250000-POA rungs: want is 0.25 times the rounded price, exact, no float
+        p = ladder_plan("SOL-solana", "1000000", 4, low_price_per_1m="1.80", high_price_per_1m="2.40", verified_address=ADDR)
+        self.assertEqual([r["price_per_1m"] for r in p["rungs"]], ["1.8", "2", "2.2", "2.4"])
+        wants = [r["params"]["want_amount"] for r in p["rungs"]]
+        self.assertEqual(wants, ["0.45", "0.5", "0.55", "0.6"])
+        amounts = [r["params"]["amount"] for r in p["rungs"]]
+        self.assertEqual(amounts, ["250000.000000"] * 4)   # the signed size is the exact six-decimal string, not a float
+        self.assertEqual(sum(Decimal(w) for w in wants), Decimal("2.1"))   # the signed wants sum back exactly
+
+    def test_geometric_middle_rung_rounds_to_six_decimals(self):
+        # reviewer repro: 0.1 to 0.3 geometric, middle rung is 0.1 times sqrt(3), rounded to six decimals, same as JS
+        p = ladder_plan("SOL-solana", "1000000.000001", 3, low_price_per_1m="0.1", high_price_per_1m="0.3", curve="geometric",
+                        verified_address=ADDR)
+        self.assertTrue(p["ok"], p["reasons"])
+        self.assertEqual(p["rungs"][1]["price_per_1m"], "0.173205")
 
     def test_per_rung_idempotency_keys(self):
         p = ladder_plan("SOL-solana", "100", 3, low_price_per_1m="1", high_price_per_1m="2", verified_address=ADDR,
