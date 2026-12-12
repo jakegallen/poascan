@@ -15,6 +15,20 @@
     { "id": "routed_ids_quote", "fn": "routed_offer_ids", "fixture": "f082_quote_sol_buy_0.003" },
     { "id": "routed_ids_compose", "fn": "routed_offer_ids", "fixture": "f082_compose_sol_buy" },
     { "id": "routed_ids_best", "fn": "routed_offer_ids", "fixture": "f082_quote_best_poa1000" },
-    { "id": "routed_guard_best", "fn": "routed_offer_guard", "fixture": "f082_quote_best_poa1000" }
+    { "id": "routed_guard_best", "fn": "routed_offer_guard", "fixture": "f082_quote_best_poa1000" },
+    { "id": "rate_label_fraction", "fn": "rate_label", "args": [0.835] },
+    { "id": "rate_label_whole", "fn": "rate_label", "args": [1] },
+    { "id": "rate_label_none", "fn": "rate_label", "args": [null] },
+    { "id": "quorum_via_batch", "fn": "quorum_via_of", "args": ["attest-batch"] },
+    { "id": "quorum_via_single", "fn": "quorum_via_of", "args": ["loose"] },
+    { "id": "quorum_via_unknown", "fn": "quorum_via_of", "args": ["mystery"] },
+    { "id": "idkey_valid", "fn": "is_idempotency_key", "args": ["swap-2026-12-12.abc:1"] },
+    { "id": "idkey_empty", "fn": "is_idempotency_key", "args": [""] },
+    { "id": "idkey_space", "fn": "is_idempotency_key", "args": ["has space"] },
+    { "id": "evm_chain_ethereum", "fn": "is_evm_chain", "args": ["Ethereum"] },
+    { "id": "evm_chain_solana", "fn": "is_evm_chain", "args": ["solana"] },
+    { "id": "verdict_stuck", "fn": "offer_status_verdict", "args": [{ "found": true, "stuck": true, "label": "stuck" }] },
+    { "id": "verdict_contested", "fn": "offer_status_verdict", "args": [{ "found": true, "state": "open", "pending_intents": 3 }] },
+    { "id": "verdict_unreadable", "fn": "offer_status_verdict", "args": [{ "found": false }] }
   ]
 }

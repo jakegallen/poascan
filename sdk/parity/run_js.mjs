@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard } from "../js/src/index.js";
+import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict } from "../js/src/index.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const vectors = JSON.parse(readFileSync(join(HERE, "vectors.json"), "utf8"));
@@ -23,6 +23,11 @@ const FNS = {
   quote_plan: (c) => quotePlan(camelKeys(c.kwargs || {})),
   routed_offer_ids: (c) => routedOfferIds(fixture(c.fixture)),
   routed_offer_guard: (c) => routedOfferGuard(fixture(c.fixture)),
+  rate_label: (c) => rateLabel(...c.args),
+  quorum_via_of: (c) => quorumViaOf(...c.args),
+  is_idempotency_key: (c) => isIdempotencyKey(...c.args),
+  is_evm_chain: (c) => isEvmChain(...c.args),
+  offer_status_verdict: (c) => offerStatusVerdict(...c.args),
 };
 
 const out = { version: pkgVersion, cases: [] };
