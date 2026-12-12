@@ -1,0 +1,43 @@
+{
+ "pair": "SOL-solana",
+ "limit": 3,
+ "count": 3,
+ "trades": [
+  {
+   "id": "73b388ad4fbe843932a9da8b647f5bff2bef79ff19b3b448fe6fa0d6f2c741b1",
+   "ts": 1796418285,
+   "poa": "1000.000000",
+   "want_lamports": 30000,
+   "px": "0.03",
+   "self_fill": false
+  },
+  {
+   "id": "953918c6246f40879fb5593ac75f0dc616e780877815f0afbd42c9ba80b072fd",
+   "ts": 1796406035,
+   "poa": "1000.000000",
+   "want_lamports": 30000,
+   "px": "0.03",
+   "self_fill": false
+  },
+  {
+   "id": "bb6fc8357b49a70644b89d238bfb0073f63068e2a53a290e170de915a1462264",
+   "ts": 1796404732,
+   "poa": "1000.000000",
+   "want_lamports": 30000,
+   "px": "0.03",
+   "self_fill": false
+  }
+ ],
+ "min_fill_poa": "1000.000000",
+ "small_excluded": 3,
+ "note": "Newest real trades. Test fills and fills under min_fill_poa are left out; /api/v1/fills lists every fill.",
+ "meta": {
+  "api_version": "1.1.25",
+  "commit": "7f3996b88051",
+  "deploy": "deployment-01M9M6PDCFMGEZ5HPRQJ1BPD7R",
+  "site": "POASwap",
+  "source": "own ingest (minepoa.com/api/swaps, POAScan core)",
+  "synced_at": "2026-12-12T08:44:15Z",
+  "stale": false
+ }
+}

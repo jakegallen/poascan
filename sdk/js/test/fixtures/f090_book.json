@@ -1,0 +1,226 @@
+{
+ "v": 397,
+ "synced_at": "2026-12-12T08:44:15Z",
+ "sync_s": 60,
+ "stale": false,
+ "book_state": "live",
+ "state": "available",
+ "swaps_live": true,
+ "pairs": [
+  {
+   "key": "SOL|solana",
+   "asset": "SOL",
+   "chain": "solana",
+   "chain_name": "Solana",
+   "best_ask": 0.0028,
+   "spread": null,
+   "last": 0.03,
+   "price": {
+    "fills": 19,
+    "fills_7d": 3,
+    "ready": false,
+    "min_fills": 5,
+    "dots": [
+     {
+      "ts": 1796317110,
+      "px": 0.48,
+      "poa": 25000.0
+     },
+     {
+      "ts": 1796331944,
+      "px": 0.03,
+      "poa": 1000.0
+     },
+     {
+      "ts": 1796333776,
+      "px": 0.03,
+      "poa": 1000.0
+     },
+     {
+      "ts": 1796346014,
+      "px": 0.03,
+      "poa": 1000.0
+     },
+     {
+      "ts": 1796346457,
+      "px": 0.03,
+      "poa": 1000.0
+     },
+     {
+      "ts": 1796347218,
+      "px": 0.03,
+      "poa": 1000.0
+     },
+     {
+      "ts": 1796348110,
+      "px": 0.03,
+      "poa": 1000.0
+     },
+     {
+      "ts": 1796349121,
+      "px": 0.03,
+      "poa": 1000.0
+     },
+     {
+      "ts": 1796355327,
+      "px": 0.03,
+      "poa": 1000.0
+     },
+     {
+      "ts": 1796396596,
+      "px": 0.03,
+      "poa": 1000.0
+     },
+     {
+      "ts": 1796397841,
+      "px": 0.03,
+      "poa": 1000.0
+     },
+     {
+      "ts": 1796399079,
+      "px": 0.03,
+      "poa": 1000.0
+     },
+     {
+      "ts": 1796404732,
+      "px": 0.03,
+      "poa": 1000.0
+     },
+     {
+      "ts": 1796406035,
+      "px": 0.03,
+      "poa": 1000.0
+     },
+     {
+      "ts": 1796416654,
+      "px": 0.03,
+      "poa": 1000.0
+     },
+     {
+      "ts": 1796418285,
+      "px": 0.03,
+      "poa": 1000.0
+     },
+     {
+      "ts": 1796660434,
+      "px": 100.0,
+      "poa": 10.0
+     },
+     {
+      "ts": 1796663475,
+      "px": 100.0,
+      "poa": 10.0
+     },
+     {
+      "ts": 1796833932,
+      "px": 50.0,
+      "poa": 10.0
+     }
+    ],
+    "candles": [],
+    "basis": null
+   },
+   "asks": [
+    {
+     "id": "2dfe6e6cf8cfbbd3c2946fc8bac95c018c50dca694c4689f78c59557103d43e1",
+     "px": 0.0028,
+     "poa": 16000000.0,
+     "want": 0.0448,
+     "exp": 1797075580,
+     "maker": {
+      "addr": "poa16awEAKTqG1EPPQKNyuU6u5GXhmvzdbCiyeexPkxutFx",
+      "name": null,
+      "profile_url": null,
+      "explorer_url": "https://poascan.io/address/poa16awEAKTqG1EPPQKNyuU6u5GXhmvzdbCiyeexPkxutFx"
+     },
+     "held": false,
+     "takes": 0,
+     "test": false,
+     "takeable": true,
+     "payout": {
+      "state": "verified",
+      "chain": "solana",
+      "address": "7ForAyY3YsVRykrRG11gG4TYdzcLSxAeXw4CJmYvAWph",
+      "verified_at": "2026-11-30T11:11:22Z",
+      "source": "maker_chains",
+      "checked_at": "2026-12-12T08:35:42Z",
+      "routable": true,
+      "note": null
+     },
+     "px_usd": 0.161644,
+     "want_usd": 2.5863,
+     "fee_lamports": "448000",
+     "cost_lamports": "44800000",
+     "cost_sol": "0.0448",
+     "cost_usd": "2.59"
+    },
+    {
+     "id": "d6b2576c0b7ca33673dc9fa41d8ee3c4537fbbd942a75f4f7f4cab792d8f2a9f",
+     "px": 0.0028,
+     "poa": 14000000.0,
+     "want": 0.0392,
+     "exp": 1797075550,
+     "maker": {
+      "addr": "poa16awEAKTqG1EPPQKNyuU6u5GXhmvzdbCiyeexPkxutFx",
+      "name": null,
+      "profile_url": null,
+      "explorer_url": "https://poascan.io/address/poa16awEAKTqG1EPPQKNyuU6u5GXhmvzdbCiyeexPkxutFx"
+     },
+     "held": false,
+     "takes": 0,
+     "test": false,
+     "takeable": false,
+     "payout": {
+      "state": "verified",
+      "chain": "solana",
+      "address": "7ForAyY3YsVRykrRG11gG4TYdzcLSxAeXw4CJmYvAWph",
+      "verified_at": "2026-11-30T11:11:22Z",
+      "source": "maker_chains",
+      "checked_at": "2026-12-12T08:35:42Z",
+      "routable": true,
+      "note": null
+     },
+     "px_usd": 0.161644,
+     "want_usd": 2.26302,
+     "fee_lamports": "0",
+     "cost_lamports": "39200000",
+     "cost_sol": "0.0392",
+     "cost_usd": "2.26"
+    },
+    {
+     "id": "043c0eb5c30f5b1928090c0e0d9707ab6d4d39baa83df0ec732cbc32ae1ac6e0",
+     "px": 0.003,
+     "poa": 1000000.0,
+     "want": 0.003,
+     "exp": 1797320320,
+     "maker": {
+      "addr": "poa1Hbm19axcSNFQApdDpkSZjQMbpTU4sTgVnMXB6r6QRTuw",
+      "name": null,
+      "profile_url": null,
+      "explorer_url": "https://poascan.io/address/poa1Hbm19axcSNFQApdDpkSZjQMbpTU4sTgVnMXB6r6QRTuw"
+     },
+     "held": false,
+     "takes": 0,
+     "test": false,
+     "takeable": true,
+     "payout": {
+      "state": "verified",
+      "chain": "solana",
+      "address": "6d7qfHwtHykpjt6M52Z8TNKMrft7e1m7NFdD6cBxiyLv",
+      "verified_at": "2026-12-08T07:23:01Z",
+      "source": "maker_chains",
+      "checked_at": "2026-12-12T08:36:43Z",
+      "routable": true,
+      "note": null
+     },
+     "px_usd": 0.17319,
+     "want_usd": 0.17319,
+     "fee_lamports": "0",
+     "cost_lamports": "3000000",
+     "cost_sol": "0.003",
+     "cost_usd": "0.17"
+    }
+   ]
+  }
+ ]
+}
