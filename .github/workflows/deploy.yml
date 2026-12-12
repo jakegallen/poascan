@@ -233,7 +233,7 @@ jobs:
         run: python tools/js_class_csp_test.py
       - name: Visit counts are aggregate only, memory is bounded, /ops/visits is 404 without the token
         run: python tools/visits_test.py
-      - name: Wallet setup code is made in the browser only; the server never calls poaswap.io
+      - name: Wallet setup code is made in the browser only; the server only reads POASwap's public status, price and fx
         run: python tools/registry_test.py
       - name: Event counts are allowlisted keys only; /ops/e takes fixed ids; search text never stored or logged
         run: python tools/events_test.py

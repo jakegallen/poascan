@@ -12,6 +12,7 @@ from decimal import Decimal, InvalidOperation
 from . import host as H, config as C
 
 UA = "POAScan/1 (+https://poascan.io/about)"
+SRC = "POASwap"                     # provenance label for the fx rate and usd_ref when parity is on (set here, the one module that reads the venue)
 POLL_S = 60                         # at most one read of each route per this many seconds (failures count too)
 TIMEOUT = 3
 KEEP_S = 600                        # a POASwap copy older than this is not used: local takes over
