@@ -36,6 +36,13 @@ FNS = {
     "routed_offer_ids": lambda c: poascan.routed_offer_ids(fixture(c["fixture"])),
     "routed_offer_guard": lambda c: poascan.routed_offer_guard(fixture(c["fixture"])),
     "ladder_plan": lambda c: _ladder(poascan.ladder_plan(**c.get("kwargs", {}))),
+    "best_offer": lambda c: poascan.best_offer(fixture(c["fixture"])),
+    "best_offers": lambda c: poascan.best_offers(fixture(c["fixture"])),
+    "rate_label": lambda c: poascan.rate_label(*c["args"]),
+    "quorum_via_of": lambda c: poascan.quorum_via_of(*c["args"]),
+    "is_idempotency_key": lambda c: poascan.is_idempotency_key(*c["args"]),
+    "is_evm_chain": lambda c: poascan.is_evm_chain(*c["args"]),
+    "offer_status_verdict": lambda c: poascan.offer_status_verdict(*c["args"]),
 }
 
 

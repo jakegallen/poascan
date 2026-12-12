@@ -19,6 +19,22 @@
     { "id": "ladder_linear_repro", "fn": "ladder_plan", "kwargs": { "pair": "SOL-solana", "poa": "1000", "steps": 7, "low_price_per_1m": "47.637", "high_price_per_1m": "77.80528699999999", "verified_address": "5xMySolAddressWhichIsVerified1111111111111" } },
     { "id": "ladder_linear_low_decimals", "fn": "ladder_plan", "kwargs": { "pair": "SOL-solana", "poa": "1000", "steps": 2, "low_price_per_1m": "0.0000014999999999", "high_price_per_1m": "1", "verified_address": "5xMySolAddressWhichIsVerified1111111111111" } },
     { "id": "ladder_geometric_mid", "fn": "ladder_plan", "kwargs": { "pair": "SOL-solana", "poa": "1000000.000001", "steps": 3, "low_price_per_1m": "0.1", "high_price_per_1m": "0.3", "curve": "geometric", "verified_address": "5xMySolAddressWhichIsVerified1111111111111" } },
-    { "id": "ladder_bad_price_geometric", "fn": "ladder_plan", "kwargs": { "pair": "SOL-solana", "poa": "1000", "steps": 2, "low_price_per_1m": "0.0000001", "high_price_per_1m": "0.0000009", "curve": "geometric", "verified_address": "5xMySolAddressWhichIsVerified1111111111111" } }
+    { "id": "ladder_bad_price_geometric", "fn": "ladder_plan", "kwargs": { "pair": "SOL-solana", "poa": "1000", "steps": 2, "low_price_per_1m": "0.0000001", "high_price_per_1m": "0.0000009", "curve": "geometric", "verified_address": "5xMySolAddressWhichIsVerified1111111111111" } },
+    { "id": "best_offer_covers", "fn": "best_offer", "fixture": "f091_quote2_best_offer" },
+    { "id": "best_offers_list", "fn": "best_offers", "fixture": "f091_quote2_best_offers" },
+    { "id": "rate_label_fraction", "fn": "rate_label", "args": [0.835] },
+    { "id": "rate_label_whole", "fn": "rate_label", "args": [1] },
+    { "id": "rate_label_none", "fn": "rate_label", "args": [null] },
+    { "id": "quorum_via_batch", "fn": "quorum_via_of", "args": ["attest-batch"] },
+    { "id": "quorum_via_single", "fn": "quorum_via_of", "args": ["loose"] },
+    { "id": "quorum_via_unknown", "fn": "quorum_via_of", "args": ["mystery"] },
+    { "id": "idkey_valid", "fn": "is_idempotency_key", "args": ["swap-2026-12-12.abc:1"] },
+    { "id": "idkey_empty", "fn": "is_idempotency_key", "args": [""] },
+    { "id": "idkey_space", "fn": "is_idempotency_key", "args": ["has space"] },
+    { "id": "evm_chain_ethereum", "fn": "is_evm_chain", "args": ["Ethereum"] },
+    { "id": "evm_chain_solana", "fn": "is_evm_chain", "args": ["solana"] },
+    { "id": "verdict_stuck", "fn": "offer_status_verdict", "args": [{ "found": true, "stuck": true, "label": "stuck" }] },
+    { "id": "verdict_contested", "fn": "offer_status_verdict", "args": [{ "found": true, "state": "open", "pending_intents": 3 }] },
+    { "id": "verdict_unreadable", "fn": "offer_status_verdict", "args": [{ "found": false }] }
   ]
 }
