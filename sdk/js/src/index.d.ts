@@ -176,7 +176,33 @@ export declare class SwapClient extends BaseClient {
   stream(name: "book" | "fills" | "track" | "agent", options?: StreamOptions & { pair?: string; offer?: string; token?: string }): AsyncGenerator<StreamEvent, void, void>;
   /** Follow one 64-hex offer id until verified, failed or timeout. done is true only when filled and payout.state is "verified". */
   watchFill(id: string, options?: WatchFillOptions): Promise<FillResult>;
+  /** S1: reliable SOL/USD rate (GET /fx), normalized. rate is a Decimal string or null when stale. */
+  marketFx(options?: OpOptions): Promise<FxRate>;
+  /** S1: latest real trades (GET /trades/recent), normalized; money stays Decimal strings. */
+  marketTrades(options?: OpOptions & { pair?: string; limit?: number }): Promise<RecentTrades>;
+  /** S1: best-execution buy quote (GET /quote2) with the 1% fee surfaced once; every money field a Decimal string. */
+  bestQuote(options?: OpOptions & { pair?: string; side?: string; amount_poa?: string | number; amount_sol?: string | number; amount_usd?: string | number }): Promise<BestQuote>;
+  /** S1: per-offer cost of taking (GET /book), the 1% fee already in cost_lamports / cost_sol / cost_usd. */
+  bookCost(options?: OpOptions & { pair?: string }): Promise<BookCost>;
+  /** S1: POA in USD from filled swaps only (GET /price). usd_per_poa may be null when the window is thin. */
+  usdPrice(options?: OpOptions): Promise<Record<string, unknown>>;
 }
+/** The 1% swap fee in basis points. POASwap sets and applies it once, server-side; the SDK only mirrors it. */
+export declare const SWAP_FEE_BP: 100;
+/** Throws on any client-side fee-bypass/override key (fee, fee_bps, skip_fee, ...); returns the options unchanged when clean. */
+export declare function noFeeOverride<T extends Record<string, unknown>>(options?: T): T;
+export declare function fxRate(fx: unknown): FxRate;
+export declare function recentTrades(reply: unknown): RecentTrades;
+export declare function bestQuote(reply: unknown): BestQuote;
+export declare function bookCost(book: unknown, options?: { pair?: string }): BookCost;
+export interface FxRate { pair: string | null; rate: string | null; as_of: string | null; age_s: number | null; stale: boolean; source: string | null }
+export interface RecentTradeRow { id: string | null; ts: number | null; poa: string | null; want_lamports: number | null; px: string | null; self_fill: boolean }
+export interface RecentTrades { pair: string | null; count: number; min_fill_poa: string | null; trades: RecentTradeRow[] }
+export interface QuoteFee { bp: number | null; poa: string | null; applied: string | null; paid_by: string | null }
+export interface BestQuoteLevel { offer_id: string | null; poa: string | null; pay: string | null; pay_atomic: string | null; price_per_1m_poa: string | null; asset: string | null; chain: string | null; test: boolean }
+export interface BestQuote { quote_id: string | null; side: string | null; amount_poa: string | null; expected: { pay: string | null; pay_atomic: string | null; pay_asset: string | null; poa_gross: string | null; poa_net: string | null }; fee: QuoteFee; avg_price_per_1m: string | null; best_ask_per_1m: string | null; covers: boolean; count: number; levels: BestQuoteLevel[]; thin: boolean; expires_ts: number | null; book_version: number | null }
+export interface BookCostAsk { offer_id: string | null; asset: string | null; chain: string | null; px: string | null; poa: string | null; want: string | null; cost_lamports: string | null; fee_lamports: string | null; cost_sol: string | null; cost_usd: string | null; takeable: boolean; held: boolean; test: boolean }
+export interface BookCost { v: number | null; synced_at: string | null; stale: boolean; fee_bp: number; asks: BookCostAsk[] }
 export interface StreamEvent { event: string; id?: string; data: any }
 export interface StreamOptions {
   signal?: AbortSignal; lastEventId?: string;

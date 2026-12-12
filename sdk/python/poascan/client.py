@@ -17,6 +17,7 @@ from . import plan as _plan
 from . import flow as _flow
 from . import alerts as _alerts
 from . import takes as _takes
+from . import market as _market
 
 DEFAULT_BASE = "https://poascan.io"
 SWAP_BASE = "https://poaswap.io/api/v1"
@@ -265,6 +266,26 @@ class SwapClient(_Base, _swap.SwapOps):
         """Follow one offer to verified, failed or a timeout. Done only when it is filled and payout.state is "verified"; unknown is not done.
         Returns a FillResult. See poascan.stream.watch_fill for the options."""
         return _stream.watch_fill(self, offer_id, **opts)
+
+    def market_fx(self, **opts):
+        """S1: reliable SOL/USD rate (GET /fx), normalized. rate is a Decimal string or None when stale. See poascan.market.fx_rate."""
+        return _market.fx_rate(self.fx(**_market.no_fee_override(opts)))
+
+    def market_trades(self, **opts):
+        """S1: latest real trades (GET /trades/recent), normalized; money stays Decimal strings. See poascan.market.recent_trades."""
+        return _market.recent_trades(self.trades_recent(**_market.no_fee_override(opts)))
+
+    def best_quote(self, **opts):
+        """S1: best-execution buy quote (GET /quote2) with the 1% fee surfaced once; every money field a Decimal string. See poascan.market.best_quote."""
+        return _market.best_quote(self.quote2(**_market.no_fee_override(opts)))
+
+    def book_cost(self, pair=None, **opts):
+        """S1: per-offer cost of taking (GET /book), the 1% fee already in cost_lamports / cost_sol / cost_usd. See poascan.market.book_cost."""
+        return _market.book_cost(self.book(**_market.no_fee_override(opts)), pair=pair)
+
+    def usd_price(self, **opts):
+        """S1: POA in USD from filled swaps only (GET /price). usd_per_poa may be None when the window is thin."""
+        return self.price(**_market.no_fee_override(opts))
 
     def quote_to_take(self, offer_id, **opts):
         """Plan for taking one open offer, as data; fails closed. See poascan.plan.quote_to_take. Nothing is taken."""
