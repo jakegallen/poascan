@@ -65,14 +65,14 @@ check("local fallback still shows 1.8", out2["usd_per_1m_poa"] == "1.8")
 check("local fallback agrees is None", out2["agrees"] is None)
 
 # ---- fx_rate: POASwap string rate used; stale or null gives no rate ----
-R._mem["fx"] = dict(body=dict(pair="SOL-USD", rate="56.85", as_of="2026-12-12T00:00:00Z", stale=False), ts=NOW, err=None)
+R._mem["fx"] = dict(body=dict(pair="SOL-USD", rate="56.85", as_of="2026-12-12T00:00:00Z", stale=False), ts=NOW, fetched_at=NOW, err=None)
 R._load_once = lambda: None
 import poascan.swap.host as _H
 _H.put_blob("pxref:fx", dict(body=R._mem["fx"]["body"], fetched_at=NOW))
 rate, as_of, stale = R.fx_rate("SOL", NOW)
 check("fx_rate reads POASwap rate as Decimal", rate == Decimal("56.85") and stale is False)
 _H.put_blob("pxref:fx", dict(body=dict(pair="SOL-USD", rate=None, as_of="x", stale=True), fetched_at=NOW))
-R._mem["fx"] = dict(body=dict(pair="SOL-USD", rate=None, as_of="x", stale=True), ts=NOW, err=None)
+R._mem["fx"] = dict(body=dict(pair="SOL-USD", rate=None, as_of="x", stale=True), ts=NOW, fetched_at=NOW, err=None)
 rate2, _, stale2 = R.fx_rate("SOL", NOW)
 check("fx_rate null/stale gives no rate", rate2 is None and stale2 is True)
 
@@ -88,6 +88,34 @@ check("flag off adds no reference_source", "reference_source" not in off)
 check("flag off adds no local field", "local" not in off and "agrees" not in off)
 check("flag off still computes a price", off.get("usd_per_1m_poa") is not None)
 M.C.PRICE_PARITY = True
+
+# ---- single flight: N concurrent refresh callers make exactly one upstream read (the throttle holds under threads) ----
+import threading as _th
+R._load_once = lambda: None
+R._mem["price"] = dict(body=None, ts=None, fetched_at=None, err=None)
+_calls = {"n": 0}
+_clk = _th.Lock()
+class _Resp:
+    def __init__(self, data): self._data = data
+    def read(self, *a): return self._data
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+def _slow_opener(req, timeout=None):
+    with _clk:
+        _calls["n"] += 1
+    time.sleep(0.2)                                   # hold the slot so the other threads race the POLL_S throttle
+    return _Resp(b'{"usd_per_1m_poa":"1.8","shown":true}')
+_ths = [_th.Thread(target=lambda: R.refresh("price", opener=_slow_opener)) for _ in range(8)]
+[t.start() for t in _ths]; [t.join() for t in _ths]
+check("single flight: 8 concurrent refreshers make one upstream read", _calls["n"] == 1)
+
+# ---- _local_fills is Decimal only: the fill's USD value is the exact Decimal product, not the binary-float product ----
+M._ref = lambda r: 0.1                                # 0.1 * 0.1 is 0.010000000000000002 as a float, 0.01 as a Decimal
+M.S.swaps_all = lambda: [dict(status="filled", fill_ts=NOW - 100, poa=1000000.0, want=0.1, asset="X", fill_usd=None)]
+_lf = M._local_fills()
+check("local_fills usd is the exact Decimal product 0.01 (not the float 0.010000000000000002)",
+      bool(_lf) and _lf[0]["usd"] == Decimal("0.01") and isinstance(_lf[0]["usd"], Decimal))
+check("local_fills poa is a Decimal too", isinstance(_lf[0]["poa"], Decimal))
 
 print(("\nFAILED: " + ", ".join(fails)) if fails else "\nall ok")
 sys.exit(1 if fails else 0)

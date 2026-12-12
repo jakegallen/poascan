@@ -23,7 +23,9 @@ THIN_USD = Decimal("100")
 
 # ---------------- read-only POASwap client ----------------
 _lock = threading.Lock()
-_mem = {"price": dict(body=None, ts=None, err=None), "fx": dict(body=None, ts=None, err=None)}
+# ts is the last refresh attempt (failures included, for the POLL_S floor); fetched_at is the fetch time of the current
+# good body only. Both live in memory so a request-path read never touches the network or the DB for the age.
+_mem = {"price": dict(body=None, ts=None, fetched_at=None, err=None), "fx": dict(body=None, ts=None, fetched_at=None, err=None)}
 _loaded = [False]
 
 
@@ -72,45 +74,48 @@ def _load_once():
         b = H.get_blob("pxref:" + route)[0]
         if isinstance(b, dict) and isinstance(b.get("body"), dict):
             with _lock:
-                _mem[route] = dict(body=b["body"], ts=b.get("fetched_at"), err=None)
+                fa = b.get("fetched_at")
+                _mem[route] = dict(body=b["body"], ts=fa, fetched_at=fa, err=None)
 
 
 def refresh(route, now=None, opener=None):
     """One read of 'price' or 'fx', honoring the POLL_S floor (failures included, so a down POASwap is not hammered).
-    Keeps the last good body on failure. Writes a good body to the blob with its fetch time. Never raises."""
+    Called off the request path from the indexer job, never from a reader. Single flight: the attempt time is stamped
+    before the read, under the lock, so N callers that arrive together make one upstream read, not N. Keeps the last
+    good body and its fetch time on failure. Writes a good body to the blob with its fetch time. Never raises."""
     now = time.time() if now is None else now
     _load_once()
     with _lock:
         last = _mem[route]["ts"]
-    if last is not None and now - last < POLL_S:
-        return "throttled"
+        if last is not None and now - last < POLL_S:
+            return "throttled"
+        _mem[route]["ts"] = now            # claim the slot before the read: one upstream call under concurrency
     d, err = _get(route, opener)
     if d is not None:
         with _lock:
-            _mem[route] = dict(body=d, ts=now, err=None)
+            _mem[route] = dict(body=d, ts=now, fetched_at=now, err=None)
         H.put_blob("pxref:" + route, dict(body=d, fetched_at=int(now)))
         return "ok"
     with _lock:
-        _mem[route]["ts"] = now
-        _mem[route]["err"] = err
+        _mem[route]["err"] = err           # ts already stamped above; keep the last good body and fetched_at
     return err
 
 
 def _copy(route, now):
-    """The last good POASwap copy and its age, refreshing first when the floor allows. (body, age_s, err)."""
+    """The last good POASwap copy and its age, read from memory only: no network and no DB read on the request path.
+    The indexer job keeps the copy fresh. (body, age_s, err)."""
     _load_once()
-    refresh(route, now)
     with _lock:
         m = dict(_mem[route])
     body = m["body"]
-    # the write time of the current body, not a failed probe: find it from the blob fetch time
-    bt = H.get_blob("pxref:" + route)[1]
-    age = int(now - bt) if bt else None
+    ft = m.get("fetched_at")
+    age = int(now - ft) if ft is not None else None
     return body, age, m["err"]
 
 
 def market_price(now=None):
-    """POASwap /api/v1/price as a passthrough, with the age of our copy, or (None, age) when we have no fresh copy."""
+    """POASwap /api/v1/price as a passthrough, with the age of our copy, or (None, age) when we have no fresh copy.
+    Memory-only reader: never reads the network. The indexer job (job_pxref) refreshes the copy off the request path."""
     now = time.time() if now is None else now
     body, age, _ = _copy("price", now)
     if not isinstance(body, dict) or age is None or age > KEEP_S:

@@ -518,5 +518,20 @@ def job_fx():
     except Exception as e:
         log.warning("fx: %s", e)
 
+def job_pxref():
+    """POASCAN_PRICE_PARITY only: refresh POASwap's /api/v1/price and /api/v1/fx off the request path, so the readers
+    (reference.market_price, reference.fx_rate, used by market._price_parity and job_fx) stay memory-only and no request
+    ever waits on poaswap.io. Each refresh honors reference.POLL_S and is single flight. No-op when the flag is off."""
+    if not C.PRICE_PARITY:
+        return
+    from . import reference as R
+    R.refresh("price")
+    R.refresh("fx")
+
 # name, fn, interval seconds, upstream endpoint key for the host's backoff
-JOBS = [("swaps", job_swaps, 60, C.SWAPS_EP), ("fx", job_fx, 900, None)]
+JOBS = [("swaps", job_swaps, 60, C.SWAPS_EP)]
+# The POASwap reference refresh runs just before fx (which reads it), at the reference POLL_S cadence. Only when the
+# flag is on, so with POASCAN_PRICE_PARITY off the job list is byte-identical to before.
+if C.PRICE_PARITY:
+    JOBS.append(("pxref", job_pxref, 60, None))
+JOBS.append(("fx", job_fx, 900, None))

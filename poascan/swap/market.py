@@ -91,6 +91,7 @@ def _local_fills():
     """POAScan's own filled swaps as reference.local_price expects them: ts, poa, the fill's USD value, and a test
     marker when POAScan ever learns one (it does not from its own data, so these pass the test exclusion). The USD value
     uses the same reference price() already uses (USDC at 1, else the rate recorded at fill time or the current one)."""
+    from decimal import Decimal
     out = []
     for r in S.swaps_all():
         if r["status"] != "filled" or not r["fill_ts"] or not r["poa"] or not r["want"]:
@@ -98,7 +99,10 @@ def _local_fills():
         u = _ref(r)
         if not u:
             continue
-        out.append(dict(ts=int(r["fill_ts"]), poa=r["poa"], usd=r["want"] * u, test=False))
+        # Decimal-only: convert each operand from its string form before multiplying, so the fill's USD value is the
+        # exact Decimal product, not a binary-float product that reference.local_price would then quantize off by a bit.
+        usd = Decimal(str(r["want"])) * Decimal(str(u))
+        out.append(dict(ts=int(r["fill_ts"]), poa=Decimal(str(r["poa"])), usd=usd, test=False))
     return out
 
 def _price_parity(now=None):
