@@ -85,6 +85,40 @@ class SwapFlowShape(unittest.TestCase):
         r["buy"]["steps"][0]["name"] = "mutated"
         self.assertEqual(BUY_FLOW_V1_STEPS[0]["name"], "quote")
 
+    def test_params_ts_activates_v2(self):
+        # /api/params: swap_v2_from_ts at or before now -> v2; still in the future -> v1.
+        params = {"swap_v2_from_ts": 1000, "swap_v2_payer_bind_from_ts": 1200}
+        past = swap_flow_shape(params, now=5000)
+        self.assertEqual(past["version"], "v2")
+        self.assertEqual(past["detected"]["swap_v2_from_ts"], 1000)
+        self.assertTrue(past["detected"]["swap_v2"])
+        future = swap_flow_shape({"swap_v2_from_ts": 9000}, now=5000)
+        self.assertEqual(future["version"], "v1")
+        self.assertEqual(future["detected"]["swap_v2_from_ts"], 9000)
+        self.assertFalse(future["detected"]["swap_v2"])
+
+    def test_payer_bind_reported_separately(self):
+        params = {"swap_v2_from_ts": 1000, "swap_v2_payer_bind_from_ts": 1200}
+        # payer-bind active (ts in the past) does not by itself change the version when swap v2 is off.
+        on = swap_flow_shape({"swap_v2_payer_bind_from_ts": 1200}, now=5000)
+        self.assertTrue(on["detected"]["payer_bind"])
+        self.assertEqual(on["detected"]["payer_bind_from_ts"], 1200)
+        self.assertEqual(on["version"], "v1")
+        # payer-bind not yet active.
+        off = swap_flow_shape({"swap_v2_payer_bind_from_ts": 9000}, now=5000)
+        self.assertFalse(off["detected"]["payer_bind"])
+        self.assertEqual(off["detected"]["payer_bind_from_ts"], 9000)
+        # under a "params" nest, both read.
+        nested = swap_flow_shape({"params": params}, now=5000)
+        self.assertEqual(nested["version"], "v2")
+        self.assertTrue(nested["detected"]["payer_bind"])
+
+    def test_params_ts_source_recorded(self):
+        r = swap_flow_shape({"swap_v2_from_ts": 1000}, now=5000)
+        src = next(s for s in r["detected"]["sources"] if s["flag"] == "swap_v2_from_ts")
+        self.assertEqual(src["value"], 1000)
+        self.assertTrue(src["active"])
+
 
 if __name__ == "__main__":
     unittest.main()

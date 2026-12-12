@@ -46,6 +46,24 @@ export interface MakerOfferPlan { ok: boolean; blocked: boolean; reasons: PlanRe
   params: { amount: number; chain: string; asset: string; want_amount: number; to: string; ttl: number } | null; steps: PlanStep[]; idempotencyKey: string | null; custody: string }
 /** Plan for posting one sell offer, as data. Pure. Fails closed with no verified payout address. Default expiry 24 h, max 30 days; warns under 6 h. */
 export declare function makerOfferPlan(options: { pair: string; poa: number; wantAmount?: number; pricePer1M?: number; ttlSeconds?: number; verifiedAddress?: string; idempotencyKey?: string }): MakerOfferPlan;
+/** S6: a ladder rung, a makerOfferPlan with its index, exact six-decimal poa size string and price per 1,000,000 POA. */
+export interface LadderRung extends MakerOfferPlan { rung: number; poa: string; pricePer1M: string }
+/** S6: a ladder of maker sell offers. ok false with reasons on a bad size, step count, price band or expiry. rungs are makerOfferPlans whose poa strings sum to totalPoa exactly. */
+export interface LadderPlan { ok: boolean; blocked: boolean; reasons: PlanReason[]; warnings: PlanReason[]; pair: string; unit: "POA"; curve: string; steps: number | null; totalPoa: string | null; priceLow: string | null; priceHigh: string | null; ttlSeconds: number; rungs: LadderRung[] }
+/** S6: split one whole-POA sell into stepped maker offers across a price band, as data. Pure: no reads, no writes, never signs. The rung poa strings sum to the total exactly (integer base units, no float). */
+export declare function ladderPlan(options: { pair: string; poa: string | number; steps: number; lowPricePer1M?: string | number; highPricePer1M?: string | number; curve?: "linear" | "geometric"; ttlSeconds?: number; verifiedAddress?: string; idempotencyKey?: string }): LadderPlan;
+/** S6: normalize a server GET /ladder body (client.swap.ladder) into { rungs, totalPoa, raw }. Defensive; UNVERIFIED shape. */
+export declare function parseLadder(body: unknown): { rungs: Record<string, unknown>[]; totalPoa: string | null; raw: Record<string, unknown> };
+/** S6: split total base units (BigInt) into steps positive parts that sum to the total exactly. null when steps or the total is bad. */
+export declare function splitMicros(totalMicros: bigint, steps: number): bigint[] | null;
+/** S6: steps prices per 1,000,000 POA from low to high (linear or geometric), ends pinned. null on a bad band or curve. */
+export declare function rungPrices(low: string | number, high: string | number, steps: number, curve?: "linear" | "geometric"): bigint[] | null;
+/** S6: the price curves ladderPlan can lay out between the low and high price per 1,000,000 POA. */
+export declare const LADDER_CURVES: readonly ["linear", "geometric"];
+/** S6: the most rungs one ladderPlan will build. */
+export declare const LADDER_MAX_STEPS: 50;
+/** S6: POA base units in one whole POA (six decimals). */
+export declare const POA_MICROS: 1000000;
 /** 0.8.1: the take verdict from POASwap GET /status/{offer_id} (the source of the /status page label). stuck or contested gives a blocker. */
 export interface OfferStatusVerdict { source: "poaswap_status"; read: boolean; label: string | null; stuck: boolean | null; stuckSince: string | null; contested: boolean | null; pendingIntents: number | null; blockers: PlanReason[]; warnings: PlanReason[] }
 /** 0.8.1: The take verdict (pure) for one offer from POASwap /status/{offer_id}: stuck (stuck.flag or label Stuck) or contested (status or book row) gives a blocker { code, msg }. */
@@ -171,12 +189,55 @@ export declare class SwapClient extends BaseClient {
   /** 0.6.7 */ broadcastHeld(offerId: string, options?: { store?: any; signer?: (ctx: any) => Promise<{ headers: Record<string, string> }>; approve?: (x: any) => boolean | Promise<boolean>; autoComplete?: boolean; dryRun?: boolean; timeoutMs?: number; takeTimeoutMs?: number; key?: string; send?: (req: any) => Promise<any>; signal?: AbortSignal; now?: () => number; lock?: any; taker?: string }): Promise<Record<string, any>>;
   /** 0.6.7 */ signReceipt(options: { offer?: string; offerId?: string; intent?: string | { ref?: string; payment_ref?: string }; intentId?: string; ref?: string; offers?: string[]; agent?: string; signal?: AbortSignal; checkWindow?: boolean }): Promise<Record<string, any>>;
   /** 0.6.8: orphan-payment detection (read only). */ orphanPayment(options?: Parameters<typeof orphanPayment>[1]): Promise<Record<string, any>>;
+  /** S5: stash a wallet take to finish later (item 19a). Unsigned only; pass the wallet's own signed payment in paymentB64. */
+  stashTake(args: TakeStashArgs, options?: { signal?: AbortSignal; headers?: Record<string, string> }): Promise<TakeStashReply>;
+  /** S5: read one stashed take's status (items 18 and 24). Status only. */
+  takeStashStatus(ref: string, options?: { signal?: AbortSignal; headers?: Record<string, string> }): Promise<TakeStashReply>;
+  /** S5: cancel a pending stashed take (item 25). */
+  cancelTakeStash(ref: string, options?: { signal?: AbortSignal; headers?: Record<string, string> }): Promise<TakeStashReply>;
   alerts(): AlertsApi;
   /** Follow a public stream, read only: "book", "fills" (optional pair), "track" (offer required) or "agent" (token required, Authorization header only). */
   stream(name: "book" | "fills" | "track" | "agent", options?: StreamOptions & { pair?: string; offer?: string; token?: string }): AsyncGenerator<StreamEvent, void, void>;
   /** Follow one 64-hex offer id until verified, failed or timeout. done is true only when filled and payout.state is "verified". */
   watchFill(id: string, options?: WatchFillOptions): Promise<FillResult>;
+  /** S1: reliable SOL/USD rate (GET /fx), normalized. rate is a Decimal string or null when stale. */
+  marketFx(options?: OpOptions): Promise<FxRate>;
+  /** S1: latest real trades (GET /trades/recent), normalized; money stays Decimal strings. */
+  marketTrades(options?: OpOptions & { pair?: string; limit?: number }): Promise<RecentTrades>;
+  /** S1: best-execution buy quote (GET /quote2) with the 1% fee surfaced once; every money field a Decimal string. */
+  bestQuote(options?: OpOptions & { pair?: string; side?: string; amount_poa?: string | number; amount_sol?: string | number; amount_usd?: string | number }): Promise<BestQuote>;
+  /** S1: per-offer cost of taking (GET /book), the 1% fee already in cost_lamports / cost_sol / cost_usd. */
+  bookCost(options?: OpOptions & { pair?: string }): Promise<BookCost>;
+  /** S1: POA in USD from filled swaps only (GET /price). usd_per_poa may be null when the window is thin. */
+  usdPrice(options?: OpOptions): Promise<Record<string, unknown>>;
+  /** S4 (WS16): the single cheapest whole offer that covers the amount (GET /quote2?pick=best_offer); 1% fee surfaced once, covers false when no one offer covers it. Resolves to { unsupported: true } when the host answers 400 or 404 for pick. Amounts are money: pass a string (or bigint for lamports), never a float. */
+  bestOffer(options?: OpOptions & { pair?: string; asset?: string; chain?: string; amount_poa?: string | bigint; poa?: string | bigint; amount_sol?: string | bigint }): Promise<BestOffer | Unsupported>;
+  /** S4 (WS23): the n cheapest whole offers that each fully cover the amount (GET /quote2?pick=best_offers); USD sizing (amount_usd) echoed in conversion. Resolves to { unsupported: true } when the host answers 400 or 404 for pick. Amounts are money: pass a string (or bigint for lamports), never a float. */
+  bestOffers(options?: OpOptions & { pair?: string; asset?: string; chain?: string; amount_poa?: string | bigint; poa?: string | bigint; amount_sol?: string | bigint; amount_usd?: string | bigint; n?: number; taker?: string }): Promise<BestOffers | Unsupported>;
 }
+/** The 1% swap fee in basis points. POASwap sets and applies it once, server-side; the SDK only mirrors it. */
+export declare const SWAP_FEE_BP: 100;
+/** Throws on any client-side fee-bypass/override key (fee, fee_bps, skip_fee, ...); returns the options unchanged when clean. */
+export declare function noFeeOverride<T extends Record<string, unknown>>(options?: T): T;
+export declare function fxRate(fx: unknown): FxRate;
+export declare function recentTrades(reply: unknown): RecentTrades;
+export declare function bestQuote(reply: unknown): BestQuote;
+export declare function bookCost(book: unknown, options?: { pair?: string }): BookCost;
+export declare function bestOffer(reply: unknown): BestOffer;
+export declare function bestOffers(reply: unknown): BestOffers;
+export interface FxRate { pair: string | null; rate: string | null; as_of: string | null; age_s: number | null; stale: boolean; source: string | null }
+export interface RecentTradeRow { id: string | null; ts: number | null; poa: string | null; want_lamports: number | null; px: string | null; self_fill: boolean }
+export interface RecentTrades { pair: string | null; count: number; min_fill_poa: string | null; trades: RecentTradeRow[] }
+export interface QuoteFee { bp: number | null; poa: string | null; applied: string | null; paid_by: string | null }
+export interface BestQuoteLevel { offer_id: string | null; poa: string | null; pay: string | null; pay_atomic: string | null; price_per_1m_poa: string | null; asset: string | null; chain: string | null; test: boolean }
+export interface BestQuote { quote_id: string | null; side: string | null; amount_poa: string | null; expected: { pay: string | null; pay_atomic: string | null; pay_asset: string | null; poa_gross: string | null; poa_net: string | null }; fee: QuoteFee; avg_price_per_1m: string | null; best_ask_per_1m: string | null; covers: boolean; count: number; levels: BestQuoteLevel[]; thin: boolean; expires_ts: number | null; book_version: number | null }
+export interface BookCostAsk { offer_id: string | null; asset: string | null; chain: string | null; px: string | null; poa: string | null; want: string | null; cost_lamports: string | null; fee_lamports: string | null; cost_sol: string | null; cost_usd: string | null; takeable: boolean; held: boolean; test: boolean }
+export interface BookCost { v: number | null; synced_at: string | null; stale: boolean; fee_bp: number; asks: BookCostAsk[] }
+export interface OfferCandidate { offer_id: string | null; poa: string | null; pay: string | null; pay_atomic: string | null; price_per_1m_poa: string | null; asset: string | null; chain: string | null; total_lamports: string | null; cost_lamports: string | null; fully_payable: boolean | null; fee_leg: Record<string, unknown> | null; test: boolean }
+export interface BestOffer { quote_id: string | null; side: string | null; pick: "best_offer"; amount_poa: string | null; covers: boolean; shortfall_poa: string | null; offer: OfferCandidate | null; fee: QuoteFee; avg_price_per_1m: string | null; best_ask_per_1m: string | null; route_hint: Record<string, unknown> | null; thin: boolean; expires_ts: number | null; book_version: number | null }
+export interface BestOffers { quote_id: string | null; side: string | null; pick: "best_offers"; amount_poa: string | null; offers: OfferCandidate[]; count: number; fee: QuoteFee; avg_price_per_1m: string | null; best_ask_per_1m: string | null; route_hint: Record<string, unknown> | null; conversion: { usd: string | null; sol: string | null; rate: string | null; as_of: string | null } | null; thin: boolean; expires_ts: number | null; book_version: number | null }
+/** Returned by the pick=best_offer / pick=best_offers client methods when the host (an older POASwap) answers 400 or 404 for pick. */
+export interface Unsupported { unsupported: true }
 export interface StreamEvent { event: string; id?: string; data: any }
 export interface StreamOptions {
   signal?: AbortSignal; lastEventId?: string;
@@ -752,10 +813,21 @@ export interface BuyFlowStep { name: string; signs: boolean; read: boolean; mayC
 export declare const BUY_FLOW_V1_STEPS: readonly BuyFlowStep[];
 /** The signing steps of the v1 buy flow (approve, sign_receipt, broadcast): 3. */
 export declare const BUY_APPROVALS_V1: number;
-export interface SwapFlowSource { flag: string; path: string; value: unknown }
+export interface SwapFlowSource { flag: string; path: string; value: unknown; active?: boolean }
 export interface SwapFlowShape {
   version: "v1" | "v2";
-  detected: { swapV2: boolean; flowShape: boolean; specVersion: string | null; specReady: boolean; sources: SwapFlowSource[] };
+  detected: {
+    swapV2: boolean;
+    flowShape: boolean;
+    specVersion: string | null;
+    specReady: boolean;
+    /** The /api/params swap v2 activation time (unix seconds), or null. version is v2 when this is at or before now. */
+    swapV2FromTs: number | null;
+    /** payer-bind, reported on its own: true when payerBindFromTs is at or before now. Separate from the version decision. */
+    payerBind: boolean;
+    payerBindFromTs: number | null;
+    sources: SwapFlowSource[];
+  };
   /** approvals and claimStep are null when v2 is advertised but the server has not stated them (UNVERIFIED). */
   buy: { approvals: number | null; claimStep: boolean | null; steps: BuyFlowStep[] };
   take: { steps: string[] };
@@ -765,4 +837,21 @@ export interface SwapFlowShape {
 }
 /** Report the buy flow shape, feature-detected from a server-info object the caller fetched (/check, /netfacts, /status, /limits or a
  *  features/capabilities block). Pure and read only; never fetches. Default is the v1 shape until the server advertises swap v2 / flow-shape. */
-export declare function swapFlowShape(info: unknown, opts?: { prefer?: "auto" | "v1" }): SwapFlowShape;
+export declare function swapFlowShape(info: unknown, opts?: { prefer?: "auto" | "v1"; now?: number | null }): SwapFlowShape;
+export type TakeStashState = "waiting_seller" | "receipt_ready" | "broadcast" | "claim_ready" | "filled" | "expired" | "revoked";
+export interface TakeStashArgs { offer: string; taker: string; ref: string; paymentB64: string; intent?: string | Record<string, any> }
+export interface TakeStashReply { ref: string | null; status: TakeStashState | null; holdUntil: number | null; expiresTs: number | null; terminal: boolean; unsupported?: boolean; raw: any }
+/** The POASwap path of the wallet-take stash, relative to the /api/v1 base: /take/stash. */
+export declare const TAKE_STASH_PATH: string;
+/** The states a stashed take moves through, in order. */
+export declare const TAKE_STASH_STATES: readonly TakeStashState[];
+/** The stash states that end a take: filled, expired, revoked. */
+export declare const TAKE_STASH_TERMINAL: readonly TakeStashState[];
+/** true when a stash status is terminal (filled, expired or revoked). */
+export declare function isStashTerminal(status: string | null | undefined): boolean;
+/** Build the unsigned POST that stashes a wallet take. Pure: no network, nothing signed, no key held. */
+export declare function buildTakeStash(args: TakeStashArgs): { method: "POST"; path: string; body: Record<string, any> };
+/** Normalize a stash reply (POST or GET) into { ref, status, holdUntil, expiresTs, terminal, raw }. Status only. */
+export declare function parseTakeStash(body: unknown): TakeStashReply;
+/** S5: the normalized stash reply for a POASwap with POASWAP_TAKE_FINISH off (no /take/stash route in the live spec): unsupported true. */
+export declare function unsupportedStash(ref?: string | null): TakeStashReply;

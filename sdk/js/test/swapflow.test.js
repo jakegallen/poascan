@@ -92,3 +92,35 @@ test("returned steps are copies: mutation does not leak into constants", () => {
   r.buy.steps[0].name = "mutated";
   assert.equal(BUY_FLOW_V1_STEPS[0].name, "quote");
 });
+
+test("params swap_v2_from_ts at/before now activates v2; future stays v1", () => {
+  const params = { swap_v2_from_ts: 1000, swap_v2_payer_bind_from_ts: 1200 };
+  const past = swapFlowShape(params, { now: 5000 });
+  assert.equal(past.version, "v2");
+  assert.equal(past.detected.swapV2FromTs, 1000);
+  assert.equal(past.detected.swapV2, true);
+  const future = swapFlowShape({ swap_v2_from_ts: 9000 }, { now: 5000 });
+  assert.equal(future.version, "v1");
+  assert.equal(future.detected.swapV2FromTs, 9000);
+  assert.equal(future.detected.swapV2, false);
+});
+
+test("payer-bind reported separately from the version decision", () => {
+  const on = swapFlowShape({ swap_v2_payer_bind_from_ts: 1200 }, { now: 5000 });
+  assert.equal(on.detected.payerBind, true);
+  assert.equal(on.detected.payerBindFromTs, 1200);
+  assert.equal(on.version, "v1");
+  const off = swapFlowShape({ swap_v2_payer_bind_from_ts: 9000 }, { now: 5000 });
+  assert.equal(off.detected.payerBind, false);
+  assert.equal(off.detected.payerBindFromTs, 9000);
+  const nested = swapFlowShape({ params: { swap_v2_from_ts: 1000, swap_v2_payer_bind_from_ts: 1200 } }, { now: 5000 });
+  assert.equal(nested.version, "v2");
+  assert.equal(nested.detected.payerBind, true);
+});
+
+test("params timestamp source is recorded with active flag", () => {
+  const r = swapFlowShape({ swap_v2_from_ts: 1000 }, { now: 5000 });
+  const src = r.detected.sources.find((s) => s.flag === "swap_v2_from_ts");
+  assert.equal(src.value, 1000);
+  assert.equal(src.active, true);
+});

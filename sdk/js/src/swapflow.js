@@ -57,6 +57,13 @@ function intOrNull(v) {
   return Number.isInteger(n) && n >= 0 ? n : null;
 }
 
+/** A positive unix timestamp (seconds) as an integer, else null. Never a boolean. */
+function tsOrNull(v) {
+  if (typeof v === "boolean") return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : null;
+}
+
 /** Parse "1.1.25" style into comparable parts; null when not three dotted numbers. */
 function semverParts(v) {
   const m = /^(\d+)\.(\d+)\.(\d+)/.exec(String(v == null ? "" : v).trim());
@@ -75,12 +82,15 @@ function semverGte(a, b) {
 const V2_READY_FROM = Object.freeze([1, 1, 25]);
 
 // The nests a feature flag can sit under on a server-info object, checked in order. The first truthy key wins; its path is recorded.
-const SCOPES = ["", "features", "feature_flags", "featureFlags", "capabilities", "caps", "flags", "swap", "swap_v2", "swapV2"];
+const SCOPES = ["", "params", "features", "feature_flags", "featureFlags", "capabilities", "caps", "flags", "swap", "swap_v2", "swapV2"];
 const SWAP_V2_KEYS = ["swap_v2", "swapV2", "v2", "swap_v2_ready", "swapV2Ready", "v2_ready", "v2Ready"];
 const FLOW_SHAPE_KEYS = ["flow_shape", "flowShape", "fewer_buy_approvals", "fewerBuyApprovals", "buy_flow_v2", "buyFlowV2"];
 const SPEC_VERSION_KEYS = ["spec_version", "specVersion", "swap_spec_version", "swapSpecVersion", "version"];
 const BUY_APPROVALS_KEYS = ["buy_approvals", "buyApprovals", "approvals"];
 const CLAIM_STEP_KEYS = ["claim_step", "claimStep", "receipt_step", "receiptStep"];
+// /api/params activation timestamps (unix seconds): minepoa turns swap v2 and payer-bind on from these.
+const V2_FROM_TS_KEYS = ["swap_v2_from_ts", "swapV2FromTs"];
+const PAYER_BIND_TS_KEYS = ["swap_v2_payer_bind_from_ts", "swapV2PayerBindFromTs", "payer_bind_from_ts", "payerBindFromTs"];
 
 /** Look up the first present key from `keys` across `info` and its known nested scopes. Returns {value, path} or null. */
 function lookup(info, keys) {
@@ -104,27 +114,41 @@ function lookup(info, keys) {
  *   level or under features/capabilities/flags/swap: swap_v2 (v2 readiness, item 1), flow_shape or fewer_buy_approvals (the buy flow
  *   change, item 2), a spec_version, and, when the server states them, buy_approvals (a count) and claim_step (a boolean).
  * prefer: "v1" forces the v1 shape even when v2 is advertised (to describe the fallback); "auto" (default) follows detection.
+ * now: unix seconds used to judge the activation timestamps; defaults to the current time. Pass it to make detection deterministic.
  *
- * version is "v2" only when a swap_v2 or flow_shape flag reads true; a spec_version at or past 1.1.25 alone is readiness, not v2, and is
- * reported under detected.specReady. In v2, buy.approvals and buy.claimStep are the server-stated values when present, else null (UNVERIFIED),
- * and buy.steps stay the v1 steps with mayCollapse marking the ones the "fewer approvals" work may fold. Returns a plain object; never fetches.
+ * version is "v2" when a swap_v2 or flow_shape flag reads true, or when swap_v2_from_ts is set and at or before now; a spec_version at or past
+ * 1.1.25 alone is readiness, not v2, and is reported under detected.specReady. payer-bind is reported on its own under detected.payerBind (active
+ * when swap_v2_payer_bind_from_ts is at or before now), separate from the version decision. In v2, buy.approvals and buy.claimStep are the
+ * server-stated values when present, else null (UNVERIFIED), and buy.steps stay the v1 steps with mayCollapse marking the ones the "fewer
+ * approvals" work may fold. Returns a plain object; never fetches.
  */
-export function swapFlowShape(info, { prefer = "auto" } = {}) {
+export function swapFlowShape(info, { prefer = "auto", now = null } = {}) {
+  const nowTs = now == null ? Date.now() / 1000 : now;
+
   const v2Hit = lookup(info, SWAP_V2_KEYS);
   const flowHit = lookup(info, FLOW_SHAPE_KEYS);
   const specHit = lookup(info, SPEC_VERSION_KEYS);
   const approvalsHit = lookup(info, BUY_APPROVALS_KEYS);
   const claimHit = lookup(info, CLAIM_STEP_KEYS);
+  const v2TsHit = lookup(info, V2_FROM_TS_KEYS);
+  const pbTsHit = lookup(info, PAYER_BIND_TS_KEYS);
 
-  const swapV2 = v2Hit != null && truthyFlag(v2Hit.value);
+  const v2FromTs = v2TsHit ? tsOrNull(v2TsHit.value) : null;
+  const v2TsActive = v2FromTs != null && v2FromTs <= nowTs;
+  const payerBindFromTs = pbTsHit ? tsOrNull(pbTsHit.value) : null;
+  const payerBind = payerBindFromTs != null && payerBindFromTs <= nowTs;
+
+  const swapV2 = (v2Hit != null && truthyFlag(v2Hit.value)) || v2TsActive;
   const flowShape = flowHit != null && truthyFlag(flowHit.value);
   const specParts = specHit ? semverParts(specHit.value) : null;
   const specReady = specParts != null && semverGte(specParts, V2_READY_FROM);
 
   const sources = [];
-  if (v2Hit) sources.push({ flag: "swap_v2", path: v2Hit.path, value: swapV2 });
+  if (v2Hit) sources.push({ flag: "swap_v2", path: v2Hit.path, value: truthyFlag(v2Hit.value) });
+  if (v2TsHit) sources.push({ flag: "swap_v2_from_ts", path: v2TsHit.path, value: v2FromTs, active: v2TsActive });
   if (flowHit) sources.push({ flag: "flow_shape", path: flowHit.path, value: flowShape });
   if (specHit) sources.push({ flag: "spec_version", path: specHit.path, value: specHit.value });
+  if (pbTsHit) sources.push({ flag: "payer_bind_from_ts", path: pbTsHit.path, value: payerBindFromTs, active: payerBind });
 
   const wantV2 = (swapV2 || flowShape) && prefer !== "v1";
   const version = wantV2 ? "v2" : "v1";
@@ -154,6 +178,9 @@ export function swapFlowShape(info, { prefer = "auto" } = {}) {
       flowShape,
       specVersion: specHit ? String(specHit.value) : null,
       specReady,
+      swapV2FromTs: v2FromTs,
+      payerBind,
+      payerBindFromTs,
       sources,
     },
     buy: { approvals, claimStep, steps },
