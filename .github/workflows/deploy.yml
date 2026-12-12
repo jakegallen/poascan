@@ -297,6 +297,8 @@ jobs:
         run: python tools/fastindex_frozen_test.py
       - name: Swap v2 scan helpers (offer version detection from the body, fill/attest/dead-fill deadline math, external-final count, flag off and on identical)
         run: python tools/swap_v2_scan_test.py
+      - name: Swap v2 rows (version and release_mode on /api/v1/swaps from the archived offer body, v1 when no body, flag off absent, body envelope unwrap)
+        run: python tools/swap_v2_rows_test.py
       - name: Audit fixes (crawler page views read the archive only; nofollow on minepoa.com API links; per tab canonical and descriptions; epochs from and limit; per close rewards rows and CSV; llms.txt loop and read table, no credential in a URL; official links on /about)
         run: python tools/audit1028_test.py
       - name: Phase A (neutral disclosure; ranked sitemap, crawl delay; changelog link; health 503 doc; MCP get_epoch_rewards; sortable Health, Transactions, Census and Unlock tables)

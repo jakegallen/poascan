@@ -60,7 +60,21 @@ def enrich(rows):
         if er:
             r["escrow_refund"] = er
         _expiry_fields(r)
+    on = getattr(H, "swap_v2_on", None)   # WS9 (POASCAN_SWAP_V2): a host without the hook, or the flag off, skips this
+    if on and on():   # off by default: when off this block is skipped and the rows are byte-identical
+        _apply_versions(rows, S.offer_bodies([r.get("offer_id") for r in rows]))
     return rows
+
+def _apply_versions(rows, bodies):
+    """WS9: tag each offer row with version (1 or 2) and release_mode ('receipt' or 'attested') from its archived
+    swap-offer body, via the host's shared detector. An offer with no stored body reads as v1/receipt, never guessed up
+    to v2, and no upstream read is made. Pure over the rows and the pre-fetched body map so it is testable with a fake
+    body map and no database."""
+    detect = H.swap_v2_version
+    for r in rows:
+        version, release_mode = detect(bodies.get(r.get("offer_id")))
+        r["version"] = version
+        r["release_mode"] = release_mode
 
 STATE_LABEL = {"held": "Pending", "open": "Open", "expired": "Expired", "cancelled": "Cancelled", "delisted": "Delisted", "refunded": "Refunded"}
 PENDING_WARNING = "Payment not landed"

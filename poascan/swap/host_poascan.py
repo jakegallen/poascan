@@ -114,6 +114,15 @@ def swap_flag():
 def swap_flag_version():
     from .. import swapflag as _F
     return _F.version()
+def swap_v2_on():
+    """WS9 (POASCAN_SWAP_V2, off by default): whether the attested swap v2 version/release_mode fields are exposed on
+    the swap rows. A host without this hook reads off (no v2 fields)."""
+    from .. import swapv2 as _V2
+    return _V2.swap_v2_on()
+def swap_v2_version(body):
+    """WS9: (version, release_mode) for a swap-offer body, from the shared detector. v1/receipt for a non-v2 body."""
+    from .. import swapv2 as _V2
+    return _V2.detect_version(body)
 def fetch_log(endpoint):
     """Last ok / last error of the host's scheduled read of an upstream endpoint (no extra upstream call)."""
     return _db.q1("SELECT last_ok, last_err, err, fails FROM fetch_log WHERE endpoint=?", (endpoint,)) or {}
