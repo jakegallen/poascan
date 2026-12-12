@@ -186,6 +186,10 @@ export declare class SwapClient extends BaseClient {
   bookCost(options?: OpOptions & { pair?: string }): Promise<BookCost>;
   /** S1: POA in USD from filled swaps only (GET /price). usd_per_poa may be null when the window is thin. */
   usdPrice(options?: OpOptions): Promise<Record<string, unknown>>;
+  /** S4 (WS16): the single cheapest whole offer that covers the amount (GET /quote2?pick=best_offer); 1% fee surfaced once, covers false when no one offer covers it. */
+  bestOffer(options?: OpOptions & { pair?: string; asset?: string; chain?: string; amount_poa?: string | number; poa?: string | number; amount_sol?: string | number }): Promise<BestOffer>;
+  /** S4 (WS23): the n cheapest whole offers that each fully cover the amount (GET /quote2?pick=best_offers); USD sizing (amount_usd) echoed in conversion. */
+  bestOffers(options?: OpOptions & { pair?: string; asset?: string; chain?: string; amount_poa?: string | number; poa?: string | number; amount_sol?: string | number; amount_usd?: string | number; n?: number; taker?: string }): Promise<BestOffers>;
 }
 /** The 1% swap fee in basis points. POASwap sets and applies it once, server-side; the SDK only mirrors it. */
 export declare const SWAP_FEE_BP: 100;
@@ -195,6 +199,8 @@ export declare function fxRate(fx: unknown): FxRate;
 export declare function recentTrades(reply: unknown): RecentTrades;
 export declare function bestQuote(reply: unknown): BestQuote;
 export declare function bookCost(book: unknown, options?: { pair?: string }): BookCost;
+export declare function bestOffer(reply: unknown): BestOffer;
+export declare function bestOffers(reply: unknown): BestOffers;
 export interface FxRate { pair: string | null; rate: string | null; as_of: string | null; age_s: number | null; stale: boolean; source: string | null }
 export interface RecentTradeRow { id: string | null; ts: number | null; poa: string | null; want_lamports: number | null; px: string | null; self_fill: boolean }
 export interface RecentTrades { pair: string | null; count: number; min_fill_poa: string | null; trades: RecentTradeRow[] }
@@ -203,6 +209,9 @@ export interface BestQuoteLevel { offer_id: string | null; poa: string | null; p
 export interface BestQuote { quote_id: string | null; side: string | null; amount_poa: string | null; expected: { pay: string | null; pay_atomic: string | null; pay_asset: string | null; poa_gross: string | null; poa_net: string | null }; fee: QuoteFee; avg_price_per_1m: string | null; best_ask_per_1m: string | null; covers: boolean; count: number; levels: BestQuoteLevel[]; thin: boolean; expires_ts: number | null; book_version: number | null }
 export interface BookCostAsk { offer_id: string | null; asset: string | null; chain: string | null; px: number | null; poa: number | null; want: number | null; cost_lamports: string | null; fee_lamports: string | null; cost_sol: string | null; cost_usd: string | null; takeable: boolean; held: boolean; test: boolean }
 export interface BookCost { v: number | null; synced_at: string | null; stale: boolean; fee_bp: number; asks: BookCostAsk[] }
+export interface OfferCandidate { offer_id: string | null; poa: string | null; pay: string | null; pay_atomic: string | null; price_per_1m_poa: string | null; asset: string | null; chain: string | null; total_lamports: string | null; cost_lamports: string | null; fully_payable: boolean | null; fee_leg: Record<string, unknown> | null; test: boolean }
+export interface BestOffer { quote_id: string | null; side: string | null; pick: "best_offer"; amount_poa: string | null; covers: boolean; shortfall_poa: string | null; offer: OfferCandidate | null; fee: QuoteFee; avg_price_per_1m: string | null; best_ask_per_1m: string | null; route_hint: Record<string, unknown> | null; thin: boolean; expires_ts: number | null; book_version: number | null }
+export interface BestOffers { quote_id: string | null; side: string | null; pick: "best_offers"; amount_poa: string | null; offers: OfferCandidate[]; count: number; fee: QuoteFee; avg_price_per_1m: string | null; best_ask_per_1m: string | null; route_hint: Record<string, unknown> | null; conversion: { usd: string | null; sol: string | null; rate: string | null; as_of: string | null } | null; thin: boolean; expires_ts: number | null; book_version: number | null }
 export interface StreamEvent { event: string; id?: string; data: any }
 export interface StreamOptions {
   signal?: AbortSignal; lastEventId?: string;

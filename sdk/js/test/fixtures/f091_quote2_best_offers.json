@@ -1,0 +1,90 @@
+{
+ "quote_id": "q2bos_a17c4e9b2d6f08a3",
+ "created_at": "2026-12-12T08:44:30Z",
+ "expires_at": "2026-12-12T08:45:30Z",
+ "expires_ts": 1797065130,
+ "ttl_s": 60,
+ "book_version": 397,
+ "pair": {
+  "key": "SOL|solana",
+  "base": "POA",
+  "asset": "SOL",
+  "chain": "solana",
+  "chain_name": "Solana"
+ },
+ "side": "buy",
+ "pick": "best_offers",
+ "amount_poa": "1000000.000000",
+ "unit": "POA",
+ "n": 3,
+ "count": 2,
+ "offers": [
+  {
+   "offer_id": "ca926c4021a7e815e517de67d0f8fca479891666263cccfe9e892f9706a0697a",
+   "poa": "1000000.000000",
+   "pay": "0.003",
+   "pay_atomic": "3000000",
+   "price_per_1m_poa": "0.003",
+   "asset": "SOL",
+   "chain": "solana",
+   "cost_lamports": "3030000",
+   "fully_payable": true,
+   "test": false,
+   "maker": {
+    "addr": "poa1Hbm19axcSNFQApdDpkSZjQMbpTU4sTgVnMXB6r6QRTuw",
+    "name": null,
+    "profile_url": null,
+    "explorer_url": "https://poascan.io/address/poa1Hbm19axcSNFQApdDpkSZjQMbpTU4sTgVnMXB6r6QRTuw"
+   },
+   "expires_ts": 1797320000
+  },
+  {
+   "offer_id": "d7c4a6b7c5bc06b73a66d30445826acee1afef771eb33a3fdc1d22b1f7251314",
+   "poa": "1000000.000000",
+   "pay": "0.0031",
+   "pay_atomic": "3100000",
+   "price_per_1m_poa": "0.0031",
+   "asset": "SOL",
+   "chain": "solana",
+   "cost_lamports": "3131000",
+   "fully_payable": true,
+   "test": false,
+   "maker": {
+    "addr": "poa1Hbm19axcSNFQApdDpkSZjQMbpTU4sTgVnMXB6r6QRTuw",
+    "name": null,
+    "profile_url": null,
+    "explorer_url": "https://poascan.io/address/poa1Hbm19axcSNFQApdDpkSZjQMbpTU4sTgVnMXB6r6QRTuw"
+   },
+   "expires_ts": 1797320042
+  }
+ ],
+ "fee": {
+  "bp": 100,
+  "pct": 1.0,
+  "poa": "10000.000000",
+  "applied": "once",
+  "paid_by": "taker",
+  "basis": "Taken once from the POA the escrow releases, at release; the buyer receives receive_poa"
+ },
+ "avg_price_per_1m": "0.00305",
+ "best_ask_per_1m": "0.003",
+ "route_hint": null,
+ "quote": {
+  "usd": "0.18",
+  "sol": "0.003117",
+  "rate": "57.73",
+  "as_of": "2026-12-12T08:44:15Z"
+ },
+ "thin": false,
+ "swaps_live": true,
+ "note": "WS23: the cheapest whole offers that each fully cover the amount, cheapest first. amount_usd was converted once with the WS21 SOL/USD rate. POASwap never signs, holds funds or matches.",
+ "meta": {
+  "api_version": "1.1.25",
+  "commit": "7f3996b88051",
+  "deploy": "deployment-01M9M6PDCFMGEZ5HPRQJ1BPD7R",
+  "site": "POASwap",
+  "source": "own ingest (minepoa.com/api/swaps, POAScan core)",
+  "synced_at": "2026-12-12T08:44:15Z",
+  "stale": false
+ }
+}
