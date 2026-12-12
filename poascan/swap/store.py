@@ -116,3 +116,13 @@ def offer_bodies(oids):
             b = _unwrap(e.get("json"))
             if b is not None: out[oid] = b
     return out
+
+def fill_body(oid):
+    """The swap-fill body dict for an offer (a final body preferred, else the newest not-dropped), or None. Read only
+    and local, the same pattern as offer_bodies: no upstream read, and an offer with no archived swap-fill reads None.
+    Used by the WS9 proof/payer enrichment on the per-offer detail behind POASCAN_SWAP_V2."""
+    if not oid: return None
+    for e in H.q("SELECT json FROM swap_events WHERE kind='swap-fill' AND dropped=0 AND offer_id=? "
+                 "ORDER BY final DESC, ts DESC LIMIT 1", (oid,)):
+        return _unwrap(e.get("json"))
+    return None

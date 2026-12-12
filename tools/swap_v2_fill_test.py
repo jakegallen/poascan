@@ -1,0 +1,83 @@
+"""Swap v2 fill proof/payer on the per-offer detail (docs/specs/emblem-build-proposal.md workstream 9,
+POASCAN_SWAP_V2, off by default).
+
+Pure, in-process, no network and no database. Covers the proof {chain, ref, raw} and payer fields that only the
+/api/v1/swaps/<offer_id> detail carries when POASCAN_SWAP_V2 is on and the offer is an attested v2 fill:
+  * proof reads chain and ref as a non-empty string or is omitted, raw passes through as stored (string or dict).
+  * payer binds only from the offer's taker_chains map on the proof chain, never guessed from anything else.
+  * a v1 offer, or a body with no proof dict, adds nothing (the detail is byte-identical).
+  * the list rows never get proof/payer (this helper is only called on the detail).
+
+Run: python3 tools/swap_v2_fill_test.py"""
+import os, sys
+
+os.environ.setdefault("POASCAN_SEGMENTS", "1")
+os.environ["POASCAN_INDEXER"] = "0"
+os.environ.pop("POASCAN_SWAP_V2", None)
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.join(HERE, "..")
+sys.path.insert(0, ROOT)
+
+fails = []
+def check(name, ok):
+    print(("ok   " if ok else "FAIL ") + name)
+    if not ok:
+        fails.append(name)
+
+from poascan import swapv2 as V2
+from poascan.swap.api import _apply_fill_proof
+
+# ---- the shared parser the host hook wraps (pure, no DB) ----
+tc = {"solana": "SoLpayerADDR", "ethereum": "0xETHpayer"}
+p = V2.parse_fill({"proof": {"chain": "solana", "ref": "sig123", "raw": "0xraw"}}, tc)
+check("parse_fill binds payer from the chains-map", p == {"chain": "solana", "ref": "sig123", "raw": "0xraw", "payer": "SoLpayerADDR"})
+check("parse_fill no proof dict is None", V2.parse_fill({"want": {}}, tc) is None)
+check("parse_fill non-dict body is None", V2.parse_fill("x", tc) is None)
+check("parse_fill payer None when chains-map lacks the chain", V2.parse_fill({"proof": {"chain": "base", "ref": "r"}}, tc)["payer"] is None)
+check("parse_fill payer None when taker_chains absent", V2.parse_fill({"proof": {"chain": "solana", "ref": "r"}}, None)["payer"] is None)
+check("parse_fill blank chain/ref read None", V2.parse_fill({"proof": {"chain": "", "ref": 5}}, tc) == {"chain": None, "ref": None, "raw": None, "payer": None})
+raw_dict = {"tx": "0xabc", "block": 10}
+check("parse_fill raw dict passes through", V2.parse_fill({"proof": {"chain": "solana", "ref": "r", "raw": raw_dict}}, tc)["raw"] == raw_dict)
+
+# ---- detail enrichment: a v2 offer gets proof and payer ----
+offer = {"version": 2, "taker_chains": {"solana": "SoLpayerADDR"}}
+_apply_fill_proof(offer, {"proof": {"chain": "solana", "ref": "sig123", "raw": "0xraw"}})
+check("v2 detail carries proof", offer.get("proof") == {"chain": "solana", "ref": "sig123", "raw": "0xraw"})
+check("v2 detail carries payer from taker_chains", offer.get("payer") == "SoLpayerADDR")
+
+# ---- payer omitted when the proof chain is not in taker_chains (never guessed) ----
+offer = {"version": 2, "taker_chains": {"ethereum": "0xETHpayer"}}
+_apply_fill_proof(offer, {"proof": {"chain": "solana", "ref": "sig123"}})
+check("proof present without raw", offer.get("proof") == {"chain": "solana", "ref": "sig123"})
+check("payer omitted when chain not in taker_chains", "payer" not in offer)
+
+# ---- no taker_chains at all: payer never appears ----
+offer = {"version": 2}
+_apply_fill_proof(offer, {"proof": {"chain": "solana", "ref": "sig123"}})
+check("payer omitted when no taker_chains", "payer" not in offer and offer.get("proof") == {"chain": "solana", "ref": "sig123"})
+
+# ---- a body with no proof adds nothing (byte-identical detail) ----
+offer = {"version": 2, "taker_chains": {"solana": "SoLpayerADDR"}}
+_apply_fill_proof(offer, {"recv_sig": "v1receipt"})
+check("no proof dict leaves the v2 detail untouched", offer == {"version": 2, "taker_chains": {"solana": "SoLpayerADDR"}})
+offer = {"version": 2, "taker_chains": {"solana": "SoLpayerADDR"}}
+_apply_fill_proof(offer, None)
+check("None fill body leaves the v2 detail untouched", offer == {"version": 2, "taker_chains": {"solana": "SoLpayerADDR"}})
+
+# ---- a blank proof (all fields empty) adds nothing ----
+offer = {"version": 2, "taker_chains": {"solana": "SoLpayerADDR"}}
+_apply_fill_proof(offer, {"proof": {"chain": "", "ref": ""}})
+check("blank proof adds neither proof nor payer", offer == {"version": 2, "taker_chains": {"solana": "SoLpayerADDR"}})
+
+# ---- a v1 offer is skipped entirely, even with a proof body (detail-only by version) ----
+offer = {"version": 1, "taker_chains": {"solana": "SoLpayerADDR"}}
+_apply_fill_proof(offer, {"proof": {"chain": "solana", "ref": "sig123", "raw": "0xraw"}})
+check("v1 offer gets no proof", "proof" not in offer and "payer" not in offer)
+
+# ---- an offer with no version tag (flag off: _apply_versions never ran) is skipped ----
+offer = {"taker_chains": {"solana": "SoLpayerADDR"}}
+_apply_fill_proof(offer, {"proof": {"chain": "solana", "ref": "sig123"}})
+check("untagged offer (flag off) gets no proof", "proof" not in offer and "payer" not in offer)
+
+print(("FAIL %d" % len(fails)) if fails else "ALL OK")
+sys.exit(1 if fails else 0)

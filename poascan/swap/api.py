@@ -173,12 +173,30 @@ class MissingOffer(Exception):
         self.offer_id = offer_id
         super().__init__("offer not found")
 
+def _apply_fill_proof(offer, body):
+    """WS9 (POASCAN_SWAP_V2) per-offer detail only: on a v2 attested offer, add proof {chain, ref, raw} and payer from
+    a pre-fetched swap-fill body. payer is the taker's verified chains-map address on the proof chain
+    (offer['taker_chains']), left out when that map has no entry for the chain (never guessed elsewhere). Skipped for a
+    v1 offer or a body with no proof dict, so a v1 detail stays byte-identical. A blank proof field is omitted, never
+    sent as null. Pure over the offer dict and the body (no database, no upstream read): testable with a synthetic
+    offer and body. Not called on the list rows, so /api/v1/swaps carries no proof or payer."""
+    if offer.get("version") != 2: return   # version is set by _apply_versions in enrich only when the flag is on
+    proof = H.swap_v2_parse_fill(body, offer.get("taker_chains"))
+    if not proof: return
+    p = {k: proof[k] for k in ("chain", "ref", "raw") if proof.get(k) is not None}
+    if p: offer["proof"] = p
+    if proof.get("payer"): offer["payer"] = proof["payer"]
+
 def offer_json(oid):
     """One offer with its fill and cancel events, or None."""
     r = S.offer(oid)
     if not r: return None
     ev = [{k: e[k] for k in ("txid", "kind", "addr", "ts", "final")} for e in S.events(oid) if not e["dropped"]]
-    return dict(offer=enrich([r])[0], events=ev)
+    offer = enrich([r])[0]
+    on = getattr(H, "swap_v2_on", None)   # WS9: proof/payer on the detail only when on; off by default keeps it byte-identical
+    if on and on():
+        _apply_fill_proof(offer, S.fill_body(oid))
+    return dict(offer=offer, events=ev)
 
 # Response cache (SC-004): each swap route's data is built once per data version and reused for at most CACHE_TTL s.
 # The version moves when the swap job writes (every 60 s), a swap tx is stored or finalizes, the USD reference, the

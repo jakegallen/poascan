@@ -299,6 +299,8 @@ jobs:
         run: python tools/swap_v2_scan_test.py
       - name: Swap v2 rows (version and release_mode on /api/v1/swaps from the archived offer body, v1 when no body, flag off absent, body envelope unwrap)
         run: python tools/swap_v2_rows_test.py
+      - name: Swap v2 fill proof/payer (per-offer detail only, payer bound from taker_chains, v1 and no-proof untouched, flag off absent)
+        run: python tools/swap_v2_fill_test.py
       - name: Price parity (POASwap reference passthrough, stale fallback to local, local reproduces 1.8 per 1M POA with test and small-fill exclusions, Decimal only, flag off identical)
         run: python tools/price_parity_test.py
       - name: Audit fixes (crawler page views read the archive only; nofollow on minepoa.com API links; per tab canonical and descriptions; epochs from and limit; per close rewards rows and CSV; llms.txt loop and read table, no credential in a URL; official links on /about)
