@@ -30,10 +30,10 @@ P = {"swap_v2_from_ts": 1797024600, "swap_v2_settle_grace_s": 3600, "swap_v2_att
 
 # ---------------- flag ----------------
 check("POASCAN_SWAP_V2 defaults off", V2.swap_v2_on() is False)
-for v in ("1", "true", "on", "yes", "TRUE"):
+for v in ("1", "true"):
     os.environ["POASCAN_SWAP_V2"] = v
     check(f"{v!r} -> on", V2.swap_v2_on() is True)
-for v in ("", "0", "off", "false", "no"):
+for v in ("", "0", "off", "false", "no", "on", "yes", "TRUE", "True", "True ", "disabled", "flase", "2"):
     os.environ["POASCAN_SWAP_V2"] = v
     check(f"{v!r} -> off", V2.swap_v2_on() is False)
 os.environ.pop("POASCAN_SWAP_V2", None)

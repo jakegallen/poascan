@@ -15,12 +15,13 @@ Live contract (minepoa v0.158.3-winb, swap_v2_from_ts 1797024600):
 """
 import os
 
-OFF = ("", "0", "off", "false", "no")
-
 
 def swap_v2_on():
-    """POASCAN_SWAP_V2 on. Off by default keeps /api/v1/swaps byte-identical and adds no version or release_mode field."""
-    return str(os.environ.get("POASCAN_SWAP_V2") or "").strip().lower() not in OFF
+    """POASCAN_SWAP_V2 on. Off by default keeps /api/v1/swaps byte-identical and adds no version or release_mode field.
+
+    Spec rule 3: a flag is on only for the exact strings "1" or "true" (no strip, no case fold), so "disabled",
+    "flase", "True ", "2", "on" and every other value read off."""
+    return os.environ.get("POASCAN_SWAP_V2", "0") in ("1", "true")
 
 
 # Native pay assets a v2 attested offer is allowed on: (asset, chain).
