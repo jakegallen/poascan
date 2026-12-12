@@ -26,6 +26,11 @@ FNS = {
     "quote_plan": lambda c: poascan.quote_plan(**c.get("kwargs", {})),
     "routed_offer_ids": lambda c: poascan.routed_offer_ids(fixture(c["fixture"])),
     "routed_offer_guard": lambda c: poascan.routed_offer_guard(fixture(c["fixture"])),
+    "rate_label": lambda c: poascan.rate_label(*c["args"]),
+    "quorum_via_of": lambda c: poascan.quorum_via_of(*c["args"]),
+    "is_idempotency_key": lambda c: poascan.is_idempotency_key(*c["args"]),
+    "is_evm_chain": lambda c: poascan.is_evm_chain(*c["args"]),
+    "offer_status_verdict": lambda c: poascan.offer_status_verdict(*c["args"]),
 }
 
 
