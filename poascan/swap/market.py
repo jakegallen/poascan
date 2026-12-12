@@ -2,6 +2,7 @@
 Pure data (dicts and lists); api.py serves it as JSON, pages.py renders it. Fills only: open offers (asks) are never a price."""
 import time, statistics
 from . import host as H, config as C, store as S
+from . import reference as R
 
 # ---------------- availability ----------------
 UPGRADE_MSG = "Swaps are being upgraded. Check back soon."
@@ -68,6 +69,7 @@ def price():
     """POA in USD from filled swaps only; open offers (asks) are never used. Served as /api/v1/price."""
     u = _up("price")
     if u is not None: return u
+    if C.PRICE_PARITY: return _price_parity()
     now = time.time(); fx = S.fx()
     fl = sorted((r for r in S.swaps_all() if r["status"] == "filled" and r["fill_ts"] and r["poa"] and r["want"]), key=lambda r: -r["fill_ts"])
     pts = [(r, r["want"] / r["poa"] * u, r["want"] * u) for r in fl for u in [_ref(r)] if u]
@@ -83,6 +85,50 @@ def price():
     else: px, basis = win[0][1], "last_fill"
     n = 2 if thin else 3
     return dict(out, usd_per_poa=sig(px, n), usd_per_1m_poa=sig(px * 1e6, n), shown=True, thin=thin, basis=basis, sig_figs=n)
+
+# ---------------- price parity: POASwap is the one reference (flag POASCAN_PRICE_PARITY) ----------------
+def _local_fills():
+    """POAScan's own filled swaps as reference.local_price expects them: ts, poa, the fill's USD value, and a test
+    marker when POAScan ever learns one (it does not from its own data, so these pass the test exclusion). The USD value
+    uses the same reference price() already uses (USDC at 1, else the rate recorded at fill time or the current one)."""
+    from decimal import Decimal
+    out = []
+    for r in S.swaps_all():
+        if r["status"] != "filled" or not r["fill_ts"] or not r["poa"] or not r["want"]:
+            continue
+        u = _ref(r)
+        if not u:
+            continue
+        # Decimal-only: convert each operand from its string form before multiplying, so the fill's USD value is the
+        # exact Decimal product, not a binary-float product that reference.local_price would then quantize off by a bit.
+        usd = Decimal(str(r["want"])) * Decimal(str(u))
+        out.append(dict(ts=int(r["fill_ts"]), poa=Decimal(str(r["poa"])), usd=usd, test=False))
+    return out
+
+def _price_parity(now=None):
+    """/api/v1/price with the flag on: POASwap's own numbers passed through, plus additive fields reference_source,
+    reference_as_of, local (POAScan's own computation with the same exclusions) and agrees (within 1%). When POASwap is
+    unreachable or its copy is stale past KEEP_S, POAScan serves the local computation instead (reference_source local)."""
+    now = time.time() if now is None else now
+    local = R.local_price(_local_fills(), now)
+    body, age = R.market_price(now)
+    as_of = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(now - age))) if age is not None else None
+    if body is not None:
+        out = dict(body)
+        out.update(reference_source="poaswap", reference_as_of=as_of, reference_age_s=age, local=local,
+                   agrees=R._agrees(body.get("usd_per_poa"), local.get("usd_per_poa")))
+        return out
+    return dict(local, reference_source="local", reference_as_of=None, reference_age_s=age, agrees=None)
+
+def usd_basis(now=None):
+    """The one POA/USD reference every USD figure on the site should read, so the site never shows two prices. With the
+    parity flag on it is POASwap's number (the local computation only when POASwap is stale); off it is POAScan's own
+    price(), unchanged. Additive: nothing reads this until a render site is switched to it (a later, UI-side change)."""
+    p = price()
+    src = p.get("reference_source") if C.PRICE_PARITY else "poascan"
+    return dict(usd_per_poa=p.get("usd_per_poa"), usd_per_1m_poa=p.get("usd_per_1m_poa"), shown=p.get("shown"),
+                reference_source=src, reference_as_of=p.get("reference_as_of") if C.PRICE_PARITY else None,
+                agrees=p.get("agrees") if C.PRICE_PARITY else None)
 
 def per_1m(r):
     """Native units per 1M POA, and USD per 1M POA when a public reference exists."""
