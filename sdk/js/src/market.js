@@ -80,7 +80,7 @@ export function bestQuote(reply) {
 
 /** GET /book flattened to the per-offer cost of taking the whole ask. cost_lamports, fee_lamports, cost_sol and cost_usd come
  *  straight from POASwap with the 1% fee already applied once; all four are Decimal or integer strings. px, poa and want are the
- *  server's display numbers and are passed through unchanged, never used for money math here. Pass pair ("SOL|solana" or "SOL-solana") to filter. */
+ *  server's display values, kept as Decimal strings through money() so no precision is lost. Pass pair ("SOL|solana" or "SOL-solana") to filter. */
 export function bookCost(book, { pair } = {}) {
   const b = book && typeof book === "object" ? book : {};
   const pairs = Array.isArray(b.pairs) ? b.pairs : [];
@@ -93,7 +93,7 @@ export function bookCost(book, { pair } = {}) {
       if (!a || typeof a !== "object") continue;
       asks.push({
         offer_id: a.id ?? null, asset: p.asset ?? null, chain: p.chain ?? null,
-        px: a.px ?? null, poa: a.poa ?? null, want: a.want ?? null,
+        px: money(a.px), poa: money(a.poa), want: money(a.want),
         cost_lamports: money(a.cost_lamports), fee_lamports: money(a.fee_lamports), cost_sol: money(a.cost_sol), cost_usd: money(a.cost_usd),
         takeable: flag(a.takeable), held: flag(a.held), test: flag(a.test),
       });

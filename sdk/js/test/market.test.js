@@ -78,6 +78,19 @@ test("bookCost: per-ask cost/fee fields pass through as strings (nonzero fee inc
   assert.equal(typeof a.cost_usd, "string");
 });
 
+test("bookCost: px, poa and want stay Decimal strings, never floats (spec rule 4)", () => {
+  const a = bookCost(BOOK).asks[0];
+  for (const k of ["px", "poa", "want"]) {
+    assert.equal(typeof a[k], "string", `${k} must be a string`);
+  }
+  // a null/absent display value stays null, never NaN or a float
+  const withNull = { pairs: [{ key: "SOL-solana", asset: "SOL", chain: "solana", asks: [{ id: "x", cost_lamports: "1", fee_lamports: "0", cost_sol: "0", cost_usd: "0" }] }] };
+  const n = bookCost(withNull).asks[0];
+  assert.equal(n.px, null);
+  assert.equal(n.poa, null);
+  assert.equal(n.want, null);
+});
+
 test("bookCost: pair filter keeps only the matching pair, both key and asset-chain forms", () => {
   const key = BOOK.pairs[0].key, alt = `${BOOK.pairs[0].asset}-${BOOK.pairs[0].chain}`;
   assert.ok(bookCost(BOOK, { pair: key }).asks.length >= 1);

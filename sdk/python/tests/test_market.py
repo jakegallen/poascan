@@ -94,6 +94,19 @@ class Market(unittest.TestCase):
         self.assertIsInstance(a["cost_sol"], str)
         self.assertIsInstance(a["cost_usd"], str)
 
+    def test_book_cost_px_poa_want_are_strings(self):
+        # spec rule 4: display values stay Decimal strings, never floats
+        a = book_cost(BOOK)["asks"][0]
+        for k in ("px", "poa", "want"):
+            self.assertIsInstance(a[k], str, f"{k} must be a string")
+            self.assertNotIsInstance(a[k], float)
+        withnull = {"pairs": [{"key": "SOL-solana", "asset": "SOL", "chain": "solana",
+                               "asks": [{"id": "x", "cost_lamports": "1", "fee_lamports": "0", "cost_sol": "0", "cost_usd": "0"}]}]}
+        n = book_cost(withnull)["asks"][0]
+        self.assertIsNone(n["px"])
+        self.assertIsNone(n["poa"])
+        self.assertIsNone(n["want"])
+
     def test_book_cost_pair_filter(self):
         key = BOOK["pairs"][0]["key"]
         alt = f'{BOOK["pairs"][0]["asset"]}-{BOOK["pairs"][0]["chain"]}'

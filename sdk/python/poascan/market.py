@@ -84,7 +84,7 @@ def best_quote(reply):
 def book_cost(book, pair=None):
     """GET /book flattened to the per-offer cost of taking the whole ask. cost_lamports, fee_lamports, cost_sol and cost_usd come
     straight from POASwap with the 1% fee already applied once; all four are Decimal or integer strings. px, poa and want are the
-    server's display numbers, passed through unchanged and never used for money math here. Pass pair ("SOL|solana" or "SOL-solana") to filter."""
+    server's display values, kept as Decimal strings through _money() so no precision is lost. Pass pair ("SOL|solana" or "SOL-solana") to filter."""
     b = book if isinstance(book, dict) else {}
     pairs = b.get("pairs") if isinstance(b.get("pairs"), list) else []
     want = None if pair is None else str(pair)
@@ -98,7 +98,7 @@ def book_cost(book, pair=None):
             if not isinstance(a, dict):
                 continue
             asks.append({"offer_id": a.get("id"), "asset": p.get("asset"), "chain": p.get("chain"),
-                         "px": a.get("px"), "poa": a.get("poa"), "want": a.get("want"),
+                         "px": _money(a.get("px")), "poa": _money(a.get("poa")), "want": _money(a.get("want")),
                          "cost_lamports": _money(a.get("cost_lamports")), "fee_lamports": _money(a.get("fee_lamports")),
                          "cost_sol": _money(a.get("cost_sol")), "cost_usd": _money(a.get("cost_usd")),
                          "takeable": _flag(a.get("takeable")), "held": _flag(a.get("held")), "test": _flag(a.get("test"))})

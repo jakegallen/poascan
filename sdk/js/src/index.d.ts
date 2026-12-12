@@ -201,7 +201,7 @@ export interface RecentTrades { pair: string | null; count: number; min_fill_poa
 export interface QuoteFee { bp: number | null; poa: string | null; applied: string | null; paid_by: string | null }
 export interface BestQuoteLevel { offer_id: string | null; poa: string | null; pay: string | null; pay_atomic: string | null; price_per_1m_poa: string | null; asset: string | null; chain: string | null; test: boolean }
 export interface BestQuote { quote_id: string | null; side: string | null; amount_poa: string | null; expected: { pay: string | null; pay_atomic: string | null; pay_asset: string | null; poa_gross: string | null; poa_net: string | null }; fee: QuoteFee; avg_price_per_1m: string | null; best_ask_per_1m: string | null; covers: boolean; count: number; levels: BestQuoteLevel[]; thin: boolean; expires_ts: number | null; book_version: number | null }
-export interface BookCostAsk { offer_id: string | null; asset: string | null; chain: string | null; px: number | null; poa: number | null; want: number | null; cost_lamports: string | null; fee_lamports: string | null; cost_sol: string | null; cost_usd: string | null; takeable: boolean; held: boolean; test: boolean }
+export interface BookCostAsk { offer_id: string | null; asset: string | null; chain: string | null; px: string | null; poa: string | null; want: string | null; cost_lamports: string | null; fee_lamports: string | null; cost_sol: string | null; cost_usd: string | null; takeable: boolean; held: boolean; test: boolean }
 export interface BookCost { v: number | null; synced_at: string | null; stale: boolean; fee_bp: number; asks: BookCostAsk[] }
 export interface StreamEvent { event: string; id?: string; data: any }
 export interface StreamOptions {
