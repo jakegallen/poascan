@@ -55,6 +55,10 @@ B58 = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
 HEXONLY = re.compile(r"^[0-9a-fA-F]+$")   # a tx id prefix, never a wallet
 SOURCE = "fast-index"
 PUBLIC_NAME = "fast index"
+# WS2 frozen guard (POASCAN_FX_FROZEN_GUARD, default off). When the overview still answers but the index stopped
+# ingesting (synced_at has not moved for POASCAN_FX_FROZEN_S), stop spending the read budget on ids it cannot have.
+FROZEN_GUARD = os.environ.get("POASCAN_FX_FROZEN_GUARD", "") in ("1", "true")
+FROZEN_S = _env_i("POASCAN_FX_FROZEN_S", 3600, 60, 86400)   # synced_at still for this long while the overview is OK: Paused
 
 class Unavailable(Exception):
     """Off, over budget, backing off or failed: the caller takes the minepoa.com path."""
@@ -231,11 +235,16 @@ def sync(now=None, sleep=time.sleep):
     except Unavailable:
         st["checked_at"] = int(now); _put_state(st); return False
     seg = segment_for(ov.get("chain"))
+    prev_synced = st.get("synced_at"); new_synced = _int(ov.get("synced_at"))
     st.update(checked_at=int(now), ok_at=int(now), chain=ov.get("chain"), segment=seg, index_txs=_int(ov.get("txs")), index_identities=_int(ov.get("identities")),
-              newest_tx_ts=_int(ov.get("newest_tx_ts")), synced_at=_int(ov.get("synced_at")), anchors=_int(ov.get("anchors")))
+              newest_tx_ts=_int(ov.get("newest_tx_ts")), synced_at=new_synced, anchors=_int(ov.get("anchors")))
+    if FROZEN_GUARD:   # the last time synced_at changed; seeded on first read so there is a grace window before Paused
+        if new_synced != prev_synced or not st.get("synced_moved_at"): st["synced_moved_at"] = int(now)
     if seg is None:   # the index serves a chain the segments config does not know: store nothing until the config does
         st["state_note"] = "unknown chain"; _put_state(st); return False
     st.pop("state_note", None)
+    if FROZEN_GUARD and _frozen(now, st)[0]:   # index not syncing: one overview read a run, no tx pages, no anchors or ext
+        _put_state(st); return True
     ck = f"fx:cursor:s{seg}"; cur = (db.get_blob(ck)[0] or {})
     cursor = cur.get("cursor"); stored = int(cur.get("stored") or 0); diag = cur.get("new_by_type") or {}
     pages = PAGES if not cur.get("caught_up") else 1; caught = bool(cur.get("caught_up"))
@@ -293,6 +302,7 @@ def bodies(n=None, sleep=time.sleep):
     """Up to n grade seal bodies (BODIES_PER_MIN a run, one run a minute), newest first, only seals the index should
     already hold (at or before its newest tx). Each is read once; only the seal to answer link is kept."""
     if not enabled(): return 0
+    if FROZEN_GUARD and _frozen()[0]: return 0   # frozen: nothing newer to read; stop seal body reads
     n = BODIES_PER_MIN if n is None else n
     if n <= 0: return 0
     init(); st = _state(); tip = st.get("newest_tx_ts"); seg = st.get("segment")
@@ -348,6 +358,10 @@ def tx_detail(tid, visitor=True):
     """A tx detail shaped like minepoa's (id, type, from_addr, to_addr, amount, epoch, ts, atts, final, memo, body), or None.
     Never raises: off, over budget, failing or not indexed yet all read None and the caller goes to minepoa.com."""
     if not enabled() or not TXID.match(tid or "") or _neg_hit("t" + tid): return None
+    if FROZEN_GUARD and _frozen()[0]:   # frozen: only ids the index already has (in txs at or before its tip); never read beyond it
+        st = _state(); tip = st.get("newest_tx_ts")
+        row = db.q1("SELECT ts FROM txs WHERE id=?", (tid,)) if tip else None
+        if not (row and row["ts"] is not None and int(row["ts"]) <= int(tip)): return None
     try: r = tx(tid, visitor=visitor)
     except Unavailable: return None
     if not r or not isinstance(r.get("body"), dict): _neg_put("t" + tid); return None
@@ -363,6 +377,7 @@ ADDR_CACHE_S, ADDR_CACHE_MAX = 60, 200   # 1.26.234: max 500 -> 200, and copies 
 def address(a, visitor=True):
     """The index's address view (balance, external links, the last 100 txs), cached 60 s; None when unavailable."""
     if not enabled() or not ADDR.match(a or ""): return None
+    if FROZEN_GUARD and _frozen()[0]: return None   # frozen: skip the address read, the caller takes minepoa.com
     hit = _addr_cache.get(a)
     if hit and time.time() - hit[0] < ADDR_CACHE_S: return hit[1]
     try: d = _get("address?q=" + a, "address", visitor=visitor)
@@ -410,19 +425,42 @@ def resolve_external(q, allow_fetch=True):
     return out
 
 # ---------------- state for Health, the status dot and /api/health ----------------
+def _frozen(now=None, st=None):
+    """While the guard is on: the overview still answers (a recent ok_at) but synced_at has not moved for longer than
+    FROZEN_S. Returns (True, frozen_since_ts) where frozen_since is the index's own tip, else (False, None). Off: (False, None)."""
+    if not FROZEN_GUARD: return (False, None)
+    st = st if st is not None else _state()
+    moved = st.get("synced_moved_at"); ok_at = st.get("ok_at")
+    if not moved or not ok_at: return (False, None)
+    now = now or time.time()
+    if now - ok_at > max(FROZEN_S, SYNC_S * 2): return (False, None)   # the overview is not answering either: that is Down, not Paused
+    if now - moved > FROZEN_S: return (True, st.get("newest_tx_ts"))
+    return (False, None)
+
+def _pt_human(ts):
+    """'Dec 7, 4:17 PM' in US Pacific time: the exact paused note copy, no suffix (same PT rule as ui.pt_z)."""
+    from .ui import _pt_offset
+    ts = int(ts); p = time.gmtime(ts + _pt_offset(ts) * 3600)
+    return f'{time.strftime("%b", p)} {p.tm_mday}, {(p.tm_hour % 12) or 12}:{p.tm_min:02d} {"AM" if p.tm_hour < 12 else "PM"}'
+
 def feed(now=None):
-    """The Fast index feed row: OK, Degraded (behind by more than LAG_DEGRADED_S, or failing with a recent good read) or
-    Down (no good read for DOWN_S, or far behind). None when the index is off or not read yet."""
+    """The Fast index feed row: OK, Degraded (behind by more than LAG_DEGRADED_S, or failing with a recent good read),
+    Paused (the overview answers but the index stopped syncing, guard only) or Down (no good read for DOWN_S, or far
+    behind). None when the index is off or not read yet."""
     if not enabled(): return None
     now = now or time.time(); st = _state()
     lo = max(_last["ok"] or 0, st.get("ok_at") or 0) or None; lag = lag_s(now, st)
+    frozen, since = _frozen(now, st)
     if not lo:
         if not st.get("checked_at"): return None
         state = "Down"
+    elif frozen: state = "Paused"
     elif now - lo > DOWN_S or (lag is not None and lag > 4 * DOWN_S): state = "Down"
     elif (lag is not None and lag > LAG_DEGRADED_S) or _fails[0] >= 3: state = "Degraded"
     else: state = "OK"
-    return dict(label="Fast index", state=state, last_ok=lo, lag_s=lag)
+    out = dict(label="Fast index", state=state, last_ok=lo, lag_s=lag)
+    if frozen: out["frozen"] = True; out["frozen_since"] = since
+    return out
 
 STARTED = time.time()
 
@@ -436,18 +474,28 @@ def public_state(now=None):
     if not enabled(): return dict(enabled=False)
     now = now or time.time(); st = _state(); f = feed(now) or {}
     cov = coverage(now)
-    return dict(enabled=True, state=f.get("state"), lag_s=f.get("lag_s"), newest_tx_ts=st.get("newest_tx_ts"), synced_at=st.get("synced_at"),
+    out = dict(enabled=True, state=f.get("state"), lag_s=f.get("lag_s"), newest_tx_ts=st.get("newest_tx_ts"), synced_at=st.get("synced_at"),
                 checked_at=st.get("checked_at"), chain=st.get("chain"), segment=st.get("segment"), index_txs=st.get("index_txs"),
                 backfill=dict(caught_up=bool(st.get("caught_up")), cursor_ts=st.get("cursor_ts"), rows_read=st.get("stored"), new_to_archive=st.get("new_to_archive"),
                               new_by_type=st.get("new_by_type") or {}),
                 seals=dict(linked=cov["linked"], seal_txs=cov["seals"], counted_through_ts=cov["through_ts"], complete_after_ts=cov["complete_after_ts"]),
                 requests=requests_report(now), sync_every_s=SYNC_S)
+    if f.get("frozen"):
+        since = f.get("frozen_since")
+        out["frozen"] = True
+        out["frozen_since"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(since))) if since else None
+        out["reason"] = "index not syncing"
+    return out
 
 def pill_line(now=None):
     """(text, html) for the status dot note, or None: how current the indexed cache is."""
     if not enabled(): return None
     f = feed(now)
     if not f: return None
+    if f.get("frozen"):
+        since = f.get("frozen_since")
+        t = (f"Fast index paused at {_pt_human(since)}. Reading minepoa.com." if since else "Fast index paused. Reading minepoa.com.")
+        return (t, t)
     lag = f.get("lag_s")
     if f["state"] == "Down": return ("Fast index unavailable. Reading minepoa.com.", "Fast index unavailable. Reading minepoa.com.")
     if lag is None: return None
