@@ -287,6 +287,30 @@ class SwapClient(_Base, _swap.SwapOps):
         """S1: POA in USD from filled swaps only (GET /price). usd_per_poa may be None when the window is thin."""
         return self.price(**_market.no_fee_override(opts))
 
+    def best_offer(self, **opts):
+        """S4 WS16: the single cheapest whole offer that covers the amount (GET /quote2?pick=best_offer), 1% fee surfaced once. See poascan.market.best_offer.
+        Returns {"unsupported": True} when the host answers 400 or 404 for pick (an older POASwap without it)."""
+        opts = _market.no_fee_override(opts)
+        try:
+            reply = self.quote2(pick="best_offer", **opts)
+        except (E.BadRequest, E.NotFound) as e:
+            if e.status in (400, 404):
+                return {"unsupported": True}
+            raise
+        return _market.best_offer(reply)
+
+    def best_offers(self, **opts):
+        """S4 WS23: the n cheapest whole offers that each fully cover the amount (GET /quote2?pick=best_offers); USD sizing (amount_usd) echoed in conversion. See poascan.market.best_offers.
+        Returns {"unsupported": True} when the host answers 400 or 404 for pick (an older POASwap without it)."""
+        opts = _market.no_fee_override(opts)
+        try:
+            reply = self.quote2(pick="best_offers", **opts)
+        except (E.BadRequest, E.NotFound) as e:
+            if e.status in (400, 404):
+                return {"unsupported": True}
+            raise
+        return _market.best_offers(reply)
+
     def quote_to_take(self, offer_id, **opts):
         """Plan for taking one open offer, as data; fails closed. See poascan.plan.quote_to_take. Nothing is taken."""
         return _plan.quote_to_take(self, offer_id, **opts)
