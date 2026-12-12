@@ -53,10 +53,14 @@ def unit():
     for dp, _, fs in os.walk(os.path.join(ROOT, "poascan")):
         for fn in fs:
             if not fn.endswith(".py"): continue
-            s = open(os.path.join(dp, fn)).read()
+            path = os.path.join(dp, fn); rel = os.path.relpath(path, ROOT).replace(os.sep, "/")
+            s = open(path).read()
             if fn == "swapflag.py":   # the one allowed read: POASwap's public swap status, plain GET, nothing else
                 check("swapflag.py: only the public status URL, GET only, no regcode", "regcode" not in s and "data=" not in s and "method=" not in s
                       and set(re.findall(r"https://poaswap\.io[^\s\"',)]*", s)) <= {"https://poaswap.io/api/v1/swaps/status", "https://poaswap.io/start"}); continue
+            if rel == "poascan/swap/reference.py":   # the other allowed read: POASwap's public price and fx, plain GET, nothing else
+                check("swap/reference.py: only the public price and fx routes, GET only, no regcode", "regcode" not in s and "data=" not in s and "method=" not in s
+                      and set(re.findall(r"/api/v1/[a-z]+", s)) <= {"/api/v1/price", "/api/v1/fx"}); continue
             if "urlopen" in s or "http.client" in s or "socket" in s:
                 check(f"outbound module {fn} never names poaswap", "poaswap" not in s.lower() and "regcode" not in s)
     from poascan import indexer as IX

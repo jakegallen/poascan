@@ -804,6 +804,40 @@ export declare class MakerRecords {
   get(scan: { request: BaseClient["request"] }, addr: string, options?: MakerRecordOptions): Promise<MakerRecord>;
 }
 export declare function listSwaps(scan: { request: BaseClient["request"] }, options?: ListSwapsOptions): Promise<SwapRow[]>;
+
+/** SDK S7 (POASwap items 1, 2): the swap v2 / buy-flow-shape versions this module reports. */
+export declare const SWAP_FLOW_VERSIONS: readonly ["v1", "v2"];
+/** One step of the taker's buy flow. signs: needs a wallet signature from you. read: a poll. mayCollapse / removed: v2 "fewer approvals" notes. */
+export interface BuyFlowStep { name: string; signs: boolean; read: boolean; mayCollapse?: boolean; removed?: boolean }
+/** The taker's steps in the current v1 buy flow, in order. */
+export declare const BUY_FLOW_V1_STEPS: readonly BuyFlowStep[];
+/** The signing steps of the v1 buy flow (approve, sign_receipt, broadcast): 3. */
+export declare const BUY_APPROVALS_V1: number;
+export interface SwapFlowSource { flag: string; path: string; value: unknown; active?: boolean }
+export interface SwapFlowShape {
+  version: "v1" | "v2";
+  detected: {
+    swapV2: boolean;
+    flowShape: boolean;
+    specVersion: string | null;
+    specReady: boolean;
+    /** The /api/params swap v2 activation time (unix seconds), or null. version is v2 when this is at or before now. */
+    swapV2FromTs: number | null;
+    /** payer-bind, reported on its own: true when payerBindFromTs is at or before now. Separate from the version decision. */
+    payerBind: boolean;
+    payerBindFromTs: number | null;
+    sources: SwapFlowSource[];
+  };
+  /** approvals and claimStep are null when v2 is advertised but the server has not stated them (UNVERIFIED). */
+  buy: { approvals: number | null; claimStep: boolean | null; steps: BuyFlowStep[] };
+  take: { steps: string[] };
+  unverified: string[];
+  readOnly: true;
+  note: string;
+}
+/** Report the buy flow shape, feature-detected from a server-info object the caller fetched (/check, /netfacts, /status, /limits or a
+ *  features/capabilities block). Pure and read only; never fetches. Default is the v1 shape until the server advertises swap v2 / flow-shape. */
+export declare function swapFlowShape(info: unknown, opts?: { prefer?: "auto" | "v1"; now?: number | null }): SwapFlowShape;
 export type TakeStashState = "waiting_seller" | "receipt_ready" | "broadcast" | "claim_ready" | "filled" | "expired" | "revoked";
 export interface TakeStashArgs { offer: string; taker: string; ref: string; paymentB64: string; intent?: string | Record<string, any> }
 export interface TakeStashReply { ref: string | null; status: TakeStashState | null; holdUntil: number | null; expiresTs: number | null; terminal: boolean; unsupported?: boolean; raw: any }
