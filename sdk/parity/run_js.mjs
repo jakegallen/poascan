@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard } from "../js/src/index.js";
+import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict } from "../js/src/index.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const vectors = JSON.parse(readFileSync(join(HERE, "vectors.json"), "utf8"));
@@ -23,6 +23,25 @@ const FNS = {
   quote_plan: (c) => quotePlan(camelKeys(c.kwargs || {})),
   routed_offer_ids: (c) => routedOfferIds(fixture(c.fixture)),
   routed_offer_guard: (c) => routedOfferGuard(fixture(c.fixture)),
+  // ladderPlan carries BigInt micros internally; project to the price and want strings (and reason codes) both languages must
+  // agree on. Keys are snake_case in both runners so the normalizer compares them directly. The option names are mapped by hand
+  // because the generic camelKeys lowercases the "m" in "per_1m".
+  ladder_plan: (c) => {
+    const k = c.kwargs || {};
+    const p = ladderPlan({ pair: k.pair, poa: k.poa, steps: k.steps, curve: k.curve,
+      lowPricePer1M: k.low_price_per_1m, highPricePer1M: k.high_price_per_1m,
+      ttlSeconds: k.ttl_seconds, verifiedAddress: k.verified_address, idempotencyKey: k.idempotency_key });
+    return { ok: p.ok, price_low: p.priceLow, price_high: p.priceHigh,
+      prices: p.rungs.map((r) => r.pricePer1M), wants: p.rungs.map((r) => (r.params ? r.params.want_amount : null)),
+      reason_codes: p.reasons.map((r) => r.code) };
+  },
+  best_offer: (c) => bestOffer(fixture(c.fixture)),
+  best_offers: (c) => bestOffers(fixture(c.fixture)),
+  rate_label: (c) => rateLabel(...c.args),
+  quorum_via_of: (c) => quorumViaOf(...c.args),
+  is_idempotency_key: (c) => isIdempotencyKey(...c.args),
+  is_evm_chain: (c) => isEvmChain(...c.args),
+  offer_status_verdict: (c) => offerStatusVerdict(...c.args),
 };
 
 const out = { version: pkgVersion, cases: [] };
