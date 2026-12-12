@@ -496,11 +496,24 @@ def resolve(offer, now=None):
                 "updated=? WHERE offer_id=?", (st, now, offer))
 
 def job_fx():
-    """Public USD reference for SOL/ETH (CoinGecko simple price). Display only; POA itself has no market price."""
+    """Public USD reference for SOL/ETH (CoinGecko simple price). Display only; POA itself has no market price.
+    With POASCAN_PRICE_PARITY on, SOL follows POASwap's /api/v1/fx (the venue that settles the fills) when it is fresh,
+    and CoinGecko is only the fallback; a fallback rate past STALE_FX_S reads as null so the site shows no USD rather
+    than a guessed one. Flag off this is the same direct CoinGecko read as before, byte for byte. ETH stays on CoinGecko
+    (POASwap /api/v1/fx is SOL-USD only; UNVERIFIED whether it will carry ETH)."""
     try:
         req = urllib.request.Request("https://api.coingecko.com/api/v3/simple/price?ids=solana,ethereum&vs_currencies=usd", headers={"User-Agent": H.UA})
         with urllib.request.urlopen(req, timeout=20) as r: d = json.loads(r.read())
         fx = {"SOL": d.get("solana", {}).get("usd"), "ETH": d.get("ethereum", {}).get("usd"), "src": "CoinGecko"}
+        if not C.PRICE_PARITY:
+            if fx["SOL"] or fx["ETH"]: H.put_blob("fx", fx)
+            return
+        from . import reference as R
+        rate, as_of, stale = R.fx_rate("SOL")
+        if rate is not None and not stale:
+            fx["SOL"] = str(rate); fx["src"] = "POASwap"; fx["as_of"] = as_of
+        else:                                            # POASwap stale or null: the fresh CoinGecko read, stamped now
+            fx["as_of"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(time.time())))
         if fx["SOL"] or fx["ETH"]: H.put_blob("fx", fx)
     except Exception as e:
         log.warning("fx: %s", e)

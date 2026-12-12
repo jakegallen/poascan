@@ -1,0 +1,93 @@
+"""WS3 price parity (poascan/swap/reference.py + market.py, flag POASCAN_PRICE_PARITY): POAScan's USD figures follow
+POASwap, the venue that settles the fills, instead of its own float math that drifted to more than 3000x POASwap's
+number. No network: a fake opener stands in for poaswap.io, a temp database holds the blobs.
+Checks: local_price reproduces POASwap's 1.8 per 1M POA from a recorded fills fixture, dropping test and small fills
+(and the naive all-fills number is wildly bigger, the bug this fixes); POASwap answer passthrough adds reference_source,
+reference_as_of, local and agrees; a copy older than KEEP_S falls back to the local computation; the reference module is
+Decimal only (no float); flag off /api/v1/price keeps its original shape (no parity fields). Usage: python3 tools/price_parity_test.py"""
+import os, sys, tempfile, time
+from decimal import Decimal
+os.environ["POASCAN_DB"] = os.path.join(tempfile.mkdtemp(), "t.db")
+os.environ["POA_BASE"] = "http://127.0.0.1:9"
+os.environ["POASCAN_PRICE_PARITY"] = "1"
+os.environ["POASWAP_API_BASE"] = "https://poaswap.io"
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+sys.path.insert(0, ROOT)
+
+from poascan import db   # noqa: E402
+db.init()
+from poascan.swap import reference as R, market as M, config as C   # noqa: E402
+
+fails = []
+def check(name, ok):
+    print(("ok   " if ok else "FAIL ") + name); ok or fails.append(name)
+
+NOW = int(time.time())
+
+# ---- fixture: six legitimate SOL fills at 1.8 USD per 1,000,000 POA, plus a test fill and a sub-1000-POA fill that
+# POASwap excludes. Including those two drags the number to thousands; excluding them gives 1.8. ----
+LEGIT = [dict(ts=NOW - 3600 - i * 60, poa="1000000", usd="1.80", test=False) for i in range(6)]
+NOISE = [dict(ts=NOW - 100, poa="1", usd="6000", test=False),        # 6e9 per 1M, but under the 1000-POA floor
+         dict(ts=NOW - 50, poa="1000000", usd="6000", test=True)]    # a test fill POASwap marks
+FILLS = LEGIT + NOISE
+
+loc = R.local_price(FILLS, NOW)
+check("local reproduces 1.8 per 1M POA with the exclusions", loc["usd_per_1m_poa"] == "1.8" and loc["shown"] is True)
+check("local counted only the 6 legit fills", loc["fills_7d"] == 6)
+
+# drift: with few fills the basis is the last fill, so one recent sub-1000-POA fill at a nonsense price takes over when
+# it is not excluded. Excluding it (the fix) keeps 1.8; not excluding it (the old behavior) explodes.
+FEW = [dict(ts=NOW - 200, poa="1000000", usd="1.80", test=False),
+       dict(ts=NOW - 150, poa="1000000", usd="1.80", test=False),
+       dict(ts=NOW - 50, poa="1", usd="6000", test=False)]       # most recent, 6000 per POA, but under the 1000 floor
+excl = R.local_price(FEW, NOW)
+naive = R.local_price(FEW, NOW, min_fill_poa=Decimal("0"))
+check("few-fills with exclusion stays at 1.8 (last legit fill)", excl["usd_per_1m_poa"] == "1.8")
+check("few-fills without exclusion explodes (the drift this fixes)", Decimal(naive["usd_per_1m_poa"]) > Decimal("1000"))
+
+# ---- POASwap passthrough: a fresh /price copy is returned as is plus the additive fields ----
+PX_BODY = dict(usd_per_poa="0.0000018", usd_per_1m_poa=1.8, shown=True, thin=False, fills_7d=12,
+               test_excluded_fills=12, small_excluded_fills=3, min_fill_poa=1000.0, reference="market")
+R.market_price = lambda now=None: (dict(PX_BODY), 30)
+M.S.swaps_all = lambda: [dict(status="filled", fill_ts=NOW - 3600 - i * 60, poa=1000000.0, want=1.80, asset="USDC", fill_usd=None) for i in range(6)]
+out = M._price_parity(NOW)
+check("passthrough keeps POASwap usd_per_1m_poa", out["usd_per_1m_poa"] == 1.8)
+check("passthrough tags reference_source poaswap", out["reference_source"] == "poaswap")
+check("passthrough carries reference_as_of", isinstance(out.get("reference_as_of"), str) and out["reference_as_of"].endswith("Z"))
+check("passthrough carries a local computation", isinstance(out.get("local"), dict) and out["local"]["reference_source"] == "local")
+check("passthrough agrees is True (within 1%)", out["agrees"] is True)
+
+# ---- stale rule: a copy older than KEEP_S is not used; POAScan serves the local computation ----
+R.market_price = lambda now=None: (None, R.KEEP_S + 100)
+out2 = M._price_parity(NOW)
+check("stale POASwap falls back to local", out2["reference_source"] == "local")
+check("local fallback still shows 1.8", out2["usd_per_1m_poa"] == "1.8")
+check("local fallback agrees is None", out2["agrees"] is None)
+
+# ---- fx_rate: POASwap string rate used; stale or null gives no rate ----
+R._mem["fx"] = dict(body=dict(pair="SOL-USD", rate="56.85", as_of="2026-12-12T00:00:00Z", stale=False), ts=NOW, err=None)
+R._load_once = lambda: None
+import poascan.swap.host as _H
+_H.put_blob("pxref:fx", dict(body=R._mem["fx"]["body"], fetched_at=NOW))
+rate, as_of, stale = R.fx_rate("SOL", NOW)
+check("fx_rate reads POASwap rate as Decimal", rate == Decimal("56.85") and stale is False)
+_H.put_blob("pxref:fx", dict(body=dict(pair="SOL-USD", rate=None, as_of="x", stale=True), fetched_at=NOW))
+R._mem["fx"] = dict(body=dict(pair="SOL-USD", rate=None, as_of="x", stale=True), ts=NOW, err=None)
+rate2, _, stale2 = R.fx_rate("SOL", NOW)
+check("fx_rate null/stale gives no rate", rate2 is None and stale2 is True)
+
+# ---- reference module is Decimal only ----
+src = open(os.path.join(ROOT, "poascan", "swap", "reference.py"), encoding="utf-8").read()
+check("reference.py has no float(", "float(" not in src)
+
+# ---- flag off: /api/v1/price keeps its original shape (no parity fields) ----
+M.C.PRICE_PARITY = False
+M.S.swaps_all = lambda: [dict(status="filled", fill_ts=NOW - 3600 - i * 60, poa=1000000.0, want=1.80, asset="USDC", fill_usd=None) for i in range(6)]
+off = M.price()
+check("flag off adds no reference_source", "reference_source" not in off)
+check("flag off adds no local field", "local" not in off and "agrees" not in off)
+check("flag off still computes a price", off.get("usd_per_1m_poa") is not None)
+M.C.PRICE_PARITY = True
+
+print(("\nFAILED: " + ", ".join(fails)) if fails else "\nall ok")
+sys.exit(1 if fails else 0)
