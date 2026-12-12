@@ -14,6 +14,11 @@ Covered exports (JS name / Python name):
 - `quotePlan` / `quote_plan` - pure maker quote plan
 - `routedOfferIds` / `routed_offer_ids` - routed offer ids in a quote or compose body
 - `routedOfferGuard` / `routed_offer_guard` - per-leg routed-offer guard
+- `rateLabel` / `rate_label` - release-rate percent label
+- `quorumViaOf` / `quorum_via_of` - typed quorum route (batch, single or none)
+- `isIdempotencyKey` / `is_idempotency_key` - idempotency-key shape check
+- `isEvmChain` / `is_evm_chain` - EVM chain membership
+- `offerStatusVerdict` / `offer_status_verdict` - take verdict from a /status read (stuck, contested, unreadable)
 
 All of these are pure and read-only. The harness never opens a socket, never touches a key, and never moves money.
 
