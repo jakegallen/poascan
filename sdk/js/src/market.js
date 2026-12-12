@@ -102,6 +102,86 @@ export function bookCost(book, { pair } = {}) {
   return { v: b.v ?? null, synced_at: b.synced_at ?? null, stale: flag(b.stale), fee_bp: SWAP_FEE_BP, asks };
 }
 
+// S4 (WS16, WS23): best-offer and best-offers reads over the same hosted /quote2, plus USD-sized quoting. Each walks the book
+// from the cheapest ask and returns one whole offer (WS16) or the n cheapest whole offers that each fully cover the amount
+// (WS23). The 1% swap fee stays set and applied once by POASwap server-side; the SDK only surfaces it. USD sizing (amount_usd)
+// is converted once by POASwap with the WS21 SOL/USD rate and echoed back, never recomputed here. Read only and keyless.
+
+/** The fee block (bp, poa, applied "once", paid_by) normalized; poa stays a Decimal string, never a float. */
+function quoteFee(fee) {
+  const f = fee && typeof fee === "object" ? fee : {};
+  return { bp: f.bp ?? null, poa: money(f.poa), applied: f.applied ?? null, paid_by: f.paid_by ?? null };
+}
+
+/** One candidate offer from a pick=best_offer or best_offers reply (the whole-offer level shape plus the pick extras).
+ *  Every money field stays a Decimal/integer string; fee_leg is passed through as the server sent it (null when absent). */
+function offerCandidate(level) {
+  const l = level && typeof level === "object" ? level : {};
+  return {
+    offer_id: l.offer_id ?? l.id ?? null,
+    poa: money(l.poa),
+    pay: money(l.pay),
+    pay_atomic: money(l.pay_atomic),
+    price_per_1m_poa: money(l.price_per_1m_poa),
+    asset: l.asset ?? null,
+    chain: l.chain ?? null,
+    total_lamports: money(l.total_lamports),                              // pick=best_offer
+    cost_lamports: money(l.cost_lamports),                                // pick=best_offers
+    fully_payable: Object.prototype.hasOwnProperty.call(l, "fully_payable") ? flag(l.fully_payable) : null,   // pick=best_offers
+    fee_leg: l.fee_leg ?? null,                                           // passed through while the wallet is live
+    test: flag(l.test),
+  };
+}
+
+/** GET /quote2?pick=best_offer normalized (WS16): the single cheapest whole offer that covers the amount, with the 1% fee
+ *  surfaced once. covers is false and offer may be null when no one offer covers it; route_hint then carries the multi-offer
+ *  route unchanged. Every money field is a Decimal/integer string. */
+export function bestOffer(reply) {
+  const d = reply && typeof reply === "object" ? reply : {};
+  return {
+    quote_id: d.quote_id ?? null,
+    side: d.side ?? null,
+    pick: "best_offer",
+    amount_poa: money(d.amount_poa),
+    covers: flag(d.covers),
+    shortfall_poa: money(d.shortfall_poa),
+    offer: d.offer && typeof d.offer === "object" ? offerCandidate(d.offer) : null,
+    fee: quoteFee(d.fee),
+    avg_price_per_1m: money(d.avg_price_per_1m),
+    best_ask_per_1m: money(d.best_ask_per_1m),
+    route_hint: d.route_hint ?? null,
+    thin: flag(d.thin),
+    expires_ts: d.expires_ts ?? null,
+    book_version: d.book_version ?? null,
+  };
+}
+
+/** GET /quote2?pick=best_offers normalized (WS23): the n cheapest whole offers that each fully cover the amount, cheapest
+ *  first, each carrying its own cost_lamports and fully_payable, with the 1% fee surfaced once. route_hint carries the
+ *  multi-offer route when no single offer covers the whole amount. When the request was sized in USD (amount_usd), conversion
+ *  echoes the one WS21 SOL/USD rate POASwap used (usd, sol, rate, as_of); it is null otherwise. Every money field is a Decimal/integer string. */
+export function bestOffers(reply) {
+  const d = reply && typeof reply === "object" ? reply : {};
+  const offers = Array.isArray(d.offers) ? d.offers : [];
+  const q = d.quote && typeof d.quote === "object" ? d.quote : null;
+  return {
+    quote_id: d.quote_id ?? null,
+    side: d.side ?? null,
+    pick: "best_offers",
+    amount_poa: money(d.amount_poa),
+    offers: offers.filter((l) => l && typeof l === "object").map(offerCandidate),
+    count: d.count ?? offers.length,
+    fee: quoteFee(d.fee),
+    avg_price_per_1m: money(d.avg_price_per_1m),
+    best_ask_per_1m: money(d.best_ask_per_1m),
+    route_hint: d.route_hint ?? null,
+    conversion: q ? { usd: money(q.usd), sol: money(q.sol), rate: money(q.rate), as_of: q.as_of ?? null } : null,
+    thin: flag(d.thin),
+    expires_ts: d.expires_ts ?? null,
+    book_version: d.book_version ?? null,
+  };
+}
+
 /** Install the read-only market wrappers on a SwapClient class. Each routes through the hosted endpoint so the fee stays server-anchored. */
 export function installMarket(Cls) {
   /** Reliable SOL/USD rate (GET /fx), normalized. */
@@ -114,4 +194,8 @@ export function installMarket(Cls) {
   Cls.prototype.bookCost = function (options = {}) { const { pair, ...rest } = options || {}; return this.book(noFeeOverride(rest)).then((b) => bookCost(b, { pair })); };
   /** POA in USD from filled swaps only (GET /price). Passed through: usd_per_poa may be null when the window is thin. */
   Cls.prototype.usdPrice = function (options = {}) { return this.price(noFeeOverride(options)); };
+  /** S4 WS16: the single cheapest whole offer that covers the amount (GET /quote2?pick=best_offer), 1% fee surfaced once. */
+  Cls.prototype.bestOffer = function (options = {}) { return this.quote2({ ...noFeeOverride(options), pick: "best_offer" }).then(bestOffer); };
+  /** S4 WS23: the n cheapest whole offers that each fully cover the amount (GET /quote2?pick=best_offers); USD sizing (amount_usd) echoed in conversion. */
+  Cls.prototype.bestOffers = function (options = {}) { return this.quote2({ ...noFeeOverride(options), pick: "best_offers" }).then(bestOffers); };
 }

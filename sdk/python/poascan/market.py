@@ -103,3 +103,85 @@ def book_cost(book, pair=None):
                          "cost_sol": _money(a.get("cost_sol")), "cost_usd": _money(a.get("cost_usd")),
                          "takeable": _flag(a.get("takeable")), "held": _flag(a.get("held")), "test": _flag(a.get("test"))})
     return {"v": b.get("v"), "synced_at": b.get("synced_at"), "stale": _flag(b.get("stale")), "fee_bp": SWAP_FEE_BP, "asks": asks}
+
+
+# S4 (WS16, WS23): best-offer and best-offers reads over the same hosted /quote2, plus USD-sized quoting. Each walks the book
+# from the cheapest ask and returns one whole offer (WS16) or the n cheapest whole offers that each fully cover the amount
+# (WS23). The 1% swap fee stays set and applied once by POASwap server-side; the SDK only surfaces it. USD sizing (amount_usd)
+# is converted once by POASwap with the WS21 SOL/USD rate and echoed back, never recomputed here. Read only and keyless.
+
+
+def _quote_fee(fee):
+    """The fee block (bp, poa, applied "once", paid_by) normalized; poa stays a Decimal string, never a float."""
+    f = fee if isinstance(fee, dict) else {}
+    return {"bp": f.get("bp"), "poa": _money(f.get("poa")), "applied": f.get("applied"), "paid_by": f.get("paid_by")}
+
+
+def _offer_candidate(level):
+    """One candidate offer from a pick=best_offer or best_offers reply (the whole-offer level shape plus the pick extras).
+    Every money field stays a Decimal/integer string; fee_leg is passed through as the server sent it (None when absent)."""
+    l = level if isinstance(level, dict) else {}
+    return {
+        "offer_id": l.get("offer_id", l.get("id")),
+        "poa": _money(l.get("poa")),
+        "pay": _money(l.get("pay")),
+        "pay_atomic": _money(l.get("pay_atomic")),
+        "price_per_1m_poa": _money(l.get("price_per_1m_poa")),
+        "asset": l.get("asset"),
+        "chain": l.get("chain"),
+        "total_lamports": _money(l.get("total_lamports")),              # pick=best_offer
+        "cost_lamports": _money(l.get("cost_lamports")),                # pick=best_offers
+        "fully_payable": _flag(l.get("fully_payable")) if "fully_payable" in l else None,   # pick=best_offers
+        "fee_leg": l.get("fee_leg"),                                    # passed through while the wallet is live
+        "test": _flag(l.get("test")),
+    }
+
+
+def best_offer(reply):
+    """GET /quote2?pick=best_offer normalized (WS16): the single cheapest whole offer that covers the amount, with the 1% fee
+    surfaced once. covers is False and offer may be None when no one offer covers it; route_hint then carries the multi-offer
+    route unchanged. Every money field is a Decimal/integer string."""
+    d = reply if isinstance(reply, dict) else {}
+    offer = d.get("offer")
+    return {
+        "quote_id": d.get("quote_id"),
+        "side": d.get("side"),
+        "pick": "best_offer",
+        "amount_poa": _money(d.get("amount_poa")),
+        "covers": _flag(d.get("covers")),
+        "shortfall_poa": _money(d.get("shortfall_poa")),
+        "offer": _offer_candidate(offer) if isinstance(offer, dict) else None,
+        "fee": _quote_fee(d.get("fee")),
+        "avg_price_per_1m": _money(d.get("avg_price_per_1m")),
+        "best_ask_per_1m": _money(d.get("best_ask_per_1m")),
+        "route_hint": d.get("route_hint"),
+        "thin": _flag(d.get("thin")),
+        "expires_ts": d.get("expires_ts"),
+        "book_version": d.get("book_version"),
+    }
+
+
+def best_offers(reply):
+    """GET /quote2?pick=best_offers normalized (WS23): the n cheapest whole offers that each fully cover the amount, cheapest
+    first, each carrying its own cost_lamports and fully_payable, with the 1% fee surfaced once. route_hint carries the
+    multi-offer route when no single offer covers the whole amount. When the request was sized in USD (amount_usd), conversion
+    echoes the one WS21 SOL/USD rate POASwap used (usd, sol, rate, as_of); it is None otherwise. Every money field is a Decimal/integer string."""
+    d = reply if isinstance(reply, dict) else {}
+    offers = d.get("offers") if isinstance(d.get("offers"), list) else []
+    q = d.get("quote") if isinstance(d.get("quote"), dict) else None
+    return {
+        "quote_id": d.get("quote_id"),
+        "side": d.get("side"),
+        "pick": "best_offers",
+        "amount_poa": _money(d.get("amount_poa")),
+        "offers": [_offer_candidate(l) for l in offers if isinstance(l, dict)],
+        "count": d.get("count", len(offers)),
+        "fee": _quote_fee(d.get("fee")),
+        "avg_price_per_1m": _money(d.get("avg_price_per_1m")),
+        "best_ask_per_1m": _money(d.get("best_ask_per_1m")),
+        "route_hint": d.get("route_hint"),
+        "conversion": {"usd": _money(q.get("usd")), "sol": _money(q.get("sol")), "rate": _money(q.get("rate")), "as_of": q.get("as_of")} if q else None,
+        "thin": _flag(d.get("thin")),
+        "expires_ts": d.get("expires_ts"),
+        "book_version": d.get("book_version"),
+    }
