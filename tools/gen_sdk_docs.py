@@ -27,11 +27,11 @@ GENERATED = ["operations", "reference-js", "reference-python"]
 # source module (JS file or Python module) -> guide page
 JS_PAGE = {"autosign.js": "auto-sign", "autopay.js": "auto-pay", "risk.js": "risk", "daemon.js": "daemon", "feed.js": "feed", "ledger.js": "pnl",
            "quote.js": "quote-scanner", "evm.js": "evm", "selfcustody.js": "self-custody", "flow.js": "swaps", "intents.js": "swaps", "plan.js": "swaps",
-           "alerts.js": "swaps", "timing.js": "swaps", "errors.js": "errors", "core.js": "clients", "stream.js": "clients", "webhooks.js": "clients",
+           "alerts.js": "swaps", "timing.js": "swaps", "taker.js": "swaps", "errors.js": "errors", "core.js": "clients", "stream.js": "clients", "webhooks.js": "clients",
            "webhooks-core.js": "clients", "account.js": "clients", "update.js": "clients", "update-cache.js": "clients", "keys-file.js": "daemon",
            "index.js": "clients", "index.browser.js": "clients"}
 PY_PAGE = {"autosign": "auto-sign", "autopay": "auto-pay", "risk": "risk", "daemon": "daemon", "feed": "feed", "ledger": "pnl", "quote": "quote-scanner",
-           "evm": "evm", "selfcustody": "self-custody", "flow": "swaps", "intents": "swaps", "plan": "swaps", "alerts": "swaps", "timing": "swaps",
+           "evm": "evm", "selfcustody": "self-custody", "flow": "swaps", "intents": "swaps", "plan": "swaps", "alerts": "swaps", "timing": "swaps", "taker": "swaps",
            "errors": "errors", "client": "clients", "stream": "clients", "webhooks": "clients", "account": "clients", "update": "clients"}
 PAGE_TITLE = {"auto-sign": "Maker auto-sign", "auto-pay": "Taker auto-pay", "risk": "Risk limits", "daemon": "Swap daemon", "feed": "Event feed",
               "pnl": "P&L ledger", "quote-scanner": "Auto-quote and scanner", "evm": "ETH and EVM", "self-custody": "Self-custody", "swaps": "Swaps",
