@@ -64,6 +64,32 @@ export declare const LADDER_CURVES: readonly ["linear", "geometric"];
 export declare const LADDER_MAX_STEPS: 50;
 /** S6: POA base units in one whole POA (six decimals). */
 export declare const POA_MICROS: 1000000;
+/** S6 part 2: the public terms of a maker listing. No key or token is ever in here. */
+export interface MakerListingWant { chain: string | null; asset: string | null; amount: string | null; to: string | null }
+/** S6 part 2: one normalized maker event. poa and want.amount are strings; id, ts and expiresTs are numbers. relist is present only on relist_ready. */
+export interface MakerEvent { id: number | null; event: string | null; offer: string | null; ts: number | null; at: string | null; listing: { poa: string | null; want: MakerListingWant; expiresTs: number | null }; relist?: { poa: string | null; want: MakerListingWant; note: string | null } }
+/** S6 part 2: a normalized maker events reply (poll body or SSE snapshot/event frame data). */
+export interface MakerEventsReply { events: MakerEvent[]; cursor: number; leadS: number | null; eventTypes: string[]; raw: Record<string, unknown> }
+/** S6 part 2: the maker event names POASwap emits, in listing order. */
+export declare const MAKER_EVENT_TYPES: readonly ["listing_partial", "listing_filled", "listing_expiring", "listing_expired", "relist_ready"];
+/** S6 part 2: the events that mean the listing is done (no more fills). relist_ready is a draft hint, not terminal. */
+export declare const MAKER_EVENT_TERMINAL: readonly ["listing_filled", "listing_expired"];
+/** S6 part 2: the poll path after the /api/v1 base. Behind POASWAP_MAKER_EVENTS: a NotFound means the feature is off. */
+export declare const MAKER_EVENTS_PATH: "/maker/events";
+/** S6 part 2: the SSE stream path (frames snapshot, event, ping). */
+export declare const MAKER_EVENTS_STREAM_PATH: "/maker/events/stream";
+/** S6 part 2: true when name is one of the maker event types. */
+export declare function isMakerEvent(name: unknown): boolean;
+/** S6 part 2: true when the event means the listing is done (listing_filled or listing_expired). */
+export declare function isListingTerminal(name: unknown): boolean;
+/** S6 part 2: shape the maker events request (method, path, query) for the caller's OWN authenticated orders session. Pure: opens nothing. */
+export declare function makerEventsRequest(options?: { since?: number; stream?: boolean }): { method: "GET"; path: string; query: Record<string, unknown> };
+/** S6 part 2: normalize one maker event. Defensive; a missing or renamed field is null, never a throw. */
+export declare function parseMakerEvent(e: unknown): MakerEvent;
+/** S6 part 2: normalize a maker events body (poll or SSE data) into { events, cursor, leadS, eventTypes, raw }. Defensive. */
+export declare function parseMakerEvents(body: unknown): MakerEventsReply;
+/** S6 part 2: the cursor to pass back as since next time, so each event is read once. Falls back to the given value. */
+export declare function nextCursor(parsed: unknown, fallback?: number): number;
 /** 0.8.1: the take verdict from POASwap GET /status/{offer_id} (the source of the /status page label). stuck or contested gives a blocker. */
 export interface OfferStatusVerdict { source: "poaswap_status"; read: boolean; label: string | null; stuck: boolean | null; stuckSince: string | null; contested: boolean | null; pendingIntents: number | null; blockers: PlanReason[]; warnings: PlanReason[] }
 /** 0.8.1: The take verdict (pure) for one offer from POASwap /status/{offer_id}: stuck (stuck.flag or label Stuck) or contested (status or book row) gives a blocker { code, msg }. */
