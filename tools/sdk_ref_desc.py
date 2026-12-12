@@ -23,6 +23,7 @@ DESC = {
     "POA_CHAIN_ID": "The chain id used in receipts and transactions, poa-mainnet-1.", "POA_UNIT": "Says POA amounts are whole POA, not base units.",
     "OFFER_TTL": "Offer lifetime limits in seconds: default and recommended 86400, min 60, max 2592000.",
     "FEE_BP_DEFAULT": "The taker fee in basis points the ledger assumes (100 = 1%).",
+    "SWAP_FEE_BP": "The 1% POASwap swap fee in basis points (100 = 1%); POASwap sets and applies it once server-side and the SDK only mirrors it, not configurable from here.",
     "KILL_SWITCH_ENV": "The environment variable that halts every new offer, take and payment: POASCAN_KILL_SWITCH.",
     "RISK_DEFAULTS": "The default risk limits: per trade, per 24 h, open offers and native caps.",
     "FEED_TYPES": "The event types the feed delivers: offer, intent, payment_landed, fill, release, cancel, expire.",

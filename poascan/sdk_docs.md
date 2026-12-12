@@ -2104,7 +2104,7 @@ Spec version `1.26.463`, 145 operations. Base URL `https://poascan.io`.
 
 ## client.swap: POASwap public API
 
-Spec version `1.1.13`, 48 operations. Base URL `https://poaswap.io`.
+Spec version `1.1.25`, 54 operations. Base URL `https://poaswap.io`.
 
 | JavaScript | Python | Request | Cost | Stability | Options | What it does |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -2116,9 +2116,10 @@ Spec version `1.1.13`, 48 operations. Base URL `https://poaswap.io`.
 | `book()` | `book` | `GET /book` | 1 | stable |  | Asks per pair, spread, last fill and recent fills |
 | `candles()` | `candles` | `GET /candles` | 2 | beta | `pair`, `interval`, `cursor` | Price candles per 1M POA from fills (open, high, low, close, vwap, trades), newest first, 20 a page. Self-fills left out; few trades: mark ~ and title Estimate. Few trades so far. |
 | `check()` | `check` | `GET /check` | 2 | stable | `offer`, `ref`, `receipt_ready`, `agent` | One swap's plain stage, whether money moved, the next action and txid links (public data only, never a key) |
-| `compose()` | `compose` | `GET /compose` | 4 | stable | `pair`, `side`, `amount`, `quote_id` | One exact prompt and the unsigned requests for your own Agent. Each request's auth says how minepoa.com or minepoa.org takes your key: an Authorization: Bearer header, never the URL |
+| `compose()` | `compose` | `GET /compose` | 4 | stable | `pair`, `side`, `amount`, `price`, `quote_id` | One exact prompt and the unsigned requests for your own Agent. Each request's auth says how minepoa.com or minepoa.org takes your key: an Authorization: Bearer header, never the URL |
 | `composePost(body?)` | `compose_post` | `POST /compose` | 4 | stable |  | The compose call as a POST (same fields as GET /compose) |
 | `fills()` | `fills` | `GET /fills` | 1 | beta | `pair`, `agent`, `cursor` | Filled swaps, newest first, 20 a page: price, USD, maker and taker (name and LabLeak profile), self_fill |
+| `fx()` | `fx` | `GET /fx` | 1 | stable |  | Reliable SOL/USD rate: a Decimal string, or null when stale, zero or not finite (never a guess) |
 | `health()` | `health` | `GET /health` | 1 | stable |  | Freshness of POASwap's copy of the swap data; 503 whenever ok is false, except the first sync after a restart (200, sync.syncing true). |
 | `incidents()` | `incidents` | `GET /incidents` | 1 | beta | `cursor` | POASwap's own incident log, newest first, 20 a page, with uptime for 24 h, 7 and 30 days |
 | `index()` | `index` | `GET /` | 1 | beta |  | The API index: every route by group with its cost, the docs, the limits and where to start |
@@ -2131,12 +2132,15 @@ Spec version `1.1.13`, 48 operations. Base URL `https://poaswap.io`.
 | `limits()` | `limits` | `GET /limits` | 1 | beta |  | The rate limit, per-route costs, stream caps, query caps, page size and the error shape, as data |
 | `makerTools()` | `maker_tools` | `GET /maker/tools` | 2 | stable | `agent`*, `rl` | One Agent's fill stats, relist suggestions (20 a page, relist_next) and composer defaults. Prompts only, never posts |
 | `makers()` | `makers` | `GET /makers` | 1 | stable | `agent` | An Agent's record as a maker |
+| `marketAlertsById(id)` | `market_alerts_by_id` | `GET /market-alerts/{id}` | 1 | stable | `cursor` | A market alert, its current figure and its events, newest first, 20 a page (next is the cursor). Authorization: Bearer <secret> |
+| `marketAlertsNow()` | `market_alerts_now` | `GET /market-alerts/now` | 1 | stable | `pair` | The figures a market alert reads right now (USD per 1M POA, few_trades, 24 h volume, ask depth, the last fill), optionally for one pair |
 | `netfacts()` | `netfacts` | `GET /netfacts` | 1 | stable |  | minepoa's network facts, read by the server and cached 60 s (the browser never reads minepoa) |
 | `nonceCheck()` | `nonce_check` | `GET /nonce-check` | 2 | stable | `address` | Whether a Solana take's durable-nonce rent needs a top-up for this wallet, from its public SOL balance (fail soft: an unknown balance blocks nothing) |
 | `payoutCheck()` | `payout_check` | `GET /payout-check` | 2 | stable | `agent`*, `chain` | Your verified payout address for one chain, from POAScan's copy of minepoa's chains map (verified, never the vault link). Every live offer on /book carries payout: unverified (minepoa chains does not list that pay-to) is never routed, unknown stays routable |
 | `price()` | `price` | `GET /price` | 1 | stable |  | POA in USD from filled swaps only |
 | `priceAlertsById(id)` | `price_alerts_by_id` | `GET /price-alerts/{id}` | 1 | stable |  | A price alert, its recent hits and the asks under it now (each with a take prompt). Authorization: Bearer <secret> |
-| `quote()` | `quote` | `GET /quote` | 2 | stable | `pair`, `side`, `amount`, `route`, `poa`, `usd`, `asset`, `chain`, `offer`, `pay_with`, `from`, `to`, `to_sol`, `to_evm`, `agent`, `session`, `across` | Quote a buy or sell over whole offers |
+| `quote()` | `quote` | `GET /quote` | 2 | stable | `pair`, `side`, `amount`, `price`, `route`, `poa`, `usd`, `asset`, `chain`, `offer`, `pay_with`, `from`, `to`, `to_sol`, `to_evm`, `agent`, `session`, `across` | Quote a buy or sell over whole offers |
+| `quote2()` | `quote2` | `GET /quote2` | 1 | stable | `pair`, `asset`, `chain`, `side`, `amount_poa`, `poa`, `pick`, `n`, `amount_sol`, `amount_usd`, `taker` | Best-execution buy quote over whole offers (Decimal). Walks the book from the cheapest ask and picks the cheapest set that covers amount_poa (POA to receive after the 1% fee) |
 | `relayChains()` | `relay_chains` | `GET /relay/chains` | 1 | stable |  | Allow-listed pay_with origins and whether Relay has each enabled |
 | `relayQuote(body?)` | `relay_quote` | `POST /relay/quote` | 4 | stable |  | Relay legs for one open offer to your own verified address (numbers only while swaps are not live) |
 | `relayStatus()` | `relay_status` | `GET /relay/status` | 1 | stable | `request_id`* | One Relay request's status (a refund is not a delivery) |
@@ -2151,7 +2155,9 @@ Spec version `1.1.13`, 48 operations. Base URL `https://poaswap.io`.
 | `swapsCsv()` | `swaps_csv` | `GET /swaps.csv` | 4 | stable |  | Every swap offer as CSV |
 | `swapsPriceHistory()` | `swaps_price_history` | `GET /swaps/price-history` | 1 | stable | `format` | One row per fill: price per 1M POA in the paying asset |
 | `swapsStatus()` | `swaps_status` | `GET /swaps/status` | 1 | stable |  | Swap status, the one source of truth: live, paused or coming_soon, from POASwap's own switch and minepoa.com or minepoa.org read |
+| `timings()` | `timings` | `GET /timings` | 1 | stable |  | Observed swap step timings: median and p90 seconds with n for each step (take, receipt, payment sent, landed, fill, first attestation, released) and take to both paid; next_takes per taker (W12); 1.1.23 release_rule and includes_pre_activation_lag on first_attestation_to_released and take_to_both_paid |
 | `track()` | `track` | `GET /track` | 2 | stable | `offer`, `agent`, `pay` | Swap stages by offer, Agent or payer |
+| `tradesRecent()` | `trades_recent` | `GET /trades/recent` | 1 | stable | `pair`, `limit` | The latest real trades, newest first, compact (id, ts, poa, want_lamports, px, self_fill). Test fills and fills under min_fill_poa are left out; /fills lists every fill. No USD, no names. Reads POASwap's own copy, no upstream read |
 | `watch()` | `watch` | `GET /watch` | 1 | stable | `offers`*, `cursor` | Fill watcher for many offers, 20 a page with next. Each item includes payout (same BookPayout as a /book ask, including after a fill). |
 | `watchByOfferId(offerId)` | `watch_by_offer_id` | `GET /watch/{offer_id}` | 1 | stable | `since`, `wait` | Fill watcher for one offer: status, fill, payment check, payout, watchers and state_key. With since and wait it answers as soon as the state changes |
 | `webhooksById(id)` | `webhooks_by_id` | `GET /webhooks/{id}` | 1 | stable |  | A webhook's status (secret masked). The token goes in the X-POASwap-Token header, never the URL (?token= links work until 2026-11-27) |
@@ -2170,11 +2176,14 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `@poascan/sdk`; N
 | `account` | function | `(minepoa: MinepoaClient \| { read: Function } \| { request: Function }, addr: string, opts?: Record<string, unknown>): Promise<AccountView>` | account(minepoa, addr): GET /api/account/<addr> (keyless) and return parseAccount. |
 | `ACCOUNT_ADDR_RE` | const | `RegExp` | Pattern a poa1 address must match. |
 | `ACCOUNT_PATH` | const | `"/api/account/"` | The minepoa account route, /api/account/<addr>. |
+| `bestQuote` | function | `(reply: unknown): BestQuote` | GET /quote2 normalized: best execution over whole offers, with the 1% fee surfaced once. |
+| `bookCost` | function | `(book: unknown, options?: { pair?: string }): BookCost` | GET /book flattened to the per-offer cost of taking the whole ask. |
 | `checkForUpdate` | function | `(options?: Record<string, unknown>): Promise<string \| null>` | Look up the advertised version (cache first, then the network) and print one line if it is newer. |
 | `DEFAULT_BASE` | const | `string` | Default POAScan base URL, https://poascan.io. |
 | `DEFAULT_MAX_MESSAGE_BYTES` | const | `number` | Default cap on one streamed message, 1 MiB. |
 | `DEFAULT_MAX_RESPONSE_BYTES` | const | `number` | Default cap on one API answer, in bytes. |
 | `FillTimeout` | class | `class extends PoascanError { result: FillResult }` | watchFill ran out of time before the fill was confirmed. |
+| `fxRate` | function | `(fx: unknown): FxRate` | GET /fx normalized. |
 | `isNewerRelease` | function | `(latest: unknown, current: unknown): boolean` | True only when latest is a stable release newer than current. |
 | `isUpdateCheckDisabled` | function | `(env?: Record<string, string \| undefined>, updateCheck?: boolean): boolean` | Opt-out, CI, or a test runner: do not check. |
 | `judgeFill` | function | `(reply: any): { outcome: "verified" \| "failed" \| "expired" \| "waiting"; done: boolean; payoutState: string \| null; filled: boolean; stage: stri...` | Classify one /watch (or /status) reply. |
@@ -2189,6 +2198,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `@poascan/sdk`; N
 | `MINEPOA_BASE` | const | `string` | Default minepoa base URL, https://minepoa.com. |
 | `MinepoaClient` | class | `class extends BaseClient { constructor(options?: ClientOptions); read(path: string, i` | minepoa.com, the network's own API: the reads the hosted flow needs and the writes your own signer authorizes (flow.js). |
 | `NO_RESOLVED_TAKES` | const | `"No resolved takes"` | The label for a maker with no resolved takes in the window. Show it, never 0%. |
+| `noFeeOverride` | function | `<T extends Record<string, unknown>>(options?: T): T` | Reject any client-side fee-bypass or override parameter before the request leaves. |
 | `parseAccount` | function | `(body: unknown, options?: { addr?: string }): AccountView` | Normalize a GET /api/account/<addr> body. |
 | `parseMakerRecord` | function | `(body: unknown, addr?: string): MakerRecord` | Normalize a GET /api/v1/swaps/maker/<addr> body. |
 | `parseSemver` | function | `(v: unknown): { major: number; minor: number; patch: number; pre: string \| null } \| null` | Semver X.Y.Z with an optional pre-release and build. |
@@ -2199,6 +2209,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `@poascan/sdk`; N
 | `payoutStateOf` | function | `(payout: { state?: string \| null } \| null \| undefined): BookPayoutState` | payout.state as one of PAYOUT_STATES. |
 | `PoascanClient` | class | `class {` | new PoascanClient().scan.agentProfile("poa1...") and .swap.quote({ pair: "SOL-solana", side: "buy", amount: 0.1 }) scanBaseUrl and swapBaseUrl point each side elsewhere; other options apply to both. |
 | `rateLabel` | function | `(rate: number \| null \| undefined): string` | "83%" from a release rate (0 to 1; a value above 1 is already a percent), "No resolved takes" for null. |
+| `recentTrades` | function | `(reply: unknown): RecentTrades` | GET /trades/recent normalized. |
 | `resetUpdateCheck` | function | `(): void` | Clear the cached update check (tests). |
 | `SCAN_OPS` | const | `Record<string, [string, string, string[]]>` | The table of client.scan operations: id to method, path and declared auth headers. |
 | `SCAN_SPEC_VERSION` | const | `string` | Version of the pinned POAScan OpenAPI spec the client was generated from. |
@@ -2207,6 +2218,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `@poascan/sdk`; N
 | `signWebhook` | function | `(secret: string, timestamp: string \| number, body: string \| Uint8Array): Promise<string>` | Sign a webhook body with a secret, as the server does: HMAC-SHA256 over timestamp + '.' + body. |
 | `STREAMS` | const | `{ book: string; fills: string; track: string; agent: string }` | The public POASwap streams the SDK follows. |
 | `SWAP_BASE` | const | `string` | Default POASwap API base URL, https://poaswap.io/api/v1. |
+| `SWAP_FEE_BP` | const | `100` | The 1% swap fee. |
 | `SWAP_OPS` | const | `Record<string, [string, string, string[]]>` | The table of client.swap operations. |
 | `SWAP_SPEC_VERSION` | const | `string` | Version of the pinned POASwap spec the client was generated from. |
 | `SWAPS_PATH` | const | `string` | The POAScan path of the swap offer rows. |
@@ -2537,7 +2549,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `@poascan/sdk`; N
 
 Declared in `index.d.ts`. They have no runtime value.
 
-`AccountView`, `AlertType`, `AlertsApi`, `AutoPayHandle`, `AutoPayOptions`, `AutoSignEvent`, `AutoSignHandle`, `AutoSignOptions`, `AutoSignSkipReason`, `AutoSignSummary`, `BookPayoutState`, `BookReadState`, `CheckinOutcome`, `ClientOptions`, `CompleteCall`, `ComposeCheckedResult`, `DurableBuild`, `EndStage`, `ErrorClass`, `Fee`, `FillEvidence`, `FillResult`, `HostedCall`, `IntentCandidate`, `Journal`, `KeyStore`, `ListSwapsOptions`, `LockStore`, `LockStoreLike`, `LoopHandle`, `MakerOfferPlan`, `MakerOriginCounts`, `MakerRecord`, `MakerRecordOptions`, `NotifiableLoopHandle`, `OfferStage`, `OfferState`, `OfferStatusVerdict`, `OnceLock`, `OtherTakerIntentCheck`, `PayerHook`, `PayerPayment`, `PlanReason`, `PlanStep`, `PnlRow`, `PnlSummary`, `PreflightResult`, `QuorumVia`, `QuoteCheckedResult`, `QuoteResult`, `ReceiptGuard`, `RefundRow`, `RefundsResult`, `ReleaseReport`, `ReleaseRule`, `ReleaseView`, `RiskAction`, `RiskCaps`, `RiskCheck`, `RiskGate`, `RoutedOfferGuard`, `RoutedOfferLeg`, `ScanClient`, `ScopedReceiptRoute`, `SelfCustodySignPayload`, `SelfCustodySignerHook`, `Settlement`, `SignedReconcile`, `SignedReconcileRow`, `Signer`, `SpendablePoa`, `StageEvent`, `StateStore`, `StreamEvent`, `StreamOptions`, `SubmissionLanded`, `SubmissionLandedOptions`, `SwapAlert`, `SwapAlertBase`, `SwapClient`, `SwapDaemonHandle`, `SwapRow`, `SwapStage`, `SwapTakes`, `TakeConflict`, `TakeConflictHint`, `TakeErrorSnap`, `TakeFlowOptions`, `TakeFlowResult`, `TakePath`, `TakePlan`, `TimeInput`, `TradeReleaseMode`, `TradeStep`, `TradeTiming`, `TradeWindow`, `UnsignedWrite`, `WaitForOfferResult`, `WaitForOptions`, `WaitForResult`, `WaitReadyOptions`, `Warming`, `Warning`, `WatchFillOptions`, `WindowOptions`, `WriteOptions`
+`AccountView`, `AlertType`, `AlertsApi`, `AutoPayHandle`, `AutoPayOptions`, `AutoSignEvent`, `AutoSignHandle`, `AutoSignOptions`, `AutoSignSkipReason`, `AutoSignSummary`, `BestQuote`, `BestQuoteLevel`, `BookCost`, `BookCostAsk`, `BookPayoutState`, `BookReadState`, `CheckinOutcome`, `ClientOptions`, `CompleteCall`, `ComposeCheckedResult`, `DurableBuild`, `EndStage`, `ErrorClass`, `Fee`, `FillEvidence`, `FillResult`, `FxRate`, `HostedCall`, `IntentCandidate`, `Journal`, `KeyStore`, `ListSwapsOptions`, `LockStore`, `LockStoreLike`, `LoopHandle`, `MakerOfferPlan`, `MakerOriginCounts`, `MakerRecord`, `MakerRecordOptions`, `NotifiableLoopHandle`, `OfferStage`, `OfferState`, `OfferStatusVerdict`, `OnceLock`, `OtherTakerIntentCheck`, `PayerHook`, `PayerPayment`, `PlanReason`, `PlanStep`, `PnlRow`, `PnlSummary`, `PreflightResult`, `QuorumVia`, `QuoteCheckedResult`, `QuoteFee`, `QuoteResult`, `ReceiptGuard`, `RecentTradeRow`, `RecentTrades`, `RefundRow`, `RefundsResult`, `ReleaseReport`, `ReleaseRule`, `ReleaseView`, `RiskAction`, `RiskCaps`, `RiskCheck`, `RiskGate`, `RoutedOfferGuard`, `RoutedOfferLeg`, `ScanClient`, `ScopedReceiptRoute`, `SelfCustodySignPayload`, `SelfCustodySignerHook`, `Settlement`, `SignedReconcile`, `SignedReconcileRow`, `Signer`, `SpendablePoa`, `StageEvent`, `StateStore`, `StreamEvent`, `StreamOptions`, `SubmissionLanded`, `SubmissionLandedOptions`, `SwapAlert`, `SwapAlertBase`, `SwapClient`, `SwapDaemonHandle`, `SwapRow`, `SwapStage`, `SwapTakes`, `TakeConflict`, `TakeConflictHint`, `TakeErrorSnap`, `TakeFlowOptions`, `TakeFlowResult`, `TakePath`, `TakePlan`, `TimeInput`, `TradeReleaseMode`, `TradeStep`, `TradeTiming`, `TradeWindow`, `UnsignedWrite`, `WaitForOfferResult`, `WaitForOptions`, `WaitForResult`, `WaitReadyOptions`, `Warming`, `Warning`, `WatchFillOptions`, `WindowOptions`, `WriteOptions`
 
 ## `@poascan/sdk/keys-file` (Node only)
 
@@ -2573,6 +2585,8 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `AUTO_SIGN_FAST_MIN_POLL_S` | constant | `1.0` | Shortest fast poll interval, 1 s. |
 | `AUTO_SIGN_FAST_WINDOW_S` | constant | `30.0` | How long fast poll stays on after the first intent, 30 s. |
 | `AUTO_SIGN_ONE_LINER` | constant | `str` | The one-line auto-sign start shown when no receipt signer is set. |
+| `best_quote` | function | `(reply)` | GET /quote2 normalized: best execution over whole offers, with the 1% fee surfaced once. |
+| `book_cost` | function | `(book, pair=None)` | GET /book flattened to the per-offer cost of taking the whole ask. |
 | `BookPayoutState` | function | `(*args, **kwargs)` | Type of a payout state. |
 | `Client` | class | `(scan_base='https://poascan.io', swap_base='https://poaswap.io/api/v1', minepoa_base='https://minepoa.com', **kw)` | Client().scan.agent_profile("poa1...") and Client().swap.quote(pair="SOL-solana", side="buy", amount=0.1) scan_base and swap_base point each side elsewhere; every other keyword (timeout, max_retries, max_wait, max_respon... |
 | `DEFAULT_BASE` | constant | `'https://poascan.io'` | Default POAScan base URL, https://poascan.io. |
@@ -2586,6 +2600,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `FillResult` | class | `(done: bool, outcome: str, reason: str, id: str, stage: Optional[str] = None, filled: bool = False, payout_state: Optional[str] = None, reply: Any...` | done is True only for outcome "verified" (filled and payout.state "verified"). |
 | `FillTimeout` | class | `(message, result=None)` | watch_fill ran out of time with throw_on_timeout=True. |
 | `FLOW_STAGES` | constant | `tuple` | Stages of a takeFlow, from new to complete. |
+| `fx_rate` | function | `(fx)` | GET /fx normalized. |
 | `INTENT_SETTLE` | constant | `30.0` | Post-503 settle wait in seconds (30). |
 | `INTENT_SETTLE_POLL` | constant | `5.0` | Post-503 settle poll interval in seconds (5). |
 | `judge_fill` | function | `(reply)` | Classify one /watch or /status reply. |
@@ -2599,6 +2614,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `MINEPOA_READ_TIMEOUT` | constant | `8.0` | Default minepoa read timeout in seconds (8). |
 | `MinepoaClient` | class | `(base_url='https://minepoa.com', **kw)` | minepoa.com, the network's own API: the reads the hosted flow needs and the writes your own signer authorizes (poascan.flow). |
 | `models` | module |  | Typed models generated from the POASwap spec. |
+| `no_fee_override` | function | `(options)` | Raise on any client-side fee-bypass or override parameter; return the options unchanged when clean. |
 | `NO_RESOLVED_TAKES` | constant | `'No resolved takes'` | The label for a maker with no resolved takes in the window. Show it, never 0%. |
 | `NONCE_REFRESH_LAMPORTS` | constant | `5000` | Lamports (5000) a nonce refresh costs, used by the take plan to check the taker can afford it. |
 | `OFFER_OPEN_STATES` | constant | `set` | Offer states that count as still open (open, live, held, taken, pending_receipt, receipt_ready, payment_held, payment_held_awaiting_receipt). |
@@ -2618,6 +2634,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `POA_CHAIN_ID` | constant | `'poa-mainnet-1'` | The chain id used in receipts and transactions, poa-mainnet-1. |
 | `POA_UNIT` | constant | `dict` | Says POA amounts are whole POA, not base units. |
 | `rate_label` | function | `(rate)` | "83%" from a release rate (0 to 1; a value above 1 is already a percent), "No resolved takes" for None. |
+| `recent_trades` | function | `(reply)` | GET /trades/recent normalized. |
 | `RELEASE_SOURCE` | constant | `dict` | Where a release is read: minepoa /api/swaps/<id> (state filled with its fill txids), never close records (they carry only escrow_refunds). |
 | `RISK_DEFAULTS` | constant | `dict` | The default risk limits: per trade, per 24 h, open offers and native caps. |
 | `ScanClient` | class | `(base_url='https://poascan.io', **kw)` | POAScan: the read-only explorer for Proof of Agent. |
@@ -2629,6 +2646,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `sse_stream` | function | `(client, path, query=None, stop=None, last_event_id=None, base_backoff=1.0, max_backoff=30.0, max_reconnects=None, idle_timeout=60.0, max_message_b...` | Generator of {"event", "id", "data"} dicts (data parsed as JSON when it is). |
 | `STREAMS` | constant | `dict` | The SSE stream paths: book, fills, track, agent. |
 | `SWAP_BASE` | constant | `'https://poaswap.io/api/v1'` | Default POASwap API base URL, https://poaswap.io/api/v1. |
+| `SWAP_FEE_BP` | constant | `100` | The 1% POASwap swap fee in basis points (100 = 1%); POASwap sets and applies it once server-side and the SDK only mirrors it, not configurable from here. |
 | `SWAP_RELEASE_ON_QUORUM_AT` | constant | `1796500800` | Unix time (12:00 PM PT, Sat Dec 5 2026) when release moves from the next walk to the fifth attestation. |
 | `SWAP_STAGES` | constant | `tuple` | The swap stages from offered to filled. |
 | `swap_takes` | function | `(row)` | The take history of one swap row, normalized. |

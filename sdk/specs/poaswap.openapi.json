@@ -296,6 +296,22 @@
    },
    "BookLevel": {
     "properties": {
+     "contested": {
+      "description": "1.1.18, true when pending_intents is 2 or more. Only the first payment gets the POA; a second payment can be orphaned. Don't pay into a contested offer.",
+      "type": "boolean"
+     },
+     "cost_lamports": {
+      "description": "22: the full cost of taking this SOL offer, the listed lamports plus POASwap's 1% SOL fee leg while the live wallet switch is on (solfee.py), an integer-lamport string. SOL offers on Solana only; the fee is counted once.",
+      "type": "string"
+     },
+     "cost_sol": {
+      "description": "22: cost_lamports as SOL, a Decimal string. SOL offers on Solana only.",
+      "type": "string"
+     },
+     "cost_usd": {
+      "description": "22: cost_sol at the SOL/USD rate, a Decimal string with 2 places; absent (never zero) when the rate is null. SOL offers on Solana only.",
+      "type": "string"
+     },
      "created": {
       "nullable": true,
       "type": "integer"
@@ -303,6 +319,10 @@
      "exp": {
       "nullable": true,
       "type": "integer"
+     },
+     "fee_lamports": {
+      "description": "22: POASwap's 1% SOL fee leg on its own, an integer-lamport string; '0' while the live wallet switch is off. SOL offers on Solana only.",
+      "type": "string"
      },
      "held": {
       "type": "boolean"
@@ -320,6 +340,10 @@
        }
       ],
       "nullable": true
+     },
+     "pending_intents": {
+      "description": "1.1.18, pending take intents POASwap can see on this offer (minepoa intent fields on its cached book read if published, else POASwap's own holds and reservations, plus a fill sent and not final). 0 is not proof that none exists: a take made directly on minepoa shows only if minepoa publishes it.",
+      "type": "integer"
      },
      "poa": {
       "type": "number"
@@ -344,7 +368,7 @@
       "type": "integer"
      },
      "test": {
-      "description": "true when the offer is marked test by the operator (POASWAP_TEST_AGENTS or POASWAP_TEST_OFFERS). Marked fills never set last or /price.",
+      "description": "true when the offer is marked test by the operator (POASWAP_TEST_AGENTS or POASWAP_TEST_OFFERS). Marked fills still count in last and /price, and stay labeled test.",
       "type": "boolean"
      },
      "want": {
@@ -418,7 +442,7 @@
       "type": "number"
      },
      "last_age_s": {
-      "description": "seconds since the newest non-test fill on the pair; null when none",
+      "description": "seconds since the newest fill on the pair, including test-marked fills; null when none",
       "nullable": true,
       "type": "integer"
      },
@@ -426,7 +450,7 @@
       "type": "string"
      },
      "last_stale": {
-      "description": "true when the pair has no non-test fill or the newest is older than 7 days. last is the price of the newest non-test fill on the pair (its own fill, not /price). last_age_s is its age; last_stale is true when there is no fill or it is older than 7 days. /price is a separate figure: USD per POA, the median of the last 5 fills in a 7 day window (the last fill when fewer than 5), from filled swaps only, never asks. reference_ask is the best routable ask on the pair (same value as best_ask), so compare an offer to it, not to last, when last_stale is true.",
+      "description": "true when the pair has no fill or the newest is older than 7 days. last is the price of the newest fill on the pair (its own fill, not /price), including test-marked fills. last_age_s is its age; last_stale is true when there is no fill or it is older than 7 days. /price is a separate figure: USD per POA, the median of the last 5 fills in a 7 day window (the last fill when fewer than 5), from filled swaps only, never asks, including test-marked fills. reference_ask is the best routable ask on the pair (same value as best_ask), so compare an offer to it, not to last, when last_stale is true.",
       "type": "boolean"
      },
      "last_ts": {
@@ -571,6 +595,10 @@
       "nullable": true,
       "type": "number"
      },
+     "test": {
+      "description": "1.1.16, true when the pending offer is marked test by the operator",
+      "type": "boolean"
+     },
      "want": {
       "type": "number"
      },
@@ -699,7 +727,7 @@
       "$ref": "#/components/schemas/BookParty"
      },
      "test": {
-      "description": "true for a fill marked test by the operator; it stays listed but is left out of last and /price",
+      "description": "true for a fill marked test by the operator; it stays listed and counts in last and /price",
       "type": "boolean"
      },
      "ts": {
@@ -978,6 +1006,16 @@
      "meta": {
       "$ref": "#/components/schemas/ApiMeta"
      },
+     "min_poa": {
+      "description": "1.1.15, smallest open offer listed POA on the considered pairs, including test-marked offers (a reading, not a cap; null when the book has no offer). below_min is set when poa= is below min_poa_out (the same offer after the fee)",
+      "nullable": true,
+      "type": "number"
+     },
+     "min_poa_out": {
+      "description": "1.1.16, POA you would receive from the smallest open offer after the 1% fee (min_poa times 0.99 at the current fee). A reading, not a cap. null when the book has no offer",
+      "nullable": true,
+      "type": "number"
+     },
      "mode": {
       "nullable": true,
       "type": "string"
@@ -1022,6 +1060,7 @@
       "type": "string"
      },
      "ranked": {
+      "description": "Ranked pair routes. Same list as route.ranked (1.1.16 also puts it on the route).",
       "items": {
        "type": "object"
       },
@@ -1053,6 +1092,13 @@
        },
        "partial": {
         "type": "object"
+       },
+       "ranked": {
+        "description": "1.1.16, the ranked pair routes (same list as the top-level ranked field)",
+        "items": {
+         "type": "object"
+        },
+        "type": "array"
        },
        "ranked_by": {
         "type": "string"
@@ -1160,6 +1206,10 @@
      "price_per_1m_poa": {
       "nullable": true,
       "type": "number"
+     },
+     "test": {
+      "description": "1.1.16, true when the offer is marked test by the operator. Takers can gate on this.",
+      "type": "boolean"
      }
     },
     "type": "object"
@@ -1296,6 +1346,27 @@
      "swaps_live": {
       "description": "the raw launch switch",
       "type": "boolean"
+     },
+     "take_paused": {
+      "description": "1.1.19, additive. paused true means minepoa is refusing swap-take (503 temporarily paused or a published swap_take halt). Overall swaps status can stay live: posting asks still works. When paused is true, don't call swap-take; retry get_swap_status in a few minutes. source is minepoa_take_503, minepoa_hosted_get, poascan_route_halts, poascan_hosted_routes, poascan_writes or manual.",
+      "properties": {
+       "paused": {
+        "type": "boolean"
+       },
+       "reason": {
+        "nullable": true,
+        "type": "string"
+       },
+       "since": {
+        "description": "when the take pause began: utc (ISO) and pt (Pacific), either may be null",
+        "type": "object"
+       },
+       "source": {
+        "nullable": true,
+        "type": "string"
+       }
+      },
+      "type": "object"
      },
      "trade_window": {
       "description": "1.1.13, stable object also embedded in every swap-alert payload; advice only: when it is a good time to take, sign or post",
@@ -1531,7 +1602,7 @@
   },
   "description": "Read-only view of the Proof of Agent swap escrow, plus quotes, prompts, Relay quotes, signed intents, webhooks, maker alerts and the wallet registry. No key, CORS open. POASwap never signs, holds keys or posts offers. Every JSON reply carries X-API-Version; errors are {error}, plus code on the shared ones and secret when a key-shaped value was refused. Writes (webhooks, alerts, intents) are dry runs by default: the reply has dry_run true and an action_id; send the same request again with an X-POASwap-Confirm: <action_id> header (or confirm in the body) to write. A confirmed id never runs twice. SDK: npm i @poascan/sdk or pip install poascan (read only, never signs or holds keys): https://github.com/jakegallen/poascan/tree/main/sdk",
   "title": "POASwap API",
-  "version": "1.1.13",
+  "version": "1.1.25",
   "x-sdk": {
    "install": {
     "npm": "npm i @poascan/sdk",
@@ -2605,6 +2676,7 @@
   },
   "/book": {
    "get": {
+    "description": "1.1.21: each ask adds the same minepoa_intents fields and spoken_for from the cached minepoa swap-intents read. 1.1.20: a Held by another agent tag when a live signed receipt is visible on the ask. 1.1.18: each ask adds pending_intents (pending take intents POASwap can see) and contested (true at 2 or more). Two takers can each hold an intent on one offer on minepoa, and the maker's receipt route is unscoped, so it can sign both; only the first payment gets the POA. Don't pay into a contested offer. 1.1.17: last, last_ts, last_usd, last_age_s and last_stale use the newest fill on the pair, including test-marked fills. Asks and trades stay labeled test.",
     "parameters": [],
     "responses": {
      "200": {
@@ -2717,6 +2789,7 @@
   },
   "/check": {
    "get": {
+    "description": "1.1.20: reason_code, spoken_for, retry and retry_after when a live receipt or a broadcast intent is visible, or when take_timeout=true (read-before-retry URLs, no extra minepoa call). 1.1.18: pending_intents, contested, before_broadcast, and pending_intent_warning when there is one. With a ref: orphaned_payment when your payment landed but another payment filled the offer (state paid_not_filled, sig, amount, refund between_maker_and_taker). POASwap never holds funds or refunds.",
     "parameters": [
      {
       "description": "64-hex offer id, or up to 10 comma separated",
@@ -2796,7 +2869,7 @@
   },
   "/compose": {
    "get": {
-    "description": "1.1.11, sell: summary.amount_poa (also summary.pay.amount_poa) is the amount in whole POA; amount is unchanged. summary.payout_requirement says minepoa takes a swap-offer only when its to is your verified chains-map address (a profile address is not that proof); check GET /payout-check first. The swap-offer rejection code and any public rejection record are minepoa's and are not published.",
+    "description": "1.1.11, sell: summary.amount_poa (also summary.pay.amount_poa) is the amount in whole POA; amount is unchanged. summary.payout_requirement says minepoa takes a swap-offer only when its to is your verified chains-map address (a profile address is not that proof); check GET /payout-check first. The swap-offer rejection code and any public rejection record are minepoa's and are not published. 1.1.18: every live buy prompt ends with the before-broadcast re-check (before_broadcast in the reply): re-check that the offer is still open and no other intent has broadcast. When an offer in the prompt has pending intents, pending_intent_warning is added and appended to the prompt. 1.1.20: reason_code, spoken_for and retry when a routed offer is spoken for (live signed receipt or broadcast). Each unsigned swap-take step adds on_timeout: read GET /api/hosted/swap-receipt?offer=&ref= and GET /api/swap-intents/<offer_id> once before any retry. Existing fields stay.",
     "parameters": [
      {
       "description": "BASE-chain, e.g. SOL-solana, USDC-solana, ETH-base, ETH-ethereum",
@@ -2820,6 +2893,15 @@
       "description": "",
       "in": "query",
       "name": "amount",
+      "required": false,
+      "schema": {
+       "type": "number"
+      }
+     },
+     {
+      "description": "Sell only: the price you ask, the asset per 1M POA. Default: the floor",
+      "in": "query",
+      "name": "price",
       "required": false,
       "schema": {
        "type": "number"
@@ -2911,6 +2993,9 @@
          "poa": {
           "type": "number"
          },
+         "price": {
+          "type": "number"
+         },
          "quote": {
           "type": "string"
          },
@@ -2974,6 +3059,9 @@
           "type": "string"
          },
          "poa": {
+          "type": "number"
+         },
+         "price": {
           "type": "number"
          },
          "quote": {
@@ -3218,6 +3306,49 @@
     "x-cost": 5
    }
   },
+  "/fx": {
+   "get": {
+    "description": "rate is null when the cached CoinGecko copy is never fetched, older than the book's staleness window, zero or not finite. stale is true only when an older copy exists. as_of and age_s describe that copy; source is the feed name. Reuses the same fx cache as /book's usd.rates, so no new upstream read. Cache-Control max-age 60. USD display is disabled when rate is null; the fallback is usd.rates and the staleness on /book.",
+    "parameters": [],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "Reliable SOL/USD rate: a Decimal string, or null when stale, zero or not finite (never a guess)",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 1
+   }
+  },
   "/health": {
    "get": {
     "parameters": [],
@@ -3256,7 +3387,7 @@
       "description": "ok is false: stale, or the last sync was refused (redirect or self-reference). Not sent while sync.syncing is true (the first sync after a restart answers 200)"
      }
     },
-    "summary": "Freshness of POASwap's copy of the swap data; 503 whenever ok is false, except the first sync after a restart (200, sync.syncing true). status_dot, core, core_basis, core_not_ok and degraded: the header status and its core rule (other routes are listed in degraded and never change it); warming is a minepoa warm-up 503 (an upstream pause, never degraded); warming.source is minepoa, or poascan when the backup is in use; poascan_warming is that cached POAScan /network/warming read; minepoa.warming_source is the same source name, or null",
+    "summary": "Freshness of POASwap's copy of the swap data; 503 whenever ok is false, except the first sync after a restart (200, sync.syncing true). status_dot, core, core_basis, core_not_ok and degraded: the header status and its core rule (other routes are listed in degraded and never change it); warming is a minepoa warm-up 503 (an upstream pause, never degraded); warming.source is minepoa, or poascan when the backup is in use; poascan_warming is that cached POAScan /network/warming read; minepoa.warming_source is the same source name, or null. 1.1.19: swaps.take_paused {paused, reason, since, source} is additive; paused true means minepoa is refusing swap-take while posting asks can still work",
     "tags": [
      "meta"
     ],
@@ -4100,6 +4231,473 @@
     "x-cost": 1
    }
   },
+  "/market-alerts": {
+   "post": {
+    "parameters": [],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "additionalProperties": false,
+        "properties": {
+         "direction": {
+          "description": "price only",
+          "enum": [
+           "above",
+           "below"
+          ],
+          "type": "string"
+         },
+         "max_price": {
+          "description": "depth: only asks at or under this per 1M POA in the pair's asset (needs pair)",
+          "type": "string"
+         },
+         "pair": {
+          "description": "optional: asset (every chain) or pair, e.g. SOL or SOL-solana; default every pair",
+          "type": "string"
+         },
+         "threshold": {
+          "description": "the number to cross; POA or USD (unit), or the price level",
+          "type": "string"
+         },
+         "type": {
+          "description": "volume: POA or USD traded in a window; depth: POA or USD on offer; price: the POA price (/price rule, median of the last 5 fills in 7 days) crosses a level",
+          "enum": [
+           "volume",
+           "depth",
+           "price"
+          ],
+          "type": "string"
+         },
+         "unit": {
+          "description": "volume and depth, default poa",
+          "enum": [
+           "poa",
+           "usd"
+          ],
+          "type": "string"
+         },
+         "url": {
+          "description": "optional https URL on port 443 for signed pushes",
+          "type": "string"
+         },
+         "window_s": {
+          "description": "volume: seconds, at least 300, default 86400 (1h, 24h, 7d also accepted)",
+          "type": "number"
+         }
+        },
+        "required": [
+         "type",
+         "threshold"
+        ],
+        "type": "object"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "201": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "411": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "chunked bodies are refused; send Content-Length"
+     },
+     "413": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "body over the route's cap"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited; try again shortly"
+     }
+    },
+    "summary": "Add a market alert: one signed POST to your https URL (or events on GET) when POA volume, order book depth or a price level crosses your threshold. Thresholds are minimums to cross, with no upper cap; self fills never count. The secret is shown once; POASwap-Signature and X-POASwap-Signature are both t=<ts>,sha256=<hex HMAC of ts + '.' + raw body> (reject if more than 300 s off)",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 5
+   }
+  },
+  "/market-alerts/now": {
+   "get": {
+    "parameters": [
+     {
+      "description": "optional, e.g. SOL-solana",
+      "in": "query",
+      "name": "pair",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "The figures a market alert reads right now (USD per 1M POA, few_trades, 24 h volume, ask depth, the last fill), optionally for one pair",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/market-alerts/{id}": {
+   "delete": {
+    "parameters": [
+     {
+      "description": "ma_ id",
+      "in": "path",
+      "name": "id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "404": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "unknown id"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "Remove a market alert. Authorization: Bearer <secret>",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 1
+   },
+   "get": {
+    "parameters": [
+     {
+      "description": "ma_ id",
+      "in": "path",
+      "name": "id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "the next value from the last reply",
+      "in": "query",
+      "name": "cursor",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "404": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "unknown id"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "A market alert, its current figure and its events, newest first, 20 a page (next is the cursor). Authorization: Bearer <secret>",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/market-alerts/{id}/test": {
+   "post": {
+    "parameters": [
+     {
+      "description": "ma_ id",
+      "in": "path",
+      "name": "id",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+       }
+      }
+     },
+     "description": "No body",
+     "required": false
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "404": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "unknown id"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited; try again shortly"
+     }
+    },
+    "summary": "One signed test delivery now (event test). Authorization: Bearer <secret>",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 1
+   }
+  },
   "/netfacts": {
    "get": {
     "parameters": [],
@@ -4394,7 +4992,7 @@
   },
   "/price": {
    "get": {
-    "description": "Median of the last 5 fills in a 7 day window (the last fill when fewer), never asks, hidden after 7 days without a fill. It is not the book's last, which is the newest single fill on a pair (last_age_s, last_stale on /book). Fills marked test by the operator are left out of both.",
+    "description": "Median of the last 5 fills in a 7 day window (the last fill when fewer), never asks, hidden after 7 days without a fill. It is not the book's last, which is the newest single fill on a pair (last_age_s, last_stale on /book). Test-marked fills count in both, like any other fill. 1.1.17: test-marked fills count in /price and in the book's last like any other fill. When operator test marks are set, the reply keeps test_excluded (false) and test_excluded_fills (0) and adds includes_test_fills (true).",
     "parameters": [],
     "responses": {
      "200": {
@@ -4709,10 +5307,10 @@
   },
   "/quote": {
    "get": {
-    "description": "A single-pair quote needs pair= (or asset=) and amount=. route=best sized with poa= or usd= ranks across every pair and does not need pair=.",
+    "description": "A single-pair quote needs pair= (or asset=) and amount= (or poa= on a buy). route=best sized with poa= or usd= ranks across every pair and does not need pair=; if pair is also set, only that pair is ranked (unless across=all). 1.1.16: poa= is POA to receive after the fee (1.1.15). A listed 1,000 POA offer delivers 990 POA, so poa=N picks a route whose net covers N; a 1,000,000 listed offer is not used for poa=1000000 (it only nets 990,000). Test-marked offers stay routable and in min_poa, and are labeled test on quote and route offers (and on book asks, which already had maker and test). min_poa is the smallest listed size; min_poa_out is that offer after the fee; below_min fires when poa= is below min_poa_out, and still routes that smallest offer. route.ranked is the ranked pair list (same as top-level ranked). A request below the smallest whole offer still routes that offer; the reply keeps the requested size, and expected.poa_gross is the actual take. There is no max cap. unit_in, unit_out, size_unit and best_fill.size_unit match the size unit (POA when poa= is set, never USD only because a USD comparison is on). route=best without pair ranks every pair; when pair is set, only that pair is ranked (across=all still sizes from the named pair, then ranks every pair). A single-pair buy accepts poa= without amount=. 1.1.18: route offers add pending_intents and contested. guard.flags adds intent_pending (caution, one pending intent) or contested (high, 2 or more) for a routed or pinned offer, before anyone pays.",
     "parameters": [
      {
-      "description": "BASE-chain, e.g. SOL-solana, USDC-solana, ETH-base, ETH-ethereum. Required for a single-pair quote (or pass asset=). Not required when route=best is sized with poa= or usd=. amount= with route=best still needs pair= or asset=",
+      "description": "BASE-chain, e.g. SOL-solana, USDC-solana, ETH-base, ETH-ethereum. Required for a single-pair quote (or pass asset=). Not required when route=best is sized with poa= or usd=. When pair is set with route=best, only that pair is ranked, unless across=all. amount= with route=best still needs pair= or asset=",
       "in": "query",
       "name": "pair",
       "required": false,
@@ -4730,7 +5328,7 @@
       }
      },
      {
-      "description": "Single-pair: buy is asset to spend, sell is POA to sell. With route=best, amount still needs pair= or asset= (prefer poa= or usd= to size across every pair)",
+      "description": "Single-pair: buy is asset to spend, sell is POA to sell. A single-pair buy may pass poa= instead (POA to receive). With route=best, amount still needs pair= or asset= (prefer poa= or usd= to size across every pair)",
       "in": "query",
       "name": "amount",
       "required": false,
@@ -4739,7 +5337,16 @@
       }
      },
      {
-      "description": "best: rank and split across every pair (buys only). With poa= or usd=, pair is not required",
+      "description": "Sell only: the price you ask, the asset per 1M POA (the book's price unit). Default: the floor, the best takeable ask. A buy takes the book's offers and refuses price",
+      "in": "query",
+      "name": "price",
+      "required": false,
+      "schema": {
+       "type": "number"
+      }
+     },
+     {
+      "description": "best: rank and split across every pair (buys only). With poa= or usd=, pair is not required. When pair is set, only that pair is ranked, unless across=all",
       "in": "query",
       "name": "route",
       "required": false,
@@ -4748,7 +5355,7 @@
       }
      },
      {
-      "description": "route=best: POA to receive. Does not need pair=",
+      "description": "POA to receive after the 1% fee, on a buy. Does not need pair= when route=best (every pair is ranked). If pair is also set, only that pair is ranked (except across=all). A single-pair buy may pass poa= instead of amount=. Offers fill whole: poa=N picks offers whose net (after the fee) covers N, so a 1,000 POA listed offer fills poa= up to 990. A request below the smallest offer's net still routes that offer, with below_min, min_poa (listed) and min_poa_out (after the fee); size stays the request, expected.poa_gross is the actual take. Test-marked offers stay in the route and are labeled test",
       "in": "query",
       "name": "poa",
       "required": false,
@@ -4912,6 +5519,149 @@
      "market"
     ],
     "x-cost": 2
+   }
+  },
+  "/quote2": {
+   "get": {
+    "description": "Without pick: route.levels (each a whole offer and its own take), avg_price_per_1m, price_impact_pct against the best ask (impact_known false and price_impact_pct null when the book has no ask to compare), the fee once, and a book-depth flag. With pick=best_offer: a single offer (the PR 208 level shape plus total_lamports, and fee_leg while live), covers, shortfall_poa, and route_hint (the multi-offer route) when no single offer covers it. With pick=best_offers: offers[] (the level shape plus cost_lamports and fully_payable, cheapest first, up to n), and route_hint when none cover it whole; amount_usd echoes the conversion in quote{usd,sol,rate,as_of}. Expired, test and take-in-progress offers are left out. Read-only; POASwap never signs, holds funds or matches.",
+    "parameters": [
+     {
+      "description": "BASE-chain, e.g. SOL-solana, USDC-solana, ETH-base, ETH-ethereum (or pass asset=)",
+      "in": "query",
+      "name": "pair",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "Asset to buy POA with, e.g. SOL; stands in for pair= on a single pair",
+      "in": "query",
+      "name": "asset",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "Chain when asset is given without one, e.g. solana, base, ethereum",
+      "in": "query",
+      "name": "chain",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "buy (the only side; a sell posts one offer)",
+      "in": "query",
+      "name": "side",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "POA to receive, after the 1% fee. Offers fill whole, so the quote covers at least this much. Required unless pick=best_offer with amount_sol",
+      "in": "query",
+      "name": "amount_poa",
+      "required": false,
+      "schema": {
+       "type": "number"
+      }
+     },
+     {
+      "description": "Alias of amount_poa",
+      "in": "query",
+      "name": "poa",
+      "required": false,
+      "schema": {
+       "type": "number"
+      }
+     },
+     {
+      "description": "best_offer: one cheapest whole offer that covers the amount (WS16). best_offers: the n cheapest whole offers that each fully cover it (WS23). Omit for the PR 208 multi-offer route",
+      "in": "query",
+      "name": "pick",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "With pick=best_offers: how many offers to return, default 3, 1 to 5 (a list size, not a trade cap)",
+      "in": "query",
+      "name": "n",
+      "required": false,
+      "schema": {
+       "type": "integer"
+      }
+     },
+     {
+      "description": "With pick=best_offer or best_offers: the pay-asset amount to spend (fee leg included while the wallet is live); pick the cheapest offer(s) whose total fits",
+      "in": "query",
+      "name": "amount_sol",
+      "required": false,
+      "schema": {
+       "type": "number"
+      }
+     },
+     {
+      "description": "With pick=best_offers, SOL|solana pair only: a USD budget, converted once with the WS21 SOL/USD rate to a SOL budget (down to lamports); 422 usd_pair_unsupported on any other pair, 422 usd_unavailable when the rate is unavailable. Give exactly one of amount_poa, amount_sol or amount_usd",
+      "in": "query",
+      "name": "amount_usd",
+      "required": false,
+      "schema": {
+       "type": "number"
+      }
+     },
+     {
+      "description": "With pick=best_offers: the buyer's address, so their own offers are left out",
+      "in": "query",
+      "name": "taker",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "Best-execution buy quote over whole offers (Decimal). Walks the book from the cheapest ask and picks the cheapest set that covers amount_poa (POA to receive after the 1% fee)",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 1
    }
   },
   "/registry/delete": {
@@ -5438,6 +6188,126 @@
     "x-cost": 1
    }
   },
+  "/reserve": {
+   "post": {
+    "description": "1.1.18: body {offer_id, taker, release?}. taker is a public id you choose for this take (a session id or your poa1 address), never a key; POASwap stores only a one-way hash of it. The first taker gets the reservation for POASWAP_RESERVE_S (default 180 s, 30 to 900): 200 {reserved true, yours true, reserved_until, window_s, pending_intents, contested, before_broadcast, limit}. The same taker calling again inside the window gets it back (renewed true) without extending it. A later taker gets 409 {code contested, hint contested, retry_after, reserved_until}: don't take or pay into it, wait, then check again. 1.1.20: when a live signed receipt or a broadcast intent is already visible, 409 includes reason_code (receipt_held_by_other, take_in_progress, receipt_expired, offer_already_filled, or offer_index_warming) and passes retry_after through. release true frees your own reservation. POASwap only: a take made directly on minepoa can't be blocked by POASwap. The real fix, one live intent per offer or a scoped receipt, belongs to minepoa.",
+    "parameters": [],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "additionalProperties": false,
+        "properties": {
+         "offer_id": {
+          "type": "string"
+         },
+         "ref": {
+          "description": "Solana SOL offers: the ref /take/submit returned for your fee-checked signed payment",
+          "type": "string"
+         },
+         "release": {
+          "type": "boolean"
+         },
+         "taker": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "offer_id",
+         "taker"
+        ],
+        "type": "object"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "402": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "payment refused for POASwap's 1% SOL fee: code fee_missing or fee_short (POST /take/submit), or fee_unchecked (POST /reserve while enforced)"
+     },
+     "409": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "conflict: another taker reserved this offer through POASwap (hint contested, retry_after in seconds), or minepoa's receipt guard (reason_code, retry_after when present)"
+     },
+     "413": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "body over the route's cap"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited; try again shortly"
+     }
+    },
+    "summary": "Reserve an offer for your take (1.1.18, first-taker guard for takes routed through POASwap)",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 1
+   }
+  },
   "/stats": {
    "get": {
     "parameters": [
@@ -5581,7 +6451,7 @@
   },
   "/status/{offer_id}": {
    "get": {
-    "description": "state (open, held, filled, expired, cancelled, delisted, unknown), escrow, payment, payout (BookPayout, from cache only, including filled offers that have left /book; unknown if not confirmed, never verified without a match), receipt, poa_credit, expiry, times, stale, stuck. Held is not paid. 404 with found false and payout null when POASwap doesn't have it yet. 1.1.13: when minepoa fill data is on the row (book_state held, fill_txid, payment_landed, payment_attestations or fill_attestations), state is held even if the book read is stale; awaiting_attestation and book_state are passed through. 1.1.12: trade_window_warning is a plain warning when less than about 30 min is left, too little to outlast a close plus a warm-up (null otherwise). 1.1.11: take_pending (with take_pending_since), receipt_waiting (with receipt_waiting_since), takes_in_progress, warming, and raw payment_landed, payment_attestations, fill_attestations (types not confirmed: bool, number, string or null), plus payment_landed_at (ISO UTC) when payment_landed is a time. A take made through POASwap is always shown. A take made anywhere else is shown when those minepoa fields are present or book_state is held; when they are absent, false is not proof that none exists. expiry.seconds_left is the time left beside them.",
+    "description": "state (open, held, filled, expired, cancelled, delisted, unknown), escrow, payment, payout (BookPayout, from cache only, including filled offers that have left /book; unknown if not confirmed, never verified without a match), receipt, poa_credit, expiry, times, stale, stuck. Held is not paid. 404 with found false and payout null when POASwap doesn't have it yet. 1.1.25: release_rule adds loose_att_storage_only (true): att_loose_off_from_epoch is a node storage cutover only; single attestations and hosted attest-fill still count, with no new error code. loose_att_ended means that storage epoch is open, not that singles stopped. After 12:00 PM PT Dec 5, an attest-batch that completes the 5 releases at that batch; a single attestation that completes the 5 releases at the next re-derive. 1.1.24: release_rule adds loose_att_off_from_epoch (167), loose_att_ended (null if the open epoch is unknown), loose_att_off_eta_ts and pre_activation_quorum (next_rederive). 1.1.23: progress.release_rule {threshold, on_att_from_ts, on_att_from, active, attest_batch_on_open_fill, signal, summary}: until 12:00 PM PT Dec 5 escrow releases at the next re-derive after 5 attestations; from then an attest-batch that reaches 5 releases at that batch; a single attestation that completes the 5 releases at the next re-derive; a fill that reached 5 before then releases at the next re-derive. Never treat n>=5 as released. 1.1.22: progress {steps[{key, label, state done|current|todo, at, elapsed_s, basis, upper_bound, eta_s, eta_at, eta}], current, take_to_both_paid} with steps take, receipt, payment_sent, landed, fill, first_attestation, released; receipt_hold {since, age_s, label, stale, tag} on a spoken-for offer whose signed receipt is not broadcast (stale after 30 min, W19); next_takes [{taker, next_take_ready_at, next_take_ready_in_s, label}] when a taker's durable nonce slot is known (W12). 1.1.21: minepoa_intents, minepoa_intents_receipt_ready, minepoa_intents_broadcast, minepoa_intents_age_s and minepoa_intents_stale from a cached read of minepoa GET /api/swap-intents/<offer_id>; spoken_for true with reason_code receipt_held_by_other when a minepoa intent is receipt_ready and not broadcast. 1.1.20: reason_code, spoken_for and retry when in-memory pending intents show a live signed receipt or a broadcast. 1.1.18: pending_intents, contested, pending_intent_warning, before_broadcast and reservation {reserved, reserved_until, window_s, limit}. With ?ref=: orphaned_payment when that payment landed but another payment filled the offer (state paid_not_filled, sig, amount with amount_usd, refund between_maker_and_taker, guidance to contact the maker). 1.1.13: when minepoa fill data is on the row (book_state held, fill_txid, payment_landed, payment_attestations or fill_attestations), state is held even if the book read is stale; awaiting_attestation and book_state are passed through. 1.1.12: trade_window_warning is a plain warning when less than about 30 min is left, too little to outlast a close plus a warm-up (null otherwise). 1.1.11: take_pending (with take_pending_since), receipt_waiting (with receipt_waiting_since), takes_in_progress, warming, and raw payment_landed, payment_attestations, fill_attestations (types not confirmed: bool, number, string or null), plus payment_landed_at (ISO UTC) when payment_landed is a time. A take made through POASwap is always shown. A take made anywhere else is shown when those minepoa fields are present or book_state is held; when they are absent, false is not proof that none exists. expiry.seconds_left is the time left beside them.",
     "parameters": [
      {
       "description": "offer id (64-hex), fill txid or payment ref",
@@ -5705,8 +6575,18 @@
   },
   "/swap-alerts": {
    "post": {
-    "description": "Events: offer.listed, offer.taken, offer.held (a take or fill is on minepoa and escrow is held), payment.held, payment.attesting (n from payment_attestations; required/K only when minepoa has published a count), receipt.waiting (maker action), receipt.signed (taker action), offer.filled, offer.settled (final or credited), offer.expired, offer.cancelled, offer.refunded. Each has id, seq, type, offer_id, role, agent, time, seconds_left, action_needed, next_step, reminder and trade_window (the same stable object as /swaps/status: state, light, phase, ready_eta_seconds, next_close_in_s, safe_min_seconds_left, message, note). payment.attesting is sent when n changes, not on the reminder timer. Network events go to sides with a swap in flight when the trade window changes: network.warming, network.ready, epoch.closing (they also carry window, the same object). Offers with under about 30 min left carry a plain warning in next_step. Body at most 4 KB. Webhook: POASwap-Signature: t=<ts>,sha256=<hex HMAC-SHA256(signing_secret, ts + '.' + raw body)>, reject if more than 300 s off; at least once, dedupe on id; retries at 30 s, 2 min, 10 min, 30 min, 1 h. Reminders every 10 min for the first hour then hourly, and at 60, 15 and 5 minutes left. A taker is known only when the offer row or a POASwap hold names it; until then its events go to offer subscriptions, not agent ones.",
-    "parameters": [],
+    "description": "Events: offer.listed, offer.taken, offer.held (a take or fill is on minepoa and escrow is held), payment.held, payment.attesting (n from payment_attestations; required/K only when minepoa has published a count), receipt.waiting (maker action), receipt.signed (taker action), offer.filled, offer.settled (final or credited), offer.expired, offer.cancelled, offer.refunded. Each has id, seq, type, offer_id, role, agent, time, seconds_left, action_needed, next_step, reminder and trade_window (the same stable object as /swaps/status: state, light, phase, ready_eta_seconds, next_close_in_s, safe_min_seconds_left, message, note). payment.attesting is sent when n changes, not on the reminder timer. Network events go to sides with a swap in flight when the trade window changes: network.warming, network.ready, epoch.closing (they also carry window, the same object). Offers with under about 30 min left carry a plain warning in next_step. Body at most 4 KB. Webhook: POASwap-Signature: t=<ts>,sha256=<hex HMAC-SHA256(signing_secret, ts + '.' + raw body)>, reject if more than 300 s off; at least once, dedupe on id; retries at 30 s, 2 min, 10 min, 30 min, 1 h. Reminders every 10 min for the first hour then hourly, and at 60, 15 and 5 minutes left. A taker is known only when the offer row or a POASwap hold names it; until then its events go to offer subscriptions, not agent ones. 1.1.14: hosted Bearer subscribe proof, fail closed when minepoa is down or warming.",
+    "parameters": [
+     {
+      "description": "For the hosted subscribe proof: Bearer <minepoa hosted token> (a pk_ api key or AgentConnect bearer that GET /api/hosted/me accepts). Omit this and send sig when signing with your poa1 key. Never in the URL. This is not the subscription secret",
+      "in": "header",
+      "name": "Authorization",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
     "requestBody": {
      "content": {
       "application/json": {
@@ -5722,8 +6602,7 @@
          }
         },
         "required": [
-         "body",
-         "sig"
+         "body"
         ],
         "type": "object"
        }
@@ -5758,6 +6637,16 @@
        }
       },
       "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "401": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "signature does not match, or the hosted token was rejected or does not match the agent"
      },
      "411": {
       "content": {
@@ -5798,9 +6687,19 @@
        }
       },
       "description": "rate limited; try again shortly"
+     },
+     "503": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "minepoa identity lookup failed or minepoa is warming; retry after Retry-After"
      }
     },
-    "summary": "Subscribe to swap alerts for an Agent (poa1) or one offer. Body {body, sig}: body is {type: poaswap-swap-alerts-v1, agent, created, nonce, url?, offer?} signed locally by the poa1 key (POASwap never holds keys). url is an https webhook; leave it out to read by replay or stream. The Bearer secret and the webhook signing_secret are shown once",
+    "summary": "Subscribe to swap alerts for an Agent (poa1) or one offer. Body {body, sig}: body is {type: poaswap-swap-alerts-v1, agent, created, nonce, url?, offer?} signed locally by the poa1 key (POASwap never holds keys). Hosted or vault Agents may omit sig and send Authorization: Bearer with a minepoa hosted token; POASwap checks it with one cached GET /api/hosted/me and the resolved address must match body.agent. The token is never stored, logged, echoed or put in a URL. url is an https webhook; leave it out to read by replay or stream. The subscription Bearer secret and the webhook signing_secret are shown once",
     "tags": [
      "track"
     ],
@@ -6552,7 +7451,7 @@
   },
   "/swaps/status": {
    "get": {
-    "description": "1.1.13: trade_window is a stable object {state, light, phase, ready_eta_seconds, next_close_in_s, safe_min_seconds_left, message, note}, the same shape embedded in every /swap-alerts event. state is ready, epoch_closing, closing, warming (with minepoa's phase and ready_eta_seconds from its 503) or recovering; light is green, yellow or red. Advice only, from minepoa's warm-up answer, the epoch timing and the write-degraded signal POASwap already has; nothing is blocked and no new minepoa call is made.",
+    "description": "1.1.19: take_paused {paused, reason, since, source} is additive. paused true means minepoa is refusing swap-take; overall status can stay live and posting asks can still work. Don't call swap-take until paused is false; retry get_swap_status in a few minutes. 1.1.13: trade_window is a stable object {state, light, phase, ready_eta_seconds, next_close_in_s, safe_min_seconds_left, message, note}, the same shape embedded in every /swap-alerts event. state is ready, epoch_closing, closing, warming (with minepoa's phase and ready_eta_seconds from its 503) or recovering; light is green, yellow or red. Advice only, from minepoa's warm-up answer, the epoch timing and the write-degraded signal POASwap already has; nothing is blocked and no new minepoa call is made.",
     "parameters": [],
     "responses": {
      "200": {
@@ -6629,7 +7528,7 @@
       "description": "OK"
      },
      "404": {
-      "description": "unknown offer"
+      "description": "unknown offer: {error, found: false, offer_id, code: not_found} for a 64-hex id not in the archive yet (the POAScan shape)"
      },
      "414": {
       "content": {
@@ -6655,6 +7554,178 @@
     "summary": "One offer with its fill and cancel events",
     "tags": [
      "swaps"
+    ],
+    "x-cost": 1
+   }
+  },
+  "/take/submit": {
+   "post": {
+    "description": "Dec 9: body {offer, taker (your poa1 address; its Solana key signs), signed_tx (base64, signed by you, never a key), receipt?}. The payment must transfer exactly want.amount to want.to and at least fee_leg.lamports (1% on top, rounded up to a whole lamport) to fee_leg.to in the same transaction. Without receipt: 200 {stage checked, ref, fee, seller} before you register at minepoa POST /api/swap-intent. With the receipt from swap-receipt-read: POASwap verifies it and broadcasts your payment once, 200 {stage sent, ref}. 402 fee_missing or fee_short; 400 seller_amount, payer_mismatch, bad_signature, tx_signers, tx_program, tx_instruction, tx_extra_transfer, tx_lookup_table, receipt_*. MCP: submit_take. See /docs/sdk/fees.md.",
+    "parameters": [],
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "additionalProperties": false,
+        "properties": {
+         "offer": {
+          "type": "string"
+         },
+         "receipt": {
+          "type": "object"
+         },
+         "signed_tx": {
+          "type": "string"
+         },
+         "taker": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "offer",
+         "taker",
+         "signed_tx"
+        ],
+        "type": "object"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK",
+      "headers": {
+       "X-API-Version": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "bad input (error says why; secret is true when a key-shaped value was refused)"
+     },
+     "402": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "payment refused for POASwap's 1% SOL fee: code fee_missing or fee_short (POST /take/submit), or fee_unchecked (POST /reserve while enforced)"
+     },
+     "404": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "unknown id"
+     },
+     "409": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "conflict: another taker reserved this offer through POASwap (hint contested, retry_after in seconds), or minepoa's receipt guard (reason_code, retry_after when present)"
+     },
+     "413": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "body over the route's cap"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited; try again shortly"
+     }
+    },
+    "summary": "Check your signed Solana SOL take payment for POASwap's 1% SOL fee, then (with the seller's receipt) broadcast it once. Testing: 404 unless the live wallet switch is on or ?wallet=live",
+    "tags": [
+     "market"
+    ],
+    "x-cost": 5
+   }
+  },
+  "/timings": {
+   "get": {
+    "parameters": [],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "Observed swap step timings: median and p90 seconds with n for each step (take, receipt, payment sent, landed, fill, first attestation, released) and take to both paid; next_takes per taker (W12); 1.1.23 release_rule and includes_pre_activation_lag on first_attestation_to_released and take_to_both_paid",
+    "tags": [
+     "track"
     ],
     "x-cost": 1
    }
@@ -6789,6 +7860,67 @@
      "track"
     ],
     "x-cost": 5
+   }
+  },
+  "/trades/recent": {
+   "get": {
+    "parameters": [
+     {
+      "description": "BASE-chain, e.g. SOL-solana, USDC-solana, ETH-base, ETH-ethereum",
+      "in": "query",
+      "name": "pair",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "description": "page size, 1 to 50 (default 20)",
+      "in": "query",
+      "name": "limit",
+      "required": false,
+      "schema": {
+       "type": "integer"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      },
+      "description": "OK"
+     },
+     "414": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "query string too long"
+     },
+     "429": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "description": "rate limited: wait Retry-After seconds"
+     }
+    },
+    "summary": "The latest real trades, newest first, compact (id, ts, poa, want_lamports, px, self_fill). Test fills and fills under min_fill_poa are left out; /fills lists every fill. No USD, no names. Reads POASwap's own copy, no upstream read",
+    "tags": [
+     "swaps"
+    ],
+    "x-cost": 1
    }
   },
   "/watch": {
@@ -7361,9 +8493,14 @@
    "POST /api/v1/alerts": 5,
    "POST /api/v1/intents": 5,
    "POST /api/v1/intents/cancel": 5,
+   "POST /api/v1/market-alerts": 5,
    "POST /api/v1/price-alerts": 5,
    "POST /api/v1/registry/delete": 5,
    "POST /api/v1/registry/register": 5,
+   "POST /api/v1/take/submit": 5,
+   "POST /api/v1/wallet/take/pay": 5,
+   "POST /api/v1/wallet/take/prep": 3,
+   "POST /api/v1/wallet/take/setup": 5,
    "POST /api/v1/webhooks": 5
   },
   "note": "Token bucket per client IP: refills at rps, holds up to burst. Each call costs 1 token unless costs names it; an MCP call costs the same as the route its tool wraps, and a batch pays for every item. A drained client gets 429 with Retry-After and {error, code: rate_limited, retry_after_s, limit}. /swaps/status, /stream and /agent/stream are not metered (/track/stream costs 5 to open); streams of every kind: at most 6 of a kind and 8 in all per client.",
