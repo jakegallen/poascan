@@ -1,0 +1,174 @@
+"""SDK S7 (POASwap items 1, 2): swap v2 readiness and the buy flow shape, feature-detected.
+
+Read only and pure: it reads a server-info object the caller already fetched (/check, /netfacts, /status, /limits or a
+features/capabilities block) and reports the buy flow shape. No route is called. Nothing here signs, holds a key or sends payment.
+
+Feature detection is the gate. With nothing advertised the shape is v1 (the current flow), byte identical to before this module existed.
+A server opts a client into v2 by advertising a swap v2 / flow-shape flag; only then does the shape read v2.
+
+UNVERIFIED (POASwap #196, items 1 and 2): the exact swap v2 transaction format and cancel rules, whether the buy claim/receipt step
+disappears, and the batching of cancel plus relist. Confirm against minepoa before relying on any v2 specific. Until the server states a
+concrete buy-approval count or step list, v2 reports approvals None and keeps the v1 steps, each flagged where it may collapse.
+"""
+import re
+
+from .timing import TRADE_STEPS
+
+#: The flow shape versions this module reports.
+SWAP_FLOW_VERSIONS = ("v1", "v2")
+
+#: The taker's (buyer's) steps in the current v1 flow, in order. signs: the step needs a wallet signature from YOU (the SDK never signs).
+#: read: a poll, no signature. may_collapse: a step the v2 "fewer approvals" work may fold or remove (UNVERIFIED).
+BUY_FLOW_V1_STEPS = (
+    {"name": "quote", "signs": False, "read": True},
+    {"name": "preflight", "signs": False, "read": True},
+    {"name": "approve", "signs": True, "read": False, "may_collapse": True},
+    {"name": "take", "signs": False, "read": False},
+    {"name": "sign_receipt", "signs": True, "read": False, "may_collapse": True},
+    {"name": "broadcast", "signs": True, "read": False},
+    {"name": "await_fill", "signs": False, "read": True},
+    {"name": "settled", "signs": False, "read": True},
+)
+
+#: The signing steps of the v1 buy flow (approve, sign_receipt, broadcast): 3.
+BUY_APPROVALS_V1 = sum(1 for s in BUY_FLOW_V1_STEPS if s["signs"])
+
+_UNVERIFIED_V2 = (
+    "the exact swap v2 transaction format and cancel rules",
+    "whether the buy claim/receipt step disappears",
+    "batching of cancel plus relist",
+)
+
+_V2_READY_FROM = (1, 1, 25)
+
+_SCOPES = ("", "features", "feature_flags", "featureFlags", "capabilities", "caps", "flags", "swap", "swap_v2", "swapV2")
+_SWAP_V2_KEYS = ("swap_v2", "swapV2", "v2", "swap_v2_ready", "swapV2Ready", "v2_ready", "v2Ready")
+_FLOW_SHAPE_KEYS = ("flow_shape", "flowShape", "fewer_buy_approvals", "fewerBuyApprovals", "buy_flow_v2", "buyFlowV2")
+_SPEC_VERSION_KEYS = ("spec_version", "specVersion", "swap_spec_version", "swapSpecVersion", "version")
+_BUY_APPROVALS_KEYS = ("buy_approvals", "buyApprovals", "approvals")
+_CLAIM_STEP_KEYS = ("claim_step", "claimStep", "receipt_step", "receiptStep")
+
+
+def _lc(v):
+    return str("" if v is None else v).lower()
+
+
+def _truthy_flag(v):
+    """A boolean flag read true. Accepts True, "true", 1, "1", "on", "yes", "enabled", "ready". Anything else (incl. absent) is not true."""
+    if v is True:
+        return True
+    if isinstance(v, bool):
+        return False
+    if isinstance(v, (int, float)):
+        return v == 1
+    return _lc(v).strip() in ("true", "1", "on", "yes", "enabled", "ready")
+
+
+def _int_or_none(v):
+    """A non negative integer, else None. Never a float (approvals is a count)."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v if v >= 0 else None
+    if isinstance(v, float):
+        return int(v) if v.is_integer() and v >= 0 else None
+    try:
+        n = int(str(v).strip())
+        return n if n >= 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _semver_parts(v):
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)", str("" if v is None else v).strip())
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+
+
+def _semver_gte(a, b):
+    for i in range(3):
+        x, y = a[i] if i < len(a) else 0, b[i] if i < len(b) else 0
+        if x != y:
+            return x > y
+    return True
+
+
+def _lookup(info, keys):
+    """First present key from keys across info and its known nested scopes. Returns (value, path) or None."""
+    if not isinstance(info, dict):
+        return None
+    for scope in _SCOPES:
+        obj = info if scope == "" else info.get(scope)
+        if not isinstance(obj, dict):
+            continue
+        for k in keys:
+            if k in obj and obj[k] is not None and obj[k] != "":
+                return obj[k], (k if scope == "" else f"{scope}.{k}")
+    return None
+
+
+def swap_flow_shape(info, prefer="auto"):
+    """swap_flow_shape(info, prefer="auto"): the buy flow shape, feature-detected from a server-info object the caller fetched. Pure, read only.
+
+    info: any of /check, /netfacts, /status, /limits or a features/capabilities block (or None). Detection reads these flags, at the top level
+      or under features/capabilities/flags/swap: swap_v2 (v2 readiness, item 1), flow_shape or fewer_buy_approvals (the buy flow change, item 2),
+      a spec_version, and, when the server states them, buy_approvals (a count) and claim_step (a boolean).
+    prefer: "v1" forces the v1 shape even when v2 is advertised (to describe the fallback); "auto" (default) follows detection.
+
+    version is "v2" only when a swap_v2 or flow_shape flag reads true; a spec_version at or past 1.1.25 alone is readiness, not v2, and is reported
+    under detected["spec_ready"]. In v2, buy["approvals"] and buy["claim_step"] are the server-stated values when present, else None (UNVERIFIED),
+    and buy["steps"] stay the v1 steps with may_collapse marking the ones the "fewer approvals" work may fold. Returns a plain dict; never fetches.
+    """
+    v2_hit = _lookup(info, _SWAP_V2_KEYS)
+    flow_hit = _lookup(info, _FLOW_SHAPE_KEYS)
+    spec_hit = _lookup(info, _SPEC_VERSION_KEYS)
+    approvals_hit = _lookup(info, _BUY_APPROVALS_KEYS)
+    claim_hit = _lookup(info, _CLAIM_STEP_KEYS)
+
+    swap_v2 = v2_hit is not None and _truthy_flag(v2_hit[0])
+    flow_shape = flow_hit is not None and _truthy_flag(flow_hit[0])
+    spec_parts = _semver_parts(spec_hit[0]) if spec_hit else None
+    spec_ready = spec_parts is not None and _semver_gte(spec_parts, _V2_READY_FROM)
+
+    sources = []
+    if v2_hit:
+        sources.append({"flag": "swap_v2", "path": v2_hit[1], "value": swap_v2})
+    if flow_hit:
+        sources.append({"flag": "flow_shape", "path": flow_hit[1], "value": flow_shape})
+    if spec_hit:
+        sources.append({"flag": "spec_version", "path": spec_hit[1], "value": spec_hit[0]})
+
+    want_v2 = (swap_v2 or flow_shape) and prefer != "v1"
+    version = "v2" if want_v2 else "v1"
+
+    steps = [dict(s) for s in BUY_FLOW_V1_STEPS]
+    if version == "v1":
+        approvals = BUY_APPROVALS_V1
+        claim_step = True
+        note = ("v1 shape forced (prefer v1); the server advertises v2. The current buy flow: 3 signatures (approve, sign_receipt, broadcast), claim/receipt present."
+                if prefer == "v1" and (swap_v2 or flow_shape)
+                else "v1 buy flow (no swap v2 or flow-shape flag advertised): 3 signatures (approve, sign_receipt, broadcast), claim/receipt present.")
+    else:
+        approvals = _int_or_none(approvals_hit[0]) if approvals_hit else None
+        claim_step = _truthy_flag(claim_hit[0]) if claim_hit else None
+        if claim_step is False:
+            for s in steps:
+                if s["name"] == "sign_receipt":
+                    s["removed"] = True
+        note = ("v2 advertised: fewer buy approvals (POASwap #196 item 2). Approvals and claim-step are the server-stated values when present, "
+                "else UNVERIFIED (None); steps keep the v1 order with may_collapse marking the ones that may fold. Confirm against minepoa.")
+
+    return {
+        "version": version,
+        "detected": {
+            "swap_v2": swap_v2,
+            "flow_shape": flow_shape,
+            "spec_version": str(spec_hit[0]) if spec_hit else None,
+            "spec_ready": spec_ready,
+            "sources": sources,
+        },
+        "buy": {"approvals": approvals, "claim_step": claim_step, "steps": steps},
+        "take": {"steps": list(TRADE_STEPS)},
+        "unverified": list(_UNVERIFIED_V2) if version == "v2" else [],
+        "read_only": True,
+        "note": note,
+    }

@@ -1,0 +1,90 @@
+"""SDK S7 (POASwap #196 items 1, 2): swap v2 readiness and the buy flow shape, feature-detected. Pure, offline: no network."""
+import os
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, ".."))
+import poascan  # noqa: E402
+from poascan import swap_flow_shape, SWAP_FLOW_VERSIONS, BUY_FLOW_V1_STEPS, BUY_APPROVALS_V1, TRADE_STEPS  # noqa: E402
+
+
+class SwapFlowShape(unittest.TestCase):
+    def test_constants(self):
+        self.assertEqual(tuple(SWAP_FLOW_VERSIONS), ("v1", "v2"))
+        self.assertEqual(BUY_APPROVALS_V1, 3)
+        self.assertEqual(sum(1 for s in BUY_FLOW_V1_STEPS if s["signs"]), 3)
+        self.assertEqual([s["name"] for s in BUY_FLOW_V1_STEPS],
+                         ["quote", "preflight", "approve", "take", "sign_receipt", "broadcast", "await_fill", "settled"])
+
+    def test_default_is_v1(self):
+        for info in (None, {}, {"unrelated": True}, 42, "x"):
+            r = swap_flow_shape(info)
+            self.assertEqual(r["version"], "v1")
+            self.assertEqual(r["buy"]["approvals"], 3)
+            self.assertEqual(r["buy"]["claim_step"], True)
+            self.assertFalse(r["detected"]["swap_v2"])
+            self.assertFalse(r["detected"]["flow_shape"])
+            self.assertEqual(r["unverified"], [])
+            self.assertTrue(r["read_only"])
+            self.assertEqual(r["take"]["steps"], list(TRADE_STEPS))
+
+    def test_swap_v2_flag_flips(self):
+        r = swap_flow_shape({"swap_v2": True})
+        self.assertEqual(r["version"], "v2")
+        self.assertTrue(r["detected"]["swap_v2"])
+        self.assertIsNone(r["buy"]["approvals"])
+        self.assertIsNone(r["buy"]["claim_step"])
+        self.assertEqual(len(r["unverified"]), 3)
+        self.assertEqual([s["name"] for s in r["buy"]["steps"]], [s["name"] for s in BUY_FLOW_V1_STEPS])
+        self.assertTrue(next(s for s in r["buy"]["steps"] if s["name"] == "approve")["may_collapse"])
+
+    def test_flow_shape_flag_alone(self):
+        r = swap_flow_shape({"features": {"flow_shape": "on"}})
+        self.assertEqual(r["version"], "v2")
+        self.assertTrue(r["detected"]["flow_shape"])
+        src = next(s for s in r["detected"]["sources"] if s["flag"] == "flow_shape")
+        self.assertEqual(src["path"], "features.flow_shape")
+
+    def test_nested_and_camelcase(self):
+        self.assertEqual(swap_flow_shape({"capabilities": {"swapV2": 1}})["version"], "v2")
+        self.assertEqual(swap_flow_shape({"flags": {"fewer_buy_approvals": "yes"}})["version"], "v2")
+        self.assertEqual(swap_flow_shape({"swap": {"v2_ready": "ready"}})["version"], "v2")
+
+    def test_server_stated_v2(self):
+        r = swap_flow_shape({"swap_v2": True, "buy_approvals": 1, "claim_step": False})
+        self.assertEqual(r["buy"]["approvals"], 1)
+        self.assertEqual(r["buy"]["claim_step"], False)
+        self.assertTrue(next(s for s in r["buy"]["steps"] if s["name"] == "sign_receipt")["removed"])
+
+    def test_approvals_validation(self):
+        self.assertIsNone(swap_flow_shape({"swap_v2": True, "buy_approvals": 1.5})["buy"]["approvals"])
+        self.assertIsNone(swap_flow_shape({"swap_v2": True, "buy_approvals": -1})["buy"]["approvals"])
+        self.assertEqual(swap_flow_shape({"swap_v2": True, "buy_approvals": "2"})["buy"]["approvals"], 2)
+
+    def test_spec_version_readiness_only(self):
+        r = swap_flow_shape({"spec_version": "1.1.25"})
+        self.assertEqual(r["version"], "v1")
+        self.assertTrue(r["detected"]["spec_ready"])
+        self.assertEqual(r["detected"]["spec_version"], "1.1.25")
+        self.assertFalse(swap_flow_shape({"spec_version": "1.1.13"})["detected"]["spec_ready"])
+
+    def test_prefer_v1(self):
+        r = swap_flow_shape({"swap_v2": True}, prefer="v1")
+        self.assertEqual(r["version"], "v1")
+        self.assertEqual(r["buy"]["approvals"], 3)
+        self.assertEqual(r["unverified"], [])
+        self.assertIn("forced", r["note"])
+
+    def test_falsey_flags(self):
+        for v in (False, "false", 0, "0", "off", "no", "", None):
+            self.assertEqual(swap_flow_shape({"swap_v2": v})["version"], "v1")
+
+    def test_steps_are_copies(self):
+        r = swap_flow_shape({"swap_v2": True})
+        r["buy"]["steps"][0]["name"] = "mutated"
+        self.assertEqual(BUY_FLOW_V1_STEPS[0]["name"], "quote")
+
+
+if __name__ == "__main__":
+    unittest.main()
