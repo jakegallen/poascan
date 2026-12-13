@@ -1,15 +1,18 @@
-"""WS13 Agent event stream, pure core (spec poascan#323 section 13).
+"""WS13 Agent event stream, pure core (spec poascan PR 323 section 13).
 
 GET /api/v1/stream (SSE) for new txs, closes, notices, releases and swap status changes, behind
 POASCAN_STREAM_V2 (default off). This module is the pure, keyless core: an in-memory ring of the last
 RING_MAX events with monotonic integer ids, resume by Last-Event-ID (an id before the retained window
 yields event: reset), and an emit-and-close SSE body that matches the swap events feed and POASwap item
-14 (#219) conventions (a version frame and a hb comment) so the SDK has one stream reader.
+14 (PR 219) conventions (a version frame and a hb comment) so the SDK has one stream reader.
 
 Nothing here is wired: no app route, OpenAPI path or MCP tool, so the served surface is byte-identical
 flag on or off. Route wiring (flag on serves, flag off returns 404) and the indexer hook that emits on
 new rows land in a separate reviewed slice. No upstream read: prime_from_db() assembles events from rows
-the indexer already stores (txs activity, epoch closes, notices, the release blob, swap rows)."""
+the indexer already stores (txs activity, epoch closes, notices, the release blob). This pure core never
+imports the swap module or reads its tables: the swap module enters POAScan only via host.py, so swap
+status changes are read through the swap events API (events.events in poascan/swap/events.py) by the
+wiring slice and passed in to prime_from_db() as swaps."""
 import json, os, threading, time
 
 STREAM_VERSION = 1
@@ -26,7 +29,7 @@ TX_TYPES = ("challenge", "attest-batch", "grade-sealed", "join")
 
 
 def flag_on():
-    return os.environ.get("POASCAN_STREAM_V2", "0") != "0"
+    return os.environ.get("POASCAN_STREAM_V2", "0") in ("1", "true")
 
 
 def parse_id(v):
@@ -91,7 +94,7 @@ def _frame(event, data, eid=None):
 def sse(ring, last_event_id=None):
     """Emit-and-close catch-up SSE body: a retry hint, a version frame, an optional reset marker, the
     pending events with their monotonic ids, and a trailing hb comment. The client reconnects with
-    Last-Event-ID to resume. Matches poascan/swap/events.py events_sse plus the #219 version/hb shape."""
+    Last-Event-ID to resume. Matches poascan/swap/events.py events_sse plus the PR 219 version/hb shape."""
     last = parse_id(last_event_id)
     reset, events = ring.since(last)
     out = ["retry: %d\n" % RETRY_MS,
@@ -179,23 +182,17 @@ def _src_releases(now, floor):
     return [dict(ref=ref, ts=int(bts))]
 
 
-def _src_swaps(now, floor):
-    from .swap import host as H
-    rows = H.q("SELECT offer_id, status, node_state, "
-               "MAX(COALESCE(created_ts,0), COALESCE(node_state_ts,0), COALESCE(fill_ts,0), "
-               "COALESCE(cancel_ts,0)) AS ts FROM swaps WHERE ts > ? ORDER BY ts ASC LIMIT 2000", (floor,))
-    return [dict(offer=r["offer_id"], status=r["status"], node_state=r["node_state"], ts=int(r["ts"] or 0))
-            for r in rows]
-
-
-def prime_from_db(ring, now=None, floor_ts=None):
+def prime_from_db(ring, now=None, floor_ts=None, swaps=None):
     """Fill the ring from already-stored rows (no upstream read). Each source is read defensively so a
-    missing table or accessor just yields fewer events rather than failing the whole prime."""
+    missing table or accessor just yields fewer events rather than failing the whole prime. Swap status
+    changes are not sourced here: this pure core never imports the swap module or reads its tables (the
+    swap module enters POAScan only via host.py). The wiring slice reads them through the swap events API
+    (events.events in poascan/swap/events.py) and passes them in as swaps, already normalized with a ts."""
     now = int(time.time() if now is None else now)
     floor = int(now - WINDOW_S if floor_ts is None else floor_ts)
-    kw = {}
+    kw = {"swaps": list(swaps or [])}
     for key, fn in (("txs", _src_txs), ("closes", _src_closes), ("notices", _src_notices),
-                    ("releases", _src_releases), ("swaps", _src_swaps)):
+                    ("releases", _src_releases)):
         try:
             kw[key] = fn(now, floor)
         except Exception:
