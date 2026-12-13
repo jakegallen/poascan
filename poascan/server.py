@@ -1469,6 +1469,18 @@ class H(BaseHTTPRequestHandler):
         except Exception as e:
             log.error("ops memory: %s", type(e).__name__); return self.send(500, json.dumps({"error": "internal"}), "application/json", hd)
         return self.send(200, out, "application/json", hd)
+    def ops_metrics(self, path, qs):
+        """WS11: private Prometheus metrics (poascan/metrics.py; gate: ops_gate). Only reached when POASCAN_METRICS is on;
+        counts only from in-process state, no query parameters, no upstream call, nothing written."""
+        MC = __import__("poascan.metrics", fromlist=["x"])
+        g = self.ops_gate(path, {}, lambda q: (None, None))
+        if not g: return
+        hd = g[0]
+        if qs: return self.send(400, json.dumps({"error": "no query parameters; send the token in the Authorization header"}), "application/json", hd)
+        try: out = MC.text()
+        except Exception as e:
+            log.error("ops metrics: %s", type(e).__name__); return self.send(500, "internal\n", "text/plain; charset=utf-8", hd)
+        return self.send(200, out, MC.CONTENT_TYPE, hd)
     def ops_funnel(self, path, qs):
         """Private signup funnel by prompt version and client (poascan/checkin.py; gate: ops_gate). At most 31 days, default 7.
         Only from and to are accepted. From POAScan's own database: no upstream call."""
@@ -1973,6 +1985,7 @@ class H(BaseHTTPRequestHandler):
         if path == "/ops/funnel": return self.ops_funnel(path, qs)
         if path == "/ops/dashboard": return self.ops_dashboard(path, u.query)
         if path == "/ops/memory": return self.ops_memory(path, qs)
+        if path == "/ops/metrics" and os.environ.get("POASCAN_METRICS", "") in ("1", "true"): return self.ops_metrics(path, qs)
         try:
             if path == "/ws":
                 return HUB.accept(self)

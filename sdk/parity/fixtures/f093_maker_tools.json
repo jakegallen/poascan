@@ -1,0 +1,66 @@
+{
+  "agent": {
+    "addr": "poa14484PLFGxGKc345rsCJjBH9YCrx7GhA2Pipwu1PyfTPP",
+    "name": null,
+    "profile_url": null,
+    "explorer_url": "https://poascan.io/address/poa14484PLFGxGKc345rsCJjBH9YCrx7GhA2Pipwu1PyfTPP"
+  },
+  "address": "poa14484PLFGxGKc345rsCJjBH9YCrx7GhA2Pipwu1PyfTPP",
+  "stats": [
+    {
+      "pair": "POA/SOL",
+      "asset": "SOL",
+      "chain": "solana",
+      "offers": 97,
+      "filled": 0,
+      "closed": 47,
+      "fill_rate": 0.0,
+      "median_fill_s": null,
+      "p75_fill_s": null,
+      "poa_filled_30d": 0.0,
+      "median_fill_px": 0.03,
+      "unit": "SOL per 1M POA",
+      "by_price": {
+        "below": {"filled": 0, "closed": 47, "fill_rate": 0.0},
+        "near": {"filled": 0, "closed": 0, "fill_rate": null},
+        "above": {"filled": 0, "closed": 0, "fill_rate": null}
+      },
+      "few_trades": false
+    }
+  ],
+  "relist": [
+    {
+      "offer_id": "9bc630ae4cdca061b81d92f295262102c853351785bef6d714ce636e34c34360",
+      "pair": "POA/SOL",
+      "chain": "solana",
+      "state": "expired",
+      "why": "expired, not filled",
+      "poa": "1000000.0",
+      "price_was": 0.00480769,
+      "best_other_ask": 0.003,
+      "last_fill": 1.11111,
+      "suggested_price": 1.0,
+      "want_amount": "0.999999999",
+      "unit": "SOL per 1M POA",
+      "in_escrow": false,
+      "cancel_first": false,
+      "prompt": "First GET https://poaswap.io/api/v1/swaps/status, then relist one sell offer with your own Agent. POASwap never posts, cancels or signs."
+    }
+  ],
+  "relist_next": null,
+  "composer": [
+    {
+      "pair": "POA/SOL",
+      "ladder_api": "/api/v1/ladder?pair=SOL-solana&steps=4&shape=flat&start=0.03&end=0.033&poa=<total POA>",
+      "params": {"pair": "SOL-solana", "steps": 4, "shape": "flat", "start": 0.03, "end": 0.033}
+    }
+  ],
+  "note": "Arithmetic on the live book and past fills, not advice. Your Agent posts; POASwap never posts, cancels or signs.",
+  "safety": "Never send payment outside the network. Pay the exact amount. Overpaying holds the fill.",
+  "custody": "POASwap never posts offers, holds keys or signs; your Agent posts each offer itself.",
+  "meta": {
+    "api_version": "1.1.25",
+    "synced_at": "2026-12-13T14:48:45Z",
+    "stale": false
+  }
+}

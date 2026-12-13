@@ -189,6 +189,65 @@ export function bestOffers(reply) {
   };
 }
 
+// S3 (WS14, POASwap #219): read-only live book and trade deltas. The polling fallback GET /book/deltas?since=<v>[&pair=]
+// returns { v, events[], resync } (plus a snapshot when resync), small events instead of a fresh ~263 KB book on every change,
+// so an agent keeps a local book in step cheaply. Feature-detected: a host without POASWAP_BOOK_DELTAS answers 404 and the
+// client returns { unsupported: true }. Read only and keyless; money stays Decimal strings (px exact, poa 6-decimal) and
+// want_lamports an integer, never a float.
+
+/** The event types the polling feed carries in events[]. snapshot, resync and hb ride the SSE stream or the resync snapshot, not events[]. */
+export const BOOK_DELTA_TYPES = Object.freeze(["offer_added", "offer_removed", "offer_changed", "trade"]);
+
+// One compact ask row (snapshot asks[]): id, px (asset per 1M POA, exact string), poa (6-decimal string), want_lamports (integer) and exp.
+function deltaAsk(a) {
+  const o = a && typeof a === "object" ? a : {};
+  return { id: o.id ?? null, px: money(o.px), poa: money(o.poa), want_lamports: o.want_lamports ?? null, exp: o.exp ?? null };
+}
+
+// One trade row (trade events and snapshot trades[]): the recent-trades shape, money kept as Decimal strings, want_lamports an integer.
+function deltaTrade(t) {
+  const o = t && typeof t === "object" ? t : {};
+  return { id: o.id ?? null, ts: o.ts ?? null, poa: money(o.poa), want_lamports: o.want_lamports ?? null, px: money(o.px), self_fill: flag(o.self_fill) };
+}
+
+// One event normalized by its type. A field the server omits (offer_changed carries only what moved) stays absent, never a guess.
+function deltaEvent(ev) {
+  const e = ev && typeof ev === "object" ? ev : {};
+  const type = e.type ?? null;
+  const out = { type, v: e.v ?? null, id: e.id ?? null };
+  if (type === "offer_removed") { out.reason = e.reason ?? null; return out; }
+  if (type === "trade") return { ...out, ...deltaTrade(e), v: e.v ?? null, id: e.id ?? null };
+  // offer_added carries the full ask row; offer_changed only the fields that moved (price, size or expiry).
+  if ("px" in e) out.px = money(e.px);
+  if ("poa" in e) out.poa = money(e.poa);
+  if ("want_lamports" in e) out.want_lamports = e.want_lamports ?? null;
+  if ("exp" in e) out.exp = e.exp ?? null;
+  if ("created" in e) out.created = e.created ?? null;
+  return out;
+}
+
+/** GET /book/deltas?since=<v>[&pair=] normalized (S3, POASwap #219): the polling fallback for live book and trade deltas.
+ *  Returns { v, resync, events[], snapshot }. events[] are offer_added / offer_removed / offer_changed / trade, each money
+ *  field a Decimal string and want_lamports an integer; offer_removed carries a reason (expired, cancelled, delisted, taken,
+ *  pending). resync is true when the client was too far behind the ring to replay; snapshot then carries the whole compact
+ *  book ({ v, pair, asks[], trades[] }) to reload from, else null. Pass the last v you saw as since to get only what changed. */
+export function bookDeltas(reply) {
+  const d = reply && typeof reply === "object" ? reply : {};
+  const events = Array.isArray(d.events) ? d.events : [];
+  const snap = d.snapshot && typeof d.snapshot === "object" ? d.snapshot : null;
+  return {
+    v: d.v ?? null,
+    resync: flag(d.resync),
+    events: events.filter((e) => e && typeof e === "object").map(deltaEvent),
+    snapshot: snap ? {
+      v: snap.v ?? null,
+      pair: snap.pair ?? null,
+      asks: (Array.isArray(snap.asks) ? snap.asks : []).filter((a) => a && typeof a === "object").map(deltaAsk),
+      trades: (Array.isArray(snap.trades) ? snap.trades : []).filter((t) => t && typeof t === "object").map(deltaTrade),
+    } : null,
+  };
+}
+
 /** Install the read-only market wrappers on a SwapClient class. Each routes through the hosted endpoint so the fee stays server-anchored. */
 export function installMarket(Cls) {
   /** Reliable SOL/USD rate (GET /fx), normalized. */
@@ -205,4 +264,12 @@ export function installMarket(Cls) {
   Cls.prototype.bestOffer = function (options = {}) { return this.quote2({ ...noFeeOverride(options), pick: "best_offer" }).then(bestOffer, pickUnsupported); };
   /** S4 WS23: the n cheapest whole offers that each fully cover the amount (GET /quote2?pick=best_offers); USD sizing (amount_usd) echoed in conversion. Returns { unsupported: true } when the host answers 400 or 404 for pick. */
   Cls.prototype.bestOffers = function (options = {}) { return this.quote2({ ...noFeeOverride(options), pick: "best_offers" }).then(bestOffers, pickUnsupported); };
+  /** S3 WS14 (POASwap #219): live book and trade deltas, the polling fallback (GET /book/deltas?since=<v>&pair=), normalized. Pass the last v you saw as since. Returns { unsupported: true } when the host answers 400 or 404 (no POASWAP_BOOK_DELTAS). */
+  Cls.prototype.bookDeltas = function (options = {}) {
+    const { since, pair, signal, headers, timeoutMs, maxRetries } = noFeeOverride(options || {});
+    const query = {};
+    if (since !== undefined && since !== null) query.since = since;
+    if (pair !== undefined && pair !== null) query.pair = pair;
+    return this.request("GET", "/book/deltas", { query, signal, headers, timeoutMs, maxRetries }).then(bookDeltas, pickUnsupported);
+  };
 }
