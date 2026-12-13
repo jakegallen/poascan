@@ -15,6 +15,10 @@ Covers:
   * flag on, a v1 offer whose archived fill body still carries a proof dict: version 1, release_mode receipt, and no
     proof, payer or release (the version gate holds, so a v1 detail is not enriched up).
   * flag on, an offer with no stored swap-offer body: version 1 (never guessed up to v2).
+  * flag on, a v2 attested offer whose taker's solana link is unverified: proof and the release block still land, but
+    payer is left out end to end (the verified-links map drops the unverified link, so parse_fill reads None).
+  * flag on, a correcting state that rewrites the rows in place: the WS9 keys still land on the detail (the version,
+    proof, payer and release enrichment runs after correct(), so a segment-boundary correction does not strip them).
 
 Run: python3 tools/swap_v2_offer_json_test.py"""
 import os, sys
@@ -44,9 +48,12 @@ WS9_KEYS = {"version", "release_mode", "proof", "payer", "release"}
 V2_OID = "a" * 64
 V1_OID = "b" * 64
 NOBODY_OID = "c" * 64
+V2U_OID = "d" * 64   # v2 attested, but the taker's solana link is unverified: payer must read None end to end
 TAKER = "poa1taker"
 MAKER = "poa1maker"
+TAKER2 = "poa1taker2"   # taker whose solana link is present but unverified
 TAKER_SOL = "SoLTaKeRaddr1111111111111111111111111111111"
+TAKER2_SOL = "SoLuNvErIfIeD22222222222222222222222222222"
 
 FILL_TS = 1797020000
 EXPIRES_TS = 1797024600
@@ -58,12 +65,15 @@ OFFERS = {
     V1_OID: dict(offer_id=V1_OID, maker=MAKER, taker=TAKER, status="filled", poa=50.0, fee_bp=100,
                  fill_txid="filltx_v1", fill_ts=FILL_TS, expires_ts=EXPIRES_TS),
     NOBODY_OID: dict(offer_id=NOBODY_OID, maker=MAKER, taker=TAKER, status="open", expires_ts=EXPIRES_TS),
+    V2U_OID: dict(offer_id=V2U_OID, maker=MAKER, taker=TAKER2, status="filled", poa=100.0, fee_bp=100,
+                  fill_txid="filltx_v2u", fill_ts=FILL_TS, expires_ts=EXPIRES_TS),
 }
 
 # Archived swap-offer bodies: V2 is an attested native-SOL offer; V1 is a plain receipt offer; NOBODY has no body.
 OFFER_BODIES = {
     V2_OID: {"v": 2, "release": "attested", "want": {"asset": "SOL", "chain": "solana"}},
     V1_OID: {"want": {"asset": "SOL", "chain": "solana"}},
+    V2U_OID: {"v": 2, "release": "attested", "want": {"asset": "SOL", "chain": "solana"}},
 }
 
 # Archived swap-fill bodies: both carry a proof dict. Only the v2 offer's proof is surfaced (the version gate drops
@@ -71,6 +81,7 @@ OFFER_BODIES = {
 FILL_BODIES = {
     V2_OID: {"proof": {"chain": "solana", "ref": "5xProofRefV2", "raw": "5xProofRefV2"}},
     V1_OID: {"proof": {"chain": "solana", "ref": "5xProofRefV1", "raw": "5xProofRefV1"}},
+    V2U_OID: {"proof": {"chain": "solana", "ref": "5xProofRefV2u", "raw": "5xProofRefV2u"}},
 }
 
 EVENTS = {
@@ -79,9 +90,13 @@ EVENTS = {
     V1_OID: [dict(offer_id=V1_OID, txid="offertx_v1", kind="swap-offer", addr=MAKER, ts=FILL_TS - 100, final=1, dropped=0),
              dict(offer_id=V1_OID, txid="filltx_v1", kind="swap-fill", addr=TAKER, ts=FILL_TS, final=1, dropped=0)],
     NOBODY_OID: [dict(offer_id=NOBODY_OID, txid="offertx_c", kind="swap-offer", addr=MAKER, ts=FILL_TS - 100, final=1, dropped=0)],
+    V2U_OID: [dict(offer_id=V2U_OID, txid="offertx_v2u", kind="swap-offer", addr=MAKER, ts=FILL_TS - 100, final=1, dropped=0),
+              dict(offer_id=V2U_OID, txid="filltx_v2u", kind="swap-fill", addr=TAKER2, ts=FILL_TS, final=1, dropped=0)],
 }
 
-CHAINS = {TAKER: {"solana": {"verified": True, "addr": TAKER_SOL}}}
+# TAKER's solana link is verified (payer binds); TAKER2's solana link is present but unverified (payer must read None).
+CHAINS = {TAKER: {"solana": {"verified": True, "addr": TAKER_SOL}},
+          TAKER2: {"solana": {"verified": False, "addr": TAKER2_SOL}}}
 
 
 class FakeStore:
@@ -125,9 +140,23 @@ class FakeState:
         return rows
 
 
+class CorrectingFakeState:
+    # A state whose correct() actually rewrites the rows in place (the real correct() mutates in place and its return is
+    # ignored by enrich), the way a segment-boundary fix would. It records that it ran and stamps each row, so the test
+    # can prove the WS9 enrichment (version, proof, payer, release), which runs after correct(), is not stripped by it.
+    def __init__(self):
+        self.calls = 0
+    def correct(self, rows):
+        self.calls += 1
+        for r in rows:
+            r["corrected_seg"] = True   # a benign in-place rewrite standing in for a real boundary correction
+        return rows
+
+
+BASE_STATE = FakeState()
 API.S = FakeStore()
 API.H = FakeHost()
-API.ST = FakeState()
+API.ST = BASE_STATE
 
 
 def detail(oid, flag):
@@ -176,6 +205,33 @@ check("v1 on minus WS9 equals v1 off", {k: v for k, v in on_v1.items() if k not 
 on_nobody = detail(NOBODY_OID, True)["offer"]
 check("on no-body: version 1 (never guessed up to v2)", on_nobody.get("version") == 1)
 check("on no-body: no proof or release", "proof" not in on_nobody and "release" not in on_nobody)
+
+# --- flag on, a v2 attested offer with an UNVERIFIED taker solana link: proof and release land, payer reads None ---
+on_v2u = detail(V2U_OID, True)["offer"]
+off_v2u = detail(V2U_OID, False)["offer"]
+check("on v2u: version 2", on_v2u.get("version") == 2)
+check("on v2u: release_mode attested", on_v2u.get("release_mode") == "attested")
+check("on v2u: proof still present", on_v2u.get("proof") == {"chain": "solana", "ref": "5xProofRefV2u", "raw": "5xProofRefV2u"})
+check("on v2u: no taker_chains (unverified link dropped)", "taker_chains" not in on_v2u)
+check("on v2u: payer omitted end to end (unverified link, never guessed)", "payer" not in on_v2u)
+check("on v2u: release block still present", isinstance(on_v2u.get("release"), dict) and on_v2u["release"].get("external_final_k") == 3)
+check("off v2u: no WS9 keys", not (WS9_KEYS & set(off_v2u)))
+check("v2u on minus WS9 equals v2u off", {k: v for k, v in on_v2u.items() if k not in WS9_KEYS} == off_v2u)
+
+# --- flag on, a correcting state that rewrites the rows in place: the WS9 keys survive correct() ---
+corr = CorrectingFakeState()
+API.ST = corr
+try:
+    on_corr = detail(V2_OID, True)["offer"]
+finally:
+    API.ST = BASE_STATE
+check("correct(): state.correct ran", corr.calls == 1)
+check("correct(): the in-place rewrite landed on the row", on_corr.get("corrected_seg") is True)
+check("correct(): version 2 survives correct()", on_corr.get("version") == 2)
+check("correct(): release_mode attested survives correct()", on_corr.get("release_mode") == "attested")
+check("correct(): proof survives correct()", on_corr.get("proof") == {"chain": "solana", "ref": "5xProofRefV2", "raw": "5xProofRefV2"})
+check("correct(): payer survives correct()", on_corr.get("payer") == TAKER_SOL)
+check("correct(): release block survives correct()", isinstance(on_corr.get("release"), dict) and on_corr["release"].get("external_final_k") == 3)
 
 print()
 if fails:
