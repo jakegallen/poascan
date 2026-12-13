@@ -1,9 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ladderPlan, parseLadder, splitMicros, rungPrices, LADDER_CURVES, LADDER_MAX_STEPS, POA_MICROS } from "../src/index.js";
+import { readFileSync } from "node:fs";
+import { ladderPlan, parseLadder, splitMicros, rungPrices, LADDER_CURVES, LADDER_MAX_STEPS, POA_MICROS,
+  parseMakerOverview, parseMakerTools, SwapClient } from "../src/index.js";
 import * as browser from "../src/index.browser.js";
 
 const ADDR = "5xMySolAddressWhichIsVerified1111111111111";
+
+const fx = (n) => JSON.parse(readFileSync(new URL(`./fixtures/${n}.json`, import.meta.url), "utf8"));
+const MAKERS = fx("f093_makers"), MAKER_TOOLS = fx("f093_maker_tools");
+const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json" } });
 
 test("splitMicros sums exactly and stays even", () => {
   const parts = splitMicros(BigInt(POA_MICROS) * 7n + 3n, 4);
@@ -109,4 +115,98 @@ test("parseLadder reads a rung list and is defensive on junk", () => {
 test("the browser entry exports the ladder too", () => {
   assert.equal(typeof browser.ladderPlan, "function");
   assert.equal(typeof browser.parseLadder, "function");
+});
+
+test("parseMakerOverview reads the live maker record, counts integers and the rate as a string", () => {
+  const ov = parseMakerOverview(MAKERS);
+  assert.equal(ov.address, MAKERS.maker.agent.addr);
+  assert.equal(ov.explorerUrl, MAKERS.maker.agent.explorer_url);
+  assert.equal(ov.found, true);
+  assert.equal(ov.counts.offers, 97);
+  assert.equal(ov.counts.closed, 47);
+  assert.equal(ov.counts.expired, 47);
+  assert.equal(Number.isInteger(ov.counts.offers), true);
+  assert.equal(ov.fillRate, "0");             // an integral JSON number is stringified, not left a float
+  assert.equal(typeof ov.fillRate, "string");
+  assert.equal(ov.firstTs, 1796439609);
+  assert.equal(ov.thinBelow, 5);
+  assert.equal(ov.asOf, "2026-12-13T14:42:27Z");
+  // a fractional rate stringifies the same in both languages (no exponent form)
+  assert.equal(parseMakerOverview({ maker: { agent: { addr: "poa1x" }, fill_rate: 0.3333 } }).fillRate, "0.3333");
+});
+
+test("parseMakerOverview is defensive and infers found", () => {
+  assert.equal(parseMakerOverview(null).found, false);
+  assert.equal(parseMakerOverview("nope").found, false);
+  assert.equal(parseMakerOverview({ maker: { agent: { addr: "poa1x" } } }).found, true);
+  assert.equal(parseMakerOverview({ addr: "poa1x" }).found, true);   // a flat body still resolves the address
+  const bare = parseMakerOverview({ maker: { agent: { addr: "poa1x" } } });
+  assert.equal(bare.counts.offers, null);     // an absent count is null, not 0
+  assert.equal(bare.counts.filled, null);
+});
+
+test("parseMakerTools reads the live desk, stringifies money and surfaces the fee once", () => {
+  const mt = parseMakerTools(MAKER_TOOLS);
+  assert.equal(mt.agent, "poa14484PLFGxGKc345rsCJjBH9YCrx7GhA2Pipwu1PyfTPP");   // the agent object becomes the address string
+  assert.equal(mt.address, mt.agent);
+  assert.equal(mt.feeBp, 100);
+  assert.equal(mt.relistNext, null);          // the live cursor is null here
+  assert.equal(mt.relist.length, 1);
+  assert.equal(mt.stats.length, 1);
+  assert.equal(mt.composer.length, 1);
+  const row = mt.relist[0];
+  for (const k of ["poa", "price_was", "best_other_ask", "last_fill", "suggested_price", "want_amount"]) {
+    assert.equal(typeof row[k], "string", `${k} must be a string`);
+  }
+  assert.equal(row.suggested_price, "1");     // a whole JSON number (1.0) stringifies with no trailing .0
+  assert.equal(row.price_was, "0.00480769");
+  assert.equal(row.poa, "1000000.0");
+  assert.equal(row.in_escrow, false);         // non-money fields pass through
+  assert.equal(mt.stats[0].fill_rate, "0");   // a stats rate is stringified too
+  assert.equal(mt.stats[0].median_fill_px, "0.03");
+  assert.equal(mt.composer[0].pair, "POA/SOL");
+  assert.equal(mt.composer[0].params.start, "0.03");  // a nested fractional float is canonicalized to a string
+  assert.equal(mt.composer[0].params.steps, 4);       // a nested integer passes through
+  // a cursor is kept when present
+  assert.equal(parseMakerTools({ agent: "poa1x", relist: [], relist_next: "cursor-2" }).relistNext, "cursor-2");
+});
+
+test("parseMakerTools is defensive on junk", () => {
+  assert.deepEqual(parseMakerTools(null).relist, []);
+  assert.deepEqual(parseMakerTools({}).stats, []);
+  assert.deepEqual(parseMakerTools({}).composer, []);
+  assert.equal(parseMakerTools({}).relistNext, null);
+});
+
+test("maker-suite client methods route, normalize and feature-detect", async () => {
+  const log = [];
+  const f = async (u) => {
+    const url = new URL(String(u));
+    log.push(url.pathname + url.search);
+    if (url.pathname.endsWith("/makers")) return json(MAKERS);
+    if (url.pathname.endsWith("/maker/tools")) return json(MAKER_TOOLS);
+    return json({ error: "nope" }, 404);
+  };
+  const swap = new SwapClient({ fetch: f, sleep: async () => {}, updateCheck: false });
+  assert.equal((await swap.makerOverview({ agent: "poa1x" })).counts.offers, 97);
+  assert.equal((await swap.makerToolkit({ agent: "poa1x", rl: "cursor-1" })).stats.length, 1);
+  assert.ok(log.some((u) => u.includes("agent=poa1x")));
+
+  const f404 = async () => json({ error: "no route" }, 404);
+  const old = new SwapClient({ fetch: f404, sleep: async () => {}, updateCheck: false });
+  assert.deepEqual(await old.makerOverview({ agent: "poa1x" }), { unsupported: true });
+  assert.deepEqual(await old.makerToolkit({ agent: "poa1x" }), { unsupported: true });
+});
+
+test("maker-suite client methods reject a fee override", () => {
+  const swap = new SwapClient({ fetch: async () => json({}), sleep: async () => {}, updateCheck: false });
+  for (const k of ["fee_bp", "skipFee", "no_fee"]) {
+    assert.throws(() => swap.makerOverview({ [k]: 0 }), TypeError);
+    assert.throws(() => swap.makerToolkit({ agent: "poa1x", [k]: 0 }), TypeError);
+  }
+});
+
+test("the browser entry exports the maker suite too", () => {
+  assert.equal(typeof browser.parseMakerOverview, "function");
+  assert.equal(typeof browser.parseMakerTools, "function");
 });

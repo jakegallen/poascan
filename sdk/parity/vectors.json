@@ -28,6 +28,8 @@
     { "id": "book_cost_pair_solana", "fn": "book_cost", "fixture": "f090_book", "kwargs": { "pair": "SOL-solana" } },
     { "id": "best_offer_covers", "fn": "best_offer", "fixture": "f091_quote2_best_offer" },
     { "id": "best_offers_list", "fn": "best_offers", "fixture": "f091_quote2_best_offers" },
+    { "id": "maker_overview_record", "fn": "maker_overview", "fixture": "f093_makers" },
+    { "id": "maker_tools_desk", "fn": "maker_tools", "fixture": "f093_maker_tools" },
     { "id": "rate_label_fraction", "fn": "rate_label", "args": [0.835] },
     { "id": "rate_label_whole", "fn": "rate_label", "args": [1] },
     { "id": "rate_label_none", "fn": "rate_label", "args": [null] },

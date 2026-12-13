@@ -20,6 +20,7 @@ from . import takes as _takes
 from . import taker as _taker
 from . import takeprep as _takeprep
 from . import market as _market
+from . import maker as _maker
 from . import scan_sync as _scan_sync
 
 DEFAULT_BASE = "https://poascan.io"
@@ -325,6 +326,32 @@ class SwapClient(_Base, _swap.SwapOps):
                 return {"unsupported": True}
             raise
         return _market.best_offers(reply)
+
+    def maker_overview(self, agent=None, **opts):
+        """S6: one Agent's record as a maker (GET /makers), normalized; the counts stay integers and fill_rate stays a Decimal
+        string. See poascan.maker.parse_maker_overview. Read only, keyless.
+        Returns {"unsupported": True} when the host answers 400 or 404 (an older POASwap without the route)."""
+        opts = _market.no_fee_override(opts)
+        try:
+            reply = self.makers(agent=agent, **opts)
+        except (E.BadRequest, E.NotFound) as e:
+            if e.status in (400, 404):
+                return {"unsupported": True}
+            raise
+        return _maker.parse_maker_overview(reply)
+
+    def maker_toolkit(self, agent=None, rl=None, **opts):
+        """S6: one Agent's maker desk (GET /maker/tools): per-pair fill stats, relist suggestions (pass relist_next back as rl)
+        and composer ladder entries, with the 1% fee surfaced once. See poascan.maker.parse_maker_tools. Prompts only, never posts.
+        agent is optional here, matching the JS makerToolkit option. Returns {"unsupported": True} on a 400 or 404 (older POASwap)."""
+        opts = _market.no_fee_override(opts)
+        try:
+            reply = self.maker_tools(agent=agent, rl=rl, **opts)
+        except (E.BadRequest, E.NotFound) as e:
+            if e.status in (400, 404):
+                return {"unsupported": True}
+            raise
+        return _maker.parse_maker_tools(reply)
 
     def quote_to_take(self, offer_id, **opts):
         """Plan for taking one open offer, as data; fails closed. See poascan.plan.quote_to_take. Nothing is taken."""

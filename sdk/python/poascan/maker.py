@@ -245,3 +245,187 @@ def parse_ladder(body):
     rungs = [r for r in (rows or []) if isinstance(r, dict)]
     total = d.get("total_poa", d.get("poa", d.get("total")))
     return {"rungs": rungs, "total_poa": str(total) if isinstance(total, (str, int)) and not isinstance(total, bool) else None, "raw": d}
+
+
+# S6 (part 2): read-only maker suite over the pinned 1.1.25 spec. parse_maker_overview normalizes GET /makers (an Agent's maker
+# record) and parse_maker_tools normalizes GET /maker/tools (per-pair fill stats, relist suggestions with a relist_next cursor,
+# and composer ladder entries; prompts only, never posts). Both are pure: no reads, no writes, nothing signs, holds a key or pays,
+# and neither takes a fee-override parameter. Money and prices stay as the server's Decimal strings (never a float); counts stay
+# integers. A JSON number the server sends without a fraction (e.g. a size 1000000.0) stringifies with no trailing .0, and any
+# fractional JSON number as a plain decimal with no exponent, so the Python and JS SDKs emit byte-identical strings (the same
+# canonical form as the market module after #347). The 1% swap fee is set and applied once by POASwap server-side; the SDK only
+# mirrors SWAP_FEE_BP. Field names are read against live POASwap 1.1.25 (/makers, /maker/tools).
+
+# The 1% swap fee, mirrored from the market module so the maker suite surfaces the same constant. Never configurable from here.
+SWAP_FEE_BP = 100
+
+# Fields on a stats row, relist suggestion or composer entry that are money, a price or a rate; each is kept as the server's
+# Decimal string, never parsed to a float. Anything else on the row is passed through (counts stay integers). Same list as JS.
+_MAKER_MONEY_KEYS = ("poa", "want", "want_amount", "amount", "price_per_1m", "per_1m_poa", "px", "min_poa",
+                     "cost_lamports", "fee_lamports", "cost_sol", "cost_usd", "usd", "sol", "volume_poa", "poa_after_fee",
+                     "price_was", "best_other_ask", "last_fill", "suggested_price", "median_fill_px", "poa_filled_30d", "fill_rate")
+
+
+def _num_str(v):
+    """A finite float as a plain decimal string with no exponent form, so Python repr() and JS String() agree digit for digit.
+    Both print the shortest round-tripping decimal; only the exponent threshold and 'e-07' vs 'e-7' differ, so an exponent form is
+    expanded here identically in both languages."""
+    s = repr(v)
+    if "e" not in s and "E" not in s:
+        return s
+    neg = s.startswith("-")
+    if neg:
+        s = s[1:]
+    mant, _, exp_part = s.lower().partition("e")
+    exp = int(exp_part)
+    int_part, _, frac = mant.partition(".")
+    digits = int_part + frac
+    point = len(int_part) + exp
+    if point <= 0:
+        out = "0." + "0" * (-point) + digits
+    elif point >= len(digits):
+        out = digits + "0" * (point - len(digits))
+    else:
+        out = digits[:point] + "." + digits[point:]
+    if "." in out:
+        out = out.rstrip("0").rstrip(".")
+    return ("-" if neg else "") + out
+
+
+def _maker_money(v):
+    """Keep a money/price/rate value as the server's string, else None. An integral JSON number (incl. 1.0) stringifies with no
+    trailing .0; a fractional one as a plain decimal with no exponent. NaN and Infinity become None. Never returns a float."""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, str):
+        return v
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        if v != v or v in (float("inf"), float("-inf")):
+            return None
+        if v.is_integer():
+            return str(int(v))
+        return _num_str(v)
+    return None
+
+
+def _maker_count(v):
+    """Keep a count as its integer, else None. Booleans and floats are not counts."""
+    if isinstance(v, bool) or v is None:
+        return None
+    return v if isinstance(v, int) else None
+
+
+def _norm_deep(v):
+    """Recursively canonicalize any JSON number that is not a money key: integers (counts, timestamps, lamports) pass through, a
+    fractional float becomes a plain decimal string and a non-finite one becomes None, so no raw float survives in the normalized
+    output and the Python and JS SDKs serialize the same bytes. Dicts and lists are walked; strings and booleans are kept."""
+    if isinstance(v, dict):
+        return {k: _norm_deep(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_norm_deep(x) for x in v]
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, int):
+        return v
+    if isinstance(v, float):
+        if v != v or v in (float("inf"), float("-inf")):
+            return None
+        return int(v) if v.is_integer() else _num_str(v)
+    return v
+
+
+def _money_row(row):
+    """Copy a dict row: a money/price/rate key in _MAKER_MONEY_KEYS becomes a Decimal string (_maker_money), everything else is
+    walked by _norm_deep so nested floats are canonicalized too. Deterministic key order so JS and Python match."""
+    r = row if isinstance(row, dict) else {}
+    out = {}
+    for k, v in r.items():
+        out[k] = _maker_money(v) if k in _MAKER_MONEY_KEYS else _norm_deep(v)
+    return out
+
+
+def _first_list(d, keys):
+    for k in keys:
+        if isinstance(d.get(k), list):
+            return d[k]
+    return []
+
+
+def parse_maker_overview(body):
+    """Normalize GET /makers (SwapClient().makers(agent=...)) into one Agent's maker record. The live body wraps the record under
+    "maker" with an "agent" object (addr, name, profile_url, explorer_url); counts (offers, open, filled, cancelled, expired,
+    delisted, closed, payments_*) stay integers, fill_rate stays a Decimal string (or None), and thin_below/note come from the top
+    level. found is the server's flag when present, else inferred from an address. raw carries the untouched body."""
+    d = body if isinstance(body, dict) else {}
+    m = d["maker"] if isinstance(d.get("maker"), dict) else d
+    ag = m["agent"] if isinstance(m.get("agent"), dict) else {}
+    agent_str = m.get("agent") if isinstance(m.get("agent"), str) else None
+    addr = ag.get("addr") or ag.get("address") or m.get("addr") or m.get("address") or agent_str or None
+    found = d.get("found")
+    if not isinstance(found, bool):
+        found = addr is not None
+    meta = d["meta"] if isinstance(d.get("meta"), dict) else {}
+    return {
+        "address": addr,
+        "name": ag.get("name", m.get("name")),
+        "profile_url": ag.get("profile_url"),
+        "explorer_url": ag.get("explorer_url"),
+        "found": found,
+        # Counts, not money; integers or None.
+        "counts": {
+            "offers": _maker_count(m.get("offers")),
+            "open": _maker_count(m.get("open")),
+            "filled": _maker_count(m.get("filled")),
+            "cancelled": _maker_count(m.get("cancelled")),
+            "expired": _maker_count(m.get("expired")),
+            "delisted": _maker_count(m.get("delisted")),
+            "closed": _maker_count(m.get("closed")),
+        },
+        # A ratio the server sends as a JSON number; kept as a Decimal string, never a float, or None when it has none.
+        "fill_rate": _maker_money(m.get("fill_rate")),
+        "median_fill_s": _maker_count(m.get("median_fill_s")),
+        "payments_confirmed": _maker_count(m.get("payments_confirmed")),
+        "payments_checked": _maker_count(m.get("payments_checked")),
+        "first_ts": _maker_count(m.get("first_ts")),
+        "last_ts": _maker_count(m.get("last_ts")),
+        "thin": m.get("thin") is True,
+        "shown": m.get("shown") is True,
+        "few_trades": m.get("few_trades") is True,
+        "basis": m.get("basis"),
+        "thin_below": _maker_count(d.get("thin_below")),
+        "note": d.get("note"),
+        "as_of": meta.get("synced_at", d.get("as_of")),
+        "raw": d,
+    }
+
+
+def parse_maker_tools(body):
+    """Normalize GET /maker/tools (SwapClient().maker_tools(agent=..., rl=...)) into {"agent", "address", "stats", "relist",
+    "relist_next", "composer", "note", "safety", "custody", "fee_bp", "raw"}. agent is the address string (the live body nests an
+    agent object). stats is the per-pair fill-stats list, relist the suggestion list (relist_next is the cursor for the next page,
+    pass it back as rl) and composer the ladder entries. Every row keeps money/price/rate fields as Decimal strings (never a
+    float); counts stay integers. Prompts only: nothing here posts."""
+    d = body if isinstance(body, dict) else {}
+    ag = d["agent"] if isinstance(d.get("agent"), dict) else None
+    agent_str = d.get("agent") if isinstance(d.get("agent"), str) else None
+    addr = (ag.get("addr") or ag.get("address") if ag else agent_str) or d.get("address") or d.get("addr") or None
+    stats = [_money_row(r) for r in _first_list(d, ("stats", "fill_stats", "fills")) if isinstance(r, dict)]
+    relist = [_money_row(r) for r in _first_list(d, ("relist", "relist_suggestions", "suggestions", "offers", "items")) if isinstance(r, dict)]
+    composer = [_money_row(r) for r in _first_list(d, ("composer", "composer_defaults", "defaults")) if isinstance(r, dict)]
+    nxt = d.get("relist_next", d.get("next", d.get("rl")))
+    return {
+        "agent": addr,
+        "address": addr,
+        "stats": stats,
+        "relist": relist,
+        "relist_next": nxt if isinstance(nxt, (str, int)) and not isinstance(nxt, bool) else None,
+        "composer": composer,
+        "note": d.get("note"),
+        "safety": d.get("safety"),
+        "custody": d.get("custody"),
+        # The 1% swap fee POASwap applies once, server-side; surfaced here so a maker sees the same figure the book and quotes use.
+        "fee_bp": SWAP_FEE_BP,
+        "raw": d,
+    }
