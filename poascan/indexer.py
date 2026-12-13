@@ -1441,6 +1441,7 @@ JOBS = [  # name, fn, interval seconds, endpoint key used for backoff
     ("atp20", job_atp20, 300, None),   # unofficial ATP-20 replay from the local txs table; no minepoa traffic
     ("atp721", job_atp721, 300, None),   # unofficial ATP-721 replay from the local txs table; no minepoa traffic
     ("ac1art", job_ac1art, 300, None),   # unofficial AC1 artwork from the local txs table; no minepoa traffic
+    ("apps_stats", lambda: __import__("poascan.apps", fromlist=["x"]).stats_job(), 300, None),   # WS18: keep the app_stats_* summary tables current off the request path; no-op unless POASCAN_APPS_STATS_V2=1; local only
     ("sample", job_sample, 1800, "/api/explorer/tx/:id"),
     ("links", job_links, 600, "/api/explorer/tx/:id"),   # chains-update tx bodies, once each
     ("vault_links", lambda: __import__("poascan.wallet", fromlist=["x"]).job(), 600, "/api/links"),   # 1.26.187: bulk /api/links (about 1 KB) every 10 min
