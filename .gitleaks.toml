@@ -22,4 +22,12 @@ paths = [
   '''(^|/)sdk/(js|python)/.*(test|fixture|spec).*''',
   '''(^|/)sdk/js/.*\.test\.js$''',
   '''(^|/)sdk/python/test_.*\.py$''',
+  # Public fixtures: captured minepoa state and API samples, no real secrets.
+  '''(^|/)tools/fixtures/.*\.json$''',
+  '''(^|/)tools/standing_view_fixture\.json$''',
+]
+# The IndexNow key is public by design (IndexNow spec) and is served at its own
+# .txt path. Allowlist the key value itself, not the whole agentapi.py file.
+regexes = [
+  '''90354056b13ed723e3724008f1e8f063''',
 ]
