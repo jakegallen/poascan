@@ -1518,6 +1518,11 @@ def run_forever(stop=None, jobs=None):
     jobs = JOBS if jobs is None else jobs
     t0 = time.time(); tname = threading.current_thread().name
     LOOPS.setdefault(tname, {})
+    if tname == "indexer-fast":   # WS17: mark when POAScan's own scheduled reads begin (POASCAN_BOOT_GRACE, off: no mark)
+        try:
+            from . import bootgrace as _BG
+            if _BG.GUARD: _BG.mark_loops_started()
+        except Exception: pass
     last = {name: max(_phase(name, every() if callable(every) else every, t0), min(_ran(name), t0)) for name, fn, every, ep in jobs}
     while not (stop and stop.is_set()):
         now = time.time()
