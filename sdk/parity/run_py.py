@@ -38,6 +38,7 @@ FNS = {
     "ladder_plan": lambda c: _ladder(poascan.ladder_plan(**c.get("kwargs", {}))),
     "best_offer": lambda c: poascan.best_offer(fixture(c["fixture"])),
     "best_offers": lambda c: poascan.best_offers(fixture(c["fixture"])),
+    "book_deltas": lambda c: poascan.book_deltas(fixture(c["fixture"])),
     "rate_label": lambda c: poascan.rate_label(*c["args"]),
     "quorum_via_of": lambda c: poascan.quorum_via_of(*c["args"]),
     "is_idempotency_key": lambda c: poascan.is_idempotency_key(*c["args"]),

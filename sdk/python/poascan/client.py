@@ -312,6 +312,23 @@ class SwapClient(_Base, _swap.SwapOps):
             raise
         return _market.best_offers(reply)
 
+    def book_deltas(self, since=None, pair=None, **opts):
+        """S3 WS14 (POASwap #219): live book and trade deltas, the polling fallback (GET /book/deltas?since=<v>&pair=), normalized. See poascan.market.book_deltas.
+        Pass the last v you saw as since to get only what changed. Returns {"unsupported": True} when the host answers 400 or 404 (no POASWAP_BOOK_DELTAS)."""
+        _market.no_fee_override(opts)
+        query = {}
+        if since is not None:
+            query["since"] = since
+        if pair is not None:
+            query["pair"] = pair
+        try:
+            reply = self.request("GET", "/book/deltas", query, headers=opts.get("headers"), timeout=opts.get("timeout"), max_retries=opts.get("max_retries"))
+        except (E.BadRequest, E.NotFound) as e:
+            if e.status in (400, 404):
+                return {"unsupported": True}
+            raise
+        return _market.book_deltas(reply)
+
     def quote_to_take(self, offer_id, **opts):
         """Plan for taking one open offer, as data; fails closed. See poascan.plan.quote_to_take. Nothing is taken."""
         return _plan.quote_to_take(self, offer_id, **opts)
