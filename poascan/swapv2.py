@@ -125,6 +125,44 @@ def qualifying_attesters(atts, maker=None, taker=None):
     return len(seen)
 
 
+# Container keys an attest-batch tx body may carry its entries under. The live node shape is not pinned in this branch
+# (UNVERIFIED), so the reader is tolerant: the first list-valued key wins and a bare list body is its own entries. An
+# unrecognized shape reads [], which counts 0 and so is never trivially eligible (the safe direction).
+_BATCH_KEYS = ("atts", "attestations", "entries", "batch", "items")
+
+
+def attest_batch_entries(body):
+    """The attestation entries carried by an attest-batch tx body, as a list, for qualifying_attesters. A body that is
+    itself a list is its own entries; a dict body reads the first recognized list-valued container key (_BATCH_KEYS);
+    anything else reads []. Entries pass through as stored (a non-dict or non-external-final entry is judged later by
+    is_external_final / qualifying_attesters, not here), so this only locates the list. Pure: no database, no upstream
+    read."""
+    if isinstance(body, list):
+        return list(body)
+    if not isinstance(body, dict):
+        return []
+    for k in _BATCH_KEYS:
+        v = body.get(k)
+        if isinstance(v, list):
+            return list(v)
+    return []
+
+
+def qualifying_count_from_batches(bodies, maker=None, taker=None):
+    """qualifying_count for a v2 release aggregated over one or more attest-batch tx bodies: flatten each body's entries
+    (attest_batch_entries) and count the distinct qualifying attesters across all of them under qualifying_attesters
+    semantics (external-final only, maker and taker excluded by identity, distinct, loose {"kind": "att"} ignored). A
+    non-list bodies reads 0; an unrecognized batch shape contributes no entries, so the count can only read low, never
+    trivially eligible. This is the qualifying_count an attest-batch ingest passes to release_view / _apply_release; it
+    is pure (no database, no upstream read), so it is testable with synthetic batches."""
+    if not isinstance(bodies, (list, tuple)):
+        return 0
+    entries = []
+    for b in bodies:
+        entries.extend(attest_batch_entries(b))
+    return qualifying_attesters(entries, maker=maker, taker=taker)
+
+
 def release_eligible(qualifying_count, params):
     """True when the count of distinct qualifying external-final attesters reaches external_final_k. A non-int or
     negative count is never eligible."""
