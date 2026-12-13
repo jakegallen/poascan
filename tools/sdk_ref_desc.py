@@ -8,6 +8,9 @@ DESC = {
     "TAKE_STASH_PATH": "The POASwap path of the wallet-take stash, relative to the /api/v1 base: /take/stash.",
     "TAKE_STASH_STATES": "The states a stashed take moves through: waiting_seller, receipt_ready, broadcast, claim_ready, filled, expired, revoked.",
     "TAKE_STASH_TERMINAL": "The stash states that end a take: filled, expired and revoked.",
+    "BUY_PREPARE_PATH": "The POASwap path of the idempotent Quick Buy prepare, relative to the /api/v1 base: /buy/prepare (the item 15 alias of /api/wallet/take/prep).",
+    "PREPARE_TX_KINDS": "The unsigned transaction kinds a Quick Buy prepare returns, in sign order: setup (one-time nonce account) then payment.",
+    "PREPARE_REFUSAL_CODES": "The refusal codes a Quick Buy prepare reuses from take prep: not_open, expiring, unsupported, paused, slots_full, rate_limited.",
     # 0.8.0 swap takes and maker records
     "NO_RESOLVED_TAKES": "The label for a maker with no resolved takes in the window. Show it, never 0%.",
     "TAKE_PATHS": "The take paths a held or filled swap row can carry: hosted, node or self_custody.",
