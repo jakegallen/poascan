@@ -41,6 +41,10 @@ check("non-list value under a key reads [] (no recognized list)", V2.attest_batc
 check("non-dict non-list body reads []", V2.attest_batch_entries("x") == [])
 check("None body reads []", V2.attest_batch_entries(None) == [])
 check("empty list body reads []", V2.attest_batch_entries([]) == [])
+check("empty list under earlier key does not shadow a populated later key", V2.attest_batch_entries({"atts": [], "entries": [ef("a")]}) == [ef("a")])
+check("only empty lists reads []", V2.attest_batch_entries({"atts": [], "entries": []}) == [])
+check("empty earlier, non-list later reads []", V2.attest_batch_entries({"atts": [], "entries": "x"}) == [])
+check("first non-empty list wins across keys (atts empty, attestations populated)", V2.attest_batch_entries({"atts": [], "attestations": [ef("b")]}) == [ef("b")])
 check("entries returned is a copy, not the input list", (lambda b: V2.attest_batch_entries(b) is not b)([ef("a")]))
 
 # ---- qualifying_count_from_batches: aggregate distinct qualifying attesters across batches ----

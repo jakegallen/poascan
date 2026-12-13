@@ -126,24 +126,26 @@ def qualifying_attesters(atts, maker=None, taker=None):
 
 
 # Container keys an attest-batch tx body may carry its entries under. The live node shape is not pinned in this branch
-# (UNVERIFIED), so the reader is tolerant: the first list-valued key wins and a bare list body is its own entries. An
-# unrecognized shape reads [], which counts 0 and so is never trivially eligible (the safe direction).
+# (UNVERIFIED), so the reader is tolerant: the first non-empty list-valued key wins and a bare list body is its own
+# entries. An unrecognized shape, or only empty lists, reads [], which counts 0 and so is never trivially eligible (the
+# safe direction).
 _BATCH_KEYS = ("atts", "attestations", "entries", "batch", "items")
 
 
 def attest_batch_entries(body):
     """The attestation entries carried by an attest-batch tx body, as a list, for qualifying_attesters. A body that is
-    itself a list is its own entries; a dict body reads the first recognized list-valued container key (_BATCH_KEYS);
-    anything else reads []. Entries pass through as stored (a non-dict or non-external-final entry is judged later by
-    is_external_final / qualifying_attesters, not here), so this only locates the list. Pure: no database, no upstream
-    read."""
+    itself a list is its own entries; a dict body reads the first recognized non-empty list-valued container key
+    (_BATCH_KEYS), so an empty list under an earlier key does not shadow a populated later key
+    ({"atts": [], "entries": [a]} reads [a]); anything else, or only empty lists, reads []. Entries pass through as
+    stored (a non-dict or non-external-final entry is judged later by is_external_final / qualifying_attesters, not
+    here), so this only locates the list. Pure: no database, no upstream read."""
     if isinstance(body, list):
         return list(body)
     if not isinstance(body, dict):
         return []
     for k in _BATCH_KEYS:
         v = body.get(k)
-        if isinstance(v, list):
+        if isinstance(v, list) and v:
             return list(v)
     return []
 
