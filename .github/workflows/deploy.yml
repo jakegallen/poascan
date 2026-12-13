@@ -40,6 +40,8 @@ jobs:
           if [ -n "$BEFORE" ] && ! echo "$BEFORE" | grep -qE '^0+$' && git cat-file -e "$BEFORE" 2>/dev/null; then python tools/keyscan.py --range "$BEFORE..$GITHUB_SHA"; fi
       - name: Smoke test (empty DB, indexer off, no upstream calls)
         run: python tools/smoke_test.py
+      - name: WS18 apps stats summary tables (full scan parity, incremental, late-final once, flag off unchanged)
+        run: python tools/apps_stats_test.py
       - name: XSS hardening (inline JSON escapes, Upgrade post link, app.js detail row)
         run: python tools/xss_harden_test.py
       - name: WAL cap (checkpoint pass, TRUNCATE over the hard size, pinned reader, journal_size_limit)
