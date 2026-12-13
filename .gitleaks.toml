@@ -1,0 +1,25 @@
+# WS15 (poascan #323): gitleaks config for the CI secret-leak scan.
+# This runs alongside tools/keyscan.py, which stays the gating secret check in
+# the test job. gitleaks is defense in depth over the full git history.
+#
+# This slice runs the gitleaks job informational (it is not in deploy.needs),
+# so a first-run false positive cannot block a deploy. Promoting it to a gate
+# is a reviewed follow-up once a clean run confirms the allowlist below.
+title = "poascan gitleaks"
+
+[extend]
+# Start from gitleaks' built-in rule set, then narrow with the allowlist below.
+useDefault = true
+
+[allowlist]
+description = "Synthetic test and fixture material, never real secrets"
+# Test suites and SDK fixtures carry deliberately fake keys, tokens and
+# signatures. keyscan.py already proves the working tree holds no real secret;
+# these paths keep the default high-entropy rules from flagging the fakes.
+# Tune this list from the first informational run, do not widen it blindly.
+paths = [
+  '''(^|/)tools/.*_test\.py$''',
+  '''(^|/)sdk/(js|python)/.*(test|fixture|spec).*''',
+  '''(^|/)sdk/js/.*\.test\.js$''',
+  '''(^|/)sdk/python/test_.*\.py$''',
+]
