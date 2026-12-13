@@ -17,13 +17,15 @@ const toCamel = (s) => s.replace(/_([a-z0-9])/g, (_, c) => c.toUpperCase());
 const camelKeys = (obj) => Object.fromEntries(Object.entries(obj).map(([k, v]) => [toCamel(k), v]));
 
 // parseMakerOverview / parseMakerTools projected to the flat snake_case shape run_py.py emits, so the comparison dodges the
-// digit-in-key casing edge (last10Closes vs last_10_closes). Money stays a string.
-const makerOv = (o) => ({ address: o.address, found: o.found, released: o.last10Closes.released, takes_resolved: o.last10Closes.takesResolved,
-  lapsed_unsigned: o.last10Closes.lapsedUnsigned, offers_unreceipted: o.last10Closes.offersUnreceipted, other: o.last10Closes.other,
-  release_rate_10c: o.releaseRate10c, released_all_time: o.releasedAllTime, as_of: o.asOf });
+// camelCase vs snake_case edge. Every projected field is a string, integer, boolean or null (no raw float), so the two languages
+// serialize the same bytes.
+const makerOv = (o) => ({ address: o.address, found: o.found, offers: o.counts.offers, open: o.counts.open,
+  filled: o.counts.filled, closed: o.counts.closed, fill_rate: o.fillRate, median_fill_s: o.medianFillS,
+  thin: o.thin, basis: o.basis, first_ts: o.firstTs, last_ts: o.lastTs, thin_below: o.thinBelow });
 const makerToolsProj = (o) => ({ agent: o.agent, fee_bp: o.feeBp, relist_next: o.relistNext,
-  relist_poa: o.relist.map((r) => (r.poa ?? null)), relist_px: o.relist.map((r) => (r.price_per_1m ?? null)),
-  defaults_price: (o.defaults || {}).price_per_1m ?? null });
+  relist_poa: o.relist.map((r) => (r.poa ?? null)), relist_want: o.relist.map((r) => (r.want_amount ?? null)),
+  relist_suggested: o.relist.map((r) => (r.suggested_price ?? null)), stats_fill_rate: o.stats.map((s) => (s.fill_rate ?? null)),
+  stats_median_px: o.stats.map((s) => (s.median_fill_px ?? null)), composer_pairs: o.composer.map((c) => (c.pair ?? null)) });
 
 const FNS = {
   poa: (c) => poa(...c.args),

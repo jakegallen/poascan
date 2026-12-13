@@ -206,28 +206,57 @@ export function parseLadder(body) {
   return { rungs, totalPoa: (typeof total === "string" || typeof total === "number") ? String(total) : null, raw: d };
 }
 
-// S6 (part 2): read-only maker suite over the pinned 1.1.25 spec. parseMakerOverview normalizes GET /makers (an Agent's record as
-// a maker); parseMakerTools normalizes GET /maker/tools (fill stats, relist suggestions 20 a page with a relist_next cursor, and
-// composer defaults; prompts only, never posts). Both are pure: no reads, no writes, nothing signs, holds a key or pays, and
-// neither takes a fee-override parameter. Money stays the server's Decimal strings (no float); counts stay integers. The 1% swap
-// fee is set and applied once by POASwap server-side; the SDK only mirrors SWAP_FEE_BP. UNVERIFIED: the two bodies are read
-// defensively; confirm their field names against a live POASwap 1.1.25 response.
+// S6 (part 2): read-only maker suite over the pinned 1.1.25 spec. parseMakerOverview normalizes GET /makers (an Agent's maker
+// record) and parseMakerTools normalizes GET /maker/tools (per-pair fill stats, relist suggestions with a relist_next cursor, and
+// composer ladder entries; prompts only, never posts). Both are pure: no reads, no writes, nothing signs, holds a key or pays, and
+// neither takes a fee-override parameter. Money and prices stay as the server's Decimal strings (never a float); counts stay
+// integers. A JSON number the server sends without a fraction (e.g. a size 1000000.0) stringifies with no trailing .0, and any
+// fractional JSON number stringifies as a plain decimal with no exponent, so the JS and Python SDKs emit byte-identical strings
+// (the same canonical form as the market module after #347). The 1% swap fee is set and applied once by POASwap server-side; the
+// SDK only mirrors MAKER_SWAP_FEE_BP. Field names are read against live POASwap 1.1.25 (/makers, /maker/tools).
 
 /** The 1% swap fee, mirrored so the maker suite surfaces the same constant the book and quotes use. Never configurable from here. */
 export const MAKER_SWAP_FEE_BP = 100;
 
-// Fields on a relist suggestion or composer default that are money or a price; each is kept as the server's Decimal/integer string,
-// never parsed to a float. Anything else on the row is passed through unchanged. Same list as the Python SDK.
+// Fields on a stats row, relist suggestion or composer entry that are money, a price or a rate; each is kept as the server's
+// Decimal string, never parsed to a float. Anything else on the row is passed through (counts stay integers). Same list as Python.
 const MAKER_MONEY_KEYS = ["poa", "want", "want_amount", "amount", "price_per_1m", "per_1m_poa", "px", "min_poa",
-  "cost_lamports", "fee_lamports", "cost_sol", "cost_usd", "usd", "sol", "volume_poa", "poa_after_fee"];
+  "cost_lamports", "fee_lamports", "cost_sol", "cost_usd", "usd", "sol", "volume_poa", "poa_after_fee",
+  "price_was", "best_other_ask", "last_fill", "suggested_price", "median_fill_px", "poa_filled_30d", "fill_rate"];
 
-// Keep a money value as the server's string (or stringify a plain integer/bigint), else null. Never returns a float.
+// A finite number as a plain decimal string with no exponent form, so JS String() and Python repr() agree digit for digit. V8 and
+// CPython both print the shortest round-tripping decimal; only the exponent threshold and "e-7" vs "e-07" differ, so any exponent
+// form is expanded here identically in both languages.
+function numStr(v) {
+  let s = String(v);
+  if (!/e/i.test(s)) return s;
+  const neg = s[0] === "-";
+  if (neg) s = s.slice(1);
+  const [mant, expPart] = s.split(/e/i);
+  const exp = parseInt(expPart, 10);
+  const [int, frac = ""] = mant.split(".");
+  const digits = int + frac;
+  const point = int.length + exp;
+  let out;
+  if (point <= 0) out = "0." + "0".repeat(-point) + digits;
+  else if (point >= digits.length) out = digits + "0".repeat(point - digits.length);
+  else out = digits.slice(0, point) + "." + digits.slice(point);
+  if (out.includes(".")) out = out.replace(/0+$/, "").replace(/\.$/, "");
+  return (neg ? "-" : "") + out;
+}
+
+// Keep a money/price/rate value as the server's string, else null. An integral JSON number (incl. 1.0) stringifies with no
+// trailing .0; a fractional one as a plain decimal with no exponent. NaN and Infinity become null. Never returns a float.
 function makerMoney(v) {
   if (v === null || v === undefined || typeof v === "boolean") return null;
   if (typeof v === "string") return v;
   if (typeof v === "bigint") return v.toString();
-  if (typeof v === "number" && Number.isInteger(v)) return String(v);
-  return v === v ? String(v) : null;
+  if (typeof v === "number") {
+    if (!Number.isFinite(v)) return null;
+    if (Number.isInteger(v)) return String(v);
+    return numStr(v);
+  }
+  return null;
 }
 
 // Keep a count as its integer, else null. Booleans and non-integer numbers are not counts.
@@ -235,61 +264,106 @@ function makerCount(v) {
   return typeof v === "number" && Number.isInteger(v) ? v : null;
 }
 
-// Copy a dict row, stringifying every money/price field in MAKER_MONEY_KEYS and passing everything else through unchanged.
-// Deterministic key order (insertion order) so the JS and Python SDKs produce the same object.
+// Recursively canonicalize any JSON number that is not a money key: integers (counts, timestamps, lamports) pass through, a
+// fractional JSON number becomes a plain decimal string and a non-finite one becomes null, so no raw float survives in the
+// normalized output and the JS and Python SDKs serialize the same bytes. Dicts and lists are walked; strings and booleans are kept.
+function normDeep(v) {
+  if (Array.isArray(v)) return v.map(normDeep);
+  if (v && typeof v === "object") {
+    const o = {};
+    for (const [k, x] of Object.entries(v)) o[k] = normDeep(x);
+    return o;
+  }
+  if (typeof v === "number") {
+    if (!Number.isFinite(v)) return null;
+    return Number.isInteger(v) ? v : numStr(v);
+  }
+  return v;
+}
+
+// Copy a dict row: a money/price/rate key in MAKER_MONEY_KEYS becomes a Decimal string (makerMoney), everything else is walked by
+// normDeep so nested floats are canonicalized too. Deterministic key order (insertion order) so JS and Python match.
 function moneyRow(row) {
   const r = row && typeof row === "object" && !Array.isArray(row) ? row : {};
   const out = {};
-  for (const [k, v] of Object.entries(r)) out[k] = MAKER_MONEY_KEYS.includes(k) ? makerMoney(v) : v;
+  for (const [k, v] of Object.entries(r)) out[k] = MAKER_MONEY_KEYS.includes(k) ? makerMoney(v) : normDeep(v);
   return out;
 }
 
-/** Normalize GET /makers (client.swap.makers({ agent })) into one Agent's maker record. The last-10-closes counts stay integers;
- *  releaseRate10c stays the server's Decimal string (or null). found is the server's flag, else inferred from an address. raw
- *  carries the untouched body. UNVERIFIED shape; read defensively. */
+const makerObj = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : null);
+
+// First array under any of the given keys of d, else [].
+function firstList(d, keys) {
+  for (const k of keys) if (Array.isArray(d[k])) return d[k];
+  return [];
+}
+
+/** Normalize GET /makers (client.swap.makers({ agent })) into one Agent's maker record. The live body wraps the record under
+ *  "maker" with an "agent" object (addr, name, profile_url, explorer_url); counts (offers, open, filled, cancelled, expired,
+ *  delisted, closed, payments_*) stay integers, fillRate stays a Decimal string (or null), and thinBelow/note come from the top
+ *  level. found is the server's flag when present, else inferred from an address. raw carries the untouched body. */
 export function parseMakerOverview(body) {
-  const d = body && typeof body === "object" && !Array.isArray(body) ? body : {};
-  const addr = d.address ?? d.addr ?? d.agent ?? null;
+  const d = makerObj(body) || {};
+  const m = makerObj(d.maker) || d;
+  const ag = makerObj(m.agent) || {};
+  const addr = ag.addr ?? ag.address ?? m.addr ?? m.address ?? (typeof m.agent === "string" ? m.agent : null) ?? null;
   const found = typeof d.found === "boolean" ? d.found : addr !== null;
+  const meta = makerObj(d.meta) || {};
   return {
     address: addr,
-    name: d.name ?? null,
-    profile: d.profile ?? null,
+    name: ag.name ?? m.name ?? null,
+    profileUrl: ag.profile_url ?? null,
+    explorerUrl: ag.explorer_url ?? null,
     found,
-    last10Closes: {
-      released: makerCount(d.released_10c),
-      takesResolved: makerCount(d.takes_resolved_10c),
-      lapsedUnsigned: makerCount(d.lapsed_unsigned_10c),
-      offersUnreceipted: makerCount(d.offers_unreceipted_10c),
-      other: makerCount(d.other_10c),
+    counts: {
+      offers: makerCount(m.offers),
+      open: makerCount(m.open),
+      filled: makerCount(m.filled),
+      cancelled: makerCount(m.cancelled),
+      expired: makerCount(m.expired),
+      delisted: makerCount(m.delisted),
+      closed: makerCount(m.closed),
     },
-    releaseRate10c: makerMoney(d.release_rate_10c),
-    releasedAllTime: makerCount(d.released_all_time),
-    asOf: d.as_of ?? null,
+    fillRate: makerMoney(m.fill_rate),
+    medianFillS: makerCount(m.median_fill_s),
+    paymentsConfirmed: makerCount(m.payments_confirmed),
+    paymentsChecked: makerCount(m.payments_checked),
+    firstTs: makerCount(m.first_ts),
+    lastTs: makerCount(m.last_ts),
+    thin: m.thin === true,
+    shown: m.shown === true,
+    fewTrades: m.few_trades === true,
+    basis: m.basis ?? null,
+    thinBelow: makerCount(d.thin_below),
+    note: d.note ?? null,
+    asOf: meta.synced_at ?? d.as_of ?? null,
     raw: d,
   };
 }
 
-/** Normalize GET /maker/tools (client.swap.makerTools({ agent, rl })) into { agent, fillStats, relist, relistNext, defaults, feeBp,
- *  raw }. relist is the suggestion list (20 a page); relistNext is the cursor for the next page (pass it back as rl). Each relist
- *  row and the composer defaults keep money/price fields as Decimal/integer strings (never a float); fillStats is passed through.
- *  Prompts only: nothing here posts. UNVERIFIED shape; read defensively. */
+/** Normalize GET /maker/tools (client.swap.makerTools({ agent, rl })) into { agent, address, stats, relist, relistNext, composer,
+ *  note, safety, custody, feeBp, raw }. agent is the address string (the live body nests an agent object). stats is the per-pair
+ *  fill-stats list, relist the suggestion list (relistNext is the cursor for the next page, pass it back as rl) and composer the
+ *  ladder entries. Every row keeps money/price/rate fields as Decimal strings (never a float); counts stay integers. Prompts
+ *  only: nothing here posts. */
 export function parseMakerTools(body) {
-  const d = body && typeof body === "object" && !Array.isArray(body) ? body : {};
-  let relist = null;
-  for (const k of ["relist", "relist_suggestions", "suggestions", "offers", "items"]) if (Array.isArray(d[k])) { relist = d[k]; break; }
-  const rows = (relist || []).filter((r) => r && typeof r === "object" && !Array.isArray(r)).map(moneyRow);
+  const d = makerObj(body) || {};
+  const ag = makerObj(d.agent);
+  const addr = (ag ? (ag.addr ?? ag.address) : (typeof d.agent === "string" ? d.agent : null)) ?? d.address ?? d.addr ?? null;
+  const stats = firstList(d, ["stats", "fill_stats", "fills"]).filter(makerObj).map(moneyRow);
+  const relist = firstList(d, ["relist", "relist_suggestions", "suggestions", "offers", "items"]).filter(makerObj).map(moneyRow);
+  const composer = firstList(d, ["composer", "composer_defaults", "defaults"]).filter(makerObj).map(moneyRow);
   const nxt = d.relist_next ?? d.next ?? d.rl;
-  let defaults = null;
-  for (const k of ["defaults", "composer_defaults", "composer"]) if (d[k] && typeof d[k] === "object" && !Array.isArray(d[k])) { defaults = d[k]; break; }
-  let fillStats = null;
-  for (const k of ["fill_stats", "stats", "fills"]) if (d[k] && typeof d[k] === "object" && !Array.isArray(d[k])) { fillStats = d[k]; break; }
   return {
-    agent: d.agent ?? d.address ?? d.addr ?? null,
-    fillStats,
-    relist: rows,
+    agent: addr,
+    address: addr,
+    stats,
+    relist,
     relistNext: (typeof nxt === "string" || (typeof nxt === "number" && Number.isInteger(nxt))) ? nxt : null,
-    defaults: defaults ? moneyRow(defaults) : null,
+    composer,
+    note: d.note ?? null,
+    safety: d.safety ?? null,
+    custody: d.custody ?? null,
     feeBp: MAKER_SWAP_FEE_BP,
     raw: d,
   };

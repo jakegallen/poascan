@@ -29,20 +29,20 @@ def _ladder(p):
 
 
 def _maker_ov(o):
-    # parse_maker_overview output projected to a flat snake_case shape both runners emit, so the comparison dodges the digit-in-key
-    # casing edge (last10Closes vs last_10_closes). Counts stay integers; release_rate_10c stays a string.
-    c = o["last_10_closes"]
-    return {"address": o["address"], "found": o["found"], "released": c["released"], "takes_resolved": c["takes_resolved"],
-            "lapsed_unsigned": c["lapsed_unsigned"], "offers_unreceipted": c["offers_unreceipted"], "other": c["other"],
-            "release_rate_10c": o["release_rate_10c"], "released_all_time": o["released_all_time"], "as_of": o["as_of"]}
+    # parse_maker_overview output projected to a flat shape both runners emit. Every field is a string, integer, boolean or None
+    # (no raw float), so the two languages serialize the same bytes.
+    c = o["counts"]
+    return {"address": o["address"], "found": o["found"], "offers": c["offers"], "open": c["open"],
+            "filled": c["filled"], "closed": c["closed"], "fill_rate": o["fill_rate"], "median_fill_s": o["median_fill_s"],
+            "thin": o["thin"], "basis": o["basis"], "first_ts": o["first_ts"], "last_ts": o["last_ts"], "thin_below": o["thin_below"]}
 
 
 def _maker_tools(o):
-    # parse_maker_tools output projected to the fields both runners must agree on; money stays a string in the lists.
-    d = o["defaults"] or {}
+    # parse_maker_tools output projected to the fields both runners must agree on; money and prices stay strings in the lists.
     return {"agent": o["agent"], "fee_bp": o["fee_bp"], "relist_next": o["relist_next"],
-            "relist_poa": [r.get("poa") for r in o["relist"]], "relist_px": [r.get("price_per_1m") for r in o["relist"]],
-            "defaults_price": d.get("price_per_1m")}
+            "relist_poa": [r.get("poa") for r in o["relist"]], "relist_want": [r.get("want_amount") for r in o["relist"]],
+            "relist_suggested": [r.get("suggested_price") for r in o["relist"]], "stats_fill_rate": [s.get("fill_rate") for s in o["stats"]],
+            "stats_median_px": [s.get("median_fill_px") for s in o["stats"]], "composer_pairs": [c.get("pair") for c in o["composer"]]}
 
 
 FNS = {

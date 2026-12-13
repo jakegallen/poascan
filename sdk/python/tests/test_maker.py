@@ -140,47 +140,62 @@ class ParseLadderTests(unittest.TestCase):
 class MakerSuiteTests(unittest.TestCase):
     def test_overview_counts_integers_rate_string(self):
         ov = parse_maker_overview(MAKERS)
-        self.assertEqual(ov["address"], MAKERS["address"])
+        self.assertEqual(ov["address"], MAKERS["maker"]["agent"]["addr"])
+        self.assertEqual(ov["explorer_url"], MAKERS["maker"]["agent"]["explorer_url"])
         self.assertTrue(ov["found"])
-        self.assertEqual(ov["last_10_closes"]["released"], 7)
-        self.assertEqual(ov["last_10_closes"]["takes_resolved"], 9)
-        self.assertIsInstance(ov["last_10_closes"]["released"], int)
-        self.assertEqual(ov["released_all_time"], 42)
-        # a ratio stays a string, never a float
-        self.assertEqual(ov["release_rate_10c"], "0.7777")
-        self.assertIsInstance(ov["release_rate_10c"], str)
+        self.assertEqual(ov["counts"]["offers"], 97)
+        self.assertEqual(ov["counts"]["closed"], 47)
+        self.assertEqual(ov["counts"]["expired"], 47)
+        self.assertIsInstance(ov["counts"]["offers"], int)
+        self.assertEqual(ov["first_ts"], 1796439609)
+        self.assertEqual(ov["thin_below"], 5)
+        self.assertEqual(ov["as_of"], "2026-12-13T14:42:27Z")
+        # a rate stays a string, never a float; an integral JSON number has no trailing .0
+        self.assertEqual(ov["fill_rate"], "0")
+        self.assertIsInstance(ov["fill_rate"], str)
+        # a fractional rate stringifies the same in both languages (no exponent form)
+        self.assertEqual(parse_maker_overview({"maker": {"agent": {"addr": "poa1x"}, "fill_rate": 0.3333}})["fill_rate"], "0.3333")
 
     def test_overview_defensive_and_found_inferred(self):
         self.assertFalse(parse_maker_overview(None)["found"])
         self.assertFalse(parse_maker_overview("nope")["found"])
-        self.assertTrue(parse_maker_overview({"addr": "poa1x"})["found"])
-        # a boolean or float is not a count
-        bad = parse_maker_overview({"addr": "poa1x", "released_10c": True, "takes_resolved_10c": 1.5})
-        self.assertIsNone(bad["last_10_closes"]["released"])
-        self.assertIsNone(bad["last_10_closes"]["takes_resolved"])
+        self.assertTrue(parse_maker_overview({"maker": {"agent": {"addr": "poa1x"}}})["found"])
+        self.assertTrue(parse_maker_overview({"addr": "poa1x"})["found"])  # a flat body still resolves the address
+        bare = parse_maker_overview({"maker": {"agent": {"addr": "poa1x"}}})
+        self.assertIsNone(bare["counts"]["offers"])  # an absent count is None, not 0
+        self.assertIsNone(bare["counts"]["filled"])
 
     def test_tools_money_strings_and_cursor(self):
         mt = parse_maker_tools(MAKER_TOOLS)
-        self.assertEqual(mt["agent"], MAKER_TOOLS["agent"])
+        self.assertEqual(mt["agent"], "poa14484PLFGxGKc345rsCJjBH9YCrx7GhA2Pipwu1PyfTPP")  # the agent object becomes the address
+        self.assertEqual(mt["address"], mt["agent"])
         self.assertEqual(mt["fee_bp"], 100)
-        self.assertEqual(mt["relist_next"], "cursor-2")
-        self.assertEqual(len(mt["relist"]), 2)
-        for row in mt["relist"]:
-            for k in ("poa", "price_per_1m", "want"):
-                self.assertIsInstance(row[k], str, f"{k} must be a string")
-                self.assertNotIsInstance(row[k], float)
-        # a JSON-number price (1.8) is stringified, not left a float
-        self.assertEqual(mt["relist"][0]["price_per_1m"], "1.8")
-        self.assertEqual(mt["defaults"]["price_per_1m"], "1.8")
-        self.assertIsInstance(mt["defaults"]["min_poa"], str)
-        # non-money fields pass through unchanged
-        self.assertEqual(mt["relist"][0]["id"], "sugg1")
-        self.assertEqual(mt["defaults"]["ttl_seconds"], 86400)
+        self.assertIsNone(mt["relist_next"])  # the live cursor is null here
+        self.assertEqual(len(mt["relist"]), 1)
+        self.assertEqual(len(mt["stats"]), 1)
+        self.assertEqual(len(mt["composer"]), 1)
+        row = mt["relist"][0]
+        for k in ("poa", "price_was", "best_other_ask", "last_fill", "suggested_price", "want_amount"):
+            self.assertIsInstance(row[k], str, f"{k} must be a string")
+            self.assertNotIsInstance(row[k], float)
+        # a whole JSON number (1.0) stringifies with no trailing .0
+        self.assertEqual(row["suggested_price"], "1")
+        self.assertEqual(row["price_was"], "0.00480769")
+        self.assertEqual(row["poa"], "1000000.0")
+        self.assertEqual(row["in_escrow"], False)  # non-money fields pass through
+        self.assertEqual(mt["stats"][0]["fill_rate"], "0")  # a stats rate is stringified too
+        self.assertEqual(mt["stats"][0]["median_fill_px"], "0.03")
+        self.assertEqual(mt["composer"][0]["pair"], "POA/SOL")
+        self.assertEqual(mt["composer"][0]["params"]["start"], "0.03")  # a nested fractional float becomes a string
+        self.assertEqual(mt["composer"][0]["params"]["steps"], 4)  # a nested integer passes through
+        # a cursor is kept when present
+        self.assertEqual(parse_maker_tools({"agent": "poa1x", "relist": [], "relist_next": "cursor-2"})["relist_next"], "cursor-2")
 
     def test_tools_defensive_on_junk(self):
         self.assertEqual(parse_maker_tools(None)["relist"], [])
+        self.assertEqual(parse_maker_tools({})["stats"], [])
+        self.assertEqual(parse_maker_tools({})["composer"], [])
         self.assertIsNone(parse_maker_tools({})["relist_next"])
-        self.assertIsNone(parse_maker_tools({})["defaults"])
 
     def test_client_methods_route_normalize_and_feature_detect(self):
         log = []
@@ -197,8 +212,8 @@ class MakerSuiteTests(unittest.TestCase):
         swap = SwapClient(update_check=False)
         swap._opener = FakeOpener(fn)
         swap._sleep = lambda s: None
-        self.assertEqual(swap.maker_overview(agent="poa1x")["last_10_closes"]["released"], 7)
-        self.assertEqual(swap.maker_toolkit(agent="poa1x", rl="cursor-1")["relist_next"], "cursor-2")
+        self.assertEqual(swap.maker_overview(agent="poa1x")["counts"]["offers"], 97)
+        self.assertEqual(len(swap.maker_toolkit(agent="poa1x", rl="cursor-1")["stats"]), 1)
         self.assertTrue(any("agent=poa1x" in u for u in log))
 
         def fn404(n, req):

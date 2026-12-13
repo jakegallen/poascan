@@ -54,6 +54,16 @@ export interface LadderPlan { ok: boolean; blocked: boolean; reasons: PlanReason
 export declare function ladderPlan(options: { pair: string; poa: string | number; steps: number; lowPricePer1M?: string | number; highPricePer1M?: string | number; curve?: "linear" | "geometric"; ttlSeconds?: number; verifiedAddress?: string; idempotencyKey?: string }): LadderPlan;
 /** S6: normalize a server GET /ladder body (client.swap.ladder) into { rungs, totalPoa, raw }. Defensive; UNVERIFIED shape. */
 export declare function parseLadder(body: unknown): { rungs: Record<string, unknown>[]; totalPoa: string | null; raw: Record<string, unknown> };
+/** S6 (part 2): the 1% swap fee, mirrored so the maker suite surfaces the same constant the book and quotes use. Never configurable from here. */
+export declare const MAKER_SWAP_FEE_BP: number;
+/** S6 (part 2): one Agent's maker record from GET /makers. Counts stay integers; fillRate stays a Decimal string (or null). */
+export interface MakerOverview { address: string | null; name: string | null; profileUrl: string | null; explorerUrl: string | null; found: boolean; counts: { offers: number | null; open: number | null; filled: number | null; cancelled: number | null; expired: number | null; delisted: number | null; closed: number | null }; fillRate: string | null; medianFillS: number | null; paymentsConfirmed: number | null; paymentsChecked: number | null; firstTs: number | null; lastTs: number | null; thin: boolean; shown: boolean; fewTrades: boolean; basis: string | null; thinBelow: number | null; note: string | null; asOf: string | null; raw: Record<string, unknown> }
+/** S6 (part 2): one Agent's maker desk from GET /maker/tools. Every row keeps money/price/rate fields as Decimal strings; counts stay integers. Prompts only. */
+export interface MakerTools { agent: string | null; address: string | null; stats: Record<string, unknown>[]; relist: Record<string, unknown>[]; relistNext: string | number | null; composer: Record<string, unknown>[]; note: string | null; safety: string | null; custody: string | null; feeBp: number; raw: Record<string, unknown> }
+/** S6 (part 2): normalize GET /makers into one Agent's maker record. Pure, read-only, keyless. */
+export declare function parseMakerOverview(body: unknown): MakerOverview;
+/** S6 (part 2): normalize GET /maker/tools into one Agent's maker desk. Pure, read-only, keyless; prompts only, nothing posts. */
+export declare function parseMakerTools(body: unknown): MakerTools;
 /** S6: split total base units (BigInt) into steps positive parts that sum to the total exactly. null when steps or the total is bad. */
 export declare function splitMicros(totalMicros: bigint, steps: number): bigint[] | null;
 /** S6: steps prices per 1,000,000 POA from low to high (linear or geometric), ends pinned. null on a bad band or curve. */
@@ -195,6 +205,10 @@ export declare class SwapClient extends BaseClient {
   takeStashStatus(ref: string, options?: { signal?: AbortSignal; headers?: Record<string, string> }): Promise<TakeStashReply>;
   /** S5: cancel a pending stashed take (item 25). */
   cancelTakeStash(ref: string, options?: { signal?: AbortSignal; headers?: Record<string, string> }): Promise<TakeStashReply>;
+  /** S6 (part 2): one Agent's maker record (GET /makers), normalized. Read only, keyless; rejects fee overrides. { unsupported: true } on a 400 or 404. */
+  makerOverview(options?: { agent?: string; signal?: AbortSignal; headers?: Record<string, string> }): Promise<MakerOverview | { unsupported: true }>;
+  /** S6 (part 2): one Agent's maker desk (GET /maker/tools), normalized; prompts only, nothing posts. Rejects fee overrides. { unsupported: true } on a 400 or 404. */
+  makerToolkit(options?: { agent?: string; rl?: string | number; signal?: AbortSignal; headers?: Record<string, string> }): Promise<MakerTools | { unsupported: true }>;
   alerts(): AlertsApi;
   /** Follow a public stream, read only: "book", "fills" (optional pair), "track" (offer required) or "agent" (token required, Authorization header only). */
   stream(name: "book" | "fills" | "track" | "agent", options?: StreamOptions & { pair?: string; offer?: string; token?: string }): AsyncGenerator<StreamEvent, void, void>;

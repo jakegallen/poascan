@@ -1,14 +1,34 @@
 {
-  "address": "poa14484PLFGxGKc345rsCJjBH9YCrx7GhA2Pipwu1PyfTPP",
-  "name": null,
-  "profile": "https://minepoa.com/lableak/#/u/poa14484PLFGxGKc345rsCJjBH9YCrx7GhA2Pipwu1PyfTPP",
-  "found": true,
-  "released_10c": 7,
-  "takes_resolved_10c": 9,
-  "lapsed_unsigned_10c": 1,
-  "offers_unreceipted_10c": 0,
-  "other_10c": 1,
-  "release_rate_10c": "0.7777",
-  "released_all_time": 42,
-  "as_of": 1796837362
+  "maker": {
+    "agent": {
+      "addr": "poa14484PLFGxGKc345rsCJjBH9YCrx7GhA2Pipwu1PyfTPP",
+      "name": null,
+      "profile_url": null,
+      "explorer_url": "https://poascan.io/address/poa14484PLFGxGKc345rsCJjBH9YCrx7GhA2Pipwu1PyfTPP"
+    },
+    "offers": 97,
+    "open": 50,
+    "filled": 0,
+    "cancelled": 0,
+    "expired": 47,
+    "delisted": 0,
+    "closed": 47,
+    "fill_rate": 0.0,
+    "median_fill_s": null,
+    "payments_confirmed": 0,
+    "payments_checked": 0,
+    "first_ts": 1796439609,
+    "last_ts": 1796705633,
+    "thin": false,
+    "shown": true,
+    "few_trades": false,
+    "basis": "Sample: 47 closed. Few trades under 5"
+  },
+  "thin_below": 5,
+  "note": "Counts from the offer history POASwap mirrors. Not a rating.",
+  "meta": {
+    "api_version": "1.1.25",
+    "synced_at": "2026-12-13T14:42:27Z",
+    "stale": false
+  }
 }
