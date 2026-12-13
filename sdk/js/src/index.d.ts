@@ -236,6 +236,8 @@ export declare class SwapClient extends BaseClient {
   bestOffer(options?: OpOptions & { pair?: string; asset?: string; chain?: string; amount_poa?: string | bigint; poa?: string | bigint; amount_sol?: string | bigint }): Promise<BestOffer | Unsupported>;
   /** S4 (WS23): the n cheapest whole offers that each fully cover the amount (GET /quote2?pick=best_offers); USD sizing (amount_usd) echoed in conversion. Resolves to { unsupported: true } when the host answers 400 or 404 for pick. Amounts are money: pass a string (or bigint for lamports), never a float. */
   bestOffers(options?: OpOptions & { pair?: string; asset?: string; chain?: string; amount_poa?: string | bigint; poa?: string | bigint; amount_sol?: string | bigint; amount_usd?: string | bigint; n?: number; taker?: string }): Promise<BestOffers | Unsupported>;
+  /** S3 (WS14, POASwap #219): live book and trade deltas, the polling fallback (GET /book/deltas?since=<v>&pair=), normalized. Pass the last v you saw as since to get only what changed; resync true means reload from snapshot. Resolves to { unsupported: true } when the host answers 400 or 404 (no POASWAP_BOOK_DELTAS). */
+  bookDeltas(options?: OpOptions & { since?: number | string; pair?: string }): Promise<BookDeltas | Unsupported>;
 }
 /** The 1% swap fee in basis points. POASwap sets and applies it once, server-side; the SDK only mirrors it. */
 export declare const SWAP_FEE_BP: 100;
@@ -247,6 +249,10 @@ export declare function bestQuote(reply: unknown): BestQuote;
 export declare function bookCost(book: unknown, options?: { pair?: string }): BookCost;
 export declare function bestOffer(reply: unknown): BestOffer;
 export declare function bestOffers(reply: unknown): BestOffers;
+/** S3 (POASwap #219): normalize a GET /book/deltas reply (the polling fallback for live book and trade deltas). Money stays Decimal strings and want_lamports an integer. */
+export declare function bookDeltas(reply: unknown): BookDeltas;
+/** The event types the GET /book/deltas polling feed carries in events[]: offer_added, offer_removed, offer_changed, trade. */
+export declare const BOOK_DELTA_TYPES: readonly ["offer_added", "offer_removed", "offer_changed", "trade"];
 /** S2: GET /api/v1/health normalized to a compact freshness view. Read only, keyless, no money. */
 export declare function freshHealth(reply: unknown): FreshHealth;
 /** S2: the fast_index block from GET /api/v1/health (accepts the whole body or the block). null when absent. */
@@ -271,6 +277,10 @@ export interface FreshHealth { state: string | null; ok: boolean; degraded: bool
 export interface PriceFields { shown: boolean; usd_per_poa: string | null; usd_per_1m_poa: string | null; thin: boolean | null; sig_figs: number | null; basis: string | null; window_s: number | null; thin_below: { fills: number | null; volume_usd: string | null }; last_fill: { usd_per_poa: string | null; ts: number | null } }
 /** Returned by the pick=best_offer / pick=best_offers client methods when the host (an older POASwap) answers 400 or 404 for pick. */
 export interface Unsupported { unsupported: true }
+export interface BookDeltaEvent { type: string | null; v: number | null; id: string | null; reason?: string | null; px?: string | null; poa?: string | null; want_lamports?: number | null; exp?: number | null; created?: number | null; ts?: number | null; self_fill?: boolean }
+export interface BookDeltaAsk { id: string | null; px: string | null; poa: string | null; want_lamports: number | null; exp: number | null }
+export interface BookDeltaSnapshot { v: number | null; pair: string | null; asks: BookDeltaAsk[]; trades: RecentTradeRow[] }
+export interface BookDeltas { v: number | null; resync: boolean; events: BookDeltaEvent[]; snapshot: BookDeltaSnapshot | null }
 export interface StreamEvent { event: string; id?: string; data: any }
 export interface StreamOptions {
   signal?: AbortSignal; lastEventId?: string;

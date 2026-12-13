@@ -65,6 +65,7 @@ FNS = {
     "fresh_health": lambda c: poascan.fresh_health(fixture(c["fixture"])),
     "fast_index": lambda c: poascan.fast_index(fixture(c["fixture"])),
     "price_fields": lambda c: poascan.price_fields(fixture(c["fixture"])),
+    "book_deltas": lambda c: poascan.book_deltas(fixture(c["fixture"])),
     "rate_label": lambda c: poascan.rate_label(*c["args"]),
     "quorum_via_of": lambda c: poascan.quorum_via_of(*c["args"]),
     "is_idempotency_key": lambda c: poascan.is_idempotency_key(*c["args"]),

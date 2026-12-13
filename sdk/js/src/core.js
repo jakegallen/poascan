@@ -16,7 +16,7 @@ import { account as accountRead } from "./account.js";
 import { MakerRecords, listSwaps as listSwapsRead } from "./takes.js";
 import { buildTakeStash, parseTakeStash, unsupportedStash, TAKE_STASH_PATH } from "./taker.js";
 import { buildBuyPrepare, parseBuyPrepare, unsupportedBuyPrepare, BUY_PREPARE_PATH } from "./takeprep.js";
-import { installMarket, SWAP_FEE_BP, noFeeOverride, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers } from "./market.js";
+import { installMarket, SWAP_FEE_BP, noFeeOverride, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, bookDeltas, BOOK_DELTA_TYPES } from "./market.js";
 import { installMakerSuite } from "./maker.js";
 import { installScanSync, freshHealth, fastIndex, priceFields } from "./scan-sync.js";
 export { SWAP_STAGES, OFFER_STATES, POA_UNIT, OFFER_TTL, poa, stageOf, quoteResult, newIdempotencyKey, isIdempotencyKey, memoryKeyStore, idempotencyKeys,
@@ -264,7 +264,7 @@ SwapClient.OPS = SWAP.OPS; SwapClient.STABILITY = SWAP.STABILITY; SwapClient.SPE
 SWAP.installSwapOps(SwapClient);
 installMarket(SwapClient);   // S1: read-only market wrappers (fx, trades, best quote, book cost, usd price); fee stays server-anchored
 installMakerSuite(SwapClient);   // S6 part 2: read-only maker suite (maker overview, maker toolkit); fee stays server-anchored
-export { SWAP_FEE_BP, noFeeOverride, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers };
+export { SWAP_FEE_BP, noFeeOverride, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, bookDeltas, BOOK_DELTA_TYPES };
 
 /** minepoa.com, the network's own API: the reads the hosted flow needs and the writes your own signer authorizes (flow.js).
  *  Pinned to its host like every client here. A write is sent once: this client never retries one, whatever its method (minepoa's hosted writes are GETs). */

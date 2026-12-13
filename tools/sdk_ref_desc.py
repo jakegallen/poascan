@@ -41,6 +41,7 @@ DESC = {
     "KILL_SWITCH_ENV": "The environment variable that halts every new offer, take and payment: POASCAN_KILL_SWITCH.",
     "RISK_DEFAULTS": "The default risk limits: per trade, per 24 h, open offers and native caps.",
     "FEED_TYPES": "The event types the feed delivers: offer, intent, payment_landed, fill, release, cancel, expire.",
+    "BOOK_DELTA_TYPES": "The event types the GET /book/deltas polling feed carries in events[]: offer_added, offer_removed, offer_changed, trade.",
     "FEED_DEFAULT_BASE": "Default host for the event feed, https://poascan.io.", "FEED_POLL_MS": "Default event feed poll interval, 3000 ms.",
     "FEED_POLL_S": "Default event feed poll interval, 3 s.", "FEED_MIN_POLL_MS": "Shortest event feed poll interval, 2000 ms.",
     "AUTO_QUOTE_POLL_MS": "Default auto-quote poll interval, 60000 ms.", "AUTO_QUOTE_POLL_S": "Default auto-quote poll interval, 60 s.",
