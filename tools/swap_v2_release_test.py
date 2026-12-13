@@ -57,6 +57,26 @@ check("external_final_k bool reads default 3 (not a number)", V2.external_final_
 check("release_eligible false at count 0 with k=0 (floored)", V2.release_eligible(0, {"external_final_k": 0}) is False)
 check("release_view k=0 reports threshold 3, no trivial eligibility", V2.release_view(1000, {"external_final_k": 0}, 0) == dict(external_final_k=3, deadlines=dict(fill_deadline_ts=None, attest_deadline_ts=None, deadfill_refund_after_ts=None), release_eligible=False))
 
+# ---- a non finite param reads as absent (default), never errors a flag-on detail ----
+check("external_final_k Infinity reads default 3", V2.external_final_k({"external_final_k": float("inf")}) == 3)
+check("external_final_k NaN reads default 3", V2.external_final_k({"external_final_k": float("nan")}) == 3)
+check("deadlines Infinity grace reads absent, field None", V2.deadlines(1000, {"swap_v2_settle_grace_s": float("inf")})["fill_deadline_ts"] is None)
+check("deadlines NaN window reads absent, field None", V2.deadlines(1000, {"swap_v2_settle_grace_s": 3600, "swap_v2_attest_window_s": float("nan")})["attest_deadline_ts"] is None)
+
+# ---- qualifying_attesters: distinct established external-final attesters, maker and taker excluded ----
+XF = lambda who: {"kind": "external-final", "attester": who}
+check("qualifying_attesters counts distinct external-final", V2.qualifying_attesters([XF("a"), XF("b"), XF("c")]) == 3)
+check("qualifying_attesters ignores a loose att", V2.qualifying_attesters([XF("a"), {"kind": "att", "attester": "b"}]) == 1)
+check("qualifying_attesters dedups a repeat attester", V2.qualifying_attesters([XF("a"), XF("a"), XF("b")]) == 2)
+check("qualifying_attesters excludes maker and taker", V2.qualifying_attesters([XF("a"), XF("m"), XF("t")], maker="m", taker="t") == 1)
+check("qualifying_attesters ignores entry with no identity", V2.qualifying_attesters([XF("a"), {"kind": "external-final"}, {"kind": "external-final", "attester": ""}]) == 1)
+check("qualifying_attesters legacy id key", V2.qualifying_attesters([{"kind": "external-final", "id": "a"}, XF("b")]) == 2)
+check("qualifying_attesters non-dict entries ignored", V2.qualifying_attesters([XF("a"), None, "x", 7]) == 1)
+check("qualifying_attesters non-list reads 0", V2.qualifying_attesters("abc") == 0 and V2.qualifying_attesters(None) == 0)
+check("qualifying_attesters None bounds exclude nothing", V2.qualifying_attesters([XF("a"), XF("b")], maker=None, taker=None) == 2)
+check("qualifying_attesters feeds release_eligible at k", V2.release_eligible(V2.qualifying_attesters([XF("a"), XF("b"), XF("c")]), P) is True)
+check("qualifying_attesters feeds release_eligible below k after exclusion", V2.release_eligible(V2.qualifying_attesters([XF("a"), XF("m")], maker="m"), P) is False)
+
 # ---- detail enrichment: a v2 offer gets a release block ----
 offer = {"version": 2, "expires_ts": 1000}
 _apply_release(offer, P)

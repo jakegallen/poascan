@@ -13,6 +13,7 @@ Live contract (minepoa v0.158.3-winb, swap_v2_from_ts 1797024600):
   * Deadlines come from /api/params: fill by expires + settle_grace; attest by that + attest_window (D); a dead fill
     (fewer than k qualifying attestations by D) refunds to the maker after D + att_skew.
 """
+import math
 import os
 
 
@@ -47,9 +48,14 @@ def is_v2(body):
 
 
 def _i(params, key):
-    """A numeric /api/params value, or None (a bool is not a number)."""
+    """A finite numeric /api/params value, or None (a bool is not a number; Infinity and NaN read as absent so a
+    flag-on detail falls back to the default instead of erroring on int())."""
     v = params.get(key) if isinstance(params, dict) else None
-    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
+    return v
 
 
 def external_final_k(params):
@@ -82,6 +88,36 @@ def is_external_final(att):
     """A v2 payment attestation that counts toward release: an attest-batch entry whose kind is external-final. A loose
     {"kind": "att"} attestation, or anything that is not a dict, does not count."""
     return isinstance(att, dict) and att.get("kind") == "external-final"
+
+
+def _att_id(att):
+    """The attester identity of an attest-batch entry: its "attester" (or legacy "id") as a non-empty string, else
+    None, so a blank or missing identity is ignored rather than counted."""
+    if not isinstance(att, dict):
+        return None
+    return _s(att.get("attester")) or _s(att.get("id"))
+
+
+def qualifying_attesters(atts, maker=None, taker=None):
+    """Count of distinct established external-final attesters for a v2 release, over an iterable of attest-batch
+    entries: keep only external-final ones (is_external_final), read each one's attester identity (_att_id), drop the
+    maker and the taker by identity, and count the distinct remainder. A loose {"kind": "att"} attestation, a non-dict
+    entry, an entry with no attester identity, and a repeat of the same attester are all ignored; a non-list input
+    reads 0. maker and taker exclude only when they are non-empty strings (None or non-string bounds exclude nothing).
+    This is the qualifying_count that release_view / release_eligible read; it is pure (no database, no upstream read),
+    so it is testable with a synthetic attest-batch."""
+    if not isinstance(atts, (list, tuple)):
+        return 0
+    excluded = {x for x in (_s(maker), _s(taker)) if x}
+    seen = set()
+    for att in atts:
+        if not is_external_final(att):
+            continue
+        who = _att_id(att)
+        if who is None or who in excluded:
+            continue
+        seen.add(who)
+    return len(seen)
 
 
 def release_eligible(qualifying_count, params):
