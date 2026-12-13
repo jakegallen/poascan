@@ -74,6 +74,11 @@ check("qualifying_attesters legacy id key", V2.qualifying_attesters([{"kind": "e
 check("qualifying_attesters non-dict entries ignored", V2.qualifying_attesters([XF("a"), None, "x", 7]) == 1)
 check("qualifying_attesters non-list reads 0", V2.qualifying_attesters("abc") == 0 and V2.qualifying_attesters(None) == 0)
 check("qualifying_attesters None bounds exclude nothing", V2.qualifying_attesters([XF("a"), XF("b")], maker=None, taker=None) == 2)
+check("qualifying_attesters strips whitespace so ' a' and 'a' are one", V2.qualifying_attesters([XF(" a"), XF("a"), XF("a ")]) == 1)
+check("qualifying_attesters whitespace-only identity ignored", V2.qualifying_attesters([XF("a"), XF("   ")]) == 1)
+check("qualifying_attesters keeps case distinct (base58 case-sensitive)", V2.qualifying_attesters([XF("Ab"), XF("ab")]) == 2)
+check("qualifying_attesters excludes maker after stripping both sides", V2.qualifying_attesters([XF(" m"), XF("a")], maker="m ") == 1)
+check("qualifying_attesters legacy id stripped too", V2.qualifying_attesters([{"kind": "external-final", "id": " a"}, XF("a")]) == 1)
 check("qualifying_attesters feeds release_eligible at k", V2.release_eligible(V2.qualifying_attesters([XF("a"), XF("b"), XF("c")]), P) is True)
 check("qualifying_attesters feeds release_eligible below k after exclusion", V2.release_eligible(V2.qualifying_attesters([XF("a"), XF("m")], maker="m"), P) is False)
 

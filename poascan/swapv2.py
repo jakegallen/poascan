@@ -8,8 +8,8 @@ the 146 OpenAPI paths and 63 MCP tools are unchanged whether the flag is off or 
 Live contract (minepoa v0.158.3-winb, swap_v2_from_ts 1797024600):
   * An offer is v2 when its swap-offer tx body carries "v": 2 and "release": "attested", for native SOL on solana or
     native ETH on ethereum or base only. /api/swaps rows carry no v and no release label, so detection reads the body.
-  * Release needs external_final_k (3) distinct established attesters (neither maker nor taker), through attest-batch
-    entries that are external-final. A loose {"kind": "att"} attestation never counts for v2.
+  * Release needs external_final_k (3) distinct external-final attesters (neither maker nor taker), through
+    attest-batch entries that are external-final. A loose {"kind": "att"} attestation never counts for v2.
   * Deadlines come from /api/params: fill by expires + settle_grace; attest by that + attest_window (D); a dead fill
     (fewer than k qualifying attestations by D) refunds to the maker after D + att_skew.
 """
@@ -91,15 +91,20 @@ def is_external_final(att):
 
 
 def _att_id(att):
-    """The attester identity of an attest-batch entry: its "attester" (or legacy "id") as a non-empty string, else
-    None, so a blank or missing identity is ignored rather than counted."""
+    """The attester identity of an attest-batch entry: its "attester" (or legacy "id") stripped of surrounding
+    whitespace, as a non-empty string, else None, so a blank or missing identity is ignored rather than counted and
+    " a" and "a" are the same attester. Case is kept as-is: Solana base58 ids are case-sensitive, so lowercasing
+    would wrongly merge distinct attesters."""
     if not isinstance(att, dict):
         return None
-    return _s(att.get("attester")) or _s(att.get("id"))
+    raw = att.get("attester")
+    if not isinstance(raw, str) or not raw.strip():
+        raw = att.get("id")
+    return _s(raw.strip()) if isinstance(raw, str) else None
 
 
 def qualifying_attesters(atts, maker=None, taker=None):
-    """Count of distinct established external-final attesters for a v2 release, over an iterable of attest-batch
+    """Count of distinct external-final attesters for a v2 release, over an iterable of attest-batch
     entries: keep only external-final ones (is_external_final), read each one's attester identity (_att_id), drop the
     maker and the taker by identity, and count the distinct remainder. A loose {"kind": "att"} attestation, a non-dict
     entry, an entry with no attester identity, and a repeat of the same attester are all ignored; a non-list input
@@ -108,7 +113,7 @@ def qualifying_attesters(atts, maker=None, taker=None):
     so it is testable with a synthetic attest-batch."""
     if not isinstance(atts, (list, tuple)):
         return 0
-    excluded = {x for x in (_s(maker), _s(taker)) if x}
+    excluded = {b.strip() for b in (maker, taker) if isinstance(b, str) and b.strip()}
     seen = set()
     for att in atts:
         if not is_external_final(att):
