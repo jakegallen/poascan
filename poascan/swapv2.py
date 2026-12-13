@@ -13,6 +13,7 @@ Live contract (minepoa v0.158.3-winb, swap_v2_from_ts 1797024600):
   * Deadlines come from /api/params: fill by expires + settle_grace; attest by that + attest_window (D); a dead fill
     (fewer than k qualifying attestations by D) refunds to the maker after D + att_skew.
 """
+import json
 import math
 import os
 
@@ -193,14 +194,37 @@ def _s(v):
     return v if isinstance(v, str) and v else None
 
 
+# Cap on proof.raw carried in the per-offer detail, so a hostile or oversized on-chain reference cannot bloat the
+# /api/v1/swaps/<offer_id> response. Chosen to comfortably hold a real tx signature or a small raw dict; anything
+# larger is bounded rather than dropped (the ref string still points at the on-chain proof).
+RAW_MAX_CHARS = 2048
+
+
+def _cap_raw(raw):
+    """proof.raw bounded for the per-offer detail. A string longer than RAW_MAX_CHARS is truncated to that length with a
+    trailing "...[truncated]" marker; a dict or list whose compact JSON form exceeds RAW_MAX_CHARS (or is not
+    JSON-serializable) is replaced by a summary {"_truncated": True, "chars": n}; anything within bound, and any other
+    type (including None), passes through as stored. Pure: no database, no upstream read."""
+    if isinstance(raw, str):
+        return raw[:RAW_MAX_CHARS] + "...[truncated]" if len(raw) > RAW_MAX_CHARS else raw
+    if isinstance(raw, (dict, list)):
+        try:
+            n = len(json.dumps(raw, separators=(",", ":"), default=str))
+        except (TypeError, ValueError):
+            n = RAW_MAX_CHARS + 1
+        return {"_truncated": True, "chars": n} if n > RAW_MAX_CHARS else raw
+    return raw
+
+
 def parse_fill(body, taker_chains=None):
     """Read-only proof and payer for a v2 attested swap-fill tx body, or None when there is nothing to read.
 
     A v2 fill settles external-chain and carries proof {"chain", "ref", "raw"} and no recv_sig: the receipt
     signature is the v1 model, so its absence must not fail this parse. Returns
     dict(chain, ref, raw, payer) when body is a dict with a proof dict, else None. chain and ref read as a
-    non-empty string or None; raw passes through as stored (a string or dict reference to the on-chain payment),
-    None when absent. payer is the taker's verified chains-map address on the proof chain when taker_chains is a
+    non-empty string or None; raw is the on-chain payment reference bounded by _cap_raw (an oversized string is
+    truncated, an oversized dict/list is summarized), None when absent. payer is the taker's verified chains-map
+    address on the proof chain when taker_chains is a
     {chain: address} map that has that chain, else None (never inferred from anything but the map)."""
     if not isinstance(body, dict):
         return None
@@ -209,7 +233,7 @@ def parse_fill(body, taker_chains=None):
         return None
     chain = _s(proof.get("chain"))
     ref = _s(proof.get("ref"))
-    raw = proof.get("raw")
+    raw = _cap_raw(proof.get("raw"))
     payer = None
     if chain and isinstance(taker_chains, dict):
         payer = _s(taker_chains.get(chain))

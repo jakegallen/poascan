@@ -39,6 +39,19 @@ check("parse_fill blank chain/ref read None", V2.parse_fill({"proof": {"chain": 
 raw_dict = {"tx": "0xabc", "block": 10}
 check("parse_fill raw dict passes through", V2.parse_fill({"proof": {"chain": "solana", "ref": "r", "raw": raw_dict}}, tc)["raw"] == raw_dict)
 
+# ---- raw size cap: a hostile/oversized on-chain reference is bounded, not carried whole, on the detail ----
+big_str = "x" * (V2.RAW_MAX_CHARS + 500)
+capped = V2.parse_fill({"proof": {"chain": "solana", "ref": "r", "raw": big_str}}, tc)["raw"]
+check("oversized raw string truncated to the cap plus marker", capped == big_str[:V2.RAW_MAX_CHARS] + "...[truncated]")
+at_cap = "y" * V2.RAW_MAX_CHARS
+check("raw string at the cap passes through whole", V2.parse_fill({"proof": {"chain": "solana", "ref": "r", "raw": at_cap}}, tc)["raw"] == at_cap)
+big_dict = {"blob": "z" * (V2.RAW_MAX_CHARS + 50)}
+capped_d = V2.parse_fill({"proof": {"chain": "solana", "ref": "r", "raw": big_dict}}, tc)["raw"]
+check("oversized raw dict summarized", isinstance(capped_d, dict) and capped_d.get("_truncated") is True and capped_d.get("chars") > V2.RAW_MAX_CHARS)
+check("small raw dict still passes through", V2.parse_fill({"proof": {"chain": "solana", "ref": "r", "raw": {"a": 1}}}, tc)["raw"] == {"a": 1})
+small_set = V2.parse_fill({"proof": {"chain": "solana", "ref": "r", "raw": {"s": {1, 2, 3}}}}, tc)["raw"]
+check("small raw with a non-JSON-native value does not raise and passes through", small_set == {"s": {1, 2, 3}})
+
 # ---- detail enrichment: a v2 offer gets proof and payer ----
 offer = {"version": 2, "taker_chains": {"solana": "SoLpayerADDR"}}
 _apply_fill_proof(offer, {"proof": {"chain": "solana", "ref": "sig123", "raw": "0xraw"}})
