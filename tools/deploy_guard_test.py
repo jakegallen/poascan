@@ -65,6 +65,24 @@ def test_pure_helpers():
     check("closed unknown -> False", G.closed(None, 101, 101) is False)
 
 
+def test_on_strict():
+    # spec rule 3: exactly "1" or "true" turn a flag on; everything else is off
+    check("_on 1 -> True", G._on("1") is True)
+    check("_on true -> True", G._on("true") is True)
+    check("_on yes -> False", G._on("yes") is False)
+    check("_on ' TRUE ' -> False", G._on(" TRUE ") is False)
+    check("_on True (capital) -> False", G._on("True") is False)
+    check("_on None -> False", G._on(None) is False)
+    check("_on empty -> False", G._on("") is False)
+    # the guard itself: a loose value does not turn it on
+    env(guard=" TRUE ")
+    clk = Clock(1_000_000)
+    api = FakeApi(clk, close_ts=1_000_060, open_epoch=196, advance_at=None)
+    r = G.run(api.get, now_fn=clk.now, sleep_fn=clk.sleep)
+    check("guard ' TRUE ' -> disabled", r == "disabled")
+    check("guard ' TRUE ' makes no reads", api.calls == 0)
+
+
 def test_disabled_by_default():
     env(guard=None)
     clk = Clock(1_000_000)
@@ -124,6 +142,7 @@ def test_bounded_max_wait():
 
 def main():
     test_pure_helpers()
+    test_on_strict()
     test_disabled_by_default()
     test_skip_input_overrides()
     test_close_far_away()

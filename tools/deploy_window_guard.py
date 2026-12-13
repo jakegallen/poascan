@@ -20,7 +20,7 @@ PAYOUTS = "/api/v1/governance/payouts"
 HEALTH = "/api/health"
 
 
-def _on(v): return str(v or "").strip().lower() in ("1", "true", "yes")
+def _on(v): return str(v or "") in ("1", "true")
 
 
 def enabled():
