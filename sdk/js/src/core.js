@@ -15,6 +15,7 @@ import * as ALERTS from "./alerts.js";
 import { account as accountRead } from "./account.js";
 import { MakerRecords, listSwaps as listSwapsRead } from "./takes.js";
 import { buildTakeStash, parseTakeStash, unsupportedStash, TAKE_STASH_PATH } from "./taker.js";
+import { buildBuyPrepare, parseBuyPrepare, unsupportedBuyPrepare, BUY_PREPARE_PATH } from "./takeprep.js";
 import { installMarket, SWAP_FEE_BP, noFeeOverride, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers } from "./market.js";
 import { installScanSync, freshHealth, fastIndex, priceFields } from "./scan-sync.js";
 export { SWAP_STAGES, OFFER_STATES, POA_UNIT, OFFER_TTL, poa, stageOf, quoteResult, newIdempotencyKey, isIdempotencyKey, memoryKeyStore, idempotencyKeys,
@@ -33,6 +34,7 @@ export { parseSse, judgeFill, FillTimeout, STREAMS, DEFAULT_MAX_MESSAGE_BYTES };
 export { swapTakes, rateLabel, parseMakerRecord, MakerRecords, MAKER_ADDR_RE, MAKER_PATH, SWAPS_PATH, MAKER_FRESH_S, MAKER_RETRY_S, MAKER_KEEP_S, NO_RESOLVED_TAKES, TAKE_PATHS } from "./takes.js";
 export { listSwapsRead as listSwaps };
 export { buildTakeStash, parseTakeStash, unsupportedStash, isStashTerminal, TAKE_STASH_PATH, TAKE_STASH_STATES, TAKE_STASH_TERMINAL } from "./taker.js";
+export { buildBuyPrepare, parseBuyPrepare, unsupportedBuyPrepare, prepareRefused, BUY_PREPARE_PATH, PREPARE_TX_KINDS, PREPARE_REFUSAL_CODES } from "./takeprep.js";
 export { account, parseAccount, ACCOUNT_PATH, ADDR_RE as ACCOUNT_ADDR_RE } from "./account.js";
 // 0.7.6: exported at runtime (declared in index.d.ts since 0.7.4; Python already exported them), plus JS parity for multiIntentView and otherTakerIntentCheck.
 export { scopePendingReceipts, fillBeatsBook, releaseOf, multiIntentView, otherTakerIntentCheck, OFFER_OPEN_STATES, W18_OBSERVED_LAG_S, SCOPED_RECEIPT_ROUTE, ORPHAN_REFUND_PATH } from "./intents.js";
@@ -386,6 +388,37 @@ SwapClient.prototype._hasStashRoute = async function (opts = {}) {
     } catch { this._stashRoute = null; }
   }
   return this._stashRoute;
+};
+/** S5 (POASwap items 15 and 20): an idempotent Quick Buy prepare. UNSIGNED and keyless: pass only the offer id and the buyer's two
+ *  public addresses (taker poa1 and payer pubkey); never an amount, key, seed, secret or signed payment. Resolves to the normalized
+ *  prepare { prepare_id, offer, lamports, fee, total_lamports, txs:[{kind,tx}], nonce, expires_at, slot, slots, flow, never, raw }; the
+ *  txs are the unsigned transactions your wallet signs, and the 1% fee is the server's leg, charged once. idempotencyKey (optional)
+ *  travels in the Idempotency-Key header, so a retry returns the same transaction and takes no second nonce slot. slot (optional, item
+ *  20) asks for a specific payment slot. A prepare is a write, so it is not retried on its own; resend with the SAME idempotencyKey.
+ *  Refusals throw: Conflict (409) carries code slots_full with the earliest busy_until, or not_open / expiring / unsupported / paused;
+ *  RateLimited (429) is rate_limited; read them with prepareRefused(err). When POASWAP_QUICK_BUY_PREP is off the live spec has no
+ *  /buy/prepare route, so instead of a misleading NotFound this resolves to a reply with unsupported true. */
+SwapClient.prototype.prepareBuy = async function (args, opts = {}) {
+  const { method, path, headers, body } = buildBuyPrepare(args);
+  try {
+    return parseBuyPrepare(await this.request(method, path, { ...opts, headers: { ...(opts.headers || {}), ...headers }, body }));
+  } catch (e) {
+    if (e instanceof NotFound && (await this._hasBuyPrepareRoute(opts)) === false) return unsupportedBuyPrepare();
+    throw e;
+  }
+};
+/** S5: feature detect the Quick Buy prepare route by reading the live POASwap openapi once (cached on the client). Returns true when the
+ *  host declares /buy/prepare (POASWAP_QUICK_BUY_PREP on), false when it does not, and null when the spec could not be read (then a 404
+ *  stays a NotFound, never a fabricated unsupported). Read only; no key, token or payment. */
+SwapClient.prototype._hasBuyPrepareRoute = async function (opts = {}) {
+  if (this._buyPrepareRoute === undefined) {
+    try {
+      const spec = await this.request("GET", "/openapi.json", { timeoutMs: opts.timeoutMs, signal: opts.signal });
+      const paths = spec && typeof spec === "object" && spec.paths && typeof spec.paths === "object" ? Object.keys(spec.paths) : [];
+      this._buyPrepareRoute = paths.some((p) => p === BUY_PREPARE_PATH || p.startsWith(BUY_PREPARE_PATH + "/"));
+    } catch { this._buyPrepareRoute = null; }
+  }
+  return this._buyPrepareRoute;
 };
 SwapClient.prototype.alerts = function () {
   const sw = this;

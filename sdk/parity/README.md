@@ -14,6 +14,13 @@ Covered exports (JS name / Python name):
 - `quotePlan` / `quote_plan` - pure maker quote plan
 - `routedOfferIds` / `routed_offer_ids` - routed offer ids in a quote or compose body
 - `routedOfferGuard` / `routed_offer_guard` - per-leg routed-offer guard
+- `ladderPlan` / `ladder_plan` - stepped maker sell ladder, as data
+- `fxRate` / `fx_rate` - SOL/USD rate read, null when the server marks it stale
+- `recentTrades` / `recent_trades` - recent fills, Decimal poa and px, integer lamports
+- `bestQuote` / `best_quote` - best-execution quote with the 1% fee surfaced once
+- `bookCost` / `book_cost` - per-offer cost of the whole ask, 1% fee already applied, optional pair filter
+- `bestOffer` / `best_offer` - single cheapest whole offer covering the amount
+- `bestOffers` / `best_offers` - the n cheapest whole offers covering the amount
 - `rateLabel` / `rate_label` - release-rate percent label
 - `quorumViaOf` / `quorum_via_of` - typed quorum route (batch, single or none)
 - `isIdempotencyKey` / `is_idempotency_key` - idempotency-key shape check

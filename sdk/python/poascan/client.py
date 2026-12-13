@@ -18,6 +18,7 @@ from . import flow as _flow
 from . import alerts as _alerts
 from . import takes as _takes
 from . import taker as _taker
+from . import takeprep as _takeprep
 from . import market as _market
 from . import scan_sync as _scan_sync
 
@@ -418,6 +419,41 @@ class SwapClient(_Base, _swap.SwapOps):
             except Exception:
                 self._stash_route = None
         return self._stash_route
+
+    def prepare_buy(self, offer=None, taker=None, payer=None, idempotency_key=None, slot=None, **opts):
+        """S5 (POASwap items 15 and 20): an idempotent Quick Buy prepare. UNSIGNED and keyless: pass only the offer id and the buyer's
+        two public addresses (taker poa1 and payer pubkey); never an amount, key, seed, secret or signed payment. Returns the normalized
+        prepare {"prepare_id", "offer", "lamports", "fee", "total_lamports", "txs", "nonce", "expires_at", "slot", "slots", "flow",
+        "never", "raw"}; the txs are the unsigned transactions your wallet signs, and the 1% fee is the server's leg, charged once.
+        idempotency_key (optional) travels in the Idempotency-Key header, so a retry returns the same transaction and takes no second
+        nonce slot. slot (optional, item 20) asks for a specific payment slot. A prepare is a write and is not retried on its own; resend
+        with the SAME idempotency_key. Refusals raise: Conflict (409) carries code slots_full with busy_until, or not_open / expiring /
+        unsupported / paused; RateLimited (429) is rate_limited; read them with prepare_refused(err). When POASWAP_QUICK_BUY_PREP is off
+        the live spec has no /buy/prepare route, so instead of a misleading NotFound this returns a reply with "unsupported" True. See
+        poascan.takeprep."""
+        req = _takeprep.build_buy_prepare(offer=offer, taker=taker, payer=payer, idempotency_key=idempotency_key, slot=slot)
+        headers = dict(opts.pop("headers", None) or {})
+        headers.update(req["headers"])
+        try:
+            return _takeprep.parse_buy_prepare(self.request(req["method"], req["path"], body=req["body"], headers=headers, **opts))
+        except E.NotFound:
+            if self._has_buy_prepare_route(**opts) is False:
+                return _takeprep.unsupported_buy_prepare()
+            raise
+
+    def _has_buy_prepare_route(self, **opts):
+        """S5: feature detect the Quick Buy prepare route by reading the live POASwap openapi once (cached on the client). True when the
+        host declares /buy/prepare (POASWAP_QUICK_BUY_PREP on), False when it does not, None when the spec could not be read (then a 404
+        stays a NotFound, never a fabricated unsupported). Read only; no key, token or payment."""
+        if not hasattr(self, "_buy_prepare_route"):
+            try:
+                spec = self.request("GET", "/openapi.json", timeout=opts.get("timeout"))
+                paths = list(spec.get("paths", {}).keys()) if isinstance(spec, dict) and isinstance(spec.get("paths"), dict) else []
+                p = _takeprep.BUY_PREPARE_PATH
+                self._buy_prepare_route = any(x == p or x.startswith(p + "/") for x in paths)
+            except Exception:
+                self._buy_prepare_route = None
+        return self._buy_prepare_route
 
     def _auth(self, op_id, headers):
         tok = headers.get("Authorization")

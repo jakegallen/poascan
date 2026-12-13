@@ -1,0 +1,29 @@
+{
+  "prepare_id": "bp_7f3a2c1904e8",
+  "offer": {
+    "offer_id": "a2ce090e1f4b6d8c3e5a7b9d0f2c4e6a8b0d1f3a5c7e9b1d3f5a7c9e0b2d4f6a",
+    "poa": "1000000.000000",
+    "pay": "0.003",
+    "pay_atomic": "3000000",
+    "price_per_1m_poa": "0.003000",
+    "asset": "SOL",
+    "chain": "solana",
+    "expires_ts": 1797024600
+  },
+  "lamports": 3000000,
+  "fee": { "bp": 100, "lamports": 30000, "poa": null, "applied": "once", "paid_by": "buyer" },
+  "total_lamports": 3030000,
+  "txs": [
+    { "kind": "setup", "tx": "AQABB... (unsigned nonce setup, base64)" },
+    { "kind": "payment", "tx": "AgADC... (unsigned payment, base64)" }
+  ],
+  "nonce": { "slot": 0, "pubkey": "NonceAcct1111111111111111111111111111111111" },
+  "expires_at": 1797024480,
+  "slot": 0,
+  "slots": [
+    { "slot": 0, "address": "NonceAcct1111111111111111111111111111111111", "ready": false, "busy_ref": null },
+    { "slot": 1, "address": "NonceAcct2222222222222222222222222222222222", "ready": true, "busy_ref": "tk_prev0001" }
+  ],
+  "flow": { "approvals": 1, "setup_sol": "0.0015" },
+  "never": "the SDK never signs or holds a key; your wallet signs the txs above"
+}
