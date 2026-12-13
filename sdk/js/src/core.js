@@ -18,6 +18,7 @@ import { buildTakeStash, parseTakeStash, unsupportedStash, TAKE_STASH_PATH } fro
 import { buildBuyPrepare, parseBuyPrepare, unsupportedBuyPrepare, BUY_PREPARE_PATH } from "./takeprep.js";
 import { installMarket, SWAP_FEE_BP, noFeeOverride, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers } from "./market.js";
 import { installMakerSuite } from "./maker.js";
+import { installScanSync, freshHealth, fastIndex, priceFields } from "./scan-sync.js";
 export { SWAP_STAGES, OFFER_STATES, POA_UNIT, OFFER_TTL, poa, stageOf, quoteResult, newIdempotencyKey, isIdempotencyKey, memoryKeyStore, idempotencyKeys,
   isUnknownWriteOutcome, makerOfferPlan, quoteToTake, preflight, offerStatusVerdict, quoteChecked, composeChecked, routedOfferIds, routedOfferGuard, watchAsk, waitForOffer, fillIdOf, fillConfirmed, attestationsOf, stuckClock, awaitingAttestationOf, awaitingAttestationReason, askPricePer1M, bestSameSideAskPx, offMarketCheck, makerAddr, swapOf, scanOf, spendablePoa, bookReadState, durableInfoOf, NONCE_REFRESH_LAMPORTS } from "./plan.js";
 export { OFFER_STAGES, END_STAGES, FLOW_STAGES, offerStageOf, paymentRefFrom, broadcastOf, receiptSignedOf, window, waitUntilReady, waitFor, settlement, refundsByOffer, refundsFromRecord, refundsFromStatus, unwrapSwapRow, reclaim, createOfferSafe, onceLock, memoryLockStore,
@@ -252,6 +253,8 @@ export class ScanClient extends BaseClient {
 }
 ScanClient.OPS = SCAN.OPS; ScanClient.STABILITY = SCAN.STABILITY; ScanClient.SPEC_VERSION = SCAN.SPEC_VERSION;
 SCAN.installScanOps(ScanClient);
+installScanSync(ScanClient);   // S2: read-only POAScan freshness wrappers (fresh health, fast index, price fields); keyless, no money
+export { freshHealth, fastIndex, priceFields };
 
 /** POASwap, from its public spec: reads plus the dry run compose and the Relay quote. Never signs or pays. */
 export class SwapClient extends BaseClient {
