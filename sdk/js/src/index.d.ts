@@ -195,6 +195,8 @@ export declare class SwapClient extends BaseClient {
   takeStashStatus(ref: string, options?: { signal?: AbortSignal; headers?: Record<string, string> }): Promise<TakeStashReply>;
   /** S5: cancel a pending stashed take (item 25). */
   cancelTakeStash(ref: string, options?: { signal?: AbortSignal; headers?: Record<string, string> }): Promise<TakeStashReply>;
+  /** S5: an idempotent, unsigned Quick Buy prepare (items 15 and 20). Pass only the offer id and the buyer's two public addresses; never an amount or key. The txs are unsigned. */
+  prepareBuy(args: BuyPrepareArgs, options?: { signal?: AbortSignal; headers?: Record<string, string>; timeoutMs?: number }): Promise<BuyPrepareReply>;
   alerts(): AlertsApi;
   /** Follow a public stream, read only: "book", "fills" (optional pair), "track" (offer required) or "agent" (token required, Authorization header only). */
   stream(name: "book" | "fills" | "track" | "agent", options?: StreamOptions & { pair?: string; offer?: string; token?: string }): AsyncGenerator<StreamEvent, void, void>;
@@ -855,3 +857,23 @@ export declare function buildTakeStash(args: TakeStashArgs): { method: "POST"; p
 export declare function parseTakeStash(body: unknown): TakeStashReply;
 /** S5: the normalized stash reply for a POASwap with POASWAP_TAKE_FINISH off (no /take/stash route in the live spec): unsupported true. */
 export declare function unsupportedStash(ref?: string | null): TakeStashReply;
+export interface BuyPrepareArgs { offer: string; taker: string; payer: string; idempotencyKey?: string; slot?: number }
+export interface BuyPrepareTx { kind: "setup" | "payment" | null; tx: any }
+export interface BuyPrepareSlot { slot: number | null; address: string | null; ready: boolean; busy_ref: string | null }
+export interface BuyPrepareFee { bp: number | null; lamports: string | null; poa: string | null; applied: string | null; paid_by: string | null }
+export interface BuyPrepareReply { prepare_id: string | null; offer: Record<string, any> | null; lamports: string | null; fee: BuyPrepareFee; total_lamports: string | null; txs: BuyPrepareTx[]; nonce: any; expires_at: number | null; slot: number | null; slots: BuyPrepareSlot[]; flow: any; never: any; unsupported?: boolean; raw: any }
+export interface BuyPrepareRefusal { code: string; busyUntil: number | null; retryAfterS: number | null; raw: any }
+/** The POASwap path of the idempotent Quick Buy prepare, relative to the /api/v1 base: /buy/prepare. */
+export declare const BUY_PREPARE_PATH: string;
+/** The unsigned transaction kinds a prepare returns, in sign order: setup then payment. */
+export declare const PREPARE_TX_KINDS: readonly ("setup" | "payment")[];
+/** The refusal codes a prepare reuses: not_open, expiring, unsupported, paused, slots_full, rate_limited. */
+export declare const PREPARE_REFUSAL_CODES: readonly string[];
+/** Build the unsigned, idempotent Quick Buy prepare POST (items 15 and 20). Pure: no network, nothing signed, no key or amount carried. */
+export declare function buildBuyPrepare(args: BuyPrepareArgs): { method: "POST"; path: string; headers: Record<string, string>; body: Record<string, any> };
+/** Normalize a Quick Buy prepare reply: { prepare_id, offer, lamports, fee, total_lamports, txs, nonce, expires_at, slot, slots, flow, never, raw }. Money stays strings. */
+export declare function parseBuyPrepare(reply: unknown): BuyPrepareReply;
+/** S5: the normalized prepare reply for a POASwap with POASWAP_QUICK_BUY_PREP off (no /buy/prepare route in the live spec): unsupported true. */
+export declare function unsupportedBuyPrepare(): BuyPrepareReply;
+/** Read a prepare refusal off a thrown PoascanError (or its body): { code, busyUntil, retryAfterS, raw }, or null when it is not a known refusal. Pure. */
+export declare function prepareRefused(error: unknown): BuyPrepareRefusal | null;

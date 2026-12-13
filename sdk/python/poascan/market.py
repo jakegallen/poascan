@@ -20,7 +20,10 @@ def no_fee_override(options):
 
 
 def _money(v):
-    """Keep a money value as the server's string (or stringify a plain integer), else None. Never returns a float."""
+    """Keep a money value as the server's string (or stringify a plain integer), else None. Never returns a float.
+    A JSON number the server sends without a fraction (e.g. a book ask poa of 16000000.0) arrives here as a float; it is
+    stringified without the trailing .0 so it matches the JS SDK, which parses the same JSON number as an integer. NaN
+    becomes None, the same as JS. See sdk/parity (book_cost cases)."""
     if v is None:
         return None
     if isinstance(v, str):
@@ -28,6 +31,12 @@ def _money(v):
     if isinstance(v, bool):
         return None
     if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        if v != v:  # NaN; JS returns null for this
+            return None
+        if v.is_integer():
+            return str(int(v))
         return str(v)
     return str(v)
 
