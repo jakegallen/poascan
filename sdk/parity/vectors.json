@@ -41,6 +41,10 @@
     { "id": "evm_chain_solana", "fn": "is_evm_chain", "args": ["solana"] },
     { "id": "verdict_stuck", "fn": "offer_status_verdict", "args": [{ "found": true, "stuck": true, "label": "stuck" }] },
     { "id": "verdict_contested", "fn": "offer_status_verdict", "args": [{ "found": true, "state": "open", "pending_intents": 3 }] },
-    { "id": "verdict_unreadable", "fn": "offer_status_verdict", "args": [{ "found": false }] }
+    { "id": "verdict_unreadable", "fn": "offer_status_verdict", "args": [{ "found": false }] },
+    { "id": "fresh_health_ok", "fn": "fresh_health", "fixture": "f0s2_health" },
+    { "id": "fast_index_from_health", "fn": "fast_index", "fixture": "f0s2_health" },
+    { "id": "price_fields_shown", "fn": "price_fields", "fixture": "f0s2_price" },
+    { "id": "price_fields_live", "fn": "price_fields", "fixture": "f0s2_price_live" }
   ]
 }

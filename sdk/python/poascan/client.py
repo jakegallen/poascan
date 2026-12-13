@@ -20,6 +20,7 @@ from . import takes as _takes
 from . import taker as _taker
 from . import takeprep as _takeprep
 from . import market as _market
+from . import scan_sync as _scan_sync
 
 DEFAULT_BASE = "https://poascan.io"
 SWAP_BASE = "https://poaswap.io/api/v1"
@@ -228,6 +229,18 @@ class ScanClient(_Base, _scan.ScanOps):
         """0.8.0: one maker's release record over the last 10 closes (GET /api/v1/swaps/maker/<poa1>), cached. Honors Retry-After and
         returns the last good copy with stale=True when the read keeps failing. See poascan.takes."""
         return self._makers.get(self, addr, max_age_s=max_age_s, force=force, **opts)
+
+    def fresh_health(self, **opts):
+        """S2: service and indexer freshness (GET /api/v1/health) as a compact view (state, node freshness, feeds, fast_index). See poascan.scan_sync.fresh_health."""
+        return _scan_sync.fresh_health(self.health(**opts))
+
+    def fast_index(self, **opts):
+        """S2: fast-index lag and backfill progress from GET /api/v1/health, normalized; None when the body has no fast_index. See poascan.scan_sync.fast_index."""
+        return _scan_sync.fast_index(self.health(**opts))
+
+    def price_fields(self, **opts):
+        """S2: POA USD reference fields (GET /api/v1/price); every money field carried as a string. See poascan.scan_sync.price_fields."""
+        return _scan_sync.price_fields(self.price(**opts))
 
 
 class SwapClient(_Base, _swap.SwapOps):
