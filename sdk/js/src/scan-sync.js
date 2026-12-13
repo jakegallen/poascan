@@ -10,12 +10,34 @@ const flag = (v) => v === true;
 const flag3 = (v) => (typeof v === "boolean" ? v : null);
 // Keep a plain integer (not a boolean), else null. Never coerces a float or string to int.
 const int = (v) => (typeof v === "number" && Number.isInteger(v) ? v : null);
-// Keep a money value as the server's string, or stringify a plain integer/bigint; else null. Never returns a float: the
-// reference price is carried, never recomputed, so the server's own value survives without a float round-trip here.
+// Shortest round-trip decimal string for a JS number: plain form, never exponent, no trailing ".0". Number.toString()
+// is already shortest round-trip but switches to exponent form for small or large magnitudes (1e-7, 1e21); this expands
+// that back to plain digits. Mirrors the Python _num_str so the cross-language parity check sees one money string.
+function numToDecimalString(v) {
+  if (!Number.isFinite(v)) return String(v);
+  let s = v.toString();
+  const m = /^(-?)(\d+)(?:\.(\d+))?[eE]([+-]?\d+)$/.exec(s);
+  if (m) {
+    const sign = m[1];
+    const digits = m[2] + (m[3] || "");
+    const exp = parseInt(m[4], 10);
+    const point = m[2].length + exp;
+    if (point <= 0) s = sign + "0." + "0".repeat(-point) + digits;
+    else if (point >= digits.length) s = sign + digits + "0".repeat(point - digits.length);
+    else s = sign + digits.slice(0, point) + "." + digits.slice(point);
+  }
+  if (s.indexOf(".") >= 0) s = s.replace(/0+$/, "").replace(/\.$/, "");
+  return s;
+}
+
+// Keep a money value as the server's string, or render a number/bigint as a plain decimal string; else null. Never
+// returns a float: the reference price is carried, never recomputed. A number goes through numToDecimalString so a USD
+// price never comes out in exponent form or with a trailing ".0".
 const money = (v) => {
   if (v === null || v === undefined || typeof v === "boolean") return null;
   if (typeof v === "string") return v;
   if (typeof v === "bigint") return v.toString();
+  if (typeof v === "number") return numToDecimalString(v);
   return String(v);
 };
 

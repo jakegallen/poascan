@@ -4,6 +4,8 @@ fresh_health over GET /api/v1/health (service and indexer freshness), fast_index
 these never sign, pay, or hold a key. The price fields are a reference value from filled swaps; each money field is carried
 as the server's value turned into a string, so nothing here parses it to a float and no precision is lost."""
 
+from decimal import Decimal
+
 
 def _flag(v):
     """True only for a real boolean True; everything else (including None and truthy non-bools) is False."""
@@ -20,13 +22,27 @@ def _int(v):
     return v if isinstance(v, int) and not isinstance(v, bool) else None
 
 
+def _num_str(v):
+    """Shortest round-trip decimal string for a float: plain form, never exponent, no trailing '.0'. The JS side
+    (scan-sync.js numToDecimalString) applies the same rule so the two languages emit one identical money string."""
+    s = format(Decimal(repr(v)), "f")
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return s
+
+
 def _money(v):
-    """Keep a money value as the server's string, or stringify a plain integer; else None. Never returns a float: the
-    reference price is carried, never recomputed, so the server's own value survives without a float round-trip here."""
+    """Keep a money value as the server's string, or render a number as a plain decimal string; else None. Never returns
+    a float: the reference price is carried, never recomputed. An integer stringifies directly; a float goes through
+    _num_str so a USD price never comes out in exponent form (for example 0.000057, not 5.7e-05) or with a trailing '.0'."""
     if v is None or isinstance(v, bool):
         return None
     if isinstance(v, str):
         return v
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        return _num_str(v)
     return str(v)
 
 

@@ -95,6 +95,17 @@ test("priceFields carries a numeric reference as a string, never a float", () =>
   assert.equal(p.thin, true);
 });
 
+test("priceFields renders a numeric live body as plain decimal strings", () => {
+  // floats, last_fill_ts only: never exponent form for a small price, never a trailing ".0". Matches the Python side.
+  const p = priceFields({ shown: true, usd_per_poa: 0.000057, usd_per_1m_poa: 57.0,
+    thin_below: { fills: 0, volume_usd: 100.0 }, last_fill_ts: 1765609000 });
+  assert.equal(p.usd_per_poa, "0.000057");
+  assert.equal(p.usd_per_1m_poa, "57");
+  assert.equal(p.thin_below.volume_usd, "100");
+  assert.equal(p.last_fill.usd_per_poa, null);
+  assert.equal(p.last_fill.ts, 1765609000);
+});
+
 test("ScanClient methods route through health and price", async () => {
   const { scan, log } = net();
   assert.equal((await scan.freshHealth()).state, "OK");

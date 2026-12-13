@@ -168,6 +168,12 @@ export declare class ScanClient extends BaseClient {
   listSwaps(options?: ListSwapsOptions): Promise<SwapRow[]>;
   /** 0.8.0: one maker's release record over the last 10 closes (GET /api/v1/swaps/maker/<poa1>), cached. Honors Retry-After; resolves to the last good copy with stale: true when the read keeps failing. */
   getMakerRecord(addr: string, options?: MakerRecordOptions): Promise<MakerRecord>;
+  /** S2: GET /api/v1/health as a compact freshness view. Read only, keyless, no money. */
+  freshHealth(options?: OpOptions): Promise<FreshHealth>;
+  /** S2: the fast_index block from GET /api/v1/health. Resolves to null when the body has no fast_index. Read only, no money. */
+  fastIndex(options?: OpOptions): Promise<FastIndex | null>;
+  /** S2: GET /api/v1/price normalized; every money field a plain decimal string, never a float. Read only, keyless. */
+  priceFields(options?: OpOptions): Promise<PriceFields>;
 }
 export declare interface SwapClient extends SwapOps {}
 export declare class SwapClient extends BaseClient {
@@ -225,6 +231,12 @@ export declare function bestQuote(reply: unknown): BestQuote;
 export declare function bookCost(book: unknown, options?: { pair?: string }): BookCost;
 export declare function bestOffer(reply: unknown): BestOffer;
 export declare function bestOffers(reply: unknown): BestOffers;
+/** S2: GET /api/v1/health normalized to a compact freshness view. Read only, keyless, no money. */
+export declare function freshHealth(reply: unknown): FreshHealth;
+/** S2: the fast_index block from GET /api/v1/health (accepts the whole body or the block). null when absent. */
+export declare function fastIndex(reply: unknown): FastIndex | null;
+/** S2: GET /api/v1/price normalized. Every money field is a plain decimal string, never a float; usd_per_poa is null when the window is thin. */
+export declare function priceFields(reply: unknown): PriceFields;
 export interface FxRate { pair: string | null; rate: string | null; as_of: string | null; age_s: number | null; stale: boolean; source: string | null }
 export interface RecentTradeRow { id: string | null; ts: number | null; poa: string | null; want_lamports: number | null; px: string | null; self_fill: boolean }
 export interface RecentTrades { pair: string | null; count: number; min_fill_poa: string | null; trades: RecentTradeRow[] }
@@ -236,6 +248,11 @@ export interface BookCost { v: number | null; synced_at: string | null; stale: b
 export interface OfferCandidate { offer_id: string | null; poa: string | null; pay: string | null; pay_atomic: string | null; price_per_1m_poa: string | null; asset: string | null; chain: string | null; total_lamports: string | null; cost_lamports: string | null; fully_payable: boolean | null; fee_leg: Record<string, unknown> | null; test: boolean }
 export interface BestOffer { quote_id: string | null; side: string | null; pick: "best_offer"; amount_poa: string | null; covers: boolean; shortfall_poa: string | null; offer: OfferCandidate | null; fee: QuoteFee; avg_price_per_1m: string | null; best_ask_per_1m: string | null; route_hint: Record<string, unknown> | null; thin: boolean; expires_ts: number | null; book_version: number | null }
 export interface BestOffers { quote_id: string | null; side: string | null; pick: "best_offers"; amount_poa: string | null; offers: OfferCandidate[]; count: number; fee: QuoteFee; avg_price_per_1m: string | null; best_ask_per_1m: string | null; route_hint: Record<string, unknown> | null; conversion: { usd: string | null; sol: string | null; rate: string | null; as_of: string | null } | null; thin: boolean; expires_ts: number | null; book_version: number | null }
+export interface FastIndexBackfill { caught_up: boolean; cursor_ts: number | null; new_to_archive: number | null; rows_read: number | null; new_by_type: Record<string, unknown> }
+export interface FastIndex { enabled: boolean; chain: string | null; lag_s: number | null; index_txs: number | null; checked_at: number | null; backfill: FastIndexBackfill }
+export interface FreshHealthFeed { label: string | null; state: string | null; last_ok: number | null }
+export interface FreshHealth { state: string | null; ok: boolean; degraded: boolean; chain: string | null; commit: string | null; started: string | number | null; txs_indexed: number | null; core: unknown[]; core_not_ok: unknown[]; core_basis: string | null; node: { as_of: string | number | null; stale: boolean; warming: boolean }; boot: { warming: boolean; serving_at: string | number | null; done_at: string | number | null }; feeds: FreshHealthFeed[]; fast_index: FastIndex | null }
+export interface PriceFields { shown: boolean; usd_per_poa: string | null; usd_per_1m_poa: string | null; thin: boolean | null; sig_figs: number | null; basis: string | null; window_s: number | null; thin_below: { fills: number | null; volume_usd: string | null }; last_fill: { usd_per_poa: string | null; ts: number | null } }
 /** Returned by the pick=best_offer / pick=best_offers client methods when the host (an older POASwap) answers 400 or 404 for pick. */
 export interface Unsupported { unsupported: true }
 export interface StreamEvent { event: string; id?: string; data: any }

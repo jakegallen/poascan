@@ -91,6 +91,17 @@ class ScanSync(unittest.TestCase):
         self.assertEqual(p["usd_per_1m_poa"], "4120")
         self.assertIs(p["thin"], True)
 
+    def test_price_money_plain_decimal(self):
+        # a number-typed live body (floats, last_fill_ts only) must render as plain decimal strings: never exponent
+        # form for a small price, never a trailing ".0" for a whole number. Must match the JS side byte-for-byte.
+        p = price_fields({"shown": True, "usd_per_poa": 0.000057, "usd_per_1m_poa": 57.0,
+                          "thin_below": {"fills": 0, "volume_usd": 100.0}, "last_fill_ts": 1765609000})
+        self.assertEqual(p["usd_per_poa"], "0.000057")
+        self.assertEqual(p["usd_per_1m_poa"], "57")
+        self.assertEqual(p["thin_below"]["volume_usd"], "100")
+        self.assertIsNone(p["last_fill"]["usd_per_poa"])
+        self.assertEqual(p["last_fill"]["ts"], 1765609000)
+
     def test_client_methods_route_through(self):
         def fn(n, req):
             p = req.full_url.split("?")[0]
