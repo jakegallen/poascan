@@ -48,6 +48,15 @@ check("release_view release_eligible true above k", V2.release_view(1000, P, 5)[
 check("release_view bool count omits release_eligible (never guessed)", "release_eligible" not in V2.release_view(1000, P, True))
 check("release_view None count omits release_eligible", "release_eligible" not in V2.release_view(1000, P, None))
 
+# ---- external_final_k floors invalid k at the safe default (a 0 or negative k must not release with no attesters) ----
+check("external_final_k 0 reads default 3", V2.external_final_k({"external_final_k": 0}) == 3)
+check("external_final_k negative reads default 3", V2.external_final_k({"external_final_k": -2}) == 3)
+check("external_final_k below 1 (0.5) reads default 3", V2.external_final_k({"external_final_k": 0.5}) == 3)
+check("external_final_k 1 is honoured", V2.external_final_k({"external_final_k": 1}) == 1)
+check("external_final_k bool reads default 3 (not a number)", V2.external_final_k({"external_final_k": True}) == 3)
+check("release_eligible false at count 0 with k=0 (floored)", V2.release_eligible(0, {"external_final_k": 0}) is False)
+check("release_view k=0 reports threshold 3, no trivial eligibility", V2.release_view(1000, {"external_final_k": 0}, 0) == dict(external_final_k=3, deadlines=dict(fill_deadline_ts=None, attest_deadline_ts=None, deadfill_refund_after_ts=None), release_eligible=False))
+
 # ---- detail enrichment: a v2 offer gets a release block ----
 offer = {"version": 2, "expires_ts": 1000}
 _apply_release(offer, P)
@@ -84,6 +93,28 @@ check("v1 offer gets no release block", "release" not in offer)
 offer = {"expires_ts": 1000}
 _apply_release(offer, P)
 check("untagged offer (flag off) gets no release block", "release" not in offer)
+
+# ---- _safe_params: a params read that raises or is missing degrades to {}, never errors the detail ----
+import importlib
+API = importlib.import_module("poascan.swap.api")   # the submodule; poascan.swap.api as an attribute is the api() function
+_orig_H = API.H
+class _HRaise:
+    def params(self): raise RuntimeError("params down")
+class _HNone:
+    def params(self): return None
+class _HNoHook:
+    pass
+try:
+    API.H = _HRaise()
+    check("_safe_params returns {} when params raises", API._safe_params() == {})
+    API.H = _HNone()
+    check("_safe_params returns {} when params returns None", API._safe_params() == {})
+    API.H = _HNoHook()
+    check("_safe_params returns {} when host has no params hook", API._safe_params() == {})
+    API.H = type("H", (), {"params": staticmethod(lambda: {"external_final_k": 3})})()
+    check("_safe_params passes a good params map through", API._safe_params() == {"external_final_k": 3})
+finally:
+    API.H = _orig_H
 
 # ---- flag parity: 146 paths, 63 tools, off and on ----
 from poascan import agentapi as AG

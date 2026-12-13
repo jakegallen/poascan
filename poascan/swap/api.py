@@ -197,6 +197,17 @@ def _apply_release(offer, params, qualifying_count=None):
     view = H.swap_v2_release_view(offer.get("expires_ts"), params or {}, qualifying_count)
     if view: offer["release"] = view
 
+def _safe_params():
+    """WS9 per-offer detail: /api/params for the v2 release block, degrading to {} when the host has no params hook or
+    the read raises, so a params outage never errors a detail that the flag turned on (the release block falls back to
+    its defaults). Off by default this is never called."""
+    pr = getattr(H, "params", None)
+    if not pr: return {}
+    try:
+        return pr() or {}
+    except Exception:
+        return {}
+
 def offer_json(oid):
     """One offer with its fill and cancel events, or None."""
     r = S.offer(oid)
@@ -206,8 +217,7 @@ def offer_json(oid):
     on = getattr(H, "swap_v2_on", None)   # WS9: proof/payer and release block on the detail only when on; off by default keeps it byte-identical
     if on and on():
         _apply_fill_proof(offer, S.fill_body(oid))
-        pr = getattr(H, "params", None)
-        _apply_release(offer, pr() if pr else {})   # qualifying_count stays unset until the attest-batch ingest lands (carried forward)
+        _apply_release(offer, _safe_params())   # qualifying_count stays unset until the attest-batch ingest lands (carried forward)
     return dict(offer=offer, events=ev)
 
 # Response cache (SC-004): each swap route's data is built once per data version and reused for at most CACHE_TTL s.

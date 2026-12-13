@@ -53,9 +53,11 @@ def _i(params, key):
 
 
 def external_final_k(params):
-    """Distinct external-final attesters a v2 release needs: external_final_k from /api/params, default 3 when absent."""
+    """Distinct external-final attesters a v2 release needs: external_final_k from /api/params, default 3 when absent or
+    below 1. A 0 or negative k would otherwise make release_eligible(0, ...) read true with no attesters, so an invalid
+    or missing value reads as the safe default, never trivially eligible."""
     k = _i(params, "external_final_k")
-    return int(k) if k is not None else 3
+    return int(k) if k is not None and int(k) >= 1 else 3
 
 
 def deadlines(expires_ts, params):
