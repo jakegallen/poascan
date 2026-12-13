@@ -20,7 +20,10 @@ def no_fee_override(options):
 
 
 def _money(v):
-    """Keep a money value as the server's string (or stringify a plain integer), else None. Never returns a float."""
+    """Keep a money value as the server's string (or stringify a plain integer), else None. Never returns a float.
+    A JSON number the server sends without a fraction (e.g. a book ask poa of 16000000.0) arrives here as a float; it is
+    stringified without the trailing .0 so it matches the JS SDK, which parses the same JSON number as an integer. NaN
+    becomes None, the same as JS. See sdk/parity (book_cost cases)."""
     if v is None:
         return None
     if isinstance(v, str):
@@ -28,6 +31,12 @@ def _money(v):
     if isinstance(v, bool):
         return None
     if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        if v != v:  # NaN; JS returns null for this
+            return None
+        if v.is_integer():
+            return str(int(v))
         return str(v)
     return str(v)
 
@@ -184,4 +193,75 @@ def best_offers(reply):
         "thin": _flag(d.get("thin")),
         "expires_ts": d.get("expires_ts"),
         "book_version": d.get("book_version"),
+    }
+
+
+# S3 (WS14, POASwap #219): read-only live book and trade deltas. The polling fallback GET /book/deltas?since=<v>[&pair=]
+# returns {v, events[], resync} (plus a snapshot when resync), small events instead of a fresh ~263 KB book on every change,
+# so an agent keeps a local book in step cheaply. Feature-detected: a host without POASWAP_BOOK_DELTAS answers 404 and the
+# client returns {"unsupported": True}. Read only and keyless; money stays Decimal strings (px exact, poa 6-decimal) and
+# want_lamports an integer, never a float.
+
+# The event types the polling feed carries in events[]. snapshot, resync and hb ride the SSE stream or the resync snapshot, not events[].
+BOOK_DELTA_TYPES = ("offer_added", "offer_removed", "offer_changed", "trade")
+
+
+def _delta_ask(a):
+    """One compact ask row (snapshot asks[]): id, px (asset per 1M POA, exact string), poa (6-decimal string), want_lamports (integer) and exp."""
+    o = a if isinstance(a, dict) else {}
+    return {"id": o.get("id"), "px": _money(o.get("px")), "poa": _money(o.get("poa")), "want_lamports": o.get("want_lamports"), "exp": o.get("exp")}
+
+
+def _delta_trade(t):
+    """One trade row (trade events and snapshot trades[]): the recent-trades shape, money kept as Decimal strings, want_lamports an integer."""
+    o = t if isinstance(t, dict) else {}
+    return {"id": o.get("id"), "ts": o.get("ts"), "poa": _money(o.get("poa")), "want_lamports": o.get("want_lamports"), "px": _money(o.get("px")), "self_fill": _flag(o.get("self_fill"))}
+
+
+def _delta_event(ev):
+    """One event normalized by its type. A field the server omits (offer_changed carries only what moved) stays absent, never a guess."""
+    e = ev if isinstance(ev, dict) else {}
+    t = e.get("type")
+    out = {"type": t, "v": e.get("v"), "id": e.get("id")}
+    if t == "offer_removed":
+        out["reason"] = e.get("reason")
+        return out
+    if t == "trade":
+        row = _delta_trade(e)
+        row["type"] = t
+        row["v"] = e.get("v")
+        return row
+    # offer_added carries the full ask row; offer_changed only the fields that moved (price, size or expiry).
+    if "px" in e:
+        out["px"] = _money(e.get("px"))
+    if "poa" in e:
+        out["poa"] = _money(e.get("poa"))
+    if "want_lamports" in e:
+        out["want_lamports"] = e.get("want_lamports")
+    if "exp" in e:
+        out["exp"] = e.get("exp")
+    if "created" in e:
+        out["created"] = e.get("created")
+    return out
+
+
+def book_deltas(reply):
+    """GET /book/deltas?since=<v>[&pair=] normalized (S3, POASwap #219): the polling fallback for live book and trade deltas.
+    Returns {v, resync, events[], snapshot}. events[] are offer_added / offer_removed / offer_changed / trade, each money field
+    a Decimal string and want_lamports an integer; offer_removed carries a reason (expired, cancelled, delisted, taken, pending).
+    resync is True when the client was too far behind the ring to replay; snapshot then carries the whole compact book
+    ({v, pair, asks[], trades[]}) to reload from, else None. Pass the last v you saw as since to get only what changed."""
+    d = reply if isinstance(reply, dict) else {}
+    events = d.get("events") if isinstance(d.get("events"), list) else []
+    snap = d.get("snapshot") if isinstance(d.get("snapshot"), dict) else None
+    return {
+        "v": d.get("v"),
+        "resync": _flag(d.get("resync")),
+        "events": [_delta_event(e) for e in events if isinstance(e, dict)],
+        "snapshot": {
+            "v": snap.get("v"),
+            "pair": snap.get("pair"),
+            "asks": [_delta_ask(a) for a in (snap.get("asks") if isinstance(snap.get("asks"), list) else []) if isinstance(a, dict)],
+            "trades": [_delta_trade(t) for t in (snap.get("trades") if isinstance(snap.get("trades"), list) else []) if isinstance(t, dict)],
+        } if snap else None,
     }

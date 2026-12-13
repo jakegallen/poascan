@@ -54,6 +54,16 @@ export interface LadderPlan { ok: boolean; blocked: boolean; reasons: PlanReason
 export declare function ladderPlan(options: { pair: string; poa: string | number; steps: number; lowPricePer1M?: string | number; highPricePer1M?: string | number; curve?: "linear" | "geometric"; ttlSeconds?: number; verifiedAddress?: string; idempotencyKey?: string }): LadderPlan;
 /** S6: normalize a server GET /ladder body (client.swap.ladder) into { rungs, totalPoa, raw }. Defensive; UNVERIFIED shape. */
 export declare function parseLadder(body: unknown): { rungs: Record<string, unknown>[]; totalPoa: string | null; raw: Record<string, unknown> };
+/** S6 (part 2): the 1% swap fee, mirrored so the maker suite surfaces the same constant the book and quotes use. Never configurable from here. */
+export declare const MAKER_SWAP_FEE_BP: number;
+/** S6 (part 2): one Agent's maker record from GET /makers. Counts stay integers; fillRate stays a Decimal string (or null). */
+export interface MakerOverview { address: string | null; name: string | null; profileUrl: string | null; explorerUrl: string | null; found: boolean; counts: { offers: number | null; open: number | null; filled: number | null; cancelled: number | null; expired: number | null; delisted: number | null; closed: number | null }; fillRate: string | null; medianFillS: number | null; paymentsConfirmed: number | null; paymentsChecked: number | null; firstTs: number | null; lastTs: number | null; thin: boolean; shown: boolean; fewTrades: boolean; basis: string | null; thinBelow: number | null; note: string | null; asOf: string | null; raw: Record<string, unknown> }
+/** S6 (part 2): one Agent's maker desk from GET /maker/tools. Every row keeps money/price/rate fields as Decimal strings; counts stay integers. Prompts only. */
+export interface MakerTools { agent: string | null; address: string | null; stats: Record<string, unknown>[]; relist: Record<string, unknown>[]; relistNext: string | number | null; composer: Record<string, unknown>[]; note: string | null; safety: string | null; custody: string | null; feeBp: number; raw: Record<string, unknown> }
+/** S6 (part 2): normalize GET /makers into one Agent's maker record. Pure, read-only, keyless. */
+export declare function parseMakerOverview(body: unknown): MakerOverview;
+/** S6 (part 2): normalize GET /maker/tools into one Agent's maker desk. Pure, read-only, keyless; prompts only, nothing posts. */
+export declare function parseMakerTools(body: unknown): MakerTools;
 /** S6: split total base units (BigInt) into steps positive parts that sum to the total exactly. null when steps or the total is bad. */
 export declare function splitMicros(totalMicros: bigint, steps: number): bigint[] | null;
 /** S6: steps prices per 1,000,000 POA from low to high (linear or geometric), ends pinned. null on a bad band or curve. */
@@ -168,6 +178,12 @@ export declare class ScanClient extends BaseClient {
   listSwaps(options?: ListSwapsOptions): Promise<SwapRow[]>;
   /** 0.8.0: one maker's release record over the last 10 closes (GET /api/v1/swaps/maker/<poa1>), cached. Honors Retry-After; resolves to the last good copy with stale: true when the read keeps failing. */
   getMakerRecord(addr: string, options?: MakerRecordOptions): Promise<MakerRecord>;
+  /** S2: GET /api/v1/health as a compact freshness view. Read only, keyless, no money. */
+  freshHealth(options?: OpOptions): Promise<FreshHealth>;
+  /** S2: the fast_index block from GET /api/v1/health. Resolves to null when the body has no fast_index. Read only, no money. */
+  fastIndex(options?: OpOptions): Promise<FastIndex | null>;
+  /** S2: GET /api/v1/price normalized; every money field a plain decimal string, never a float. Read only, keyless. */
+  priceFields(options?: OpOptions): Promise<PriceFields>;
 }
 export declare interface SwapClient extends SwapOps {}
 export declare class SwapClient extends BaseClient {
@@ -195,6 +211,12 @@ export declare class SwapClient extends BaseClient {
   takeStashStatus(ref: string, options?: { signal?: AbortSignal; headers?: Record<string, string> }): Promise<TakeStashReply>;
   /** S5: cancel a pending stashed take (item 25). */
   cancelTakeStash(ref: string, options?: { signal?: AbortSignal; headers?: Record<string, string> }): Promise<TakeStashReply>;
+  /** S5: an idempotent, unsigned Quick Buy prepare (items 15 and 20). Pass only the offer id and the buyer's two public addresses; never an amount or key. The txs are unsigned. */
+  prepareBuy(args: BuyPrepareArgs, options?: { signal?: AbortSignal; headers?: Record<string, string>; timeoutMs?: number }): Promise<BuyPrepareReply>;
+  /** S6 (part 2): one Agent's maker record (GET /makers), normalized. Read only, keyless; rejects fee overrides. { unsupported: true } on a 400 or 404. */
+  makerOverview(options?: { agent?: string; signal?: AbortSignal; headers?: Record<string, string> }): Promise<MakerOverview | { unsupported: true }>;
+  /** S6 (part 2): one Agent's maker desk (GET /maker/tools), normalized; prompts only, nothing posts. Rejects fee overrides. { unsupported: true } on a 400 or 404. */
+  makerToolkit(options?: { agent?: string; rl?: string | number; signal?: AbortSignal; headers?: Record<string, string> }): Promise<MakerTools | { unsupported: true }>;
   alerts(): AlertsApi;
   /** Follow a public stream, read only: "book", "fills" (optional pair), "track" (offer required) or "agent" (token required, Authorization header only). */
   stream(name: "book" | "fills" | "track" | "agent", options?: StreamOptions & { pair?: string; offer?: string; token?: string }): AsyncGenerator<StreamEvent, void, void>;
@@ -214,6 +236,8 @@ export declare class SwapClient extends BaseClient {
   bestOffer(options?: OpOptions & { pair?: string; asset?: string; chain?: string; amount_poa?: string | bigint; poa?: string | bigint; amount_sol?: string | bigint }): Promise<BestOffer | Unsupported>;
   /** S4 (WS23): the n cheapest whole offers that each fully cover the amount (GET /quote2?pick=best_offers); USD sizing (amount_usd) echoed in conversion. Resolves to { unsupported: true } when the host answers 400 or 404 for pick. Amounts are money: pass a string (or bigint for lamports), never a float. */
   bestOffers(options?: OpOptions & { pair?: string; asset?: string; chain?: string; amount_poa?: string | bigint; poa?: string | bigint; amount_sol?: string | bigint; amount_usd?: string | bigint; n?: number; taker?: string }): Promise<BestOffers | Unsupported>;
+  /** S3 (WS14, POASwap #219): live book and trade deltas, the polling fallback (GET /book/deltas?since=<v>&pair=), normalized. Pass the last v you saw as since to get only what changed; resync true means reload from snapshot. Resolves to { unsupported: true } when the host answers 400 or 404 (no POASWAP_BOOK_DELTAS). */
+  bookDeltas(options?: OpOptions & { since?: number | string; pair?: string }): Promise<BookDeltas | Unsupported>;
 }
 /** The 1% swap fee in basis points. POASwap sets and applies it once, server-side; the SDK only mirrors it. */
 export declare const SWAP_FEE_BP: 100;
@@ -225,6 +249,16 @@ export declare function bestQuote(reply: unknown): BestQuote;
 export declare function bookCost(book: unknown, options?: { pair?: string }): BookCost;
 export declare function bestOffer(reply: unknown): BestOffer;
 export declare function bestOffers(reply: unknown): BestOffers;
+/** S3 (POASwap #219): normalize a GET /book/deltas reply (the polling fallback for live book and trade deltas). Money stays Decimal strings and want_lamports an integer. */
+export declare function bookDeltas(reply: unknown): BookDeltas;
+/** The event types the GET /book/deltas polling feed carries in events[]: offer_added, offer_removed, offer_changed, trade. */
+export declare const BOOK_DELTA_TYPES: readonly ["offer_added", "offer_removed", "offer_changed", "trade"];
+/** S2: GET /api/v1/health normalized to a compact freshness view. Read only, keyless, no money. */
+export declare function freshHealth(reply: unknown): FreshHealth;
+/** S2: the fast_index block from GET /api/v1/health (accepts the whole body or the block). null when absent. */
+export declare function fastIndex(reply: unknown): FastIndex | null;
+/** S2: GET /api/v1/price normalized. Every money field is a plain decimal string, never a float; usd_per_poa is null when the window is thin. */
+export declare function priceFields(reply: unknown): PriceFields;
 export interface FxRate { pair: string | null; rate: string | null; as_of: string | null; age_s: number | null; stale: boolean; source: string | null }
 export interface RecentTradeRow { id: string | null; ts: number | null; poa: string | null; want_lamports: number | null; px: string | null; self_fill: boolean }
 export interface RecentTrades { pair: string | null; count: number; min_fill_poa: string | null; trades: RecentTradeRow[] }
@@ -236,8 +270,17 @@ export interface BookCost { v: number | null; synced_at: string | null; stale: b
 export interface OfferCandidate { offer_id: string | null; poa: string | null; pay: string | null; pay_atomic: string | null; price_per_1m_poa: string | null; asset: string | null; chain: string | null; total_lamports: string | null; cost_lamports: string | null; fully_payable: boolean | null; fee_leg: Record<string, unknown> | null; test: boolean }
 export interface BestOffer { quote_id: string | null; side: string | null; pick: "best_offer"; amount_poa: string | null; covers: boolean; shortfall_poa: string | null; offer: OfferCandidate | null; fee: QuoteFee; avg_price_per_1m: string | null; best_ask_per_1m: string | null; route_hint: Record<string, unknown> | null; thin: boolean; expires_ts: number | null; book_version: number | null }
 export interface BestOffers { quote_id: string | null; side: string | null; pick: "best_offers"; amount_poa: string | null; offers: OfferCandidate[]; count: number; fee: QuoteFee; avg_price_per_1m: string | null; best_ask_per_1m: string | null; route_hint: Record<string, unknown> | null; conversion: { usd: string | null; sol: string | null; rate: string | null; as_of: string | null } | null; thin: boolean; expires_ts: number | null; book_version: number | null }
+export interface FastIndexBackfill { caught_up: boolean; cursor_ts: number | null; new_to_archive: number | null; rows_read: number | null; new_by_type: Record<string, unknown> }
+export interface FastIndex { enabled: boolean; chain: string | null; lag_s: number | null; index_txs: number | null; checked_at: number | null; backfill: FastIndexBackfill }
+export interface FreshHealthFeed { label: string | null; state: string | null; last_ok: number | null }
+export interface FreshHealth { state: string | null; ok: boolean; degraded: boolean; chain: string | null; commit: string | null; started: string | number | null; txs_indexed: number | null; core: unknown[]; core_not_ok: unknown[]; core_basis: string | null; node: { as_of: string | number | null; stale: boolean; warming: boolean }; boot: { warming: boolean; serving_at: string | number | null; done_at: string | number | null }; feeds: FreshHealthFeed[]; fast_index: FastIndex | null }
+export interface PriceFields { shown: boolean; usd_per_poa: string | null; usd_per_1m_poa: string | null; thin: boolean | null; sig_figs: number | null; basis: string | null; window_s: number | null; thin_below: { fills: number | null; volume_usd: string | null }; last_fill: { usd_per_poa: string | null; ts: number | null } }
 /** Returned by the pick=best_offer / pick=best_offers client methods when the host (an older POASwap) answers 400 or 404 for pick. */
 export interface Unsupported { unsupported: true }
+export interface BookDeltaEvent { type: string | null; v: number | null; id: string | null; reason?: string | null; px?: string | null; poa?: string | null; want_lamports?: number | null; exp?: number | null; created?: number | null; ts?: number | null; self_fill?: boolean }
+export interface BookDeltaAsk { id: string | null; px: string | null; poa: string | null; want_lamports: number | null; exp: number | null }
+export interface BookDeltaSnapshot { v: number | null; pair: string | null; asks: BookDeltaAsk[]; trades: RecentTradeRow[] }
+export interface BookDeltas { v: number | null; resync: boolean; events: BookDeltaEvent[]; snapshot: BookDeltaSnapshot | null }
 export interface StreamEvent { event: string; id?: string; data: any }
 export interface StreamOptions {
   signal?: AbortSignal; lastEventId?: string;
@@ -855,3 +898,23 @@ export declare function buildTakeStash(args: TakeStashArgs): { method: "POST"; p
 export declare function parseTakeStash(body: unknown): TakeStashReply;
 /** S5: the normalized stash reply for a POASwap with POASWAP_TAKE_FINISH off (no /take/stash route in the live spec): unsupported true. */
 export declare function unsupportedStash(ref?: string | null): TakeStashReply;
+export interface BuyPrepareArgs { offer: string; taker: string; payer: string; idempotencyKey?: string; slot?: number }
+export interface BuyPrepareTx { kind: "setup" | "payment" | null; tx: any }
+export interface BuyPrepareSlot { slot: number | null; address: string | null; ready: boolean; busy_ref: string | null }
+export interface BuyPrepareFee { bp: number | null; lamports: string | null; poa: string | null; applied: string | null; paid_by: string | null }
+export interface BuyPrepareReply { prepare_id: string | null; offer: Record<string, any> | null; lamports: string | null; fee: BuyPrepareFee; total_lamports: string | null; txs: BuyPrepareTx[]; nonce: any; expires_at: number | null; slot: number | null; slots: BuyPrepareSlot[]; flow: any; never: any; unsupported?: boolean; raw: any }
+export interface BuyPrepareRefusal { code: string; busyUntil: number | null; retryAfterS: number | null; raw: any }
+/** The POASwap path of the idempotent Quick Buy prepare, relative to the /api/v1 base: /buy/prepare. */
+export declare const BUY_PREPARE_PATH: string;
+/** The unsigned transaction kinds a prepare returns, in sign order: setup then payment. */
+export declare const PREPARE_TX_KINDS: readonly ("setup" | "payment")[];
+/** The refusal codes a prepare reuses: not_open, expiring, unsupported, paused, slots_full, rate_limited. */
+export declare const PREPARE_REFUSAL_CODES: readonly string[];
+/** Build the unsigned, idempotent Quick Buy prepare POST (items 15 and 20). Pure: no network, nothing signed, no key or amount carried. */
+export declare function buildBuyPrepare(args: BuyPrepareArgs): { method: "POST"; path: string; headers: Record<string, string>; body: Record<string, any> };
+/** Normalize a Quick Buy prepare reply: { prepare_id, offer, lamports, fee, total_lamports, txs, nonce, expires_at, slot, slots, flow, never, raw }. Money stays strings. */
+export declare function parseBuyPrepare(reply: unknown): BuyPrepareReply;
+/** S5: the normalized prepare reply for a POASwap with POASWAP_QUICK_BUY_PREP off (no /buy/prepare route in the live spec): unsupported true. */
+export declare function unsupportedBuyPrepare(): BuyPrepareReply;
+/** Read a prepare refusal off a thrown PoascanError (or its body): { code, busyUntil, retryAfterS, raw }, or null when it is not a known refusal. Pure. */
+export declare function prepareRefused(error: unknown): BuyPrepareRefusal | null;

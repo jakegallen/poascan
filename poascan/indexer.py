@@ -1458,6 +1458,13 @@ JOBS = [  # name, fn, interval seconds, endpoint key used for backoff
     ("milestones", lambda: __import__("poascan.milestones", fromlist=["x"]).job(), 300, None),   # upgrade milestones from live state; no upstream call   # one keyless GET per hosted route, only while maintenance is on
 ]
 
+# WS18: the apps_stats summary-table refresh joins the slow loop only when POASCAN_APPS_STATS_V2 is on (same check as
+# apps._stats_on). With the flag off JOBS is byte-identical to before: no extra 300 s pass, no job:apps_stats blob,
+# no added loop spacing sleep. apps is imported lazily inside the lambda to avoid an import cycle (ui and analytics
+# import indexer), matching the other cross-module jobs here.
+if os.environ.get("POASCAN_APPS_STATS_V2", "0") in ("1", "true"):
+    JOBS.append(("apps_stats", lambda: __import__("poascan.apps", fromlist=["x"]).stats_job(), 300, None))
+
 # POASCAN_PRICE_PARITY only: splice pxref in just before fx (which reads the copy it refreshes). The swap module only
 # carries pxref when the flag is on, so with the flag off JOBS is byte-identical to before.
 if "pxref" in _SWAP_BY_NAME:

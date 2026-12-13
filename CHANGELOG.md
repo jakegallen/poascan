@@ -11,6 +11,33 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.9.0: market reads, take helpers, maker tools, freshness reads and book deltas (`@poascan/sdk` and `poascan`)
+Minor bump covering SDK workstreams S1 to S8 from the Emblem Build spec (poascan#323). Read only and keyless: the SDK never signs, never holds a key and never sends payment. Every new wrapper routes through the hosted POASwap or POAScan endpoint, so the 1% swap fee stays set and applied once server-side and is only surfaced, never overridden. Additive: nothing from 0.8.2 is removed or renamed.
+
+#### Added
+- S1 (#324): POASwap spec re-pinned from 1.1.13 to 1.1.25. New read-only market wrappers `marketFx` / `market_fx` (GET /fx), `marketTrades` / `market_trades` (GET /trades/recent), `bestQuote` / `best_quote` (GET /quote2), `bookCost` / `book_cost` (GET /book) and `usdPrice` / `usd_price` (GET /price). New write and pay POSTs in the spec stay excluded, so the SDK stays read only.
+- S2 (#349): POAScan spec re-pinned from 1.26.463 to 1.26.464. Freshness wrappers `freshHealth` / `fresh_health`, `fastIndex` / `fast_index` and `priceFields` / `price_fields` over GET /api/v1/health and GET /api/v1/price. Feeds keep their honest `last_ok`, and money is carried as a plain decimal string, never a float.
+- S3 (#350): book and trade deltas, feature detected. `bookDeltas` / `book_deltas` normalizes GET /book/deltas?since=<v>[&pair=] (POASwap #219) into `{ v, resync, events[], snapshot }`, with events `offer_added`, `offer_removed`, `offer_changed` and `trade` (`BOOK_DELTA_TYPES`). `swap.bookDeltas` / `swap.book_deltas` returns `{ unsupported: true }` on a 400 or 404 when the host does not serve the route.
+- S4 (#336): `bestOffer` / `best_offer` (the cheapest whole offer that covers the amount) and `bestOffers` / `best_offers` (the n cheapest whole offers that each cover it). USD sizing echoes the SOL/USD rate POASwap used.
+- S5 (#327, #352): wallet-take stash helpers `buildTakeStash` / `build_take_stash`, `parseTakeStash` / `parse_take_stash`, `isStashTerminal` / `is_stash_terminal`, and `SwapClient` methods `stashTake`, `takeStashStatus` and `cancelTakeStash` (Python `stash_take`, `take_stash_status`, `cancel_take_stash`) over /take/stash, for finishing, listing and cancelling a pending take. They package the buyer's own already-signed payment and never sign. Part 2 adds unsigned, idempotent Quick Buy prepare: `buildBuyPrepare` / `build_buy_prepare`, `parseBuyPrepare` / `parse_buy_prepare`, `prepareRefused` / `prepare_refused` and `swap.prepareBuy` / `swap.prepare_buy` over POST /buy/prepare, with the Idempotency-Key header and concurrent buy slots.
+- S6 (#328, #351): maker ladder plan `ladderPlan` / `ladder_plan`, `parseLadder` / `parse_ladder`, `splitMicros` / `split_micros` and `rungPrices` / `rung_prices`, splitting one whole-POA sell into stepped maker offers with exact six-decimal POA strings. Part 2 adds the read-only maker suite: `parseMakerOverview` / `parse_maker_overview` (GET /makers), `parseMakerTools` / `parse_maker_tools` (GET /maker/tools) and `swap.makerOverview` / `swap.maker_overview`, `swap.makerToolkit` / `swap.maker_toolkit`, which degrade to `{ unsupported: true }` on a 400 or 404.
+- S7 (#329): `swapFlowShape` / `swap_flow_shape` reports the taker buy flow shape (v1 or v2) from a server-info object the caller already fetched. Feature detected: with nothing advertised it reports v1, the current flow.
+- S8 (#331, #333, #347): cross-language JS/Python parity harness under `sdk/parity/`, covering the pure exports and the S1 and S4 market reads, the maker suite and book deltas.
+
+#### Fixed
+- S8 (#347): Python money formatting for an integral float such as `16000000.0` now matches JS (`"16000000"`), so `book_cost` agrees across languages. Money stays a decimal string.
+- S2 review fixes: one shared float-to-decimal money rule across JS and Python, and TypeScript declarations added.
+
+### SDK S6 part 2: read-only maker suite (`@poascan/sdk` and `poascan`)
+Spec poascan#323 workstream S6 (POASwap items 4, 6, 12). Read only, keyless, additive. No version bump. No POAScan app route, OpenAPI path or MCP tool changed; the pinned counts stay at 146 OpenAPI paths and 63 MCP tools with every flag off.
+
+#### Added
+- Two pure normalizers read against live POASwap 1.1.25: `parseMakerOverview` / `parse_maker_overview` reads GET `/makers` (one Agent's maker record, which the live body wraps under `maker` with an `agent` object; counts stay integers, `fillRate` / `fill_rate` stays a Decimal string, `thinBelow` / `thin_below` and `note` come from the top level) and `parseMakerTools` / `parse_maker_tools` reads GET `/maker/tools` (the per-pair `stats` list, the `relist` suggestion list with a `relist_next` cursor, and the `composer` ladder entries, plus `note` / `safety` / `custody`; prompts only, never posts). Counts stay integers; every money, price and rate field stays a Decimal string, never a float, with an integral JSON number stringified without a trailing `.0` and a fractional one as a plain decimal with no exponent, so JS and Python emit byte-identical strings. The 1% swap fee is surfaced once (`fee_bp`), set and applied server-side; neither function nor method accepts a fee-override parameter.
+- `SwapClient` methods `makerOverview` / `maker_overview` and `makerToolkit` / `maker_toolkit` route through the hosted ops and degrade to `{ unsupported: true }` on a 400 or 404 (an older POASwap without the route). JS and Python parity, browser entry included; `agent` is optional on both `makerToolkit` and `maker_toolkit`.
+- TypeScript declarations for `parseMakerOverview`, `parseMakerTools`, `MAKER_SWAP_FEE_BP`, the `MakerOverview` / `MakerTools` result shapes and the two `SwapClient` methods.
+- Cross-language parity vectors (`maker_overview_record`, `maker_tools_desk`) over shared real-body fixtures, and tests in both packages (`test_maker.py`, `maker.test.js`).
+- The maker management and fill/expiry event helpers (POASwap 4, 6) and the orders sign-in envelope (POASwap 12), whose endpoints are not in the pinned 1.1.25 spec yet, remain later S6 parts.
+
 ### X links for POASwap and the PoA Network (Dec 10 2026)
 Site only. No API change.
 
