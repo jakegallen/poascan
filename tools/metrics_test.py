@@ -71,6 +71,28 @@ def unit():
     check(f"MCP stays 63 tools ({len(AG.TOOL_FN)})", len(AG.TOOL_FN) == 63 and not any("metric" in t.lower() for t in AG.TOOL_FN))
 
 
+def cache():
+    """text() memoizes the rendered body for _TTL_S under a lock, so a burst of scrapes runs the sampled gather() walk
+    once; an expired window rebuilds."""
+    from poascan import metrics as M
+    calls = [0]
+    orig = M.gather
+    def counting():
+        calls[0] += 1
+        return [{"name": "t_c", "type": "counter", "help": "c", "samples": [(None, calls[0])]}]
+    M.gather = counting
+    try:
+        M._cache["at"] = 0.0; M._cache["body"] = None
+        b1 = M.text(); b2 = M.text()
+        check(f"two scrapes inside the window run gather once ({calls[0]})", calls[0] == 1)
+        check("the second scrape serves the same cached body", b1 == b2 and "t_c 1" in b1)
+        M._cache["at"] = time.monotonic() - M._TTL_S - 1.0
+        b3 = M.text()
+        check(f"an expired window rebuilds ({calls[0]})", calls[0] == 2 and "t_c 2" in b3)
+    finally:
+        M.gather = orig; M._cache["at"] = 0.0; M._cache["body"] = None
+
+
 def free_port():
     s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
 
@@ -143,6 +165,6 @@ def server():
 
 
 if __name__ == "__main__":
-    unit(); server()
+    unit(); cache(); server()
     print(("FAIL " + ", ".join(fails)) if fails else "all metrics checks passed")
     sys.exit(1 if fails else 0)

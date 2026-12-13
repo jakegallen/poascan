@@ -6,10 +6,17 @@ tested without the server. gather() reads each source defensively and omits a se
 
 Flag off: /ops/metrics is never routed, so it is the normal 404 byte for byte, OpenAPI stays 146 paths and MCP 63 tools.
 """
-import os
+import os, threading, time
 
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 _MB = 1 << 20
+# gather() walks sampled structures (memstats.resident runs a bounded deep-size sample), so a scrape is not free. OPS_LIMIT
+# only caps a client to one call every 5 s per IP, so a Prometheus scrape would run that walk every scrape. Memoize the
+# rendered body for _TTL_S under a lock so concurrent or frequent scrapes share one build and the walk runs at most once
+# per window regardless of scrape rate.
+_TTL_S = 60.0
+_cache_lock = threading.Lock()
+_cache = {"at": 0.0, "body": None}
 
 
 def enabled():
@@ -140,5 +147,15 @@ def gather():
 
 
 def text():
-    """The full /ops/metrics body. Pure of request state."""
-    return render(gather())
+    """The full /ops/metrics body. Pure of request state. Memoized for _TTL_S under _cache_lock so the sampled walk in
+    gather() runs at most once per window no matter how often /ops/metrics is scraped; building under the lock means
+    concurrent scrapes wait and reuse the one build rather than each running gather()."""
+    now = time.monotonic()
+    with _cache_lock:
+        body = _cache["body"]
+        if body is not None and (now - _cache["at"]) < _TTL_S:
+            return body
+        body = render(gather())
+        _cache["at"] = now
+        _cache["body"] = body
+        return body
