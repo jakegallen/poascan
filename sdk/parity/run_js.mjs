@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict } from "../js/src/index.js";
+import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict } from "../js/src/index.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const vectors = JSON.parse(readFileSync(join(HERE, "vectors.json"), "utf8"));
@@ -35,6 +35,11 @@ const FNS = {
       prices: p.rungs.map((r) => r.pricePer1M), wants: p.rungs.map((r) => (r.params ? r.params.want_amount : null)),
       reason_codes: p.reasons.map((r) => r.code) };
   },
+  // S1 (SDK 0.9.0) read-only market normalizers over the pinned POASwap 1.1.25 bodies. Pure: no socket, no key, no money.
+  fx_rate: (c) => fxRate(c.fixture ? fixture(c.fixture) : c.args[0]),
+  recent_trades: (c) => recentTrades(fixture(c.fixture)),
+  best_quote: (c) => bestQuote(fixture(c.fixture)),
+  book_cost: (c) => bookCost(fixture(c.fixture), { pair: (c.kwargs && c.kwargs.pair) || undefined }),
   best_offer: (c) => bestOffer(fixture(c.fixture)),
   best_offers: (c) => bestOffers(fixture(c.fixture)),
   rate_label: (c) => rateLabel(...c.args),

@@ -36,6 +36,11 @@ FNS = {
     "routed_offer_ids": lambda c: poascan.routed_offer_ids(fixture(c["fixture"])),
     "routed_offer_guard": lambda c: poascan.routed_offer_guard(fixture(c["fixture"])),
     "ladder_plan": lambda c: _ladder(poascan.ladder_plan(**c.get("kwargs", {}))),
+    # S1 (SDK 0.9.0) read-only market normalizers over the pinned POASwap 1.1.25 bodies. Pure: no socket, no key, no money.
+    "fx_rate": lambda c: poascan.fx_rate(fixture(c["fixture"]) if c.get("fixture") else c["args"][0]),
+    "recent_trades": lambda c: poascan.recent_trades(fixture(c["fixture"])),
+    "best_quote": lambda c: poascan.best_quote(fixture(c["fixture"])),
+    "book_cost": lambda c: poascan.book_cost(fixture(c["fixture"]), (c.get("kwargs") or {}).get("pair")),
     "best_offer": lambda c: poascan.best_offer(fixture(c["fixture"])),
     "best_offers": lambda c: poascan.best_offers(fixture(c["fixture"])),
     "rate_label": lambda c: poascan.rate_label(*c["args"]),
