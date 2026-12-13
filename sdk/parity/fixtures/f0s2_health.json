@@ -1,0 +1,29 @@
+{
+  "ok": true,
+  "degraded": false,
+  "state": "OK",
+  "chain": "poa-mainnet-1",
+  "commit": "9f959a7",
+  "started": 1765600000,
+  "txs_indexed": 4821993,
+  "core": ["Tx list", "Chain tip", "Close records"],
+  "core_not_ok": [],
+  "core_basis": "all core feeds OK",
+  "node_as_of": 1765612345,
+  "node_stale": false,
+  "node_warming": false,
+  "boot": {"warming": false, "serving_at": 1765600012.4, "done_at": 1765600030.1},
+  "feeds": [
+    {"label": "Tx list", "state": "OK", "last_ok": 1765612340},
+    {"label": "Chain tip", "state": "OK", "last_ok": 1765612344},
+    {"label": "Close records", "state": "Degraded", "last_ok": 1765611900}
+  ],
+  "fast_index": {
+    "enabled": true,
+    "chain": "poa-mainnet-1",
+    "lag_s": 12,
+    "index_txs": 4822001,
+    "checked_at": 1765612344,
+    "backfill": {"caught_up": true, "cursor_ts": 1765612000, "new_to_archive": 8, "rows_read": 512, "new_by_type": {"transfer": 6, "answer": 2}}
+  }
+}

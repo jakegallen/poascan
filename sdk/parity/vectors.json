@@ -20,8 +20,18 @@
     { "id": "ladder_linear_low_decimals", "fn": "ladder_plan", "kwargs": { "pair": "SOL-solana", "poa": "1000", "steps": 2, "low_price_per_1m": "0.0000014999999999", "high_price_per_1m": "1", "verified_address": "5xMySolAddressWhichIsVerified1111111111111" } },
     { "id": "ladder_geometric_mid", "fn": "ladder_plan", "kwargs": { "pair": "SOL-solana", "poa": "1000000.000001", "steps": 3, "low_price_per_1m": "0.1", "high_price_per_1m": "0.3", "curve": "geometric", "verified_address": "5xMySolAddressWhichIsVerified1111111111111" } },
     { "id": "ladder_bad_price_geometric", "fn": "ladder_plan", "kwargs": { "pair": "SOL-solana", "poa": "1000", "steps": 2, "low_price_per_1m": "0.0000001", "high_price_per_1m": "0.0000009", "curve": "geometric", "verified_address": "5xMySolAddressWhichIsVerified1111111111111" } },
+    { "id": "fx_rate_ok", "fn": "fx_rate", "fixture": "f090_fx" },
+    { "id": "fx_rate_stale", "fn": "fx_rate", "args": [{ "pair": "SOL-USD", "rate": "57.73", "stale": true, "source": "CoinGecko" }] },
+    { "id": "recent_trades_nodust", "fn": "recent_trades", "fixture": "f090_trades_recent" },
+    { "id": "best_quote_sol_buy", "fn": "best_quote", "fixture": "f090_quote2_sol_buy" },
+    { "id": "book_cost_all", "fn": "book_cost", "fixture": "f090_book" },
+    { "id": "book_cost_pair_solana", "fn": "book_cost", "fixture": "f090_book", "kwargs": { "pair": "SOL-solana" } },
     { "id": "best_offer_covers", "fn": "best_offer", "fixture": "f091_quote2_best_offer" },
     { "id": "best_offers_list", "fn": "best_offers", "fixture": "f091_quote2_best_offers" },
+    { "id": "maker_overview_record", "fn": "maker_overview", "fixture": "f093_makers" },
+    { "id": "maker_tools_desk", "fn": "maker_tools", "fixture": "f093_maker_tools" },
+    { "id": "book_deltas_events", "fn": "book_deltas", "fixture": "s3_book_deltas_events" },
+    { "id": "book_deltas_resync", "fn": "book_deltas", "fixture": "s3_book_deltas_resync" },
     { "id": "rate_label_fraction", "fn": "rate_label", "args": [0.835] },
     { "id": "rate_label_whole", "fn": "rate_label", "args": [1] },
     { "id": "rate_label_none", "fn": "rate_label", "args": [null] },
@@ -35,6 +45,10 @@
     { "id": "evm_chain_solana", "fn": "is_evm_chain", "args": ["solana"] },
     { "id": "verdict_stuck", "fn": "offer_status_verdict", "args": [{ "found": true, "stuck": true, "label": "stuck" }] },
     { "id": "verdict_contested", "fn": "offer_status_verdict", "args": [{ "found": true, "state": "open", "pending_intents": 3 }] },
-    { "id": "verdict_unreadable", "fn": "offer_status_verdict", "args": [{ "found": false }] }
+    { "id": "verdict_unreadable", "fn": "offer_status_verdict", "args": [{ "found": false }] },
+    { "id": "fresh_health_ok", "fn": "fresh_health", "fixture": "f0s2_health" },
+    { "id": "fast_index_from_health", "fn": "fast_index", "fixture": "f0s2_health" },
+    { "id": "price_fields_shown", "fn": "price_fields", "fixture": "f0s2_price" },
+    { "id": "price_fields_live", "fn": "price_fields", "fixture": "f0s2_price_live" }
   ]
 }

@@ -1,0 +1,16 @@
+{
+  "v": 108,
+  "resync": true,
+  "events": [],
+  "snapshot": {
+    "v": 108,
+    "pair": "SOL-solana",
+    "asks": [
+      {"id": "of_111", "px": "0.057730", "poa": "1000.000000", "want_lamports": 57730, "exp": 1765400000},
+      {"id": "of_222", "px": "0.060000", "poa": "2000.000000", "want_lamports": 120000, "exp": 1765400500}
+    ],
+    "trades": [
+      {"id": "tr_999", "ts": 1765399000, "px": "0.057500", "poa": "250.000000", "want_lamports": 14375, "self_fill": false}
+    ]
+  }
+}
