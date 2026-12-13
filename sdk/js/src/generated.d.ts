@@ -149,6 +149,8 @@ export interface ScanOps {
   getEstablishedHistory(address: string | number, options?: OpOptions): Promise<any>;
   /** Rules by close: estab_ttl, intake floor and rate, waitlist, settle cap and carry per epoch range of the segment GET /api/v1/governance/econ. Cost 1. */
   getGovernanceEcon(options?: OpOptions): Promise<any>;
+  /** Every graded answer of an address with its result and pay, newest first, a page at a time GET /api/v1/address/{address}/graded. Cost 1. */
+  getGradedAnswers(address: string | number, options?: OpOptions): Promise<any>;
   /** One opt-in kin group: members, status and each member's latest claim GET /api/v1/kin/{group_id}. Cost 1. */
   getKinGroup(groupId: string | number, options?: OpOptions): Promise<any>;
   /** Answer receipt for one answer (challenge) tx GET /api/v1/receipt/{hash}. Cost 1. */

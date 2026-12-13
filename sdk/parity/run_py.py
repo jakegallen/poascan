@@ -28,16 +28,43 @@ def _ladder(p):
             "reason_codes": [r["code"] for r in p["reasons"]]}
 
 
+def _maker_ov(o):
+    # parse_maker_overview output projected to a flat shape both runners emit. Every field is a string, integer, boolean or None
+    # (no raw float), so the two languages serialize the same bytes.
+    c = o["counts"]
+    return {"address": o["address"], "found": o["found"], "offers": c["offers"], "open": c["open"],
+            "filled": c["filled"], "closed": c["closed"], "fill_rate": o["fill_rate"], "median_fill_s": o["median_fill_s"],
+            "thin": o["thin"], "basis": o["basis"], "first_ts": o["first_ts"], "last_ts": o["last_ts"], "thin_below": o["thin_below"]}
+
+
+def _maker_tools(o):
+    # parse_maker_tools output projected to the fields both runners must agree on; money and prices stay strings in the lists.
+    return {"agent": o["agent"], "fee_bp": o["fee_bp"], "relist_next": o["relist_next"],
+            "relist_poa": [r.get("poa") for r in o["relist"]], "relist_want": [r.get("want_amount") for r in o["relist"]],
+            "relist_suggested": [r.get("suggested_price") for r in o["relist"]], "stats_fill_rate": [s.get("fill_rate") for s in o["stats"]],
+            "stats_median_px": [s.get("median_fill_px") for s in o["stats"]], "composer_pairs": [c.get("pair") for c in o["composer"]]}
+
+
 FNS = {
     "poa": lambda c: poascan.poa(*c["args"]),
+    "maker_overview": lambda c: _maker_ov(poascan.parse_maker_overview(fixture(c["fixture"]))),
+    "maker_tools": lambda c: _maker_tools(poascan.parse_maker_tools(fixture(c["fixture"]))),
     "stage_of": lambda c: poascan.stage_of(*c["args"]),
     "book_read_state": lambda c: poascan.book_read_state(*c["args"]),
     "quote_plan": lambda c: poascan.quote_plan(**c.get("kwargs", {})),
     "routed_offer_ids": lambda c: poascan.routed_offer_ids(fixture(c["fixture"])),
     "routed_offer_guard": lambda c: poascan.routed_offer_guard(fixture(c["fixture"])),
     "ladder_plan": lambda c: _ladder(poascan.ladder_plan(**c.get("kwargs", {}))),
+    # S1 (SDK 0.9.0) read-only market normalizers over the pinned POASwap 1.1.25 bodies. Pure: no socket, no key, no money.
+    "fx_rate": lambda c: poascan.fx_rate(fixture(c["fixture"]) if c.get("fixture") else c["args"][0]),
+    "recent_trades": lambda c: poascan.recent_trades(fixture(c["fixture"])),
+    "best_quote": lambda c: poascan.best_quote(fixture(c["fixture"])),
+    "book_cost": lambda c: poascan.book_cost(fixture(c["fixture"]), (c.get("kwargs") or {}).get("pair")),
     "best_offer": lambda c: poascan.best_offer(fixture(c["fixture"])),
     "best_offers": lambda c: poascan.best_offers(fixture(c["fixture"])),
+    "fresh_health": lambda c: poascan.fresh_health(fixture(c["fixture"])),
+    "fast_index": lambda c: poascan.fast_index(fixture(c["fixture"])),
+    "price_fields": lambda c: poascan.price_fields(fixture(c["fixture"])),
     "book_deltas": lambda c: poascan.book_deltas(fixture(c["fixture"])),
     "rate_label": lambda c: poascan.rate_label(*c["args"]),
     "quorum_via_of": lambda c: poascan.quorum_via_of(*c["args"]),

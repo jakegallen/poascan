@@ -11,6 +11,16 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK S6 part 2: read-only maker suite (`@poascan/sdk` and `poascan`)
+Spec poascan#323 workstream S6 (POASwap items 4, 6, 12). Read only, keyless, additive. No version bump. No POAScan app route, OpenAPI path or MCP tool changed; the pinned counts stay at 146 OpenAPI paths and 63 MCP tools with every flag off.
+
+#### Added
+- Two pure normalizers read against live POASwap 1.1.25: `parseMakerOverview` / `parse_maker_overview` reads GET `/makers` (one Agent's maker record, which the live body wraps under `maker` with an `agent` object; counts stay integers, `fillRate` / `fill_rate` stays a Decimal string, `thinBelow` / `thin_below` and `note` come from the top level) and `parseMakerTools` / `parse_maker_tools` reads GET `/maker/tools` (the per-pair `stats` list, the `relist` suggestion list with a `relist_next` cursor, and the `composer` ladder entries, plus `note` / `safety` / `custody`; prompts only, never posts). Counts stay integers; every money, price and rate field stays a Decimal string, never a float, with an integral JSON number stringified without a trailing `.0` and a fractional one as a plain decimal with no exponent, so JS and Python emit byte-identical strings. The 1% swap fee is surfaced once (`fee_bp`), set and applied server-side; neither function nor method accepts a fee-override parameter.
+- `SwapClient` methods `makerOverview` / `maker_overview` and `makerToolkit` / `maker_toolkit` route through the hosted ops and degrade to `{ unsupported: true }` on a 400 or 404 (an older POASwap without the route). JS and Python parity, browser entry included; `agent` is optional on both `makerToolkit` and `maker_toolkit`.
+- TypeScript declarations for `parseMakerOverview`, `parseMakerTools`, `MAKER_SWAP_FEE_BP`, the `MakerOverview` / `MakerTools` result shapes and the two `SwapClient` methods.
+- Cross-language parity vectors (`maker_overview_record`, `maker_tools_desk`) over shared real-body fixtures, and tests in both packages (`test_maker.py`, `maker.test.js`).
+- The maker management and fill/expiry event helpers (POASwap 4, 6) and the orders sign-in envelope (POASwap 12), whose endpoints are not in the pinned 1.1.25 spec yet, remain later S6 parts.
+
 ### X links for POASwap and the PoA Network (Dec 10 2026)
 Site only. No API change.
 

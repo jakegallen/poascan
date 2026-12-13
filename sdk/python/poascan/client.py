@@ -18,7 +18,10 @@ from . import flow as _flow
 from . import alerts as _alerts
 from . import takes as _takes
 from . import taker as _taker
+from . import takeprep as _takeprep
 from . import market as _market
+from . import maker as _maker
+from . import scan_sync as _scan_sync
 
 DEFAULT_BASE = "https://poascan.io"
 SWAP_BASE = "https://poaswap.io/api/v1"
@@ -228,6 +231,18 @@ class ScanClient(_Base, _scan.ScanOps):
         returns the last good copy with stale=True when the read keeps failing. See poascan.takes."""
         return self._makers.get(self, addr, max_age_s=max_age_s, force=force, **opts)
 
+    def fresh_health(self, **opts):
+        """S2: service and indexer freshness (GET /api/v1/health) as a compact view (state, node freshness, feeds, fast_index). See poascan.scan_sync.fresh_health."""
+        return _scan_sync.fresh_health(self.health(**opts))
+
+    def fast_index(self, **opts):
+        """S2: fast-index lag and backfill progress from GET /api/v1/health, normalized; None when the body has no fast_index. See poascan.scan_sync.fast_index."""
+        return _scan_sync.fast_index(self.health(**opts))
+
+    def price_fields(self, **opts):
+        """S2: POA USD reference fields (GET /api/v1/price); every money field carried as a string. See poascan.scan_sync.price_fields."""
+        return _scan_sync.price_fields(self.price(**opts))
+
 
 class SwapClient(_Base, _swap.SwapOps):
     """POASwap: the swap book, quotes and the dry run compose, from POASwap's public spec. SwapClient().quote(pair="SOL-solana", side="buy", amount=0.1)
@@ -329,6 +344,32 @@ class SwapClient(_Base, _swap.SwapOps):
             raise
         return _market.book_deltas(reply)
 
+    def maker_overview(self, agent=None, **opts):
+        """S6: one Agent's record as a maker (GET /makers), normalized; the counts stay integers and fill_rate stays a Decimal
+        string. See poascan.maker.parse_maker_overview. Read only, keyless.
+        Returns {"unsupported": True} when the host answers 400 or 404 (an older POASwap without the route)."""
+        opts = _market.no_fee_override(opts)
+        try:
+            reply = self.makers(agent=agent, **opts)
+        except (E.BadRequest, E.NotFound) as e:
+            if e.status in (400, 404):
+                return {"unsupported": True}
+            raise
+        return _maker.parse_maker_overview(reply)
+
+    def maker_toolkit(self, agent=None, rl=None, **opts):
+        """S6: one Agent's maker desk (GET /maker/tools): per-pair fill stats, relist suggestions (pass relist_next back as rl)
+        and composer ladder entries, with the 1% fee surfaced once. See poascan.maker.parse_maker_tools. Prompts only, never posts.
+        agent is optional here, matching the JS makerToolkit option. Returns {"unsupported": True} on a 400 or 404 (older POASwap)."""
+        opts = _market.no_fee_override(opts)
+        try:
+            reply = self.maker_tools(agent=agent, rl=rl, **opts)
+        except (E.BadRequest, E.NotFound) as e:
+            if e.status in (400, 404):
+                return {"unsupported": True}
+            raise
+        return _maker.parse_maker_tools(reply)
+
     def quote_to_take(self, offer_id, **opts):
         """Plan for taking one open offer, as data; fails closed. See poascan.plan.quote_to_take. Nothing is taken."""
         return _plan.quote_to_take(self, offer_id, **opts)
@@ -422,6 +463,41 @@ class SwapClient(_Base, _swap.SwapOps):
             except Exception:
                 self._stash_route = None
         return self._stash_route
+
+    def prepare_buy(self, offer=None, taker=None, payer=None, idempotency_key=None, slot=None, **opts):
+        """S5 (POASwap items 15 and 20): an idempotent Quick Buy prepare. UNSIGNED and keyless: pass only the offer id and the buyer's
+        two public addresses (taker poa1 and payer pubkey); never an amount, key, seed, secret or signed payment. Returns the normalized
+        prepare {"prepare_id", "offer", "lamports", "fee", "total_lamports", "txs", "nonce", "expires_at", "slot", "slots", "flow",
+        "never", "raw"}; the txs are the unsigned transactions your wallet signs, and the 1% fee is the server's leg, charged once.
+        idempotency_key (optional) travels in the Idempotency-Key header, so a retry returns the same transaction and takes no second
+        nonce slot. slot (optional, item 20) asks for a specific payment slot. A prepare is a write and is not retried on its own; resend
+        with the SAME idempotency_key. Refusals raise: Conflict (409) carries code slots_full with busy_until, or not_open / expiring /
+        unsupported / paused; RateLimited (429) is rate_limited; read them with prepare_refused(err). When POASWAP_QUICK_BUY_PREP is off
+        the live spec has no /buy/prepare route, so instead of a misleading NotFound this returns a reply with "unsupported" True. See
+        poascan.takeprep."""
+        req = _takeprep.build_buy_prepare(offer=offer, taker=taker, payer=payer, idempotency_key=idempotency_key, slot=slot)
+        headers = dict(opts.pop("headers", None) or {})
+        headers.update(req["headers"])
+        try:
+            return _takeprep.parse_buy_prepare(self.request(req["method"], req["path"], body=req["body"], headers=headers, **opts))
+        except E.NotFound:
+            if self._has_buy_prepare_route(**opts) is False:
+                return _takeprep.unsupported_buy_prepare()
+            raise
+
+    def _has_buy_prepare_route(self, **opts):
+        """S5: feature detect the Quick Buy prepare route by reading the live POASwap openapi once (cached on the client). True when the
+        host declares /buy/prepare (POASWAP_QUICK_BUY_PREP on), False when it does not, None when the spec could not be read (then a 404
+        stays a NotFound, never a fabricated unsupported). Read only; no key, token or payment."""
+        if not hasattr(self, "_buy_prepare_route"):
+            try:
+                spec = self.request("GET", "/openapi.json", timeout=opts.get("timeout"))
+                paths = list(spec.get("paths", {}).keys()) if isinstance(spec, dict) and isinstance(spec.get("paths"), dict) else []
+                p = _takeprep.BUY_PREPARE_PATH
+                self._buy_prepare_route = any(x == p or x.startswith(p + "/") for x in paths)
+            except Exception:
+                self._buy_prepare_route = None
+        return self._buy_prepare_route
 
     def _auth(self, op_id, headers):
         tok = headers.get("Authorization")
