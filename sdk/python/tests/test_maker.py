@@ -6,8 +6,22 @@ from decimal import Decimal
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from poascan import (ladder_plan, parse_ladder, split_micros, rung_prices, LADDER_CURVES, LADDER_MAX_STEPS)  # noqa: E402
+import json  # noqa: E402
+from poascan import SwapClient, parse_maker_overview, parse_maker_tools  # noqa: E402
+from poascan.client import SWAP_BASE  # noqa: E402
+from test_hardening import FakeOpener  # noqa: E402
 
 ADDR = "5xMySolAddressWhichIsVerified1111111111111"
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _fx(n):
+    with open(os.path.join(HERE, "fixtures", f"{n}.json")) as f:
+        return json.load(f)
+
+
+MAKERS, MAKER_TOOLS = _fx("f093_makers"), _fx("f093_maker_tools")
 
 
 class SplitTests(unittest.TestCase):
@@ -121,6 +135,103 @@ class ParseLadderTests(unittest.TestCase):
         self.assertEqual(parse_ladder(None)["rungs"], [])
         self.assertEqual(parse_ladder("nope")["rungs"], [])
         self.assertEqual(parse_ladder([{"poa": "1"}, 7])["rungs"], [{"poa": "1"}])
+
+
+class MakerSuiteTests(unittest.TestCase):
+    def test_overview_counts_integers_rate_string(self):
+        ov = parse_maker_overview(MAKERS)
+        self.assertEqual(ov["address"], MAKERS["maker"]["agent"]["addr"])
+        self.assertEqual(ov["explorer_url"], MAKERS["maker"]["agent"]["explorer_url"])
+        self.assertTrue(ov["found"])
+        self.assertEqual(ov["counts"]["offers"], 97)
+        self.assertEqual(ov["counts"]["closed"], 47)
+        self.assertEqual(ov["counts"]["expired"], 47)
+        self.assertIsInstance(ov["counts"]["offers"], int)
+        self.assertEqual(ov["first_ts"], 1796439609)
+        self.assertEqual(ov["thin_below"], 5)
+        self.assertEqual(ov["as_of"], "2026-12-13T14:42:27Z")
+        # a rate stays a string, never a float; an integral JSON number has no trailing .0
+        self.assertEqual(ov["fill_rate"], "0")
+        self.assertIsInstance(ov["fill_rate"], str)
+        # a fractional rate stringifies the same in both languages (no exponent form)
+        self.assertEqual(parse_maker_overview({"maker": {"agent": {"addr": "poa1x"}, "fill_rate": 0.3333}})["fill_rate"], "0.3333")
+
+    def test_overview_defensive_and_found_inferred(self):
+        self.assertFalse(parse_maker_overview(None)["found"])
+        self.assertFalse(parse_maker_overview("nope")["found"])
+        self.assertTrue(parse_maker_overview({"maker": {"agent": {"addr": "poa1x"}}})["found"])
+        self.assertTrue(parse_maker_overview({"addr": "poa1x"})["found"])  # a flat body still resolves the address
+        bare = parse_maker_overview({"maker": {"agent": {"addr": "poa1x"}}})
+        self.assertIsNone(bare["counts"]["offers"])  # an absent count is None, not 0
+        self.assertIsNone(bare["counts"]["filled"])
+
+    def test_tools_money_strings_and_cursor(self):
+        mt = parse_maker_tools(MAKER_TOOLS)
+        self.assertEqual(mt["agent"], "poa14484PLFGxGKc345rsCJjBH9YCrx7GhA2Pipwu1PyfTPP")  # the agent object becomes the address
+        self.assertEqual(mt["address"], mt["agent"])
+        self.assertEqual(mt["fee_bp"], 100)
+        self.assertIsNone(mt["relist_next"])  # the live cursor is null here
+        self.assertEqual(len(mt["relist"]), 1)
+        self.assertEqual(len(mt["stats"]), 1)
+        self.assertEqual(len(mt["composer"]), 1)
+        row = mt["relist"][0]
+        for k in ("poa", "price_was", "best_other_ask", "last_fill", "suggested_price", "want_amount"):
+            self.assertIsInstance(row[k], str, f"{k} must be a string")
+            self.assertNotIsInstance(row[k], float)
+        # a whole JSON number (1.0) stringifies with no trailing .0
+        self.assertEqual(row["suggested_price"], "1")
+        self.assertEqual(row["price_was"], "0.00480769")
+        self.assertEqual(row["poa"], "1000000.0")
+        self.assertEqual(row["in_escrow"], False)  # non-money fields pass through
+        self.assertEqual(mt["stats"][0]["fill_rate"], "0")  # a stats rate is stringified too
+        self.assertEqual(mt["stats"][0]["median_fill_px"], "0.03")
+        self.assertEqual(mt["composer"][0]["pair"], "POA/SOL")
+        self.assertEqual(mt["composer"][0]["params"]["start"], "0.03")  # a nested fractional float becomes a string
+        self.assertEqual(mt["composer"][0]["params"]["steps"], 4)  # a nested integer passes through
+        # a cursor is kept when present
+        self.assertEqual(parse_maker_tools({"agent": "poa1x", "relist": [], "relist_next": "cursor-2"})["relist_next"], "cursor-2")
+
+    def test_tools_defensive_on_junk(self):
+        self.assertEqual(parse_maker_tools(None)["relist"], [])
+        self.assertEqual(parse_maker_tools({})["stats"], [])
+        self.assertEqual(parse_maker_tools({})["composer"], [])
+        self.assertIsNone(parse_maker_tools({})["relist_next"])
+
+    def test_client_methods_route_normalize_and_feature_detect(self):
+        log = []
+
+        def fn(n, req):
+            p = req.full_url.split("?")[0]
+            log.append(req.full_url)
+            if p.endswith("/makers"):
+                return 200, MAKERS
+            if p.endswith("/maker/tools"):
+                return 200, MAKER_TOOLS
+            return 404, {"error": "nope"}
+
+        swap = SwapClient(update_check=False)
+        swap._opener = FakeOpener(fn)
+        swap._sleep = lambda s: None
+        self.assertEqual(swap.maker_overview(agent="poa1x")["counts"]["offers"], 97)
+        self.assertEqual(len(swap.maker_toolkit(agent="poa1x", rl="cursor-1")["stats"]), 1)
+        self.assertTrue(any("agent=poa1x" in u for u in log))
+
+        def fn404(n, req):
+            return 404, {"error": "no route"}
+
+        old = SwapClient(update_check=False)
+        old._opener = FakeOpener(fn404)
+        old._sleep = lambda s: None
+        self.assertEqual(old.maker_overview(agent="poa1x"), {"unsupported": True})
+        self.assertEqual(old.maker_toolkit(agent="poa1x"), {"unsupported": True})
+
+    def test_no_fee_override_on_client(self):
+        swap = SwapClient(update_check=False)
+        for k in ("fee_bp", "skipFee", "no_fee"):
+            with self.assertRaises(ValueError):
+                swap.maker_overview(**{k: 0})
+            with self.assertRaises(ValueError):
+                swap.maker_toolkit(agent="poa1x", **{k: 0})
 
 
 if __name__ == "__main__":

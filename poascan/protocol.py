@@ -12,7 +12,7 @@ for a file), source_change (a file's sha256 moved; matches_release names the sig
 it is unreleased) and params_change (/api/params keys added, removed or changed).
 
 A check that fails keeps the last good hash; past STALE_S without a good check the state is flagged Stale."""
-import hashlib, json, logging, re, time, urllib.error, urllib.request, zlib
+import hashlib, json, logging, os, re, time, urllib.error, urllib.request, zlib
 from . import db
 
 log = logging.getLogger("poascan.protocol")
@@ -25,6 +25,15 @@ MAX_BYTES = 4 * 1024 * 1024  # the client is about 310 KB
 TIMEOUT_S = 30
 META = "protocol_meta"
 KINDS = ("release", "baseline", "source_change", "params_change")
+
+# WS16 protocol changelog capture (POASCAN_PROTOCOL_CHANGES, default off). Beside the signed-release changelog_ref, when a
+# new release is recorded do one conditional GET each of minepoa's go.md and skill.md and store the changed ATX headings
+# as doc_changes on that release row. Off: no doc read, no doc_changes key, /api/protocol stays byte-identical.
+DOC_CHANGES = os.environ.get("POASCAN_PROTOCOL_CHANGES", "") in ("1", "true")
+DOCS = (("go", "/go.md"), ("skill", "/skill.md"))
+DOC_NAMES = {"go": "go.md", "skill": "skill.md"}
+DOC_SAMPLE = 25   # changed headings kept per side
+_HEADING_RX = re.compile(r"^[ \t]{0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
 
 # Seed (1.26.141): the signed release live when the timeline shipped and the hashes POAScan took at 12:45 PM PT, Oct 25 2026.
 SEED_RELEASE = dict(version="v1.1.2-carveout2", ts=1792952074, txid="6904ab5b370a4fcdf2744af464c2329525dfd0e7e95733446a6fb042cb1657b4",
@@ -151,7 +160,10 @@ def release_nudge(now=None, fetch=None):
     if fetch is None and not I.can_fetch(path): I.skip_backoff(path); return False
     d = (fetch or (lambda: I.fetch(path, cond=True)))()
     if d is not I.NOT_MODIFIED and isinstance(d, dict): db.put_blob("release", d)
-    _ensure(); sync_releases(None, now)
+    _ensure(); added = sync_releases(None, now)
+    if DOC_CHANGES and added:
+        try: doc_check(now, None, None)
+        except Exception as e: log.warning("protocol: doc check failed (%s)", type(e).__name__)
     return True
 
 # ---------------------------------------------------------------- reads (bytes are hashed, never run or kept)
@@ -161,7 +173,7 @@ class CheckError(Exception):
 
 def _http(path, method="GET", headers=None):
     """One request to BASE+path (FILES paths only). Returns (status, headers, body bytes or b'')."""
-    if path not in {p for _, p, _ in FILES}: raise ValueError("path not allowlisted")
+    if path not in ({p for _, p, _ in FILES} | {p for _, p in DOCS}): raise ValueError("path not allowlisted")
     from . import indexer as I
     hold = I._hold[0] - time.time()
     if hold > 0: raise CheckError("paused after a 429", int(hold) + 1)
@@ -226,8 +238,8 @@ def check_file(f, path, st, now, http=None):
 def check(now=None, http=None, rel=None):
     """The hourly check (called at the end of indexer.job_hourly_meta): releases from the stored copy, then both files.
     Never raises; failures are recorded in protocol_meta and the per-file fetch_log row."""
-    now = int(now or time.time())
-    try: _ensure(); sync_releases(rel, now)
+    now = int(now or time.time()); added = 0
+    try: _ensure(); added = sync_releases(rel, now)
     except Exception as e: log.warning("protocol: release sync failed (%s)", type(e).__name__)
     try: params_check(None, now)
     except Exception as e: log.warning("protocol: params diff failed (%s)", type(e).__name__)
@@ -257,7 +269,118 @@ def check(now=None, http=None, rel=None):
     ok_all = not errs
     db.put_blob(META, dict(m, files=files, last_check=now, last_ok=now if ok_all else m.get("last_ok"), errors=errs or None,
                            fails=0 if ok_all else int(m.get("fails") or 0) + 1))
+    if DOC_CHANGES and added:   # one conditional GET each of go.md and skill.md, only when a new release was just recorded
+        try: doc_check(now, http, rel)
+        except Exception as e: log.warning("protocol: doc check failed (%s)", type(e).__name__)
     return not errs
+
+# ---------------------------------------------------------------- doc changes: go.md and skill.md (WS16, flag POASCAN_PROTOCOL_CHANGES)
+def doc_headings(text):
+    """Ordered ATX headings ('## Title') in markdown text. Fenced code blocks (``` or ~~~) are skipped so a heading
+    inside a code sample is not counted. Pure; no network."""
+    out, fence = [], None
+    for line in (text or "").splitlines():
+        s = line.lstrip()
+        if fence is None:
+            if s.startswith("```") or s.startswith("~~~"): fence = s[:3]; continue
+            m = _HEADING_RX.match(line)
+            if m: out.append(("#" * len(m.group(1))) + " " + re.sub(r"[ \t]+", " ", m.group(2).strip()))
+        elif s.startswith(fence):
+            fence = None
+    return out
+
+def _heading_delta(old, new):
+    """(added, removed) heading lines between two heading lists, capped at DOC_SAMPLE each, or None when unchanged.
+    Membership, not position: a moved heading is neither added nor removed."""
+    so, sn = set(old or []), set(new or [])
+    added = [h for h in (new or []) if h not in so][:DOC_SAMPLE]
+    removed = [h for h in (old or []) if h not in sn][:DOC_SAMPLE]
+    if not added and not removed: return None
+    d = {}
+    if added: d["added"] = added
+    if removed: d["removed"] = removed
+    return d
+
+def diff_doc_headings(old_text, new_text):
+    """_heading_delta over two raw doc versions. Pure; the SDK and the doc-check path share it."""
+    return _heading_delta(doc_headings(old_text), doc_headings(new_text))
+
+def changelog_ref_from(release, notices=None):
+    """The changelog reference for a release: its own changelog_ref when the signed copy carries one, else the first
+    active notice that both names the release version and links a ref (changelog_ref, changelog_url or url). None
+    otherwise. Pure; read only."""
+    if isinstance(release, dict) and release.get("changelog_ref"): return release["changelog_ref"]
+    ver = release.get("version") if isinstance(release, dict) else None
+    for n in ((notices or {}).get("active") or []):
+        if not isinstance(n, dict): continue
+        ref = n.get("changelog_ref") or n.get("changelog_url") or n.get("url")
+        hay = " ".join(str(n.get(k, "")) for k in ("msg", "title", "version"))
+        if ref and ver and ver in hay: return ref
+    return None
+
+def doc_fetch(path, st, http=None):
+    """One conditional GET of a doc path (DOCS only). Returns (new state, decoded text), or (new state, None) on a 304.
+    Reuses and restores ETag/Last-Modified validators in st, mirroring check_file."""
+    http = http or _http
+    st = dict(st or {}); h = {}
+    if st.get("etag"): h["If-None-Match"] = st["etag"]
+    if st.get("lastmod"): h["If-Modified-Since"] = st["lastmod"]
+    code, hd, body = http(path, "GET", h)
+    if code == 304: st["how"] = "conditional"; return st, None
+    if code != 200 or not body: raise CheckError(f"HTTP {code}")
+    sha = hashlib.sha256(body).hexdigest()
+    st.update(etag=hd.get("ETag") if hd else None, lastmod=hd.get("Last-Modified") if hd else None, sha=sha, bytes=len(body), how="full")
+    return st, body.decode("utf-8", "replace")
+
+def _attach_doc_changes(version, payload, now):
+    """Merge doc_changes (and a resolved changelog_ref) onto the newest release event for version. No-op when no row."""
+    _ensure()
+    row = db.q1("SELECT id, detail FROM protocol_events WHERE kind='release' AND version=? ORDER BY ts DESC, id DESC LIMIT 1", (version,))
+    if not row: return
+    det = json.loads(row["detail"]) if row["detail"] else {}
+    if payload.get("doc_changes"): det["doc_changes"] = payload["doc_changes"]
+    if payload.get("changelog_ref") and not det.get("changelog_ref"): det["changelog_ref"] = payload["changelog_ref"]
+    db.write("UPDATE protocol_events SET detail=? WHERE id=?", (json.dumps(det, separators=(",", ":")), row["id"]))
+
+def doc_check(now=None, http=None, rel=None):
+    """POASCAN_PROTOCOL_CHANGES only: one conditional GET each of go.md and skill.md, called when a new release was just
+    recorded. Stores the changed ATX headings as doc_changes on that release row (the first copy is a baseline, no
+    change). Never raises; a failed read leaves the stored copy untouched."""
+    if not DOC_CHANGES: return None
+    now = int(now or time.time())
+    from . import indexer as I
+    docs = dict(meta().get("docs") or {}); delta = {}
+    for name, path in DOCS:
+        if http is None and not I.can_fetch(path): continue
+        prev = docs.get(name) or {}
+        try:
+            st, text = doc_fetch(path, prev, http)
+        except CheckError as e:
+            try: I._fail(path, str(e)[:120], e.retry)
+            except Exception: pass
+            continue
+        except Exception as e:
+            log.warning("protocol: %s doc check failed (%s)", name, type(e).__name__); continue
+        if text is None:   # 304: unchanged
+            docs[name] = dict(prev, checked=now, last_ok=now); continue
+        heads = doc_headings(text); old = prev.get("headings")
+        if old is not None:
+            d = _heading_delta(old, heads)
+            if d: delta[name] = d
+        docs[name] = dict(st, headings=heads, checked=now, last_ok=now, first_seen=prev.get("first_seen") or now)
+        try: _ok(path, now, st.get("bytes"))
+        except Exception: pass
+        if http is None: time.sleep(1)
+    db.put_blob(META, dict(meta(), docs=docs))
+    if delta:
+        cur = current_release(rel); ver = cur.get("version")
+        if ver:
+            ref = changelog_ref_from(cur, db.get_blob("notices")[0] or {})
+            _attach_doc_changes(ver, dict(doc_changes=delta, changelog_ref=ref), now)
+            try:
+                from . import htmlcache as HC; HC.drop_protocol_pins()
+            except Exception: pass
+    return delta or None
 
 # ---------------------------------------------------------------- params changes
 BOUNDARY_RX = re.compile(r"_(from|until)_(ts|epoch)$")
@@ -338,10 +461,12 @@ def events(kind=None, limit=500):
     out = []
     for r in db.q(sql, ((kind,) if kind else ()) + (int(limit),)):
         d = json.loads(r["detail"]) if r["detail"] else {}
-        out.append(dict(id=r["id"], ts=r["ts"], first_seen=r["first_seen"], kind=r["kind"], file=FILE_NAMES.get(r["file"]) if r["file"] else None,
-                        sha256_old=r["sha_old"], sha256_new=r["sha_new"], release_version=r["version"], release_txid=r["txid"],
-                        matches_release=r["matches_release"], changed_keys=d.get("changed_keys"), boundaries=d.get("boundaries"),
-                        changelog_ref=d.get("changelog_ref"), note=NOTES.get(r["version"]) if r["kind"] == "release" else None, changes=d.get("changes"), detail=d))
+        ev = dict(id=r["id"], ts=r["ts"], first_seen=r["first_seen"], kind=r["kind"], file=FILE_NAMES.get(r["file"]) if r["file"] else None,
+                  sha256_old=r["sha_old"], sha256_new=r["sha_new"], release_version=r["version"], release_txid=r["txid"],
+                  matches_release=r["matches_release"], changed_keys=d.get("changed_keys"), boundaries=d.get("boundaries"),
+                  changelog_ref=d.get("changelog_ref"), note=NOTES.get(r["version"]) if r["kind"] == "release" else None, changes=d.get("changes"), detail=d)
+        if d.get("doc_changes"): ev["doc_changes"] = d["doc_changes"]   # WS16: present only when the flag captured a change
+        out.append(ev)
     return out
 
 # ---------------------------------------------------------------- server-only releases

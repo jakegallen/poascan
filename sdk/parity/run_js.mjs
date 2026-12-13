@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict } from "../js/src/index.js";
+import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas } from "../js/src/index.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const vectors = JSON.parse(readFileSync(join(HERE, "vectors.json"), "utf8"));
@@ -16,8 +16,21 @@ const fixture = (name) => JSON.parse(readFileSync(join(HERE, "fixtures", `${name
 const toCamel = (s) => s.replace(/_([a-z0-9])/g, (_, c) => c.toUpperCase());
 const camelKeys = (obj) => Object.fromEntries(Object.entries(obj).map(([k, v]) => [toCamel(k), v]));
 
+// parseMakerOverview / parseMakerTools projected to the flat snake_case shape run_py.py emits, so the comparison dodges the
+// camelCase vs snake_case edge. Every projected field is a string, integer, boolean or null (no raw float), so the two languages
+// serialize the same bytes.
+const makerOv = (o) => ({ address: o.address, found: o.found, offers: o.counts.offers, open: o.counts.open,
+  filled: o.counts.filled, closed: o.counts.closed, fill_rate: o.fillRate, median_fill_s: o.medianFillS,
+  thin: o.thin, basis: o.basis, first_ts: o.firstTs, last_ts: o.lastTs, thin_below: o.thinBelow });
+const makerToolsProj = (o) => ({ agent: o.agent, fee_bp: o.feeBp, relist_next: o.relistNext,
+  relist_poa: o.relist.map((r) => (r.poa ?? null)), relist_want: o.relist.map((r) => (r.want_amount ?? null)),
+  relist_suggested: o.relist.map((r) => (r.suggested_price ?? null)), stats_fill_rate: o.stats.map((s) => (s.fill_rate ?? null)),
+  stats_median_px: o.stats.map((s) => (s.median_fill_px ?? null)), composer_pairs: o.composer.map((c) => (c.pair ?? null)) });
+
 const FNS = {
   poa: (c) => poa(...c.args),
+  maker_overview: (c) => makerOv(parseMakerOverview(fixture(c.fixture))),
+  maker_tools: (c) => makerToolsProj(parseMakerTools(fixture(c.fixture))),
   stage_of: (c) => stageOf(...c.args),
   book_read_state: (c) => bookReadState(...c.args),
   quote_plan: (c) => quotePlan(camelKeys(c.kwargs || {})),
@@ -35,8 +48,17 @@ const FNS = {
       prices: p.rungs.map((r) => r.pricePer1M), wants: p.rungs.map((r) => (r.params ? r.params.want_amount : null)),
       reason_codes: p.reasons.map((r) => r.code) };
   },
+  // S1 (SDK 0.9.0) read-only market normalizers over the pinned POASwap 1.1.25 bodies. Pure: no socket, no key, no money.
+  fx_rate: (c) => fxRate(c.fixture ? fixture(c.fixture) : c.args[0]),
+  recent_trades: (c) => recentTrades(fixture(c.fixture)),
+  best_quote: (c) => bestQuote(fixture(c.fixture)),
+  book_cost: (c) => bookCost(fixture(c.fixture), { pair: (c.kwargs && c.kwargs.pair) || undefined }),
   best_offer: (c) => bestOffer(fixture(c.fixture)),
   best_offers: (c) => bestOffers(fixture(c.fixture)),
+  fresh_health: (c) => freshHealth(fixture(c.fixture)),
+  fast_index: (c) => fastIndex(fixture(c.fixture)),
+  price_fields: (c) => priceFields(fixture(c.fixture)),
+  book_deltas: (c) => bookDeltas(fixture(c.fixture)),
   rate_label: (c) => rateLabel(...c.args),
   quorum_via_of: (c) => quorumViaOf(...c.args),
   is_idempotency_key: (c) => isIdempotencyKey(...c.args),

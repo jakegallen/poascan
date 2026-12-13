@@ -1,4 +1,4 @@
-"""WS8 db perf (spec jakegallen/poascan#323 section 8, flag POASCAN_DB_PERF, default off).
+"""WS8 db perf (spec jakegallen/poascan PR 323 section 8, flag POASCAN_DB_PERF, default off).
 
 Pure helpers for the Agent tx list read. Today poascan/server.py runs
 `SELECT * FROM txs WHERE from_addr=? OR to_addr=? ORDER BY ts DESC LIMIT 500`

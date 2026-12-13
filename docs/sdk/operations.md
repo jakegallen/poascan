@@ -6,7 +6,7 @@ JavaScript uses camelCase (`agentProfile`), Python uses snake_case (`agent_profi
 
 ## client.scan: POAScan API
 
-Spec version `1.26.463`, 145 operations. Base URL `https://poascan.io`.
+Spec version `1.26.464`, 146 operations. Base URL `https://poascan.io`.
 
 | JavaScript | Python | Request | Cost | Stability | Options | What it does |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -84,6 +84,7 @@ Spec version `1.26.463`, 145 operations. Base URL `https://poascan.io`.
 | `getEpochRecord(n)` | `get_epoch_record` | `GET /api/v1/epoch/{n}/record` | 1 | stable |  | One close record exactly as minepoa.com published it, in canonical form |
 | `getEstablishedHistory(address)` | `get_established_history` | `GET /api/v1/address/{address}/established` | 1 | stable |  | Established history of an address: the public inputs behind its standing |
 | `getGovernanceEcon()` | `get_governance_econ` | `GET /api/v1/governance/econ` | 1 | stable |  | Rules by close: estab_ttl, intake floor and rate, waitlist, settle cap and carry per epoch range of the segment |
+| `getGradedAnswers(address)` | `get_graded_answers` | `GET /api/v1/address/{address}/graded` | 1 | stable |  | Every graded answer of an address with its result and pay, newest first, a page at a time |
 | `getKinGroup(groupId)` | `get_kin_group` | `GET /api/v1/kin/{group_id}` | 1 | stable |  | One opt-in kin group: members, status and each member's latest claim |
 | `getReceipt(hash)` | `get_receipt` | `GET /api/v1/receipt/{hash}` | 1 | stable |  | Answer receipt for one answer (challenge) tx |
 | `getStanding(address)` | `get_standing` | `GET /api/v1/address/{address}/standing` | 2 | stable |  | Standing of an address: the drop-close estimate, the at-risk flag, pending answers and marks |
