@@ -105,6 +105,44 @@ ref2 = AP._catalog_full_scan()
 check("rules change rebuild equals the full scan", AP._stats_from_tables() == ref2)
 AP.STATS_RULES_VERSION -= 1
 
+# ---- 4b. a transfer stored final with memo NULL, given its memo later, is counted once (indexer COALESCE memo) ----
+wipe_tables(); AP.build_stats()
+base_dice = AP._stats_from_tables()["games"]["poa-dice"]["memos"]
+nm = put_tx(None, H1, ts=D2, final=1)                 # final at insert, but no memo yet: parked, not counted
+AP.build_stats()
+check("final row with no memo not counted yet",
+      AP._stats_from_tables()["games"]["poa-dice"]["memos"] == base_dice)
+db.write("UPDATE txs SET memo=? WHERE id=?", ("DICE1:bet 7", nm))   # memo arrives after finality
+AP.build_stats()                                      # pending recheck: now countable, counted once
+after_nm = AP._stats_from_tables()["games"]["poa-dice"]["memos"]
+AP.build_stats()                                      # run again: must not double count
+check("memo-after-final row counted once it gains a memo", after_nm == base_dice + 1)
+check("memo-after-final row counted exactly once (no double)",
+      AP._stats_from_tables()["games"]["poa-dice"]["memos"] == after_nm)
+
+# ---- 4c. a stale full build (reconcile) self heals drift: with the pending cap at 0 a parked row is evicted and
+#          lost, then a forced full rebuild recounts it from the table scan and matches the full scan again ----
+wipe_tables()
+save_cap, save_rec = AP._STATS_PENDING_CAP, AP.STATS_RECONCILE_S
+try:
+    AP._STATS_PENDING_CAP = 1                          # only the newest parked id survives; the older is evicted
+    p_evict = put_tx("DICE1:bet 8", H2, ts=D2, final=0)   # older non-final: parked then dropped at the cap
+    p_keep = put_tx("DICE1:bet 9", H2, ts=D2, final=0)    # newer non-final: kept
+    AP.build_stats()
+    pend_list = (db.get_blob(AP.STATS_WM_BLOB)[0] or {}).get("pending", [])
+    check("cap trims the oldest parked id", p_evict not in pend_list and p_keep in pend_list)
+    set_final(p_evict, 1)                              # now final and countable, but it is no longer parked
+    AP._STATS_PENDING_CAP = save_cap
+    AP.build_stats()                                   # normal incremental cannot see it: below watermark, not parked
+    check("incremental misses the evicted-then-final row (drift before reconcile)",
+          AP._stats_from_tables() != AP._catalog_full_scan())
+    AP.STATS_RECONCILE_S = 0                            # force the reconcile full rebuild on the next run
+    AP.build_stats()
+    check("reconcile full rebuild recounts the evicted row (self heal)",
+          AP._stats_from_tables() == AP._catalog_full_scan())
+finally:
+    AP._STATS_PENDING_CAP, AP.STATS_RECONCILE_S = save_cap, save_rec
+
 # ---- 5. flag off path is the full scan, unchanged ----
 AP.build_stats()
 A._cache.clear(); os.environ["POASCAN_APPS_STATS_V2"] = "1"

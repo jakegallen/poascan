@@ -1441,7 +1441,6 @@ JOBS = [  # name, fn, interval seconds, endpoint key used for backoff
     ("atp20", job_atp20, 300, None),   # unofficial ATP-20 replay from the local txs table; no minepoa traffic
     ("atp721", job_atp721, 300, None),   # unofficial ATP-721 replay from the local txs table; no minepoa traffic
     ("ac1art", job_ac1art, 300, None),   # unofficial AC1 artwork from the local txs table; no minepoa traffic
-    ("apps_stats", lambda: __import__("poascan.apps", fromlist=["x"]).stats_job(), 300, None),   # WS18: keep the app_stats_* summary tables current off the request path; no-op unless POASCAN_APPS_STATS_V2=1; local only
     ("sample", job_sample, 1800, "/api/explorer/tx/:id"),
     ("links", job_links, 600, "/api/explorer/tx/:id"),   # chains-update tx bodies, once each
     ("vault_links", lambda: __import__("poascan.wallet", fromlist=["x"]).job(), 600, "/api/links"),   # 1.26.187: bulk /api/links (about 1 KB) every 10 min
@@ -1458,6 +1457,13 @@ JOBS = [  # name, fn, interval seconds, endpoint key used for backoff
     ("routewatch", lambda: __import__("poascan.routewatch", fromlist=["x"]).job(), 60, None),   # 1.26.188: route halts from the reads above; no upstream call
     ("milestones", lambda: __import__("poascan.milestones", fromlist=["x"]).job(), 300, None),   # upgrade milestones from live state; no upstream call   # one keyless GET per hosted route, only while maintenance is on
 ]
+
+# WS18: the apps_stats summary-table refresh joins the slow loop only when POASCAN_APPS_STATS_V2 is on (same check as
+# apps._stats_on). With the flag off JOBS is byte-identical to before: no extra 300 s pass, no job:apps_stats blob,
+# no added loop spacing sleep. apps is imported lazily inside the lambda to avoid an import cycle (ui and analytics
+# import indexer), matching the other cross-module jobs here.
+if os.environ.get("POASCAN_APPS_STATS_V2", "0") in ("1", "true"):
+    JOBS.append(("apps_stats", lambda: __import__("poascan.apps", fromlist=["x"]).stats_job(), 300, None))
 
 # POASCAN_PRICE_PARITY only: splice pxref in just before fx (which reads the copy it refreshes). The swap module only
 # carries pxref when the flag is on, so with the flag off JOBS is byte-identical to before.

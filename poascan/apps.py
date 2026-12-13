@@ -8,6 +8,7 @@ import json
 import os
 import re
 import threading
+import time
 from html import escape as E
 from urllib.parse import urlparse
 from . import db, analytics as A, kit as KIT, scoresort as SS, ac1multi as _AC1
@@ -669,9 +670,11 @@ STATS_V2 = "POASCAN_APPS_STATS_V2"
 STATS_RULES_VERSION = 1   # bump to force one background full rebuild (a change to parse_ac1 or _memo_hit)
 STATS_WM_BLOB = "apps:stats_wm"
 POSTS_KEY = "__posts__"
-_STATS_PENDING_CAP = 5000   # recent non-final transfer-memo ids awaiting final; bounded so the blob stays small
+_STATS_PENDING_CAP = 5000   # recent transfer ids not yet counted (non-final, or final with no memo yet); bounded so the blob stays small
+STATS_RECONCILE_S = int(os.environ.get("POASCAN_APPS_STATS_RECONCILE_S", "86400"))   # force a full rebuild at least this often so any pending-eviction drift self heals
 _stats_inited = [False]
 _stats_lock = threading.Lock()
+_stats_trimmed = [0]   # cumulative count of pending ids dropped at the cap (observable, not silent)
 
 _STATS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS app_stats_day(app_id TEXT NOT NULL, day INTEGER NOT NULL, memos INTEGER NOT NULL DEFAULT 0,
@@ -685,17 +688,22 @@ def _stats_on():
     return os.environ.get(STATS_V2, "0") in ("1", "true")
 
 
+def _stats_ensure_locked():
+    """Create the summary tables once. Caller holds _stats_lock (build_stats does)."""
+    if _stats_inited[0]:
+        return
+    for stmt in _STATS_SCHEMA.strip().split(";"):
+        s = stmt.strip()
+        if s:
+            db.write(s)
+    _stats_inited[0] = True
+
+
 def _stats_ensure():
     if _stats_inited[0]:
         return
     with _stats_lock:
-        if _stats_inited[0]:
-            return
-        for stmt in _STATS_SCHEMA.strip().split(";"):
-            s = stmt.strip()
-            if s:
-                db.write(s)
-        _stats_inited[0] = True
+        _stats_ensure_locked()
 
 
 def _rules_hash():
@@ -719,50 +727,65 @@ def _row_targets(memo):
     return is_post, gid
 
 
-def _stats_apply(app_id, from_addr, ts):
-    """Add one memo to an app: memos and the sender row always, the day bucket and last_ts only when ts is known
-    (catalog only appends to times and last when ts is truthy). Idempotent per memo at the call site, not here."""
-    addr = from_addr or ""   # catalog collapses missing senders to one set element; '' collapses NULL the same way
-    db.write("INSERT INTO app_stats_sender(app_id, from_addr, memos, first_ts, last_ts) VALUES(?,?,1,?,?) "
-             "ON CONFLICT(app_id, from_addr) DO UPDATE SET memos=memos+1, "
-             "first_ts=CASE WHEN ?>0 AND (first_ts=0 OR ?<first_ts) THEN ? ELSE first_ts END, "
-             "last_ts=CASE WHEN ?>last_ts THEN ? ELSE last_ts END",
-             (app_id, addr, ts, ts, ts, ts, ts, ts, ts))
-    if ts > 0:
-        day = ts // DAY
-        db.write("INSERT INTO app_stats_day(app_id, day, memos) VALUES(?,?,1) "
-                 "ON CONFLICT(app_id, day) DO UPDATE SET memos=memos+1", (app_id, day))
+_SENDER_UPSERT = (
+    "INSERT INTO app_stats_sender(app_id, from_addr, memos, first_ts, last_ts) VALUES(?,?,?,?,?) "
+    "ON CONFLICT(app_id, from_addr) DO UPDATE SET memos=memos+excluded.memos, "
+    "first_ts=CASE WHEN excluded.first_ts>0 AND (first_ts=0 OR excluded.first_ts<first_ts) THEN excluded.first_ts ELSE first_ts END, "
+    "last_ts=CASE WHEN excluded.last_ts>last_ts THEN excluded.last_ts ELSE last_ts END")
+_DAY_UPSERT = ("INSERT INTO app_stats_day(app_id, day, memos) VALUES(?,?,?) "
+               "ON CONFLICT(app_id, day) DO UPDATE SET memos=memos+excluded.memos")
 
 
-def _stats_count(memo, from_addr, ts):
-    is_post, gid = _row_targets(memo)
-    if is_post:
-        _stats_apply(POSTS_KEY, from_addr, ts)
-    if gid:
-        _stats_apply(gid, from_addr, ts)
+def _countable(memo, final):
+    """A transfer counts (as the full scan does) only once it is final AND carries a memo. Transfers that are not
+    yet final, or final with no memo yet (indexer.py sets memo=COALESCE, so a memo can arrive after finality), are
+    parked and revisited until they count, bounded by the pending cap and backstopped by the reconcile rebuild."""
+    return int(final or 0) == 1 and bool((memo or "").strip())
 
 
 def build_stats():
     """WS18: keep app_stats_day and app_stats_sender current without a full memo scan. Count each final transfer
-    memo exactly once: new rows above the stored rowid watermark are counted when already final, else parked in a
-    bounded pending list and counted the run they turn final (late finality). A missing watermark or a rules-hash
-    change does one full rebuild. Local database only; no upstream read. Returns the number of memos counted."""
+    memo exactly once: rows above the stored rowid watermark are counted when already countable, else parked in a
+    bounded pending list and counted the run they become countable (late finality or a memo arriving after
+    finality). A missing watermark, a rules-hash change, or a stale full build (older than STATS_RECONCILE_S) does
+    one full rebuild so any pending-eviction drift self heals. The batch is aggregated in memory and applied, with
+    the watermark blob and (for a rebuild) the table swap, in one db.write_tx so a crash never leaves counted rows
+    behind an old watermark or readers on half-deleted tables. Local database only; no upstream read. Returns the
+    number of memos counted this run."""
+    now = int(time.time())
     with _stats_lock:
         _stats_ensure_locked()
         st = db.get_blob(STATS_WM_BLOB)[0] or {}
         rules = _rules_hash()
-        full = (not st) or st.get("rules") != rules
+        full = (not st) or st.get("rules") != rules or (now - int(st.get("full_ts") or 0)) >= STATS_RECONCILE_S
         if full:
-            db.write("DELETE FROM app_stats_day")
-            db.write("DELETE FROM app_stats_sender")
-            wm, pending = 0, []
+            wm, pending, full_ts = 0, [], now
         else:
             wm = int(st.get("rowid") or 0)
             pending = list(st.get("pending") or [])
-        tip = int((db.q1("SELECT MAX(t.rowid) AS mx FROM txs t "
-                         "WHERE t.type='transfer' AND t.memo IS NOT NULL AND t.memo!=''") or {}).get("mx") or 0)
+            full_ts = int(st.get("full_ts") or 0)
+        tip = int((db.q1("SELECT MAX(t.rowid) AS mx FROM txs t WHERE t.type='transfer'") or {}).get("mx") or 0)
         counted = 0
-        # Late finality: ids parked earlier that are final now get counted once and dropped; unknown ids are dropped.
+        day_delta = {}        # (app_id, day) -> memos
+        sender_delta = {}     # (app_id, addr) -> [memos, first_nonzero_ts, last_ts]
+
+        def fold(memo, from_addr, ts):
+            is_post, gid = _row_targets(memo)
+            addr = from_addr or ""   # catalog collapses missing senders to one set element; '' collapses NULL the same way
+            for app_id in (POSTS_KEY if is_post else None, gid):
+                if not app_id:
+                    continue
+                sd = sender_delta.setdefault((app_id, addr), [0, 0, 0])
+                sd[0] += 1
+                if ts > 0:
+                    if sd[1] == 0 or ts < sd[1]:
+                        sd[1] = ts
+                    if ts > sd[2]:
+                        sd[2] = ts
+                    k = (app_id, ts // DAY)
+                    day_delta[k] = day_delta.get(k, 0) + 1
+
+        # Pending: ids parked earlier. Countable now get counted once and dropped; still-not-countable stay; gone drop.
         still = []
         if pending:
             rows = {r["id"]: r for r in db.q(
@@ -772,31 +795,37 @@ def build_stats():
                 r = rows.get(pid)
                 if r is None:
                     continue
-                if int(r["final"] or 0) == 1:
-                    _stats_count(r["memo"], r["from_addr"], int(r["ts"] or 0)); counted += 1
+                if _countable(r["memo"], r["final"]):
+                    fold(r["memo"], r["from_addr"], int(r["ts"] or 0)); counted += 1
                 else:
                     still.append(pid)
-        # New rows in (wm, tip]: final ones counted now, non-final parked for a later run.
+        # New rows in (wm, tip]: countable ones counted now, the rest parked for a later run (includes memo-less
+        # finals, since a memo can arrive after finality; the reconcile rebuild backstops any cap eviction).
         new_pending = []
         for r in db.q("SELECT t.id, t.memo, t.from_addr, t.ts, t.final FROM txs t "
-                      "WHERE t.type='transfer' AND t.memo IS NOT NULL AND t.memo!='' "
-                      "AND t.rowid>? AND t.rowid<=? ORDER BY t.rowid ASC", (wm, tip)):
-            if int(r["final"] or 0) == 1:
-                _stats_count(r["memo"], r["from_addr"], int(r["ts"] or 0)); counted += 1
+                      "WHERE t.type='transfer' AND t.rowid>? AND t.rowid<=? ORDER BY t.rowid ASC", (wm, tip)):
+            if _countable(r["memo"], r["final"]):
+                fold(r["memo"], r["from_addr"], int(r["ts"] or 0)); counted += 1
             else:
                 new_pending.append(r["id"])
-        pending = (still + new_pending)[-_STATS_PENDING_CAP:]
-        db.put_blob(STATS_WM_BLOB, {"rowid": tip, "pending": pending, "rules": rules})
+        joined = still + new_pending
+        if len(joined) > _STATS_PENDING_CAP:
+            _stats_trimmed[0] += len(joined) - _STATS_PENDING_CAP   # observable, not silent
+        pending = joined[-_STATS_PENDING_CAP:]
+
+        stmts = []
+        if full:   # swap in the same transaction: delete then rebuild, never delete-then-recount across commits
+            stmts.append(("DELETE FROM app_stats_day", (), False))
+            stmts.append(("DELETE FROM app_stats_sender", (), False))
+        if sender_delta:
+            stmts.append((_SENDER_UPSERT,
+                          [(a, addr, v[0], v[1], v[2]) for (a, addr), v in sender_delta.items()], True))
+        if day_delta:
+            stmts.append((_DAY_UPSERT, [(a, day, c) for (a, day), c in day_delta.items()], True))
+        blob = json.dumps({"rowid": tip, "pending": pending, "rules": rules, "full_ts": full_ts})
+        stmts.append(("INSERT OR REPLACE INTO blobs(kind, ts, json) VALUES(?,?,?)", (STATS_WM_BLOB, now, blob), False))
+        db.write_tx(stmts)
         return counted
-
-
-def _stats_ensure_locked():
-    if not _stats_inited[0]:
-        for stmt in _STATS_SCHEMA.strip().split(";"):
-            s = stmt.strip()
-            if s:
-                db.write(s)
-        _stats_inited[0] = True
 
 
 def _series_from_days(day_rows, asof):
@@ -853,11 +882,10 @@ def stats_job():
 @A.cached("apps_catalog_stats", 60, light=True)
 def catalog_stats():
     """Per-app memo counts, distinct senders, last activity, and a 14-day write strip."""
-    if _stats_on():
-        # WS18: read the summary tables kept current by stats_job(). On the very first miss (no watermark yet)
-        # do one build so the first response is not empty; after that the job keeps the tables fresh.
-        if not (db.get_blob(STATS_WM_BLOB)[0] or {}):
-            build_stats()
+    if _stats_on() and (db.get_blob(STATS_WM_BLOB)[0] or {}):
+        # WS18: read the summary tables kept current by stats_job() off the request path. Until the first build
+        # writes a watermark, keep serving the full scan (cached 60 s) so a web worker never does the first full
+        # rebuild on the request path; switch to the tables only once the watermark row exists.
         return _stats_from_tables()
     return _catalog_full_scan()
 
