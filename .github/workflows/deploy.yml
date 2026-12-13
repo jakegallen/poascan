@@ -620,6 +620,8 @@ jobs:
         run: python tools/marker_local_test.py
       - name: Interactive API reference (/api/reference renders within the strict CSP, /api links it, static renderer served as JS) and robots steering AI crawlers to the API off /address/ /tx/
         run: python tools/apiref_test.py
+      - name: WS14 table retention (POASCAN_RETENTION, off) prunes only the diagnostic tables oldest first in 5,000 batches, never past the keep limit, never in a close window, never txs or swaps; dry run plans only; db.tables report orders by bytes
+        run: python tools/retention_test.py
 
   deploy:
     needs: test
