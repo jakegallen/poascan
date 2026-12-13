@@ -620,6 +620,8 @@ jobs:
         run: python tools/marker_local_test.py
       - name: Interactive API reference (/api/reference renders within the strict CSP, /api links it, static renderer served as JS) and robots steering AI crawlers to the API off /address/ /tx/
         run: python tools/apiref_test.py
+      - name: WS11 metrics (/ops/metrics Prometheus text behind POASCAN_METRICS and the stats token; render format, no PII, flag-off 404 byte-identical, pinned counts)
+        run: python tools/metrics_test.py
 
   deploy:
     needs: test
