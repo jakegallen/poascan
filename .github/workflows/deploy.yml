@@ -620,6 +620,8 @@ jobs:
         run: python tools/marker_local_test.py
       - name: Interactive API reference (/api/reference renders within the strict CSP, /api links it, static renderer served as JS) and robots steering AI crawlers to the API off /address/ /tx/
         run: python tools/apiref_test.py
+      - name: Agent event stream pure core (WS13, POASCAN_STREAM_V2 off) ring, resume by Last-Event-ID, reset on gap, emit-and-close SSE with a version frame and hb, collector ordering and windowing
+        run: python tools/scan_stream_test.py
 
   deploy:
     needs: test
