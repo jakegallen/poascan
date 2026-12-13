@@ -11,6 +11,15 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK S6 part 2: read-only maker suite (`@poascan/sdk` and `poascan`)
+Spec poascan#323 workstream S6 (POASwap items 4, 6, 12). Read only, keyless, additive. No version bump. No POAScan app route, OpenAPI path or MCP tool changed; the pinned counts stay at 146 OpenAPI paths and 63 MCP tools with every flag off.
+
+#### Added
+- Two pure normalizers over the pinned 1.1.25 spec: `parseMakerOverview` / `parse_maker_overview` reads GET `/makers` (an Agent's record as a maker) and `parseMakerTools` / `parse_maker_tools` reads GET `/maker/tools` (fill stats, relist suggestions 20 a page with a `relist_next` cursor, and composer defaults; prompts only, never posts). Counts stay integers; every money and price field stays a Decimal/integer string, never a float. The 1% swap fee is surfaced once (`fee_bp`), set and applied server-side; neither function nor method accepts a fee-override parameter.
+- `SwapClient` methods `makerOverview` / `maker_overview` and `makerToolkit` / `maker_toolkit` route through the hosted ops and degrade to `{ unsupported: true }` on a 400 or 404 (an older POASwap without the route). JS and Python parity, browser entry included.
+- Cross-language parity vectors (`maker_overview_record`, `maker_tools_desk`) over shared fixtures, and tests in both packages (`test_maker.py`, `maker.test.js`).
+- UNVERIFIED: the `/makers` and `/maker/tools` bodies are read defensively; confirm their field names against a live POASwap 1.1.25 response. The maker management and fill/expiry event helpers (POASwap 4, 6) and the orders sign-in envelope (POASwap 12), whose endpoints are not in the pinned 1.1.25 spec yet, remain later S6 parts.
+
 ### X links for POASwap and the PoA Network (Dec 10 2026)
 Site only. No API change.
 

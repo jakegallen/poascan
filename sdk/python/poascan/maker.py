@@ -245,3 +245,113 @@ def parse_ladder(body):
     rungs = [r for r in (rows or []) if isinstance(r, dict)]
     total = d.get("total_poa", d.get("poa", d.get("total")))
     return {"rungs": rungs, "total_poa": str(total) if isinstance(total, (str, int)) and not isinstance(total, bool) else None, "raw": d}
+
+
+# S6 (part 2): read-only maker suite over the pinned 1.1.25 spec. parse_maker_overview normalizes GET /makers (an Agent's record
+# as a maker); parse_maker_tools normalizes GET /maker/tools (fill stats, relist suggestions 20 a page with a relist_next cursor,
+# and composer defaults; prompts only, never posts). Both are pure: no reads, no writes, nothing signs, holds a key or pays, and
+# neither takes a fee-override parameter. Money stays the server's Decimal strings (no float); counts stay integers. The 1% swap
+# fee is set and applied once by POASwap server-side; the SDK only mirrors SWAP_FEE_BP. UNVERIFIED: the two bodies are read
+# defensively; confirm their field names against a live POASwap 1.1.25 response.
+
+# The 1% swap fee, mirrored from the market module so the maker suite surfaces the same constant. Never configurable from here.
+SWAP_FEE_BP = 100
+
+# Fields on a relist suggestion or composer default that are money or a price; each is kept as the server's Decimal/integer string,
+# never parsed to a float. Anything else on the row is passed through unchanged.
+_MAKER_MONEY_KEYS = ("poa", "want", "want_amount", "amount", "price_per_1m", "per_1m_poa", "px", "min_poa",
+                     "cost_lamports", "fee_lamports", "cost_sol", "cost_usd", "usd", "sol", "volume_poa", "poa_after_fee")
+
+
+def _maker_money(v):
+    """Keep a money value as the server's string (or stringify a plain integer), else None. Never returns a float."""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, str):
+        return v
+    if isinstance(v, int):
+        return str(v)
+    return str(v)
+
+
+def _maker_count(v):
+    """Keep a count as its integer, else None. Booleans and floats are not counts."""
+    if isinstance(v, bool) or v is None:
+        return None
+    return v if isinstance(v, int) else None
+
+
+def _money_row(row):
+    """Copy a dict row, stringifying every money/price field in _MAKER_MONEY_KEYS and passing everything else through unchanged.
+    Deterministic key order so the JS and Python SDKs produce the same object."""
+    r = row if isinstance(row, dict) else {}
+    out = {}
+    for k, v in r.items():
+        out[k] = _maker_money(v) if k in _MAKER_MONEY_KEYS else v
+    return out
+
+
+def parse_maker_overview(body):
+    """Normalize GET /makers (SwapClient().makers(agent=...)) into one Agent's maker record. The last-10-closes counts stay
+    integers; release_rate_10c stays the server's Decimal string (or None). found is the server's flag, else inferred from the
+    presence of an address. raw carries the untouched body. UNVERIFIED shape; read defensively."""
+    d = body if isinstance(body, dict) else {}
+    addr = d.get("address", d.get("addr", d.get("agent")))
+    found = d.get("found")
+    if not isinstance(found, bool):
+        found = addr is not None
+    return {
+        "address": addr,
+        "name": d.get("name"),
+        "profile": d.get("profile"),
+        "found": found,
+        # Release record over the last 10 closes. Counts, not money; integers or None.
+        "last_10_closes": {
+            "released": _maker_count(d.get("released_10c")),
+            "takes_resolved": _maker_count(d.get("takes_resolved_10c")),
+            "lapsed_unsigned": _maker_count(d.get("lapsed_unsigned_10c")),
+            "offers_unreceipted": _maker_count(d.get("offers_unreceipted_10c")),
+            "other": _maker_count(d.get("other_10c")),
+        },
+        # A ratio (released over resolved) the server sends as a string; kept as a string, never a float, or None when it has none.
+        "release_rate_10c": _maker_money(d.get("release_rate_10c")),
+        "released_all_time": _maker_count(d.get("released_all_time")),
+        "as_of": d.get("as_of"),
+        "raw": d,
+    }
+
+
+def parse_maker_tools(body):
+    """Normalize GET /maker/tools (SwapClient().maker_tools(agent=..., rl=...)) into {"agent", "fill_stats", "relist",
+    "relist_next", "defaults", "fee_bp", "raw"}. relist is the suggestion list (20 a page); relist_next is the cursor for the next
+    page (pass it back as rl). Each relist row and the composer defaults keep money/price fields as Decimal/integer strings (never a
+    float); fill_stats is passed through (its counts stay integers). Prompts only: nothing here posts. UNVERIFIED shape; read
+    defensively."""
+    d = body if isinstance(body, dict) else {}
+    relist = None
+    for k in ("relist", "relist_suggestions", "suggestions", "offers", "items"):
+        if isinstance(d.get(k), list):
+            relist = d[k]
+            break
+    rows = [_money_row(r) for r in (relist or []) if isinstance(r, dict)]
+    nxt = d.get("relist_next", d.get("next", d.get("rl")))
+    defaults = None
+    for k in ("defaults", "composer_defaults", "composer"):
+        if isinstance(d.get(k), dict):
+            defaults = d[k]
+            break
+    fill_stats = None
+    for k in ("fill_stats", "stats", "fills"):
+        if isinstance(d.get(k), dict):
+            fill_stats = d[k]
+            break
+    return {
+        "agent": d.get("agent", d.get("address", d.get("addr"))),
+        "fill_stats": fill_stats,
+        "relist": rows,
+        "relist_next": nxt if isinstance(nxt, (str, int)) and not isinstance(nxt, bool) else None,
+        "defaults": _money_row(defaults) if isinstance(defaults, dict) else None,
+        # The 1% swap fee POASwap applies once, server-side; surfaced here so a maker sees the same figure the book and quotes use.
+        "fee_bp": SWAP_FEE_BP,
+        "raw": d,
+    }

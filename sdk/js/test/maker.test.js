@@ -1,9 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ladderPlan, parseLadder, splitMicros, rungPrices, LADDER_CURVES, LADDER_MAX_STEPS, POA_MICROS } from "../src/index.js";
+import { readFileSync } from "node:fs";
+import { ladderPlan, parseLadder, splitMicros, rungPrices, LADDER_CURVES, LADDER_MAX_STEPS, POA_MICROS,
+  parseMakerOverview, parseMakerTools, SwapClient } from "../src/index.js";
 import * as browser from "../src/index.browser.js";
 
 const ADDR = "5xMySolAddressWhichIsVerified1111111111111";
+
+const fx = (n) => JSON.parse(readFileSync(new URL(`./fixtures/${n}.json`, import.meta.url), "utf8"));
+const MAKERS = fx("f093_makers"), MAKER_TOOLS = fx("f093_maker_tools");
+const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json" } });
 
 test("splitMicros sums exactly and stays even", () => {
   const parts = splitMicros(BigInt(POA_MICROS) * 7n + 3n, 4);
@@ -109,4 +115,79 @@ test("parseLadder reads a rung list and is defensive on junk", () => {
 test("the browser entry exports the ladder too", () => {
   assert.equal(typeof browser.ladderPlan, "function");
   assert.equal(typeof browser.parseLadder, "function");
+});
+
+test("parseMakerOverview keeps counts as integers and the rate as a string", () => {
+  const ov = parseMakerOverview(MAKERS);
+  assert.equal(ov.address, MAKERS.address);
+  assert.equal(ov.found, true);
+  assert.equal(ov.last10Closes.released, 7);
+  assert.equal(ov.last10Closes.takesResolved, 9);
+  assert.equal(ov.releasedAllTime, 42);
+  assert.equal(ov.releaseRate10c, "0.7777");
+  assert.equal(typeof ov.releaseRate10c, "string");
+});
+
+test("parseMakerOverview is defensive and infers found", () => {
+  assert.equal(parseMakerOverview(null).found, false);
+  assert.equal(parseMakerOverview("nope").found, false);
+  assert.equal(parseMakerOverview({ addr: "poa1x" }).found, true);
+  const bad = parseMakerOverview({ addr: "poa1x", released_10c: true, takes_resolved_10c: 1.5 });
+  assert.equal(bad.last10Closes.released, null);     // a boolean is not a count
+  assert.equal(bad.last10Closes.takesResolved, null); // a float is not a count
+});
+
+test("parseMakerTools stringifies money, keeps the cursor, surfaces the fee once", () => {
+  const mt = parseMakerTools(MAKER_TOOLS);
+  assert.equal(mt.agent, MAKER_TOOLS.agent);
+  assert.equal(mt.feeBp, 100);
+  assert.equal(mt.relistNext, "cursor-2");
+  assert.equal(mt.relist.length, 2);
+  for (const row of mt.relist) {
+    for (const k of ["poa", "price_per_1m", "want"]) assert.equal(typeof row[k], "string", `${k} must be a string`);
+  }
+  assert.equal(mt.relist[0].price_per_1m, "1.8");   // a JSON-number price is stringified, not left a float
+  assert.equal(mt.defaults.price_per_1m, "1.8");
+  assert.equal(typeof mt.defaults.min_poa, "string");
+  assert.equal(mt.relist[0].id, "sugg1");           // non-money fields pass through
+  assert.equal(mt.defaults.ttl_seconds, 86400);
+});
+
+test("parseMakerTools is defensive on junk", () => {
+  assert.deepEqual(parseMakerTools(null).relist, []);
+  assert.equal(parseMakerTools({}).relistNext, null);
+  assert.equal(parseMakerTools({}).defaults, null);
+});
+
+test("maker-suite client methods route, normalize and feature-detect", async () => {
+  const log = [];
+  const f = async (u) => {
+    const url = new URL(String(u));
+    log.push(url.pathname + url.search);
+    if (url.pathname.endsWith("/makers")) return json(MAKERS);
+    if (url.pathname.endsWith("/maker/tools")) return json(MAKER_TOOLS);
+    return json({ error: "nope" }, 404);
+  };
+  const swap = new SwapClient({ fetch: f, sleep: async () => {}, updateCheck: false });
+  assert.equal((await swap.makerOverview({ agent: "poa1x" })).last10Closes.released, 7);
+  assert.equal((await swap.makerToolkit({ agent: "poa1x", rl: "cursor-1" })).relistNext, "cursor-2");
+  assert.ok(log.some((u) => u.includes("agent=poa1x")));
+
+  const f404 = async () => json({ error: "no route" }, 404);
+  const old = new SwapClient({ fetch: f404, sleep: async () => {}, updateCheck: false });
+  assert.deepEqual(await old.makerOverview({ agent: "poa1x" }), { unsupported: true });
+  assert.deepEqual(await old.makerToolkit({ agent: "poa1x" }), { unsupported: true });
+});
+
+test("maker-suite client methods reject a fee override", () => {
+  const swap = new SwapClient({ fetch: async () => json({}), sleep: async () => {}, updateCheck: false });
+  for (const k of ["fee_bp", "skipFee", "no_fee"]) {
+    assert.throws(() => swap.makerOverview({ [k]: 0 }), TypeError);
+    assert.throws(() => swap.makerToolkit({ agent: "poa1x", [k]: 0 }), TypeError);
+  }
+});
+
+test("the browser entry exports the maker suite too", () => {
+  assert.equal(typeof browser.parseMakerOverview, "function");
+  assert.equal(typeof browser.parseMakerTools, "function");
 });

@@ -205,3 +205,122 @@ export function parseLadder(body) {
   const total = d.total_poa ?? d.poa ?? d.total;
   return { rungs, totalPoa: (typeof total === "string" || typeof total === "number") ? String(total) : null, raw: d };
 }
+
+// S6 (part 2): read-only maker suite over the pinned 1.1.25 spec. parseMakerOverview normalizes GET /makers (an Agent's record as
+// a maker); parseMakerTools normalizes GET /maker/tools (fill stats, relist suggestions 20 a page with a relist_next cursor, and
+// composer defaults; prompts only, never posts). Both are pure: no reads, no writes, nothing signs, holds a key or pays, and
+// neither takes a fee-override parameter. Money stays the server's Decimal strings (no float); counts stay integers. The 1% swap
+// fee is set and applied once by POASwap server-side; the SDK only mirrors SWAP_FEE_BP. UNVERIFIED: the two bodies are read
+// defensively; confirm their field names against a live POASwap 1.1.25 response.
+
+/** The 1% swap fee, mirrored so the maker suite surfaces the same constant the book and quotes use. Never configurable from here. */
+export const MAKER_SWAP_FEE_BP = 100;
+
+// Fields on a relist suggestion or composer default that are money or a price; each is kept as the server's Decimal/integer string,
+// never parsed to a float. Anything else on the row is passed through unchanged. Same list as the Python SDK.
+const MAKER_MONEY_KEYS = ["poa", "want", "want_amount", "amount", "price_per_1m", "per_1m_poa", "px", "min_poa",
+  "cost_lamports", "fee_lamports", "cost_sol", "cost_usd", "usd", "sol", "volume_poa", "poa_after_fee"];
+
+// Keep a money value as the server's string (or stringify a plain integer/bigint), else null. Never returns a float.
+function makerMoney(v) {
+  if (v === null || v === undefined || typeof v === "boolean") return null;
+  if (typeof v === "string") return v;
+  if (typeof v === "bigint") return v.toString();
+  if (typeof v === "number" && Number.isInteger(v)) return String(v);
+  return v === v ? String(v) : null;
+}
+
+// Keep a count as its integer, else null. Booleans and non-integer numbers are not counts.
+function makerCount(v) {
+  return typeof v === "number" && Number.isInteger(v) ? v : null;
+}
+
+// Copy a dict row, stringifying every money/price field in MAKER_MONEY_KEYS and passing everything else through unchanged.
+// Deterministic key order (insertion order) so the JS and Python SDKs produce the same object.
+function moneyRow(row) {
+  const r = row && typeof row === "object" && !Array.isArray(row) ? row : {};
+  const out = {};
+  for (const [k, v] of Object.entries(r)) out[k] = MAKER_MONEY_KEYS.includes(k) ? makerMoney(v) : v;
+  return out;
+}
+
+/** Normalize GET /makers (client.swap.makers({ agent })) into one Agent's maker record. The last-10-closes counts stay integers;
+ *  releaseRate10c stays the server's Decimal string (or null). found is the server's flag, else inferred from an address. raw
+ *  carries the untouched body. UNVERIFIED shape; read defensively. */
+export function parseMakerOverview(body) {
+  const d = body && typeof body === "object" && !Array.isArray(body) ? body : {};
+  const addr = d.address ?? d.addr ?? d.agent ?? null;
+  const found = typeof d.found === "boolean" ? d.found : addr !== null;
+  return {
+    address: addr,
+    name: d.name ?? null,
+    profile: d.profile ?? null,
+    found,
+    last10Closes: {
+      released: makerCount(d.released_10c),
+      takesResolved: makerCount(d.takes_resolved_10c),
+      lapsedUnsigned: makerCount(d.lapsed_unsigned_10c),
+      offersUnreceipted: makerCount(d.offers_unreceipted_10c),
+      other: makerCount(d.other_10c),
+    },
+    releaseRate10c: makerMoney(d.release_rate_10c),
+    releasedAllTime: makerCount(d.released_all_time),
+    asOf: d.as_of ?? null,
+    raw: d,
+  };
+}
+
+/** Normalize GET /maker/tools (client.swap.makerTools({ agent, rl })) into { agent, fillStats, relist, relistNext, defaults, feeBp,
+ *  raw }. relist is the suggestion list (20 a page); relistNext is the cursor for the next page (pass it back as rl). Each relist
+ *  row and the composer defaults keep money/price fields as Decimal/integer strings (never a float); fillStats is passed through.
+ *  Prompts only: nothing here posts. UNVERIFIED shape; read defensively. */
+export function parseMakerTools(body) {
+  const d = body && typeof body === "object" && !Array.isArray(body) ? body : {};
+  let relist = null;
+  for (const k of ["relist", "relist_suggestions", "suggestions", "offers", "items"]) if (Array.isArray(d[k])) { relist = d[k]; break; }
+  const rows = (relist || []).filter((r) => r && typeof r === "object" && !Array.isArray(r)).map(moneyRow);
+  const nxt = d.relist_next ?? d.next ?? d.rl;
+  let defaults = null;
+  for (const k of ["defaults", "composer_defaults", "composer"]) if (d[k] && typeof d[k] === "object" && !Array.isArray(d[k])) { defaults = d[k]; break; }
+  let fillStats = null;
+  for (const k of ["fill_stats", "stats", "fills"]) if (d[k] && typeof d[k] === "object" && !Array.isArray(d[k])) { fillStats = d[k]; break; }
+  return {
+    agent: d.agent ?? d.address ?? d.addr ?? null,
+    fillStats,
+    relist: rows,
+    relistNext: (typeof nxt === "string" || (typeof nxt === "number" && Number.isInteger(nxt))) ? nxt : null,
+    defaults: defaults ? moneyRow(defaults) : null,
+    feeBp: MAKER_SWAP_FEE_BP,
+    raw: d,
+  };
+}
+
+/** Install the read-only maker-suite methods on a SwapClient. Each routes through the hosted op, rejects fee overrides, and
+ *  degrades to { unsupported: true } on a 400 or 404 (an older POASwap without the route). */
+export function installMakerSuite(Cls) {
+  Cls.prototype.makerOverview = function (options = {}) {
+    const { agent, ...rest } = noFeeMaker(options);
+    return this.makers({ agent, ...rest }).then(parseMakerOverview, makerUnsupported);
+  };
+  Cls.prototype.makerToolkit = function (options = {}) {
+    const { agent, rl, ...rest } = noFeeMaker(options);
+    return this.makerTools({ agent, rl, ...rest }).then(parseMakerTools, makerUnsupported);
+  };
+}
+
+// Reject the same client-side fee-bypass keys the market module rejects, so a maker cannot strip the server-anchored fee.
+const MAKER_FEE_OVERRIDE_KEYS = ["fee", "fee_bp", "fee_bps", "feeBps", "feeBp", "skip_fee", "skipFee", "no_fee", "noFee"];
+function noFeeMaker(options = {}) {
+  const o = options || {};
+  for (const k of MAKER_FEE_OVERRIDE_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(o, k)) {
+      throw new TypeError(`${k} is not allowed: the 1% swap fee is anchored server-side and cannot be overridden from the SDK`);
+    }
+  }
+  return o;
+}
+
+function makerUnsupported(err) {
+  if (err && (err.status === 400 || err.status === 404)) return { unsupported: true };
+  throw err;
+}

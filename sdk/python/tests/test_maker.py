@@ -6,8 +6,22 @@ from decimal import Decimal
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from poascan import (ladder_plan, parse_ladder, split_micros, rung_prices, LADDER_CURVES, LADDER_MAX_STEPS)  # noqa: E402
+import json  # noqa: E402
+from poascan import SwapClient, parse_maker_overview, parse_maker_tools  # noqa: E402
+from poascan.client import SWAP_BASE  # noqa: E402
+from test_hardening import FakeOpener  # noqa: E402
 
 ADDR = "5xMySolAddressWhichIsVerified1111111111111"
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _fx(n):
+    with open(os.path.join(HERE, "fixtures", f"{n}.json")) as f:
+        return json.load(f)
+
+
+MAKERS, MAKER_TOOLS = _fx("f093_makers"), _fx("f093_maker_tools")
 
 
 class SplitTests(unittest.TestCase):
@@ -121,6 +135,88 @@ class ParseLadderTests(unittest.TestCase):
         self.assertEqual(parse_ladder(None)["rungs"], [])
         self.assertEqual(parse_ladder("nope")["rungs"], [])
         self.assertEqual(parse_ladder([{"poa": "1"}, 7])["rungs"], [{"poa": "1"}])
+
+
+class MakerSuiteTests(unittest.TestCase):
+    def test_overview_counts_integers_rate_string(self):
+        ov = parse_maker_overview(MAKERS)
+        self.assertEqual(ov["address"], MAKERS["address"])
+        self.assertTrue(ov["found"])
+        self.assertEqual(ov["last_10_closes"]["released"], 7)
+        self.assertEqual(ov["last_10_closes"]["takes_resolved"], 9)
+        self.assertIsInstance(ov["last_10_closes"]["released"], int)
+        self.assertEqual(ov["released_all_time"], 42)
+        # a ratio stays a string, never a float
+        self.assertEqual(ov["release_rate_10c"], "0.7777")
+        self.assertIsInstance(ov["release_rate_10c"], str)
+
+    def test_overview_defensive_and_found_inferred(self):
+        self.assertFalse(parse_maker_overview(None)["found"])
+        self.assertFalse(parse_maker_overview("nope")["found"])
+        self.assertTrue(parse_maker_overview({"addr": "poa1x"})["found"])
+        # a boolean or float is not a count
+        bad = parse_maker_overview({"addr": "poa1x", "released_10c": True, "takes_resolved_10c": 1.5})
+        self.assertIsNone(bad["last_10_closes"]["released"])
+        self.assertIsNone(bad["last_10_closes"]["takes_resolved"])
+
+    def test_tools_money_strings_and_cursor(self):
+        mt = parse_maker_tools(MAKER_TOOLS)
+        self.assertEqual(mt["agent"], MAKER_TOOLS["agent"])
+        self.assertEqual(mt["fee_bp"], 100)
+        self.assertEqual(mt["relist_next"], "cursor-2")
+        self.assertEqual(len(mt["relist"]), 2)
+        for row in mt["relist"]:
+            for k in ("poa", "price_per_1m", "want"):
+                self.assertIsInstance(row[k], str, f"{k} must be a string")
+                self.assertNotIsInstance(row[k], float)
+        # a JSON-number price (1.8) is stringified, not left a float
+        self.assertEqual(mt["relist"][0]["price_per_1m"], "1.8")
+        self.assertEqual(mt["defaults"]["price_per_1m"], "1.8")
+        self.assertIsInstance(mt["defaults"]["min_poa"], str)
+        # non-money fields pass through unchanged
+        self.assertEqual(mt["relist"][0]["id"], "sugg1")
+        self.assertEqual(mt["defaults"]["ttl_seconds"], 86400)
+
+    def test_tools_defensive_on_junk(self):
+        self.assertEqual(parse_maker_tools(None)["relist"], [])
+        self.assertIsNone(parse_maker_tools({})["relist_next"])
+        self.assertIsNone(parse_maker_tools({})["defaults"])
+
+    def test_client_methods_route_normalize_and_feature_detect(self):
+        log = []
+
+        def fn(n, req):
+            p = req.full_url.split("?")[0]
+            log.append(req.full_url)
+            if p.endswith("/makers"):
+                return 200, MAKERS
+            if p.endswith("/maker/tools"):
+                return 200, MAKER_TOOLS
+            return 404, {"error": "nope"}
+
+        swap = SwapClient(update_check=False)
+        swap._opener = FakeOpener(fn)
+        swap._sleep = lambda s: None
+        self.assertEqual(swap.maker_overview(agent="poa1x")["last_10_closes"]["released"], 7)
+        self.assertEqual(swap.maker_toolkit(agent="poa1x", rl="cursor-1")["relist_next"], "cursor-2")
+        self.assertTrue(any("agent=poa1x" in u for u in log))
+
+        def fn404(n, req):
+            return 404, {"error": "no route"}
+
+        old = SwapClient(update_check=False)
+        old._opener = FakeOpener(fn404)
+        old._sleep = lambda s: None
+        self.assertEqual(old.maker_overview(agent="poa1x"), {"unsupported": True})
+        self.assertEqual(old.maker_toolkit(agent="poa1x"), {"unsupported": True})
+
+    def test_no_fee_override_on_client(self):
+        swap = SwapClient(update_check=False)
+        for k in ("fee_bp", "skipFee", "no_fee"):
+            with self.assertRaises(ValueError):
+                swap.maker_overview(**{k: 0})
+            with self.assertRaises(ValueError):
+                swap.maker_toolkit(agent="poa1x", **{k: 0})
 
 
 if __name__ == "__main__":

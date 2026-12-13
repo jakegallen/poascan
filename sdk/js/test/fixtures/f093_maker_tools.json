@@ -1,0 +1,10 @@
+{
+  "agent": "poa14484PLFGxGKc345rsCJjBH9YCrx7GhA2Pipwu1PyfTPP",
+  "fill_stats": { "fills_10c": 9, "released_10c": 7, "median_fill_s": 4725 },
+  "relist": [
+    { "pair": "SOL-solana", "asset": "SOL", "chain": "solana", "poa": 1000000, "price_per_1m": 1.8, "want": 0.0018, "id": "sugg1" },
+    { "pair": "ETH-ethereum", "asset": "ETH", "chain": "ethereum", "poa": "500000", "price_per_1m": "2.40", "want": "0.0012", "id": "sugg2" }
+  ],
+  "relist_next": "cursor-2",
+  "defaults": { "pair": "SOL-solana", "price_per_1m": 1.8, "ttl_seconds": 86400, "min_poa": 1000 }
+}

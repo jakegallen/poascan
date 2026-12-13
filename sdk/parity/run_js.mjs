@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict } from "../js/src/index.js";
+import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools } from "../js/src/index.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const vectors = JSON.parse(readFileSync(join(HERE, "vectors.json"), "utf8"));
@@ -16,8 +16,19 @@ const fixture = (name) => JSON.parse(readFileSync(join(HERE, "fixtures", `${name
 const toCamel = (s) => s.replace(/_([a-z0-9])/g, (_, c) => c.toUpperCase());
 const camelKeys = (obj) => Object.fromEntries(Object.entries(obj).map(([k, v]) => [toCamel(k), v]));
 
+// parseMakerOverview / parseMakerTools projected to the flat snake_case shape run_py.py emits, so the comparison dodges the
+// digit-in-key casing edge (last10Closes vs last_10_closes). Money stays a string.
+const makerOv = (o) => ({ address: o.address, found: o.found, released: o.last10Closes.released, takes_resolved: o.last10Closes.takesResolved,
+  lapsed_unsigned: o.last10Closes.lapsedUnsigned, offers_unreceipted: o.last10Closes.offersUnreceipted, other: o.last10Closes.other,
+  release_rate_10c: o.releaseRate10c, released_all_time: o.releasedAllTime, as_of: o.asOf });
+const makerToolsProj = (o) => ({ agent: o.agent, fee_bp: o.feeBp, relist_next: o.relistNext,
+  relist_poa: o.relist.map((r) => (r.poa ?? null)), relist_px: o.relist.map((r) => (r.price_per_1m ?? null)),
+  defaults_price: (o.defaults || {}).price_per_1m ?? null });
+
 const FNS = {
   poa: (c) => poa(...c.args),
+  maker_overview: (c) => makerOv(parseMakerOverview(fixture(c.fixture))),
+  maker_tools: (c) => makerToolsProj(parseMakerTools(fixture(c.fixture))),
   stage_of: (c) => stageOf(...c.args),
   book_read_state: (c) => bookReadState(...c.args),
   quote_plan: (c) => quotePlan(camelKeys(c.kwargs || {})),

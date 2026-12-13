@@ -28,8 +28,27 @@ def _ladder(p):
             "reason_codes": [r["code"] for r in p["reasons"]]}
 
 
+def _maker_ov(o):
+    # parse_maker_overview output projected to a flat snake_case shape both runners emit, so the comparison dodges the digit-in-key
+    # casing edge (last10Closes vs last_10_closes). Counts stay integers; release_rate_10c stays a string.
+    c = o["last_10_closes"]
+    return {"address": o["address"], "found": o["found"], "released": c["released"], "takes_resolved": c["takes_resolved"],
+            "lapsed_unsigned": c["lapsed_unsigned"], "offers_unreceipted": c["offers_unreceipted"], "other": c["other"],
+            "release_rate_10c": o["release_rate_10c"], "released_all_time": o["released_all_time"], "as_of": o["as_of"]}
+
+
+def _maker_tools(o):
+    # parse_maker_tools output projected to the fields both runners must agree on; money stays a string in the lists.
+    d = o["defaults"] or {}
+    return {"agent": o["agent"], "fee_bp": o["fee_bp"], "relist_next": o["relist_next"],
+            "relist_poa": [r.get("poa") for r in o["relist"]], "relist_px": [r.get("price_per_1m") for r in o["relist"]],
+            "defaults_price": d.get("price_per_1m")}
+
+
 FNS = {
     "poa": lambda c: poascan.poa(*c["args"]),
+    "maker_overview": lambda c: _maker_ov(poascan.parse_maker_overview(fixture(c["fixture"]))),
+    "maker_tools": lambda c: _maker_tools(poascan.parse_maker_tools(fixture(c["fixture"]))),
     "stage_of": lambda c: poascan.stage_of(*c["args"]),
     "book_read_state": lambda c: poascan.book_read_state(*c["args"]),
     "quote_plan": lambda c: poascan.quote_plan(**c.get("kwargs", {})),
