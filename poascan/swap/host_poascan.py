@@ -138,6 +138,11 @@ def swap_v2_fill_outcome(has_escrow_refund, node_filled, now, expires_ts, params
     settling) from the shared helper. Pure, no DB and no upstream read."""
     from .. import swapv2 as _V2
     return _V2.fill_outcome(has_escrow_refund, node_filled, now, expires_ts, params, qualifying_count)
+def swap_v2_attest_pair(qualified_count, params):
+    """WS9 S11.2: the read-only (qualified, required) attestation-progress pair for a v2 offer, or None when no
+    qualified external-final count is known, from the shared helper. Pure, no DB and no upstream read."""
+    from .. import swapv2 as _V2
+    return _V2.attest_pair(qualified_count, params)
 def fetch_log(endpoint):
     """Last ok / last error of the host's scheduled read of an upstream endpoint (no extra upstream call)."""
     return _db.q1("SELECT last_ok, last_err, err, fails FROM fetch_log WHERE endpoint=?", (endpoint,)) or {}

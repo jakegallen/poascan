@@ -63,7 +63,9 @@ def enrich(rows):
     on = getattr(H, "swap_v2_on", None)   # WS9 (POASCAN_SWAP_V2): a host without the hook, or the flag off, skips this
     if on and on():   # off by default: when off this block is skipped and the rows are byte-identical
         _apply_versions(rows, S.offer_bodies([r.get("offer_id") for r in rows]))
-        _apply_v2_outcome(rows, _safe_params())   # S11.1: a v2 "filled" is refunded/settling/released, not always Released
+        pr = _safe_params()
+        _apply_v2_outcome(rows, pr)        # S11.1: a v2 "filled" is refunded/settling/released, not always Released
+        _apply_v2_attestation(rows, pr)    # S11.2: v2 attestation progress and the held landing warning
     return rows
 
 def _apply_versions(rows, bodies):
@@ -109,6 +111,31 @@ def _apply_v2_outcome(rows, params, now=None):
             r["state_label"] = "Released"; r["outcome"] = "released"
         else:
             r["state_label"] = "Settling"   # outcome left out (null): not yet refunded or released
+
+def _apply_v2_attestation(rows, params):
+    """WS9 (POASCAN_SWAP_V2) S11.2: correct a v2 offer row's attestation-progress and payment-landing display. Only
+    reached from the flag-on block, so with the flag off /api/v1/swaps is byte-identical and no field is added or
+    removed. A v1 row and an untagged row are left untouched. For a v2 row:
+      * payment_attestations is NOT the qualified external-final count (go.md: it counts every attester whatever the
+        check), so it is dropped from the row: it must never read as progress toward k.
+      * an additive attestation_progress pair {qualified, required} is added only when the node published a qualified
+        count (the row carries qualified_attestations, feature-detected; the live field name is UNVERIFIED). When no
+        qualified count is known no pair is added, never a false "0 of k".
+      * a v2 fill only exists after the payment is final, so a held v2 row never shows "Payment not landed": the
+        PENDING_WARNING warning is cleared and payment_landed reads true. node_fields sets that warning only on a held
+        row with payment_landed not true, so this touches exactly the held v2 case.
+    Pure over the rows and params map (the qualified count is already on each row from node_fields); no database or
+    upstream read happens here, so it is testable with synthetic rows."""
+    ap = getattr(H, "swap_v2_attest_pair", None)
+    for r in rows:
+        if r.get("version") != 2: continue
+        if r.get("warning") == PENDING_WARNING:
+            r["warning"] = None            # a v2 fill exists (held implies a fill waiting), so payment is final
+            r["payment_landed"] = True
+        r.pop("payment_attestations", None)   # not the qualified v2 count; never shown as progress toward k
+        pair = ap(r.get("qualified_attestations"), params or {}) if ap else None
+        if pair is not None:
+            r["attestation_progress"] = pair   # {qualified, required}: only when the node published a qualified count
 
 STATE_LABEL = {"held": "Pending", "open": "Open", "expired": "Expired", "cancelled": "Cancelled", "delisted": "Delisted", "refunded": "Refunded"}
 PENDING_WARNING = "Payment not landed"

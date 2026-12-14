@@ -216,6 +216,23 @@ def release_view(expires_ts, params, qualifying_count=None):
     return out
 
 
+def attest_pair(qualified_count, params):
+    """Read-only (qualified, required) attestation-progress pair for a v2 attested offer (S11.2), or None when no
+    qualified external-final count is known.
+
+    required is external_final_k from /api/params (default 3). qualified is the node-published qualified external-final
+    count. A non-int, bool or negative qualified_count reads unknown and returns None: until the node publishes a
+    qualified field no pair is shown, never a false "0 of k". payment_attestations is NOT this count: go.md says
+    payment_attestations counts every attester except maker and taker whatever the check, so it is not the qualified
+    external-final set and must not read as progress toward k. The node's qualified field name is UNVERIFIED (a
+    poa_insights change is reported as coming); the caller feature-detects it (node_fields surfaces
+    qualified_attestations) and passes the count here, or None when absent. Pure: no database, no upstream read, so it
+    is testable with a synthetic count and params map."""
+    if not isinstance(qualified_count, int) or isinstance(qualified_count, bool) or qualified_count < 0:
+        return None
+    return dict(qualified=qualified_count, required=external_final_k(params))
+
+
 def _s(v):
     """A non-empty string, else None (so a blank or non-string proof field reads as absent, never guessed)."""
     return v if isinstance(v, str) and v else None
