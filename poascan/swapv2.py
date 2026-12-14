@@ -249,13 +249,15 @@ def parse_fill(body, taker_chains=None):
 # conservative default taken from POAScan's own /chain/txs filter vocabulary plus the swap v2 pay types; the authoritative
 # minepoa v0.158 type list is UNVERIFIED, so the recognized set is the caller's to pass and ENGINE_TYPES is only the
 # fallback. Pure: no database, no upstream read, so every helper is testable with synthetic rows.
-# Built at import from the vocabularies the rest of POAScan already holds, so the recognized set cannot drift from the
-# code: htmlcache.TX_TYPES (the /chain/txs type filter) and the swap lifecycle keys (swap/api.py EVENT, the only list
-# that carries swap-fill and swap-cancel). Imports are local and guarded so swapv2 stays importable standalone and pure
-# (a source that will not import contributes nothing). _ENGINE_FLOOR pins the types POAScan indexes today, including
-# swap-cancel: a stale or failed import can then only read a real type unknown, never accept an unknown one as known
-# (the safe direction, since an omitted known type surfaces as a false unknown rather than silently swallowing a new
-# on-chain type). Pure: no database, no upstream read.
+# _ENGINE_FLOOR pins the types POAScan indexes today, including every swap lifecycle key (swap-offer, swap-fill,
+# swap-cancel) the swap package EVENT list carries, so the floor cannot fall behind that list. swapv2 does not reach
+# into the swap package: it enters the explorer only via host.py (the smoke_test swap boundary), so pulling EVENT here
+# would cross that boundary and is instead pinned in the floor and asserted by the drift guard in
+# tools/swap_v2_unknown_test.py (tests may read EVENT directly). The one live-code source folded in is
+# htmlcache.TX_TYPES (the /chain/txs type filter), a local guarded import so swapv2 stays importable standalone and
+# pure; a stale or failed import can only read a real type unknown, never accept an unknown one as known (the safe
+# direction, since an omitted known type surfaces as a false unknown rather than silently swallowing a new on-chain
+# type). Pure: no database, no upstream read.
 _ENGINE_FLOOR = frozenset({
     "challenge", "grade", "grade-sealed", "attest-batch", "join", "transfer",
     "beacon", "swap-offer", "swap-fill", "swap-cancel", "chains-update", "identity-link",
@@ -267,11 +269,6 @@ def _build_engine_types():
     try:
         from .htmlcache import TX_TYPES
         types.update(t for t in TX_TYPES if isinstance(t, str) and t.strip())
-    except Exception:
-        pass
-    try:
-        from .swap.api import EVENT
-        types.update(t for t in EVENT if isinstance(t, str) and t.strip())
     except Exception:
         pass
     return frozenset(types)
