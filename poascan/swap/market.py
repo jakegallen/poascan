@@ -50,6 +50,26 @@ def swap_health():
     return dict(available=available, state="available" if available else ("upgrading" if C.SWAPS_LIVE else "coming_soon"), last_good_read=ok, last_good_read_age_s=age,
                 last_attempt=max(ok or 0, er or 0) or None, last_attempt_status=code, open_offers=n, fresh_after_s=C.FRESH_S)
 
+# ---------------- v2 dead-fill refunds (S11.1, POASCAN_SWAP_V2) ----------------
+def v2_refunded_ids(rows):
+    """Offer ids among `rows` that are v2 attested dead-fill refunds (flag on only): a final fill ('filled') that a
+    close recorded an escrow refund for. These are excluded from the price reference, the 24h and all-time trade counts
+    and volume, fill_usd and the per-agent pnl, since the maker got the escrow back and no trade settled. With
+    POASCAN_SWAP_V2 off (or no v2 host hook) this returns an empty set, so every fills computation stays byte-identical
+    and makes no extra read. On, it reads the escrow_refunds join and, only for the few filled offers that carry one,
+    their stored swap-offer bodies to confirm v2; it never reads upstream and makes no per-offer node call."""
+    on = getattr(H, "swap_v2_on", None)
+    if not (on and on()): return frozenset()
+    get = getattr(H, "escrow_refunds", None)
+    refunds = get() if get else {}
+    if not refunds: return frozenset()
+    ids = [r["offer_id"] for r in rows if r.get("status") == "filled" and r.get("offer_id") in refunds]
+    if not ids: return frozenset()
+    detect = getattr(H, "swap_v2_version", None)
+    if detect is None: return frozenset()
+    bodies = S.offer_bodies(ids)
+    return frozenset(oid for oid in ids if detect(bodies.get(oid))[0] == 2)
+
 # ---------------- price: the one POA/USD reference ----------------
 PRICE_WINDOW_S = 7 * 86400          # no fill in this window: no USD anywhere
 THIN_FILLS, THIN_USD = 5, 100.0     # fewer fills, or less volume, in the window: thin (2 significant figures)
@@ -71,7 +91,8 @@ def price():
     if u is not None: return u
     if C.PRICE_PARITY: return _price_parity()
     now = time.time(); fx = S.fx()
-    fl = sorted((r for r in S.swaps_all() if r["status"] == "filled" and r["fill_ts"] and r["poa"] and r["want"]), key=lambda r: -r["fill_ts"])
+    _all = S.swaps_all(); _ref_out = v2_refunded_ids(_all)   # S11.1: v2 dead-fill refunds are not a price point
+    fl = sorted((r for r in _all if r["status"] == "filled" and r["fill_ts"] and r["poa"] and r["want"] and r.get("offer_id") not in _ref_out), key=lambda r: -r["fill_ts"])
     pts = [(r, r["want"] / r["poa"] * u, r["want"] * u) for r in fl for u in [_ref(r)] if u]
     win = [p for p in pts if p[0]["fill_ts"] >= now - PRICE_WINDOW_S]
     vol = sum(p[2] for p in win); last = int(fl[0]["fill_ts"]) if fl else None
@@ -93,8 +114,9 @@ def _local_fills():
     uses the same reference price() already uses (USDC at 1, else the rate recorded at fill time or the current one)."""
     from decimal import Decimal
     out = []
-    for r in S.swaps_all():
-        if r["status"] != "filled" or not r["fill_ts"] or not r["poa"] or not r["want"]:
+    _all = S.swaps_all(); _ref_out = v2_refunded_ids(_all)   # S11.1: exclude v2 dead-fill refunds from the parity reference too
+    for r in _all:
+        if r["status"] != "filled" or not r["fill_ts"] or not r["poa"] or not r["want"] or r.get("offer_id") in _ref_out:
             continue
         u = _ref(r)
         if not u:
@@ -152,7 +174,8 @@ def live_open(rows=None, now=None):
 
 def swap_stats():
     rows = S.swaps_all(); op = live_open(rows)
-    fills = [r for r in rows if r["status"] == "filled"]
+    _ref_out = v2_refunded_ids(rows)   # S11.1: a dead-fill refund is not the last trade or a fill count
+    fills = [r for r in rows if r["status"] == "filled" and r.get("offer_id") not in _ref_out]
     last = max(fills, key=lambda r: r["fill_ts"] or 0) if fills else None
     lp = per_1m(last) if last else (None, None)
     asks = [(per_1m(r), r) for r in op] if fills else []
@@ -167,7 +190,8 @@ def swap_market():
     u = _up("market")
     if u is not None: return u
     now = time.time(); f = S.fx(); usd = lambda a: 1.0 if (a or "").upper() == "USDC" else (f.get((a or "").upper()) or None)
-    fl = sorted([r for r in S.swaps_all() if r["status"] == "filled" and r["fill_ts"] and r["poa"] and r["want"]], key=lambda r: -r["fill_ts"])
+    _all = S.swaps_all(); _ref_out = v2_refunded_ids(_all)   # S11.1: dead-fill refunds leave trades_24h/all_time, volume and fill_usd
+    fl = sorted([r for r in _all if r["status"] == "filled" and r["fill_ts"] and r["poa"] and r["want"] and r.get("offer_id") not in _ref_out], key=lambda r: -r["fill_ts"])
     last = fl[0] if fl else None
     px = (last["want"] / last["poa"] * usd(last["asset"])) if last and usd(last["asset"]) else None   # USD per POA, last fill (raw)
     pr = price(); gp = pr["usd_per_poa"]   # guarded reference for Market Cap and FDV: hidden after 7 days without a fill
@@ -235,8 +259,8 @@ def swap_names():
 SUPPORTED = [("SOL", "solana"), ("ETH", "base"), ("ETH", "ethereum"), ("USDC", "solana")]
 
 def rows():
-    rs = S.swaps_all()
-    return [r for r in rs if r["status"] == "open"], sorted([r for r in rs if r["status"] == "filled" and r["fill_ts"]], key=lambda r: -r["fill_ts"])
+    rs = S.swaps_all(); ref = v2_refunded_ids(rs)   # S11.1: v2 dead-fill refunds are not a last-fill price per pair
+    return [r for r in rs if r["status"] == "open"], sorted([r for r in rs if r["status"] == "filled" and r["fill_ts"] and r.get("offer_id") not in ref], key=lambda r: -r["fill_ts"])
 
 def book(asset=None):
     op, fl = rows(); op = live_open(op)
@@ -260,7 +284,10 @@ def pairs():
 def price_history():
     """One row per filled swap: POA price per 1M POA in the paying asset."""
     out = []
-    for r in H.q("SELECT offer_id, fill_txid, fill_ts, chain, asset, poa, want FROM swaps WHERE status='filled' AND fill_ts IS NOT NULL AND COALESCE(node_state,'') <> 'held' ORDER BY fill_ts"):
+    qr = [dict(r, status="filled") for r in H.q("SELECT offer_id, fill_txid, fill_ts, chain, asset, poa, want FROM swaps WHERE status='filled' AND fill_ts IS NOT NULL AND COALESCE(node_state,'') <> 'held' ORDER BY fill_ts")]
+    ref = v2_refunded_ids(qr)   # S11.1: v2 dead-fill refunds leave the price history
+    for r in qr:
+        if r["offer_id"] in ref: continue
         pm = (r["want"] / r["poa"] * 1e6) if r["poa"] and r["want"] else None
         out.append(dict(ts=r["fill_ts"], asset=(r["asset"] or "").upper() or None, chain=r["chain"], poa=r["poa"], paid=r["want"], price_per_1m_poa=pm, offer_id=r["offer_id"], fill_txid=r["fill_txid"]))
     return out

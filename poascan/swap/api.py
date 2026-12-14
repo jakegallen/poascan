@@ -63,6 +63,7 @@ def enrich(rows):
     on = getattr(H, "swap_v2_on", None)   # WS9 (POASCAN_SWAP_V2): a host without the hook, or the flag off, skips this
     if on and on():   # off by default: when off this block is skipped and the rows are byte-identical
         _apply_versions(rows, S.offer_bodies([r.get("offer_id") for r in rows]))
+        _apply_v2_outcome(rows, _safe_params())   # S11.1: a v2 "filled" is refunded/settling/released, not always Released
     return rows
 
 def _apply_versions(rows, bodies):
@@ -75,6 +76,39 @@ def _apply_versions(rows, bodies):
         version, release_mode = detect(bodies.get(r.get("offer_id")))
         r["version"] = version
         r["release_mode"] = release_mode
+
+def _apply_v2_outcome(rows, params, now=None):
+    """WS9 (POASCAN_SWAP_V2) S11.1: correct the money-facing fields of a v2 attested offer that has a final swap-fill.
+    Only reached from the flag-on block, so with the flag off /api/v1/swaps stays byte-identical. A v1 or non-filled row
+    is untouched. A v2 row with a final fill reads one of three outcomes (host's shared swap_v2_fill_outcome):
+      refunded_dead_fill: state_label 'Refunded', money_moved false, taker_credit (and _at, _txid) null, refund_at the
+        close time from the escrow_refund join, additive outcome 'refunded_dead_fill'. Never 'Released'.
+      released: state_label 'Released', additive outcome 'released'; money_moved and taker_credit stay as settled.
+      None (settling): state_label 'Settling', no outcome field; money_moved and taker_credit left as read.
+    Pure over the rows, the params map and now: the escrow_refund join is already on each row from enrich(), and no
+    database or upstream read happens here. qualified_attestations (node published) is passed as the qualifying count
+    when present; until the node publishes one, release rests on the deadline alone (UNVERIFIED: whether the node's
+    qualified_attestations is the external-final qualifying count)."""
+    fo = getattr(H, "swap_v2_fill_outcome", None)
+    if fo is None: return
+    now = time.time() if now is None else now
+    for r in rows:
+        if r.get("version") != 2: continue
+        if r.get("status") != "filled" and r.get("node_state") != "filled": continue
+        er = r.get("escrow_refund")
+        node_filled = r.get("node_state") == "filled"
+        qc = r.get("qualified_attestations")
+        outcome = fo(bool(er), node_filled, now, r.get("expires_ts"), params or {}, qc if isinstance(qc, int) and not isinstance(qc, bool) else None)
+        if outcome == "refunded_dead_fill":
+            r["state_label"] = "Refunded"; r["money_moved"] = False
+            r["taker_credit"] = None; r["taker_credit_at"] = None; r["taker_credit_txid"] = None
+            at = er.get("close_ts") if isinstance(er, dict) else None
+            if at: r["refund_at"] = at
+            r["outcome"] = "refunded_dead_fill"
+        elif outcome == "released":
+            r["state_label"] = "Released"; r["outcome"] = "released"
+        else:
+            r["state_label"] = "Settling"   # outcome left out (null): not yet refunded or released
 
 STATE_LABEL = {"held": "Pending", "open": "Open", "expired": "Expired", "cancelled": "Cancelled", "delisted": "Delisted", "refunded": "Refunded"}
 PENDING_WARNING = "Payment not landed"

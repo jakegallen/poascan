@@ -11,6 +11,12 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### Server (WS9, `POASCAN_SWAP_V2` off): a v2 "filled" is refunded, settling or released, not always Released (no API change with the flag off)
+Emblem Build spec S11.1 (poascan#323, #335). Behind `POASCAN_SWAP_V2` (default off), so `/api/v1/swaps`, `/api/v1/price`, `/api/v1/swaps/status` and the per-offer detail stay byte-identical when off. With the flag on, an attested v2 offer that carries a final swap-fill no longer always reads Released:
+- A v2 offer named in a close's `escrow_refunds` (a dead fill: too few qualifying external-final attesters by the deadline) reads outcome `refunded_dead_fill` with `state_label` "Refunded", `money_moved` false, `taker_credit` (and `_at`, `_txid`) null and `refund_at` the close time. Never Released.
+- Released now needs the node's filled, no escrow refund, and either the attest deadline D (`expires_ts` + `swap_v2_settle_grace_s` + `swap_v2_attest_window_s`, read from `/api/params`) passed or a qualifying count at `external_final_k`; otherwise the row reads `state_label` "Settling" with no outcome.
+- Dead-fill refunds are excluded from the price reference, `trades_24h`, `volume_24h_usd`, `trades_all_time`, `volume_all_time_usd`, `fill_usd`, the price history and the per-agent pnl.
+
 ### SDK 0.9.0: market reads, take helpers, maker tools, freshness reads and book deltas (`@poascan/sdk` and `poascan`)
 Minor bump covering SDK workstreams S1 to S8 from the Emblem Build spec (poascan#323). Read only and keyless: the SDK never signs, never holds a key and never sends payment. Every new wrapper routes through the hosted POASwap or POAScan endpoint, so the 1% swap fee stays set and applied once server-side and is only surfaced, never overridden. Additive: nothing from 0.8.2 is removed or renamed.
 

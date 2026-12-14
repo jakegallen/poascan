@@ -35,9 +35,13 @@ def _poa_usd(rows):
 
 def rows_for(a):
     now = time.time()
+    raw = [S.effective(dict(r), now) for r in H.q("SELECT * FROM swaps WHERE (maker=? OR taker=?) ORDER BY COALESCE(fill_ts, created_ts) ASC, offer_id", (a, a))]
+    from . import market as M
+    ref = M.v2_refunded_ids(raw)   # S11.1: a v2 dead-fill refund is not a trade this address made, exclude from pnl
     out = []
-    for r in H.q("SELECT * FROM swaps WHERE (maker=? OR taker=?) ORDER BY COALESCE(fill_ts, created_ts) ASC, offer_id", (a, a)):
-        r = S.effective(dict(r), now)
+    for r in raw:
+        if r.get("offer_id") in ref:
+            continue
         if r.get("status") not in ("filled",) and r.get("node_state") != "filled":
             continue
         out.append(r)

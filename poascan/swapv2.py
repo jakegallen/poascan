@@ -174,6 +174,33 @@ def release_eligible(qualifying_count, params):
     return qualifying_count >= external_final_k(params)
 
 
+def fill_outcome(has_escrow_refund, node_filled, now, expires_ts, params, qualifying_count=None):
+    """Outcome of a v2 attested offer that already has a final swap-fill (S11.1), read-only and pure:
+      "refunded_dead_fill"  a close recorded an escrow refund for the offer (a dead fill: too few qualifying external
+                            final attesters by the deadline, so the maker's escrow went back). This wins over
+                            everything: a refund and a late release cannot both happen, and the ledger's refund is
+                            authoritative, so it is returned even when the node still reads filled.
+      "released"            no escrow refund, the node says filled, and either the attest deadline D has passed or a
+                            qualifying external-final attester count has reached external_final_k.
+      None                  settling: a v2 fill that is neither refunded nor released yet (also a ledger fill the node
+                            has not confirmed, which must never read released).
+    has_escrow_refund is whether an escrow_refund join exists for the offer (close basis.escrow_refunds). node_filled is
+    the node's own filled. now is epoch seconds. D is deadlines(expires_ts, params)["attest_deadline_ts"]; a missing
+    param leaves D None and the deadline alone never releases (only a real qualifying count can). A non-int
+    qualifying_count is ignored (release_eligible reads it false). No database, no upstream read, so it is testable with
+    synthetic inputs."""
+    if has_escrow_refund:
+        return "refunded_dead_fill"
+    if not node_filled:
+        return None
+    d = (deadlines(expires_ts, params) or {}).get("attest_deadline_ts")
+    if d is not None and isinstance(now, (int, float)) and not isinstance(now, bool) and now >= d:
+        return "released"
+    if release_eligible(qualifying_count, params):
+        return "released"
+    return None
+
+
 def release_view(expires_ts, params, qualifying_count=None):
     """Read-only v2 release summary for the per-offer detail: the external_final_k threshold a release needs, the
     deadline block (deadlines()), and release_eligible only when a qualifying external-final attester count is known.
