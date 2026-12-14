@@ -1613,14 +1613,22 @@ def start(seed_dir=None):
     start_writes()
     try: __import__("poascan.kin", fromlist=["x"]).sync()   # kin claims from the archive (clears them when no claim post is set)
     except Exception as e: log.warning("kin sync: %s", type(e).__name__)
-    try:
-        from . import atp20 as _ATP
-        _ATP.backfill()   # unofficial ATP-20 state from already-stored transfer memos; no upstream read
-    except Exception as e: log.warning("atp20 backfill: %s", type(e).__name__)
-    try:
-        from . import atp721 as _ATP721
-        _ATP721.backfill()
-    except Exception as e: log.warning("atp721 backfill: %s", type(e).__name__)
+    # WS1 1a: ATP replay was most of the ~345 s boot (every archived ATP transfer, ~3.0M txs) run on the start
+    # thread. POASCAN_FAST_BOOT_ATP=1 runs an incremental, watermark-limited replay off the start thread in a
+    # background "atp-boot" thread; off (default) keeps today's synchronous full backfill byte for byte.
+    def _atp_backfill(incremental):
+        try:
+            from . import atp20 as _ATP
+            (_ATP.backfill_incremental if incremental else _ATP.backfill)()   # unofficial ATP-20 state from already-stored transfer memos; no upstream read
+        except Exception as e: log.warning("atp20 backfill: %s", type(e).__name__)
+        try:
+            from . import atp721 as _ATP721
+            (_ATP721.backfill_incremental if incremental else _ATP721.backfill)()
+        except Exception as e: log.warning("atp721 backfill: %s", type(e).__name__)
+    if os.environ.get("POASCAN_FAST_BOOT_ATP", "0") in ("1", "true"):
+        threading.Thread(target=_atp_backfill, args=(True,), daemon=True, name="atp-boot").start()
+    else:
+        _atp_backfill(False)
     def _ac1art_boot():
         # 2026-12-05: a blocking backfill held start() for 15+ min after a restart, so the live job loop never began
         # and /api/health stayed Stale. Run it in the background; job_ac1art still refreshes on the slow loop.
