@@ -107,6 +107,30 @@ class FlowStopped(PoascanError):
     """A helper refused to go on (a safety check failed, a step would repeat, a check-only helper was asked to send). Nothing was sent."""
 
 
+class SwapValidationError(PoascanError, ValueError):
+    """A swap ask, TTL or offer the builders refuse to sign. Also a ValueError so existing catch blocks that expect a ValueError
+    from the builders still catch it. code is "swap_validation"; issues is the list of {"code", "msg"} problems."""
+
+    def __init__(self, message, issues=None):
+        super().__init__(message, code="swap_validation")
+        self.issues = issues or []
+
+
+class SwapV2UnsupportedError(PoascanError):
+    """A swap v2 (attested release) flow this SDK version does not build. code is "swap_v2_unsupported".
+    Use the hosted take path or minepoa's CLI for v2 until the SDK ships the v2 builders."""
+
+    def __init__(self, message="swap v2 is not supported by this SDK version; use the hosted take path or minepoa's CLI", reason=None):
+        super().__init__(message, code="swap_v2_unsupported")
+        if reason:
+            self.reason = reason
+
+
+def is_swap_v2_unsupported(e):
+    """True for a SwapV2UnsupportedError or any error whose code is "swap_v2_unsupported"."""
+    return isinstance(e, SwapV2UnsupportedError) or getattr(e, "code", None) == "swap_v2_unsupported"
+
+
 BY_STATUS = {400: BadRequest, 401: Unauthorized, 403: Forbidden, 404: NotFound, 409: Conflict, 413: BadRequest, 414: BadRequest, 429: RateLimited, 503: Unavailable}
 
 _LATCH = re.compile(r"slot[\s_-]*latched|latched[\s_-]*slot|nonce[_ -]?slot[_ -]?used|duplicate[\s_-]*slot", re.I)

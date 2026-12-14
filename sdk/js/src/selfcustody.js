@@ -3,7 +3,8 @@
 // CALLER-SUPPLIED signer hook, attaches the returned signature and submits only when the caller says so and approve() allows it.
 // The SDK never receives, stores or logs a private key: a signer object that carries key material is refused.
 // The hosted bearer path (flow.js) is untouched. Browser safe: WebCrypto only, no node: imports.
-import { cleanText } from "./errors.js";
+import { cleanText, SwapValidationError, SwapV2UnsupportedError } from "./errors.js";
+import { validateSwapOffer, isSwapV2Offer } from "./swapguard.js";
 import { verifyEip191, isEvmChain } from "./evm.js";
 import { readOfferIntents, multiIntentView, otherTakerIntentCheck, offerStateOfRow, checkinOutcome } from "./intents.js";
 
@@ -349,7 +350,23 @@ function fieldsFor(type, f) {
 export async function buildUnsignedTx(minepoa, { type, from, signer, nonce, cid, ts, now = Date.now, chainsCheck = true, ...fields } = {}) {
   const addr = from ?? signer?.address;
   if (!POA_ADDR.test(String(addr || ""))) throw new TypeError("from (or signer.address) must be a poa1 address");
+  // S9 part 1: refuse swap v2 (attested release) at the builder. No silent drop of v, release, raw or proof; a v other than 2
+  // answers v2_unknown_version at the node. Part 2 adds the real v2 builders; until then use the hosted take path or minepoa's CLI.
+  if (type === "swap-offer" || type === "swap-fill") {
+    const present = ["v", "release", "raw", "proof"].filter((k) => fields[k] !== undefined);
+    if (present.length) {
+      const badV = fields.v !== undefined && fields.v !== 2 && fields.v !== "2";
+      throw new SwapV2UnsupportedError(badV ? "unknown swap version on a self-custody builder; the node answers v2_unknown_version" : undefined,
+        { reason: badV ? "v2_unknown_version" : "swap_v2_builder_unavailable" });
+    }
+  }
+  const effTs = Number.isInteger(ts) ? ts : Math.floor(now() / 1000);
   const f = fieldsFor(type, fields);
+  // S9 part 1: validate the ask, the POA amount and the TTL before signing (runs even when chainsCheck is false).
+  if (type === "swap-offer") {
+    const off = validateSwapOffer({ amount: f.amount, want: f.want, expiresTs: f.expires_ts, ts: effTs });
+    if (!off.ok) throw new SwapValidationError("swap-offer failed validation", { issues: off.issues });
+  }
   // F50: a self-custody swap-offer is refused by the node unless want.to is the maker's verified chains-map address.
   if (type === "swap-offer" && chainsCheck !== false) {
     const pre = await selfCustodyMakerPreflight(minepoa, { maker: addr, want: f.want });
@@ -367,7 +384,7 @@ export async function buildUnsignedTx(minepoa, { type, from, signer, nonce, cid,
     if (!c.read) return { ok: false, reason: `could not read chain_id: ${c.reason}; pass cid explicitly`, unsigned: null };
     chainId = c.chainId;
   }
-  const unsigned = { ...f, from: addr, nonce: nextNonce, parents: [], ts: Number.isInteger(ts) ? ts : Math.floor(now() / 1000), cid: chainId };
+  const unsigned = { ...f, from: addr, nonce: nextNonce, parents: [], ts: effTs, cid: chainId };
   const signingText = poaCanonical(unsigned);
   return { ok: true, unsigned, signingText, signingBytes: utf8(signingText), from: addr, nonce: nextNonce, cid: chainId,
     note: "unsigned: pass to signTx(built, signer). One tx at a time per key; wait for its receipt before the next." };
@@ -744,7 +761,16 @@ export async function selfCustodyBroadcastGate(minepoa, { offer, ref, taker, rec
  * When offer terms are passed (offerRow), recv_sig must verify against the want.to key for this offer, ref and taker, else blocked.
  * Returns { ok: false, reason: "recv_sig_required" | "receipt_not_verified" } when blocked. Nothing is signed or sent.
  */
-export async function buildSelfCustodyFill(minepoa, { signer, from, offer, chain, ref, recvSig, receipt, taker, offerRow, nonce, cid, ts, now = Date.now, chainId } = {}) {
+export async function buildSelfCustodyFill(minepoa, { signer, from, offer, chain, ref, recvSig, receipt, taker, offerRow, nonce, cid, ts, now = Date.now, chainId, v, raw, proof } = {}) {
+  // S9 part 1: a v2 fill (v, raw or proof.raw) is not built by this SDK version; refuse rather than build a v1-shaped fill that loses funds.
+  if (v !== undefined || raw !== undefined || (proof && typeof proof === "object" && proof.raw !== undefined)) {
+    throw new SwapV2UnsupportedError(undefined, { reason: "swap_v2_builder_unavailable" });
+  }
+  // A v1 pay on a v2 offer is refused by the node after the external payment lands, so this is a funds guard: refuse before paying.
+  if (isSwapV2Offer(offerRow)) {
+    return { ok: false, reason: "swap_v2_unsupported", offerRow, unsigned: null,
+      detail: "this offer is swap v2 (attested release); this SDK version cannot build its fill. Use the hosted take path or minepoa's CLI." };
+  }
   const sig = recvSig ?? (typeof receipt === "string" ? receipt : receipt?.recv_sig ?? receipt?.recvSig);
   if (typeof sig !== "string" || !sig) {
     return { ok: false, reason: RECV_SIG_REQUIRED, unsigned: null,

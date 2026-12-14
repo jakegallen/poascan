@@ -11,6 +11,8 @@ import time
 
 from . import errors as E
 from . import evm as _evm
+from .errors import SwapValidationError, SwapV2UnsupportedError
+from .swapguard import validate_swap_offer, is_swap_v2_offer
 from .intents import (read_offer_intents, multi_intent_view, other_taker_intent_check, offer_state_of_row, checkin_outcome)
 
 POA_CHAIN_ID = "poa-mainnet-1"
@@ -365,7 +367,22 @@ def build_unsigned_tx(minepoa, type, from_=None, signer=None, nonce=None, cid=No
     addr = from_ or (_hook_parts(signer)[0] if signer is not None else None)
     if not _POA_ADDR.match(str(addr or "")):
         raise ValueError("from_ (or signer.address) must be a poa1 address")
+    # S9 part 1: refuse swap v2 (attested release) at the builder. No silent drop of v, release, raw or proof; a v other than 2
+    # answers v2_unknown_version at the node. Part 2 adds the real v2 builders; until then use the hosted take path or minepoa's CLI.
+    if type in ("swap-offer", "swap-fill"):
+        present = [k for k in ("v", "release", "raw", "proof") if fields.get(k) is not None]
+        if present:
+            bad_v = fields.get("v") is not None and fields.get("v") != 2 and fields.get("v") != "2"
+            raise SwapV2UnsupportedError("unknown swap version on a self-custody builder; the node answers v2_unknown_version" if bad_v else
+                                         "swap v2 is not supported by this SDK version; use the hosted take path or minepoa's CLI",
+                                         reason="v2_unknown_version" if bad_v else "swap_v2_builder_unavailable")
+    eff_ts = ts if isinstance(ts, int) and not isinstance(ts, bool) else int(now())
     f = _fields_for(type, fields)
+    # S9 part 1: validate the ask, the POA amount and the TTL before signing (runs even when chains_check is False).
+    if type == "swap-offer":
+        off = validate_swap_offer(amount=f["amount"], want=f["want"], expires_ts=f["expires_ts"], ts=eff_ts)
+        if not off["ok"]:
+            raise SwapValidationError("swap-offer failed validation", issues=off["issues"])
     # F50: a self-custody swap-offer is refused by the node unless want.to is the maker's verified chains-map address.
     if type == "swap-offer" and chains_check is not False:
         pre = self_custody_maker_preflight(minepoa, maker=addr, want=f["want"])
@@ -385,7 +402,7 @@ def build_unsigned_tx(minepoa, type, from_=None, signer=None, nonce=None, cid=No
         if not c["read"]:
             return {"ok": False, "reason": f"could not read chain_id: {c['reason']}; pass cid explicitly", "unsigned": None}
         chain_id = c["chain_id"]
-    unsigned = {**f, "from": addr, "nonce": next_nonce, "parents": [], "ts": ts if isinstance(ts, int) else int(now()), "cid": chain_id}
+    unsigned = {**f, "from": addr, "nonce": next_nonce, "parents": [], "ts": eff_ts, "cid": chain_id}
     text = poa_canonical(unsigned)
     return {"ok": True, "unsigned": unsigned, "signing_text": text, "signing_bytes": text.encode("utf-8"), "from": addr, "nonce": next_nonce,
             "cid": chain_id, "note": "unsigned: pass to sign_tx(built, signer). One tx at a time per key; wait for its receipt before the next."}
@@ -824,9 +841,16 @@ def self_custody_broadcast_gate(minepoa, offer, ref, taker=None, receipt=None, r
 
 
 def build_self_custody_fill(minepoa, signer=None, from_=None, offer=None, chain=None, ref=None, recv_sig=None, receipt=None, taker=None,
-                            offer_row=None, nonce=None, cid=None, ts=None, now=time.time, chain_id=None):
+                            offer_row=None, nonce=None, cid=None, ts=None, now=time.time, chain_id=None, v=None, raw=None, proof=None):
     """Build the unsigned self-custody swap-fill tx for POST /api/submit. proof.recv_sig is REQUIRED (mainnet: without it the fill never releases).
     When offer_row is passed, recv_sig must verify against the want.to key for this offer, ref and taker, else blocked. Nothing is signed or sent."""
+    # S9 part 1: a v2 fill (v, raw or proof.raw) is not built by this SDK version; refuse rather than build a v1-shaped fill that loses funds.
+    if v is not None or raw is not None or (isinstance(proof, dict) and proof.get("raw") is not None):
+        raise SwapV2UnsupportedError(reason="swap_v2_builder_unavailable")
+    # A v1 pay on a v2 offer is refused by the node after the external payment lands, so this is a funds guard: refuse before paying.
+    if is_swap_v2_offer(offer_row):
+        return {"ok": False, "reason": "swap_v2_unsupported", "offer_row": offer_row, "unsigned": None,
+                "detail": "this offer is swap v2 (attested release); this SDK version cannot build its fill. Use the hosted take path or minepoa's CLI."}
     sig = recv_sig
     if sig is None and isinstance(receipt, str):
         sig = receipt

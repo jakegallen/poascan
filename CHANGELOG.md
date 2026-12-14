@@ -11,6 +11,19 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.9.1: builders validate ask and TTL; v2 flows refuse with `swap_v2_unsupported` (`@poascan/sdk` and `poascan`)
+Patch covering S9 part 1 from the Emblem Build spec (poascan#323), raised by a tester report on 0.9.0. Still read only and keyless: the SDK never signs, never holds a key and never sends payment. Additive: nothing from 0.9.0 is removed or renamed. With every server flag off the served surface is unchanged (146 OpenAPI paths, 63 MCP tools); these changes are SDK only, no server code.
+
+#### Added
+- New module `swapguard` (`sdk/js/src/swapguard.js`, `sdk/python/poascan/swapguard.py`), exported from both indexes. Pure and offline: `SWAP_LIMITS` (frozen shared limits), `validateSwapAsk` / `validate_swap_ask`, `validateSwapTtl` / `validate_swap_ttl`, `validateSwapOffer` / `validate_swap_offer`, `isSwapV2Offer` / `is_swap_v2_offer`, and `SWAP_V2_FIELDS`.
+- Typed errors `SwapValidationError` (a `TypeError` in JS, a `ValueError` in Python, so existing catch blocks still catch) with `.code = "swap_validation"` and `.issues`, and `SwapV2UnsupportedError` (a `PoascanError`) with `.code = "swap_v2_unsupported"`. `isSwapV2Unsupported` / `is_swap_v2_unsupported` helpers.
+
+#### Changed
+- `buildUnsignedTx` / `build_unsigned_tx` for `swap-offer` validates the POA amount, the ask and the TTL before signing (even with `chainsCheck` false) and throws `SwapValidationError` on any issue. For `swap-offer` and `swap-fill`, any of `v`, `release`, `raw` or `proof` present throws `SwapV2UnsupportedError` (no silent drop); an explicit `v` other than 2 reports `v2_unknown_version`.
+- `buildSelfCustodyFill` / `build_self_custody_fill` refuses explicit v2 args and returns `{ ok: false, reason: "swap_v2_unsupported" }` for a v2 offer row, a funds guard so a v1 pay never lands against a v2 offer.
+- Planner and builders now share one TTL floor: `OFFER_TTL.min` is 61 (was 60). `makerOfferPlan` / `maker_offer_plan` validate the ask and TTL, add `detail` to `bad_price` and `bad_ttl`, and carry the canonical `want_amount_str`.
+- `createOfferSafe` / `create_offer_safe` sends the canonical ask string and refuses an ask that is zero, sub-unit or not a plain decimal, instead of truncating a sub-lamport ask to `"0"` and mispricing the offer.
+
 ### SDK 0.9.0: market reads, take helpers, maker tools, freshness reads and book deltas (`@poascan/sdk` and `poascan`)
 Minor bump covering SDK workstreams S1 to S8 from the Emblem Build spec (poascan#323). Read only and keyless: the SDK never signs, never holds a key and never sends payment. Every new wrapper routes through the hosted POASwap or POAScan endpoint, so the 1% swap fee stays set and applied once server-side and is only surfaced, never overridden. Additive: nothing from 0.8.2 is removed or renamed.
 
