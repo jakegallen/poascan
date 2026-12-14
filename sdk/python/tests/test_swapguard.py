@@ -1,4 +1,4 @@
-"""0.9.0 (S9 part 1): the swap guards fail closed on a bad ask, a bad TTL and every swap v2 flow. Offline and hermetic: the pure
+"""S9 part 1 (unreleased): the swap guards fail closed on a bad ask, a bad TTL and every swap v2 flow. Offline and hermetic: the pure
 validators touch nothing, and the builder cases pass nonce and cid in and use a minepoa stub whose read raises, so a test that
 reaches the network fails. Nothing is signed, sent or submitted. Mirrors sdk/js/test/swapguard.test.js."""
 import json

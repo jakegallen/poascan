@@ -1,4 +1,4 @@
-"""0.9.0 (S9 part 1): pure, offline guards for swap asks, TTLs and offers, and swap v2 detection. No network, no keys, no money moved.
+"""S9 part 1 (unreleased): pure, offline guards for swap asks, TTLs and offers, and swap v2 detection. No network, no keys, no money moved.
 
 The builders and planner call these so a bad ask or a swap v2 (attested release) flow fails closed with a typed error instead of
 building a body the node will reject or, worse, a v1-shaped body that silently loses funds. Mirrors sdk/js/src/swapguard.js."""
