@@ -1,4 +1,4 @@
-"""0.9.1 (S9 part 1): pure, offline guards for swap asks, TTLs and offers, and swap v2 detection. No network, no keys, no money moved.
+"""0.9.0 (S9 part 1): pure, offline guards for swap asks, TTLs and offers, and swap v2 detection. No network, no keys, no money moved.
 
 The builders and planner call these so a bad ask or a swap v2 (attested release) flow fails closed with a typed error instead of
 building a body the node will reject or, worse, a v1-shaped body that silently loses funds. Mirrors sdk/js/src/swapguard.js."""
@@ -11,8 +11,9 @@ __all__ = ["SWAP_LIMITS", "SWAP_V2_FIELDS", "validate_swap_ask", "validate_swap_
            "SwapValidationError", "SwapV2UnsupportedError", "is_swap_v2_unsupported"]
 
 #: Limits the SDK enforces on a swap ask and TTL. ttl_min/ttl_max are seconds; decimals is the whole-asset decimal count per asset.
-#: max_ask is an SDK-chosen upper bound in WHOLE asset units (not node-enforced; see the S9 UNVERIFIED items); the validator turns it
-#: into base units with the asset decimals and also rejects any ask whose base units reach 2^64 (the Solana lamport u64 ceiling).
+#: max_ask is an SDK-chosen upper bound in WHOLE asset units, decimals allowed (not node-enforced; see the S9 UNVERIFIED items); the
+#: validator turns it into base units with the asset decimals. For SOL only it also rejects an ask whose lamports reach 2^64 (the
+#: Solana lamport u64 ceiling); other assets, e.g. 18-decimal ETH, are bounded by max_ask alone, not by the lamport ceiling.
 SWAP_LIMITS = {
     "ttl_min": 61,
     "ttl_max": 2592000,
@@ -51,6 +52,26 @@ def _to_units(s, d):
     int_part, _, frac_part = s.partition(".")
     frac = (frac_part + "0" * d)[:d]
     return int(int_part + frac)
+
+
+def _max_ask_to_units(max_ask, d):
+    """Parse a max_ask override (int whole units, or a str/float/Decimal in whole asset units with decimals allowed) to base units at
+    d decimals. Returns an int, or None when absent or not a plain decimal: the caller then falls back to the per-asset SDK cap."""
+    if max_ask is None:
+        return None
+    if isinstance(max_ask, bool):
+        return None
+    if isinstance(max_ask, int):
+        return max_ask * (10 ** d)  # whole asset units
+    if isinstance(max_ask, str):
+        s = max_ask
+    elif isinstance(max_ask, (float, Decimal)):
+        s = _number_to_decimal_string(max_ask, d)
+    else:
+        return None
+    if s is None or not _dec_re(d).match(s):
+        return None
+    return _to_units(s, d)
 
 
 def _number_to_decimal_string(n, d):
@@ -93,7 +114,7 @@ def validate_swap_ask(chain=None, asset=None, amount=None, max_ask=None):
     elif isinstance(amount, str):
         s = str(amount)  # normalize str subclasses
     elif isinstance(amount, int):
-        s = str(amount)  # whole base-asset units
+        s = str(amount)  # a whole count of WHOLE asset units (whole SOL, whole ETH), scaled by the asset decimals below; not lamports/wei
     elif isinstance(amount, (float, Decimal)):
         got = _number_to_decimal_string(amount, d)
         if got is None:
@@ -117,12 +138,11 @@ def validate_swap_ask(chain=None, asset=None, amount=None, max_ask=None):
                 canonical = s
                 if units <= 0:
                     push("ask_not_positive", "ask must be greater than zero")
-                if units >= SWAP_LIMITS["u64"]:
-                    push("ask_over_u64", "ask in base units reaches 2^64 (the lamport u64 ceiling)")
-                cap = None
-                if max_ask is not None:
-                    cap = int(max_ask) * (10 ** d)
-                elif SWAP_LIMITS["max_ask"].get(asset_u) is not None:
+                # The 2^64 ceiling is the Solana lamport u64, so it only bounds SOL. ETH and other assets are bounded by max_ask alone.
+                if asset_u == "SOL" and units >= SWAP_LIMITS["u64"]:
+                    push("ask_over_u64", "SOL ask in lamports reaches 2^64 (the lamport u64 ceiling)")
+                cap = _max_ask_to_units(max_ask, d)
+                if cap is None and SWAP_LIMITS["max_ask"].get(asset_u) is not None:
                     cap = SWAP_LIMITS["max_ask"][asset_u] * (10 ** d)
                 if cap is not None and units > cap:
                     push("ask_over_max", "ask is above the SDK maximum for this asset")

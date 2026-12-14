@@ -1,4 +1,4 @@
-// 0.9.1 (S9 part 1): the swap guards fail closed on a bad ask, a bad TTL and every swap v2 flow. Offline and hermetic: the pure
+// 0.9.0 (S9 part 1): the swap guards fail closed on a bad ask, a bad TTL and every swap v2 flow. Offline and hermetic: the pure
 // validators touch nothing, and the builder cases pass nonce and cid in and use a minepoa stub whose read() throws, so a test that
 // reaches the network fails. Nothing is signed, sent or submitted. Regression matrix for the 0.9.0 tester report.
 import { test } from "node:test";
@@ -58,14 +58,25 @@ test("validateSwapAsk: numbers only when their plain form fits; bool, NaN, Infin
   assert.equal(validateSwapAsk({ asset: "SOL", amount: 2n }).ok, true); // BigInt whole base units
 });
 
-test("validateSwapAsk upper bounds: SDK max and the 2^64 lamport ceiling", () => {
+test("validateSwapAsk upper bounds: SDK max, and the 2^64 lamport ceiling is SOL only", () => {
   assert.equal(askOk("SOL", "1000000000").ok, true); // exactly the SDK whole-asset cap
   assert.ok(codes(askOk("SOL", "1000000001")).includes("ask_over_max"));
-  // ETH has 18 decimals, so base units cross 2^64 at ~18.44 ETH
+  // the 2^64 ceiling is lamports, so it is SOL only: a SOL ask at 2^64 lamports reports ask_over_u64
+  assert.ok(codes(askOk("SOL", "18446744073.709551616")).includes("ask_over_u64")); // 2^64 lamports exactly
+  // ETH has 18 decimals, so base units cross 2^64 at ~18.44 ETH, but that is NOT a u64 error: ETH is bounded by maxAsk alone
   assert.equal(askOk("ETH", "18").ok, true);
-  assert.ok(codes(askOk("ETH", "19")).includes("ask_over_u64"));
+  assert.equal(askOk("ETH", "19").ok, true); // was wrongly refused as ask_over_u64 before S9 part 1
+  assert.equal(askOk("ETH", "100.5").ok, true);
+  assert.ok(!codes(askOk("ETH", "19")).includes("ask_over_u64"));
   // 19 decimals on an 18-decimal asset is refused by the format rule
   assert.equal(askOk("ETH", "0.0000000000000000001").ok, false);
+});
+
+test("validateSwapAsk maxAsk override parses with the asset's decimal rules, not whole-unit truncation", () => {
+  // a fractional cap of 0.5 ETH must not truncate to 0 and reject every ask
+  assert.equal(validateSwapAsk({ asset: "ETH", amount: "0.4", maxAsk: "0.5" }).ok, true);
+  assert.ok(codes(validateSwapAsk({ asset: "ETH", amount: "0.6", maxAsk: "0.5" })).includes("ask_over_max"));
+  assert.equal(validateSwapAsk({ asset: "ETH", amount: "0.5", maxAsk: 0.5 }).ok, true); // number cap too
 });
 
 test("validateSwapAsk warns on an unknown asset but still validates its precision", () => {

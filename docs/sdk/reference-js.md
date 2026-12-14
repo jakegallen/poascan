@@ -288,7 +288,7 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `submitSignedTx` | function | `(minepoa: unknown, signed: Record<string, unknown>, options?: { approve?: (p: unknown) => unknown; dryRun?: boolean; send?: (req: unknown) => unkno...` | Submit a signed unsigned-tx result from your signer hook, and start auto-sign after an offer is accepted. |
 | `SWAP_LIMITS` | const | `{ readonly ttlMin: 61; readonly ttlMax: 2592000; readonly decimals: Readonly<Record<string, number>>; readonly maxAsk: Readonly<Record<string, numb...` | Limits the SDK enforces on a swap ask and TTL. |
 | `SWAP_V2_FIELDS` | const | `readonly string[]` | The frozen set of self-custody tx fields that mean "swap v2" when present on a swap-offer or swap-fill builder input. |
-| `validateSwapAsk` | function | `(input: { chain?: string; asset?: string; amount?: string \| number \| bigint; maxAsk?: number }): SwapAskResult` | Validate a swap ask. |
+| `validateSwapAsk` | function | `(input: { chain?: string; asset?: string; amount?: string \| number \| bigint; maxAsk?: string \| number \| bigint }): SwapAskResult` | Validate a swap ask. |
 | `validateSwapOffer` | function | `(input: { amount?: string; want?: { chain?: string; asset?: string; amount?: string \| number \| bigint }; expiresTs?: number; ts?: number }): Swap...` | Validate a swap offer the self-custody builder is about to sign. |
 | `validateSwapTtl` | function | `(seconds: number): SwapTtlResult` | Validate a swap TTL in whole seconds. |
 | `verifyOfferReceipt` | function | `(options: { offer?: string \| Record<string, unknown>; offerId?: string; ref: string; taker: string; receipt?: string \| { recv_sig?: string; recvS...` | Verify a maker release receipt the taker holds (local, no network). |

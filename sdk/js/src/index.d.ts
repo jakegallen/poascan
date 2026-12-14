@@ -365,7 +365,12 @@ export interface SwapTtlResult { ok: boolean; seconds: number | null; issues: Sw
 export interface SwapOfferResult { ok: boolean; issues: SwapIssue[]; ask: SwapAskResult }
 export declare const SWAP_LIMITS: { readonly ttlMin: 61; readonly ttlMax: 2592000; readonly decimals: Readonly<Record<string, number>>; readonly maxAsk: Readonly<Record<string, number>>; readonly unknownAssetDecimals: number; readonly unknownAssetIntDigits: number; readonly u64: bigint };
 export declare const SWAP_V2_FIELDS: readonly string[];
-export declare function validateSwapAsk(input: { chain?: string; asset?: string; amount?: string | number | bigint; maxAsk?: number }): SwapAskResult;
+/**
+ * Validate a swap ask. `amount` is the ask in WHOLE asset units (a BigInt or integer is read as whole SOL/ETH and scaled by the
+ * asset decimals, never as lamports/wei). `maxAsk` overrides the per-asset SDK cap, in whole asset units with decimals allowed
+ * (string, number or BigInt). The 2^64 lamport ceiling only bounds SOL; ETH and other assets are bounded by `maxAsk` alone.
+ */
+export declare function validateSwapAsk(input: { chain?: string; asset?: string; amount?: string | number | bigint; maxAsk?: string | number | bigint }): SwapAskResult;
 export declare function validateSwapTtl(seconds: number): SwapTtlResult;
 export declare function validateSwapOffer(input: { amount?: string; want?: { chain?: string; asset?: string; amount?: string | number | bigint }; expiresTs?: number; ts?: number }): SwapOfferResult;
 export declare function isSwapV2Offer(row: unknown): boolean;

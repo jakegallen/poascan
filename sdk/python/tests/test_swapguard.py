@@ -1,4 +1,4 @@
-"""0.9.1 (S9 part 1): the swap guards fail closed on a bad ask, a bad TTL and every swap v2 flow. Offline and hermetic: the pure
+"""0.9.0 (S9 part 1): the swap guards fail closed on a bad ask, a bad TTL and every swap v2 flow. Offline and hermetic: the pure
 validators touch nothing, and the builder cases pass nonce and cid in and use a minepoa stub whose read raises, so a test that
 reaches the network fails. Nothing is signed, sent or submitted. Mirrors sdk/js/test/swapguard.test.js."""
 import json
@@ -65,16 +65,27 @@ class TestSwapGuard(unittest.TestCase):
         self.assertFalse(validate_swap_ask(asset="SOL", amount=float("nan"))["ok"])
         self.assertFalse(validate_swap_ask(asset="SOL", amount=float("inf"))["ok"])
         self.assertFalse(validate_swap_ask(asset="SOL", amount=True)["ok"])   # bool is not an ask
-        self.assertTrue(validate_swap_ask(asset="SOL", amount=2)["ok"])        # int = whole base units
+        self.assertTrue(validate_swap_ask(asset="SOL", amount=2)["ok"])        # int = whole asset units (scaled by decimals), not lamports
         self.assertTrue(validate_swap_ask(asset="SOL", amount=Decimal("0.5"))["ok"])
         self.assertFalse(validate_swap_ask(asset="SOL", amount=Decimal("1E-10"))["ok"])  # sub-lamport Decimal
 
     def test_ask_upper_bounds(self):
         self.assertTrue(ask("SOL", "1000000000")["ok"])                    # exactly the SDK whole-asset cap
         self.assertIn("ask_over_max", codes(ask("SOL", "1000000001")))
-        self.assertTrue(ask("ETH", "18")["ok"])                            # just under 2^64 wei
-        self.assertIn("ask_over_u64", codes(ask("ETH", "19")))             # crosses the lamport u64 ceiling
+        # the 2^64 ceiling is lamports, so it is SOL only
+        self.assertIn("ask_over_u64", codes(ask("SOL", "18446744073.709551616")))  # 2^64 lamports exactly
+        # ETH has 18 decimals; an 18.45+ ETH ask (base units above 2^64) is NOT a u64 error, only max_ask bounds it
+        self.assertTrue(ask("ETH", "18")["ok"])
+        self.assertTrue(ask("ETH", "19")["ok"])                            # was wrongly refused as ask_over_u64 before S9 part 1
+        self.assertTrue(ask("ETH", "100.5")["ok"])
+        self.assertNotIn("ask_over_u64", codes(ask("ETH", "19")))
         self.assertFalse(ask("ETH", "0.0000000000000000001")["ok"])        # 19 decimals
+
+    def test_ask_max_override_parses_decimals(self):
+        # a fractional cap of 0.5 ETH must not truncate to 0 and reject every ask
+        self.assertTrue(validate_swap_ask(asset="ETH", amount="0.4", max_ask="0.5")["ok"])
+        self.assertIn("ask_over_max", codes(validate_swap_ask(asset="ETH", amount="0.6", max_ask="0.5")))
+        self.assertTrue(validate_swap_ask(asset="ETH", amount="0.5", max_ask=Decimal("0.5"))["ok"])
 
     def test_ask_unknown_asset(self):
         r = validate_swap_ask(asset="FOO", amount="1.5")

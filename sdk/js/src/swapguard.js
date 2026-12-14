@@ -1,4 +1,4 @@
-// 0.9.1 (S9 part 1): pure, offline guards for swap asks, TTLs and offers, and swap v2 detection. No network, no keys, no money moved.
+// 0.9.0 (S9 part 1): pure, offline guards for swap asks, TTLs and offers, and swap v2 detection. No network, no keys, no money moved.
 // The builders and planner call these so a bad ask or a swap v2 (attested release) flow fails closed with a typed error instead of
 // building a body the node will reject or, worse, a v1-shaped body that silently loses funds. Browser safe: no node: imports.
 import { SwapValidationError, SwapV2UnsupportedError, isSwapV2Unsupported } from "./errors.js";
@@ -7,8 +7,9 @@ export { SwapValidationError, SwapV2UnsupportedError, isSwapV2Unsupported };
 
 /**
  * Limits the SDK enforces on a swap ask and TTL. ttlMin/ttlMax are seconds. decimals is the whole-asset decimal count per asset.
- * maxAsk is an SDK-chosen upper bound in WHOLE asset units (not node-enforced; see the S9 UNVERIFIED items); the validator turns
- * it into base units with the asset decimals and also rejects any ask whose base units reach 2^64 (the Solana lamport u64 ceiling).
+ * maxAsk is an SDK-chosen upper bound in WHOLE asset units, decimals allowed (not node-enforced; see the S9 UNVERIFIED items); the
+ * validator turns it into base units with the asset decimals. For SOL only it also rejects an ask whose lamports reach 2^64 (the
+ * Solana lamport u64 ceiling); other assets, e.g. 18-decimal ETH, are bounded by maxAsk alone, not by the lamport ceiling.
  */
 export const SWAP_LIMITS = Object.freeze({
   ttlMin: 61,
@@ -38,6 +39,18 @@ function toUnits(str, d) {
   return BigInt(intPart + frac);
 }
 
+// Parse a maxAsk override (BigInt whole units, or a string/number in whole asset units with decimals allowed) to base units at d
+// decimals. Returns a BigInt, or null when absent or not a plain decimal: the caller then falls back to the per-asset SDK cap.
+function maxAskToUnits(maxAsk, d) {
+  if (maxAsk == null) return null;
+  if (typeof maxAsk === "bigint") return maxAsk * (10n ** BigInt(d)); // whole asset units
+  let s = null;
+  if (typeof maxAsk === "string") s = maxAsk;
+  else if (typeof maxAsk === "number") s = numberToDecimalString(maxAsk, d);
+  if (s === null || !decRe(d).test(s)) return null;
+  return toUnits(s, d);
+}
+
 // A JS number is only a safe ask when its default string form is already a plain decimal (no exponent, no float noise) and fits
 // the asset's decimals. Otherwise the caller must pass a string so the exact signed bytes are their choice, not ours.
 function numberToDecimalString(n, d) {
@@ -65,7 +78,7 @@ export function validateSwapAsk({ chain, asset, amount, maxAsk } = {}) {
   if (typeof amount === "string") {
     str = amount;
   } else if (typeof amount === "bigint") {
-    str = amount.toString(); // whole base-asset units
+    str = amount.toString(); // a whole count of WHOLE asset units (whole SOL, whole ETH), scaled by the asset decimals below; not lamports/wei
   } else if (typeof amount === "boolean") {
     push("bad_ask_type", "ask must be a decimal string, not a boolean");
   } else if (typeof amount === "number") {
@@ -88,8 +101,10 @@ export function validateSwapAsk({ chain, asset, amount, maxAsk } = {}) {
         units = toUnits(str, d);
         canonical = str;
         if (units <= 0n) push("ask_not_positive", "ask must be greater than zero");
-        if (units >= SWAP_LIMITS.u64) push("ask_over_u64", "ask in base units reaches 2^64 (the lamport u64 ceiling)");
-        const cap = maxAsk != null ? BigInt(Math.trunc(Number(maxAsk))) * (10n ** BigInt(d)) : (SWAP_LIMITS.maxAsk[assetU] != null ? BigInt(SWAP_LIMITS.maxAsk[assetU]) * (10n ** BigInt(d)) : null);
+        // The 2^64 ceiling is the Solana lamport u64, so it only bounds SOL. ETH and other assets are bounded by maxAsk alone.
+        if (assetU === "SOL" && units >= SWAP_LIMITS.u64) push("ask_over_u64", "SOL ask in lamports reaches 2^64 (the lamport u64 ceiling)");
+        const capFromMax = maxAskToUnits(maxAsk, d);
+        const cap = capFromMax != null ? capFromMax : (SWAP_LIMITS.maxAsk[assetU] != null ? BigInt(SWAP_LIMITS.maxAsk[assetU]) * (10n ** BigInt(d)) : null);
         if (cap != null && units > cap) push("ask_over_max", "ask is above the SDK maximum for this asset");
       }
     }
