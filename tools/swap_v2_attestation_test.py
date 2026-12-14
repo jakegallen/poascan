@@ -5,8 +5,10 @@ Pure, in-process, no network and no database. Covers the two things the flag tur
   * swapv2.attest_pair: the read-only (qualified, required) pair, required = external_final_k from /api/params, None
     until the node publishes a qualified external-final count (payment_attestations is not it).
   * api._apply_v2_attestation: a v2 row drops payment_attestations (not progress toward k), gains attestation_progress
-    only when a qualified count is known, and a held v2 row never shows "Payment not landed" (payment_landed reads
-    true). A v1 row and an untagged row are untouched, so /api/v1/swaps is byte-identical with the flag off.
+    only when a qualified count is known, and a held v2 row that carries fill evidence stops showing "Payment not
+    landed" (payment_landed reads true). A held v2 row with no fill evidence keeps whatever the node sent, so a
+    node-published payment_landed false is never overwritten on held alone. A v1 row and an untagged row are untouched,
+    so /api/v1/swaps is byte-identical with the flag off.
 
 Route-shape parity with the flag off is already proven by tools/swap_v2_route_test.py (the on()/off() gate skips this
 whole block when off). Run: python3 tools/swap_v2_attestation_test.py"""
@@ -47,10 +49,16 @@ def row(**kw):
                 warning=A.PENDING_WARNING, payment_attestations=7)
     base.update(kw); return base
 
-# v2 held, payment_attestations 7, no qualified field: no progress tag, no landed warning
-r_held = row(offer_id="held")
-# v2 held, qualified count published: attestation_progress pair, payment_attestations still dropped
-r_qual = row(offer_id="qual", qualified_attestations=2)
+# v2 held WITH fill evidence (node fill attestations), payment_attestations 7, no qualified field: no progress tag,
+# landing warning cleared because a fill exists on the row
+r_held = row(offer_id="held", fill_attestations=2)
+# v2 held, qualified count published AND fill evidence: attestation_progress pair, payment_attestations still dropped
+r_qual = row(offer_id="qual", qualified_attestations=2, fill_ts=1700000000)
+# S11.2 nice-to-have 1: v2 held, node published payment_landed false, NO fill evidence: the false and the warning are
+# left as the node sent them, never overwritten on held alone
+r_nofill = row(offer_id="nofill", payment_landed=False)
+# v2 held, no fill evidence and no node landing published: the warning stays, payment_landed is not forced true
+r_unknown = row(offer_id="unknown")
 # a v1 held row must be untouched (keeps payment_attestations and the warning, no pair)
 r_v1 = row(offer_id="v1", version=1)
 # an untagged row (no version) must be untouched
@@ -59,13 +67,17 @@ r_untag = row(offer_id="untag"); r_untag.pop("version")
 r_open = row(offer_id="open", status="open", node_state=None, state_label="Open", warning=None)
 r_open.pop("payment_attestations")
 
-rows = [r_held, r_qual, r_v1, r_untag, r_open]
+rows = [r_held, r_qual, r_nofill, r_unknown, r_v1, r_untag, r_open]
 A._apply_v2_attestation(rows, PARAMS)
 
 check("v2 held: payment_attestations dropped", "payment_attestations" not in r_held)
 check("v2 held: no attestation_progress without a qualified count", "attestation_progress" not in r_held)
-check("v2 held: landing warning cleared", r_held["warning"] is None)
-check("v2 held: payment_landed reads true", r_held.get("payment_landed") is True)
+check("v2 held with fill: landing warning cleared", r_held["warning"] is None)
+check("v2 held with fill: payment_landed reads true", r_held.get("payment_landed") is True)
+check("v2 held no fill, node false: payment_landed stays false", r_nofill.get("payment_landed") is False)
+check("v2 held no fill, node false: warning kept", r_nofill["warning"] == A.PENDING_WARNING)
+check("v2 held no fill, unknown landing: warning kept", r_unknown["warning"] == A.PENDING_WARNING)
+check("v2 held no fill, unknown landing: payment_landed not forced", "payment_landed" not in r_unknown)
 check("v2 qual: attestation_progress pair", r_qual.get("attestation_progress") == {"qualified": 2, "required": 3})
 check("v2 qual: payment_attestations dropped", "payment_attestations" not in r_qual)
 check("v2 qual: qualified_attestations kept (node truth)", r_qual.get("qualified_attestations") == 2)

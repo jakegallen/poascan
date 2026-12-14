@@ -112,6 +112,16 @@ def _apply_v2_outcome(rows, params, now=None):
         else:
             r["state_label"] = "Settling"   # outcome left out (null): not yet refunded or released
 
+def _v2_has_fill(r):
+    """S11.2 nice-to-have 1: true only when the row carries real evidence of a v2 swap-fill: a fill txid or ts, node
+    fill attestations, a node 'filled' state, or a filled timeline event. A held offer on its own is not proof of a
+    fill, so this keeps the attestation pass from overwriting a node-published payment_landed false on held alone."""
+    if r.get("fill_txid") or r.get("fill_ts") or r.get("fill_basis"): return True
+    if r.get("fill_attestations") is not None: return True
+    if r.get("node_state") == "filled": return True
+    tl = r.get("timeline")
+    return bool(tl and any(isinstance(e, dict) and e.get("event") == "filled" for e in tl))
+
 def _apply_v2_attestation(rows, params):
     """WS9 (POASCAN_SWAP_V2) S11.2: correct a v2 offer row's attestation-progress and payment-landing display. Only
     reached from the flag-on block, so with the flag off /api/v1/swaps is byte-identical and no field is added or
@@ -121,16 +131,18 @@ def _apply_v2_attestation(rows, params):
       * an additive attestation_progress pair {qualified, required} is added only when the node published a qualified
         count (the row carries qualified_attestations, feature-detected; the live field name is UNVERIFIED). When no
         qualified count is known no pair is added, never a false "0 of k".
-      * a v2 fill only exists after the payment is final, so a held v2 row never shows "Payment not landed": the
-        PENDING_WARNING warning is cleared and payment_landed reads true. node_fields sets that warning only on a held
-        row with payment_landed not true, so this touches exactly the held v2 case.
+      * a v2 fill only exists after the payment is final, so a held v2 row that carries fill evidence never shows
+        "Payment not landed": the PENDING_WARNING warning is cleared and payment_landed reads true. The clear is gated
+        on _v2_has_fill(r) (a fill txid/ts, node fill attestations, a node 'filled' state or a filled timeline event):
+        held on its own is not proof of a fill, so a node-published payment_landed false on a held row with no fill
+        evidence is left as the node sent it, never overwritten.
     Pure over the rows and params map (the qualified count is already on each row from node_fields); no database or
     upstream read happens here, so it is testable with synthetic rows."""
     ap = getattr(H, "swap_v2_attest_pair", None)
     for r in rows:
         if r.get("version") != 2: continue
-        if r.get("warning") == PENDING_WARNING:
-            r["warning"] = None            # a v2 fill exists (held implies a fill waiting), so payment is final
+        if r.get("warning") == PENDING_WARNING and _v2_has_fill(r):
+            r["warning"] = None            # a v2 fill exists on this row, so the payment is final
             r["payment_landed"] = True
         r.pop("payment_attestations", None)   # not the qualified v2 count; never shown as progress toward k
         pair = ap(r.get("qualified_attestations"), params or {}) if ap else None
