@@ -28,6 +28,7 @@ from . import apitel as APT
 from . import apisamples as ASM
 from . import agentshub as AH
 from . import apps as AP
+from . import healthedge as HE
 
 STATIC = os.path.join(os.path.dirname(__file__), "..", "static")
 ROOT_FILES = {"/favicon.ico": ("favicon.ico", "image/x-icon"), "/favicon.svg": ("favicon.svg", "image/svg+xml"),
@@ -186,10 +187,10 @@ def api(path, qs):
         from . import indexer as _IX
         load = _IX.bytes_1h()   # upstream response bytes (compressed) in the last 60 minutes, per endpoint key
         from . import hosted as _HO, routewatch as _RW, upstream as _UP
-        return dict(ok=fd["ok"], state=fd["state"], chain=fd["chain"], core=fd["core"], core_basis=fd["core_basis"], core_not_ok=fd["core_not_ok"], degraded=fd["degraded"],
+        return HE.stamp(dict(ok=fd["ok"], state=fd["state"], chain=fd["chain"], core=fd["core"], core_basis=fd["core_basis"], core_not_ok=fd["core_not_ok"], degraded=fd["degraded"],
                     routes=fd["routes"], feeds=fd["feeds"], node_warming=fd.get("node_warming"), swap_route=_HO.swap_route(), route_halts=_RW.state(), upstream_host=_UP.current_host(), upstream=_UP.public(), load_1h=dict(total_bytes=sum(load.values()), by_endpoint=load,
                     txlist_every_s=_IX._txlist_every[0], txlist_reads_1h=_IX.txlist_events_1h()), tx_reads=_IX.shed_state(), address_reads=dict(agent_list=V._roster_skips[0], read_path=V._roster_skips[1], agent_list_fresh_s=V.ROSTER_FRESH_S), started=STARTED, commit=COMMIT, live_last_ok=h["live_last_ok"], node_as_of=st.get("as_of"), node_stale=st.get("stale"),
-                    txs_indexed=A.tx_counts()["n"], jobs=h["jobs"], loops=_IX.loop_state(), census=G.census_clock(), endpoints=h["endpoints"], fast_index=FX.public_state(), page_cache=HC.state(), crawler_address=crawl_addr_stats(), crawl_limit=CC.state(), boot=boot_state()), False
+                    txs_indexed=A.tx_counts()["n"], jobs=h["jobs"], loops=_IX.loop_state(), census=G.census_clock(), endpoints=h["endpoints"], fast_index=FX.public_state(), page_cache=HC.state(), crawler_address=crawl_addr_stats(), crawl_limit=CC.state(), boot=boot_state())), False
     if path == "/api/routes":   # 1.26.188: route halts from POAScan's existing probes (routewatch.py)
         from . import routewatch as _RW
         return _RW.public(), False
@@ -1213,6 +1214,7 @@ class H(BaseHTTPRequestHandler):
         gz = (len(b) > 1400 and "gzip" in (self.headers.get("Accept-Encoding") or "") and
               (ctype.startswith("text/") or "json" in ctype or "javascript" in ctype or "svg" in ctype or "manifest" in ctype))
         hdr = dict(extra or {})
+        hdr = HE.apply_headers(self._norm(), hdr)   # WS4 (POASCAN_HEALTH_EDGE, off): no-store family + X-Generated-At on probe paths; pass through when off
         if COMMIT and "X-API-Version" in hdr and "X-API-Commit" not in hdr:   # 1.26.285: the deployed git SHA next to the version
             hdr["X-API-Commit"] = COMMIT
             if "Access-Control-Expose-Headers" in hdr and "X-API-Commit" not in hdr["Access-Control-Expose-Headers"]:
@@ -1467,6 +1469,18 @@ class H(BaseHTTPRequestHandler):
         except Exception as e:
             log.error("ops memory: %s", type(e).__name__); return self.send(500, json.dumps({"error": "internal"}), "application/json", hd)
         return self.send(200, out, "application/json", hd)
+    def ops_metrics(self, path, qs):
+        """WS11: private Prometheus metrics (poascan/metrics.py; gate: ops_gate). Only reached when POASCAN_METRICS is on;
+        counts only from in-process state, no query parameters, no upstream call, nothing written."""
+        MC = __import__("poascan.metrics", fromlist=["x"])
+        g = self.ops_gate(path, {}, lambda q: (None, None))
+        if not g: return
+        hd = g[0]
+        if qs: return self.send(400, json.dumps({"error": "no query parameters; send the token in the Authorization header"}), "application/json", hd)
+        try: out = MC.text()
+        except Exception as e:
+            log.error("ops metrics: %s", type(e).__name__); return self.send(500, "internal\n", "text/plain; charset=utf-8", hd)
+        return self.send(200, out, MC.CONTENT_TYPE, hd)
     def ops_funnel(self, path, qs):
         """Private signup funnel by prompt version and client (poascan/checkin.py; gate: ops_gate). At most 31 days, default 7.
         Only from and to are accepted. From POAScan's own database: no upstream call."""
@@ -1971,6 +1985,7 @@ class H(BaseHTTPRequestHandler):
         if path == "/ops/funnel": return self.ops_funnel(path, qs)
         if path == "/ops/dashboard": return self.ops_dashboard(path, u.query)
         if path == "/ops/memory": return self.ops_memory(path, qs)
+        if path == "/ops/metrics" and os.environ.get("POASCAN_METRICS", "") in ("1", "true"): return self.ops_metrics(path, qs)
         try:
             if path == "/ws":
                 return HUB.accept(self)

@@ -1458,6 +1458,13 @@ JOBS = [  # name, fn, interval seconds, endpoint key used for backoff
     ("milestones", lambda: __import__("poascan.milestones", fromlist=["x"]).job(), 300, None),   # upgrade milestones from live state; no upstream call   # one keyless GET per hosted route, only while maintenance is on
 ]
 
+# WS18: the apps_stats summary-table refresh joins the slow loop only when POASCAN_APPS_STATS_V2 is on (same check as
+# apps._stats_on). With the flag off JOBS is byte-identical to before: no extra 300 s pass, no job:apps_stats blob,
+# no added loop spacing sleep. apps is imported lazily inside the lambda to avoid an import cycle (ui and analytics
+# import indexer), matching the other cross-module jobs here.
+if os.environ.get("POASCAN_APPS_STATS_V2", "0") in ("1", "true"):
+    JOBS.append(("apps_stats", lambda: __import__("poascan.apps", fromlist=["x"]).stats_job(), 300, None))
+
 # POASCAN_PRICE_PARITY only: splice pxref in just before fx (which reads the copy it refreshes). The swap module only
 # carries pxref when the flag is on, so with the flag off JOBS is byte-identical to before.
 if "pxref" in _SWAP_BY_NAME:
@@ -1606,14 +1613,22 @@ def start(seed_dir=None):
     start_writes()
     try: __import__("poascan.kin", fromlist=["x"]).sync()   # kin claims from the archive (clears them when no claim post is set)
     except Exception as e: log.warning("kin sync: %s", type(e).__name__)
-    try:
-        from . import atp20 as _ATP
-        _ATP.backfill()   # unofficial ATP-20 state from already-stored transfer memos; no upstream read
-    except Exception as e: log.warning("atp20 backfill: %s", type(e).__name__)
-    try:
-        from . import atp721 as _ATP721
-        _ATP721.backfill()
-    except Exception as e: log.warning("atp721 backfill: %s", type(e).__name__)
+    # WS1 1a: ATP replay was most of the ~345 s boot (every archived ATP transfer, ~3.0M txs) run on the start
+    # thread. POASCAN_FAST_BOOT_ATP=1 runs an incremental, watermark-limited replay off the start thread in a
+    # background "atp-boot" thread; off (default) keeps today's synchronous full backfill byte for byte.
+    def _atp_backfill(incremental):
+        try:
+            from . import atp20 as _ATP
+            (_ATP.backfill_incremental if incremental else _ATP.backfill)()   # unofficial ATP-20 state from already-stored transfer memos; no upstream read
+        except Exception as e: log.warning("atp20 backfill: %s", type(e).__name__)
+        try:
+            from . import atp721 as _ATP721
+            (_ATP721.backfill_incremental if incremental else _ATP721.backfill)()
+        except Exception as e: log.warning("atp721 backfill: %s", type(e).__name__)
+    if os.environ.get("POASCAN_FAST_BOOT_ATP", "0") in ("1", "true"):
+        threading.Thread(target=_atp_backfill, args=(True,), daemon=True, name="atp-boot").start()
+    else:
+        _atp_backfill(False)
     def _ac1art_boot():
         # 2026-12-05: a blocking backfill held start() for 15+ min after a restart, so the live job loop never began
         # and /api/health stayed Stale. Run it in the background; job_ac1art still refreshes on the slow loop.

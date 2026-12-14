@@ -1,0 +1,133 @@
+{
+ "quote_id": "q2_8247a24fbdb9a6b1",
+ "created_at": "2026-12-12T08:44:30Z",
+ "expires_at": "2026-12-12T08:45:30Z",
+ "expires_ts": 1797065130,
+ "ttl_s": 60,
+ "book_version": 397,
+ "pair": {
+  "key": "SOL|solana",
+  "base": "POA",
+  "asset": "SOL",
+  "chain": "solana",
+  "chain_name": "Solana"
+ },
+ "side": "buy",
+ "amount_poa": "1000000.000000",
+ "unit": "POA",
+ "route": {
+  "type": "take",
+  "whole_offers_only": true,
+  "count": 2,
+  "covers": true,
+  "considered": 25,
+  "levels": [
+   {
+    "offer_id": "ca926c4021a7e815e517de67d0f8fca479891666263cccfe9e892f9706a0697a",
+    "poa": "1000000.000000",
+    "pay": "0.003",
+    "pay_atomic": "3000000",
+    "price_per_1m_poa": "0.003",
+    "asset": "SOL",
+    "chain": "solana",
+    "maker": {
+     "addr": "poa1Hbm19axcSNFQApdDpkSZjQMbpTU4sTgVnMXB6r6QRTuw",
+     "name": null,
+     "profile_url": null,
+     "explorer_url": "https://poascan.io/address/poa1Hbm19axcSNFQApdDpkSZjQMbpTU4sTgVnMXB6r6QRTuw"
+    },
+    "expires_ts": 1797320000,
+    "expires_at": "2026-12-15T07:33:20Z",
+    "poa_running": "1000000.000000"
+   },
+   {
+    "offer_id": "d7c4a6b7c5bc06b73a66d30445826acee1afef771eb33a3fdc1d22b1f7251314",
+    "poa": "1000000.000000",
+    "pay": "0.003",
+    "pay_atomic": "3000000",
+    "price_per_1m_poa": "0.003",
+    "asset": "SOL",
+    "chain": "solana",
+    "maker": {
+     "addr": "poa1Hbm19axcSNFQApdDpkSZjQMbpTU4sTgVnMXB6r6QRTuw",
+     "name": null,
+     "profile_url": null,
+     "explorer_url": "https://poascan.io/address/poa1Hbm19axcSNFQApdDpkSZjQMbpTU4sTgVnMXB6r6QRTuw"
+    },
+    "expires_ts": 1797320042,
+    "expires_at": "2026-12-15T07:34:02Z",
+    "poa_running": "2000000.000000"
+   }
+  ],
+  "shortfall_poa": null
+ },
+ "expected": {
+  "pay": "0.006",
+  "pay_atomic": "6000000",
+  "pay_asset": "SOL",
+  "poa_gross": "2000000.000000",
+  "poa_out": "1980000.000000",
+  "receive_poa": "1980000.000000"
+ },
+ "avg_price_per_1m": "0.003",
+ "unit_price": "SOL per 1M POA",
+ "best_ask_per_1m": "0.003",
+ "last_fill_per_1m": "50",
+ "price_impact_pct": "0.000000",
+ "impact_known": true,
+ "impact": {
+  "pct": "0.000000",
+  "known": true,
+  "basis": "best_ask",
+  "vs_last_fill_pct": "-99.994000"
+ },
+ "fee": {
+  "bp": 100,
+  "pct": 1.0,
+  "poa": "20000.000000",
+  "applied": "once",
+  "paid_by": "taker",
+  "basis": "Taken once from the POA the escrow releases, at release; the buyer receives receive_poa"
+ },
+ "usd": {
+  "shown": false,
+  "thin": null,
+  "usd_per_poa": null,
+  "pay": null,
+  "receive": null,
+  "rate": null,
+  "rate_asset": "SOL"
+ },
+ "thin": true,
+ "thin_reasons": [
+  "reference"
+ ],
+ "guard": {
+  "level": "caution",
+  "ok": false,
+  "flags": [
+   {
+    "code": "multi_offer",
+    "level": "caution",
+    "msg": "2 offers, each settles on its own; one may fill without the other"
+   },
+   {
+    "code": "thin",
+    "level": "caution",
+    "msg": "Few trades so far"
+   }
+  ]
+ },
+ "swaps_live": true,
+ "pause_notice": null,
+ "note": "Best execution over the mirrored book. Each level is a whole offer and its own take on minepoa.com through your own Agent; POASwap never signs, holds funds or matches.",
+ "meta": {
+  "api_version": "1.1.25",
+  "commit": "7f3996b88051",
+  "deploy": "deployment-01M9M6PDCFMGEZ5HPRQJ1BPD7R",
+  "site": "POASwap",
+  "source": "own ingest (minepoa.com/api/swaps, POAScan core)",
+  "synced_at": "2026-12-12T08:44:15Z",
+  "stale": false
+ }
+}

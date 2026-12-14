@@ -1,0 +1,12 @@
+{
+  "shown": true,
+  "usd_per_poa": "0.00412",
+  "usd_per_1m_poa": "4120",
+  "thin": false,
+  "sig_figs": 3,
+  "basis": "median_last_5_fills",
+  "window_s": 604800,
+  "thin_below": {"fills": 5, "volume_usd": "250"},
+  "last_fill_usd_per_poa": "0.00419",
+  "last_fill_ts": 1765609000
+}
