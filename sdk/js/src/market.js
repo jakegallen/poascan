@@ -238,6 +238,18 @@ function deltaEvent(ev) {
   return out;
 }
 
+// The whole compact book a snapshot or resync carries ({ v, pair, asks[], trades[] }), each row normalized by the S3 shapes
+// (money stays a Decimal string, want_lamports an integer). A non-object or missing list reads as empty, never a guess.
+function compactBook(snap) {
+  const s = snap && typeof snap === "object" ? snap : {};
+  return {
+    v: s.v ?? null,
+    pair: s.pair ?? null,
+    asks: (Array.isArray(s.asks) ? s.asks : []).filter((a) => a && typeof a === "object").map(deltaAsk),
+    trades: (Array.isArray(s.trades) ? s.trades : []).filter((t) => t && typeof t === "object").map(deltaTrade),
+  };
+}
+
 /** GET /book/deltas?since=<v>[&pair=] normalized (S3, POASwap #219): the polling fallback for live book and trade deltas.
  *  Returns { v, resync, events[], snapshot }. events[] are offer_added / offer_removed / offer_changed / trade, each money
  *  field a Decimal string and want_lamports an integer; offer_removed carries a reason (expired, cancelled, delisted, taken,
@@ -251,13 +263,37 @@ export function bookDeltas(reply) {
     v: d.v ?? null,
     resync: flag(d.resync),
     events: events.filter((e) => e && typeof e === "object").map(deltaEvent),
-    snapshot: snap ? {
-      v: snap.v ?? null,
-      pair: snap.pair ?? null,
-      asks: (Array.isArray(snap.asks) ? snap.asks : []).filter((a) => a && typeof a === "object").map(deltaAsk),
-      trades: (Array.isArray(snap.trades) ? snap.trades : []).filter((t) => t && typeof t === "object").map(deltaTrade),
-    } : null,
+    snapshot: snap ? compactBook(snap) : null,
   };
+}
+
+/** The live book-deltas SSE route (S10 item 4, POASwap #219). Feature-detected: a host without POASWAP_BOOK_DELTAS answers 404. */
+export const BOOK_DELTAS_STREAM_PATH = "/book/deltas/stream";
+
+// Parse the SSE event id POASwap stamps on each book-deltas frame: "v" or "v.<seq>". Returns { v, seq } as integers (null when absent).
+function parseDeltaId(id) {
+  if (id === undefined || id === null || id === "") return { v: null, seq: null };
+  const [a, b] = String(id).split(".");
+  const v = /^\d+$/.test(a) ? Number(a) : null;
+  const seq = b !== undefined && /^\d+$/.test(b) ? Number(b) : null;
+  return { v, seq };
+}
+
+/** Normalize one book-deltas SSE frame ({ event, id, data } from the stream reader) into the S3 delta shapes. snapshot and resync
+ *  carry the whole compact book under `snapshot`; offer_added / offer_removed / offer_changed / trade carry the normalized event
+ *  fields; hb is a heartbeat with no body. `v` and `seq` come from the frame's id (data.v wins for the version when present). */
+export function deltaStreamEvent(frame) {
+  const f = frame && typeof frame === "object" ? frame : {};
+  const name = f.event || "message";
+  const data = f.data && typeof f.data === "object" ? f.data : {};
+  const { v: idV, seq } = parseDeltaId(f.id);
+  if (name === "hb") return { event: "hb", v: idV, seq };
+  if (name === "snapshot" || name === "resync") return { event: name, v: data.v ?? idV, seq, snapshot: compactBook(data) };
+  if (BOOK_DELTA_TYPES.includes(name)) {
+    const norm = deltaEvent({ ...data, type: name });
+    return { event: name, seq, ...norm, v: norm.v ?? idV };
+  }
+  return { event: name, v: idV, seq, data: f.data };
 }
 
 /** Install the read-only market wrappers on a SwapClient class. Each routes through the hosted endpoint so the fee stays server-anchored. */

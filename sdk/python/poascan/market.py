@@ -258,6 +258,18 @@ def _delta_event(ev):
     return out
 
 
+def _compact_book(snap):
+    """The whole compact book a snapshot or resync carries ({v, pair, asks[], trades[]}), each row normalized by the S3 shapes
+    (money a Decimal string, want_lamports an integer). A non-dict or missing list reads as empty, never a guess."""
+    s = snap if isinstance(snap, dict) else {}
+    return {
+        "v": s.get("v"),
+        "pair": s.get("pair"),
+        "asks": [_delta_ask(a) for a in (s.get("asks") if isinstance(s.get("asks"), list) else []) if isinstance(a, dict)],
+        "trades": [_delta_trade(t) for t in (s.get("trades") if isinstance(s.get("trades"), list) else []) if isinstance(t, dict)],
+    }
+
+
 def book_deltas(reply):
     """GET /book/deltas?since=<v>[&pair=] normalized (S3, POASwap #219): the polling fallback for live book and trade deltas.
     Returns {v, resync, events[], snapshot}. events[] are offer_added / offer_removed / offer_changed / trade, each money field
@@ -271,10 +283,40 @@ def book_deltas(reply):
         "v": d.get("v"),
         "resync": _flag(d.get("resync")),
         "events": [_delta_event(e) for e in events if isinstance(e, dict)],
-        "snapshot": {
-            "v": snap.get("v"),
-            "pair": snap.get("pair"),
-            "asks": [_delta_ask(a) for a in (snap.get("asks") if isinstance(snap.get("asks"), list) else []) if isinstance(a, dict)],
-            "trades": [_delta_trade(t) for t in (snap.get("trades") if isinstance(snap.get("trades"), list) else []) if isinstance(t, dict)],
-        } if snap else None,
+        "snapshot": _compact_book(snap) if snap else None,
     }
+
+
+# S10 item 4 (POASwap #219): the live book-deltas SSE route. Feature-detected: a host without POASWAP_BOOK_DELTAS answers 404.
+BOOK_DELTAS_STREAM_PATH = "/book/deltas/stream"
+
+
+def _parse_delta_id(sid):
+    """Parse the SSE id POASwap stamps on each book-deltas frame: "v" or "v.<seq>". Returns (v, seq) ints, or (None, None)."""
+    if sid is None or sid == "":
+        return None, None
+    parts = str(sid).split(".")
+    v = int(parts[0]) if parts[0].isdigit() else None
+    seq = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+    return v, seq
+
+
+def delta_stream_event(frame):
+    """Normalize one book-deltas SSE frame ({"event", "id", "data"} from the stream reader) into the S3 delta shapes. snapshot and
+    resync carry the whole compact book under "snapshot"; offer_added / offer_removed / offer_changed / trade carry the normalized
+    event fields; hb is a heartbeat with no body. v and seq come from the frame id (data["v"] wins for the version when present)."""
+    f = frame if isinstance(frame, dict) else {}
+    name = f.get("event") or "message"
+    data = f.get("data") if isinstance(f.get("data"), dict) else {}
+    id_v, seq = _parse_delta_id(f.get("id"))
+    if name == "hb":
+        return {"event": "hb", "v": id_v, "seq": seq}
+    if name in ("snapshot", "resync"):
+        return {"event": name, "v": data.get("v", id_v), "seq": seq, "snapshot": _compact_book(data)}
+    if name in BOOK_DELTA_TYPES:
+        norm = _delta_event({**data, "type": name})
+        out = {"event": name, "seq": seq}
+        out.update(norm)
+        out["v"] = norm.get("v") if norm.get("v") is not None else id_v
+        return out
+    return {"event": name, "v": id_v, "seq": seq, "data": f.get("data")}

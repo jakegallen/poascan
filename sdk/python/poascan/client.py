@@ -359,6 +359,85 @@ class SwapClient(_Base, _swap.SwapOps):
             raise
         return _market.book_deltas(reply)
 
+    def book_deltas_stream(self, pair=None, last=None, on_event=None, on_resync=None, stop=None, include_heartbeats=False,
+                           idle_timeout=45.0, max_reconnects=6, fallback_to_polling=True, poll_interval=2.0, **opts):
+        """S10 item 4 (POASwap #219): follow the live book and trade deltas over GET /book/deltas/stream (SSE), read only and keyless.
+
+        A generator of normalized frames (dicts): "snapshot" / "resync" carry the whole compact book under "snapshot"; offer_added /
+        offer_removed / offer_changed / trade carry the S3 delta fields; "hb" is a heartbeat (hidden unless include_heartbeats). The
+        stream reader reconnects on its own with jittered backoff and resumes with Last-Event-ID (the "v" or "v.<seq>" frame id). A
+        missing heartbeat for idle_timeout (45 s) counts as dead and forces a reconnect. When the host does not serve the route (404,
+        POASWAP_BOOK_DELTAS off) it yields one {"event": "unsupported", "unsupported": True} and ends. After max_reconnects (6) failed
+        connects in a row it falls back to polling GET /book/deltas every poll_interval (2 s) from the last v seen, unless
+        fallback_to_polling is False (then the stream error is raised). on_event(frame) fires for each delta, on_resync(snapshot) for a
+        snapshot or resync. Pass a threading.Event as stop= to end it. The 1% fee is anchored server-side; no fee-override is accepted."""
+        _market.no_fee_override(opts)
+        query = {"pair": pair}
+
+        def emit(out):
+            try:
+                if out["event"] in ("snapshot", "resync"):
+                    if on_resync:
+                        on_resync(out.get("snapshot"))
+                elif out["event"] != "hb" and on_event:
+                    on_event(out)
+            except Exception:
+                pass
+
+        last_v = None
+        if isinstance(last, str) and last.split(".")[0].isdigit():
+            last_v = int(last.split(".")[0])
+        elif isinstance(last, int):
+            last_v = last
+
+        def run():
+            nonlocal last_v
+            try:
+                for frame in _stream.sse_stream(self, _market.BOOK_DELTAS_STREAM_PATH, query, stop=stop, last_event_id=(str(last) if last is not None else None),
+                                                resume=True, idle_timeout=idle_timeout, max_reconnects=max_reconnects, include_heartbeats=True,
+                                                headers=opts.get("headers")):
+                    out = _market.delta_stream_event(frame)
+                    if isinstance(out.get("v"), int):
+                        last_v = out["v"]
+                    if out["event"] == "hb" and not include_heartbeats:
+                        continue
+                    emit(out)
+                    yield out
+                return
+            except E.NotFound:
+                yield {"event": "unsupported", "unsupported": True}
+                return
+            except E.PoascanError:
+                if not fallback_to_polling:
+                    raise
+            # Polling fallback: the SSE stream was lost past max_reconnects. Keep the local book in step with GET /book/deltas.
+            while True:
+                if stop is not None and stop.is_set():
+                    return
+                reply = self.book_deltas(since=last_v, pair=pair, headers=opts.get("headers"))
+                if isinstance(reply, dict) and reply.get("unsupported"):
+                    yield {"event": "unsupported", "unsupported": True}
+                    return
+                if reply.get("resync") and reply.get("snapshot"):
+                    snap = reply["snapshot"]
+                    out = {"event": "resync", "v": snap.get("v", reply.get("v")), "seq": None, "snapshot": snap}
+                    if isinstance(reply.get("v"), int):
+                        last_v = reply["v"]
+                    emit(out)
+                    yield out
+                else:
+                    for ev in reply.get("events", []):
+                        out = {"event": ev.get("type"), "seq": None, **ev}
+                        if out.get("v") is None:
+                            out["v"] = reply.get("v")
+                        emit(out)
+                        yield out
+                    if isinstance(reply.get("v"), int):
+                        last_v = reply["v"]
+                self._sleep(poll_interval)
+
+        return run()
+
     def maker_overview(self, agent=None, **opts):
         """S6: one Agent's record as a maker (GET /makers), normalized; the counts stay integers and fill_rate stays a Decimal
         string. See poascan.maker.parse_maker_overview. Read only, keyless.

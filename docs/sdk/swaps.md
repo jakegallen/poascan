@@ -311,6 +311,15 @@ POASwap swap alerts: `swap.subscribeAlerts({ agent, offer, url, signer })`, `swa
 - Medians (11 fills, Dec 4): take to receipt 1:57, receipt to landed 0:50, landed to fill 0:35, fill to first attestation 21:30, fill to escrow 42:13, take to both paid 1:18:45. The attestation and escrow figures are first-seen upper bounds.
 - `stuckClock({ stuckAfterMs, onStuck, onAwaitingAttestation })` fires a one-time warning when a watch stays in one stage too long. It never retries a write.
 
+## Live book deltas (POASwap #219)
+
+Keep a local order book in step cheaply, read only. Two reads, both feature-detected: a host without `POASWAP_BOOK_DELTAS` answers 404 and the SDK says so instead of throwing.
+
+- Polling: `swap.bookDeltas({ since, pair })` (Python `book_deltas(since=, pair=)`) normalizes `GET /book/deltas?since=<v>` to `{ v, resync, events[], snapshot }`. Pass the last `v` you saw as `since` to get only what changed; `resync: true` means you fell behind the ring, so reload from `snapshot` ({ v, pair, asks[], trades[] }). `events[]` are `offer_added`, `offer_removed` (with a `reason`), `offer_changed` (only the fields that moved) and `trade`. Returns `{ unsupported: true }` on a 400 or 404.
+- Stream: `swap.bookDeltasStream({ pair, last, onEvent, onResync, signal })` (Python `book_deltas_stream(pair=, last=, on_event=, on_resync=, stop=)`) follows `GET /book/deltas/stream` over SSE and is an async generator (Python generator) of the same normalized frames: a `snapshot` on connect, then `offer_added` / `offer_removed` / `offer_changed` / `trade`, a `resync` when the server reloads you, and `hb` heartbeats (hidden unless `includeHeartbeats`). `onResync(snapshot)` fires for a snapshot or resync, `onEvent(frame)` for each delta. The reader reconnects on its own with jittered backoff and resumes with `Last-Event-ID` (the `v` or `v.<seq>` frame id); a missing heartbeat for `idleTimeoutMs` (45 s) counts as dead. On a 404 it yields one `{ event: "unsupported", unsupported: true }` and ends. After `maxReconnects` (6) failed connects in a row it falls back to polling `bookDeltas` from the last `v` seen, unless `fallbackToPolling` is false. Read only and keyless: it never signs, pays or takes a fee-override.
+
+Money stays a Decimal string (px exact, poa six-decimal) and `want_lamports` an integer, in both the polling and the stream reads. The 1% swap fee is anchored server-side and only surfaced.
+
 ## Other constants
 
 `POA_UNIT`, `OFFER_TTL`, `NONCE_REFRESH_LAMPORTS` (5000), `TAKE_TIMEOUT_MS` (180 s), `TAKER_BROADCAST_TIMEOUT_MS` (20 min), `DURABLE_BUILD_TTL_S` (900), `MINEPOA_READ_TIMEOUT_MS` (8 s), `RECEIPT_READ_TIMEOUT_MS` (120 s), `SIGN_CALL_TIMEOUT_MS` (120 s), `SIGN_CALL_MIN_TIMEOUT_MS` (90 s), `PAYOUT_STATES`, `FLOW_STAGES`, `STREAMS`. Every export is listed in the [JavaScript](reference-js.md) and [Python](reference-python.md) references.

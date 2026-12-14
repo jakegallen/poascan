@@ -240,6 +240,8 @@ export declare class SwapClient extends BaseClient {
   bestOffers(options?: OpOptions & { pair?: string; asset?: string; chain?: string; amount_poa?: string | bigint; poa?: string | bigint; amount_sol?: string | bigint; amount_usd?: string | bigint; n?: number; taker?: string }): Promise<BestOffers | Unsupported>;
   /** S3 (WS14, POASwap #219): live book and trade deltas, the polling fallback (GET /book/deltas?since=<v>&pair=), normalized. Pass the last v you saw as since to get only what changed; resync true means reload from snapshot. Resolves to { unsupported: true } when the host answers 400 or 404 (no POASWAP_BOOK_DELTAS). */
   bookDeltas(options?: OpOptions & { since?: number | string; pair?: string }): Promise<BookDeltas | Unsupported>;
+  /** S10 item 4 (POASwap #219): live book and trade deltas over GET /book/deltas/stream (SSE), read only. An async generator of normalized frames (snapshot / resync carry the whole compact book under snapshot; offer_* and trade carry the S3 delta fields). Reconnects and resumes with Last-Event-ID; yields one { event: "unsupported" } frame and ends on a 404; after maxReconnects (6) it falls back to polling GET /book/deltas unless fallbackToPolling is false. */
+  bookDeltasStream(options?: StreamOptions & { pair?: string; last?: string | number; includeHeartbeats?: boolean; idleTimeoutMs?: number; maxReconnects?: number; fallbackToPolling?: boolean; pollIntervalMs?: number; onEvent?: (frame: BookDeltaStreamEvent) => void; onResync?: (snapshot: BookDeltaSnapshot | null) => void }): AsyncGenerator<BookDeltaStreamEvent, void, void>;
 }
 /** The 1% swap fee in basis points. POASwap sets and applies it once, server-side; the SDK only mirrors it. */
 export declare const SWAP_FEE_BP: 100;
@@ -255,6 +257,10 @@ export declare function bestOffers(reply: unknown): BestOffers;
 export declare function bookDeltas(reply: unknown): BookDeltas;
 /** The event types the GET /book/deltas polling feed carries in events[]: offer_added, offer_removed, offer_changed, trade. */
 export declare const BOOK_DELTA_TYPES: readonly ["offer_added", "offer_removed", "offer_changed", "trade"];
+/** S10 item 4: the live book-deltas SSE route, GET /book/deltas/stream. */
+export declare const BOOK_DELTAS_STREAM_PATH: "/book/deltas/stream";
+/** S10 item 4: normalize one book-deltas SSE frame ({ event, id, data }) into the S3 delta shapes; snapshot / resync carry the compact book under snapshot. */
+export declare function deltaStreamEvent(frame: unknown): BookDeltaStreamEvent;
 /** S2: GET /api/v1/health normalized to a compact freshness view. Read only, keyless, no money. */
 export declare function freshHealth(reply: unknown): FreshHealth;
 /** S2: the fast_index block from GET /api/v1/health (accepts the whole body or the block). null when absent. */
@@ -283,6 +289,8 @@ export interface BookDeltaEvent { type: string | null; v: number | null; id: str
 export interface BookDeltaAsk { id: string | null; px: string | null; poa: string | null; want_lamports: number | null; exp: number | null }
 export interface BookDeltaSnapshot { v: number | null; pair: string | null; asks: BookDeltaAsk[]; trades: RecentTradeRow[] }
 export interface BookDeltas { v: number | null; resync: boolean; events: BookDeltaEvent[]; snapshot: BookDeltaSnapshot | null }
+/** One normalized frame from bookDeltasStream. snapshot / resync carry the compact book under snapshot; the delta types carry the S3 fields; hb is a heartbeat; unsupported is the one terminal frame when the route is off. */
+export interface BookDeltaStreamEvent { event: string; v: number | null; seq?: number | null; type?: string | null; reason?: string | null; px?: string | null; poa?: string | null; want_lamports?: number | null; exp?: number | null; created?: number | null; ts?: number | null; self_fill?: boolean; snapshot?: BookDeltaSnapshot | null; unsupported?: true; data?: any }
 export interface StreamEvent { event: string; id?: string; data: any }
 export interface StreamOptions {
   signal?: AbortSignal; lastEventId?: string;

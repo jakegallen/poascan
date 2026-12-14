@@ -16,7 +16,7 @@ import { account as accountRead } from "./account.js";
 import { MakerRecords, listSwaps as listSwapsRead } from "./takes.js";
 import { buildTakeStash, parseTakeStash, unsupportedStash, TAKE_STASH_PATH, ORDERS_PATH, parseOrdersRevoke, parseOrdersRevokeSubmit, unsupportedRevoke, unsupportedRevokeSubmit } from "./taker.js";
 import { buildBuyPrepare, parseBuyPrepare, unsupportedBuyPrepare, BUY_PREPARE_PATH } from "./takeprep.js";
-import { installMarket, SWAP_FEE_BP, noFeeOverride, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, bookDeltas, BOOK_DELTA_TYPES } from "./market.js";
+import { installMarket, SWAP_FEE_BP, noFeeOverride, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, bookDeltas, BOOK_DELTA_TYPES, BOOK_DELTAS_STREAM_PATH, deltaStreamEvent } from "./market.js";
 import { installMakerSuite } from "./maker.js";
 import { installScanSync, freshHealth, fastIndex, priceFields } from "./scan-sync.js";
 export { SWAP_STAGES, OFFER_STATES, POA_UNIT, OFFER_TTL, poa, stageOf, quoteResult, newIdempotencyKey, isIdempotencyKey, memoryKeyStore, idempotencyKeys,
@@ -288,7 +288,7 @@ SwapClient.OPS = SWAP.OPS; SwapClient.STABILITY = SWAP.STABILITY; SwapClient.SPE
 SWAP.installSwapOps(SwapClient);
 installMarket(SwapClient);   // S1: read-only market wrappers (fx, trades, best quote, book cost, usd price); fee stays server-anchored
 installMakerSuite(SwapClient);   // S6 part 2: read-only maker suite (maker overview, maker toolkit); fee stays server-anchored
-export { SWAP_FEE_BP, noFeeOverride, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, bookDeltas, BOOK_DELTA_TYPES };
+export { SWAP_FEE_BP, noFeeOverride, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, bookDeltas, BOOK_DELTA_TYPES, BOOK_DELTAS_STREAM_PATH, deltaStreamEvent };
 
 /** minepoa.com, the network's own API: the reads the hosted flow needs and the writes your own signer authorizes (flow.js).
  *  Pinned to its host like every client here. A write is sent once: this client never retries one, whatever its method (minepoa's hosted writes are GETs). */
@@ -329,6 +329,59 @@ SwapClient.prototype.stream = function (name, opts = {}) {
     headers.Authorization = String(token).startsWith("Bearer ") ? token : "Bearer " + token;
   }
   return sseStream(this, path, { ...rest, query, headers, stopWhen: name === "track" ? (e) => e.data?.terminal === true : undefined });
+};
+
+/** S10 item 4 (POASwap #219): follow the live book and trade deltas over GET /book/deltas/stream (SSE), read only and keyless.
+ *  An async generator of normalized frames: snapshot / resync carry the whole compact book under `snapshot`; offer_added /
+ *  offer_removed / offer_changed / trade carry the S3 delta fields; hb is a heartbeat (hidden unless includeHeartbeats). The
+ *  stream reader reconnects on its own with jittered backoff and resumes with Last-Event-ID (the "v" or "v.<seq>" frame id).
+ *  A missing heartbeat for idleTimeoutMs (45 s) counts as dead and forces a reconnect. When the host does not serve the route
+ *  (404, POASWAP_BOOK_DELTAS off) it yields one { event: "unsupported", unsupported: true } and ends. After maxReconnects (6)
+ *  failed connects in a row it falls back to polling GET /book/deltas every pollIntervalMs (2 s) from the last v seen, unless
+ *  fallbackToPolling is false (then the stream error is thrown). onEvent(frame) fires for each delta, onResync(snapshot) for a
+ *  snapshot or resync. Options: pair, last (resume id), signal, idleTimeoutMs, maxReconnects, fallbackToPolling, pollIntervalMs,
+ *  includeHeartbeats, plus the sseStream options. The 1% fee is anchored server-side; no fee-override parameter is accepted. */
+SwapClient.prototype.bookDeltasStream = async function* (options = {}) {
+  const { pair, last, onEvent, onResync, signal, includeHeartbeats = false, idleTimeoutMs = 45000, maxReconnects = 6,
+    fallbackToPolling = true, pollIntervalMs = 2000, ...rest } = noFeeOverride(options || {});
+  const query = {};
+  if (pair !== undefined && pair !== null) query.pair = pair;
+  const emit = (out) => {
+    if (out.event === "snapshot" || out.event === "resync") { try { onResync?.(out.snapshot); } catch {} }
+    else if (out.event !== "hb") { try { onEvent?.(out); } catch {} }
+  };
+  let lastV = typeof last === "string" ? Number(String(last).split(".")[0]) : (typeof last === "number" ? last : null);
+  if (!Number.isFinite(lastV)) lastV = null;
+  try {
+    for await (const frame of sseStream(this, BOOK_DELTAS_STREAM_PATH, { query, resume: true, lastEventId: last, idleTimeoutMs, maxReconnects, includeHeartbeats: true, signal, ...rest })) {
+      const out = deltaStreamEvent(frame);
+      if (typeof out.v === "number") lastV = out.v;
+      if (out.event === "hb" && !includeHeartbeats) continue;
+      emit(out);
+      yield out;
+    }
+    return;
+  } catch (e) {
+    if (e instanceof NotFound || e?.status === 404) { yield { event: "unsupported", unsupported: true }; return; }
+    if (!fallbackToPolling || !(e instanceof PoascanError)) throw e;   // abort and programmer errors propagate; only a lost stream falls back
+  }
+  // Polling fallback: the SSE stream was lost past maxReconnects. Keep the local book in step with GET /book/deltas from the last v seen.
+  for (;;) {
+    if (signal?.aborted) return;
+    let reply;
+    try { reply = await this.bookDeltas({ since: lastV === null ? undefined : lastV, pair, signal }); }
+    catch (e) { if (signal?.aborted) return; throw e; }
+    if (reply && reply.unsupported) { yield { event: "unsupported", unsupported: true }; return; }
+    if (reply && reply.resync && reply.snapshot) {
+      const out = { event: "resync", v: reply.snapshot.v ?? reply.v ?? null, seq: null, snapshot: reply.snapshot };
+      if (typeof reply.v === "number") lastV = reply.v;
+      emit(out); yield out;
+    } else if (reply) {
+      for (const ev of reply.events) { const out = { event: ev.type, v: ev.v ?? reply.v ?? null, seq: null, ...ev }; emit(out); yield out; }
+      if (typeof reply.v === "number") lastV = reply.v;
+    }
+    await this._sleep(pollIntervalMs / 1000);
+  }
 };
 
 /** Follow one offer to verified, failed or a timeout. Done only when it is filled and payout.state is "verified"; unknown is not done. */
