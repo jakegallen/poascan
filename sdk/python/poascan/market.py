@@ -45,6 +45,19 @@ def _flag(v):
     return v is True
 
 
+def _net_poa(expected):
+    """S10 item 1: the net POA a quote2 buyer receives after the 1% fee. POASwap sends it under one of three keys across spec
+    versions: poa_net (newest), receive_poa, or poa_out. Return the first present, preferring poa_net then receive_poa when more
+    than one is sent and they disagree; a present key with a null value is skipped. Kept as a Decimal string through _money(),
+    never recomputed from poa_gross and the fee, never a float. None when none of the three is present."""
+    e = expected if isinstance(expected, dict) else {}
+    for k in ("poa_net", "receive_poa", "poa_out"):
+        v = e.get(k)
+        if v is not None:
+            return _money(v)
+    return None
+
+
 def fx_rate(fx):
     """GET /fx normalized. rate is the Decimal SOL/USD string, or None when the server marks it stale (never a guess)."""
     f = fx if isinstance(fx, dict) else {}
@@ -74,7 +87,7 @@ def best_quote(reply):
         "side": d.get("side"),
         "amount_poa": _money(d.get("amount_poa")),
         "expected": {"pay": _money(expected.get("pay")), "pay_atomic": _money(expected.get("pay_atomic")),
-                     "pay_asset": expected.get("pay_asset"), "poa_gross": _money(expected.get("poa_gross")), "poa_net": _money(expected.get("poa_net"))},
+                     "pay_asset": expected.get("pay_asset"), "poa_gross": _money(expected.get("poa_gross")), "poa_net": _net_poa(expected)},
         # The 1% fee POASwap applied to this quote. applied is "once"; the SDK never adds it a second time.
         "fee": {"bp": fee.get("bp"), "poa": _money(fee.get("poa")), "applied": fee.get("applied"), "paid_by": fee.get("paid_by")},
         "avg_price_per_1m": _money(d.get("avg_price_per_1m")),

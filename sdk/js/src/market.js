@@ -30,6 +30,18 @@ const money = (v) => {
 };
 const flag = (v) => v === true;
 
+// S10 item 1: the net POA a quote2 buyer receives after the 1% fee. POASwap sends this under one of three keys across spec
+// versions: poa_net (newest), receive_poa, or poa_out. Read the first one present, preferring poa_net then receive_poa when
+// more than one is sent and they disagree; a present key with a null value is skipped (not "present"). Kept as a Decimal string
+// through money(), never recomputed from poa_gross and the fee, never a float. Returns null when none of the three is present.
+const netPoa = (expected) => {
+  const e = expected && typeof expected === "object" ? expected : {};
+  for (const k of ["poa_net", "receive_poa", "poa_out"]) {
+    if (e[k] !== null && e[k] !== undefined) return money(e[k]);
+  }
+  return null;
+};
+
 // Feature detection (SDK rule): a host on an older POASwap that does not know the pick param answers 400 or 404. Return
 // { unsupported: true } for those two, the same shape the S5 to S7 helpers use, instead of throwing; rethrow anything else.
 function pickUnsupported(e) {
@@ -69,7 +81,7 @@ export function bestQuote(reply) {
     quote_id: d.quote_id ?? null,
     side: d.side ?? null,
     amount_poa: money(d.amount_poa),
-    expected: { pay: money(expected.pay), pay_atomic: money(expected.pay_atomic), pay_asset: expected.pay_asset ?? null, poa_gross: money(expected.poa_gross), poa_net: money(expected.poa_net) },
+    expected: { pay: money(expected.pay), pay_atomic: money(expected.pay_atomic), pay_asset: expected.pay_asset ?? null, poa_gross: money(expected.poa_gross), poa_net: netPoa(expected) },
     // The 1% fee POASwap applied to this quote. applied is "once"; the SDK never adds it a second time.
     fee: { bp: fee.bp ?? null, poa: money(fee.poa), applied: fee.applied ?? null, paid_by: fee.paid_by ?? null },
     avg_price_per_1m: money(d.avg_price_per_1m),

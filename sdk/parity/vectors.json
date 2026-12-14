@@ -24,6 +24,7 @@
     { "id": "fx_rate_stale", "fn": "fx_rate", "args": [{ "pair": "SOL-USD", "rate": "57.73", "stale": true, "source": "CoinGecko" }] },
     { "id": "recent_trades_nodust", "fn": "recent_trades", "fixture": "f090_trades_recent" },
     { "id": "best_quote_sol_buy", "fn": "best_quote", "fixture": "f090_quote2_sol_buy" },
+    { "id": "best_quote_net_poa_fallback", "fn": "best_quote", "fixture": "s10_quote2_net_poa" },
     { "id": "book_cost_all", "fn": "book_cost", "fixture": "f090_book" },
     { "id": "book_cost_pair_solana", "fn": "book_cost", "fixture": "f090_book", "kwargs": { "pair": "SOL-solana" } },
     { "id": "best_offer_covers", "fn": "best_offer", "fixture": "f091_quote2_best_offer" },

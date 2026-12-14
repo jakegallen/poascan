@@ -11,6 +11,12 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK S10 part 1: quote2 net POA read (`@poascan/sdk` and `poascan`)
+Spec poascan#323 workstream S10 (POASwap sync, item 1). Read only, keyless, additive. No version bump. No POAScan app route, OpenAPI path or MCP tool changed; the pinned counts stay at 146 OpenAPI paths and 63 MCP tools with every flag off.
+
+#### Fixed
+- `bestQuote` / `best_quote` (GET /quote2) read the net POA a buyer receives only from `expected.poa_net`, which the live POASwap 1.1.25 body does not send (it carries `receive_poa` / `poa_out`), so the normalized `expected.poa_net` always came back null. It now reads the first present of `expected.poa_net`, `expected.receive_poa`, `expected.poa_out`, preferring `poa_net` then `receive_poa` when more than one is sent and they disagree; a present key with a null value is skipped, and nothing is recomputed from gross and the fee. The value stays a Decimal string through the shared money rule, never a float, and is null only when none of the three is present. The 1% swap fee is unchanged and still surfaced once. A new parity vector (`best_quote_net_poa_fallback`) and JS/Python tests lock the fallback; the later S10 items (stash cancel over the orders revoke flow with a session, the `/book/deltas/stream` SSE wrapper, and `my/swaps/pending`) follow on the same branch.
+
 ### SDK 0.9.0: market reads, take helpers, maker tools, freshness reads and book deltas (`@poascan/sdk` and `poascan`)
 Minor bump covering SDK workstreams S1 to S8 from the Emblem Build spec (poascan#323). Read only and keyless: the SDK never signs, never holds a key and never sends payment. Every new wrapper routes through the hosted POASwap or POAScan endpoint, so the 1% swap fee stays set and applied once server-side and is only surfaced, never overridden. Additive: nothing from 0.8.2 is removed or renamed.
 
