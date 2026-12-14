@@ -12,13 +12,14 @@ from datetime import datetime, timezone
 from typing import Literal, get_args
 
 from . import errors as E
+from .swapguard import validate_swap_ask, validate_swap_ttl
 
 SwapStage = Literal["offered", "taken", "intent", "payment_held", "receipt", "broadcast", "fill_pending", "filled"]
 OfferState = Literal["live", "held", "expired_locked", "expired_unlisted", "filled", "cancelled", "refunded", "delisted", "unknown"]
 SWAP_STAGES = get_args(SwapStage)
 OFFER_STATES = get_args(OfferState)
 POA_UNIT = {"name": "POA", "symbol": "POA", "note": "whole POA, not base units"}
-OFFER_TTL = {"default": 86400, "recommended": 86400, "short_below": 21600, "min": 60, "max": 30 * 86400}
+OFFER_TTL = {"default": 86400, "recommended": 86400, "short_below": 21600, "min": 61, "max": 30 * 86400}
 _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _PAIR_RE = re.compile(r"^([A-Za-z0-9]+)-([a-z0-9]+)$")
 _HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -499,9 +500,21 @@ def maker_offer_plan(pair, poa, want_amount=None, price_per_1m=None, ttl_seconds
     if want is None or not (want > 0) or want == float("inf"):
         reasons.append({"code": "bad_price", "msg": "give want_amount, or price_per_1m"})
         want = None
+    # S9 part 1: validate an explicit ask against the shared swap limits and carry the canonical signed string (want_amount_str).
+    # A price-derived ask is canonicalized best-effort; the self-custody builder is the hard gate that validates every offer before signing.
+    want_amount_str = None
+    if want is not None and asset:
+        src = (want_amount if isinstance(want_amount, str) else str(want_amount)) if want_amount is not None else str(want)
+        askv = validate_swap_ask(chain=chain, asset=asset, amount=src)
+        if askv["ok"]:
+            want_amount_str = askv["canonical"]
+        elif want_amount is not None:
+            bad = next((i for i in askv["issues"] if i["code"] != "unknown_asset_precision"), {})
+            reasons.append({"code": "bad_price", "msg": "want_amount is not a valid ask (zero, sub-unit, exponent form, or too many decimals): pass a plain decimal string", "detail": bad.get("code")})
     ttl_ok = isinstance(ttl_seconds, int) and not isinstance(ttl_seconds, bool) and OFFER_TTL["min"] <= ttl_seconds <= OFFER_TTL["max"]
     if not ttl_ok:
-        reasons.append({"code": "bad_ttl", "msg": f"ttl_seconds must be a whole number from {OFFER_TTL['min']} to {OFFER_TTL['max']} (30 days)"})
+        detail = "bad_ttl" if not (isinstance(ttl_seconds, int) and not isinstance(ttl_seconds, bool)) else ((validate_swap_ttl(ttl_seconds)["issues"] or [{}])[0].get("code"))
+        reasons.append({"code": "bad_ttl", "msg": f"ttl_seconds must be a whole number from {OFFER_TTL['min']} to {OFFER_TTL['max']} (30 days)", "detail": detail})
     elif ttl_seconds < OFFER_TTL["short_below"]:
         warnings.append({"code": "short_expiry", "msg": f"expiry is {round(ttl_seconds / 60)} min; a take can wait on your receipt through a node warmup. Use {OFFER_TTL['recommended']} (24 h) unless you will be online."})
     elif ttl_seconds < OFFER_TTL["recommended"]:
@@ -512,7 +525,7 @@ def maker_offer_plan(pair, poa, want_amount=None, price_per_1m=None, ttl_seconds
     if idempotency_key is not None and not is_idempotency_key(idempotency_key):
         reasons.append({"code": "bad_idempotency_key", "msg": "Idempotency-Key must be 1 to 128 of letters, digits, . _ : -"})
     ok = not reasons
-    params = {"amount": n, "chain": chain, "asset": asset, "want_amount": want, "to": verified_address, "ttl": ttl_seconds} if ok else None
+    params = {"amount": n, "chain": chain, "asset": asset, "want_amount": want, "want_amount_str": want_amount_str, "to": verified_address, "ttl": ttl_seconds} if ok else None
     return {
         "ok": ok, "blocked": not ok, "reasons": reasons, "warnings": warnings, "pair": pair if m else None, "unit": "POA",
         "ttl_seconds": ttl_seconds if ttl_ok else None, "expires_in_hours": round(ttl_seconds / 3600, 1) if ttl_ok else None, "params": params,

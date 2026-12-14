@@ -5,6 +5,7 @@
 // returns the credential headers to attach (or you pass `send` and transport it yourself). Nothing is sent without approve(). Browser safe: no node: imports.
 import { PoascanError, Unauthorized, FlowStopped, WaitTimeout, ReauthRequired, SlotLatched, OutcomeUnknown, classifyError, parseWarming, normalizeFee, cleanText, isMissing } from "./errors.js";
 import { newIdempotencyKey, quoteToTake, preflight, fillConfirmed, fillIdOf, stuckClock, attestationsOf, isIdempotencyKey, awaitingAttestationOf, askPricePer1M, bestSameSideAskPx, offMarketCheck, makerAddr, bookReadState, swapOf } from "./plan.js";
+import { validateSwapAsk } from "./swapguard.js";
 import { alertEvents } from "./alerts.js";
 import { readOfferIntents, multiIntentView, otherTakerIntentCheck, orphanPayment as orphanPaymentImpl, reconcileReceiptSigned, fillEvidence, offerStateOfRow, fillOwnerOf, SCOPED_RECEIPT_ROUTE, ORPHAN_REFUND_PATH,
   receiptAge, dedupePendingReceipts, takePath } from "./intents.js";
@@ -957,7 +958,6 @@ export async function reclaim(swap, offerId, { signer, approve, store = memorySt
   return { status: verified ? "verified" : "sent_unverified", offer: offerId, state, key };
 }
 
-const trimDec = (n, d) => { const s = Number(n).toFixed(d); return s.includes(".") ? s.replace(/0+$/, "").replace(/\.$/, "") : s; };
 const listOf = (r) => (Array.isArray(r) ? r : Array.isArray(r?.swaps) ? r.swaps : Array.isArray(r?.offers) ? r.offers : []);
 
 /**
@@ -999,12 +999,16 @@ export async function createOfferSafe(swap, { plan, agent, signer, approve, stor
     if (om.block) return { status: "blocked", reasons: [om.reason], offMarket: om };
     rec = { ...rec, offMarketWarning: om.warn ? om.reason : null };
   } catch { /* book unreadable: do not block */ }
+  // S9 part 1: send the canonical ask string, never a float truncated with trimDec (which turned a sub-lamport ask into "0" and
+  // mispriced the offer). Refuse when the ask is not a valid plain decimal or rounds to zero at the asset's precision.
+  const askv = validateSwapAsk({ chain: p.chain, asset: p.asset, amount: typeof p.want_amount_str === "string" ? p.want_amount_str : String(p.want_amount) });
+  if (!askv.ok || askv.canonical === "0") return { status: "blocked", reasons: [`want_amount is not a valid ask (zero, sub-unit, or not a plain decimal): ${(askv.issues.find((i) => i.code !== "unknown_asset_precision") || {}).msg || "invalid"}`], ask: askv };
   const ap = await approved(approve, { kind: "swap-offer", params: p, idempotencyKey: rec.key, test: !!test });
   if (!ap.ok) return { status: "declined", reasons: [ap.reason] };
   if (!(await lock.acquire(`create:${rec.key}:${rec.attempts + 1}`))) throw new FlowStopped("the create once-lock is held: read state, do not resend");
   rec = { ...rec, attempts: rec.attempts + 1 };
   await store.set(rkey, rec);
-  const r = await sendWrite(minepoa, { method: "GET", path: "/api/hosted/swap-offer", query: { amount: Number(p.amount).toFixed(6), chain: p.chain, asset: p.asset, want_amount: trimDec(p.want_amount, 9), to: p.to, ttl: p.ttl, ...(test ? { test: true } : {}) }, headers: { "Idempotency-Key": rec.key } },
+  const r = await sendWrite(minepoa, { method: "GET", path: "/api/hosted/swap-offer", query: { amount: Number(p.amount).toFixed(6), chain: p.chain, asset: p.asset, want_amount: askv.canonical, to: p.to, ttl: p.ttl, ...(test ? { test: true } : {}) }, headers: { "Idempotency-Key": rec.key } },
     { signer, kind: "swap-offer", context: { params: p }, send, signal });
   if (r.status === "not_accepted") { await lock.clear(`create:${rec.key}:${rec.attempts}`); await store.set(rkey, { ...rec, attempts: rec.attempts - 1 }); return { status: "not_accepted", retryAfterS: r.retryAfterS }; }
   if (r.status === "sent" || r.status === "pending") {
