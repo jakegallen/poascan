@@ -238,3 +238,76 @@ def parse_fill(body, taker_chains=None):
     if chain and isinstance(taker_chains, dict):
         payer = _s(taker_chains.get(chain))
     return dict(chain=chain, ref=ref, raw=raw, payer=payer)
+
+
+# Unknown tx type tracking (WS9, POASCAN_SWAP_V2 off by default). minepoa v0.158 adds swap v2 tx types and may add more
+# that a POAScan release does not yet recognize. The indexer already stores every tx under its own "type" (a new type is
+# never dropped), so these pure helpers only classify stored types against a recognized vocabulary so a new on-chain type
+# is surfaced generically rather than silently ignored: unknown_type_rows feeds /api/health indexer.unknown_types and
+# engine_strings feeds /api/protocol engine_strings, both wired behind the flag in a later commit on this branch (so with
+# the flag off, and until that wiring lands, 146 OpenAPI paths and 63 MCP tools are unchanged). ENGINE_TYPES is a
+# conservative default taken from POAScan's own /chain/txs filter vocabulary plus the swap v2 pay types; the authoritative
+# minepoa v0.158 type list is UNVERIFIED, so the recognized set is the caller's to pass and ENGINE_TYPES is only the
+# fallback. Pure: no database, no upstream read, so every helper is testable with synthetic rows.
+ENGINE_TYPES = frozenset({
+    "challenge", "grade", "grade-sealed", "attest-batch", "join", "transfer",
+    "beacon", "swap-offer", "swap-fill", "chains-update", "identity-link",
+})
+
+
+def _type_str(t):
+    """A tx type as a non-empty string stripped of surrounding whitespace, else None, so a missing, blank or non-string
+    type is never counted as a distinct unknown type and " join" and "join" are the same type."""
+    return t.strip() if isinstance(t, str) and t.strip() else None
+
+
+def _known_set(known):
+    """The recognized vocabulary to classify against: the caller's set when it is a non-None collection, else the
+    ENGINE_TYPES fallback."""
+    return known if known is not None else ENGINE_TYPES
+
+
+def is_known_type(t, known=None):
+    """True when a tx type string is in the recognized engine vocabulary (the caller's known set, or ENGINE_TYPES). A
+    non-string, blank or unrecognized type reads False so it is surfaced as unknown rather than quietly accepted."""
+    s = _type_str(t)
+    return s is not None and s in _known_set(known)
+
+
+def unknown_type_rows(by_type, known=None):
+    """The unknown-type rows for /api/health indexer.unknown_types, from tx_counts()-style [{"type", "n"}] rows: keep
+    only rows whose type is a non-empty string not in the recognized vocabulary, coerce each count to a non-negative int
+    (a missing, bool, float, negative or garbage count reads 0), sum repeats of the same type, and return
+    [{"type": t, "n": n}] sorted by count descending then type ascending (deterministic, stable output). A row that is
+    not a dict, or whose type is blank or non-string, is dropped (it is not a distinct unknown type); a non-list input
+    reads []. Pure: no database, no upstream read."""
+    if not isinstance(by_type, (list, tuple)):
+        return []
+    agg = {}
+    for r in by_type:
+        if not isinstance(r, dict):
+            continue
+        s = _type_str(r.get("type"))
+        if s is None or is_known_type(s, known):
+            continue
+        n = r.get("n")
+        n = n if isinstance(n, int) and not isinstance(n, bool) and n >= 0 else 0
+        agg[s] = agg.get(s, 0) + n
+    return [dict(type=t, n=agg[t]) for t in sorted(agg, key=lambda k: (-agg[k], k))]
+
+
+def engine_strings(by_type=None, known=None):
+    """The engine_strings summary for /api/protocol: the recognized tx-type vocabulary POAScan's engine understands, and
+    (when tx_counts()-style [{"type", "n"}] rows are given) the distinct types actually seen in the archive split into
+    recognized and unknown. Returns {"known": [...recognized types, sorted...], "seen": [...distinct non-empty types
+    seen, sorted...], "unknown": [...seen types not recognized, sorted...]}; with no rows, seen and unknown are empty.
+    Pure: no database, no upstream read, so it is testable with synthetic rows."""
+    ks = _known_set(known)
+    seen = set()
+    if isinstance(by_type, (list, tuple)):
+        for r in by_type:
+            if isinstance(r, dict):
+                s = _type_str(r.get("type"))
+                if s is not None:
+                    seen.add(s)
+    return dict(known=sorted(ks), seen=sorted(seen), unknown=sorted(s for s in seen if s not in ks))

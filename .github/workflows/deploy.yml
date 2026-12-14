@@ -320,6 +320,8 @@ jobs:
         run: python tools/swap_v2_release_test.py
       - name: Swap v2 attest-batch to qualifying_count (tolerant entry reader, distinct external-final across batches, maker and taker excluded, unknown shape fails safe, flag off absent)
         run: python tools/swap_v2_attest_test.py
+      - name: Swap v2 unknown tx type classifier (is_known_type, unknown_type_rows for health, engine_strings for protocol; fails safe to unknown, sorted and summed, unwired so pinned counts unchanged)
+        run: python tools/swap_v2_unknown_test.py
       - name: Swap v2 offer_json end to end (per-offer detail through offer_json, v2 version/release_mode/proof/payer/release on, v1 version gate holds, no-body stays v1, flag off byte-identical)
         run: python tools/swap_v2_offer_json_test.py
       - name: Deploy window guard (off by default; decision window, wait then proceed on the new epoch, fail open, bounded max wait, skip input)
