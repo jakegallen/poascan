@@ -2,8 +2,8 @@
 
 Pure, read-only building blocks for recognizing minepoa's attested swap v2 and computing its deadlines from
 /api/params. Nothing here reads the database, calls minepoa or touches the public surface: it is wired into the swap
-indexer and /api/v1/swaps behind POASCAN_SWAP_V2 in later commits on this branch. Because the module is not yet wired,
-the 146 OpenAPI paths and 63 MCP tools are unchanged whether the flag is off or on.
+indexer and /api/v1/swaps behind POASCAN_SWAP_V2. With the flag off every helper is an identity pass through, so the
+146 OpenAPI paths and 63 MCP tools and the /api/health and /api/protocol bodies are unchanged.
 
 Live contract (minepoa v0.158.3-winb, swap_v2_from_ts 1797024600):
   * An offer is v2 when its swap-offer tx body carries "v": 2 and "release": "attested", for native SOL on solana or
@@ -244,8 +244,8 @@ def parse_fill(body, taker_chains=None):
 # that a POAScan release does not yet recognize. The indexer already stores every tx under its own "type" (a new type is
 # never dropped), so these pure helpers only classify stored types against a recognized vocabulary so a new on-chain type
 # is surfaced generically rather than silently ignored: unknown_type_rows feeds /api/health indexer.unknown_types and
-# engine_strings feeds /api/protocol engine_strings, both wired behind the flag in a later commit on this branch (so with
-# the flag off, and until that wiring lands, 146 OpenAPI paths and 63 MCP tools are unchanged). ENGINE_TYPES is a
+# engine_strings feeds /api/protocol engine_strings, both wired behind the flag via apply_health and apply_protocol (so
+# with the flag off those two routes gain no key and 146 OpenAPI paths and 63 MCP tools are unchanged). ENGINE_TYPES is a
 # conservative default taken from POAScan's own /chain/txs filter vocabulary plus the swap v2 pay types; the authoritative
 # minepoa v0.158 type list is UNVERIFIED, so the recognized set is the caller's to pass and ENGINE_TYPES is only the
 # fallback. Pure: no database, no upstream read, so every helper is testable with synthetic rows.
@@ -342,3 +342,29 @@ def engine_strings(by_type=None, known=None):
                 if s is not None:
                     seen.add(s)
     return dict(known=sorted(ks), seen=sorted(seen), unknown=sorted(s for s in seen if s not in ks))
+
+
+def apply_health(body, by_type, known=None):
+    """The /api/health wiring. With POASCAN_SWAP_V2 off, return body unchanged (identity), so /api/health stays
+    byte-identical and gains no indexer key. With the flag on, set body["indexer"]["unknown_types"] from
+    tx_counts()-style by_type rows (unknown_type_rows), preserving any existing indexer keys. The server passes the
+    by_type it already has from the one cached tx_counts(), so this adds no database or minepoa read. Pure otherwise:
+    mutates and returns the given body, no upstream read."""
+    if not swap_v2_on():
+        return body
+    ind = body.get("indexer")
+    if not isinstance(ind, dict):
+        ind = {}
+    ind["unknown_types"] = unknown_type_rows(by_type, known)
+    body["indexer"] = ind
+    return body
+
+
+def apply_protocol(out, by_type, known=None):
+    """The /api/protocol wiring. With POASCAN_SWAP_V2 off, return out unchanged (identity), so /api/protocol stays
+    byte-identical and gains no engine_strings key. With the flag on, set out["engine_strings"] (engine_strings) from
+    tx_counts()-style by_type rows. Pure otherwise: mutates and returns the given out, no upstream read."""
+    if not swap_v2_on():
+        return out
+    out["engine_strings"] = engine_strings(by_type, known)
+    return out
