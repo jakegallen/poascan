@@ -123,6 +123,12 @@ def swap_v2_version(body):
     """WS9: (version, release_mode) for a swap-offer body, from the shared detector. v1/receipt for a non-v2 body."""
     from .. import swapv2 as _V2
     return _V2.detect_version(body)
+def swap_v2_near_quorum_fast(is_v2, count, params, v1_threshold):
+    """WS9 S11.2: whether a held fill qualifies for the fast node-recheck cadence at its current attestation count,
+    from the shared helper. v1 rows compare count against v1_threshold; v2 rows use external_final_k from /api/params
+    and get no speed-up at all when that param is absent or invalid (never v1's fixed 4). Pure, no DB, no upstream read."""
+    from .. import swapv2 as _V2
+    return _V2.near_quorum_fast(is_v2, count, params, v1_threshold)
 def swap_v2_parse_fill(body, taker_chains=None):
     """WS9: read-only proof {chain, ref, raw, payer} for a v2 attested swap-fill body, from the shared parser, or None.
     payer binds only from the taker's verified chains-map on the proof chain, never guessed elsewhere."""

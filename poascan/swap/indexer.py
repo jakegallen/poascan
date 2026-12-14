@@ -81,6 +81,7 @@ NODE_STATES = ("open", "held", "filled", "expired", "cancelled", "refunded")
 NODE_PER_RUN, NODE_RECHECK_S, NODE_RECHECK_NEAR_QUORUM_S = 3, 600, 60
 NODE_NEAR_QUORUM = 4
 NODE_STALE_S = 1800
+NODE_V2_SCAN_MAX = 300   # POASCAN_SWAP_V2 only: cap on in-flight rows pulled into the per-row v2 cadence pass (flag off: unused)
 LANDED_KEYS = ("payment_landed",)
 # New names first. attestation_count and attestations_count are earlier aliases. qualified_attestations is the dropped name, used only when payment_attestations is absent.
 ATTS_KEYS = ("payment_attestations", "attestation_count", "attestations_count")
@@ -280,10 +281,48 @@ def apply_node(offer, d, now):
             (st, now, now, None if landed is None else (1 if landed else 0), landed_at, atts, _fill_store(fatts), phase, qatts, now, offer))
     return st
 
+def _node_due(now, is_v2, count, params, node_checked):
+    """Whether an in-flight offer is due for a node recheck now. A row near quorum rechecks on the fast cadence
+    (NODE_RECHECK_NEAR_QUORUM_S), the rest on the slow one (NODE_RECHECK_S). swapv2.near_quorum_fast decides
+    near-quorum: a v1 row at NODE_NEAR_QUORUM, a v2 row at external_final_k from /api/params and no speed-up at all
+    when that param is absent or invalid (never v1's fixed 4). A never-checked row (node_checked None) is always due.
+    Pure: no database, no upstream read."""
+    if node_checked is None:
+        return True
+    fast = H.swap_v2_near_quorum_fast(is_v2, count, params, NODE_NEAR_QUORUM)
+    return node_checked <= now - (NODE_RECHECK_NEAR_QUORUM_S if fast else NODE_RECHECK_S)
+
+
 def node_candidates(now, limit=NODE_PER_RUN):
     """Offers to read: a fill was submitted, or POAScan has them filled or held, the node has not said filled yet, and
     the last attempt is older than NODE_RECHECK_S (NODE_RECHECK_NEAR_QUORUM_S when payment_attestations or
-    qualified_attestations is at least NODE_NEAR_QUORUM). Oldest attempt first."""
+    qualified_attestations is at least NODE_NEAR_QUORUM). Oldest attempt first.
+
+    POASCAN_SWAP_V2 (off by default): a v2 attested offer uses the v2 near-quorum rule instead, external_final_k from
+    /api/params on its qualifying external-final count (qualified_attestations), and a v2 row with no published
+    external_final_k stays on the slow cadence (never v1's fixed 4). The flag-off path is the v1 SQL below, unchanged.
+    v2 detection reads the offer's archived swap-offer body (store.offer_bodies); read only and local, no upstream read."""
+    if H.swap_v2_on():
+        rows = H.q(
+            "SELECT offer_id, node_atts, qualified_atts, node_checked FROM swaps "
+            "WHERE COALESCE(node_state,'') <> 'filled' AND (status IN ('filled','held') OR node_state='held' "
+            "OR offer_id IN (SELECT offer_id FROM swap_events WHERE kind='swap-fill' AND dropped=0)) "
+            "ORDER BY COALESCE(node_checked, 0), offer_id LIMIT ?", (NODE_V2_SCAN_MAX,))
+        if not rows:
+            return []
+        from . import store as S
+        bodies = S.offer_bodies([r["offer_id"] for r in rows])
+        params = H.params() or {}
+        out = []
+        for r in rows:
+            v2 = H.swap_v2_version(bodies.get(r["offer_id"]))[0] == 2
+            nat, qat = r["node_atts"], r["qualified_atts"]
+            count = qat if v2 else (nat if nat is not None else qat)   # v2: external-final count; v1: COALESCE(node_atts, qualified_atts)
+            if _node_due(now, v2, count, params, r["node_checked"]):
+                out.append(r["offer_id"])
+                if len(out) >= int(limit):
+                    break
+        return out
     return [r["offer_id"] for r in H.q(
         "SELECT offer_id FROM swaps WHERE COALESCE(node_state,'') <> 'filled' AND (status IN ('filled','held') OR node_state='held' "
         "OR offer_id IN (SELECT offer_id FROM swap_events WHERE kind='swap-fill' AND dropped=0)) "

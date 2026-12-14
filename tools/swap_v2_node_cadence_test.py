@@ -1,0 +1,115 @@
+"""Swap v2 node-recheck cadence wired into indexer.node_candidates (docs/specs/emblem-build-proposal.md workstream 9,
+S11.2; poascan #323).
+
+The sibling near_quorum test covers the pure helpers (near_quorum_threshold_v2, near_quorum_fast). This test drives the
+real indexer.node_candidates against a temp database to prove the wiring:
+
+  * POASCAN_SWAP_V2 off: the v1 SQL is unchanged. A row near quorum (COALESCE(node_atts, qualified_atts) >= 4) rechecks
+    on the fast cadence, the rest on the slow one, regardless of the offer's version.
+  * POASCAN_SWAP_V2 on: a v2 attested offer uses external_final_k from /api/params on its qualifying external-final
+    count (qualified_attestations). With NO external_final_k published a v2 row stays on the slow cadence (never v1's
+    fixed 4); with external_final_k it speeds up at that k. v1 rows are unchanged.
+
+Read only and local: v2 detection reads the offer's own archived swap-offer body. Temp database, no network.
+Run: python3 tools/swap_v2_node_cadence_test.py"""
+import json
+import os
+import sys
+import tempfile
+
+tmp = tempfile.mkdtemp()
+os.environ.update(POASCAN_DB=os.path.join(tmp, "v2cadence.db"), POASCAN_INDEXER="0", POA_BASE="http://127.0.0.1:9", POASCAN_SEGMENTS="1")
+os.environ.pop("POASCAN_SWAP_V2", None)
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+sys.path.insert(0, ROOT)
+
+fails = []
+def check(name, ok):
+    print(("ok   " if ok else "FAIL ") + name)
+    if not ok:
+        fails.append(name)
+
+from poascan import db
+db.init()
+import poascan.swap.host as H
+from poascan.swap import indexer as IX
+
+NOW = 10_000
+V2_BODY = {"v": 2, "release": "attested", "want": {"asset": "SOL", "chain": "solana", "amount": "1.5"}}
+V1_BODY = {"want": {"asset": "SOL", "chain": "solana", "amount": "1.5"}}
+
+# oldest attempt first; NODE_RECHECK_S = 600 (slow), NODE_RECHECK_NEAR_QUORUM_S = 60 (fast)
+NEAR = NOW - (IX.NODE_RECHECK_NEAR_QUORUM_S + 1)   # older than fast, newer than slow
+SLOW = NOW - (IX.NODE_RECHECK_S + 1)               # older than slow too
+
+ROWS = [
+    # offer_id, body, node_atts, qualified_atts, node_checked
+    ("a" * 64, V2_BODY, None, 9, NEAR),    # v2, high external-final count, near-quorum age
+    ("b" * 64, V2_BODY, None, 9, SLOW),    # v2, high count, past the slow cadence
+    ("c" * 64, V2_BODY, None, 3, NEAR),    # v2, count 3, near-quorum age
+    ("d" * 64, V2_BODY, None, 2, NEAR),    # v2, count 2, near-quorum age
+    ("e" * 64, V1_BODY, 4, None, NEAR),    # v1, payment_attestations 4, near-quorum age
+    ("f" * 64, V1_BODY, 3, None, NEAR),    # v1, payment_attestations 3, near-quorum age
+    ("1" * 64, V1_BODY, 0, None, None),    # never checked -> always due
+]
+for oid, body, nat, qat, checked in ROWS:
+    H.write("INSERT INTO swaps(offer_id, status, node_state, node_atts, qualified_atts, node_checked, updated) VALUES(?,?,?,?,?,?,?)",
+            (oid, "held", "held", nat, qat, checked, NOW))
+    H.write("INSERT INTO swap_events(txid, offer_id, kind, addr, ts, json, final, dropped) VALUES(?,?,?,?,?,?,?,?)",
+            ("tx-" + oid, oid, "swap-offer", "poa1maker", NOW - 5000, json.dumps(body), 1, 0))
+
+def due(params):
+    H.params = lambda: params   # stub /api/params for the v2 near-quorum threshold
+    return set(IX.node_candidates(NOW, limit=100))
+
+# ---------------- pure helper: a v2 row with no external_final_k never leaves the slow cadence ----------------
+check("_node_due: v2 no k, near-quorum age -> not due (slow only)", IX._node_due(NOW, True, 9, {}, NEAR) is False)
+check("_node_due: v2 no k, past slow age -> due", IX._node_due(NOW, True, 9, {}, SLOW) is True)
+check("_node_due: v2 k=3, count 3, near-quorum age -> due (fast)", IX._node_due(NOW, True, 3, {"external_final_k": 3}, NEAR) is True)
+check("_node_due: v2 k=3, count 2, near-quorum age -> not due", IX._node_due(NOW, True, 2, {"external_final_k": 3}, NEAR) is False)
+check("_node_due: v1 count 4, near-quorum age -> due (fast)", IX._node_due(NOW, False, 4, {}, NEAR) is True)
+check("_node_due: v1 count 3, near-quorum age -> not due", IX._node_due(NOW, False, 3, {}, NEAR) is False)
+check("_node_due: never checked -> always due", IX._node_due(NOW, True, 0, {}, None) is True)
+
+# ---------------- flag off: the v1 SQL, version-blind, COALESCE(node_atts, qualified_atts) >= 4 is fast ----------------
+os.environ.pop("POASCAN_SWAP_V2", None)
+off = due({})
+check("off: swap_v2_on() is False", H.swap_v2_on() is False)
+check("off: near-quorum (count 9) at fast age is due", "a" * 64 in off)
+check("off: past-slow row is due", "b" * 64 in off)
+check("off: count 3 at fast age is NOT due (below v1 4, slow)", "c" * 64 not in off)
+check("off: v1 count 4 at fast age is due", "e" * 64 in off)
+check("off: v1 count 3 at fast age is NOT due", "f" * 64 not in off)
+check("off: never-checked is due", "1" * 64 in off)
+check("off: due set is exactly {a, b, e, 1}", off == {"a" * 64, "b" * 64, "e" * 64, "1" * 64})
+
+# ---------------- flag on, NO external_final_k: a v2 row stays on the slow cadence (the correction) ----------------
+os.environ["POASCAN_SWAP_V2"] = "1"
+on_nok = due({})
+check("on: swap_v2_on() is True", H.swap_v2_on() is True)
+check("on no-k: v2 near-quorum age is NOT due (was due with the flag off)", "a" * 64 not in on_nok)
+check("on no-k: v2 past the slow cadence is due", "b" * 64 in on_nok)
+check("on no-k: v2 count 3 at fast age is not due", "c" * 64 not in on_nok)
+check("on no-k: v1 count 4 unchanged, still due", "e" * 64 in on_nok)
+check("on no-k: v1 count 3 unchanged, not due", "f" * 64 not in on_nok)
+check("on no-k: never-checked is due", "1" * 64 in on_nok)
+check("on no-k: due set is exactly {b, e, 1}", on_nok == {"b" * 64, "e" * 64, "1" * 64})
+
+# ---------------- flag on, external_final_k = 3: v2 rows speed up at k, v1 unchanged ----------------
+on_k = due({"external_final_k": 3})
+check("on k=3: v2 count 9 at fast age is due", "a" * 64 in on_k)
+check("on k=3: v2 count 3 at fast age is due (at k)", "c" * 64 in on_k)
+check("on k=3: v2 count 2 at fast age is not due (below k)", "d" * 64 not in on_k)
+check("on k=3: v1 count 4 still due", "e" * 64 in on_k)
+check("on k=3: v1 count 3 still not due", "f" * 64 not in on_k)
+check("on k=3: due set is exactly {a, b, c, e, 1}", on_k == {"a" * 64, "b" * 64, "c" * 64, "e" * 64, "1" * 64})
+
+# ---------------- limit is honored on the flag-on path ----------------
+H.params = lambda: {"external_final_k": 3}
+check("on: limit caps the returned count", len(IX.node_candidates(NOW, limit=2)) == 2)
+
+print()
+if fails:
+    print("FAILED %d: %s" % (len(fails), ", ".join(fails)))
+    sys.exit(1)
+print("all passed")
