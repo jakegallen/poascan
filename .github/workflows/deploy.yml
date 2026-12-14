@@ -316,6 +316,8 @@ jobs:
         run: python tools/price_parity_test.py
       - name: POASwap market mirror (fx, recent trades, book top 20, price assembled read-only with per part age and stale/null cutoffs; money fields passed through untouched, no float; unwired so pinned counts unchanged)
         run: python tools/poaswap_market_test.py
+      - name: POASwap market mirror live book shape (book_top reads pairs[].asks for one pair, book_version reads top-level v; legacy top-level asks still works; empty pair carries [], missing pair None; money fields untouched, no float; unwired)
+        run: python tools/poaswap_market_book_test.py
       - name: Tx list resilience helpers (single flight plus per-loop gap, behind_s and next_try_at, fast index fills only while not frozen, flag off identical)
         run: python tools/txlist_v2_test.py
       - name: Dead-upstream dormant mode (dormant test, recent good read never dormant, never-answered case, probe cadence with jitter, read-timeout drop, additive health fields, flag off identical)

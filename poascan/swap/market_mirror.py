@@ -43,14 +43,42 @@ def _age_s(fetched_at, now):
     return age if age > 0 else 0
 
 
-def book_top(body, n=BOOK_TOP_N):
-    """The cheapest n asks from a POASwap book body, passed through exactly as sent (no money field touched), or None.
-    The body is {pair, asks:[...]} with asks floor-first (cheapest px first); we carry asks[:n] as a new list so the
-    caller cannot mutate POASwap's copy, but each ask dict is the same object POASwap sent. A body that is not a dict, or
-    whose asks is not a list, reads None (the part is then absent, never a guessed empty book)."""
+def _canon_pair(key):
+    """Normalize a pair key so 'SOL|solana' and 'SOL-solana' compare equal; non-strings pass through unchanged."""
+    return key.replace("-", "|") if isinstance(key, str) else key
+
+
+def book_top(body, n=BOOK_TOP_N, pair="SOL|solana"):
+    """The cheapest n asks for one pair from a POASwap book body, passed through exactly as sent (no money field
+    touched), or None.
+
+    Live POASwap /api/v1/book nests asks under pairs[]: a top-level {v, synced_at, ..., pairs:[{key, asks:[...]}, ...]}
+    where each pair's asks are floor-first (cheapest px first). We pick the pair whose key matches pair (either
+    separator, 'SOL|solana' or 'SOL-solana') and carry its asks[:n] as a new list so the caller cannot mutate POASwap's
+    copy, each ask dict the same object POASwap sent. Asks are never merged across pairs: px is in each pair's own asset,
+    so mixing SOL, ETH and USDC prices would be meaningless.
+
+    For backward compatibility a legacy body with a top-level asks list (and no pairs key) keeps the old behavior. A body
+    that is not a dict, whose pairs is not a list, whose matching pair is absent, or whose asks is not a list reads None
+    (the part is then absent, never a guessed empty book). A matched pair with an empty asks list carries [] (an empty
+    book is a real answer, not absence)."""
     if not isinstance(body, dict):
         return None
-    asks = body.get("asks")
+    pairs = body.get("pairs")
+    if isinstance(pairs, list):
+        want = _canon_pair(pair)
+        match = None
+        for p in pairs:
+            if isinstance(p, dict) and _canon_pair(p.get("key")) == want:
+                match = p
+                break
+        if match is None:
+            return None
+        asks = match.get("asks")
+    elif "pairs" in body:
+        return None   # pairs present but not a list: no usable book
+    else:
+        asks = body.get("asks")   # legacy top-level asks shape
     if not isinstance(asks, list):
         return None
     return list(asks[:n]) if n >= 0 else []
@@ -65,9 +93,18 @@ def _value(output_key, body):
 
 
 def _book_version(body):
-    """POASwap's own book_version for change detection, passed through, or None when the book is absent or unversioned.
-    Used so the caller can skip re-rendering an unchanged book; it is never computed here."""
-    return body.get("book_version") if isinstance(body, dict) else None
+    """POASwap's own book version for change detection, passed through, or None when the book is absent or unversioned.
+    Used so the caller can skip re-rendering an unchanged book; it is never computed here.
+
+    Live /api/v1/book names the version `v` at the top level; older bodies used `book_version`. Prefer `v` when that key
+    is present (even when its value is 0 or a string), else `book_version`, else None."""
+    if not isinstance(body, dict):
+        return None
+    if "v" in body:
+        return body["v"]
+    if "book_version" in body:
+        return body["book_version"]
+    return None
 
 
 def market(copies, now=None):
