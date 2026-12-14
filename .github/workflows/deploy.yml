@@ -336,6 +336,8 @@ jobs:
         run: python tools/swap_v2_reservation_test.py
       - name: 'Swap v2 intents host read (S11.3: real host.swap_v2_intents through indexer.fetch, opener stubbed; ALLOWED accepts /api/swap-v2-intents/<64 hex> and rejects bad shapes; valid id reaches opener and caches, bad id refused before any read, flag off no read)'
         run: python tools/swap_v2_intents_fetch_test.py
+      - name: 'Swap v2 near-quorum threshold (S11.2: near_quorum_threshold_v2 reads external_final_k or None never default 3 or v1 4; near_quorum_fast v1 keeps v1_threshold, v2 no speed-up when k missing or invalid; count and threshold coercion; pure, unwired)'
+        run: python tools/swap_v2_near_quorum_test.py
       - name: 'Boot grace (WS17: loops_started marker, Warming and 200 while only this-boot staleness, behind_s, failed read and down core route not hidden, window end, flag off identical)'
         run: python tools/bootgrace_test.py
       - name: Deploy window guard (off by default; decision window, wait then proceed on the new epoch, fail open, bounded max wait, skip input)

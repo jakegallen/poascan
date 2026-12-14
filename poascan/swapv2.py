@@ -67,6 +67,31 @@ def external_final_k(params):
     return int(k) if k is not None and int(k) >= 1 else 3
 
 
+def near_quorum_threshold_v2(params):
+    """The attestation count at which a held v2 fill is rechecked on the fast node cadence instead of the slow one, or
+    None for no near-quorum speed-up. It is external_final_k from /api/params when that is a usable value (a finite
+    number, not a bool, at least 1), else None. Unlike external_final_k(), a missing, non-numeric, bool or sub-1 value
+    does NOT fall back to the default 3 and NEVER to v1's fixed 4: a v2 row with no published k is rechecked on the slow
+    cadence only. Pure: no database, no upstream read."""
+    k = _i(params, "external_final_k")
+    return int(k) if k is not None and int(k) >= 1 else None
+
+
+def near_quorum_fast(is_v2_row, count, params, v1_threshold):
+    """Whether a held fill qualifies for the fast near-quorum recheck at its current attestation count. A v1 row keeps
+    today's rule, count >= v1_threshold (the indexer's NODE_NEAR_QUORUM). A v2 row uses near_quorum_threshold_v2(params):
+    count >= external_final_k when that param is usable, and no speed-up at all (always False) when it is missing or
+    invalid, never v1's 4. count is read as a non-negative int (a bool, None or non-int reads 0); v1_threshold is read
+    the same way, so a bad v1_threshold reads 0 and any count qualifies (the safe direction, never hides a release).
+    Pure: no database, no upstream read, so it is testable with synthetic params."""
+    c = count if isinstance(count, int) and not isinstance(count, bool) and count >= 0 else 0
+    if is_v2_row:
+        k = near_quorum_threshold_v2(params)
+        return k is not None and c >= k
+    t = v1_threshold if isinstance(v1_threshold, int) and not isinstance(v1_threshold, bool) and v1_threshold >= 0 else 0
+    return c >= t
+
+
 def deadlines(expires_ts, params):
     """v2 timing from an offer's expires_ts and /api/params, or None when expires_ts is missing:
       fill_deadline_ts         = expires_ts + swap_v2_settle_grace_s
