@@ -233,6 +233,113 @@ def attest_pair(qualified_count, params):
     return dict(qualified=qualified_count, required=external_final_k(params))
 
 
+# ---------------- S11.3 reservation states for open v2 offers (POASCAN_SWAP_V2, off by default) ----------------
+# An intent row holds the offer (one taker per offer, the node's rule) while its state is one of these. Any other state,
+# including a dead intent, frees the offer so another taker can reserve it.
+HOLD_STATES = frozenset({"reserved", "broadcast", "landed"})
+# take_path values POAScan recognizes today (poascan/swap/indexer.py, poascan/takesview.py). A v2 intent's take_path is
+# UNVERIFIED, so an unrecognized value passes through as None, never breaks the row.
+TAKE_PATHS = frozenset({"hosted", "node", "self_custody"})
+# Reservation ttl and the "expires inside the cutoff" window per chain, in seconds (go.md SWAPS v2: 900 s on solana,
+# 3600 s on ethereum and base). The intent response's own ttl_s is preferred when present; this is the fallback ttl and
+# the takeable cutoff. An offer on an unknown chain has no cutoff, so takeable reads unknown rather than guessed.
+V2_CUTOFF_S = {"solana": 900, "ethereum": 3600, "base": 3600}
+
+# Container keys the GET /api/swap-v2-intents/<offer_id> response may carry its rows under. The live shape is UNVERIFIED
+# in this branch, so the reader is tolerant (mirroring attest_batch_entries): a bare list is its own rows, else the first
+# non-empty list-valued key wins; anything else reads no rows (the safe direction: no phantom reservation).
+_INTENT_KEYS = ("intents", "rows", "reservations", "items", "entries")
+
+
+def intent_rows(body):
+    """The intent rows carried by a GET /api/swap-v2-intents/<offer_id> response, as a list. A list body is its own
+    rows; a dict body reads the first recognized non-empty list-valued key (_INTENT_KEYS), so an empty list under an
+    earlier key does not shadow a populated later key; anything else, or only empty lists, reads []. Rows pass through as
+    stored (a non-dict row, or a row with no hold state, is judged later by holding_intent, not here). Pure: no DB, no
+    upstream read."""
+    if isinstance(body, list):
+        return list(body)
+    if not isinstance(body, dict):
+        return []
+    for k in _INTENT_KEYS:
+        v = body.get(k)
+        if isinstance(v, list) and v:
+            return list(v)
+    return []
+
+
+def _pos_int(v):
+    """v as a positive int (finite and > 0), else None: a missing, bool, non-numeric, non-finite or non-positive value
+    reads absent, never guessed."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
+    return int(v) if v > 0 else None
+
+
+def reservation_ttl_s(chain, intent=None):
+    """The reservation ttl in seconds: the intent response's own ttl_s when it is a positive finite number, else the
+    chain fallback (900 s solana, 3600 s ethereum and base), else None for an unknown chain. Pure."""
+    if isinstance(intent, dict):
+        t = _pos_int(intent.get("ttl_s"))
+        if t is not None:
+            return t
+    return V2_CUTOFF_S.get(chain)
+
+
+def _take_path(v):
+    """A recognized take_path (hosted, node, self_custody), else None: an unverified v2 take_path passes through as null,
+    never breaks the row."""
+    return v if v in TAKE_PATHS else None
+
+
+def holding_intent(intents):
+    """The one intent row that holds an offer (state in HOLD_STATES: reserved, broadcast or landed), the newest by
+    created when more than one somehow holds (one taker per offer is the node's rule; POAScan only reads, so it reports
+    the latest). None when nothing holds or intents is not a list. A non-dict row, or a row with no hold state, is
+    ignored. Pure: no DB, no upstream read."""
+    if not isinstance(intents, (list, tuple)):
+        return None
+    held = [i for i in intents if isinstance(i, dict) and i.get("state") in HOLD_STATES]
+    if not held:
+        return None
+    return max(held, key=lambda i: (_pos_int(i.get("created")) or 0))
+
+
+def reservation_fields(intents, chain, expires_ts, now):
+    """Additive reservation fields for an OPEN v2 offer row (S11.3), pure and read-only. Returns only the keys that
+    apply, so a free offer carries no reservation_* fields and a reader never mistakes an absent read for a free offer:
+      reservation_state      the holding intent's state (reserved, broadcast or landed) when an intent holds the offer.
+                             A free offer (no holding intent) and a dead intent leave it out, never a null or made-up value.
+      reserved_until         created + ttl of the holding intent (ttl prefers the intent's ttl_s, else the chain
+                             fallback), when both are known; left out otherwise.
+      reservation_take_path  the holding intent's take_path when recognized (hosted, node, self_custody), else null (an
+                             unverified value passes through as null, never breaks the row). Present only when held.
+      takeable               False when an intent holds the offer, or the offer expires within the chain cutoff (900 s
+                             solana, 3600 s ethereum and base) of now; True when free and past the cutoff. Left out when
+                             the chain cutoff or expires_ts is unknown (unknown, never guessed), unless an intent holds
+                             the offer (then it is False regardless of the cutoff).
+    The caller passes a pre-fetched intents list (the host read is separate), so this is testable with synthetic
+    intents. No DB, no upstream read."""
+    out = {}
+    held = holding_intent(intents)
+    if held is not None:
+        out["reservation_state"] = held.get("state")
+        created = _pos_int(held.get("created"))
+        ttl = reservation_ttl_s(chain, held)
+        if created is not None and ttl is not None:
+            out["reserved_until"] = created + ttl
+        out["reservation_take_path"] = _take_path(held.get("take_path"))
+        out["takeable"] = False   # one taker per offer: a held offer is not takeable, whatever the cutoff
+        return out
+    cutoff = V2_CUTOFF_S.get(chain)
+    exp = expires_ts if isinstance(expires_ts, (int, float)) and not isinstance(expires_ts, bool) else None
+    if cutoff is not None and exp is not None and isinstance(now, (int, float)) and not isinstance(now, bool):
+        out["takeable"] = (int(exp) - int(now)) > cutoff
+    return out
+
+
 def _s(v):
     """A non-empty string, else None (so a blank or non-string proof field reads as absent, never guessed)."""
     return v if isinstance(v, str) and v else None

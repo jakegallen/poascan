@@ -143,6 +143,51 @@ def swap_v2_attest_pair(qualified_count, params):
     qualified external-final count is known, from the shared helper. Pure, no DB and no upstream read."""
     from .. import swapv2 as _V2
     return _V2.attest_pair(qualified_count, params)
+
+# ---- S11.3: read-only reservation intents for an OPEN v2 offer (POASCAN_SWAP_V2, off by default) ----
+import re as _re, threading as _threading, time as _time   # noqa: E402
+_V2_INTENTS = {}                       # offer_id -> (fetched_at, rows): the last good copy, for the 503 stale fallback
+_V2_INTENTS_LOCK = _threading.Lock()
+V2_INTENTS_TTL_S = 20                   # a good read is reused this long: at most one upstream read per offer per window
+V2_INTENTS_EP = "/api/swap-v2-intents/:id"   # the fetch_log endpoint key (its own backoff, separate from the book read)
+
+def swap_v2_intents(offer_id):
+    """WS9 S11.3 (POASCAN_SWAP_V2): the read-only reservation intents for ONE open v2 offer, as a list, or None when the
+    offer could not be read. On demand only, never a full-book poll: the swap api calls this for an open v2 offer while
+    the flag is on. A good read is cached V2_INTENTS_TTL_S (one upstream read per offer per window) and goes through the
+    host's rate-limited, backed-off minepoa.com client (fetch handles 503 warming and 429). On any failure the last good
+    copy is returned so a 503 keeps the previous reservation view, or None when there was never a good read. Never raises
+    and never writes. UNVERIFIED: the live GET /api/swap-v2-intents/<id> route and its body shape are not probed in this
+    branch; intent_rows tolerates a bare list or a wrapped list and anything else reads no rows."""
+    from .. import swapv2 as _V2
+    if not _V2.swap_v2_on():
+        return None
+    if not isinstance(offer_id, str) or not _re.fullmatch(r"[A-Za-z0-9_-]{1,128}", offer_id):
+        return None
+    from .. import indexer as _I
+    now = _time.time()
+    with _V2_INTENTS_LOCK:
+        hit = _V2_INTENTS.get(offer_id)
+    if hit and now - hit[0] < V2_INTENTS_TTL_S:
+        return hit[1]
+    try:
+        d = _I.fetch("/api/swap-v2-intents/" + offer_id, timeout=8, endpoint=V2_INTENTS_EP, soft=True)
+    except Exception:
+        return hit[1] if hit else None    # Busy, Shed, Missing, Notice: keep the last good copy, never hammer
+    if d is _I.NOT_MODIFIED:
+        return hit[1] if hit else None
+    rows = _V2.intent_rows(d)
+    with _V2_INTENTS_LOCK:
+        _V2_INTENTS[offer_id] = (now, rows)
+        if len(_V2_INTENTS) > 256:
+            _V2_INTENTS.clear()
+    return rows
+
+def swap_v2_reservation_fields(intents, chain, expires_ts, now):
+    """WS9 S11.3: the read-only reservation fields (reservation_state, reserved_until, reservation_take_path, takeable)
+    for an open v2 offer row, from the shared helper. Pure, no DB and no upstream read."""
+    from .. import swapv2 as _V2
+    return _V2.reservation_fields(intents, chain, expires_ts, now)
 def fetch_log(endpoint):
     """Last ok / last error of the host's scheduled read of an upstream endpoint (no extra upstream call)."""
     return _db.q1("SELECT last_ok, last_err, err, fails FROM fetch_log WHERE endpoint=?", (endpoint,)) or {}

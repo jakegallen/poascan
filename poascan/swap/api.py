@@ -66,7 +66,32 @@ def enrich(rows):
         pr = _safe_params()
         _apply_v2_outcome(rows, pr)        # S11.1: a v2 "filled" is refunded/settling/released, not always Released
         _apply_v2_attestation(rows, pr)    # S11.2: v2 attestation progress and the held landing warning
+        _apply_v2_reservation(rows)        # S11.3: reservation state and takeable for open v2 offers (on-demand node read)
     return rows
+
+V2_INTENTS_MAX = 25   # cap the on-demand intent reads per build: open v2 offers are few, so this is never a full-book poll
+
+def _apply_v2_reservation(rows, now=None):
+    """WS9 (POASCAN_SWAP_V2) S11.3: add the reservation state and a takeable flag to OPEN v2 offer rows. Only reached
+    from the flag-on block, so with the flag off /api/v1/swaps is byte-identical and no field is added. For each open v2
+    row (status 'open', version 2) read its reservation intents on demand through the host (H.swap_v2_intents: cached and
+    backed off, open v2 offers only, never a full-book poll; an absent host hook or a read that returned None leaves the
+    row unchanged) and merge the pure reservation fields (H.swap_v2_reservation_fields): reservation_state, reserved_until,
+    reservation_take_path (held only) and takeable. The read is capped at V2_INTENTS_MAX offers per build; a non-open or
+    v1 row is never read. The field math is pure (swapv2.reservation_fields); the only side effect is the guarded host
+    read."""
+    get = getattr(H, "swap_v2_intents", None)
+    fields = getattr(H, "swap_v2_reservation_fields", None)
+    if get is None or fields is None: return
+    now = time.time() if now is None else now
+    read = 0
+    for r in rows:
+        if r.get("version") != 2 or r.get("status") != "open": continue
+        if read >= V2_INTENTS_MAX: break
+        read += 1
+        intents = get(r.get("offer_id"))
+        if intents is None: continue   # no host hook result or a failed read: leave the row as-is
+        r.update(fields(intents, r.get("chain"), r.get("expires_ts"), now))
 
 def _apply_versions(rows, bodies):
     """WS9: tag each offer row with version (1 or 2) and release_mode ('receipt' or 'attested') from its archived

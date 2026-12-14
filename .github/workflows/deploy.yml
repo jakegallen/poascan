@@ -332,6 +332,8 @@ jobs:
         run: python tools/swap_v2_outcome_test.py
       - name: 'Swap v2 attestation progress (S11.2: attest_pair qualified/required, v2 drops payment_attestations, attestation_progress only with a qualified count, held v2 never Payment not landed; v1 and untagged untouched)'
         run: python tools/swap_v2_attestation_test.py
+      - name: 'Swap v2 reservation states (S11.3: intent_rows, reservation_ttl_s, holding_intent, reservation_fields state/reserved_until/take_path/takeable; api open v2 rows only, cap, no-read untouched; host flag-off no read and bad id rejected)'
+        run: python tools/swap_v2_reservation_test.py
       - name: 'Boot grace (WS17: loops_started marker, Warming and 200 while only this-boot staleness, behind_s, failed read and down core route not hidden, window end, flag off identical)'
         run: python tools/bootgrace_test.py
       - name: Deploy window guard (off by default; decision window, wait then proceed on the new epoch, fail open, bounded max wait, skip input)
