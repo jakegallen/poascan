@@ -162,8 +162,8 @@ def swap_v2_intents(offer_id):
     from .. import swapv2 as _V2
     if not _V2.swap_v2_on():
         return None
-    if not isinstance(offer_id, str) or not _re.fullmatch(r"[A-Za-z0-9_-]{1,128}", offer_id):
-        return None
+    if not isinstance(offer_id, str) or not _re.fullmatch(r"[0-9a-f]{64}", offer_id):
+        return None   # same shape the indexer allowlist accepts for /api/swap-v2-intents/<id> (swaps/<id> style)
     from .. import indexer as _I
     now = _time.time()
     with _V2_INTENTS_LOCK:
