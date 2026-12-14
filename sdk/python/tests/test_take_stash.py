@@ -144,6 +144,17 @@ class TakeStash(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "ref is required"):
             swap.submit_take_stash_cancel("", "tx")
 
+    def test_revoke_caller_max_retries_forced_to_zero(self):
+        # S10 part 2: a caller passing max_retries must not collide with the forced 0 (was TypeError in Python, silent in JS).
+        swap, log = net({"ref": REF, "order": "receipt_ready", "nonce_advance": "ADV"})
+        r = swap.cancel_take_stash(REF, session="s", max_retries=5)
+        self.assertEqual(r["ref"], REF)
+        self.assertTrue(log[0]["path"].endswith("/orders/take%3Aref%3Aabc123/revoke"))
+        swap2, log2 = net({"ref": REF, "order": "revoked"})
+        r2 = swap2.submit_take_stash_cancel(REF, "SIGNED", session="s", max_retries=5)
+        self.assertEqual(r2["ref"], REF)
+        self.assertTrue(log2[0]["path"].endswith("/orders/take%3Aref%3Aabc123/revoke/submit"))
+
     def test_orders_revoke_401_names_signin(self):
         from poascan import Unauthorized
         swap, _ = net({"error": "login required", "code": "login_required"}, 401)

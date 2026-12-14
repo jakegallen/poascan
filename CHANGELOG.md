@@ -17,6 +17,20 @@ Spec poascan#323 workstream S10 (POASwap sync, item 1). Read only, keyless, addi
 #### Fixed
 - `bestQuote` / `best_quote` (GET /quote2) read the net POA a buyer receives only from `expected.poa_net`, which the live POASwap 1.1.25 body does not send (it carries `receive_poa` / `poa_out`), so the normalized `expected.poa_net` always came back null. It now reads the first present of `expected.poa_net`, `expected.receive_poa`, `expected.poa_out`, preferring `poa_net` then `receive_poa` when more than one is sent and they disagree; a present key with a null value is skipped, and nothing is recomputed from gross and the fee. The value stays a Decimal string through the shared money rule, never a float, and is null only when none of the three is present. The 1% swap fee is unchanged and still surfaced once. A new parity vector (`best_quote_net_poa_fallback`) and JS/Python tests lock the fallback; the later S10 items (stash cancel over the orders revoke flow with a session, the `/book/deltas/stream` SSE wrapper, and `my/swaps/pending`) follow on the same branch.
 
+### SDK S10 part 2: stash cancel over the orders revoke, revoke submit and session (`@poascan/sdk` and `poascan`)
+Spec poascan#323 workstream S10 (POASwap sync, items 2 and 3). Read and unsigned only, keyless. No version bump. No POAScan app route, OpenAPI path or MCP tool changed; the pinned counts stay at 146 OpenAPI paths and 63 MCP tools with every flag off. The orders routes are only in the live spec when POASWAP_ORDERS is on, which is off live, so the `nonce_advance` and order field names below are UNVERIFIED against a running host.
+
+#### Changed (breaking return shape)
+- `cancelTakeStash` / `cancel_take_stash` now cancels a stash as the orders revoke: it sends POST `/orders/{ref}/revoke` (not DELETE `/take/stash/{ref}`) and returns `{ ref, order, nonce_advance, raw }`, where `nonce_advance` is the UNSIGNED transaction the caller's own wallet signs. The method name is unchanged so callers do not break, but the return shape changed from the S5 stash-cancel shape. A revoke of an order already revoked is idempotent and returns as success; a 409 `too_late` (paying or later) raises Conflict and is never retried. When POASWAP_ORDERS is off the live spec has no revoke route, so it returns a reply with `unsupported` true.
+
+#### Added
+- `submitTakeStashCancel` / `submit_take_stash_cancel` finishes a stash cancel by sending the wallet's already-signed nonce advance to POST `/orders/{ref}/revoke/submit`, returning `{ ref, order, raw }`. Unsigned-in only: the SDK never signs and never retries this write.
+- A `session` option on both methods carries the `poaswap-orders-auth-v1` token in `Authorization: Bearer` only, never in a URL and never logged; without it POASwap answers 401 and the SDK raises Unauthorized naming the sign-in.
+- New exports `ORDERS_PATH`, `ORDERS_REVOKABLE_STATES`, `parseOrdersRevoke` / `parse_orders_revoke`, `parseOrdersRevokeSubmit` / `parse_orders_revoke_submit`, `unsupportedRevoke` / `unsupported_revoke` and `unsupportedRevokeSubmit` / `unsupported_revoke_submit`, with TypeScript declarations.
+
+#### Fixed
+- Python `cancel_take_stash` and `submit_take_stash_cancel` forced `max_retries=0` while also forwarding `**opts`, so a caller passing `max_retries=` raised `TypeError: got multiple values for keyword argument 'max_retries'`. Both now drop any caller `max_retries` before the request and still force 0, matching JS, which silently overrides it. A test (`test_revoke_caller_max_retries_forced_to_zero`) locks both languages forcing 0 without error.
+
 ### SDK 0.9.0: market reads, take helpers, maker tools, freshness reads and book deltas (`@poascan/sdk` and `poascan`)
 Minor bump covering SDK workstreams S1 to S8 from the Emblem Build spec (poascan#323). Read only and keyless: the SDK never signs, never holds a key and never sends payment. Every new wrapper routes through the hosted POASwap or POAScan endpoint, so the 1% swap fee stays set and applied once server-side and is only surfaced, never overridden. Additive: nothing from 0.8.2 is removed or renamed.
 

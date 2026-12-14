@@ -484,6 +484,7 @@ class SwapClient(_Base, _swap.SwapOps):
             raise TypeError("ref is required")
         from urllib.parse import quote as _q
         headers = self._orders_auth(opts)
+        opts.pop("max_retries", None)   # a write forces 0, like JS; drop any caller value so **opts does not collide with max_retries=0
         path = _taker.ORDERS_PATH + "/" + _q(r, safe="") + "/revoke"
         try:
             return _taker.parse_orders_revoke(self.request("POST", path, headers=headers, max_retries=0, **opts))
@@ -514,6 +515,7 @@ class SwapClient(_Base, _swap.SwapOps):
             raise TypeError("signed_tx is required: the wallet's already-signed nonce advance from cancel_take_stash")
         from urllib.parse import quote as _q
         headers = self._orders_auth(opts)
+        opts.pop("max_retries", None)   # a write forces 0, like JS; drop any caller value so **opts does not collide with max_retries=0
         path = _taker.ORDERS_PATH + "/" + _q(r, safe="") + "/revoke/submit"
         try:
             rep = _taker.parse_orders_revoke_submit(self.request("POST", path, body={"signed_tx": tx}, headers=headers, max_retries=0, **opts))
