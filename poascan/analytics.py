@@ -1313,6 +1313,8 @@ def feeds():
     rts = RH.routes(out, now); head, ok, core_bad, deg = RH.headline(chain, rts, out)
     fd = dict(state=head, chain=chain, feeds=out, not_ok=bad, ok=ok, routes=rts, core=list(RH.CORE), core_basis=RH.CORE_BASIS,
               core_not_ok=core_bad, degraded=deg)
+    from . import bootgrace as BG   # WS17: forgive a not-OK that is only this-boot staleness (POASCAN_BOOT_GRACE, off: no-op)
+    fd = BG.apply_feeds(fd, rows, now)
     from . import nodewarm as NW
     return NW.apply_feeds(fd, now)
 
