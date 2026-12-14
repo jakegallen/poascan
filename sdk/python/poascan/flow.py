@@ -23,6 +23,7 @@ from . import intents as _intents
 from concurrent.futures import ThreadPoolExecutor
 
 from .plan import new_idempotency_key, quote_to_take, preflight, fill_confirmed, fill_id_of, stuck_clock, attestations_of, is_idempotency_key, awaiting_attestation_of, ask_price_per_1m, best_same_side_ask_px, off_market_check, maker_addr, book_read_state, swap_of
+from .swapguard import validate_swap_ask as _validate_swap_ask
 
 OFFER_STAGES = ("open", "taken", "payment_held_awaiting_receipt", "payment_held", "pending_receipt", "receipt_ready", "awaiting_taker_broadcast", "fill_pending", "filled", "attesting", "settled")
 END_STAGES = ("expired", "cancelled", "refunded", "delisted")
@@ -1470,11 +1471,6 @@ def reclaim(swap, offer_id, signer, approve, store=None, lock=None, retry_once=F
     return {"status": "verified" if verified else "sent_unverified", "offer": offer_id, "state": state, "key": key}
 
 
-def _trim(n, d):
-    s = f"{float(n):.{d}f}"
-    return s.rstrip("0").rstrip(".") if "." in s else s
-
-
 def create_offer_safe(swap, plan, agent, signer, approve, store=None, lock=None, retry_once=False, min_wait=300.0, send=None, minepoa=None, now=time.time, test=False, allow_off_market=False):
     """Create an offer without ever retrying blind. plan is a maker_offer_plan result (ok must be True); agent is your poa1 address. READ minepoa's offer docs first.
     One send per intent with a stable Idempotency-Key. After a timeout or 5xx the helper does NOT resend: it reads minepoa /api/swaps for your offer (same maker, size and price,
@@ -1541,6 +1537,12 @@ def create_offer_safe(swap, plan, agent, signer, approve, store=None, lock=None,
         rec = dict(rec, off_market_warning=om["reason"] if om["warn"] else None)
     except E.PoascanError:
         pass
+    # S9 part 1: send the canonical ask string, never a float truncated with _trim (which turned a sub-lamport ask into "0" and
+    # mispriced the offer). Refuse when the ask is not a valid plain decimal or rounds to zero at the asset's precision.
+    askv = _validate_swap_ask(chain=p["chain"], asset=p["asset"], amount=p["want_amount_str"] if isinstance(p.get("want_amount_str"), str) else str(p["want_amount"]))
+    if not askv["ok"] or askv["canonical"] == "0":
+        bad = next((i for i in askv["issues"] if i["code"] != "unknown_asset_precision"), {})
+        return {"status": "blocked", "reasons": [f"want_amount is not a valid ask (zero, sub-unit, or not a plain decimal): {bad.get('msg', 'invalid')}"], "ask": askv}
     ap = _approved(approve, {"kind": "swap-offer", "params": p, "idempotency_key": rec["key"], "test": bool(test)})
     if not ap["ok"]:
         return {"status": "declined", "reasons": [ap["reason"]]}
@@ -1549,7 +1551,7 @@ def create_offer_safe(swap, plan, agent, signer, approve, store=None, lock=None,
     rec = dict(rec, attempts=rec["attempts"] + 1)
     store.set(rkey, rec)
     r = _send_write(minepoa, {"method": "GET", "path": "/api/hosted/swap-offer", "headers": {"Idempotency-Key": rec["key"]},
-                              "query": {**{"amount": f"{float(p['amount']):.6f}", "chain": p["chain"], "asset": p["asset"], "want_amount": _trim(p["want_amount"], 9), "to": p["to"], "ttl": p["ttl"]}, **({"test": True} if test else {})}},
+                              "query": {**{"amount": f"{float(p['amount']):.6f}", "chain": p["chain"], "asset": p["asset"], "want_amount": askv["canonical"], "to": p["to"], "ttl": p["ttl"]}, **({"test": True} if test else {})}},
                     signer, "swap-offer", {"params": p}, send)
     if r["status"] == "not_accepted":
         lock.clear(f"create:{rec['key']}:{rec['attempts']}")

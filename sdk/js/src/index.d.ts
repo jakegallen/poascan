@@ -9,7 +9,7 @@ export declare const SWAP_STAGES: readonly SwapStage[];
 export type OfferState = "live" | "held" | "expired_locked" | "expired_unlisted" | "filled" | "cancelled" | "refunded" | "delisted" | "unknown";
 export declare const OFFER_STATES: readonly OfferState[];
 export declare const POA_UNIT: { readonly name: "POA"; readonly symbol: "POA"; readonly note: string };
-export declare const OFFER_TTL: { readonly default: 86400; readonly recommended: 86400; readonly shortBelow: 21600; readonly min: 60; readonly max: 2592000 };
+export declare const OFFER_TTL: { readonly default: 86400; readonly recommended: 86400; readonly shortBelow: 21600; readonly min: 61; readonly max: 2592000 };
 /** { amount, unit: "POA" } in whole POA. Throws on a non-positive or non-finite number. */
 export declare function poa(amount: number): { amount: number; unit: "POA" };
 export declare function stageOf(x: unknown): SwapStage | null;
@@ -355,6 +355,25 @@ export declare class ReauthRequired extends Unauthorized {}
 export declare class OutcomeUnknown extends PoascanError {}
 export declare class WaitTimeout extends PoascanError {}
 export declare class FlowStopped extends PoascanError {}
+export declare class SwapValidationError extends TypeError { code: "swap_validation"; issues: { code: string; msg: string }[]; }
+export declare class SwapV2UnsupportedError extends PoascanError { reason?: string; }
+/** True for a SwapV2UnsupportedError or any error whose code is "swap_v2_unsupported". */
+export declare function isSwapV2Unsupported(e: unknown): boolean;
+export interface SwapIssue { code: string; msg: string }
+export interface SwapAskResult { ok: boolean; canonical: string | null; units: bigint | null; decimals: number; issues: SwapIssue[] }
+export interface SwapTtlResult { ok: boolean; seconds: number | null; issues: SwapIssue[] }
+export interface SwapOfferResult { ok: boolean; issues: SwapIssue[]; ask: SwapAskResult }
+export declare const SWAP_LIMITS: { readonly ttlMin: 61; readonly ttlMax: 2592000; readonly decimals: Readonly<Record<string, number>>; readonly maxAsk: Readonly<Record<string, number>>; readonly unknownAssetDecimals: number; readonly unknownAssetIntDigits: number; readonly u64: bigint };
+export declare const SWAP_V2_FIELDS: readonly string[];
+/**
+ * Validate a swap ask. `amount` is the ask in WHOLE asset units (a BigInt or integer is read as whole SOL/ETH and scaled by the
+ * asset decimals, never as lamports/wei). `maxAsk` overrides the per-asset SDK cap, in whole asset units with decimals allowed
+ * (string, number or BigInt). The 2^64 lamport ceiling only bounds SOL; ETH and other assets are bounded by `maxAsk` alone.
+ */
+export declare function validateSwapAsk(input: { chain?: string; asset?: string; amount?: string | number | bigint; maxAsk?: string | number | bigint }): SwapAskResult;
+export declare function validateSwapTtl(seconds: number): SwapTtlResult;
+export declare function validateSwapOffer(input: { amount?: string; want?: { chain?: string; asset?: string; amount?: string | number | bigint }; expiresTs?: number; ts?: number }): SwapOfferResult;
+export declare function isSwapV2Offer(row: unknown): boolean;
 export declare function isLatched(x: unknown): boolean;
 export interface Warming { warming: boolean; phase: string | null; readyEtaSeconds: number | null; retryAfterSeconds: number | null; startedAt: string | number | null; code: string | null }
 /** Defensive reader for a 503 warm-up body. Never throws. */
