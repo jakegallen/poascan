@@ -249,10 +249,35 @@ def parse_fill(body, taker_chains=None):
 # conservative default taken from POAScan's own /chain/txs filter vocabulary plus the swap v2 pay types; the authoritative
 # minepoa v0.158 type list is UNVERIFIED, so the recognized set is the caller's to pass and ENGINE_TYPES is only the
 # fallback. Pure: no database, no upstream read, so every helper is testable with synthetic rows.
-ENGINE_TYPES = frozenset({
+# Built at import from the vocabularies the rest of POAScan already holds, so the recognized set cannot drift from the
+# code: htmlcache.TX_TYPES (the /chain/txs type filter) and the swap lifecycle keys (swap/api.py EVENT, the only list
+# that carries swap-fill and swap-cancel). Imports are local and guarded so swapv2 stays importable standalone and pure
+# (a source that will not import contributes nothing). _ENGINE_FLOOR pins the types POAScan indexes today, including
+# swap-cancel: a stale or failed import can then only read a real type unknown, never accept an unknown one as known
+# (the safe direction, since an omitted known type surfaces as a false unknown rather than silently swallowing a new
+# on-chain type). Pure: no database, no upstream read.
+_ENGINE_FLOOR = frozenset({
     "challenge", "grade", "grade-sealed", "attest-batch", "join", "transfer",
-    "beacon", "swap-offer", "swap-fill", "chains-update", "identity-link",
+    "beacon", "swap-offer", "swap-fill", "swap-cancel", "chains-update", "identity-link",
 })
+
+
+def _build_engine_types():
+    types = set(_ENGINE_FLOOR)
+    try:
+        from .htmlcache import TX_TYPES
+        types.update(t for t in TX_TYPES if isinstance(t, str) and t.strip())
+    except Exception:
+        pass
+    try:
+        from .swap.api import EVENT
+        types.update(t for t in EVENT if isinstance(t, str) and t.strip())
+    except Exception:
+        pass
+    return frozenset(types)
+
+
+ENGINE_TYPES = _build_engine_types()
 
 
 def _type_str(t):
@@ -262,9 +287,18 @@ def _type_str(t):
 
 
 def _known_set(known):
-    """The recognized vocabulary to classify against: the caller's set when it is a non-None collection, else the
-    ENGINE_TYPES fallback."""
-    return known if known is not None else ENGINE_TYPES
+    """The recognized vocabulary to classify against: the caller's set when given, else the ENGINE_TYPES fallback. A
+    caller value is coerced to a frozenset of its stripped non-empty string members, so a bare string names the single
+    type it is (known="join" means only "join"), never the set of its characters (which would let "jo" read known by
+    substring); a non-string, non-collection value falls back to ENGINE_TYPES."""
+    if known is None:
+        return ENGINE_TYPES
+    if isinstance(known, str):
+        s = known.strip()
+        return frozenset({s}) if s else frozenset()
+    if isinstance(known, (set, frozenset, list, tuple)):
+        return frozenset(m.strip() for m in known if isinstance(m, str) and m.strip())
+    return ENGINE_TYPES
 
 
 def is_known_type(t, known=None):

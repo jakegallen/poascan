@@ -38,6 +38,14 @@ check("empty type is unknown", V2.is_known_type("") is False)
 check("non-string type is unknown (None)", V2.is_known_type(None) is False)
 check("non-string type is unknown (int)", V2.is_known_type(7) is False)
 check("a caller known set overrides the default (only foo known)", V2.is_known_type("foo", known={"foo"}) is True and V2.is_known_type("join", known={"foo"}) is False)
+check("a bare-string known set names one type, not its characters", V2.is_known_type("join", known="join") is True and V2.is_known_type("jo", known="join") is False)
+
+# ---- drift guard: every type the rest of the code already names reads known (ENGINE_TYPES cannot fall behind) ----
+from poascan.htmlcache import TX_TYPES as _TXT
+from poascan.swap.api import EVENT as _EVT
+check("every /chain/txs filter type (htmlcache.TX_TYPES) is known", all(V2.is_known_type(t) for t in _TXT))
+check("every swap lifecycle key (swap/api.py EVENT) is known", all(V2.is_known_type(t) for t in _EVT))
+check("swap-cancel (a real indexed ledger type) is known", V2.is_known_type("swap-cancel") is True)
 
 # ---- unknown_type_rows: the /api/health indexer.unknown_types rows ----
 ROWS = [
