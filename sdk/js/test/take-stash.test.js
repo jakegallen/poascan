@@ -125,6 +125,23 @@ test("orders revoke: 409 already revoked is idempotent success; 409 too_late sta
   await assert.rejects(() => late.swap.cancelTakeStash(REF, { session: "s" }), Conflict);
 });
 
+test("orders revoke: a caller maxRetries is forced to 0 for both revoke calls (the write is never retried)", async () => {
+  // S10 part 2: cancelTakeStash and submitTakeStashCancel force maxRetries 0 even if the caller passes one, and even on a client that
+  // would otherwise retry writes (retryWrites true). A revoke is a write and must go out exactly once. Mirrors the Python
+  // test_revoke_caller_max_retries_forced_to_zero so the CHANGELOG claim that both languages force 0 holds.
+  const calls = [
+    (swap) => swap.cancelTakeStash(REF, { session: "s", maxRetries: 5 }),
+    (swap) => swap.submitTakeStashCancel(REF, "WALLET_SIGNED_ADVANCE", { session: "s", maxRetries: 5 }),
+  ];
+  for (const call of calls) {
+    const log = [];
+    const f = async (u) => { log.push(new URL(String(u)).pathname); return json({ error: "busy", code: "warming" }, 503); };
+    const swap = new SwapClient({ fetch: f, sleep: async () => {}, updateCheck: false, retryWrites: true, maxRetries: 5 });
+    await assert.rejects(() => call(swap));   // the 503 surfaces; a correct forced 0 means no retry
+    assert.equal(log.length, 1, "a revoke write must be sent exactly once despite retryWrites and a caller maxRetries");
+  }
+});
+
 test("pure orders revoke parsers and constants", () => {
   assert.equal(ORDERS_PATH, "/orders");
   assert.deepEqual([...ORDERS_REVOKABLE_STATES], ["checked", "registered", "receipt_ready"]);
