@@ -438,6 +438,21 @@ class SwapClient(_Base, _swap.SwapOps):
 
         return run()
 
+    def my_swaps_pending(self, takes, **opts):
+        """S10 item 5: the pending state of up to 20 of your takes in one read (POST /my/swaps/pending with {"takes": [{"offer", "ref"?}]}).
+        See poascan.market.pending_swaps. Each offer is a 64-hex id and each ref (when given) a base58 Solana signature; more than 20,
+        a bad shape or a key-shaped field raise before the request leaves. Read only and keyless: no session, no key, nothing in a URL.
+        Returns {"rows": [...]} in input order (poa a Decimal string) or {"unsupported": True} when the host answers 404 (no
+        POASWAP_MY_SWAPS_PENDING)."""
+        clean = _market.clean_pending_takes(takes)
+        _market.no_fee_override(opts)
+        try:
+            reply = self.request("POST", _market.MY_SWAPS_PENDING_PATH, body={"takes": clean},
+                                 headers=opts.get("headers"), timeout=opts.get("timeout"), max_retries=opts.get("max_retries"))
+        except E.NotFound:
+            return {"unsupported": True}
+        return _market.pending_swaps(reply)
+
     def maker_overview(self, agent=None, **opts):
         """S6: one Agent's record as a maker (GET /makers), normalized; the counts stay integers and fill_rate stays a Decimal
         string. See poascan.maker.parse_maker_overview. Read only, keyless.

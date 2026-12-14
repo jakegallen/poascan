@@ -242,6 +242,8 @@ export declare class SwapClient extends BaseClient {
   bookDeltas(options?: OpOptions & { since?: number | string; pair?: string }): Promise<BookDeltas | Unsupported>;
   /** S10 item 4 (POASwap #219): live book and trade deltas over GET /book/deltas/stream (SSE), read only. An async generator of normalized frames (snapshot / resync carry the whole compact book under snapshot; offer_* and trade carry the S3 delta fields). Reconnects and resumes with Last-Event-ID; yields one { event: "unsupported" } frame and ends on a 404; after maxReconnects (6) it falls back to polling GET /book/deltas unless fallbackToPolling is false. */
   bookDeltasStream(options?: StreamOptions & { pair?: string; last?: string | number; includeHeartbeats?: boolean; idleTimeoutMs?: number; maxReconnects?: number; fallbackToPolling?: boolean; pollIntervalMs?: number; onEvent?: (frame: BookDeltaStreamEvent) => void; onResync?: (snapshot: BookDeltaSnapshot | null) => void }): AsyncGenerator<BookDeltaStreamEvent, void, void>;
+  /** S10 item 5: the pending state of up to 20 of your takes in one read (POST /my/swaps/pending with { takes: [{ offer, ref? }] }). Each offer is a 64-hex id and each ref (when given) a base58 Solana signature; more than 20, a bad shape or a key-shaped field throw before the request leaves. Read only and keyless. Resolves to { rows } in input order (poa a Decimal string) or { unsupported: true } when the host answers 404 (no POASWAP_MY_SWAPS_PENDING). */
+  mySwapsPending(takes: PendingTakeInput[], options?: OpOptions): Promise<PendingSwaps | Unsupported>;
 }
 /** The 1% swap fee in basis points. POASwap sets and applies it once, server-side; the SDK only mirrors it. */
 export declare const SWAP_FEE_BP: 100;
@@ -261,6 +263,14 @@ export declare const BOOK_DELTA_TYPES: readonly ["offer_added", "offer_removed",
 export declare const BOOK_DELTAS_STREAM_PATH: "/book/deltas/stream";
 /** S10 item 4: normalize one book-deltas SSE frame ({ event, id, data }) into the S3 delta shapes; snapshot / resync carry the compact book under snapshot. */
 export declare function deltaStreamEvent(frame: unknown): BookDeltaStreamEvent;
+/** S10 item 5: the POST /my/swaps/pending route. */
+export declare const MY_SWAPS_PENDING_PATH: "/my/swaps/pending";
+/** S10 item 5: the per-call cap of 20 takes. */
+export declare const MY_SWAPS_PENDING_MAX: 20;
+/** S10 item 5: validate and reduce caller takes to the wire shape [{ offer, ref? }]; throws on an empty list, more than 20, a bad offer or ref, or any key-shaped field. */
+export declare function cleanPendingTakes(takes: PendingTakeInput[]): { offer: string; ref?: string }[];
+/** S10 item 5: normalize a POST /my/swaps/pending reply to { rows } in input order; poa stays a Decimal string. */
+export declare function pendingSwaps(reply: unknown): PendingSwaps;
 /** S2: GET /api/v1/health normalized to a compact freshness view. Read only, keyless, no money. */
 export declare function freshHealth(reply: unknown): FreshHealth;
 /** S2: the fast_index block from GET /api/v1/health (accepts the whole body or the block). null when absent. */
@@ -291,6 +301,11 @@ export interface BookDeltaSnapshot { v: number | null; pair: string | null; asks
 export interface BookDeltas { v: number | null; resync: boolean; events: BookDeltaEvent[]; snapshot: BookDeltaSnapshot | null }
 /** One normalized frame from bookDeltasStream. snapshot / resync carry the compact book under snapshot; the delta types carry the S3 fields; hb is a heartbeat; unsupported is the one terminal frame when the route is off. */
 export interface BookDeltaStreamEvent { event: string; v: number | null; seq?: number | null; type?: string | null; reason?: string | null; px?: string | null; poa?: string | null; want_lamports?: number | null; exp?: number | null; created?: number | null; ts?: number | null; self_fill?: boolean; snapshot?: BookDeltaSnapshot | null; unsupported?: true; data?: any }
+/** A caller take for mySwapsPending: a 64-hex offer id and, when known, the base58 Solana payment signature. */
+export interface PendingTakeInput { offer: string; ref?: string }
+/** One normalized /my/swaps/pending row, in input order. poa stays a Decimal string; payment is passed through only when the server sent it. */
+export interface PendingSwapRow { offer_id: string | null; offer_state: string | null; label: string | null; filled: boolean; refunded: boolean; pending: boolean; poa: string | null; payment?: unknown }
+export interface PendingSwaps { rows: PendingSwapRow[] }
 export interface StreamEvent { event: string; id?: string; data: any }
 export interface StreamOptions {
   signal?: AbortSignal; lastEventId?: string;

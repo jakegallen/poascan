@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, deltaStreamEvent } from "../js/src/index.js";
+import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, deltaStreamEvent, pendingSwaps } from "../js/src/index.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const vectors = JSON.parse(readFileSync(join(HERE, "vectors.json"), "utf8"));
@@ -60,6 +60,7 @@ const FNS = {
   price_fields: (c) => priceFields(fixture(c.fixture)),
   book_deltas: (c) => bookDeltas(fixture(c.fixture)),
   delta_stream_event: (c) => deltaStreamEvent(c.args[0]),
+  pending_swaps: (c) => pendingSwaps(fixture(c.fixture)),
   rate_label: (c) => rateLabel(...c.args),
   quorum_via_of: (c) => quorumViaOf(...c.args),
   is_idempotency_key: (c) => isIdempotencyKey(...c.args),

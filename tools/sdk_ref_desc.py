@@ -46,6 +46,8 @@ DESC = {
     "FEED_TYPES": "The event types the feed delivers: offer, intent, payment_landed, fill, release, cancel, expire.",
     "BOOK_DELTA_TYPES": "The event types the GET /book/deltas polling feed carries in events[]: offer_added, offer_removed, offer_changed, trade.",
     "BOOK_DELTAS_STREAM_PATH": "The POASwap path of the live book-deltas SSE stream, relative to the /api/v1 base: /book/deltas/stream (S10 item 4).",
+    "MY_SWAPS_PENDING_PATH": "The POASwap path of the batched pending-swaps read, relative to the /api/v1 base: /my/swaps/pending (S10 item 5).",
+    "MY_SWAPS_PENDING_MAX": "The per-call cap for my_swaps_pending: at most 20 takes in one read (S10 item 5).",
     "FEED_DEFAULT_BASE": "Default host for the event feed, https://poascan.io.", "FEED_POLL_MS": "Default event feed poll interval, 3000 ms.",
     "FEED_POLL_S": "Default event feed poll interval, 3 s.", "FEED_MIN_POLL_MS": "Shortest event feed poll interval, 2000 ms.",
     "AUTO_QUOTE_POLL_MS": "Default auto-quote poll interval, 60000 ms.", "AUTO_QUOTE_POLL_S": "Default auto-quote poll interval, 60 s.",

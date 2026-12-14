@@ -3,6 +3,7 @@ book cost and USD price. Each one routes through the hosted SwapClient, so the 1
 server-side and carried through in the cost and fee fields. Read only and keyless: these never sign, pay, hold a key, or take a
 fee-override parameter. Money stays as the server's Decimal strings and integers; nothing here parses it to a float, so no
 precision is lost."""
+import re
 
 # The 1% swap fee. POASwap sets and applies it once, server-side; the SDK only mirrors it. It is not configurable from here.
 SWAP_FEE_BP = 100
@@ -320,3 +321,82 @@ def delta_stream_event(frame):
         out["v"] = norm.get("v") if norm.get("v") is not None else id_v
         return out
     return {"event": name, "v": id_v, "seq": seq, "data": f.get("data")}
+
+
+# S10 item 5: the batched pending-state read for a set of takes. POST /my/swaps/pending with {"takes": [{"offer", "ref"?}]}, at
+# most 20, each offer a 64-hex id and each ref (when given) a base58 Solana signature. Read only and keyless: no session, no key,
+# nothing in a URL; a key-shaped field anywhere in a take is refused before the request leaves. Feature-detected: a host without
+# POASWAP_MY_SWAPS_PENDING answers 404 and the client returns {"unsupported": True}.
+# The POST route for the batched pending-state read.
+MY_SWAPS_PENDING_PATH = "/my/swaps/pending"
+# The per-call cap: at most 20 takes in one read.
+MY_SWAPS_PENDING_MAX = 20
+_PENDING_HEX64 = re.compile(r"^[0-9a-f]{64}$", re.I)
+# A base58 Solana tx signature (no 0, O, I or l); 64 bytes encodes to about 86 to 88 chars, kept loose on both ends.
+_PENDING_SIG_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{64,100}$")
+# Any field that looks like key material is refused: this route takes no session and no key, so none should ever be here.
+_PENDING_SECRET_KEYS = ("privkey", "private_key", "privateKey", "secret", "secretKey", "secret_key", "seed", "mnemonic", "sk",
+                        "keypair", "key", "token", "authorization", "password", "session")
+
+
+def clean_pending_takes(takes):
+    """Validate and reduce caller takes to the wire shape [{"offer", "ref"?}]. Raises ValueError on an empty list, more than 20,
+    a bad offer or ref, or any key-shaped field. Returns a fresh list carrying only offer and ref, in input order."""
+    if not isinstance(takes, (list, tuple)):
+        raise ValueError("takes must be a list of {offer, ref?}")
+    if len(takes) == 0:
+        raise ValueError("takes must have at least one {offer, ref?}")
+    if len(takes) > MY_SWAPS_PENDING_MAX:
+        raise ValueError(f"takes is limited to {MY_SWAPS_PENDING_MAX} per call, got {len(takes)}")
+    out = []
+    for i, t in enumerate(takes):
+        row = t if isinstance(t, dict) else {}
+        leak = [k for k in _PENDING_SECRET_KEYS if k in row]
+        if leak:
+            raise ValueError(f"takes[{i}] must not carry key material ({', '.join(leak)}); pass only {{offer, ref?}}")
+        offer = row.get("offer") if isinstance(row.get("offer"), str) else (row.get("offer_id") if isinstance(row.get("offer_id"), str) else None)
+        if not offer or not _PENDING_HEX64.match(offer):
+            raise ValueError(f"takes[{i}].offer must be a 64-hex offer id")
+        one = {"offer": offer}
+        ref = row.get("ref")
+        if ref is not None:
+            if not isinstance(ref, str) or not _PENDING_SIG_RE.match(ref):
+                raise ValueError(f"takes[{i}].ref must be a base58 Solana signature when given")
+            one["ref"] = ref
+        out.append(one)
+    return out
+
+
+def _pending_row(r):
+    """Normalize one /my/swaps/pending row. Money (poa) stays a Decimal string; the three state flags are strict booleans;
+    payment is passed through untouched only when the server sent it."""
+    o = r if isinstance(r, dict) else {}
+    out = {
+        "offer_id": o.get("offer_id", o.get("offer")),
+        "offer_state": o.get("offer_state", o.get("state")),
+        "label": o.get("label"),
+        "filled": _flag(o.get("filled")),
+        "refunded": _flag(o.get("refunded")),
+        "pending": _flag(o.get("pending")),
+        "poa": _money(o.get("poa")),
+    }
+    if "payment" in o:
+        out["payment"] = o["payment"]
+    return out
+
+
+def pending_swaps(reply):
+    """POST /my/swaps/pending normalized: the per-take pending state in input order under "rows". The server echoes rows under
+    rows, swaps or takes (or a bare list); each is normalized, poa kept as a Decimal string. Nothing here signs, pays or holds a key."""
+    d = reply if isinstance(reply, dict) else {}
+    if isinstance(reply, list):
+        rows = reply
+    elif isinstance(d.get("rows"), list):
+        rows = d["rows"]
+    elif isinstance(d.get("swaps"), list):
+        rows = d["swaps"]
+    elif isinstance(d.get("takes"), list):
+        rows = d["takes"]
+    else:
+        rows = []
+    return {"rows": [_pending_row(r) for r in rows]}
