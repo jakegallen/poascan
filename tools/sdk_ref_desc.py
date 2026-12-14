@@ -8,6 +8,9 @@ DESC = {
     "TAKE_STASH_PATH": "The POASwap path of the wallet-take stash, relative to the /api/v1 base: /take/stash.",
     "TAKE_STASH_STATES": "The states a stashed take moves through: waiting_seller, receipt_ready, broadcast, claim_ready, filled, expired, revoked.",
     "TAKE_STASH_TERMINAL": "The stash states that end a take: filled, expired and revoked.",
+    # S10 item 2 orders revoke (stash cancel)
+    "ORDERS_PATH": "The POASwap orders base, relative to the /api/v1 base: /orders. A stash ref (the payment signature) is its orders ref.",
+    "ORDERS_REVOKABLE_STATES": "The order states where a revoke still works: checked, registered and receipt_ready; paying and any later state answer 409 too_late.",
     "BUY_PREPARE_PATH": "The POASwap path of the idempotent Quick Buy prepare, relative to the /api/v1 base: /buy/prepare (the item 15 alias of /api/wallet/take/prep).",
     "PREPARE_TX_KINDS": "The unsigned transaction kinds a Quick Buy prepare returns, in sign order: setup (one-time nonce account) then payment.",
     "PREPARE_REFUSAL_CODES": "The refusal codes a Quick Buy prepare reuses from take prep: not_open, expiring, unsupported, paused, slots_full, rate_limited.",

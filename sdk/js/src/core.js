@@ -14,7 +14,7 @@ import * as FLOW from "./flow.js";
 import * as ALERTS from "./alerts.js";
 import { account as accountRead } from "./account.js";
 import { MakerRecords, listSwaps as listSwapsRead } from "./takes.js";
-import { buildTakeStash, parseTakeStash, unsupportedStash, TAKE_STASH_PATH } from "./taker.js";
+import { buildTakeStash, parseTakeStash, unsupportedStash, TAKE_STASH_PATH, ORDERS_PATH, parseOrdersRevoke, parseOrdersRevokeSubmit, unsupportedRevoke, unsupportedRevokeSubmit } from "./taker.js";
 import { buildBuyPrepare, parseBuyPrepare, unsupportedBuyPrepare, BUY_PREPARE_PATH } from "./takeprep.js";
 import { installMarket, SWAP_FEE_BP, noFeeOverride, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, bookDeltas, BOOK_DELTA_TYPES } from "./market.js";
 import { installMakerSuite } from "./maker.js";
@@ -34,7 +34,7 @@ export { PoascanError, BadRequest, Forbidden, Unauthorized, NotFound, RateLimite
 export { parseSse, judgeFill, FillTimeout, STREAMS, DEFAULT_MAX_MESSAGE_BYTES };
 export { swapTakes, rateLabel, parseMakerRecord, MakerRecords, MAKER_ADDR_RE, MAKER_PATH, SWAPS_PATH, MAKER_FRESH_S, MAKER_RETRY_S, MAKER_KEEP_S, NO_RESOLVED_TAKES, TAKE_PATHS } from "./takes.js";
 export { listSwapsRead as listSwaps };
-export { buildTakeStash, parseTakeStash, unsupportedStash, isStashTerminal, TAKE_STASH_PATH, TAKE_STASH_STATES, TAKE_STASH_TERMINAL } from "./taker.js";
+export { buildTakeStash, parseTakeStash, unsupportedStash, isStashTerminal, TAKE_STASH_PATH, TAKE_STASH_STATES, TAKE_STASH_TERMINAL, ORDERS_PATH, ORDERS_REVOKABLE_STATES, parseOrdersRevoke, parseOrdersRevokeSubmit, unsupportedRevoke, unsupportedRevokeSubmit } from "./taker.js";
 export { buildBuyPrepare, parseBuyPrepare, unsupportedBuyPrepare, prepareRefused, BUY_PREPARE_PATH, PREPARE_TX_KINDS, PREPARE_REFUSAL_CODES } from "./takeprep.js";
 export { account, parseAccount, ACCOUNT_PATH, ADDR_RE as ACCOUNT_ADDR_RE } from "./account.js";
 // 0.7.6: exported at runtime (declared in index.d.ts since 0.7.4; Python already exported them), plus JS parity for multiIntentView and otherTakerIntentCheck.
@@ -227,6 +227,30 @@ function withTimeoutSignal(signal, ms) {
   return c.signal;
 }
 
+// S10 item 3 (spec #323): the orders routes (stash and its revoke) read a poaswap-orders-auth-v1 session. The caller passes it as
+// { session }; it travels in Authorization: Bearer only, never in a URL, and is never logged. The SDK keeps no key and never signs.
+function ordersAuth(opts = {}) {
+  const { session, headers: hIn, ...rest } = opts;
+  const headers = { ...(hIn || {}) };
+  if (session !== undefined && session !== null) {
+    const s = String(session).trim();
+    if (!s) throw new TypeError("session must be a non-empty poaswap-orders-auth-v1 token");
+    headers.Authorization = s.startsWith("Bearer ") ? s : "Bearer " + s;
+  }
+  return { headers, rest };
+}
+/** Turn a 401 from an orders route into an Unauthorized that names the sign-in (no token in the message or body). */
+function ordersLoginError(e) {
+  return new Unauthorized(
+    "orders session required: sign in with poaswap-orders-auth-v1 (POST /api/v1/orders/session) and pass it as { session }",
+    { status: e && e.status != null ? e.status : 401, code: (e && e.code) || "login_required", retryAfter: e ? e.retryAfter : null, body: e ? e.body : null });
+}
+/** A 409 that means the order was already revoked (idempotent: treat as success), not too_late. */
+function isAlreadyRevoked(e) {
+  const code = e && typeof e.code === "string" ? e.code : "";
+  return /already[_-]?revok|order[_-]?revoked|already[_-]?done/i.test(code);
+}
+
 function warmingOf(res, d) {
   if (res.status !== 503) return false;
   const h = res.headers;
@@ -345,9 +369,11 @@ SwapClient.prototype.orphanPayment = function (opts) { return FLOW.orphanPayment
  *  that has the route). */
 SwapClient.prototype.stashTake = async function (args, opts = {}) {
   const { method, path, body } = buildTakeStash(args);
+  const { headers, rest } = ordersAuth(opts);
   try {
-    return parseTakeStash(await this.request(method, path, { ...opts, body }));
+    return parseTakeStash(await this.request(method, path, { ...rest, headers, body }));
   } catch (e) {
+    if (e instanceof Unauthorized) throw ordersLoginError(e);
     if (e instanceof NotFound && (await this._hasStashRoute(opts)) === false) return unsupportedStash(args && typeof args.ref === "string" ? args.ref : null);
     throw e;
   }
@@ -358,38 +384,77 @@ SwapClient.prototype.stashTake = async function (args, opts = {}) {
 SwapClient.prototype.takeStashStatus = async function (ref, opts = {}) {
   const r = typeof ref === "string" && ref.trim() ? ref.trim() : null;
   if (!r) throw new TypeError("ref is required");
+  const { headers, rest } = ordersAuth(opts);
   try {
-    return parseTakeStash(await this.request("GET", `${TAKE_STASH_PATH}/${encodeURIComponent(r)}`, opts));
+    return parseTakeStash(await this.request("GET", `${TAKE_STASH_PATH}/${encodeURIComponent(r)}`, { ...rest, headers }));
   } catch (e) {
+    if (e instanceof Unauthorized) throw ordersLoginError(e);
     if (e instanceof NotFound && (await this._hasStashRoute(opts)) === false) return unsupportedStash(r);
     throw e;
   }
 };
-/** S5: cancel (delete) a pending stashed take (item 25, DELETE /take/stash/{ref}). Resolves to the normalized reply; a terminal
- *  status (revoked) means it is gone. A reply with unsupported true when POASWAP_TAKE_FINISH is off (no stash route in the live
- *  spec); NotFound stays for an unknown ref on a host that has the route. */
+/** S10 item 2 (spec #323): cancel a pending stashed take. A stash is an orders row, so its cancel is the orders revoke, NOT a DELETE:
+ *  this sends POST /orders/{ref}/revoke with the caller's session and resolves to { ref, order, nonce_advance, raw }, where nonce_advance
+ *  is the UNSIGNED transaction your wallet signs and then sends with submitTakeStashCancel. The SDK never signs and never retries this
+ *  write. The method name is unchanged from S5 so callers do not break; the return shape changed (see CHANGELOG). Pass { session } (a
+ *  poaswap-orders-auth-v1 token); without it POASwap answers 401 and this throws Unauthorized naming the sign-in. A revoke of an order
+ *  already revoked is idempotent and resolves as success; 409 too_late (paying or later) throws Conflict and must not be retried. When
+ *  POASWAP_ORDERS is off the live spec has no /orders/{ref}/revoke route, so this resolves to a reply with unsupported true. */
 SwapClient.prototype.cancelTakeStash = async function (ref, opts = {}) {
   const r = typeof ref === "string" && ref.trim() ? ref.trim() : null;
   if (!r) throw new TypeError("ref is required");
+  const { headers, rest } = ordersAuth(opts);
   try {
-    return parseTakeStash(await this.request("DELETE", `${TAKE_STASH_PATH}/${encodeURIComponent(r)}`, opts));
+    return parseOrdersRevoke(await this.request("POST", `${ORDERS_PATH}/${encodeURIComponent(r)}/revoke`, { ...rest, headers, maxRetries: 0 }));
   } catch (e) {
-    if (e instanceof NotFound && (await this._hasStashRoute(opts)) === false) return unsupportedStash(r);
+    if (e instanceof Conflict && isAlreadyRevoked(e)) { const rev = parseOrdersRevoke(e.body); if (!rev.ref) rev.ref = r; return rev; }   // idempotent: already revoked is success
+    if (e instanceof Unauthorized) throw ordersLoginError(e);
+    if (e instanceof NotFound && (await this._hasOrdersRevokeRoute(opts)) === false) return unsupportedRevoke(r);
+    throw e;   // 409 too_late and other refusals stay typed; the SDK never retries this write
+  }
+};
+/** S10 item 2: finish a stash cancel by sending the wallet's already-signed nonce advance (from cancelTakeStash) to
+ *  POST /orders/{ref}/revoke/submit. UNSIGNED-in only: pass signedTx the wallet produced; the SDK never signs and never retries. Resolves
+ *  to { ref, order, raw }. Session, 401, idempotent-already-revoked and unsupported (POASWAP_ORDERS off) behave as in cancelTakeStash. */
+SwapClient.prototype.submitTakeStashCancel = async function (ref, signedTx, opts = {}) {
+  const r = typeof ref === "string" && ref.trim() ? ref.trim() : null;
+  if (!r) throw new TypeError("ref is required");
+  const tx = typeof signedTx === "string" && signedTx.trim() ? signedTx.trim() : (signedTx && typeof signedTx === "object" ? signedTx : null);
+  if (!tx) throw new TypeError("signedTx is required: the wallet's already-signed nonce advance from cancelTakeStash");
+  const { headers, rest } = ordersAuth(opts);
+  try {
+    const rep = parseOrdersRevokeSubmit(await this.request("POST", `${ORDERS_PATH}/${encodeURIComponent(r)}/revoke/submit`, { ...rest, headers, body: { signed_tx: tx }, maxRetries: 0 }));
+    if (!rep.ref) rep.ref = r;
+    return rep;
+  } catch (e) {
+    if (e instanceof Conflict && isAlreadyRevoked(e)) { const rep = parseOrdersRevokeSubmit(e.body); if (!rep.ref) rep.ref = r; return rep; }
+    if (e instanceof Unauthorized) throw ordersLoginError(e);
+    if (e instanceof NotFound && (await this._hasOrdersRevokeRoute(opts)) === false) return unsupportedRevokeSubmit(r);
     throw e;
   }
 };
-/** S5: feature detect the wallet-take stash routes by reading the live POASwap openapi once (cached on the client). Returns true when
- *  the host declares a /take/stash path (POASWAP_TAKE_FINISH on), false when it does not, and null when the spec could not be read
- *  (then a 404 stays a NotFound, never a fabricated unsupported). Read only; no key, token or payment. */
-SwapClient.prototype._hasStashRoute = async function (opts = {}) {
-  if (this._stashRoute === undefined) {
+/** S5/S10: read the live POASwap openapi path list once (cached on the client). null when the spec could not be read (then a 404 stays a
+ *  NotFound, never a fabricated unsupported). Read only; no key, token or payment. */
+SwapClient.prototype._specPathList = async function (opts = {}) {
+  if (this._specPaths === undefined) {
     try {
       const spec = await this.request("GET", "/openapi.json", { timeoutMs: opts.timeoutMs, signal: opts.signal });
-      const paths = spec && typeof spec === "object" && spec.paths && typeof spec.paths === "object" ? Object.keys(spec.paths) : [];
-      this._stashRoute = paths.some((p) => p === TAKE_STASH_PATH || p.startsWith(TAKE_STASH_PATH + "/"));
-    } catch { this._stashRoute = null; }
+      this._specPaths = spec && typeof spec === "object" && spec.paths && typeof spec.paths === "object" ? Object.keys(spec.paths) : [];
+    } catch { this._specPaths = null; }
   }
-  return this._stashRoute;
+  return this._specPaths;
+};
+/** S5: feature detect the wallet-take stash routes. True when the host declares a /take/stash path (POASWAP_TAKE_FINISH on), false when
+ *  it does not, null when the spec could not be read. */
+SwapClient.prototype._hasStashRoute = async function (opts = {}) {
+  const paths = await this._specPathList(opts);
+  return paths === null ? null : paths.some((p) => p === TAKE_STASH_PATH || p.startsWith(TAKE_STASH_PATH + "/"));
+};
+/** S10: feature detect the orders revoke routes. True when the host declares /orders/{ref}/revoke (POASWAP_ORDERS on), false when it does
+ *  not, null when the spec could not be read. */
+SwapClient.prototype._hasOrdersRevokeRoute = async function (opts = {}) {
+  const paths = await this._specPathList(opts);
+  return paths === null ? null : paths.some((p) => /^\/orders\/[^/]+\/revoke$/.test(p));
 };
 /** S5 (POASwap items 15 and 20): an idempotent Quick Buy prepare. UNSIGNED and keyless: pass only the offer id and the buyer's two
  *  public addresses (taker poa1 and payer pubkey); never an amount, key, seed, secret or signed payment. Resolves to the normalized

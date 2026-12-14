@@ -1,7 +1,8 @@
 // S5 (spec jakegallen/poascan#323): wallet-take stash helpers. Offline: a fake fetch records method, path and body. Nothing signs.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { SwapClient, NotFound, buildTakeStash, parseTakeStash, unsupportedStash, isStashTerminal, TAKE_STASH_PATH, TAKE_STASH_STATES, TAKE_STASH_TERMINAL } from "../src/index.js";
+import { SwapClient, NotFound, Unauthorized, Conflict, buildTakeStash, parseTakeStash, unsupportedStash, isStashTerminal, TAKE_STASH_PATH, TAKE_STASH_STATES, TAKE_STASH_TERMINAL,
+  ORDERS_PATH, ORDERS_REVOKABLE_STATES, parseOrdersRevoke, parseOrdersRevokeSubmit, unsupportedRevoke, unsupportedRevokeSubmit } from "../src/index.js";
 
 const OFFER = "a".repeat(64);
 const REF = "take:ref:abc123";
@@ -11,7 +12,7 @@ const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, 
 function net(reply = { ref: REF, status: "waiting_seller", hold_until: 1797000000, expires_ts: 1797003600 }, status = 200) {
   const log = [];
   const f = async (u, init) => {
-    log.push({ method: init.method, path: new URL(String(u)).pathname, body: init.body ? JSON.parse(init.body) : null });
+    log.push({ method: init.method, path: new URL(String(u)).pathname, body: init.body ? JSON.parse(init.body) : null, headers: init.headers || {} });
     return json(reply, status);
   };
   return { swap: new SwapClient({ fetch: f, sleep: async () => {}, updateCheck: false }), log };
@@ -73,14 +74,67 @@ test("takeStashStatus: GET the ref, status only", async () => {
   await assert.rejects(() => swap.takeStashStatus(""), /ref is required/);
 });
 
-test("cancelTakeStash: DELETE the ref", async () => {
-  const { swap, log } = net({ ref: REF, status: "revoked" });
-  const r = await swap.cancelTakeStash(REF);
-  assert.equal(r.status, "revoked");
-  assert.equal(r.terminal, true);
-  assert.equal(log[0].method, "DELETE");
-  assert.equal(log[0].path, `/api/v1/take/stash/${encodeURIComponent(REF)}`);
+test("cancelTakeStash (S10 item 2): POST /orders/{ref}/revoke, returns an unsigned nonce_advance, never DELETE", async () => {
+  const { swap, log } = net({ ref: REF, order: "receipt_ready", nonce_advance: "BASE64_UNSIGNED_ADVANCE" });
+  const r = await swap.cancelTakeStash(REF, { session: "orders-session-token" });
+  assert.equal(r.ref, REF);
+  assert.equal(r.order, "receipt_ready");
+  assert.equal(r.nonce_advance, "BASE64_UNSIGNED_ADVANCE");
+  assert.equal(log[0].method, "POST");
+  assert.equal(log[0].path, `/api/v1/orders/${encodeURIComponent(REF)}/revoke`);
+  assert.equal(log[0].headers.Authorization, "Bearer orders-session-token");   // session travels in a header
+  assert.ok(!log[0].path.includes("session") && !log[0].path.includes("token"), "the session never goes in the URL");
   await assert.rejects(() => swap.cancelTakeStash(""), /ref is required/);
+});
+
+test("cancelTakeStash: never issues a DELETE on /take/stash", async () => {
+  const { swap, log } = net({ ref: REF, order: "revoked" });
+  await swap.cancelTakeStash(REF, { session: "s" });
+  assert.ok(!log.some((e) => e.method === "DELETE"), "a DELETE leaked");
+  assert.ok(!log.some((e) => e.path.includes("/take/stash")), "the cancel still hit /take/stash");
+});
+
+test("submitTakeStashCancel: POST /orders/{ref}/revoke/submit with the wallet's signed advance; the SDK never signs", async () => {
+  const { swap, log } = net({ ref: REF, order: "revoked" });
+  const r = await swap.submitTakeStashCancel(REF, "WALLET_SIGNED_ADVANCE", { session: "s2" });
+  assert.equal(r.ref, REF);
+  assert.equal(r.order, "revoked");
+  assert.equal(log[0].method, "POST");
+  assert.equal(log[0].path, `/api/v1/orders/${encodeURIComponent(REF)}/revoke/submit`);
+  assert.deepEqual(log[0].body, { signed_tx: "WALLET_SIGNED_ADVANCE" });
+  assert.equal(log[0].headers.Authorization, "Bearer s2");
+  await assert.rejects(() => swap.submitTakeStashCancel(REF, ""), /signedTx is required/);
+  await assert.rejects(() => swap.submitTakeStashCancel("", "tx"), /ref is required/);
+});
+
+test("orders revoke: 401 maps to Unauthorized naming the poaswap-orders-auth-v1 sign-in, no token echoed", async () => {
+  const { swap } = net({ error: "login required", code: "login_required" }, 401);
+  let err;
+  try { await swap.cancelTakeStash(REF, { session: "secret-session" }); } catch (e) { err = e; }
+  assert.ok(err instanceof Unauthorized);
+  assert.match(err.message, /poaswap-orders-auth-v1/);
+  assert.ok(!String(err.message).includes("secret-session"), "the session leaked into the message");
+});
+
+test("orders revoke: 409 already revoked is idempotent success; 409 too_late stays Conflict", async () => {
+  const done = net({ ref: REF, order: "revoked", code: "already_revoked" }, 409);
+  const r = await done.swap.cancelTakeStash(REF, { session: "s" });
+  assert.equal(r.order, "revoked");
+  assert.equal(r.ref, REF);
+  const late = net({ error: "too late", code: "too_late" }, 409);
+  await assert.rejects(() => late.swap.cancelTakeStash(REF, { session: "s" }), Conflict);
+});
+
+test("pure orders revoke parsers and constants", () => {
+  assert.equal(ORDERS_PATH, "/orders");
+  assert.deepEqual([...ORDERS_REVOKABLE_STATES], ["checked", "registered", "receipt_ready"]);
+  assert.deepEqual(parseOrdersRevoke({ ref: REF, order: "checked", nonce_advance: "tx" }), { ref: REF, order: "checked", nonce_advance: "tx", raw: { ref: REF, order: "checked", nonce_advance: "tx" } });
+  assert.equal(parseOrdersRevoke({ tx: "advance" }).nonce_advance, "advance");   // tx fallback
+  assert.equal(parseOrdersRevoke({ poa_out: "x" }).nonce_advance, null);
+  assert.deepEqual(parseOrdersRevoke(null), { ref: null, order: null, nonce_advance: null, raw: {} });
+  assert.deepEqual(parseOrdersRevokeSubmit({ ref: REF, order: "revoked" }), { ref: REF, order: "revoked", raw: { ref: REF, order: "revoked" } });
+  assert.deepEqual(unsupportedRevoke(REF), { ref: REF, order: null, nonce_advance: null, unsupported: true, raw: {} });
+  assert.deepEqual(unsupportedRevokeSubmit(REF), { ref: REF, order: null, unsupported: true, raw: {} });
 });
 
 // A fetch stub that answers /openapi.json from `spec` and every other path with `reply`/`status`.

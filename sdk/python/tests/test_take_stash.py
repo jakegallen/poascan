@@ -24,7 +24,7 @@ def net(reply=None, status=200):
 
     def fn(n, req):
         body = json.loads(req.data) if req.data else None
-        log.append({"method": req.get_method(), "path": req.full_url.split("?")[0], "body": body})
+        log.append({"method": req.get_method(), "path": req.full_url.split("?")[0], "body": body, "headers": dict(req.header_items())})
         return status, reply
 
     swap = SwapClient(update_check=False)
@@ -110,15 +110,72 @@ class TakeStash(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "ref is required"):
             swap.take_stash_status("")
 
-    def test_cancel_take_stash_deletes(self):
-        swap, log = net({"ref": REF, "status": "revoked"})
-        r = swap.cancel_take_stash(REF)
-        self.assertEqual(r["status"], "revoked")
-        self.assertTrue(r["terminal"])
-        self.assertEqual(log[0]["method"], "DELETE")
-        self.assertTrue(log[0]["path"].endswith("/take/stash/take%3Aref%3Aabc123"))
+    def test_cancel_take_stash_revokes(self):
+        # S10 item 2: cancel is the orders revoke (POST /orders/<ref>/revoke), not a DELETE; it returns an unsigned nonce_advance.
+        swap, log = net({"ref": REF, "order": "receipt_ready", "nonce_advance": "BASE64_UNSIGNED_ADVANCE"})
+        r = swap.cancel_take_stash(REF, session="orders-session-token")
+        self.assertEqual(r["ref"], REF)
+        self.assertEqual(r["order"], "receipt_ready")
+        self.assertEqual(r["nonce_advance"], "BASE64_UNSIGNED_ADVANCE")
+        self.assertEqual(log[0]["method"], "POST")
+        self.assertTrue(log[0]["path"].endswith("/orders/take%3Aref%3Aabc123/revoke"))
+        self.assertEqual(log[0]["headers"].get("Authorization"), "Bearer orders-session-token")
+        self.assertNotIn("session", log[0]["path"])
         with self.assertRaisesRegex(TypeError, "ref is required"):
             swap.cancel_take_stash("")
+
+    def test_cancel_never_deletes(self):
+        swap, log = net({"ref": REF, "order": "revoked"})
+        swap.cancel_take_stash(REF, session="s")
+        self.assertFalse(any(e["method"] == "DELETE" for e in log))
+        self.assertFalse(any("/take/stash" in e["path"] for e in log))
+
+    def test_submit_take_stash_cancel(self):
+        swap, log = net({"ref": REF, "order": "revoked"})
+        r = swap.submit_take_stash_cancel(REF, "WALLET_SIGNED_ADVANCE", session="s2")
+        self.assertEqual(r["ref"], REF)
+        self.assertEqual(r["order"], "revoked")
+        self.assertEqual(log[0]["method"], "POST")
+        self.assertTrue(log[0]["path"].endswith("/orders/take%3Aref%3Aabc123/revoke/submit"))
+        self.assertEqual(log[0]["body"], {"signed_tx": "WALLET_SIGNED_ADVANCE"})
+        self.assertEqual(log[0]["headers"].get("Authorization"), "Bearer s2")
+        with self.assertRaisesRegex(TypeError, "signed_tx is required"):
+            swap.submit_take_stash_cancel(REF, "")
+        with self.assertRaisesRegex(TypeError, "ref is required"):
+            swap.submit_take_stash_cancel("", "tx")
+
+    def test_orders_revoke_401_names_signin(self):
+        from poascan import Unauthorized
+        swap, _ = net({"error": "login required", "code": "login_required"}, 401)
+        with self.assertRaises(Unauthorized) as cm:
+            swap.cancel_take_stash(REF, session="secret-session")
+        self.assertIn("poaswap-orders-auth-v1", str(cm.exception))
+        self.assertNotIn("secret-session", str(cm.exception))
+
+    def test_orders_revoke_idempotent_and_too_late(self):
+        from poascan import Conflict
+        swap, _ = net({"ref": REF, "order": "revoked", "code": "already_revoked"}, 409)
+        r = swap.cancel_take_stash(REF, session="s")
+        self.assertEqual(r["order"], "revoked")
+        self.assertEqual(r["ref"], REF)
+        late, _ = net({"error": "too late", "code": "too_late"}, 409)
+        with self.assertRaises(Conflict):
+            late.cancel_take_stash(REF, session="s")
+
+    def test_pure_orders_revoke_parsers(self):
+        from poascan import (ORDERS_PATH, ORDERS_REVOKABLE_STATES, parse_orders_revoke, parse_orders_revoke_submit,
+                             unsupported_revoke, unsupported_revoke_submit)
+        self.assertEqual(ORDERS_PATH, "/orders")
+        self.assertEqual(list(ORDERS_REVOKABLE_STATES), ["checked", "registered", "receipt_ready"])
+        self.assertEqual(parse_orders_revoke({"ref": REF, "order": "checked", "nonce_advance": "tx"}),
+                         {"ref": REF, "order": "checked", "nonce_advance": "tx", "raw": {"ref": REF, "order": "checked", "nonce_advance": "tx"}})
+        self.assertEqual(parse_orders_revoke({"tx": "advance"})["nonce_advance"], "advance")
+        self.assertIsNone(parse_orders_revoke({"poa_out": "x"})["nonce_advance"])
+        self.assertEqual(parse_orders_revoke(None), {"ref": None, "order": None, "nonce_advance": None, "raw": {}})
+        self.assertEqual(parse_orders_revoke_submit({"ref": REF, "order": "revoked"}),
+                         {"ref": REF, "order": "revoked", "raw": {"ref": REF, "order": "revoked"}})
+        self.assertEqual(unsupported_revoke(REF), {"ref": REF, "order": None, "nonce_advance": None, "unsupported": True, "raw": {}})
+        self.assertEqual(unsupported_revoke_submit(REF), {"ref": REF, "order": None, "unsupported": True, "raw": {}})
 
     def test_feature_off_404_unsupported(self):
         swap, log = routed({"paths": {"/quote": {}, "/compose": {}}}, {"error": "not found"}, 404)
@@ -131,7 +188,7 @@ class TakeStash(unittest.TestCase):
         self.assertTrue(r2["unsupported"])
         r3 = swap.cancel_take_stash(REF)
         self.assertTrue(r3["unsupported"])
-        # the live spec is read at most once per client, on the error path only
+        # the live spec is read at most once per client, on the error path only (stash and orders detection share one read)
         self.assertEqual(len([e for e in log if e["path"].endswith("/openapi.json")]), 1)
 
     def test_feature_on_404_notfound(self):

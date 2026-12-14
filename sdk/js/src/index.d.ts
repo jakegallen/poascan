@@ -205,12 +205,14 @@ export declare class SwapClient extends BaseClient {
   /** 0.6.7 */ broadcastHeld(offerId: string, options?: { store?: any; signer?: (ctx: any) => Promise<{ headers: Record<string, string> }>; approve?: (x: any) => boolean | Promise<boolean>; autoComplete?: boolean; dryRun?: boolean; timeoutMs?: number; takeTimeoutMs?: number; key?: string; send?: (req: any) => Promise<any>; signal?: AbortSignal; now?: () => number; lock?: any; taker?: string }): Promise<Record<string, any>>;
   /** 0.6.7 */ signReceipt(options: { offer?: string; offerId?: string; intent?: string | { ref?: string; payment_ref?: string }; intentId?: string; ref?: string; offers?: string[]; agent?: string; signal?: AbortSignal; checkWindow?: boolean }): Promise<Record<string, any>>;
   /** 0.6.8: orphan-payment detection (read only). */ orphanPayment(options?: Parameters<typeof orphanPayment>[1]): Promise<Record<string, any>>;
-  /** S5: stash a wallet take to finish later (item 19a). Unsigned only; pass the wallet's own signed payment in paymentB64. */
-  stashTake(args: TakeStashArgs, options?: { signal?: AbortSignal; headers?: Record<string, string> }): Promise<TakeStashReply>;
-  /** S5: read one stashed take's status (items 18 and 24). Status only. */
-  takeStashStatus(ref: string, options?: { signal?: AbortSignal; headers?: Record<string, string> }): Promise<TakeStashReply>;
-  /** S5: cancel a pending stashed take (item 25). */
-  cancelTakeStash(ref: string, options?: { signal?: AbortSignal; headers?: Record<string, string> }): Promise<TakeStashReply>;
+  /** S5: stash a wallet take to finish later (item 19a). Unsigned only; pass the wallet's own signed payment in paymentB64. Pass { session } for the poaswap-orders-auth-v1 token. */
+  stashTake(args: TakeStashArgs, options?: { signal?: AbortSignal; headers?: Record<string, string>; session?: string }): Promise<TakeStashReply>;
+  /** S5: read one stashed take's status (items 18 and 24). Status only. Pass { session }. */
+  takeStashStatus(ref: string, options?: { signal?: AbortSignal; headers?: Record<string, string>; session?: string }): Promise<TakeStashReply>;
+  /** S10 item 2: cancel a pending stashed take via the orders revoke. Returns an unsigned nonce_advance for your wallet to sign, then call submitTakeStashCancel. Pass { session }. */
+  cancelTakeStash(ref: string, options?: { signal?: AbortSignal; headers?: Record<string, string>; session?: string }): Promise<OrdersRevokeReply>;
+  /** S10 item 2: finish a stash cancel by sending the wallet's already-signed nonce advance to /orders/{ref}/revoke/submit. Unsigned-in only; never signs. Pass { session }. */
+  submitTakeStashCancel(ref: string, signedTx: string | Record<string, any>, options?: { signal?: AbortSignal; headers?: Record<string, string>; session?: string }): Promise<OrdersRevokeSubmitReply>;
   /** S5: an idempotent, unsigned Quick Buy prepare (items 15 and 20). Pass only the offer id and the buyer's two public addresses; never an amount or key. The txs are unsigned. */
   prepareBuy(args: BuyPrepareArgs, options?: { signal?: AbortSignal; headers?: Record<string, string>; timeoutMs?: number }): Promise<BuyPrepareReply>;
   /** S6 (part 2): one Agent's maker record (GET /makers), normalized. Read only, keyless; rejects fee overrides. { unsupported: true } on a 400 or 404. */
@@ -898,6 +900,20 @@ export declare function buildTakeStash(args: TakeStashArgs): { method: "POST"; p
 export declare function parseTakeStash(body: unknown): TakeStashReply;
 /** S5: the normalized stash reply for a POASwap with POASWAP_TAKE_FINISH off (no /take/stash route in the live spec): unsupported true. */
 export declare function unsupportedStash(ref?: string | null): TakeStashReply;
+export interface OrdersRevokeReply { ref: string | null; order: any; nonce_advance: string | Record<string, any> | null; unsupported?: boolean; raw: any }
+export interface OrdersRevokeSubmitReply { ref: string | null; order: any; unsupported?: boolean; raw: any }
+/** S10: the POASwap orders base, relative to the /api/v1 base: /orders. A stash ref (the payment signature) is its orders ref. */
+export declare const ORDERS_PATH: string;
+/** S10: the order states where a revoke still works; paying and later answer 409 too_late. */
+export declare const ORDERS_REVOKABLE_STATES: readonly string[];
+/** S10: normalize POST /orders/{ref}/revoke into { ref, order, nonce_advance, raw }. nonce_advance is the unsigned tx your wallet signs. */
+export declare function parseOrdersRevoke(body: unknown): OrdersRevokeReply;
+/** S10: normalize POST /orders/{ref}/revoke/submit into { ref, order, raw }. */
+export declare function parseOrdersRevokeSubmit(body: unknown): OrdersRevokeSubmitReply;
+/** S10: the normalized revoke reply for a POASwap with POASWAP_ORDERS off (no /orders/{ref}/revoke in the live spec): unsupported true. */
+export declare function unsupportedRevoke(ref?: string | null): OrdersRevokeReply;
+/** S10: the unsupported reply for the revoke submit (no nonce_advance leg). */
+export declare function unsupportedRevokeSubmit(ref?: string | null): OrdersRevokeSubmitReply;
 export interface BuyPrepareArgs { offer: string; taker: string; payer: string; idempotencyKey?: string; slot?: number }
 export interface BuyPrepareTx { kind: "setup" | "payment" | null; tx: any }
 export interface BuyPrepareSlot { slot: number | null; address: string | null; ready: boolean; busy_ref: string | null }
