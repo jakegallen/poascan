@@ -374,6 +374,38 @@ export declare function validateSwapAsk(input: { chain?: string; asset?: string;
 export declare function validateSwapTtl(seconds: number): SwapTtlResult;
 export declare function validateSwapOffer(input: { amount?: string; want?: { chain?: string; asset?: string; amount?: string | number | bigint }; expiresTs?: number; ts?: number }): SwapOfferResult;
 export declare function isSwapV2Offer(row: unknown): boolean;
+
+// S9 part 2 (unreleased): the swap v2 (attested release) intent path. Pure builders and readers; no network, no keys, no broadcast.
+export declare const V2_INTENT: {
+  readonly selfCustodyPath: string; readonly hostedReservePath: string; readonly publicStatusBase: string;
+  readonly minWant: Readonly<Record<string, string>>; readonly nativeAsset: Readonly<Record<string, string>>;
+  readonly chains: readonly string[]; readonly intentCutoffS: Readonly<Record<string, number>>;
+  readonly reservationTtlS: Readonly<Record<string, number>>; readonly maxSignedTxChars: number;
+  readonly minWantParamKeys: readonly string[]; readonly settleGraceParam: string;
+};
+export declare const V2_RESERVE_CODES: Readonly<Record<string, string>>;
+export interface V2MinWant { chain: string; asset: string | null; amount: string | null; units: bigint | null; source: "params" | "default" | null }
+export interface V2OfferGuardResult { ok: boolean; issues: SwapIssue[]; minWant: V2MinWant }
+export interface V2CancelGuardResult { ok: boolean | null; code: string | null; cancelAfterTs: number | null; graceS: number | null; reason: string }
+export interface V2FillCheck { ok: boolean; issues: SwapIssue[] }
+export interface V2Request { method: "POST"; path: string; body: Record<string, unknown> }
+export interface V2Attestations { externalFinalSigners: number | null; k: number | null; deadlineTs: number | null; escrowOpen: boolean | null }
+export interface V2Intent { ok: boolean; offer: string | null; ref: string | null; state: string | null; active: boolean; release: string | null; fill: unknown; fillTxid: string | null; next: unknown; why: string | null; ttlS: number | null; idempotentReplay: boolean; fillError: string | null; fillErrorKind: "temporary" | "permanent" | null; attestations: V2Attestations | null; paused: boolean }
+export interface V2IntentRow { ref: string | null; taker: string | null; state: string | null; active: boolean; created: number | string | null; why: string | null; hasFill: boolean }
+export interface V2IntentList { ok: boolean; rows: V2IntentRow[]; activeCount: number; spokenFor: boolean }
+export interface V2FillErrorClass { kind: "temporary" | "permanent" | null; retry: boolean; resign: boolean; paused: boolean; reason: string }
+export declare function isV2Paused(x: unknown): boolean;
+export declare function v2MinWant(chain: string, params?: Record<string, unknown>): V2MinWant;
+export declare function validateV2Offer(input: { amount?: string; want?: { chain?: string; asset?: string; amount?: string | number | bigint }; expiresTs?: number; ts?: number; params?: Record<string, unknown> }): V2OfferGuardResult;
+export declare function v2CancelGuard(input: { expiresTs?: number; nowTs?: number; params?: Record<string, unknown> }): V2CancelGuardResult;
+export declare function validateV2Fill(signedFill: unknown): V2FillCheck;
+export declare function buildV2IntentReserve(signedFill: unknown): V2Request;
+export declare function buildHostedV2IntentReserve(input: { offer?: string; signedTx?: string }): V2Request;
+export declare function v2IntentStatusPath(offerId: string): string;
+export declare function hostedV2IntentStatusPath(input: { offer?: string; ref?: string }): string;
+export declare function readV2Intent(reply: unknown): V2Intent;
+export declare function readV2IntentList(reply: unknown): V2IntentList;
+export declare function classifyV2FillError(x: unknown): V2FillErrorClass;
 export declare function isLatched(x: unknown): boolean;
 export interface Warming { warming: boolean; phase: string | null; readyEtaSeconds: number | null; retryAfterSeconds: number | null; startedAt: string | number | null; code: string | null }
 /** Defensive reader for a 503 warm-up body. Never throws. */
