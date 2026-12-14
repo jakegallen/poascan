@@ -118,9 +118,9 @@ class SwapValidationError(PoascanError, ValueError):
 
 class SwapV2UnsupportedError(PoascanError):
     """A swap v2 (attested release) flow this SDK version does not build. code is "swap_v2_unsupported".
-    Use the hosted take path or minepoa's CLI for v2 until the SDK ships the v2 builders."""
+    Take a v2 offer through the node intent path (POST /api/swap-v2-intent); this SDK version does not build the v2 fill yet."""
 
-    def __init__(self, message="swap v2 is not supported by this SDK version; use the hosted take path or minepoa's CLI", reason=None):
+    def __init__(self, message="swap v2 take goes through the node intent path (POST /api/swap-v2-intent); this SDK version does not build the v2 fill yet", reason=None):
         super().__init__(message, code="swap_v2_unsupported")
         if reason:
             self.reason = reason

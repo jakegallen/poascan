@@ -45,4 +45,4 @@ Numbers are only accepted when their plain form already fits the precision. Pass
 
 ## Swap v2 is refused (0.9.1)
 
-This SDK version does not build swap v2 (attested release) transactions. `isSwapV2Offer` detects a v2 offer row, and every self-custody builder and take path refuses it with `swap_v2_unsupported` (a `SwapV2UnsupportedError`, with `isSwapV2Unsupported` to detect it) instead of building a v1 shaped body that would lose funds. Any of `v`, `release`, `raw` or `proof` on a builder throws rather than being dropped. For a v2 offer, use the hosted take path or minepoa's CLI until the SDK ships the v2 builders.
+This SDK version does not build swap v2 (attested release) transactions. `isSwapV2Offer` detects a v2 offer row, and every self-custody builder and take path refuses it with `swap_v2_unsupported` (a `SwapV2UnsupportedError`, with `isSwapV2Unsupported` to detect it) instead of building a v1 shaped body that would lose funds. Any of `v`, `release`, `raw` or `proof` on a builder throws rather than being dropped. For a v2 offer, take it through the node intent path (POST /api/swap-v2-intent); this SDK version does not build the v2 fill yet.

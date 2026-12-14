@@ -74,10 +74,10 @@ export class SwapValidationError extends TypeError {
 }
 /**
  * A swap v2 (attested release) flow this SDK version does not build. Extends PoascanError so existing catch blocks still catch it.
- * .code is "swap_v2_unsupported". Use the hosted take path or minepoa's CLI for v2 until the SDK ships the v2 builders.
+ * .code is "swap_v2_unsupported". Take a v2 offer through the node intent path (POST /api/swap-v2-intent); this SDK version does not build the v2 fill yet.
  */
 export class SwapV2UnsupportedError extends PoascanError {
-  constructor(message = "swap v2 is not supported by this SDK version; use the hosted take path or minepoa's CLI", { reason = null } = {}) {
+  constructor(message = "swap v2 take goes through the node intent path (POST /api/swap-v2-intent); this SDK version does not build the v2 fill yet", { reason = null } = {}) {
     super(message, { code: "swap_v2_unsupported" });
     this.name = "SwapV2UnsupportedError";
     if (reason) this.reason = reason;

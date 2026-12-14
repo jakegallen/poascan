@@ -20,7 +20,7 @@ Patch covering S9 part 1 from the Emblem Build spec (poascan#323), raised by a t
 
 #### Changed
 - `buildUnsignedTx` / `build_unsigned_tx` for `swap-offer` validates the POA amount, the ask and the TTL before signing (even with `chainsCheck` false) and throws `SwapValidationError` on any issue. For `swap-offer` and `swap-fill`, any of `v`, `release`, `raw` or `proof` present throws `SwapV2UnsupportedError` (no silent drop); an explicit `v` other than 2 reports `v2_unknown_version`.
-- `buildSelfCustodyFill` / `build_self_custody_fill` refuses explicit v2 args and returns `{ ok: false, reason: "swap_v2_unsupported" }` for a v2 offer row, a funds guard so a v1 pay never lands against a v2 offer.
+- `buildSelfCustodyFill` / `build_self_custody_fill` refuses explicit v2 args and returns `{ ok: false, reason: "swap_v2_unsupported" }` for a v2 offer row, a funds guard so a v1 pay never lands against a v2 offer. The refusal now points to the node intent path (`POST /api/swap-v2-intent`): v2 is taken that way, not never.
 - Planner and builders now share one TTL floor: `OFFER_TTL.min` is 61 (was 60). `makerOfferPlan` / `maker_offer_plan` validate the ask and TTL, add `detail` to `bad_price` and `bad_ttl`, and carry the canonical `want_amount_str`.
 - `createOfferSafe` / `create_offer_safe` sends the canonical ask string and refuses an ask that is zero, sub-unit or not a plain decimal, instead of truncating a sub-lamport ask to `"0"` and mispricing the offer.
 
