@@ -245,9 +245,13 @@ function ordersLoginError(e) {
     "orders session required: sign in with poaswap-orders-auth-v1 (POST /api/v1/orders/session) and pass it as { session }",
     { status: e && e.status != null ? e.status : 401, code: (e && e.code) || "login_required", retryAfter: e ? e.retryAfter : null, body: e ? e.body : null });
 }
-/** A 409 that means the order was already revoked (idempotent: treat as success), not too_late. */
+/** The pinned 409 codes that mean the order was already revoked (idempotent: treat as success), not too_late. */
+const ALREADY_REVOKED_CODES = Object.freeze(["already_revoked", "order_revoked", "already_done"]);
+/** A 409 that means the order was already revoked (idempotent: treat as success), not too_late. Matches a pinned code exactly,
+ *  then falls back to the shape regex for a host that spells the same meaning differently. */
 function isAlreadyRevoked(e) {
   const code = e && typeof e.code === "string" ? e.code : "";
+  if (ALREADY_REVOKED_CODES.includes(code.toLowerCase())) return true;
   return /already[_-]?revok|order[_-]?revoked|already[_-]?done/i.test(code);
 }
 
@@ -337,13 +341,20 @@ SwapClient.prototype.stream = function (name, opts = {}) {
  *  stream reader reconnects on its own with jittered backoff and resumes with Last-Event-ID (the "v" or "v.<seq>" frame id).
  *  A missing heartbeat for idleTimeoutMs (45 s) counts as dead and forces a reconnect. When the host does not serve the route
  *  (404, POASWAP_BOOK_DELTAS off) it yields one { event: "unsupported", unsupported: true } and ends. After maxReconnects (6)
- *  failed connects in a row it falls back to polling GET /book/deltas every pollIntervalMs (2 s) from the last v seen, unless
- *  fallbackToPolling is false (then the stream error is thrown). onEvent(frame) fires for each delta, onResync(snapshot) for a
- *  snapshot or resync. Options: pair, last (resume id), signal, idleTimeoutMs, maxReconnects, fallbackToPolling, pollIntervalMs,
- *  includeHeartbeats, plus the sseStream options. The 1% fee is anchored server-side; no fee-override parameter is accepted. */
+ *  failed connects in a row it falls back to polling GET /book/deltas every pollIntervalMs (clamped to >= 1 s, default 2 s) from
+ *  the last v seen, unless fallbackToPolling is false (then the stream error is thrown). The polling fallback is not permanent: it
+ *  runs for pollsBeforeRetry reads (default about 60 s worth) and then retries the SSE stream from the last id, so a transient
+ *  outage does not pin a caller to polling forever; a transient GET /book/deltas error backs off (capped) and keeps polling
+ *  instead of throwing. onEvent(frame) fires for each delta, onResync(snapshot) for a snapshot or resync. Options: pair, last
+ *  (resume id), signal, idleTimeoutMs, maxReconnects, fallbackToPolling, pollIntervalMs, pollsBeforeRetry, includeHeartbeats, plus
+ *  the sseStream options. The 1% fee is anchored server-side; no fee-override parameter is accepted. */
 SwapClient.prototype.bookDeltasStream = async function* (options = {}) {
   const { pair, last, onEvent, onResync, signal, includeHeartbeats = false, idleTimeoutMs = 45000, maxReconnects = 6,
-    fallbackToPolling = true, pollIntervalMs = 2000, ...rest } = noFeeOverride(options || {});
+    fallbackToPolling = true, pollIntervalMs = 2000, pollsBeforeRetry, ...rest } = noFeeOverride(options || {});
+  const pn = Number(pollIntervalMs);
+  const pollMs = Math.max(1000, Number.isFinite(pn) && pn > 0 ? pn : 2000);   // clamp the poll cadence to >= 1 s
+  const rn = Number(pollsBeforeRetry);
+  const maxPolls = Math.max(1, Number.isFinite(rn) && rn > 0 ? Math.floor(rn) : Math.round(60000 / pollMs));   // ~60 s of polling, then retry SSE
   const query = {};
   if (pair !== undefined && pair !== null) query.pair = pair;
   const emit = (out) => {
@@ -352,35 +363,49 @@ SwapClient.prototype.bookDeltasStream = async function* (options = {}) {
   };
   let lastV = typeof last === "string" ? Number(String(last).split(".")[0]) : (typeof last === "number" ? last : null);
   if (!Number.isFinite(lastV)) lastV = null;
-  try {
-    for await (const frame of sseStream(this, BOOK_DELTAS_STREAM_PATH, { query, resume: true, lastEventId: last, idleTimeoutMs, maxReconnects, includeHeartbeats: true, signal, ...rest })) {
-      const out = deltaStreamEvent(frame);
-      if (typeof out.v === "number") lastV = out.v;
-      if (out.event === "hb" && !includeHeartbeats) continue;
-      emit(out);
-      yield out;
-    }
-    return;
-  } catch (e) {
-    if (e instanceof NotFound || e?.status === 404) { yield { event: "unsupported", unsupported: true }; return; }
-    if (!fallbackToPolling || !(e instanceof PoascanError)) throw e;   // abort and programmer errors propagate; only a lost stream falls back
-  }
-  // Polling fallback: the SSE stream was lost past maxReconnects. Keep the local book in step with GET /book/deltas from the last v seen.
-  for (;;) {
+  let resumeId = last;   // the full "v.<seq>" frame id to resume from when the SSE stream is retried after a polling window
+  for (;;) {             // SSE, then a bounded polling window, then retry the SSE stream (periodic retry, not permanent polling)
     if (signal?.aborted) return;
-    let reply;
-    try { reply = await this.bookDeltas({ since: lastV === null ? undefined : lastV, pair, signal }); }
-    catch (e) { if (signal?.aborted) return; throw e; }
-    if (reply && reply.unsupported) { yield { event: "unsupported", unsupported: true }; return; }
-    if (reply && reply.resync && reply.snapshot) {
-      const out = { event: "resync", v: reply.snapshot.v ?? reply.v ?? null, seq: null, snapshot: reply.snapshot };
-      if (typeof reply.v === "number") lastV = reply.v;
-      emit(out); yield out;
-    } else if (reply) {
-      for (const ev of reply.events) { const out = { event: ev.type, v: ev.v ?? reply.v ?? null, seq: null, ...ev }; emit(out); yield out; }
-      if (typeof reply.v === "number") lastV = reply.v;
+    try {
+      for await (const frame of sseStream(this, BOOK_DELTAS_STREAM_PATH, { query, resume: true, lastEventId: resumeId, idleTimeoutMs, maxReconnects, includeHeartbeats: true, signal, ...rest })) {
+        const out = deltaStreamEvent(frame);
+        if (frame && frame.id) resumeId = frame.id;
+        if (typeof out.v === "number") lastV = out.v;
+        if (out.event === "hb" && !includeHeartbeats) continue;
+        emit(out);
+        yield out;
+      }
+      return;   // the stream ended cleanly
+    } catch (e) {
+      if (e instanceof NotFound || e?.status === 404) { yield { event: "unsupported", unsupported: true }; return; }
+      if (!fallbackToPolling || !(e instanceof PoascanError)) throw e;   // abort and programmer errors propagate; only a lost stream falls back
     }
-    await this._sleep(pollIntervalMs / 1000);
+    // Polling fallback: the SSE stream was lost past maxReconnects. Keep the local book in step with GET /book/deltas for up to
+    // maxPolls reads, then break out of the inner loop to retry the SSE stream from resumeId.
+    let polls = 0;
+    let backoffMs = pollMs;
+    while (polls < maxPolls) {
+      if (signal?.aborted) return;
+      let reply;
+      try { reply = await this.bookDeltas({ since: lastV === null ? undefined : lastV, pair, signal }); backoffMs = pollMs; polls++; }
+      catch (e) {
+        if (signal?.aborted) return;
+        if (!(e instanceof PoascanError) || (e.status != null && e.status < 500)) throw e;   // only a transient server/network error backs off
+        await this._sleep(backoffMs / 1000);
+        backoffMs = Math.min(backoffMs * 2, 30000);
+        continue;
+      }
+      if (reply && reply.unsupported) { yield { event: "unsupported", unsupported: true }; return; }
+      if (reply && reply.resync && reply.snapshot) {
+        const out = { event: "resync", v: reply.snapshot.v ?? reply.v ?? null, seq: null, snapshot: reply.snapshot };
+        if (typeof reply.v === "number") lastV = reply.v;
+        emit(out); yield out;
+      } else if (reply) {
+        for (const ev of reply.events) { const out = { event: ev.type, v: ev.v ?? reply.v ?? null, seq: null, ...ev }; emit(out); yield out; }
+        if (typeof reply.v === "number") lastV = reply.v;
+      }
+      await this._sleep(pollMs / 1000);
+    }
   }
 };
 

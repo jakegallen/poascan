@@ -121,6 +121,55 @@ test("bookDeltasStream: after the stream is lost past maxReconnects it falls bac
   assert.match(poll.url, /since=30/);   // resumed polling from the last v the stream delivered
 });
 
+test("bookDeltasStream: pollIntervalMs below 1 s is clamped to a 1 s poll cadence in the fallback", async () => {
+  const s = sleeper();
+  const f = fakeFetch((n, url) => url.includes("/book/deltas/stream")
+    ? (() => { throw new Error("down"); })()
+    : json({ v: 40 + n, events: [{ type: "trade", v: 40 + n, id: "t", poa: "1", px: "0.05" }] }));
+  const c = swap(f, { sleep: s });
+  const evs = await collect(c.bookDeltasStream({ maxReconnects: 0, pollIntervalMs: 10, random: () => 0 }), 2);
+  assert.equal(evs.length, 2);                       // two polled trades, one sleep between them
+  assert.ok(s.waits.includes(1), "poll cadence clamped up to 1 s");
+});
+
+test("bookDeltasStream: after pollsBeforeRetry polls it retries the SSE stream instead of polling forever", async () => {
+  let streamHits = 0;
+  const f = fakeFetch((n, url) => {
+    if (url.includes("/book/deltas/stream")) {
+      streamHits++;
+      if (streamHits === 1) throw new Error("down");   // first SSE lost -> polling fallback
+      return sse(["id: 50\nevent: trade\ndata: {\"id\":\"t2\",\"poa\":\"5\",\"px\":\"0.05\"}\n\n"], { hang: true });   // the retried stream delivers
+    }
+    return json({ v: 45, events: [{ type: "offer_changed", v: 45, id: "o", px: "0.06" }] });   // the one poll before the retry
+  });
+  const c = swap(f);
+  const evs = await collect(c.bookDeltasStream({ maxReconnects: 0, pollsBeforeRetry: 1, pollIntervalMs: 0, random: () => 0 }), 2);
+  assert.deepEqual(evs.map((e) => e.event), ["offer_changed", "trade"]);
+  assert.ok(streamHits >= 2, "the SSE stream was retried after the polling window");
+});
+
+test("bookDeltasStream: a transient 5xx in the polling fallback backs off and keeps polling; it does not throw", async () => {
+  let polls = 0;
+  const f = fakeFetch((n, url) => {
+    if (url.includes("/book/deltas/stream")) throw new Error("down");
+    polls++;
+    if (polls === 1) return json({ error: "busy" }, 503);   // transient server error, no retry at the client (maxRetries 0)
+    return json({ v: 60, events: [{ type: "trade", v: 60, id: "t", poa: "1", px: "0.05" }] });
+  });
+  const c = swap(f, { maxRetries: 0 });
+  const evs = await collect(c.bookDeltasStream({ maxReconnects: 0, pollIntervalMs: 0, random: () => 0 }), 1);
+  assert.deepEqual(evs.map((e) => e.event), ["trade"]);   // recovered on the next poll after the 503 backoff
+  assert.ok(polls >= 2);
+});
+
+test("bookDeltasStream: a non-transient error (401) in the polling fallback propagates (not a backoff; 400/404 are unsupported, not errors)", async () => {
+  const f = fakeFetch((n, url) => url.includes("/book/deltas/stream")
+    ? (() => { throw new Error("down"); })()
+    : json({ error: "no session" }, 401));
+  const c = swap(f, { maxRetries: 0 });
+  await assert.rejects(collect(c.bookDeltasStream({ maxReconnects: 0, pollIntervalMs: 0, random: () => 0 })));
+});
+
 test("bookDeltasStream: fallbackToPolling false rethrows the lost-stream error", async () => {
   const f = fakeFetch((n, url) => url.includes("/book/deltas/stream") ? (() => { throw new Error("down"); })() : json({ v: 0, events: [] }));
   const c = swap(f);

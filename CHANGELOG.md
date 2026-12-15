@@ -11,6 +11,16 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK S10 review round: carried nice-to-haves (`@poascan/sdk` and `poascan`)
+Spec poascan#323 workstream S10. Read only, keyless, additive. No version bump. No POAScan app route, OpenAPI path or MCP tool changed; the pinned counts stay at 146 OpenAPI paths and 63 MCP tools with every flag off. Applies the carried nice-to-haves from the #362 review.
+
+#### Changed
+- `pendingSwaps` / `pending_swaps` rows now read a non-boolean `filled` / `refunded` / `pending` as `null` (unknown) instead of coercing it to a silent `false`; a real boolean still passes through. `PendingSwapRow`'s three flags are now typed `boolean | null`. The `/my/swaps/pending` shape is still UNVERIFIED against a running host.
+- `bookDeltasStream` / `book_deltas_stream` clamp the polling-fallback cadence to at least 1 s (`pollIntervalMs` / `poll_interval`, default 2 s), and the fallback is no longer permanent: after `pollsBeforeRetry` / `polls_before_retry` reads (default about 60 s worth) it retries the SSE stream from the last id, so a transient outage does not pin a caller to polling. A transient 5xx or network error from the fallback `GET /book/deltas` now backs off (capped at 30 s) and keeps polling instead of raising; a non-transient error (for example 401) still propagates, and 400/404 stay "route unsupported". Behavior with the default options is unchanged on a healthy stream.
+
+#### Fixed
+- `isAlreadyRevoked` / `_orders_already_revoked` match a pinned set of 409 codes (`already_revoked`, `order_revoked`, `already_done`, case-insensitive) exactly before the shape regex, so a revoke of an already-revoked order stays idempotent success and `too_late` (and any unrelated 409) still raises Conflict.
+
 ### SDK S10 part 1: quote2 net POA read (`@poascan/sdk` and `poascan`)
 Spec poascan#323 workstream S10 (POASwap sync, item 1). Read only, keyless, additive. No version bump. No POAScan app route, OpenAPI path or MCP tool changed; the pinned counts stay at 146 OpenAPI paths and 63 MCP tools with every flag off.
 

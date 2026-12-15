@@ -147,6 +147,54 @@ class TestBookDeltasStream(unittest.TestCase):
         with self.assertRaises(poascan.PoascanError):
             list(c.book_deltas_stream(max_reconnects=0, fallback_to_polling=False))
 
+    def test_poll_interval_clamped_to_one_second(self):
+        def fn(n, req):
+            if "/book/deltas/stream" in req.full_url:
+                return urllib.error.URLError("down")
+            return (200, {"v": 40 + n, "events": [{"type": "trade", "v": 40 + n, "id": "t", "poa": "1", "px": "0.05"}]})
+        c = swap(fn)
+        evs = take(c.book_deltas_stream(max_reconnects=0, poll_interval=0.01), 2)
+        self.assertEqual(len(evs), 2)              # two polled trades, one sleep between them
+        self.assertIn(1.0, c.slept)                # poll cadence clamped up to 1 s
+
+    def test_retries_sse_after_polls_before_retry(self):
+        hits = {"n": 0}
+        def fn(n, req):
+            if "/book/deltas/stream" in req.full_url:
+                hits["n"] += 1
+                if hits["n"] == 1:
+                    return urllib.error.URLError("down")
+                return sse(ev("trade", {"id": "t2", "poa": "5", "px": "0.05"}, 50))
+            return (200, {"v": 45, "events": [{"type": "offer_changed", "v": 45, "id": "o", "px": "0.06"}]})
+        c = swap(fn)
+        evs = take(c.book_deltas_stream(max_reconnects=0, polls_before_retry=1, poll_interval=0), 2)
+        self.assertEqual([e["event"] for e in evs], ["offer_changed", "trade"])
+        self.assertGreaterEqual(hits["n"], 2)       # the SSE stream was retried after the polling window
+
+    def test_transient_5xx_in_polling_backs_off_and_continues(self):
+        polls = {"n": 0}
+        def fn(n, req):
+            if "/book/deltas/stream" in req.full_url:
+                return urllib.error.URLError("down")
+            polls["n"] += 1
+            if polls["n"] == 1:
+                return (503, {"error": "busy"})
+            return (200, {"v": 60, "events": [{"type": "trade", "v": 60, "id": "t", "poa": "1", "px": "0.05"}]})
+        c = swap(fn, max_retries=0)
+        evs = take(c.book_deltas_stream(max_reconnects=0, poll_interval=0), 1)
+        self.assertEqual([e["event"] for e in evs], ["trade"])   # recovered on the next poll after the 503 backoff
+        self.assertGreaterEqual(polls["n"], 2)
+
+    def test_non_transient_error_in_polling_propagates(self):
+        # 400/404 are "route unsupported", not errors; a 401 is a real non-transient error and must propagate, not back off.
+        def fn(n, req):
+            if "/book/deltas/stream" in req.full_url:
+                return urllib.error.URLError("down")
+            return (401, {"error": "no session"})
+        c = swap(fn, max_retries=0)
+        with self.assertRaises(poascan.PoascanError):
+            list(c.book_deltas_stream(max_reconnects=0, poll_interval=0))
+
     def test_fee_override_refused_before_any_request(self):
         c = swap(lambda n, req: sse())
         with self.assertRaises(ValueError):

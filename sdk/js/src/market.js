@@ -29,6 +29,8 @@ const money = (v) => {
   return v === v ? String(v) : null;   // fall back to a string form for any other finite value, never a float type
 };
 const flag = (v) => v === true;
+// A strict boolean passes through; any non-boolean the server sent (string, number, missing) reads as null, not a silent false.
+const triFlag = (v) => (v === true || v === false ? v : null);
 
 // S10 item 1: the net POA a quote2 buyer receives after the 1% fee. POASwap sends this under one of three keys across spec
 // versions: poa_net (newest), receive_poa, or poa_out. Read the first one present, preferring poa_net then receive_poa when
@@ -331,17 +333,17 @@ export function cleanPendingTakes(takes) {
   });
 }
 
-/** Normalize one /my/swaps/pending row. Money (poa) stays a Decimal string; the three state flags are strict booleans; payment
- *  is passed through untouched only when the server sent it. */
+/** Normalize one /my/swaps/pending row. Money (poa) stays a Decimal string; the three state flags are strict booleans when the
+ *  server sent a boolean and null otherwise (a non-boolean is unknown, not false); payment is passed through only when sent. */
 function pendingRow(r) {
   const o = r && typeof r === "object" ? r : {};
   const out = {
     offer_id: o.offer_id ?? o.offer ?? null,
     offer_state: o.offer_state ?? o.state ?? null,
     label: o.label ?? null,
-    filled: flag(o.filled),
-    refunded: flag(o.refunded),
-    pending: flag(o.pending),
+    filled: triFlag(o.filled),
+    refunded: triFlag(o.refunded),
+    pending: triFlag(o.pending),
     poa: money(o.poa),
   };
   if (o.payment !== undefined) out.payment = o.payment;

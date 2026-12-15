@@ -173,6 +173,17 @@ class TakeStash(unittest.TestCase):
         with self.assertRaises(Conflict):
             late.cancel_take_stash(REF, session="s")
 
+    def test_orders_revoke_every_pinned_code_idempotent(self):
+        from poascan import Conflict
+        for code in ("already_revoked", "order_revoked", "already_done", "ALREADY_REVOKED", "Order_Revoked"):
+            swap, _ = net({"ref": REF, "order": "revoked", "code": code}, 409)
+            r = swap.cancel_take_stash(REF, session="s")
+            self.assertEqual(r["order"], "revoked", code)
+            self.assertEqual(r["ref"], REF)
+        other, _ = net({"error": "conflict", "code": "held_elsewhere"}, 409)
+        with self.assertRaises(Conflict):
+            other.cancel_take_stash(REF, session="s")
+
     def test_pure_orders_revoke_parsers(self):
         from poascan import (ORDERS_PATH, ORDERS_REVOKABLE_STATES, parse_orders_revoke, parse_orders_revoke_submit,
                              unsupported_revoke, unsupported_revoke_submit)

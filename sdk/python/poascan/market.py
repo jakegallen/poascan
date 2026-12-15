@@ -46,6 +46,11 @@ def _flag(v):
     return v is True
 
 
+def _tri_flag(v):
+    """A strict bool passes through; any non-bool the server sent (str, int, missing) reads as None, not a silent False."""
+    return v if isinstance(v, bool) else None
+
+
 def _net_poa(expected):
     """S10 item 1: the net POA a quote2 buyer receives after the 1% fee. POASwap sends it under one of three keys across spec
     versions: poa_net (newest), receive_poa, or poa_out. Return the first present, preferring poa_net then receive_poa when more
@@ -368,16 +373,16 @@ def clean_pending_takes(takes):
 
 
 def _pending_row(r):
-    """Normalize one /my/swaps/pending row. Money (poa) stays a Decimal string; the three state flags are strict booleans;
-    payment is passed through untouched only when the server sent it."""
+    """Normalize one /my/swaps/pending row. Money (poa) stays a Decimal string; the three state flags are strict booleans when the
+    server sent a bool and None otherwise (a non-bool is unknown, not False); payment is passed through only when the server sent it."""
     o = r if isinstance(r, dict) else {}
     out = {
         "offer_id": o.get("offer_id", o.get("offer")),
         "offer_state": o.get("offer_state", o.get("state")),
         "label": o.get("label"),
-        "filled": _flag(o.get("filled")),
-        "refunded": _flag(o.get("refunded")),
-        "pending": _flag(o.get("pending")),
+        "filled": _tri_flag(o.get("filled")),
+        "refunded": _tri_flag(o.get("refunded")),
+        "pending": _tri_flag(o.get("pending")),
         "poa": _money(o.get("poa")),
     }
     if "payment" in o:

@@ -125,6 +125,17 @@ test("orders revoke: 409 already revoked is idempotent success; 409 too_late sta
   await assert.rejects(() => late.swap.cancelTakeStash(REF, { session: "s" }), Conflict);
 });
 
+test("orders revoke: every pinned already-revoked code (any case) is idempotent success; an unrelated 409 code stays Conflict", async () => {
+  for (const code of ["already_revoked", "order_revoked", "already_done", "ALREADY_REVOKED", "Order_Revoked"]) {
+    const done = net({ ref: REF, order: "revoked", code }, 409);
+    const r = await done.swap.cancelTakeStash(REF, { session: "s" });
+    assert.equal(r.order, "revoked", `${code} resolves idempotent`);
+    assert.equal(r.ref, REF);
+  }
+  const other = net({ error: "conflict", code: "held_elsewhere" }, 409);
+  await assert.rejects(() => other.swap.cancelTakeStash(REF, { session: "s" }), Conflict);
+});
+
 test("orders revoke: a caller maxRetries is forced to 0 for both revoke calls (the write is never retried)", async () => {
   // S10 part 2: cancelTakeStash and submitTakeStashCancel force maxRetries 0 even if the caller passes one, and even on a client that
   // would otherwise retry writes (retryWrites true). A revoke is a write and must go out exactly once. Mirrors the Python

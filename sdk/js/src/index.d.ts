@@ -241,7 +241,7 @@ export declare class SwapClient extends BaseClient {
   /** S3 (WS14, POASwap #219): live book and trade deltas, the polling fallback (GET /book/deltas?since=<v>&pair=), normalized. Pass the last v you saw as since to get only what changed; resync true means reload from snapshot. Resolves to { unsupported: true } when the host answers 400 or 404 (no POASWAP_BOOK_DELTAS). */
   bookDeltas(options?: OpOptions & { since?: number | string; pair?: string }): Promise<BookDeltas | Unsupported>;
   /** S10 item 4 (POASwap #219): live book and trade deltas over GET /book/deltas/stream (SSE), read only. An async generator of normalized frames (snapshot / resync carry the whole compact book under snapshot; offer_* and trade carry the S3 delta fields). Reconnects and resumes with Last-Event-ID; yields one { event: "unsupported" } frame and ends on a 404; after maxReconnects (6) it falls back to polling GET /book/deltas unless fallbackToPolling is false. */
-  bookDeltasStream(options?: StreamOptions & { pair?: string; last?: string | number; includeHeartbeats?: boolean; idleTimeoutMs?: number; maxReconnects?: number; fallbackToPolling?: boolean; pollIntervalMs?: number; onEvent?: (frame: BookDeltaStreamEvent) => void; onResync?: (snapshot: BookDeltaSnapshot | null) => void }): AsyncGenerator<BookDeltaStreamEvent, void, void>;
+  bookDeltasStream(options?: StreamOptions & { pair?: string; last?: string | number; includeHeartbeats?: boolean; idleTimeoutMs?: number; maxReconnects?: number; fallbackToPolling?: boolean; pollIntervalMs?: number; pollsBeforeRetry?: number; onEvent?: (frame: BookDeltaStreamEvent) => void; onResync?: (snapshot: BookDeltaSnapshot | null) => void }): AsyncGenerator<BookDeltaStreamEvent, void, void>;
   /** S10 item 5: the pending state of up to 20 of your takes in one read (POST /my/swaps/pending with { takes: [{ offer, ref? }] }). Each offer is a 64-hex id and each ref (when given) a base58 Solana signature; more than 20, a bad shape or a key-shaped field throw before the request leaves. Read only and keyless. Resolves to { rows } in input order (poa a Decimal string) or { unsupported: true } when the host answers 404 (no POASWAP_MY_SWAPS_PENDING). */
   mySwapsPending(takes: PendingTakeInput[], options?: OpOptions): Promise<PendingSwaps | Unsupported>;
 }
@@ -304,7 +304,7 @@ export interface BookDeltaStreamEvent { event: string; v: number | null; seq?: n
 /** A caller take for mySwapsPending: a 64-hex offer id and, when known, the base58 Solana payment signature. */
 export interface PendingTakeInput { offer: string; ref?: string }
 /** One normalized /my/swaps/pending row, in input order. poa stays a Decimal string; payment is passed through only when the server sent it. */
-export interface PendingSwapRow { offer_id: string | null; offer_state: string | null; label: string | null; filled: boolean; refunded: boolean; pending: boolean; poa: string | null; payment?: unknown }
+export interface PendingSwapRow { offer_id: string | null; offer_state: string | null; label: string | null; filled: boolean | null; refunded: boolean | null; pending: boolean | null; poa: string | null; payment?: unknown }
 export interface PendingSwaps { rows: PendingSwapRow[] }
 export interface StreamEvent { event: string; id?: string; data: any }
 export interface StreamOptions {

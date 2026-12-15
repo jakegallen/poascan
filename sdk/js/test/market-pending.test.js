@@ -49,6 +49,22 @@ test("pendingSwaps: no float anywhere; a JSON-number poa never becomes a float t
   for (const row of r.rows) assert.ok(row.poa === null || typeof row.poa === "string");
 });
 
+test("pendingSwaps: a non-boolean filled/refunded/pending reads as null (unknown), not a silent false", () => {
+  const r = pendingSwaps({ rows: [
+    { offer_id: OFFER_A, filled: "yes", refunded: 1, pending: null, poa: "1" },   // non-booleans and a missing-shaped null
+    { offer_id: OFFER_B, poa: "2" },                                              // flags absent entirely
+    { offer_id: OFFER_A, filled: false, refunded: true, pending: false, poa: "3" },  // real booleans still pass through
+  ] });
+  assert.equal(r.rows[0].filled, null);
+  assert.equal(r.rows[0].refunded, null);
+  assert.equal(r.rows[0].pending, null);
+  assert.equal(r.rows[1].filled, null);
+  assert.equal(r.rows[1].pending, null);
+  assert.equal(r.rows[2].filled, false);
+  assert.equal(r.rows[2].refunded, true);
+  assert.equal(r.rows[2].pending, false);
+});
+
 test("mySwapsPending: POSTs {takes} to /my/swaps/pending, no session/key in the URL, body carries only offer/ref", async () => {
   const { swap, log } = net();
   const r = await swap.mySwapsPending([{ offer: OFFER_A, ref: SIG }, { offer: OFFER_B }]);

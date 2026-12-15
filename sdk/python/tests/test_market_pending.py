@@ -67,6 +67,21 @@ class PendingSwapsNormalize(unittest.TestCase):
         for row in r["rows"]:
             self.assertTrue(row["poa"] is None or isinstance(row["poa"], str))
 
+    def test_non_boolean_flag_reads_none_not_silent_false(self):
+        r = pending_swaps({"rows": [
+            {"offer_id": OFFER_A, "filled": "yes", "refunded": 1, "pending": None, "poa": "1"},
+            {"offer_id": OFFER_B, "poa": "2"},
+            {"offer_id": OFFER_A, "filled": False, "refunded": True, "pending": False, "poa": "3"},
+        ]})
+        self.assertIsNone(r["rows"][0]["filled"])
+        self.assertIsNone(r["rows"][0]["refunded"])
+        self.assertIsNone(r["rows"][0]["pending"])
+        self.assertIsNone(r["rows"][1]["filled"])
+        self.assertIsNone(r["rows"][1]["pending"])
+        self.assertEqual(r["rows"][2]["filled"], False)
+        self.assertEqual(r["rows"][2]["refunded"], True)
+        self.assertEqual(r["rows"][2]["pending"], False)
+
 
 class MySwapsPendingRoute(unittest.TestCase):
     def test_posts_takes_no_session_or_key_in_url_body_only(self):
