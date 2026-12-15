@@ -260,6 +260,8 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `CHAINS_MAP_UNVERIFIED` | const | `"chains_map_unverified"` | ---------- F50: maker chains-map preflight ---------- |
 | `CHAINS_UPDATE_NEXT_STEP` | const | `string` | The next step to tell an Agent whose chains map is unverified. |
 | `checkSignerHook` | function | `(signer: SelfCustodySignerHook, options?: { needAddress?: boolean }): SelfCustodySignerHook` | Validate a caller-supplied signer hook: { address, sign(payload) }. |
+| `checkSwapV2CancelGrace` | function | `(input: { expiresTs?: number; settleGraceS?: number; now?: number }): { ok: boolean; issues: SwapIssue[]; cancelAfterTs: number \| null }` | Check a v2 swap-cancel against the settle grace. |
+| `checkSwapV2MinWant` | function | `(input: { asset?: string; chain?: string; want?: string \| number \| bigint; minWant?: string }): { ok: boolean; issues: SwapIssue[]; minWant: stri...` | Check a v2 want against the per (asset, chain) minimum. |
 | `FILL_SUBMIT_TIMEOUT_MS` | const | `180000` | (W14): default per-request timeout for a self-custody submit (swap-fill and others): 180 s. |
 | `intentRequest` | function | `(options: { offer: string; signedTx: string }): { method: "POST"; path: "/api/hosted/swap-intent"; body: { offer: string; signed_tx: string } }` | Step 1 request: register the taker's SIGNED (not broadcast) external payment. |
 | `isSwapV2Offer` | function | `(row: unknown): boolean` | True when an offer row is a swap v2 (attested release) offer: v is 2 or "2", release is "attested", or a nested offer.v/release says so. |
@@ -288,6 +290,9 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `submitSignedTx` | function | `(minepoa: unknown, signed: Record<string, unknown>, options?: { approve?: (p: unknown) => unknown; dryRun?: boolean; send?: (req: unknown) => unkno...` | Submit a signed unsigned-tx result from your signer hook, and start auto-sign after an offer is accepted. |
 | `SWAP_LIMITS` | const | `{ readonly ttlMin: 61; readonly ttlMax: 2592000; readonly decimals: Readonly<Record<string, number>>; readonly maxAsk: Readonly<Record<string, numb...` | Limits the SDK enforces on a swap ask and TTL. |
 | `SWAP_V2_FIELDS` | const | `readonly string[]` | The frozen set of self-custody tx fields that mean "swap v2" when present on a swap-offer or swap-fill builder input. |
+| `SWAP_V2_MIN_WANT` | const | `Readonly<Record<string, Readonly<Record<string, string>>>>` | Per (asset, chain) minimum v2 want, as whole-asset decimal strings. |
+| `swapV2CancelAfter` | function | `(expiresTs?: number, settleGraceS?: number): number \| null` | The earliest unix-seconds time a v2 swap-cancel is allowed: expiresTs + settleGraceS, or null unless both are finite whole-second numbers and settleGraceS >= 0 (fail closed). |
+| `swapV2MinWant` | function | `(asset?: string, chain?: string): string \| null` | The minimum v2 want for (asset, chain) as a decimal string, or null when the pair has no published v2 minimum (e.g. |
 | `validateSwapAsk` | function | `(input: { chain?: string; asset?: string; amount?: string \| number \| bigint; maxAsk?: string \| number \| bigint }): SwapAskResult` | Validate a swap ask. |
 | `validateSwapOffer` | function | `(input: { amount?: string; want?: { chain?: string; asset?: string; amount?: string \| number \| bigint }; expiresTs?: number; ts?: number }): Swap...` | Validate a swap offer the self-custody builder is about to sign. |
 | `validateSwapTtl` | function | `(seconds: number): SwapTtlResult` | Validate a swap TTL in whole seconds. |

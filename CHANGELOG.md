@@ -11,6 +11,15 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK S11.5 item 5: v2 want minimum and cancel grace guards (`@poascan/sdk` and `poascan`)
+Spec poascan#323, workstream S9/S11, S11.5 item 5. Read only, keyless, offline, additive. No version bump. No POAScan app route, OpenAPI path or MCP tool changed; the pinned counts stay at 146 OpenAPI paths and 63 MCP tools with every flag off.
+
+#### Added
+- S11.5 item 5: new pure, offline guards in `swapguard`, exported from both indexes. `SWAP_V2_MIN_WANT` (frozen per asset and chain minimums: SOL 0.001 on solana, ETH 0.0001 on ethereum and 0.00001 on base), `swapV2MinWant` / `swap_v2_min_want` (the minimum for a pair as a decimal string, or null), and `checkSwapV2MinWant` / `check_swap_v2_min_want`, which returns `{ ok, issues, minWant }` and refuses a want below the minimum with issue `v2_want_below_min` carrying `min_want`, asset and chain, an unsupported or unset want asset such as the hosted USDC default with `v2_asset_required`, and an unparsable want with `v2_want_unparsable` (fail closed); pass a `minWant` to trust a node published minimum over the SDK constant.
+- S11.5 item 5: `swapV2CancelAfter` / `swap_v2_cancel_after` (expires_ts + settle_grace_s, or null) and `checkSwapV2CancelGrace` / `check_swap_v2_cancel_grace`, which returns `{ ok, issues, cancelAfterTs }` and refuses a v2 swap-cancel before `expires_ts + swap_v2_settle_grace_s` with issue `v2_cancel_in_grace` carrying `cancel_after_ts`, and an uncomputable grace, expiry or now with `v2_cancel_grace_unknown` (fail closed). Read `swap_v2_settle_grace_s` from GET /api/params, never hard-code it.
+- S11.5 item 5: cross-language parity vectors for the new guards under `sdk/parity/`.
+- Pure and unwired: no builder calls these yet, so every existing caller stays byte-identical; wiring into the v2 swap-offer builder and the swap-cancel path is the carried follow-up. UNVERIFIED: the live minimum values and the settle-grace param key, pending a node confirmation; the SDK trusts a node published `min_want` or param when present.
+
 ### SDK 0.9.0: market reads, take helpers, maker tools, freshness reads and book deltas (`@poascan/sdk` and `poascan`)
 Minor bump covering SDK workstreams S1 to S8 from the Emblem Build spec (poascan#323). Read only and keyless: the SDK never signs, never holds a key and never sends payment. Every new wrapper routes through the hosted POASwap or POAScan endpoint, so the 1% swap fee stays set and applied once server-side and is only surfaced, never overridden. Additive: nothing from 0.8.2 is removed or renamed.
 

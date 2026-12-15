@@ -8,6 +8,7 @@ from decimal import Decimal
 
 import poascan as P
 from poascan import (SWAP_LIMITS, SWAP_V2_FIELDS, validate_swap_ask, validate_swap_ttl, validate_swap_offer, is_swap_v2_offer,
+                     SWAP_V2_MIN_WANT, swap_v2_min_want, check_swap_v2_min_want, swap_v2_cancel_after, check_swap_v2_cancel_grace,
                      SwapValidationError, SwapV2UnsupportedError, is_swap_v2_unsupported, PoascanError, build_unsigned_tx, build_self_custody_fill)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -154,6 +155,54 @@ class TestSwapGuard(unittest.TestCase):
         self.assertIsInstance(SwapV2UnsupportedError(), PoascanError)
         self.assertTrue(is_swap_v2_unsupported(SwapV2UnsupportedError()))
         self.assertFalse(is_swap_v2_unsupported(Exception("nope")))
+
+
+class TestSwapV2MinWantAndGrace(unittest.TestCase):
+    """S11.5 item 5: v2 want minimum and cancel grace (pure, offline). Mirrors the JS cases."""
+
+    def test_min_want_map(self):
+        self.assertEqual(SWAP_V2_MIN_WANT["SOL"]["solana"], "0.001")
+        self.assertEqual(SWAP_V2_MIN_WANT["ETH"]["ethereum"], "0.0001")
+        self.assertEqual(SWAP_V2_MIN_WANT["ETH"]["base"], "0.00001")
+
+    def test_swap_v2_min_want_resolves_or_none(self):
+        self.assertEqual(swap_v2_min_want("SOL", "solana"), "0.001")
+        self.assertEqual(swap_v2_min_want("eth", "BASE"), "0.00001")
+        self.assertEqual(swap_v2_min_want("ETH", "ethereum"), "0.0001")
+        self.assertIsNone(swap_v2_min_want("USDC", "solana"))
+        self.assertIsNone(swap_v2_min_want("ETH", "polygon"))
+        self.assertIsNone(swap_v2_min_want(None, None))
+
+    def test_check_min_want(self):
+        self.assertTrue(check_swap_v2_min_want(asset="SOL", chain="solana", want="0.001")["ok"])
+        self.assertTrue(check_swap_v2_min_want(asset="SOL", chain="solana", want="1")["ok"])
+        self.assertTrue(check_swap_v2_min_want(asset="ETH", chain="base", want=0.0001)["ok"])
+        low = check_swap_v2_min_want(asset="SOL", chain="solana", want="0.0009")
+        self.assertFalse(low["ok"])
+        self.assertEqual(low["issues"][0]["code"], "v2_want_below_min")
+        self.assertEqual(low["issues"][0]["min_want"], "0.001")
+        self.assertEqual(low["issues"][0]["chain"], "solana")
+        self.assertEqual(low["min_want"], "0.001")
+        self.assertEqual(check_swap_v2_min_want(asset="USDC", chain="solana", want="5")["issues"][0]["code"], "v2_asset_required")
+        self.assertEqual(check_swap_v2_min_want(chain="solana", want="5")["issues"][0]["code"], "v2_asset_required")
+        self.assertEqual(check_swap_v2_min_want(asset="SOL", chain="solana", want="0x10")["issues"][0]["code"], "v2_want_unparsable")
+        self.assertEqual(check_swap_v2_min_want(asset="SOL", chain="solana", want=1e-12)["issues"][0]["code"], "v2_want_unparsable")
+        over = check_swap_v2_min_want(asset="SOL", chain="solana", want="0.01", min_want="0.02")
+        self.assertFalse(over["ok"])
+        self.assertEqual(over["issues"][0]["min_want"], "0.02")
+
+    def test_cancel_grace(self):
+        self.assertEqual(swap_v2_cancel_after(1000, 3600), 4600)
+        self.assertIsNone(swap_v2_cancel_after(1000, -1))
+        self.assertIsNone(swap_v2_cancel_after(True, 3600))  # bool is not a whole int
+        in_grace = check_swap_v2_cancel_grace(expires_ts=1000, settle_grace_s=3600, now=4599)
+        self.assertFalse(in_grace["ok"])
+        self.assertEqual(in_grace["issues"][0]["code"], "v2_cancel_in_grace")
+        self.assertEqual(in_grace["issues"][0]["cancel_after_ts"], 4600)
+        self.assertEqual(in_grace["cancel_after_ts"], 4600)
+        self.assertTrue(check_swap_v2_cancel_grace(expires_ts=1000, settle_grace_s=3600, now=4600)["ok"])
+        self.assertEqual(check_swap_v2_cancel_grace(expires_ts=1000, settle_grace_s=None, now=9999)["issues"][0]["code"], "v2_cancel_grace_unknown")
+        self.assertEqual(check_swap_v2_cancel_grace(expires_ts=1000, settle_grace_s=3600, now=None)["issues"][0]["code"], "v2_cancel_grace_unknown")
 
 
 if __name__ == "__main__":

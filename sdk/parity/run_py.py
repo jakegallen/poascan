@@ -76,7 +76,20 @@ FNS = {
     "swap_ttl": lambda c: _swap_ttl(poascan.validate_swap_ttl(c["args"][0])),
     "swap_offer": lambda c: _swap_offer(c.get("kwargs", {})),
     "is_swap_v2": lambda c: poascan.is_swap_v2_offer(c["args"][0]),
+    # S11.5 item 5 v2 want minimum and cancel grace.
+    "swap_v2_min_want": lambda c: _swap_v2_min_want(c.get("kwargs", {})),
+    "swap_v2_cancel_grace": lambda c: _swap_v2_cancel_grace(c.get("kwargs", {})),
 }
+
+
+def _swap_v2_min_want(k):
+    r = poascan.check_swap_v2_min_want(asset=k.get("asset"), chain=k.get("chain"), want=k.get("want"), min_want=k.get("min_want"))
+    return {"ok": r["ok"], "issue_codes": [i["code"] for i in r["issues"]], "min_want": r["min_want"]}
+
+
+def _swap_v2_cancel_grace(k):
+    r = poascan.check_swap_v2_cancel_grace(expires_ts=k.get("expires_ts"), settle_grace_s=k.get("settle_grace_s"), now=k.get("now"))
+    return {"ok": r["ok"], "issue_codes": [i["code"] for i in r["issues"]], "cancel_after_ts": r["cancel_after_ts"]}
 
 
 def _swap_ask(k):

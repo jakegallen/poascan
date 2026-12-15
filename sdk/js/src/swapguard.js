@@ -163,3 +163,83 @@ export function isSwapV2Offer(row) {
 
 /** The frozen set of self-custody tx fields that mean "swap v2" when present on a swap-offer or swap-fill builder input. */
 export const SWAP_V2_FIELDS = Object.freeze(["v", "release", "raw", "proof"]);
+
+/**
+ * Per (asset, chain) minimum v2 want, as whole-asset decimal strings. These are SDK constants and operator-tunable: when the node
+ * refuses a v2 offer it carries the live min_want, which the builder trusts over this map. USDC and any asset or chain absent here
+ * has no published v2 minimum, so a v2 want in it is refused (hosted offers default the want asset to USDC, which v2 does not accept).
+ */
+export const SWAP_V2_MIN_WANT = Object.freeze({
+  SOL: Object.freeze({ solana: "0.001" }),
+  ETH: Object.freeze({ ethereum: "0.0001", base: "0.00001" }),
+});
+
+const CHAIN_OF = (c) => String(c ?? "").toLowerCase();
+
+/** The minimum v2 want for (asset, chain) as a decimal string, or null when the pair has no published v2 minimum (e.g. USDC, or an unset asset or chain). */
+export function swapV2MinWant(asset, chain) {
+  const byChain = SWAP_V2_MIN_WANT[ASSET_OF(asset)];
+  if (!byChain) return null;
+  const m = byChain[CHAIN_OF(chain)];
+  return typeof m === "string" ? m : null;
+}
+
+/**
+ * Check a v2 want against the per (asset, chain) minimum. Returns { ok, issues, minWant }. Pure: no network, no keys, no money moved.
+ * An asset or chain with no published v2 minimum (USDC, an unset want asset) yields issue v2_asset_required; an unparsable want
+ * yields v2_want_unparsable (fail closed, never "ok"); a want below the minimum yields v2_want_below_min carrying min_want, asset
+ * and chain. Pass minWant (a decimal string) to trust a node-published minimum over the SDK constant.
+ */
+export function checkSwapV2MinWant({ asset, chain, want, minWant } = {}) {
+  const issues = [];
+  const assetU = ASSET_OF(asset), chainL = CHAIN_OF(chain);
+  const min = (typeof minWant === "string" && ANY_DEC.test(minWant)) ? minWant : swapV2MinWant(asset, chain);
+  if (min === null) {
+    issues.push({ code: "v2_asset_required", msg: `set a v2 want asset with a published minimum (one of ${Object.keys(SWAP_V2_MIN_WANT).join(", ")}); ${assetU || "(none)"} on ${chainL || "(none)"} has none` });
+    return { ok: false, issues, minWant: null };
+  }
+  const d = DEC_OF(assetU);
+  let s = null;
+  if (typeof want === "bigint") s = want.toString();
+  else if (typeof want === "string") s = want;
+  else if (typeof want === "number") s = numberToDecimalString(want, d);
+  if (s === null || !decRe(d).test(s)) {
+    issues.push({ code: "v2_want_unparsable", msg: `want must be a plain decimal with at most ${d} decimals; refusing to compare a non-decimal want against the minimum` });
+    return { ok: false, issues, minWant: min };
+  }
+  if (toUnits(s, d) < toUnits(min, d)) {
+    issues.push({ code: "v2_want_below_min", msg: `want ${s} is below the v2 minimum ${min} for ${assetU} on ${chainL}`, min_want: min, asset: assetU, chain: chainL });
+    return { ok: false, issues, minWant: min };
+  }
+  return { ok: true, issues, minWant: min };
+}
+
+/** The earliest unix-seconds time a v2 swap-cancel is allowed: expiresTs + settleGraceS, or null unless both are finite whole-second numbers and settleGraceS >= 0 (fail closed). */
+export function swapV2CancelAfter(expiresTs, settleGraceS) {
+  if (!Number.isInteger(expiresTs) || !Number.isInteger(settleGraceS) || settleGraceS < 0) return null;
+  return expiresTs + settleGraceS;
+}
+
+/**
+ * Check a v2 swap-cancel against the settle grace. Returns { ok, issues, cancelAfterTs }. Pure: no network, no keys, no money moved.
+ * A cancel is blocked until expiresTs + settleGraceS (read swap_v2_settle_grace_s from /api/params; never hard-code). Before that
+ * time it yields issue v2_cancel_in_grace carrying cancel_after_ts; an unknown grace, expiry or now yields v2_cancel_grace_unknown
+ * and blocks (fail closed). now is unix seconds.
+ */
+export function checkSwapV2CancelGrace({ expiresTs, settleGraceS, now } = {}) {
+  const issues = [];
+  const cancelAfterTs = swapV2CancelAfter(expiresTs, settleGraceS);
+  if (cancelAfterTs === null) {
+    issues.push({ code: "v2_cancel_grace_unknown", msg: "cannot compute the cancel grace without a whole-second expiresTs and settleGraceS; refusing the cancel" });
+    return { ok: false, issues, cancelAfterTs: null };
+  }
+  if (!Number.isInteger(now)) {
+    issues.push({ code: "v2_cancel_grace_unknown", msg: "now must be an integer unix seconds value; refusing the cancel" });
+    return { ok: false, issues, cancelAfterTs };
+  }
+  if (now < cancelAfterTs) {
+    issues.push({ code: "v2_cancel_in_grace", msg: `a v2 swap-cancel is blocked until ${cancelAfterTs} (expires_ts + swap_v2_settle_grace_s)`, cancel_after_ts: cancelAfterTs });
+    return { ok: false, issues, cancelAfterTs };
+  }
+  return { ok: true, issues, cancelAfterTs };
+}

@@ -374,6 +374,16 @@ export declare function validateSwapAsk(input: { chain?: string; asset?: string;
 export declare function validateSwapTtl(seconds: number): SwapTtlResult;
 export declare function validateSwapOffer(input: { amount?: string; want?: { chain?: string; asset?: string; amount?: string | number | bigint }; expiresTs?: number; ts?: number }): SwapOfferResult;
 export declare function isSwapV2Offer(row: unknown): boolean;
+/** Per (asset, chain) minimum v2 want, as whole-asset decimal strings. SDK constants, operator-tunable; the node min_want wins when it refuses an offer. */
+export declare const SWAP_V2_MIN_WANT: Readonly<Record<string, Readonly<Record<string, string>>>>;
+/** The minimum v2 want for (asset, chain) as a decimal string, or null when the pair has no published v2 minimum (e.g. USDC, or an unset asset or chain). */
+export declare function swapV2MinWant(asset?: string, chain?: string): string | null;
+/** Check a v2 want against the per (asset, chain) minimum. Returns { ok, issues, minWant }; refuses below-min, an unsupported asset or an unparsable want. Pure: no network, no keys. */
+export declare function checkSwapV2MinWant(input: { asset?: string; chain?: string; want?: string | number | bigint; minWant?: string }): { ok: boolean; issues: SwapIssue[]; minWant: string | null };
+/** The earliest unix-seconds time a v2 swap-cancel is allowed: expiresTs + settleGraceS, or null unless both are whole-second numbers and settleGraceS >= 0. */
+export declare function swapV2CancelAfter(expiresTs?: number, settleGraceS?: number): number | null;
+/** Check a v2 swap-cancel against the settle grace. Returns { ok, issues, cancelAfterTs }; refuses a cancel inside the grace or an uncomputable grace. Pure: no network, no keys. */
+export declare function checkSwapV2CancelGrace(input: { expiresTs?: number; settleGraceS?: number; now?: number }): { ok: boolean; issues: SwapIssue[]; cancelAfterTs: number | null };
 export declare function isLatched(x: unknown): boolean;
 export interface Warming { warming: boolean; phase: string | null; readyEtaSeconds: number | null; retryAfterSeconds: number | null; startedAt: string | number | null; code: string | null }
 /** Defensive reader for a 503 warm-up body. Never throws. */

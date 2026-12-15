@@ -8,6 +8,7 @@ from decimal import Decimal
 from .errors import SwapValidationError, SwapV2UnsupportedError, is_swap_v2_unsupported
 
 __all__ = ["SWAP_LIMITS", "SWAP_V2_FIELDS", "validate_swap_ask", "validate_swap_ttl", "validate_swap_offer", "is_swap_v2_offer",
+           "SWAP_V2_MIN_WANT", "swap_v2_min_want", "check_swap_v2_min_want", "swap_v2_cancel_after", "check_swap_v2_cancel_grace",
            "SwapValidationError", "SwapV2UnsupportedError", "is_swap_v2_unsupported"]
 
 #: Limits the SDK enforces on a swap ask and TTL. ttl_min/ttl_max are seconds; decimals is the whole-asset decimal count per asset.
@@ -207,3 +208,84 @@ def is_swap_v2_offer(row):
     def look(o):
         return isinstance(o, dict) and (o.get("v") == 2 or o.get("v") == "2" or o.get("release") == "attested")
     return look(row) or look(row.get("offer"))
+
+
+#: Per (asset, chain) minimum v2 want, whole-asset decimal strings. SDK constants, operator-tunable: the node carries the live
+#: min_want when it refuses, which the builder trusts over this map. USDC and any asset or chain absent here has no published v2
+#: minimum, so a v2 want in it is refused (hosted offers default the want asset to USDC, which v2 does not accept). Mirrors the JS map.
+SWAP_V2_MIN_WANT = {
+    "SOL": {"solana": "0.001"},
+    "ETH": {"ethereum": "0.0001", "base": "0.00001"},
+}
+
+
+def _chain_of(c):
+    return str(c if c is not None else "").lower()
+
+
+def _is_whole_int(x):
+    return isinstance(x, int) and not isinstance(x, bool)
+
+
+def swap_v2_min_want(asset, chain):
+    """The minimum v2 want for (asset, chain) as a decimal string, or None when the pair has no published v2 minimum."""
+    by_chain = SWAP_V2_MIN_WANT.get(_asset_of(asset))
+    if not by_chain:
+        return None
+    m = by_chain.get(_chain_of(chain))
+    return m if isinstance(m, str) else None
+
+
+def check_swap_v2_min_want(asset=None, chain=None, want=None, min_want=None):
+    """Check a v2 want against the per (asset, chain) minimum. Returns {"ok", "issues", "min_want"}. Pure: no network, no keys.
+    An asset or chain with no published v2 minimum (USDC, an unset want asset) yields v2_asset_required; an unparsable want yields
+    v2_want_unparsable (fail closed); a want below the minimum yields v2_want_below_min carrying min_want, asset and chain. Pass
+    min_want (a decimal string) to trust a node-published minimum over the SDK constant."""
+    issues = []
+    asset_u, chain_l = _asset_of(asset), _chain_of(chain)
+    mn = min_want if (isinstance(min_want, str) and _ANY_DEC.match(min_want)) else swap_v2_min_want(asset, chain)
+    if mn is None:
+        issues.append({"code": "v2_asset_required", "msg": f"set a v2 want asset with a published minimum (one of {', '.join(SWAP_V2_MIN_WANT)}); {asset_u or '(none)'} on {chain_l or '(none)'} has none"})
+        return {"ok": False, "issues": issues, "min_want": None}
+    d = _dec_of(asset_u)
+    s = None
+    if isinstance(want, bool):
+        s = None
+    elif isinstance(want, int):
+        s = str(want)
+    elif isinstance(want, str):
+        s = want
+    elif isinstance(want, float):
+        s = _number_to_decimal_string(want, d)
+    if s is None or not _dec_re(d).match(s):
+        issues.append({"code": "v2_want_unparsable", "msg": f"want must be a plain decimal with at most {d} decimals; refusing to compare a non-decimal want against the minimum"})
+        return {"ok": False, "issues": issues, "min_want": mn}
+    if _to_units(s, d) < _to_units(mn, d):
+        issues.append({"code": "v2_want_below_min", "msg": f"want {s} is below the v2 minimum {mn} for {asset_u} on {chain_l}", "min_want": mn, "asset": asset_u, "chain": chain_l})
+        return {"ok": False, "issues": issues, "min_want": mn}
+    return {"ok": True, "issues": issues, "min_want": mn}
+
+
+def swap_v2_cancel_after(expires_ts, settle_grace_s):
+    """The earliest unix-seconds time a v2 swap-cancel is allowed: expires_ts + settle_grace_s. None unless both are whole-second ints and settle_grace_s >= 0 (fail closed)."""
+    if not _is_whole_int(expires_ts) or not _is_whole_int(settle_grace_s) or settle_grace_s < 0:
+        return None
+    return expires_ts + settle_grace_s
+
+
+def check_swap_v2_cancel_grace(expires_ts=None, settle_grace_s=None, now=None):
+    """Check a v2 swap-cancel against the settle grace. Returns {"ok", "issues", "cancel_after_ts"}. Pure: no network, no keys.
+    Blocked until expires_ts + settle_grace_s (read swap_v2_settle_grace_s from /api/params; never hard-code): before then
+    v2_cancel_in_grace carrying cancel_after_ts; an unknown grace, expiry or now yields v2_cancel_grace_unknown and blocks."""
+    issues = []
+    cancel_after_ts = swap_v2_cancel_after(expires_ts, settle_grace_s)
+    if cancel_after_ts is None:
+        issues.append({"code": "v2_cancel_grace_unknown", "msg": "cannot compute the cancel grace without a whole-second expires_ts and settle_grace_s; refusing the cancel"})
+        return {"ok": False, "issues": issues, "cancel_after_ts": None}
+    if not _is_whole_int(now):
+        issues.append({"code": "v2_cancel_grace_unknown", "msg": "now must be an integer unix seconds value; refusing the cancel"})
+        return {"ok": False, "issues": issues, "cancel_after_ts": cancel_after_ts}
+    if now < cancel_after_ts:
+        issues.append({"code": "v2_cancel_in_grace", "msg": f"a v2 swap-cancel is blocked until {cancel_after_ts} (expires_ts + swap_v2_settle_grace_s)", "cancel_after_ts": cancel_after_ts})
+        return {"ok": False, "issues": issues, "cancel_after_ts": cancel_after_ts}
+    return {"ok": True, "issues": issues, "cancel_after_ts": cancel_after_ts}

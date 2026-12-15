@@ -75,6 +75,15 @@
     { "id": "is_swap_v2_str", "fn": "is_swap_v2", "args": [{ "v": "2" }] },
     { "id": "is_swap_v2_attested", "fn": "is_swap_v2", "args": [{ "release": "attested" }] },
     { "id": "is_swap_v2_nested", "fn": "is_swap_v2", "args": [{ "offer": { "v": 2 } }] },
-    { "id": "is_swap_v2_v1", "fn": "is_swap_v2", "args": [{ "v": 1 }] }
+    { "id": "is_swap_v2_v1", "fn": "is_swap_v2", "args": [{ "v": 1 }] },
+    { "id": "v2_min_want_sol_at", "fn": "swap_v2_min_want", "kwargs": { "asset": "SOL", "chain": "solana", "want": "0.001" } },
+    { "id": "v2_min_want_sol_below", "fn": "swap_v2_min_want", "kwargs": { "asset": "SOL", "chain": "solana", "want": "0.0009" } },
+    { "id": "v2_min_want_eth_base_ok", "fn": "swap_v2_min_want", "kwargs": { "asset": "ETH", "chain": "base", "want": "0.0001" } },
+    { "id": "v2_min_want_usdc_refused", "fn": "swap_v2_min_want", "kwargs": { "asset": "USDC", "chain": "solana", "want": "5" } },
+    { "id": "v2_min_want_unparsable", "fn": "swap_v2_min_want", "kwargs": { "asset": "SOL", "chain": "solana", "want": "0x10" } },
+    { "id": "v2_min_want_override", "fn": "swap_v2_min_want", "kwargs": { "asset": "SOL", "chain": "solana", "want": "0.01", "min_want": "0.02" } },
+    { "id": "v2_cancel_in_grace", "fn": "swap_v2_cancel_grace", "kwargs": { "expires_ts": 1000, "settle_grace_s": 3600, "now": 4599 } },
+    { "id": "v2_cancel_allowed", "fn": "swap_v2_cancel_grace", "kwargs": { "expires_ts": 1000, "settle_grace_s": 3600, "now": 4600 } },
+    { "id": "v2_cancel_grace_unknown", "fn": "swap_v2_cancel_grace", "kwargs": { "expires_ts": 1000, "settle_grace_s": null, "now": 9999 } }
   ]
 }
