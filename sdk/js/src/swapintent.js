@@ -301,3 +301,155 @@ export function classifyV2FillError(x) {
   if (paused) return { kind: "temporary", retry: true, resign: false, paused: true, reason: "swaps v2 are paused: the node resumes by itself, keep polling, do not re-sign" };
   return { kind: null, retry: false, resign: false, paused: false, reason: "no fill error" };
 }
+
+// S11.5 item 3: the HOSTED take split for a swap v2 (attested release) offer. go.md "Taking a v2 offer" and operator comment 42881.
+// Two hosted ways to take a v2 offer, by how the account authenticates, plus one that cannot: a vault (bearer) account lets the node
+// build and pay, an own-verified-address account brings its own signed (NOT broadcast) payment, and a pk_-only account must opt a
+// mining address into a vault first. These are the fixed paths this split names. intentPath is the same route as
+// V2_INTENT.hostedReservePath (kept here so the split reads whole). PURE: no network, no keys, nothing signed or broadcast.
+export const HOSTED_V2 = Object.freeze({
+  takePath: "/api/hosted/swap-take",        // vault (bearer) account: the node builds the payment and pays it; a pk_ key alone 401s
+  intentPath: "/api/hosted/swap-v2-intent", // own verified address: POST { offer, signed_tx }, then poll this route (bring your bytes)
+  linkAutoPath: "/api/link-auto",           // pk_-only: opt the mining address into a vault first (go.md "already mining?" option a)
+});
+
+// The route labels hostedV2Decision returns. A route is a label, not a refusal; a refusal instead carries a HOSTED_V2_CODES reason.
+export const HOSTED_V2_ROUTES = Object.freeze({
+  vaultTake: "hosted_vault_take",   // POST /api/hosted/swap-take { offer }, bearer
+  byoIntent: "hosted_byo_intent",   // POST /api/hosted/swap-v2-intent { offer, signed_tx }, then poll
+  v1Hosted: "v1_hosted",            // not a v2 offer: take it through the v1 hosted flow (not this split)
+});
+// The refusal reason codes hostedV2Decision returns when no usable v2 hosted route applies, each mapped to a one-line explanation.
+export const HOSTED_V2_CODES = Object.freeze({
+  hosted_vault_required: "this is a pk_-only account: a hosted take of a v2 offer needs a vault. Opt a mining address into a vault first (go.md \"EXISTING ACCOUNTS: already mining?\" option (a)), then POST /api/link-auto to link it. Never share, paste or send your key.",
+  swap_v2_unverified: "the offer version could not be read: resolve it from GET /api/tx/<offer> before a hosted take (fail closed, do not assume v1).",
+  not_v2_offer: "not a v2 offer: take it through the v1 hosted flow, not the v2 intent split.",
+  chain_unsupported: "v2 hosted takes support solana, ethereum and base only.",
+});
+
+// Resolve a v2 verdict from an offer input without a network read. true = v2, false = not v2, null = unknown (caller must resolve
+// from GET /api/tx). Accepts a bare offer-id string (always unknown), or an object carrying isV2 / v / version / release.
+function offerIsV2(offer) {
+  if (offer == null || typeof offer === "string") return null;
+  if (typeof offer !== "object") return null;
+  if (typeof offer.isV2 === "boolean") return offer.isV2;
+  const v = offer.v ?? offer.version;
+  if (v === 2 || v === "2") return true;
+  if (typeof v === "number" || (typeof v === "string" && /^\d+$/.test(v))) return false; // a known non-2 version
+  if (typeof offer.release === "string" && offer.release) return true; // a release label only exists on a v2 offer
+  return null;
+}
+
+function offerIdOf(offer) {
+  if (typeof offer === "string") return offer || null;
+  if (offer && typeof offer === "object") return asStr(offer.id ?? offer.offer ?? offer.offer_id, 200);
+  return null;
+}
+
+function offerChainOf(offer) {
+  if (!offer || typeof offer !== "object") return null;
+  const c = offer.chain ?? (offer.want && typeof offer.want === "object" ? offer.want.chain : null);
+  return c == null ? null : CHAIN_OF(c);
+}
+
+/**
+ * Decide the hosted take route for a swap v2 (attested release) offer from the account's auth capability, or refuse with guidance.
+ * account = { vault?, verifiedWantLink?, auth? } where vault:true is a hosted custody (bearer) account, verifiedWantLink:true means
+ * the account has a verified own address for the offer's want chain, and auth is "bearer" | "pk" | null. offer is the offer-id string
+ * or an object { id, isV2 | v | version | release, chain | want:{chain} }.
+ *
+ * Returns { ok, route, method, path, body, pollPath, needsSignedTx, reasonCode, guidance, offerId, isV2, chain, reason }:
+ *   - vault (bearer): route hosted_vault_take, POST /api/hosted/swap-take { offer }; the node builds and pays. pollPath is the public
+ *     intent list. A pk_ auth on a vault account still 401s on this route, so an explicit auth:"pk" downgrades to the pk_-only refusal.
+ *   - own verified address: route hosted_byo_intent, POST /api/hosted/swap-v2-intent { offer, signed_tx }. needsSignedTx is true (the
+ *     caller signs the payment from the verified address and does NOT broadcast it; build the body with buildHostedV2IntentReserve),
+ *     pollPath is the hosted status route.
+ *   - pk_-only (neither): refuse with reasonCode hosted_vault_required and the opt-in guidance. Never asks for or prints a key.
+ *   - not a v2 offer: route v1_hosted (informational). Unknown version: refuse with swap_v2_unverified (fail closed). Unsupported want
+ *     chain: refuse with chain_unsupported.
+ * ok is true only for a usable v2 hosted route. PURE: no network, no keys, nothing signed.
+ */
+export function hostedV2Decision({ offer, account } = {}) {
+  const offerId = offerIdOf(offer);
+  const isV2 = offerIsV2(offer);
+  const chain = offerChainOf(offer);
+  const a = account && typeof account === "object" ? account : {};
+  const auth = typeof a.auth === "string" ? a.auth.toLowerCase() : null;
+  // a vault account authenticates with a bearer token; a raw pk_ key alone cannot use swap-take (401), so auth:"pk" is never a vault
+  const vault = a.vault === true && auth !== "pk";
+  const verifiedWantLink = a.verifiedWantLink === true;
+  const base = { ok: false, route: null, method: null, path: null, body: null, pollPath: null, needsSignedTx: false,
+    reasonCode: null, guidance: null, offerId, isV2, chain };
+  if (isV2 === false) {
+    return { ...base, route: HOSTED_V2_ROUTES.v1Hosted, reasonCode: "not_v2_offer", reason: HOSTED_V2_CODES.not_v2_offer };
+  }
+  if (isV2 == null) {
+    return { ...base, reasonCode: "swap_v2_unverified", reason: HOSTED_V2_CODES.swap_v2_unverified };
+  }
+  if (chain != null && !V2_INTENT.chains.includes(chain)) {
+    return { ...base, reasonCode: "chain_unsupported", reason: HOSTED_V2_CODES.chain_unsupported };
+  }
+  if (vault) {
+    return { ...base, ok: true, route: HOSTED_V2_ROUTES.vaultTake, method: "POST", path: HOSTED_V2.takePath,
+      body: offerId ? { offer: offerId } : null, pollPath: offerId ? v2IntentStatusPath(offerId) : V2_INTENT.publicStatusBase,
+      reason: "vault (bearer) account: the node builds and pays via POST /api/hosted/swap-take, then poll the intent status" };
+  }
+  if (verifiedWantLink) {
+    return { ...base, ok: true, route: HOSTED_V2_ROUTES.byoIntent, method: "POST", path: HOSTED_V2.intentPath, needsSignedTx: true,
+      pollPath: offerId ? hostedV2IntentStatusPath({ offer: offerId }) : HOSTED_V2.intentPath,
+      reason: "own verified address: sign the payment yourself (do NOT broadcast), build the body with buildHostedV2IntentReserve, POST /api/hosted/swap-v2-intent, then poll it" };
+  }
+  return { ...base, reasonCode: "hosted_vault_required", guidance: HOSTED_V2.linkAutoPath, reason: HOSTED_V2_CODES.hosted_vault_required };
+}
+
+// Codes that say a hosted v2 reservation did not register, so nothing was broadcast and nothing was paid (safe to retry or re-sign).
+const HOSTED_V2_NOTHING_PAID = Object.freeze(new Set([
+  "v2_offer_reserved", "v2_intent_yours", "v2_offer_has_fill", "v2_ref_known", "v2_cutoff", "v2_paused",
+  "chain_unsupported", "taker_no_verified_link", "payment_mismatch", "not_v2_offer",
+  "stage_reserve_refused", "reserve_refused",
+]));
+// Blockhash-expiry codes: a signed Solana payment's recent blockhash lives about 1 to 2 minutes; if the hosted reserve did not go out
+// in time the reservation is dead and nothing was paid, so re-sign with a fresh blockhash. Codes are UNVERIFIED against a live node.
+const HOSTED_V2_BLOCKHASH_EXPIRED = Object.freeze(new Set([
+  "blockhash_expired", "tx_expired", "sol_blockhash_expired", "v2_blockhash_expired", "stale_blockhash",
+]));
+
+function hostedStageOf(x) {
+  if (!x || typeof x !== "object") return null;
+  const s = x.stage ?? (x.body && typeof x.body === "object" ? x.body.stage : null);
+  return asStr(s, 40);
+}
+
+function hostedFlagOf(x, key) {
+  if (!x || typeof x !== "object") return false;
+  if (x[key] === true) return true;
+  return !!(x.body && typeof x.body === "object" && x.body[key] === true);
+}
+
+/**
+ * Classify a hosted v2 take reply or error for the three cases go.md calls out, so a caller never double-pays or re-sends blindly.
+ * Returns { idempotentReplay, code, stage, nothingPaid, blockhashExpired, dead, resign, reason }:
+ *   - idempotentReplay: a re-POST of swap-take for the same offer returned the same reservation (idempotent_replay true). Not a second
+ *     payment: read the returned intent, do not resend.
+ *   - nothingPaid: a reservation-stage refusal (a known reserve code, or stage "reserve" with ok:false): the payment never went out.
+ *   - blockhashExpired / dead: a Solana blockhash expiry on a bring-your-own payment: the reservation is dead and nothing was paid;
+ *     re-sign with a fresh blockhash (resign true). Codes UNVERIFIED.
+ * PURE, never throws.
+ */
+export function classifyHostedV2Reply(x) {
+  const code = codeOf(x);
+  const stage = hostedStageOf(x);
+  const okFalse = x && typeof x === "object" && (x.ok === false || (x.body && typeof x.body === "object" && x.body.ok === false));
+  const idempotentReplay = hostedFlagOf(x, "idempotent_replay");
+  const blockhashExpired = code != null && HOSTED_V2_BLOCKHASH_EXPIRED.has(code);
+  const reserveRefused = (code != null && HOSTED_V2_NOTHING_PAID.has(code)) || (stage === "reserve" && okFalse === true);
+  const nothingPaid = blockhashExpired || reserveRefused;
+  const dead = blockhashExpired;
+  const resign = blockhashExpired;
+  let reason;
+  if (idempotentReplay) reason = "idempotent replay: the same reservation came back, this is not a second payment, read it and do not resend";
+  else if (blockhashExpired) reason = "the Solana blockhash expired before the reserve landed: the reservation is dead and nothing was paid, re-sign with a fresh blockhash";
+  else if (reserveRefused) reason = "a reservation-stage refusal: nothing was broadcast and nothing was paid, it is safe to read the intent list and retry";
+  else reason = "no reserve-stage, replay or blockhash-expiry signal on this reply";
+  return { idempotentReplay, code, stage, nothingPaid, blockhashExpired, dead, resign, reason };
+}

@@ -406,6 +406,15 @@ export declare function hostedV2IntentStatusPath(input: { offer?: string; ref?: 
 export declare function readV2Intent(reply: unknown): V2Intent;
 export declare function readV2IntentList(reply: unknown): V2IntentList;
 export declare function classifyV2FillError(x: unknown): V2FillErrorClass;
+
+// S11.5 item 3 (unreleased): the hosted take split for a swap v2 offer. Pure decision + reply readers; no network, no keys, nothing signed.
+export declare const HOSTED_V2: { readonly takePath: string; readonly intentPath: string; readonly linkAutoPath: string };
+export declare const HOSTED_V2_ROUTES: { readonly vaultTake: string; readonly byoIntent: string; readonly v1Hosted: string };
+export declare const HOSTED_V2_CODES: Readonly<Record<string, string>>;
+export interface HostedV2Decision { ok: boolean; route: string | null; method: "POST" | null; path: string | null; body: Record<string, unknown> | null; pollPath: string | null; needsSignedTx: boolean; reasonCode: string | null; guidance: string | null; offerId: string | null; isV2: boolean | null; chain: string | null; reason: string }
+export declare function hostedV2Decision(input?: { offer?: string | Record<string, unknown>; account?: { vault?: boolean; verifiedWantLink?: boolean; auth?: "bearer" | "pk" | null } }): HostedV2Decision;
+export interface HostedV2ReplyClass { idempotentReplay: boolean; code: string | null; stage: string | null; nothingPaid: boolean; blockhashExpired: boolean; dead: boolean; resign: boolean; reason: string }
+export declare function classifyHostedV2Reply(x: unknown): HostedV2ReplyClass;
 export declare function isLatched(x: unknown): boolean;
 export interface Warming { warming: boolean; phase: string | null; readyEtaSeconds: number | null; retryAfterSeconds: number | null; startedAt: string | number | null; code: string | null }
 /** Defensive reader for a 503 warm-up body. Never throws. */

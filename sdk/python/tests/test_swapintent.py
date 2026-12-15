@@ -5,7 +5,8 @@ import unittest
 
 from poascan import (V2_INTENT, V2_RESERVE_CODES, is_v2_paused, v2_min_want, validate_v2_offer, v2_cancel_guard, validate_v2_fill,
                      build_v2_intent_reserve, build_hosted_v2_intent_reserve, v2_intent_status_path, hosted_v2_intent_status_path,
-                     read_v2_intent, read_v2_intent_list, classify_v2_fill_error, SwapValidationError)
+                     read_v2_intent, read_v2_intent_list, classify_v2_fill_error, SwapValidationError,
+                     HOSTED_V2, HOSTED_V2_ROUTES, HOSTED_V2_CODES, hosted_v2_decision, classify_hosted_v2_reply)
 
 
 def good_fill():
@@ -148,6 +149,87 @@ class TestClassify(unittest.TestCase):
         paused_perm = classify_v2_fill_error({"code": "v2_paused", "fill_error_kind": "permanent"})
         self.assertTrue(paused_perm["resign"])
         self.assertIsNone(classify_v2_fill_error({})["kind"])
+
+
+class TestHostedV2Split(unittest.TestCase):
+    def test_paths(self):
+        self.assertEqual(HOSTED_V2["take_path"], "/api/hosted/swap-take")
+        self.assertEqual(HOSTED_V2["intent_path"], "/api/hosted/swap-v2-intent")
+        self.assertEqual(HOSTED_V2["intent_path"], V2_INTENT["hosted_reserve_path"])
+        self.assertEqual(HOSTED_V2["link_auto_path"], "/api/link-auto")
+        self.assertEqual(HOSTED_V2_ROUTES["vault_take"], "hosted_vault_take")
+        self.assertIsInstance(HOSTED_V2_CODES["hosted_vault_required"], str)
+
+    def test_vault_route(self):
+        d = hosted_v2_decision(offer={"id": "OF1", "v": 2, "chain": "solana"}, account={"vault": True, "auth": "bearer"})
+        self.assertTrue(d["ok"])
+        self.assertEqual(d["route"], HOSTED_V2_ROUTES["vault_take"])
+        self.assertEqual(d["method"], "POST")
+        self.assertEqual(d["path"], "/api/hosted/swap-take")
+        self.assertEqual(d["body"], {"offer": "OF1"})
+        self.assertFalse(d["needs_signed_tx"])
+        self.assertEqual(d["poll_path"], "/api/swap-v2-intents/OF1")
+        self.assertIsNone(d["reason_code"])
+
+    def test_byo_route(self):
+        d = hosted_v2_decision(offer={"id": "OF2", "release": "on_quorum", "chain": "base"}, account={"verifiedWantLink": True, "auth": "pk"})
+        self.assertTrue(d["ok"])
+        self.assertEqual(d["route"], HOSTED_V2_ROUTES["byo_intent"])
+        self.assertEqual(d["path"], "/api/hosted/swap-v2-intent")
+        self.assertTrue(d["needs_signed_tx"])
+        self.assertIsNone(d["body"])
+        self.assertEqual(d["poll_path"], "/api/hosted/swap-v2-intent?offer=OF2")
+
+    def test_pk_only_refused(self):
+        d = hosted_v2_decision(offer={"id": "OF3", "v": 2}, account={"auth": "pk"})
+        self.assertFalse(d["ok"])
+        self.assertIsNone(d["route"])
+        self.assertEqual(d["reason_code"], "hosted_vault_required")
+        self.assertEqual(d["guidance"], "/api/link-auto")
+        self.assertIn("link-auto", d["reason"])
+        self.assertNotRegex(d["reason"], r"\bpk_[A-Za-z0-9]")
+
+    def test_pk_auth_never_a_vault(self):
+        d = hosted_v2_decision(offer={"id": "OF3b", "v": 2}, account={"vault": True, "auth": "pk"})
+        self.assertEqual(d["reason_code"], "hosted_vault_required")
+
+    def test_unknown_and_v1(self):
+        unknown = hosted_v2_decision(offer="BAREID", account={"vault": True, "auth": "bearer"})
+        self.assertFalse(unknown["ok"])
+        self.assertEqual(unknown["reason_code"], "swap_v2_unverified")
+        self.assertIsNone(unknown["is_v2"])
+        v1 = hosted_v2_decision(offer={"id": "OF4", "v": 1}, account={"vault": True, "auth": "bearer"})
+        self.assertFalse(v1["ok"])
+        self.assertEqual(v1["route"], HOSTED_V2_ROUTES["v1_hosted"])
+        self.assertEqual(v1["reason_code"], "not_v2_offer")
+
+    def test_chain_unsupported(self):
+        d = hosted_v2_decision(offer={"id": "OF5", "v": 2, "want": {"chain": "bitcoin"}}, account={"vault": True, "auth": "bearer"})
+        self.assertEqual(d["reason_code"], "chain_unsupported")
+        self.assertFalse(d["ok"])
+
+    def test_classify_idempotent_replay(self):
+        c = classify_hosted_v2_reply({"ok": True, "idempotent_replay": True, "state": "reserved"})
+        self.assertTrue(c["idempotent_replay"])
+        self.assertFalse(c["blockhash_expired"])
+        self.assertIn("not a second payment", c["reason"])
+
+    def test_classify_reserve_refusal(self):
+        by_code = classify_hosted_v2_reply({"code": "v2_offer_reserved"})
+        self.assertTrue(by_code["nothing_paid"])
+        self.assertFalse(by_code["dead"])
+        by_stage = classify_hosted_v2_reply({"ok": False, "stage": "reserve"})
+        self.assertTrue(by_stage["nothing_paid"])
+
+    def test_classify_blockhash_expiry(self):
+        c = classify_hosted_v2_reply({"code": "blockhash_expired"})
+        self.assertTrue(c["blockhash_expired"])
+        self.assertTrue(c["dead"])
+        self.assertTrue(c["nothing_paid"])
+        self.assertTrue(c["resign"])
+        none = classify_hosted_v2_reply({"ok": True, "state": "broadcast"})
+        self.assertFalse(none["nothing_paid"])
+        self.assertFalse(none["resign"])
 
 
 if __name__ == "__main__":

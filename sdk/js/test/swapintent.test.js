@@ -7,6 +7,7 @@ import {
   V2_INTENT, V2_RESERVE_CODES, isV2Paused, v2MinWant, validateV2Offer, v2CancelGuard, validateV2Fill,
   buildV2IntentReserve, buildHostedV2IntentReserve, v2IntentStatusPath, hostedV2IntentStatusPath,
   readV2Intent, readV2IntentList, classifyV2FillError, SwapValidationError,
+  HOSTED_V2, HOSTED_V2_ROUTES, HOSTED_V2_CODES, hostedV2Decision, classifyHostedV2Reply,
 } from "../src/index.js";
 
 const goodFill = () => ({ type: "swap-fill", offer: "OFFER1", v: 2, proof: { chain: "solana", ref: "SIG1", raw: "YmFzZTY0" } });
@@ -137,4 +138,95 @@ test("classifyV2FillError tells keep-polling from re-sign, and treats a bare pau
   const pausedPerm = classifyV2FillError({ code: "v2_paused", fill_error_kind: "permanent" });
   assert.equal(pausedPerm.resign, true);
   assert.equal(classifyV2FillError({}).kind, null);
+});
+
+// S11.5 item 3: the hosted take split. Pure decision and reply classifier; no network, no keys, nothing signed or broadcast.
+test("HOSTED_V2 paths are the documented hosted routes and frozen", () => {
+  assert.equal(HOSTED_V2.takePath, "/api/hosted/swap-take");
+  assert.equal(HOSTED_V2.intentPath, "/api/hosted/swap-v2-intent");
+  assert.equal(HOSTED_V2.intentPath, V2_INTENT.hostedReservePath); // same route, kept here so the split reads whole
+  assert.equal(HOSTED_V2.linkAutoPath, "/api/link-auto");
+  assert.throws(() => { HOSTED_V2.takePath = "x"; });
+  assert.equal(HOSTED_V2_ROUTES.vaultTake, "hosted_vault_take");
+  assert.ok(typeof HOSTED_V2_CODES.hosted_vault_required === "string");
+});
+
+test("hostedV2Decision routes a vault (bearer) account to swap-take with the node paying", () => {
+  const d = hostedV2Decision({ offer: { id: "OF1", v: 2, chain: "solana" }, account: { vault: true, auth: "bearer" } });
+  assert.equal(d.ok, true);
+  assert.equal(d.route, HOSTED_V2_ROUTES.vaultTake);
+  assert.equal(d.method, "POST");
+  assert.equal(d.path, "/api/hosted/swap-take");
+  assert.deepEqual(d.body, { offer: "OF1" });
+  assert.equal(d.needsSignedTx, false);
+  assert.equal(d.pollPath, "/api/swap-v2-intents/OF1");
+  assert.equal(d.reasonCode, null);
+});
+
+test("hostedV2Decision routes an own-verified-address account to the bring-your-own hosted intent", () => {
+  const d = hostedV2Decision({ offer: { id: "OF2", release: "on_quorum", chain: "base" }, account: { verifiedWantLink: true, auth: "pk" } });
+  assert.equal(d.ok, true);
+  assert.equal(d.route, HOSTED_V2_ROUTES.byoIntent);
+  assert.equal(d.path, "/api/hosted/swap-v2-intent");
+  assert.equal(d.needsSignedTx, true);
+  assert.equal(d.body, null); // the caller builds the body with buildHostedV2IntentReserve (it signs nothing here)
+  assert.equal(d.pollPath, "/api/hosted/swap-v2-intent?offer=OF2");
+});
+
+test("hostedV2Decision refuses a pk_-only account with hosted_vault_required and never names a key", () => {
+  const d = hostedV2Decision({ offer: { id: "OF3", v: 2 }, account: { auth: "pk" } });
+  assert.equal(d.ok, false);
+  assert.equal(d.route, null);
+  assert.equal(d.reasonCode, "hosted_vault_required");
+  assert.equal(d.guidance, "/api/link-auto");
+  assert.ok(/vault/i.test(d.reason) && /link-auto/.test(d.reason));
+  assert.ok(!/\bpk_[A-Za-z0-9]/.test(d.reason)); // guidance names no key material
+});
+
+test("hostedV2Decision will not treat a pk_ auth as a vault even if vault:true is passed", () => {
+  const d = hostedV2Decision({ offer: { id: "OF3b", v: 2 }, account: { vault: true, auth: "pk" } });
+  assert.equal(d.reasonCode, "hosted_vault_required"); // a pk_ key alone 401s on swap-take
+});
+
+test("hostedV2Decision fails closed on an unknown version and flags a non-v2 offer", () => {
+  const unknown = hostedV2Decision({ offer: "BAREID", account: { vault: true, auth: "bearer" } });
+  assert.equal(unknown.ok, false);
+  assert.equal(unknown.reasonCode, "swap_v2_unverified");
+  assert.equal(unknown.isV2, null);
+  const v1 = hostedV2Decision({ offer: { id: "OF4", v: 1 }, account: { vault: true, auth: "bearer" } });
+  assert.equal(v1.ok, false);
+  assert.equal(v1.route, HOSTED_V2_ROUTES.v1Hosted);
+  assert.equal(v1.reasonCode, "not_v2_offer");
+});
+
+test("hostedV2Decision rejects an unsupported want chain before choosing a route", () => {
+  const d = hostedV2Decision({ offer: { id: "OF5", v: 2, want: { chain: "bitcoin" } }, account: { vault: true, auth: "bearer" } });
+  assert.equal(d.reasonCode, "chain_unsupported");
+  assert.equal(d.ok, false);
+});
+
+test("classifyHostedV2Reply flags an idempotent replay as not a second payment", () => {
+  const c = classifyHostedV2Reply({ ok: true, idempotent_replay: true, state: "reserved" });
+  assert.equal(c.idempotentReplay, true);
+  assert.equal(c.blockhashExpired, false);
+  assert.ok(/not a second payment/.test(c.reason));
+});
+
+test("classifyHostedV2Reply marks a reserve-stage refusal as nothing paid", () => {
+  const byCode = classifyHostedV2Reply({ code: "v2_offer_reserved" });
+  assert.equal(byCode.nothingPaid, true);
+  assert.equal(byCode.dead, false);
+  const byStage = classifyHostedV2Reply({ ok: false, stage: "reserve" });
+  assert.equal(byStage.nothingPaid, true);
+});
+
+test("classifyHostedV2Reply treats a Solana blockhash expiry as dead, nothing paid, re-sign", () => {
+  const c = classifyHostedV2Reply({ code: "blockhash_expired" });
+  assert.equal(c.blockhashExpired, true);
+  assert.equal(c.dead, true);
+  assert.equal(c.nothingPaid, true);
+  assert.equal(c.resign, true);
+  const none = classifyHostedV2Reply({ ok: true, state: "broadcast" });
+  assert.equal(none.nothingPaid, false);
+  assert.equal(none.resign, false);
 });

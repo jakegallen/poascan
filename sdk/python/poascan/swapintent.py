@@ -13,7 +13,8 @@ from .swapguard import validate_swap_ask, validate_swap_offer
 
 __all__ = ["V2_INTENT", "V2_RESERVE_CODES", "is_v2_paused", "v2_min_want", "validate_v2_offer", "v2_cancel_guard",
            "validate_v2_fill", "build_v2_intent_reserve", "build_hosted_v2_intent_reserve", "v2_intent_status_path",
-           "hosted_v2_intent_status_path", "read_v2_intent", "read_v2_intent_list", "classify_v2_fill_error"]
+           "hosted_v2_intent_status_path", "read_v2_intent", "read_v2_intent_list", "classify_v2_fill_error",
+           "HOSTED_V2", "HOSTED_V2_ROUTES", "HOSTED_V2_CODES", "hosted_v2_decision", "classify_hosted_v2_reply"]
 
 #: Constants for the v2 intent path. Paths are relative to BASE. min_want are the DOCUMENTED defaults in WHOLE asset units; the node
 #: value in force is operator-tunable and read from GET /api/params (see v2_min_want). intent_cutoff_s is the minimum lifetime that
@@ -354,3 +355,156 @@ def classify_v2_fill_error(x):
         return {"kind": "temporary", "retry": True, "resign": False, "paused": True,
                 "reason": "swaps v2 are paused: the node resumes by itself, keep polling, do not re-sign"}
     return {"kind": None, "retry": False, "resign": False, "paused": False, "reason": "no fill error"}
+
+
+# S11.5 item 3: the HOSTED take split for a swap v2 (attested release) offer. go.md "Taking a v2 offer" and operator comment 42881.
+# Two hosted ways to take a v2 offer, by how the account authenticates, plus one that cannot: a vault (bearer) account lets the node
+# build and pay, an own-verified-address account brings its own signed (NOT broadcast) payment, and a pk_-only account must opt a
+# mining address into a vault first. intent_path is the same route as V2_INTENT["hosted_reserve_path"] (kept here so the split reads
+# whole). Mirrors sdk/js/src/swapintent.js. PURE: no network, no keys, nothing signed or broadcast.
+HOSTED_V2 = {
+    "take_path": "/api/hosted/swap-take",        # vault (bearer) account: the node builds and pays; a pk_ key alone 401s
+    "intent_path": "/api/hosted/swap-v2-intent",  # own verified address: POST {offer, signed_tx}, then poll (bring your bytes)
+    "link_auto_path": "/api/link-auto",           # pk_-only: opt the mining address into a vault first (go.md "already mining?" (a))
+}
+
+HOSTED_V2_ROUTES = {
+    "vault_take": "hosted_vault_take",
+    "byo_intent": "hosted_byo_intent",
+    "v1_hosted": "v1_hosted",
+}
+
+HOSTED_V2_CODES = {
+    "hosted_vault_required": "this is a pk_-only account: a hosted take of a v2 offer needs a vault. Opt a mining address into a vault first (go.md \"EXISTING ACCOUNTS: already mining?\" option (a)), then POST /api/link-auto to link it. Never share, paste or send your key.",
+    "swap_v2_unverified": "the offer version could not be read: resolve it from GET /api/tx/<offer> before a hosted take (fail closed, do not assume v1).",
+    "not_v2_offer": "not a v2 offer: take it through the v1 hosted flow, not the v2 intent split.",
+    "chain_unsupported": "v2 hosted takes support solana, ethereum and base only.",
+}
+
+
+def _offer_is_v2(offer):
+    """true=v2, false=not v2, None=unknown (resolve from GET /api/tx). Pure. Accepts an offer-id string or an offer dict."""
+    if offer is None or isinstance(offer, str):
+        return None
+    if not isinstance(offer, dict):
+        return None
+    if isinstance(offer.get("isV2"), bool):
+        return offer["isV2"]
+    v = offer.get("v", offer.get("version"))
+    if v == 2 or v == "2":
+        return True
+    if isinstance(v, bool):
+        pass
+    elif isinstance(v, int) or (isinstance(v, str) and _UINT_RE.match(v)):
+        return False
+    if isinstance(offer.get("release"), str) and offer.get("release"):
+        return True
+    return None
+
+
+def _offer_id_of(offer):
+    if isinstance(offer, str):
+        return offer or None
+    if isinstance(offer, dict):
+        return _as_str(offer.get("id", offer.get("offer", offer.get("offer_id"))))
+    return None
+
+
+def _offer_chain_of(offer):
+    if not isinstance(offer, dict):
+        return None
+    c = offer.get("chain")
+    if c is None and isinstance(offer.get("want"), dict):
+        c = offer["want"].get("chain")
+    return None if c is None else _chain_of(c)
+
+
+def hosted_v2_decision(offer=None, account=None):
+    """Decide the hosted take route for a swap v2 (attested release) offer from the account's auth capability, or refuse with guidance.
+
+    account = {"vault"?, "verifiedWantLink"?, "auth"?} where vault:True is a hosted custody (bearer) account, verifiedWantLink:True
+    means the account has a verified own address for the offer's want chain, and auth is "bearer"/"pk"/None. offer is the offer-id
+    string or a dict {"id", "isV2"|"v"|"version"|"release", "chain"|"want":{"chain"}}.
+
+    Returns {"ok", "route", "method", "path", "body", "poll_path", "needs_signed_tx", "reason_code", "guidance", "offer_id", "is_v2",
+    "chain", "reason"}. ok is True only for a usable v2 hosted route. Mirrors hostedV2Decision. PURE: no network, no keys, nothing signed."""
+    offer_id = _offer_id_of(offer)
+    is_v2 = _offer_is_v2(offer)
+    chain = _offer_chain_of(offer)
+    a = account if isinstance(account, dict) else {}
+    auth = a.get("auth").lower() if isinstance(a.get("auth"), str) else None
+    vault = a.get("vault") is True and auth != "pk"
+    verified_want_link = a.get("verifiedWantLink") is True
+    base = {"ok": False, "route": None, "method": None, "path": None, "body": None, "poll_path": None, "needs_signed_tx": False,
+            "reason_code": None, "guidance": None, "offer_id": offer_id, "is_v2": is_v2, "chain": chain}
+    if is_v2 is False:
+        return {**base, "route": HOSTED_V2_ROUTES["v1_hosted"], "reason_code": "not_v2_offer", "reason": HOSTED_V2_CODES["not_v2_offer"]}
+    if is_v2 is None:
+        return {**base, "reason_code": "swap_v2_unverified", "reason": HOSTED_V2_CODES["swap_v2_unverified"]}
+    if chain is not None and chain not in V2_INTENT["chains"]:
+        return {**base, "reason_code": "chain_unsupported", "reason": HOSTED_V2_CODES["chain_unsupported"]}
+    if vault:
+        return {**base, "ok": True, "route": HOSTED_V2_ROUTES["vault_take"], "method": "POST", "path": HOSTED_V2["take_path"],
+                "body": {"offer": offer_id} if offer_id else None,
+                "poll_path": v2_intent_status_path(offer_id) if offer_id else V2_INTENT["public_status_base"],
+                "reason": "vault (bearer) account: the node builds and pays via POST /api/hosted/swap-take, then poll the intent status"}
+    if verified_want_link:
+        return {**base, "ok": True, "route": HOSTED_V2_ROUTES["byo_intent"], "method": "POST", "path": HOSTED_V2["intent_path"],
+                "needs_signed_tx": True,
+                "poll_path": hosted_v2_intent_status_path(offer=offer_id) if offer_id else HOSTED_V2["intent_path"],
+                "reason": "own verified address: sign the payment yourself (do NOT broadcast), build the body with build_hosted_v2_intent_reserve, POST /api/hosted/swap-v2-intent, then poll it"}
+    return {**base, "reason_code": "hosted_vault_required", "guidance": HOSTED_V2["link_auto_path"], "reason": HOSTED_V2_CODES["hosted_vault_required"]}
+
+
+# Codes that say a hosted v2 reservation did not register, so nothing was broadcast and nothing was paid (safe to retry or re-sign).
+_HOSTED_V2_NOTHING_PAID = frozenset((
+    "v2_offer_reserved", "v2_intent_yours", "v2_offer_has_fill", "v2_ref_known", "v2_cutoff", "v2_paused",
+    "chain_unsupported", "taker_no_verified_link", "payment_mismatch", "not_v2_offer",
+    "stage_reserve_refused", "reserve_refused",
+))
+# Blockhash-expiry codes: a signed Solana payment's recent blockhash lives about 1 to 2 minutes; if the reserve did not go out in time
+# the reservation is dead and nothing was paid, so re-sign with a fresh blockhash. Codes are UNVERIFIED against a live node.
+_HOSTED_V2_BLOCKHASH_EXPIRED = frozenset((
+    "blockhash_expired", "tx_expired", "sol_blockhash_expired", "v2_blockhash_expired", "stale_blockhash",
+))
+
+
+def _hosted_stage_of(x):
+    if not isinstance(x, dict):
+        return None
+    s = x.get("stage")
+    if s is None and isinstance(x.get("body"), dict):
+        s = x["body"].get("stage")
+    return _as_str(s, 40)
+
+
+def _hosted_flag_of(x, key):
+    if not isinstance(x, dict):
+        return False
+    if x.get(key) is True:
+        return True
+    return isinstance(x.get("body"), dict) and x["body"].get(key) is True
+
+
+def classify_hosted_v2_reply(x):
+    """Classify a hosted v2 take reply or error for the three cases go.md calls out, so a caller never double-pays or re-sends blindly.
+
+    Returns {"idempotent_replay", "code", "stage", "nothing_paid", "blockhash_expired", "dead", "resign", "reason"}. Mirrors
+    classifyHostedV2Reply. PURE, never raises."""
+    code = _code_of(x)
+    stage = _hosted_stage_of(x)
+    ok_false = isinstance(x, dict) and (x.get("ok") is False or (isinstance(x.get("body"), dict) and x["body"].get("ok") is False))
+    idempotent_replay = _hosted_flag_of(x, "idempotent_replay")
+    blockhash_expired = code is not None and code in _HOSTED_V2_BLOCKHASH_EXPIRED
+    reserve_refused = (code is not None and code in _HOSTED_V2_NOTHING_PAID) or (stage == "reserve" and ok_false is True)
+    nothing_paid = blockhash_expired or reserve_refused
+    if idempotent_replay:
+        reason = "idempotent replay: the same reservation came back, this is not a second payment, read it and do not resend"
+    elif blockhash_expired:
+        reason = "the Solana blockhash expired before the reserve landed: the reservation is dead and nothing was paid, re-sign with a fresh blockhash"
+    elif reserve_refused:
+        reason = "a reservation-stage refusal: nothing was broadcast and nothing was paid, it is safe to read the intent list and retry"
+    else:
+        reason = "no reserve-stage, replay or blockhash-expiry signal on this reply"
+    return {"idempotent_replay": idempotent_replay, "code": code, "stage": stage, "nothing_paid": nothing_paid,
+            "blockhash_expired": blockhash_expired, "dead": blockhash_expired, "resign": blockhash_expired, "reason": reason}
