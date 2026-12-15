@@ -86,6 +86,8 @@
     { "id": "v2_error_code_from_error_field", "fn": "v2_error_of", "args": [{ "error": "v2_fill_node_only", "status": 400 }] },
     { "id": "v2_error_unknown_conflict", "fn": "v2_error_of", "args": [{ "code": "something_new", "status": 409 }] },
     { "id": "v2_error_unknown_retryable", "fn": "v2_error_of", "args": [{ "code": "something_new", "status": 503 }] },
-    { "id": "v2_error_free_text_not_code", "fn": "v2_error_of", "args": [{ "error": "the want is below the minimum", "status": 400 }] }
+    { "id": "v2_error_free_text_not_code", "fn": "v2_error_of", "args": [{ "error": "the want is below the minimum", "status": 400 }] },
+    { "id": "v2_error_ref_spent", "fn": "v2_error_of", "args": [{ "code": "v2_ref_spent", "status": 409 }] },
+    { "id": "v2_error_give_below_min", "fn": "v2_error_of", "args": [{ "code": "v2_give_below_min", "min_give": "1.000000", "status": 400 }] }
   ]
 }

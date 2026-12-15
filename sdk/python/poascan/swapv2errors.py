@@ -1,6 +1,6 @@
 """Swap v2 node error map (S11.5 item 1). Pure and read-only: no network, no key, no money, no broadcast. Takes a node
 error (a PoascanError, a parsed error body, or a bare code string) and sorts a known swap v2 refusal code into a typed
-descriptor the caller routes on, carrying only the code's own safe fields (min_want and chain, cancel_after_ts,
+descriptor the caller routes on, carrying only the code's own safe fields (min_want and chain, min_give, cancel_after_ts,
 next_nonce). An unknown code passes through with a kind derived from the HTTP status, never from the node's untrusted
 message. This maps codes to intent; it never decides to send, retry or sign anything on its own."""
 import re
@@ -39,6 +39,8 @@ V2_ERROR_CODES = {
     "vault_sign_failed":      {"kind": "retryable", "retry": True,  "fields": (),                       "guidance": "the vault signer failed; safe to retry as sent"},
     "v2_offer_reserved":      {"kind": "reserved",  "retry": False, "fields": (),                       "guidance": "another taker holds this offer; wait for the reservation to end, nothing was paid"},
     "v2_intent_yours":        {"kind": "mine",      "retry": False, "fields": (),                       "guidance": "your own intent already holds this offer; read it, do not open a second"},
+    "v2_ref_spent":           {"kind": "hard",      "retry": False, "fields": (),                       "guidance": "this payment ref is single-use and is already spent by a fill or held by a live reservation on another offer; nothing was reserved or broadcast, sign a new payment and retry with the new ref"},
+    "v2_give_below_min":      {"kind": "hard",      "retry": False, "fields": ("min_give",),            "guidance": "a new v2 offer must give at least min_give; raise the give before signing (existing offers are not re-checked)"},
 }
 
 _CODE_RE = re.compile(r"^[a-z0-9_]{3,40}$")
@@ -84,7 +86,7 @@ def _read_field(name, body):
     raw = body.get(name) if isinstance(body, dict) else None
     if raw is None:
         return (False, None)
-    if name == "min_want":
+    if name in ("min_want", "min_give"):
         v = _as_amount(raw)
     elif name in ("cancel_after_ts", "next_nonce"):
         v = _as_int(raw)

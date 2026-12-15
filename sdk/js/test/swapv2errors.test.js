@@ -117,6 +117,27 @@ test("a 409 second-taker code is reserved or mine, never a silent retry", () => 
   assert.equal(v2ErrorOf("v2_intent_yours").kind, "mine");
 });
 
+test("v2_ref_spent is hard, not retryable, and carries no field (sign a new payment)", () => {
+  const r = v2ErrorOf({ code: "v2_ref_spent", status: 409 });
+  assert.equal(r.known, true);
+  assert.equal(r.kind, "hard");
+  assert.equal(r.retry, false);
+  assert.deepEqual(r.fields, {});
+  assert.match(r.guidance, /new payment/);
+});
+
+test("v2_give_below_min surfaces min_give as an exact string, never a float", () => {
+  const r = v2ErrorOf({ code: "v2_give_below_min", min_give: "1.000000", status: 400, extra: "ignored" });
+  assert.equal(r.kind, "hard");
+  assert.equal(r.retry, false);
+  assert.deepEqual(r.fields, { min_give: "1.000000" });
+  const n = v2ErrorOf({ code: "v2_give_below_min", min_give: 1 });
+  assert.equal(n.fields.min_give, "1");
+  assert.equal(typeof n.fields.min_give, "string");
+  const bad = v2ErrorOf({ code: "v2_give_below_min", min_give: {} });
+  assert.deepEqual(bad.fields, {});
+});
+
 test("junk input is a safe, unknown hard descriptor", () => {
   for (const x of [null, undefined, 123, "", "x", {}]) {
     const r = v2ErrorOf(x);

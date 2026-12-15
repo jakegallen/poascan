@@ -98,6 +98,24 @@ class V2ErrorMapTests(unittest.TestCase):
         self.assertFalse(v2_error_of("v2_offer_reserved")["retry"])
         self.assertEqual(v2_error_of("v2_intent_yours")["kind"], "mine")
 
+    def test_ref_spent(self):
+        r = v2_error_of({"code": "v2_ref_spent", "status": 409})
+        self.assertTrue(r["known"])
+        self.assertEqual(r["kind"], "hard")
+        self.assertFalse(r["retry"])
+        self.assertEqual(r["fields"], {})
+        self.assertIn("new payment", r["guidance"])
+
+    def test_give_below_min(self):
+        r = v2_error_of({"code": "v2_give_below_min", "min_give": "1.000000", "status": 400, "extra": "ignored"})
+        self.assertEqual(r["kind"], "hard")
+        self.assertFalse(r["retry"])
+        self.assertEqual(r["fields"], {"min_give": "1.000000"})
+        n = v2_error_of({"code": "v2_give_below_min", "min_give": 1})
+        self.assertEqual(n["fields"]["min_give"], "1")
+        self.assertIsInstance(n["fields"]["min_give"], str)
+        self.assertEqual(v2_error_of({"code": "v2_give_below_min", "min_give": {}})["fields"], {})
+
     def test_junk_input(self):
         for x in (None, 123, "", "x", {}):
             r = v2_error_of(x)
