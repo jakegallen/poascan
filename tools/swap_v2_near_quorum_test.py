@@ -42,13 +42,20 @@ check("threshold None when param is a string", NQ({"external_final_k": "3"}) is 
 check("threshold None when param is NaN", NQ({"external_final_k": float("nan")}) is None)
 check("threshold None when param is Infinity", NQ({"external_final_k": float("inf")}) is None)
 check("threshold None when params is not a dict", NQ(None) is None)
-check("threshold truncates a usable float to int", NQ({"external_final_k": 3.9}) == 3)
+check("threshold reads an integral float (3.0) as 3", NQ({"external_final_k": 3.0}) == 3)
+# nice-to-have 2: a fractional k is rejected, not truncated down to a lower quorum
+check("threshold None for a fractional k (2.5 not truncated to 2)", NQ({"external_final_k": 2.5}) is None)
+check("threshold None for a fractional k (3.9 not truncated to 3)", NQ({"external_final_k": 3.9}) is None)
 # nice-to-have 3: an absurdly large but finite k is capped, never a runaway int
 check("threshold caps an absurd k (1e300) at the cap", NQ({"external_final_k": 1e300}) == V2._NEAR_QUORUM_K_CAP)
 check("threshold caps a huge int k at the cap", NQ({"external_final_k": 10**18}) == V2._NEAR_QUORUM_K_CAP)
 check("threshold leaves a real k well below the cap untouched", NQ({"external_final_k": 3}) == 3)
 # external_final_k() for a release still defaults to 3 (unchanged); the near-quorum reader does not
 check("external_final_k() still defaults 3 when absent", V2.external_final_k({}) == 3 and NQ({}) is None)
+# nice-to-have 2: external_final_k() also rejects a fractional k to the safe default 3 (never truncates to 2)
+check("external_final_k() defaults 3 for a fractional k", V2.external_final_k({"external_final_k": 2.5}) == 3)
+check("external_final_k() reads an integral float (5.0) as 5", V2.external_final_k({"external_final_k": 5.0}) == 5)
+check("external_final_k() reads an integer 5 as 5", V2.external_final_k({"external_final_k": 5}) == 5)
 
 # near_quorum_fast, v1 rows: today's plain compare against v1_threshold (4)
 check("v1 below threshold is not fast", F(False, 3, {}, 4) is False)

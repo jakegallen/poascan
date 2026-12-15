@@ -71,12 +71,26 @@ def _nonneg_int(v):
     return 0
 
 
-def external_final_k(params):
-    """Distinct external-final attesters a v2 release needs: external_final_k from /api/params, default 3 when absent or
-    below 1. A 0 or negative k would otherwise make release_eligible(0, ...) read true with no attesters, so an invalid
-    or missing value reads as the safe default, never trivially eligible."""
+def _integral_k(params):
+    """external_final_k from /api/params as an exact integer, or None when absent, non-numeric, a bool, non-finite OR
+    fractional. A fractional k (2.5) is rejected rather than truncated: truncating would silently lower a quorum (2.5
+    reading as 2), so a non-integral published k reads as absent and each caller falls back to its own safe direction
+    (external_final_k() -> default 3, near_quorum_threshold_v2() -> None, slow cadence). Pure."""
     k = _i(params, "external_final_k")
-    return int(k) if k is not None and int(k) >= 1 else 3
+    if k is None:
+        return None
+    if isinstance(k, float) and k != int(k):
+        return None
+    return int(k)
+
+
+def external_final_k(params):
+    """Distinct external-final attesters a v2 release needs: external_final_k from /api/params, default 3 when absent,
+    below 1 or not an exact integer. A 0 or negative k would otherwise make release_eligible(0, ...) read true with no
+    attesters, and a fractional k would truncate downward, so an invalid, missing or non-integral value reads as the
+    safe default, never trivially eligible and never a silently lowered quorum."""
+    k = _integral_k(params)
+    return k if k is not None and k >= 1 else 3
 
 
 _NEAR_QUORUM_K_CAP = 10000   # a sane upper bound on the published k, so a bogus 1e300 cannot become a huge int
@@ -88,12 +102,12 @@ def near_quorum_threshold_v2(params):
     number, not a bool, at least 1), else None. Unlike external_final_k(), a missing, non-numeric, bool or sub-1 value
     does NOT fall back to the default 3 and NEVER to v1's fixed 4: a v2 row with no published k is rechecked on the slow
     cadence only. A usable but absurdly large k (e.g. a mis-published 1e300) is capped at _NEAR_QUORUM_K_CAP so it can
-    never become a runaway int; the cap is far above any real attester count, so a legitimate k is untouched. Pure: no
-    database, no upstream read."""
-    k = _i(params, "external_final_k")
-    if k is None or int(k) < 1:
+    never become a runaway int; the cap is far above any real attester count, so a legitimate k is untouched. A
+    fractional k is rejected (None), never truncated down to a lower quorum. Pure: no database, no upstream read."""
+    k = _integral_k(params)
+    if k is None or k < 1:
         return None
-    return min(int(k), _NEAR_QUORUM_K_CAP)
+    return min(k, _NEAR_QUORUM_K_CAP)
 
 
 def near_quorum_fast(is_v2_row, count, params, v1_threshold):

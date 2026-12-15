@@ -71,8 +71,12 @@ r_open.pop("payment_attestations")
 r_fa_zero = row(offer_id="fazero", fill_attestations=0)
 r_fa_empty = row(offer_id="faempty", fill_attestations=[])
 r_fa_list = row(offer_id="falist", fill_attestations=[{"by": "n1"}])
+# nice-to-have 1 (new): a string fill_attestations is not a recognised count, so even "0" (truthy) is not a fill,
+# and "3" is not read as a count either; only a positive int or a non-empty list clears the warning.
+r_fa_str0 = row(offer_id="fastr0", fill_attestations="0")
+r_fa_str3 = row(offer_id="fastr3", fill_attestations="3")
 
-rows = [r_held, r_qual, r_nofill, r_unknown, r_v1, r_untag, r_open, r_fa_zero, r_fa_empty, r_fa_list]
+rows = [r_held, r_qual, r_nofill, r_unknown, r_v1, r_untag, r_open, r_fa_zero, r_fa_empty, r_fa_list, r_fa_str0, r_fa_str3]
 A._apply_v2_attestation(rows, PARAMS)
 
 check("v2 held: payment_attestations dropped", "payment_attestations" not in r_held)
@@ -101,6 +105,10 @@ check("v2 held fill_attestations []: not a fill, warning kept", r_fa_empty["warn
 check("v2 held fill_attestations []: payment_landed not forced", "payment_landed" not in r_fa_empty)
 check("v2 held fill_attestations non-empty list: is a fill, warning cleared", r_fa_list["warning"] is None)
 check("v2 held fill_attestations non-empty list: payment_landed true", r_fa_list.get("payment_landed") is True)
+check("v2 held fill_attestations string '0': not a fill, warning kept", r_fa_str0["warning"] == A.PENDING_WARNING)
+check("v2 held fill_attestations string '0': payment_landed not forced", "payment_landed" not in r_fa_str0)
+check("v2 held fill_attestations string '3': not a count, warning kept", r_fa_str3["warning"] == A.PENDING_WARNING)
+check("v2 held fill_attestations string '3': payment_landed not forced", "payment_landed" not in r_fa_str3)
 
 # the pass only touches v2 rows, so with no version tagged (flag off never tags) nothing changes
 flagoff = [dict(status="held", warning=A.PENDING_WARNING, payment_attestations=7)]
