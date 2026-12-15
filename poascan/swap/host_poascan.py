@@ -152,10 +152,24 @@ def swap_v2_attest_pair(qualified_count, params):
 
 # ---- S11.3: read-only reservation intents for an OPEN v2 offer (POASCAN_SWAP_V2, off by default) ----
 import re as _re, threading as _threading, time as _time   # noqa: E402
-_V2_INTENTS = {}                       # offer_id -> (fetched_at, rows): the last good copy, for the 503 stale fallback
+from collections import OrderedDict as _OrderedDict   # noqa: E402
+_V2_INTENTS = _OrderedDict()           # offer_id -> (fetched_at, rows): the last good copy, for the 503 stale fallback
+_V2_INTENTS_MAX = 256                  # bound: evict the oldest offer, never flush the whole cache
 _V2_INTENTS_LOCK = _threading.Lock()
 V2_INTENTS_TTL_S = 20                   # a good read is reused this long: at most one upstream read per offer per window
 V2_INTENTS_EP = "/api/swap-v2-intents/:id"   # the fetch_log endpoint key (its own backoff, separate from the book read)
+
+def _v2_intents_store(offer_id, now, rows):
+    """Store a good intents read and bound the cache. Re-inserts the offer at the most-recent end, then evicts the
+    OLDEST offer one at a time while over _V2_INTENTS_MAX, so a hot offer's last-good copy survives a flood of new
+    offer ids instead of the whole cache being flushed. Holds the lock; never raises."""
+    with _V2_INTENTS_LOCK:
+        if offer_id in _V2_INTENTS:
+            del _V2_INTENTS[offer_id]      # re-insert so this offer moves to the most-recent end
+        _V2_INTENTS[offer_id] = (now, rows)
+        while len(_V2_INTENTS) > _V2_INTENTS_MAX:
+            _V2_INTENTS.popitem(last=False)   # drop the oldest offer only, keep every other last-good copy
+
 
 def swap_v2_intents(offer_id):
     """WS9 S11.3 (POASCAN_SWAP_V2): the read-only reservation intents for ONE open v2 offer, as a list, or None when the
@@ -183,10 +197,7 @@ def swap_v2_intents(offer_id):
     if d is _I.NOT_MODIFIED:
         return hit[1] if hit else None
     rows = _V2.intent_rows(d)
-    with _V2_INTENTS_LOCK:
-        _V2_INTENTS[offer_id] = (now, rows)
-        if len(_V2_INTENTS) > 256:
-            _V2_INTENTS.clear()
+    _v2_intents_store(offer_id, now, rows)
     return rows
 
 def swap_v2_reservation_fields(intents, chain, expires_ts, now):

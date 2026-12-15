@@ -43,6 +43,10 @@ check("threshold None when param is NaN", NQ({"external_final_k": float("nan")})
 check("threshold None when param is Infinity", NQ({"external_final_k": float("inf")}) is None)
 check("threshold None when params is not a dict", NQ(None) is None)
 check("threshold truncates a usable float to int", NQ({"external_final_k": 3.9}) == 3)
+# nice-to-have 3: an absurdly large but finite k is capped, never a runaway int
+check("threshold caps an absurd k (1e300) at the cap", NQ({"external_final_k": 1e300}) == V2._NEAR_QUORUM_K_CAP)
+check("threshold caps a huge int k at the cap", NQ({"external_final_k": 10**18}) == V2._NEAR_QUORUM_K_CAP)
+check("threshold leaves a real k well below the cap untouched", NQ({"external_final_k": 3}) == 3)
 # external_final_k() for a release still defaults to 3 (unchanged); the near-quorum reader does not
 check("external_final_k() still defaults 3 when absent", V2.external_final_k({}) == 3 and NQ({}) is None)
 
@@ -67,6 +71,12 @@ check("v2 count True reads 0", F(True, True, {"external_final_k": 3}, 4) is Fals
 check("v1 count None reads 0", F(False, None, {}, 4) is False)
 check("v1 count negative reads 0", F(False, -5, {}, 1) is False)
 check("v1 count 0 vs threshold 0 is fast", F(False, 0, {}, 0) is True)
+# nice-to-have 2: an integral float count (e.g. 3.0 from a JSON number) reads as that int, not 0
+check("v2 count 3.0 reads 3 and meets k 3", F(True, 3.0, {"external_final_k": 3}, 4) is True)
+check("v2 count 2.0 reads 2 and is below k 3", F(True, 2.0, {"external_final_k": 3}, 4) is False)
+check("v1 count 4.0 reads 4 and meets threshold 4", F(False, 4.0, {}, 4) is True)
+check("v2 fractional count 3.5 reads 0 (k 1, would be fast if it read 3)", F(True, 3.5, {"external_final_k": 1}, 4) is False)
+check("v1 non-finite count inf reads 0", F(False, float("inf"), {}, 4) is False)
 
 # v1_threshold coercion: a bad threshold reads 0 (safe direction, any count qualifies) and never raises
 check("v1 bad threshold (None) reads 0, so count qualifies", F(False, 1, {}, None) is True)

@@ -138,11 +138,13 @@ def _apply_v2_outcome(rows, params, now=None):
             r["state_label"] = "Settling"   # outcome left out (null): not yet refunded or released
 
 def _v2_has_fill(r):
-    """S11.2 nice-to-have 1: true only when the row carries real evidence of a v2 swap-fill: a fill txid or ts, node
-    fill attestations, a node 'filled' state, or a filled timeline event. A held offer on its own is not proof of a
-    fill, so this keeps the attestation pass from overwriting a node-published payment_landed false on held alone."""
+    """S11.2 nice-to-have 1: true only when the row carries real evidence of a v2 swap-fill: a fill txid or ts, a
+    non-empty node fill-attestation set, a node 'filled' state, or a filled timeline event. A held offer on its own is
+    not proof of a fill, so this keeps the attestation pass from overwriting a node-published payment_landed false on
+    held alone. A fill_attestations of 0 or an empty list is an empty set, not evidence of a fill, so it does not
+    count: only a positive count or a non-empty list does."""
     if r.get("fill_txid") or r.get("fill_ts") or r.get("fill_basis"): return True
-    if r.get("fill_attestations") is not None: return True
+    if r.get("fill_attestations"): return True
     if r.get("node_state") == "filled": return True
     tl = r.get("timeline")
     return bool(tl and any(isinstance(e, dict) and e.get("event") == "filled" for e in tl))

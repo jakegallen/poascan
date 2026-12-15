@@ -67,5 +67,25 @@ os.environ.pop("POASCAN_SWAP_V2", None)
 n = len(SENT)
 check("flag off: no read, returns None", H.swap_v2_intents(OID) is None and len(SENT) == n)
 
+# ---------------- nice-to-have 5: the cache evicts the OLDEST offer, it does not flush the whole thing ----------------
+import poascan.swap.host_poascan as HP
+HP._V2_INTENTS.clear()
+MAX = HP._V2_INTENTS_MAX
+ids = ["%064x" % i for i in range(MAX + 5)]   # five more than the bound
+for i, oid in enumerate(ids):
+    HP._v2_intents_store(oid, 1000 + i, [{"ref": oid}])
+check("cache is bounded, never grows past the max", len(HP._V2_INTENTS) == MAX)
+check("the oldest five offers were evicted", all(o not in HP._V2_INTENTS for o in ids[:5]))
+check("a middle offer survives (not a full flush)", ids[len(ids) // 2] in HP._V2_INTENTS)
+check("the newest offer is present", ids[-1] in HP._V2_INTENTS and HP._V2_INTENTS[ids[-1]][1] == [{"ref": ids[-1]}])
+# re-storing a would-be-evicted-soon offer moves it to the most-recent end, so it survives the next evictions
+survivor = ids[6]   # would be near the old end after the above
+HP._v2_intents_store(survivor, 9999, [{"ref": survivor, "fresh": 1}])
+for j in range(3):
+    HP._v2_intents_store("f%063x" % j, 10000 + j, [{"ref": "flood"}])
+check("re-stored offer kept (recency bump, not evicted by a flood)", survivor in HP._V2_INTENTS)
+check("cache still bounded after the flood", len(HP._V2_INTENTS) == MAX)
+HP._V2_INTENTS.clear()
+
 print(("FAIL %d" % len(fails)) if fails else "ALL OK")
 sys.exit(1 if fails else 0)

@@ -66,8 +66,13 @@ r_untag = row(offer_id="untag"); r_untag.pop("version")
 # a v2 open row with no warning: payment_attestations still dropped, no warning forced, payment_landed not added
 r_open = row(offer_id="open", status="open", node_state=None, state_label="Open", warning=None)
 r_open.pop("payment_attestations")
+# S11.2 nice-to-have 6: an empty attestation set is not a fill. fill_attestations 0 or [] must NOT clear the warning
+# or force payment_landed true; a positive count or a non-empty list is a fill and does.
+r_fa_zero = row(offer_id="fazero", fill_attestations=0)
+r_fa_empty = row(offer_id="faempty", fill_attestations=[])
+r_fa_list = row(offer_id="falist", fill_attestations=[{"by": "n1"}])
 
-rows = [r_held, r_qual, r_nofill, r_unknown, r_v1, r_untag, r_open]
+rows = [r_held, r_qual, r_nofill, r_unknown, r_v1, r_untag, r_open, r_fa_zero, r_fa_empty, r_fa_list]
 A._apply_v2_attestation(rows, PARAMS)
 
 check("v2 held: payment_attestations dropped", "payment_attestations" not in r_held)
@@ -90,6 +95,12 @@ check("untagged: warning kept", r_untag["warning"] == A.PENDING_WARNING)
 check("v2 open: payment_attestations absent stays absent", "payment_attestations" not in r_open)
 check("v2 open: warning stays None", r_open["warning"] is None)
 check("v2 open: payment_landed not forced", "payment_landed" not in r_open)
+check("v2 held fill_attestations 0: not a fill, warning kept", r_fa_zero["warning"] == A.PENDING_WARNING)
+check("v2 held fill_attestations 0: payment_landed not forced", "payment_landed" not in r_fa_zero)
+check("v2 held fill_attestations []: not a fill, warning kept", r_fa_empty["warning"] == A.PENDING_WARNING)
+check("v2 held fill_attestations []: payment_landed not forced", "payment_landed" not in r_fa_empty)
+check("v2 held fill_attestations non-empty list: is a fill, warning cleared", r_fa_list["warning"] is None)
+check("v2 held fill_attestations non-empty list: payment_landed true", r_fa_list.get("payment_landed") is True)
 
 # the pass only touches v2 rows, so with no version tagged (flag off never tags) nothing changes
 flagoff = [dict(status="held", warning=A.PENDING_WARNING, payment_attestations=7)]

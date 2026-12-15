@@ -59,6 +59,18 @@ def _i(params, key):
     return v
 
 
+def _nonneg_int(v):
+    """A non-negative int from v, else 0. A bool, None or non-numeric reads 0; a finite integral float (3.0) reads as
+    that int; a fractional or non-finite float reads 0. Never raises."""
+    if isinstance(v, bool):
+        return 0
+    if isinstance(v, int):
+        return v if v >= 0 else 0
+    if isinstance(v, float) and math.isfinite(v) and v >= 0 and v == int(v):
+        return int(v)
+    return 0
+
+
 def external_final_k(params):
     """Distinct external-final attesters a v2 release needs: external_final_k from /api/params, default 3 when absent or
     below 1. A 0 or negative k would otherwise make release_eligible(0, ...) read true with no attesters, so an invalid
@@ -67,24 +79,32 @@ def external_final_k(params):
     return int(k) if k is not None and int(k) >= 1 else 3
 
 
+_NEAR_QUORUM_K_CAP = 10000   # a sane upper bound on the published k, so a bogus 1e300 cannot become a huge int
+
+
 def near_quorum_threshold_v2(params):
     """The attestation count at which a held v2 fill is rechecked on the fast node cadence instead of the slow one, or
     None for no near-quorum speed-up. It is external_final_k from /api/params when that is a usable value (a finite
     number, not a bool, at least 1), else None. Unlike external_final_k(), a missing, non-numeric, bool or sub-1 value
     does NOT fall back to the default 3 and NEVER to v1's fixed 4: a v2 row with no published k is rechecked on the slow
-    cadence only. Pure: no database, no upstream read."""
+    cadence only. A usable but absurdly large k (e.g. a mis-published 1e300) is capped at _NEAR_QUORUM_K_CAP so it can
+    never become a runaway int; the cap is far above any real attester count, so a legitimate k is untouched. Pure: no
+    database, no upstream read."""
     k = _i(params, "external_final_k")
-    return int(k) if k is not None and int(k) >= 1 else None
+    if k is None or int(k) < 1:
+        return None
+    return min(int(k), _NEAR_QUORUM_K_CAP)
 
 
 def near_quorum_fast(is_v2_row, count, params, v1_threshold):
     """Whether a held fill qualifies for the fast near-quorum recheck at its current attestation count. A v1 row keeps
     today's rule, count >= v1_threshold (the indexer's NODE_NEAR_QUORUM). A v2 row uses near_quorum_threshold_v2(params):
     count >= external_final_k when that param is usable, and no speed-up at all (always False) when it is missing or
-    invalid, never v1's 4. count is read as a non-negative int (a bool, None or non-int reads 0); v1_threshold is read
-    the same way, so a bad v1_threshold reads 0 and any count qualifies (the safe direction, never hides a release).
-    Pure: no database, no upstream read, so it is testable with synthetic params."""
-    c = count if isinstance(count, int) and not isinstance(count, bool) and count >= 0 else 0
+    invalid, never v1's 4. count is read as a non-negative int (a bool, None or non-numeric reads 0); an integral float
+    such as 3.0 (a JSON number) reads as that int, a fractional or non-finite float reads 0. v1_threshold is read as a
+    plain non-negative int, so a bad v1_threshold reads 0 and any count qualifies (the safe direction, never hides a
+    release). Pure: no database, no upstream read, so it is testable with synthetic params."""
+    c = _nonneg_int(count)
     if is_v2_row:
         k = near_quorum_threshold_v2(params)
         return k is not None and c >= k
