@@ -284,6 +284,22 @@ Without the SDK the same reads are `GET /api/v1/swaps` and `GET /api/v1/swaps/ma
 
 MCP: `list_swaps` (status, offset, limit) and `get_swap_maker` (address). Pages: `/swaps` (History card and a Record column), `/tx/<offer_id>` (Takes and Record rows) and the Record card on a maker's address page. Use the record to choose a maker; a maker with lapsed unsigned takes or unreceipted offers is slow to sign, so a take can lapse before you pay. The payment rule does not change: never pay before you hold the maker's signed receipt for your own payment.
 
+## Taking a v2 offer
+
+Everything above is the v1 receipt flow: the maker signs a release receipt, the taker holds it, then the taker broadcasts the payment. A v2 offer settles differently (attested release) and must be taken a different way. `isSwapV2Offer(row)` tells a v2 offer row from a v1 one; both can appear in the book. v1 offers work today. The operator may retire v1 in favour of v2 later, so do not treat v1 as permanent (UNVERIFIED: no retirement date or plan is published; keep any assumption soft).
+
+This SDK version does not build the v2 fill. Take a v2 offer through minepoa's node intent path (`POST /api/swap-v2-intent`), not the v1 self-custody builder:
+
+- **Intent path only.** The node builds and holds your fill. You authorize the intent through your own wallet. Every v1 self-custody builder and take path refuses a v2 row with `swap_v2_unsupported` rather than shipping a v1 shaped body that would lose funds. See [Safety model](safety.md#swap-v2-is-refused-unreleased).
+- **Never broadcast first.** Do not broadcast a v2 payment yourself and never submit a v2 fill body yourself. The node holds the fill and submits it; broadcasting around it risks a double pay.
+- **Hosted take.** Whether a hosted take route is offered for v2, and on what terms, is still being settled. Prefer the node intent path until that posture is fixed (UNVERIFIED: hosted v2 posture not pinned in go.md).
+- **Minimum want.** A v2 offer carries a want minimum. A fill under it is refused by the node, so read the offer's minimum before you sign.
+- **Cutoff.** An intent has a per-chain cutoff (UNVERIFIED, from go.md: about 900 s on solana, 3600 s on ethereum and base). Do not sign a payment for an offer at or below its cutoff; there may not be time for it to land.
+- **Cancel grace.** A cancel has a grace window before the offer frees; re-read the offer and your own balances across that window before re-signing, so a late payment does not double pay (UNVERIFIED: the grace length follows go.md, not pinned live).
+- **What "filled" means.** On a v2 offer "filled" means release or a dead-fill refund, not proof that you were paid. Read your balances, do not read the label alone.
+
+The SDK-side helpers that automate this intent flow (offer-version detect, the v2 error map, the signed-intent submit, reservation lifetime, pre-sign and held guards, operator pause) land separately in the swap v2 SDK series; this page describes the node rules they follow.
+
 ## Settlement
 
 `swap.settlement(offerId)` joins POAScan, POASwap and minepoa reads into one view: `stage`, `paymentLanded`, `paymentAttestations`, `fillAttestations`, `fillTxid`, `credited`, `moneyMoved`, `awaitingAttestation` with `n` of `K`, `etaSeconds`, `refunds`. It never releases escrow (`releasesEscrow: false`). Fills are not auto-attested: `awaiting_attestation n/K` stays until payment attestations reach K. This SDK has no attest helper: minepoa's own docs are the source of truth for attesting.
