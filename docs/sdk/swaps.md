@@ -195,6 +195,43 @@ A take that gets HTTP 503 `origin_timeout` has an unknown outcome. `takeFlow` po
 - A release is keyless and shows on minepoa `GET /api/swaps/<id>`: state `filled` with its fill txids. The offer leaves the open list within about 30 s. After a node restart, filled rows can lag about 25 min, so keep re-reading instead of giving up.
 - Close records have no release field (only `escrow_refunds`). Never read a release from them. `releaseOf` refuses one.
 
+## Taking a v2 offer (the intent path)
+
+Swap v2 (attested release) offers are taken one way only: the node's intent path. You never broadcast the payment yourself and you never submit a v2 fill directly. A payment made outside the intent path cannot release a v2 escrow and PoA cannot reverse it. v1 offers still work today and keep the receipt flow above; the operator may retire v1 later (no date is published, UNVERIFIED), so do not treat v1 as permanent. The SDK holds no keys and signs nothing here: it shapes the request around a fill you already signed but did not broadcast, and reads the intent status the node returns. Every helper is pure (no network, no keys, nothing signed or broadcast).
+
+Two ways to reserve, one taker per offer:
+
+| Path | JavaScript | Python | Sends |
+| --- | --- | --- | --- |
+| Self-custody (you signed the fill) | `buildV2IntentReserve(signedFill)` | `build_v2_intent_reserve(signed_fill)` | `POST /api/swap-v2-intent` `{ fill }` |
+| Hosted (bring your own signed bytes) | `buildHostedV2IntentReserve({ offer, signedTx })` | `build_hosted_v2_intent_reserve(offer=, signed_tx=)` | `POST /api/hosted/swap-v2-intent` `{ offer, signed_tx }` |
+
+Both return `{ method, path, body }` for your client layer to send. The self-custody fill is the `{ type: "swap-fill", offer, v: 2, proof: { chain, ref, raw } }` envelope; `validateV2Fill` / `validate_v2_fill` checks it and the builder throws `SwapValidationError` before anything is sent on a misshaped fill. The hosted `signed_tx` is capped at `V2_INTENT.maxSignedTxChars` (12000).
+
+Status (read only):
+
+| Read | JavaScript | Python | From |
+| --- | --- | --- | --- |
+| Your own intent | `readV2Intent(reply)` | `read_v2_intent(reply)` | the self-custody POST answer, or `GET /api/hosted/swap-v2-intent?offer=&ref=` (`hostedV2IntentStatusPath`) |
+| The public list for an offer | `readV2IntentList(reply)` | `read_v2_intent_list(reply)` | `GET /api/swap-v2-intents/<offer_id>` (`v2IntentStatusPath`) |
+
+`readV2Intent` returns `state` (`reserved`, `broadcast`, `landed`, `dead`), `active` (the state still holds the offer), `release`, `fillTxid`, `ttlS`, `idempotentReplay`, `fillError` / `fillErrorKind`, `attestations` and `paused`. The raw `fill` is passed through untouched and is never logged or rendered by the SDK. `readV2IntentList` returns the rows with `activeCount` and `spokenFor` (another taker holds it: poll, do not resend).
+
+`classifyV2FillError(x)` / `classify_v2_fill_error(x)` sorts a `fill_error_kind` into what to do next: `temporary` (a halt, a busy or frozen node, a rate limit, or an operator pause) means keep polling and do not re-sign; `permanent` (the nonce is used, the fill is too old, or it is past the checkpoint cutoff) means re-sign the same proof with your next nonce and a fresh ts, then POST it again. `isV2Paused(x)` / `is_v2_paused(x)` is true on a `v2_paused` code; a bare pause reads as temporary.
+
+Minimums, cutoffs and cancel grace:
+
+- `v2MinWant(chain, params)` / `v2_min_want(chain, params=)` returns the minimum want for a chain as a Decimal string, reading the value in force from a `GET /api/params` object when present (operator-tunable) and falling back to the documented default: 0.001 SOL on solana, 0.0001 ETH on ethereum, 0.00001 ETH on base. 0 is never accepted, and the native want asset must be SOL (ETH on ethereum and base).
+- `validateV2Offer({ amount, want, expiresTs, ts, params })` / `validate_v2_offer(...)` guards a maker's v2 offer on top of the v1 offer guard: a supported chain, the native want asset, and want at least the minimum.
+- A v2 offer cannot be taken when it expires within the intent cutoff: 900 s on solana, 3600 s on ethereum and base (`V2_INTENT.intentCutoffS`).
+- `v2CancelGuard({ expiresTs, nowTs, params })` / `v2_cancel_guard(...)`: a maker can cancel an unfilled v2 offer only after `expires_ts` + `swap_v2_settle_grace_s`. The grace is read from `GET /api/params`; there is no documented numeric default, so when it is absent the guard returns `ok: null` with `reason: "grace_unknown"` rather than guessing a value.
+
+A v2 "filled" is not always a release. go.md says `filled` covers both a release and a dead-fill refund to the maker, so read balances (or the close `escrow_refunds`) to tell them apart: do not assume the taker was credited. See the Release detection section above.
+
+`V2_INTENT` and `V2_RESERVE_CODES` carry the paths, minimums, cutoffs and the reservation refusal codes (`v2_offer_reserved`, `v2_intent_yours`, `v2_cutoff`, `v2_paused` and the rest) for reference.
+
+UNVERIFIED (go.md text only, not pinned to a live node): the exact reply field names of the intent routes, the `/api/params` key for the v2 minimum want (`swap_v2_min_want`, `v2_min_want` or `min_want` are tried in order), whether `swap_v2_settle_grace_s` is exposed, and whether swaps v2 are paused right now.
+
 ## Take history and maker record (POAScan 1.26.464, minepoa Dec 9 2026)
 
 Read only. Nothing here takes, signs or pays. A take is one taker's claim on an offer: a self-custody take registered with `swap-intent`, or a hosted take from `swap-take`.
