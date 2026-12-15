@@ -406,6 +406,13 @@ export declare function hostedV2IntentStatusPath(input: { offer?: string; ref?: 
 export declare function readV2Intent(reply: unknown): V2Intent;
 export declare function readV2IntentList(reply: unknown): V2IntentList;
 export declare function classifyV2FillError(x: unknown): V2FillErrorClass;
+export declare const V2_LATE_PAYMENT_WINDOW_S: number;
+export interface V2ReservationTtl { ttlS: number | null; source: "reply" | "default" | null }
+export declare function v2ReservationTtl(chain: string, reply?: unknown): V2ReservationTtl;
+export interface V2CutoffGuardResult { ok: boolean | null; code: string | null; chain: string; cutoffS: number | null; remainingS: number | null; takeableUntilTs: number | null; reason: string }
+export declare function v2CutoffGuard(input: { expiresTs?: number; nowTs?: number; chain?: string }): V2CutoffGuardResult;
+export interface V2ReservationLife { ok: boolean; state: string | null; active: boolean; holdsOffer: boolean; freed: boolean; createdTs: number | null; ttlS: number | null; ttlSource: "reply" | "default" | null; reservedUntilTs: number | null; remainingS: number | null; expired: boolean | null; lateFillWindowS: number; lateFillPossible: boolean; guidance: string }
+export declare function v2ReservationLife(input: { reply?: unknown; chain?: string; nowTs?: number; createdTs?: number }): V2ReservationLife;
 export declare function isLatched(x: unknown): boolean;
 export interface Warming { warming: boolean; phase: string | null; readyEtaSeconds: number | null; retryAfterSeconds: number | null; startedAt: string | number | null; code: string | null }
 /** Defensive reader for a 503 warm-up body. Never throws. */

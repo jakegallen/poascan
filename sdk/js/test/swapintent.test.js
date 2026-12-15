@@ -7,6 +7,7 @@ import {
   V2_INTENT, V2_RESERVE_CODES, isV2Paused, v2MinWant, validateV2Offer, v2CancelGuard, validateV2Fill,
   buildV2IntentReserve, buildHostedV2IntentReserve, v2IntentStatusPath, hostedV2IntentStatusPath,
   readV2Intent, readV2IntentList, classifyV2FillError, SwapValidationError,
+  V2_LATE_PAYMENT_WINDOW_S, v2ReservationTtl, v2CutoffGuard, v2ReservationLife,
 } from "../src/index.js";
 
 const goodFill = () => ({ type: "swap-fill", offer: "OFFER1", v: 2, proof: { chain: "solana", ref: "SIG1", raw: "YmFzZTY0" } });
@@ -137,4 +138,78 @@ test("classifyV2FillError tells keep-polling from re-sign, and treats a bare pau
   const pausedPerm = classifyV2FillError({ code: "v2_paused", fill_error_kind: "permanent" });
   assert.equal(pausedPerm.resign, true);
   assert.equal(classifyV2FillError({}).kind, null);
+});
+
+test("v2ReservationTtl prefers the reply ttl_s and falls back to the per-chain default", () => {
+  assert.deepEqual(v2ReservationTtl("solana", { ttl_s: 600 }), { ttlS: 600, source: "reply" });
+  assert.deepEqual(v2ReservationTtl("solana", {}), { ttlS: 900, source: "default" });
+  assert.deepEqual(v2ReservationTtl("ethereum", null), { ttlS: 3600, source: "default" });
+  assert.deepEqual(v2ReservationTtl("bitcoin", {}), { ttlS: null, source: null });
+  // a negative or non-integer ttl_s is ignored in favour of the default
+  assert.equal(v2ReservationTtl("base", { ttl_s: -5 }).source, "default");
+});
+
+test("v2CutoffGuard blocks an offer inside the per-chain intent cutoff and passes one with room", () => {
+  const far = v2CutoffGuard({ expiresTs: 10000, nowTs: 1000, chain: "solana" }); // 9000 s left > 900
+  assert.equal(far.ok, true);
+  assert.equal(far.code, null);
+  assert.equal(far.cutoffS, 900);
+  assert.equal(far.takeableUntilTs, 9100);
+  const near = v2CutoffGuard({ expiresTs: 1800, nowTs: 1000, chain: "solana" }); // 800 s left < 900
+  assert.equal(near.ok, false);
+  assert.equal(near.code, "v2_cutoff");
+  assert.equal(near.remainingS, 800);
+  // exactly at the cutoff is still a block (needs strictly more than the cutoff)
+  assert.equal(v2CutoffGuard({ expiresTs: 1900, nowTs: 1000, chain: "solana" }).ok, false);
+  // ethereum cutoff is 3600
+  assert.equal(v2CutoffGuard({ expiresTs: 5000, nowTs: 1000, chain: "ethereum" }).ok, true);
+  assert.equal(v2CutoffGuard({ expiresTs: 4000, nowTs: 1000, chain: "ethereum" }).ok, false);
+  // unsupported chain and bad timestamps report ok:null, never a false pass
+  assert.equal(v2CutoffGuard({ expiresTs: 5000, nowTs: 1000, chain: "bitcoin" }).ok, null);
+  assert.equal(v2CutoffGuard({ expiresTs: 5000, nowTs: 1000, chain: "bitcoin" }).code, "chain_unsupported");
+  assert.equal(v2CutoffGuard({ nowTs: 1000, chain: "solana" }).ok, null);
+  assert.equal(v2CutoffGuard({ expiresTs: 5000, chain: "solana" }).ok, null);
+});
+
+test("v2ReservationLife computes reservedUntil, holds while reserved, and frees on a lapse or a dead intent", () => {
+  // an active, in-ttl reserved intent holds the offer
+  const held = v2ReservationLife({ reply: { state: "reserved", created: 1000, ttl_s: 900 }, chain: "solana", nowTs: 1500 });
+  assert.equal(held.holdsOffer, true);
+  assert.equal(held.freed, false);
+  assert.equal(held.reservedUntilTs, 1900);
+  assert.equal(held.remainingS, 400);
+  assert.equal(held.expired, false);
+  assert.equal(held.ttlSource, "reply");
+  assert.equal(held.lateFillWindowS, V2_LATE_PAYMENT_WINDOW_S);
+  // a reserved intent past its ttl has lapsed: the offer is freed, nothing paid
+  const lapsed = v2ReservationLife({ reply: { state: "reserved", created: 1000 }, chain: "solana", nowTs: 2000 });
+  assert.equal(lapsed.ttlSource, "default"); // no ttl_s in the reply -> 900 default
+  assert.equal(lapsed.reservedUntilTs, 1900);
+  assert.equal(lapsed.expired, true);
+  assert.equal(lapsed.holdsOffer, false);
+  assert.equal(lapsed.freed, true);
+  assert.equal(lapsed.lateFillPossible, true);
+  assert.match(lapsed.guidance, /nothing paid/);
+  assert.match(lapsed.guidance, /72 h/);
+  // a dead intent frees the offer even without timing
+  const dead = v2ReservationLife({ reply: { state: "dead" }, chain: "ethereum" });
+  assert.equal(dead.freed, true);
+  assert.equal(dead.holdsOffer, false);
+  assert.match(dead.guidance, /offer released/);
+  // a broadcast intent is NOT freed by ttl expiry: the payment is already out
+  const bc = v2ReservationLife({ reply: { state: "broadcast", created: 1000, ttl_s: 900 }, chain: "solana", nowTs: 5000 });
+  assert.equal(bc.expired, true);
+  assert.equal(bc.holdsOffer, true);
+  assert.equal(bc.freed, false);
+  assert.match(bc.guidance, /never re-sign/);
+  // an explicit createdTs overrides the reply's created
+  const override = v2ReservationLife({ reply: { state: "reserved", created: 1000, ttl_s: 900 }, createdTs: 5000, chain: "solana", nowTs: 5100 });
+  assert.equal(override.createdTs, 5000);
+  assert.equal(override.reservedUntilTs, 5900);
+  assert.equal(override.holdsOffer, true);
+  // an unknown state frees the offer
+  const unknown = v2ReservationLife({ reply: { state: "weird" }, chain: "solana", nowTs: 1 });
+  assert.equal(unknown.freed, true);
+  // a non-object reply reports ok:false and never throws
+  assert.equal(v2ReservationLife({ reply: null, chain: "solana" }).ok, false);
 });

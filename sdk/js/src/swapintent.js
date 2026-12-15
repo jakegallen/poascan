@@ -301,3 +301,85 @@ export function classifyV2FillError(x) {
   if (paused) return { kind: "temporary", retry: true, resign: false, paused: true, reason: "swaps v2 are paused: the node resumes by itself, keep polling, do not re-sign" };
   return { kind: null, retry: false, resign: false, paused: false, reason: "no fill error" };
 }
+
+// S11.5 item 4: reservation lifetime. A reservation holds the offer for ttl_s; a dead intent, an unknown state or a lapsed reservation
+// frees it with nothing paid. A late payment can still land for up to this window, so re-reading balances before re-signing avoids a
+// double pay. go.md "Taking a v2 offer (the intent path)": late-payment detection.
+export const V2_LATE_PAYMENT_WINDOW_S = 259200; // 72 h
+
+/**
+ * The reservation lifetime (seconds) for a chain. Reads ttl_s from an intent reply when present (the node value in force), else the
+ * per-chain documented default (900 s solana, 3600 s ethereum/base). Returns { ttlS, source } where source is "reply", "default" or
+ * null for an unsupported chain. Pure: no network.
+ */
+export function v2ReservationTtl(chain, reply) {
+  const c = CHAIN_OF(chain);
+  const fromReply = reply && typeof reply === "object" ? asIntNum(reply.ttl_s) : null;
+  if (fromReply != null && fromReply >= 0) return { ttlS: fromReply, source: "reply" };
+  const def = V2_INTENT.reservationTtlS[c];
+  return def == null ? { ttlS: null, source: null } : { ttlS: def, source: "default" };
+}
+
+/**
+ * BLOCKER guard for taking a v2 offer: an offer whose remaining life is at or below the per-chain intent cutoff can never be reserved,
+ * so a taker must refuse BEFORE signing any payment (nothing is paid). This is a hard block (ok:false, code v2_cutoff), not a soft
+ * warning. cutoffS is V2_INTENT.intentCutoffS for the chain (900 s solana, 3600 s ethereum/base). takeableUntilTs is the latest nowTs at
+ * which a reservation can still be made (expiresTs - cutoffS). Returns { ok, code, chain, cutoffS, remainingS, takeableUntilTs, reason }.
+ * ok:true = takeable, ok:false = inside the cutoff (code v2_cutoff), ok:null = unsupported chain or a bad timestamp. Pure: no network.
+ */
+export function v2CutoffGuard({ expiresTs, nowTs, chain } = {}) {
+  const c = CHAIN_OF(chain);
+  const cutoffS = V2_INTENT.intentCutoffS[c];
+  if (cutoffS == null) return { ok: null, code: "chain_unsupported", chain: c, cutoffS: null, remainingS: null, takeableUntilTs: null, reason: "v2 intents support solana, ethereum and base only" };
+  if (!Number.isInteger(expiresTs)) return { ok: null, code: null, chain: c, cutoffS, remainingS: null, takeableUntilTs: null, reason: "bad_expires_ts" };
+  const takeableUntilTs = expiresTs - cutoffS;
+  if (!Number.isInteger(nowTs)) return { ok: null, code: null, chain: c, cutoffS, remainingS: null, takeableUntilTs, reason: "bad_now_ts" };
+  const remainingS = expiresTs - nowTs;
+  if (remainingS <= cutoffS) return { ok: false, code: "v2_cutoff", chain: c, cutoffS, remainingS, takeableUntilTs, reason: `the offer expires within the ${cutoffS} s intent cutoff on ${c}: it cannot be taken` };
+  return { ok: true, code: null, chain: c, cutoffS, remainingS, takeableUntilTs, reason: "takeable: more than the intent cutoff remains" };
+}
+
+/**
+ * The reservation LIFECYCLE view of a v2 intent, from a status reply (self-custody POST answer, hosted GET answer or one public list
+ * row) plus the chain and the current time. Computes reservedUntilTs = created + ttl_s (ttl from the reply, else the per-chain default),
+ * the seconds left, whether the reservation has expired and whether it still holds the offer. A dead intent, an unknown state or a
+ * lapsed reservation (state "reserved" past its ttl) FREES the offer: nothing was paid and the caller may sign a fresh payment. FUNDS
+ * SAFETY: even a freed or dead intent can gain a late fill for up to V2_LATE_PAYMENT_WINDOW_S (72 h), so the freed guidance tells the
+ * caller to re-read balances and the intent list before re-signing, to avoid paying twice. A broadcast or landed intent is NOT freed by
+ * ttl expiry (the payment is already out): poll it to settlement, never re-sign. createdTs may be passed explicitly or read from the
+ * reply (created / reserved_at / created_ts). Returns { ok, state, active, holdsOffer, freed, createdTs, ttlS, ttlSource,
+ * reservedUntilTs, remainingS, expired, lateFillWindowS, lateFillPossible, guidance }. Pure: no network, no keys, nothing signed.
+ */
+export function v2ReservationLife({ reply, chain, nowTs, createdTs } = {}) {
+  const r = reply && typeof reply === "object" ? reply : null;
+  const state = asStr(r?.state, 20);
+  const { ttlS, source: ttlSource } = v2ReservationTtl(chain, r);
+  const created = Number.isInteger(createdTs) ? createdTs
+    : r ? (asIntNum(r.created) ?? asIntNum(r.reserved_at) ?? asIntNum(r.created_ts)) : null;
+  const reservedUntilTs = created != null && ttlS != null ? created + ttlS : null;
+  const now = Number.isInteger(nowTs) ? nowTs : null;
+  const remainingS = reservedUntilTs != null && now != null ? reservedUntilTs - now : null;
+  const expired = remainingS != null ? remainingS <= 0 : null;
+  const active = ACTIVE_STATES.has(state);
+  // A reserved intent lapses when its ttl passes; broadcast/landed keep the offer regardless of ttl (the payment is already out).
+  const reservedLapsed = state === "reserved" && expired === true;
+  const holdsOffer = active && !reservedLapsed;
+  const freed = state === "dead" || reservedLapsed || (state != null && !KNOWN_STATES.has(state)) || (!active && expired === true);
+  const reread = "Re-read balances and the intent list first (a prior payment can still land for up to 72 h), then sign a fresh payment.";
+  let guidance;
+  if (state === "dead") guidance = `dead: offer released, nothing paid. ${reread}`;
+  else if (reservedLapsed) guidance = `reservation lapsed: offer released, nothing paid. ${reread}`;
+  else if (state === "reserved") guidance = "reserved: you hold the offer until reservedUntilTs. Broadcast your signed payment through the intent path before then; do not broadcast it yourself.";
+  else if (state === "broadcast" || state === "landed") guidance = `${state}: your payment is out. Poll the intent to settlement; never re-sign (that would pay twice).`;
+  else if (freed) guidance = `no active reservation: the offer is free. ${reread}`;
+  else guidance = "unknown reservation state: poll the intent list before acting.";
+  return {
+    ok: r != null,
+    state, active, holdsOffer, freed,
+    createdTs: created ?? null, ttlS, ttlSource,
+    reservedUntilTs, remainingS, expired,
+    lateFillWindowS: V2_LATE_PAYMENT_WINDOW_S,
+    lateFillPossible: freed === true,
+    guidance,
+  };
+}

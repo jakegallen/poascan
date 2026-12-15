@@ -5,7 +5,8 @@ import unittest
 
 from poascan import (V2_INTENT, V2_RESERVE_CODES, is_v2_paused, v2_min_want, validate_v2_offer, v2_cancel_guard, validate_v2_fill,
                      build_v2_intent_reserve, build_hosted_v2_intent_reserve, v2_intent_status_path, hosted_v2_intent_status_path,
-                     read_v2_intent, read_v2_intent_list, classify_v2_fill_error, SwapValidationError)
+                     read_v2_intent, read_v2_intent_list, classify_v2_fill_error, SwapValidationError,
+                     V2_LATE_PAYMENT_WINDOW_S, v2_reservation_ttl, v2_cutoff_guard, v2_reservation_life)
 
 
 def good_fill():
@@ -148,6 +149,69 @@ class TestClassify(unittest.TestCase):
         paused_perm = classify_v2_fill_error({"code": "v2_paused", "fill_error_kind": "permanent"})
         self.assertTrue(paused_perm["resign"])
         self.assertIsNone(classify_v2_fill_error({})["kind"])
+
+    def test_v2_reservation_ttl(self):
+        self.assertEqual(v2_reservation_ttl("solana", {"ttl_s": 600}), {"ttl_s": 600, "source": "reply"})
+        self.assertEqual(v2_reservation_ttl("solana", {}), {"ttl_s": 900, "source": "default"})
+        self.assertEqual(v2_reservation_ttl("ethereum", None), {"ttl_s": 3600, "source": "default"})
+        self.assertEqual(v2_reservation_ttl("bitcoin", {}), {"ttl_s": None, "source": None})
+        self.assertEqual(v2_reservation_ttl("base", {"ttl_s": -5})["source"], "default")
+
+    def test_v2_cutoff_guard(self):
+        far = v2_cutoff_guard(expires_ts=10000, now_ts=1000, chain="solana")
+        self.assertTrue(far["ok"])
+        self.assertIsNone(far["code"])
+        self.assertEqual(far["cutoff_s"], 900)
+        self.assertEqual(far["takeable_until_ts"], 9100)
+        near = v2_cutoff_guard(expires_ts=1800, now_ts=1000, chain="solana")
+        self.assertFalse(near["ok"])
+        self.assertEqual(near["code"], "v2_cutoff")
+        self.assertEqual(near["remaining_s"], 800)
+        # exactly at the cutoff is still a block (needs strictly more than the cutoff)
+        self.assertFalse(v2_cutoff_guard(expires_ts=1900, now_ts=1000, chain="solana")["ok"])
+        self.assertTrue(v2_cutoff_guard(expires_ts=5000, now_ts=1000, chain="ethereum")["ok"])
+        self.assertFalse(v2_cutoff_guard(expires_ts=4000, now_ts=1000, chain="ethereum")["ok"])
+        self.assertIsNone(v2_cutoff_guard(expires_ts=5000, now_ts=1000, chain="bitcoin")["ok"])
+        self.assertEqual(v2_cutoff_guard(expires_ts=5000, now_ts=1000, chain="bitcoin")["code"], "chain_unsupported")
+        self.assertIsNone(v2_cutoff_guard(now_ts=1000, chain="solana")["ok"])
+        self.assertIsNone(v2_cutoff_guard(expires_ts=5000, chain="solana")["ok"])
+        # a bool is not a valid timestamp (True is 1 in Python; guard rejects it)
+        self.assertIsNone(v2_cutoff_guard(expires_ts=True, now_ts=1000, chain="solana")["ok"])
+
+    def test_v2_reservation_life(self):
+        held = v2_reservation_life(reply={"state": "reserved", "created": 1000, "ttl_s": 900}, chain="solana", now_ts=1500)
+        self.assertTrue(held["holds_offer"])
+        self.assertFalse(held["freed"])
+        self.assertEqual(held["reserved_until_ts"], 1900)
+        self.assertEqual(held["remaining_s"], 400)
+        self.assertFalse(held["expired"])
+        self.assertEqual(held["ttl_source"], "reply")
+        self.assertEqual(held["late_fill_window_s"], V2_LATE_PAYMENT_WINDOW_S)
+        lapsed = v2_reservation_life(reply={"state": "reserved", "created": 1000}, chain="solana", now_ts=2000)
+        self.assertEqual(lapsed["ttl_source"], "default")
+        self.assertEqual(lapsed["reserved_until_ts"], 1900)
+        self.assertTrue(lapsed["expired"])
+        self.assertFalse(lapsed["holds_offer"])
+        self.assertTrue(lapsed["freed"])
+        self.assertTrue(lapsed["late_fill_possible"])
+        self.assertIn("nothing paid", lapsed["guidance"])
+        self.assertIn("72 h", lapsed["guidance"])
+        dead = v2_reservation_life(reply={"state": "dead"}, chain="ethereum")
+        self.assertTrue(dead["freed"])
+        self.assertFalse(dead["holds_offer"])
+        self.assertIn("offer released", dead["guidance"])
+        bc = v2_reservation_life(reply={"state": "broadcast", "created": 1000, "ttl_s": 900}, chain="solana", now_ts=5000)
+        self.assertTrue(bc["expired"])
+        self.assertTrue(bc["holds_offer"])
+        self.assertFalse(bc["freed"])
+        self.assertIn("never re-sign", bc["guidance"])
+        override = v2_reservation_life(reply={"state": "reserved", "created": 1000, "ttl_s": 900}, created_ts=5000, chain="solana", now_ts=5100)
+        self.assertEqual(override["created_ts"], 5000)
+        self.assertEqual(override["reserved_until_ts"], 5900)
+        self.assertTrue(override["holds_offer"])
+        unknown = v2_reservation_life(reply={"state": "weird"}, chain="solana", now_ts=1)
+        self.assertTrue(unknown["freed"])
+        self.assertFalse(v2_reservation_life(reply=None, chain="solana")["ok"])
 
 
 if __name__ == "__main__":
