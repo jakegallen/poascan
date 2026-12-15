@@ -1706,7 +1706,11 @@ Numbers are only accepted when their plain form already fits the precision. Pass
 
 ## Swap v2 is refused (unreleased)
 
-This SDK version does not build swap v2 (attested release) transactions. `isSwapV2Offer` detects a v2 offer row, and every self-custody builder and take path refuses it with `swap_v2_unsupported` (a `SwapV2UnsupportedError`, with `isSwapV2Unsupported` to detect it) instead of building a v1 shaped body that would lose funds. Any of `v`, `release`, `raw` or `proof` on a builder throws rather than being dropped. For a v2 offer, take it through the node intent path (POST /api/swap-v2-intent); this SDK version does not build the v2 fill yet.
+This SDK version does not build swap v2 (attested release) transactions. `isSwapV2Offer` detects a v2 offer row, and the self-custody builders refuse a v2 offer with `swap_v2_unsupported` (a `SwapV2UnsupportedError`, with `isSwapV2Unsupported` to detect it) instead of building a v1 shaped body that would lose funds. Because a `/api/swaps` row carries no `v` or `release`, the take guard resolves the version from the offer body at `/api/tx/<offer>` (read-only, cached): a readable v2 blocks, an unreadable version for a self-custody fill fails closed with `swap_v2_unverified`. Any of `v`, `release`, `raw` or `proof` on a builder throws rather than being dropped.
+
+The hosted take flow is not a self-custody builder (the node builds and pays), so it does not lose funds on a v2 offer, but its v1 `/api/swap-intents` receipt poll does not apply to v2. So `takeFlow` refuses a fresh hosted take of a positively detected v2 offer with status `unsupported` and `reasonCode` `hosted_v2_poll_unavailable`, read-only and before anything is sent, until the v2 hosted intent routes are wired. A hosted take already in flight is never blocked on resume, and an unreadable version proceeds as a v1 hosted take (the node is the authority).
+
+For a v2 offer, take it through the node intent path (POST /api/swap-v2-intent, or hosted POST /api/hosted/swap-v2-intent); this SDK version does not build the v2 fill yet.
 
 ---
 
@@ -2306,6 +2310,7 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `fillOwnerOf` | function | `(intents: unknown[], options?: { ref?: string \| null; taker?: string \| null }): "mine" \| "other" \| null` | Split a fill on a multi-intent offer by who it belongs to (pure). |
 | `fillTxidOf` | function | `(...objs: unknown[]): string \| null` | A fill transaction id from a minepoa swap row, intent, complete reply or status. |
 | `FLOW_STAGES` | const | `readonly string[]` | The stages a take flow saves, in order. |
+| `HOSTED_V2_POLL_UNAVAILABLE` | const | `"hosted_v2_poll_unavailable"` | S11.4(b): the reasonCode takeFlow returns when it refuses a hosted take of a swap v2 (attested release) offer because the v2 hosted intent routes are not wired yet (0.10.0). |
 | `idempotencyKeys` | function | `(store?: KeyStore, options?: { label?: string }): { keyFor(intent: string): Promise<string>; done(intent: string): Promise<void> }` | Crash-safe Idempotency-Key helper. |
 | `installMakerSuite` | const | `(not in the type declarations)` | Install the read-only maker-suite methods on a SwapClient. |
 | `INTENT_SETTLE_MS` | const | `30000` | (W9): after a 503 / origin_timeout on take, poll swap-intents this long before the one same-key retry. |
@@ -2453,6 +2458,7 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `receiptMessage` | function | `(options: { offer: Record<string, unknown>; offerId?: string; taker: string; ref: string; chainId?: string; amountMicros?: string \| number }): string` | The maker release receipt message, exactly as the engine verifies it (poa-cli externalReceiptMsg): "poa-swapfill-v1:" + canonical({ chain_id, offer, maker, taker, poa_amount, want_chain, want_asset, want_amount, want_to,... |
 | `RECV_SIG_REQUIRED` | const | `"recv_sig_required"` | The code recv_sig_required: a mainnet fill must carry the receipt signature. |
 | `rereadSubmitOutcome` | function | `(minepoa: unknown, opts?: { txid?: string \| null; offer?: string \| null }): Promise<{ txid: string \| null; receiptRead: boolean; receipt: unknow...` | (W2): after a submit whose outcome is unknown (client timeout, 5xx), re-read the tx receipt (GET /api/receipt/<txid>) and, for a swap-fill, the offer (GET /api/swaps/<offer>) for the fill id. |
+| `resolveOfferVersion` | function | `(minepoa: unknown, offer: string, cache?: Map<string, { isV2: boolean }>): Promise<{ read: boolean; isV2: boolean }>` | Resolve a swap offer's version from the offer body at /api/tx/<offer> (read-only, cached). |
 | `SELF_CUSTODY_READ_TIMEOUT_MS` | const | `60000` | ---------- reads: nonce and chain id ---------- F51 (Dec 4 2026): a minepoa nonce read took 21.5 s. |
 | `SELF_CUSTODY_RECEIPT_ROUTE` | const | `{ method: "POST"; path: "/api/swap-receipt"; documented: true; inOpenapi: false; bodyConfirmed: false; signedBy: string; message: string }` | The documented self-custody receipt route (go.md: "self-custody makers POST a locally-signed receipt to /api/swap-receipt"). |
 | `selfCustodyBroadcastGate` | function | `(minepoa: unknown, options: { offer: string; ref: string; taker?: string; receipt?: string \| { recv_sig?: string; recvSig?: string }; recvSig?: st...` | Taker side, self-custody payment gate (0.6.8 other_taker_intent guard, plus receipt verification). |
@@ -2671,6 +2677,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `FLOW_STAGES` | constant | `tuple` | Stages of a takeFlow, from new to complete. |
 | `fresh_health` | function | `(reply)` | GET /api/v1/health normalized to a compact freshness view. |
 | `fx_rate` | function | `(fx)` | GET /fx normalized. |
+| `HOSTED_V2_POLL_UNAVAILABLE` | constant | `'hosted_v2_poll_unavailable'` |  |
 | `INTENT_SETTLE` | constant | `30.0` | Post-503 settle wait in seconds (30). |
 | `INTENT_SETTLE_POLL` | constant | `5.0` | Post-503 settle poll interval in seconds (5). |
 | `judge_fill` | function | `(reply)` | Classify one /watch or /status reply. |
@@ -2884,6 +2891,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `read_chain_id` | function | `(minepoa)` | Read minepoa GET /api/params chain_id (read only). |
 | `read_next_nonce` | function | `(minepoa, address)` | Read minepoa GET /api/nonce/<addr> (read only). |
 | `receipt_message` | function | `(offer, offer_id=None, taker=None, ref=None, chain_id='poa-mainnet-1', amount_micros=None)` | The maker release receipt message, exactly as the engine verifies it (poa-cli externalReceiptMsg): "poa-swapfill-v1:" + canonical({chain_id, offer, maker, taker, poa_amount, want_chain, want_asset, want_amount, want_to,... |
+| `resolve_offer_version` | function | `(minepoa, offer, cache=None)` | Resolve a swap offer's version from the offer body at /api/tx/<offer> (read-only, cached). |
 | `self_custody_broadcast_gate` | function | `(minepoa, offer, ref, taker=None, receipt=None, recv_sig=None, offer_row=None, chain_id=None)` | Taker side, self-custody payment gate (0.6.8 other_taker_intent guard, plus receipt verification). |
 | `sign_offer_receipt` | function | `(minepoa, offer, offer_id=None, ref=None, taker=None, receipt_signer=None, chain_id=None, allow_later=False, intents_read=None)` | Maker side, self-custody: sign the release receipt for exactly ONE intent (offer, ref) through the caller's receipt signer hook. |
 | `sign_tx` | function | `(built, signer)` | Hand the signing bytes of an unsigned tx to the caller's signer hook and attach the returned signature. |

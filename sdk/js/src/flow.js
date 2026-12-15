@@ -6,6 +6,7 @@
 import { PoascanError, Unauthorized, FlowStopped, WaitTimeout, ReauthRequired, SlotLatched, OutcomeUnknown, classifyError, parseWarming, normalizeFee, cleanText, isMissing } from "./errors.js";
 import { newIdempotencyKey, quoteToTake, preflight, fillConfirmed, fillIdOf, stuckClock, attestationsOf, isIdempotencyKey, awaitingAttestationOf, askPricePer1M, bestSameSideAskPx, offMarketCheck, makerAddr, bookReadState, swapOf } from "./plan.js";
 import { validateSwapAsk } from "./swapguard.js";
+import { resolveOfferVersion } from "./selfcustody.js";
 import { alertEvents } from "./alerts.js";
 import { readOfferIntents, multiIntentView, otherTakerIntentCheck, orphanPayment as orphanPaymentImpl, reconcileReceiptSigned, fillEvidence, offerStateOfRow, fillOwnerOf, SCOPED_RECEIPT_ROUTE, ORPHAN_REFUND_PATH,
   receiptAge, dedupePendingReceipts, takePath } from "./intents.js";
@@ -1262,6 +1263,10 @@ export const FLOW_STAGES = Object.freeze(["new", "preflighted", "intent", "appro
 const fi = (s) => FLOW_STAGES.indexOf(s);
 const TAKEN_STAGES = new Set(["taken", "payment_held_awaiting_receipt", "payment_held", "pending_receipt", "receipt_ready", "fill_pending", "filled", "attesting", "settled"]);
 
+// S11.4(b): the reasonCode takeFlow returns when it refuses a hosted take of a swap v2 (attested release) offer because the v2
+// hosted intent routes are not wired yet (0.10.0). Not a server flag: an SDK-only, read-only, fail-safe refusal.
+export const HOSTED_V2_POLL_UNAVAILABLE = "hosted_v2_poll_unavailable";
+
 /**
  * The hands-off buy: window, preflight, intent (pinned and rechecked), approve, signer, take, wait for the receipt, complete, wait for the fill (and settlement when until is "settled").
  * READ minepoa's docs (go.md, skill.md) before relying on this. The SDK never signs and never holds a key: signer({ kind: "take" | "complete" | "job-poll", request, intent }) gets the
@@ -1316,6 +1321,18 @@ export async function takeFlow(swap, opts = {}) {
     const err = rec.lastTakeError || rec.last_take_error;
     return !!(err && typeof err === "object" && (err.httpStatus === 409 || err.http_status === 409));
   };
+  // S11.4(b): the hosted take (POST /api/hosted/swap-take, then the v1 /api/swap-intents receipt poll) does not apply to a swap v2
+  // (attested release) offer. Until the v2 hosted intent routes are wired (0.10.0), a FRESH hosted take on a positively detected v2
+  // offer is refused here, read-only, with nothing written and nothing sent, so the SDK never runs the v1 receipt flow against a v2
+  // offer. The /api/swaps row carries no v/release, so the version is read from /api/tx (cached, one read per offer, shared with the
+  // self-custody guard). An unreadable version proceeds as v1: a hosted take is built and paid by the node, not by an SDK-signed
+  // payment, so there is no self-custody fund-loss path here (unlike buildSelfCustodyFill, which fails closed on an unreadable
+  // version). A take that already went out is never blocked on resume.
+  if (!takeSent()) {
+    const ver = await resolveOfferVersion(minepoa, offerId, opts.offerVersionCache);
+    if (ver.isV2) return out("unsupported", { would: null, reasonCode: HOSTED_V2_POLL_UNAVAILABLE, swapV2: true,
+      reasons: ["hosted take of a swap v2 (attested release) offer is not wired yet: the SDK would poll the v1 receipt flow, which does not apply to v2. Take it through the node intent path when 0.10.0 lands (POST /api/swap-v2-intent, or hosted POST /api/hosted/swap-v2-intent)."] });
+  }
   if (!raw) await save({});
   if (takeConflicted()) {
     if (resetTakeConflict) {
