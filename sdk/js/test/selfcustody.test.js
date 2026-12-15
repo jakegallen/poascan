@@ -232,6 +232,40 @@ test("#120 buildSelfCustodyFill: requires recv_sig; verifies it when offer terms
   assert.equal(wrong.ok, false); assert.equal(wrong.reason, "receipt_not_verified");
 });
 
+test("S11.4a buildSelfCustodyFill resolves the offer version from /api/tx when the row lacks v/release", async () => {
+  const f = V.fillWithReceipt;
+  const base = { signer: { address: f.body.from }, offer: f.body.offer, chain: f.body.proof.chain, ref: f.body.proof.ref,
+    nonce: f.body.nonce, cid: f.body.cid, ts: f.body.ts, recvSig: f.body.proof.recv_sig };
+  const txPath = `/api/tx/${f.body.offer}`;
+  // A v2 offer at /api/tx blocks, even with no offerRow (the /api/swaps row carries no v/release).
+  const v2 = await SC.buildSelfCustodyFill(mockMinepoa({ [txPath]: { v: 2, release: "attested" } }), { ...base, offerVersionCache: new Map() });
+  assert.equal(v2.ok, false); assert.equal(v2.reason, "swap_v2_unsupported");
+  // An unreadable /api/tx blocks with swap_v2_unverified, never a v1 build.
+  const unread = await SC.buildSelfCustodyFill(mockMinepoa({}), { ...base, offerVersionCache: new Map() });
+  assert.equal(unread.ok, false); assert.equal(unread.reason, "swap_v2_unverified");
+  // A v1 body at /api/tx still builds, and the read is cached (one read per offer).
+  const cache = new Map();
+  const mp = mockMinepoa({ [txPath]: { found: true, state: "open" } });
+  const built = await SC.buildSelfCustodyFill(mp, { ...base, offerVersionCache: cache });
+  assert.equal(built.ok, true);
+  const { sig, ...unsigned } = f.body;
+  assert.deepEqual(built.unsigned, unsigned);
+  assert.equal(mp.seen.filter(([, p]) => p === txPath).length, 1);
+  await SC.buildSelfCustodyFill(mp, { ...base, offerVersionCache: cache });
+  assert.equal(mp.seen.filter(([, p]) => p === txPath).length, 1, "second build reuses the cached version, no extra /api/tx read");
+});
+
+test("S11.4a resolveOfferVersion reads /api/tx once per offer and reports v2, v1 and unreadable", async () => {
+  const cache = new Map();
+  const v2 = mockMinepoa({ "/api/tx/aa": { offer: { v: 2 } } });
+  assert.deepEqual(await SC.resolveOfferVersion(v2, "aa", cache), { read: true, isV2: true });
+  assert.deepEqual(await SC.resolveOfferVersion(v2, "aa", cache), { read: true, isV2: true });
+  assert.equal(v2.seen.filter(([, p]) => p === "/api/tx/aa").length, 1);
+  const v1 = mockMinepoa({ "/api/tx/bb": { found: true, state: "open" } });
+  assert.deepEqual(await SC.resolveOfferVersion(v1, "bb", cache), { read: true, isV2: false });
+  assert.deepEqual(await SC.resolveOfferVersion(mockMinepoa({}), "cc", cache), { read: false, isV2: false });
+});
+
 test("0.7.0 W25: coalesceTakeReplies and noteTakeRef count a same-ref double take as one", async () => {
   const F = await import("../src/flow.js");
   const c = F.coalesceTakeReplies("offerA", [{ ref: "sameRef" }, { data: { ref: "sameRef" } }]);

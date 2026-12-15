@@ -619,7 +619,8 @@ export declare function selfCustodyBroadcastGate(minepoa: unknown, options: { of
 export declare const RECEIPT_NOT_VERIFIED: "receipt_not_verified";
 export declare const RECV_SIG_REQUIRED: "recv_sig_required";
 export declare function verifyOfferReceipt(options: { offer?: string | Record<string, unknown>; offerId?: string; ref: string; taker: string; receipt?: string | { recv_sig?: string; recvSig?: string }; recvSig?: string; chainId?: string }): { verified: boolean | null; reason: string | null; signer: string | null; message: string | null; offer: string | null; ref: string | null; taker: string | null; chain?: string };
-export declare function buildSelfCustodyFill(minepoa: unknown, options: { signer?: SelfCustodySignerHook; from?: string; offer: string; chain: string; ref: string; recvSig?: string; receipt?: string | { recv_sig?: string; recvSig?: string }; taker?: string; offerRow?: Record<string, unknown>; nonce?: number; cid?: string; ts?: number; now?: () => number; chainId?: string }): Promise<Record<string, any>>;
+export declare function buildSelfCustodyFill(minepoa: unknown, options: { signer?: SelfCustodySignerHook; from?: string; offer: string; chain: string; ref: string; recvSig?: string; receipt?: string | { recv_sig?: string; recvSig?: string }; taker?: string; offerRow?: Record<string, unknown>; nonce?: number; cid?: string; ts?: number; now?: () => number; chainId?: string; offerVersionCache?: Map<string, { isV2: boolean }> }): Promise<Record<string, any>>;
+export declare function resolveOfferVersion(minepoa: unknown, offer: string, cache?: Map<string, { isV2: boolean }>): Promise<{ read: boolean; isV2: boolean }>;
 export declare const SELF_CUSTODY_READ_TIMEOUT_MS: 60000;
 export declare const CHAINS_MAP_UNVERIFIED: "chains_map_unverified";
 export declare const CHAINS_UPDATE_NEXT_STEP: string;
