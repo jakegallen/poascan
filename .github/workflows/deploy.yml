@@ -322,6 +322,8 @@ jobs:
         run: python tools/txlist_v2_test.py
       - name: Dead-upstream dormant mode (dormant test, recent good read never dormant, never-answered case, probe cadence with jitter, read-timeout drop, additive health fields, flag off identical)
         run: python tools/upstream_dormant_test.py
+      - name: Dead-upstream dormant wiring (fetch gate raises Busy at once while not due, falls through on a due probe, 20 s txs timeout, additive health fields, flag off identical)
+        run: python tools/upstream_dormant_wire_test.py
       - name: Audit fixes (crawler page views read the archive only; nofollow on minepoa.com API links; per tab canonical and descriptions; epochs from and limit; per close rewards rows and CSV; llms.txt loop and read table, no credential in a URL; official links on /about)
         run: python tools/audit1028_test.py
       - name: Phase A (neutral disclosure; ranked sitemap, crawl delay; changelog link; health 503 doc; MCP get_epoch_rewards; sortable Health, Transactions, Census and Unlock tables)
