@@ -84,16 +84,20 @@ def _integral_k(params):
     return int(k)
 
 
+_NEAR_QUORUM_K_CAP = 10000   # a sane upper bound on the published k, so a bogus 1e300 cannot become a huge int
+
+
 def external_final_k(params):
     """Distinct external-final attesters a v2 release needs: external_final_k from /api/params, default 3 when absent,
     below 1 or not an exact integer. A 0 or negative k would otherwise make release_eligible(0, ...) read true with no
     attesters, and a fractional k would truncate downward, so an invalid, missing or non-integral value reads as the
-    safe default, never trivially eligible and never a silently lowered quorum."""
+    safe default, never trivially eligible and never a silently lowered quorum. A usable but absurdly large k (e.g. a
+    mis-published 1e300) is capped at _NEAR_QUORUM_K_CAP, matching near_quorum_threshold_v2(), so it can never become a
+    runaway int; the cap is far above any real attester count, so a legitimate k is untouched."""
     k = _integral_k(params)
-    return k if k is not None and k >= 1 else 3
-
-
-_NEAR_QUORUM_K_CAP = 10000   # a sane upper bound on the published k, so a bogus 1e300 cannot become a huge int
+    if k is None or k < 1:
+        return 3
+    return min(k, _NEAR_QUORUM_K_CAP)
 
 
 def near_quorum_threshold_v2(params):

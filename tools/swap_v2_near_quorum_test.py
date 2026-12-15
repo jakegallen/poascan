@@ -56,6 +56,11 @@ check("external_final_k() still defaults 3 when absent", V2.external_final_k({})
 check("external_final_k() defaults 3 for a fractional k", V2.external_final_k({"external_final_k": 2.5}) == 3)
 check("external_final_k() reads an integral float (5.0) as 5", V2.external_final_k({"external_final_k": 5.0}) == 5)
 check("external_final_k() reads an integer 5 as 5", V2.external_final_k({"external_final_k": 5}) == 5)
+# nice-to-have (this round): external_final_k() caps an absurd k at _NEAR_QUORUM_K_CAP too, matching the near-quorum
+# reader, so a mis-published 1e300 can never become a 301-digit int. A real k stays well below the cap untouched.
+check("external_final_k() caps an absurd k (1e300) at the cap", V2.external_final_k({"external_final_k": 1e300}) == V2._NEAR_QUORUM_K_CAP)
+check("external_final_k() caps a huge int k at the cap", V2.external_final_k({"external_final_k": 10**18}) == V2._NEAR_QUORUM_K_CAP)
+check("external_final_k() leaves a real k below the cap untouched", V2.external_final_k({"external_final_k": 3}) == 3)
 
 # near_quorum_fast, v1 rows: today's plain compare against v1_threshold (4)
 check("v1 below threshold is not fast", F(False, 3, {}, 4) is False)
