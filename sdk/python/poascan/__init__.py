@@ -9,7 +9,9 @@ It never signs, never holds keys and never sends payment. Never send payment out
 from . import _swap_models as models
 from .client import Client, ScanClient, SwapClient, DEFAULT_BASE, SWAP_BASE, VERSION as __version__
 from .errors import (PoascanError, BadRequest, Forbidden, Unauthorized, NotFound, RateLimited, Unavailable, HostNotAllowed, ResponseTooLarge, RetryAfterTooLong,
-                     RedirectRefused, Conflict, SlotLatched, ReauthRequired, OutcomeUnknown, WaitTimeout, FlowStopped, is_latched, parse_warming, classify_error, normalize_fee, clean_text, is_missing, is_warming, warming_info, or_none)
+                     RedirectRefused, Conflict, SlotLatched, ReauthRequired, OutcomeUnknown, WaitTimeout, FlowStopped, is_latched, parse_warming, classify_error, normalize_fee, clean_text, is_missing, is_warming, warming_info, or_none,
+                     SwapValidationError, SwapV2UnsupportedError, is_swap_v2_unsupported)
+from .swapguard import (SWAP_LIMITS, SWAP_V2_FIELDS, validate_swap_ask, validate_swap_ttl, validate_swap_offer, is_swap_v2_offer)
 from .stream import FillResult, FillTimeout, judge_fill, parse_sse, sse_stream, STREAMS, PAYOUT_STATES, BookPayoutState, payout_state_of
 from .plan import (SwapStage, OfferState, SWAP_STAGES, OFFER_STATES, POA_UNIT, OFFER_TTL, poa, stage_of, quote_result, offer_status_verdict, quote_checked, compose_checked, routed_offer_ids, routed_offer_guard, new_idempotency_key, is_idempotency_key,
                    MemoryKeyStore, FileKeyStore, FileStateStore, IdempotencyKeys, is_unknown_write_outcome, maker_offer_plan, quote_to_take, preflight, watch_ask, wait_for_offer, fill_id_of, fill_confirmed, attestations_of, swap_of, scan_of, spendable_poa, book_read_state, durable_info_of, NONCE_REFRESH_LAMPORTS)
@@ -63,4 +65,6 @@ __all__ = ["offer_status_verdict", "swap_takes", "parse_maker_record", "rate_lab
            "MemoryLockStore", "FileLockStore", "OnceLock", "once_lock", "redact", "redact_value", "RedactingLogger", "redacting_logger", "poll_job", "reclaim", "create_offer_safe", "release_one", "receipt_guard", "take_flow", "note_take_ref", "coalesce_take_replies", "DUPLICATE_REF",
            "POA_CHAIN_ID", "SELF_CUSTODY_RECEIPT_ROUTE", "poa_canonical", "base58_encode", "base58_decode", "poa_txid", "poa_to_micros", "micros_to_poa",
            "check_signer_hook", "read_next_nonce", "read_chain_id", "build_unsigned_tx", "sign_tx", "submit_signed_tx", "receipt_message",
-           "sign_offer_receipt", "post_signed_receipt", "intent_request", "self_custody_broadcast_gate"]
+           "sign_offer_receipt", "post_signed_receipt", "intent_request", "self_custody_broadcast_gate",
+           "SWAP_LIMITS", "SWAP_V2_FIELDS", "validate_swap_ask", "validate_swap_ttl", "validate_swap_offer", "is_swap_v2_offer",
+           "SwapValidationError", "SwapV2UnsupportedError", "is_swap_v2_unsupported"]

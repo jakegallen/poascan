@@ -62,6 +62,15 @@ Minor bump covering SDK workstreams S1 to S8 from the Emblem Build spec (poascan
 - S8 (#347): Python money formatting for an integral float such as `16000000.0` now matches JS (`"16000000"`), so `book_cost` agrees across languages. Money stays a decimal string.
 - S2 review fixes: one shared float-to-decimal money rule across JS and Python, and TypeScript declarations added.
 
+### SDK S9 part 1: swap guards (`@poascan/sdk` and `poascan`)
+Spec poascan#323 workstream S9. Not part of the published 0.9.0, which shipped S1 to S8 without these guards; this lands in the next SDK release. Read only, keyless, additive. No version bump. No POAScan app route, OpenAPI path or MCP tool changed; the pinned counts stay at 146 OpenAPI paths and 63 MCP tools with every flag off.
+
+#### Added
+- S9 part 1 (#360): new pure, offline module `swapguard` (`sdk/js/src/swapguard.js`, `sdk/python/poascan/swapguard.py`), exported from both indexes: `SWAP_LIMITS` (frozen shared limits), `validateSwapAsk` / `validate_swap_ask`, `validateSwapTtl` / `validate_swap_ttl`, `validateSwapOffer` / `validate_swap_offer`, `isSwapV2Offer` / `is_swap_v2_offer`, `SWAP_V2_FIELDS`. Typed errors `SwapValidationError` (a `TypeError` in JS, a `ValueError` in Python, so existing catch blocks still catch) with `.code = "swap_validation"` and `.issues`, and `SwapV2UnsupportedError` (a `PoascanError`) with `.code = "swap_v2_unsupported"`, plus `isSwapV2Unsupported` / `is_swap_v2_unsupported`.
+
+#### Changed
+- S9 part 1 (#360): `buildUnsignedTx` / `build_unsigned_tx` for `swap-offer` validates the POA amount, the ask and the TTL before signing (even with `chainsCheck` false) and throws `SwapValidationError` on any issue. For `swap-offer` and `swap-fill`, any of `v`, `release`, `raw` or `proof` present throws `SwapV2UnsupportedError` (no silent drop); an explicit `v` other than 2 reports `v2_unknown_version`. `buildSelfCustodyFill` / `build_self_custody_fill` refuses explicit v2 args and returns `{ ok: false, reason: "swap_v2_unsupported" }` for a v2 offer row (a funds guard so a v1 pay never lands against a v2 offer); the refusal points to the node intent path (`POST /api/swap-v2-intent`). Planner and builders share one TTL floor (`OFFER_TTL.min` is 61, was 60); `makerOfferPlan` / `maker_offer_plan` validate the ask and TTL and carry the canonical `want_amount_str`; `createOfferSafe` / `create_offer_safe` sends the canonical ask string rather than truncating a sub-lamport ask to `"0"`. The ask's 2^64 ceiling is scoped to SOL lamports; ETH and other assets are bounded by `maxAsk` alone. SDK only, no server code; with every server flag off the served surface is unchanged (146 OpenAPI paths, 63 MCP tools).
+
 ### SDK S6 part 2: read-only maker suite (`@poascan/sdk` and `poascan`)
 Spec poascan#323 workstream S6 (POASwap items 4, 6, 12). Read only, keyless, additive. No version bump. No POAScan app route, OpenAPI path or MCP tool changed; the pinned counts stay at 146 OpenAPI paths and 63 MCP tools with every flag off.
 

@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, deltaStreamEvent, pendingSwaps } from "../js/src/index.js";
+import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, deltaStreamEvent, pendingSwaps, validateSwapAsk, validateSwapTtl, validateSwapOffer, isSwapV2Offer } from "../js/src/index.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const vectors = JSON.parse(readFileSync(join(HERE, "vectors.json"), "utf8"));
@@ -66,6 +66,11 @@ const FNS = {
   is_idempotency_key: (c) => isIdempotencyKey(...c.args),
   is_evm_chain: (c) => isEvmChain(...c.args),
   offer_status_verdict: (c) => offerStatusVerdict(...c.args),
+  // S9 part 1 swap guards. units is projected to a string so BigInt (JS) and int (Python) compare equal.
+  swap_ask: (c) => { const k = c.kwargs || {}; const r = validateSwapAsk({ chain: k.chain, asset: k.asset, amount: k.amount, maxAsk: k.max_ask }); return { ok: r.ok, canonical: r.canonical, units: r.units == null ? null : String(r.units), decimals: r.decimals, issue_codes: r.issues.map((i) => i.code) }; },
+  swap_ttl: (c) => { const r = validateSwapTtl(c.args[0]); return { ok: r.ok, seconds: r.seconds, issue_codes: r.issues.map((i) => i.code) }; },
+  swap_offer: (c) => { const k = c.kwargs || {}; const r = validateSwapOffer({ amount: k.amount, want: k.want, expiresTs: k.expires_ts, ts: k.ts }); return { ok: r.ok, issue_codes: r.issues.map((i) => i.code), ask_ok: r.ask.ok }; },
+  is_swap_v2: (c) => isSwapV2Offer(c.args[0]),
 };
 
 const out = { version: pkgVersion, cases: [] };

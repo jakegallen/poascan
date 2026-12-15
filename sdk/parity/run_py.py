@@ -73,7 +73,26 @@ FNS = {
     "is_idempotency_key": lambda c: poascan.is_idempotency_key(*c["args"]),
     "is_evm_chain": lambda c: poascan.is_evm_chain(*c["args"]),
     "offer_status_verdict": lambda c: poascan.offer_status_verdict(*c["args"]),
+    # S9 part 1 swap guards. units is projected to a string so int (Python) and BigInt (JS) compare equal.
+    "swap_ask": lambda c: _swap_ask(c.get("kwargs", {})),
+    "swap_ttl": lambda c: _swap_ttl(poascan.validate_swap_ttl(c["args"][0])),
+    "swap_offer": lambda c: _swap_offer(c.get("kwargs", {})),
+    "is_swap_v2": lambda c: poascan.is_swap_v2_offer(c["args"][0]),
 }
+
+
+def _swap_ask(k):
+    r = poascan.validate_swap_ask(chain=k.get("chain"), asset=k.get("asset"), amount=k.get("amount"), max_ask=k.get("max_ask"))
+    return {"ok": r["ok"], "canonical": r["canonical"], "units": None if r["units"] is None else str(r["units"]), "decimals": r["decimals"], "issue_codes": [i["code"] for i in r["issues"]]}
+
+
+def _swap_ttl(r):
+    return {"ok": r["ok"], "seconds": r["seconds"], "issue_codes": [i["code"] for i in r["issues"]]}
+
+
+def _swap_offer(k):
+    r = poascan.validate_swap_offer(amount=k.get("amount"), want=k.get("want"), expires_ts=k.get("expires_ts"), ts=k.get("ts"))
+    return {"ok": r["ok"], "issue_codes": [i["code"] for i in r["issues"]], "ask_ok": r["ask"]["ok"]}
 
 
 def _version():
