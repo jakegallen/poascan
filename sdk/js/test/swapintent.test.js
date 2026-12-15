@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import {
   V2_INTENT, V2_RESERVE_CODES, isV2Paused, v2MinWant, validateV2Offer, v2CancelGuard, validateV2Fill,
   buildV2IntentReserve, buildHostedV2IntentReserve, v2IntentStatusPath, hostedV2IntentStatusPath,
-  readV2Intent, readV2IntentList, classifyV2FillError, SwapValidationError,
+  readV2Intent, readV2IntentList, classifyV2FillError, v2PreSignGuard, SwapValidationError,
 } from "../src/index.js";
 
 const goodFill = () => ({ type: "swap-fill", offer: "OFFER1", v: 2, proof: { chain: "solana", ref: "SIG1", raw: "YmFzZTY0" } });
@@ -137,4 +137,49 @@ test("classifyV2FillError tells keep-polling from re-sign, and treats a bare pau
   const pausedPerm = classifyV2FillError({ code: "v2_paused", fill_error_kind: "permanent" });
   assert.equal(pausedPerm.resign, true);
   assert.equal(classifyV2FillError({}).kind, null);
+});
+
+test("v2PreSignGuard blocks signing when the offer is spoken for, names a yours hold, and fails closed on an unreadable list", () => {
+  // free: only a dead row, nothing holds it -> ok true, safe to sign
+  const free = v2PreSignGuard({ list: [{ ref: "R0", taker: "poaX", state: "dead" }], taker: "poaMe" });
+  assert.equal(free.ok, true);
+  assert.equal(free.spokenFor, false);
+  assert.equal(free.code, null);
+  assert.equal(free.activeCount, 0);
+
+  // another taker holds it -> ok false, v2_offer_reserved, held ref surfaced for polling
+  const other = v2PreSignGuard({ list: [{ ref: "R1", taker: "poaOther", state: "reserved", created: 10 }], taker: "poaMe" });
+  assert.equal(other.ok, false);
+  assert.equal(other.code, "v2_offer_reserved");
+  assert.equal(other.byYou, false);
+  assert.deepEqual(other.heldRefs, ["R1"]);
+
+  // the active hold is yours by taker -> v2_intent_yours (poll, do not reserve again)
+  const mineByTaker = v2PreSignGuard({ list: [{ ref: "R2", taker: "poaMe", state: "broadcast" }], taker: "poaMe" });
+  assert.equal(mineByTaker.code, "v2_intent_yours");
+  assert.equal(mineByTaker.byYou, true);
+
+  // yours by ref even when the taker string is unknown to us
+  const mineByRef = v2PreSignGuard({ list: [{ ref: "R3", taker: "poaOther", state: "landed" }], ref: "R3" });
+  assert.equal(mineByRef.code, "v2_intent_yours");
+  assert.equal(mineByRef.byYou, true);
+
+  // a dead row does not hold; a landed row by another does
+  const mixed = v2PreSignGuard({ list: [{ ref: "D", state: "dead" }, { ref: "R4", taker: "poaOther", state: "landed" }], taker: "poaMe" });
+  assert.equal(mixed.ok, false);
+  assert.equal(mixed.code, "v2_offer_reserved");
+  assert.equal(mixed.activeCount, 1);
+
+  // unreadable list -> ok null, never a false pass, spokenFor null
+  const bad = v2PreSignGuard({ list: null, taker: "poaMe" });
+  assert.equal(bad.ok, null);
+  assert.equal(bad.spokenFor, null);
+  assert.equal(bad.code, null);
+
+  // accepts an already-normalized readV2IntentList result
+  const norm = readV2IntentList([{ ref: "R5", taker: "poaOther", state: "reserved" }]);
+  assert.equal(v2PreSignGuard({ list: norm, taker: "poaMe" }).code, "v2_offer_reserved");
+
+  // no taker and no ref: another active row still blocks (reserved, not yours)
+  assert.equal(v2PreSignGuard({ list: [{ ref: "R6", taker: "poaOther", state: "reserved" }] }).code, "v2_offer_reserved");
 });

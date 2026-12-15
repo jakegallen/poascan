@@ -5,7 +5,7 @@ import unittest
 
 from poascan import (V2_INTENT, V2_RESERVE_CODES, is_v2_paused, v2_min_want, validate_v2_offer, v2_cancel_guard, validate_v2_fill,
                      build_v2_intent_reserve, build_hosted_v2_intent_reserve, v2_intent_status_path, hosted_v2_intent_status_path,
-                     read_v2_intent, read_v2_intent_list, classify_v2_fill_error, SwapValidationError)
+                     read_v2_intent, read_v2_intent_list, classify_v2_fill_error, v2_pre_sign_guard, SwapValidationError)
 
 
 def good_fill():
@@ -148,6 +148,52 @@ class TestClassify(unittest.TestCase):
         paused_perm = classify_v2_fill_error({"code": "v2_paused", "fill_error_kind": "permanent"})
         self.assertTrue(paused_perm["resign"])
         self.assertIsNone(classify_v2_fill_error({})["kind"])
+
+
+class TestPreSignGuard(unittest.TestCase):
+    def test_v2_pre_sign_guard(self):
+        # free: only a dead row, nothing holds it -> ok True, safe to sign
+        free = v2_pre_sign_guard([{"ref": "R0", "taker": "poaX", "state": "dead"}], taker="poaMe")
+        self.assertTrue(free["ok"])
+        self.assertFalse(free["spoken_for"])
+        self.assertIsNone(free["code"])
+        self.assertEqual(free["active_count"], 0)
+
+        # another taker holds it -> ok False, v2_offer_reserved, held ref surfaced
+        other = v2_pre_sign_guard([{"ref": "R1", "taker": "poaOther", "state": "reserved", "created": 10}], taker="poaMe")
+        self.assertFalse(other["ok"])
+        self.assertEqual(other["code"], "v2_offer_reserved")
+        self.assertFalse(other["by_you"])
+        self.assertEqual(other["held_refs"], ["R1"])
+
+        # the active hold is yours by taker -> v2_intent_yours
+        mine_by_taker = v2_pre_sign_guard([{"ref": "R2", "taker": "poaMe", "state": "broadcast"}], taker="poaMe")
+        self.assertEqual(mine_by_taker["code"], "v2_intent_yours")
+        self.assertTrue(mine_by_taker["by_you"])
+
+        # yours by ref even when the taker string is unknown to us
+        mine_by_ref = v2_pre_sign_guard([{"ref": "R3", "taker": "poaOther", "state": "landed"}], ref="R3")
+        self.assertEqual(mine_by_ref["code"], "v2_intent_yours")
+        self.assertTrue(mine_by_ref["by_you"])
+
+        # a dead row does not hold; a landed row by another does
+        mixed = v2_pre_sign_guard([{"ref": "D", "state": "dead"}, {"ref": "R4", "taker": "poaOther", "state": "landed"}], taker="poaMe")
+        self.assertFalse(mixed["ok"])
+        self.assertEqual(mixed["code"], "v2_offer_reserved")
+        self.assertEqual(mixed["active_count"], 1)
+
+        # unreadable list -> ok None, never a false pass, spoken_for None
+        bad = v2_pre_sign_guard(None, taker="poaMe")
+        self.assertIsNone(bad["ok"])
+        self.assertIsNone(bad["spoken_for"])
+        self.assertIsNone(bad["code"])
+
+        # accepts an already-normalized read_v2_intent_list result
+        norm = read_v2_intent_list([{"ref": "R5", "taker": "poaOther", "state": "reserved"}])
+        self.assertEqual(v2_pre_sign_guard(norm, taker="poaMe")["code"], "v2_offer_reserved")
+
+        # no taker and no ref: another active row still blocks (reserved, not yours)
+        self.assertEqual(v2_pre_sign_guard([{"ref": "R6", "taker": "poaOther", "state": "reserved"}])["code"], "v2_offer_reserved")
 
 
 if __name__ == "__main__":

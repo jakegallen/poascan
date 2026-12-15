@@ -13,7 +13,8 @@ from .swapguard import validate_swap_ask, validate_swap_offer
 
 __all__ = ["V2_INTENT", "V2_RESERVE_CODES", "is_v2_paused", "v2_min_want", "validate_v2_offer", "v2_cancel_guard",
            "validate_v2_fill", "build_v2_intent_reserve", "build_hosted_v2_intent_reserve", "v2_intent_status_path",
-           "hosted_v2_intent_status_path", "read_v2_intent", "read_v2_intent_list", "classify_v2_fill_error"]
+           "hosted_v2_intent_status_path", "read_v2_intent", "read_v2_intent_list", "classify_v2_fill_error",
+           "v2_pre_sign_guard"]
 
 #: Constants for the v2 intent path. Paths are relative to BASE. min_want are the DOCUMENTED defaults in WHOLE asset units; the node
 #: value in force is operator-tunable and read from GET /api/params (see v2_min_want). intent_cutoff_s is the minimum lifetime that
@@ -354,3 +355,37 @@ def classify_v2_fill_error(x):
         return {"kind": "temporary", "retry": True, "resign": False, "paused": True,
                 "reason": "swaps v2 are paused: the node resumes by itself, keep polling, do not re-sign"}
     return {"kind": None, "retry": False, "resign": False, "paused": False, "reason": "no fill error"}
+
+
+def v2_pre_sign_guard(intent_list=None, taker=None, ref=None):
+    """S11.5 item 6, the blocking default before building: never sign a v2 payment for an offer whose intents already hold a reserved,
+    broadcast or landed row (one payment per v2 offer). Decide from a FRESH public intent list, GET /api/swap-v2-intents/<offer_id>.
+    Pass the raw list reply (a list, or {"intents": [...]}) or an already-normalized read_v2_intent_list result as intent_list, plus the
+    prospective taker address and, if you already hold one, your own payment ref. Returns
+      {"ok", "code", "reason", "spoken_for", "by_you", "active_count", "held_refs"}:
+      ok True   no active intent holds the offer: safe to build and sign.
+      ok False  code v2_offer_reserved  another taker holds it: read the list, do not sign or resend.
+      ok False  code v2_intent_yours    an active intent is already yours: poll it, do not reserve again.
+      ok None   the list could not be read: read the list before signing; never sign on an unreadable list.
+    Fail closed: an unreadable list is never a pass. Pure, never raises. The raw fill is never read. See go.md "Taking a v2 offer"."""
+    if (isinstance(intent_list, dict) and isinstance(intent_list.get("rows"), list)
+            and isinstance(intent_list.get("active_count"), int) and not isinstance(intent_list.get("active_count"), bool)):
+        norm = intent_list
+    else:
+        norm = read_v2_intent_list(intent_list)
+    if not norm["ok"]:
+        return {"ok": None, "code": None, "spoken_for": None, "by_you": False, "active_count": None, "held_refs": [],
+                "reason": "cannot confirm the offer is free: read GET /api/swap-v2-intents/<offer_id> before signing; never sign on an unreadable intent list"}
+    active = [r for r in norm["rows"] if r["active"]]
+    held_refs = [r["ref"] for r in active if isinstance(r["ref"], str)]
+    if not active:
+        return {"ok": True, "code": None, "spoken_for": False, "by_you": False, "active_count": 0, "held_refs": [],
+                "reason": "no reserved, broadcast or landed intent holds this offer: safe to build and sign"}
+    t = taker if isinstance(taker, str) and taker else None
+    rf = ref if isinstance(ref, str) and ref else None
+    by_you = any((t is not None and r["taker"] == t) or (rf is not None and r["ref"] == rf) for r in active)
+    if by_you:
+        return {"ok": False, "code": "v2_intent_yours", "reason": V2_RESERVE_CODES["v2_intent_yours"],
+                "spoken_for": True, "by_you": True, "active_count": len(active), "held_refs": held_refs}
+    return {"ok": False, "code": "v2_offer_reserved", "reason": V2_RESERVE_CODES["v2_offer_reserved"],
+            "spoken_for": True, "by_you": False, "active_count": len(active), "held_refs": held_refs}
