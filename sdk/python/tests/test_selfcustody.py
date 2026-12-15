@@ -268,6 +268,57 @@ class SelfCustodyTests(unittest.TestCase):
         self.assertTrue(r["reread"]["fill_on_offer"]); self.assertEqual(r["reread"]["fill_txid"], txid)
         self.assertEqual(len([x for x in mp.seen if x[0] == "POST"]), 1)
 
+    def test_s11_5_submit_v2_intent(self):
+        from poascan.errors import SwapValidationError
+        PATH = "/api/swap-v2-intent"
+        vfill = {"type": "swap-fill", "v": 2, "offer": OFFER, "proof": {"chain": "solana", "ref": "sigABC", "raw": "cmF3"}}
+        # a misshaped fill never sends
+        mp = MockMinepoa({})
+        with self.assertRaises(SwapValidationError):
+            SC.submit_v2_intent(mp, {"type": "swap-fill", "v": 1, "offer": OFFER})
+        self.assertEqual(mp.seen, [])
+        # dry run: no send, targets the intent path, poll is the public status
+        d = SC.submit_v2_intent(mp, vfill)
+        self.assertEqual(d["status"], "dry_run"); self.assertFalse(d["sent"])
+        self.assertEqual(d["request"]["path"], PATH)
+        self.assertEqual(d["poll"], f"/api/swap-v2-intents/{OFFER}")
+        self.assertEqual(mp.seen, [])
+        # stale fill: refused before sending, resign True
+        s = SC.submit_v2_intent(mp, vfill, dry_run=False, approve=lambda p: True, fill_ts=100, node_now_ts=100 + 200)
+        self.assertEqual(s["status"], "stale"); self.assertFalse(s["sent"]); self.assertTrue(s["resign"])
+        self.assertEqual(mp.seen, [])
+        # a fill ts far in the future is a clock skew refusal
+        sk = SC.submit_v2_intent(mp, vfill, dry_run=False, approve=lambda p: True, fill_ts=1000, node_now_ts=1000 - 500)
+        self.assertEqual(sk["status"], "clock_skew"); self.assertFalse(sk["sent"])
+        self.assertEqual(mp.seen, [])
+        # declined when approve says no
+        self.assertEqual(SC.submit_v2_intent(mp, vfill, dry_run=False, approve=lambda p: False)["status"], "declined")
+        self.assertEqual(mp.seen, [])
+        # accepted: POST once to the intent path (never /api/submit), reply normalized
+        mp = MockMinepoa({f"POST {PATH}": {"ok": True, "state": "reserved", "ref": "r1"}})
+        r = SC.submit_v2_intent(mp, vfill, dry_run=False, approve=lambda p: True, fill_ts=1000, node_now_ts=1000)
+        self.assertEqual(r["status"], "reserved"); self.assertTrue(r["sent"])
+        self.assertEqual(r["intent"]["ref"], "r1")
+        self.assertEqual([x for x in mp.seen if x[0] == "POST"], [("POST", PATH, {"fill": vfill})])
+        self.assertFalse(any("/api/submit" in str(x) for x in mp.seen))
+        # an idempotent re-POST of the same fill reports duplicate, not an error
+        mp = MockMinepoa({f"POST {PATH}": {"state": "reserved", "idempotent_replay": True}})
+        self.assertEqual(SC.submit_v2_intent(mp, vfill, dry_run=False, approve=lambda p: True)["status"], "duplicate")
+        # a single-use ref refusal reports the code with resend False
+        mp = MockMinepoa({f"POST {PATH}": {"ok": False, "code": "v2_ref_known"}})
+        rk = SC.submit_v2_intent(mp, vfill, dry_run=False, approve=lambda p: True)
+        self.assertEqual(rk["status"], "v2_ref_known"); self.assertFalse(rk["resend"])
+        # a timeout is "unknown, poll": re-read the public status, never resubmit
+        class M(MockMinepoa):
+            def request(self, method, path, query=None, body=None, headers=None, max_retries=None, timeout=None):
+                self.seen.append((method, path, body))
+                raise TimeoutError("timed out")
+        mp = M({f"/api/swap-v2-intents/{OFFER}": {"state": "reserved", "ref": "r9"}})
+        u = SC.submit_v2_intent(mp, vfill, dry_run=False, approve=lambda p: True)
+        self.assertEqual(u["status"], "unknown, poll"); self.assertFalse(u["resend"])
+        self.assertEqual(u["reread"]["ref"], "r9")
+        self.assertEqual(len([x for x in mp.seen if x[0] == "POST"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
