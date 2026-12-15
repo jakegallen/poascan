@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, validateSwapAsk, validateSwapTtl, validateSwapOffer, isSwapV2Offer } from "../js/src/index.js";
+import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, validateSwapAsk, validateSwapTtl, validateSwapOffer, isSwapV2Offer, v2ErrorOf } from "../js/src/index.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const vectors = JSON.parse(readFileSync(join(HERE, "vectors.json"), "utf8"));
@@ -69,6 +69,7 @@ const FNS = {
   swap_ttl: (c) => { const r = validateSwapTtl(c.args[0]); return { ok: r.ok, seconds: r.seconds, issue_codes: r.issues.map((i) => i.code) }; },
   swap_offer: (c) => { const k = c.kwargs || {}; const r = validateSwapOffer({ amount: k.amount, want: k.want, expiresTs: k.expires_ts, ts: k.ts }); return { ok: r.ok, issue_codes: r.issues.map((i) => i.code), ask_ok: r.ask.ok }; },
   is_swap_v2: (c) => isSwapV2Offer(c.args[0]),
+  v2_error_of: (c) => v2ErrorOf(c.args[0]),
 };
 
 const out = { version: pkgVersion, cases: [] };

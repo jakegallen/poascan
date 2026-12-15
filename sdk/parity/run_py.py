@@ -76,6 +76,7 @@ FNS = {
     "swap_ttl": lambda c: _swap_ttl(poascan.validate_swap_ttl(c["args"][0])),
     "swap_offer": lambda c: _swap_offer(c.get("kwargs", {})),
     "is_swap_v2": lambda c: poascan.is_swap_v2_offer(c["args"][0]),
+    "v2_error_of": lambda c: poascan.v2_error_of(c["args"][0]),
 }
 
 

@@ -1,0 +1,117 @@
+// Swap v2 node error map (S11.5 item 1). Pure and read-only: no network, no key, no money, no broadcast. Takes a node
+// error (a PoascanError, a parsed error body, or a bare code string) and sorts a known swap v2 refusal code into a typed
+// descriptor the caller routes on, carrying only the code's own safe fields (min_want and chain, cancel_after_ts,
+// next_nonce). An unknown code passes through with a kind derived from the HTTP status, never from the node's untrusted
+// message. This maps codes to intent; it never decides to send, retry or sign anything on its own.
+import { cleanText } from "./errors.js";
+
+// The SDK's own routing vocabulary for a v2 error, independent of the HTTP status:
+//   hard      the request is wrong as sent; fix it, do not resend as is.
+//   resign    the signed envelope is stale or wrong (ts, nonce or signature); re-sign with the same proof and resend.
+//   conflict  a write for this offer is already in flight or the state forbids it now; read state, do not resend.
+//   reserved  another taker holds the offer; wait for the reservation to end, nothing was paid.
+//   mine      the caller's own intent already holds the offer; read it, do not open a second.
+//   paused    the operator paused v2; new reservations are refused; wait, do not loop.
+//   retryable safe to try again as sent (the node reports a transient internal failure).
+//   reauth    the credential was refused; get a fresh one from the owner.
+export const V2_ERROR_KINDS = Object.freeze(["hard", "resign", "conflict", "reserved", "mine", "paused", "retryable", "reauth"]);
+
+// code -> { kind, retry, fields, guidance }. retry is true only when the node itself reports a transient, safe-to-resend
+// failure. fields is the frozen list of the code's own extra fields this map surfaces. guidance is a fixed, link-free
+// sentence (never the node's message). Codes and their carried fields are from minepoa go.md "SWAPS v2" and the S11 audit;
+// the exact field names the node sends are UNVERIFIED and read by presence (a missing field is simply absent).
+export const V2_ERROR_CODES = Object.freeze({
+  v2_fill_node_only:     { kind: "hard",     retry: false, fields: [],               guidance: "the node writes the v2 fill: take through the intent path and never build or broadcast a fill yourself" },
+  v2_offer_needs_v2_fill:{ kind: "hard",     retry: false, fields: [],               guidance: "this offer needs a v2 fill, which this SDK version does not build; take through the node intent path" },
+  v2_want_below_min:     { kind: "hard",     retry: false, fields: ["min_want", "chain"], guidance: "the want is below the chain minimum; raise it to at least min_want" },
+  v2_cancel_in_grace:    { kind: "conflict", retry: false, fields: ["cancel_after_ts"], guidance: "a v2 offer cannot be cancelled during the settle grace; wait until cancel_after_ts" },
+  v2_paused:             { kind: "paused",   retry: false, fields: [],               guidance: "v2 is paused: new reservations are refused; wait for the operator, do not loop" },
+  v2_release_without_v:  { kind: "hard",     retry: false, fields: [],               guidance: "a release was sent without v=2; rebuild the offer as v2" },
+  v2_bad_request:        { kind: "hard",     retry: false, fields: [],               guidance: "the v2 request was rejected; fix the request, do not resend as is" },
+  stale_ts:              { kind: "resign",   retry: false, fields: [],               guidance: "the signed timestamp is stale; re-sign with a fresh ts and the same proof" },
+  bad_nonce:             { kind: "resign",   retry: false, fields: ["next_nonce"],   guidance: "the nonce was rejected; re-sign with next_nonce" },
+  bad_sig:               { kind: "resign",   retry: false, fields: [],               guidance: "the signature was rejected; re-sign the envelope" },
+  v2_pending_payment:    { kind: "conflict", retry: false, fields: [],               guidance: "a payment is already pending for this offer; read state before acting" },
+  v2_payer_changed:      { kind: "hard",     retry: false, fields: [],               guidance: "the payer address changed; re-sign from the same address that reserved the offer" },
+  take_in_progress:      { kind: "conflict", retry: false, fields: [],               guidance: "a take is already in progress for this offer; read state, do not resend" },
+  vault_sign_failed:     { kind: "retryable",retry: true,  fields: [],               guidance: "the vault signer failed; safe to retry as sent" },
+  v2_offer_reserved:     { kind: "reserved", retry: false, fields: [],               guidance: "another taker holds this offer; wait for the reservation to end, nothing was paid" },
+  v2_intent_yours:       { kind: "mine",     retry: false, fields: [],               guidance: "your own intent already holds this offer; read it, do not open a second" },
+});
+
+const CODE_RE = /^[a-z0-9_]{3,40}$/;
+
+// kind for an unrecognized code, from the HTTP status alone (never the node message). Mirrors classifyError's status map.
+function kindForStatus(status) {
+  if (status === 401) return "reauth";
+  if (status === 409) return "conflict";
+  if (status === 429 || status === 503) return "retryable";
+  if (typeof status === "number" && status >= 500) return "retryable";
+  return "hard";
+}
+
+// A whole integer from an int or an all-digit string, else null. No float: a ts or nonce is a count.
+function asInt(v) {
+  if (typeof v === "number") return Number.isInteger(v) ? v : null;
+  if (typeof v === "string" && /^-?\d{1,19}$/.test(v.trim())) return parseInt(v.trim(), 10);
+  return null;
+}
+
+// min_want is money: keep an exact string, never a float. A number is stringified; a string is passed through cleaned.
+function asAmount(v) {
+  if (typeof v === "string") return cleanText(v, 40);
+  if (typeof v === "number" && Number.isFinite(v)) return String(v);
+  return null;
+}
+
+function readField(name, body) {
+  const raw = body && typeof body === "object" ? body[name] : undefined;
+  if (raw === undefined || raw === null) return undefined;
+  if (name === "min_want") return asAmount(raw);
+  if (name === "cancel_after_ts" || name === "next_nonce") return asInt(raw);
+  if (name === "chain") return typeof raw === "string" ? cleanText(raw, 20) : undefined;
+  return undefined;
+}
+
+// Pull code, status and body from a PoascanError, a parsed error body object, or a bare code string.
+function unpack(e) {
+  if (e && typeof e === "object") {
+    // PoascanError-shaped: has its own code/status/body. A plain body object: read code from code or a code-shaped error.
+    const body = e.body && typeof e.body === "object" ? e.body : e;
+    const status = typeof e.status === "number" ? e.status : null;
+    let code = typeof e.code === "string" && e.code ? e.code : null;
+    if (!code && body && typeof body.code === "string" && body.code) code = body.code;
+    if (!code && body && typeof body.error === "string" && CODE_RE.test(body.error)) code = body.error;
+    return { code, status, body };
+  }
+  if (typeof e === "string") return { code: CODE_RE.test(e) ? e : null, status: null, body: {} };
+  return { code: null, status: null, body: {} };
+}
+
+/**
+ * Sort a node error into a typed swap v2 descriptor. Returns:
+ *   { code, known, kind, retry, status, fields, guidance }
+ * known is true for a recognized v2 code (kind, retry and guidance come from V2_ERROR_CODES, fields carries only that
+ * code's own fields when present). For an unknown code known is false, kind comes from the HTTP status, retry is true only
+ * when that kind is "retryable", fields is empty and guidance is a fixed sentence. Pure: it reads, it never acts.
+ */
+export function v2ErrorOf(e) {
+  const { code, status, body } = unpack(e);
+  const spec = code && Object.prototype.hasOwnProperty.call(V2_ERROR_CODES, code) ? V2_ERROR_CODES[code] : null;
+  if (spec) {
+    const fields = {};
+    for (const name of spec.fields) {
+      const v = readField(name, body);
+      if (v !== undefined && v !== null) fields[name] = v;
+    }
+    return { code, known: true, kind: spec.kind, retry: spec.retry, status, fields, guidance: spec.guidance };
+  }
+  const kind = kindForStatus(status);
+  return { code, known: false, kind, retry: kind === "retryable", status, fields: {},
+    guidance: "unrecognized swap v2 error code: route by status and read state before any resend" };
+}
+
+/** True when a code is a recognized swap v2 error code. */
+export function isV2ErrorCode(code) {
+  return typeof code === "string" && Object.prototype.hasOwnProperty.call(V2_ERROR_CODES, code);
+}
