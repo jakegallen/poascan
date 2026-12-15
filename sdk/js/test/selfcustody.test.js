@@ -299,6 +299,20 @@ test("S11.5 submitV2Intent: dry-run default, stale/skew refusal, accepted once t
   mp = mockMinepoa({ [`POST ${PATH}`]: { ok: false, code: "v2_ref_known" } });
   const rk = await SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => true });
   assert.equal(rk.status, "v2_ref_known"); assert.equal(rk.resend, false);
+  // R1 v2_ref_spent (single-use ref across ALL offers): a refused take leaves no reservation; steer to a NEW payment, not a poll/resend
+  const spent409 = Object.assign(new Error("ref spent"), { status: 409, body: { code: "v2_ref_spent" } });
+  mp = mockMinepoa({ [`POST ${PATH}`]: spent409 });
+  const rs = await SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => true });
+  assert.equal(rs.status, "v2_ref_spent"); assert.equal(rs.resend, false); assert.equal(rs.newRef, true);
+  assert.equal(rs.httpStatus, 409); assert.equal(rs.sent, true);
+  assert.ok(!rs.intent || rs.intent.active !== true, "no reservation is held on a ref-spent refusal");
+  assert.match(rs.next, /new payment/i);
+  assert.doesNotMatch(rs.next, /do not resend\b/i);
+  // same via a 200 body code: also newRef, no reservation
+  mp = mockMinepoa({ [`POST ${PATH}`]: { ok: false, code: "v2_ref_spent" } });
+  const rs2 = await SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => true });
+  assert.equal(rs2.status, "v2_ref_spent"); assert.equal(rs2.resend, false); assert.equal(rs2.newRef, true);
+  assert.ok(rs2.intent.active !== true, "no reservation is held on a ref-spent refusal (200 body)");
   // timeout is unknown-poll: re-read the public status, never resubmit
   const t = new Error("timed out");
   mp = mockMinepoa({ [`POST ${PATH}`]: t, [`/api/swap-v2-intents/${OFFER}`]: { state: "reserved", ref: "r9" } });

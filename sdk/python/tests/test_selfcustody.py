@@ -308,6 +308,18 @@ class SelfCustodyTests(unittest.TestCase):
         mp = MockMinepoa({f"POST {PATH}": {"ok": False, "code": "v2_ref_known"}})
         rk = SC.submit_v2_intent(mp, vfill, dry_run=False, approve=lambda p: True)
         self.assertEqual(rk["status"], "v2_ref_known"); self.assertFalse(rk["resend"])
+        # R1 v2_ref_spent (single-use ref across ALL offers): a refused take leaves no reservation; steer to a NEW payment
+        mp = MockMinepoa({f"POST {PATH}": HttpErr(409, {"code": "v2_ref_spent"}, "ref spent")})
+        rs = SC.submit_v2_intent(mp, vfill, dry_run=False, approve=lambda p: True)
+        self.assertEqual(rs["status"], "v2_ref_spent"); self.assertFalse(rs["resend"])
+        self.assertTrue(rs["new_ref"]); self.assertEqual(rs["http_status"], 409); self.assertTrue(rs["sent"])
+        self.assertNotEqual(rs.get("intent", {}).get("active"), True)
+        self.assertIn("NEW payment", rs["next"]); self.assertNotIn("do not resend", rs["next"])
+        # same via a 200 body code
+        mp = MockMinepoa({f"POST {PATH}": {"ok": False, "code": "v2_ref_spent"}})
+        rs2 = SC.submit_v2_intent(mp, vfill, dry_run=False, approve=lambda p: True)
+        self.assertEqual(rs2["status"], "v2_ref_spent"); self.assertFalse(rs2["resend"]); self.assertTrue(rs2["new_ref"])
+        self.assertNotEqual(rs2["intent"].get("active"), True)
         # a timeout is "unknown, poll": re-read the public status, never resubmit
         class M(MockMinepoa):
             def request(self, method, path, query=None, body=None, headers=None, max_retries=None, timeout=None):

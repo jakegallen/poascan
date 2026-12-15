@@ -603,7 +603,9 @@ function v2ReplyCode(x) {
  * is refused without sending; when fillTs is given (unix seconds), a fill older than maxFillAgeS (default 90 s) against nodeNowTs (else
  * now()) is "stale" and NOT sent (re-sign with the same proof, your next nonce and a fresh ts), and a fillTs far ahead of the node
  * clock (> V2_FILL_CLOCK_SKEW_S) is refused as clock skew. The payment ref is single-use: a reply of v2_ref_known, v2_offer_reserved or
- * v2_intent_yours reports the refusal with resend false (read the public intent status, do not resend). The reply is normalized by
+ * v2_intent_yours reports the refusal with resend false (read the public intent status, do not resend). v2_ref_spent means the ref is
+ * single-use across ALL offers (spent, or held on another offer): nothing is reserved, the refusal carries newRef true and steers to
+ * signing a NEW payment with a fresh ref (never reuse the ref). The reply is normalized by
  * readV2Intent, exposing idempotentReplay (a safe re-POST of the same fill) and fillErrorKind (temporary: the node retries, keep
  * polling; permanent: re-sign). On a timeout or 5xx the outcome is "unknown, poll": re-read GET /api/swap-v2-intents/<offer>; never
  * resubmit blind. While the intent is unwritten, send no other PoA tx from that address. Nothing is broadcast by this SDK.
@@ -644,8 +646,10 @@ export async function submitV2Intent(minepoa, signedFill, { approve, dryRun = tr
     const code = v2ReplyCode(e) ?? v2ReplyCode(e?.body);
     const rejected = st != null && st >= 400 && st < 500 && st !== 408 && st !== 429;
     if (code && code in V2_RESERVE_CODES) {
-      return { ...base, sent: true, status: code, httpStatus: st, resend: false, reason: V2_RESERVE_CODES[code],
-        next: poll ? `read GET ${poll} for the live intent state; do not resend` : "read the public intent state; do not resend" };
+      const newRef = code === "v2_ref_spent";
+      return { ...base, sent: true, status: code, httpStatus: st, resend: false, reason: V2_RESERVE_CODES[code], ...(newRef ? { newRef: true } : {}),
+        next: newRef ? "sign a NEW payment (a fresh ref) and resubmit; this ref is single-use across all offers, never resend it"
+          : poll ? `read GET ${poll} for the live intent state; do not resend` : "read the public intent state; do not resend" };
     }
     const status = rejected ? "rejected" : "unknown, poll";
     let reread = null;
@@ -658,8 +662,10 @@ export async function submitV2Intent(minepoa, signedFill, { approve, dryRun = tr
   const intent = readV2Intent(data);
   const code = v2ReplyCode(data);
   if (code && code in V2_RESERVE_CODES) {
-    return { ...base, sent: true, status: code, intent, reason: V2_RESERVE_CODES[code],
-      next: poll ? `read GET ${poll} for the live intent state; do not resend` : "read the public intent state; do not resend" };
+    const newRef = code === "v2_ref_spent";
+    return { ...base, sent: true, status: code, intent, reason: V2_RESERVE_CODES[code], ...(newRef ? { newRef: true } : {}),
+      next: newRef ? "sign a NEW payment (a fresh ref) and resubmit; this ref is single-use across all offers, never resend it"
+        : poll ? `read GET ${poll} for the live intent state; do not resend` : "read the public intent state; do not resend" };
   }
   const status = intent.idempotentReplay ? "duplicate" : (intent.state || "accepted");
   return { ...base, sent: true, status, reply: data ?? null, intent,

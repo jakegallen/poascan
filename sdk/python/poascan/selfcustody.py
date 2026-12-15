@@ -643,7 +643,9 @@ def submit_v2_intent(minepoa, signed_fill, approve=None, dry_run=True, send=None
     fill is refused without sending; when fill_ts is given, a fill older than max_fill_age_s (default 90 s) against node_now_ts (else
     now()) is "stale" and NOT sent (re-sign with the same proof, your next nonce and a fresh ts), and a fill_ts far ahead of the node
     clock (> V2_FILL_CLOCK_SKEW_S) is refused as clock skew. The payment ref is single-use: a reply of v2_ref_known, v2_offer_reserved
-    or v2_intent_yours reports the refusal with resend False (read the public intent status, do not resend). The reply is normalized by
+    or v2_intent_yours reports the refusal with resend False (read the public intent status, do not resend). v2_ref_spent means the ref
+    is single-use across ALL offers (spent, or held on another offer): nothing is reserved, the refusal carries new_ref True and steers
+    to signing a NEW payment with a fresh ref (never reuse the ref). The reply is normalized by
     read_v2_intent, exposing idempotent_replay (a safe re-POST of the same fill) and fill_error_kind (temporary: the node retries, keep
     polling; permanent: re-sign). On a timeout or 5xx the outcome is "unknown, poll": re-read GET /api/swap-v2-intents/<offer>; never
     resubmit blind. While the intent is unwritten, send no other PoA tx from that address. Returns a dict; nothing is broadcast by this SDK."""
@@ -683,8 +685,11 @@ def submit_v2_intent(minepoa, signed_fill, approve=None, dry_run=True, send=None
         code = _v2_reply_code(e) or _v2_reply_code(body)
         rejected = isinstance(st, int) and 400 <= st < 500 and st not in (408, 429)
         if code in V2_RESERVE_CODES:
+            new_ref = code == "v2_ref_spent"
             return {**base, "sent": True, "status": code, "http_status": st, "resend": False,
-                    "reason": V2_RESERVE_CODES[code], "next": f"read GET {poll} for the live intent state; do not resend" if poll else "read the public intent state; do not resend"}
+                    "reason": V2_RESERVE_CODES[code], **({"new_ref": True} if new_ref else {}),
+                    "next": "sign a NEW payment (a fresh ref) and resubmit; this ref is single-use across all offers, never resend it" if new_ref
+                    else (f"read GET {poll} for the live intent state; do not resend" if poll else "read the public intent state; do not resend")}
         status = "rejected" if rejected else "unknown, poll"
         reread = read_v2_intent(_read_json(minepoa, poll)["body"]) if (status == "unknown, poll" and poll) else None
         return {**base, "sent": True, "status": status, "http_status": st, "paused": is_v2_paused(e) or is_v2_paused(body),
@@ -694,8 +699,11 @@ def submit_v2_intent(minepoa, signed_fill, approve=None, dry_run=True, send=None
     intent = read_v2_intent(data)
     code = _v2_reply_code(data)
     if code in V2_RESERVE_CODES:
+        new_ref = code == "v2_ref_spent"
         return {**base, "sent": True, "status": code, "intent": intent, "reason": V2_RESERVE_CODES[code],
-                "next": f"read GET {poll} for the live intent state; do not resend" if poll else "read the public intent state; do not resend"}
+                **({"new_ref": True} if new_ref else {}),
+                "next": "sign a NEW payment (a fresh ref) and resubmit; this ref is single-use across all offers, never resend it" if new_ref
+                else (f"read GET {poll} for the live intent state; do not resend" if poll else "read the public intent state; do not resend")}
     status = "duplicate" if intent["idempotent_replay"] else (intent["state"] or "accepted")
     return {**base, "sent": True, "status": status, "reply": data, "intent": intent,
             "next": f"poll GET {poll} for the intent state (reserved, broadcast, landed); never resubmit blind" if poll else "poll the public intent state; never resubmit blind"}
