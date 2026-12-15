@@ -248,7 +248,9 @@ function ordersLoginError(e) {
 /** The pinned 409 codes that mean the order was already revoked (idempotent: treat as success), not too_late. */
 const ALREADY_REVOKED_CODES = Object.freeze(["already_revoked", "order_revoked", "already_done"]);
 /** A 409 that means the order was already revoked (idempotent: treat as success), not too_late. Matches a pinned code exactly,
- *  then falls back to the shape regex for a host that spells the same meaning differently. */
+ *  then falls back to the shape regex for a host that spells the same meaning differently. The fallback covers, case insensitively:
+ *  already_revoked / already-revoked / alreadyrevoked / already_revoke (the revok stem), order_revoked / order-revoked / orderrevoked,
+ *  and already_done / already-done / alreadydone. too_late and any other 409 code are not matched and still raise Conflict. */
 function isAlreadyRevoked(e) {
   const code = e && typeof e.code === "string" ? e.code : "";
   if (ALREADY_REVOKED_CODES.includes(code.toLowerCase())) return true;

@@ -202,6 +202,23 @@ class TestBookDeltasStream(unittest.TestCase):
         self.assertEqual([e["event"] for e in evs], ["trade"])   # recovered on the next poll after the 503 backoff
         self.assertGreaterEqual(polls["n"], 2)
 
+    def test_unwrapped_oserror_in_polling_backs_off_and_continues(self):
+        # A read-time OSError _request does not name (eg ssl.SSLError) reaches the polling loop unwrapped, not as a PoascanError.
+        # It must back off like a transient 5xx and keep polling, not propagate out of the fallback.
+        import ssl
+        polls = {"n": 0}
+        def fn(n, req):
+            if "/book/deltas/stream" in req.full_url:
+                return urllib.error.URLError("down")
+            polls["n"] += 1
+            if polls["n"] == 1:
+                return ssl.SSLError("read failed")
+            return (200, {"v": 70, "events": [{"type": "trade", "v": 70, "id": "t", "poa": "1", "px": "0.05"}]})
+        c = swap(fn, max_retries=0)
+        evs = take(c.book_deltas_stream(max_reconnects=0, poll_interval=0), 1)
+        self.assertEqual([e["event"] for e in evs], ["trade"])   # recovered on the next poll after the SSLError backoff
+        self.assertGreaterEqual(polls["n"], 2)
+
     def test_non_transient_error_in_polling_propagates(self):
         # 400/404 are "route unsupported", not errors; a 401 is a real non-transient error and must propagate, not back off.
         def fn(n, req):

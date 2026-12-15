@@ -49,7 +49,9 @@ _ALREADY_REVOKED_CODES = ("already_revoked", "order_revoked", "already_done")
 
 def _orders_already_revoked(e):
     """S10 item 2: a 409 that means the order was already revoked (idempotent: treat as success), not too_late. Matches a pinned
-    code exactly, then falls back to the shape regex for a host that spells the same meaning differently."""
+    code exactly, then falls back to the shape regex for a host that spells the same meaning differently. The fallback covers, case
+    insensitively: already_revoked / already-revoked / alreadyrevoked / already_revoke (the revok stem), order_revoked / order-revoked
+    / orderrevoked, and already_done / already-done / alreadydone. too_late and any other 409 code are not matched and still raise."""
     code = str(getattr(e, "code", "") or "")
     if code.lower() in _ALREADY_REVOKED_CODES:
         return True
@@ -443,6 +445,13 @@ class SwapClient(_Base, _swap.SwapOps):
                         status = getattr(e, "status", None)
                         if status is not None and status < 500:
                             raise
+                        self._sleep(backoff)
+                        backoff = min(backoff * 2, 30.0)
+                        continue
+                    except OSError:
+                        # _request wraps URLError, TimeoutError and ConnectionError as PoascanError, but a read-time OSError it
+                        # does not name (eg ssl.SSLError) reaches here unwrapped. Treat it like a transient 5xx: back off (capped)
+                        # and keep polling, so a non-PoascanError network error does not propagate out of the fallback.
                         self._sleep(backoff)
                         backoff = min(backoff * 2, 30.0)
                         continue
