@@ -9,7 +9,9 @@ from poascan import (V2_INTENT, V2_RESERVE_CODES, is_v2_paused, v2_min_want, v2_
                      V2_LATE_PAYMENT_WINDOW_S, v2_reservation_ttl, v2_cutoff_guard, v2_reservation_life,
                      v2_pre_sign_guard, v2_ref_spent_guard,
                      HOSTED_V2, HOSTED_V2_ROUTES, HOSTED_V2_CODES, hosted_v2_decision, classify_hosted_v2_reply,
-                     build_hosted_v2_swap_take, read_hosted_v2_swap_take, v2_outcome)
+                     build_hosted_v2_swap_take, read_hosted_v2_swap_take, v2_outcome,
+                     V2_MAX_TX_AGE_S, V2_MAX_TX_AGE_PARAM, V2_PAUSED_PARAM, v2_max_tx_age_s, v2_reserve_pause_guard,
+                     v2_pause_held_decision)
 
 PAR = {"external_final_k": 3, "swap_v2_settle_grace_s": 600, "swap_v2_attest_window_s": 1200, "swap_v2_att_skew_s": 300}
 OFFER_A = "a9d68e89" + "0" * 56  # dead-fill audit offer shape
@@ -518,6 +520,65 @@ class TestV2Outcome(unittest.TestCase):
             except Exception as e:  # noqa: BLE001
                 self.fail("v2_outcome raised on %r: %r" % (bad, e))
 
+
+
+class TestOperatorPause(unittest.TestCase):
+    def test_v2_max_tx_age_s(self):
+        self.assertEqual(V2_MAX_TX_AGE_S, 1800)
+        self.assertEqual(V2_MAX_TX_AGE_PARAM, "max_tx_age_s")
+        self.assertEqual(v2_max_tx_age_s(None), 1800)
+        self.assertEqual(v2_max_tx_age_s({}), 1800)
+        self.assertEqual(v2_max_tx_age_s({"max_tx_age_s": 600}), 600)
+        self.assertEqual(v2_max_tx_age_s({"max_tx_age_s": "900"}), 900)
+        self.assertEqual(v2_max_tx_age_s({"max_tx_age_s": 0}), 1800)
+        self.assertEqual(v2_max_tx_age_s({"max_tx_age_s": -5}), 1800)
+        self.assertEqual(v2_max_tx_age_s({"max_tx_age_s": True}), 1800)
+
+    def test_v2_reserve_pause_guard(self):
+        self.assertEqual(V2_PAUSED_PARAM, "swap_v2_paused")
+        self.assertTrue(v2_reserve_pause_guard()["ok"])
+        self.assertTrue(v2_reserve_pause_guard(state={})["ok"])
+        self.assertFalse(v2_reserve_pause_guard(state={"code": "v2_paused"})["ok"])
+        self.assertFalse(v2_reserve_pause_guard(state="v2_paused")["ok"])
+        self.assertFalse(v2_reserve_pause_guard(params={"swap_v2_paused": True})["ok"])
+        self.assertFalse(v2_reserve_pause_guard(params={"swap_v2_paused": "true"})["ok"])
+        self.assertFalse(v2_reserve_pause_guard(params={"swap_v2_paused": "1"})["ok"])
+        self.assertTrue(v2_reserve_pause_guard(params={"swap_v2_paused": False})["ok"])
+        blocked = v2_reserve_pause_guard(state={"code": "v2_paused"})
+        self.assertEqual(blocked["code"], "v2_paused")
+        self.assertTrue(blocked["paused"])
+
+    def test_v2_pause_held_decision(self):
+        not_paused = v2_pause_held_decision(state={}, fill_ts=1000, now_ts=2000)
+        self.assertFalse(not_paused["paused"])
+        self.assertFalse(not_paused["resign"])
+        self.assertFalse(not_paused["retry"])
+        fresh = v2_pause_held_decision(state={"code": "v2_paused"}, fill_ts=1000, now_ts=1500)
+        self.assertTrue(fresh["paused"])
+        self.assertEqual(fresh["age_s"], 500)
+        self.assertFalse(fresh["stale"])
+        self.assertTrue(fresh["retry"])
+        self.assertFalse(fresh["resign"])
+        stale = v2_pause_held_decision(state={"code": "v2_paused"}, fill_ts=1000, now_ts=1000 + 1800, offer_expires_ts=9999999999)
+        self.assertTrue(stale["stale"])
+        self.assertTrue(stale["resign"])
+        self.assertFalse(stale["retry"])
+        self.assertTrue(stale["offer_open"])
+        closed = v2_pause_held_decision(state={"code": "v2_paused"}, fill_ts=1000, now_ts=5000, offer_expires_ts=4000)
+        self.assertTrue(closed["stale"])
+        self.assertFalse(closed["offer_open"])
+        self.assertFalse(closed["resign"])
+        self.assertFalse(closed["retry"])
+        unknown = v2_pause_held_decision(state={"code": "v2_paused"})
+        self.assertTrue(unknown["paused"])
+        self.assertIsNone(unknown["age_s"])
+        self.assertIsNone(unknown["stale"])
+        self.assertTrue(unknown["retry"])
+        self.assertFalse(unknown["resign"])
+        tuned = v2_pause_held_decision(state={"code": "v2_paused"}, fill_ts=1000, now_ts=1700, offer_expires_ts=9999999999, params={"max_tx_age_s": 600})
+        self.assertEqual(tuned["max_tx_age_s"], 600)
+        self.assertTrue(tuned["stale"])
+        self.assertTrue(tuned["resign"])
 
 if __name__ == "__main__":
     unittest.main()

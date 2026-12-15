@@ -19,7 +19,8 @@ __all__ = ["V2_INTENT", "V2_RESERVE_CODES", "is_v2_paused", "v2_min_want", "v2_m
            "classify_v2_fill_error", "V2_LATE_PAYMENT_WINDOW_S", "v2_reservation_ttl", "v2_cutoff_guard",
            "v2_reservation_life", "v2_pre_sign_guard", "v2_ref_spent_guard",
            "HOSTED_V2", "HOSTED_V2_ROUTES", "HOSTED_V2_CODES", "hosted_v2_decision", "classify_hosted_v2_reply",
-           "build_hosted_v2_swap_take", "read_hosted_v2_swap_take", "v2_outcome"]
+           "build_hosted_v2_swap_take", "read_hosted_v2_swap_take", "v2_outcome",
+           "V2_MAX_TX_AGE_S", "V2_MAX_TX_AGE_PARAM", "V2_PAUSED_PARAM", "v2_max_tx_age_s", "v2_reserve_pause_guard", "v2_pause_held_decision"]
 
 #: Constants for the v2 intent path. Paths are relative to BASE. min_want are the DOCUMENTED defaults in WHOLE asset units; the node
 #: value in force is operator-tunable and read from GET /api/params (see v2_min_want). intent_cutoff_s is the minimum lifetime that
@@ -1101,3 +1102,71 @@ def v2_outcome(offer=None, intent=None, refunds=None, balances=None, params=None
                     "attest deadline D plus swap_v2_att_skew_s passed with a checked refund source and no refund: released",
                     released=True)
     return _out("settling", "node", "filled, no refund, deadline (D plus skew) not passed or unknown and no qualifying quorum yet", settling=True)
+
+
+# S11.5 item 7 (operator pause). go.md: an operator pause (code v2_paused) stops NEW reservations (no reserve, no broadcast, no fill
+# while paused). A held fill the node is still retrying stays temporary until it ages past max_tx_age_s (documented 1800 s, the value
+# in force is operator-tunable via GET /api/params max_tx_age_s), at which point it is permanent and must be RE-SIGNED while the offer
+# is still open. swap_v2_paused is the optional /api/params flag that reports a pause before any error reply comes back.
+V2_MAX_TX_AGE_S = 1800
+V2_MAX_TX_AGE_PARAM = "max_tx_age_s"
+V2_PAUSED_PARAM = "swap_v2_paused"
+
+
+def v2_max_tx_age_s(params=None):
+    """The v2 held-fill max age in seconds: the value in force from a GET /api/params dict when present (operator-tunable), else the
+    documented default (1800). A held fill older than this is stale and the node reports it permanent. Pure: no network."""
+    g = params.get(V2_MAX_TX_AGE_PARAM) if isinstance(params, dict) else None
+    if isinstance(g, int) and not isinstance(g, bool) and g > 0:
+        return g
+    if isinstance(g, str) and _UINT_RE.match(g) and int(g) > 0:
+        return int(g)
+    return V2_MAX_TX_AGE_S
+
+
+def v2_reserve_pause_guard(state=None, params=None):
+    """Pre-reserve operator-pause guard: while swaps v2 are paused the node takes NO new reservation, so a taker must not build or sign
+    a payment for a new reservation. state is an optional status/error reply (or the paused code string) and params an optional GET
+    /api/params dict carrying swap_v2_paused. Returns {"ok", "code", "paused", "reason"}: ok=False (do not reserve) when paused,
+    ok=True otherwise. Pure: no network, no keys, nothing signed."""
+    flag = params.get(V2_PAUSED_PARAM) if isinstance(params, dict) else None
+    param_paused = flag is True or flag == "true" or flag == 1 or flag == "1"
+    paused = is_v2_paused(state) or param_paused
+    if paused:
+        return {"ok": False, "code": "v2_paused", "paused": True,
+                "reason": "swaps v2 are paused: no new reservation is taken, do not build or sign a payment"}
+    return {"ok": True, "code": None, "paused": False, "reason": "not paused: a new reservation may be built"}
+
+
+def v2_pause_held_decision(state=None, fill_ts=None, now_ts=None, offer_expires_ts=None, params=None):
+    """Decide what a taker who already HOLDS an in-flight v2 fill should do while swaps v2 are paused, from the fill's age. Per go.md
+    the node resumes a paused swap by itself and keeps retrying a held fill, so a fresh held fill is temporary (keep polling, never
+    re-sign). But a held fill at or past max_tx_age_s (documented 1800 s, operator-tunable) goes stale: the node reports it permanent
+    and it must be re-signed (same proof, next nonce, fresh ts) WHILE THE OFFER IS STILL OPEN; a closed offer can no longer be taken.
+    state is a status/error reply (or the paused code), fill_ts is when the held fill was signed and now_ts is the caller's clock
+    (both unix seconds). Returns {"paused", "age_s", "max_tx_age_s", "stale", "resign", "retry", "offer_open", "code", "reason"}.
+    Fail closed: when paused but the age is unknown, resign is False and retry is True (keep polling, never re-sign blind). This never
+    signs. Pure: no network."""
+    paused = is_v2_paused(state)
+    max_age = v2_max_tx_age_s(params)
+    ft = _as_int(fill_ts)
+    nt = _as_int(now_ts)
+    age_s = nt - ft if ft is not None and nt is not None and nt >= ft else None
+    et = _as_int(offer_expires_ts)
+    offer_open = (nt < et) if et is not None and nt is not None else None  # None = unknown
+    if not paused:
+        return {"paused": False, "age_s": age_s, "max_tx_age_s": max_age, "stale": False, "resign": False, "retry": False,
+                "offer_open": offer_open, "code": None, "reason": "swaps v2 are not paused on this reply"}
+    stale = (age_s >= max_age) if age_s is not None else None
+    if stale is True:
+        if offer_open is False:
+            return {"paused": True, "age_s": age_s, "max_tx_age_s": max_age, "stale": True, "resign": False, "retry": False,
+                    "offer_open": False, "code": "v2_paused",
+                    "reason": "held fill is past max_tx_age_s but the offer has closed: it can no longer be taken, stop"}
+        return {"paused": True, "age_s": age_s, "max_tx_age_s": max_age, "stale": True, "resign": True, "retry": False,
+                "offer_open": offer_open, "code": "v2_paused",
+                "reason": f"held fill is at or past max_tx_age_s ({max_age} s): re-sign (same proof, next nonce, fresh ts) while the offer is open"}
+    return {"paused": True, "age_s": age_s, "max_tx_age_s": max_age, "stale": stale, "resign": False, "retry": True,
+            "offer_open": offer_open, "code": "v2_paused",
+            "reason": "paused and the held fill age is unknown: keep polling, do not re-sign" if stale is None
+            else "paused but the held fill is within max_tx_age_s: the node retries by itself, keep polling"}

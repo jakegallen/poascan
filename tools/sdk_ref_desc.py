@@ -2,6 +2,9 @@
 uses a JSDoc or docstring first and falls back to this table; tools/sdk_docs_test.py fails when a public name has neither, so a new
 export cannot ship undocumented. Keys are the JavaScript name or the Python name. No em dashes."""
 DESC = {
+    "V2_MAX_TX_AGE_S": "The documented default seconds a held v2 fill stays valid before the node reports it permanent and it must be re-signed (1800).",
+    "V2_MAX_TX_AGE_PARAM": "The GET /api/params key for the operator-tunable held-fill max age that supersedes the 1800 s default: max_tx_age_s.",
+    "V2_PAUSED_PARAM": "The GET /api/params flag that reports an operator pause of swaps v2 before an error reply comes back: swap_v2_paused.",
     # S11.5 item 3 swap v2 hosted take split (unreleased)
     "HOSTED_V2": "The hosted take routes for a swap v2 offer: take_path /api/hosted/swap-take (vault bearer), intent_path /api/hosted/swap-v2-intent (own verified address), link_auto_path /api/link-auto (pk_-only opt-in).",
     "HOSTED_V2_ROUTES": "The route labels hostedV2Decision returns: hosted_vault_take, hosted_byo_intent and v1_hosted.",
