@@ -69,6 +69,8 @@ s = sign_tx(built, signer)
 sent = submit_signed_tx(c.minepoa, s["signed"], approve=approve, dry_run=True)
 ```
 
+This `swap-fill` example is a v1 (receipt) fill. A swap v2 (attested release) offer is different: this SDK version cannot build the v2 intent fill, so `buildSelfCustodyFill` and the `swap-fill` builder refuse a v2 offer before any payment. The v2 fill builders arrive in 0.10.0. Do not hand-write a v2 fill.
+
 Details:
 
 - Python spells the `from` option `from_` (`build_unsigned_tx`, `build_self_custody_fill`, `self_custody_maker_preflight`).

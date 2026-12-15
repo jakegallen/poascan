@@ -118,9 +118,9 @@ class SwapValidationError(PoascanError, ValueError):
 
 class SwapV2UnsupportedError(PoascanError):
     """A swap v2 (attested release) flow this SDK version does not build. code is "swap_v2_unsupported".
-    Take a v2 offer through the node intent path (POST /api/swap-v2-intent); this SDK version does not build the v2 fill yet."""
+    This SDK version cannot build the v2 intent fill; the v2 fill builders arrive in 0.10.0. Do not hand-write a v2 fill."""
 
-    def __init__(self, message="swap v2 take goes through the node intent path (POST /api/swap-v2-intent); this SDK version does not build the v2 fill yet", reason=None):
+    def __init__(self, message="this SDK version cannot build the v2 intent fill; the v2 fill builders arrive in 0.10.0. Do not hand-write a v2 fill.", reason=None):
         super().__init__(message, code="swap_v2_unsupported")
         if reason:
             self.reason = reason

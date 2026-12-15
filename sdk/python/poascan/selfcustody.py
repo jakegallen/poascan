@@ -368,13 +368,13 @@ def build_unsigned_tx(minepoa, type, from_=None, signer=None, nonce=None, cid=No
     if not _POA_ADDR.match(str(addr or "")):
         raise ValueError("from_ (or signer.address) must be a poa1 address")
     # S9 part 1: refuse swap v2 (attested release) at the builder. No silent drop of v, release, raw or proof; a v other than 2
-    # answers v2_unknown_version at the node. Part 2 adds the real v2 builders; until then take a v2 offer through the node intent path (POST /api/swap-v2-intent).
+    # answers v2_unknown_version at the node. Part 2 (0.10.0) adds the real v2 intent builders; until then a v2 offer cannot be taken by this SDK version.
     if type in ("swap-offer", "swap-fill"):
         present = [k for k in ("v", "release", "raw", "proof") if fields.get(k) is not None]
         if present:
             bad_v = fields.get("v") is not None and fields.get("v") != 2 and fields.get("v") != "2"
             raise SwapV2UnsupportedError("unknown swap version on a self-custody builder; the node answers v2_unknown_version" if bad_v else
-                                         "swap v2 take goes through the node intent path (POST /api/swap-v2-intent); this SDK version does not build the v2 fill yet",
+                                         "this SDK version cannot build the v2 intent fill; the v2 fill builders arrive in 0.10.0. Do not hand-write a v2 fill.",
                                          reason="v2_unknown_version" if bad_v else "swap_v2_builder_unavailable")
     eff_ts = ts if isinstance(ts, int) and not isinstance(ts, bool) else int(now())
     f = _fields_for(type, fields)
@@ -850,7 +850,7 @@ def build_self_custody_fill(minepoa, signer=None, from_=None, offer=None, chain=
     # A v1 pay on a v2 offer is refused by the node after the external payment lands, so this is a funds guard: refuse before paying.
     if is_swap_v2_offer(offer_row):
         return {"ok": False, "reason": "swap_v2_unsupported", "offer_row": offer_row, "unsigned": None,
-                "detail": "this offer is swap v2 (attested release); this SDK version does not build the v2 fill yet. Take it through the node intent path (POST /api/swap-v2-intent)."}
+                "detail": "this offer is swap v2 (attested release); this SDK version cannot build the v2 intent fill, so it is refused before any payment. The v2 fill builders arrive in 0.10.0. Do not hand-write a v2 fill."}
     sig = recv_sig
     if sig is None and isinstance(receipt, str):
         sig = receipt

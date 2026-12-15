@@ -74,10 +74,10 @@ export class SwapValidationError extends TypeError {
 }
 /**
  * A swap v2 (attested release) flow this SDK version does not build. Extends PoascanError so existing catch blocks still catch it.
- * .code is "swap_v2_unsupported". Take a v2 offer through the node intent path (POST /api/swap-v2-intent); this SDK version does not build the v2 fill yet.
+ * .code is "swap_v2_unsupported". This SDK version cannot build the v2 intent fill; the v2 fill builders arrive in 0.10.0. Do not hand-write a v2 fill.
  */
 export class SwapV2UnsupportedError extends PoascanError {
-  constructor(message = "swap v2 take goes through the node intent path (POST /api/swap-v2-intent); this SDK version does not build the v2 fill yet", { reason = null } = {}) {
+  constructor(message = "this SDK version cannot build the v2 intent fill; the v2 fill builders arrive in 0.10.0. Do not hand-write a v2 fill.", { reason = null } = {}) {
     super(message, { code: "swap_v2_unsupported" });
     this.name = "SwapV2UnsupportedError";
     if (reason) this.reason = reason;
