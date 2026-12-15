@@ -148,6 +148,25 @@ test("bookDeltasStream: after pollsBeforeRetry polls it retries the SSE stream i
   assert.ok(streamHits >= 2, "the SSE stream was retried after the polling window");
 });
 
+test("bookDeltasStream: the retried SSE after a polling window resumes from the polled v, not the stale frame id", async () => {
+  let streamHits = 0;
+  const f = fakeFetch((n, url) => {
+    if (url.includes("/book/deltas/stream")) {
+      streamHits++;
+      if (streamHits === 1) throw new Error("down");   // first SSE (resuming from id 30) is lost -> polling fallback
+      return sse(["id: 46\nevent: trade\ndata: {\"id\":\"t2\",\"poa\":\"5\",\"px\":\"0.05\"}\n\n"], { hang: true });   // the retried stream
+    }
+    return json({ v: 45, events: [{ type: "offer_changed", v: 45, id: "o", px: "0.06" }] });   // the one poll moves lastV to 45
+  });
+  const c = swap(f);
+  const evs = await collect(c.bookDeltasStream({ last: "30", maxReconnects: 0, pollsBeforeRetry: 1, pollIntervalMs: 0, random: () => 0 }), 2);
+  assert.deepEqual(evs.map((e) => e.event), ["offer_changed", "trade"]);
+  const streamCalls = f.calls.filter((x) => x.url.includes("/book/deltas/stream"));
+  assert.ok(streamCalls.length >= 2, "the SSE stream was retried after the polling window");
+  assert.equal(streamCalls[0].init.headers["Last-Event-ID"], "30");   // first connect resumed from the given id
+  assert.equal(streamCalls[1].init.headers["Last-Event-ID"], "45");   // retry resumes from the polled v, never the stale 30
+});
+
 test("bookDeltasStream: a transient 5xx in the polling fallback backs off and keeps polling; it does not throw", async () => {
   let polls = 0;
   const f = fakeFetch((n, url) => {

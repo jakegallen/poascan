@@ -171,6 +171,23 @@ class TestBookDeltasStream(unittest.TestCase):
         self.assertEqual([e["event"] for e in evs], ["offer_changed", "trade"])
         self.assertGreaterEqual(hits["n"], 2)       # the SSE stream was retried after the polling window
 
+    def test_retry_resumes_from_polled_v_not_stale_id(self):
+        hits = {"n": 0}
+        def fn(n, req):
+            if "/book/deltas/stream" in req.full_url:
+                hits["n"] += 1
+                if hits["n"] == 1:
+                    return urllib.error.URLError("down")   # first SSE (resuming from id 30) is lost -> polling fallback
+                return sse(ev("trade", {"id": "t2", "poa": "5", "px": "0.05"}, 46))   # the retried stream
+            return (200, {"v": 45, "events": [{"type": "offer_changed", "v": 45, "id": "o", "px": "0.06"}]})   # one poll moves last_v to 45
+        c = swap(fn)
+        evs = take(c.book_deltas_stream(last="30", max_reconnects=0, polls_before_retry=1, poll_interval=0), 2)
+        self.assertEqual([e["event"] for e in evs], ["offer_changed", "trade"])
+        stream_calls = [x for x in c._opener.calls if "/book/deltas/stream" in x.full_url]
+        self.assertGreaterEqual(len(stream_calls), 2)
+        self.assertEqual(stream_calls[0].get_header("Last-event-id"), "30")   # first connect resumed from the given id
+        self.assertEqual(stream_calls[1].get_header("Last-event-id"), "45")   # retry resumes from the polled v, never the stale 30
+
     def test_transient_5xx_in_polling_backs_off_and_continues(self):
         polls = {"n": 0}
         def fn(n, req):

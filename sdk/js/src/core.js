@@ -406,6 +406,12 @@ SwapClient.prototype.bookDeltasStream = async function* (options = {}) {
       }
       await this._sleep(pollMs / 1000);
     }
+    // The polling window advanced lastV past the id of the last SSE frame. Resume the retried SSE stream from lastV, not the
+    // stale frame id, or a real host replays every delta the poll already emitted (duplicate onEvent calls, double-applied book).
+    if (lastV !== null) {
+      const resumeV = typeof resumeId === "string" ? Number(String(resumeId).split(".")[0]) : (typeof resumeId === "number" ? resumeId : NaN);
+      if (!Number.isFinite(resumeV) || lastV > resumeV) resumeId = String(lastV);
+    }
   }
 };
 

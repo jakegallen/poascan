@@ -466,6 +466,15 @@ class SwapClient(_Base, _swap.SwapOps):
                         if isinstance(reply.get("v"), int):
                             last_v = reply["v"]
                     self._sleep(poll_s)
+                # The polling window advanced last_v past the id of the last SSE frame. Resume the retried SSE stream from last_v,
+                # not the stale frame id, or a real host replays every delta the poll already emitted (duplicate on_event calls).
+                if last_v is not None:
+                    try:
+                        resume_v = int(str(resume_id).split(".")[0]) if resume_id is not None else None
+                    except (TypeError, ValueError):
+                        resume_v = None
+                    if resume_v is None or last_v > resume_v:
+                        resume_id = str(last_v)
 
         return run()
 
