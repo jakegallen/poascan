@@ -104,6 +104,32 @@ check("on k=3: v1 count 4 still due", "e" * 64 in on_k)
 check("on k=3: v1 count 3 still not due", "f" * 64 not in on_k)
 check("on k=3: due set is exactly {a, b, c, e, 1}", on_k == {"a" * 64, "b" * 64, "c" * 64, "e" * 64, "1" * 64})
 
+# ---------------- SQL pre-filter: a not-fast-due row is kept out of the scan window (trims offer_bodies) ----------------
+# A row checked more recently than the fast cadence is neither fast nor slow due, so _node_due rejects it. The
+# pre-filter drops it in SQL too, so store.offer_bodies is never asked for its body and the returned set is unchanged.
+RECENT = NOW - (IX.NODE_RECHECK_NEAR_QUORUM_S - 1)   # newer than the fast window: not due on either cadence
+H.write("INSERT INTO swaps(offer_id, status, node_state, node_atts, qualified_atts, node_checked, updated) VALUES(?,?,?,?,?,?,?)",
+        ("0" * 64, "held", "held", None, 9, RECENT, NOW))
+H.write("INSERT INTO swap_events(txid, offer_id, kind, addr, ts, json, final, dropped) VALUES(?,?,?,?,?,?,?,?)",
+        ("tx-" + "0" * 64, "0" * 64, "swap-offer", "poa1maker", NOW - 5000, json.dumps(V2_BODY), 1, 0))
+
+from poascan.swap import store as _ST
+_seen = []
+_orig_bodies = _ST.offer_bodies
+def _spy_bodies(ids):
+    _seen.append(list(ids))
+    return _orig_bodies(ids)
+_ST.offer_bodies = _spy_bodies
+try:
+    H.params = lambda: {"external_final_k": 3}
+    on_k2 = set(IX.node_candidates(NOW, limit=100))
+finally:
+    _ST.offer_bodies = _orig_bodies
+scanned = set(_seen[-1]) if _seen else set()
+check("prefilter: not-fast-due row is not in the scanned (offer_bodies) window", "0" * 64 not in scanned)
+check("prefilter: a fast-due row is still in the scanned window", "a" * 64 in scanned)
+check("prefilter: returned set is unchanged by the pre-filter", on_k2 == {"a" * 64, "b" * 64, "c" * 64, "e" * 64, "1" * 64})
+
 # ---------------- limit is honored on the flag-on path ----------------
 H.params = lambda: {"external_final_k": 3}
 check("on: limit caps the returned count", len(IX.node_candidates(NOW, limit=2)) == 2)

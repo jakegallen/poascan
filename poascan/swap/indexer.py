@@ -301,13 +301,19 @@ def node_candidates(now, limit=NODE_PER_RUN):
     POASCAN_SWAP_V2 (off by default): a v2 attested offer uses the v2 near-quorum rule instead, external_final_k from
     /api/params on its qualifying external-final count (qualified_attestations), and a v2 row with no published
     external_final_k stays on the slow cadence (never v1's fixed 4). The flag-off path is the v1 SQL below, unchanged.
-    v2 detection reads the offer's archived swap-offer body (store.offer_bodies); read only and local, no upstream read."""
+    v2 detection reads the offer's archived swap-offer body (store.offer_bodies); read only and local, no upstream read.
+
+    A SQL pre-filter keeps only rows that are never checked or at least fast-due (node_checked <= now minus
+    NODE_RECHECK_NEAR_QUORUM_S), so the NODE_V2_SCAN_MAX window never holds a row that _node_due would reject anyway
+    (the fast cadence is the shortest, so a row newer than it can be neither fast nor slow due). This trims the
+    store.offer_bodies read set and keeps the returned set identical to the un-prefiltered scan."""
     if H.swap_v2_on():
         rows = H.q(
             "SELECT offer_id, node_atts, qualified_atts, node_checked FROM swaps "
             "WHERE COALESCE(node_state,'') <> 'filled' AND (status IN ('filled','held') OR node_state='held' "
             "OR offer_id IN (SELECT offer_id FROM swap_events WHERE kind='swap-fill' AND dropped=0)) "
-            "ORDER BY COALESCE(node_checked, 0), offer_id LIMIT ?", (NODE_V2_SCAN_MAX,))
+            "AND (node_checked IS NULL OR node_checked <= ?) "
+            "ORDER BY COALESCE(node_checked, 0), offer_id LIMIT ?", (now - NODE_RECHECK_NEAR_QUORUM_S, NODE_V2_SCAN_MAX))
         if not rows:
             return []
         from . import store as S
