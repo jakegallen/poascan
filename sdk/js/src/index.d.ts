@@ -413,6 +413,13 @@ export interface V2PreSignGuardResult { ok: boolean | null; code: "v2_offer_rese
 export declare function v2PreSignGuard(input: { list?: unknown; taker?: string; ref?: string }): V2PreSignGuardResult;
 export interface V2RefSpentGuardResult { ok: boolean | null; code: "v2_ref_spent" | null; reason: string; spent: boolean | null; newRef: boolean; matchCount: number | null }
 export declare function v2RefSpentGuard(input: { list?: unknown; ref?: string }): V2RefSpentGuardResult;
+export declare const V2_LATE_PAYMENT_WINDOW_S: number;
+export interface V2ReservationTtl { ttlS: number | null; source: "reply" | "default" | null }
+export declare function v2ReservationTtl(chain: string, reply?: unknown): V2ReservationTtl;
+export interface V2CutoffGuardResult { ok: boolean | null; code: string | null; chain: string; cutoffS: number | null; remainingS: number | null; takeableUntilTs: number | null; reason: string }
+export declare function v2CutoffGuard(input: { expiresTs?: number; nowTs?: number; chain?: string }): V2CutoffGuardResult;
+export interface V2ReservationLife { ok: boolean; state: string | null; active: boolean; holdsOffer: boolean; freed: boolean; createdTs: number | null; ttlS: number | null; ttlSource: "reply" | "default" | null; reservedUntilTs: number | null; remainingS: number | null; expired: boolean | null; lateFillWindowS: number; lateFillPossible: boolean; guidance: string }
+export declare function v2ReservationLife(input: { reply?: unknown; chain?: string; nowTs?: number; createdTs?: number }): V2ReservationLife;
 export declare function isLatched(x: unknown): boolean;
 export interface Warming { warming: boolean; phase: string | null; readyEtaSeconds: number | null; retryAfterSeconds: number | null; startedAt: string | number | null; code: string | null }
 /** Defensive reader for a 503 warm-up body. Never throws. */
@@ -650,6 +657,9 @@ export declare function buildUnsignedTx(minepoa: unknown, options: { type: "tran
 export declare function signTx(built: Record<string, any>, signer: SelfCustodySignerHook): Promise<{ status: "signed" | "declined" | "bad_signature"; signed: Record<string, unknown> | null; txid: string | null; verified?: boolean | null; reason?: string }>;
 export declare function verifyPoaSignature(body: Record<string, unknown>, address: string): Promise<boolean | null>;
 export declare function submitSignedTx(minepoa: unknown, signed: Record<string, unknown>, options?: { approve?: (p: unknown) => unknown; dryRun?: boolean; send?: (req: unknown) => unknown; signal?: AbortSignal; receiptSigner?: SelfCustodySignerHook; autoSign?: boolean; autoSignOptions?: AutoSignOptions }): Promise<Record<string, any>>;
+export declare const V2_FILL_MAX_AGE_S: 90;
+export declare const V2_FILL_CLOCK_SKEW_S: 120;
+export declare function submitV2Intent(minepoa: unknown, signedFill: Record<string, unknown>, options?: { approve?: (p: unknown) => unknown; dryRun?: boolean; send?: (req: unknown) => unknown; signal?: AbortSignal; timeoutMs?: number; fillTs?: number; nodeNowTs?: number; now?: () => number; maxFillAgeS?: number }): Promise<Record<string, any>>;
 export declare function receiptMessage(options: { offer: Record<string, unknown>; offerId?: string; taker: string; ref: string; chainId?: string; amountMicros?: string | number }): string;
 export declare function signOfferReceipt(minepoa: unknown, options: { offer: string | Record<string, unknown>; offerId?: string; ref: string; taker?: string; receiptSigner: SelfCustodySignerHook; chainId?: string; allowLater?: boolean; intentsRead?: unknown; signal?: AbortSignal }): Promise<Record<string, any>>;
 export declare function postSignedReceipt(minepoa: unknown, receipt: { offer: string; ref: string; recv_sig: string }, options?: { approve?: (p: unknown) => unknown; dryRun?: boolean; send?: (req: unknown) => unknown; signal?: AbortSignal }): Promise<Record<string, any>>;
