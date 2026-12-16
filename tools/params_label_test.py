@@ -32,6 +32,9 @@ check("v0.158.3 keys are labeled (swap v2, external finality, CP fallback)", set
       and _sv["swap_v2_from_ts"]["text"] == "Dec 11 21:30 UTC · 1h attest · 1h grace · 10m skew" and _sv["external_final_k"]["text"] == "3 · established"
       and _sv["cp_fallback_from_height"]["text"] == "H3,047,305")
 check("v0.158.3 keys ignore a non-number", not NF.params_extra({"swap_v2_from_ts": "x", "external_final_k": True, "cp_fallback_from_height": 1.5}))
+_cw = {x["key"]: x for x in NF.params_extra({"ceiling_settled_work_from_epoch": 204})}
+check("v0.159.0 ceiling key is labeled (E204)", set(_cw) == {"ceiling_settled_work_from_epoch"} and _cw["ceiling_settled_work_from_epoch"]["text"] == "E204" and _cw["ceiling_settled_work_from_epoch"]["label"] == "Ceiling counts late work from")
+check("v0.159.0 ceiling key ignores a non-number", not NF.params_extra({"ceiling_settled_work_from_epoch": True}))
 check("FOLDED keys point at a labeled key", all(v in {x["key"] for x in NF.params_extra({v: 1})} for v in NF.FOLDED.values()))
 check("baseline holds no labeled key", not (BASE & {x["key"] for x in NF.params_extra({k: 1 for k in BASE})}))
 

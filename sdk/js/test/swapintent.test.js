@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  V2_INTENT, V2_RESERVE_CODES, isV2Paused, v2MinWant, validateV2Offer, v2CancelGuard, validateV2Fill,
+  V2_INTENT, V2_RESERVE_CODES, isV2Paused, v2MinWant, v2MinGive, validateV2Offer, v2CancelGuard, validateV2Fill,
   buildV2IntentReserve, buildHostedV2IntentReserve, v2IntentStatusPath, hostedV2IntentStatusPath,
   readV2Intent, readV2IntentList, classifyV2FillError, SwapValidationError,
   V2_LATE_PAYMENT_WINDOW_S, v2ReservationTtl, v2CutoffGuard, v2ReservationLife,
@@ -56,6 +56,49 @@ test("validateV2Offer enforces the v2 minimum want, native asset and supported c
   assert.ok(codes(wrongAsset).includes("v2_non_native_want"));
   const badChain = validateV2Offer({ amount: "10.000000", want: { chain: "bitcoin", asset: "BTC", amount: "0.5" }, expiresTs: 2000, ts: 1000 });
   assert.ok(codes(badChain).includes("chain_unsupported"));
+});
+
+test("v2MinWant falls back to the default when a params value does not parse (never disables the floor)", () => {
+  const bad = v2MinWant("solana", { swap_v2_min_want: "abc" });
+  assert.equal(bad.amount, "0.001");
+  assert.equal(bad.source, "default");
+  assert.equal(bad.units, 1000000n); // the floor stays in force, not null
+  const badMap = v2MinWant("solana", { swap_v2_min_want: { solana: "not-a-number" } });
+  assert.equal(badMap.source, "default");
+  assert.equal(badMap.units, 1000000n);
+});
+
+test("validateV2Offer rejects a want with the native asset missing (does not fail open)", () => {
+  const noAsset = validateV2Offer({ amount: "10.000000", want: { chain: "solana", amount: "1" }, expiresTs: 2000, ts: 1000 });
+  assert.ok(codes(noAsset).includes("v2_non_native_want"));
+  // and the earlier fail-open probe: tiny want under an unparseable params floor is still caught
+  const tiny = validateV2Offer({ amount: "10.000000", want: { chain: "solana", asset: "SOL", amount: "0.0000001" }, expiresTs: 2000, ts: 1000, params: { swap_v2_min_want: "abc" } });
+  assert.ok(codes(tiny).includes("v2_want_below_min"));
+});
+
+test("v2MinGive reads the POA floor from params and defaults to 1 POA", () => {
+  const def = v2MinGive();
+  assert.equal(def.asset, "POA");
+  assert.equal(def.amount, "1");
+  assert.equal(def.source, "default");
+  assert.equal(def.units, 1000000n); // 1 POA at 6 decimals
+  const fromParams = v2MinGive({ swap_v2_min_give: "2.5" });
+  assert.equal(fromParams.amount, "2.5");
+  assert.equal(fromParams.source, "params");
+  assert.equal(fromParams.units, 2500000n);
+  const badParam = v2MinGive({ swap_v2_min_give: "nope" });
+  assert.equal(badParam.source, "default"); // unparseable value falls back, floor never disabled
+  assert.equal(badParam.units, 1000000n);
+});
+
+test("validateV2Offer flags a POA give below the v2 minimum", () => {
+  const below = validateV2Offer({ amount: "0.5", want: { chain: "solana", asset: "SOL", amount: "0.5" }, expiresTs: 2000, ts: 1000 });
+  assert.ok(codes(below).includes("v2_give_below_min"));
+  assert.equal(below.minGive.amount, "1");
+  const atFloor = validateV2Offer({ amount: "1.000000", want: { chain: "solana", asset: "SOL", amount: "0.5" }, expiresTs: 2000, ts: 1000 });
+  assert.ok(!codes(atFloor).includes("v2_give_below_min"));
+  const tunedUp = validateV2Offer({ amount: "1.000000", want: { chain: "solana", asset: "SOL", amount: "0.5" }, expiresTs: 2000, ts: 1000, params: { swap_v2_min_give: "2" } });
+  assert.ok(codes(tunedUp).includes("v2_give_below_min"));
 });
 
 test("v2CancelGuard reports unknown when the grace is not in params, and in/after the grace otherwise", () => {

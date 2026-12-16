@@ -3,7 +3,7 @@ the builders only shape a request from inputs the caller already signed, and the
 sdk/js/test/swapintent.test.js."""
 import unittest
 
-from poascan import (V2_INTENT, V2_RESERVE_CODES, is_v2_paused, v2_min_want, validate_v2_offer, v2_cancel_guard, validate_v2_fill,
+from poascan import (V2_INTENT, V2_RESERVE_CODES, is_v2_paused, v2_min_want, v2_min_give, validate_v2_offer, v2_cancel_guard, validate_v2_fill,
                      build_v2_intent_reserve, build_hosted_v2_intent_reserve, v2_intent_status_path, hosted_v2_intent_status_path,
                      read_v2_intent, read_v2_intent_list, classify_v2_fill_error, SwapValidationError,
                      V2_LATE_PAYMENT_WINDOW_S, v2_reservation_ttl, v2_cutoff_guard, v2_reservation_life)
@@ -50,6 +50,29 @@ class TestPauseAndMinWant(unittest.TestCase):
         self.assertIsNone(v2_min_want("dogecoin")["asset"])
         self.assertEqual(v2_min_want("ethereum")["asset"], "ETH")
 
+    def test_v2_min_want_bad_params_falls_back(self):
+        bad = v2_min_want("solana", {"swap_v2_min_want": "abc"})
+        self.assertEqual(bad["amount"], "0.001")
+        self.assertEqual(bad["source"], "default")
+        self.assertEqual(bad["units"], 1000000)  # the floor stays in force, not None
+        bad_map = v2_min_want("solana", {"swap_v2_min_want": {"solana": "not-a-number"}})
+        self.assertEqual(bad_map["source"], "default")
+        self.assertEqual(bad_map["units"], 1000000)
+
+    def test_v2_min_give(self):
+        d = v2_min_give()
+        self.assertEqual(d["asset"], "POA")
+        self.assertEqual(d["amount"], "1")
+        self.assertEqual(d["source"], "default")
+        self.assertEqual(d["units"], 1000000)  # 1 POA at 6 decimals
+        p = v2_min_give({"swap_v2_min_give": "2.5"})
+        self.assertEqual(p["amount"], "2.5")
+        self.assertEqual(p["source"], "params")
+        self.assertEqual(p["units"], 2500000)
+        bad = v2_min_give({"swap_v2_min_give": "nope"})
+        self.assertEqual(bad["source"], "default")  # unparseable value falls back, floor never disabled
+        self.assertEqual(bad["units"], 1000000)
+
 
 class TestOfferAndCancelGuards(unittest.TestCase):
     def test_validate_v2_offer(self):
@@ -61,6 +84,24 @@ class TestOfferAndCancelGuards(unittest.TestCase):
         self.assertIn("v2_non_native_want", codes(wrong))
         badchain = validate_v2_offer(amount="10.000000", want={"chain": "bitcoin", "asset": "BTC", "amount": "0.5"}, expires_ts=2000, ts=1000)
         self.assertIn("chain_unsupported", codes(badchain))
+
+    def test_validate_v2_offer_missing_asset(self):
+        no_asset = validate_v2_offer(amount="10.000000", want={"chain": "solana", "amount": "1"}, expires_ts=2000, ts=1000)
+        self.assertIn("v2_non_native_want", codes(no_asset))
+        # the earlier fail-open probe: tiny want under an unparseable params floor is still caught
+        tiny = validate_v2_offer(amount="10.000000", want={"chain": "solana", "asset": "SOL", "amount": "0.0000001"},
+                                 expires_ts=2000, ts=1000, params={"swap_v2_min_want": "abc"})
+        self.assertIn("v2_want_below_min", codes(tiny))
+
+    def test_validate_v2_offer_min_give(self):
+        below = validate_v2_offer(amount="0.5", want={"chain": "solana", "asset": "SOL", "amount": "0.5"}, expires_ts=2000, ts=1000)
+        self.assertIn("v2_give_below_min", codes(below))
+        self.assertEqual(below["min_give"]["amount"], "1")
+        at_floor = validate_v2_offer(amount="1.000000", want={"chain": "solana", "asset": "SOL", "amount": "0.5"}, expires_ts=2000, ts=1000)
+        self.assertNotIn("v2_give_below_min", codes(at_floor))
+        tuned_up = validate_v2_offer(amount="1.000000", want={"chain": "solana", "asset": "SOL", "amount": "0.5"},
+                                     expires_ts=2000, ts=1000, params={"swap_v2_min_give": "2"})
+        self.assertIn("v2_give_below_min", codes(tuned_up))
 
     def test_v2_cancel_guard(self):
         unknown = v2_cancel_guard(expires_ts=1000, now_ts=5000, params={})
