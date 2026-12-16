@@ -196,6 +196,17 @@ class TestPreSignGuard(unittest.TestCase):
         # no taker and no ref: another active row still blocks (reserved, not yours)
         self.assertEqual(v2_pre_sign_guard([{"ref": "R6", "taker": "poaOther", "state": "reserved"}])["code"], "v2_offer_reserved")
 
+        # fail closed on any row the SDK cannot classify: a false pass here signs a wasted v2 payment
+        missing = v2_pre_sign_guard([{"ref": "a"}], taker="poaMe")  # missing state
+        self.assertIsNone(missing["ok"])
+        self.assertIsNone(missing["spoken_for"])
+        self.assertIsNone(missing["code"])
+        self.assertIsNone(v2_pre_sign_guard([{"state": "Reserved", "ref": "a", "taker": "t"}], taker="poaMe")["ok"])  # wrong case
+        self.assertIsNone(v2_pre_sign_guard([{"state": "pending"}], taker="poaMe")["ok"])  # unknown state
+        self.assertIsNone(v2_pre_sign_guard({"intents": [None, "x"]}, taker="poaMe")["ok"])  # non-object rows dropped
+        # one unknown row poisons an otherwise readable list
+        self.assertIsNone(v2_pre_sign_guard([{"ref": "R", "taker": "poaOther", "state": "reserved"}, {"ref": "U", "state": "pending"}], taker="poaMe")["ok"])
+
     def test_v2_ref_spent_guard(self):
         # the ref holds a live reservation on another offer -> spent, sign a NEW payment
         held = v2_ref_spent_guard([{"ref": "REFX", "taker": "poaOther", "state": "reserved", "created": 1}], ref="REFX")
@@ -235,6 +246,12 @@ class TestPreSignGuard(unittest.TestCase):
         # accepts an already-normalized read_v2_intent_list result
         norm = read_v2_intent_list([{"ref": "REFN", "taker": "poaOther", "state": "broadcast"}])
         self.assertEqual(v2_ref_spent_guard(norm, ref="REFN")["code"], "v2_ref_spent")
+
+        # fail closed on any row the SDK cannot classify, even when the ref itself is not matched
+        self.assertIsNone(v2_ref_spent_guard([{"state": "PENDING", "ref": "r"}], ref="r")["ok"])
+        self.assertIsNone(v2_ref_spent_guard([{"ref": "r", "taker": "t"}], ref="r")["ok"])  # missing state
+        self.assertIsNone(v2_ref_spent_guard([{"ref": "r", "state": "Reserved"}], ref="r")["ok"])  # wrong case
+        self.assertIsNone(v2_ref_spent_guard({"intents": [None, "x"]}, ref="r")["ok"])  # non-object row
 
         # the reserve-code string is published for callers
         self.assertIsInstance(V2_RESERVE_CODES["v2_ref_spent"], str)

@@ -264,7 +264,9 @@ export function readV2Intent(reply) {
  */
 export function readV2IntentList(reply) {
   const arr = Array.isArray(reply) ? reply : Array.isArray(reply?.intents) ? reply.intents : [];
-  const rows = arr.filter((x) => x && typeof x === "object").map((x) => {
+  const objRows = arr.filter((x) => x && typeof x === "object");
+  const droppedCount = arr.length - objRows.length; // non-object rows the SDK could not classify
+  const rows = objRows.map((x) => {
     const state = asStr(x.state, 20);
     return {
       ref: asStr(x.ref, 200),
@@ -277,7 +279,18 @@ export function readV2IntentList(reply) {
     };
   });
   const activeCount = rows.filter((r) => r.active).length;
-  return { ok: Array.isArray(reply) || Array.isArray(reply?.intents), rows, activeCount, spokenFor: activeCount > 0 };
+  return { ok: Array.isArray(reply) || Array.isArray(reply?.intents), rows, activeCount, spokenFor: activeCount > 0, droppedCount };
+}
+
+/**
+ * True when a normalized intent list has a row the SDK cannot classify: a non-object row that was dropped, or a row whose state is not
+ * in KNOWN_STATES (reserved, broadcast, landed, dead) including a missing or wrong-case state. The pre-sign guards fail closed (ok:null)
+ * on such a list: one unreadable row means the "is this offer/ref free" question cannot be answered, and a false pass signs a wasted
+ * v2 payment. On a normalized result that predates droppedCount the field is undefined and treated as 0 (no non-object evidence).
+ */
+function hasUnclassifiableRows(norm) {
+  if (typeof norm.droppedCount === "number" && norm.droppedCount > 0) return true;
+  return norm.rows.some((r) => !KNOWN_STATES.has(r.state));
 }
 
 /**
@@ -321,6 +334,10 @@ export function v2PreSignGuard({ list, taker, ref } = {}) {
     return { ok: null, code: null, spokenFor: null, byYou: false, activeCount: null, heldRefs: [],
       reason: "cannot confirm the offer is free: read GET /api/swap-v2-intents/<offer_id> before signing; never sign on an unreadable intent list" };
   }
+  if (hasUnclassifiableRows(norm)) {
+    return { ok: null, code: null, spokenFor: null, byYou: false, activeCount: null, heldRefs: [],
+      reason: "an intent row has an unknown, missing or wrong-case state (or a non-object row was dropped): read the list again before signing; never sign on an unclassifiable intent list" };
+  }
   const active = norm.rows.filter((r) => r.active);
   const heldRefs = active.map((r) => r.ref).filter((r) => typeof r === "string");
   if (active.length === 0) {
@@ -360,6 +377,10 @@ export function v2RefSpentGuard({ list, ref } = {}) {
       reason: rf === null
         ? "no payment ref to check: pass the ref you are about to sign, and read the fresh intent list before signing"
         : "cannot confirm the ref is unspent: read the intent list before signing; never sign on an unreadable list" };
+  }
+  if (hasUnclassifiableRows(norm)) {
+    return { ok: null, code: null, spent: null, newRef: false, matchCount: null,
+      reason: "an intent row has an unknown, missing or wrong-case state (or a non-object row was dropped): read the intent list again before signing; never sign on an unclassifiable list" };
   }
   const matches = norm.rows.filter((r) => r.ref === rf);
   const spent = matches.some((r) => r.active || r.hasFill);

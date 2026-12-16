@@ -309,8 +309,10 @@ def read_v2_intent_list(reply):
     else:
         arr, ok = [], False
     rows = []
+    dropped_count = 0  # non-object rows the SDK could not classify
     for x in arr:
         if not isinstance(x, dict):
+            dropped_count += 1
             continue
         state = _as_str(x.get("state"), 20)
         created = _as_int(x.get("created"))
@@ -326,7 +328,18 @@ def read_v2_intent_list(reply):
             "has_fill": x.get("fill") is not None,
         })
     active_count = sum(1 for r in rows if r["active"])
-    return {"ok": ok, "rows": rows, "active_count": active_count, "spoken_for": active_count > 0}
+    return {"ok": ok, "rows": rows, "active_count": active_count, "spoken_for": active_count > 0, "dropped_count": dropped_count}
+
+
+def _has_unclassifiable_rows(norm):
+    """True when a normalized intent list has a row the SDK cannot classify: a non-object row that was dropped, or a row whose state is
+    not in _KNOWN_STATES (reserved, broadcast, landed, dead) including a missing or wrong-case state. The pre-sign guards fail closed
+    (ok None) on such a list: one unreadable row means the "is this offer/ref free" question cannot be answered, and a false pass signs a
+    wasted v2 payment. On a normalized result that predates dropped_count the field is absent and treated as 0 (no non-object evidence)."""
+    dropped = norm.get("dropped_count")
+    if isinstance(dropped, int) and not isinstance(dropped, bool) and dropped > 0:
+        return True
+    return any(r["state"] not in _KNOWN_STATES for r in norm["rows"])
 
 
 def classify_v2_fill_error(x):
@@ -377,6 +390,9 @@ def v2_pre_sign_guard(intent_list=None, taker=None, ref=None):
     if not norm["ok"]:
         return {"ok": None, "code": None, "spoken_for": None, "by_you": False, "active_count": None, "held_refs": [],
                 "reason": "cannot confirm the offer is free: read GET /api/swap-v2-intents/<offer_id> before signing; never sign on an unreadable intent list"}
+    if _has_unclassifiable_rows(norm):
+        return {"ok": None, "code": None, "spoken_for": None, "by_you": False, "active_count": None, "held_refs": [],
+                "reason": "an intent row has an unknown, missing or wrong-case state (or a non-object row was dropped): read the list again before signing; never sign on an unclassifiable intent list"}
     active = [r for r in norm["rows"] if r["active"]]
     held_refs = [r["ref"] for r in active if isinstance(r["ref"], str)]
     if not active:
@@ -418,6 +434,9 @@ def v2_ref_spent_guard(intent_list=None, ref=None):
                   if rf is None else
                   "cannot confirm the ref is unspent: read the intent list before signing; never sign on an unreadable list")
         return {"ok": None, "code": None, "spent": None, "new_ref": False, "match_count": None, "reason": reason}
+    if _has_unclassifiable_rows(norm):
+        return {"ok": None, "code": None, "spent": None, "new_ref": False, "match_count": None,
+                "reason": "an intent row has an unknown, missing or wrong-case state (or a non-object row was dropped): read the intent list again before signing; never sign on an unclassifiable list"}
     matches = [r for r in norm["rows"] if r["ref"] == rf]
     spent = any(r["active"] or r["has_fill"] for r in matches)
     if spent:

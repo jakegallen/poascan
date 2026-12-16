@@ -78,6 +78,7 @@ FNS = {
     "is_swap_v2": lambda c: poascan.is_swap_v2_offer(c["args"][0]),
     # S11.5 item 6 R1: the single-use ref pre-sign check.
     "v2_ref_spent_guard": lambda c: _ref_spent(c.get("kwargs", {})),
+    "v2_pre_sign_guard": lambda c: _pre_sign(c.get("kwargs", {})),
 }
 
 
@@ -98,6 +99,12 @@ def _swap_offer(k):
 def _ref_spent(k):
     r = poascan.v2_ref_spent_guard(k.get("list"), ref=k.get("ref"))
     return {"ok": r["ok"], "code": r["code"], "spent": r["spent"], "new_ref": r["new_ref"], "match_count": r["match_count"]}
+
+
+def _pre_sign(k):
+    r = poascan.v2_pre_sign_guard(k.get("list"), taker=k.get("taker"), ref=k.get("ref"))
+    return {"ok": r["ok"], "code": r["code"], "spoken_for": r["spoken_for"], "by_you": r["by_you"],
+            "active_count": r["active_count"], "held_refs": r["held_refs"]}
 
 
 def _version():

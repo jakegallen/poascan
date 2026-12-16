@@ -182,6 +182,22 @@ test("v2PreSignGuard blocks signing when the offer is spoken for, names a yours 
 
   // no taker and no ref: another active row still blocks (reserved, not yours)
   assert.equal(v2PreSignGuard({ list: [{ ref: "R6", taker: "poaOther", state: "reserved" }] }).code, "v2_offer_reserved");
+
+  // fail closed on any row the SDK cannot classify: a false pass here signs a wasted v2 payment
+  // missing state
+  const missing = v2PreSignGuard({ list: [{ ref: "a" }], taker: "poaMe" });
+  assert.equal(missing.ok, null);
+  assert.equal(missing.spokenFor, null);
+  assert.equal(missing.code, null);
+  // wrong case ("Reserved" != "reserved")
+  const wrongCase = v2PreSignGuard({ list: [{ state: "Reserved", ref: "a", taker: "t" }], taker: "poaMe" });
+  assert.equal(wrongCase.ok, null);
+  // unknown state the SDK does not know yet
+  assert.equal(v2PreSignGuard({ list: [{ ref: "a", state: "pending" }], taker: "poaMe" }).ok, null);
+  // a non-object row is dropped, not silently ignored
+  assert.equal(v2PreSignGuard({ list: { intents: [null, "x"] }, taker: "poaMe" }).ok, null);
+  // one unknown row poisons an otherwise readable list
+  assert.equal(v2PreSignGuard({ list: [{ ref: "R", taker: "poaOther", state: "reserved" }, { ref: "U", state: "pending" }], taker: "poaMe" }).ok, null);
 });
 
 test("v2RefSpentGuard (R1): a single-use ref already spent or held across offers refuses with v2_ref_spent and leaves no reservation", () => {
@@ -223,6 +239,12 @@ test("v2RefSpentGuard (R1): a single-use ref already spent or held across offers
   // accepts an already-normalized readV2IntentList result
   const norm = readV2IntentList([{ ref: "REFN", taker: "poaOther", state: "broadcast" }]);
   assert.equal(v2RefSpentGuard({ list: norm, ref: "REFN" }).code, "v2_ref_spent");
+
+  // fail closed on any row the SDK cannot classify, even when the ref itself is not matched
+  assert.equal(v2RefSpentGuard({ list: [{ state: "PENDING", ref: "r" }], ref: "r" }).ok, null);
+  assert.equal(v2RefSpentGuard({ list: [{ ref: "r", taker: "t" }], ref: "r" }).ok, null); // missing state
+  assert.equal(v2RefSpentGuard({ list: [{ ref: "r", state: "Reserved" }], ref: "r" }).ok, null); // wrong case
+  assert.equal(v2RefSpentGuard({ list: { intents: [null, "x"] }, ref: "r" }).ok, null); // non-object row
 
   // the reserve-code string is published for callers
   assert.ok(typeof V2_RESERVE_CODES.v2_ref_spent === "string");
