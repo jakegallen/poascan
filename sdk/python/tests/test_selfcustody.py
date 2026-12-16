@@ -239,20 +239,25 @@ class SelfCustodyTests(unittest.TestCase):
         wrong = SC.build_self_custody_fill(None, recv_sig="3" + r["recvSig"][1:], offer_row=r["offer"], taker=r["taker"], **kw)
         self.assertFalse(wrong["ok"]); self.assertEqual(wrong["reason"], "receipt_not_verified")
 
-    def test_s11_4a_offer_version_from_api_tx(self):
+    def test_s11_4a_offer_version_from_api_explorer_tx(self):
         f = V["fillWithReceipt"]
-        kw = dict(signer={"address": f["body"]["from"]}, offer=f["body"]["offer"], chain=f["body"]["proof"]["chain"], ref=f["body"]["proof"]["ref"],
+        offer = f["body"]["offer"]
+        kw = dict(signer={"address": f["body"]["from"]}, offer=offer, chain=f["body"]["proof"]["chain"], ref=f["body"]["proof"]["ref"],
                   nonce=f["body"]["nonce"], cid=f["body"]["cid"], ts=f["body"]["ts"], recv_sig=f["body"]["proof"]["recv_sig"])
-        tx = "/api/tx/" + f["body"]["offer"]
-        # A v2 offer at /api/tx blocks, even with no offer_row (the /api/swaps row carries no v/release).
-        v2 = SC.build_self_custody_fill(MockMinepoa({tx: {"v": 2, "release": "attested"}}), offer_version_cache={}, **kw)
+        tx = "/api/explorer/tx/" + offer
+        # A v2 offer (markers nested under .body, the live explorer shape) blocks, even with no offer_row (the /api/swaps row carries no v/release).
+        v2 = SC.build_self_custody_fill(MockMinepoa({tx: {"id": offer, "type": "swap-offer", "body": {"type": "swap-offer", "v": 2, "release": "attested"}}}), offer_version_cache={}, **kw)
         self.assertFalse(v2["ok"]); self.assertEqual(v2["reason"], "swap_v2_unsupported")
-        # An unreadable /api/tx blocks with swap_v2_unverified, never a v1 build.
+        # An unreadable /api/explorer/tx blocks with swap_v2_unverified, never a v1 build.
         unread = SC.build_self_custody_fill(MockMinepoa({}), offer_version_cache={}, **kw)
         self.assertFalse(unread["ok"]); self.assertEqual(unread["reason"], "swap_v2_unverified")
-        # A v1 body at /api/tx still builds, and the read is cached (one read per offer).
+        # A 200 body that is not this swap offer (id mismatch, wrong type, or a paused/error body) is not trusted as v1: unverified, never built.
+        for bad in [{"id": "0" * 64, "type": "swap-offer", "body": {"type": "swap-offer"}}, {"id": offer, "type": "transfer"}, {"error": "endpoint is temporarily paused"}]:
+            r = SC.build_self_custody_fill(MockMinepoa({tx: bad}), offer_version_cache={}, **kw)
+            self.assertFalse(r["ok"]); self.assertEqual(r["reason"], "swap_v2_unverified")
+        # A confirmed v1 explorer body (id matches, type swap-offer, no v2 markers) still builds, and the read is cached (one read per offer).
         cache = {}
-        mp = MockMinepoa({tx: {"found": True, "state": "open"}})
+        mp = MockMinepoa({tx: {"id": offer, "type": "swap-offer", "body": {"type": "swap-offer", "state": "open"}}})
         built = SC.build_self_custody_fill(mp, offer_version_cache=cache, **kw)
         self.assertTrue(built["ok"])
         self.assertEqual(built["unsigned"], {x: y for x, y in f["body"].items() if x != "sig"})
@@ -262,13 +267,30 @@ class SelfCustodyTests(unittest.TestCase):
 
     def test_s11_4a_resolve_offer_version(self):
         cache = {}
-        v2 = MockMinepoa({"/api/tx/aa": {"offer": {"v": 2}}})
-        self.assertEqual(SC.resolve_offer_version(v2, "aa", cache), {"read": True, "is_v2": True})
-        self.assertEqual(SC.resolve_offer_version(v2, "aa", cache), {"read": True, "is_v2": True})
-        self.assertEqual(sum(1 for m, p in v2.seen if p == "/api/tx/aa"), 1)
-        v1 = MockMinepoa({"/api/tx/bb": {"found": True, "state": "open"}})
-        self.assertEqual(SC.resolve_offer_version(v1, "bb", cache), {"read": True, "is_v2": False})
-        self.assertEqual(SC.resolve_offer_version(MockMinepoa({}), "cc", cache), {"read": False, "is_v2": False})
+        aa, bb, cc, dd, ee, ff = ("a" * 64, "b" * 64, "c" * 64, "d" * 64, "e" * 64, "f" * 64)
+        # v2 markers nested under .body (the live explorer shape); cached after the first read.
+        v2 = MockMinepoa({"/api/explorer/tx/" + aa: {"id": aa, "type": "swap-offer", "body": {"type": "swap-offer", "v": 2}}})
+        self.assertEqual(SC.resolve_offer_version(v2, aa, cache), {"read": True, "is_v2": True})
+        self.assertEqual(SC.resolve_offer_version(v2, aa, cache), {"read": True, "is_v2": True})
+        self.assertEqual(sum(1 for m, p in v2.seen if p == "/api/explorer/tx/" + aa), 1)
+        # confirmed v1 body: id matches, type swap-offer, no v2 markers.
+        v1 = MockMinepoa({"/api/explorer/tx/" + bb: {"id": bb, "type": "swap-offer", "body": {"type": "swap-offer", "state": "open"}}})
+        self.assertEqual(SC.resolve_offer_version(v1, bb, cache), {"read": True, "is_v2": False})
+        # unreadable.
+        self.assertEqual(SC.resolve_offer_version(MockMinepoa({}), cc, cache), {"read": False, "is_v2": False})
+        # id mismatch -> unverified, not cached (a later read of the real body can still confirm it).
+        mism = MockMinepoa({"/api/explorer/tx/" + dd: {"id": "0" * 64, "type": "swap-offer", "body": {"type": "swap-offer"}}})
+        self.assertEqual(SC.resolve_offer_version(mism, dd, cache), {"read": False, "is_v2": False})
+        self.assertNotIn(dd, cache)
+        # wrong type and a 200 error/paused body -> unverified.
+        wrong_type = MockMinepoa({"/api/explorer/tx/" + ee: {"id": ee, "type": "transfer"}})
+        self.assertEqual(SC.resolve_offer_version(wrong_type, ee, cache), {"read": False, "is_v2": False})
+        err_body = MockMinepoa({"/api/explorer/tx/" + ff: {"error": "endpoint is temporarily paused"}})
+        self.assertEqual(SC.resolve_offer_version(err_body, ff, cache), {"read": False, "is_v2": False})
+        # a malformed offer id never hits the network.
+        malformed = MockMinepoa({})
+        self.assertEqual(SC.resolve_offer_version(malformed, "not-hex", cache), {"read": False, "is_v2": False})
+        self.assertEqual(len(malformed.seen), 0)
 
 
     def test_070_w25_duplicate_ref(self):

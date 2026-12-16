@@ -154,11 +154,12 @@ export function validateSwapOffer({ amount, want, expiresTs, ts } = {}) {
   return { ok: issues.length === 0, issues, ask };
 }
 
-/** True when an offer row is a swap v2 (attested release) offer: v is 2 or "2", release is "attested", or a nested offer.v/release says so. */
+/** True when an offer row is a swap v2 (attested release) offer: v is 2 or "2", release is "attested", or a nested offer/body says so. */
 export function isSwapV2Offer(row) {
   if (!row || typeof row !== "object") return false;
   const look = (o) => !!o && typeof o === "object" && (o.v === 2 || o.v === "2" || o.release === "attested");
-  return look(row) || look(row.offer);
+  // An explorer row (GET /api/explorer/tx) nests the signed offer under .body, so check there too, not only the top level and .offer.
+  return look(row) || look(row.offer) || look(row.body);
 }
 
 /** The frozen set of self-custody tx fields that mean "swap v2" when present on a swap-offer or swap-fill builder input. */
