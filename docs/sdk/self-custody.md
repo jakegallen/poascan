@@ -78,7 +78,7 @@ Details:
 - One tx at a time per key. Wait for its receipt before the next, and wait more than 1 s after being funded. Self-custody reads use a 60 s timeout (`SELF_CUSTODY_READ_TIMEOUT_MS`) because a nonce read has taken 21 s.
 - `poaToMicros` and `microsToPoa` convert whole POA to base units and back as strings. `base58Encode` and `base58Decode` are the codec.
 - `receiptMessage({ offer, taker, ref, chainId })` is the `poa-swapfill-v1:` message the engine verifies in `proof.recv_sig`. It is signed by the key behind `offer.want.to`.
-- `buildSelfCustodyFill` and `buildUnsignedTx` build the v1 fill only. On a v2 offer they refuse with `swap_v2_unsupported` rather than ship a v1 shaped body. Take a v2 offer through the node intent path instead: see [Taking a v2 offer](swaps.md#taking-a-v2-offer) and [Safety model](safety.md#swap-v2-is-refused-unreleased).
+- `buildSelfCustodyFill` and `buildUnsignedTx` build the v1 fill only. On a v2 offer they refuse with `swap_v2_unsupported` rather than ship a v1 shaped body. Take a v2 offer through the node intent path instead: see [Taking a v2 offer](swaps.md#taking-a-v2-offer-the-intent-path) and [Safety model](safety.md#swap-v2-is-refused-unreleased).
 - `SELF_CUSTODY_RECEIPT_ROUTE` describes `POST /api/swap-receipt { offer, ref, recv_sig }` (documented by minepoa, not in its OpenAPI).
 - Constants: `RECEIPT_NOT_VERIFIED` (`receipt_not_verified`), `RECV_SIG_REQUIRED` (`recv_sig_required`), `CHAINS_MAP_UNVERIFIED` (`chains_map_unverified`) and `CHAINS_UPDATE_NEXT_STEP`.
 
