@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, validateSwapAsk, validateSwapTtl, validateSwapOffer, isSwapV2Offer, v2RefSpentGuard, v2PreSignGuard, deltaStreamEvent, pendingSwaps } from "../js/src/index.js";
+import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, validateSwapAsk, validateSwapTtl, validateSwapOffer, isSwapV2Offer, v2RefSpentGuard, v2PreSignGuard, deltaStreamEvent, pendingSwaps, v2ErrorOf, checkSwapV2MinWant, checkSwapV2MinGive, checkSwapV2CancelGrace } from "../js/src/index.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const vectors = JSON.parse(readFileSync(join(HERE, "vectors.json"), "utf8"));
@@ -71,6 +71,11 @@ const FNS = {
   swap_ttl: (c) => { const r = validateSwapTtl(c.args[0]); return { ok: r.ok, seconds: r.seconds, issue_codes: r.issues.map((i) => i.code) }; },
   swap_offer: (c) => { const k = c.kwargs || {}; const r = validateSwapOffer({ amount: k.amount, want: k.want, expiresTs: k.expires_ts, ts: k.ts }); return { ok: r.ok, issue_codes: r.issues.map((i) => i.code), ask_ok: r.ask.ok }; },
   is_swap_v2: (c) => isSwapV2Offer(c.args[0]),
+  // S11.5 item 5 v2 want minimum and cancel grace.
+  swap_v2_min_want: (c) => { const k = c.kwargs || {}; const r = checkSwapV2MinWant({ asset: k.asset, chain: k.chain, want: k.want, minWant: k.min_want }); return { ok: r.ok, issue_codes: r.issues.map((i) => i.code), min_want: r.minWant }; },
+  swap_v2_min_give: (c) => { const k = c.kwargs || {}; const r = checkSwapV2MinGive({ give: k.give, minGive: k.min_give, existing: k.existing }); return { ok: r.ok, issue_codes: r.issues.map((i) => i.code), min_give: r.minGive }; },
+  swap_v2_cancel_grace: (c) => { const k = c.kwargs || {}; const r = checkSwapV2CancelGrace({ expiresTs: k.expires_ts, settleGraceS: k.settle_grace_s, now: k.now }); return { ok: r.ok, issue_codes: r.issues.map((i) => i.code), cancel_after_ts: r.cancelAfterTs }; },
+  v2_error_of: (c) => v2ErrorOf(c.args[0]),
   // S11.5 item 6 R1: the single-use ref pre-sign check. Project to the snake_case fields both languages agree on.
   v2_ref_spent_guard: (c) => { const k = c.kwargs || {}; const r = v2RefSpentGuard({ list: k.list, ref: k.ref }); return { ok: r.ok, code: r.code, spent: r.spent, new_ref: r.newRef, match_count: r.matchCount }; },
   v2_pre_sign_guard: (c) => { const k = c.kwargs || {}; const r = v2PreSignGuard({ list: k.list, taker: k.taker, ref: k.ref }); return { ok: r.ok, code: r.code, spoken_for: r.spokenFor, by_you: r.byYou, active_count: r.activeCount, held_refs: r.heldRefs }; },

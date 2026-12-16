@@ -11,6 +11,7 @@ export { default } from "./core.js";
 export * from "./selfcustody.js";
 export * from "./swapguard.js";
 export * from "./swapintent.js";
+export * from "./swapv2errors.js";
 export * from "./autosign.js";
 export * from "./autopay.js";
 export * from "./risk.js";
