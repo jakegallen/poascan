@@ -278,6 +278,7 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `unsupportedRevokeSubmit` | function | `(ref?: string \| null): OrdersRevokeSubmitReply` | S10: the unsupported reply for the revoke submit (no nonce_advance leg): { ref, order, unsupported, raw }. |
 | `unsupportedStash` | function | `(ref?: string \| null): TakeStashReply` | S5: the normalized reply for a stash call on a POASwap where POASWAP_TAKE_FINISH is off (the /take/stash route is absent from the live spec): the same shape as a stash reply with unsupported true, so callers branch on re... |
 | `unwrapSwapRow` | function | `(x: unknown): any` | Unwrap POAScan's { offer, events, meta } envelope so payment fields, fill_txid and taker_credit are on the row. |
+| `V2_MIN_GIVE_POA` | const | `1` | S11.5 (poascan #323 R2): the node's default minimum give on a NEW swap v2 offer, in whole POA. |
 | `verifyAlertSignature` | function | `(secret: string, rawBody: string \| Uint8Array, headers: Hdrs, options?: WOpts): Promise<SwapAlert \| null>` | Check a webhook delivery and return the typed alert. |
 | `W18_OBSERVED_LAG_S` | const | `25` | Observed receipt lag in seconds (25) used when none is measured. |
 | `waitFor` | function | `(client: SwapClient, offerId: string, stage: OfferStage \| EndStage, options?: WaitForOptions): Promise<WaitForResult>` | Wait until an offer reaches a stage or ends. |
