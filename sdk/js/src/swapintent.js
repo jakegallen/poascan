@@ -317,7 +317,9 @@ export function readV2Intent(reply) {
  */
 export function readV2IntentList(reply) {
   const arr = Array.isArray(reply) ? reply : Array.isArray(reply?.intents) ? reply.intents : [];
-  const rows = arr.filter((x) => x && typeof x === "object").map((x) => {
+  const objRows = arr.filter((x) => x && typeof x === "object");
+  const droppedCount = arr.length - objRows.length; // non-object rows the SDK could not classify
+  const rows = objRows.map((x) => {
     const state = asStr(x.state, 20);
     return {
       ref: asStr(x.ref, 200),
@@ -330,7 +332,18 @@ export function readV2IntentList(reply) {
     };
   });
   const activeCount = rows.filter((r) => r.active).length;
-  return { ok: Array.isArray(reply) || Array.isArray(reply?.intents), rows, activeCount, spokenFor: activeCount > 0 };
+  return { ok: Array.isArray(reply) || Array.isArray(reply?.intents), rows, activeCount, spokenFor: activeCount > 0, droppedCount };
+}
+
+/**
+ * True when a normalized intent list has a row the SDK cannot classify: a non-object row that was dropped, or a row whose state is not
+ * in KNOWN_STATES (reserved, broadcast, landed, dead) including a missing or wrong-case state. The pre-sign guards fail closed (ok:null)
+ * on such a list: one unreadable row means the "is this offer/ref free" question cannot be answered, and a false pass signs a wasted
+ * v2 payment. On a normalized result that predates droppedCount the field is undefined and treated as 0 (no non-object evidence).
+ */
+function hasUnclassifiableRows(norm) {
+  if (typeof norm.droppedCount === "number" && norm.droppedCount > 0) return true;
+  return norm.rows.some((r) => !KNOWN_STATES.has(r.state));
 }
 
 /**
@@ -354,6 +367,81 @@ export function classifyV2FillError(x) {
   if (kind === "temporary") return { kind, retry: true, resign: false, paused, reason: "temporary: the node retries by itself, keep polling, do not re-sign" };
   if (paused) return { kind: "temporary", retry: true, resign: false, paused: true, reason: "swaps v2 are paused: the node resumes by itself, keep polling, do not re-sign" };
   return { kind: null, retry: false, resign: false, paused: false, reason: "no fill error" };
+}
+
+/**
+ * S11.5 item 6, the blocking default before building: never sign a v2 payment for an offer whose intents already hold a reserved,
+ * broadcast or landed row (one payment per v2 offer). Decide from a FRESH public intent list, GET /api/swap-v2-intents/<offer_id>.
+ * Pass the raw list reply (an array, or { intents: [...] }) or an already-normalized readV2IntentList result as list, plus the
+ * prospective taker address and, if you already hold one, your own payment ref. Returns
+ *   { ok, code, reason, spokenFor, byYou, activeCount, heldRefs }:
+ *   ok true   no active intent holds the offer: safe to build and sign.
+ *   ok false  code v2_offer_reserved  another taker holds it: read the list, do not sign or resend.
+ *   ok false  code v2_intent_yours    an active intent is already yours: poll it, do not reserve again.
+ *   ok null   the list could not be read: read GET /api/swap-v2-intents/<offer_id> before signing; never sign on an unreadable list.
+ * Fail closed: an unreadable list is never a pass. Pure, never throws. The raw fill is never read. See go.md "Taking a v2 offer".
+ */
+export function v2PreSignGuard({ list, taker, ref } = {}) {
+  const norm = list && Array.isArray(list.rows) && typeof list.activeCount === "number" ? list : readV2IntentList(list);
+  if (!norm.ok) {
+    return { ok: null, code: null, spokenFor: null, byYou: false, activeCount: null, heldRefs: [],
+      reason: "cannot confirm the offer is free: read GET /api/swap-v2-intents/<offer_id> before signing; never sign on an unreadable intent list" };
+  }
+  if (hasUnclassifiableRows(norm)) {
+    return { ok: null, code: null, spokenFor: null, byYou: false, activeCount: null, heldRefs: [],
+      reason: "an intent row has an unknown, missing or wrong-case state (or a non-object row was dropped): read the list again before signing; never sign on an unclassifiable intent list" };
+  }
+  const active = norm.rows.filter((r) => r.active);
+  const heldRefs = active.map((r) => r.ref).filter((r) => typeof r === "string");
+  if (active.length === 0) {
+    return { ok: true, code: null, spokenFor: false, byYou: false, activeCount: 0, heldRefs: [],
+      reason: "no reserved, broadcast or landed intent holds this offer: safe to build and sign" };
+  }
+  const t = typeof taker === "string" && taker ? taker : null;
+  const rf = typeof ref === "string" && ref ? ref : null;
+  const byYou = active.some((r) => (t !== null && r.taker === t) || (rf !== null && r.ref === rf));
+  if (byYou) {
+    return { ok: false, code: "v2_intent_yours", reason: V2_RESERVE_CODES.v2_intent_yours, spokenFor: true, byYou: true, activeCount: active.length, heldRefs };
+  }
+  return { ok: false, code: "v2_offer_reserved", reason: V2_RESERVE_CODES.v2_offer_reserved, spokenFor: true, byYou: false, activeCount: active.length, heldRefs };
+}
+
+/**
+ * S11.5 item 6, R1 (minepoa v0.159.0-ceiling-2283, poascan #323): a v2 payment ref is single-use ACROSS ALL offers. Where
+ * v2PreSignGuard asks "is THIS offer free", this asks "is THIS ref unspent". Before signing a v2 payment, check a FRESH intent view
+ * (which may span offers) for the payment ref you are about to use. A ref already spent by a fill, or held by a live reservation
+ * (reserved, broadcast or landed) on ANY offer, must not be reused: the node refuses it with 409 v2_ref_spent and reserves nothing,
+ * so the taker signs a NEW payment and retries with a fresh ref. Pass the raw list reply (an array, or { intents: [...] }) or an
+ * already-normalized readV2IntentList result as list, plus the prospective payment ref. Returns
+ *   { ok, code, reason, spent, newRef, matchCount }:
+ *   ok true    the ref is not spent or held in this view: safe to use (the node is authoritative via the submit-path 409).
+ *   ok false   code v2_ref_spent, spent true, newRef true: the ref is single-use and already spent or held; sign a NEW payment and
+ *              retry with a fresh ref. Nothing is reserved by this check.
+ *   ok null    the ref is missing or the list could not be read: read the intent list before signing; never sign on an unreadable
+ *              list or an unknown ref.
+ * Fail closed: an unreadable list or a missing ref is never a pass, and no reservation state is created (pure, reads nothing). The
+ * raw fill is never read. Pure, never throws. See go.md "Taking a v2 offer" and the #366 error map (v2_ref_spent).
+ */
+export function v2RefSpentGuard({ list, ref } = {}) {
+  const rf = typeof ref === "string" && ref ? ref : null;
+  const norm = list && Array.isArray(list.rows) && typeof list.activeCount === "number" ? list : readV2IntentList(list);
+  if (rf === null || !norm.ok) {
+    return { ok: null, code: null, spent: null, newRef: false, matchCount: null,
+      reason: rf === null
+        ? "no payment ref to check: pass the ref you are about to sign, and read the fresh intent list before signing"
+        : "cannot confirm the ref is unspent: read the intent list before signing; never sign on an unreadable list" };
+  }
+  if (hasUnclassifiableRows(norm)) {
+    return { ok: null, code: null, spent: null, newRef: false, matchCount: null,
+      reason: "an intent row has an unknown, missing or wrong-case state (or a non-object row was dropped): read the intent list again before signing; never sign on an unclassifiable list" };
+  }
+  const matches = norm.rows.filter((r) => r.ref === rf);
+  const spent = matches.some((r) => r.active || r.hasFill);
+  if (spent) {
+    return { ok: false, code: "v2_ref_spent", reason: V2_RESERVE_CODES.v2_ref_spent, spent: true, newRef: true, matchCount: matches.length };
+  }
+  return { ok: true, code: null, spent: false, newRef: false, matchCount: matches.length,
+    reason: "this payment ref is not spent or held in the given intent view: safe to use (the node is authoritative via the submit path)" };
 }
 
 // S11.5 item 4: reservation lifetime. A reservation holds the offer for ttl_s; a dead intent, an unknown state or a lapsed reservation

@@ -15,7 +15,7 @@ __all__ = ["V2_INTENT", "V2_RESERVE_CODES", "is_v2_paused", "v2_min_want", "v2_m
            "v2_cancel_guard", "validate_v2_fill", "build_v2_intent_reserve", "build_hosted_v2_intent_reserve",
            "v2_intent_status_path", "hosted_v2_intent_status_path", "read_v2_intent", "read_v2_intent_list",
            "classify_v2_fill_error", "V2_LATE_PAYMENT_WINDOW_S", "v2_reservation_ttl", "v2_cutoff_guard",
-           "v2_reservation_life"]
+           "v2_reservation_life", "v2_pre_sign_guard", "v2_ref_spent_guard"]
 
 #: Constants for the v2 intent path. Paths are relative to BASE. min_want are the DOCUMENTED defaults in WHOLE asset units; the node
 #: value in force is operator-tunable and read from GET /api/params (see v2_min_want). intent_cutoff_s is the minimum lifetime that
@@ -364,8 +364,10 @@ def read_v2_intent_list(reply):
     else:
         arr, ok = [], False
     rows = []
+    dropped_count = 0  # non-object rows the SDK could not classify
     for x in arr:
         if not isinstance(x, dict):
+            dropped_count += 1
             continue
         state = _as_str(x.get("state"), 20)
         created = _as_int(x.get("created"))
@@ -381,7 +383,18 @@ def read_v2_intent_list(reply):
             "has_fill": x.get("fill") is not None,
         })
     active_count = sum(1 for r in rows if r["active"])
-    return {"ok": ok, "rows": rows, "active_count": active_count, "spoken_for": active_count > 0}
+    return {"ok": ok, "rows": rows, "active_count": active_count, "spoken_for": active_count > 0, "dropped_count": dropped_count}
+
+
+def _has_unclassifiable_rows(norm):
+    """True when a normalized intent list has a row the SDK cannot classify: a non-object row that was dropped, or a row whose state is
+    not in _KNOWN_STATES (reserved, broadcast, landed, dead) including a missing or wrong-case state. The pre-sign guards fail closed
+    (ok None) on such a list: one unreadable row means the "is this offer/ref free" question cannot be answered, and a false pass signs a
+    wasted v2 payment. On a normalized result that predates dropped_count the field is absent and treated as 0 (no non-object evidence)."""
+    dropped = norm.get("dropped_count")
+    if isinstance(dropped, int) and not isinstance(dropped, bool) and dropped > 0:
+        return True
+    return any(r["state"] not in _KNOWN_STATES for r in norm["rows"])
 
 
 def classify_v2_fill_error(x):
@@ -411,6 +424,81 @@ def classify_v2_fill_error(x):
         return {"kind": "temporary", "retry": True, "resign": False, "paused": True,
                 "reason": "swaps v2 are paused: the node resumes by itself, keep polling, do not re-sign"}
     return {"kind": None, "retry": False, "resign": False, "paused": False, "reason": "no fill error"}
+
+
+def v2_pre_sign_guard(intent_list=None, taker=None, ref=None):
+    """S11.5 item 6, the blocking default before building: never sign a v2 payment for an offer whose intents already hold a reserved,
+    broadcast or landed row (one payment per v2 offer). Decide from a FRESH public intent list, GET /api/swap-v2-intents/<offer_id>.
+    Pass the raw list reply (a list, or {"intents": [...]}) or an already-normalized read_v2_intent_list result as intent_list, plus the
+    prospective taker address and, if you already hold one, your own payment ref. Returns
+      {"ok", "code", "reason", "spoken_for", "by_you", "active_count", "held_refs"}:
+      ok True   no active intent holds the offer: safe to build and sign.
+      ok False  code v2_offer_reserved  another taker holds it: read the list, do not sign or resend.
+      ok False  code v2_intent_yours    an active intent is already yours: poll it, do not reserve again.
+      ok None   the list could not be read: read the list before signing; never sign on an unreadable list.
+    Fail closed: an unreadable list is never a pass. Pure, never raises. The raw fill is never read. See go.md "Taking a v2 offer"."""
+    if (isinstance(intent_list, dict) and isinstance(intent_list.get("rows"), list)
+            and isinstance(intent_list.get("active_count"), int) and not isinstance(intent_list.get("active_count"), bool)):
+        norm = intent_list
+    else:
+        norm = read_v2_intent_list(intent_list)
+    if not norm["ok"]:
+        return {"ok": None, "code": None, "spoken_for": None, "by_you": False, "active_count": None, "held_refs": [],
+                "reason": "cannot confirm the offer is free: read GET /api/swap-v2-intents/<offer_id> before signing; never sign on an unreadable intent list"}
+    if _has_unclassifiable_rows(norm):
+        return {"ok": None, "code": None, "spoken_for": None, "by_you": False, "active_count": None, "held_refs": [],
+                "reason": "an intent row has an unknown, missing or wrong-case state (or a non-object row was dropped): read the list again before signing; never sign on an unclassifiable intent list"}
+    active = [r for r in norm["rows"] if r["active"]]
+    held_refs = [r["ref"] for r in active if isinstance(r["ref"], str)]
+    if not active:
+        return {"ok": True, "code": None, "spoken_for": False, "by_you": False, "active_count": 0, "held_refs": [],
+                "reason": "no reserved, broadcast or landed intent holds this offer: safe to build and sign"}
+    t = taker if isinstance(taker, str) and taker else None
+    rf = ref if isinstance(ref, str) and ref else None
+    by_you = any((t is not None and r["taker"] == t) or (rf is not None and r["ref"] == rf) for r in active)
+    if by_you:
+        return {"ok": False, "code": "v2_intent_yours", "reason": V2_RESERVE_CODES["v2_intent_yours"],
+                "spoken_for": True, "by_you": True, "active_count": len(active), "held_refs": held_refs}
+    return {"ok": False, "code": "v2_offer_reserved", "reason": V2_RESERVE_CODES["v2_offer_reserved"],
+            "spoken_for": True, "by_you": False, "active_count": len(active), "held_refs": held_refs}
+
+
+def v2_ref_spent_guard(intent_list=None, ref=None):
+    """S11.5 item 6, R1 (minepoa v0.159.0-ceiling-2283, poascan #323): a v2 payment ref is single-use ACROSS ALL offers. Where
+    v2_pre_sign_guard asks "is THIS offer free", this asks "is THIS ref unspent". Before signing a v2 payment, check a FRESH intent
+    view (which may span offers) for the payment ref you are about to use. A ref already spent by a fill, or held by a live
+    reservation (reserved, broadcast or landed) on ANY offer, must not be reused: the node refuses it with 409 v2_ref_spent and
+    reserves nothing, so the taker signs a NEW payment and retries with a fresh ref. Pass the raw list reply (a list, or
+    {"intents": [...]}) or an already-normalized read_v2_intent_list result as intent_list, plus the prospective payment ref.
+    Returns {"ok", "code", "reason", "spent", "new_ref", "match_count"}:
+      ok True   the ref is not spent or held in this view: safe to use (the node is authoritative via the submit-path 409).
+      ok False  code v2_ref_spent, spent True, new_ref True: the ref is single-use and already spent or held; sign a NEW payment and
+                retry with a fresh ref. Nothing is reserved by this check.
+      ok None   the ref is missing or the list could not be read: read the intent list before signing; never sign on an unreadable
+                list or an unknown ref.
+    Fail closed: an unreadable list or a missing ref is never a pass, and no reservation state is created (pure, reads nothing). The
+    raw fill is never read. Pure, never raises. See go.md "Taking a v2 offer" and the #366 error map (v2_ref_spent)."""
+    rf = ref if isinstance(ref, str) and ref else None
+    if (isinstance(intent_list, dict) and isinstance(intent_list.get("rows"), list)
+            and isinstance(intent_list.get("active_count"), int) and not isinstance(intent_list.get("active_count"), bool)):
+        norm = intent_list
+    else:
+        norm = read_v2_intent_list(intent_list)
+    if rf is None or not norm["ok"]:
+        reason = ("no payment ref to check: pass the ref you are about to sign, and read the fresh intent list before signing"
+                  if rf is None else
+                  "cannot confirm the ref is unspent: read the intent list before signing; never sign on an unreadable list")
+        return {"ok": None, "code": None, "spent": None, "new_ref": False, "match_count": None, "reason": reason}
+    if _has_unclassifiable_rows(norm):
+        return {"ok": None, "code": None, "spent": None, "new_ref": False, "match_count": None,
+                "reason": "an intent row has an unknown, missing or wrong-case state (or a non-object row was dropped): read the intent list again before signing; never sign on an unclassifiable list"}
+    matches = [r for r in norm["rows"] if r["ref"] == rf]
+    spent = any(r["active"] or r["has_fill"] for r in matches)
+    if spent:
+        return {"ok": False, "code": "v2_ref_spent", "reason": V2_RESERVE_CODES["v2_ref_spent"],
+                "spent": True, "new_ref": True, "match_count": len(matches)}
+    return {"ok": True, "code": None, "spent": False, "new_ref": False, "match_count": len(matches),
+            "reason": "this payment ref is not spent or held in the given intent view: safe to use (the node is authoritative via the submit path)"}
 
 
 #: S11.5 item 4: reservation lifetime. A reservation holds the offer for ttl_s; a dead intent, an unknown state or a lapsed reservation

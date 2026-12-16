@@ -409,6 +409,10 @@ export declare function hostedV2IntentStatusPath(input: { offer?: string; ref?: 
 export declare function readV2Intent(reply: unknown): V2Intent;
 export declare function readV2IntentList(reply: unknown): V2IntentList;
 export declare function classifyV2FillError(x: unknown): V2FillErrorClass;
+export interface V2PreSignGuardResult { ok: boolean | null; code: "v2_offer_reserved" | "v2_intent_yours" | null; reason: string; spokenFor: boolean | null; byYou: boolean; activeCount: number | null; heldRefs: string[] }
+export declare function v2PreSignGuard(input: { list?: unknown; taker?: string; ref?: string }): V2PreSignGuardResult;
+export interface V2RefSpentGuardResult { ok: boolean | null; code: "v2_ref_spent" | null; reason: string; spent: boolean | null; newRef: boolean; matchCount: number | null }
+export declare function v2RefSpentGuard(input: { list?: unknown; ref?: string }): V2RefSpentGuardResult;
 export declare const V2_LATE_PAYMENT_WINDOW_S: number;
 export interface V2ReservationTtl { ttlS: number | null; source: "reply" | "default" | null }
 export declare function v2ReservationTtl(chain: string, reply?: unknown): V2ReservationTtl;

@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import {
   V2_INTENT, V2_RESERVE_CODES, isV2Paused, v2MinWant, v2MinGive, validateV2Offer, v2CancelGuard, validateV2Fill,
   buildV2IntentReserve, buildHostedV2IntentReserve, v2IntentStatusPath, hostedV2IntentStatusPath,
-  readV2Intent, readV2IntentList, classifyV2FillError, SwapValidationError,
+  readV2Intent, readV2IntentList, classifyV2FillError, v2PreSignGuard, v2RefSpentGuard, SwapValidationError,
   V2_LATE_PAYMENT_WINDOW_S, v2ReservationTtl, v2CutoffGuard, v2ReservationLife,
 } from "../src/index.js";
 
@@ -181,6 +181,117 @@ test("classifyV2FillError tells keep-polling from re-sign, and treats a bare pau
   const pausedPerm = classifyV2FillError({ code: "v2_paused", fill_error_kind: "permanent" });
   assert.equal(pausedPerm.resign, true);
   assert.equal(classifyV2FillError({}).kind, null);
+});
+
+test("v2PreSignGuard blocks signing when the offer is spoken for, names a yours hold, and fails closed on an unreadable list", () => {
+  // free: only a dead row, nothing holds it -> ok true, safe to sign
+  const free = v2PreSignGuard({ list: [{ ref: "R0", taker: "poaX", state: "dead" }], taker: "poaMe" });
+  assert.equal(free.ok, true);
+  assert.equal(free.spokenFor, false);
+  assert.equal(free.code, null);
+  assert.equal(free.activeCount, 0);
+
+  // another taker holds it -> ok false, v2_offer_reserved, held ref surfaced for polling
+  const other = v2PreSignGuard({ list: [{ ref: "R1", taker: "poaOther", state: "reserved", created: 10 }], taker: "poaMe" });
+  assert.equal(other.ok, false);
+  assert.equal(other.code, "v2_offer_reserved");
+  assert.equal(other.byYou, false);
+  assert.deepEqual(other.heldRefs, ["R1"]);
+
+  // the active hold is yours by taker -> v2_intent_yours (poll, do not reserve again)
+  const mineByTaker = v2PreSignGuard({ list: [{ ref: "R2", taker: "poaMe", state: "broadcast" }], taker: "poaMe" });
+  assert.equal(mineByTaker.code, "v2_intent_yours");
+  assert.equal(mineByTaker.byYou, true);
+
+  // yours by ref even when the taker string is unknown to us
+  const mineByRef = v2PreSignGuard({ list: [{ ref: "R3", taker: "poaOther", state: "landed" }], ref: "R3" });
+  assert.equal(mineByRef.code, "v2_intent_yours");
+  assert.equal(mineByRef.byYou, true);
+
+  // a dead row does not hold; a landed row by another does
+  const mixed = v2PreSignGuard({ list: [{ ref: "D", state: "dead" }, { ref: "R4", taker: "poaOther", state: "landed" }], taker: "poaMe" });
+  assert.equal(mixed.ok, false);
+  assert.equal(mixed.code, "v2_offer_reserved");
+  assert.equal(mixed.activeCount, 1);
+
+  // unreadable list -> ok null, never a false pass, spokenFor null
+  const bad = v2PreSignGuard({ list: null, taker: "poaMe" });
+  assert.equal(bad.ok, null);
+  assert.equal(bad.spokenFor, null);
+  assert.equal(bad.code, null);
+
+  // accepts an already-normalized readV2IntentList result
+  const norm = readV2IntentList([{ ref: "R5", taker: "poaOther", state: "reserved" }]);
+  assert.equal(v2PreSignGuard({ list: norm, taker: "poaMe" }).code, "v2_offer_reserved");
+
+  // no taker and no ref: another active row still blocks (reserved, not yours)
+  assert.equal(v2PreSignGuard({ list: [{ ref: "R6", taker: "poaOther", state: "reserved" }] }).code, "v2_offer_reserved");
+
+  // fail closed on any row the SDK cannot classify: a false pass here signs a wasted v2 payment
+  // missing state
+  const missing = v2PreSignGuard({ list: [{ ref: "a" }], taker: "poaMe" });
+  assert.equal(missing.ok, null);
+  assert.equal(missing.spokenFor, null);
+  assert.equal(missing.code, null);
+  // wrong case ("Reserved" != "reserved")
+  const wrongCase = v2PreSignGuard({ list: [{ state: "Reserved", ref: "a", taker: "t" }], taker: "poaMe" });
+  assert.equal(wrongCase.ok, null);
+  // unknown state the SDK does not know yet
+  assert.equal(v2PreSignGuard({ list: [{ ref: "a", state: "pending" }], taker: "poaMe" }).ok, null);
+  // a non-object row is dropped, not silently ignored
+  assert.equal(v2PreSignGuard({ list: { intents: [null, "x"] }, taker: "poaMe" }).ok, null);
+  // one unknown row poisons an otherwise readable list
+  assert.equal(v2PreSignGuard({ list: [{ ref: "R", taker: "poaOther", state: "reserved" }, { ref: "U", state: "pending" }], taker: "poaMe" }).ok, null);
+});
+
+test("v2RefSpentGuard (R1): a single-use ref already spent or held across offers refuses with v2_ref_spent and leaves no reservation", () => {
+  // the ref holds a live reservation on another offer -> spent, sign a NEW payment
+  const held = v2RefSpentGuard({ list: [{ ref: "REFX", taker: "poaOther", state: "reserved", created: 1 }], ref: "REFX" });
+  assert.equal(held.ok, false);
+  assert.equal(held.code, "v2_ref_spent");
+  assert.equal(held.spent, true);
+  assert.equal(held.newRef, true);
+  assert.equal(held.matchCount, 1);
+  // a refused take reserves nothing: the guard is pure and returns no intent/reservation object
+  assert.equal(held.intent, undefined);
+
+  // the ref was spent by a completed fill (landed with a fill present) -> spent
+  const byFill = v2RefSpentGuard({ list: [{ ref: "REFY", taker: "poaMe", state: "landed", fill: { secret: 1 } }], ref: "REFY" });
+  assert.equal(byFill.code, "v2_ref_spent");
+  assert.equal(byFill.spent, true);
+
+  // the ref appears only on a dead row (no active hold, no fill) -> not spent, safe to use
+  const free = v2RefSpentGuard({ list: [{ ref: "REFZ", taker: "poaOther", state: "dead" }], ref: "REFZ" });
+  assert.equal(free.ok, true);
+  assert.equal(free.spent, false);
+  assert.equal(free.matchCount, 1);
+
+  // the ref is nowhere in the view -> not spent (zero matches)
+  const absent = v2RefSpentGuard({ list: [{ ref: "OTHER", taker: "poaOther", state: "reserved" }], ref: "MINE" });
+  assert.equal(absent.ok, true);
+  assert.equal(absent.matchCount, 0);
+
+  // a missing ref cannot be checked -> ok null, fail closed, never a pass
+  const noRef = v2RefSpentGuard({ list: [{ ref: "REFX", state: "reserved" }] });
+  assert.equal(noRef.ok, null);
+  assert.equal(noRef.spent, null);
+
+  // an unreadable list -> ok null, fail closed
+  const bad = v2RefSpentGuard({ list: null, ref: "REFX" });
+  assert.equal(bad.ok, null);
+
+  // accepts an already-normalized readV2IntentList result
+  const norm = readV2IntentList([{ ref: "REFN", taker: "poaOther", state: "broadcast" }]);
+  assert.equal(v2RefSpentGuard({ list: norm, ref: "REFN" }).code, "v2_ref_spent");
+
+  // fail closed on any row the SDK cannot classify, even when the ref itself is not matched
+  assert.equal(v2RefSpentGuard({ list: [{ state: "PENDING", ref: "r" }], ref: "r" }).ok, null);
+  assert.equal(v2RefSpentGuard({ list: [{ ref: "r", taker: "t" }], ref: "r" }).ok, null); // missing state
+  assert.equal(v2RefSpentGuard({ list: [{ ref: "r", state: "Reserved" }], ref: "r" }).ok, null); // wrong case
+  assert.equal(v2RefSpentGuard({ list: { intents: [null, "x"] }, ref: "r" }).ok, null); // non-object row
+
+  // the reserve-code string is published for callers
+  assert.ok(typeof V2_RESERVE_CODES.v2_ref_spent === "string");
 });
 
 test("v2ReservationTtl prefers the reply ttl_s and falls back to the per-chain default", () => {
