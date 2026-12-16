@@ -43,8 +43,10 @@ class V2ErrorMapTests(unittest.TestCase):
         r = v2_error_of({"code": "v2_want_below_min", "min_want": 1000, "chain": "base"})
         self.assertEqual(r["fields"]["min_want"], "1000")
         self.assertIsInstance(r["fields"]["min_want"], str)
-        # a large integer-valued float is plain digits, never exponential (parity with JS String/BigInt)
-        self.assertEqual(v2_error_of({"code": "v2_give_below_min", "min_give": 1e16})["fields"]["min_give"], "10000000000000000")
+        # a large but safe-range integer-valued float is plain digits, never exponential (parity with JS String/BigInt)
+        self.assertEqual(v2_error_of({"code": "v2_give_below_min", "min_give": 9007199254740991.0})["fields"]["min_give"], "9007199254740991")
+        # above the safe integer range a numeric amount is dropped, never lossy (see test_money_safe_range)
+        self.assertEqual(v2_error_of({"code": "v2_give_below_min", "min_give": 1e16})["fields"], {})
         # money must arrive as a string: a fractional float is dropped, never a lossy or rounded field
         self.assertEqual(v2_error_of({"code": "v2_want_below_min", "min_want": 0.001})["fields"], {})
         # non-finite is dropped, never "nan" or "inf"
@@ -140,6 +142,25 @@ class V2ErrorMapTests(unittest.TestCase):
         self.assertEqual(v2_error_of({"code": "bad_nonce", "next_nonce": 9007199254740993})["fields"], {})
         # the largest exactly-representable value is kept
         self.assertEqual(v2_error_of({"code": "bad_nonce", "next_nonce": 9007199254740991})["fields"]["next_nonce"], 9007199254740991)
+
+    def test_money_safe_range(self):
+        # a money amount above the JS-safe integer range is dropped on both sides: a JSON number that large is already
+        # rounded at parse in JS, so only a string can carry it without loss. Must-fix S11.5 item 1.
+        self.assertEqual(v2_error_of({"code": "v2_give_below_min", "min_give": 1152921504606847000})["fields"], {})
+        self.assertEqual(v2_error_of({"code": "v2_give_below_min", "min_give": 1e19})["fields"], {})
+        # the largest exactly-representable integer is still kept as digits
+        self.assertEqual(v2_error_of({"code": "v2_give_below_min", "min_give": 9007199254740991})["fields"]["min_give"], "9007199254740991")
+        # a large amount survives only as a string
+        self.assertEqual(v2_error_of({"code": "v2_give_below_min", "min_give": "1152921504606847000"})["fields"]["min_give"], "1152921504606847000")
+
+    def test_code_trailing_newline(self):
+        # Python re.match with "$" accepts a trailing newline where JS returns null; fullmatch keeps the two in parity.
+        r = v2_error_of({"code": "v2_offer_reserved\n", "status": 409})
+        self.assertFalse(r["known"])
+        self.assertIsNone(r["code"])
+        self.assertEqual(r["kind"], "conflict")
+        self.assertIsNone(v2_error_of("v2_offer_reserved\n")["code"])
+        self.assertIsNone(v2_error_of({"error": "v2_fill_node_only\n", "status": 400})["code"])
 
     def test_oversized_code_is_dropped(self):
         # an unbounded or mis-shaped code from the untrusted body is never echoed; route by status instead

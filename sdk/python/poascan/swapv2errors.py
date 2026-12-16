@@ -48,7 +48,10 @@ V2_ERROR_CODES = {
     "v2_give_below_min":      {"kind": "hard",      "retry": False, "fields": ("min_give",),            "guidance": "a new v2 offer must give at least min_give; raise the give before signing (existing offers are not re-checked)"},
 }
 
-_CODE_RE = re.compile(r"^[a-z0-9_]{3,40}$")
+# fullmatch (not match) everywhere below: Python's "$" also matches just before a trailing newline, so match() would
+# accept "v2_offer_reserved\n" as a code where JS (whose "$" anchors only at end of input) returns null. fullmatch anchors
+# both ends and rejects the trailing newline, keeping the two SDKs in parity.
+_CODE_RE = re.compile(r"[a-z0-9_]{3,40}")
 _INT_RE = re.compile(r"^-?\d{1,19}$")
 
 
@@ -81,17 +84,19 @@ def _as_int(v):
 
 
 def _as_amount(v):
-    """min_want/min_give is money and must arrive as a string. A string is cleaned and kept. A finite integer-valued
-    number is accepted and written as plain integer digits (so 1e16 is "10000000000000000", matching JS, never "1e+16").
-    Any other number (fractional, nan or inf) is dropped, so a money field is never lossy, exponential or non-finite."""
+    """min_want/min_give is money and must arrive as a string. A string is cleaned and kept. An integer-valued number
+    within the safe integer range is accepted and written as plain integer digits (so 1e16 is "10000000000000000",
+    matching JS, never "1e+16"). Any other number (fractional, nan, inf, or an integer outside +/-(2**53 - 1)) is dropped:
+    above the safe range a JSON number is already rounded at parse in JS, so only a string can carry a large amount
+    without loss and the two SDKs agree. A money field is thus never lossy, exponential or non-finite."""
     if isinstance(v, bool):
         return None
     if isinstance(v, str):
         return clean_text(v, 40)
     if isinstance(v, int):
-        return str(v)
+        return str(v) if abs(v) <= _MAX_SAFE_INT else None
     if isinstance(v, float):
-        if math.isfinite(v) and v.is_integer():
+        if math.isfinite(v) and v.is_integer() and abs(v) <= _MAX_SAFE_INT:
             return str(int(v))
         return None
     return None
@@ -119,7 +124,7 @@ def _as_status(v):
 def _unpack(e):
     """Pull (code, status, body) from a PoascanError, a parsed error body dict, or a bare code string."""
     if isinstance(e, str):
-        return (e if _CODE_RE.match(e) else None, None, {})
+        return (e if _CODE_RE.fullmatch(e) else None, None, {})
     if isinstance(e, dict):
         status = _as_status(e.get("status"))
         # A parsed error may carry its fields under a nested "body" (as JS reads e.body); prefer it when present.
@@ -135,10 +140,10 @@ def _unpack(e):
         return (None, None, {})
     if not code and isinstance(body.get("code"), str) and body.get("code"):
         code = body["code"]
-    if not code and isinstance(body.get("error"), str) and _CODE_RE.match(body["error"]):
+    if not code and isinstance(body.get("error"), str) and _CODE_RE.fullmatch(body["error"]):
         code = body["error"]
     # Never carry an unbounded or mis-shaped code from the untrusted body; an unrecognized one routes by status instead.
-    if code is not None and not _CODE_RE.match(code):
+    if code is not None and not _CODE_RE.fullmatch(code):
         code = None
     return (code, status, body)
 

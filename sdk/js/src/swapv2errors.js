@@ -64,12 +64,14 @@ function asInt(v) {
   return null;
 }
 
-// min_want/min_give is money and must arrive as a string. A string is cleaned and kept. A finite integer-valued number is
-// accepted and written as plain integer digits (BigInt, so a large value never becomes "1e+21"); any other number
-// (fractional, NaN or Infinity) is dropped, so a money field is never lossy, exponential or non-finite.
+// min_want/min_give is money and must arrive as a string. A string is cleaned and kept. An integer-valued number within
+// the safe integer range is accepted and written as plain integer digits (BigInt, so a large value never becomes
+// "1e+21"). Any other number (fractional, NaN, Infinity, or an integer outside +/-(2**53 - 1)) is dropped: above the safe
+// range a JSON number is already rounded at parse, so only a string can carry a large amount without loss, and the two
+// SDKs agree. A money field is thus never lossy, exponential or non-finite.
 function asAmount(v) {
   if (typeof v === "string") return cleanText(v, 40);
-  if (typeof v === "number" && Number.isFinite(v) && Number.isInteger(v)) {
+  if (typeof v === "number" && Number.isSafeInteger(v)) {
     try { return BigInt(v).toString(); } catch { return null; }
   }
   return null;

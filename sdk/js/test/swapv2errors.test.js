@@ -48,8 +48,10 @@ test("money numbers: an integer is plain digits, fractional and non-finite are d
   const r = v2ErrorOf({ code: "v2_want_below_min", min_want: 1000, chain: "base" });
   assert.equal(r.fields.min_want, "1000");
   assert.equal(typeof r.fields.min_want, "string");
-  // a large integer-valued float is plain digits, never exponential (parity with Python int())
-  assert.equal(v2ErrorOf({ code: "v2_give_below_min", min_give: 1e16 }).fields.min_give, "10000000000000000");
+  // a large but safe-range integer is plain digits, never exponential (parity with Python int())
+  assert.equal(v2ErrorOf({ code: "v2_give_below_min", min_give: 9007199254740991 }).fields.min_give, "9007199254740991");
+  // above the safe integer range a numeric amount is dropped, never lossy (see the safe-range test below)
+  assert.deepEqual(v2ErrorOf({ code: "v2_give_below_min", min_give: 1e16 }).fields, {});
   // money must arrive as a string: a fractional or non-finite number is dropped, never lossy
   assert.deepEqual(v2ErrorOf({ code: "v2_want_below_min", min_want: 0.001 }).fields, {});
   assert.deepEqual(v2ErrorOf({ code: "v2_give_below_min", min_give: NaN }).fields, {});
@@ -158,6 +160,25 @@ test("next_nonce beyond the safe integer range is dropped, not silently rounded"
   assert.deepEqual(v2ErrorOf({ code: "bad_nonce", next_nonce: "9007199254740993" }).fields, {});
   assert.deepEqual(v2ErrorOf({ code: "bad_nonce", next_nonce: 9007199254740993 }).fields, {});
   assert.equal(v2ErrorOf({ code: "bad_nonce", next_nonce: "9007199254740991" }).fields.next_nonce, 9007199254740991);
+});
+
+test("a money amount above the safe integer range is dropped; only a string carries a large amount", () => {
+  // a JSON number this large is already rounded at parse, so dropping it keeps JS and Python in parity (must-fix S11.5 item 1)
+  assert.deepEqual(v2ErrorOf({ code: "v2_give_below_min", min_give: 1152921504606847000 }).fields, {});
+  assert.deepEqual(v2ErrorOf({ code: "v2_give_below_min", min_give: 1e19 }).fields, {});
+  // the largest exactly-representable integer is still kept as digits
+  assert.equal(v2ErrorOf({ code: "v2_give_below_min", min_give: 9007199254740991 }).fields.min_give, "9007199254740991");
+  // a large amount survives only as a string
+  assert.equal(v2ErrorOf({ code: "v2_give_below_min", min_give: "1152921504606847000" }).fields.min_give, "1152921504606847000");
+});
+
+test("a code with a trailing newline is not a code; it routes by status (Python fullmatch parity)", () => {
+  const r = v2ErrorOf({ code: "v2_offer_reserved\n", status: 409 });
+  assert.equal(r.known, false);
+  assert.equal(r.code, null);
+  assert.equal(r.kind, "conflict");
+  assert.equal(v2ErrorOf("v2_offer_reserved\n").code, null);
+  assert.equal(v2ErrorOf({ error: "v2_fill_node_only\n", status: 400 }).code, null);
 });
 
 test("an unbounded or mis-shaped code is never echoed; it routes by status", () => {
