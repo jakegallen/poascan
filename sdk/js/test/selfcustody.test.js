@@ -264,3 +264,70 @@ test("0.7.0 W2: submitSignedTx timeout re-reads the tx receipt and the offer for
   assert.equal(r.reread.fillOnOffer, true); assert.equal(r.reread.fillTxid, txid);
   assert.equal(mp.seen.filter((x) => x[0] === "POST").length, 1);
 });
+
+test("S11.5 submitV2Intent: dry-run default, stale/skew refusal, accepted once to the intent path (never /api/submit), reserve code and timeout", async () => {
+  const PATH = "/api/swap-v2-intent";
+  const vfill = { type: "swap-fill", v: 2, offer: OFFER, proof: { chain: "solana", ref: "sigABC", raw: "cmF3" } };
+  // a misshaped fill never sends
+  let mp = mockMinepoa({});
+  await assert.rejects(() => SC.submitV2Intent(mp, { type: "swap-fill", v: 1, offer: OFFER }), /misshaped/);
+  assert.equal(mp.seen.length, 0);
+  // dry run: no send, targets the intent path, poll is the public status
+  const d = await SC.submitV2Intent(mp, vfill);
+  assert.equal(d.status, "dry_run"); assert.equal(d.sent, false);
+  assert.equal(d.request.path, PATH); assert.equal(d.poll, `/api/swap-v2-intents/${OFFER}`);
+  assert.equal(mp.seen.length, 0);
+  // stale and clock-skew refusals, both before any send
+  const s = await SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => true, fillTs: 100, nodeNowTs: 300 });
+  assert.equal(s.status, "stale"); assert.equal(s.sent, false); assert.equal(s.resign, true);
+  const sk = await SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => true, fillTs: 1000, nodeNowTs: 500 });
+  assert.equal(sk.status, "clock_skew"); assert.equal(sk.sent, false);
+  assert.equal(mp.seen.length, 0);
+  // a float fillTs (e.g. Date.now()/1000) is floored, not silently ignored: a stale float still refuses before sending
+  const sf = await SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => true, fillTs: 100.9, nodeNowTs: 300.4 });
+  assert.equal(sf.status, "stale"); assert.equal(sf.sent, false);
+  // a fresh float fillTs passes the staleness guard and reaches the send path (floored on both sides)
+  const fresh = await SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => false, fillTs: 1000.9, nodeNowTs: 1000.1 });
+  assert.equal(fresh.status, "declined"); assert.equal(fresh.sent, false);
+  // a non-number fillTs must throw, never quietly skip the guard
+  for (const bad of ["100", true, NaN, Infinity]) {
+    await assert.rejects(() => SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => true, fillTs: bad, nodeNowTs: 300 }), /fillTs/);
+  }
+  assert.equal(mp.seen.length, 0);
+  // declined when approve says no
+  assert.equal((await SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => false })).status, "declined");
+  assert.equal(mp.seen.length, 0);
+  // accepted: POST once to the intent path (never /api/submit), reply normalized
+  mp = mockMinepoa({ [`POST ${PATH}`]: { ok: true, state: "reserved", ref: "r1" } });
+  const r = await SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => true, fillTs: 1000, nodeNowTs: 1000 });
+  assert.equal(r.status, "reserved"); assert.equal(r.sent, true); assert.equal(r.intent.ref, "r1");
+  assert.deepEqual(mp.seen.filter((x) => x[0] === "POST"), [["POST", PATH, { fill: vfill }]]);
+  assert.equal(mp.seen.some((x) => String(x).includes("/api/submit")), false);
+  // idempotent re-POST reports duplicate
+  mp = mockMinepoa({ [`POST ${PATH}`]: { state: "reserved", idempotent_replay: true } });
+  assert.equal((await SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => true })).status, "duplicate");
+  // single-use ref refusal: code reported, resend false
+  mp = mockMinepoa({ [`POST ${PATH}`]: { ok: false, code: "v2_ref_known" } });
+  const rk = await SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => true });
+  assert.equal(rk.status, "v2_ref_known"); assert.equal(rk.resend, false);
+  // R1 v2_ref_spent (single-use ref across ALL offers): a refused take leaves no reservation; steer to a NEW payment, not a poll/resend
+  const spent409 = Object.assign(new Error("ref spent"), { status: 409, body: { code: "v2_ref_spent" } });
+  mp = mockMinepoa({ [`POST ${PATH}`]: spent409 });
+  const rs = await SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => true });
+  assert.equal(rs.status, "v2_ref_spent"); assert.equal(rs.resend, false); assert.equal(rs.newRef, true);
+  assert.equal(rs.httpStatus, 409); assert.equal(rs.sent, true);
+  assert.ok(!rs.intent || rs.intent.active !== true, "no reservation is held on a ref-spent refusal");
+  assert.match(rs.next, /new payment/i);
+  assert.doesNotMatch(rs.next, /do not resend\b/i);
+  // same via a 200 body code: also newRef, no reservation
+  mp = mockMinepoa({ [`POST ${PATH}`]: { ok: false, code: "v2_ref_spent" } });
+  const rs2 = await SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => true });
+  assert.equal(rs2.status, "v2_ref_spent"); assert.equal(rs2.resend, false); assert.equal(rs2.newRef, true);
+  assert.ok(rs2.intent.active !== true, "no reservation is held on a ref-spent refusal (200 body)");
+  // timeout is unknown-poll: re-read the public status, never resubmit
+  const t = new Error("timed out");
+  mp = mockMinepoa({ [`POST ${PATH}`]: t, [`/api/swap-v2-intents/${OFFER}`]: { state: "reserved", ref: "r9" } });
+  const u = await SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => true });
+  assert.equal(u.status, "unknown, poll"); assert.equal(u.resend, false); assert.equal(u.reread.ref, "r9");
+  assert.equal(mp.seen.filter((x) => x[0] === "POST").length, 1);
+});

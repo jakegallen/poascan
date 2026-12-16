@@ -19,7 +19,7 @@ from .plan import fill_confirmed, stuck_clock
 DEFAULT_MAX_MESSAGE_BYTES = 1024 * 1024
 # The public POASwap streams. Last-Event-ID is sent only on book (/stream) and agent (/agent/stream).
 STREAMS = {"book": "/stream", "fills": "/fills/stream", "track": "/track/stream", "agent": "/agent/stream"}
-RESUME_STREAMS = {"/stream", "/agent/stream"}
+RESUME_STREAMS = {"/stream", "/agent/stream", "/book/deltas/stream"}
 # The payout.state values POASwap reports on a /book ask and after a fill. Anything else a future server sends reads as "unknown".
 BookPayoutState = Literal["verified", "unverified", "unknown"]
 PAYOUT_STATES = ("verified", "unverified", "unknown")
