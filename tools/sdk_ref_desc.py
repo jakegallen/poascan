@@ -35,6 +35,8 @@ DESC = {
     "OFFER_TTL": "Offer lifetime limits in seconds: default and recommended 86400, min 61, max 2592000.",
     "SWAP_LIMITS": "Frozen shared swap limits the ask and TTL validators enforce: ttl_min 61, ttl_max 2592000, per asset decimals and SDK max ask, and the 2^64 lamport ceiling.",
     "SWAP_V2_FIELDS": "The self-custody tx fields that mean swap v2 when present on a swap-offer or swap-fill builder input: v, release, raw, proof.",
+    "V2_INTENT": "Constants for the v2 intent path: the relative paths, per-chain min_want defaults and native assets, the intent cutoff and reservation TTL seconds, the hosted signed_tx limit and the /api/params keys; per-chain values are UNVERIFIED against a live node.",
+    "V2_RESERVE_CODES": "The reservation refusal codes from go.md (reference only, no logic): on each the intent is not registered and nothing is broadcast.",
     "FEE_BP_DEFAULT": "The taker fee in basis points the ledger assumes (100 = 1%).",
     "SWAP_FEE_BP": "The 1% POASwap swap fee in basis points (100 = 1%); POASwap sets and applies it once server-side and the SDK only mirrors it, not configurable from here.",
     "SWAP_FLOW_VERSIONS": "The buy flow shape versions swap_flow_shape reports: v1 (the current flow) and v2 (fewer buy approvals).",

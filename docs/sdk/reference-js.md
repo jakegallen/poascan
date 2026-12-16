@@ -34,7 +34,7 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `FillTimeout` | class | `class extends PoascanError { result: FillResult }` | watchFill ran out of time before the fill was confirmed. |
 | `freshHealth` | function | `(reply: unknown): FreshHealth` | GET /api/v1/health normalized to a compact freshness view. |
 | `fxRate` | function | `(fx: unknown): FxRate` | GET /fx normalized. |
-| `hostedV2IntentStatusPath` | function | `(input: { offer?: string; ref?: string }): string` | The HOSTED status path for your own intent: GET /api/hosted/swap-v2-intent?offer=&ref=. |
+| `hostedV2IntentStatusPath` | function | `(input: { offer?: string; ref?: string }): string` | The HOSTED status path for your own intent: GET /api/hosted/swap-v2-intent with the offer id and payment reference as query parameters. |
 | `isNewerRelease` | function | `(latest: unknown, current: unknown): boolean` | True only when latest is a stable release newer than current. |
 | `isUpdateCheckDisabled` | function | `(env?: Record<string, string \| undefined>, updateCheck?: boolean): boolean` | Opt-out, CI, or a test runner: do not check. |
 | `isV2Paused` | function | `(x: unknown): boolean` | True when a reply or error says swaps v2 are paused (code v2_paused). |
