@@ -243,10 +243,14 @@ def check_swap_v2_min_want(asset=None, chain=None, want=None, min_want=None):
     min_want (a decimal string) to trust a node-published minimum over the SDK constant."""
     issues = []
     asset_u, chain_l = _asset_of(asset), _chain_of(chain)
-    mn = min_want if (isinstance(min_want, str) and _ANY_DEC.match(min_want)) else swap_v2_min_want(asset, chain)
-    if mn is None:
+    # The asset gate runs first off the SDK map: an asset or chain with no published v2 minimum (USDC, an unset want asset)
+    # is refused even when a node-published min_want is passed, so a caller cannot smuggle a want into an unaccepted asset.
+    sdk_min = swap_v2_min_want(asset, chain)
+    if sdk_min is None:
         issues.append({"code": "v2_asset_required", "msg": f"set a v2 want asset with a published minimum (one of {', '.join(SWAP_V2_MIN_WANT)}); {asset_u or '(none)'} on {chain_l or '(none)'} has none"})
         return {"ok": False, "issues": issues, "min_want": None}
+    # Only for an asset that has a published minimum may a node-published min_want override the SDK constant's value.
+    mn = min_want if (isinstance(min_want, str) and _ANY_DEC.match(min_want)) else sdk_min
     d = _dec_of(asset_u)
     s = None
     if isinstance(want, bool):

@@ -185,6 +185,11 @@ test("checkSwapV2MinWant refuses below-min, an unsupported asset and an unparsab
   // USDC default / unset asset: refused with v2_asset_required
   assert.equal(checkSwapV2MinWant({ asset: "USDC", chain: "solana", want: "5" }).issues[0].code, "v2_asset_required");
   assert.equal(checkSwapV2MinWant({ chain: "solana", want: "5" }).issues[0].code, "v2_asset_required");
+  // the asset gate runs first: a node-published minWant cannot smuggle a want into an unaccepted asset (USDC)
+  const smuggle = checkSwapV2MinWant({ asset: "USDC", chain: "solana", want: "5", minWant: "1" });
+  assert.equal(smuggle.ok, false);
+  assert.equal(smuggle.issues[0].code, "v2_asset_required");
+  assert.equal(smuggle.minWant, null);
   // unparsable want: fail closed
   assert.equal(checkSwapV2MinWant({ asset: "SOL", chain: "solana", want: "0x10" }).issues[0].code, "v2_want_unparsable");
   assert.equal(checkSwapV2MinWant({ asset: "SOL", chain: "solana", want: 1e-12 }).issues[0].code, "v2_want_unparsable"); // exponent string

@@ -193,11 +193,15 @@ export function swapV2MinWant(asset, chain) {
 export function checkSwapV2MinWant({ asset, chain, want, minWant } = {}) {
   const issues = [];
   const assetU = ASSET_OF(asset), chainL = CHAIN_OF(chain);
-  const min = (typeof minWant === "string" && ANY_DEC.test(minWant)) ? minWant : swapV2MinWant(asset, chain);
-  if (min === null) {
+  // The asset gate runs first off the SDK map: an asset or chain with no published v2 minimum (USDC, an unset want asset)
+  // is refused even when a node-published minWant is passed, so a caller cannot smuggle a want into an unaccepted asset.
+  const sdkMin = swapV2MinWant(asset, chain);
+  if (sdkMin === null) {
     issues.push({ code: "v2_asset_required", msg: `set a v2 want asset with a published minimum (one of ${Object.keys(SWAP_V2_MIN_WANT).join(", ")}); ${assetU || "(none)"} on ${chainL || "(none)"} has none` });
     return { ok: false, issues, minWant: null };
   }
+  // Only for an asset that has a published minimum may a node-published minWant override the SDK constant's value.
+  const min = (typeof minWant === "string" && ANY_DEC.test(minWant)) ? minWant : sdkMin;
   const d = DEC_OF(assetU);
   let s = null;
   if (typeof want === "bigint") s = want.toString();
