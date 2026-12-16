@@ -50,6 +50,7 @@ V2_RESERVE_CODES = {
     "v2_intent_yours": "you already hold the active intent on this offer: poll it, do not reserve again",
     "v2_offer_has_fill": "the offer already has a fill awaiting attestation",
     "v2_ref_known": "this payment ref was already used on this offer",
+    "v2_ref_spent": "the payment ref is single-use across ALL offers: it was spent by a fill, or is held by a live reservation on another offer. Nothing was reserved or broadcast: sign a NEW payment (a fresh ref) and retry, never reuse this ref.",
     "v2_cutoff": "the offer expires within the intent cutoff (900 s solana, 3600 s ethereum/base): cannot be taken",
     "v2_no_intent": "(status call) no such intent of yours",
     "v2_paused": "swaps v2 are paused: no new reservation is taken",
