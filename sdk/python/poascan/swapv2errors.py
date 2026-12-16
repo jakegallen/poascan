@@ -3,9 +3,14 @@ error (a PoascanError, a parsed error body, or a bare code string) and sorts a k
 descriptor the caller routes on, carrying only the code's own safe fields (min_want and chain, min_give, cancel_after_ts,
 next_nonce). An unknown code passes through with a kind derived from the HTTP status, never from the node's untrusted
 message. This maps codes to intent; it never decides to send, retry or sign anything on its own."""
+import math
 import re
 
 from .errors import clean_text
+
+# The largest integer both SDKs represent exactly (2**53 - 1). A count field (ts, nonce) beyond this is dropped on both
+# sides so JS (which cannot hold it in a Number without loss) and Python never disagree on the carried value.
+_MAX_SAFE_INT = 9007199254740991
 
 # The SDK's own routing vocabulary for a v2 error, independent of the HTTP status:
 #   hard      the request is wrong as sent; fix it, do not resend as is.
@@ -61,24 +66,34 @@ def _kind_for_status(status):
 
 
 def _as_int(v):
-    """A whole integer from an int or an all-digit string, else None. No float: a ts or nonce is a count."""
+    """A whole integer from an int or an all-digit string, within the range both SDKs represent exactly, else None. No
+    float: a ts or nonce is a count. A value beyond +/-(2**53 - 1) is dropped so JS and Python agree (JS Number cannot
+    hold it without loss, so a resign must never carry a silently rounded next_nonce)."""
     if isinstance(v, bool):
         return None
     if isinstance(v, int):
-        return v
-    if isinstance(v, str) and _INT_RE.match(v.strip()):
-        return int(v.strip())
-    return None
+        n = v
+    elif isinstance(v, str) and _INT_RE.match(v.strip()):
+        n = int(v.strip())
+    else:
+        return None
+    return n if -_MAX_SAFE_INT <= n <= _MAX_SAFE_INT else None
 
 
 def _as_amount(v):
-    """min_want is money: keep an exact string, never a float. A number is stringified; a string is cleaned."""
+    """min_want/min_give is money and must arrive as a string. A string is cleaned and kept. A finite integer-valued
+    number is accepted and written as plain integer digits (so 1e16 is "10000000000000000", matching JS, never "1e+16").
+    Any other number (fractional, nan or inf) is dropped, so a money field is never lossy, exponential or non-finite."""
     if isinstance(v, bool):
         return None
     if isinstance(v, str):
         return clean_text(v, 40)
-    if isinstance(v, (int, float)):
+    if isinstance(v, int):
         return str(v)
+    if isinstance(v, float):
+        if math.isfinite(v) and v.is_integer():
+            return str(int(v))
+        return None
     return None
 
 
@@ -106,7 +121,10 @@ def _unpack(e):
     if isinstance(e, str):
         return (e if _CODE_RE.match(e) else None, None, {})
     if isinstance(e, dict):
-        body, status, code = e, _as_status(e.get("status")), None
+        status = _as_status(e.get("status"))
+        # A parsed error may carry its fields under a nested "body" (as JS reads e.body); prefer it when present.
+        body = e["body"] if isinstance(e.get("body"), dict) else e
+        code = e.get("code") if isinstance(e.get("code"), str) and e.get("code") else None
     elif hasattr(e, "code") or hasattr(e, "status") or hasattr(e, "body"):
         body = e.body if isinstance(getattr(e, "body", None), dict) else {}
         status = _as_status(getattr(e, "status", None))
@@ -119,6 +137,9 @@ def _unpack(e):
         code = body["code"]
     if not code and isinstance(body.get("error"), str) and _CODE_RE.match(body["error"]):
         code = body["error"]
+    # Never carry an unbounded or mis-shaped code from the untrusted body; an unrecognized one routes by status instead.
+    if code is not None and not _CODE_RE.match(code):
+        code = None
     return (code, status, body)
 
 

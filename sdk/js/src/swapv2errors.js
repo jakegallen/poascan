@@ -52,17 +52,26 @@ function kindForStatus(status) {
   return "hard";
 }
 
-// A whole integer from an int or an all-digit string, else null. No float: a ts or nonce is a count.
+// A whole integer from an int or an all-digit string, else null. No float: a ts or nonce is a count. A value outside the
+// safe integer range is dropped, not silently rounded, so a resign never carries a wrong next_nonce (parseInt of a long
+// digit string loses precision above 2**53); Python drops the same values, so the two SDKs agree.
 function asInt(v) {
-  if (typeof v === "number") return Number.isInteger(v) ? v : null;
-  if (typeof v === "string" && /^-?\d{1,19}$/.test(v.trim())) return parseInt(v.trim(), 10);
+  if (typeof v === "number") return Number.isSafeInteger(v) ? v : null;
+  if (typeof v === "string" && /^-?\d{1,19}$/.test(v.trim())) {
+    const n = parseInt(v.trim(), 10);
+    return Number.isSafeInteger(n) ? n : null;
+  }
   return null;
 }
 
-// min_want is money: keep an exact string, never a float. A number is stringified; a string is passed through cleaned.
+// min_want/min_give is money and must arrive as a string. A string is cleaned and kept. A finite integer-valued number is
+// accepted and written as plain integer digits (BigInt, so a large value never becomes "1e+21"); any other number
+// (fractional, NaN or Infinity) is dropped, so a money field is never lossy, exponential or non-finite.
 function asAmount(v) {
   if (typeof v === "string") return cleanText(v, 40);
-  if (typeof v === "number" && Number.isFinite(v)) return String(v);
+  if (typeof v === "number" && Number.isFinite(v) && Number.isInteger(v)) {
+    try { return BigInt(v).toString(); } catch { return null; }
+  }
   return null;
 }
 
@@ -84,6 +93,8 @@ function unpack(e) {
     let code = typeof e.code === "string" && e.code ? e.code : null;
     if (!code && body && typeof body.code === "string" && body.code) code = body.code;
     if (!code && body && typeof body.error === "string" && CODE_RE.test(body.error)) code = body.error;
+    // Never carry an unbounded or mis-shaped code from the untrusted body; an unrecognized one routes by status instead.
+    if (code && !CODE_RE.test(code)) code = null;
     return { code, status, body };
   }
   if (typeof e === "string") return { code: CODE_RE.test(e) ? e : null, status: null, body: {} };

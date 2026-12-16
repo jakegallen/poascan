@@ -38,10 +38,18 @@ class V2ErrorMapTests(unittest.TestCase):
         self.assertEqual(r["kind"], "hard")
         self.assertEqual(r["fields"], {"min_want": "0.001", "chain": "solana"})
 
-    def test_min_want_number_is_string(self):
-        r = v2_error_of({"code": "v2_want_below_min", "min_want": 0.001, "chain": "base"})
-        self.assertEqual(r["fields"]["min_want"], "0.001")
+    def test_money_number_shapes(self):
+        # an integer-valued number is written as plain digits, never a float field
+        r = v2_error_of({"code": "v2_want_below_min", "min_want": 1000, "chain": "base"})
+        self.assertEqual(r["fields"]["min_want"], "1000")
         self.assertIsInstance(r["fields"]["min_want"], str)
+        # a large integer-valued float is plain digits, never exponential (parity with JS String/BigInt)
+        self.assertEqual(v2_error_of({"code": "v2_give_below_min", "min_give": 1e16})["fields"]["min_give"], "10000000000000000")
+        # money must arrive as a string: a fractional float is dropped, never a lossy or rounded field
+        self.assertEqual(v2_error_of({"code": "v2_want_below_min", "min_want": 0.001})["fields"], {})
+        # non-finite is dropped, never "nan" or "inf"
+        self.assertEqual(v2_error_of({"code": "v2_give_below_min", "min_give": float("nan")})["fields"], {})
+        self.assertEqual(v2_error_of({"code": "v2_give_below_min", "min_give": float("inf")})["fields"], {})
 
     def test_cancel_after_ts_int(self):
         self.assertEqual(v2_error_of({"code": "v2_cancel_in_grace", "cancel_after_ts": 1796000000})["fields"]["cancel_after_ts"], 1796000000)
@@ -115,6 +123,30 @@ class V2ErrorMapTests(unittest.TestCase):
         self.assertEqual(n["fields"]["min_give"], "1")
         self.assertIsInstance(n["fields"]["min_give"], str)
         self.assertEqual(v2_error_of({"code": "v2_give_below_min", "min_give": {}})["fields"], {})
+
+    def test_nested_body_parity(self):
+        # a parsed error may carry its code and fields under a nested "body"; read it (JS parity, was None before)
+        r = v2_error_of({"status": 409, "body": {"code": "v2_offer_reserved"}})
+        self.assertTrue(r["known"])
+        self.assertEqual(r["code"], "v2_offer_reserved")
+        self.assertEqual(r["kind"], "reserved")
+        self.assertEqual(r["status"], 409)
+        r2 = v2_error_of({"status": 400, "body": {"code": "v2_want_below_min", "min_want": "0.5", "chain": "solana"}})
+        self.assertEqual(r2["fields"], {"min_want": "0.5", "chain": "solana"})
+
+    def test_next_nonce_safe_range(self):
+        # a nonce beyond the JS-safe integer range is dropped on both sides so the two SDKs never disagree
+        self.assertEqual(v2_error_of({"code": "bad_nonce", "next_nonce": "9007199254740993"})["fields"], {})
+        self.assertEqual(v2_error_of({"code": "bad_nonce", "next_nonce": 9007199254740993})["fields"], {})
+        # the largest exactly-representable value is kept
+        self.assertEqual(v2_error_of({"code": "bad_nonce", "next_nonce": 9007199254740991})["fields"]["next_nonce"], 9007199254740991)
+
+    def test_oversized_code_is_dropped(self):
+        # an unbounded or mis-shaped code from the untrusted body is never echoed; route by status instead
+        r = v2_error_of({"code": "x" * 500, "status": 409})
+        self.assertFalse(r["known"])
+        self.assertIsNone(r["code"])
+        self.assertEqual(r["kind"], "conflict")
 
     def test_junk_input(self):
         for x in (None, 123, "", "x", {}):

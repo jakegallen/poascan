@@ -44,10 +44,16 @@ test("v2_want_below_min surfaces min_want (string) and chain only", () => {
   assert.equal("extra" in r.fields, false);
 });
 
-test("min_want as a number becomes an exact string, never a float field", () => {
-  const r = v2ErrorOf({ code: "v2_want_below_min", min_want: 0.001, chain: "base" });
-  assert.equal(r.fields.min_want, "0.001");
+test("money numbers: an integer is plain digits, fractional and non-finite are dropped (money must be a string)", () => {
+  const r = v2ErrorOf({ code: "v2_want_below_min", min_want: 1000, chain: "base" });
+  assert.equal(r.fields.min_want, "1000");
   assert.equal(typeof r.fields.min_want, "string");
+  // a large integer-valued float is plain digits, never exponential (parity with Python int())
+  assert.equal(v2ErrorOf({ code: "v2_give_below_min", min_give: 1e16 }).fields.min_give, "10000000000000000");
+  // money must arrive as a string: a fractional or non-finite number is dropped, never lossy
+  assert.deepEqual(v2ErrorOf({ code: "v2_want_below_min", min_want: 0.001 }).fields, {});
+  assert.deepEqual(v2ErrorOf({ code: "v2_give_below_min", min_give: NaN }).fields, {});
+  assert.deepEqual(v2ErrorOf({ code: "v2_give_below_min", min_give: Infinity }).fields, {});
 });
 
 test("v2_cancel_in_grace surfaces cancel_after_ts as an integer", () => {
@@ -136,6 +142,29 @@ test("v2_give_below_min surfaces min_give as an exact string, never a float", ()
   assert.equal(typeof n.fields.min_give, "string");
   const bad = v2ErrorOf({ code: "v2_give_below_min", min_give: {} });
   assert.deepEqual(bad.fields, {});
+});
+
+test("a nested body carries code and fields the same way JS reads a flat body (parity)", () => {
+  const r = v2ErrorOf({ status: 409, body: { code: "v2_offer_reserved" } });
+  assert.equal(r.known, true);
+  assert.equal(r.code, "v2_offer_reserved");
+  assert.equal(r.kind, "reserved");
+  assert.equal(r.status, 409);
+  const r2 = v2ErrorOf({ status: 400, body: { code: "v2_want_below_min", min_want: "0.5", chain: "solana" } });
+  assert.deepEqual(r2.fields, { min_want: "0.5", chain: "solana" });
+});
+
+test("next_nonce beyond the safe integer range is dropped, not silently rounded", () => {
+  assert.deepEqual(v2ErrorOf({ code: "bad_nonce", next_nonce: "9007199254740993" }).fields, {});
+  assert.deepEqual(v2ErrorOf({ code: "bad_nonce", next_nonce: 9007199254740993 }).fields, {});
+  assert.equal(v2ErrorOf({ code: "bad_nonce", next_nonce: "9007199254740991" }).fields.next_nonce, 9007199254740991);
+});
+
+test("an unbounded or mis-shaped code is never echoed; it routes by status", () => {
+  const r = v2ErrorOf({ code: "x".repeat(500), status: 409 });
+  assert.equal(r.known, false);
+  assert.equal(r.code, null);
+  assert.equal(r.kind, "conflict");
 });
 
 test("junk input is a safe, unknown hard descriptor", () => {
