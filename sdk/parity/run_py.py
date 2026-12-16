@@ -78,6 +78,7 @@ FNS = {
     "swap_ttl": lambda c: _swap_ttl(poascan.validate_swap_ttl(c["args"][0])),
     "swap_offer": lambda c: _swap_offer(c.get("kwargs", {})),
     "is_swap_v2": lambda c: poascan.is_swap_v2_offer(c["args"][0]),
+    "v2_error_of": lambda c: poascan.v2_error_of(c["args"][0]),
     # S11.5 item 6 R1: the single-use ref pre-sign check.
     "v2_ref_spent_guard": lambda c: _ref_spent(c.get("kwargs", {})),
     "v2_pre_sign_guard": lambda c: _pre_sign(c.get("kwargs", {})),

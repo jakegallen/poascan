@@ -38,6 +38,9 @@ DESC = {
     "OFFER_TTL": "Offer lifetime limits in seconds: default and recommended 86400, min 61, max 2592000.",
     "SWAP_LIMITS": "Frozen shared swap limits the ask and TTL validators enforce: ttl_min 61, ttl_max 2592000, per asset decimals and SDK max ask, and the 2^64 lamport ceiling.",
     "SWAP_V2_FIELDS": "The self-custody tx fields that mean swap v2 when present on a swap-offer or swap-fill builder input: v, release, raw, proof.",
+    "V2_ERROR_CODES": "Frozen map of a known swap v2 node refusal code to its kind, retry flag, carried fields (min_want and chain, min_give, cancel_after_ts, next_nonce) and a fixed guidance line.",
+    "V2_ERROR_KINDS": "The routing kinds a swap v2 error sorts into: hard, resign, conflict, reserved, mine, paused, retryable, reauth.",
+    "isV2ErrorCode": "True when a code is a recognized swap v2 error code.",
     # S11.5 item 2 self-custody v2 intake
     "V2_INTENT": "Constants for the v2 intent path: the relative paths, per-chain min_want defaults and native assets, the intent cutoff and reservation TTL seconds, the hosted signed_tx limit and the /api/params keys; per-chain values are UNVERIFIED against a live node.",
     "V2_RESERVE_CODES": "The reservation refusal codes from go.md (reference only, no logic): on each the intent is not registered and nothing is broadcast.",
