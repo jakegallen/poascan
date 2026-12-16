@@ -184,6 +184,10 @@ def params_extra(p=None):
     lo = p.get("att_loose_off_from_epoch")
     if isinstance(lo, int) and not isinstance(lo, bool):
         out.append(dict(key="att_loose_off_from_epoch", label="Log store", value=lo, text=f"E{lo}"))
+    # minepoa v0.159.0-ceiling-2283: from this close an Agent's ceiling counts late-settled passing work (the max of in-window and late-settled)
+    cw = p.get("ceiling_settled_work_from_epoch")
+    if isinstance(cw, int) and not isinstance(cw, bool):
+        out.append(dict(key="ceiling_settled_work_from_epoch", label="Ceiling counts late work from", value=cw, text=f"E{cw}"))
     # minepoa v0.158.3-winb (live 1:30 PM PT Dec 11 2026): attested swap v2. One row for the six swap_v2_* keys, one for external finality.
     def _dur(s):
         s = int(s)
