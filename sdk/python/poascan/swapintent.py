@@ -14,7 +14,7 @@ from .swapguard import validate_swap_ask, validate_swap_offer
 __all__ = ["V2_INTENT", "V2_RESERVE_CODES", "is_v2_paused", "v2_min_want", "validate_v2_offer", "v2_cancel_guard",
            "validate_v2_fill", "build_v2_intent_reserve", "build_hosted_v2_intent_reserve", "v2_intent_status_path",
            "hosted_v2_intent_status_path", "read_v2_intent", "read_v2_intent_list", "classify_v2_fill_error",
-           "v2_pre_sign_guard"]
+           "v2_pre_sign_guard", "v2_ref_spent_guard"]
 
 #: Constants for the v2 intent path. Paths are relative to BASE. min_want are the DOCUMENTED defaults in WHOLE asset units; the node
 #: value in force is operator-tunable and read from GET /api/params (see v2_min_want). intent_cutoff_s is the minimum lifetime that
@@ -45,6 +45,7 @@ V2_RESERVE_CODES = {
     "v2_intent_yours": "you already hold the active intent on this offer: poll it, do not reserve again",
     "v2_offer_has_fill": "the offer already has a fill awaiting attestation",
     "v2_ref_known": "this payment ref was already used on this offer",
+    "v2_ref_spent": "the payment ref is single-use across ALL offers and is already spent or held: sign a NEW payment and retry with a fresh ref",
     "v2_cutoff": "the offer expires within the intent cutoff (900 s solana, 3600 s ethereum/base): cannot be taken",
     "v2_no_intent": "(status call) no such intent of yours",
     "v2_paused": "swaps v2 are paused: no new reservation is taken",
@@ -389,3 +390,38 @@ def v2_pre_sign_guard(intent_list=None, taker=None, ref=None):
                 "spoken_for": True, "by_you": True, "active_count": len(active), "held_refs": held_refs}
     return {"ok": False, "code": "v2_offer_reserved", "reason": V2_RESERVE_CODES["v2_offer_reserved"],
             "spoken_for": True, "by_you": False, "active_count": len(active), "held_refs": held_refs}
+
+
+def v2_ref_spent_guard(intent_list=None, ref=None):
+    """S11.5 item 6, R1 (minepoa v0.159.0-ceiling-2283, poascan #323): a v2 payment ref is single-use ACROSS ALL offers. Where
+    v2_pre_sign_guard asks "is THIS offer free", this asks "is THIS ref unspent". Before signing a v2 payment, check a FRESH intent
+    view (which may span offers) for the payment ref you are about to use. A ref already spent by a fill, or held by a live
+    reservation (reserved, broadcast or landed) on ANY offer, must not be reused: the node refuses it with 409 v2_ref_spent and
+    reserves nothing, so the taker signs a NEW payment and retries with a fresh ref. Pass the raw list reply (a list, or
+    {"intents": [...]}) or an already-normalized read_v2_intent_list result as intent_list, plus the prospective payment ref.
+    Returns {"ok", "code", "reason", "spent", "new_ref", "match_count"}:
+      ok True   the ref is not spent or held in this view: safe to use (the node is authoritative via the submit-path 409).
+      ok False  code v2_ref_spent, spent True, new_ref True: the ref is single-use and already spent or held; sign a NEW payment and
+                retry with a fresh ref. Nothing is reserved by this check.
+      ok None   the ref is missing or the list could not be read: read the intent list before signing; never sign on an unreadable
+                list or an unknown ref.
+    Fail closed: an unreadable list or a missing ref is never a pass, and no reservation state is created (pure, reads nothing). The
+    raw fill is never read. Pure, never raises. See go.md "Taking a v2 offer" and the #366 error map (v2_ref_spent)."""
+    rf = ref if isinstance(ref, str) and ref else None
+    if (isinstance(intent_list, dict) and isinstance(intent_list.get("rows"), list)
+            and isinstance(intent_list.get("active_count"), int) and not isinstance(intent_list.get("active_count"), bool)):
+        norm = intent_list
+    else:
+        norm = read_v2_intent_list(intent_list)
+    if rf is None or not norm["ok"]:
+        reason = ("no payment ref to check: pass the ref you are about to sign, and read the fresh intent list before signing"
+                  if rf is None else
+                  "cannot confirm the ref is unspent: read the intent list before signing; never sign on an unreadable list")
+        return {"ok": None, "code": None, "spent": None, "new_ref": False, "match_count": None, "reason": reason}
+    matches = [r for r in norm["rows"] if r["ref"] == rf]
+    spent = any(r["active"] or r["has_fill"] for r in matches)
+    if spent:
+        return {"ok": False, "code": "v2_ref_spent", "reason": V2_RESERVE_CODES["v2_ref_spent"],
+                "spent": True, "new_ref": True, "match_count": len(matches)}
+    return {"ok": True, "code": None, "spent": False, "new_ref": False, "match_count": len(matches),
+            "reason": "this payment ref is not spent or held in the given intent view: safe to use (the node is authoritative via the submit path)"}

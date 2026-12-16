@@ -75,6 +75,9 @@
     { "id": "is_swap_v2_str", "fn": "is_swap_v2", "args": [{ "v": "2" }] },
     { "id": "is_swap_v2_attested", "fn": "is_swap_v2", "args": [{ "release": "attested" }] },
     { "id": "is_swap_v2_nested", "fn": "is_swap_v2", "args": [{ "offer": { "v": 2 } }] },
-    { "id": "is_swap_v2_v1", "fn": "is_swap_v2", "args": [{ "v": 1 }] }
+    { "id": "is_swap_v2_v1", "fn": "is_swap_v2", "args": [{ "v": 1 }] },
+    { "id": "v2_ref_spent_held", "fn": "v2_ref_spent_guard", "kwargs": { "list": [{ "ref": "REFX", "taker": "poaOther", "state": "reserved", "created": 1 }], "ref": "REFX" } },
+    { "id": "v2_ref_spent_free", "fn": "v2_ref_spent_guard", "kwargs": { "list": [{ "ref": "REFZ", "taker": "poaOther", "state": "dead" }], "ref": "REFZ" } },
+    { "id": "v2_ref_spent_no_ref", "fn": "v2_ref_spent_guard", "kwargs": { "list": [{ "ref": "REFX", "state": "reserved" }] } }
   ]
 }

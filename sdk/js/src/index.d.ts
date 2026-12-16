@@ -408,6 +408,8 @@ export declare function readV2IntentList(reply: unknown): V2IntentList;
 export declare function classifyV2FillError(x: unknown): V2FillErrorClass;
 export interface V2PreSignGuardResult { ok: boolean | null; code: "v2_offer_reserved" | "v2_intent_yours" | null; reason: string; spokenFor: boolean | null; byYou: boolean; activeCount: number | null; heldRefs: string[] }
 export declare function v2PreSignGuard(input: { list?: unknown; taker?: string; ref?: string }): V2PreSignGuardResult;
+export interface V2RefSpentGuardResult { ok: boolean | null; code: "v2_ref_spent" | null; reason: string; spent: boolean | null; newRef: boolean; matchCount: number | null }
+export declare function v2RefSpentGuard(input: { list?: unknown; ref?: string }): V2RefSpentGuardResult;
 export declare function isLatched(x: unknown): boolean;
 export interface Warming { warming: boolean; phase: string | null; readyEtaSeconds: number | null; retryAfterSeconds: number | null; startedAt: string | number | null; code: string | null }
 /** Defensive reader for a 503 warm-up body. Never throws. */

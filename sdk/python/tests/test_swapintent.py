@@ -5,7 +5,8 @@ import unittest
 
 from poascan import (V2_INTENT, V2_RESERVE_CODES, is_v2_paused, v2_min_want, validate_v2_offer, v2_cancel_guard, validate_v2_fill,
                      build_v2_intent_reserve, build_hosted_v2_intent_reserve, v2_intent_status_path, hosted_v2_intent_status_path,
-                     read_v2_intent, read_v2_intent_list, classify_v2_fill_error, v2_pre_sign_guard, SwapValidationError)
+                     read_v2_intent, read_v2_intent_list, classify_v2_fill_error, v2_pre_sign_guard,
+                     v2_ref_spent_guard, SwapValidationError)
 
 
 def good_fill():
@@ -194,6 +195,49 @@ class TestPreSignGuard(unittest.TestCase):
 
         # no taker and no ref: another active row still blocks (reserved, not yours)
         self.assertEqual(v2_pre_sign_guard([{"ref": "R6", "taker": "poaOther", "state": "reserved"}])["code"], "v2_offer_reserved")
+
+    def test_v2_ref_spent_guard(self):
+        # the ref holds a live reservation on another offer -> spent, sign a NEW payment
+        held = v2_ref_spent_guard([{"ref": "REFX", "taker": "poaOther", "state": "reserved", "created": 1}], ref="REFX")
+        self.assertFalse(held["ok"])
+        self.assertEqual(held["code"], "v2_ref_spent")
+        self.assertTrue(held["spent"])
+        self.assertTrue(held["new_ref"])
+        self.assertEqual(held["match_count"], 1)
+        # a refused take reserves nothing: the guard is pure and returns no intent/reservation object
+        self.assertNotIn("intent", held)
+
+        # the ref was spent by a completed fill (landed with a fill present) -> spent
+        by_fill = v2_ref_spent_guard([{"ref": "REFY", "taker": "poaMe", "state": "landed", "fill": {"secret": 1}}], ref="REFY")
+        self.assertEqual(by_fill["code"], "v2_ref_spent")
+        self.assertTrue(by_fill["spent"])
+
+        # the ref appears only on a dead row (no active hold, no fill) -> not spent, safe to use
+        free = v2_ref_spent_guard([{"ref": "REFZ", "taker": "poaOther", "state": "dead"}], ref="REFZ")
+        self.assertTrue(free["ok"])
+        self.assertFalse(free["spent"])
+        self.assertEqual(free["match_count"], 1)
+
+        # the ref is nowhere in the view -> not spent (zero matches)
+        absent = v2_ref_spent_guard([{"ref": "OTHER", "taker": "poaOther", "state": "reserved"}], ref="MINE")
+        self.assertTrue(absent["ok"])
+        self.assertEqual(absent["match_count"], 0)
+
+        # a missing ref cannot be checked -> ok None, fail closed, never a pass
+        no_ref = v2_ref_spent_guard([{"ref": "REFX", "state": "reserved"}])
+        self.assertIsNone(no_ref["ok"])
+        self.assertIsNone(no_ref["spent"])
+
+        # an unreadable list -> ok None, fail closed
+        bad = v2_ref_spent_guard(None, ref="REFX")
+        self.assertIsNone(bad["ok"])
+
+        # accepts an already-normalized read_v2_intent_list result
+        norm = read_v2_intent_list([{"ref": "REFN", "taker": "poaOther", "state": "broadcast"}])
+        self.assertEqual(v2_ref_spent_guard(norm, ref="REFN")["code"], "v2_ref_spent")
+
+        # the reserve-code string is published for callers
+        self.assertIsInstance(V2_RESERVE_CODES["v2_ref_spent"], str)
 
 
 if __name__ == "__main__":

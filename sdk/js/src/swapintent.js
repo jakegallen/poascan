@@ -41,6 +41,7 @@ export const V2_RESERVE_CODES = Object.freeze({
   v2_intent_yours: "you already hold the active intent on this offer: poll it, do not reserve again",
   v2_offer_has_fill: "the offer already has a fill awaiting attestation",
   v2_ref_known: "this payment ref was already used on this offer",
+  v2_ref_spent: "the payment ref is single-use across ALL offers and is already spent or held: sign a NEW payment and retry with a fresh ref",
   v2_cutoff: "the offer expires within the intent cutoff (900 s solana, 3600 s ethereum/base): cannot be taken",
   v2_no_intent: "(status call) no such intent of yours",
   v2_paused: "swaps v2 are paused: no new reservation is taken",
@@ -333,4 +334,38 @@ export function v2PreSignGuard({ list, taker, ref } = {}) {
     return { ok: false, code: "v2_intent_yours", reason: V2_RESERVE_CODES.v2_intent_yours, spokenFor: true, byYou: true, activeCount: active.length, heldRefs };
   }
   return { ok: false, code: "v2_offer_reserved", reason: V2_RESERVE_CODES.v2_offer_reserved, spokenFor: true, byYou: false, activeCount: active.length, heldRefs };
+}
+
+/**
+ * S11.5 item 6, R1 (minepoa v0.159.0-ceiling-2283, poascan #323): a v2 payment ref is single-use ACROSS ALL offers. Where
+ * v2PreSignGuard asks "is THIS offer free", this asks "is THIS ref unspent". Before signing a v2 payment, check a FRESH intent view
+ * (which may span offers) for the payment ref you are about to use. A ref already spent by a fill, or held by a live reservation
+ * (reserved, broadcast or landed) on ANY offer, must not be reused: the node refuses it with 409 v2_ref_spent and reserves nothing,
+ * so the taker signs a NEW payment and retries with a fresh ref. Pass the raw list reply (an array, or { intents: [...] }) or an
+ * already-normalized readV2IntentList result as list, plus the prospective payment ref. Returns
+ *   { ok, code, reason, spent, newRef, matchCount }:
+ *   ok true    the ref is not spent or held in this view: safe to use (the node is authoritative via the submit-path 409).
+ *   ok false   code v2_ref_spent, spent true, newRef true: the ref is single-use and already spent or held; sign a NEW payment and
+ *              retry with a fresh ref. Nothing is reserved by this check.
+ *   ok null    the ref is missing or the list could not be read: read the intent list before signing; never sign on an unreadable
+ *              list or an unknown ref.
+ * Fail closed: an unreadable list or a missing ref is never a pass, and no reservation state is created (pure, reads nothing). The
+ * raw fill is never read. Pure, never throws. See go.md "Taking a v2 offer" and the #366 error map (v2_ref_spent).
+ */
+export function v2RefSpentGuard({ list, ref } = {}) {
+  const rf = typeof ref === "string" && ref ? ref : null;
+  const norm = list && Array.isArray(list.rows) && typeof list.activeCount === "number" ? list : readV2IntentList(list);
+  if (rf === null || !norm.ok) {
+    return { ok: null, code: null, spent: null, newRef: false, matchCount: null,
+      reason: rf === null
+        ? "no payment ref to check: pass the ref you are about to sign, and read the fresh intent list before signing"
+        : "cannot confirm the ref is unspent: read the intent list before signing; never sign on an unreadable list" };
+  }
+  const matches = norm.rows.filter((r) => r.ref === rf);
+  const spent = matches.some((r) => r.active || r.hasFill);
+  if (spent) {
+    return { ok: false, code: "v2_ref_spent", reason: V2_RESERVE_CODES.v2_ref_spent, spent: true, newRef: true, matchCount: matches.length };
+  }
+  return { ok: true, code: null, spent: false, newRef: false, matchCount: matches.length,
+    reason: "this payment ref is not spent or held in the given intent view: safe to use (the node is authoritative via the submit path)" };
 }
