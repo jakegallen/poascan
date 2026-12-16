@@ -67,6 +67,31 @@ test("bestQuote: the 1% fee is surfaced once and every money field is a string",
   assert.equal(typeof q.levels[0].pay, "string");
 });
 
+// S10 item 1: the net POA the buyer receives was read only from expected.poa_net, which the live 1.1.25 /quote2 body does not
+// send (it uses receive_poa / poa_out), so bestQuote returned poa_net null. Read the first present of poa_net, receive_poa, poa_out.
+test("bestQuote (S10 item 1): expected.poa_net falls back to receive_poa / poa_out, never recomputed, never a float", () => {
+  // The live fixture carries receive_poa and poa_out but no poa_net.
+  assert.equal("poa_net" in QUOTE2.expected, false);
+  assert.equal(bestQuote(QUOTE2).expected.poa_net, "1980000.000000");
+  // receive_poa only.
+  assert.equal(bestQuote({ expected: { receive_poa: "1980000.000000" } }).expected.poa_net, "1980000.000000");
+  // poa_out only.
+  assert.equal(bestQuote({ expected: { poa_out: "1980000.000000" } }).expected.poa_net, "1980000.000000");
+  // poa_net present wins over the others when they disagree; no throw.
+  assert.equal(bestQuote({ expected: { poa_net: "999", receive_poa: "111", poa_out: "222" } }).expected.poa_net, "999");
+  // receive_poa null with poa_out present: the null key is skipped, poa_out is used.
+  assert.equal(bestQuote({ expected: { poa_net: null, receive_poa: null, poa_out: "222" } }).expected.poa_net, "222");
+  // a numeric receive_poa (older bodies) is stringified by money, never a float.
+  const n = bestQuote({ expected: { receive_poa: 1980000 } }).expected.poa_net;
+  assert.equal(n, "1980000");
+  assert.equal(typeof n, "string");
+  // none present: null.
+  assert.equal(bestQuote({ expected: { pay: "0.006" } }).expected.poa_net, null);
+  // expected missing or not an object: null, no throw.
+  assert.equal(bestQuote({}).expected.poa_net, null);
+  assert.equal(bestQuote({ expected: "nope" }).expected.poa_net, null);
+});
+
 test("bookCost: per-ask cost/fee fields pass through as strings (nonzero fee included)", () => {
   const b = bookCost(BOOK);
   assert.equal(b.fee_bp, 100);

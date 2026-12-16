@@ -165,6 +165,12 @@ Self-custody takes are not supported through `takeFlow` (`takePath` returns `uns
 
 A take that gets HTTP 503 `origin_timeout` has an unknown outcome. `takeFlow` polls `swap-intents` for `intentSettleMs` (30 s, every `intentSettlePollMs` 5 s) with the same Idempotency-Key. Found: it adopts the intent and does not resend. Not found after a good read: exactly one retry with the same key. A plain 503 such as `loading_ledger` is not accepted and skips the settle. The defaults are 30000 ms and 5000 ms. Python exports them as `INTENT_SETTLE` and `INTENT_SETTLE_POLL`; the JavaScript types declare `INTENT_SETTLE_MS` and `INTENT_SETTLE_POLL_MS` but the package does not export them at runtime.
 
+## Stash a take, finish it later, and cancel one
+
+A buyer who signed a payment and then closed the tab can stash the take and finish it later from any device with the same wallet. `swap.stashTake({ offer, taker, ref, paymentB64 }, { session })` posts the wallet's OWN already-signed payment; the SDK never signs or holds a key. `swap.takeStashStatus(ref, { session })` reads one stash's status (My Swaps), status only, never a payment or key. These routes and the cancel below sit behind POASwap's orders store and need a `poaswap-orders-auth-v1` session for the taker's wallet. Pass it as `{ session }` (Python `session=`); it travels in `Authorization: Bearer` only, never in a URL, and is never logged. Without a session POASwap answers 401 and the SDK raises `Unauthorized` naming the sign-in (`POST /api/v1/orders/session`). Building that sign-in is a separate helper suite, not these methods.
+
+A stashed take is an orders row, so cancelling it is the orders revoke, not a delete. `swap.cancelTakeStash(ref, { session })` sends `POST /orders/{ref}/revoke` and returns `{ ref, order, nonce_advance, raw }`, where `nonce_advance` is the UNSIGNED transaction your own wallet signs. Sign it yourself, then call `swap.submitTakeStashCancel(ref, signedTx, { session })` to send the signed advance to `/orders/{ref}/revoke/submit`. The SDK never signs and never retries either write. A revoke only works while the order is `checked`, `registered` or `receipt_ready`; once it is `paying` or later POASwap answers 409 `too_late` (the payment may be on chain) and the SDK raises `Conflict` without retrying. Revoking an order that is already revoked is idempotent and resolves as success. When the orders store is off on a host, the live spec has no `/orders/{ref}/revoke` route and the helpers resolve to `{ unsupported: true }` instead of a thrown error. Never send a payment outside the network.
+
 ## Intents, receipts and fills (pure helpers)
 
 | Helper | What it does |
@@ -341,6 +347,15 @@ POASwap swap alerts: `swap.subscribeAlerts({ agent, offer, url, signer })`, `swa
 - `attestations: { n, k }` (k defaults to 5). When `n >= k` and `att5` is not recorded, `att5` counts as reached now for the ETA only.
 - Medians (11 fills, Dec 4): take to receipt 1:57, receipt to landed 0:50, landed to fill 0:35, fill to first attestation 21:30, fill to escrow 42:13, take to both paid 1:18:45. The attestation and escrow figures are first-seen upper bounds.
 - `stuckClock({ stuckAfterMs, onStuck, onAwaitingAttestation })` fires a one-time warning when a watch stays in one stage too long. It never retries a write.
+
+## Live book deltas (POASwap #219)
+
+Keep a local order book in step cheaply, read only. Two reads, both feature-detected: a host without `POASWAP_BOOK_DELTAS` answers 404 and the SDK says so instead of throwing.
+
+- Polling: `swap.bookDeltas({ since, pair })` (Python `book_deltas(since=, pair=)`) normalizes `GET /book/deltas?since=<v>` to `{ v, resync, events[], snapshot }`. Pass the last `v` you saw as `since` to get only what changed; `resync: true` means you fell behind the ring, so reload from `snapshot` ({ v, pair, asks[], trades[] }). `events[]` are `offer_added`, `offer_removed` (with a `reason`), `offer_changed` (only the fields that moved) and `trade`. Returns `{ unsupported: true }` on a 400 or 404.
+- Stream: `swap.bookDeltasStream({ pair, last, onEvent, onResync, signal })` (Python `book_deltas_stream(pair=, last=, on_event=, on_resync=, stop=)`) follows `GET /book/deltas/stream` over SSE and is an async generator (Python generator) of the same normalized frames: a `snapshot` on connect, then `offer_added` / `offer_removed` / `offer_changed` / `trade`, a `resync` when the server reloads you, and `hb` heartbeats (hidden unless `includeHeartbeats`). `onResync(snapshot)` fires for a snapshot or resync, `onEvent(frame)` for each delta. The reader reconnects on its own with jittered backoff and resumes with `Last-Event-ID` (the `v` or `v.<seq>` frame id); a missing heartbeat for `idleTimeoutMs` (45 s) counts as dead. On a 404 it yields one `{ event: "unsupported", unsupported: true }` and ends. After `maxReconnects` (6) failed connects in a row it falls back to polling `bookDeltas` from the last `v` seen, unless `fallbackToPolling` is false. Read only and keyless: it never signs, pays or takes a fee-override.
+
+Money stays a Decimal string (px exact, poa six-decimal) and `want_lamports` an integer, in both the polling and the stream reads. The 1% swap fee is anchored server-side and only surfaced.
 
 ## Other constants
 
