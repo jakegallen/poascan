@@ -84,6 +84,18 @@
     { "id": "is_swap_v2_str", "fn": "is_swap_v2", "args": [{ "v": "2" }] },
     { "id": "is_swap_v2_attested", "fn": "is_swap_v2", "args": [{ "release": "attested" }] },
     { "id": "is_swap_v2_nested", "fn": "is_swap_v2", "args": [{ "offer": { "v": 2 } }] },
-    { "id": "is_swap_v2_v1", "fn": "is_swap_v2", "args": [{ "v": 1 }] }
+    { "id": "is_swap_v2_v1", "fn": "is_swap_v2", "args": [{ "v": 1 }] },
+    { "id": "v2_ref_spent_held", "fn": "v2_ref_spent_guard", "kwargs": { "list": [{ "ref": "REFX", "taker": "poaOther", "state": "reserved", "created": 1 }], "ref": "REFX" } },
+    { "id": "v2_ref_spent_free", "fn": "v2_ref_spent_guard", "kwargs": { "list": [{ "ref": "REFZ", "taker": "poaOther", "state": "dead" }], "ref": "REFZ" } },
+    { "id": "v2_ref_spent_no_ref", "fn": "v2_ref_spent_guard", "kwargs": { "list": [{ "ref": "REFX", "state": "reserved" }] } },
+    { "id": "v2_ref_spent_unknown_state", "fn": "v2_ref_spent_guard", "kwargs": { "list": [{ "ref": "r", "state": "PENDING" }], "ref": "r" } },
+    { "id": "v2_ref_spent_nonobject", "fn": "v2_ref_spent_guard", "kwargs": { "list": { "intents": [null, "x"] }, "ref": "r" } },
+    { "id": "v2_pre_sign_free", "fn": "v2_pre_sign_guard", "kwargs": { "list": [{ "ref": "R0", "taker": "poaX", "state": "dead" }], "taker": "poaMe" } },
+    { "id": "v2_pre_sign_reserved", "fn": "v2_pre_sign_guard", "kwargs": { "list": [{ "ref": "R1", "taker": "poaOther", "state": "reserved", "created": 10 }], "taker": "poaMe" } },
+    { "id": "v2_pre_sign_yours", "fn": "v2_pre_sign_guard", "kwargs": { "list": [{ "ref": "R2", "taker": "poaMe", "state": "broadcast" }], "taker": "poaMe" } },
+    { "id": "v2_pre_sign_missing_state", "fn": "v2_pre_sign_guard", "kwargs": { "list": [{ "ref": "a" }], "taker": "poaMe" } },
+    { "id": "v2_pre_sign_mixed_case_state", "fn": "v2_pre_sign_guard", "kwargs": { "list": [{ "ref": "a", "taker": "t", "state": "Reserved" }], "taker": "poaMe" } },
+    { "id": "v2_pre_sign_unknown_state", "fn": "v2_pre_sign_guard", "kwargs": { "list": [{ "ref": "a", "state": "pending" }], "taker": "poaMe" } },
+    { "id": "v2_pre_sign_nonobject", "fn": "v2_pre_sign_guard", "kwargs": { "list": { "intents": [null, "x"] }, "taker": "poaMe" } }
   ]
 }
