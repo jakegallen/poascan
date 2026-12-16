@@ -200,7 +200,7 @@ export function v2IntentStatusPath(offerId) {
   return `${V2_INTENT.publicStatusBase}/${seg(offerId)}`;
 }
 
-/** The HOSTED status path for your own intent: GET /api/hosted/swap-v2-intent?offer=&ref=. Returns the relative path with query. Pure. */
+/** The HOSTED status path for your own intent: a GET to /api/hosted/swap-v2-intent carrying the offer id and payment reference as query params. Returns the relative path with query. Pure. */
 export function hostedV2IntentStatusPath({ offer, ref } = {}) {
   const q = new URLSearchParams();
   if (offer != null) q.set("offer", String(offer));

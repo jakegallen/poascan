@@ -233,7 +233,7 @@ def v2_intent_status_path(offer_id):
 
 
 def hosted_v2_intent_status_path(offer=None, ref=None):
-    """The HOSTED status path for your own intent: GET /api/hosted/swap-v2-intent?offer=&ref=. Returns the relative path with query. Pure."""
+    """The HOSTED status path for your own intent: a GET to /api/hosted/swap-v2-intent carrying the offer id and payment reference as query params. Returns the relative path with query. Pure."""
     q = [(k, str(v)) for k, v in (("offer", offer), ("ref", ref)) if v is not None]
     return f"{V2_INTENT['hosted_reserve_path']}?{urlencode(q)}" if q else V2_INTENT["hosted_reserve_path"]
 

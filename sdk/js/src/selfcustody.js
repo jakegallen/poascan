@@ -580,6 +580,25 @@ export const V2_FILL_MAX_AGE_S = 90;
 /** A fill ts further than this ahead of the node clock is treated as a bad clock (refused, not sent): re-sign with a fresh ts. */
 export const V2_FILL_CLOCK_SKEW_S = 120;
 
+/**
+ * null/undefined -> null (the staleness guard is skipped). A finite number -> floored (so Date.now()/1000's float is accepted, not
+ * silently ignored). Any other value (boolean, string, NaN, Infinity, ...) throws: a bad ts must not quietly skip the guard and let a
+ * stale fill through.
+ */
+function coerceFillTs(value, label) {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new TypeError(`${label} must be a finite unix-seconds number or null`);
+  }
+  return Math.floor(value);
+}
+
+/** Reference clock in unix seconds: a finite nodeNowTs number is floored and used; anything else falls back to now(). */
+function refNowTs(nodeNowTs, now) {
+  if (typeof nodeNowTs === "number" && Number.isFinite(nodeNowTs)) return Math.floor(nodeNowTs);
+  return Math.floor(now() / 1000);
+}
+
 /** Read a go.md code from a v2 reply or error body. Never throws. */
 function v2ReplyCode(x) {
   for (const src of [x, x?.body]) {
@@ -622,9 +641,10 @@ export async function submitV2Intent(minepoa, signedFill, { approve, dryRun = tr
   const offer = signedFill?.offer ?? null;
   const poll = offer ? v2IntentStatusPath(offer) : null;
   const base = { offer, request, poll, sent: false, resend: false };
-  if (Number.isInteger(fillTs)) {
-    const refNow = Number.isInteger(nodeNowTs) ? nodeNowTs : Math.floor(now() / 1000);
-    const age = refNow - fillTs;
+  const fillTsNum = coerceFillTs(fillTs, "fillTs");
+  if (fillTsNum !== null) {
+    const refNow = refNowTs(nodeNowTs, now);
+    const age = refNow - fillTsNum;
     if (age > maxFillAgeS) {
       return { ...base, status: "stale", resign: true, ageS: age,
         reason: `the signed fill is ${age}s old (over ${maxFillAgeS}s): re-sign with the same proof, your next nonce and a fresh ts, then submit` };

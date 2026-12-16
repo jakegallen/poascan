@@ -283,6 +283,17 @@ test("S11.5 submitV2Intent: dry-run default, stale/skew refusal, accepted once t
   const sk = await SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => true, fillTs: 1000, nodeNowTs: 500 });
   assert.equal(sk.status, "clock_skew"); assert.equal(sk.sent, false);
   assert.equal(mp.seen.length, 0);
+  // a float fillTs (e.g. Date.now()/1000) is floored, not silently ignored: a stale float still refuses before sending
+  const sf = await SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => true, fillTs: 100.9, nodeNowTs: 300.4 });
+  assert.equal(sf.status, "stale"); assert.equal(sf.sent, false);
+  // a fresh float fillTs passes the staleness guard and reaches the send path (floored on both sides)
+  const fresh = await SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => false, fillTs: 1000.9, nodeNowTs: 1000.1 });
+  assert.equal(fresh.status, "declined"); assert.equal(fresh.sent, false);
+  // a non-number fillTs must throw, never quietly skip the guard
+  for (const bad of ["100", true, NaN, Infinity]) {
+    await assert.rejects(() => SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => true, fillTs: bad, nodeNowTs: 300 }), /fillTs/);
+  }
+  assert.equal(mp.seen.length, 0);
   // declined when approve says no
   assert.equal((await SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => false })).status, "declined");
   assert.equal(mp.seen.length, 0);

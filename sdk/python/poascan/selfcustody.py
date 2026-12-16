@@ -6,6 +6,7 @@ The SDK never receives, stores or logs a private key: a signer object that carri
 The hosted bearer path (poascan.flow) is untouched. Stdlib only."""
 import hashlib
 import json
+import math
 import re
 import time
 
@@ -620,6 +621,26 @@ V2_FILL_MAX_AGE_S = 90
 V2_FILL_CLOCK_SKEW_S = 120
 
 
+def _coerce_fill_ts(value, label):
+    """None -> None (the staleness guard is skipped). A finite real number -> floored int (so time.time()'s float is accepted, not
+    silently ignored). Any other non-null type (bool, str, inf, nan, ...) raises: a bad ts must not quietly skip the guard and let a
+    stale fill through."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("%s must be a unix-seconds number or None, not %s" % (label, type(value).__name__))
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("%s must be a finite unix-seconds number" % label)
+    return math.floor(value)
+
+
+def _ref_now_ts(node_now_ts, now):
+    """Reference clock in unix seconds: a finite node_now_ts number is floored and used; anything else falls back to now()."""
+    if not isinstance(node_now_ts, bool) and isinstance(node_now_ts, (int, float)) and math.isfinite(node_now_ts):
+        return math.floor(node_now_ts)
+    return int(now())
+
+
 def _v2_reply_code(x):
     """Read a go.md code from a v2 reply or error body. Never raises."""
     for src in (x, getattr(x, "body", None)):
@@ -661,8 +682,9 @@ def submit_v2_intent(minepoa, signed_fill, approve=None, dry_run=True, send=None
     offer = signed_fill.get("offer")
     poll = v2_intent_status_path(offer) if offer else None
     base = {"offer": offer, "request": request, "poll": poll, "sent": False, "resend": False}
-    if isinstance(fill_ts, int) and not isinstance(fill_ts, bool):
-        ref_now = node_now_ts if isinstance(node_now_ts, int) and not isinstance(node_now_ts, bool) else int(now())
+    fill_ts = _coerce_fill_ts(fill_ts, "fill_ts")
+    if fill_ts is not None:
+        ref_now = _ref_now_ts(node_now_ts, now)
         age = ref_now - fill_ts
         if age > max_fill_age_s:
             return {**base, "status": "stale", "resign": True, "age_s": age,

@@ -291,6 +291,19 @@ class SelfCustodyTests(unittest.TestCase):
         sk = SC.submit_v2_intent(mp, vfill, dry_run=False, approve=lambda p: True, fill_ts=1000, node_now_ts=1000 - 500)
         self.assertEqual(sk["status"], "clock_skew"); self.assertFalse(sk["sent"])
         self.assertEqual(mp.seen, [])
+        # a float fill_ts (e.g. time.time()) is floored, not silently ignored: a stale float still refuses before sending
+        sf = SC.submit_v2_intent(mp, vfill, dry_run=False, approve=lambda p: True, fill_ts=100.9, node_now_ts=300.4)
+        self.assertEqual(sf["status"], "stale"); self.assertFalse(sf["sent"])
+        self.assertEqual(mp.seen, [])
+        # a fresh float fill_ts passes the staleness guard and reaches the send path (floored on both sides)
+        fresh = SC.submit_v2_intent(mp, vfill, dry_run=False, approve=lambda p: False, fill_ts=1000.9, node_now_ts=1000.1)
+        self.assertEqual(fresh["status"], "declined"); self.assertFalse(fresh["sent"])
+        self.assertEqual(mp.seen, [])
+        # a non-number fill_ts must raise, never quietly skip the guard
+        for bad in ("100", True, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                SC.submit_v2_intent(mp, vfill, dry_run=False, approve=lambda p: True, fill_ts=bad, node_now_ts=300)
+        self.assertEqual(mp.seen, [])
         # declined when approve says no
         self.assertEqual(SC.submit_v2_intent(mp, vfill, dry_run=False, approve=lambda p: False)["status"], "declined")
         self.assertEqual(mp.seen, [])
