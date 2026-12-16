@@ -7,6 +7,7 @@ import { cleanText, SwapValidationError, SwapV2UnsupportedError } from "./errors
 import { validateSwapOffer, isSwapV2Offer } from "./swapguard.js";
 import { verifyEip191, isEvmChain } from "./evm.js";
 import { readOfferIntents, multiIntentView, otherTakerIntentCheck, offerStateOfRow, checkinOutcome } from "./intents.js";
+import { V2_INTENT, V2_RESERVE_CODES, validateV2Fill, buildV2IntentReserve, readV2Intent, v2IntentStatusPath, isV2Paused } from "./swapintent.js";
 
 export const POA_CHAIN_ID = "poa-mainnet-1";
 const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -571,6 +572,124 @@ export async function submitSignedTx(minepoa, signed, { approve, dryRun = true, 
     return { ...result, ...(await attachAutoSignAfterOffer(minepoa, signed, txid, { receiptSigner, autoSign, autoSignOptions })) };
   }
   return { ...result, ...offerHint };
+}
+
+// ---------- S11.5 item 2: self-custody v2 intake client (the only path that submits a signed v2 fill) ----------
+/** A v2 self-custody fill is stale once it is older than this many seconds: re-sign with the same proof, your next nonce and a fresh ts. */
+export const V2_FILL_MAX_AGE_S = 90;
+/** A fill ts further than this ahead of the node clock is treated as a bad clock (refused, not sent): re-sign with a fresh ts. */
+export const V2_FILL_CLOCK_SKEW_S = 120;
+
+/**
+ * null/undefined -> null (the staleness guard is skipped). A finite number -> floored (so Date.now()/1000's float is accepted, not
+ * silently ignored). Any other value (boolean, string, NaN, Infinity, ...) throws: a bad ts must not quietly skip the guard and let a
+ * stale fill through.
+ */
+function coerceFillTs(value, label) {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new TypeError(`${label} must be a finite unix-seconds number or null`);
+  }
+  return Math.floor(value);
+}
+
+/** Reference clock in unix seconds: a finite nodeNowTs number is floored and used; anything else falls back to now(). */
+function refNowTs(nodeNowTs, now) {
+  if (typeof nodeNowTs === "number" && Number.isFinite(nodeNowTs)) return Math.floor(nodeNowTs);
+  return Math.floor(now() / 1000);
+}
+
+/** Read a go.md code from a v2 reply or error body. Never throws. */
+function v2ReplyCode(x) {
+  for (const src of [x, x?.body]) {
+    if (typeof src === "string") return src;
+    if (src && typeof src === "object") {
+      for (const k of ["code", "error", "reason"]) {
+        const v = src[k];
+        if (typeof v === "string" && /^[a-z0-9_]{3,40}$/.test(v)) return v;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * S11.5 item 2: the self-custody v2 intake client. POSTs { fill: <your signed swap-fill v2> } to /api/swap-v2-intent and NEVER to
+ * /api/submit: a v2 payment made outside the intent path cannot release the escrow and PoA cannot reverse it, so any path that would
+ * POST /api/submit is refused here (a hard broadcast guard). At most once, never retried, only when dryRun=false and approve() allows.
+ * The SDK holds no key and signs nothing: the caller hands in an already-signed, NOT-broadcast fill; the node broadcasts the payment
+ * ONCE and writes the fill. Guards before sending: the fill envelope is validated (validateV2Fill, v: 2 required) and a misshaped fill
+ * is refused without sending; when fillTs is given (unix seconds), a fill older than maxFillAgeS (default 90 s) against nodeNowTs (else
+ * now()) is "stale" and NOT sent (re-sign with the same proof, your next nonce and a fresh ts), and a fillTs far ahead of the node
+ * clock (> V2_FILL_CLOCK_SKEW_S) is refused as clock skew. The payment ref is single-use: a reply of v2_ref_known, v2_offer_reserved or
+ * v2_intent_yours reports the refusal with resend false (read the public intent status, do not resend). v2_ref_spent means the ref is
+ * single-use across ALL offers (spent, or held on another offer): nothing is reserved, the refusal carries newRef true and steers to
+ * signing a NEW payment with a fresh ref (never reuse the ref). The reply is normalized by
+ * readV2Intent, exposing idempotentReplay (a safe re-POST of the same fill) and fillErrorKind (temporary: the node retries, keep
+ * polling; permanent: re-sign). On a timeout or 5xx the outcome is "unknown, poll": re-read GET /api/swap-v2-intents/<offer>; never
+ * resubmit blind. While the intent is unwritten, send no other PoA tx from that address. Nothing is broadcast by this SDK.
+ */
+export async function submitV2Intent(minepoa, signedFill, { approve, dryRun = true, send, signal, timeoutMs = FILL_SUBMIT_TIMEOUT_MS, fillTs, nodeNowTs, now = Date.now, maxFillAgeS = V2_FILL_MAX_AGE_S } = {}) {
+  const v = validateV2Fill(signedFill);
+  if (!v.ok) throw new SwapValidationError("will not submit a v2 intent with a misshaped signed fill", { issues: v.issues });
+  const request = buildV2IntentReserve(signedFill);
+  // Hard broadcast guard: this client only ever reaches the intent path. A /api/submit here would broadcast the payment outside the
+  // intent path, which cannot release the escrow and cannot be reversed. Refuse rather than send.
+  if (request.path !== V2_INTENT.selfCustodyPath || request.path.includes("/api/submit")) {
+    throw new Error("refusing to submit a v2 fill anywhere but the intent path (never /api/submit): a v2 payment outside the intent path cannot release the escrow and PoA cannot reverse it");
+  }
+  const offer = signedFill?.offer ?? null;
+  const poll = offer ? v2IntentStatusPath(offer) : null;
+  const base = { offer, request, poll, sent: false, resend: false };
+  const fillTsNum = coerceFillTs(fillTs, "fillTs");
+  if (fillTsNum !== null) {
+    const refNow = refNowTs(nodeNowTs, now);
+    const age = refNow - fillTsNum;
+    if (age > maxFillAgeS) {
+      return { ...base, status: "stale", resign: true, ageS: age,
+        reason: `the signed fill is ${age}s old (over ${maxFillAgeS}s): re-sign with the same proof, your next nonce and a fresh ts, then submit` };
+    }
+    if (age < -V2_FILL_CLOCK_SKEW_S) {
+      return { ...base, status: "clock_skew", resign: true, ageS: age,
+        reason: `the signed fill ts is ${-age}s ahead of the node clock (over ${V2_FILL_CLOCK_SKEW_S}s): re-sign with a fresh ts, then submit` };
+    }
+  }
+  if (dryRun !== false) return { ...base, status: "dry_run" };
+  if (typeof approve !== "function") throw new TypeError("approve is required to submit a v2 intent: nothing is sent without it");
+  const a = await approve({ kind: "self-custody-v2-intent", offer });
+  if (!(a === true || a?.ok === true)) return { ...base, status: "declined", reason: cleanText(a?.reason || "not approved", 200) };
+  let data;
+  try {
+    data = send ? await send(request) : await minepoa.request("POST", request.path, { body: request.body, signal, maxRetries: 0, timeoutMs });
+  } catch (e) {
+    const st = e?.status ?? null;
+    const code = v2ReplyCode(e) ?? v2ReplyCode(e?.body);
+    const rejected = st != null && st >= 400 && st < 500 && st !== 408 && st !== 429;
+    if (code && code in V2_RESERVE_CODES) {
+      const newRef = code === "v2_ref_spent";
+      return { ...base, sent: true, status: code, httpStatus: st, resend: false, reason: V2_RESERVE_CODES[code], ...(newRef ? { newRef: true } : {}),
+        next: newRef ? "sign a NEW payment (a fresh ref) and resubmit; this ref is single-use across all offers, never resend it"
+          : poll ? `read GET ${poll} for the live intent state; do not resend` : "read the public intent state; do not resend" };
+    }
+    const status = rejected ? "rejected" : "unknown, poll";
+    let reread = null;
+    if (status === "unknown, poll" && poll) { const r = await readJson(minepoa, poll); reread = r.ok ? readV2Intent(r.body) : null; }
+    return { ...base, sent: true, status, httpStatus: st, paused: isV2Paused(e) || isV2Paused(e?.body),
+      reason: cleanText(String(e?.body?.error || e?.message || e), 200),
+      ...(reread ? { reread } : {}),
+      next: poll ? `read GET ${poll} before any retry; never resubmit blind` : "read the public intent state before any retry" };
+  }
+  const intent = readV2Intent(data);
+  const code = v2ReplyCode(data);
+  if (code && code in V2_RESERVE_CODES) {
+    const newRef = code === "v2_ref_spent";
+    return { ...base, sent: true, status: code, intent, reason: V2_RESERVE_CODES[code], ...(newRef ? { newRef: true } : {}),
+      next: newRef ? "sign a NEW payment (a fresh ref) and resubmit; this ref is single-use across all offers, never resend it"
+        : poll ? `read GET ${poll} for the live intent state; do not resend` : "read the public intent state; do not resend" };
+  }
+  const status = intent.idempotentReplay ? "duplicate" : (intent.state || "accepted");
+  return { ...base, sent: true, status, reply: data ?? null, intent,
+    next: poll ? `poll GET ${poll} for the intent state (reserved, broadcast, landed); never resubmit blind` : "poll the public intent state; never resubmit blind" };
 }
 
 // ---------- maker release receipt (single offer, single ref) ----------

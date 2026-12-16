@@ -88,6 +88,8 @@ Local, no network. It rebuilds the `poa-swapfill-v1` message from the offer term
 
 `selfCustodyBroadcastGate` is the read-only version for a taker: `go` only when the taker holds a receipt whose `recv_sig` verifies against the exact offer, ref and terms, and no other taker's intent is signed or broadcast.
 
+This receipt-then-broadcast flow is v1. A swap v2 (attested release) offer is taken through the node intent path instead: you sign the `swap-fill` (or the payment) yourself and never broadcast it, and the SDK only shapes the reservation request (`buildV2IntentReserve`, `buildHostedV2IntentReserve`) and reads the intent status. It signs nothing and broadcasts nothing. See [Taking a v2 offer](swaps.md).
+
 ## Maker receipts, by hand or by watcher
 
 `signOfferReceipt` builds and signs the receipt for exactly one `(offer, ref)`. It is blocked before the hook when the ref is not the first taker's or the intents read failed. For the hands-off version, see [Maker auto-sign](auto-sign.md).

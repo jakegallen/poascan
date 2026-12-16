@@ -9,7 +9,7 @@ export const DEFAULT_MAX_MESSAGE_BYTES = 1024 * 1024;
 /** The public POASwap streams the SDK follows. Last-Event-ID is sent only on book (/stream) and agent (/agent/stream). */
 export const STREAMS = { book: "/stream", fills: "/fills/stream", track: "/track/stream", agent: "/agent/stream" };
 /** Streams that honor Last-Event-ID. /fills/stream and /track/stream have no id lines and send a fresh snapshot each connect. */
-export const RESUME_STREAMS = new Set(["/stream", "/agent/stream"]);
+export const RESUME_STREAMS = new Set(["/stream", "/agent/stream", "/book/deltas/stream"]);
 
 const rand = () => Math.random();
 const abortError = (signal) => signal?.reason instanceof Error ? signal.reason : Object.assign(new Error("aborted"), { name: "AbortError" });
