@@ -12,7 +12,7 @@ from .errors import (PoascanError, BadRequest, Forbidden, Unauthorized, NotFound
                      RedirectRefused, Conflict, SlotLatched, ReauthRequired, OutcomeUnknown, WaitTimeout, FlowStopped, is_latched, parse_warming, classify_error, normalize_fee, clean_text, is_missing, is_warming, warming_info, or_none,
                      SwapValidationError, SwapV2UnsupportedError, is_swap_v2_unsupported)
 from .swapguard import (SWAP_LIMITS, SWAP_V2_FIELDS, validate_swap_ask, validate_swap_ttl, validate_swap_offer, is_swap_v2_offer)
-from .swapintent import (V2_INTENT, V2_RESERVE_CODES, is_v2_paused, v2_min_want, validate_v2_offer, v2_cancel_guard, validate_v2_fill, build_v2_intent_reserve, build_hosted_v2_intent_reserve, v2_intent_status_path, hosted_v2_intent_status_path, read_v2_intent, read_v2_intent_list, classify_v2_fill_error)
+from .swapintent import (V2_INTENT, V2_RESERVE_CODES, is_v2_paused, v2_min_want, v2_min_give, validate_v2_offer, v2_cancel_guard, validate_v2_fill, build_v2_intent_reserve, build_hosted_v2_intent_reserve, v2_intent_status_path, hosted_v2_intent_status_path, read_v2_intent, read_v2_intent_list, classify_v2_fill_error)
 from .stream import FillResult, FillTimeout, judge_fill, parse_sse, sse_stream, STREAMS, PAYOUT_STATES, BookPayoutState, payout_state_of
 from .plan import (SwapStage, OfferState, SWAP_STAGES, OFFER_STATES, POA_UNIT, OFFER_TTL, poa, stage_of, quote_result, offer_status_verdict, quote_checked, compose_checked, routed_offer_ids, routed_offer_guard, new_idempotency_key, is_idempotency_key,
                    MemoryKeyStore, FileKeyStore, FileStateStore, IdempotencyKeys, is_unknown_write_outcome, maker_offer_plan, quote_to_take, preflight, watch_ask, wait_for_offer, fill_id_of, fill_confirmed, attestations_of, swap_of, scan_of, spendable_poa, book_read_state, durable_info_of, NONCE_REFRESH_LAMPORTS)
@@ -69,5 +69,5 @@ __all__ = ["offer_status_verdict", "swap_takes", "parse_maker_record", "rate_lab
            "V2_FILL_MAX_AGE_S", "V2_FILL_CLOCK_SKEW_S", "receipt_message",
            "sign_offer_receipt", "post_signed_receipt", "intent_request", "self_custody_broadcast_gate",
            "SWAP_LIMITS", "SWAP_V2_FIELDS", "validate_swap_ask", "validate_swap_ttl", "validate_swap_offer", "is_swap_v2_offer",
-           "V2_INTENT", "V2_RESERVE_CODES", "is_v2_paused", "v2_min_want", "validate_v2_offer", "v2_cancel_guard", "validate_v2_fill", "build_v2_intent_reserve", "build_hosted_v2_intent_reserve", "v2_intent_status_path", "hosted_v2_intent_status_path", "read_v2_intent", "read_v2_intent_list", "classify_v2_fill_error",
+           "V2_INTENT", "V2_RESERVE_CODES", "is_v2_paused", "v2_min_want", "v2_min_give", "validate_v2_offer", "v2_cancel_guard", "validate_v2_fill", "build_v2_intent_reserve", "build_hosted_v2_intent_reserve", "v2_intent_status_path", "hosted_v2_intent_status_path", "read_v2_intent", "read_v2_intent_list", "classify_v2_fill_error",
            "SwapValidationError", "SwapV2UnsupportedError", "is_swap_v2_unsupported"]

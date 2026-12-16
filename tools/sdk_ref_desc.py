@@ -36,8 +36,8 @@ DESC = {
     "SWAP_LIMITS": "Frozen shared swap limits the ask and TTL validators enforce: ttl_min 61, ttl_max 2592000, per asset decimals and SDK max ask, and the 2^64 lamport ceiling.",
     "SWAP_V2_FIELDS": "The self-custody tx fields that mean swap v2 when present on a swap-offer or swap-fill builder input: v, release, raw, proof.",
     # S11.5 item 2 self-custody v2 intake
-    "V2_INTENT": "Frozen swap v2 self-custody intake shapes: the self-custody and hosted intent paths, the public status base, per-chain min want, native asset, supported chains, intent cutoff and reservation ttl, the max hosted signed_tx chars and the min-want param keys. Not configurable from here.",
-    "V2_RESERVE_CODES": "The go.md reservation refusal codes a v2 intent POST can answer, each mapped to what to do next (reference only, no logic): on any of these nothing is registered and nothing is broadcast.",
+    "V2_INTENT": "Constants for the v2 intent path: the relative paths, per-chain min_want defaults and native assets, the intent cutoff and reservation TTL seconds, the hosted signed_tx limit and the /api/params keys; per-chain values are UNVERIFIED against a live node.",
+    "V2_RESERVE_CODES": "The reservation refusal codes from go.md (reference only, no logic): on each the intent is not registered and nothing is broadcast.",
     "V2_FILL_MAX_AGE_S": "A v2 self-custody fill is stale once it is older than this many seconds (90): re-sign with the same proof, your next nonce and a fresh ts.",
     "V2_FILL_CLOCK_SKEW_S": "A fill ts more than this many seconds (120) ahead of the node clock is treated as a bad clock and refused, not sent: re-sign with a fresh ts.",
     "FEE_BP_DEFAULT": "The taker fee in basis points the ledger assumes (100 = 1%).",

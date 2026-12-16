@@ -212,7 +212,7 @@ Status (read only):
 
 | Read | JavaScript | Python | From |
 | --- | --- | --- | --- |
-| Your own intent | `readV2Intent(reply)` | `read_v2_intent(reply)` | the self-custody POST answer, or a `GET /api/hosted/swap-v2-intent` that carries the offer id and payment reference as query params (build it with `hostedV2IntentStatusPath`) |
+| Your own intent | `readV2Intent(reply)` | `read_v2_intent(reply)` | the self-custody POST answer, or `GET /api/hosted/swap-v2-intent` with the offer id and payment reference as query parameters (built by `hostedV2IntentStatusPath`) |
 | The public list for an offer | `readV2IntentList(reply)` | `read_v2_intent_list(reply)` | `GET /api/swap-v2-intents/<offer_id>` (`v2IntentStatusPath`) |
 
 `readV2Intent` returns `state` (`reserved`, `broadcast`, `landed`, `dead`), `active` (the state still holds the offer), `release`, `fillTxid`, `ttlS`, `idempotentReplay`, `fillError` / `fillErrorKind`, `attestations` and `paused`. The raw `fill` is passed through untouched and is never logged or rendered by the SDK. `readV2IntentList` returns the rows with `activeCount` and `spokenFor` (another taker holds it: poll, do not resend).
