@@ -36,6 +36,7 @@ DESC = {
     "SWAP_LIMITS": "Frozen shared swap limits the ask and TTL validators enforce: ttl_min 61, ttl_max 2592000, per asset decimals and SDK max ask, and the 2^64 lamport ceiling.",
     "SWAP_V2_FIELDS": "The self-custody tx fields that mean swap v2 when present on a swap-offer or swap-fill builder input: v, release, raw, proof.",
     "SWAP_V2_MIN_WANT": "Per (asset, chain) minimum v2 want as whole-asset decimal strings (SOL 0.001 on solana, ETH 0.0001 on ethereum and 0.00001 on base); operator-tunable, the node min_want wins when it refuses.",
+    "SWAP_V2_MIN_GIVE": "The SDK default minimum give (POA lock) for a NEW v2 offer as a whole-POA decimal string (1); the node min_give wins when it refuses, and existing offers are not re-checked.",
     "FEE_BP_DEFAULT": "The taker fee in basis points the ledger assumes (100 = 1%).",
     "SWAP_FEE_BP": "The 1% POASwap swap fee in basis points (100 = 1%); POASwap sets and applies it once server-side and the SDK only mirrors it, not configurable from here.",
     "SWAP_FLOW_VERSIONS": "The buy flow shape versions swap_flow_shape reports: v1 (the current flow) and v2 (fewer buy approvals).",

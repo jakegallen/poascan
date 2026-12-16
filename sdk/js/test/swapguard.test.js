@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   SWAP_LIMITS, SWAP_V2_FIELDS, validateSwapAsk, validateSwapTtl, validateSwapOffer, isSwapV2Offer,
-  SWAP_V2_MIN_WANT, swapV2MinWant, checkSwapV2MinWant, swapV2CancelAfter, checkSwapV2CancelGrace,
+  SWAP_V2_MIN_WANT, swapV2MinWant, checkSwapV2MinWant, SWAP_V2_MIN_GIVE, swapV2MinGive, checkSwapV2MinGive, swapV2CancelAfter, checkSwapV2CancelGrace,
   SwapValidationError, SwapV2UnsupportedError, isSwapV2Unsupported, PoascanError,
   buildUnsignedTx, buildSelfCustodyFill,
 } from "../src/index.js";
@@ -192,6 +192,31 @@ test("checkSwapV2MinWant refuses below-min, an unsupported asset and an unparsab
   const over = checkSwapV2MinWant({ asset: "SOL", chain: "solana", want: "0.01", minWant: "0.02" });
   assert.equal(over.ok, false);
   assert.equal(over.issues[0].min_want, "0.02");
+});
+
+test("checkSwapV2MinGive refuses a new offer below the 1 POA minimum, skips existing offers, fails closed on an unparsable give", () => {
+  assert.equal(SWAP_V2_MIN_GIVE, "1");
+  assert.equal(swapV2MinGive(), "1");
+  // at and above the minimum: ok
+  assert.equal(checkSwapV2MinGive({ give: "1" }).ok, true);
+  assert.equal(checkSwapV2MinGive({ give: "5" }).ok, true);
+  assert.equal(checkSwapV2MinGive({ give: 1 }).ok, true);
+  // below the minimum: refused, carries min_give
+  const low = checkSwapV2MinGive({ give: "0.5" });
+  assert.equal(low.ok, false);
+  assert.equal(low.issues[0].code, "v2_give_below_min");
+  assert.equal(low.issues[0].min_give, "1");
+  assert.equal(low.minGive, "1");
+  // existing offers are not re-checked: skipped even below the minimum
+  assert.equal(checkSwapV2MinGive({ give: "0.1", existing: true }).ok, true);
+  // unparsable give: fail closed (no network, pure)
+  assert.equal(checkSwapV2MinGive({ give: "0x10" }).issues[0].code, "v2_give_unparsable");
+  assert.equal(checkSwapV2MinGive({ give: 1e-12 }).issues[0].code, "v2_give_unparsable"); // exponent string
+  assert.equal(checkSwapV2MinGive({ give: "1.0000001" }).issues[0].code, "v2_give_unparsable"); // more than 6 POA decimals
+  // a node-published min_give overrides the default
+  const over = checkSwapV2MinGive({ give: "1.5", minGive: "2" });
+  assert.equal(over.ok, false);
+  assert.equal(over.issues[0].min_give, "2");
 });
 
 test("swapV2CancelAfter and checkSwapV2CancelGrace block a cancel inside the grace, fail closed on unknowns", () => {

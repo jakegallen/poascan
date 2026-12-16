@@ -8,7 +8,7 @@ from decimal import Decimal
 from .errors import SwapValidationError, SwapV2UnsupportedError, is_swap_v2_unsupported
 
 __all__ = ["SWAP_LIMITS", "SWAP_V2_FIELDS", "validate_swap_ask", "validate_swap_ttl", "validate_swap_offer", "is_swap_v2_offer",
-           "SWAP_V2_MIN_WANT", "swap_v2_min_want", "check_swap_v2_min_want", "swap_v2_cancel_after", "check_swap_v2_cancel_grace",
+           "SWAP_V2_MIN_WANT", "swap_v2_min_want", "check_swap_v2_min_want", "SWAP_V2_MIN_GIVE", "swap_v2_min_give", "check_swap_v2_min_give", "swap_v2_cancel_after", "check_swap_v2_cancel_grace",
            "SwapValidationError", "SwapV2UnsupportedError", "is_swap_v2_unsupported"]
 
 #: Limits the SDK enforces on a swap ask and TTL. ttl_min/ttl_max are seconds; decimals is the whole-asset decimal count per asset.
@@ -264,6 +264,47 @@ def check_swap_v2_min_want(asset=None, chain=None, want=None, min_want=None):
         issues.append({"code": "v2_want_below_min", "msg": f"want {s} is below the v2 minimum {mn} for {asset_u} on {chain_l}", "min_want": mn, "asset": asset_u, "chain": chain_l})
         return {"ok": False, "issues": issues, "min_want": mn}
     return {"ok": True, "issues": issues, "min_want": mn}
+
+
+# The give (POA lock) asset is always POA at 6 decimals (as validate_swap_offer already treats the escrow). The SDK default minimum
+# give for a NEW v2 offer is 1 whole POA; the node carries the live min_give when it refuses a post, which the builder trusts over
+# this constant (minepoa v0.159.0-ceiling-2283, poascan#323 R2). Existing offers are never re-checked against the minimum.
+SWAP_V2_MIN_GIVE = "1"
+_POA_GIVE_DECIMALS = 6
+
+
+def swap_v2_min_give():
+    """The SDK default minimum v2 give (POA lock) for a new offer, as a whole-POA decimal string."""
+    return SWAP_V2_MIN_GIVE
+
+
+def check_swap_v2_min_give(give=None, min_give=None, existing=None):
+    """Pre-flight check a NEW v2 offer's give (the POA lock) against the minimum, before anything is signed. Returns
+    {"ok", "issues", "min_give"}. Pure: no network, no keys, no money moved. A NEW offer that gives below the minimum yields
+    v2_give_below_min carrying min_give; an unparsable give yields v2_give_unparsable (fail closed). Give is POA at 6 decimals. Pass
+    min_give (a decimal string) to trust a node-published minimum over the SDK default. Existing offers are not re-checked: pass
+    existing=True and the check is skipped (ok), so an already-open offer that reads back below a later minimum is left alone."""
+    issues = []
+    mn = min_give if (isinstance(min_give, str) and _ANY_DEC.match(min_give)) else swap_v2_min_give()
+    if existing is True:
+        return {"ok": True, "issues": issues, "min_give": mn}
+    d = _POA_GIVE_DECIMALS
+    s = None
+    if isinstance(give, bool):
+        s = None
+    elif isinstance(give, int):
+        s = str(give)
+    elif isinstance(give, str):
+        s = give
+    elif isinstance(give, float):
+        s = _number_to_decimal_string(give, d)
+    if s is None or not _dec_re(d).match(s):
+        issues.append({"code": "v2_give_unparsable", "msg": f"give must be a plain POA decimal with at most {d} decimals; refusing to compare a non-decimal give against the minimum"})
+        return {"ok": False, "issues": issues, "min_give": mn}
+    if _to_units(s, d) < _to_units(mn, d):
+        issues.append({"code": "v2_give_below_min", "msg": f"a new v2 offer must give at least {mn} POA; {s} is below the minimum", "min_give": mn})
+        return {"ok": False, "issues": issues, "min_give": mn}
+    return {"ok": True, "issues": issues, "min_give": mn}
 
 
 def swap_v2_cancel_after(expires_ts, settle_grace_s):

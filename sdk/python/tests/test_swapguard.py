@@ -8,7 +8,7 @@ from decimal import Decimal
 
 import poascan as P
 from poascan import (SWAP_LIMITS, SWAP_V2_FIELDS, validate_swap_ask, validate_swap_ttl, validate_swap_offer, is_swap_v2_offer,
-                     SWAP_V2_MIN_WANT, swap_v2_min_want, check_swap_v2_min_want, swap_v2_cancel_after, check_swap_v2_cancel_grace,
+                     SWAP_V2_MIN_WANT, swap_v2_min_want, check_swap_v2_min_want, SWAP_V2_MIN_GIVE, swap_v2_min_give, check_swap_v2_min_give, swap_v2_cancel_after, check_swap_v2_cancel_grace,
                      SwapValidationError, SwapV2UnsupportedError, is_swap_v2_unsupported, PoascanError, build_unsigned_tx, build_self_custody_fill)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -190,6 +190,27 @@ class TestSwapV2MinWantAndGrace(unittest.TestCase):
         over = check_swap_v2_min_want(asset="SOL", chain="solana", want="0.01", min_want="0.02")
         self.assertFalse(over["ok"])
         self.assertEqual(over["issues"][0]["min_want"], "0.02")
+
+    def test_check_min_give(self):
+        self.assertEqual(SWAP_V2_MIN_GIVE, "1")
+        self.assertEqual(swap_v2_min_give(), "1")
+        self.assertTrue(check_swap_v2_min_give(give="1")["ok"])
+        self.assertTrue(check_swap_v2_min_give(give="5")["ok"])
+        self.assertTrue(check_swap_v2_min_give(give=1)["ok"])
+        low = check_swap_v2_min_give(give="0.5")
+        self.assertFalse(low["ok"])
+        self.assertEqual(low["issues"][0]["code"], "v2_give_below_min")
+        self.assertEqual(low["issues"][0]["min_give"], "1")
+        self.assertEqual(low["min_give"], "1")
+        # existing offers are not re-checked
+        self.assertTrue(check_swap_v2_min_give(give="0.1", existing=True)["ok"])
+        # unparsable give: fail closed
+        self.assertEqual(check_swap_v2_min_give(give="0x10")["issues"][0]["code"], "v2_give_unparsable")
+        self.assertEqual(check_swap_v2_min_give(give=1e-12)["issues"][0]["code"], "v2_give_unparsable")
+        self.assertEqual(check_swap_v2_min_give(give="1.0000001")["issues"][0]["code"], "v2_give_unparsable")  # more than 6 POA decimals
+        over = check_swap_v2_min_give(give="1.5", min_give="2")
+        self.assertFalse(over["ok"])
+        self.assertEqual(over["issues"][0]["min_give"], "2")
 
     def test_cancel_grace(self):
         self.assertEqual(swap_v2_cancel_after(1000, 3600), 4600)

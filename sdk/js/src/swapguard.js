@@ -214,6 +214,44 @@ export function checkSwapV2MinWant({ asset, chain, want, minWant } = {}) {
   return { ok: true, issues, minWant: min };
 }
 
+// The give (POA lock) asset is always POA at 6 decimals (as validateSwapOffer already treats the escrow). The SDK default minimum
+// give for a NEW v2 offer is 1 whole POA; the node carries the live min_give when it refuses a post, which the builder trusts over
+// this constant (minepoa v0.159.0-ceiling-2283, poascan#323 R2). Existing offers are never re-checked against the minimum.
+export const SWAP_V2_MIN_GIVE = "1";
+const POA_GIVE_DECIMALS = 6;
+
+/** The SDK default minimum v2 give (POA lock) for a new offer, as a whole-POA decimal string. */
+export function swapV2MinGive() {
+  return SWAP_V2_MIN_GIVE;
+}
+
+/**
+ * Pre-flight check a NEW v2 offer's give (the POA lock) against the minimum, before anything is signed. Returns { ok, issues, minGive }.
+ * Pure: no network, no keys, no money moved. A NEW offer that gives below the minimum yields issue v2_give_below_min carrying min_give;
+ * an unparsable give yields v2_give_unparsable (fail closed, never "ok"). Give is POA at 6 decimals. Pass minGive (a decimal string)
+ * to trust a node-published minimum over the SDK default. Existing offers are not re-checked: pass existing:true and the check is
+ * skipped (ok), so an already-open offer that reads back below a later minimum is left alone.
+ */
+export function checkSwapV2MinGive({ give, minGive, existing } = {}) {
+  const issues = [];
+  const min = (typeof minGive === "string" && ANY_DEC.test(minGive)) ? minGive : swapV2MinGive();
+  if (existing === true) return { ok: true, issues, minGive: min };
+  const d = POA_GIVE_DECIMALS;
+  let s = null;
+  if (typeof give === "bigint") s = give.toString();
+  else if (typeof give === "string") s = give;
+  else if (typeof give === "number") s = numberToDecimalString(give, d);
+  if (s === null || !decRe(d).test(s)) {
+    issues.push({ code: "v2_give_unparsable", msg: `give must be a plain POA decimal with at most ${d} decimals; refusing to compare a non-decimal give against the minimum` });
+    return { ok: false, issues, minGive: min };
+  }
+  if (toUnits(s, d) < toUnits(min, d)) {
+    issues.push({ code: "v2_give_below_min", msg: `a new v2 offer must give at least ${min} POA; ${s} is below the minimum`, min_give: min });
+    return { ok: false, issues, minGive: min };
+  }
+  return { ok: true, issues, minGive: min };
+}
+
 /** The earliest unix-seconds time a v2 swap-cancel is allowed: expiresTs + settleGraceS, or null unless both are finite whole-second numbers and settleGraceS >= 0 (fail closed). */
 export function swapV2CancelAfter(expiresTs, settleGraceS) {
   if (!Number.isInteger(expiresTs) || !Number.isInteger(settleGraceS) || settleGraceS < 0) return null;
