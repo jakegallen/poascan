@@ -297,6 +297,9 @@ This SDK version does not build the v2 fill. Take a v2 offer through minepoa's n
 - **Cutoff.** An intent has a per-chain cutoff (UNVERIFIED, from go.md: about 900 s on solana, 3600 s on ethereum and base). Do not sign a payment for an offer at or below its cutoff; there may not be time for it to land.
 - **Cancel grace.** A cancel has a grace window before the offer frees; re-read the offer and your own balances across that window before re-signing, so a late payment does not double pay (UNVERIFIED: the grace length follows go.md, not pinned live).
 - **What "filled" means.** On a v2 offer "filled" means release or a dead-fill refund, not proof that you were paid. Read your balances, do not read the label alone.
+- **Single-use payment ref.** A v2 payment ref is single-use across every offer, not just the one you are taking. A ref already spent by a fill, or held by a live reservation (reserved, broadcast or landed) on another offer, is refused with `409 v2_ref_spent`; nothing is reserved or broadcast on that refusal. Sign a new payment and retry with the new ref; never re-send the spent one (UNVERIFIED: code and status follow go.md / minepoa v0.159.0, not pinned live).
+
+Making a v2 offer carries a floor too: a new v2 offer must lock at least the minimum give (1 POA by default) or the post is refused with `v2_give_below_min`, which reports `min_give`. An existing offer that already reads below a later minimum is never re-checked (UNVERIFIED: the 1 POA default follows go.md / minepoa v0.159.0, operator-tunable, not pinned live).
 
 The SDK-side helpers that automate this intent flow (offer-version detect, the v2 error map, the signed-intent submit, reservation lifetime, pre-sign and held guards, operator pause) land separately in the swap v2 SDK series; this page describes the node rules they follow.
 
