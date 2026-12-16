@@ -29,6 +29,10 @@ export const V2_INTENT = Object.freeze({
   // try these in order and fall back to the documented default. settle grace has no documented numeric default.
   minWantParamKeys: Object.freeze(["swap_v2_min_want", "v2_min_want", "min_want"]),
   settleGraceParam: "swap_v2_settle_grace_s",
+  // the v2 minimum POA GIVE a new offer must lock. minGive is the DOCUMENTED default in WHOLE POA; the node value in force is
+  // operator-tunable and read from GET /api/params (see v2MinGive). The refusal names the value as min_give.
+  minGive: "1",
+  minGiveParamKeys: Object.freeze(["swap_v2_min_give", "v2_min_give", "min_give"]),
 });
 
 // Reservation refusal codes from go.md (reference only, no logic): the intent is NOT registered on these, so nothing is broadcast.
@@ -48,6 +52,16 @@ export const V2_RESERVE_CODES = Object.freeze({
 
 const CHAIN_OF = (c) => String(c ?? "").toLowerCase();
 const STR = (v) => (typeof v === "string" ? v : null);
+
+// POA is a 6-decimal money string. Parse a plain decimal POA string to base units (a BigInt), or null when it is not a plain
+// decimal with at most 6 places. Used by the v2 minimum-give check so money stays Decimal/string and never a float.
+const POA_DECIMALS = 6;
+const POA_DEC_RE = /^[0-9]+(\.[0-9]{1,6})?$/;
+function poaUnits(s) {
+  if (typeof s !== "string" || !POA_DEC_RE.test(s)) return null;
+  const [intPart, fracPart = ""] = s.split(".");
+  return BigInt(intPart + (fracPart + "000000").slice(0, POA_DECIMALS));
+}
 
 /** Read a code from a reply, an error, or a string. Never throws. */
 function codeOf(x) {
@@ -76,7 +90,7 @@ export function v2MinWant(chain, params) {
   const c = CHAIN_OF(chain);
   const asset = V2_INTENT.nativeAsset[c] || null;
   if (!asset) return { chain: c, asset: null, amount: null, units: null, source: null };
-  let amount = null, source = null;
+  let amount = null, units = null, source = null;
   const p = params && typeof params === "object" ? params : null;
   if (p) {
     for (const key of V2_INTENT.minWantParamKeys) {
@@ -84,12 +98,40 @@ export function v2MinWant(chain, params) {
       // the param may be a flat value or a per-chain map
       const raw = v && typeof v === "object" ? v[c] : v;
       const s = typeof raw === "string" ? raw : typeof raw === "number" && Number.isFinite(raw) ? String(raw) : null;
-      if (s != null) { amount = s; source = "params"; break; }
+      if (s == null) continue;
+      // only accept a params value that parses to valid units; a present but unparseable value must NOT disable the floor
+      const parsed = validateSwapAsk({ chain: c, asset, amount: s });
+      if (parsed.ok && parsed.units != null) { amount = s; units = parsed.units; source = "params"; break; }
     }
   }
-  if (amount == null) { amount = V2_INTENT.minWant[c]; source = "default"; }
-  const parsed = validateSwapAsk({ chain: c, asset, amount });
-  return { chain: c, asset, amount, units: parsed.ok ? parsed.units : null, source };
+  if (amount == null) {
+    amount = V2_INTENT.minWant[c]; source = "default";
+    const parsed = validateSwapAsk({ chain: c, asset, amount });
+    units = parsed.ok ? parsed.units : null;
+  }
+  return { chain: c, asset, amount, units, source };
+}
+
+/**
+ * The v2 minimum POA GIVE a new offer must lock. Reads the value in force from a GET /api/params object when present
+ * (operator-tunable), else the documented default (1 POA). Returns { asset:"POA", amount, units, source } where amount is a Decimal
+ * STRING (never a float), units is the base-unit BigInt at 6 decimals, and source is "params" or "default". A present but
+ * unparseable params value falls back to the default so the floor is never silently disabled. Pure: no network.
+ */
+export function v2MinGive(params) {
+  let amount = null, units = null, source = null;
+  const p = params && typeof params === "object" ? params : null;
+  if (p) {
+    for (const key of V2_INTENT.minGiveParamKeys) {
+      const v = p[key];
+      const s = typeof v === "string" ? v : typeof v === "number" && Number.isFinite(v) ? String(v) : null;
+      if (s == null) continue;
+      const u = poaUnits(s);
+      if (u != null && u > 0n) { amount = s; units = u; source = "params"; break; }
+    }
+  }
+  if (amount == null) { amount = V2_INTENT.minGive; units = poaUnits(amount); source = "default"; }
+  return { asset: "POA", amount, units, source };
 }
 
 /**
@@ -105,17 +147,24 @@ export function validateV2Offer({ amount, want, expiresTs, ts, params } = {}) {
   const w = want || {};
   const c = CHAIN_OF(w.chain);
   const min = v2MinWant(c, params);
+  const give = v2MinGive(params);
   if (!V2_INTENT.chains.includes(c)) {
     push("chain_unsupported", "v2 offers support solana, ethereum and base only");
   } else {
+    // the native asset must be PRESENT and the chain's native asset; a missing asset must not pass the rule
     const wantAsset = String(w.asset ?? "").toUpperCase();
-    if (wantAsset && wantAsset !== min.asset) push("v2_non_native_want", `a v2 offer must want native ${min.asset} on ${c}`);
+    if (wantAsset !== min.asset) push("v2_non_native_want", `a v2 offer must want native ${min.asset} on ${c}`);
     const askNow = validateSwapAsk({ chain: c, asset: w.asset, amount: w.amount });
     if (askNow.ok && min.units != null && askNow.units < min.units) {
       push("v2_want_below_min", `want is below the v2 minimum of ${min.amount} ${min.asset} on ${c} (${min.source})`);
     }
   }
-  return { ok: issues.length === 0, issues, minWant: min };
+  // the POA give must lock at least the v2 minimum (only checked when the POA amount itself parsed; a bad amount is already flagged)
+  const giveUnits = poaUnits(typeof amount === "string" ? amount : "");
+  if (giveUnits != null && give.units != null && giveUnits < give.units) {
+    push("v2_give_below_min", `POA give is below the v2 minimum of ${give.amount} POA (${give.source})`);
+  }
+  return { ok: issues.length === 0, issues, minWant: min, minGive: give };
 }
 
 /**

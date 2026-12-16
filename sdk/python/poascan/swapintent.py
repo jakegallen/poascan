@@ -11,9 +11,10 @@ from urllib.parse import quote, urlencode
 from .errors import SwapValidationError
 from .swapguard import validate_swap_ask, validate_swap_offer
 
-__all__ = ["V2_INTENT", "V2_RESERVE_CODES", "is_v2_paused", "v2_min_want", "validate_v2_offer", "v2_cancel_guard",
-           "validate_v2_fill", "build_v2_intent_reserve", "build_hosted_v2_intent_reserve", "v2_intent_status_path",
-           "hosted_v2_intent_status_path", "read_v2_intent", "read_v2_intent_list", "classify_v2_fill_error"]
+__all__ = ["V2_INTENT", "V2_RESERVE_CODES", "is_v2_paused", "v2_min_want", "v2_min_give", "validate_v2_offer",
+           "v2_cancel_guard", "validate_v2_fill", "build_v2_intent_reserve", "build_hosted_v2_intent_reserve",
+           "v2_intent_status_path", "hosted_v2_intent_status_path", "read_v2_intent", "read_v2_intent_list",
+           "classify_v2_fill_error"]
 
 #: Constants for the v2 intent path. Paths are relative to BASE. min_want are the DOCUMENTED defaults in WHOLE asset units; the node
 #: value in force is operator-tunable and read from GET /api/params (see v2_min_want). intent_cutoff_s is the minimum lifetime that
@@ -32,6 +33,10 @@ V2_INTENT = {
     "max_signed_tx_chars": 12000,
     "min_want_param_keys": ("swap_v2_min_want", "v2_min_want", "min_want"),
     "settle_grace_param": "swap_v2_settle_grace_s",
+    # the v2 minimum POA GIVE a new offer must lock. min_give is the DOCUMENTED default in WHOLE POA; the node value in force is
+    # operator-tunable and read from GET /api/params (see v2_min_give). The refusal names the value as min_give.
+    "min_give": "1",
+    "min_give_param_keys": ("swap_v2_min_give", "v2_min_give", "min_give"),
 }
 
 #: Reservation refusal codes from go.md (reference only, no logic): the intent is NOT registered on these, so nothing is broadcast.
@@ -51,6 +56,17 @@ V2_RESERVE_CODES = {
 
 _INT_RE = re.compile(r"^-?\d+$")
 _UINT_RE = re.compile(r"^\d+$")
+# POA is a 6-decimal money string; this parses a plain decimal POA string to base units for the v2 minimum-give check.
+_POA_DECIMALS = 6
+_POA_DEC_RE = re.compile(r"^[0-9]+(\.[0-9]{1,6})?$")
+
+
+def _poa_units(s):
+    """Parse a plain decimal POA string to base units (int) at 6 decimals, or None when it is not a plain decimal. No float."""
+    if not isinstance(s, str) or not _POA_DEC_RE.match(s):
+        return None
+    int_part, _, frac_part = s.partition(".")
+    return int(int_part + (frac_part + "000000")[:_POA_DECIMALS])
 
 
 def _chain_of(c):
@@ -100,21 +116,54 @@ def v2_min_want(chain, params=None):
     if not asset:
         return {"chain": c, "asset": None, "amount": None, "units": None, "source": None}
     amount = None
+    units = None
     source = None
     if isinstance(params, dict):
         for key in V2_INTENT["min_want_param_keys"]:
             v = params.get(key)
             raw = v.get(c) if isinstance(v, dict) else v
             if isinstance(raw, str):
-                amount, source = raw, "params"
-                break
-            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-                amount, source = str(raw), "params"
+                s = raw
+            elif isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                s = str(raw)
+            else:
+                continue
+            # only accept a params value that parses to valid units; a present but unparseable value must NOT disable the floor
+            parsed = validate_swap_ask(chain=c, asset=asset, amount=s)
+            if parsed["ok"] and parsed["units"] is not None:
+                amount, units, source = s, parsed["units"], "params"
                 break
     if amount is None:
         amount, source = V2_INTENT["min_want"][c], "default"
-    parsed = validate_swap_ask(chain=c, asset=asset, amount=amount)
-    return {"chain": c, "asset": asset, "amount": amount, "units": parsed["units"] if parsed["ok"] else None, "source": source}
+        parsed = validate_swap_ask(chain=c, asset=asset, amount=amount)
+        units = parsed["units"] if parsed["ok"] else None
+    return {"chain": c, "asset": asset, "amount": amount, "units": units, "source": source}
+
+
+def v2_min_give(params=None):
+    """The v2 minimum POA GIVE a new offer must lock. Reads the value in force from a GET /api/params dict when present
+    (operator-tunable), else the documented default (1 POA). Returns {"asset": "POA", "amount", "units", "source"} where amount is a
+    Decimal STRING (never a float), units is the base-unit int at 6 decimals, and source is "params" or "default". A present but
+    unparseable params value falls back to the default so the floor is never silently disabled. Pure: no network."""
+    amount = None
+    units = None
+    source = None
+    if isinstance(params, dict):
+        for key in V2_INTENT["min_give_param_keys"]:
+            v = params.get(key)
+            if isinstance(v, str):
+                s = v
+            elif isinstance(v, (int, float)) and not isinstance(v, bool):
+                s = str(v)
+            else:
+                continue
+            u = _poa_units(s)
+            if u is not None and u > 0:
+                amount, units, source = s, u, "params"
+                break
+    if amount is None:
+        amount, units, source = V2_INTENT["min_give"], _poa_units(V2_INTENT["min_give"]), "default"
+    return {"asset": "POA", "amount": amount, "units": units, "source": source}
 
 
 def validate_v2_offer(amount=None, want=None, expires_ts=None, ts=None, params=None):
@@ -130,16 +179,22 @@ def validate_v2_offer(amount=None, want=None, expires_ts=None, ts=None, params=N
     w = want or {}
     c = _chain_of(w.get("chain"))
     minw = v2_min_want(c, params)
+    ming = v2_min_give(params)
     if c not in V2_INTENT["chains"]:
         push("chain_unsupported", "v2 offers support solana, ethereum and base only")
     else:
+        # the native asset must be PRESENT and the chain's native asset; a missing asset must not pass the rule
         want_asset = str(w.get("asset") or "").upper()
-        if want_asset and want_asset != minw["asset"]:
+        if want_asset != minw["asset"]:
             push("v2_non_native_want", f"a v2 offer must want native {minw['asset']} on {c}")
         ask_now = validate_swap_ask(chain=c, asset=w.get("asset"), amount=w.get("amount"))
         if ask_now["ok"] and minw["units"] is not None and ask_now["units"] < minw["units"]:
             push("v2_want_below_min", f"want is below the v2 minimum of {minw['amount']} {minw['asset']} on {c} ({minw['source']})")
-    return {"ok": len(issues) == 0, "issues": issues, "min_want": minw}
+    # the POA give must lock at least the v2 minimum (only checked when the POA amount itself parsed; a bad amount is already flagged)
+    give_units = _poa_units(amount) if isinstance(amount, str) else None
+    if give_units is not None and ming["units"] is not None and give_units < ming["units"]:
+        push("v2_give_below_min", f"POA give is below the v2 minimum of {ming['amount']} POA ({ming['source']})")
+    return {"ok": len(issues) == 0, "issues": issues, "min_want": minw, "min_give": ming}
 
 
 def v2_cancel_guard(expires_ts=None, now_ts=None, params=None):
