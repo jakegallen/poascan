@@ -150,5 +150,23 @@ class TestClassify(unittest.TestCase):
         self.assertIsNone(classify_v2_fill_error({})["kind"])
 
 
+class TestRefSpent(unittest.TestCase):
+    # R1 (minepoa v0.159.0-ceiling-2283, POASCAN ask on #323): a v2 payment ref is single-use across ALL offers. A take
+    # refused with v2_ref_spent registers no intent: nothing is reserved or broadcast, so the refused take must leave no
+    # reservation state, and the only safe retry is a NEW payment with a fresh ref (never a resend of the spent ref).
+    def test_refused_take_leaves_no_reservation_state(self):
+        refused = read_v2_intent({"ok": False, "code": "v2_ref_spent", "why": "ref spent on another offer"})
+        self.assertFalse(refused["active"])  # no reservation state after the refusal
+        self.assertIsNone(refused["state"])
+        self.assertIsNone(refused["release"])
+        self.assertIsNone(refused["fill"])  # nothing broadcast, no fill written
+        lst = read_v2_intent_list([{"ref": "OTHERREF", "taker": "poa1other", "state": "reserved", "created": 1000}])
+        self.assertFalse(any(r["ref"] == "MYSPENTREF" for r in lst["rows"]))
+        self.assertIn("single-use across ALL offers", V2_RESERVE_CODES["v2_ref_spent"])
+        self.assertIn("Nothing was reserved or broadcast", V2_RESERVE_CODES["v2_ref_spent"])
+        self.assertIn("sign a NEW payment", V2_RESERVE_CODES["v2_ref_spent"])
+        self.assertIn("never reuse this ref", V2_RESERVE_CODES["v2_ref_spent"])
+
+
 if __name__ == "__main__":
     unittest.main()

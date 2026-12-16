@@ -138,3 +138,23 @@ test("classifyV2FillError tells keep-polling from re-sign, and treats a bare pau
   assert.equal(pausedPerm.resign, true);
   assert.equal(classifyV2FillError({}).kind, null);
 });
+
+// R1 (minepoa v0.159.0-ceiling-2283, POASCAN ask on #323): a v2 payment ref is single-use across ALL offers. A take
+// refused with v2_ref_spent registers no intent: nothing is reserved or broadcast, so the refused take must leave no
+// reservation state, and the only safe retry is a NEW payment with a fresh ref (never a resend of the spent ref).
+test("v2_ref_spent: a refused take leaves no reservation state and needs a fresh ref, never a resend", () => {
+  // The refusal reply read back as an intent status: no state is held (not reserved/broadcast/landed), no fill written.
+  const refused = readV2Intent({ ok: false, code: "v2_ref_spent", why: "ref spent on another offer" });
+  assert.equal(refused.active, false); // no reservation state after the refusal
+  assert.equal(refused.state, null);
+  assert.equal(refused.release, null);
+  assert.equal(refused.fill, null); // nothing broadcast, no fill written
+  // The public intent list for the offer carries no row for this taker's spent ref: the refused take left no trace.
+  const list = readV2IntentList([{ ref: "OTHERREF", taker: "poa1other", state: "reserved", created: 1000 }]);
+  assert.equal(list.rows.some((r) => r.ref === "MYSPENTREF"), false);
+  // The reserve-code guidance is single-use-across-all-offers and directs a NEW payment, never a resend of the same ref.
+  assert.match(V2_RESERVE_CODES.v2_ref_spent, /single-use across ALL offers/);
+  assert.match(V2_RESERVE_CODES.v2_ref_spent, /Nothing was reserved or broadcast/);
+  assert.match(V2_RESERVE_CODES.v2_ref_spent, /sign a NEW payment/);
+  assert.match(V2_RESERVE_CODES.v2_ref_spent, /never reuse this ref/);
+});
