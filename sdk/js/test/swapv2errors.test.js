@@ -162,6 +162,18 @@ test("next_nonce beyond the safe integer range is dropped, not silently rounded"
   assert.equal(v2ErrorOf({ code: "bad_nonce", next_nonce: "9007199254740991" }).fields.next_nonce, 9007199254740991);
 });
 
+test("a resign int parses on ASCII digits with a fixed ASCII trim set, matching Python", () => {
+  // Unicode digits, the BOM and C0 whitespace are all rejected (dropped) on both SDKs, so a resign field never differs
+  assert.deepEqual(v2ErrorOf({ code: "bad_nonce", next_nonce: "٣" }).fields, {});       // Arabic-Indic 3
+  assert.deepEqual(v2ErrorOf({ code: "bad_nonce", next_nonce: "﻿5" }).fields, {});       // leading BOM
+  assert.deepEqual(v2ErrorOf({ code: "bad_nonce", next_nonce: "5\u001c" }).fields, {});       // trailing FS
+  assert.deepEqual(v2ErrorOf({ code: "v2_cancel_in_grace", cancel_after_ts: "٣" }).fields, {});
+  assert.deepEqual(v2ErrorOf({ code: "v2_cancel_in_grace", cancel_after_ts: "5\u001c" }).fields, {});
+  // an ASCII-space-padded value is still accepted (the shared trim set keeps the common case working)
+  assert.equal(v2ErrorOf({ code: "bad_nonce", next_nonce: " 5\t" }).fields.next_nonce, 5);
+  assert.equal(v2ErrorOf({ code: "bad_nonce", next_nonce: "\r\n42\n" }).fields.next_nonce, 42);
+});
+
 test("a money amount above the safe integer range is dropped; only a string carries a large amount", () => {
   // a JSON number this large is already rounded at parse, so dropping it keeps JS and Python in parity (must-fix S11.5 item 1)
   assert.deepEqual(v2ErrorOf({ code: "v2_give_below_min", min_give: 1152921504606847000 }).fields, {});

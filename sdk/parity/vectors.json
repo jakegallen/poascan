@@ -93,6 +93,9 @@
     { "id": "v2_error_give_below_min_bigfloat", "fn": "v2_error_of", "args": [{ "code": "v2_give_below_min", "min_give": 1e16, "status": 400 }] },
     { "id": "v2_error_bad_nonce_unsafe", "fn": "v2_error_of", "args": [{ "code": "bad_nonce", "next_nonce": "9007199254740993", "status": 400 }] },
     { "id": "v2_error_give_below_min_bigint_unsafe", "fn": "v2_error_of", "args": [{ "code": "v2_give_below_min", "min_give": 1152921504606847000, "status": 400 }] },
-    { "id": "v2_error_code_trailing_newline", "fn": "v2_error_of", "args": [{ "code": "v2_offer_reserved\n", "status": 409 }] }
+    { "id": "v2_error_code_trailing_newline", "fn": "v2_error_of", "args": [{ "code": "v2_offer_reserved\n", "status": 409 }] },
+    { "id": "v2_error_next_nonce_unicode_digit", "fn": "v2_error_of", "args": [{ "code": "bad_nonce", "next_nonce": "٣", "status": 400 }] },
+    { "id": "v2_error_next_nonce_bom", "fn": "v2_error_of", "args": [{ "code": "bad_nonce", "next_nonce": "﻿5", "status": 400 }] },
+    { "id": "v2_error_next_nonce_c0_ws", "fn": "v2_error_of", "args": [{ "code": "bad_nonce", "next_nonce": "5\u001c", "status": 400 }] }
   ]
 }

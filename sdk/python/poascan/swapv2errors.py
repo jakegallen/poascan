@@ -52,7 +52,12 @@ V2_ERROR_CODES = {
 # accept "v2_offer_reserved\n" as a code where JS (whose "$" anchors only at end of input) returns null. fullmatch anchors
 # both ends and rejects the trailing newline, keeping the two SDKs in parity.
 _CODE_RE = re.compile(r"[a-z0-9_]{3,40}")
-_INT_RE = re.compile(r"^-?\d{1,19}$")
+# [0-9] not \d, and a fixed ASCII trim set (space, tab, CR, LF), so a resign field parses identically in both SDKs:
+# Python \d would accept Unicode digits (٣) and str.strip() strips Unicode/C0 whitespace (\x1c) that JS's ASCII \d and
+# String.trim() do not, while JS trim() strips the BOM (﻿) that Python str.strip() keeps. Pinning both to ASCII
+# removes every such divergence (a next_nonce or cancel_after_ts must never differ between SDKs).
+_INT_RE = re.compile(r"^-?[0-9]{1,19}$")
+_INT_WS = " \t\r\n"
 
 
 def _kind_for_status(status):
@@ -76,8 +81,8 @@ def _as_int(v):
         return None
     if isinstance(v, int):
         n = v
-    elif isinstance(v, str) and _INT_RE.match(v.strip()):
-        n = int(v.strip())
+    elif isinstance(v, str) and _INT_RE.match(v.strip(_INT_WS)):
+        n = int(v.strip(_INT_WS))
     else:
         return None
     return n if -_MAX_SAFE_INT <= n <= _MAX_SAFE_INT else None

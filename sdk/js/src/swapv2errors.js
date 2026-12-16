@@ -55,11 +55,20 @@ function kindForStatus(status) {
 // A whole integer from an int or an all-digit string, else null. No float: a ts or nonce is a count. A value outside the
 // safe integer range is dropped, not silently rounded, so a resign never carries a wrong next_nonce (parseInt of a long
 // digit string loses precision above 2**53); Python drops the same values, so the two SDKs agree.
+// [0-9] not \d, and a fixed ASCII trim set (space, tab, CR, LF) via INT_WS_RE rather than String.trim(), so a resign
+// field parses identically in both SDKs: String.trim() strips the BOM (﻿) that Python str.strip() keeps, and
+// Python str.strip() strips C0 whitespace (\x1c) and \d accepts Unicode digits that JS does not. Pinning both to ASCII
+// removes every such divergence (a next_nonce or cancel_after_ts must never differ between SDKs).
+const INT_RE = /^-?[0-9]{1,19}$/;
+const INT_WS_RE = /^[ \t\r\n]+|[ \t\r\n]+$/g;
 function asInt(v) {
   if (typeof v === "number") return Number.isSafeInteger(v) ? v : null;
-  if (typeof v === "string" && /^-?\d{1,19}$/.test(v.trim())) {
-    const n = parseInt(v.trim(), 10);
-    return Number.isSafeInteger(n) ? n : null;
+  if (typeof v === "string") {
+    const s = v.replace(INT_WS_RE, "");
+    if (INT_RE.test(s)) {
+      const n = parseInt(s, 10);
+      return Number.isSafeInteger(n) ? n : null;
+    }
   }
   return null;
 }

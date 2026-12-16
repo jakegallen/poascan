@@ -143,6 +143,18 @@ class V2ErrorMapTests(unittest.TestCase):
         # the largest exactly-representable value is kept
         self.assertEqual(v2_error_of({"code": "bad_nonce", "next_nonce": 9007199254740991})["fields"]["next_nonce"], 9007199254740991)
 
+    def test_resign_int_ascii_parity(self):
+        # a resign int parses on ASCII digits with a fixed ASCII trim set only, so Python and JS never disagree.
+        # Unicode digits, the BOM and C0 whitespace are all rejected (dropped) on both sides.
+        self.assertEqual(v2_error_of({"code": "bad_nonce", "next_nonce": "٣"})["fields"], {})          # Arabic-Indic 3
+        self.assertEqual(v2_error_of({"code": "bad_nonce", "next_nonce": "﻿5"})["fields"], {})          # leading BOM
+        self.assertEqual(v2_error_of({"code": "bad_nonce", "next_nonce": "5\x1c"})["fields"], {})            # trailing FS
+        self.assertEqual(v2_error_of({"code": "v2_cancel_in_grace", "cancel_after_ts": "٣"})["fields"], {})
+        self.assertEqual(v2_error_of({"code": "v2_cancel_in_grace", "cancel_after_ts": "5\x1c"})["fields"], {})
+        # an ASCII-space-padded value is still accepted (the shared trim set keeps the common case working)
+        self.assertEqual(v2_error_of({"code": "bad_nonce", "next_nonce": " 5\t"})["fields"]["next_nonce"], 5)
+        self.assertEqual(v2_error_of({"code": "bad_nonce", "next_nonce": "\r\n42\n"})["fields"]["next_nonce"], 42)
+
     def test_money_safe_range(self):
         # a money amount above the JS-safe integer range is dropped on both sides: a JSON number that large is already
         # rounded at parse in JS, so only a string can carry it without loss. Must-fix S11.5 item 1.
