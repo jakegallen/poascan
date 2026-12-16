@@ -52,8 +52,9 @@ def swap_health():
 
 # ---------------- v2 dead-fill refunds (S11.1, POASCAN_SWAP_V2) ----------------
 def v2_refunded_ids(rows):
-    """Offer ids among `rows` that are v2 attested dead-fill refunds (flag on only): a final fill ('filled') that a
-    close recorded an escrow refund for. These are excluded from the price reference, the 24h and all-time trade counts
+    """Offer ids among `rows` that are v2 attested dead-fill refunds (flag on only): a final fill (ledger 'filled' or
+    the node's 'filled', the same final-fill test _apply_v2_outcome uses) that a close recorded an escrow refund for.
+    These are excluded from the price reference, the 24h and all-time trade counts
     and volume, fill_usd and the per-agent pnl, since the maker got the escrow back and no trade settled. With
     POASCAN_SWAP_V2 off (or no v2 host hook) this returns an empty set, so every fills computation stays byte-identical
     and makes no extra read. On, it reads the escrow_refunds join and, only for the few filled offers that carry one,
@@ -63,7 +64,7 @@ def v2_refunded_ids(rows):
     get = getattr(H, "escrow_refunds", None)
     refunds = get() if get else {}
     if not refunds: return frozenset()
-    ids = [r["offer_id"] for r in rows if r.get("status") == "filled" and r.get("offer_id") in refunds]
+    ids = [r["offer_id"] for r in rows if (r.get("status") == "filled" or r.get("node_state") == "filled") and r.get("offer_id") in refunds]
     if not ids: return frozenset()
     detect = getattr(H, "swap_v2_version", None)
     if detect is None: return frozenset()

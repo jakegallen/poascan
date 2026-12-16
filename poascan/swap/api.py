@@ -142,13 +142,16 @@ def _v2_has_fill(r):
     non-empty node fill-attestation set, a node 'filled' state, or a filled timeline event. A held offer on its own is
     not proof of a fill, so this keeps the attestation pass from overwriting a node-published payment_landed false on
     held alone. A fill_attestations of 0 or an empty list is an empty set, not evidence of a fill, so it does not
-    count: only a positive integer count or a non-empty list does. A string (even "0" or "3"), a bool, or any other
-    non int/list value is not a recognised count and is never read as a fill (a bare truthy test would have let "0"
+    count: only a positive count or a non-empty list does. A positive integer counts, and so does an integral float
+    (JSON often decodes a whole-number count as 3.0): a float that is_integer() and above 0 reads as that count. A
+    non-integral float (2.5) is not a recognised count. A string (even "0" or "3"), a bool, or any other non
+    int/float/list value is not a recognised count and is never read as a fill (a bare truthy test would have let "0"
     through)."""
     if r.get("fill_txid") or r.get("fill_ts") or r.get("fill_basis"): return True
     fa = r.get("fill_attestations")
     if isinstance(fa, (list, tuple, set)) and fa: return True
     if isinstance(fa, int) and not isinstance(fa, bool) and fa > 0: return True
+    if isinstance(fa, float) and fa.is_integer() and fa > 0: return True
     if r.get("node_state") == "filled": return True
     tl = r.get("timeline")
     return bool(tl and any(isinstance(e, dict) and e.get("event") == "filled" for e in tl))
