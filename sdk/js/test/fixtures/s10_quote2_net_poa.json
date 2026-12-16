@@ -1,0 +1,40 @@
+{
+ "quote_id": "q2_s10_net_poa",
+ "side": "buy",
+ "amount_poa": "1000000.000000",
+ "book_version": 400,
+ "route": {
+  "type": "take",
+  "covers": true,
+  "count": 1,
+  "levels": [
+   {
+    "offer_id": "aa11bb22cc33dd44ee55ff66aa77bb88cc99dd00ee11ff22aa33bb44cc55dd66",
+    "poa": "1000000.000000",
+    "pay": "0.003",
+    "pay_atomic": "3000000",
+    "price_per_1m_poa": "0.003",
+    "asset": "SOL",
+    "chain": "solana"
+   }
+  ]
+ },
+ "expected": {
+  "pay": "0.006",
+  "pay_atomic": "6000000",
+  "pay_asset": "SOL",
+  "poa_gross": "2000000.000000",
+  "poa_out": "1980000.000000",
+  "receive_poa": "1980000.000000"
+ },
+ "avg_price_per_1m": "0.003",
+ "best_ask_per_1m": "0.003",
+ "fee": {
+  "bp": 100,
+  "poa": "20000.000000",
+  "applied": "once",
+  "paid_by": "taker"
+ },
+ "thin": false,
+ "expires_ts": 1797320000
+}
