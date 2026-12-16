@@ -205,12 +205,14 @@ export declare class SwapClient extends BaseClient {
   /** 0.6.7 */ broadcastHeld(offerId: string, options?: { store?: any; signer?: (ctx: any) => Promise<{ headers: Record<string, string> }>; approve?: (x: any) => boolean | Promise<boolean>; autoComplete?: boolean; dryRun?: boolean; timeoutMs?: number; takeTimeoutMs?: number; key?: string; send?: (req: any) => Promise<any>; signal?: AbortSignal; now?: () => number; lock?: any; taker?: string }): Promise<Record<string, any>>;
   /** 0.6.7 */ signReceipt(options: { offer?: string; offerId?: string; intent?: string | { ref?: string; payment_ref?: string }; intentId?: string; ref?: string; offers?: string[]; agent?: string; signal?: AbortSignal; checkWindow?: boolean }): Promise<Record<string, any>>;
   /** 0.6.8: orphan-payment detection (read only). */ orphanPayment(options?: Parameters<typeof orphanPayment>[1]): Promise<Record<string, any>>;
-  /** S5: stash a wallet take to finish later (item 19a). Unsigned only; pass the wallet's own signed payment in paymentB64. */
-  stashTake(args: TakeStashArgs, options?: { signal?: AbortSignal; headers?: Record<string, string> }): Promise<TakeStashReply>;
-  /** S5: read one stashed take's status (items 18 and 24). Status only. */
-  takeStashStatus(ref: string, options?: { signal?: AbortSignal; headers?: Record<string, string> }): Promise<TakeStashReply>;
-  /** S5: cancel a pending stashed take (item 25). */
-  cancelTakeStash(ref: string, options?: { signal?: AbortSignal; headers?: Record<string, string> }): Promise<TakeStashReply>;
+  /** S5: stash a wallet take to finish later (item 19a). Unsigned only; pass the wallet's own signed payment in paymentB64. Pass { session } for the poaswap-orders-auth-v1 token. */
+  stashTake(args: TakeStashArgs, options?: { signal?: AbortSignal; headers?: Record<string, string>; session?: string }): Promise<TakeStashReply>;
+  /** S5: read one stashed take's status (items 18 and 24). Status only. Pass { session }. */
+  takeStashStatus(ref: string, options?: { signal?: AbortSignal; headers?: Record<string, string>; session?: string }): Promise<TakeStashReply>;
+  /** S10 item 2: cancel a pending stashed take via the orders revoke. Returns an unsigned nonce_advance for your wallet to sign, then call submitTakeStashCancel. Pass { session }. */
+  cancelTakeStash(ref: string, options?: { signal?: AbortSignal; headers?: Record<string, string>; session?: string }): Promise<OrdersRevokeReply>;
+  /** S10 item 2: finish a stash cancel by sending the wallet's already-signed nonce advance to /orders/{ref}/revoke/submit. Unsigned-in only; never signs. Pass { session }. */
+  submitTakeStashCancel(ref: string, signedTx: string | Record<string, any>, options?: { signal?: AbortSignal; headers?: Record<string, string>; session?: string }): Promise<OrdersRevokeSubmitReply>;
   /** S5: an idempotent, unsigned Quick Buy prepare (items 15 and 20). Pass only the offer id and the buyer's two public addresses; never an amount or key. The txs are unsigned. */
   prepareBuy(args: BuyPrepareArgs, options?: { signal?: AbortSignal; headers?: Record<string, string>; timeoutMs?: number }): Promise<BuyPrepareReply>;
   /** S6 (part 2): one Agent's maker record (GET /makers), normalized. Read only, keyless; rejects fee overrides. { unsupported: true } on a 400 or 404. */
@@ -238,6 +240,10 @@ export declare class SwapClient extends BaseClient {
   bestOffers(options?: OpOptions & { pair?: string; asset?: string; chain?: string; amount_poa?: string | bigint; poa?: string | bigint; amount_sol?: string | bigint; amount_usd?: string | bigint; n?: number; taker?: string }): Promise<BestOffers | Unsupported>;
   /** S3 (WS14, POASwap #219): live book and trade deltas, the polling fallback (GET /book/deltas?since=<v>&pair=), normalized. Pass the last v you saw as since to get only what changed; resync true means reload from snapshot. Resolves to { unsupported: true } when the host answers 400 or 404 (no POASWAP_BOOK_DELTAS). */
   bookDeltas(options?: OpOptions & { since?: number | string; pair?: string }): Promise<BookDeltas | Unsupported>;
+  /** S10 item 4 (POASwap #219): live book and trade deltas over GET /book/deltas/stream (SSE), read only. An async generator of normalized frames (snapshot / resync carry the whole compact book under snapshot; offer_* and trade carry the S3 delta fields). Reconnects and resumes with Last-Event-ID; yields one { event: "unsupported" } frame and ends on a 404; after maxReconnects (6) it falls back to polling GET /book/deltas unless fallbackToPolling is false. */
+  bookDeltasStream(options?: StreamOptions & { pair?: string; last?: string | number; includeHeartbeats?: boolean; idleTimeoutMs?: number; maxReconnects?: number; fallbackToPolling?: boolean; pollIntervalMs?: number; pollsBeforeRetry?: number; onEvent?: (frame: BookDeltaStreamEvent) => void; onResync?: (snapshot: BookDeltaSnapshot | null) => void }): AsyncGenerator<BookDeltaStreamEvent, void, void>;
+  /** S10 item 5: the pending state of up to 20 of your takes in one read (POST /my/swaps/pending with { takes: [{ offer, ref? }] }). Each offer is a 64-hex id and each ref (when given) a base58 Solana signature; more than 20, a bad shape or a key-shaped field throw before the request leaves. Read only and keyless. Resolves to { rows } in input order (poa a Decimal string) or { unsupported: true } when the host answers 404 (no POASWAP_MY_SWAPS_PENDING). */
+  mySwapsPending(takes: PendingTakeInput[], options?: OpOptions): Promise<PendingSwaps | Unsupported>;
 }
 /** The 1% swap fee in basis points. POASwap sets and applies it once, server-side; the SDK only mirrors it. */
 export declare const SWAP_FEE_BP: 100;
@@ -253,6 +259,18 @@ export declare function bestOffers(reply: unknown): BestOffers;
 export declare function bookDeltas(reply: unknown): BookDeltas;
 /** The event types the GET /book/deltas polling feed carries in events[]: offer_added, offer_removed, offer_changed, trade. */
 export declare const BOOK_DELTA_TYPES: readonly ["offer_added", "offer_removed", "offer_changed", "trade"];
+/** S10 item 4: the live book-deltas SSE route, GET /book/deltas/stream. */
+export declare const BOOK_DELTAS_STREAM_PATH: "/book/deltas/stream";
+/** S10 item 4: normalize one book-deltas SSE frame ({ event, id, data }) into the S3 delta shapes; snapshot / resync carry the compact book under snapshot. */
+export declare function deltaStreamEvent(frame: unknown): BookDeltaStreamEvent;
+/** S10 item 5: the POST /my/swaps/pending route. */
+export declare const MY_SWAPS_PENDING_PATH: "/my/swaps/pending";
+/** S10 item 5: the per-call cap of 20 takes. */
+export declare const MY_SWAPS_PENDING_MAX: 20;
+/** S10 item 5: validate and reduce caller takes to the wire shape [{ offer, ref? }]; throws on an empty list, more than 20, a bad offer or ref, or any key-shaped field. */
+export declare function cleanPendingTakes(takes: PendingTakeInput[]): { offer: string; ref?: string }[];
+/** S10 item 5: normalize a POST /my/swaps/pending reply to { rows } in input order; poa stays a Decimal string. */
+export declare function pendingSwaps(reply: unknown): PendingSwaps;
 /** S2: GET /api/v1/health normalized to a compact freshness view. Read only, keyless, no money. */
 export declare function freshHealth(reply: unknown): FreshHealth;
 /** S2: the fast_index block from GET /api/v1/health (accepts the whole body or the block). null when absent. */
@@ -281,6 +299,13 @@ export interface BookDeltaEvent { type: string | null; v: number | null; id: str
 export interface BookDeltaAsk { id: string | null; px: string | null; poa: string | null; want_lamports: number | null; exp: number | null }
 export interface BookDeltaSnapshot { v: number | null; pair: string | null; asks: BookDeltaAsk[]; trades: RecentTradeRow[] }
 export interface BookDeltas { v: number | null; resync: boolean; events: BookDeltaEvent[]; snapshot: BookDeltaSnapshot | null }
+/** One normalized frame from bookDeltasStream. snapshot / resync carry the compact book under snapshot; the delta types carry the S3 fields; hb is a heartbeat; unsupported is the one terminal frame when the route is off. */
+export interface BookDeltaStreamEvent { event: string; v: number | null; seq?: number | null; type?: string | null; reason?: string | null; px?: string | null; poa?: string | null; want_lamports?: number | null; exp?: number | null; created?: number | null; ts?: number | null; self_fill?: boolean; snapshot?: BookDeltaSnapshot | null; unsupported?: true; data?: any }
+/** A caller take for mySwapsPending: a 64-hex offer id and, when known, the base58 Solana payment signature. */
+export interface PendingTakeInput { offer: string; ref?: string }
+/** One normalized /my/swaps/pending row, in input order. poa stays a Decimal string; payment is passed through only when the server sent it. */
+export interface PendingSwapRow { offer_id: string | null; offer_state: string | null; label: string | null; filled: boolean | null; refunded: boolean | null; pending: boolean | null; poa: string | null; payment?: unknown }
+export interface PendingSwaps { rows: PendingSwapRow[] }
 export interface StreamEvent { event: string; id?: string; data: any }
 export interface StreamOptions {
   signal?: AbortSignal; lastEventId?: string;
@@ -381,6 +406,52 @@ export interface V2ErrorDescriptor { code: string | null; known: boolean; kind: 
 /** Sort a swap v2 node error (a PoascanError, an error body, or a bare code string) into a typed descriptor. Pure: it never acts. */
 export declare function v2ErrorOf(e: unknown): V2ErrorDescriptor;
 export declare function isV2ErrorCode(code: unknown): boolean;
+
+// S9 part 2 (unreleased): the swap v2 (attested release) intent path. Pure builders and readers; no network, no keys, no broadcast.
+export declare const V2_INTENT: {
+  readonly selfCustodyPath: string; readonly hostedReservePath: string; readonly publicStatusBase: string;
+  readonly minWant: Readonly<Record<string, string>>; readonly nativeAsset: Readonly<Record<string, string>>;
+  readonly chains: readonly string[]; readonly intentCutoffS: Readonly<Record<string, number>>;
+  readonly reservationTtlS: Readonly<Record<string, number>>; readonly maxSignedTxChars: number;
+  readonly minWantParamKeys: readonly string[]; readonly settleGraceParam: string;
+  readonly minGive: string; readonly minGiveParamKeys: readonly string[];
+};
+export declare const V2_RESERVE_CODES: Readonly<Record<string, string>>;
+export interface V2MinWant { chain: string; asset: string | null; amount: string | null; units: bigint | null; source: "params" | "default" | null }
+export interface V2MinGive { asset: "POA"; amount: string | null; units: bigint | null; source: "params" | "default" }
+export interface V2OfferGuardResult { ok: boolean; issues: SwapIssue[]; minWant: V2MinWant; minGive: V2MinGive }
+export interface V2CancelGuardResult { ok: boolean | null; code: string | null; cancelAfterTs: number | null; graceS: number | null; reason: string }
+export interface V2FillCheck { ok: boolean; issues: SwapIssue[] }
+export interface V2Request { method: "POST"; path: string; body: Record<string, unknown> }
+export interface V2Attestations { externalFinalSigners: number | null; k: number | null; deadlineTs: number | null; escrowOpen: boolean | null }
+export interface V2Intent { ok: boolean; offer: string | null; ref: string | null; state: string | null; active: boolean; release: string | null; fill: unknown; fillTxid: string | null; next: unknown; why: string | null; ttlS: number | null; idempotentReplay: boolean; fillError: string | null; fillErrorKind: "temporary" | "permanent" | null; attestations: V2Attestations | null; paused: boolean }
+export interface V2IntentRow { ref: string | null; taker: string | null; state: string | null; active: boolean; created: number | string | null; why: string | null; hasFill: boolean }
+export interface V2IntentList { ok: boolean; rows: V2IntentRow[]; activeCount: number; spokenFor: boolean }
+export interface V2FillErrorClass { kind: "temporary" | "permanent" | null; retry: boolean; resign: boolean; paused: boolean; reason: string }
+export declare function isV2Paused(x: unknown): boolean;
+export declare function v2MinWant(chain: string, params?: Record<string, unknown>): V2MinWant;
+export declare function v2MinGive(params?: Record<string, unknown>): V2MinGive;
+export declare function validateV2Offer(input: { amount?: string; want?: { chain?: string; asset?: string; amount?: string | number | bigint }; expiresTs?: number; ts?: number; params?: Record<string, unknown> }): V2OfferGuardResult;
+export declare function v2CancelGuard(input: { expiresTs?: number; nowTs?: number; params?: Record<string, unknown> }): V2CancelGuardResult;
+export declare function validateV2Fill(signedFill: unknown): V2FillCheck;
+export declare function buildV2IntentReserve(signedFill: unknown): V2Request;
+export declare function buildHostedV2IntentReserve(input: { offer?: string; signedTx?: string }): V2Request;
+export declare function v2IntentStatusPath(offerId: string): string;
+export declare function hostedV2IntentStatusPath(input: { offer?: string; ref?: string }): string;
+export declare function readV2Intent(reply: unknown): V2Intent;
+export declare function readV2IntentList(reply: unknown): V2IntentList;
+export declare function classifyV2FillError(x: unknown): V2FillErrorClass;
+export interface V2PreSignGuardResult { ok: boolean | null; code: "v2_offer_reserved" | "v2_intent_yours" | null; reason: string; spokenFor: boolean | null; byYou: boolean; activeCount: number | null; heldRefs: string[] }
+export declare function v2PreSignGuard(input: { list?: unknown; taker?: string; ref?: string }): V2PreSignGuardResult;
+export interface V2RefSpentGuardResult { ok: boolean | null; code: "v2_ref_spent" | null; reason: string; spent: boolean | null; newRef: boolean; matchCount: number | null }
+export declare function v2RefSpentGuard(input: { list?: unknown; ref?: string }): V2RefSpentGuardResult;
+export declare const V2_LATE_PAYMENT_WINDOW_S: number;
+export interface V2ReservationTtl { ttlS: number | null; source: "reply" | "default" | null }
+export declare function v2ReservationTtl(chain: string, reply?: unknown): V2ReservationTtl;
+export interface V2CutoffGuardResult { ok: boolean | null; code: string | null; chain: string; cutoffS: number | null; remainingS: number | null; takeableUntilTs: number | null; reason: string }
+export declare function v2CutoffGuard(input: { expiresTs?: number; nowTs?: number; chain?: string }): V2CutoffGuardResult;
+export interface V2ReservationLife { ok: boolean; state: string | null; active: boolean; holdsOffer: boolean; freed: boolean; createdTs: number | null; ttlS: number | null; ttlSource: "reply" | "default" | null; reservedUntilTs: number | null; remainingS: number | null; expired: boolean | null; lateFillWindowS: number; lateFillPossible: boolean; guidance: string }
+export declare function v2ReservationLife(input: { reply?: unknown; chain?: string; nowTs?: number; createdTs?: number }): V2ReservationLife;
 export declare function isLatched(x: unknown): boolean;
 export interface Warming { warming: boolean; phase: string | null; readyEtaSeconds: number | null; retryAfterSeconds: number | null; startedAt: string | number | null; code: string | null }
 /** Defensive reader for a 503 warm-up body. Never throws. */
@@ -618,6 +689,9 @@ export declare function buildUnsignedTx(minepoa: unknown, options: { type: "tran
 export declare function signTx(built: Record<string, any>, signer: SelfCustodySignerHook): Promise<{ status: "signed" | "declined" | "bad_signature"; signed: Record<string, unknown> | null; txid: string | null; verified?: boolean | null; reason?: string }>;
 export declare function verifyPoaSignature(body: Record<string, unknown>, address: string): Promise<boolean | null>;
 export declare function submitSignedTx(minepoa: unknown, signed: Record<string, unknown>, options?: { approve?: (p: unknown) => unknown; dryRun?: boolean; send?: (req: unknown) => unknown; signal?: AbortSignal; receiptSigner?: SelfCustodySignerHook; autoSign?: boolean; autoSignOptions?: AutoSignOptions }): Promise<Record<string, any>>;
+export declare const V2_FILL_MAX_AGE_S: 90;
+export declare const V2_FILL_CLOCK_SKEW_S: 120;
+export declare function submitV2Intent(minepoa: unknown, signedFill: Record<string, unknown>, options?: { approve?: (p: unknown) => unknown; dryRun?: boolean; send?: (req: unknown) => unknown; signal?: AbortSignal; timeoutMs?: number; fillTs?: number; nodeNowTs?: number; now?: () => number; maxFillAgeS?: number }): Promise<Record<string, any>>;
 export declare function receiptMessage(options: { offer: Record<string, unknown>; offerId?: string; taker: string; ref: string; chainId?: string; amountMicros?: string | number }): string;
 export declare function signOfferReceipt(minepoa: unknown, options: { offer: string | Record<string, unknown>; offerId?: string; ref: string; taker?: string; receiptSigner: SelfCustodySignerHook; chainId?: string; allowLater?: boolean; intentsRead?: unknown; signal?: AbortSignal }): Promise<Record<string, any>>;
 export declare function postSignedReceipt(minepoa: unknown, receipt: { offer: string; ref: string; recv_sig: string }, options?: { approve?: (p: unknown) => unknown; dryRun?: boolean; send?: (req: unknown) => unknown; signal?: AbortSignal }): Promise<Record<string, any>>;
@@ -924,6 +998,20 @@ export declare function buildTakeStash(args: TakeStashArgs): { method: "POST"; p
 export declare function parseTakeStash(body: unknown): TakeStashReply;
 /** S5: the normalized stash reply for a POASwap with POASWAP_TAKE_FINISH off (no /take/stash route in the live spec): unsupported true. */
 export declare function unsupportedStash(ref?: string | null): TakeStashReply;
+export interface OrdersRevokeReply { ref: string | null; order: any; nonce_advance: string | Record<string, any> | null; unsupported?: boolean; raw: any }
+export interface OrdersRevokeSubmitReply { ref: string | null; order: any; unsupported?: boolean; raw: any }
+/** S10: the POASwap orders base, relative to the /api/v1 base: /orders. A stash ref (the payment signature) is its orders ref. */
+export declare const ORDERS_PATH: string;
+/** S10: the order states where a revoke still works; paying and later answer 409 too_late. */
+export declare const ORDERS_REVOKABLE_STATES: readonly string[];
+/** S10: normalize POST /orders/{ref}/revoke into { ref, order, nonce_advance, raw }. nonce_advance is the unsigned tx your wallet signs. */
+export declare function parseOrdersRevoke(body: unknown): OrdersRevokeReply;
+/** S10: normalize POST /orders/{ref}/revoke/submit into { ref, order, raw }. */
+export declare function parseOrdersRevokeSubmit(body: unknown): OrdersRevokeSubmitReply;
+/** S10: the normalized revoke reply for a POASwap with POASWAP_ORDERS off (no /orders/{ref}/revoke in the live spec): unsupported true. */
+export declare function unsupportedRevoke(ref?: string | null): OrdersRevokeReply;
+/** S10: the unsupported reply for the revoke submit (no nonce_advance leg). */
+export declare function unsupportedRevokeSubmit(ref?: string | null): OrdersRevokeSubmitReply;
 export interface BuyPrepareArgs { offer: string; taker: string; payer: string; idempotencyKey?: string; slot?: number }
 export interface BuyPrepareTx { kind: "setup" | "payment" | null; tx: any }
 export interface BuyPrepareSlot { slot: number | null; address: string | null; ready: boolean; busy_ref: string | null }
