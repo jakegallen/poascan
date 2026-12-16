@@ -399,6 +399,22 @@ export declare function validateSwapAsk(input: { chain?: string; asset?: string;
 export declare function validateSwapTtl(seconds: number): SwapTtlResult;
 export declare function validateSwapOffer(input: { amount?: string; want?: { chain?: string; asset?: string; amount?: string | number | bigint }; expiresTs?: number; ts?: number }): SwapOfferResult;
 export declare function isSwapV2Offer(row: unknown): boolean;
+/** Per (asset, chain) minimum v2 want, as whole-asset decimal strings. SDK constants, operator-tunable; the node min_want wins when it refuses an offer. */
+export declare const SWAP_V2_MIN_WANT: Readonly<Record<string, Readonly<Record<string, string>>>>;
+/** The minimum v2 want for (asset, chain) as a decimal string, or null when the pair has no published v2 minimum (e.g. USDC, or an unset asset or chain). */
+export declare function swapV2MinWant(asset?: string, chain?: string): string | null;
+/** Check a v2 want against the per (asset, chain) minimum. Returns { ok, issues, minWant }; refuses below-min, an unsupported asset or an unparsable want. Pure: no network, no keys. */
+export declare function checkSwapV2MinWant(input: { asset?: string; chain?: string; want?: string | number | bigint; minWant?: string }): { ok: boolean; issues: SwapIssue[]; minWant: string | null };
+/** The SDK default minimum v2 give (POA lock) for a new offer, as a whole-POA decimal string. The node min_give wins when it refuses a post. */
+export declare const SWAP_V2_MIN_GIVE: string;
+/** The SDK default minimum v2 give (POA lock) for a new offer, as a whole-POA decimal string. */
+export declare function swapV2MinGive(): string;
+/** Pre-flight check a NEW v2 offer's give (the POA lock) against the minimum before signing. Returns { ok, issues, minGive }; refuses below-min or an unparsable give. Pass existing:true to skip (existing offers are not re-checked). Pure: no network, no keys. */
+export declare function checkSwapV2MinGive(input: { give?: string | number | bigint; minGive?: string; existing?: boolean }): { ok: boolean; issues: SwapIssue[]; minGive: string | null };
+/** The earliest unix-seconds time a v2 swap-cancel is allowed: expiresTs + settleGraceS, or null unless both are whole-second numbers and settleGraceS >= 0. */
+export declare function swapV2CancelAfter(expiresTs?: number, settleGraceS?: number): number | null;
+/** Check a v2 swap-cancel against the settle grace. Returns { ok, issues, cancelAfterTs }; refuses a cancel inside the grace or an uncomputable grace. Pure: no network, no keys. */
+export declare function checkSwapV2CancelGrace(input: { expiresTs?: number; settleGraceS?: number; now?: number }): { ok: boolean; issues: SwapIssue[]; cancelAfterTs: number | null };
 export type V2ErrorKind = "hard" | "resign" | "conflict" | "reserved" | "mine" | "paused" | "retryable" | "reauth";
 export declare const V2_ERROR_KINDS: readonly V2ErrorKind[];
 export declare const V2_ERROR_CODES: Readonly<Record<string, { kind: V2ErrorKind; retry: boolean; fields: readonly string[]; guidance: string }>>;

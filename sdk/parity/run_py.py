@@ -78,11 +78,30 @@ FNS = {
     "swap_ttl": lambda c: _swap_ttl(poascan.validate_swap_ttl(c["args"][0])),
     "swap_offer": lambda c: _swap_offer(c.get("kwargs", {})),
     "is_swap_v2": lambda c: poascan.is_swap_v2_offer(c["args"][0]),
+    # S11.5 item 5 v2 want minimum and cancel grace.
+    "swap_v2_min_want": lambda c: _swap_v2_min_want(c.get("kwargs", {})),
+    "swap_v2_min_give": lambda c: _swap_v2_min_give(c.get("kwargs", {})),
+    "swap_v2_cancel_grace": lambda c: _swap_v2_cancel_grace(c.get("kwargs", {})),
     "v2_error_of": lambda c: poascan.v2_error_of(c["args"][0]),
     # S11.5 item 6 R1: the single-use ref pre-sign check.
     "v2_ref_spent_guard": lambda c: _ref_spent(c.get("kwargs", {})),
     "v2_pre_sign_guard": lambda c: _pre_sign(c.get("kwargs", {})),
 }
+
+
+def _swap_v2_min_want(k):
+    r = poascan.check_swap_v2_min_want(asset=k.get("asset"), chain=k.get("chain"), want=k.get("want"), min_want=k.get("min_want"))
+    return {"ok": r["ok"], "issue_codes": [i["code"] for i in r["issues"]], "min_want": r["min_want"]}
+
+
+def _swap_v2_min_give(k):
+    r = poascan.check_swap_v2_min_give(give=k.get("give"), min_give=k.get("min_give"), existing=k.get("existing"))
+    return {"ok": r["ok"], "issue_codes": [i["code"] for i in r["issues"]], "min_give": r["min_give"]}
+
+
+def _swap_v2_cancel_grace(k):
+    r = poascan.check_swap_v2_cancel_grace(expires_ts=k.get("expires_ts"), settle_grace_s=k.get("settle_grace_s"), now=k.get("now"))
+    return {"ok": r["ok"], "issue_codes": [i["code"] for i in r["issues"]], "cancel_after_ts": r["cancel_after_ts"]}
 
 
 def _swap_ask(k):
