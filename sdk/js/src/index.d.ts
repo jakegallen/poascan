@@ -10,6 +10,8 @@ export type OfferState = "live" | "held" | "expired_locked" | "expired_unlisted"
 export declare const OFFER_STATES: readonly OfferState[];
 export declare const POA_UNIT: { readonly name: "POA"; readonly symbol: "POA"; readonly note: string };
 export declare const OFFER_TTL: { readonly default: 86400; readonly recommended: 86400; readonly shortBelow: 21600; readonly min: 61; readonly max: 2592000 };
+/** S11.5 (poascan #323 R2): the node's default minimum give on a NEW swap v2 offer, in whole POA (1). Pass as makerOfferPlan minGive to pre-flight it. */
+export declare const V2_MIN_GIVE_POA: 1;
 /** { amount, unit: "POA" } in whole POA. Throws on a non-positive or non-finite number. */
 export declare function poa(amount: number): { amount: number; unit: "POA" };
 export declare function stageOf(x: unknown): SwapStage | null;
@@ -45,7 +47,7 @@ export interface PlanStep { n: number; kind: "wallet" | "read"; step: string; no
 export interface MakerOfferPlan { ok: boolean; blocked: boolean; reasons: PlanReason[]; warnings: PlanReason[]; pair: string | null; unit: "POA"; ttlSeconds: number | null; expiresInHours: number | null;
   params: { amount: number; chain: string; asset: string; want_amount: number; to: string; ttl: number } | null; steps: PlanStep[]; idempotencyKey: string | null; custody: string }
 /** Plan for posting one sell offer, as data. Pure. Fails closed with no verified payout address. Default expiry 24 h, max 30 days; warns under 6 h. */
-export declare function makerOfferPlan(options: { pair: string; poa: number; wantAmount?: number; pricePer1M?: number; ttlSeconds?: number; verifiedAddress?: string; idempotencyKey?: string }): MakerOfferPlan;
+export declare function makerOfferPlan(options: { pair: string; poa: number; wantAmount?: number; pricePer1M?: number; ttlSeconds?: number; verifiedAddress?: string; idempotencyKey?: string; minGive?: number }): MakerOfferPlan;
 /** S6: a ladder rung, a makerOfferPlan with its index, exact six-decimal poa size string and price per 1,000,000 POA. */
 export interface LadderRung extends MakerOfferPlan { rung: number; poa: string; pricePer1M: string }
 /** S6: a ladder of maker sell offers. ok false with reasons on a bad size, step count, price band or expiry. rungs are makerOfferPlans whose poa strings sum to totalPoa exactly. */
