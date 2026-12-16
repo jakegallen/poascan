@@ -190,6 +190,10 @@ test("v2ReservationTtl prefers the reply ttl_s and falls back to the per-chain d
   assert.deepEqual(v2ReservationTtl("bitcoin", {}), { ttlS: null, source: null });
   // a negative or non-integer ttl_s is ignored in favour of the default
   assert.equal(v2ReservationTtl("base", { ttl_s: -5 }).source, "default");
+  // a FRACTIONAL ttl_s is rejected (parity with Python _as_int): falls back to the default, never reads the float
+  assert.deepEqual(v2ReservationTtl("solana", { ttl_s: 600.5 }), { ttlS: 900, source: "default" });
+  // an array reply is not a status object (parity with isinstance(reply, dict)): no reply ttl, default only
+  assert.deepEqual(v2ReservationTtl("solana", [{ ttl_s: 600 }]), { ttlS: 900, source: "default" });
 });
 
 test("v2CutoffGuard blocks an offer inside the per-chain intent cutoff and passes one with room", () => {
@@ -255,4 +259,20 @@ test("v2ReservationLife computes reservedUntil, holds while reserved, and frees 
   assert.equal(unknown.freed, true);
   // a non-object reply reports ok:false and never throws
   assert.equal(v2ReservationLife({ reply: null, chain: "solana" }).ok, false);
+  // an ARRAY reply is not a status object (parity with isinstance(reply, dict)): ok:false, never a freed re-sign invite
+  const arr = v2ReservationLife({ reply: [{ state: "reserved" }], chain: "solana", nowTs: 1 });
+  assert.equal(arr.ok, false);
+  assert.equal(arr.state, null);
+  assert.equal(arr.freed, false);
+  // a FRACTIONAL ttl_s on a reserved intent is rejected, so the per-chain default applies and the verdict does not flip to freed on a bad float
+  const frac = v2ReservationLife({ reply: { state: "reserved", created: 1000, ttl_s: 100.5 }, chain: "solana", nowTs: 1200 });
+  assert.equal(frac.ttlSource, "default"); // 100.5 dropped -> 900 default
+  assert.equal(frac.reservedUntilTs, 1900);
+  assert.equal(frac.holdsOffer, true);
+  assert.equal(frac.freed, false);
+  // a FRACTIONAL created is rejected too: no createdTs, so no reservedUntil and the offer is not freed by a bad float
+  const fracCreated = v2ReservationLife({ reply: { state: "reserved", created: 1000.5, ttl_s: 900 }, chain: "solana", nowTs: 1200 });
+  assert.equal(fracCreated.createdTs, null);
+  assert.equal(fracCreated.reservedUntilTs, null);
+  assert.equal(fracCreated.freed, false);
 });

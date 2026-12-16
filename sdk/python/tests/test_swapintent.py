@@ -197,6 +197,10 @@ class TestClassify(unittest.TestCase):
         self.assertEqual(v2_reservation_ttl("ethereum", None), {"ttl_s": 3600, "source": "default"})
         self.assertEqual(v2_reservation_ttl("bitcoin", {}), {"ttl_s": None, "source": None})
         self.assertEqual(v2_reservation_ttl("base", {"ttl_s": -5})["source"], "default")
+        # a FRACTIONAL ttl_s is rejected (parity with JS Number.isInteger): falls back to the default
+        self.assertEqual(v2_reservation_ttl("solana", {"ttl_s": 600.5}), {"ttl_s": 900, "source": "default"})
+        # an array reply is not a status dict (parity with JS isPlainObject): no reply ttl, default only
+        self.assertEqual(v2_reservation_ttl("solana", [{"ttl_s": 600}]), {"ttl_s": 900, "source": "default"})
 
     def test_v2_cutoff_guard(self):
         far = v2_cutoff_guard(expires_ts=10000, now_ts=1000, chain="solana")
@@ -253,6 +257,22 @@ class TestClassify(unittest.TestCase):
         unknown = v2_reservation_life(reply={"state": "weird"}, chain="solana", now_ts=1)
         self.assertTrue(unknown["freed"])
         self.assertFalse(v2_reservation_life(reply=None, chain="solana")["ok"])
+        # an ARRAY reply is not a status dict (parity with JS isPlainObject): ok False, never a freed re-sign invite
+        arr = v2_reservation_life(reply=[{"state": "reserved"}], chain="solana", now_ts=1)
+        self.assertFalse(arr["ok"])
+        self.assertIsNone(arr["state"])
+        self.assertFalse(arr["freed"])
+        # a FRACTIONAL ttl_s is rejected, so the per-chain default applies and the verdict does not flip to freed on a bad float
+        frac = v2_reservation_life(reply={"state": "reserved", "created": 1000, "ttl_s": 100.5}, chain="solana", now_ts=1200)
+        self.assertEqual(frac["ttl_source"], "default")
+        self.assertEqual(frac["reserved_until_ts"], 1900)
+        self.assertTrue(frac["holds_offer"])
+        self.assertFalse(frac["freed"])
+        # a FRACTIONAL created is rejected too: no created_ts, no reserved_until, offer not freed by a bad float
+        frac_created = v2_reservation_life(reply={"state": "reserved", "created": 1000.5, "ttl_s": 900}, chain="solana", now_ts=1200)
+        self.assertIsNone(frac_created["created_ts"])
+        self.assertIsNone(frac_created["reserved_until_ts"])
+        self.assertFalse(frac_created["freed"])
 
 
 if __name__ == "__main__":

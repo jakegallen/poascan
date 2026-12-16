@@ -262,7 +262,11 @@ const ACTIVE_STATES = Object.freeze(new Set(["reserved", "broadcast", "landed"])
 const KNOWN_STATES = Object.freeze(new Set(["reserved", "broadcast", "landed", "dead"]));
 const asBool = (v) => v === true;
 const asStr = (v, max = 200) => (typeof v === "string" ? v.slice(0, max) : null);
-const asIntNum = (v) => (typeof v === "number" && Number.isFinite(v) ? v : typeof v === "string" && /^-?\d+$/.test(v) ? parseInt(v, 10) : null);
+// Integer-strict, matching Python _as_int: a finite INTEGER number or a digit string; a fractional number (e.g. a float ttl_s) is
+// rejected to null, so a malformed funds-related field never coerces to a usable value in JS when Python would drop it.
+const asIntNum = (v) => (typeof v === "number" && Number.isInteger(v) ? v : typeof v === "string" && /^-?\d+$/.test(v) ? parseInt(v, 10) : null);
+// A plain object (not null, not an array), matching Python isinstance(x, dict): an array reply must not read as a status object.
+const isPlainObject = (v) => v != null && typeof v === "object" && !Array.isArray(v);
 
 /** Normalize one attestations block from a status reply. Returns the shape or null. Numbers only; no float coercion of strings. */
 function readAttestations(a) {
@@ -363,7 +367,7 @@ export const V2_LATE_PAYMENT_WINDOW_S = 259200; // 72 h
  */
 export function v2ReservationTtl(chain, reply) {
   const c = CHAIN_OF(chain);
-  const fromReply = reply && typeof reply === "object" ? asIntNum(reply.ttl_s) : null;
+  const fromReply = isPlainObject(reply) ? asIntNum(reply.ttl_s) : null;
   if (fromReply != null && fromReply >= 0) return { ttlS: fromReply, source: "reply" };
   const def = V2_INTENT.reservationTtlS[c];
   return def == null ? { ttlS: null, source: null } : { ttlS: def, source: "default" };
@@ -400,7 +404,7 @@ export function v2CutoffGuard({ expiresTs, nowTs, chain } = {}) {
  * reservedUntilTs, remainingS, expired, lateFillWindowS, lateFillPossible, guidance }. Pure: no network, no keys, nothing signed.
  */
 export function v2ReservationLife({ reply, chain, nowTs, createdTs } = {}) {
-  const r = reply && typeof reply === "object" ? reply : null;
+  const r = isPlainObject(reply) ? reply : null;
   const state = asStr(r?.state, 20);
   const { ttlS, source: ttlSource } = v2ReservationTtl(chain, r);
   const created = Number.isInteger(createdTs) ? createdTs
