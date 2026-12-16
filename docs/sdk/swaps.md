@@ -228,13 +228,15 @@ Status (read only):
 Minimums, cutoffs and cancel grace:
 
 - `v2MinWant(chain, params)` / `v2_min_want(chain, params=)` returns the minimum want for a chain as a Decimal string, reading the value in force from a `GET /api/params` object when present (operator-tunable) and falling back to the documented default: 0.001 SOL on solana, 0.0001 ETH on ethereum, 0.00001 ETH on base. 0 is never accepted, and the native want asset must be SOL (ETH on ethereum and base).
-- `validateV2Offer({ amount, want, expiresTs, ts, params })` / `validate_v2_offer(...)` guards a maker's v2 offer on top of the v1 offer guard: a supported chain, the native want asset, and want at least the minimum.
+- `validateV2Offer({ amount, want, expiresTs, ts, params })` / `validate_v2_offer(...)` guards a maker's v2 offer on top of the v1 offer guard: a supported chain, the native want asset, and want at least the minimum. It also enforces the give floor: a new v2 offer must lock at least the minimum give (1 POA by default, operator-tunable), or it raises `v2_give_below_min`, which reports `min_give`. An existing offer already below a later minimum is never re-checked.
 - A v2 offer cannot be taken when it expires within the intent cutoff: 900 s on solana, 3600 s on ethereum and base (`V2_INTENT.intentCutoffS`).
 - `v2CancelGuard({ expiresTs, nowTs, params })` / `v2_cancel_guard(...)`: a maker can cancel an unfilled v2 offer only after `expires_ts` + `swap_v2_settle_grace_s`. The grace is read from `GET /api/params`; there is no documented numeric default, so when it is absent the guard returns `ok: null` with `reason: "grace_unknown"` rather than guessing a value.
 
 A v2 "filled" is not always a release. go.md says `filled` covers both a release and a dead-fill refund to the maker, so read balances (or the close `escrow_refunds`) to tell them apart: do not assume the taker was credited. See the Release detection section above.
 
-`V2_INTENT` and `V2_RESERVE_CODES` carry the paths, minimums, cutoffs and the reservation refusal codes (`v2_offer_reserved`, `v2_intent_yours`, `v2_cutoff`, `v2_paused` and the rest) for reference.
+A v2 payment ref is single-use across every offer, not just the one you are taking. A ref already spent by a fill, or held by a live reservation (reserved, broadcast or landed) on another offer, is refused with `409 v2_ref_spent` and nothing is reserved or broadcast on that refusal: sign a new payment and retry with the new ref, never re-send the spent one. `v2RefSpentGuard({ list, ref })` / `v2_ref_spent_guard(...)` checks a ref against the public intent list before you sign.
+
+`V2_INTENT` and `V2_RESERVE_CODES` carry the paths, minimums, cutoffs and the reservation refusal codes (`v2_offer_reserved`, `v2_intent_yours`, `v2_cutoff`, `v2_ref_spent`, `v2_paused` and the rest) for reference.
 
 UNVERIFIED (go.md text only, not pinned to a live node): the exact reply field names of the intent routes, the `/api/params` key for the v2 minimum want (`swap_v2_min_want`, `v2_min_want` or `min_want` are tried in order), whether `swap_v2_settle_grace_s` is exposed, and whether swaps v2 are paused right now.
 
