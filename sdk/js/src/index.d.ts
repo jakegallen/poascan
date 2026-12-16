@@ -415,6 +415,13 @@ export declare function checkSwapV2MinGive(input: { give?: string | number | big
 export declare function swapV2CancelAfter(expiresTs?: number, settleGraceS?: number): number | null;
 /** Check a v2 swap-cancel against the settle grace. Returns { ok, issues, cancelAfterTs }; refuses a cancel inside the grace or an uncomputable grace. Pure: no network, no keys. */
 export declare function checkSwapV2CancelGrace(input: { expiresTs?: number; settleGraceS?: number; now?: number }): { ok: boolean; issues: SwapIssue[]; cancelAfterTs: number | null };
+export type V2ErrorKind = "hard" | "resign" | "conflict" | "reserved" | "mine" | "paused" | "retryable" | "reauth";
+export declare const V2_ERROR_KINDS: readonly V2ErrorKind[];
+export declare const V2_ERROR_CODES: Readonly<Record<string, { kind: V2ErrorKind; retry: boolean; fields: readonly string[]; guidance: string }>>;
+export interface V2ErrorDescriptor { code: string | null; known: boolean; kind: V2ErrorKind; retry: boolean; status: number | null; fields: Record<string, string | number>; guidance: string }
+/** Sort a swap v2 node error (a PoascanError, an error body, or a bare code string) into a typed descriptor. Pure: it never acts. */
+export declare function v2ErrorOf(e: unknown): V2ErrorDescriptor;
+export declare function isV2ErrorCode(code: unknown): boolean;
 
 // S9 part 2 (unreleased): the swap v2 (attested release) intent path. Pure builders and readers; no network, no keys, no broadcast.
 export declare const V2_INTENT: {

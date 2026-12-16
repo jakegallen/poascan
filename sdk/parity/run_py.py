@@ -82,6 +82,7 @@ FNS = {
     "swap_v2_min_want": lambda c: _swap_v2_min_want(c.get("kwargs", {})),
     "swap_v2_min_give": lambda c: _swap_v2_min_give(c.get("kwargs", {})),
     "swap_v2_cancel_grace": lambda c: _swap_v2_cancel_grace(c.get("kwargs", {})),
+    "v2_error_of": lambda c: poascan.v2_error_of(c["args"][0]),
     # S11.5 item 6 R1: the single-use ref pre-sign check.
     "v2_ref_spent_guard": lambda c: _ref_spent(c.get("kwargs", {})),
     "v2_pre_sign_guard": lambda c: _pre_sign(c.get("kwargs", {})),
