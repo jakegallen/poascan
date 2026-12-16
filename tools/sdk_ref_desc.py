@@ -33,6 +33,7 @@ DESC = {
     "ACCOUNT_PATH": "The minepoa account route, /api/account/<addr>.", "ACCOUNT_ADDR_RE": "Pattern a poa1 address must match.",
     "POA_CHAIN_ID": "The chain id used in receipts and transactions, poa-mainnet-1.", "POA_UNIT": "Says POA amounts are whole POA, not base units.",
     "OFFER_TTL": "Offer lifetime limits in seconds: default and recommended 86400, min 61, max 2592000.",
+    "V2_MIN_GIVE_POA": "The node default minimum give on a new swap v2 offer, in whole POA (1). Pass as makerOfferPlan minGive to pre-flight it; a smaller give fails with v2_give_below_min before you sign. POASwap sets and enforces it; the SDK only mirrors it.",
     "SWAP_LIMITS": "Frozen shared swap limits the ask and TTL validators enforce: ttl_min 61, ttl_max 2592000, per asset decimals and SDK max ask, and the 2^64 lamport ceiling.",
     "SWAP_V2_FIELDS": "The self-custody tx fields that mean swap v2 when present on a swap-offer or swap-fill builder input: v, release, raw, proof.",
     "FEE_BP_DEFAULT": "The taker fee in basis points the ledger assumes (100 = 1%).",

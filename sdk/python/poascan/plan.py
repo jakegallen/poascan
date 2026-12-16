@@ -20,6 +20,10 @@ SWAP_STAGES = get_args(SwapStage)
 OFFER_STATES = get_args(OfferState)
 POA_UNIT = {"name": "POA", "symbol": "POA", "note": "whole POA, not base units"}
 OFFER_TTL = {"default": 86400, "recommended": 86400, "short_below": 21600, "min": 61, "max": 30 * 86400}
+# S11.5 (poascan #323 R2): the node's default minimum give on a NEW swap v2 offer, in whole POA. A new v2 offer that locks less
+# fails the post with v2_give_below_min. The SDK mirrors the value; POASwap/minepoa sets and enforces it. Off here unless a caller
+# passes min_give to maker_offer_plan, so the generic offer builder (and the ladder, which may split into sub-1-POA rungs) is unchanged.
+V2_MIN_GIVE_POA = 1
 _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _PAIR_RE = re.compile(r"^([A-Za-z0-9]+)-([a-z0-9]+)$")
 _HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -470,7 +474,7 @@ def is_unknown_write_outcome(e):
     return isinstance(e, (TimeoutError, ConnectionError)) or bool(re.search(r"timeout|timed out|network", str(e), re.I))
 
 
-def maker_offer_plan(pair, poa, want_amount=None, price_per_1m=None, ttl_seconds=None, verified_address=None, idempotency_key=None):
+def maker_offer_plan(pair, poa, want_amount=None, price_per_1m=None, ttl_seconds=None, verified_address=None, idempotency_key=None, min_give=0):
     """Plan for posting one sell offer, as data. Pure: no reads, no writes. Your own Agent runs the wallet steps.
 
     ttl_seconds defaults to 24 h (max 30 days). Fails closed: "ok" is False, with "reasons", when there is no verified payout address,
@@ -489,6 +493,14 @@ def maker_offer_plan(pair, poa, want_amount=None, price_per_1m=None, ttl_seconds
     except (TypeError, ValueError):
         n = None
         reasons.append({"code": "bad_size", "msg": "poa must be a positive number of whole POA"})
+    # S11.5 (poascan #323 R2): opt-in pre-flight of the swap v2 minimum give, so a doomed new v2 offer is refused before you sign.
+    # min_give defaults to 0 (off); pass V2_MIN_GIVE_POA for a v2 offer. Never fires on a bad size (handled above) or an existing offer.
+    try:
+        floor = float(min_give) if not isinstance(min_give, bool) else 0.0
+    except (TypeError, ValueError):
+        floor = 0.0
+    if floor > 0 and n is not None and n > 0 and n < floor:
+        reasons.append({"code": "v2_give_below_min", "msg": f"a new v2 offer must lock at least {floor:g} POA before it will list", "detail": "v2_give_below_min", "min_give": floor})
     want = None
     try:
         if want_amount is not None:
