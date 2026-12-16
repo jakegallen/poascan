@@ -38,6 +38,7 @@ DESC = {
     # S11.5 item 2 self-custody v2 intake
     "V2_INTENT": "Constants for the v2 intent path: the relative paths, per-chain min_want defaults and native assets, the intent cutoff and reservation TTL seconds, the hosted signed_tx limit and the /api/params keys; per-chain values are UNVERIFIED against a live node.",
     "V2_RESERVE_CODES": "The reservation refusal codes from go.md (reference only, no logic): on each the intent is not registered and nothing is broadcast.",
+    "V2_LATE_PAYMENT_WINDOW_S": "The window in seconds a late v2 payment can still land and release an intent after it is freed or dead, so the freed guidance keeps warning not to pay: 259200 (72 h).",
     "V2_FILL_MAX_AGE_S": "A v2 self-custody fill is stale once it is older than this many seconds (90): re-sign with the same proof, your next nonce and a fresh ts.",
     "V2_FILL_CLOCK_SKEW_S": "A fill ts more than this many seconds (120) ahead of the node clock is treated as a bad clock and refused, not sent: re-sign with a fresh ts.",
     "FEE_BP_DEFAULT": "The taker fee in basis points the ledger assumes (100 = 1%).",

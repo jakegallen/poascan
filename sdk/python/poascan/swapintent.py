@@ -14,7 +14,8 @@ from .swapguard import validate_swap_ask, validate_swap_offer
 __all__ = ["V2_INTENT", "V2_RESERVE_CODES", "is_v2_paused", "v2_min_want", "v2_min_give", "validate_v2_offer",
            "v2_cancel_guard", "validate_v2_fill", "build_v2_intent_reserve", "build_hosted_v2_intent_reserve",
            "v2_intent_status_path", "hosted_v2_intent_status_path", "read_v2_intent", "read_v2_intent_list",
-           "classify_v2_fill_error"]
+           "classify_v2_fill_error", "V2_LATE_PAYMENT_WINDOW_S", "v2_reservation_ttl", "v2_cutoff_guard",
+           "v2_reservation_life"]
 
 #: Constants for the v2 intent path. Paths are relative to BASE. min_want are the DOCUMENTED defaults in WHOLE asset units; the node
 #: value in force is operator-tunable and read from GET /api/params (see v2_min_want). intent_cutoff_s is the minimum lifetime that
@@ -410,3 +411,108 @@ def classify_v2_fill_error(x):
         return {"kind": "temporary", "retry": True, "resign": False, "paused": True,
                 "reason": "swaps v2 are paused: the node resumes by itself, keep polling, do not re-sign"}
     return {"kind": None, "retry": False, "resign": False, "paused": False, "reason": "no fill error"}
+
+
+#: S11.5 item 4: reservation lifetime. A reservation holds the offer for ttl_s; a dead intent, an unknown state or a lapsed reservation
+#: frees it with nothing paid. A late payment can still land for up to this window, so re-reading balances before re-signing avoids a
+#: double pay. go.md "Taking a v2 offer (the intent path)": late-payment detection.
+V2_LATE_PAYMENT_WINDOW_S = 259200  # 72 h
+
+
+def v2_reservation_ttl(chain, reply=None):
+    """The reservation lifetime (seconds) for a chain. Reads ttl_s from an intent reply when present (the node value in force), else the
+    per-chain documented default (900 s solana, 3600 s ethereum/base). Returns {"ttl_s", "source"} where source is "reply", "default" or
+    None for an unsupported chain. Pure: no network."""
+    c = _chain_of(chain)
+    from_reply = _as_int(reply.get("ttl_s")) if isinstance(reply, dict) else None
+    if from_reply is not None and from_reply >= 0:
+        return {"ttl_s": from_reply, "source": "reply"}
+    default = V2_INTENT["reservation_ttl_s"].get(c)
+    if default is None:
+        return {"ttl_s": None, "source": None}
+    return {"ttl_s": default, "source": "default"}
+
+
+def v2_cutoff_guard(expires_ts=None, now_ts=None, chain=None):
+    """BLOCKER guard for taking a v2 offer: an offer whose remaining life is at or below the per-chain intent cutoff can never be
+    reserved, so a taker must refuse BEFORE signing any payment (nothing is paid). This is a hard block (ok False, code v2_cutoff), not a
+    soft warning. cutoff_s is V2_INTENT["intent_cutoff_s"] for the chain (900 s solana, 3600 s ethereum/base). takeable_until_ts is the
+    latest now_ts at which a reservation can still be made (expires_ts - cutoff_s). Returns {"ok", "code", "chain", "cutoff_s",
+    "remaining_s", "takeable_until_ts", "reason"}. ok True = takeable, ok False = inside the cutoff (code v2_cutoff), ok None = unsupported
+    chain or a bad timestamp. Pure: no network."""
+    c = _chain_of(chain)
+    cutoff_s = V2_INTENT["intent_cutoff_s"].get(c)
+    if cutoff_s is None:
+        return {"ok": None, "code": "chain_unsupported", "chain": c, "cutoff_s": None, "remaining_s": None,
+                "takeable_until_ts": None, "reason": "v2 intents support solana, ethereum and base only"}
+    if not isinstance(expires_ts, int) or isinstance(expires_ts, bool):
+        return {"ok": None, "code": None, "chain": c, "cutoff_s": cutoff_s, "remaining_s": None,
+                "takeable_until_ts": None, "reason": "bad_expires_ts"}
+    takeable_until_ts = expires_ts - cutoff_s
+    if not isinstance(now_ts, int) or isinstance(now_ts, bool):
+        return {"ok": None, "code": None, "chain": c, "cutoff_s": cutoff_s, "remaining_s": None,
+                "takeable_until_ts": takeable_until_ts, "reason": "bad_now_ts"}
+    remaining_s = expires_ts - now_ts
+    if remaining_s <= cutoff_s:
+        return {"ok": False, "code": "v2_cutoff", "chain": c, "cutoff_s": cutoff_s, "remaining_s": remaining_s,
+                "takeable_until_ts": takeable_until_ts,
+                "reason": "the offer expires within the %d s intent cutoff on %s: it cannot be taken" % (cutoff_s, c)}
+    return {"ok": True, "code": None, "chain": c, "cutoff_s": cutoff_s, "remaining_s": remaining_s,
+            "takeable_until_ts": takeable_until_ts, "reason": "takeable: more than the intent cutoff remains"}
+
+
+def v2_reservation_life(reply=None, chain=None, now_ts=None, created_ts=None):
+    """The reservation LIFECYCLE view of a v2 intent, from a status reply (self-custody POST answer, hosted GET answer or one public list
+    row) plus the chain and the current time. Computes reserved_until_ts = created + ttl_s (ttl from the reply, else the per-chain
+    default), the seconds left, whether the reservation has expired and whether it still holds the offer. A dead intent, an unknown state
+    or a lapsed reservation (state "reserved" past its ttl) FREES the offer: nothing was paid and the caller may sign a fresh payment.
+    FUNDS SAFETY: even a freed or dead intent can gain a late fill for up to V2_LATE_PAYMENT_WINDOW_S (72 h), so the freed guidance tells
+    the caller to re-read balances and the intent list before re-signing, to avoid paying twice. A broadcast or landed intent is NOT freed
+    by ttl expiry (the payment is already out): poll it to settlement, never re-sign. created_ts may be passed explicitly or read from the
+    reply (created / reserved_at / created_ts). Returns a dict with ok, state, active, holds_offer, freed, created_ts, ttl_s, ttl_source,
+    reserved_until_ts, remaining_s, expired, late_fill_window_s, late_fill_possible, guidance. Pure: no network, no keys, nothing signed."""
+    r = reply if isinstance(reply, dict) else None
+    state = _as_str(r.get("state"), 20) if r is not None else None
+    ttl = v2_reservation_ttl(chain, r)
+    ttl_s, ttl_source = ttl["ttl_s"], ttl["source"]
+    if isinstance(created_ts, int) and not isinstance(created_ts, bool):
+        created = created_ts
+    elif r is not None:
+        created = _as_int(r.get("created"))
+        if created is None:
+            created = _as_int(r.get("reserved_at"))
+        if created is None:
+            created = _as_int(r.get("created_ts"))
+    else:
+        created = None
+    reserved_until_ts = created + ttl_s if (created is not None and ttl_s is not None) else None
+    now = now_ts if (isinstance(now_ts, int) and not isinstance(now_ts, bool)) else None
+    remaining_s = reserved_until_ts - now if (reserved_until_ts is not None and now is not None) else None
+    expired = (remaining_s <= 0) if remaining_s is not None else None
+    active = state in _ACTIVE_STATES
+    # A reserved intent lapses when its ttl passes; broadcast/landed keep the offer regardless of ttl (the payment is already out).
+    reserved_lapsed = state == "reserved" and expired is True
+    holds_offer = active and not reserved_lapsed
+    freed = (state == "dead") or reserved_lapsed or (state is not None and state not in _KNOWN_STATES) or (not active and expired is True)
+    reread = "Re-read balances and the intent list first (a prior payment can still land for up to 72 h), then sign a fresh payment."
+    if state == "dead":
+        guidance = "dead: offer released, nothing paid. " + reread
+    elif reserved_lapsed:
+        guidance = "reservation lapsed: offer released, nothing paid. " + reread
+    elif state == "reserved":
+        guidance = ("reserved: you hold the offer until reserved_until_ts. Broadcast your signed payment through the intent path before "
+                    "then; do not broadcast it yourself.")
+    elif state in ("broadcast", "landed"):
+        guidance = "%s: your payment is out. Poll the intent to settlement; never re-sign (that would pay twice)." % state
+    elif freed:
+        guidance = "no active reservation: the offer is free. " + reread
+    else:
+        guidance = "unknown reservation state: poll the intent list before acting."
+    return {
+        "ok": r is not None,
+        "state": state, "active": active, "holds_offer": holds_offer, "freed": freed,
+        "created_ts": created if created is not None else None, "ttl_s": ttl_s, "ttl_source": ttl_source,
+        "reserved_until_ts": reserved_until_ts, "remaining_s": remaining_s, "expired": expired,
+        "late_fill_window_s": V2_LATE_PAYMENT_WINDOW_S, "late_fill_possible": freed is True,
+        "guidance": guidance,
+    }
