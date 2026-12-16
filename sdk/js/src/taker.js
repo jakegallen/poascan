@@ -71,3 +71,49 @@ export function parseTakeStash(body) {
 export function unsupportedStash(ref) {
   return { ref: typeof ref === "string" && ref ? ref : null, status: null, holdUntil: null, expiresTs: null, terminal: false, unsupported: true, raw: {} };
 }
+
+// S10 item 2 (spec jakegallen/poascan#323): a stashed take is an orders row, so its CANCEL is the orders revoke, not a DELETE of
+// /take/stash. Revoke returns an UNSIGNED nonce advance that the caller's OWN wallet signs; the SDK never signs, holds a key, or
+// retries a write. A stash ref IS its orders ref (the payment signature, confirmed by POASwap), so the same ref goes straight to the
+// orders routes. The routes sit behind POASwap's POASWAP_ORDERS flag and need a poaswap-orders-auth-v1 session (item 3); when the flag
+// is off they answer 404 and the helpers report unsupported. A revoke only works in a checked, registered or receipt_ready order; paying
+// and any later state answer 409 too_late because the payment may already be on chain.
+
+/** The POASwap orders base, relative to the /api/v1 base: /orders. A stash ref (the payment signature) is its orders ref. */
+export const ORDERS_PATH = "/orders";
+/** The order states where a revoke still works; paying and any later state answer 409 too_late (the payment may be on chain). */
+export const ORDERS_REVOKABLE_STATES = Object.freeze(["checked", "registered", "receipt_ready"]);
+
+function nonceAdvanceOf(d) {
+  for (const k of ["nonce_advance", "nonceAdvance", "tx", "unsigned_tx", "advance"]) {
+    const v = d[k];
+    if ((typeof v === "string" && v) || (v && typeof v === "object")) return v;
+  }
+  return null;
+}
+
+/** S10: normalize POST /orders/{ref}/revoke: { ref, order, nonce_advance, raw }. nonce_advance is the UNSIGNED transaction the caller's
+ *  OWN wallet signs and then sends with submitTakeStashCancel; the SDK never signs it. order is the server's order field as sent (object
+ *  or state string), passed through untouched; raw keeps the whole body. A revoke reply never carries a key or a payment. */
+export function parseOrdersRevoke(body) {
+  const d = body && typeof body === "object" ? body : {};
+  return { ref: typeof d.ref === "string" && d.ref ? d.ref : null, order: d.order ?? null, nonce_advance: nonceAdvanceOf(d), raw: d };
+}
+
+/** S10: normalize POST /orders/{ref}/revoke/submit (the wallet's already-signed advance): { ref, order, raw }. No further tx: the revoke
+ *  is final once the signed advance lands. */
+export function parseOrdersRevokeSubmit(body) {
+  const d = body && typeof body === "object" ? body : {};
+  return { ref: typeof d.ref === "string" && d.ref ? d.ref : null, order: d.order ?? null, raw: d };
+}
+
+/** S10: the normalized reply for a cancel on a POASwap where POASWAP_ORDERS is off (no /orders/{ref}/revoke in the live spec): the
+ *  revoke shape with unsupported true, so callers branch on reply.unsupported without a thrown NotFound. */
+export function unsupportedRevoke(ref) {
+  return { ref: typeof ref === "string" && ref ? ref : null, order: null, nonce_advance: null, unsupported: true, raw: {} };
+}
+
+/** S10: the unsupported reply for the revoke submit (no nonce_advance leg): { ref, order, unsupported, raw }. */
+export function unsupportedRevokeSubmit(ref) {
+  return { ref: typeof ref === "string" && ref ? ref : null, order: null, unsupported: true, raw: {} };
+}
