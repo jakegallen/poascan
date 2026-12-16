@@ -24,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from .plan import new_idempotency_key, quote_to_take, preflight, fill_confirmed, fill_id_of, stuck_clock, attestations_of, is_idempotency_key, awaiting_attestation_of, ask_price_per_1m, best_same_side_ask_px, off_market_check, maker_addr, book_read_state, swap_of
 from .swapguard import validate_swap_ask as _validate_swap_ask
+from .swapintent import v2_min_want as _v2_min_want, v2_cancel_guard as _v2_cancel_guard
 
 OFFER_STAGES = ("open", "taken", "payment_held_awaiting_receipt", "payment_held", "pending_receipt", "receipt_ready", "awaiting_taker_broadcast", "fill_pending", "filled", "attesting", "settled")
 END_STAGES = ("expired", "cancelled", "refunded", "delisted")
@@ -1411,11 +1412,14 @@ def _list_of(r):
     return []
 
 
-def reclaim(swap, offer_id, signer, approve, store=None, lock=None, retry_once=False, verify_s=360.0, verify_every=30.0, send=None, minepoa=None, now=time.time):
+def reclaim(swap, offer_id, signer, approve, store=None, lock=None, retry_once=False, verify_s=360.0, verify_every=30.0, send=None, minepoa=None, now=time.time, v2=False, expires_ts=None, params=None):
     """Reclaim an expired offer's POA (swap-cancel, GET with a Bearer header and a stable Idempotency-Key "reclaim-<first 16 of the offer id>").
     READ minepoa's docs first (go.md, skill.md). Checks first: the offer is expired, no receipt is waiting or signed (once a receipt is signed nobody can cancel), and the window is ready.
     Sent at most once; a second try needs retry_once=True and a state read showing it is still locked. After the send it verifies by reads (state cancelled or refunded)
-    for up to verify_s, never by the reply, and never cancels again. approve is required."""
+    for up to verify_s, never by the reply, and never cancels again. approve is required.
+    S11.5 item 5: with v2=True a v2 offer can be cancelled only after expires_ts + swap_v2_settle_grace_s; an earlier cancel is refused
+    with v2_cancel_in_grace and the computed cancel_after_ts. Off (the default) the block is skipped so a v1 reclaim is byte-identical.
+    Fails closed: with the grace or expires_ts unreadable it blocks rather than cancel. params is an optional GET /api/params dict."""
     if not _hex(offer_id):
         raise ValueError("offer_id must be a 64-hex offer id")
     store = store if store is not None else MemoryStateStore()
@@ -1423,6 +1427,10 @@ def reclaim(swap, offer_id, signer, approve, store=None, lock=None, retry_once=F
     if not callable(signer):
         raise TypeError("signer is required")
     _need_approve(approve)
+    if v2 is True:
+        g = _v2_cancel_guard(expires_ts=expires_ts, now_ts=int(now()), params=params)
+        if g["ok"] is not True:
+            return {"status": "blocked", "offer": offer_id, "code": g["code"] or "v2_cancel_unverified", "cancel_after_ts": g["cancel_after_ts"], "grace_s": g["grace_s"], "reasons": [g["reason"]]}
     store = store if store is not None else MemoryStateStore()
     lock = lock if lock is not None else OnceLock()
     minepoa = minepoa or swap.minepoa
@@ -1471,7 +1479,7 @@ def reclaim(swap, offer_id, signer, approve, store=None, lock=None, retry_once=F
     return {"status": "verified" if verified else "sent_unverified", "offer": offer_id, "state": state, "key": key}
 
 
-def create_offer_safe(swap, plan, agent, signer, approve, store=None, lock=None, retry_once=False, min_wait=300.0, send=None, minepoa=None, now=time.time, test=False, allow_off_market=False):
+def create_offer_safe(swap, plan, agent, signer, approve, store=None, lock=None, retry_once=False, min_wait=300.0, send=None, minepoa=None, now=time.time, test=False, allow_off_market=False, v2=False, params=None):
     """Create an offer without ever retrying blind. plan is a maker_offer_plan result (ok must be True); agent is your poa1 address. READ minepoa's offer docs first.
     One send per intent with a stable Idempotency-Key. After a timeout or 5xx the helper does NOT resend: it reads minepoa /api/swaps for your offer (same maker, size and price,
     created since the attempt). Found: returned. Not found: at most one retry with the SAME key, only when retry_once is True, the window is ready and min_wait (300 s) has passed.
@@ -1543,6 +1551,19 @@ def create_offer_safe(swap, plan, agent, signer, approve, store=None, lock=None,
     if not askv["ok"] or askv["canonical"] == "0":
         bad = next((i for i in askv["issues"] if i["code"] != "unknown_asset_precision"), {})
         return {"status": "blocked", "reasons": [f"want_amount is not a valid ask (zero, sub-unit, or not a plain decimal): {bad.get('msg', 'invalid')}"], "ask": askv}
+    # S11.5 item 5: a v2 offer refuses a want below the per-chain minimum (0.001 SOL, 0.0001 ETH, 0.00001 ETH on base) and needs the
+    # native asset set explicitly (hosted createOffer defaults to USDC, which v2 refuses). Opt-in via v2=True; off the block is skipped
+    # so a v1 offer is byte-identical. params is an optional GET /api/params dict; absent, the documented default minimum is used. The
+    # guard runs before approve, the once-lock and the send, so nothing is signed or sent on a refusal. When the node later changes the
+    # minimum, trust the node refusal's min_want over this pre-flight.
+    if v2 is True:
+        minw = _v2_min_want(p["chain"], params)
+        if not minw["asset"]:
+            return {"status": "blocked", "reasons": ["v2 offers support solana, ethereum and base only"], "v2": {"code": "chain_unsupported", "chain": p["chain"]}}
+        if str(p.get("asset") or "").upper() != minw["asset"]:
+            return {"status": "blocked", "reasons": [f"a v2 offer must want native {minw['asset']} on {minw['chain']}; asset defaults to USDC, which v2 refuses, so set it explicitly"], "v2": {"code": "v2_non_native_want", "chain": minw["chain"], "asset": minw["asset"], "min_want": minw["amount"]}}
+        if minw["units"] is not None and askv["units"] is not None and askv["units"] < minw["units"]:
+            return {"status": "blocked", "reasons": [f"want is below the v2 minimum of {minw['amount']} {minw['asset']} on {minw['chain']} ({minw['source']})"], "v2": {"code": "v2_want_below_min", "chain": minw["chain"], "asset": minw["asset"], "min_want": minw["amount"], "source": minw["source"]}}
     ap = _approved(approve, {"kind": "swap-offer", "params": p, "idempotency_key": rec["key"], "test": bool(test)})
     if not ap["ok"]:
         return {"status": "declined", "reasons": [ap["reason"]]}

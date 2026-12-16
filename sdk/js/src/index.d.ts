@@ -197,8 +197,8 @@ export declare class SwapClient extends BaseClient {
   settlement(offerId: string, options?: { scan?: ScanClient; signal?: AbortSignal; epochs?: number[]; store?: StateStore }): Promise<Settlement>;
   spendablePoa(address: string, options?: { signal?: AbortSignal; scan?: ScanClient }): Promise<SpendablePoa>;
   refundsByOffer(offerId: string, options?: { epochs?: number[]; scan?: ScanClient; signal?: AbortSignal }): Promise<RefundsResult>;
-  reclaim(offerId: string, options: WriteOptions & { retryOnce?: boolean; verifyMs?: number; verifyEveryS?: number }): Promise<any>;
-  createOfferSafe(options: WriteOptions & { plan: MakerOfferPlan; agent: string; retryOnce?: boolean; minWaitS?: number }): Promise<any>;
+  reclaim(offerId: string, options: WriteOptions & { retryOnce?: boolean; verifyMs?: number; verifyEveryS?: number; v2?: boolean; expiresTs?: number; params?: Record<string, unknown> | null }): Promise<any>;
+  createOfferSafe(options: WriteOptions & { plan: MakerOfferPlan; agent: string; retryOnce?: boolean; minWaitS?: number; v2?: boolean; params?: Record<string, unknown> | null }): Promise<any>;
   releaseOne(offerId: string, expectedRef: string, options?: { offers?: string[]; agent?: string; signal?: AbortSignal; checkWindow?: boolean }): Promise<ReleaseReport>;
   receiptGuard(options: { offer: string; intent: string | { ref?: string; payment_ref?: string; paymentRef?: string }; offers?: string[]; agent?: string; signal?: AbortSignal; checkWindow?: boolean }): Promise<ReceiptGuard>;
   takeFlow(options: TakeFlowOptions): Promise<TakeFlowResult>;
@@ -528,8 +528,8 @@ export declare function memoryStateStore(): StateStore;
 export interface OnceLock { acquire(name: string): Promise<boolean>; held(name: string): Promise<boolean>; clear(name: string): Promise<void>; run<T>(name: string, fn: () => T | Promise<T>): Promise<T> }
 export declare function memoryLockStore(): { create(n: string): boolean; has(n: string): boolean; clear(n: string): void };
 export declare function onceLock(store?: { create(n: string): boolean | Promise<boolean>; has(n: string): boolean | Promise<boolean>; clear(n: string): void | Promise<void> }): OnceLock;
-export declare function reclaim(client: SwapClient, offerId: string, options: WriteOptions & { retryOnce?: boolean; verifyMs?: number; verifyEveryS?: number }): Promise<any>;
-export declare function createOfferSafe(client: SwapClient, options: WriteOptions & { plan: MakerOfferPlan; agent: string; retryOnce?: boolean; minWaitS?: number; test?: boolean; allowOffMarket?: boolean }): Promise<any>;
+export declare function reclaim(client: SwapClient, offerId: string, options: WriteOptions & { retryOnce?: boolean; verifyMs?: number; verifyEveryS?: number; v2?: boolean; expiresTs?: number; params?: Record<string, unknown> | null }): Promise<any>;
+export declare function createOfferSafe(client: SwapClient, options: WriteOptions & { plan: MakerOfferPlan; agent: string; retryOnce?: boolean; minWaitS?: number; test?: boolean; allowOffMarket?: boolean; v2?: boolean; params?: Record<string, unknown> | null }): Promise<any>;
 export declare function pollJob(minepoa: MinepoaClient, options: { jobId?: string; pollUrl?: string; signer: Signer; store?: StateStore; name?: string; minIntervalS?: number; maxMs?: number; now?: () => number; signal?: AbortSignal }): Promise<{ status: "done" | "unknown" | "read_state"; data: any }>;
 export declare function redact(text: unknown, extra?: string[]): string;
 export declare function redactValue<T>(v: T, extra?: string[]): T;
