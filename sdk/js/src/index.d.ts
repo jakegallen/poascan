@@ -382,10 +382,12 @@ export declare const V2_INTENT: {
   readonly chains: readonly string[]; readonly intentCutoffS: Readonly<Record<string, number>>;
   readonly reservationTtlS: Readonly<Record<string, number>>; readonly maxSignedTxChars: number;
   readonly minWantParamKeys: readonly string[]; readonly settleGraceParam: string;
+  readonly minGive: string; readonly minGiveParamKeys: readonly string[];
 };
 export declare const V2_RESERVE_CODES: Readonly<Record<string, string>>;
 export interface V2MinWant { chain: string; asset: string | null; amount: string | null; units: bigint | null; source: "params" | "default" | null }
-export interface V2OfferGuardResult { ok: boolean; issues: SwapIssue[]; minWant: V2MinWant }
+export interface V2MinGive { asset: "POA"; amount: string | null; units: bigint | null; source: "params" | "default" }
+export interface V2OfferGuardResult { ok: boolean; issues: SwapIssue[]; minWant: V2MinWant; minGive: V2MinGive }
 export interface V2CancelGuardResult { ok: boolean | null; code: string | null; cancelAfterTs: number | null; graceS: number | null; reason: string }
 export interface V2FillCheck { ok: boolean; issues: SwapIssue[] }
 export interface V2Request { method: "POST"; path: string; body: Record<string, unknown> }
@@ -396,6 +398,7 @@ export interface V2IntentList { ok: boolean; rows: V2IntentRow[]; activeCount: n
 export interface V2FillErrorClass { kind: "temporary" | "permanent" | null; retry: boolean; resign: boolean; paused: boolean; reason: string }
 export declare function isV2Paused(x: unknown): boolean;
 export declare function v2MinWant(chain: string, params?: Record<string, unknown>): V2MinWant;
+export declare function v2MinGive(params?: Record<string, unknown>): V2MinGive;
 export declare function validateV2Offer(input: { amount?: string; want?: { chain?: string; asset?: string; amount?: string | number | bigint }; expiresTs?: number; ts?: number; params?: Record<string, unknown> }): V2OfferGuardResult;
 export declare function v2CancelGuard(input: { expiresTs?: number; nowTs?: number; params?: Record<string, unknown> }): V2CancelGuardResult;
 export declare function validateV2Fill(signedFill: unknown): V2FillCheck;
