@@ -146,7 +146,7 @@ GAMES = [
         name="PROOF PIT",
         cat="Arena",
         accent="var(--apps-magenta)",
-        logo="",
+        logo="apps/proof-pit.png",
         glyph='<span class="app-mono">P</span>',
         blurb="An arena with a live survival board. No memo prefix is attributed yet.",
         url="https://master-zomon.github.io/proof-pit/",
@@ -1944,6 +1944,10 @@ COL_META = {
         verified=True,
         post=3220,
         post_url="https://minepoa.com/lableak/#/post/3220",
+    ),
+    "HANAFI-GENESIS": dict(
+        logo="apps/hanafi-genesis.webp",
+        verified=True,
     ),
     "POA-SAPPHIRE": dict(
         logo="apps/poa-sapphire.webp",
