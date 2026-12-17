@@ -99,9 +99,36 @@ FNS = {
     # S11.5 item 6 R1: the single-use ref pre-sign check.
     "v2_ref_spent_guard": lambda c: _ref_spent(c.get("kwargs", {})),
     "v2_pre_sign_guard": lambda c: _pre_sign(c.get("kwargs", {})),
+    # S11.5 item 3 + extension item 8: the hosted v2 take split and the swap-take builder/reader.
+    "hosted_v2_decision": lambda c: _hosted_decision(c.get("kwargs", {})),
+    "classify_hosted_v2_reply": lambda c: _classify_hosted(c.get("kwargs", {})),
+    "build_hosted_v2_swap_take": lambda c: _build_hosted_take(c.get("kwargs", {})),
+    "read_hosted_v2_swap_take": lambda c: _read_hosted_take(c.get("kwargs", {})),
     # S11.5 extension item 10: dead-fill outcome reader.
     "v2_outcome": lambda c: _v2_outcome(c.get("kwargs", {})),
 }
+
+
+def _hosted_decision(k):
+    r = poascan.hosted_v2_decision(k.get("offer"), account=k.get("account"))
+    return {"ok": r["ok"], "route": r["route"], "path": r["path"], "reason_code": r["reason_code"], "needs_signed_tx": r["needs_signed_tx"]}
+
+
+def _classify_hosted(k):
+    r = poascan.classify_hosted_v2_reply(k.get("reply"))
+    return {"idempotent_replay": r["idempotent_replay"], "code": r["code"], "stage": r["stage"], "nothing_paid": r["nothing_paid"], "dead": r["dead"], "resign": r["resign"]}
+
+
+def _build_hosted_take(k):
+    r = poascan.build_hosted_v2_swap_take(k.get("offer"), account=k.get("account"))
+    return {"ok": r["ok"], "path": r["path"], "offer": r["body"]["offer"] if r.get("body") else None, "auth": r["auth"], "reason_code": r.get("reason_code")}
+
+
+def _read_hosted_take(k):
+    r = poascan.read_hosted_v2_swap_take(k.get("reply"), status=k.get("status"))
+    return {"ok": r["ok"], "version": r["version"], "stage": r["stage"], "state": r["state"], "paid": r["paid"], "idempotent_replay": r["idempotent_replay"],
+            "refusal_code": r["refusal"]["code"] if r["refusal"] else None, "refusal_kind": r["refusal"]["kind"] if r["refusal"] else None,
+            "why": r["why"], "guidance": r["guidance"]}
 
 
 def _swap_v2_min_want(k):

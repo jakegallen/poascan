@@ -2,6 +2,10 @@
 uses a JSDoc or docstring first and falls back to this table; tools/sdk_docs_test.py fails when a public name has neither, so a new
 export cannot ship undocumented. Keys are the JavaScript name or the Python name. No em dashes."""
 DESC = {
+    # S11.5 item 3 swap v2 hosted take split (unreleased)
+    "HOSTED_V2": "The hosted take routes for a swap v2 offer: take_path /api/hosted/swap-take (vault bearer), intent_path /api/hosted/swap-v2-intent (own verified address), link_auto_path /api/link-auto (pk_-only opt-in).",
+    "HOSTED_V2_ROUTES": "The route labels hostedV2Decision returns: hosted_vault_take, hosted_byo_intent and v1_hosted.",
+    "HOSTED_V2_CODES": "The refusal reason codes hostedV2Decision returns when no usable v2 hosted route applies: hosted_vault_required, swap_v2_unverified, not_v2_offer and chain_unsupported.",
     # 0.8.1 Stuck and contested verdict
     "offer_status_verdict": "Pure. The take verdict for one offer from POASwap /status/{offer_id}: stuck (stuck.flag or label Stuck) or contested (status or book row) gives a blocker {code, msg}.",
     # S5 wallet-take stash helpers

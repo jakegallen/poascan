@@ -472,6 +472,21 @@ export interface V2CutoffGuardResult { ok: boolean | null; code: string | null; 
 export declare function v2CutoffGuard(input: { expiresTs?: number; nowTs?: number; chain?: string }): V2CutoffGuardResult;
 export interface V2ReservationLife { ok: boolean; state: string | null; active: boolean; holdsOffer: boolean; freed: boolean; createdTs: number | null; ttlS: number | null; ttlSource: "reply" | "default" | null; reservedUntilTs: number | null; remainingS: number | null; expired: boolean | null; lateFillWindowS: number; lateFillPossible: boolean; guidance: string }
 export declare function v2ReservationLife(input: { reply?: unknown; chain?: string; nowTs?: number; createdTs?: number }): V2ReservationLife;
+
+// S11.5 item 3 (unreleased): the hosted take split for a swap v2 offer. Pure decision + reply readers; no network, no keys, nothing signed.
+export declare const HOSTED_V2: { readonly takePath: string; readonly intentPath: string; readonly linkAutoPath: string };
+export declare const HOSTED_V2_ROUTES: { readonly vaultTake: string; readonly byoIntent: string; readonly v1Hosted: string };
+export declare const HOSTED_V2_CODES: Readonly<Record<string, string>>;
+export interface HostedV2Decision { ok: boolean; route: string | null; method: "POST" | null; path: string | null; body: Record<string, unknown> | null; pollPath: string | null; needsSignedTx: boolean; reasonCode: string | null; guidance: string | null; offerId: string | null; isV2: boolean | null; chain: string | null; reason: string }
+export declare function hostedV2Decision(input?: { offer?: string | Record<string, unknown>; account?: { vault?: boolean; verifiedWantLink?: boolean; auth?: "bearer" | "pk" | null } }): HostedV2Decision;
+export interface HostedV2ReplyClass { idempotentReplay: boolean; code: string | null; stage: string | null; nothingPaid: boolean; blockhashExpired: boolean; dead: boolean; resign: boolean; reason: string }
+export declare function classifyHostedV2Reply(x: unknown): HostedV2ReplyClass;
+
+// S11.5 extension item 8 (unreleased): the hosted vault v2 swap-take request builder and reply reader. Pure; no network, no keys, nothing signed.
+export interface HostedV2SwapTakeRequest { ok: boolean; method: "POST" | null; path: string | null; body: { offer: string } | null; auth: "bearer"; reasonCode?: string; guidance?: string; reason?: string }
+export declare function buildHostedV2SwapTake(input?: { offer?: string | Record<string, unknown>; account?: { vault?: boolean; verifiedWantLink?: boolean; auth?: "bearer" | "pk" | null } }): HostedV2SwapTakeRequest;
+export interface HostedV2SwapTakeReply { ok: boolean; version: "v2" | "v1" | "unknown"; stage: string | null; state: string | null; offer: string | null; ref: string | null; release: string | null; idempotentReplay: boolean; fill: unknown; fillTxid: string | null; next: unknown; note: string | null; why: string | null; paid: boolean; refusal: V2ErrorDescriptor | null; guidance: string | null }
+export declare function readHostedV2SwapTake(reply: unknown, opts?: { status?: number }): HostedV2SwapTakeReply;
 export interface V2OutcomeResult { outcome: "released" | "refunded_dead_fill" | "settling" | "unknown"; released: boolean; refunded: boolean; settling: boolean; deadlineTs: number | null; source: string; reason: string }
 export declare function v2Outcome(input: { offer?: string | null; intent?: unknown; refunds?: unknown; balances?: unknown; params?: Record<string, unknown>; nowTs?: number }): V2OutcomeResult;
 export declare function isLatched(x: unknown): boolean;

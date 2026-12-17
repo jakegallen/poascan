@@ -11,12 +11,15 @@ from urllib.parse import quote, urlencode
 
 from .errors import SwapValidationError
 from .swapguard import validate_swap_ask, validate_swap_offer
+from .swapv2errors import v2_error_of, is_v2_error_code
 
 __all__ = ["V2_INTENT", "V2_RESERVE_CODES", "is_v2_paused", "v2_min_want", "v2_min_give", "validate_v2_offer",
            "v2_cancel_guard", "validate_v2_fill", "build_v2_intent_reserve", "build_hosted_v2_intent_reserve",
            "v2_intent_status_path", "hosted_v2_intent_status_path", "read_v2_intent", "read_v2_intent_list",
            "classify_v2_fill_error", "V2_LATE_PAYMENT_WINDOW_S", "v2_reservation_ttl", "v2_cutoff_guard",
-           "v2_reservation_life", "v2_pre_sign_guard", "v2_ref_spent_guard", "v2_outcome"]
+           "v2_reservation_life", "v2_pre_sign_guard", "v2_ref_spent_guard",
+           "HOSTED_V2", "HOSTED_V2_ROUTES", "HOSTED_V2_CODES", "hosted_v2_decision", "classify_hosted_v2_reply",
+           "build_hosted_v2_swap_take", "read_hosted_v2_swap_take", "v2_outcome"]
 
 #: Constants for the v2 intent path. Paths are relative to BASE. min_want are the DOCUMENTED defaults in WHOLE asset units; the node
 #: value in force is operator-tunable and read from GET /api/params (see v2_min_want). intent_cutoff_s is the minimum lifetime that
@@ -607,6 +610,274 @@ def v2_reservation_life(reply=None, chain=None, now_ts=None, created_ts=None):
     }
 
 
+# S11.5 item 3: the HOSTED take split for a swap v2 (attested release) offer. go.md "Taking a v2 offer" and operator comment 42881.
+# Two hosted ways to take a v2 offer, by how the account authenticates, plus one that cannot: a vault (bearer) account lets the node
+# build and pay, an own-verified-address account brings its own signed (NOT broadcast) payment, and a pk_-only account must opt a
+# mining address into a vault first. intent_path is the same route as V2_INTENT["hosted_reserve_path"] (kept here so the split reads
+# whole). Mirrors sdk/js/src/swapintent.js. PURE: no network, no keys, nothing signed or broadcast.
+HOSTED_V2 = {
+    "take_path": "/api/hosted/swap-take",        # vault (bearer) account: the node builds and pays; a pk_ key alone 401s
+    "intent_path": "/api/hosted/swap-v2-intent",  # own verified address: POST {offer, signed_tx}, then poll (bring your bytes)
+    "link_auto_path": "/api/link-auto",           # pk_-only: opt the mining address into a vault first (go.md "already mining?" (a))
+}
+
+HOSTED_V2_ROUTES = {
+    "vault_take": "hosted_vault_take",
+    "byo_intent": "hosted_byo_intent",
+    "v1_hosted": "v1_hosted",
+}
+
+HOSTED_V2_CODES = {
+    "hosted_vault_required": "this is a pk_-only account: a hosted take of a v2 offer needs a vault. Opt a mining address into a vault first (go.md \"EXISTING ACCOUNTS: already mining?\" option (a)), then POST /api/link-auto to link it. Never share, paste or send your key.",
+    "own_verified_use_byo_intent": "an own verified-address account does NOT use the bearer-only /api/hosted/swap-take: it signs its own payment (do NOT broadcast) and reserves via POST /api/hosted/swap-v2-intent. Route with hosted_v2_decision and build the body with build_hosted_v2_intent_reserve.",
+    "swap_v2_unverified": "the offer version could not be read: resolve it from GET /api/tx/<offer> before a hosted take (fail closed, do not assume v1).",
+    "not_v2_offer": "not a v2 offer: take it through the v1 hosted flow, not the v2 intent split.",
+    "chain_unsupported": "v2 hosted takes support solana, ethereum and base only.",
+}
+
+
+def _offer_is_v2(offer):
+    """true=v2, false=not v2, None=unknown (resolve from GET /api/tx). Pure. Accepts an offer-id string or an offer dict."""
+    if offer is None or isinstance(offer, str):
+        return None
+    if not isinstance(offer, dict):
+        return None
+    if isinstance(offer.get("isV2"), bool):
+        return offer["isV2"]
+    v = offer.get("v", offer.get("version"))
+    if v == 2 or v == "2":
+        return True
+    if isinstance(v, bool):
+        pass
+    elif isinstance(v, int) or (isinstance(v, str) and _UINT_RE.match(v)):
+        return False
+    if isinstance(offer.get("release"), str) and offer.get("release"):
+        return True
+    return None
+
+
+def _offer_id_of(offer):
+    if isinstance(offer, str):
+        return offer or None
+    if isinstance(offer, dict):
+        return _as_str(offer.get("id", offer.get("offer", offer.get("offer_id"))))
+    return None
+
+
+def _offer_chain_of(offer):
+    if not isinstance(offer, dict):
+        return None
+    c = offer.get("chain")
+    if c is None and isinstance(offer.get("want"), dict):
+        c = offer["want"].get("chain")
+    return None if c is None else _chain_of(c)
+
+
+def hosted_v2_decision(offer=None, account=None):
+    """Decide the hosted take route for a swap v2 (attested release) offer from the account's auth capability, or refuse with guidance.
+
+    account = {"vault"?, "verifiedWantLink"?, "auth"?} where vault:True is a hosted custody (bearer) account, verifiedWantLink:True
+    means the account has a verified own address for the offer's want chain, and auth is "bearer"/"pk"/None. offer is the offer-id
+    string or a dict {"id", "isV2"|"v"|"version"|"release", "chain"|"want":{"chain"}}.
+
+    Returns {"ok", "route", "method", "path", "body", "poll_path", "needs_signed_tx", "reason_code", "guidance", "offer_id", "is_v2",
+    "chain", "reason"}. ok is True only for a usable v2 hosted route. Mirrors hostedV2Decision. PURE: no network, no keys, nothing signed."""
+    offer_id = _offer_id_of(offer)
+    is_v2 = _offer_is_v2(offer)
+    chain = _offer_chain_of(offer)
+    a = account if isinstance(account, dict) else {}
+    auth = a.get("auth").lower() if isinstance(a.get("auth"), str) else None
+    vault = a.get("vault") is True and auth != "pk"
+    verified_want_link = a.get("verifiedWantLink") is True
+    base = {"ok": False, "route": None, "method": None, "path": None, "body": None, "poll_path": None, "needs_signed_tx": False,
+            "reason_code": None, "guidance": None, "offer_id": offer_id, "is_v2": is_v2, "chain": chain}
+    if is_v2 is False:
+        return {**base, "route": HOSTED_V2_ROUTES["v1_hosted"], "reason_code": "not_v2_offer", "reason": HOSTED_V2_CODES["not_v2_offer"]}
+    if is_v2 is None:
+        return {**base, "reason_code": "swap_v2_unverified", "reason": HOSTED_V2_CODES["swap_v2_unverified"]}
+    if chain is not None and chain not in V2_INTENT["chains"]:
+        return {**base, "reason_code": "chain_unsupported", "reason": HOSTED_V2_CODES["chain_unsupported"]}
+    if vault:
+        return {**base, "ok": True, "route": HOSTED_V2_ROUTES["vault_take"], "method": "POST", "path": HOSTED_V2["take_path"],
+                "body": {"offer": offer_id} if offer_id else None,
+                "poll_path": v2_intent_status_path(offer_id) if offer_id else V2_INTENT["public_status_base"],
+                "reason": "vault (bearer) account: the node builds and pays via POST /api/hosted/swap-take, then poll the intent status"}
+    if verified_want_link:
+        return {**base, "ok": True, "route": HOSTED_V2_ROUTES["byo_intent"], "method": "POST", "path": HOSTED_V2["intent_path"],
+                "needs_signed_tx": True,
+                "poll_path": hosted_v2_intent_status_path(offer=offer_id) if offer_id else HOSTED_V2["intent_path"],
+                "reason": "own verified address: sign the payment yourself (do NOT broadcast), build the body with build_hosted_v2_intent_reserve, POST /api/hosted/swap-v2-intent, then poll it"}
+    return {**base, "reason_code": "hosted_vault_required", "guidance": HOSTED_V2["link_auto_path"], "reason": HOSTED_V2_CODES["hosted_vault_required"]}
+
+
+# Codes that say a hosted v2 reservation did not register, so nothing was broadcast and nothing was paid (safe to retry or re-sign).
+_HOSTED_V2_NOTHING_PAID = frozenset((
+    "v2_offer_reserved", "v2_intent_yours", "v2_offer_has_fill", "v2_ref_known", "v2_cutoff", "v2_paused",
+    "chain_unsupported", "taker_no_verified_link", "payment_mismatch", "not_v2_offer",
+    "stage_reserve_refused", "reserve_refused",
+))
+# Blockhash-expiry codes: a signed Solana payment's recent blockhash lives about 1 to 2 minutes; if the reserve did not go out in time
+# the reservation is dead and nothing was paid, so re-sign with a fresh blockhash. Codes are UNVERIFIED against a live node.
+_HOSTED_V2_BLOCKHASH_EXPIRED = frozenset((
+    "blockhash_expired", "tx_expired", "sol_blockhash_expired", "v2_blockhash_expired", "stale_blockhash",
+))
+
+
+def _hosted_stage_of(x):
+    if not isinstance(x, dict):
+        return None
+    s = x.get("stage")
+    if s is None and isinstance(x.get("body"), dict):
+        s = x["body"].get("stage")
+    return _as_str(s, 40)
+
+
+def _hosted_flag_of(x, key):
+    if not isinstance(x, dict):
+        return False
+    if x.get(key) is True:
+        return True
+    return isinstance(x.get("body"), dict) and x["body"].get(key) is True
+
+
+def classify_hosted_v2_reply(x):
+    """Classify a hosted v2 take reply or error for the three cases go.md calls out, so a caller never double-pays or re-sends blindly.
+
+    Returns {"idempotent_replay", "code", "stage", "nothing_paid", "blockhash_expired", "dead", "resign", "reason"}. Mirrors
+    classifyHostedV2Reply. PURE, never raises."""
+    code = _code_of(x)
+    stage = _hosted_stage_of(x)
+    ok_false = isinstance(x, dict) and (x.get("ok") is False or (isinstance(x.get("body"), dict) and x["body"].get("ok") is False))
+    idempotent_replay = _hosted_flag_of(x, "idempotent_replay")
+    blockhash_expired = code is not None and code in _HOSTED_V2_BLOCKHASH_EXPIRED
+    reserve_refused = (code is not None and code in _HOSTED_V2_NOTHING_PAID) or (stage == "reserve" and ok_false is True)
+    nothing_paid = blockhash_expired or reserve_refused
+    if idempotent_replay:
+        reason = "idempotent replay: the same reservation came back, this is not a second payment, read it and do not resend"
+    elif blockhash_expired:
+        reason = "the Solana blockhash expired before the reserve landed: the reservation is dead and nothing was paid, re-sign with a fresh blockhash"
+    elif reserve_refused:
+        reason = "a reservation-stage refusal: nothing was broadcast and nothing was paid, it is safe to read the intent list and retry"
+    else:
+        reason = "no reserve-stage, replay or blockhash-expiry signal on this reply"
+    return {"idempotent_replay": idempotent_replay, "code": code, "stage": stage, "nothing_paid": nothing_paid,
+            "blockhash_expired": blockhash_expired, "dead": blockhash_expired, "resign": blockhash_expired, "reason": reason}
+
+
+def build_hosted_v2_swap_take(offer=None, account=None):
+    """S11.5 extension item 8: build the HOSTED VAULT v2 take request, POST /api/hosted/swap-take {offer}, bearer.
+
+    A vault (hosted custody) account lets the node build and pay the v2 payment and reserve the offer; this helper signs nothing and
+    sends nothing, it only shapes the request a bearer client POSTs. This route serves a vault account only: pass account to have the
+    builder refuse a pk_-only account (no vault, no verified want link) with the typed reason hosted_vault_required and the vault
+    opt-in guidance; it never asks for or prints a key. Use hosted_v2_decision to route first; call this for the vault_take branch.
+    offer is the offer-id string or a dict carrying id/offer/offer_id. Returns, on a usable request,
+    {"ok": True, "method": "POST", "path": "/api/hosted/swap-take", "body": {"offer": offer_id}, "auth": "bearer"}, and on a pk_-only
+    account {"ok": False, "method": None, "path": None, "body": None, "auth": "bearer", "reason_code": "hosted_vault_required",
+    "guidance", "reason"}. Raises SwapValidationError on a missing offer id. Mirrors buildHostedV2SwapTake. PURE: no network, no keys."""
+    offer_id = _offer_id_of(offer)
+    if not _str(offer_id):
+        raise SwapValidationError("will not build a hosted v2 swap-take without an offer id",
+                                  issues=[{"code": "v2_bad_request", "msg": "offer id must be a non-empty string"}])
+    a = account if isinstance(account, dict) else None
+    if a is not None:
+        auth = a.get("auth").lower() if isinstance(a.get("auth"), str) else None
+        vault = a.get("vault") is True and auth != "pk"
+        verified_want_link = a.get("verifiedWantLink") is True
+        # only a vault (bearer) account uses this route: the node builds and pays. Refuse every non-vault account with a typed reason.
+        if not vault:
+            # own verified address: it reserves with its OWN signed bytes via /api/hosted/swap-v2-intent, not this bearer-only take.
+            if verified_want_link:
+                return {"ok": False, "method": None, "path": None, "body": None, "auth": "bearer",
+                        "reason_code": "own_verified_use_byo_intent", "guidance": HOSTED_V2["intent_path"],
+                        "reason": HOSTED_V2_CODES["own_verified_use_byo_intent"]}
+            # pk_-only: neither a vault nor a verified own address can take a v2 offer; refuse with the vault opt-in guidance.
+            return {"ok": False, "method": None, "path": None, "body": None, "auth": "bearer",
+                    "reason_code": "hosted_vault_required", "guidance": HOSTED_V2["link_auto_path"],
+                    "reason": HOSTED_V2_CODES["hosted_vault_required"]}
+    return {"ok": True, "method": "POST", "path": HOSTED_V2["take_path"], "body": {"offer": offer_id}, "auth": "bearer"}
+
+
+def read_hosted_v2_swap_take(reply, status=None):
+    """S11.5 extension item 8: read a hosted vault v2 swap-take reply (POST /api/hosted/swap-take answer), the gap read_v2_intent leaves.
+
+    It keeps stage and note, and it tells a v2 reservation from a v1 held payment so a caller never drives the v1 receipt flow on a v2
+    take. reply may be the node body or a wrapped {"status", "body"}; pass status to supply the HTTP status for an unknown refusal code.
+    Returns {"ok", "version", "stage", "state", "offer", "ref", "release", "idempotent_replay", "fill", "fill_txid", "next", "note",
+    "why", "paid", "refusal", "guidance"}. version is "v2" (release attested, or a reserved stage with a v2 state), "v1"
+    (pending_receipt, or filled with broadcast_sig) or "unknown"; a v1 reply is NEVER a v2 reservation. paid is True only when the
+    payment is on-chain; a reserve-stage refusal, the three sign/take codes and a Solana dead state give paid False. why is the node's
+    dead/refusal reason kept verbatim; FUNDS: when a dead intent's why says the single-use ref was spent by a fill on ANOTHER offer,
+    guidance says that earlier payment went to the other offer (NOT nothing) and a new take needs a fresh ref. A bare 401 (a pk_ key
+    on the bearer-only take route, no recognized node code) maps to the hosted_vault_required refusal with the vault opt-in guidance.
+    The raw fill is passed through untouched and is never rendered or logged. Mirrors readHostedV2SwapTake. PURE, never raises."""
+    outer = reply if isinstance(reply, dict) else {}
+    wrapped = isinstance(outer.get("body"), dict)
+    r = outer["body"] if wrapped else outer
+    http_status = status if isinstance(status, int) and not isinstance(status, bool) else (
+        outer.get("status") if wrapped and isinstance(outer.get("status"), int) and not isinstance(outer.get("status"), bool) else None)
+    stage = _as_str(r.get("stage"), 40)
+    state = _as_str(r.get("state"), 20)
+    release = _as_str(r.get("release"), 20)
+    note = _as_str(r.get("note"), 400)
+    why = _as_str(r.get("why"), 200)
+    broadcast_sig = _as_str(r.get("broadcast_sig"), 200)
+    idempotent_replay = r.get("idempotent_replay") is True
+    version = "unknown"
+    if release == "attested":
+        version = "v2"
+    elif stage == "reserved" and state in _KNOWN_STATES:
+        version = "v2"
+    elif stage == "pending_receipt":
+        version = "v1"
+    elif stage == "filled" and broadcast_sig is not None:
+        version = "v1"
+    elif release is not None and release != "":
+        version = "v2"
+    code = _code_of(r)
+    node_ok_false = r.get("ok") is False
+    sign_stage_fail = stage == "sign" or code in ("vault_sign_failed", "v2_payer_changed", "take_in_progress")
+    reserve_stage_refusal = stage == "reserve" and (node_ok_false or code is not None)
+    # a bare 401 on the bearer-only take route (a pk_ key, no recognized node code) is a vault-required refusal, not an unknown reauth.
+    is_401_vault_required = http_status == 401 and not (code is not None and is_v2_error_code(code))
+    is_refusal = is_401_vault_required or node_ok_false or reserve_stage_refusal or sign_stage_fail or (code is not None and is_v2_error_code(code))
+    # map the 401 to the hosted_vault_required refusal with the vault opt-in guidance; every other refusal keeps its v2_error_of kind.
+    if not is_refusal:
+        refusal = None
+    elif is_401_vault_required:
+        refusal = {"code": "hosted_vault_required", "known": True, "kind": "reauth", "retry": False, "status": 401,
+                   "fields": [], "guidance": HOSTED_V2_CODES["hosted_vault_required"]}
+    else:
+        refusal = v2_error_of({"code": code, "status": http_status, "body": r})
+    paid = False
+    if not is_refusal and state != "dead":
+        if state in ("broadcast", "landed"):
+            paid = True
+        elif version == "v1" and (stage == "pending_receipt" or (stage == "filled" and broadcast_sig is not None)):
+            paid = True
+    # FUNDS: a dead intent whose `why` says the single-use ref was spent by a fill on ANOTHER offer means that earlier payment went to
+    # the other offer (it was NOT nothing); never say nothing was paid and never invite a new take without flagging where it went.
+    why_l = why.lower() if why else ""
+    spent_elsewhere = state == "dead" and why is not None and why != "" and (
+        "spent" in why_l or "filled" in why_l or "another offer" in why_l or "other offer" in why_l)
+    if refusal:
+        guidance = refusal["guidance"]
+    elif state == "dead":
+        guidance = ("this reservation is dead because the payment ref was already spent by a fill on another offer: that earlier "
+                    "payment went to the other offer (it was NOT nothing). To take this offer sign a NEW payment with a fresh ref."
+                    ) if spent_elsewhere else "the reservation is dead (nothing was paid): a new take is allowed"
+    else:
+        guidance = None
+    ok = False if is_refusal else (r.get("ok") if isinstance(r.get("ok"), bool) else version != "unknown")
+    return {
+        "ok": ok, "version": version, "stage": stage, "state": state,
+        "offer": _as_str(r.get("offer"), 200), "ref": _as_str(r.get("ref"), 200), "release": release,
+        "idempotent_replay": idempotent_replay,
+        "fill": r.get("fill") if r.get("fill") is not None else None,
+        "fill_txid": _as_str(r.get("fill_txid"), 200),
+        "next": r.get("next") if r.get("next") is not None else None,
+        "note": note, "why": why, "paid": paid, "refusal": refusal, "guidance": guidance,
+    }
 # ---------- S11.5 extension item 10: dead-fill outcome reader (released, refunded_dead_fill, settling, unknown) ----------
 # go.md: a closed v2 offer reads "filled" at the node AFTER a release AND after a dead-fill refund, so filled alone is not a release.
 # release_of calls any filled row released, which is wrong once a dead fill has refunded the maker. v2_outcome combines the close-record
