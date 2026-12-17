@@ -1,4 +1,4 @@
-// S9 part 2 (unreleased): pure, offline helpers for the swap v2 (attested release) INTENT PATH, the only way a v2 offer is taken.
+// S9 part 2: pure, offline helpers for the swap v2 (attested release) INTENT PATH, the only way a v2 offer is taken.
 // The SDK holds no keys and signs nothing here either: the caller hands in an already-signed, NOT-broadcast fill (self-custody) or
 // signed payment bytes (hosted bring-your-own), and these helpers only shape the request the node reserves and read the intent
 // status the node returns. No network and no broadcast in this module: every function is a pure transform a client layer sends.
