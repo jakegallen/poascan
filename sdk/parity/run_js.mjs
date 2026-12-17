@@ -83,7 +83,7 @@ const FNS = {
   hosted_v2_decision: (c) => { const k = c.kwargs || {}; const r = hostedV2Decision({ offer: k.offer, account: k.account }); return { ok: r.ok, route: r.route, path: r.path, reason_code: r.reasonCode, needs_signed_tx: r.needsSignedTx }; },
   classify_hosted_v2_reply: (c) => { const r = classifyHostedV2Reply((c.kwargs || {}).reply); return { idempotent_replay: r.idempotentReplay, code: r.code, stage: r.stage, nothing_paid: r.nothingPaid, dead: r.dead, resign: r.resign }; },
   build_hosted_v2_swap_take: (c) => { const k = c.kwargs || {}; const r = buildHostedV2SwapTake({ offer: k.offer, account: k.account }); return { ok: r.ok, path: r.path, offer: r.body ? r.body.offer : null, auth: r.auth, reason_code: r.reasonCode ?? null }; },
-  read_hosted_v2_swap_take: (c) => { const k = c.kwargs || {}; const r = readHostedV2SwapTake(k.reply, { status: k.status }); return { ok: r.ok, version: r.version, stage: r.stage, state: r.state, paid: r.paid, idempotent_replay: r.idempotentReplay, refusal_code: r.refusal ? r.refusal.code : null, refusal_kind: r.refusal ? r.refusal.kind : null }; },
+  read_hosted_v2_swap_take: (c) => { const k = c.kwargs || {}; const r = readHostedV2SwapTake(k.reply, { status: k.status }); return { ok: r.ok, version: r.version, stage: r.stage, state: r.state, paid: r.paid, idempotent_replay: r.idempotentReplay, refusal_code: r.refusal ? r.refusal.code : null, refusal_kind: r.refusal ? r.refusal.kind : null, why: r.why, guidance: r.guidance }; },
 };
 
 const out = { version: pkgVersion, cases: [] };

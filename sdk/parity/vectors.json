@@ -1325,6 +1325,39 @@
    }
   },
   {
+   "id": "hosted_take_build_verified",
+   "fn": "build_hosted_v2_swap_take",
+   "kwargs": {
+    "offer": "OFR",
+    "account": {
+     "verifiedWantLink": true
+    }
+   }
+  },
+  {
+   "id": "hosted_take_read_401_vault_required",
+   "fn": "read_hosted_v2_swap_take",
+   "kwargs": {
+    "reply": {
+     "ok": false
+    },
+    "status": 401
+   }
+  },
+  {
+   "id": "hosted_take_read_dead_spent_elsewhere",
+   "fn": "read_hosted_v2_swap_take",
+   "kwargs": {
+    "reply": {
+     "ok": true,
+     "stage": "reserved",
+     "state": "dead",
+     "release": "attested",
+     "why": "ref spent by a fill on another offer"
+    }
+   }
+  },
+  {
    "id": "hosted_decision_vault",
    "fn": "hosted_v2_decision",
    "kwargs": {

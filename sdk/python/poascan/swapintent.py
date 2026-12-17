@@ -628,6 +628,7 @@ HOSTED_V2_ROUTES = {
 
 HOSTED_V2_CODES = {
     "hosted_vault_required": "this is a pk_-only account: a hosted take of a v2 offer needs a vault. Opt a mining address into a vault first (go.md \"EXISTING ACCOUNTS: already mining?\" option (a)), then POST /api/link-auto to link it. Never share, paste or send your key.",
+    "own_verified_use_byo_intent": "an own verified-address account does NOT use the bearer-only /api/hosted/swap-take: it signs its own payment (do NOT broadcast) and reserves via POST /api/hosted/swap-v2-intent. Route with hosted_v2_decision and build the body with build_hosted_v2_intent_reserve.",
     "swap_v2_unverified": "the offer version could not be read: resolve it from GET /api/tx/<offer> before a hosted take (fail closed, do not assume v1).",
     "not_v2_offer": "not a v2 offer: take it through the v1 hosted flow, not the v2 intent split.",
     "chain_unsupported": "v2 hosted takes support solana, ethereum and base only.",
@@ -782,7 +783,14 @@ def build_hosted_v2_swap_take(offer=None, account=None):
         auth = a.get("auth").lower() if isinstance(a.get("auth"), str) else None
         vault = a.get("vault") is True and auth != "pk"
         verified_want_link = a.get("verifiedWantLink") is True
-        if not vault and not verified_want_link:
+        # only a vault (bearer) account uses this route: the node builds and pays. Refuse every non-vault account with a typed reason.
+        if not vault:
+            # own verified address: it reserves with its OWN signed bytes via /api/hosted/swap-v2-intent, not this bearer-only take.
+            if verified_want_link:
+                return {"ok": False, "method": None, "path": None, "body": None, "auth": "bearer",
+                        "reason_code": "own_verified_use_byo_intent", "guidance": HOSTED_V2["intent_path"],
+                        "reason": HOSTED_V2_CODES["own_verified_use_byo_intent"]}
+            # pk_-only: neither a vault nor a verified own address can take a v2 offer; refuse with the vault opt-in guidance.
             return {"ok": False, "method": None, "path": None, "body": None, "auth": "bearer",
                     "reason_code": "hosted_vault_required", "guidance": HOSTED_V2["link_auto_path"],
                     "reason": HOSTED_V2_CODES["hosted_vault_required"]}
@@ -795,10 +803,13 @@ def read_hosted_v2_swap_take(reply, status=None):
     It keeps stage and note, and it tells a v2 reservation from a v1 held payment so a caller never drives the v1 receipt flow on a v2
     take. reply may be the node body or a wrapped {"status", "body"}; pass status to supply the HTTP status for an unknown refusal code.
     Returns {"ok", "version", "stage", "state", "offer", "ref", "release", "idempotent_replay", "fill", "fill_txid", "next", "note",
-    "paid", "refusal", "guidance"}. version is "v2" (release attested, or a reserved stage with a v2 state), "v1" (pending_receipt, or
-    filled with broadcast_sig) or "unknown"; a v1 reply is NEVER a v2 reservation. paid is True only when the payment is on-chain;
-    a reserve-stage refusal, the three sign/take codes and a Solana dead state give paid False. The raw fill is passed through
-    untouched and is never rendered or logged. Mirrors readHostedV2SwapTake. PURE, never raises."""
+    "why", "paid", "refusal", "guidance"}. version is "v2" (release attested, or a reserved stage with a v2 state), "v1"
+    (pending_receipt, or filled with broadcast_sig) or "unknown"; a v1 reply is NEVER a v2 reservation. paid is True only when the
+    payment is on-chain; a reserve-stage refusal, the three sign/take codes and a Solana dead state give paid False. why is the node's
+    dead/refusal reason kept verbatim; FUNDS: when a dead intent's why says the single-use ref was spent by a fill on ANOTHER offer,
+    guidance says that earlier payment went to the other offer (NOT nothing) and a new take needs a fresh ref. A bare 401 (a pk_ key
+    on the bearer-only take route, no recognized node code) maps to the hosted_vault_required refusal with the vault opt-in guidance.
+    The raw fill is passed through untouched and is never rendered or logged. Mirrors readHostedV2SwapTake. PURE, never raises."""
     outer = reply if isinstance(reply, dict) else {}
     wrapped = isinstance(outer.get("body"), dict)
     r = outer["body"] if wrapped else outer
@@ -808,6 +819,7 @@ def read_hosted_v2_swap_take(reply, status=None):
     state = _as_str(r.get("state"), 20)
     release = _as_str(r.get("release"), 20)
     note = _as_str(r.get("note"), 400)
+    why = _as_str(r.get("why"), 200)
     broadcast_sig = _as_str(r.get("broadcast_sig"), 200)
     idempotent_replay = r.get("idempotent_replay") is True
     version = "unknown"
@@ -825,18 +837,34 @@ def read_hosted_v2_swap_take(reply, status=None):
     node_ok_false = r.get("ok") is False
     sign_stage_fail = stage == "sign" or code in ("vault_sign_failed", "v2_payer_changed", "take_in_progress")
     reserve_stage_refusal = stage == "reserve" and (node_ok_false or code is not None)
-    is_refusal = node_ok_false or reserve_stage_refusal or sign_stage_fail or (code is not None and is_v2_error_code(code))
-    refusal = v2_error_of({"code": code, "status": http_status, "body": r}) if is_refusal else None
+    # a bare 401 on the bearer-only take route (a pk_ key, no recognized node code) is a vault-required refusal, not an unknown reauth.
+    is_401_vault_required = http_status == 401 and not (code is not None and is_v2_error_code(code))
+    is_refusal = is_401_vault_required or node_ok_false or reserve_stage_refusal or sign_stage_fail or (code is not None and is_v2_error_code(code))
+    # map the 401 to the hosted_vault_required refusal with the vault opt-in guidance; every other refusal keeps its v2_error_of kind.
+    if not is_refusal:
+        refusal = None
+    elif is_401_vault_required:
+        refusal = {"code": "hosted_vault_required", "known": True, "kind": "reauth", "retry": False, "status": 401,
+                   "fields": [], "guidance": HOSTED_V2_CODES["hosted_vault_required"]}
+    else:
+        refusal = v2_error_of({"code": code, "status": http_status, "body": r})
     paid = False
     if not is_refusal and state != "dead":
         if state in ("broadcast", "landed"):
             paid = True
         elif version == "v1" and (stage == "pending_receipt" or (stage == "filled" and broadcast_sig is not None)):
             paid = True
+    # FUNDS: a dead intent whose `why` says the single-use ref was spent by a fill on ANOTHER offer means that earlier payment went to
+    # the other offer (it was NOT nothing); never say nothing was paid and never invite a new take without flagging where it went.
+    why_l = why.lower() if why else ""
+    spent_elsewhere = state == "dead" and why is not None and why != "" and (
+        "spent" in why_l or "filled" in why_l or "another offer" in why_l or "other offer" in why_l)
     if refusal:
         guidance = refusal["guidance"]
     elif state == "dead":
-        guidance = "the reservation is dead (nothing was paid): a new take is allowed"
+        guidance = ("this reservation is dead because the payment ref was already spent by a fill on another offer: that earlier "
+                    "payment went to the other offer (it was NOT nothing). To take this offer sign a NEW payment with a fresh ref."
+                    ) if spent_elsewhere else "the reservation is dead (nothing was paid): a new take is allowed"
     else:
         guidance = None
     ok = False if is_refusal else (r.get("ok") if isinstance(r.get("ok"), bool) else version != "unknown")
@@ -847,5 +875,5 @@ def read_hosted_v2_swap_take(reply, status=None):
         "fill": r.get("fill") if r.get("fill") is not None else None,
         "fill_txid": _as_str(r.get("fill_txid"), 200),
         "next": r.get("next") if r.get("next") is not None else None,
-        "note": note, "paid": paid, "refusal": refusal, "guidance": guidance,
+        "note": note, "why": why, "paid": paid, "refusal": refusal, "guidance": guidance,
     }

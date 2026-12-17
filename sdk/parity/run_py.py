@@ -112,7 +112,8 @@ def _build_hosted_take(k):
 def _read_hosted_take(k):
     r = poascan.read_hosted_v2_swap_take(k.get("reply"), status=k.get("status"))
     return {"ok": r["ok"], "version": r["version"], "stage": r["stage"], "state": r["state"], "paid": r["paid"], "idempotent_replay": r["idempotent_replay"],
-            "refusal_code": r["refusal"]["code"] if r["refusal"] else None, "refusal_kind": r["refusal"]["kind"] if r["refusal"] else None}
+            "refusal_code": r["refusal"]["code"] if r["refusal"] else None, "refusal_kind": r["refusal"]["kind"] if r["refusal"] else None,
+            "why": r["why"], "guidance": r["guidance"]}
 
 
 def _swap_v2_min_want(k):

@@ -456,6 +456,14 @@ class HostedV2SwapTakeTest(unittest.TestCase):
         self.assertEqual(pk["auth"], "bearer")
         self.assertEqual(pk["reason_code"], "hosted_vault_required")
         self.assertIsNone(pk["path"])
+        # an own verified-address account (no vault) does NOT use this bearer-only take: typed refusal pointing at the intent path
+        byo = build_hosted_v2_swap_take("OFR", account={"verifiedWantLink": True})
+        self.assertFalse(byo["ok"])
+        self.assertEqual(byo["auth"], "bearer")
+        self.assertEqual(byo["reason_code"], "own_verified_use_byo_intent")
+        self.assertIsNone(byo["path"])
+        self.assertIsNone(byo["body"])
+        self.assertEqual(byo["guidance"], "/api/hosted/swap-v2-intent")
         with self.assertRaises(SwapValidationError):
             build_hosted_v2_swap_take("")
         with self.assertRaises(SwapValidationError):
@@ -495,3 +503,22 @@ class HostedV2SwapTakeTest(unittest.TestCase):
         self.assertTrue(read_hosted_v2_swap_take({"ok": True, "stage": "reserved", "state": "broadcast", "release": "attested"})["paid"])
         with_fill = read_hosted_v2_swap_take({"ok": True, "stage": "reserved", "state": "reserved", "release": "attested", "fill": {"type": "swap-fill"}})
         self.assertEqual(with_fill["fill"], {"type": "swap-fill"})
+
+    def test_read_401_and_dead_spent_elsewhere(self):
+        # a pk_ key on the bearer-only take route 401s: map it to the hosted_vault_required refusal with the vault opt-in guidance
+        unauth = read_hosted_v2_swap_take({"ok": False}, status=401)
+        self.assertFalse(unauth["ok"])
+        self.assertEqual(unauth["refusal"]["code"], "hosted_vault_required")
+        self.assertEqual(unauth["refusal"]["kind"], "reauth")
+        self.assertIn("vault", unauth["guidance"])
+        # FUNDS: a dead intent whose why says the single-use ref was spent by a fill on ANOTHER offer: never claim nothing was paid
+        spent = read_hosted_v2_swap_take({"ok": True, "stage": "reserved", "state": "dead", "release": "attested", "why": "ref spent by a fill on another offer"})
+        self.assertFalse(spent["paid"])
+        self.assertEqual(spent["why"], "ref spent by a fill on another offer")
+        self.assertNotIn("nothing was paid", spent["guidance"])
+        self.assertIn("went to the other offer", spent["guidance"])
+        self.assertIn("NEW payment", spent["guidance"])
+        # a plain dead (no spent-elsewhere why) still reads nothing paid
+        plain_dead = read_hosted_v2_swap_take({"ok": True, "stage": "reserved", "state": "dead", "release": "attested", "why": "blockhash expired before landing"})
+        self.assertEqual(plain_dead["why"], "blockhash expired before landing")
+        self.assertIn("nothing was paid", plain_dead["guidance"])

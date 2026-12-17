@@ -472,6 +472,14 @@ test("buildHostedV2SwapTake: bearer request, pk_-only refusal, missing offer thr
   assert.equal(pk.reasonCode, "hosted_vault_required");
   assert.equal(pk.path, null);
   assert.doesNotMatch(pk.reason, /pk_[A-Za-z0-9]/); // no key material echoed
+  // an own verified-address account (no vault) does NOT use this bearer-only take: typed refusal pointing at the intent path
+  const byo = buildHostedV2SwapTake({ offer: "OFR", account: { verifiedWantLink: true } });
+  assert.equal(byo.ok, false);
+  assert.equal(byo.auth, "bearer");
+  assert.equal(byo.reasonCode, "own_verified_use_byo_intent");
+  assert.equal(byo.path, null);
+  assert.equal(byo.body, null);
+  assert.equal(byo.guidance, "/api/hosted/swap-v2-intent");
   // missing offer id throws (nothing is sent)
   assert.throws(() => buildHostedV2SwapTake({ offer: "" }), SwapValidationError);
   assert.throws(() => buildHostedV2SwapTake({}), SwapValidationError);
@@ -522,4 +530,25 @@ test("readHostedV2SwapTake: idempotent replay, refusals and Solana dead pay noth
   // the raw fill is passed through untouched and never a string the reader built
   const withFill = readHostedV2SwapTake({ ok: true, stage: "reserved", state: "reserved", release: "attested", fill: { type: "swap-fill" } });
   assert.deepEqual(withFill.fill, { type: "swap-fill" });
+});
+
+test("readHostedV2SwapTake: a bare 401 is vault-required, and a dead ref spent elsewhere keeps the funds note", () => {
+  // a pk_ key on the bearer-only take route 401s: map it to the hosted_vault_required refusal with the vault opt-in guidance
+  const unauth = readHostedV2SwapTake({ ok: false }, { status: 401 });
+  assert.equal(unauth.ok, false);
+  assert.equal(unauth.refusal.code, "hosted_vault_required");
+  assert.equal(unauth.refusal.kind, "reauth");
+  assert.match(unauth.guidance, /vault/);
+  assert.doesNotMatch(unauth.guidance, /pk_[A-Za-z0-9]/);
+  // FUNDS: a dead intent whose why says the single-use ref was spent by a fill on ANOTHER offer: never claim nothing was paid
+  const spent = readHostedV2SwapTake({ ok: true, stage: "reserved", state: "dead", release: "attested", why: "ref spent by a fill on another offer" });
+  assert.equal(spent.paid, false);
+  assert.equal(spent.why, "ref spent by a fill on another offer");
+  assert.doesNotMatch(spent.guidance, /nothing was paid/);
+  assert.match(spent.guidance, /went to the other offer/);
+  assert.match(spent.guidance, /NEW payment/);
+  // a plain dead (no spent-elsewhere why, e.g. blockhash expiry) still reads nothing paid
+  const plainDead = readHostedV2SwapTake({ ok: true, stage: "reserved", state: "dead", release: "attested", why: "blockhash expired before landing" });
+  assert.equal(plainDead.why, "blockhash expired before landing");
+  assert.match(plainDead.guidance, /nothing was paid/);
 });

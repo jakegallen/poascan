@@ -544,9 +544,10 @@ export const HOSTED_V2_ROUTES = Object.freeze({
   byoIntent: "hosted_byo_intent",   // POST /api/hosted/swap-v2-intent { offer, signed_tx }, then poll
   v1Hosted: "v1_hosted",            // not a v2 offer: take it through the v1 hosted flow (not this split)
 });
-// The refusal reason codes hostedV2Decision returns when no usable v2 hosted route applies, each mapped to a one-line explanation.
+// The refusal reason codes the hostedV2Decision and buildHostedV2SwapTake refusals return, each mapped to a one-line explanation.
 export const HOSTED_V2_CODES = Object.freeze({
   hosted_vault_required: "this is a pk_-only account: a hosted take of a v2 offer needs a vault. Opt a mining address into a vault first (go.md \"EXISTING ACCOUNTS: already mining?\" option (a)), then POST /api/link-auto to link it. Never share, paste or send your key.",
+  own_verified_use_byo_intent: "an own verified-address account does NOT use the bearer-only /api/hosted/swap-take: it signs its own payment (do NOT broadcast) and reserves via POST /api/hosted/swap-v2-intent. Route with hostedV2Decision and build the body with buildHostedV2IntentReserve.",
   swap_v2_unverified: "the offer version could not be read: resolve it from GET /api/tx/<offer> before a hosted take (fail closed, do not assume v1).",
   not_v2_offer: "not a v2 offer: take it through the v1 hosted flow, not the v2 intent split.",
   chain_unsupported: "v2 hosted takes support solana, ethereum and base only.",
@@ -682,13 +683,16 @@ export function classifyHostedV2Reply(x) {
 /**
  * S11.5 extension item 8: build the HOSTED VAULT v2 take request, POST /api/hosted/swap-take { offer }, bearer. A vault (hosted
  * custody) account lets the node build and pay the v2 payment and reserve the offer; this helper signs nothing and sends nothing, it
- * only shapes the request a bearer client POSTs. This route serves a vault account only: pass account to have the builder refuse a
- * pk_-only account (no vault, no verified want link) with the typed reason hosted_vault_required and the vault opt-in guidance; it
- * never asks for or prints a key. Use hostedV2Decision to route first; call this for the vault_take branch. offer is the offer-id
- * string or an object carrying id / offer / offer_id. Returns, on a usable request,
+ * only shapes the request a bearer client POSTs. This route serves a VAULT account only: pass account to have the builder refuse a
+ * non-vault account with a typed reason and no request body, never asking for or printing a key. A pk_-only account (no vault, no
+ * verified want link) is refused with hosted_vault_required and the vault opt-in guidance; an own verified-address account
+ * (verifiedWantLink:true, no vault) is refused with own_verified_use_byo_intent, which points at hostedV2Decision and
+ * buildHostedV2IntentReserve (that account reserves via POST /api/hosted/swap-v2-intent, not this take). Use hostedV2Decision to
+ * route first; call this for the vault_take branch. offer is the offer-id string or an object carrying id / offer / offer_id.
+ * Returns, on a usable request,
  *   { ok:true, method:"POST", path:"/api/hosted/swap-take", body:{ offer }, auth:"bearer" }
- * and on a pk_-only account,
- *   { ok:false, method:null, path:null, body:null, auth:"bearer", reasonCode:"hosted_vault_required", guidance, reason }.
+ * and on a refused account,
+ *   { ok:false, method:null, path:null, body:null, auth:"bearer", reasonCode, guidance, reason }.
  * Throws SwapValidationError on a missing offer id (nothing is sent). PURE: no network, no keys, nothing signed or broadcast.
  */
 export function buildHostedV2SwapTake({ offer, account } = {}) {
@@ -703,8 +707,14 @@ export function buildHostedV2SwapTake({ offer, account } = {}) {
     const auth = typeof a.auth === "string" ? a.auth.toLowerCase() : null;
     const vault = a.vault === true && auth !== "pk";
     const verifiedWantLink = a.verifiedWantLink === true;
-    // pk_-only: neither a vault (bearer) account nor a verified own address can use a hosted vault take; refuse with guidance.
-    if (!vault && !verifiedWantLink) {
+    // only a vault (bearer) account uses this route: the node builds and pays. Refuse every non-vault account with a typed reason.
+    if (!vault) {
+      // own verified address: it reserves with its OWN signed bytes via /api/hosted/swap-v2-intent, not this bearer-only take.
+      if (verifiedWantLink) {
+        return { ok: false, method: null, path: null, body: null, auth: "bearer",
+          reasonCode: "own_verified_use_byo_intent", guidance: HOSTED_V2.intentPath, reason: HOSTED_V2_CODES.own_verified_use_byo_intent };
+      }
+      // pk_-only: neither a vault nor a verified own address can take a v2 offer; refuse with the vault opt-in guidance.
       return { ok: false, method: null, path: null, body: null, auth: "bearer",
         reasonCode: "hosted_vault_required", guidance: HOSTED_V2.linkAutoPath, reason: HOSTED_V2_CODES.hosted_vault_required };
     }
@@ -716,14 +726,18 @@ export function buildHostedV2SwapTake({ offer, account } = {}) {
  * S11.5 extension item 8: read a hosted vault v2 swap-take reply (POST /api/hosted/swap-take answer), the gap readV2Intent leaves. It
  * keeps stage and note, and it tells a v2 reservation from a v1 held payment so a caller never drives the v1 receipt flow on a v2 take.
  * reply may be the node body or a wrapped { status, body }; pass { status } to supply the HTTP status for an unknown refusal code.
- * Returns { ok, version, stage, state, offer, ref, release, idempotentReplay, fill, fillTxid, next, note, paid, refusal, guidance }:
+ * Returns { ok, version, stage, state, offer, ref, release, idempotentReplay, fill, fillTxid, next, note, why, paid, refusal, guidance }:
  *   - version is "v2" when release === "attested" (or a reserved stage carries a v2 state), "v1" when stage is pending_receipt or
  *     filled with broadcast_sig, otherwise "unknown". A v1 reply is returned with version "v1" and is NEVER a v2 reservation.
  *   - idempotentReplay true: the same intent came back (never a second payment).
  *   - paid is true only when the payment is on-chain (state broadcast or landed, or a v1 held payment). A reserve-stage refusal, the
  *     three sign/take codes (take_in_progress, v2_payer_changed, vault_sign_failed) and a Solana dead state all give paid:false
  *     (nothing was broadcast, or the blockhash expired): a new take is allowed.
+ *   - why is the node's dead/refusal reason kept verbatim. FUNDS: when a dead intent's why says the single-use ref was spent by a
+ *     fill on ANOTHER offer, guidance says that earlier payment went to the other offer (NOT nothing) and a new take needs a fresh ref.
  *   - refusal carries the v2ErrorOf classification (kind from the code, else the HTTP status) when the reply is a refusal, else null.
+ *     A bare 401 (a pk_ key on the bearer-only take route, no recognized node code) maps to the hosted_vault_required refusal with the
+ *     vault opt-in guidance.
  *   - the raw fill is passed through UNTOUCHED and is never rendered or logged; the poll path for step 3 stays hostedV2IntentStatusPath.
  * PURE, never throws.
  */
@@ -737,6 +751,7 @@ export function readHostedV2SwapTake(reply, { status } = {}) {
   const state = asStr(r.state, 20);
   const release = asStr(r.release, 20);
   const note = asStr(r.note, 400);
+  const why = asStr(r.why, 200);
   const broadcastSig = asStr(r.broadcast_sig, 200);
   const idempotentReplay = asBool(r.idempotent_replay);
   let version = "unknown";
@@ -749,8 +764,14 @@ export function readHostedV2SwapTake(reply, { status } = {}) {
   const nodeOkFalse = r.ok === false;
   const signStageFail = stage === "sign" || code === "vault_sign_failed" || code === "v2_payer_changed" || code === "take_in_progress";
   const reserveStageRefusal = stage === "reserve" && (nodeOkFalse || code != null);
-  const isRefusal = nodeOkFalse || reserveStageRefusal || signStageFail || (code != null && isV2ErrorCode(code));
-  const refusal = isRefusal ? v2ErrorOf({ code, status: httpStatus, body: r }) : null;
+  // a bare 401 on the bearer-only take route (a pk_ key, no recognized node code) is a vault-required refusal, not an unknown reauth.
+  const is401VaultRequired = httpStatus === 401 && !(code != null && isV2ErrorCode(code));
+  const isRefusal = is401VaultRequired || nodeOkFalse || reserveStageRefusal || signStageFail || (code != null && isV2ErrorCode(code));
+  // map the 401 to the hosted_vault_required refusal with the vault opt-in guidance; every other refusal keeps its v2ErrorOf kind.
+  const refusal = !isRefusal ? null
+    : is401VaultRequired
+      ? { code: "hosted_vault_required", known: true, kind: "reauth", retry: false, status: 401, fields: [], guidance: HOSTED_V2_CODES.hosted_vault_required }
+      : v2ErrorOf({ code, status: httpStatus, body: r });
   // paid: the taker's payment is on-chain only when broadcast/landed (v2) or a v1 held payment (pending_receipt/filled). A reserved
   // stage holds a signed payment that is NOT broadcast; a refusal and a dead (blockhash-expired) intent paid nothing.
   let paid = false;
@@ -758,9 +779,17 @@ export function readHostedV2SwapTake(reply, { status } = {}) {
     if (state === "broadcast" || state === "landed") paid = true;
     else if (version === "v1" && (stage === "pending_receipt" || (stage === "filled" && broadcastSig != null))) paid = true;
   }
+  // FUNDS: a dead intent whose `why` says the single-use ref was spent by a fill on ANOTHER offer means that earlier payment went to
+  // the other offer (it was NOT nothing); never say nothing was paid and never invite a new take without flagging where it went.
+  const whyL = why ? why.toLowerCase() : "";
+  const spentElsewhere = state === "dead" && why != null && why !== ""
+    && (whyL.includes("spent") || whyL.includes("filled") || whyL.includes("another offer") || whyL.includes("other offer"));
   const guidance = refusal ? refusal.guidance
-    : state === "dead" ? "the reservation is dead (nothing was paid): a new take is allowed"
-    : null;
+    : state === "dead"
+      ? (spentElsewhere
+          ? "this reservation is dead because the payment ref was already spent by a fill on another offer: that earlier payment went to the other offer (it was NOT nothing). To take this offer sign a NEW payment with a fresh ref."
+          : "the reservation is dead (nothing was paid): a new take is allowed")
+      : null;
   const ok = isRefusal ? false : (typeof r.ok === "boolean" ? r.ok : version !== "unknown");
   return {
     ok, version, stage, state,
@@ -769,6 +798,6 @@ export function readHostedV2SwapTake(reply, { status } = {}) {
     fill: r.fill != null ? r.fill : null, // untouched; never render or log
     fillTxid: asStr(r.fill_txid, 200),
     next: r.next != null ? r.next : null,
-    note, paid, refusal, guidance,
+    note, why, paid, refusal, guidance,
   };
 }

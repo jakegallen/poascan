@@ -2277,7 +2277,7 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `freshHealth` | function | `(reply: unknown): FreshHealth` | GET /api/v1/health normalized to a compact freshness view. |
 | `fxRate` | function | `(fx: unknown): FxRate` | GET /fx normalized. |
 | `HOSTED_V2` | const | `{ readonly takePath: string; readonly intentPath: string; readonly linkAutoPath: string }` | S11.5 item 3: the HOSTED take split for a swap v2 (attested release) offer. |
-| `HOSTED_V2_CODES` | const | `Readonly<Record<string, string>>` | The refusal reason codes hostedV2Decision returns when no usable v2 hosted route applies, each mapped to a one-line explanation. |
+| `HOSTED_V2_CODES` | const | `Readonly<Record<string, string>>` | The refusal reason codes the hostedV2Decision and buildHostedV2SwapTake refusals return, each mapped to a one-line explanation. |
 | `HOSTED_V2_ROUTES` | const | `{ readonly vaultTake: string; readonly byoIntent: string; readonly v1Hosted: string }` | The route labels hostedV2Decision returns. |
 | `hostedV2Decision` | function | `(input?: { offer?: string \| Record<string, unknown>; account?: { vault?: boolean; verifiedWantLink?: boolean; auth?: "bearer" \| "pk" \| null } })...` | Decide the hosted take route for a swap v2 (attested release) offer from the account's auth capability, or refuse with guidance. |
 | `hostedV2IntentStatusPath` | function | `(input: { offer?: string; ref?: string }): string` | The HOSTED status path for your own intent: GET /api/hosted/swap-v2-intent with the offer id and payment reference as query parameters. |
