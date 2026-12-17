@@ -425,7 +425,7 @@ export interface V2ErrorDescriptor { code: string | null; known: boolean; kind: 
 export declare function v2ErrorOf(e: unknown): V2ErrorDescriptor;
 export declare function isV2ErrorCode(code: unknown): boolean;
 
-// S9 part 2 (unreleased): the swap v2 (attested release) intent path. Pure builders and readers; no network, no keys, no broadcast.
+// S9 part 2: the swap v2 (attested release) intent path. Pure builders and readers; no network, no keys, no broadcast.
 export declare const V2_INTENT: {
   readonly selfCustodyPath: string; readonly hostedReservePath: string; readonly publicStatusBase: string;
   readonly minWant: Readonly<Record<string, string>>; readonly nativeAsset: Readonly<Record<string, string>>;

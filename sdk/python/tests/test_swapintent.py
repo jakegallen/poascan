@@ -1,4 +1,4 @@
-"""S9 part 2 (unreleased): the v2 intent-path helpers are pure, offline and sign/broadcast nothing. Hermetic: no fixture, no network;
+"""S9 part 2: the v2 intent-path helpers are pure, offline and sign/broadcast nothing. Hermetic: no fixture, no network;
 the builders only shape a request from inputs the caller already signed, and the readers normalize a reply dict. Mirrors
 sdk/js/test/swapintent.test.js."""
 import unittest

@@ -1755,13 +1755,13 @@ It stops new offers, takes and payments. A payment already handed to your payer,
 5. If a write outcome is unknown, read state. Do not guess and resend. For a grade or answer, that read is `submissionLanded` (see [Check first, then resend](#check-first-then-resend)).
 6. Use [Emblem Wallet](https://emblemvault.ai) for the signer and payer so keys stay in the wallet. Run it pinned, never installed globally: see [Getting started](#getting-started).
 
-## Ask and TTL guards (unreleased)
+## Ask and TTL guards
 
 The builders validate every self-custody `swap-offer` before it is signed. `validateSwapAsk` requires the ask to be a plain decimal string at the asset's precision (9 for SOL, 18 for ETH), greater than zero, under the SDK's per-asset maximum, and (for SOL) below the 2^64 lamport ceiling. The 2^64 ceiling is the Solana lamport u64, so it bounds SOL only; ETH and other assets are bounded by the per-asset maximum alone. It never rewrites the string, because the string is signed content. `validateSwapTtl` holds the shared window of 61 to 2592000 seconds. A bad ask or TTL throws `SwapValidationError` (a `TypeError`, so old catch blocks still catch it) with `.issues`. The planner shares the same limits, and `createOfferSafe` sends the canonical ask string rather than a truncated float, so a sub-lamport ask can no longer round to zero and misprice an offer.
 
 Numbers are only accepted when their plain form already fits the precision. Pass the ask as a string (not a float) to keep the exact value you sign. Never send payment outside the network.
 
-## Swap v2 is refused (unreleased)
+## Swap v2 is refused
 
 This SDK version never signs or broadcasts a swap v2 (attested release) payment or fill. `isSwapV2Offer` detects a v2 offer row, and every v1 self-custody builder and take path refuses a v2 offer with `swap_v2_unsupported` (a `SwapV2UnsupportedError`, with `isSwapV2Unsupported` to detect it) instead of building a v1 shaped body that would lose funds. Any of `v`, `release`, `raw` or `proof` on a v1 builder throws rather than being dropped. For a v2 offer, take it through the node intent path: the SDK now shapes that request for you (`buildV2IntentReserve` around a swap-fill you signed yourself, or `buildHostedV2IntentReserve` for hosted bring-your-own-bytes) and reads the intent status, but it still signs nothing and broadcasts nothing. You sign the fill or the payment, you never broadcast it yourself, and a payment made outside the intent path cannot release a v2 escrow. See [Taking a v2 offer](#swaps).
 

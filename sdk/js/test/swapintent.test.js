@@ -1,4 +1,4 @@
-// S9 part 2 (unreleased): the v2 intent-path helpers are pure, offline and sign/broadcast nothing. Hermetic: no fixture, no network;
+// S9 part 2: the v2 intent-path helpers are pure, offline and sign/broadcast nothing. Hermetic: no fixture, no network;
 // the builders only shape a request from inputs the caller already signed, and the readers normalize a reply object. Regression
 // matrix for the S9 part 2 tester report. Mirrors sdk/python/tests/test_swapintent.py.
 import { test } from "node:test";
