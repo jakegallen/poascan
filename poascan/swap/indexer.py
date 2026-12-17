@@ -410,6 +410,44 @@ def _scan_order(ids, known, recovery=None):
     kn = set(known)
     return [t for t in ids if t in kn] + [t for t in ids if t not in kn][::-1]
 
+def _parse_stored_body(raw):
+    """Parse a swap_events.json body. None when empty, not a dict, an empty dict, or truncated past parse (the body is
+    stored as json.dumps(b)[:20000], so a long body can be cut mid-JSON). Pure: no reads."""
+    if not raw: return None
+    try:
+        b = json.loads(raw) if isinstance(raw, str) else raw
+    except Exception:
+        return None
+    return b if isinstance(b, dict) and b else None
+
+def recovered_body(txid):
+    """The swap tx body POAScan stored while indexing the offer or fill (swap_events.json), for the archive fallback on
+    /api/v1/tx when neither the node nor the fast index can serve it. No upstream read. None when nothing is stored or
+    the stored JSON does not parse. The caller gates this on POASCAN_SWAP_RECOVERY."""
+    if not txid: return None
+    try:
+        row = H.q1("SELECT json FROM swap_events WHERE txid=?", (txid,))
+    except Exception:
+        return None
+    return _parse_stored_body(row["json"] if row else None)
+
+def is_thin_archive(body):
+    """True when an archived body carries no tx detail (only epoch, and maybe the sampled answer): the body-less case
+    swap body recovery fills. Pure."""
+    if not isinstance(body, dict): return True
+    return not any(k not in ("epoch", "answer") for k in body)
+
+def recover_archive_body(thin_body, stored):
+    """Given a thin archive body and a stored swap body, return (body, recovered). When the archive body is thin and a
+    stored body exists, the stored body is used with the archived epoch kept (and the sampled answer when the stored
+    body has none); otherwise the thin body is returned unchanged and recovered is False. Pure: no reads, no env."""
+    if not is_thin_archive(thin_body) or not isinstance(stored, dict) or not stored:
+        return thin_body, False
+    body = dict(stored)
+    body["epoch"] = thin_body.get("epoch")
+    if thin_body.get("answer"): body.setdefault("answer", thin_body["answer"])
+    return body, True
+
 def ingest_events(now):
     """Read each archived swap tx's detail once, then re-read the pending (non-final) ones until final; resolve offers."""
     known = {r["txid"]: r for r in H.q("SELECT txid, offer_id, final, checked, dropped, first_seen FROM swap_events")}

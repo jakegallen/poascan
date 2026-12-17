@@ -1148,8 +1148,21 @@ def archived_tx(tid):
     body = {"epoch": row["epoch"]}
     if a and a["text"]: body["answer"] = a["text"]
     at = row["last_seen"] or row["first_seen"]
-    return dict(row, body=body, found=True, source="archive", source_label="POAScan archive", as_of=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(at))) if at else None,
-                note="From POAScan's archive. Parents, nonce and signature are not archived; Source JSON on minepoa.com has them when the node serves this tx.")
+    source = "archive"; label = "POAScan archive"
+    note = "From POAScan's archive. Parents, nonce and signature are not archived; Source JSON on minepoa.com has them when the node serves this tx."
+    # Swap body recovery (POASCAN_SWAP_RECOVERY, default off): a swap offer or fill POAScan has listed but whose node
+    # body it cannot serve still has the body POAScan stored while indexing it (swap_events.json). When the archive body
+    # is thin (epoch only), fill it from that stored copy and say where it came from. Flag off: body and source are
+    # unchanged, byte-identical to today.
+    if SW.RECOVERY:
+        rb = SW.recovered_body(tid)
+        if rb:
+            body, recovered = SW.recover_archive_body(body, rb)
+            if recovered:
+                source = "archive+swap"; label = "POAScan archive, body recovered from the indexed swap event"
+                note = "From POAScan's record of the swap offer or fill, stored while indexing it. The sealed grade is never stored; Source JSON on minepoa.com has the full tx when the node serves it."
+    return dict(row, body=body, found=True, source=source, source_label=label, as_of=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(at))) if at else None,
+                note=note)
 
 def chains_notice():
     """upstream_notice while minepoa has /api/chains paused: wallet links are the last mirrored copy (as_of its last good read)."""
