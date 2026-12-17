@@ -501,15 +501,22 @@ def _known_set(known):
     """The recognized vocabulary to classify against: the caller's set when given, else the ENGINE_TYPES fallback. A
     caller value is coerced to a frozenset of its stripped non-empty string members, so a bare string names the single
     type it is (known="join" means only "join"), never the set of its characters (which would let "jo" read known by
-    substring); a non-string, non-collection value falls back to ENGINE_TYPES."""
+    substring); a dict names its keys, any other iterable (a generator, a set view) is materialized the same way, and a
+    non-string, non-iterable (or bytes) value falls back to ENGINE_TYPES."""
     if known is None:
         return ENGINE_TYPES
     if isinstance(known, str):
         s = known.strip()
         return frozenset({s}) if s else frozenset()
-    if isinstance(known, (set, frozenset, list, tuple)):
-        return frozenset(m.strip() for m in known if isinstance(m, str) and m.strip())
-    return ENGINE_TYPES
+    if isinstance(known, (bytes, bytearray)):
+        return ENGINE_TYPES
+    if isinstance(known, dict):
+        known = known.keys()
+    try:
+        members = list(known)
+    except TypeError:
+        return ENGINE_TYPES
+    return frozenset(m.strip() for m in members if isinstance(m, str) and m.strip())
 
 
 def is_known_type(t, known=None):

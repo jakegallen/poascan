@@ -39,6 +39,12 @@ check("non-string type is unknown (None)", V2.is_known_type(None) is False)
 check("non-string type is unknown (int)", V2.is_known_type(7) is False)
 check("a caller known set overrides the default (only foo known)", V2.is_known_type("foo", known={"foo"}) is True and V2.is_known_type("join", known={"foo"}) is False)
 check("a bare-string known set names one type, not its characters", V2.is_known_type("join", known="join") is True and V2.is_known_type("jo", known="join") is False)
+check("a dict known set names its keys", V2.is_known_type("foo", known={"foo": 1, "bar": 2}) is True and V2.is_known_type("join", known={"foo": 1}) is False)
+check("a generator known set is materialized, not dropped to the default", V2.is_known_type("foo", known=(t for t in ["foo", "bar"])) is True and V2.is_known_type("join", known=(t for t in ["foo"])) is False)
+check("a set view (dict.keys()) is a known set", V2.is_known_type("foo", known={"foo": 1}.keys()) is True)
+check("a non-iterable known falls back to the default (join stays known)", V2.is_known_type("join", known=7) is True)
+check("a bytes known falls back to the default (not its byte values)", V2.is_known_type("join", known=b"foo") is True)
+check("a dict-keyed known set reclassifies rows", V2.unknown_type_rows([{"type": "join", "n": 2}], known={"foo": 1}) == [{"type": "join", "n": 2}])
 
 # ---- drift guard: every type the rest of the code already names reads known (ENGINE_TYPES cannot fall behind) ----
 from poascan.htmlcache import TX_TYPES as _TXT
