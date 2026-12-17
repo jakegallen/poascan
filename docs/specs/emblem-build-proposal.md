@@ -588,3 +588,98 @@ Flag name and default off (or "no flag" with the reason), flag-off snapshot test
 byte-compare), Decimal or string money tests where money is touched, acceptance tests from this doc wired into
 `deploy.yml`, CI green, gitleaks clean, UNVERIFIED items listed in the PR body, link to this doc and the workstream
 number.
+
+
+---
+
+## 21. Zero-downtime deploys: read replica beside the single writer (P1)
+
+Added Dec 16, 2026, after Jake approved zero-downtime deploys in chat. This is the pick for the overlap design left open
+in 1d. Branch `feat-zero-downtime` (code, Dockerfile and docs only). Flags: `POASCAN_ROLE` (`writer`, the default, or
+`replica`) and `POASCAN_ZD_REPLICATION` (default `0`). With the defaults the process behaves exactly as today: one
+writer, indexer on, no replication process.
+
+**Why deploys drop traffic today.** One Fly machine (`89403da6e04758`, performance-1x, 8 GB) with one volume
+(`vol_4oj6qkk7ze0y0p2r`, 20 GB). `flyctl deploy` uses the rolling strategy, which on one machine stops it and starts it
+again on the new image. Fly does not allow the bluegreen or canary strategy for machines with attached volumes, and a
+volume attaches to one machine only. In the #364 deploy on Dec 16, the machine update began at 4:49:46 PM PT and the
+machine was started at 4:50:12 PM PT; pages then warm for minutes (see 1), which is where the 503 and 524 answers come from.
+
+**What writes the DB (read on main `e4d02dcc`).** SQLite in WAL mode (`poascan/db.py` `conn()`: `journal_mode=WAL`,
+`synchronous=NORMAL`). Writers are the indexer loops, the boot schema and migration steps in `db.init()`,
+`_record_start()`, the WAL checkpointer, close-row conversion, webhook delivery, and small request-path writes:
+check-ins (`/j`), webhook subscribe, test and delete, `/ops/e`, and the periodic visit and upstream count flushes.
+`/healthz` does one real DB read (`SELECT 1`). A second SQLite file, `/data/htmlcache.db`, holds rendered pages and is
+local to each machine. `/data/webhook.key` signs webhook deliveries and lives only on the writer's volume.
+
+**Options compared.**
+- (a) Rolling update with a read replica, single writer. Fly bluegreen is unavailable with volumes, but a second machine
+  with its own volume can hold a replica that follows the writer, and CI can update the two machines in a fixed order.
+  Reads keep being served while the writer restarts. Chosen, with Litestream.
+- (a') LiteFS. Fly marks it outside its support scope, it is pre-1.0, needs FUSE, a lease and a changed DB path, and Fly
+  warns about data loss when machines restart. Rejected.
+- (b) Warm standby that takes over. Promotion makes a second writer, so the design needs fencing, a role swap and reverse
+  replication afterwards, and an unreplicated tail can be lost or split. More moving parts than (a) for the same cost.
+  Rejected.
+- (c) Pre-warmed new machine with a health-check gate before cutover. The new machine cannot mount the writer's volume,
+  so it needs its own copy, which means the same replication as (a). Without continuous replication the copy is stale and
+  misses writes made while it warmed. Built fresh on every deploy it also pays restore and warm time each time. Rejected
+  as a separate design; its health-gate idea is kept inside (a) through `/readyz` and the deploy order.
+
+**Design (a): Litestream read replica.**
+1. Writer machine (today's machine, role `writer`): the app is unchanged. When `POASCAN_ZD_REPLICATION=1`, Litestream
+   (pinned release, checksum verified in the Dockerfile) runs beside the app and streams `/data/poascan.db` changes to a
+   replica target. Litestream v0.5 replica targets are file, S3-compatible, GCS, ABS, SFTP, WebDAV and NATS. A file
+   target on the writer's volume cannot be read by the other machine. Preferred: a target served by the writer itself on
+   the Fly private network (`.internal`), SFTP or WebDAV, so no new third-party account or bucket is needed. Fallback: a
+   bucket (Tigris on Fly) with credentials only in Fly secrets. Mark the choice UNVERIFIED in the PR body until tested
+   with the pinned version, including that `restore -f` works from that target.
+2. Replica machine (new, same size, its own 20 GB volume, role `replica`): runs `litestream restore -f` (follow mode,
+   default 1 s polling) into `/data/poascan.db`, then the app with `POASCAN_INDEXER=0` and the replica guards below.
+   Follow mode keeps the follower DB in DELETE journal mode, so every app connection on a replica must open read-only
+   (`file:...?mode=ro`) and must not run `PRAGMA journal_mode=WAL`.
+3. Replica guards (role `replica`): skip `db.init()` schema and migrations, `_record_start()`, the WAL checkpointer,
+   index cleanup, close-row conversion, webhook delivery and every other background writer. `db.write` and `db.write_tx`
+   refuse on a replica and log once. Request-path writes (check-ins, webhook writes, `/ops/e`) are forwarded to the
+   writer over `.internal` with method, path, query and body unchanged, and the writer's status and body are returned as
+   is. If the writer is unreachable, only those few routes answer 503 with `Retry-After`. Reads never forward.
+4. Replica page cache: its own `htmlcache.db` on its own volume, rendered locally from the replica DB.
+5. Webhooks: the replica never delivers, so it never needs `webhook.key`. Forwarded subscription writes are stored on
+   the writer.
+6. Readiness: `GET /readyz`. On the replica: 200 only when listening, the initial restore has finished, follow lag is
+   under `POASCAN_REPLICA_MAX_LAG_S` (default 30), and the pinned pages are loaded. Slot exempt like `/healthz`. Not in
+   OpenAPI. `/healthz` stays the Fly check.
+7. Deploy order (CI change, only in the separate approved rollout, not in the feature PR): build once; update the replica
+   machine to the new image and wait for `/readyz` 200; then update the writer machine. While the writer restarts, the
+   Fly proxy routes to the healthy replica. The writer comes back, runs its migrations, and the replica follows again.
+8. Schema changes: a migration that the previous release's code cannot read must ship in two steps (readable by the old
+   code first). Name any such migration in the PR body.
+9. Both machines take traffic in normal operation, so read capacity doubles. Total minepoa reads per day must not change:
+   the replica never runs the indexer, probes, the domains poller or fast index sync.
+10. Maintenance hold (`/data/MAINT_HOLD`) and compaction keep working on the writer. The replica holds when its own
+    marker exists, and replication is paused during compaction.
+
+**Edge cases.** Follow mode briefly takes an exclusive lock on the follower DB; `/healthz` on the replica must tolerate a
+short busy wait inside the 5 s check timeout and not flap. Replica lag after an epoch close write burst. A writer restart
+while the replica is itself restarting leaves both down, the same as today and no worse. Litestream and the app's WAL
+checkpointer on the writer must not fight: show the WAL stays bounded with replication on. The writer volume (12 GB free
+on Dec 16) must hold Litestream's local files. A replica that loses its DB restores again from the writer without
+affecting the writer. Schema on the replica only changes when the writer migrates, so the replica never migrates.
+
+**Tests (`tools/zero_downtime_test.py`, hermetic).** Default role is writer, with byte-identical responses; the replica
+opens the DB read-only and performs zero writes across boot and a sweep of every GET route; the replica refuses
+`db.write`; forwarded write routes reach a fake writer unchanged and return 503 with `Retry-After` when it is down; the
+replica never starts the indexer or webhook delivery; `/readyz` states (restoring, lagging, ready); `/healthz` survives
+a simulated follower lock. Add a local two-process Litestream follow test on a temp DB if the binary is available in CI,
+otherwise mark it UNVERIFIED.
+
+**Rollout (separate, each step needs Jake's OK).** (1) Merge the feature PR with defaults. (2) Create the replica volume
+and machine and set any replication secrets, as an operator step. (3) A separate `fly.toml` PR only if config must
+change, plus the CI deploy-order change. (4) Prove it with the deploy-window probe on two deploys: no 502, 503 or 524 on
+`/`, `/swaps`, `/api/health` and `/api/v1/txs?limit=1`.
+
+**Cost (Fly pricing page, read Dec 16, 2026).** performance-1x with 2 GB is $33.00 a month, extra RAM $6.00 per GB a
+month, volumes $0.15 per GB a month. A second performance-1x with 8 GB is $33 + 6 x $6 = $69 a month, plus a 20 GB
+volume at $3.00, so about $72 a month, plus snapshot storage above the 10 GB monthly free allowance and any bucket
+storage. The earlier $45 to $50 estimate matches a 4 GB performance-1x ($45) plus the volume, not the 8 GB size the app
+runs today.
