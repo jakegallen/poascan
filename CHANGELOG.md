@@ -11,6 +11,23 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.9.2: swap v2 hosted take builder and reply reader, v2 maker plan, dead-fill outcome reader, builder guards and full v2 error map (`@poascan/sdk` and `poascan`)
+Patch bump covering every SDK change merged since 0.9.1: S11.4(b) (#367), S11.5 item 5 wired into the builders (#379), S11.5 item 11 (#386), and the S11.5 extension items 8 (#383), 9 (#384), 10 (#385) and 13 (#387), from the Emblem Build spec (poascan#323). Read only and keyless: the SDK never signs, never holds a key and never sends payment. The 1% swap fee stays set and applied once server-side and is only surfaced, never overridden. Mostly additive; behavior changes are noted below. Not included yet: the same-transaction 1% fee check (S11.5 extension item 12), which is still being built.
+
+#### Added
+- S11.5 extension item 8 (#383): hosted vault v2 take request and reply reader. `buildHostedV2SwapTake` / `build_hosted_v2_swap_take` builds `POST /api/hosted/swap-take { offer }` with bearer auth and sends nothing; an account with no vault and no verified want link gets the typed reason `hosted_vault_required`. `readHostedV2SwapTake` / `read_hosted_v2_swap_take` reads the vault reply, tells a v2 reservation from a v1 held payment, and reports `paid: true` only when the payment is on chain. Also `HOSTED_V2`, `HOSTED_V2_ROUTES`, `HOSTED_V2_CODES`, `hostedV2Decision` / `hosted_v2_decision` and `classifyHostedV2Reply` / `classify_hosted_v2_reply`.
+- S11.5 extension item 9 (#384): `makerOfferPlan` / `maker_offer_plan` gains `v2: true` (default false, output unchanged when off). It runs `validateV2Offer` / `validate_v2_offer` and adds `version: 2`, `release: "attested"`, the checked minimums and a ready-to-send `request`: the hosted `GET /api/hosted/swap-offer` query with `v: 2`, or for `custody: "self_custody"` the unsigned `swap-offer` body with `v: 2` and `release: "attested"`.
+- S11.5 extension item 10 (#385): `v2Outcome` / `v2_outcome` tells a true v2 release from a dead-fill refund, which `releaseOf` / `release_of` cannot, because a closed v2 offer reads `filled` after both. It returns `released`, `refunded_dead_fill`, `settling` or `unknown`, and reports `settling` when params are missing. `releaseOf` / `release_of` are unchanged.
+- S11.4(b) (#367): new export `HOSTED_V2_POLL_UNAVAILABLE`.
+
+#### Changed
+- S11.4(b) (#367), behavior change: `takeFlow` / `take_flow` refuses a fresh hosted take of an offer positively detected as swap v2, with `status: "unsupported"`, `reasonCode: "hosted_v2_poll_unavailable"` and `swapV2: true`, before anything is sent or written. An unreadable version proceeds as a v1 hosted take, and a take already in flight is never blocked on resume. Callers that want a v2 hosted take use the item 8 builder and reader instead.
+- S11.5 item 5 (#379), opt-in: `createOfferSafe` / `create_offer_safe` and `reclaim` / `reclaim` gain `v2: true` (default false, v1 behavior unchanged). With it, `createOfferSafe` refuses an unsupported chain (`chain_unsupported`), a non-native want (`v2_non_native_want`) or a want below the per-chain minimum (`v2_want_below_min`) before signing. `reclaim` refuses a v2 cancel inside `expires_ts + swap_v2_settle_grace_s` with `v2_cancel_in_grace`, and fails closed when the grace or expiry cannot be read.
+- S11.5 item 11 (#386), behavior change: `v2ErrorOf` / `v2_error_of` now maps 13 more go.md v2 door codes that 0.9.1 passed through as unknown: `not_v2_offer`, `taker_no_verified_link`, `payment_mismatch`, `chain_unsupported`, `v2_offer_has_fill`, `v2_ref_known`, `v2_cutoff`, `v2_no_intent`, `v2_unknown_version`, `v2_inactive`, `v2_unregistered_ref`, `v2_ref_other_taker` and `v2_not_landed`. Each carries no field and is never retried.
+
+#### Docs
+- S11.5 extension item 13 (#387): removed the stale "unreleased" markers from helpers that shipped in 0.9.1, and fixed the `safety.md` anchor link in `self-custody.md`.
+
 ### SDK 0.9.1: swap v2 intent path, v2 guards, offer-version check and S10 market reads (`@poascan/sdk` and `poascan`)
 Patch bump covering every SDK change merged since 0.9.0: S9 parts 1 and 2, S10 parts 1 to 4 and the S10 review round, S11.4(a), S11.5 items 1, 2, 4, 5 and 6 and the opt-in minimum-give pre-flight, and S11.6 docs, from the Emblem Build spec (poascan#323). Read only and keyless: the SDK never signs, never holds a key and never sends payment. The 1% swap fee stays set and applied once server-side and is only surfaced, never overridden. Mostly additive; one return shape changed, noted below.
 
