@@ -138,6 +138,7 @@ bootgrace_test.py
 deploy_guard_test.py
 price_parity_test.py
 poaswap_market_test.py
+poaswap_market_book_test.py
 txlist_v2_test.py
 upstream_dormant_test.py
 upstream_dormant_wire_test.py
