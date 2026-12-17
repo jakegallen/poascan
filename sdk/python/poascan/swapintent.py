@@ -1,10 +1,11 @@
-"""S9 part 2 (unreleased): pure, offline helpers for the swap v2 (attested release) INTENT PATH, the only way a v2 offer is taken.
+"""S9 part 2: pure, offline helpers for the swap v2 (attested release) INTENT PATH, the only way a v2 offer is taken.
 
 The SDK holds no keys and signs nothing here either: the caller hands in an already-signed, NOT-broadcast fill (self-custody) or
 signed payment bytes (hosted bring-your-own), and these helpers only shape the request the node reserves and read the intent status
 the node returns. No network and no broadcast in this module: every function is a pure transform a client layer sends. Never submit a
 v2 fill directly and never broadcast a v2 payment yourself: a payment made outside the intent path cannot release any v2 escrow and
 PoA cannot reverse it. Mirrors sdk/js/src/swapintent.js. See go.md "Taking a v2 offer (the intent path)"."""
+import math
 import re
 from urllib.parse import quote, urlencode
 
@@ -18,7 +19,7 @@ __all__ = ["V2_INTENT", "V2_RESERVE_CODES", "is_v2_paused", "v2_min_want", "v2_m
            "classify_v2_fill_error", "V2_LATE_PAYMENT_WINDOW_S", "v2_reservation_ttl", "v2_cutoff_guard",
            "v2_reservation_life", "v2_pre_sign_guard", "v2_ref_spent_guard",
            "HOSTED_V2", "HOSTED_V2_ROUTES", "HOSTED_V2_CODES", "hosted_v2_decision", "classify_hosted_v2_reply",
-           "build_hosted_v2_swap_take", "read_hosted_v2_swap_take"]
+           "build_hosted_v2_swap_take", "read_hosted_v2_swap_take", "v2_outcome"]
 
 #: Constants for the v2 intent path. Paths are relative to BASE. min_want are the DOCUMENTED defaults in WHOLE asset units; the node
 #: value in force is operator-tunable and read from GET /api/params (see v2_min_want). intent_cutoff_s is the minimum lifetime that
@@ -877,3 +878,226 @@ def read_hosted_v2_swap_take(reply, status=None):
         "next": r.get("next") if r.get("next") is not None else None,
         "note": note, "why": why, "paid": paid, "refusal": refusal, "guidance": guidance,
     }
+# ---------- S11.5 extension item 10: dead-fill outcome reader (released, refunded_dead_fill, settling, unknown) ----------
+# go.md: a closed v2 offer reads "filled" at the node AFTER a release AND after a dead-fill refund, so filled alone is not a release.
+# release_of calls any filled row released, which is wrong once a dead fill has refunded the maker. v2_outcome combines the close-record
+# escrow refund with the node fill and the attest deadline the way #335's S11.1 fill_outcome does on the POAScan side, so a caller never
+# reads a refunded dead fill as a release. Pure: no network, no keys, no money, never raises. Mirrors sdk/js/src/swapintent.js v2Outcome.
+_OUTCOME_CAP = 10000  # sane upper bound on a published external_final_k, matching #335 _NEAR_QUORUM_K_CAP
+
+
+def _param_num(params, key):
+    """A finite numeric /api/params value, or None (a bool is not a number; a non-finite float reads as absent). Mirrors #335 _i."""
+    v = params.get(key) if isinstance(params, dict) else None
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
+    return v
+
+
+def _integral_k(params):
+    """external_final_k from params as an exact integer, or None when absent, a bool, non-finite OR fractional. Mirrors #335
+    _integral_k: a fractional k is rejected, never truncated down (which would silently lower a quorum)."""
+    k = _param_num(params, "external_final_k")
+    if k is None:
+        return None
+    if isinstance(k, float) and k != int(k):
+        return None
+    return int(k)
+
+
+def _external_final_k(params):
+    """Distinct external-final attesters a v2 release needs: external_final_k, default 3 when absent, below 1 or non-integral; a usable
+    but absurd value is capped. Mirrors #335 external_final_k (never trivially eligible, never a silently lowered quorum)."""
+    k = _integral_k(params)
+    if k is None or k < 1:
+        return 3
+    return min(k, _OUTCOME_CAP)
+
+
+def _release_eligible(qualifying_count, params):
+    """True when a count of distinct qualifying external-final attesters reaches external_final_k. A non-int or negative count is never
+    eligible. Mirrors #335 release_eligible."""
+    if not isinstance(qualifying_count, int) or isinstance(qualifying_count, bool):
+        return False
+    return qualifying_count >= _external_final_k(params)
+
+
+def _attest_deadline_ts(expires_ts, params):
+    """D = expires_ts + swap_v2_settle_grace_s + swap_v2_attest_window_s (the attest deadline), or None when expires_ts or a param is
+    absent (never guessed). Mirrors #335 deadlines()["attest_deadline_ts"]. The intent attestations.deadline_ts is the FILL deadline,
+    not D, so it is never used here."""
+    if not isinstance(expires_ts, int) or isinstance(expires_ts, bool):
+        return None
+    grace = _param_num(params, "swap_v2_settle_grace_s")
+    window = _param_num(params, "swap_v2_attest_window_s")
+    if grace is None or window is None:
+        return None
+    return expires_ts + int(grace) + int(window)
+
+
+def _has_escrow_refund(refunds, offer):
+    """Does a close-record escrow refund exist for the offer? Accepts a list of refund rows, a refunds_by_offer result ({"refunds"}),
+    a {"refunds": [...]} wrapper, or a POAScan swaps row carrying {"escrow_refund"}. A cancel refund (source "status_refund", with its
+    own txid) is NOT a dead fill and does not count. When offer is None, any dead-fill refund row counts."""
+    rows = []
+    if isinstance(refunds, list):
+        rows = refunds
+    elif isinstance(refunds, dict):
+        if isinstance(refunds.get("refunds"), list):
+            rows = refunds["refunds"]
+        elif isinstance(refunds.get("escrow_refund"), dict):
+            rows = [{"offer": _as_str(refunds.get("offer")) or _as_str(refunds.get("offer_id")), "source": "swaps_row"}]
+    want = str(offer).lower() if offer is not None else None
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        if r.get("source") == "status_refund":  # a cancel refund, not a dead fill
+            continue
+        ro = r.get("offer", r.get("offer_id"))
+        rid = str(ro).lower() if ro is not None else None
+        if want is None:
+            return True
+        if rid == want:
+            return True
+        if rid is None and r.get("source") in ("swaps_row", "close_record"):  # keyed to the queried offer
+            return True
+    return False
+
+
+def _refunds_supplied(refunds):
+    """Was a refund source actually passed and checked, vs omitted? A deadline-based release is only sound when a dead-fill refund can
+    be ruled out, which needs a supplied source; a missing source reads refunds_unknown, never "no refund". Accepts the same shapes as
+    _has_escrow_refund: a list (even empty, meaning checked with none for the offer), a {"refunds": [...]} wrapper, or a swaps row with
+    escrow_refund."""
+    if isinstance(refunds, list):
+        return True
+    if isinstance(refunds, dict):
+        if isinstance(refunds.get("refunds"), list):
+            return True
+        if isinstance(refunds.get("escrow_refund"), dict):
+            return True
+    return False
+
+
+def _looks_v1(intent):
+    """Is the intent a v1 (receipt-path) read rather than a v2 attested one? A v2 read has release "attested" (or no release on a bare
+    swaps row); a v1 read carries release other than attested, a broadcast_sig, or an explicit v:1 / version 1."""
+    if not isinstance(intent, dict):
+        return False
+    rel = _as_str(intent.get("release"), 20)
+    if rel is not None and rel.lower() != "attested":
+        return True
+    if isinstance(intent.get("broadcast_sig"), str) and intent.get("broadcast_sig"):
+        return True
+    v = intent.get("v", intent.get("version"))
+    if v in (1, "1", "v1"):
+        return True
+    return False
+
+
+def _node_filled(intent):
+    """Node "filled" from a swaps row (state == "filled"), a release_of result (released is True) or a top-level filled flag."""
+    if not isinstance(intent, dict):
+        return False
+    state = _as_str(intent.get("state"), 20)
+    if state is not None and state.lower() == "filled":
+        return True
+    if intent.get("released") is True:
+        return True
+    if intent.get("filled") is True:
+        return True
+    return False
+
+
+def _fill_txids(intent):
+    """Fill txids off the intent: fill_txids (a list of non-empty strings) or a single fill_txid."""
+    if not isinstance(intent, dict):
+        return []
+    a = intent.get("fill_txids")
+    if isinstance(a, list):
+        return [x for x in a if isinstance(x, str) and x]
+    one = _as_str(intent.get("fill_txid"))
+    return [one] if one else []
+
+
+def _qualifying_count(intent):
+    """The qualified external-final attester count (NOT payment_attestations, which counts every non-maker/taker attester whatever the
+    check: go.md). Read from a published qualified field or an attestations block. An exact integer, else None."""
+    if not isinstance(intent, dict):
+        return None
+    direct = _as_int(intent.get("qualified_attestations"))
+    if direct is not None:
+        return direct
+    att = intent.get("attestations")
+    if isinstance(att, dict):
+        return _as_int(att.get("qualified_attestations", att.get("external_final_signers")))
+    return None
+
+
+def v2_outcome(offer=None, intent=None, refunds=None, balances=None, params=None, now_ts=None):
+    """S11.5 extension item 10: the outcome of a v2 attested offer that already carries a final fill, read-only and pure. Tells a true
+    release from a dead-fill refund, which release_of cannot: a closed v2 offer reads "filled" at the node after BOTH. Mirrors #335's
+    S11.1 fill_outcome and uses the same outcome names.
+
+    Inputs (all optional): offer (64-hex id, matches the refund rows); intent (a minepoa /api/swaps/<id> row, a release_of result, or a
+    read_v2_intent result: supplies node fill, fill txids, expires_ts and a qualified external-final count); refunds (a list of refund
+    rows, a refunds_by_offer result, or a swaps row with escrow_refund); balances (optional maker/taker balance view, corroboration
+    only, NEVER overrides the close-record evidence); params (GET /api/params, for external_final_k and the settle/attest windows);
+    now_ts (epoch seconds).
+
+    Returns {"outcome", "released", "refunded", "settling", "deadline_ts", "source", "reason"} where outcome is "released",
+    "refunded_dead_fill", "settling" or "unknown".
+      - "refunded_dead_fill": a close escrow_refund names the offer. Wins over everything: a refund and a late release cannot both
+        happen, and the ledger refund is authoritative even while the node still reads filled.
+      - "released": v2, node filled WITH fill txids, and EITHER the qualified external-final count reached external_final_k (direct
+        proof, no refund source needed) OR the attest deadline D plus swap_v2_att_skew_s passed AND a checked refund source was
+        supplied and named no refund. attestations.escrow_open False alone is NOT proof. A stale node read (filled, no fill txids)
+        never releases.
+      - "settling": a v2 fill neither refunded nor released yet. Missing params (D or skew unknown, count unknown) give settling, not
+        released; and a deadline-based release with no refund source passed reads settling (reason refunds_unknown), never released.
+      - "unknown": a v1 offer (reason not_v2) or no usable intent (reason no_intent).
+    release_of is unchanged; for a v2 offer it must not be used alone (see its doc note)."""
+    _ = balances  # corroboration only; the close-record evidence is authoritative and balances never override it
+    exp = _as_int(intent.get("expires_ts")) if isinstance(intent, dict) else None
+    deadline_ts = _attest_deadline_ts(exp, params) if isinstance(intent, dict) else None
+
+    def _out(outcome, source, reason, released=False, refunded=False, settling=False):
+        return {"outcome": outcome, "released": released, "refunded": refunded, "settling": settling,
+                "deadline_ts": deadline_ts, "source": source, "reason": reason}
+
+    if _looks_v1(intent):
+        return _out("unknown", "version", "not_v2")
+    if _has_escrow_refund(refunds, offer):
+        return _out("refunded_dead_fill", "close_record",
+                    "escrow refunded to the maker (dead fill: too few qualifying external-final attesters by the deadline)",
+                    refunded=True)
+    if not isinstance(intent, dict):
+        return _out("unknown", "no_intent", "no_intent: pass a swaps row, a release_of result or a read_v2_intent result")
+    if not _node_filled(intent):
+        return _out("settling", "node", "not filled yet", settling=True)
+    if len(_fill_txids(intent)) == 0:
+        return _out("settling", "node", "filled but no fill txids yet (a stale node read never reads released)", settling=True)
+    now = _as_int(now_ts)
+    # Quorum first: a qualifying external-final count reaching external_final_k is direct proof of a release (a dead fill is too FEW
+    # qualifying attesters by the deadline), so it stands on its own and needs no refund source.
+    if _release_eligible(_qualifying_count(intent), params):
+        return _out("released", "attestations", "qualified external-final count reached external_final_k: released", released=True)
+    # Deadline path: a release inferred from "nobody refunded by the deadline". go.md lands a dead-fill refund at the first close later
+    # than D plus swap_v2_att_skew_s, so between D and that close a filled row with no refund row yet can still be a pending dead-fill
+    # refund. Clear the deadline only at D + swap_v2_att_skew_s; the skew is read from params and a missing skew keeps settling (never
+    # guessed). The quorum path above is unaffected. (Fail-closed reading, stricter than #335 fill_outcome which releases at plain D;
+    # the spec owner can confirm the intended mirror.)
+    skew = _param_num(params, "swap_v2_att_skew_s")
+    if deadline_ts is not None and skew is not None and now is not None and now >= deadline_ts + int(skew):
+        # The inference "released because nobody refunded" is only sound with a checked refund source. Without one we cannot rule out a
+        # dead-fill refund that the node still reads as filled, so fail closed to settling.
+        if not _refunds_supplied(refunds):
+            return _out("settling", "refunds",
+                        "refunds_unknown: pass a checked refund source (refunds_by_offer or the close escrow_refunds); a deadline release cannot be read without one",
+                        settling=True)
+        return _out("released", "deadline",
+                    "attest deadline D plus swap_v2_att_skew_s passed with a checked refund source and no refund: released",
+                    released=True)
+    return _out("settling", "node", "filled, no refund, deadline (D plus skew) not passed or unknown and no qualifying quorum yet", settling=True)

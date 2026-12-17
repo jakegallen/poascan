@@ -156,10 +156,13 @@ Every write helper takes two callbacks: `signer(unsigned)` receives the unsigned
 | `intentSettleMs`, `intentSettlePollMs` | `intent_settle`, `intent_settle_poll` | 30 s, 5 s | Post-503 settle |
 | `settleSleep` | `settle_sleep` | real sleep | Injection for tests |
 | n/a | `cache` | none | Python read cache |
+| `offerVersionCache` | `offer_version_cache` | shared | Cache for the per-offer `/api/explorer/tx` version read, shared with the self-custody guard |
 
 Other helpers with options: `window(client, { notices })` (Python `window(swap, notices=False)`) adds the network notices. `waitFor(offerId, stage, { alerts, pollS, timeoutMs, signal, onUpdate, also, throwOnTimeout, now, stuckAfterMs, onStuck, onAwaitingAttestation })` (Python `wait_for(swap, offer_id, stage, alerts, poll, timeout, stop, on_update, also, throw_on_timeout, now, stuck_after, on_stuck, on_awaiting_attestation)`); `onUpdate` is called on each stage change, `also` can end the wait early.
 
 Self-custody takes are not supported through `takeFlow` (`takePath` returns `unsupported`, `self_custody_take_unsupported`): minepoa's take routes are under `/api/hosted`.
+
+A fresh hosted take of a swap v2 (attested release) offer is also refused through `takeFlow`, with `unsupported` and `reasonCode` `hosted_v2_poll_unavailable`, read-only and before anything is sent: the v1 `/api/swap-intents` receipt poll does not apply to v2, so a v2 take goes through the intent path (`buildHostedV2IntentReserve` for hosted bring-your-own-bytes, or `buildV2IntentReserve` around a swap-fill you signed), not `takeFlow`. A hosted take already in flight is never blocked on resume, and an unreadable version proceeds as a v1 hosted take.
 
 ### Post-503 intent settle
 
@@ -200,6 +203,7 @@ A stashed take is an orders row, so cancelling it is the orders revoke, not a de
 - A fill that reached quorum before then releases the old way, at the next full re-derive or checkpoint bake. Attestations made before activation still count toward the 5.
 - A release is keyless and shows on minepoa `GET /api/swaps/<id>`: state `filled` with its fill txids. The offer leaves the open list within about 30 s. After a node restart, filled rows can lag about 25 min, so keep re-reading instead of giving up.
 - Close records have no release field (only `escrow_refunds`). Never read a release from them. `releaseOf` refuses one.
+- For a v2 (attested) offer, `releaseOf` / `release_of` must not be used alone: a closed v2 offer reads `filled` at the node after BOTH a true release AND a dead-fill refund to the maker, and `releaseOf` calls both released. Use `v2Outcome` / `v2_outcome` (S11.5 item 10), which reads the close `escrow_refunds`, the fill txids and the attest deadline to tell `released` from `refunded_dead_fill` and `settling`. Pass it a checked refund source; a deadline-based release without one reads `settling` (`refunds_unknown`), never released.
 
 ## Taking a v2 offer (the intent path)
 
@@ -229,6 +233,7 @@ Minimums, cutoffs and cancel grace:
 
 - `v2MinWant(chain, params)` / `v2_min_want(chain, params=)` returns the minimum want for a chain as a Decimal string, reading the value in force from a `GET /api/params` object when present (operator-tunable) and falling back to the documented default: 0.001 SOL on solana, 0.0001 ETH on ethereum, 0.00001 ETH on base. 0 is never accepted, and the native want asset must be SOL (ETH on ethereum and base).
 - `validateV2Offer({ amount, want, expiresTs, ts, params })` / `validate_v2_offer(...)` guards a maker's v2 offer on top of the v1 offer guard: a supported chain, the native want asset, and want at least the minimum. It also enforces the give floor: a new v2 offer must lock at least the minimum give (1 POA by default, operator-tunable), or it raises `v2_give_below_min`, which reports `min_give`. An existing offer already below a later minimum is never re-checked.
+- `makerOfferPlan({ ..., v2: true })` / `maker_offer_plan(..., v2=True)` plans a v2 offer. With `v2` omitted the plan is unchanged. With `v2: true` it runs `validateV2Offer` (supported chain, native want asset, the want and give minimums from `params` or the defaults), adds `version: 2`, `release: "attested"` and the minimums it checked, and returns a ready-to-send `request`: either a hosted `GET /api/hosted/swap-offer` with `asset` set explicitly (v2 refuses the USDC default) and an `Idempotency-Key` header slot, or, with `custody: "self_custody"`, the unsigned `swap-offer` body (`v: 2`, `release: "attested"`) your own signer signs. The SDK never signs it. The POA give is a decimal string; `nowTs` sets the self-custody `expires_ts`. Hosted offers default to 1 h and cap at 24 h; self-custody keeps the 30-day engine max; a lifetime inside the intent cutoff warns `v2_cutoff_unreachable`.
 - A v2 offer cannot be taken when it expires within the intent cutoff: 900 s on solana, 3600 s on ethereum and base (`V2_INTENT.intentCutoffS`).
 - `v2CancelGuard({ expiresTs, nowTs, params })` / `v2_cancel_guard(...)`: a maker can cancel an unfilled v2 offer only after `expires_ts` + `swap_v2_settle_grace_s`. The grace is read from `GET /api/params`; there is no documented numeric default, so when it is absent the guard returns `ok: null` with `reason: "grace_unknown"` rather than guessing a value.
 
