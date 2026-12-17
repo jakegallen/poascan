@@ -91,10 +91,16 @@ check("non-filled v2 row untouched", r_open["state_label"] == "Open" and "outcom
 # ---------------- market.v2_refunded_ids ----------------
 _orig_er = getattr(H, "escrow_refunds", None)
 _orig_ob = ST.offer_bodies
-REFUNDS = {A_ID: {"offer": A_ID, "close_ts": "x"}, B_ID: {"offer": B_ID, "close_ts": "y"}, "v1off": {"offer": "v1off"}}
+# NODE_ID: a dead fill the node reads 'filled' while the ledger status has not caught up to 'filled' yet. The refund
+# set must use the same final-fill test _apply_v2_outcome uses (status 'filled' OR node_state 'filled'), so this row
+# drops out of price/volume/counts/pnl too, not just the status-'filled' rows.
+NODE_ID = "bdeef1227c6a4d6f9e2d3b4a5c6d7e8f90112233445566778899aabbccddeeff0"
+REFUNDS = {A_ID: {"offer": A_ID, "close_ts": "x"}, B_ID: {"offer": B_ID, "close_ts": "y"},
+           NODE_ID: {"offer": NODE_ID, "close_ts": "z"}, "v1off": {"offer": "v1off"}}
 BODIES = {
     A_ID: {"v": 2, "release": "attested", "want": {"asset": "SOL", "chain": "solana"}},
     B_ID: {"v": 2, "release": "attested", "want": {"asset": "ETH", "chain": "ethereum"}},
+    NODE_ID: {"v": 2, "release": "attested", "want": {"asset": "SOL", "chain": "solana"}},
     "v1off": {"want": {"asset": "SOL", "chain": "solana"}},   # a receipt offer that also got an escrow refund: not v2, kept
 }
 H.escrow_refunds = lambda: REFUNDS
@@ -103,6 +109,7 @@ ST.offer_bodies = lambda ids: {k: BODIES[k] for k in ids if k in BODIES}
 mrows = [
     {"offer_id": A_ID, "status": "filled"},
     {"offer_id": B_ID, "status": "filled"},
+    {"offer_id": NODE_ID, "status": "settling", "node_state": "filled"},  # node filled, ledger not yet: still a dead fill
     {"offer_id": "v1off", "status": "filled"},   # v1 + refund: kept (not a v2 dead fill)
     {"offer_id": "plain", "status": "filled"},    # no refund: kept
     {"offer_id": A_ID + "x", "status": "open"},    # not filled: ignored
@@ -112,11 +119,13 @@ try:
     check("flag off: v2_refunded_ids empty despite refunds", M.v2_refunded_ids(mrows) == frozenset())
     os.environ["POASCAN_SWAP_V2"] = "1"
     got = M.v2_refunded_ids(mrows)
-    check("flag on: both v2 dead-fill ids excluded", got == frozenset({A_ID, B_ID}))
+    check("flag on: both status-filled v2 dead-fill ids excluded", {A_ID, B_ID} <= got)
+    check("flag on: node_state filled (status not filled) dead fill excluded", NODE_ID in got)
+    check("flag on: full set is the three v2 dead fills", got == frozenset({A_ID, B_ID, NODE_ID}))
     check("flag on: v1 refund kept", "v1off" not in got)
     check("flag on: unrefunded fill kept", "plain" not in got)
     os.environ["POASCAN_SWAP_V2"] = "true"
-    check("flag on (true): same set", M.v2_refunded_ids(mrows) == frozenset({A_ID, B_ID}))
+    check("flag on (true): same set", M.v2_refunded_ids(mrows) == frozenset({A_ID, B_ID, NODE_ID}))
     H.escrow_refunds = lambda: {}
     check("no refunds published: empty set", M.v2_refunded_ids(mrows) == frozenset())
 finally:

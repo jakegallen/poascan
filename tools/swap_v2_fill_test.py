@@ -25,7 +25,7 @@ def check(name, ok):
         fails.append(name)
 
 from poascan import swapv2 as V2
-from poascan.swap.api import _apply_fill_proof
+from poascan.swap.api import _apply_fill_proof, _v2_has_fill
 
 # ---- the shared parser the host hook wraps (pure, no DB) ----
 tc = {"solana": "SoLpayerADDR", "ethereum": "0xETHpayer"}
@@ -81,6 +81,24 @@ check("None fill body leaves the v2 detail untouched", offer == {"version": 2, "
 offer = {"version": 2, "taker_chains": {"solana": "SoLpayerADDR"}}
 _apply_fill_proof(offer, {"proof": {"chain": "", "ref": ""}})
 check("blank proof adds neither proof nor payer", offer == {"version": 2, "taker_chains": {"solana": "SoLpayerADDR"}})
+
+# ---- _v2_has_fill count typing: a whole-number float counts, a non-integral float does not ----
+# JSON often decodes a whole-number attestation count as 3.0; that must read as a fill the same as 3, while a
+# non-integral float, zero/negative floats, nan, inf, a bool, a string count and an empty list are never a fill.
+check("fill_attestations 3 (int) is a fill", _v2_has_fill({"fill_attestations": 3}) is True)
+check("fill_attestations 3.0 (integral float) is a fill", _v2_has_fill({"fill_attestations": 3.0}) is True)
+check("fill_attestations 2.5 (non-integral float) is not a fill", _v2_has_fill({"fill_attestations": 2.5}) is False)
+check("fill_attestations 0.0 is not a fill", _v2_has_fill({"fill_attestations": 0.0}) is False)
+check("fill_attestations -1.0 is not a fill", _v2_has_fill({"fill_attestations": -1.0}) is False)
+check("fill_attestations nan is not a fill", _v2_has_fill({"fill_attestations": float("nan")}) is False)
+check("fill_attestations inf is not a fill", _v2_has_fill({"fill_attestations": float("inf")}) is False)
+check("fill_attestations True (bool) is not a fill", _v2_has_fill({"fill_attestations": True}) is False)
+check("fill_attestations '3' (string) is not a fill", _v2_has_fill({"fill_attestations": "3"}) is False)
+check("fill_attestations 0 (int) is not a fill", _v2_has_fill({"fill_attestations": 0}) is False)
+check("fill_attestations [] (empty list) is not a fill", _v2_has_fill({"fill_attestations": []}) is False)
+check("fill_attestations non-empty list is a fill", _v2_has_fill({"fill_attestations": ["a"]}) is True)
+check("node_state filled is a fill", _v2_has_fill({"node_state": "filled"}) is True)
+check("no fill evidence is not a fill", _v2_has_fill({"node_state": "held"}) is False)
 
 # ---- a v1 offer is skipped entirely, even with a proof body (detail-only by version) ----
 offer = {"version": 1, "taker_chains": {"solana": "SoLpayerADDR"}}
