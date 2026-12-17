@@ -13,5 +13,5 @@ Layout
 The host wires it in at three points: db.init -> store.init, indexer JOBS += indexer.JOBS, server -> api.api. The explorer
 reads swap data only through the API (poascan/swapclient.py)."""
 from .api import api, etag, Busy, MissingOffer  # noqa: F401
-from .indexer import JOBS  # noqa: F401
+from .indexer import JOBS, RECOVERY, recovered_body, is_thin_archive, recover_archive_body  # noqa: F401
 from .store import init as init_db  # noqa: F401
