@@ -1,137 +1,1961 @@
 {
-  "note": "Cross-language parity vectors for the POAScan SDK. Each case names one pure, deterministic, read-only export present in both sdk/js and sdk/python, and either inline args/kwargs or a fixture body. The JS and Python runners evaluate the same case and must return the same value once key casing (camelCase vs snake_case) is normalized. Inputs use API shape (snake_case) because that is what both SDKs read; kwargs use snake_case and the JS runner maps them to the camelCase option names. Fixtures are the recorded POASwap bodies also used by the release082 tests. No network, no keys, no money moved.",
-  "cases": [
-    { "id": "poa_whole", "fn": "poa", "args": [25000] },
-    { "id": "poa_fractional", "fn": "poa", "args": [1.5] },
-    { "id": "stage_offered", "fn": "stage_of", "args": ["offered"] },
-    { "id": "stage_filled_pending", "fn": "stage_of", "args": [{ "stage": "filled" }] },
-    { "id": "stage_unknown", "fn": "stage_of", "args": ["banana"] },
-    { "id": "book_unconfirmed", "fn": "book_read_state", "args": [{ "book_confirmed": false }] },
-    { "id": "book_warming", "fn": "book_read_state", "args": [{ "warming": true, "retry_after_seconds": 5 }] },
-    { "id": "book_ok", "fn": "book_read_state", "args": [{ "book_confirmed": true }] },
-    { "id": "quote_sol_one_offer", "fn": "quote_plan", "kwargs": { "reference": 0.0001, "budget_poa": 100000, "spread_bp": 100, "asset": "SOL" } },
-    { "id": "quote_eth_three_offers", "fn": "quote_plan", "kwargs": { "reference": 0.0001, "budget_poa": 120000, "size_poa": 40000, "max_offers": 3, "asset": "ETH" } },
-    { "id": "quote_unconfigured", "fn": "quote_plan", "kwargs": { "reference": 0, "budget_poa": 100 } },
-    { "id": "routed_ids_quote", "fn": "routed_offer_ids", "fixture": "f082_quote_sol_buy_0.003" },
-    { "id": "routed_ids_compose", "fn": "routed_offer_ids", "fixture": "f082_compose_sol_buy" },
-    { "id": "routed_ids_best", "fn": "routed_offer_ids", "fixture": "f082_quote_best_poa1000" },
-    { "id": "routed_guard_best", "fn": "routed_offer_guard", "fixture": "f082_quote_best_poa1000" },
-    { "id": "ladder_linear_repro", "fn": "ladder_plan", "kwargs": { "pair": "SOL-solana", "poa": "1000", "steps": 7, "low_price_per_1m": "47.637", "high_price_per_1m": "77.80528699999999", "verified_address": "5xMySolAddressWhichIsVerified1111111111111" } },
-    { "id": "ladder_linear_low_decimals", "fn": "ladder_plan", "kwargs": { "pair": "SOL-solana", "poa": "1000", "steps": 2, "low_price_per_1m": "0.0000014999999999", "high_price_per_1m": "1", "verified_address": "5xMySolAddressWhichIsVerified1111111111111" } },
-    { "id": "ladder_geometric_mid", "fn": "ladder_plan", "kwargs": { "pair": "SOL-solana", "poa": "1000000.000001", "steps": 3, "low_price_per_1m": "0.1", "high_price_per_1m": "0.3", "curve": "geometric", "verified_address": "5xMySolAddressWhichIsVerified1111111111111" } },
-    { "id": "ladder_bad_price_geometric", "fn": "ladder_plan", "kwargs": { "pair": "SOL-solana", "poa": "1000", "steps": 2, "low_price_per_1m": "0.0000001", "high_price_per_1m": "0.0000009", "curve": "geometric", "verified_address": "5xMySolAddressWhichIsVerified1111111111111" } },
-    { "id": "fx_rate_ok", "fn": "fx_rate", "fixture": "f090_fx" },
-    { "id": "fx_rate_stale", "fn": "fx_rate", "args": [{ "pair": "SOL-USD", "rate": "57.73", "stale": true, "source": "CoinGecko" }] },
-    { "id": "recent_trades_nodust", "fn": "recent_trades", "fixture": "f090_trades_recent" },
-    { "id": "best_quote_sol_buy", "fn": "best_quote", "fixture": "f090_quote2_sol_buy" },
-    { "id": "best_quote_net_poa_fallback", "fn": "best_quote", "fixture": "s10_quote2_net_poa" },
-    { "id": "book_cost_all", "fn": "book_cost", "fixture": "f090_book" },
-    { "id": "book_cost_pair_solana", "fn": "book_cost", "fixture": "f090_book", "kwargs": { "pair": "SOL-solana" } },
-    { "id": "best_offer_covers", "fn": "best_offer", "fixture": "f091_quote2_best_offer" },
-    { "id": "best_offers_list", "fn": "best_offers", "fixture": "f091_quote2_best_offers" },
-    { "id": "maker_overview_record", "fn": "maker_overview", "fixture": "f093_makers" },
-    { "id": "maker_tools_desk", "fn": "maker_tools", "fixture": "f093_maker_tools" },
-    { "id": "book_deltas_events", "fn": "book_deltas", "fixture": "s3_book_deltas_events" },
-    { "id": "book_deltas_resync", "fn": "book_deltas", "fixture": "s3_book_deltas_resync" },
-    { "id": "delta_stream_added", "fn": "delta_stream_event", "args": [{ "event": "offer_added", "id": "42.1", "data": { "id": "of1", "px": "0.058000", "poa": "1000000.000000", "want_lamports": 57730, "exp": 1765400000, "created": 1765390000 } }] },
-    { "id": "delta_stream_changed", "fn": "delta_stream_event", "args": [{ "event": "offer_changed", "id": "43", "data": { "id": "of1", "px": "0.059000" } }] },
-    { "id": "delta_stream_removed", "fn": "delta_stream_event", "args": [{ "event": "offer_removed", "id": "44.2", "data": { "id": "of1", "reason": "taken" } }] },
-    { "id": "delta_stream_trade", "fn": "delta_stream_event", "args": [{ "event": "trade", "id": "45", "data": { "id": "t1", "ts": 1765399999, "poa": "500000.000000", "want_lamports": 29000, "px": "0.058000", "self_fill": false } }] },
-    { "id": "delta_stream_resync", "fn": "delta_stream_event", "args": [{ "event": "resync", "id": "50", "data": { "v": 50, "pair": "SOL-solana", "asks": [{ "id": "a1", "px": "0.055000", "poa": "1000000.000000", "want_lamports": 55000, "exp": 1765400000 }], "trades": [{ "id": "t0", "ts": 1765399000, "poa": "250000.000000", "want_lamports": 14000, "px": "0.056000", "self_fill": false }] } }] },
-    { "id": "delta_stream_hb", "fn": "delta_stream_event", "args": [{ "event": "hb", "id": "51", "data": {} }] },
-    { "id": "delta_stream_malformed", "fn": "delta_stream_event", "args": [{ "event": "offer_added", "id": "", "data": "notdict" }] },
-    { "id": "pending_swaps_mixed", "fn": "pending_swaps", "fixture": "s10_my_swaps_pending" },
-    { "id": "rate_label_fraction", "fn": "rate_label", "args": [0.835] },
-    { "id": "rate_label_whole", "fn": "rate_label", "args": [1] },
-    { "id": "rate_label_none", "fn": "rate_label", "args": [null] },
-    { "id": "quorum_via_batch", "fn": "quorum_via_of", "args": ["attest-batch"] },
-    { "id": "quorum_via_single", "fn": "quorum_via_of", "args": ["loose"] },
-    { "id": "quorum_via_unknown", "fn": "quorum_via_of", "args": ["mystery"] },
-    { "id": "idkey_valid", "fn": "is_idempotency_key", "args": ["swap-2026-12-12.abc:1"] },
-    { "id": "idkey_empty", "fn": "is_idempotency_key", "args": [""] },
-    { "id": "idkey_space", "fn": "is_idempotency_key", "args": ["has space"] },
-    { "id": "evm_chain_ethereum", "fn": "is_evm_chain", "args": ["Ethereum"] },
-    { "id": "evm_chain_solana", "fn": "is_evm_chain", "args": ["solana"] },
-    { "id": "verdict_stuck", "fn": "offer_status_verdict", "args": [{ "found": true, "stuck": true, "label": "stuck" }] },
-    { "id": "verdict_contested", "fn": "offer_status_verdict", "args": [{ "found": true, "state": "open", "pending_intents": 3 }] },
-    { "id": "verdict_unreadable", "fn": "offer_status_verdict", "args": [{ "found": false }] },
-    { "id": "fresh_health_ok", "fn": "fresh_health", "fixture": "f0s2_health" },
-    { "id": "fast_index_from_health", "fn": "fast_index", "fixture": "f0s2_health" },
-    { "id": "price_fields_shown", "fn": "price_fields", "fixture": "f0s2_price" },
-    { "id": "price_fields_live", "fn": "price_fields", "fixture": "f0s2_price_live" },
-    { "id": "swap_ask_sol_ok", "fn": "swap_ask", "kwargs": { "chain": "solana", "asset": "SOL", "amount": "0.010000000" } },
-    { "id": "swap_ask_one_lamport", "fn": "swap_ask", "kwargs": { "asset": "SOL", "amount": "0.000000001" } },
-    { "id": "swap_ask_sub_lamport", "fn": "swap_ask", "kwargs": { "asset": "SOL", "amount": "0.0000000001" } },
-    { "id": "swap_ask_zero", "fn": "swap_ask", "kwargs": { "asset": "SOL", "amount": "0" } },
-    { "id": "swap_ask_exponent", "fn": "swap_ask", "kwargs": { "asset": "SOL", "amount": "1e-3" } },
-    { "id": "swap_ask_hex", "fn": "swap_ask", "kwargs": { "asset": "SOL", "amount": "0x10" } },
-    { "id": "swap_ask_float_noise", "fn": "swap_ask", "kwargs": { "asset": "SOL", "amount": 0.30000000000000004 } },
-    { "id": "swap_ask_number_ok", "fn": "swap_ask", "kwargs": { "asset": "SOL", "amount": 0.5 } },
-    { "id": "swap_ask_over_max", "fn": "swap_ask", "kwargs": { "asset": "SOL", "amount": "1000000001" } },
-    { "id": "swap_ask_eth_over_u64_ok", "fn": "swap_ask", "kwargs": { "asset": "ETH", "amount": "19" } },
-    { "id": "swap_ask_sol_u64", "fn": "swap_ask", "kwargs": { "asset": "SOL", "amount": "18446744073.709551616" } },
-    { "id": "swap_ask_max_decimal", "fn": "swap_ask", "kwargs": { "asset": "ETH", "amount": "0.4", "max_ask": "0.5" } },
-    { "id": "swap_ask_max_decimal_over", "fn": "swap_ask", "kwargs": { "asset": "ETH", "amount": "0.6", "max_ask": "0.5" } },
-    { "id": "swap_ask_unknown_asset", "fn": "swap_ask", "kwargs": { "asset": "FOO", "amount": "1.5" } },
-    { "id": "swap_ttl_60", "fn": "swap_ttl", "args": [60] },
-    { "id": "swap_ttl_61", "fn": "swap_ttl", "args": [61] },
-    { "id": "swap_ttl_max", "fn": "swap_ttl", "args": [2592000] },
-    { "id": "swap_ttl_over", "fn": "swap_ttl", "args": [2592001] },
-    { "id": "swap_offer_ok", "fn": "swap_offer", "kwargs": { "amount": "1000.000000", "want": { "chain": "solana", "asset": "SOL", "amount": "0.01" }, "ts": 1796500000, "expires_ts": 1796600000 } },
-    { "id": "swap_offer_equal_expiry", "fn": "swap_offer", "kwargs": { "amount": "1000.000000", "want": { "chain": "solana", "asset": "SOL", "amount": "0.01" }, "ts": 1796500000, "expires_ts": 1796500000 } },
-    { "id": "swap_offer_ms_expiry", "fn": "swap_offer", "kwargs": { "amount": "1000.000000", "want": { "chain": "solana", "asset": "SOL", "amount": "0.01" }, "ts": 1796500000, "expires_ts": 1796500000000 } },
-    { "id": "is_swap_v2_num", "fn": "is_swap_v2", "args": [{ "v": 2 }] },
-    { "id": "is_swap_v2_str", "fn": "is_swap_v2", "args": [{ "v": "2" }] },
-    { "id": "is_swap_v2_attested", "fn": "is_swap_v2", "args": [{ "release": "attested" }] },
-    { "id": "is_swap_v2_nested", "fn": "is_swap_v2", "args": [{ "offer": { "v": 2 } }] },
-    { "id": "is_swap_v2_v1", "fn": "is_swap_v2", "args": [{ "v": 1 }] },
-    { "id": "v2_min_want_sol_at", "fn": "swap_v2_min_want", "kwargs": { "asset": "SOL", "chain": "solana", "want": "0.001" } },
-    { "id": "v2_min_want_sol_below", "fn": "swap_v2_min_want", "kwargs": { "asset": "SOL", "chain": "solana", "want": "0.0009" } },
-    { "id": "v2_min_want_eth_base_ok", "fn": "swap_v2_min_want", "kwargs": { "asset": "ETH", "chain": "base", "want": "0.0001" } },
-    { "id": "v2_min_want_usdc_refused", "fn": "swap_v2_min_want", "kwargs": { "asset": "USDC", "chain": "solana", "want": "5" } },
-    { "id": "v2_min_want_unparsable", "fn": "swap_v2_min_want", "kwargs": { "asset": "SOL", "chain": "solana", "want": "0x10" } },
-    { "id": "v2_min_want_override", "fn": "swap_v2_min_want", "kwargs": { "asset": "SOL", "chain": "solana", "want": "0.01", "min_want": "0.02" } },
-    { "id": "v2_min_give_at", "fn": "swap_v2_min_give", "kwargs": { "give": "1" } },
-    { "id": "v2_min_give_above", "fn": "swap_v2_min_give", "kwargs": { "give": "5" } },
-    { "id": "v2_min_give_below", "fn": "swap_v2_min_give", "kwargs": { "give": "0.5" } },
-    { "id": "v2_min_give_unparsable", "fn": "swap_v2_min_give", "kwargs": { "give": "0x10" } },
-    { "id": "v2_min_give_override", "fn": "swap_v2_min_give", "kwargs": { "give": "1.5", "min_give": "2" } },
-    { "id": "v2_min_give_existing_skips", "fn": "swap_v2_min_give", "kwargs": { "give": "0.1", "existing": true } },
-    { "id": "v2_cancel_in_grace", "fn": "swap_v2_cancel_grace", "kwargs": { "expires_ts": 1000, "settle_grace_s": 3600, "now": 4599 } },
-    { "id": "v2_cancel_allowed", "fn": "swap_v2_cancel_grace", "kwargs": { "expires_ts": 1000, "settle_grace_s": 3600, "now": 4600 } },
-    { "id": "v2_cancel_grace_unknown", "fn": "swap_v2_cancel_grace", "kwargs": { "expires_ts": 1000, "settle_grace_s": null, "now": 9999 } },
-    { "id": "v2_error_want_below_min", "fn": "v2_error_of", "args": [{ "code": "v2_want_below_min", "min_want": "0.001", "chain": "solana", "status": 400 }] },
-    { "id": "v2_error_cancel_in_grace", "fn": "v2_error_of", "args": [{ "code": "v2_cancel_in_grace", "cancel_after_ts": 1796000000, "status": 409 }] },
-    { "id": "v2_error_bad_nonce", "fn": "v2_error_of", "args": [{ "code": "bad_nonce", "next_nonce": 42, "status": 400 }] },
-    { "id": "v2_error_paused", "fn": "v2_error_of", "args": ["v2_paused"] },
-    { "id": "v2_error_vault_sign_failed", "fn": "v2_error_of", "args": [{ "code": "vault_sign_failed", "status": 500 }] },
-    { "id": "v2_error_reserved", "fn": "v2_error_of", "args": [{ "code": "v2_offer_reserved", "status": 409 }] },
-    { "id": "v2_error_intent_yours", "fn": "v2_error_of", "args": [{ "code": "v2_intent_yours", "status": 409 }] },
-    { "id": "v2_error_code_from_error_field", "fn": "v2_error_of", "args": [{ "error": "v2_fill_node_only", "status": 400 }] },
-    { "id": "v2_error_unknown_conflict", "fn": "v2_error_of", "args": [{ "code": "something_new", "status": 409 }] },
-    { "id": "v2_error_unknown_retryable", "fn": "v2_error_of", "args": [{ "code": "something_new", "status": 503 }] },
-    { "id": "v2_error_free_text_not_code", "fn": "v2_error_of", "args": [{ "error": "the want is below the minimum", "status": 400 }] },
-    { "id": "v2_error_ref_spent", "fn": "v2_error_of", "args": [{ "code": "v2_ref_spent", "status": 409 }] },
-    { "id": "v2_error_give_below_min", "fn": "v2_error_of", "args": [{ "code": "v2_give_below_min", "min_give": "1.000000", "status": 400 }] },
-    { "id": "v2_error_nested_body", "fn": "v2_error_of", "args": [{ "status": 409, "body": { "code": "v2_offer_reserved" } }] },
-    { "id": "v2_error_give_below_min_bigfloat", "fn": "v2_error_of", "args": [{ "code": "v2_give_below_min", "min_give": 1e16, "status": 400 }] },
-    { "id": "v2_error_bad_nonce_unsafe", "fn": "v2_error_of", "args": [{ "code": "bad_nonce", "next_nonce": "9007199254740993", "status": 400 }] },
-    { "id": "v2_error_give_below_min_bigint_unsafe", "fn": "v2_error_of", "args": [{ "code": "v2_give_below_min", "min_give": 1152921504606847000, "status": 400 }] },
-    { "id": "v2_error_code_trailing_newline", "fn": "v2_error_of", "args": [{ "code": "v2_offer_reserved\n", "status": 409 }] },
-    { "id": "v2_error_next_nonce_unicode_digit", "fn": "v2_error_of", "args": [{ "code": "bad_nonce", "next_nonce": "٣", "status": 400 }] },
-    { "id": "v2_error_next_nonce_bom", "fn": "v2_error_of", "args": [{ "code": "bad_nonce", "next_nonce": "﻿5", "status": 400 }] },
-    { "id": "v2_error_next_nonce_c0_ws", "fn": "v2_error_of", "args": [{ "code": "bad_nonce", "next_nonce": "5\u001c", "status": 400 }] },
-    { "id": "v2_ref_spent_held", "fn": "v2_ref_spent_guard", "kwargs": { "list": [{ "ref": "REFX", "taker": "poaOther", "state": "reserved", "created": 1 }], "ref": "REFX" } },
-    { "id": "v2_ref_spent_free", "fn": "v2_ref_spent_guard", "kwargs": { "list": [{ "ref": "REFZ", "taker": "poaOther", "state": "dead" }], "ref": "REFZ" } },
-    { "id": "v2_ref_spent_no_ref", "fn": "v2_ref_spent_guard", "kwargs": { "list": [{ "ref": "REFX", "state": "reserved" }] } },
-    { "id": "v2_ref_spent_unknown_state", "fn": "v2_ref_spent_guard", "kwargs": { "list": [{ "ref": "r", "state": "PENDING" }], "ref": "r" } },
-    { "id": "v2_ref_spent_nonobject", "fn": "v2_ref_spent_guard", "kwargs": { "list": { "intents": [null, "x"] }, "ref": "r" } },
-    { "id": "v2_pre_sign_free", "fn": "v2_pre_sign_guard", "kwargs": { "list": [{ "ref": "R0", "taker": "poaX", "state": "dead" }], "taker": "poaMe" } },
-    { "id": "v2_pre_sign_reserved", "fn": "v2_pre_sign_guard", "kwargs": { "list": [{ "ref": "R1", "taker": "poaOther", "state": "reserved", "created": 10 }], "taker": "poaMe" } },
-    { "id": "v2_pre_sign_yours", "fn": "v2_pre_sign_guard", "kwargs": { "list": [{ "ref": "R2", "taker": "poaMe", "state": "broadcast" }], "taker": "poaMe" } },
-    { "id": "v2_pre_sign_missing_state", "fn": "v2_pre_sign_guard", "kwargs": { "list": [{ "ref": "a" }], "taker": "poaMe" } },
-    { "id": "v2_pre_sign_mixed_case_state", "fn": "v2_pre_sign_guard", "kwargs": { "list": [{ "ref": "a", "taker": "t", "state": "Reserved" }], "taker": "poaMe" } },
-    { "id": "v2_pre_sign_unknown_state", "fn": "v2_pre_sign_guard", "kwargs": { "list": [{ "ref": "a", "state": "pending" }], "taker": "poaMe" } },
-    { "id": "v2_pre_sign_nonobject", "fn": "v2_pre_sign_guard", "kwargs": { "list": { "intents": [null, "x"] }, "taker": "poaMe" } }
-  ]
+ "note": "Cross-language parity vectors for the POAScan SDK. Each case names one pure, deterministic, read-only export present in both sdk/js and sdk/python, and either inline args/kwargs or a fixture body. The JS and Python runners evaluate the same case and must return the same value once key casing (camelCase vs snake_case) is normalized. Inputs use API shape (snake_case) because that is what both SDKs read; kwargs use snake_case and the JS runner maps them to the camelCase option names. Fixtures are the recorded POASwap bodies also used by the release082 tests. No network, no keys, no money moved.",
+ "cases": [
+  {
+   "id": "poa_whole",
+   "fn": "poa",
+   "args": [
+    25000
+   ]
+  },
+  {
+   "id": "poa_fractional",
+   "fn": "poa",
+   "args": [
+    1.5
+   ]
+  },
+  {
+   "id": "stage_offered",
+   "fn": "stage_of",
+   "args": [
+    "offered"
+   ]
+  },
+  {
+   "id": "stage_filled_pending",
+   "fn": "stage_of",
+   "args": [
+    {
+     "stage": "filled"
+    }
+   ]
+  },
+  {
+   "id": "stage_unknown",
+   "fn": "stage_of",
+   "args": [
+    "banana"
+   ]
+  },
+  {
+   "id": "book_unconfirmed",
+   "fn": "book_read_state",
+   "args": [
+    {
+     "book_confirmed": false
+    }
+   ]
+  },
+  {
+   "id": "book_warming",
+   "fn": "book_read_state",
+   "args": [
+    {
+     "warming": true,
+     "retry_after_seconds": 5
+    }
+   ]
+  },
+  {
+   "id": "book_ok",
+   "fn": "book_read_state",
+   "args": [
+    {
+     "book_confirmed": true
+    }
+   ]
+  },
+  {
+   "id": "quote_sol_one_offer",
+   "fn": "quote_plan",
+   "kwargs": {
+    "reference": 0.0001,
+    "budget_poa": 100000,
+    "spread_bp": 100,
+    "asset": "SOL"
+   }
+  },
+  {
+   "id": "quote_eth_three_offers",
+   "fn": "quote_plan",
+   "kwargs": {
+    "reference": 0.0001,
+    "budget_poa": 120000,
+    "size_poa": 40000,
+    "max_offers": 3,
+    "asset": "ETH"
+   }
+  },
+  {
+   "id": "quote_unconfigured",
+   "fn": "quote_plan",
+   "kwargs": {
+    "reference": 0,
+    "budget_poa": 100
+   }
+  },
+  {
+   "id": "routed_ids_quote",
+   "fn": "routed_offer_ids",
+   "fixture": "f082_quote_sol_buy_0.003"
+  },
+  {
+   "id": "routed_ids_compose",
+   "fn": "routed_offer_ids",
+   "fixture": "f082_compose_sol_buy"
+  },
+  {
+   "id": "routed_ids_best",
+   "fn": "routed_offer_ids",
+   "fixture": "f082_quote_best_poa1000"
+  },
+  {
+   "id": "routed_guard_best",
+   "fn": "routed_offer_guard",
+   "fixture": "f082_quote_best_poa1000"
+  },
+  {
+   "id": "ladder_linear_repro",
+   "fn": "ladder_plan",
+   "kwargs": {
+    "pair": "SOL-solana",
+    "poa": "1000",
+    "steps": 7,
+    "low_price_per_1m": "47.637",
+    "high_price_per_1m": "77.80528699999999",
+    "verified_address": "5xMySolAddressWhichIsVerified1111111111111"
+   }
+  },
+  {
+   "id": "ladder_linear_low_decimals",
+   "fn": "ladder_plan",
+   "kwargs": {
+    "pair": "SOL-solana",
+    "poa": "1000",
+    "steps": 2,
+    "low_price_per_1m": "0.0000014999999999",
+    "high_price_per_1m": "1",
+    "verified_address": "5xMySolAddressWhichIsVerified1111111111111"
+   }
+  },
+  {
+   "id": "ladder_geometric_mid",
+   "fn": "ladder_plan",
+   "kwargs": {
+    "pair": "SOL-solana",
+    "poa": "1000000.000001",
+    "steps": 3,
+    "low_price_per_1m": "0.1",
+    "high_price_per_1m": "0.3",
+    "curve": "geometric",
+    "verified_address": "5xMySolAddressWhichIsVerified1111111111111"
+   }
+  },
+  {
+   "id": "ladder_bad_price_geometric",
+   "fn": "ladder_plan",
+   "kwargs": {
+    "pair": "SOL-solana",
+    "poa": "1000",
+    "steps": 2,
+    "low_price_per_1m": "0.0000001",
+    "high_price_per_1m": "0.0000009",
+    "curve": "geometric",
+    "verified_address": "5xMySolAddressWhichIsVerified1111111111111"
+   }
+  },
+  {
+   "id": "fx_rate_ok",
+   "fn": "fx_rate",
+   "fixture": "f090_fx"
+  },
+  {
+   "id": "fx_rate_stale",
+   "fn": "fx_rate",
+   "args": [
+    {
+     "pair": "SOL-USD",
+     "rate": "57.73",
+     "stale": true,
+     "source": "CoinGecko"
+    }
+   ]
+  },
+  {
+   "id": "recent_trades_nodust",
+   "fn": "recent_trades",
+   "fixture": "f090_trades_recent"
+  },
+  {
+   "id": "best_quote_sol_buy",
+   "fn": "best_quote",
+   "fixture": "f090_quote2_sol_buy"
+  },
+  {
+   "id": "best_quote_net_poa_fallback",
+   "fn": "best_quote",
+   "fixture": "s10_quote2_net_poa"
+  },
+  {
+   "id": "book_cost_all",
+   "fn": "book_cost",
+   "fixture": "f090_book"
+  },
+  {
+   "id": "book_cost_pair_solana",
+   "fn": "book_cost",
+   "fixture": "f090_book",
+   "kwargs": {
+    "pair": "SOL-solana"
+   }
+  },
+  {
+   "id": "best_offer_covers",
+   "fn": "best_offer",
+   "fixture": "f091_quote2_best_offer"
+  },
+  {
+   "id": "best_offers_list",
+   "fn": "best_offers",
+   "fixture": "f091_quote2_best_offers"
+  },
+  {
+   "id": "maker_overview_record",
+   "fn": "maker_overview",
+   "fixture": "f093_makers"
+  },
+  {
+   "id": "maker_tools_desk",
+   "fn": "maker_tools",
+   "fixture": "f093_maker_tools"
+  },
+  {
+   "id": "book_deltas_events",
+   "fn": "book_deltas",
+   "fixture": "s3_book_deltas_events"
+  },
+  {
+   "id": "book_deltas_resync",
+   "fn": "book_deltas",
+   "fixture": "s3_book_deltas_resync"
+  },
+  {
+   "id": "delta_stream_added",
+   "fn": "delta_stream_event",
+   "args": [
+    {
+     "event": "offer_added",
+     "id": "42.1",
+     "data": {
+      "id": "of1",
+      "px": "0.058000",
+      "poa": "1000000.000000",
+      "want_lamports": 57730,
+      "exp": 1765400000,
+      "created": 1765390000
+     }
+    }
+   ]
+  },
+  {
+   "id": "delta_stream_changed",
+   "fn": "delta_stream_event",
+   "args": [
+    {
+     "event": "offer_changed",
+     "id": "43",
+     "data": {
+      "id": "of1",
+      "px": "0.059000"
+     }
+    }
+   ]
+  },
+  {
+   "id": "delta_stream_removed",
+   "fn": "delta_stream_event",
+   "args": [
+    {
+     "event": "offer_removed",
+     "id": "44.2",
+     "data": {
+      "id": "of1",
+      "reason": "taken"
+     }
+    }
+   ]
+  },
+  {
+   "id": "delta_stream_trade",
+   "fn": "delta_stream_event",
+   "args": [
+    {
+     "event": "trade",
+     "id": "45",
+     "data": {
+      "id": "t1",
+      "ts": 1765399999,
+      "poa": "500000.000000",
+      "want_lamports": 29000,
+      "px": "0.058000",
+      "self_fill": false
+     }
+    }
+   ]
+  },
+  {
+   "id": "delta_stream_resync",
+   "fn": "delta_stream_event",
+   "args": [
+    {
+     "event": "resync",
+     "id": "50",
+     "data": {
+      "v": 50,
+      "pair": "SOL-solana",
+      "asks": [
+       {
+        "id": "a1",
+        "px": "0.055000",
+        "poa": "1000000.000000",
+        "want_lamports": 55000,
+        "exp": 1765400000
+       }
+      ],
+      "trades": [
+       {
+        "id": "t0",
+        "ts": 1765399000,
+        "poa": "250000.000000",
+        "want_lamports": 14000,
+        "px": "0.056000",
+        "self_fill": false
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "delta_stream_hb",
+   "fn": "delta_stream_event",
+   "args": [
+    {
+     "event": "hb",
+     "id": "51",
+     "data": {}
+    }
+   ]
+  },
+  {
+   "id": "delta_stream_malformed",
+   "fn": "delta_stream_event",
+   "args": [
+    {
+     "event": "offer_added",
+     "id": "",
+     "data": "notdict"
+    }
+   ]
+  },
+  {
+   "id": "pending_swaps_mixed",
+   "fn": "pending_swaps",
+   "fixture": "s10_my_swaps_pending"
+  },
+  {
+   "id": "rate_label_fraction",
+   "fn": "rate_label",
+   "args": [
+    0.835
+   ]
+  },
+  {
+   "id": "rate_label_whole",
+   "fn": "rate_label",
+   "args": [
+    1
+   ]
+  },
+  {
+   "id": "rate_label_none",
+   "fn": "rate_label",
+   "args": [
+    null
+   ]
+  },
+  {
+   "id": "quorum_via_batch",
+   "fn": "quorum_via_of",
+   "args": [
+    "attest-batch"
+   ]
+  },
+  {
+   "id": "quorum_via_single",
+   "fn": "quorum_via_of",
+   "args": [
+    "loose"
+   ]
+  },
+  {
+   "id": "quorum_via_unknown",
+   "fn": "quorum_via_of",
+   "args": [
+    "mystery"
+   ]
+  },
+  {
+   "id": "idkey_valid",
+   "fn": "is_idempotency_key",
+   "args": [
+    "swap-2026-12-12.abc:1"
+   ]
+  },
+  {
+   "id": "idkey_empty",
+   "fn": "is_idempotency_key",
+   "args": [
+    ""
+   ]
+  },
+  {
+   "id": "idkey_space",
+   "fn": "is_idempotency_key",
+   "args": [
+    "has space"
+   ]
+  },
+  {
+   "id": "evm_chain_ethereum",
+   "fn": "is_evm_chain",
+   "args": [
+    "Ethereum"
+   ]
+  },
+  {
+   "id": "evm_chain_solana",
+   "fn": "is_evm_chain",
+   "args": [
+    "solana"
+   ]
+  },
+  {
+   "id": "verdict_stuck",
+   "fn": "offer_status_verdict",
+   "args": [
+    {
+     "found": true,
+     "stuck": true,
+     "label": "stuck"
+    }
+   ]
+  },
+  {
+   "id": "verdict_contested",
+   "fn": "offer_status_verdict",
+   "args": [
+    {
+     "found": true,
+     "state": "open",
+     "pending_intents": 3
+    }
+   ]
+  },
+  {
+   "id": "verdict_unreadable",
+   "fn": "offer_status_verdict",
+   "args": [
+    {
+     "found": false
+    }
+   ]
+  },
+  {
+   "id": "fresh_health_ok",
+   "fn": "fresh_health",
+   "fixture": "f0s2_health"
+  },
+  {
+   "id": "fast_index_from_health",
+   "fn": "fast_index",
+   "fixture": "f0s2_health"
+  },
+  {
+   "id": "price_fields_shown",
+   "fn": "price_fields",
+   "fixture": "f0s2_price"
+  },
+  {
+   "id": "price_fields_live",
+   "fn": "price_fields",
+   "fixture": "f0s2_price_live"
+  },
+  {
+   "id": "swap_ask_sol_ok",
+   "fn": "swap_ask",
+   "kwargs": {
+    "chain": "solana",
+    "asset": "SOL",
+    "amount": "0.010000000"
+   }
+  },
+  {
+   "id": "swap_ask_one_lamport",
+   "fn": "swap_ask",
+   "kwargs": {
+    "asset": "SOL",
+    "amount": "0.000000001"
+   }
+  },
+  {
+   "id": "swap_ask_sub_lamport",
+   "fn": "swap_ask",
+   "kwargs": {
+    "asset": "SOL",
+    "amount": "0.0000000001"
+   }
+  },
+  {
+   "id": "swap_ask_zero",
+   "fn": "swap_ask",
+   "kwargs": {
+    "asset": "SOL",
+    "amount": "0"
+   }
+  },
+  {
+   "id": "swap_ask_exponent",
+   "fn": "swap_ask",
+   "kwargs": {
+    "asset": "SOL",
+    "amount": "1e-3"
+   }
+  },
+  {
+   "id": "swap_ask_hex",
+   "fn": "swap_ask",
+   "kwargs": {
+    "asset": "SOL",
+    "amount": "0x10"
+   }
+  },
+  {
+   "id": "swap_ask_float_noise",
+   "fn": "swap_ask",
+   "kwargs": {
+    "asset": "SOL",
+    "amount": 0.30000000000000004
+   }
+  },
+  {
+   "id": "swap_ask_number_ok",
+   "fn": "swap_ask",
+   "kwargs": {
+    "asset": "SOL",
+    "amount": 0.5
+   }
+  },
+  {
+   "id": "swap_ask_over_max",
+   "fn": "swap_ask",
+   "kwargs": {
+    "asset": "SOL",
+    "amount": "1000000001"
+   }
+  },
+  {
+   "id": "swap_ask_eth_over_u64_ok",
+   "fn": "swap_ask",
+   "kwargs": {
+    "asset": "ETH",
+    "amount": "19"
+   }
+  },
+  {
+   "id": "swap_ask_sol_u64",
+   "fn": "swap_ask",
+   "kwargs": {
+    "asset": "SOL",
+    "amount": "18446744073.709551616"
+   }
+  },
+  {
+   "id": "swap_ask_max_decimal",
+   "fn": "swap_ask",
+   "kwargs": {
+    "asset": "ETH",
+    "amount": "0.4",
+    "max_ask": "0.5"
+   }
+  },
+  {
+   "id": "swap_ask_max_decimal_over",
+   "fn": "swap_ask",
+   "kwargs": {
+    "asset": "ETH",
+    "amount": "0.6",
+    "max_ask": "0.5"
+   }
+  },
+  {
+   "id": "swap_ask_unknown_asset",
+   "fn": "swap_ask",
+   "kwargs": {
+    "asset": "FOO",
+    "amount": "1.5"
+   }
+  },
+  {
+   "id": "swap_ttl_60",
+   "fn": "swap_ttl",
+   "args": [
+    60
+   ]
+  },
+  {
+   "id": "swap_ttl_61",
+   "fn": "swap_ttl",
+   "args": [
+    61
+   ]
+  },
+  {
+   "id": "swap_ttl_max",
+   "fn": "swap_ttl",
+   "args": [
+    2592000
+   ]
+  },
+  {
+   "id": "swap_ttl_over",
+   "fn": "swap_ttl",
+   "args": [
+    2592001
+   ]
+  },
+  {
+   "id": "swap_offer_ok",
+   "fn": "swap_offer",
+   "kwargs": {
+    "amount": "1000.000000",
+    "want": {
+     "chain": "solana",
+     "asset": "SOL",
+     "amount": "0.01"
+    },
+    "ts": 1796500000,
+    "expires_ts": 1796600000
+   }
+  },
+  {
+   "id": "swap_offer_equal_expiry",
+   "fn": "swap_offer",
+   "kwargs": {
+    "amount": "1000.000000",
+    "want": {
+     "chain": "solana",
+     "asset": "SOL",
+     "amount": "0.01"
+    },
+    "ts": 1796500000,
+    "expires_ts": 1796500000
+   }
+  },
+  {
+   "id": "swap_offer_ms_expiry",
+   "fn": "swap_offer",
+   "kwargs": {
+    "amount": "1000.000000",
+    "want": {
+     "chain": "solana",
+     "asset": "SOL",
+     "amount": "0.01"
+    },
+    "ts": 1796500000,
+    "expires_ts": 1796500000000
+   }
+  },
+  {
+   "id": "is_swap_v2_num",
+   "fn": "is_swap_v2",
+   "args": [
+    {
+     "v": 2
+    }
+   ]
+  },
+  {
+   "id": "is_swap_v2_str",
+   "fn": "is_swap_v2",
+   "args": [
+    {
+     "v": "2"
+    }
+   ]
+  },
+  {
+   "id": "is_swap_v2_attested",
+   "fn": "is_swap_v2",
+   "args": [
+    {
+     "release": "attested"
+    }
+   ]
+  },
+  {
+   "id": "is_swap_v2_nested",
+   "fn": "is_swap_v2",
+   "args": [
+    {
+     "offer": {
+      "v": 2
+     }
+    }
+   ]
+  },
+  {
+   "id": "is_swap_v2_v1",
+   "fn": "is_swap_v2",
+   "args": [
+    {
+     "v": 1
+    }
+   ]
+  },
+  {
+   "id": "v2_min_want_sol_at",
+   "fn": "swap_v2_min_want",
+   "kwargs": {
+    "asset": "SOL",
+    "chain": "solana",
+    "want": "0.001"
+   }
+  },
+  {
+   "id": "v2_min_want_sol_below",
+   "fn": "swap_v2_min_want",
+   "kwargs": {
+    "asset": "SOL",
+    "chain": "solana",
+    "want": "0.0009"
+   }
+  },
+  {
+   "id": "v2_min_want_eth_base_ok",
+   "fn": "swap_v2_min_want",
+   "kwargs": {
+    "asset": "ETH",
+    "chain": "base",
+    "want": "0.0001"
+   }
+  },
+  {
+   "id": "v2_min_want_usdc_refused",
+   "fn": "swap_v2_min_want",
+   "kwargs": {
+    "asset": "USDC",
+    "chain": "solana",
+    "want": "5"
+   }
+  },
+  {
+   "id": "v2_min_want_unparsable",
+   "fn": "swap_v2_min_want",
+   "kwargs": {
+    "asset": "SOL",
+    "chain": "solana",
+    "want": "0x10"
+   }
+  },
+  {
+   "id": "v2_min_want_override",
+   "fn": "swap_v2_min_want",
+   "kwargs": {
+    "asset": "SOL",
+    "chain": "solana",
+    "want": "0.01",
+    "min_want": "0.02"
+   }
+  },
+  {
+   "id": "v2_min_give_at",
+   "fn": "swap_v2_min_give",
+   "kwargs": {
+    "give": "1"
+   }
+  },
+  {
+   "id": "v2_min_give_above",
+   "fn": "swap_v2_min_give",
+   "kwargs": {
+    "give": "5"
+   }
+  },
+  {
+   "id": "v2_min_give_below",
+   "fn": "swap_v2_min_give",
+   "kwargs": {
+    "give": "0.5"
+   }
+  },
+  {
+   "id": "v2_min_give_unparsable",
+   "fn": "swap_v2_min_give",
+   "kwargs": {
+    "give": "0x10"
+   }
+  },
+  {
+   "id": "v2_min_give_override",
+   "fn": "swap_v2_min_give",
+   "kwargs": {
+    "give": "1.5",
+    "min_give": "2"
+   }
+  },
+  {
+   "id": "v2_min_give_existing_skips",
+   "fn": "swap_v2_min_give",
+   "kwargs": {
+    "give": "0.1",
+    "existing": true
+   }
+  },
+  {
+   "id": "v2_cancel_in_grace",
+   "fn": "swap_v2_cancel_grace",
+   "kwargs": {
+    "expires_ts": 1000,
+    "settle_grace_s": 3600,
+    "now": 4599
+   }
+  },
+  {
+   "id": "v2_cancel_allowed",
+   "fn": "swap_v2_cancel_grace",
+   "kwargs": {
+    "expires_ts": 1000,
+    "settle_grace_s": 3600,
+    "now": 4600
+   }
+  },
+  {
+   "id": "v2_cancel_grace_unknown",
+   "fn": "swap_v2_cancel_grace",
+   "kwargs": {
+    "expires_ts": 1000,
+    "settle_grace_s": null,
+    "now": 9999
+   }
+  },
+  {
+   "id": "v2_error_want_below_min",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "v2_want_below_min",
+     "min_want": "0.001",
+     "chain": "solana",
+     "status": 400
+    }
+   ]
+  },
+  {
+   "id": "v2_error_cancel_in_grace",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "v2_cancel_in_grace",
+     "cancel_after_ts": 1796000000,
+     "status": 409
+    }
+   ]
+  },
+  {
+   "id": "v2_error_bad_nonce",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "bad_nonce",
+     "next_nonce": 42,
+     "status": 400
+    }
+   ]
+  },
+  {
+   "id": "v2_error_paused",
+   "fn": "v2_error_of",
+   "args": [
+    "v2_paused"
+   ]
+  },
+  {
+   "id": "v2_error_vault_sign_failed",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "vault_sign_failed",
+     "status": 500
+    }
+   ]
+  },
+  {
+   "id": "v2_error_reserved",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "v2_offer_reserved",
+     "status": 409
+    }
+   ]
+  },
+  {
+   "id": "v2_error_intent_yours",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "v2_intent_yours",
+     "status": 409
+    }
+   ]
+  },
+  {
+   "id": "v2_error_code_from_error_field",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "error": "v2_fill_node_only",
+     "status": 400
+    }
+   ]
+  },
+  {
+   "id": "v2_error_unknown_conflict",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "something_new",
+     "status": 409
+    }
+   ]
+  },
+  {
+   "id": "v2_error_unknown_retryable",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "something_new",
+     "status": 503
+    }
+   ]
+  },
+  {
+   "id": "v2_error_free_text_not_code",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "error": "the want is below the minimum",
+     "status": 400
+    }
+   ]
+  },
+  {
+   "id": "v2_error_ref_spent",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "v2_ref_spent",
+     "status": 409
+    }
+   ]
+  },
+  {
+   "id": "v2_error_give_below_min",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "v2_give_below_min",
+     "min_give": "1.000000",
+     "status": 400
+    }
+   ]
+  },
+  {
+   "id": "v2_error_nested_body",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "status": 409,
+     "body": {
+      "code": "v2_offer_reserved"
+     }
+    }
+   ]
+  },
+  {
+   "id": "v2_error_give_below_min_bigfloat",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "v2_give_below_min",
+     "min_give": 1e+16,
+     "status": 400
+    }
+   ]
+  },
+  {
+   "id": "v2_error_bad_nonce_unsafe",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "bad_nonce",
+     "next_nonce": "9007199254740993",
+     "status": 400
+    }
+   ]
+  },
+  {
+   "id": "v2_error_give_below_min_bigint_unsafe",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "v2_give_below_min",
+     "min_give": 1152921504606847000,
+     "status": 400
+    }
+   ]
+  },
+  {
+   "id": "v2_error_code_trailing_newline",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "v2_offer_reserved\n",
+     "status": 409
+    }
+   ]
+  },
+  {
+   "id": "v2_error_next_nonce_unicode_digit",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "bad_nonce",
+     "next_nonce": "\u0663",
+     "status": 400
+    }
+   ]
+  },
+  {
+   "id": "v2_error_next_nonce_bom",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "bad_nonce",
+     "next_nonce": "\ufeff5",
+     "status": 400
+    }
+   ]
+  },
+  {
+   "id": "v2_error_next_nonce_c0_ws",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "bad_nonce",
+     "next_nonce": "5\u001c",
+     "status": 400
+    }
+   ]
+  },
+  {
+   "id": "v2_ref_spent_held",
+   "fn": "v2_ref_spent_guard",
+   "kwargs": {
+    "list": [
+     {
+      "ref": "REFX",
+      "taker": "poaOther",
+      "state": "reserved",
+      "created": 1
+     }
+    ],
+    "ref": "REFX"
+   }
+  },
+  {
+   "id": "v2_ref_spent_free",
+   "fn": "v2_ref_spent_guard",
+   "kwargs": {
+    "list": [
+     {
+      "ref": "REFZ",
+      "taker": "poaOther",
+      "state": "dead"
+     }
+    ],
+    "ref": "REFZ"
+   }
+  },
+  {
+   "id": "v2_ref_spent_no_ref",
+   "fn": "v2_ref_spent_guard",
+   "kwargs": {
+    "list": [
+     {
+      "ref": "REFX",
+      "state": "reserved"
+     }
+    ]
+   }
+  },
+  {
+   "id": "v2_ref_spent_unknown_state",
+   "fn": "v2_ref_spent_guard",
+   "kwargs": {
+    "list": [
+     {
+      "ref": "r",
+      "state": "PENDING"
+     }
+    ],
+    "ref": "r"
+   }
+  },
+  {
+   "id": "v2_ref_spent_nonobject",
+   "fn": "v2_ref_spent_guard",
+   "kwargs": {
+    "list": {
+     "intents": [
+      null,
+      "x"
+     ]
+    },
+    "ref": "r"
+   }
+  },
+  {
+   "id": "v2_pre_sign_free",
+   "fn": "v2_pre_sign_guard",
+   "kwargs": {
+    "list": [
+     {
+      "ref": "R0",
+      "taker": "poaX",
+      "state": "dead"
+     }
+    ],
+    "taker": "poaMe"
+   }
+  },
+  {
+   "id": "v2_pre_sign_reserved",
+   "fn": "v2_pre_sign_guard",
+   "kwargs": {
+    "list": [
+     {
+      "ref": "R1",
+      "taker": "poaOther",
+      "state": "reserved",
+      "created": 10
+     }
+    ],
+    "taker": "poaMe"
+   }
+  },
+  {
+   "id": "v2_pre_sign_yours",
+   "fn": "v2_pre_sign_guard",
+   "kwargs": {
+    "list": [
+     {
+      "ref": "R2",
+      "taker": "poaMe",
+      "state": "broadcast"
+     }
+    ],
+    "taker": "poaMe"
+   }
+  },
+  {
+   "id": "v2_pre_sign_missing_state",
+   "fn": "v2_pre_sign_guard",
+   "kwargs": {
+    "list": [
+     {
+      "ref": "a"
+     }
+    ],
+    "taker": "poaMe"
+   }
+  },
+  {
+   "id": "v2_pre_sign_mixed_case_state",
+   "fn": "v2_pre_sign_guard",
+   "kwargs": {
+    "list": [
+     {
+      "ref": "a",
+      "taker": "t",
+      "state": "Reserved"
+     }
+    ],
+    "taker": "poaMe"
+   }
+  },
+  {
+   "id": "v2_pre_sign_unknown_state",
+   "fn": "v2_pre_sign_guard",
+   "kwargs": {
+    "list": [
+     {
+      "ref": "a",
+      "state": "pending"
+     }
+    ],
+    "taker": "poaMe"
+   }
+  },
+  {
+   "id": "v2_pre_sign_nonobject",
+   "fn": "v2_pre_sign_guard",
+   "kwargs": {
+    "list": {
+     "intents": [
+      null,
+      "x"
+     ]
+    },
+    "taker": "poaMe"
+   }
+  },
+  {
+   "id": "hosted_take_build_vault",
+   "fn": "build_hosted_v2_swap_take",
+   "kwargs": {
+    "offer": "OFR"
+   }
+  },
+  {
+   "id": "hosted_take_build_pk",
+   "fn": "build_hosted_v2_swap_take",
+   "kwargs": {
+    "offer": {
+     "id": "OFR"
+    },
+    "account": {
+     "auth": "pk"
+    }
+   }
+  },
+  {
+   "id": "hosted_take_read_v2_reserved",
+   "fn": "read_hosted_v2_swap_take",
+   "kwargs": {
+    "reply": {
+     "ok": true,
+     "stage": "reserved",
+     "offer": "OFR",
+     "ref": "SIG",
+     "state": "reserved",
+     "release": "attested",
+     "note": "held",
+     "next": "poll"
+    }
+   }
+  },
+  {
+   "id": "hosted_take_read_v1_pending",
+   "fn": "read_hosted_v2_swap_take",
+   "kwargs": {
+    "reply": {
+     "stage": "pending_receipt",
+     "ref": "SIG"
+    }
+   }
+  },
+  {
+   "id": "hosted_take_read_reserve_refusal",
+   "fn": "read_hosted_v2_swap_take",
+   "kwargs": {
+    "reply": {
+     "status": 409,
+     "body": {
+      "ok": false,
+      "stage": "reserve",
+      "code": "v2_offer_reserved"
+     }
+    }
+   }
+  },
+  {
+   "id": "hosted_take_read_sign_fail",
+   "fn": "read_hosted_v2_swap_take",
+   "kwargs": {
+    "reply": {
+     "ok": false,
+     "stage": "sign",
+     "code": "vault_sign_failed"
+    }
+   }
+  },
+  {
+   "id": "hosted_take_read_dead",
+   "fn": "read_hosted_v2_swap_take",
+   "kwargs": {
+    "reply": {
+     "ok": true,
+     "stage": "reserved",
+     "state": "dead",
+     "release": "attested"
+    }
+   }
+  },
+  {
+   "id": "hosted_take_read_okfalse_nocode",
+   "fn": "read_hosted_v2_swap_take",
+   "kwargs": {
+    "reply": {
+     "ok": false
+    },
+    "status": 400
+   }
+  },
+  {
+   "id": "hosted_take_build_verified",
+   "fn": "build_hosted_v2_swap_take",
+   "kwargs": {
+    "offer": "OFR",
+    "account": {
+     "verifiedWantLink": true
+    }
+   }
+  },
+  {
+   "id": "hosted_take_read_401_vault_required",
+   "fn": "read_hosted_v2_swap_take",
+   "kwargs": {
+    "reply": {
+     "ok": false
+    },
+    "status": 401
+   }
+  },
+  {
+   "id": "hosted_take_read_dead_spent_elsewhere",
+   "fn": "read_hosted_v2_swap_take",
+   "kwargs": {
+    "reply": {
+     "ok": true,
+     "stage": "reserved",
+     "state": "dead",
+     "release": "attested",
+     "why": "ref spent by a fill on another offer"
+    }
+   }
+  },
+  {
+   "id": "hosted_decision_vault",
+   "fn": "hosted_v2_decision",
+   "kwargs": {
+    "offer": {
+     "id": "OFR",
+     "v": 2,
+     "chain": "solana"
+    },
+    "account": {
+     "vault": true,
+     "auth": "bearer"
+    }
+   }
+  },
+  {
+   "id": "hosted_decision_pk_only",
+   "fn": "hosted_v2_decision",
+   "kwargs": {
+    "offer": {
+     "id": "OFR",
+     "release": "attested",
+     "want": {
+      "chain": "solana"
+     }
+    },
+    "account": {}
+   }
+  },
+  {
+   "id": "hosted_decision_byo",
+   "fn": "hosted_v2_decision",
+   "kwargs": {
+    "offer": {
+     "id": "OFR",
+     "release": "attested",
+     "want": {
+      "chain": "solana"
+     }
+    },
+    "account": {
+     "verifiedWantLink": true
+    }
+   }
+  },
+  {
+   "id": "hosted_classify_replay",
+   "fn": "classify_hosted_v2_reply",
+   "kwargs": {
+    "reply": {
+     "idempotent_replay": true
+    }
+   }
+  },
+  {
+   "id": "hosted_classify_blockhash",
+   "fn": "classify_hosted_v2_reply",
+   "kwargs": {
+    "reply": {
+     "code": "blockhash_expired"
+    }
+   }
+  },
+  {
+   "id": "v2_error_not_v2_offer",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "not_v2_offer",
+     "status": 400
+    }
+   ]
+  },
+  {
+   "id": "v2_error_taker_no_verified_link",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "taker_no_verified_link",
+     "status": 400
+    }
+   ]
+  },
+  {
+   "id": "v2_error_payment_mismatch",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "payment_mismatch",
+     "status": 400
+    }
+   ]
+  },
+  {
+   "id": "v2_error_chain_unsupported",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "chain_unsupported",
+     "status": 400
+    }
+   ]
+  },
+  {
+   "id": "v2_error_offer_has_fill",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "v2_offer_has_fill",
+     "status": 409
+    }
+   ]
+  },
+  {
+   "id": "v2_error_ref_known",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "v2_ref_known",
+     "status": 409
+    }
+   ]
+  },
+  {
+   "id": "v2_error_cutoff",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "v2_cutoff",
+     "status": 409
+    }
+   ]
+  },
+  {
+   "id": "v2_error_no_intent",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "v2_no_intent",
+     "status": 404
+    }
+   ]
+  },
+  {
+   "id": "v2_error_unknown_version",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "v2_unknown_version",
+     "status": 400
+    }
+   ]
+  },
+  {
+   "id": "v2_error_inactive",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "v2_inactive",
+     "status": 409
+    }
+   ]
+  },
+  {
+   "id": "v2_error_unregistered_ref",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "v2_unregistered_ref",
+     "status": 404
+    }
+   ]
+  },
+  {
+   "id": "v2_error_ref_other_taker",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "v2_ref_other_taker",
+     "status": 409
+    }
+   ]
+  },
+  {
+   "id": "v2_error_not_landed",
+   "fn": "v2_error_of",
+   "args": [
+    {
+     "code": "v2_not_landed",
+     "status": 409
+    }
+   ]
+  },
+  {
+   "id": "maker_v1_identical",
+   "fn": "maker_plan",
+   "kwargs": {
+    "pair": "SOL-solana",
+    "poa": 1000,
+    "want_amount": "0.5",
+    "verified_address": "5xMySolAddr"
+   }
+  },
+  {
+   "id": "maker_v2_hosted_sol",
+   "fn": "maker_plan",
+   "kwargs": {
+    "pair": "SOL-solana",
+    "poa": "1000",
+    "want_amount": "0.5",
+    "verified_address": "5xMySolAddr",
+    "v2": true
+   }
+  },
+  {
+   "id": "maker_v2_hosted_eth_idem",
+   "fn": "maker_plan",
+   "kwargs": {
+    "pair": "ETH-base",
+    "poa": 5,
+    "want_amount": "0.001",
+    "verified_address": "0xabc",
+    "v2": true,
+    "idempotency_key": "offer-1"
+   }
+  },
+  {
+   "id": "maker_v2_self_custody",
+   "fn": "maker_plan",
+   "kwargs": {
+    "pair": "SOL-solana",
+    "poa": "1000",
+    "want_amount": "0.5",
+    "verified_address": "5xMySolAddr",
+    "v2": true,
+    "custody": "self_custody",
+    "now_ts": 1000,
+    "ttl_seconds": 3600
+   }
+  },
+  {
+   "id": "maker_v2_give_below",
+   "fn": "maker_plan",
+   "kwargs": {
+    "pair": "SOL-solana",
+    "poa": "0.5",
+    "want_amount": "0.5",
+    "verified_address": "5xMySolAddr",
+    "v2": true
+   }
+  },
+  {
+   "id": "maker_v2_non_native",
+   "fn": "maker_plan",
+   "kwargs": {
+    "pair": "USDC-solana",
+    "poa": "1000",
+    "want_amount": "5",
+    "verified_address": "5xMySolAddr",
+    "v2": true
+   }
+  },
+  {
+   "id": "maker_v2_want_below",
+   "fn": "maker_plan",
+   "kwargs": {
+    "pair": "SOL-solana",
+    "poa": "1000",
+    "want_amount": "0.0005",
+    "verified_address": "5xMySolAddr",
+    "v2": true
+   }
+  },
+  {
+   "id": "maker_v2_cutoff",
+   "fn": "maker_plan",
+   "kwargs": {
+    "pair": "SOL-solana",
+    "poa": "1000",
+    "want_amount": "0.5",
+    "verified_address": "5xMySolAddr",
+    "v2": true,
+    "ttl_seconds": 800
+   }
+  },
+  {
+   "id": "maker_v2_params_min",
+   "fn": "maker_plan",
+   "kwargs": {
+    "pair": "SOL-solana",
+    "poa": "1",
+    "want_amount": "0.5",
+    "verified_address": "5xMySolAddr",
+    "v2": true,
+    "params": {
+     "swap_v2_min_give": "2"
+    }
+   }
+  },
+  {
+   "id": "maker_v2_frac_num_refused",
+   "fn": "maker_plan",
+   "kwargs": {
+    "pair": "SOL-solana",
+    "poa": 1000.5,
+    "want_amount": "0.5",
+    "verified_address": "5xMySolAddr",
+    "v2": true
+   }
+  },
+  {
+   "id": "v2_outcome_released_deadline",
+   "fn": "v2_outcome",
+   "kwargs": {
+    "offer": "a9d68e8900000000000000000000000000000000000000000000000000000000",
+    "intent": {
+     "state": "filled",
+     "fill_txids": [
+      "t1"
+     ],
+     "expires_ts": 1000
+    },
+    "refunds": [],
+    "params": {
+     "external_final_k": 3,
+     "swap_v2_settle_grace_s": 600,
+     "swap_v2_attest_window_s": 1200,
+     "swap_v2_att_skew_s": 300
+    },
+    "now_ts": 3200
+   }
+  },
+  {
+   "id": "v2_outcome_refunds_unknown_deadline",
+   "fn": "v2_outcome",
+   "kwargs": {
+    "offer": "a9d68e8900000000000000000000000000000000000000000000000000000000",
+    "intent": {
+     "state": "filled",
+     "fill_txids": [
+      "t1"
+     ],
+     "expires_ts": 1000
+    },
+    "params": {
+     "external_final_k": 3,
+     "swap_v2_settle_grace_s": 600,
+     "swap_v2_attest_window_s": 1200,
+     "swap_v2_att_skew_s": 300
+    },
+    "now_ts": 3200
+   }
+  },
+  {
+   "id": "v2_outcome_settling_before_skew",
+   "fn": "v2_outcome",
+   "kwargs": {
+    "offer": "a9d68e8900000000000000000000000000000000000000000000000000000000",
+    "intent": {
+     "state": "filled",
+     "fill_txids": [
+      "t1"
+     ],
+     "expires_ts": 1000
+    },
+    "refunds": [],
+    "params": {
+     "external_final_k": 3,
+     "swap_v2_settle_grace_s": 600,
+     "swap_v2_attest_window_s": 1200,
+     "swap_v2_att_skew_s": 300
+    },
+    "now_ts": 2900
+   }
+  },
+  {
+   "id": "v2_outcome_settling_missing_skew",
+   "fn": "v2_outcome",
+   "kwargs": {
+    "offer": "a9d68e8900000000000000000000000000000000000000000000000000000000",
+    "intent": {
+     "state": "filled",
+     "fill_txids": [
+      "t1"
+     ],
+     "expires_ts": 1000
+    },
+    "refunds": [],
+    "params": {
+     "external_final_k": 3,
+     "swap_v2_settle_grace_s": 600,
+     "swap_v2_attest_window_s": 1200
+    },
+    "now_ts": 999999
+   }
+  },
+  {
+   "id": "v2_outcome_released_attestations",
+   "fn": "v2_outcome",
+   "kwargs": {
+    "offer": "a9d68e8900000000000000000000000000000000000000000000000000000000",
+    "intent": {
+     "state": "filled",
+     "fill_txids": [
+      "t1"
+     ],
+     "expires_ts": 1000,
+     "qualified_attestations": 3
+    },
+    "params": {
+     "external_final_k": 3,
+     "swap_v2_settle_grace_s": 600,
+     "swap_v2_attest_window_s": 1200,
+     "swap_v2_att_skew_s": 300
+    },
+    "now_ts": 1500
+   }
+  },
+  {
+   "id": "v2_outcome_settling_no_quorum",
+   "fn": "v2_outcome",
+   "kwargs": {
+    "offer": "a9d68e8900000000000000000000000000000000000000000000000000000000",
+    "intent": {
+     "state": "filled",
+     "fill_txids": [
+      "t1"
+     ],
+     "expires_ts": 1000,
+     "qualified_attestations": 1
+    },
+    "params": {
+     "external_final_k": 3,
+     "swap_v2_settle_grace_s": 600,
+     "swap_v2_attest_window_s": 1200,
+     "swap_v2_att_skew_s": 300
+    },
+    "now_ts": 1500
+   }
+  },
+  {
+   "id": "v2_outcome_settling_missing_params",
+   "fn": "v2_outcome",
+   "kwargs": {
+    "offer": "a9d68e8900000000000000000000000000000000000000000000000000000000",
+    "intent": {
+     "state": "filled",
+     "fill_txids": [
+      "t1"
+     ],
+     "expires_ts": 1000
+    },
+    "params": {},
+    "now_ts": 999999
+   }
+  },
+  {
+   "id": "v2_outcome_settling_stale_no_txids",
+   "fn": "v2_outcome",
+   "kwargs": {
+    "offer": "a9d68e8900000000000000000000000000000000000000000000000000000000",
+    "intent": {
+     "state": "filled",
+     "fill_txids": [],
+     "expires_ts": 1000
+    },
+    "params": {
+     "external_final_k": 3,
+     "swap_v2_settle_grace_s": 600,
+     "swap_v2_attest_window_s": 1200,
+     "swap_v2_att_skew_s": 300
+    },
+    "now_ts": 999999
+   }
+  },
+  {
+   "id": "v2_outcome_refunded_close_record",
+   "fn": "v2_outcome",
+   "kwargs": {
+    "offer": "a9d68e8900000000000000000000000000000000000000000000000000000000",
+    "intent": {
+     "state": "filled",
+     "fill_txids": [
+      "t1"
+     ],
+     "expires_ts": 1000
+    },
+    "refunds": {
+     "refunds": [
+      {
+       "offer": "a9d68e8900000000000000000000000000000000000000000000000000000000",
+       "source": "close_record"
+      }
+     ]
+    },
+    "params": {
+     "external_final_k": 3,
+     "swap_v2_settle_grace_s": 600,
+     "swap_v2_attest_window_s": 1200,
+     "swap_v2_att_skew_s": 300
+    },
+    "now_ts": 999999
+   }
+  },
+  {
+   "id": "v2_outcome_refunded_swaps_row",
+   "fn": "v2_outcome",
+   "kwargs": {
+    "offer": "a9d68e8900000000000000000000000000000000000000000000000000000000",
+    "intent": {
+     "state": "filled"
+    },
+    "refunds": {
+     "offer": "a9d68e8900000000000000000000000000000000000000000000000000000000",
+     "escrow_refund": {
+      "maker": "m"
+     }
+    }
+   }
+  },
+  {
+   "id": "v2_outcome_unknown_v1",
+   "fn": "v2_outcome",
+   "kwargs": {
+    "intent": {
+     "state": "filled",
+     "release": "broadcast",
+     "broadcast_sig": "sig"
+    }
+   }
+  },
+  {
+   "id": "v2_outcome_unknown_no_intent",
+   "fn": "v2_outcome",
+   "kwargs": {
+    "intent": null,
+    "refunds": null
+   }
+  },
+  {
+   "id": "v2_outcome_refund_wins_over_release",
+   "fn": "v2_outcome",
+   "kwargs": {
+    "offer": "0af4de6a00000000000000000000000000000000000000000000000000000000",
+    "intent": {
+     "state": "filled",
+     "fill_txids": [
+      "t1"
+     ],
+     "expires_ts": 1000,
+     "qualified_attestations": 5
+    },
+    "refunds": {
+     "refunds": [
+      {
+       "offer": "0af4de6a00000000000000000000000000000000000000000000000000000000",
+       "source": "close_record"
+      }
+     ]
+    },
+    "params": {
+     "external_final_k": 3,
+     "swap_v2_settle_grace_s": 600,
+     "swap_v2_attest_window_s": 1200,
+     "swap_v2_att_skew_s": 300
+    },
+    "now_ts": 2805
+   }
+  },
+  {
+   "id": "v2_outcome_cancel_refund_not_dead_fill",
+   "fn": "v2_outcome",
+   "kwargs": {
+    "offer": "a9d68e8900000000000000000000000000000000000000000000000000000000",
+    "intent": {
+     "state": "filled",
+     "fill_txids": [
+      "t1"
+     ],
+     "expires_ts": 1000,
+     "qualified_attestations": 3
+    },
+    "refunds": {
+     "refunds": [
+      {
+       "offer": "a9d68e8900000000000000000000000000000000000000000000000000000000",
+       "source": "status_refund",
+       "refund_txid": "0xcancel"
+      }
+     ]
+    },
+    "params": {
+     "external_final_k": 3,
+     "swap_v2_settle_grace_s": 600,
+     "swap_v2_attest_window_s": 1200,
+     "swap_v2_att_skew_s": 300
+    },
+    "now_ts": 1500
+   }
+  }
+ ]
 }

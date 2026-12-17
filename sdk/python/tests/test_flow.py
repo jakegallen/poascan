@@ -445,6 +445,90 @@ class Writes(unittest.TestCase):
         self.assertEqual((r["status"], r["offer_id"]), ("found", ID))
         self.assertEqual(made["n"], 1)
 
+    def test_create_offer_safe_v2_want_below_min_blocks_before_send(self):
+        # S11.5 item 5: a v2 offer whose want is below the per-chain minimum is refused before approve or send
+        plan = poascan.maker_offer_plan("SOL-solana", 5, want_amount=0.0005, ttl_seconds=3600, verified_address="So" + "1" * 40)
+        self.assertTrue(plan["ok"], plan.get("reasons"))
+        e = Env(lambda env, m, h, p, q, hd, b: js(READY))
+        r = F.create_offer_safe(e.swap, plan, ME, signer, yes, store=F.MemoryStateStore(), v2=True)
+        self.assertEqual((r["status"], r["v2"]["code"]), ("blocked", "v2_want_below_min"))
+        self.assertEqual(r["v2"]["min_want"], "0.001")
+        self.assertEqual(e.calls("/api/hosted/swap-offer"), [])
+
+    def test_create_offer_safe_v2_non_native_asset_blocks(self):
+        # a v2 offer must want the chain's native asset; USDC (the hosted default) is refused before send
+        plan = poascan.maker_offer_plan("USDC-solana", 5, want_amount=1.0, ttl_seconds=3600, verified_address="So" + "1" * 40)
+        self.assertTrue(plan["ok"], plan.get("reasons"))
+        e = Env(lambda env, m, h, p, q, hd, b: js(READY))
+        r = F.create_offer_safe(e.swap, plan, ME, signer, yes, store=F.MemoryStateStore(), v2=True)
+        self.assertEqual((r["status"], r["v2"]["code"]), ("blocked", "v2_non_native_want"))
+        self.assertEqual(e.calls("/api/hosted/swap-offer"), [])
+
+    def test_create_offer_safe_v2_valid_sends(self):
+        plan = poascan.maker_offer_plan("SOL-solana", 5, want_amount=0.01, ttl_seconds=3600, verified_address="So" + "1" * 40)
+
+        def route(env, m, h, p, q, hd, b):
+            if p == "/api/hosted/swap-offer":
+                return js({"offer_id": ID})
+            if p == "/api/swaps":
+                return js([])
+            return js(READY)
+        e = Env(route)
+        r = F.create_offer_safe(e.swap, plan, ME, signer, yes, store=F.MemoryStateStore(), v2=True)
+        self.assertEqual((r["status"], r["offer_id"]), ("created", ID))
+        self.assertEqual(len(e.calls("/api/hosted/swap-offer")), 1)
+
+    def test_create_offer_safe_v2_off_is_identical(self):
+        # a want below the v2 minimum is NOT blocked when v2 is off: the v1 path sends as before (byte-identical)
+        plan = poascan.maker_offer_plan("SOL-solana", 5, want_amount=0.0005, ttl_seconds=3600, verified_address="So" + "1" * 40)
+
+        def route(env, m, h, p, q, hd, b):
+            if p == "/api/hosted/swap-offer":
+                return js({"offer_id": ID})
+            if p == "/api/swaps":
+                return js([])
+            return js(READY)
+        e = Env(route)
+        r = F.create_offer_safe(e.swap, plan, ME, signer, yes, store=F.MemoryStateStore())
+        self.assertEqual((r["status"], r["offer_id"]), ("created", ID))
+        self.assertEqual(len(e.calls("/api/hosted/swap-offer")), 1)
+
+    def test_reclaim_v2_in_grace_blocks_before_any_call(self):
+        # S11.5 item 5: a v2 cancel is refused until expires_ts + swap_v2_settle_grace_s, before any read or send
+        e = Env(lambda env, m, h, p, q, hd, b: js(READY))
+        now_ts = 1_000_000
+        r = F.reclaim(e.swap, ID, signer, yes, v2=True, expires_ts=now_ts, params={"swap_v2_settle_grace_s": 3600}, now=lambda: now_ts + 100)
+        self.assertEqual((r["status"], r["code"]), ("blocked", "v2_cancel_in_grace"))
+        self.assertEqual(r["cancel_after_ts"], now_ts + 3600)
+        self.assertEqual(e.writes, [])
+
+    def test_reclaim_v2_grace_unknown_fails_closed(self):
+        # with the settle grace unreadable the guard blocks rather than cancel (nothing sent)
+        e = Env(lambda env, m, h, p, q, hd, b: js(READY))
+        r = F.reclaim(e.swap, ID, signer, yes, v2=True, expires_ts=1_000_000, params=None)
+        self.assertEqual(r["status"], "blocked")
+        self.assertEqual(e.writes, [])
+
+    def test_reclaim_v2_past_grace_proceeds(self):
+        state = {"s": "expired"}
+
+        def route(env, m, h, p, q, hd, b):
+            if p == f"/status/{ID}":
+                return js({"state": state["s"]})
+            if p == "/swaps/status":
+                return js(READY)
+            if p == "/api/hosted/swap-cancel":
+                state["s"] = "cancelled"
+                return js({"ok": True})
+            if p == f"/api/swaps/{ID}":
+                return js({"state": "cancelled"})
+            return js({}, 404)
+        e = Env(route)
+        now_ts = 1_000_000
+        r = F.reclaim(e.swap, ID, signer, yes, store=F.MemoryStateStore(), verify_every=0, v2=True, expires_ts=now_ts, params={"swap_v2_settle_grace_s": 3600}, now=lambda: now_ts + 4000)
+        self.assertEqual(r["status"], "verified")
+        self.assertEqual(len(e.calls("/api/hosted/swap-cancel")), 1)
+
 
 def take_route(state, fail_take=None, key_log=None):
     def route(env, m, h, p, q, hd, b):
@@ -498,6 +582,39 @@ class TakeFlow(unittest.TestCase):
         for w in e.writes:
             self.assertEqual(w[4]["authorization"], "Bearer test-token-123456")
             self.assertNotIn("test-token", json.dumps(w[3]))
+
+    def test_s11_4b_refuses_fresh_hosted_take_of_v2_offer(self):
+        state = {}
+        base = take_route(state)
+
+        def route(env, m, h, p, q, hd, b):
+            if p == f"/api/explorer/tx/{ID}":
+                return js({"id": ID, "type": "swap-offer", "v": 2})
+            return base(env, m, h, p, q, hd, b)
+        e = Env(route)
+        st = F.MemoryStateStore()
+        r = self.run_flow(e, store=st, offer_version_cache={})
+        self.assertEqual(r["status"], "unsupported")
+        self.assertEqual(r["reason_code"], F.HOSTED_V2_POLL_UNAVAILABLE)
+        self.assertEqual(F.HOSTED_V2_POLL_UNAVAILABLE, "hosted_v2_poll_unavailable")
+        self.assertTrue(r["swap_v2"])
+        self.assertEqual(len(e.calls("/api/hosted/swap-take")), 0)   # the take was never sent
+        self.assertIsNone(st.get(f"take:{ID}"))                       # and nothing was written to the store
+        d = self.run_flow(e, dry_run=True, offer_version_cache={})
+        self.assertEqual(d["reason_code"], F.HOSTED_V2_POLL_UNAVAILABLE)
+
+    def test_s11_4b_unreadable_version_proceeds_as_v1(self):
+        state, keys = {}, []
+        base = take_route(state, key_log=keys)
+
+        def route(env, m, h, p, q, hd, b):
+            if p == f"/api/explorer/tx/{ID}":
+                return js({"error": "nope"}, 404)
+            return base(env, m, h, p, q, hd, b)
+        e = Env(route)
+        r = self.run_flow(e, offer_version_cache={})
+        self.assertEqual(r["status"], "filled")
+        self.assertGreaterEqual(len(e.calls("/api/hosted/swap-take")), 1)
 
     def test_crash_resume_same_key_never_twice(self):
         state, keys = {}, []
@@ -711,7 +828,7 @@ class Siblings(unittest.TestCase):
         c = poascan.Client()
         self.assertIsInstance(c.minepoa, MinepoaClient)
         self.assertEqual(c.minepoa.base_url, "https://minepoa.com")
-        self.assertEqual(poascan.__version__, "0.9.1")
+        self.assertEqual(poascan.__version__, "0.9.2")
 
     def test_maker_plan_alerts(self):
         p = poascan.maker_offer_plan("SOL-solana", 5, want_amount=0.1, ttl_seconds=3600, verified_address="So" + "1" * 40)

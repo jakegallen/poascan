@@ -12,7 +12,7 @@ Logos shown on /apps. Trademarks belong to their owners and are used only to ide
 | proof-of-mass.png | Proof of Mass | Cyan circle glyph from https://mass.arwyn.party/ header, rasterized to 512px PNG on the site's #05060a plate | Official brand mark from the live site. The wide OG card was not used as the tile. Source PNG sha256 `f531e0a4b8ff8395ed649ac3aa513357c5dfcc24f6b68cef57592e62c72a3612`. |
 | poa-domains.png | PoA Domains | Official favicon SVG from https://poadomains.link/icon.svg rasterized to 512px PNG | Official brand mark from the live site. Source SVG sha256 `3f6bb7d2f328d42b454c674be80a64ca60a36f14f6f75b9f55d3bc469eef7821`. Raster PNG sha256 `088f306f971a909cf27de919cc652e26cbdc1b414eb1d83e5fac0bd5230eab4d`. |
 
-PROOF PIT had no static logo, favicon, or OG image on https://master-zomon.github.io/proof-pit/ at the time of this copy. The Games tile falls back to the local monogram glyph.
+| proof-pit.png | PROOF PIT | Official icon published by the game at https://master-zomon.github.io/proof-pit/brand/cand1_512.png (its favicon, apple-touch-icon and og:image), 512px PNG | Game's own published mark. Source PNG sha256 `684bd548069d98b4cf2ab86ef268776ece84c6527c22248e88a704aaac447f32`, fetched Dec 16, 2026. Re-saved losslessly as `proof-pit.png`, sha256 `9a0beb52528af781cd9a8f6f0ff3eca1d765f468086e5e7b96412f43dcf770bc`; pixels unchanged. |
 
 | mam-genesis.webp | MAM-GENESIS | https://raw.githubusercontent.com/NUNDEV555/MAM-GENESIS/master/MAM_GENESIS.png (LabLeak post 3240) resized to 512px WebP | Source 2048px PNG verified offline to sha256 `f24fe8eb6b21cc3f86bd2b3f79b28f65964dbde0fd79f91bee5f644594d59d8e` before resize. |
 
@@ -27,7 +27,21 @@ PROOF PIT had no static logo, favicon, or OG image on https://master-zomon.githu
 | poa-platinum.webp | POA-PLATINUM | https://pub-fc606df28da84dbabc0f8782d8ab944e.r2.dev/atp721/POA-PLATINUM/e43d0458e28096bedd00f9a6069ae78f3543e0da33ead46e01192327b0c5cca9.png (deploy tx b807ff78a0e4026ec23ebd88966026c1ff697d2f3c6775fc0afa48f31619010e) resized to 512px WebP | Source 4096px PNG verified to sha256 `e43d0458e28096bedd00f9a6069ae78f3543e0da33ead46e01192327b0c5cca9` before resize. Public URL curl-downloaded and rehashed after upload. |
 | poa-gold.webp | POA-GOLD | https://pub-fc606df28da84dbabc0f8782d8ab944e.r2.dev/atp721/POA-GOLD/d44300ddc4791164e8feebda6b8c954e1b62ce8f4f7e1239bf7b03efab7dbf73.png (deploy tx 90732667ebb27013d1d2617e1c300d86ab851706ce8536f79f98f375082fd141) resized to 512px WebP | Source 4096px PNG verified to sha256 `d44300ddc4791164e8feebda6b8c954e1b62ce8f4f7e1239bf7b03efab7dbf73` before resize. Public URL curl-downloaded and rehashed after upload. |
 
-PAKNO-AGENTICLUB (`7b884afd...`), XAI-AGENTIC (`02b0d99d...`) and HANAFI-GENESIS (`927d387d...`) have no published raster matching their on-chain sha256 hashes; the ATP-721 tab still renders a generated monogram emblem fallback for those collections.
+| hanafi-genesis.webp | HANAFI-GENESIS | On-chain AC1 inscription by the collection deployer poa1HVvxPnasXtWLpqCCZjCUzEA2iQ2AohQMh3bXLzfVSw4b, work a5c498fc (seal tx `ec0fe51d63369a1c4e724c42a483101fc1ab10ac452bbde6dee8920e8ab458fd`), served at https://poascan.io/art/raster/a5c498fc | 16px PNG. Bytes sha256 `927d387d3180cccb04cf7af328db42c3fc3f0134bc92076e0385b4146966b4c6` match the collection deploy memo file_sha (deploy tx `76b53876bd00ac6e95095d9109a2c2eb81b77e5b562b98b37f7ab49d753d9105`). The AC1 assembly matches its seal. Scaled to 512px with nearest neighbor and saved as lossless WebP, so every source pixel is kept exactly. |
+
+## Artwork wave 1, not covered (checked Dec 16, 2026)
+
+These keep the generated monogram. No published bytes matching the on-chain file_sha were found.
+
+| Collection | file_sha | Reason |
+|---|---|---|
+| BADUT-GENESIS | `277b7bdad78ec84e1b447d9537582490a0797a5244fcee7225d47bbbce6adf86` | Not on Max's public R2 under the #234 path pattern, no GitHub file by name or hash, and no AC1 work in POAScan's archive has this file_sha. |
+| MUSE-GENESIS | `deed061b1c66177d4c0fd3a7280e9e1abd6ac5cec0915031d0e3b18cd37460aa` | Same checks as BADUT-GENESIS, no match. |
+| CUAN-GENESIS | `beada680e18386597b24b728d8245c2ccd9a1fd90c17dea844bb76389b251ea0` | Same checks as BADUT-GENESIS, no match. |
+| XAI-AGENTIC | `02b0d99daf3385d99688d3a35ca971955b197c05a02bad602a0675262151a10e` | No published raster matching the hash found (Max noted this on Nov 23). |
+| PAKNO-AGENTICLUB | `7b884afd7b3476ff4984e7e6a458185d522a04f9b82ffe3a842baea2779244e1` | No published raster matching the hash found (Max noted this on Nov 23). |
+| PROOF-OF-PEPE | `95fa51575aefeae479d2350b685d28dbc03f2526d65a986e91b3fe44b882ca09` | Not on Max's public R2, no GitHub file by name or hash, no AC1 work with this file_sha. |
+| TRAILS | `e6399a5d4e5ca79cf0d38ea4521068c41ef350f6b65334caadd6f28d3c3511d7` | Not on Max's public R2, no GitHub file by name or hash, no AC1 work with this file_sha. |
 
 ## Sites and public socials
 

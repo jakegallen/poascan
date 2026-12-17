@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, validateSwapAsk, validateSwapTtl, validateSwapOffer, isSwapV2Offer, v2RefSpentGuard, v2PreSignGuard, deltaStreamEvent, pendingSwaps, v2ErrorOf, checkSwapV2MinWant, checkSwapV2MinGive, checkSwapV2CancelGrace } from "../js/src/index.js";
+import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, makerOfferPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, validateSwapAsk, validateSwapTtl, validateSwapOffer, isSwapV2Offer, v2RefSpentGuard, v2PreSignGuard, v2Outcome, deltaStreamEvent, pendingSwaps, v2ErrorOf, checkSwapV2MinWant, checkSwapV2MinGive, checkSwapV2CancelGrace, hostedV2Decision, classifyHostedV2Reply, buildHostedV2SwapTake, readHostedV2SwapTake } from "../js/src/index.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const vectors = JSON.parse(readFileSync(join(HERE, "vectors.json"), "utf8"));
@@ -48,6 +48,22 @@ const FNS = {
       prices: p.rungs.map((r) => r.pricePer1M), wants: p.rungs.map((r) => (r.params ? r.params.want_amount : null)),
       reason_codes: p.reasons.map((r) => r.code) };
   },
+  // S11.5 ext item 9: makerOfferPlan({ v2 }). Projected to the v2 fields and the flattened request both runners must agree on
+  // (money stays a string). Option names are mapped by hand because camelKeys would mangle per_1m and nowTs.
+  maker_plan: (c) => {
+    const k = c.kwargs || {};
+    const p = makerOfferPlan({ pair: k.pair, poa: k.poa, wantAmount: k.want_amount, pricePer1M: k.price_per_1m,
+      ttlSeconds: k.ttl_seconds, verifiedAddress: k.verified_address, idempotencyKey: k.idempotency_key,
+      v2: k.v2, custody: k.custody, nowTs: k.now_ts, params: k.params });
+    const req = p.request || {};
+    const q = req.query || req.body || {};
+    return { ok: p.ok, version: p.version ?? null, release: p.release ?? null, custody_mode: p.custodyMode ?? null,
+      req_custody: req.custody ?? null, req_path: req.path ?? null, req_amount: q.amount ?? null, req_asset: q.asset ?? null,
+      req_chain: q.chain ?? null, req_want: q.want_amount ?? null, req_ttl: q.ttl ?? null, req_expires: q.expires_ts ?? null,
+      req_v: q.v ?? null, req_release: q.release ?? null, req_has_idem_slot: "headers" in req,
+      min_give_amount: (p.minGive || {}).amount ?? null, min_want_amount: (p.minWant || {}).amount ?? null,
+      reason_codes: p.reasons.map((r) => r.code), warning_codes: p.warnings.map((r) => r.code) };
+  },
   // S1 (SDK 0.9.0) read-only market normalizers over the pinned POASwap 1.1.25 bodies. Pure: no socket, no key, no money.
   fx_rate: (c) => fxRate(c.fixture ? fixture(c.fixture) : c.args[0]),
   recent_trades: (c) => recentTrades(fixture(c.fixture)),
@@ -79,6 +95,14 @@ const FNS = {
   // S11.5 item 6 R1: the single-use ref pre-sign check. Project to the snake_case fields both languages agree on.
   v2_ref_spent_guard: (c) => { const k = c.kwargs || {}; const r = v2RefSpentGuard({ list: k.list, ref: k.ref }); return { ok: r.ok, code: r.code, spent: r.spent, new_ref: r.newRef, match_count: r.matchCount }; },
   v2_pre_sign_guard: (c) => { const k = c.kwargs || {}; const r = v2PreSignGuard({ list: k.list, taker: k.taker, ref: k.ref }); return { ok: r.ok, code: r.code, spoken_for: r.spokenFor, by_you: r.byYou, active_count: r.activeCount, held_refs: r.heldRefs }; },
+  // S11.5 item 3 + extension item 8: the hosted v2 take split and the swap-take builder/reader. Project to the shared snake_case fields.
+  hosted_v2_decision: (c) => { const k = c.kwargs || {}; const r = hostedV2Decision({ offer: k.offer, account: k.account }); return { ok: r.ok, route: r.route, path: r.path, reason_code: r.reasonCode, needs_signed_tx: r.needsSignedTx }; },
+  classify_hosted_v2_reply: (c) => { const r = classifyHostedV2Reply((c.kwargs || {}).reply); return { idempotent_replay: r.idempotentReplay, code: r.code, stage: r.stage, nothing_paid: r.nothingPaid, dead: r.dead, resign: r.resign }; },
+  build_hosted_v2_swap_take: (c) => { const k = c.kwargs || {}; const r = buildHostedV2SwapTake({ offer: k.offer, account: k.account }); return { ok: r.ok, path: r.path, offer: r.body ? r.body.offer : null, auth: r.auth, reason_code: r.reasonCode ?? null }; },
+  read_hosted_v2_swap_take: (c) => { const k = c.kwargs || {}; const r = readHostedV2SwapTake(k.reply, { status: k.status }); return { ok: r.ok, version: r.version, stage: r.stage, state: r.state, paid: r.paid, idempotent_replay: r.idempotentReplay, refusal_code: r.refusal ? r.refusal.code : null, refusal_kind: r.refusal ? r.refusal.kind : null, why: r.why, guidance: r.guidance }; },
+  // S11.5 extension item 10: dead-fill outcome reader. Project to the stable fields both languages agree on (the free-text reason
+  // names the per-language helper, so it is left out of the parity comparison; source is identical across languages).
+  v2_outcome: (c) => { const k = c.kwargs || {}; const r = v2Outcome({ offer: k.offer, intent: k.intent, refunds: k.refunds, balances: k.balances, params: k.params, nowTs: k.now_ts }); return { outcome: r.outcome, released: r.released, refunded: r.refunded, settling: r.settling, deadline_ts: r.deadlineTs, source: r.source }; },
 };
 
 const out = { version: pkgVersion, cases: [] };

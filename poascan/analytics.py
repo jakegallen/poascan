@@ -1124,6 +1124,10 @@ def accounts_series():
 
 def health():
     fl = db.q("SELECT * FROM fetch_log ORDER BY endpoint")
+    from . import dormant as _DM   # WS5: additive dormant/dormant_since per endpoint when the guard is on; off -> rows unchanged
+    if _DM.dormant_on():
+        now = time.time()
+        for r in fl: r.update(_DM.health_fields(r.get("fails"), r.get("last_ok"), now))
     jobs = {r["kind"][4:]: json.loads(r["json"]).get("ran") for r in db.q("SELECT kind, json FROM blobs WHERE kind LIKE 'job:%'")}
     # the tx list: /api/txs since 1.26.98, /api/explorer/txs as its fallback; whichever read last
     live = db.q1("SELECT MAX(last_ok) AS last_ok FROM fetch_log WHERE endpoint IN ('/api/txs', '/api/explorer/txs')")

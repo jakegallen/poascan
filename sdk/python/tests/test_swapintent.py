@@ -1,4 +1,4 @@
-"""S9 part 2 (unreleased): the v2 intent-path helpers are pure, offline and sign/broadcast nothing. Hermetic: no fixture, no network;
+"""S9 part 2: the v2 intent-path helpers are pure, offline and sign/broadcast nothing. Hermetic: no fixture, no network;
 the builders only shape a request from inputs the caller already signed, and the readers normalize a reply dict. Mirrors
 sdk/js/test/swapintent.test.js."""
 import unittest
@@ -7,7 +7,13 @@ from poascan import (V2_INTENT, V2_RESERVE_CODES, is_v2_paused, v2_min_want, v2_
                      build_v2_intent_reserve, build_hosted_v2_intent_reserve, v2_intent_status_path, hosted_v2_intent_status_path,
                      read_v2_intent, read_v2_intent_list, classify_v2_fill_error, SwapValidationError,
                      V2_LATE_PAYMENT_WINDOW_S, v2_reservation_ttl, v2_cutoff_guard, v2_reservation_life,
-                     v2_pre_sign_guard, v2_ref_spent_guard)
+                     v2_pre_sign_guard, v2_ref_spent_guard,
+                     HOSTED_V2, HOSTED_V2_ROUTES, HOSTED_V2_CODES, hosted_v2_decision, classify_hosted_v2_reply,
+                     build_hosted_v2_swap_take, read_hosted_v2_swap_take, v2_outcome)
+
+PAR = {"external_final_k": 3, "swap_v2_settle_grace_s": 600, "swap_v2_attest_window_s": 1200, "swap_v2_att_skew_s": 300}
+OFFER_A = "a9d68e89" + "0" * 56  # dead-fill audit offer shape
+OFFER_B = "0af4de6a" + "0" * 56
 
 
 def good_fill():
@@ -400,5 +406,236 @@ class TestPreSignGuard(unittest.TestCase):
         self.assertIsInstance(V2_RESERVE_CODES["v2_ref_spent"], str)
 
 
+class TestV2Outcome(unittest.TestCase):
+    # S11.5 extension item 10: dead-fill outcome reader. Mirrors swapintent.test.js.
+    def test_close_refund_is_dead_fill_wins_over_filled(self):
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000},
+                       refunds={"refunds": [{"offer": OFFER_A, "source": "close_record"}]}, params=PAR, now_ts=999999)
+        self.assertEqual(r["outcome"], "refunded_dead_fill")
+        self.assertTrue(r["refunded"])
+        self.assertFalse(r["released"])
+        self.assertFalse(r["settling"])
+        self.assertEqual(r["source"], "close_record")
+
+    def test_swaps_row_escrow_refund(self):
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled"}, refunds={"offer": OFFER_A, "escrow_refund": {"maker": "m"}})
+        self.assertEqual(r["outcome"], "refunded_dead_fill")
+
+    def test_refund_wins_over_release(self):
+        r = v2_outcome(offer=OFFER_B, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000, "qualified_attestations": 5},
+                       refunds={"refunds": [{"offer": OFFER_B, "source": "close_record"}]}, params=PAR, now_ts=2805)
+        self.assertEqual(r["outcome"], "refunded_dead_fill")
+
+    def test_cancel_refund_not_dead_fill(self):
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000, "qualified_attestations": 3},
+                       refunds={"refunds": [{"offer": OFFER_A, "source": "status_refund", "refund_txid": "0xcancel"}]}, params=PAR, now_ts=1500)
+        self.assertEqual(r["outcome"], "released")
+        self.assertFalse(r["refunded"])
+
+    def test_released_past_deadline(self):
+        # D = 2800, D + swap_v2_att_skew_s (300) = 3100; a checked refund source (empty) is supplied
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000}, refunds=[], params=PAR, now_ts=3200)
+        self.assertEqual(r["outcome"], "released")
+        self.assertTrue(r["released"])
+        self.assertEqual(r["deadline_ts"], 2800)
+        self.assertEqual(r["source"], "deadline")
+
+    def test_deadline_without_refund_source_is_refunds_unknown(self):
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000}, params=PAR, now_ts=3200)
+        self.assertEqual(r["outcome"], "settling")
+        self.assertFalse(r["released"])
+        self.assertEqual(r["source"], "refunds")
+        self.assertTrue(r["reason"].startswith("refunds_unknown"))
+
+    def test_past_deadline_but_before_skew_is_settling(self):
+        # now 2900 is past D (2800) but before D + skew (3100): a pending dead-fill refund can still land
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000}, refunds=[], params=PAR, now_ts=2900)
+        self.assertEqual(r["outcome"], "settling")
+        self.assertFalse(r["released"])
+
+    def test_missing_skew_keeps_deadline_path_settling(self):
+        p = {"external_final_k": 3, "swap_v2_settle_grace_s": 600, "swap_v2_attest_window_s": 1200}  # no skew
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000}, refunds=[], params=p, now_ts=999999)
+        self.assertEqual(r["outcome"], "settling")
+        self.assertFalse(r["released"])
+
+    def test_released_via_quorum_before_deadline(self):
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000, "qualified_attestations": 3}, params=PAR, now_ts=1500)
+        self.assertEqual(r["outcome"], "released")
+        self.assertEqual(r["source"], "attestations")
+
+    def test_settling_too_few_attesters(self):
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000, "qualified_attestations": 1}, params=PAR, now_ts=1500)
+        self.assertEqual(r["outcome"], "settling")
+        self.assertFalse(r["released"])
+
+    def test_missing_params_settling_null_deadline(self):
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000}, params={}, now_ts=999999)
+        self.assertEqual(r["outcome"], "settling")
+        self.assertIsNone(r["deadline_ts"])
+
+    def test_stale_no_fill_txids_never_released(self):
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": [], "expires_ts": 1000}, params=PAR, now_ts=999999)
+        self.assertEqual(r["outcome"], "settling")
+
+    def test_not_filled_is_settling(self):
+        r = v2_outcome(offer=OFFER_A, intent={"state": "reserved", "expires_ts": 1000}, params=PAR, now_ts=1100)
+        self.assertEqual(r["outcome"], "settling")
+
+    def test_v1_reply_unknown_not_v2(self):
+        r = v2_outcome(intent={"state": "filled", "release": "broadcast", "broadcast_sig": "sig"})
+        self.assertEqual(r["outcome"], "unknown")
+        self.assertEqual(r["reason"], "not_v2")
+        self.assertEqual(r["source"], "version")
+
+    def test_explicit_v1(self):
+        self.assertEqual(v2_outcome(intent={"state": "filled", "v": 1, "fill_txids": ["t1"]})["reason"], "not_v2")
+
+    def test_no_intent_unknown(self):
+        r = v2_outcome(intent=None, refunds=None)
+        self.assertEqual(r["outcome"], "unknown")
+        self.assertEqual(r["source"], "no_intent")
+
+    def test_release_of_shaped_result(self):
+        r = v2_outcome(offer=OFFER_A, intent={"released": True, "state": "filled", "fill_txids": ["t1"], "expires_ts": 1000, "qualified_attestations": 3}, params=PAR, now_ts=1500)
+        self.assertEqual(r["outcome"], "released")
+
+    def test_fractional_k_rejected(self):
+        p = dict(PAR, external_final_k=2.5)
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000, "qualified_attestations": 2}, params=p, now_ts=1500)
+        self.assertEqual(r["outcome"], "settling")
+
+    def test_balances_never_override(self):
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000},
+                       refunds={"refunds": [{"offer": OFFER_A, "source": "close_record"}]}, balances={"maker_delta": "+1000000"}, params=PAR, now_ts=2805)
+        self.assertEqual(r["outcome"], "refunded_dead_fill")
+
+    def test_never_raises_on_junk(self):
+        for bad in [{}, {"intent": 5}, {"refunds": "x"}, {"params": []},
+                    {"intent": {"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000}, "now_ts": "nope", "params": PAR}]:
+            try:
+                v2_outcome(**bad)
+            except Exception as e:  # noqa: BLE001
+                self.fail("v2_outcome raised on %r: %r" % (bad, e))
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class HostedV2SplitTest(unittest.TestCase):
+    """S11.5 item 3 (revived from #376): the hosted take split. Pure, offline. Mirrors swapintent.test.js."""
+
+    def test_decision_routes(self):
+        offer = {"id": "OFR", "v": 2, "chain": "solana"}
+        vault = hosted_v2_decision(offer, account={"vault": True, "auth": "bearer"})
+        self.assertTrue(vault["ok"])
+        self.assertEqual(vault["route"], HOSTED_V2_ROUTES["vault_take"])
+        self.assertEqual(vault["path"], HOSTED_V2["take_path"])
+        self.assertEqual(vault["body"], {"offer": "OFR"})
+        pk = hosted_v2_decision(offer, account={"vault": True, "auth": "pk"})
+        self.assertFalse(pk["ok"])
+        self.assertEqual(pk["reason_code"], "hosted_vault_required")
+        self.assertEqual(pk["guidance"], HOSTED_V2["link_auto_path"])
+
+    def test_decision_byo_unknown_nonv2_chain(self):
+        offer = {"id": "OFR", "release": "attested", "want": {"chain": "solana"}}
+        byo = hosted_v2_decision(offer, account={"verifiedWantLink": True})
+        self.assertTrue(byo["ok"])
+        self.assertEqual(byo["route"], HOSTED_V2_ROUTES["byo_intent"])
+        self.assertTrue(byo["needs_signed_tx"])
+        self.assertEqual(hosted_v2_decision(offer, account={})["reason_code"], "hosted_vault_required")
+        self.assertEqual(hosted_v2_decision("OFR", account={"vault": True})["reason_code"], "swap_v2_unverified")
+        self.assertEqual(hosted_v2_decision({"id": "OFR", "v": 1})["route"], HOSTED_V2_ROUTES["v1_hosted"])
+        self.assertEqual(hosted_v2_decision({"id": "OFR", "v": 2, "chain": "tron"})["reason_code"], "chain_unsupported")
+
+    def test_classify_reply(self):
+        self.assertTrue(classify_hosted_v2_reply({"idempotent_replay": True})["idempotent_replay"])
+        refused = classify_hosted_v2_reply({"ok": False, "stage": "reserve", "code": "v2_offer_reserved"})
+        self.assertTrue(refused["nothing_paid"])
+        self.assertFalse(refused["dead"])
+        dead = classify_hosted_v2_reply({"code": "blockhash_expired"})
+        self.assertTrue(dead["dead"])
+        self.assertTrue(dead["resign"])
+        self.assertTrue(dead["nothing_paid"])
+        self.assertFalse(classify_hosted_v2_reply({"stage": "landed", "state": "landed"})["nothing_paid"])
+
+
+class HostedV2SwapTakeTest(unittest.TestCase):
+    """S11.5 extension item 8: hosted vault v2 swap-take builder and reply reader. Mirrors swapintent.test.js."""
+
+    def test_build(self):
+        req = build_hosted_v2_swap_take("OFR")
+        self.assertEqual(req, {"ok": True, "method": "POST", "path": "/api/hosted/swap-take", "body": {"offer": "OFR"}, "auth": "bearer"})
+        self.assertEqual(build_hosted_v2_swap_take({"id": "OFR2"})["body"]["offer"], "OFR2")
+        pk = build_hosted_v2_swap_take("OFR", account={"auth": "pk"})
+        self.assertFalse(pk["ok"])
+        self.assertEqual(pk["auth"], "bearer")
+        self.assertEqual(pk["reason_code"], "hosted_vault_required")
+        self.assertIsNone(pk["path"])
+        # an own verified-address account (no vault) does NOT use this bearer-only take: typed refusal pointing at the intent path
+        byo = build_hosted_v2_swap_take("OFR", account={"verifiedWantLink": True})
+        self.assertFalse(byo["ok"])
+        self.assertEqual(byo["auth"], "bearer")
+        self.assertEqual(byo["reason_code"], "own_verified_use_byo_intent")
+        self.assertIsNone(byo["path"])
+        self.assertIsNone(byo["body"])
+        self.assertEqual(byo["guidance"], "/api/hosted/swap-v2-intent")
+        with self.assertRaises(SwapValidationError):
+            build_hosted_v2_swap_take("")
+        with self.assertRaises(SwapValidationError):
+            build_hosted_v2_swap_take(None)
+
+    def test_read_version(self):
+        v2 = read_hosted_v2_swap_take({"ok": True, "stage": "reserved", "offer": "OFR", "ref": "SIG", "state": "reserved", "release": "attested", "note": "held", "next": "poll the intent"})
+        self.assertEqual(v2["version"], "v2")
+        self.assertEqual(v2["stage"], "reserved")
+        self.assertEqual(v2["note"], "held")
+        self.assertFalse(v2["paid"])
+        self.assertIsNone(v2["refusal"])
+        v1 = read_hosted_v2_swap_take({"stage": "pending_receipt", "ref": "SIG"})
+        self.assertEqual(v1["version"], "v1")
+        self.assertTrue(v1["paid"])
+        v1f = read_hosted_v2_swap_take({"stage": "filled", "broadcast_sig": "BSIG", "fill_txid": "TX"})
+        self.assertEqual(v1f["version"], "v1")
+        self.assertEqual(v1f["fill_txid"], "TX")
+
+    def test_read_refusals_and_dead(self):
+        idem = read_hosted_v2_swap_take({"ok": True, "stage": "reserved", "state": "reserved", "release": "attested", "idempotent_replay": True})
+        self.assertTrue(idem["idempotent_replay"])
+        reserve = read_hosted_v2_swap_take({"status": 409, "body": {"ok": False, "stage": "reserve", "code": "v2_offer_reserved"}})
+        self.assertFalse(reserve["paid"])
+        self.assertFalse(reserve["ok"])
+        self.assertEqual(reserve["refusal"]["kind"], "reserved")
+        for code in ("take_in_progress", "v2_payer_changed", "vault_sign_failed"):
+            r = read_hosted_v2_swap_take({"ok": False, "stage": "sign", "code": code})
+            self.assertFalse(r["paid"], code)
+            self.assertEqual(r["refusal"]["code"], code)
+        dead = read_hosted_v2_swap_take({"ok": True, "stage": "reserved", "state": "dead", "release": "attested"})
+        self.assertFalse(dead["paid"])
+        self.assertIn("new take is allowed", dead["guidance"])
+        nocode = read_hosted_v2_swap_take({"ok": False}, status=400)
+        self.assertFalse(nocode["ok"])
+        self.assertFalse(nocode["refusal"]["known"])
+        self.assertTrue(read_hosted_v2_swap_take({"ok": True, "stage": "reserved", "state": "broadcast", "release": "attested"})["paid"])
+        with_fill = read_hosted_v2_swap_take({"ok": True, "stage": "reserved", "state": "reserved", "release": "attested", "fill": {"type": "swap-fill"}})
+        self.assertEqual(with_fill["fill"], {"type": "swap-fill"})
+
+    def test_read_401_and_dead_spent_elsewhere(self):
+        # a pk_ key on the bearer-only take route 401s: map it to the hosted_vault_required refusal with the vault opt-in guidance
+        unauth = read_hosted_v2_swap_take({"ok": False}, status=401)
+        self.assertFalse(unauth["ok"])
+        self.assertEqual(unauth["refusal"]["code"], "hosted_vault_required")
+        self.assertEqual(unauth["refusal"]["kind"], "reauth")
+        self.assertIn("vault", unauth["guidance"])
+        # FUNDS: a dead intent whose why says the single-use ref was spent by a fill on ANOTHER offer: never claim nothing was paid
+        spent = read_hosted_v2_swap_take({"ok": True, "stage": "reserved", "state": "dead", "release": "attested", "why": "ref spent by a fill on another offer"})
+        self.assertFalse(spent["paid"])
+        self.assertEqual(spent["why"], "ref spent by a fill on another offer")
+        self.assertNotIn("nothing was paid", spent["guidance"])
+        self.assertIn("went to the other offer", spent["guidance"])
+        self.assertIn("NEW payment", spent["guidance"])
+        # a plain dead (no spent-elsewhere why) still reads nothing paid
+        plain_dead = read_hosted_v2_swap_take({"ok": True, "stage": "reserved", "state": "dead", "release": "attested", "why": "blockhash expired before landing"})
+        self.assertEqual(plain_dead["why"], "blockhash expired before landing")
+        self.assertIn("nothing was paid", plain_dead["guidance"])

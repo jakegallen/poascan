@@ -6,6 +6,8 @@
 import { PoascanError, Unauthorized, FlowStopped, WaitTimeout, ReauthRequired, SlotLatched, OutcomeUnknown, classifyError, parseWarming, normalizeFee, cleanText, isMissing } from "./errors.js";
 import { newIdempotencyKey, quoteToTake, preflight, fillConfirmed, fillIdOf, stuckClock, attestationsOf, isIdempotencyKey, awaitingAttestationOf, askPricePer1M, bestSameSideAskPx, offMarketCheck, makerAddr, bookReadState, swapOf } from "./plan.js";
 import { validateSwapAsk } from "./swapguard.js";
+import { v2MinWant, v2CancelGuard } from "./swapintent.js";
+import { resolveOfferVersion } from "./selfcustody.js";
 import { alertEvents } from "./alerts.js";
 import { readOfferIntents, multiIntentView, otherTakerIntentCheck, orphanPayment as orphanPaymentImpl, reconcileReceiptSigned, fillEvidence, offerStateOfRow, fillOwnerOf, SCOPED_RECEIPT_ROUTE, ORPHAN_REFUND_PATH,
   receiptAge, dedupePendingReceipts, takePath } from "./intents.js";
@@ -926,11 +928,18 @@ const approved = async (approve, payload) => { const r = await approve(payload);
  * retryOnce: true and a state read showing it is still locked. After the send it verifies by reads (state cancelled or refunded) for up to verifyMs, never by the reply, and never cancels again.
  * Options: signer, approve (required), store, lock, retryOnce, verifyMs (360000), verifyEveryS (30), send, signal, minepoa.
  */
-export async function reclaim(swap, offerId, { signer, approve, store = memoryStateStore(), lock = onceLock(), retryOnce = false, verifyMs = 360000, verifyEveryS = 30, send, signal, minepoa = swap.minepoa, now = Date.now } = {}) {
+export async function reclaim(swap, offerId, { signer, approve, store = memoryStateStore(), lock = onceLock(), retryOnce = false, verifyMs = 360000, verifyEveryS = 30, send, signal, minepoa = swap.minepoa, now = Date.now, v2 = false, expiresTs, params = null } = {}) {
   warnIfMemoryStore("reclaim", store);
   if (!isHex64(offerId)) throw new TypeError("offerId must be a 64-hex offer id");
   if (typeof signer !== "function") throw new TypeError("signer is required");
   needApprove(approve);
+  // S11.5 item 5: a v2 offer can be cancelled only after expires_ts + swap_v2_settle_grace_s; an earlier cancel is refused with
+  // v2_cancel_in_grace and the computed cancelAfterTs. Opt-in via v2:true; off the block is skipped so a v1 reclaim is byte-identical.
+  // Fails closed: with the grace or expiresTs unreadable it blocks rather than cancel. Runs before any read, approve or send.
+  if (v2 === true) {
+    const g = v2CancelGuard({ expiresTs, nowTs: Math.floor(now() / 1000), params });
+    if (g.ok !== true) return { status: "blocked", offer: offerId, code: g.code || "v2_cancel_unverified", cancelAfterTs: g.cancelAfterTs, graceS: g.graceS, reasons: [g.reason] };
+  }
   const key = `reclaim-${offerId.slice(0, 16)}`, rkey = `reclaim:${offerId}`;
   const rec = (await store.get(rkey)) || { attempts: 0 };
   const st = await swap.statusByOfferId(offerId, { signal });
@@ -966,7 +975,7 @@ const listOf = (r) => (Array.isArray(r) ? r : Array.isArray(r?.swaps) ? r.swaps 
  * created since the attempt). Found: returned. Not found: at most one retry with the SAME key, only when retryOnce is true, the window is ready and minWaitS (300) has passed.
  * Still not found: status "unknown", stop. Options: plan, agent, signer, approve (required), store, lock, retryOnce, minWaitS, send, signal.
  */
-export async function createOfferSafe(swap, { plan, agent, signer, approve, store = memoryStateStore(), lock = onceLock(), retryOnce = false, minWaitS = 300, send, signal, minepoa = swap.minepoa, now = Date.now, test = false, allowOffMarket = false } = {}) {
+export async function createOfferSafe(swap, { plan, agent, signer, approve, store = memoryStateStore(), lock = onceLock(), retryOnce = false, minWaitS = 300, send, signal, minepoa = swap.minepoa, now = Date.now, test = false, allowOffMarket = false, v2 = false, params = null } = {}) {
   warnIfMemoryStore("createOfferSafe", store);
   if (!plan || plan.ok !== true || !plan.params) throw new FlowStopped("the plan is not ok: fix its reasons first (makerOfferPlan)");
   if (typeof signer !== "function") throw new TypeError("signer is required");
@@ -1003,6 +1012,17 @@ export async function createOfferSafe(swap, { plan, agent, signer, approve, stor
   // mispriced the offer). Refuse when the ask is not a valid plain decimal or rounds to zero at the asset's precision.
   const askv = validateSwapAsk({ chain: p.chain, asset: p.asset, amount: typeof p.want_amount_str === "string" ? p.want_amount_str : String(p.want_amount) });
   if (!askv.ok || askv.canonical === "0") return { status: "blocked", reasons: [`want_amount is not a valid ask (zero, sub-unit, or not a plain decimal): ${(askv.issues.find((i) => i.code !== "unknown_asset_precision") || {}).msg || "invalid"}`], ask: askv };
+  // S11.5 item 5: a v2 offer refuses a want below the per-chain minimum (0.001 SOL, 0.0001 ETH, 0.00001 ETH on base) and needs the
+  // native asset set explicitly (hosted createOffer defaults to USDC, which v2 refuses). Opt-in via v2:true; off the block is skipped
+  // so a v1 offer is byte-identical. params is an optional GET /api/params object; absent, the documented default minimum is used.
+  // The guard runs before approve, the once-lock and the send, so nothing is signed or sent on a refusal. When the node later changes
+  // the minimum, trust the node refusal's min_want over this pre-flight.
+  if (v2 === true) {
+    const min = v2MinWant(p.chain, params);
+    if (!min.asset) return { status: "blocked", reasons: ["v2 offers support solana, ethereum and base only"], v2: { code: "chain_unsupported", chain: p.chain } };
+    if (String(p.asset ?? "").toUpperCase() !== min.asset) return { status: "blocked", reasons: [`a v2 offer must want native ${min.asset} on ${min.chain}; asset defaults to USDC, which v2 refuses, so set it explicitly`], v2: { code: "v2_non_native_want", chain: min.chain, asset: min.asset, minWant: min.amount } };
+    if (min.units != null && askv.units != null && askv.units < min.units) return { status: "blocked", reasons: [`want is below the v2 minimum of ${min.amount} ${min.asset} on ${min.chain} (${min.source})`], v2: { code: "v2_want_below_min", chain: min.chain, asset: min.asset, minWant: min.amount, source: min.source } };
+  }
   const ap = await approved(approve, { kind: "swap-offer", params: p, idempotencyKey: rec.key, test: !!test });
   if (!ap.ok) return { status: "declined", reasons: [ap.reason] };
   if (!(await lock.acquire(`create:${rec.key}:${rec.attempts + 1}`))) throw new FlowStopped("the create once-lock is held: read state, do not resend");
@@ -1262,6 +1282,11 @@ export const FLOW_STAGES = Object.freeze(["new", "preflighted", "intent", "appro
 const fi = (s) => FLOW_STAGES.indexOf(s);
 const TAKEN_STAGES = new Set(["taken", "payment_held_awaiting_receipt", "payment_held", "pending_receipt", "receipt_ready", "fill_pending", "filled", "attesting", "settled"]);
 
+// S11.4(b): the reasonCode takeFlow returns when it refuses a hosted take of a swap v2 (attested release) offer because its v1
+// /api/swap-intents receipt poll does not apply to v2 (a v2 take goes through the intent path: buildV2IntentReserve /
+// buildHostedV2IntentReserve). Not a server flag: an SDK-only, read-only, fail-safe refusal.
+export const HOSTED_V2_POLL_UNAVAILABLE = "hosted_v2_poll_unavailable";
+
 /**
  * The hands-off buy: window, preflight, intent (pinned and rechecked), approve, signer, take, wait for the receipt, complete, wait for the fill (and settlement when until is "settled").
  * READ minepoa's docs (go.md, skill.md) before relying on this. The SDK never signs and never holds a key: signer({ kind: "take" | "complete" | "job-poll", request, intent }) gets the
@@ -1316,6 +1341,18 @@ export async function takeFlow(swap, opts = {}) {
     const err = rec.lastTakeError || rec.last_take_error;
     return !!(err && typeof err === "object" && (err.httpStatus === 409 || err.http_status === 409));
   };
+  // S11.4(b): the hosted take (POST /api/hosted/swap-take, then the v1 /api/swap-intents receipt poll) does not apply to a swap v2
+  // (attested release) offer. takeFlow does not drive a v2 hosted take (that goes through the intent path: buildV2IntentReserve /
+  // buildHostedV2IntentReserve), so a FRESH hosted take on a positively detected v2 offer is refused here, read-only, with nothing
+  // written and nothing sent, so the SDK never runs the v1 receipt flow against a v2 offer. The /api/swaps row carries no v/release,
+  // so the version is read from /api/explorer/tx (cached, one read per offer, shared with the self-custody guard). An unreadable
+  // version proceeds as v1: a hosted take is built and paid by the node, not by an SDK-signed payment, so there is no self-custody
+  // fund-loss path here (unlike buildSelfCustodyFill, which fails closed on an unreadable version). A take already out is never blocked on resume.
+  if (!takeSent()) {
+    const ver = await resolveOfferVersion(minepoa, offerId, opts.offerVersionCache);
+    if (ver.isV2) return out("unsupported", { would: null, reasonCode: HOSTED_V2_POLL_UNAVAILABLE, swapV2: true,
+      reasons: ["hosted take of a swap v2 (attested release) offer does not run through takeFlow: the SDK would poll the v1 receipt flow, which does not apply to v2. Take it through the v2 intent path (buildHostedV2IntentReserve for hosted bring-your-own-bytes, or buildV2IntentReserve around a swap-fill you signed)."] });
+  }
   if (!raw) await save({});
   if (takeConflicted()) {
     if (resetTakeConflict) {

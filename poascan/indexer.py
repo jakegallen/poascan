@@ -1,6 +1,6 @@
 """Polite poller for public minepoa.com endpoints. Read-only GETs only; never uses keys."""
 import collections, hashlib, json, os, random, re, shutil, tempfile, threading, time, urllib.request, urllib.error, glob, logging, zlib
-from . import db, strain as _ST, segments as _SG, fastindex as _FX, nodewarm as _NW, upstream as _UP
+from . import db, strain as _ST, segments as _SG, fastindex as _FX, nodewarm as _NW, upstream as _UP, dormant as _DM
 
 BASE = os.environ.get("POA_BASE", "https://minepoa.com")
 UA = "POAScan-indexer/1.0 (+https://poascan.io; read-only)"
@@ -168,10 +168,21 @@ def fetch(path, timeout=60, endpoint=None, cond=False, soft=False, gate=None, ep
     error, 5xx or 503 warming it is retried once on minepoa.org if that host names the same chain (upstream.py). Single-id
     reads (soft) and the close list never get a second host. Everything else is _fetch_one."""
     base = BASE
+    if _DM.dormant_on():   # WS5: a dead endpoint is read once per probe window; every other caller takes its fallback now, no thread held
+        ep = endpoint or path.split("?")[0]
+        row = db.q1("SELECT last_ok, last_err, fails FROM fetch_log WHERE endpoint=?", (ep,))
+        if row and _DM.is_dormant(row["fails"], row["last_ok"], time.time()):
+            last_try = max((row["last_ok"] or 0), (row["last_err"] or 0))
+            if not _DM.probe_due(last_try, time.time(), jitter=_dormant_jitter(ep)):
+                raise Busy("dormant")
     def do(b):
         c = cond and _valid_host.get(path, b) == b   # a validator learned on one host is never sent to the other
         return _fetch_one(path, timeout, endpoint, c, soft, gate, epoch_sink, expect_sha256, b, base)
     return _UP.call(base, path, do, lambda e: bool(getattr(e, "net", False)), key=endpoint or path.split("?")[0], retry=not soft)
+
+def _dormant_jitter(ep):
+    """A small per-endpoint jitter (0 to 300 s) so separate dead endpoints do not line up on the same probe tick."""
+    return sum(ep.encode()) % 300
 
 def _fetch_one(path, timeout, endpoint, cond, soft, gate, epoch_sink, expect_sha256, base, primary):
     """GET base+path, return parsed JSON. Records health in fetch_log. Raises on failure.
@@ -661,7 +672,11 @@ def txlist_events_1h(now=None):
 
 def _txs_read(kind):
     """One conditional /api/txs read (fallback or backfill). Returns the number of new rows, or None on a 304."""
-    d = fetch("/api/txs", timeout=60, cond=True)
+    to = 60
+    if _DM.dormant_on():   # WS5: a dormant /api/txs probe never holds a worker thread for the full minute
+        r = db.q1("SELECT last_ok, fails FROM fetch_log WHERE endpoint=?", ("/api/txs",))
+        to = _DM.read_timeout(60, (r or {}).get("fails"), (r or {}).get("last_ok"), time.time())
+    d = fetch("/api/txs", timeout=to, cond=True)
     _txlist_events.append((time.time(), kind))
     if d is NOT_MODIFIED: return None
     ids = [t["id"] for t in d.get("valid", []) if isinstance(t, dict) and t.get("id")]

@@ -181,6 +181,23 @@ class V2ErrorMapTests(unittest.TestCase):
         self.assertIsNone(r["code"])
         self.assertEqual(r["kind"], "conflict")
 
+    def test_go_md_v2_door_codes_known(self):
+        # S11.5 item 11: the go.md "SWAPS v2" door codes 0.9.1 passed through as unknown. Each must now be a known v2
+        # error code (the regression guard) with the kind and no field the spec pins, and none of them retries.
+        go_md_v2_door_codes = {
+            "not_v2_offer": "hard", "taker_no_verified_link": "hard", "payment_mismatch": "hard",
+            "chain_unsupported": "hard", "v2_offer_has_fill": "conflict", "v2_ref_known": "hard",
+            "v2_cutoff": "conflict", "v2_no_intent": "hard", "v2_unknown_version": "hard", "v2_inactive": "hard",
+            "v2_unregistered_ref": "hard", "v2_ref_other_taker": "hard", "v2_not_landed": "hard",
+        }
+        for code, kind in go_md_v2_door_codes.items():
+            self.assertTrue(is_v2_error_code(code), code)
+            r = v2_error_of({"code": code, "status": 400})
+            self.assertTrue(r["known"], code)
+            self.assertEqual(r["kind"], kind, code)
+            self.assertFalse(r["retry"], code)
+            self.assertEqual(r["fields"], {}, code)
+
     def test_junk_input(self):
         for x in (None, 123, "", "x", {}):
             r = v2_error_of(x)

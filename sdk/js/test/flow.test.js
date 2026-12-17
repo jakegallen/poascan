@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { SwapClient, PoascanClient, MinepoaClient, PoascanError, Unauthorized, SlotLatched, Conflict, ReauthRequired, FlowStopped, WaitTimeout, parseWarming, classifyError, normalizeFee,
   offerStageOf, paymentRefFrom, broadcastOf, receiptSignedOf, window as tradeWindow, waitUntilReady, waitFor, settlement, refundsFromRecord, refundsByOffer, refundsFromStatus, unwrapSwapRow, reclaim, createOfferSafe, onceLock, pollJob, redact, redactingLogger,
-  releaseOne, receiptGuard, takeFlow, memoryStateStore, fillTxidOf, takeConflictOf, takeErrorOf, redactTakeError, readMinepoaFill, isLegacyTakingStore, migrateTakeStore, ALERT_TYPES, parseAlert, canonicalJson, alertEvents, alertsReplay, alertsGet, alertsTest, alertsRemove, onEvent, subscribeAlerts, verifyAlertSignature, preflight, makerOfferPlan, fillIdOf, fillConfirmed, attestationsOf, stuckClock, offMarketCheck, askPricePer1M, parseSse } from "../src/index.js";
+  releaseOne, receiptGuard, takeFlow, memoryStateStore, fillTxidOf, takeConflictOf, takeErrorOf, redactTakeError, readMinepoaFill, isLegacyTakingStore, migrateTakeStore, ALERT_TYPES, parseAlert, canonicalJson, alertEvents, alertsReplay, alertsGet, alertsTest, alertsRemove, onEvent, subscribeAlerts, verifyAlertSignature, preflight, makerOfferPlan, fillIdOf, fillConfirmed, attestationsOf, stuckClock, offMarketCheck, askPricePer1M, parseSse, HOSTED_V2_POLL_UNAVAILABLE } from "../src/index.js";
 
 const ID = "ab".repeat(32), MAKER = "poa1Maker";
 const json = (obj, status = 200, h = {}) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json", ...h } });
@@ -292,6 +292,47 @@ test("createOfferSafe: never a blind retry. A timeout leads to a read, not a sec
   assert.match(q, /ttl=86400/); assert.match(q, /amount=25000.000000/);
 });
 
+test("S11.5 item 5: v2 want-min and cancel-grace guards fire on the builders; off is byte-identical", async () => {
+  let sends = 0;
+  const countSend = async (u) => { if (u.pathname === "/api/hosted/swap-offer") { sends++; return json({ offer_id: ID }); } };
+  // want below the v2 minimum (0.001 SOL): refused before approve or send
+  const planLow = makerOfferPlan({ pair: "SOL-solana", poa: 25000, wantAmount: 0.0005, verifiedAddress: "HwZm" });
+  const nLow = net({ minepoaSwaps: [], route: countSend });
+  const rLow = await createOfferSafe(mk(nLow), { plan: planLow, agent: MAKER, signer: signer(), approve: () => true, v2: true, allowOffMarket: true });
+  assert.equal(rLow.status, "blocked"); assert.equal(rLow.v2.code, "v2_want_below_min"); assert.equal(rLow.v2.minWant, "0.001"); assert.equal(sends, 0);
+  // non-native asset (USDC, the hosted default): refused before send
+  const planUsdc = makerOfferPlan({ pair: "USDC-solana", poa: 25000, wantAmount: 5, verifiedAddress: "HwZm" });
+  const nU = net({ minepoaSwaps: [], route: countSend });
+  const rU = await createOfferSafe(mk(nU), { plan: planUsdc, agent: MAKER, signer: signer(), approve: () => true, v2: true, allowOffMarket: true });
+  assert.equal(rU.status, "blocked"); assert.equal(rU.v2.code, "v2_non_native_want"); assert.equal(sends, 0);
+  // a valid native want at or above the minimum sends
+  const planOk = makerOfferPlan({ pair: "SOL-solana", poa: 25000, wantAmount: 0.02, verifiedAddress: "HwZm" });
+  const nOk = net({ minepoaSwaps: [], route: countSend });
+  const rOk = await createOfferSafe(mk(nOk), { plan: planOk, agent: MAKER, signer: signer(), approve: () => true, v2: true, allowOffMarket: true });
+  assert.equal(rOk.status, "created"); assert.equal(rOk.offerId, ID); assert.equal(sends, 1);
+  // v2 off: the same sub-min want is NOT blocked (byte-identical v1 path): it sends
+  sends = 0;
+  const nOff = net({ minepoaSwaps: [], route: countSend });
+  const rOff = await createOfferSafe(mk(nOff), { plan: planLow, agent: MAKER, signer: signer(), approve: () => true, allowOffMarket: true });
+  assert.equal(rOff.status, "created"); assert.equal(sends, 1);
+  // reclaim: a v2 cancel inside the settle grace is refused before any read or send
+  const nGrace = net({ status: { state: "expired_locked", receipt_waiting: false } });
+  const inGrace = await reclaim(mk(nGrace), ID, { signer: signer(), approve: () => true, v2: true, expiresTs: 1_000_000, params: { swap_v2_settle_grace_s: 3600 }, now: () => (1_000_000 + 100) * 1000 });
+  assert.equal(inGrace.status, "blocked"); assert.equal(inGrace.code, "v2_cancel_in_grace"); assert.equal(inGrace.cancelAfterTs, 1_003_600);
+  assert.equal(nGrace.st.log.filter((l) => l.p === "/api/hosted/swap-cancel").length, 0);
+  // grace unreadable: fail closed, nothing sent
+  const nUnk = net({ status: { state: "expired_locked", receipt_waiting: false } });
+  const unk = await reclaim(mk(nUnk), ID, { signer: signer(), approve: () => true, v2: true, expiresTs: 1_000_000, params: null });
+  assert.equal(unk.status, "blocked"); assert.equal(nUnk.st.log.filter((l) => l.p === "/api/hosted/swap-cancel").length, 0);
+  // past the grace: proceeds to the cancel and verifies by reads
+  const nPast = net({ status: { state: "expired_locked", receipt_waiting: false }, route: async (u) => {
+    if (u.pathname === "/api/hosted/swap-cancel") return json({ ok: true });
+    if (u.pathname === `/api/swaps/${ID}`) return json({ state: "cancelled" }); } });
+  const past = await reclaim(mk(nPast), ID, { signer: signer(), approve: () => true, v2: true, expiresTs: 1_000_000, params: { swap_v2_settle_grace_s: 3600 }, now: () => (1_000_000 + 4000) * 1000 });
+  assert.equal(past.status, "verified");
+  assert.equal(nPast.st.log.filter((l) => l.p === "/api/hosted/swap-cancel").length, 1);
+});
+
 test("onceLock runs a step one time", async () => {
   const l = onceLock(); let n = 0;
   await l.run("a", () => { n++; });
@@ -371,6 +412,30 @@ test("takeFlow: preflight, intent, approve, signer, take, wait, complete, filled
   await store.set(`take:${ID}`, r.record);
   const again = await takeFlow(mk(n), { offerId: ID, signer: signer(), approve: () => true, store });
   assert.equal(again.status, "filled"); assert.equal(takes(n).length, 2);
+});
+
+test("takeFlow (S11.4b): refuses a fresh hosted take of a v2 offer before any send, and still takes a v1 offer", async () => {
+  // Positive v2 (/api/explorer/tx shows v:2): unsupported hosted_v2_poll_unavailable, nothing sent, no store write.
+  const v2net = takeNet({ route: async (u) => { if (u.pathname === `/api/explorer/tx/${ID}`) return json({ id: ID, type: "swap-offer", v: 2 }); } });
+  const store = memoryStateStore();
+  const r = await takeFlow(mk(v2net), { offerId: ID, signer: signer(), approve: () => true, store, offerVersionCache: new Map() });
+  assert.equal(r.status, "unsupported");
+  assert.equal(r.reasonCode, HOSTED_V2_POLL_UNAVAILABLE);
+  assert.equal(HOSTED_V2_POLL_UNAVAILABLE, "hosted_v2_poll_unavailable");
+  assert.equal(r.swapV2, true);
+  assert.equal(takes(v2net).length, 0);                  // the take was never sent
+  assert.equal(store.get(`take:${ID}`), undefined);      // and nothing was written to the store
+  // dryRun reports the same refusal.
+  const d = await takeFlow(mk(v2net), { offerId: ID, signer: signer(), approve: () => true, dryRun: true, offerVersionCache: new Map() });
+  assert.equal(d.status, "unsupported"); assert.equal(d.reasonCode, HOSTED_V2_POLL_UNAVAILABLE);
+  // Unreadable /api/explorer/tx is not a v2 block: the hosted v1 take proceeds (the node is the authority, no SDK-signed payment).
+  const v1net = takeNet({ route: async (u) => {
+    if (u.pathname === `/api/explorer/tx/${ID}`) return json({ error: "nope" }, 404);
+    if (u.pathname === "/api/hosted/swap-take") { v1net.takeCount = (v1net.takeCount || 0) + 1; v1net.set(v1net.takeCount === 1 ? "held" : "filled"); return json({ ok: true }); }
+    if (u.pathname.startsWith("/api/swap-intents/")) return json(v1net.takeCount ? [{ ref: "R", receipt_ready: true }] : []); } });
+  const v1 = await takeFlow(mk(v1net), { offerId: ID, signer: signer(), approve: () => true, pollS: 1, offerVersionCache: new Map() });
+  assert.equal(v1.status, "filled");
+  assert.ok(takes(v1net).length >= 1);
 });
 
 test("takeFlow crash and resume: a take whose outcome was lost resumes with the same key and never takes twice", async () => {

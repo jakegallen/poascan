@@ -200,6 +200,26 @@ test("an unbounded or mis-shaped code is never echoed; it routes by status", () 
   assert.equal(r.kind, "conflict");
 });
 
+// S11.5 item 11: the go.md "SWAPS v2" door codes that 0.9.1 passed through as unknown. Each must now be a known v2 error
+// code (the regression guard) with the kind and no field the spec pins, and none of them retries.
+const GO_MD_V2_DOOR_CODES = {
+  not_v2_offer: "hard", taker_no_verified_link: "hard", payment_mismatch: "hard", chain_unsupported: "hard",
+  v2_offer_has_fill: "conflict", v2_ref_known: "hard", v2_cutoff: "conflict", v2_no_intent: "hard",
+  v2_unknown_version: "hard", v2_inactive: "hard",
+  v2_unregistered_ref: "hard", v2_ref_other_taker: "hard", v2_not_landed: "hard",
+};
+
+test("every go.md SWAPS v2 door code is known, with its kind, no field and no retry", () => {
+  for (const [code, kind] of Object.entries(GO_MD_V2_DOOR_CODES)) {
+    assert.ok(isV2ErrorCode(code), `${code} is a known v2 error code`);
+    const r = v2ErrorOf({ code, status: 400 });
+    assert.equal(r.known, true, code);
+    assert.equal(r.kind, kind, code);
+    assert.equal(r.retry, false, code);
+    assert.deepEqual(r.fields, {}, code);
+  }
+});
+
 test("junk input is a safe, unknown hard descriptor", () => {
   for (const x of [null, undefined, 123, "", "x", {}]) {
     const r = v2ErrorOf(x);

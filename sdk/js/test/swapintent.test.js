@@ -1,4 +1,4 @@
-// S9 part 2 (unreleased): the v2 intent-path helpers are pure, offline and sign/broadcast nothing. Hermetic: no fixture, no network;
+// S9 part 2: the v2 intent-path helpers are pure, offline and sign/broadcast nothing. Hermetic: no fixture, no network;
 // the builders only shape a request from inputs the caller already signed, and the readers normalize a reply object. Regression
 // matrix for the S9 part 2 tester report. Mirrors sdk/python/tests/test_swapintent.py.
 import { test } from "node:test";
@@ -7,8 +7,14 @@ import {
   V2_INTENT, V2_RESERVE_CODES, isV2Paused, v2MinWant, v2MinGive, validateV2Offer, v2CancelGuard, validateV2Fill,
   buildV2IntentReserve, buildHostedV2IntentReserve, v2IntentStatusPath, hostedV2IntentStatusPath,
   readV2Intent, readV2IntentList, classifyV2FillError, v2PreSignGuard, v2RefSpentGuard, SwapValidationError,
-  V2_LATE_PAYMENT_WINDOW_S, v2ReservationTtl, v2CutoffGuard, v2ReservationLife,
+  V2_LATE_PAYMENT_WINDOW_S, v2ReservationTtl, v2CutoffGuard, v2ReservationLife, v2Outcome,
+  HOSTED_V2, HOSTED_V2_ROUTES, HOSTED_V2_CODES, hostedV2Decision, classifyHostedV2Reply,
+  buildHostedV2SwapTake, readHostedV2SwapTake,
 } from "../src/index.js";
+
+const PAR = { external_final_k: 3, swap_v2_settle_grace_s: 600, swap_v2_attest_window_s: 1200, swap_v2_att_skew_s: 300 };
+const OFFER_A = "a9d68e89" + "0".repeat(56); // dead-fill audit offer shape
+const OFFER_B = "0af4de6a" + "0".repeat(56);
 
 const goodFill = () => ({ type: "swap-fill", offer: "OFFER1", v: 2, proof: { chain: "solana", ref: "SIG1", raw: "YmFzZTY0" } });
 const codes = (r) => r.issues.map((i) => i.code);
@@ -406,4 +412,277 @@ test("v2_ref_spent: a refused take leaves no reservation state and needs a fresh
   assert.match(V2_RESERVE_CODES.v2_ref_spent, /Nothing was reserved or broadcast/);
   assert.match(V2_RESERVE_CODES.v2_ref_spent, /sign a NEW payment/);
   assert.match(V2_RESERVE_CODES.v2_ref_spent, /never reuse this ref/);
+});
+
+// ---------------------------------------------------------------------------
+// S11.5 item 3 (revived from #376): the hosted take split. Pure, offline.
+// ---------------------------------------------------------------------------
+test("hostedV2Decision: vault bearer routes to swap-take and pk_ auth downgrades", () => {
+  const offer = { id: "OFR", v: 2, chain: "solana" };
+  const vault = hostedV2Decision({ offer, account: { vault: true, auth: "bearer" } });
+  assert.equal(vault.ok, true);
+  assert.equal(vault.route, HOSTED_V2_ROUTES.vaultTake);
+  assert.equal(vault.path, HOSTED_V2.takePath);
+  assert.deepEqual(vault.body, { offer: "OFR" });
+  // a pk_ auth on a vault account still 401s on the bearer route: refuse with hosted_vault_required
+  const pk = hostedV2Decision({ offer, account: { vault: true, auth: "pk" } });
+  assert.equal(pk.ok, false);
+  assert.equal(pk.reasonCode, "hosted_vault_required");
+  assert.equal(pk.guidance, HOSTED_V2.linkAutoPath);
+});
+
+test("hostedV2Decision: own verified address, pk_-only, unknown and non-v2", () => {
+  const offer = { id: "OFR", release: "attested", want: { chain: "solana" } };
+  const byo = hostedV2Decision({ offer, account: { verifiedWantLink: true } });
+  assert.equal(byo.ok, true);
+  assert.equal(byo.route, HOSTED_V2_ROUTES.byoIntent);
+  assert.equal(byo.needsSignedTx, true);
+  const pk = hostedV2Decision({ offer, account: {} });
+  assert.equal(pk.ok, false);
+  assert.equal(pk.reasonCode, "hosted_vault_required");
+  // a bare offer-id string is an unknown version: fail closed, do not assume v1
+  assert.equal(hostedV2Decision({ offer: "OFR", account: { vault: true } }).reasonCode, "swap_v2_unverified");
+  // a known non-2 version routes to the v1 hosted flow
+  assert.equal(hostedV2Decision({ offer: { id: "OFR", v: 1 } }).route, HOSTED_V2_ROUTES.v1Hosted);
+  // an unsupported want chain
+  assert.equal(hostedV2Decision({ offer: { id: "OFR", v: 2, chain: "tron" } }).reasonCode, "chain_unsupported");
+});
+
+test("classifyHostedV2Reply: replay, reserve refusal and blockhash expiry", () => {
+  assert.equal(classifyHostedV2Reply({ idempotent_replay: true }).idempotentReplay, true);
+  const refused = classifyHostedV2Reply({ ok: false, stage: "reserve", code: "v2_offer_reserved" });
+  assert.equal(refused.nothingPaid, true);
+  assert.equal(refused.dead, false);
+  const dead = classifyHostedV2Reply({ code: "blockhash_expired" });
+  assert.equal(dead.blockhashExpired, true);
+  assert.equal(dead.dead, true);
+  assert.equal(dead.resign, true);
+  assert.equal(dead.nothingPaid, true);
+  assert.equal(classifyHostedV2Reply({ stage: "landed", state: "landed" }).nothingPaid, false);
+});
+
+// ---------------------------------------------------------------------------
+// S11.5 extension item 8: hosted vault v2 swap-take builder and reply reader.
+// ---------------------------------------------------------------------------
+test("buildHostedV2SwapTake: bearer request, pk_-only refusal, missing offer throws", () => {
+  const req = buildHostedV2SwapTake({ offer: "OFR" });
+  assert.deepEqual(req, { ok: true, method: "POST", path: "/api/hosted/swap-take", body: { offer: "OFR" }, auth: "bearer" });
+  // accepts an offer object too
+  assert.equal(buildHostedV2SwapTake({ offer: { id: "OFR2" } }).body.offer, "OFR2");
+  // a pk_-only account (no vault, no verified link): typed refusal, never asks for a key
+  const pk = buildHostedV2SwapTake({ offer: "OFR", account: { auth: "pk" } });
+  assert.equal(pk.ok, false);
+  assert.equal(pk.auth, "bearer");
+  assert.equal(pk.reasonCode, "hosted_vault_required");
+  assert.equal(pk.path, null);
+  assert.doesNotMatch(pk.reason, /pk_[A-Za-z0-9]/); // no key material echoed
+  // an own verified-address account (no vault) does NOT use this bearer-only take: typed refusal pointing at the intent path
+  const byo = buildHostedV2SwapTake({ offer: "OFR", account: { verifiedWantLink: true } });
+  assert.equal(byo.ok, false);
+  assert.equal(byo.auth, "bearer");
+  assert.equal(byo.reasonCode, "own_verified_use_byo_intent");
+  assert.equal(byo.path, null);
+  assert.equal(byo.body, null);
+  assert.equal(byo.guidance, "/api/hosted/swap-v2-intent");
+  // missing offer id throws (nothing is sent)
+  assert.throws(() => buildHostedV2SwapTake({ offer: "" }), SwapValidationError);
+  assert.throws(() => buildHostedV2SwapTake({}), SwapValidationError);
+});
+
+test("readHostedV2SwapTake: v2 reservation kept, v1 never read as a v2 reservation", () => {
+  // go.md v2 vault reply shape
+  const v2 = readHostedV2SwapTake({ ok: true, stage: "reserved", offer: "OFR", ref: "SIG", state: "reserved", release: "attested", note: "held", next: "poll the intent" });
+  assert.equal(v2.version, "v2");
+  assert.equal(v2.stage, "reserved");
+  assert.equal(v2.note, "held");
+  assert.equal(v2.paid, false); // a reservation holds a signed payment, not broadcast
+  assert.equal(v2.refusal, null);
+  // a v1 pending_receipt reply is version v1 and is NEVER a v2 reservation
+  const v1 = readHostedV2SwapTake({ stage: "pending_receipt", ref: "SIG" });
+  assert.equal(v1.version, "v1");
+  assert.equal(v1.paid, true);
+  // a v1 filled reply with broadcast_sig
+  const v1f = readHostedV2SwapTake({ stage: "filled", broadcast_sig: "BSIG", fill_txid: "TX" });
+  assert.equal(v1f.version, "v1");
+  assert.equal(v1f.fillTxid, "TX");
+});
+
+test("readHostedV2SwapTake: idempotent replay, refusals and Solana dead pay nothing", () => {
+  const idem = readHostedV2SwapTake({ ok: true, stage: "reserved", state: "reserved", release: "attested", idempotent_replay: true });
+  assert.equal(idem.idempotentReplay, true);
+  // reserve-stage refusal, wrapped { status, body }: nothing paid, typed refusal kind
+  const reserve = readHostedV2SwapTake({ status: 409, body: { ok: false, stage: "reserve", code: "v2_offer_reserved" } });
+  assert.equal(reserve.paid, false);
+  assert.equal(reserve.ok, false);
+  assert.equal(reserve.refusal.kind, "reserved");
+  // the three extra sign/take codes: paid false with the v2ErrorOf kind
+  for (const code of ["take_in_progress", "v2_payer_changed", "vault_sign_failed"]) {
+    const r = readHostedV2SwapTake({ ok: false, stage: "sign", code });
+    assert.equal(r.paid, false, code);
+    assert.equal(r.refusal.code, code);
+  }
+  // Solana dead after blockhash expiry: nothing paid, a new take allowed
+  const dead = readHostedV2SwapTake({ ok: true, stage: "reserved", state: "dead", release: "attested" });
+  assert.equal(dead.paid, false);
+  assert.match(dead.guidance, /new take is allowed/);
+  // a reply with ok:false and no code still refuses, routing by the HTTP status
+  const nocode = readHostedV2SwapTake({ ok: false }, { status: 400 });
+  assert.equal(nocode.ok, false);
+  assert.equal(nocode.refusal.known, false);
+  // broadcast/landed states are paid
+  assert.equal(readHostedV2SwapTake({ ok: true, stage: "reserved", state: "broadcast", release: "attested" }).paid, true);
+  // the raw fill is passed through untouched and never a string the reader built
+  const withFill = readHostedV2SwapTake({ ok: true, stage: "reserved", state: "reserved", release: "attested", fill: { type: "swap-fill" } });
+  assert.deepEqual(withFill.fill, { type: "swap-fill" });
+});
+
+test("readHostedV2SwapTake: a bare 401 is vault-required, and a dead ref spent elsewhere keeps the funds note", () => {
+  // a pk_ key on the bearer-only take route 401s: map it to the hosted_vault_required refusal with the vault opt-in guidance
+  const unauth = readHostedV2SwapTake({ ok: false }, { status: 401 });
+  assert.equal(unauth.ok, false);
+  assert.equal(unauth.refusal.code, "hosted_vault_required");
+  assert.equal(unauth.refusal.kind, "reauth");
+  assert.match(unauth.guidance, /vault/);
+  assert.doesNotMatch(unauth.guidance, /pk_[A-Za-z0-9]/);
+  // FUNDS: a dead intent whose why says the single-use ref was spent by a fill on ANOTHER offer: never claim nothing was paid
+  const spent = readHostedV2SwapTake({ ok: true, stage: "reserved", state: "dead", release: "attested", why: "ref spent by a fill on another offer" });
+  assert.equal(spent.paid, false);
+  assert.equal(spent.why, "ref spent by a fill on another offer");
+  assert.doesNotMatch(spent.guidance, /nothing was paid/);
+  assert.match(spent.guidance, /went to the other offer/);
+  assert.match(spent.guidance, /NEW payment/);
+  // a plain dead (no spent-elsewhere why, e.g. blockhash expiry) still reads nothing paid
+  const plainDead = readHostedV2SwapTake({ ok: true, stage: "reserved", state: "dead", release: "attested", why: "blockhash expired before landing" });
+  assert.equal(plainDead.why, "blockhash expired before landing");
+  assert.match(plainDead.guidance, /nothing was paid/);
+});
+
+// ---------- S11.5 extension item 10: v2Outcome (dead-fill outcome reader) ----------
+test("v2Outcome: a close escrow refund is a dead fill and wins over a node still reading filled", () => {
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000 },
+    refunds: { refunds: [{ offer: OFFER_A, source: "close_record" }] }, params: PAR, nowTs: 999999 });
+  assert.equal(r.outcome, "refunded_dead_fill");
+  assert.equal(r.refunded, true);
+  assert.equal(r.released, false);
+  assert.equal(r.settling, false);
+  assert.equal(r.source, "close_record");
+});
+
+test("v2Outcome: a POAScan swaps row carrying escrow_refund reads as a dead fill", () => {
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled" }, refunds: { offer: OFFER_A, escrow_refund: { maker: "m" } } });
+  assert.equal(r.outcome, "refunded_dead_fill");
+  assert.equal(r.refunded, true);
+});
+
+test("v2Outcome: a refund wins even when the deadline passed and a quorum was reached", () => {
+  const r = v2Outcome({ offer: OFFER_B, intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000, qualified_attestations: 5 },
+    refunds: { refunds: [{ offer: OFFER_B, source: "close_record" }] }, params: PAR, nowTs: 2805 });
+  assert.equal(r.outcome, "refunded_dead_fill");
+});
+
+test("v2Outcome: a cancel refund (status_refund, with its own txid) is NOT a dead fill", () => {
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000, qualified_attestations: 3 },
+    refunds: { refunds: [{ offer: OFFER_A, source: "status_refund", refund_txid: "0xcancel" }] }, params: PAR, nowTs: 1500 });
+  assert.equal(r.outcome, "released"); // the quorum release stands; the cancel refund is ignored
+  assert.equal(r.refunded, false);
+});
+
+test("v2Outcome: node filled with fill txids past D plus skew, with a checked refund source, is released", () => {
+  // D = 2800 (1000 + 600 + 1200), D + swap_v2_att_skew_s (300) = 3100; refunds supplied (checked, none for the offer)
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000 }, refunds: [], params: PAR, nowTs: 3200 });
+  assert.equal(r.outcome, "released");
+  assert.equal(r.released, true);
+  assert.equal(r.deadlineTs, 2800); // 1000 + 600 + 1200 (skew is added to the release gate, not to deadlineTs)
+  assert.equal(r.source, "deadline");
+});
+
+test("v2Outcome: past D plus skew but no refund source passed is settling (refunds_unknown), never released", () => {
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000 }, params: PAR, nowTs: 3200 });
+  assert.equal(r.outcome, "settling");
+  assert.equal(r.released, false);
+  assert.equal(r.source, "refunds");
+  assert.equal(r.reason.startsWith("refunds_unknown"), true);
+});
+
+test("v2Outcome: past D but before D plus skew is settling (a pending dead-fill refund can still land)", () => {
+  // now 2900 is past D (2800) but before D + skew (3100)
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000 }, refunds: [], params: PAR, nowTs: 2900 });
+  assert.equal(r.outcome, "settling");
+  assert.equal(r.released, false);
+});
+
+test("v2Outcome: a missing swap_v2_att_skew_s keeps the deadline path settling, never guessed", () => {
+  const p = { external_final_k: 3, swap_v2_settle_grace_s: 600, swap_v2_attest_window_s: 1200 }; // no skew
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000 }, refunds: [], params: p, nowTs: 999999 });
+  assert.equal(r.outcome, "settling");
+  assert.equal(r.released, false);
+});
+
+test("v2Outcome: a qualifying external-final count reaching external_final_k releases before D", () => {
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000, qualified_attestations: 3 }, params: PAR, nowTs: 1500 });
+  assert.equal(r.outcome, "released");
+  assert.equal(r.source, "attestations");
+});
+
+test("v2Outcome: filled with too few attesters and before D is settling, never released", () => {
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000, qualified_attestations: 1 }, params: PAR, nowTs: 1500 });
+  assert.equal(r.outcome, "settling");
+  assert.equal(r.released, false);
+});
+
+test("v2Outcome: missing params give settling, not released, and leave deadlineTs null", () => {
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000 }, params: {}, nowTs: 999999 });
+  assert.equal(r.outcome, "settling");
+  assert.equal(r.deadlineTs, null);
+});
+
+test("v2Outcome: a stale node read (filled, no fill txids) never reads released", () => {
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled", fill_txids: [], expires_ts: 1000 }, params: PAR, nowTs: 999999 });
+  assert.equal(r.outcome, "settling");
+});
+
+test("v2Outcome: not filled yet is settling", () => {
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "reserved", expires_ts: 1000 }, params: PAR, nowTs: 1100 });
+  assert.equal(r.outcome, "settling");
+});
+
+test("v2Outcome: a v1 reply returns unknown with reason not_v2", () => {
+  const r = v2Outcome({ intent: { state: "filled", release: "broadcast", broadcast_sig: "sig" } });
+  assert.equal(r.outcome, "unknown");
+  assert.equal(r.reason, "not_v2");
+  assert.equal(r.source, "version");
+});
+
+test("v2Outcome: an explicit v:1 offer is unknown not_v2", () => {
+  assert.equal(v2Outcome({ intent: { state: "filled", v: 1, fill_txids: ["t1"] } }).reason, "not_v2");
+});
+
+test("v2Outcome: no usable intent is unknown with reason no_intent", () => {
+  const r = v2Outcome({ intent: null, refunds: null });
+  assert.equal(r.outcome, "unknown");
+  assert.equal(r.source, "no_intent");
+});
+
+test("v2Outcome: a releaseOf-shaped result (released:true with fillTxids) reads as filled", () => {
+  const r = v2Outcome({ offer: OFFER_A, intent: { released: true, state: "filled", fillTxids: ["t1"], expires_ts: 1000, qualified_attestations: 3 }, params: PAR, nowTs: 1500 });
+  assert.equal(r.outcome, "released");
+});
+
+test("v2Outcome: a fractional external_final_k is rejected (never a silently lowered quorum)", () => {
+  const p = { ...PAR, external_final_k: 2.5 };
+  // 2.5 rejected -> default k=3; a count of 2 is not eligible, before D -> settling
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000, qualified_attestations: 2 }, params: p, nowTs: 1500 });
+  assert.equal(r.outcome, "settling");
+});
+
+test("v2Outcome: balances never override the close-record evidence", () => {
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000 },
+    refunds: { refunds: [{ offer: OFFER_A, source: "close_record" }] }, balances: { maker_delta: "+1000000" }, params: PAR, nowTs: 2805 });
+  assert.equal(r.outcome, "refunded_dead_fill");
+});
+
+test("v2Outcome never throws on junk input", () => {
+  for (const bad of [undefined, {}, { intent: 5 }, { refunds: "x" }, { params: [] }, { intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000 }, nowTs: "nope", params: PAR }]) {
+    assert.doesNotThrow(() => v2Outcome(bad));
+  }
 });
