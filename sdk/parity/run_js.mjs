@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, validateSwapAsk, validateSwapTtl, validateSwapOffer, isSwapV2Offer, v2RefSpentGuard, v2PreSignGuard, v2Outcome, deltaStreamEvent, pendingSwaps, v2ErrorOf, checkSwapV2MinWant, checkSwapV2MinGive, checkSwapV2CancelGrace } from "../js/src/index.js";
+import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, makerOfferPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, validateSwapAsk, validateSwapTtl, validateSwapOffer, isSwapV2Offer, v2RefSpentGuard, v2PreSignGuard, v2Outcome, deltaStreamEvent, pendingSwaps, v2ErrorOf, checkSwapV2MinWant, checkSwapV2MinGive, checkSwapV2CancelGrace } from "../js/src/index.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const vectors = JSON.parse(readFileSync(join(HERE, "vectors.json"), "utf8"));
@@ -47,6 +47,22 @@ const FNS = {
     return { ok: p.ok, price_low: p.priceLow, price_high: p.priceHigh,
       prices: p.rungs.map((r) => r.pricePer1M), wants: p.rungs.map((r) => (r.params ? r.params.want_amount : null)),
       reason_codes: p.reasons.map((r) => r.code) };
+  },
+  // S11.5 ext item 9: makerOfferPlan({ v2 }). Projected to the v2 fields and the flattened request both runners must agree on
+  // (money stays a string). Option names are mapped by hand because camelKeys would mangle per_1m and nowTs.
+  maker_plan: (c) => {
+    const k = c.kwargs || {};
+    const p = makerOfferPlan({ pair: k.pair, poa: k.poa, wantAmount: k.want_amount, pricePer1M: k.price_per_1m,
+      ttlSeconds: k.ttl_seconds, verifiedAddress: k.verified_address, idempotencyKey: k.idempotency_key,
+      v2: k.v2, custody: k.custody, nowTs: k.now_ts, params: k.params });
+    const req = p.request || {};
+    const q = req.query || req.body || {};
+    return { ok: p.ok, version: p.version ?? null, release: p.release ?? null, custody_mode: p.custodyMode ?? null,
+      req_custody: req.custody ?? null, req_path: req.path ?? null, req_amount: q.amount ?? null, req_asset: q.asset ?? null,
+      req_chain: q.chain ?? null, req_want: q.want_amount ?? null, req_ttl: q.ttl ?? null, req_expires: q.expires_ts ?? null,
+      req_v: q.v ?? null, req_release: q.release ?? null, req_has_idem_slot: "headers" in req,
+      min_give_amount: (p.minGive || {}).amount ?? null, min_want_amount: (p.minWant || {}).amount ?? null,
+      reason_codes: p.reasons.map((r) => r.code), warning_codes: p.warnings.map((r) => r.code) };
   },
   // S1 (SDK 0.9.0) read-only market normalizers over the pinned POASwap 1.1.25 bodies. Pure: no socket, no key, no money.
   fx_rate: (c) => fxRate(c.fixture ? fixture(c.fixture) : c.args[0]),

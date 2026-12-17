@@ -28,6 +28,18 @@ def _ladder(p):
             "reason_codes": [r["code"] for r in p["reasons"]]}
 
 
+def _maker_plan(p):
+    # maker_offer_plan(v2=...) projected to the v2 fields and the flattened request both runners must agree on. Money stays a string.
+    req = p.get("request") or {}
+    q = req.get("query") or req.get("body") or {}
+    return {"ok": p["ok"], "version": p.get("version"), "release": p.get("release"), "custody_mode": p.get("custody_mode"),
+            "req_custody": req.get("custody"), "req_path": req.get("path"), "req_amount": q.get("amount"), "req_asset": q.get("asset"),
+            "req_chain": q.get("chain"), "req_want": q.get("want_amount"), "req_ttl": q.get("ttl"), "req_expires": q.get("expires_ts"),
+            "req_v": q.get("v"), "req_release": q.get("release"), "req_has_idem_slot": "headers" in req,
+            "min_give_amount": (p.get("min_give") or {}).get("amount"), "min_want_amount": (p.get("min_want") or {}).get("amount"),
+            "reason_codes": [r["code"] for r in p["reasons"]], "warning_codes": [r["code"] for r in p["warnings"]]}
+
+
 def _maker_ov(o):
     # parse_maker_overview output projected to a flat shape both runners emit. Every field is a string, integer, boolean or None
     # (no raw float), so the two languages serialize the same bytes.
@@ -55,6 +67,7 @@ FNS = {
     "routed_offer_ids": lambda c: poascan.routed_offer_ids(fixture(c["fixture"])),
     "routed_offer_guard": lambda c: poascan.routed_offer_guard(fixture(c["fixture"])),
     "ladder_plan": lambda c: _ladder(poascan.ladder_plan(**c.get("kwargs", {}))),
+    "maker_plan": lambda c: _maker_plan(poascan.maker_offer_plan(**c.get("kwargs", {}))),
     # S1 (SDK 0.9.0) read-only market normalizers over the pinned POASwap 1.1.25 bodies. Pure: no socket, no key, no money.
     "fx_rate": lambda c: poascan.fx_rate(fixture(c["fixture"]) if c.get("fixture") else c["args"][0]),
     "recent_trades": lambda c: poascan.recent_trades(fixture(c["fixture"])),
