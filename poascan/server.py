@@ -1160,7 +1160,7 @@ def archived_tx(tid):
             body, recovered = SW.recover_archive_body(body, rb)
             if recovered:
                 source = "archive+swap"; label = "POAScan archive, body recovered from the indexed swap event"
-                note = "From POAScan's record of the swap offer or fill, stored while indexing it. The sealed grade is never stored; Source JSON on minepoa.com has the full tx when the node serves it."
+                note = "From POAScan's record of the swap offer or fill, stored while indexing it. Source JSON on minepoa.com has the full tx when the node serves it."
     return dict(row, body=body, found=True, source=source, source_label=label, as_of=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(at))) if at else None,
                 note=note)
 
