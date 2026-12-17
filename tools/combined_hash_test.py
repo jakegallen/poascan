@@ -43,7 +43,7 @@ for nm, data, why in (("crlf", TXT.replace("\n", "\r\n").encode(), "CR newline")
     check(f"bad file ({nm}) publishes nothing: {why}", CB.load(wr(nm + ".txt", data)) == (None, None, why))
 check("join prompt template_sha256 is v2.9.11 (53464efd)", S.template_sha256() == TS)
 check("Dockerfile ships the slot with poascan/ (COPY poascan/ poascan/)", "COPY poascan/ poascan/" in open(os.path.join(ROOT, "Dockerfile")).read())
-check("CI runs this test", "python tools/combined_hash_test.py" in open(os.path.join(ROOT, ".github", "workflows", "deploy.yml")).read())
+check("CI runs this test", "combined_hash_test.py" in open(os.path.join(ROOT, "tools", "ci_test_list.txt"), encoding="utf-8").read().split())
 check("no em or en dash in the module or this test", not any(c in open(os.path.join(ROOT, f), encoding="utf-8").read() for f in ("poascan/combined.py", "tools/combined_hash_test.py") for c in "\u2014\u2013"))
 
 # ---- live server, absent then present
