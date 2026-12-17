@@ -132,6 +132,16 @@
     { "id": "v2_pre_sign_missing_state", "fn": "v2_pre_sign_guard", "kwargs": { "list": [{ "ref": "a" }], "taker": "poaMe" } },
     { "id": "v2_pre_sign_mixed_case_state", "fn": "v2_pre_sign_guard", "kwargs": { "list": [{ "ref": "a", "taker": "t", "state": "Reserved" }], "taker": "poaMe" } },
     { "id": "v2_pre_sign_unknown_state", "fn": "v2_pre_sign_guard", "kwargs": { "list": [{ "ref": "a", "state": "pending" }], "taker": "poaMe" } },
-    { "id": "v2_pre_sign_nonobject", "fn": "v2_pre_sign_guard", "kwargs": { "list": { "intents": [null, "x"] }, "taker": "poaMe" } }
+    { "id": "v2_pre_sign_nonobject", "fn": "v2_pre_sign_guard", "kwargs": { "list": { "intents": [null, "x"] }, "taker": "poaMe" } },
+    { "id": "maker_v1_identical", "fn": "maker_plan", "kwargs": { "pair": "SOL-solana", "poa": 1000, "want_amount": "0.5", "verified_address": "5xMySolAddr" } },
+    { "id": "maker_v2_hosted_sol", "fn": "maker_plan", "kwargs": { "pair": "SOL-solana", "poa": "1000", "want_amount": "0.5", "verified_address": "5xMySolAddr", "v2": true } },
+    { "id": "maker_v2_hosted_eth_idem", "fn": "maker_plan", "kwargs": { "pair": "ETH-base", "poa": 5, "want_amount": "0.001", "verified_address": "0xabc", "v2": true, "idempotency_key": "offer-1" } },
+    { "id": "maker_v2_self_custody", "fn": "maker_plan", "kwargs": { "pair": "SOL-solana", "poa": "1000", "want_amount": "0.5", "verified_address": "5xMySolAddr", "v2": true, "custody": "self_custody", "now_ts": 1000, "ttl_seconds": 3600 } },
+    { "id": "maker_v2_give_below", "fn": "maker_plan", "kwargs": { "pair": "SOL-solana", "poa": "0.5", "want_amount": "0.5", "verified_address": "5xMySolAddr", "v2": true } },
+    { "id": "maker_v2_non_native", "fn": "maker_plan", "kwargs": { "pair": "USDC-solana", "poa": "1000", "want_amount": "5", "verified_address": "5xMySolAddr", "v2": true } },
+    { "id": "maker_v2_want_below", "fn": "maker_plan", "kwargs": { "pair": "SOL-solana", "poa": "1000", "want_amount": "0.0005", "verified_address": "5xMySolAddr", "v2": true } },
+    { "id": "maker_v2_cutoff", "fn": "maker_plan", "kwargs": { "pair": "SOL-solana", "poa": "1000", "want_amount": "0.5", "verified_address": "5xMySolAddr", "v2": true, "ttl_seconds": 800 } },
+    { "id": "maker_v2_params_min", "fn": "maker_plan", "kwargs": { "pair": "SOL-solana", "poa": "1", "want_amount": "0.5", "verified_address": "5xMySolAddr", "v2": true, "params": { "swap_v2_min_give": "2" } } },
+    { "id": "maker_v2_frac_num_refused", "fn": "maker_plan", "kwargs": { "pair": "SOL-solana", "poa": 1000.5, "want_amount": "0.5", "verified_address": "5xMySolAddr", "v2": true } }
   ]
 }

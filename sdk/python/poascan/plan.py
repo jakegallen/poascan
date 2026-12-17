@@ -13,6 +13,7 @@ from typing import Literal, get_args
 
 from . import errors as E
 from .swapguard import validate_swap_ask, validate_swap_ttl
+from .swapintent import validate_v2_offer, v2_min_give, V2_INTENT
 
 SwapStage = Literal["offered", "taken", "intent", "payment_held", "receipt", "broadcast", "fill_pending", "filled"]
 OfferState = Literal["live", "held", "expired_locked", "expired_unlisted", "filled", "cancelled", "refunded", "delisted", "unknown"]
@@ -24,6 +25,29 @@ OFFER_TTL = {"default": 86400, "recommended": 86400, "short_below": 21600, "min"
 # fails the post with v2_give_below_min. The SDK mirrors the value; POASwap/minepoa sets and enforces it. Off here unless a caller
 # passes min_give to maker_offer_plan, so the generic offer builder (and the ladder, which may split into sub-1-POA rungs) is unchanged.
 V2_MIN_GIVE_POA = 1
+# S11.5 extension item 9 (poascan #323): ttl bounds for a hosted swap v2 maker offer. Hosted offers default to 1 h and are capped at
+# 24 h (the maker relist limit; the node enforces the cap, the SDK mirrors it); a self-custody v2 offer keeps the engine's 30-day max
+# (OFFER_TTL["max"]). Module-private: not a public export, so it adds no reference row. The intent cutoff (V2_INTENT.intentCutoffS) is
+# a separate, shorter lifetime below which a v2 offer can never be taken; it is surfaced as a warning, not a hard floor here.
+V2_HOSTED_TTL = {"default": 3600, "max": 86400}
+# The validate_v2_offer issue codes maker_offer_plan(v2=True) folds into its own reasons. The envelope codes are already reported by
+# the structural checks above, so only the v2-specific ones are taken.
+_V2_OFFER_REASON_CODES = frozenset(["chain_unsupported", "v2_non_native_want", "v2_want_below_min", "v2_give_below_min"])
+_V2_GIVE_RE = re.compile(r"^\d+(\.\d{1,6})?$")
+
+
+def _v2_give_str(size):
+    # A v2 POA give must be a six-decimal POA string (money is a string, never a float). A positive whole-POA int is accepted as its
+    # exact string; a fractional number is refused (pass it as a string). Mirrors v2GiveStr in the JS SDK.
+    if isinstance(size, int) and not isinstance(size, bool) and size > 0:
+        return str(size)
+    if isinstance(size, str):
+        s = size.strip()
+        if _V2_GIVE_RE.match(s):
+            return s
+    return None
+
+
 _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _PAIR_RE = re.compile(r"^([A-Za-z0-9]+)-([a-z0-9]+)$")
 _HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -474,13 +498,22 @@ def is_unknown_write_outcome(e):
     return isinstance(e, (TimeoutError, ConnectionError)) or bool(re.search(r"timeout|timed out|network", str(e), re.I))
 
 
-def maker_offer_plan(pair, poa, want_amount=None, price_per_1m=None, ttl_seconds=None, verified_address=None, idempotency_key=None, min_give=0):
+def maker_offer_plan(pair, poa, want_amount=None, price_per_1m=None, ttl_seconds=None, verified_address=None, idempotency_key=None, min_give=0, v2=False, custody="hosted", now_ts=None, params=None):
     """Plan for posting one sell offer, as data. Pure: no reads, no writes. Your own Agent runs the wallet steps.
 
-    ttl_seconds defaults to 24 h (max 30 days). Fails closed: "ok" is False, with "reasons", when there is no verified payout address,
-    a bad size or an out of range expiry. Warns on a short expiry (under 6 h)."""
+    ttl_seconds defaults to 24 h (max 30 days; v2 hosted defaults to 1 h, max 24 h). Fails closed: "ok" is False, with "reasons",
+    when there is no verified payout address, a bad size or an out of range expiry. Warns on a short expiry (under 6 h).
+
+    S11.5 ext item 9: v2 False (default) is byte-identical to before. With v2 True the plan adds the node's v2 rules (supported chain,
+    native want asset, want and give minimums) and a ready-to-send request: hosted ("custody") GET /api/hosted/swap-offer with asset
+    set explicitly and an Idempotency-Key header slot, or the unsigned self-custody swap-offer body (needs now_ts to set expires_ts).
+    The SDK never signs it."""
     size = poa
-    ttl_seconds = OFFER_TTL["default"] if ttl_seconds is None else ttl_seconds
+    node_params = params  # the GET /api/params body a caller may pass to source the live v2 minimums; the output "params" is built below
+    is_v2 = v2 is True
+    custody = "self_custody" if custody == "self_custody" else "hosted"
+    ttl_seconds = (V2_HOSTED_TTL["default"] if is_v2 else OFFER_TTL["default"]) if ttl_seconds is None else ttl_seconds
+    ttl_max = V2_HOSTED_TTL["max"] if (is_v2 and custody == "hosted") else OFFER_TTL["max"]
     reasons, warnings = [], []
     m = _PAIR_RE.match(str(pair or ""))
     if not m:
@@ -499,7 +532,9 @@ def maker_offer_plan(pair, poa, want_amount=None, price_per_1m=None, ttl_seconds
         floor = float(min_give) if not isinstance(min_give, bool) else 0.0
     except (TypeError, ValueError):
         floor = 0.0
-    if floor > 0 and n is not None and n > 0 and n < floor:
+    # v1 opt-in numeric floor. With v2 True, validate_v2_offer below owns the v2_give_below_min check (reading the node minimum from
+    # params), so the numeric floor is skipped to avoid a duplicate reason.
+    if not is_v2 and floor > 0 and n is not None and n > 0 and n < floor:
         reasons.append({"code": "v2_give_below_min", "msg": f"a new v2 offer must lock at least {floor:g} POA before it will list", "detail": "v2_give_below_min", "min_give": floor})
     want = None
     try:
@@ -523,22 +558,45 @@ def maker_offer_plan(pair, poa, want_amount=None, price_per_1m=None, ttl_seconds
         elif want_amount is not None:
             bad = next((i for i in askv["issues"] if i["code"] != "unknown_asset_precision"), {})
             reasons.append({"code": "bad_price", "msg": "want_amount is not a valid ask (zero, sub-unit, exponent form, or too many decimals): pass a plain decimal string", "detail": bad.get("code")})
-    ttl_ok = isinstance(ttl_seconds, int) and not isinstance(ttl_seconds, bool) and OFFER_TTL["min"] <= ttl_seconds <= OFFER_TTL["max"]
+    ttl_ok = isinstance(ttl_seconds, int) and not isinstance(ttl_seconds, bool) and OFFER_TTL["min"] <= ttl_seconds <= ttl_max
     if not ttl_ok:
         detail = "bad_ttl" if not (isinstance(ttl_seconds, int) and not isinstance(ttl_seconds, bool)) else ((validate_swap_ttl(ttl_seconds)["issues"] or [{}])[0].get("code"))
-        reasons.append({"code": "bad_ttl", "msg": f"ttl_seconds must be a whole number from {OFFER_TTL['min']} to {OFFER_TTL['max']} (30 days)", "detail": detail})
-    elif ttl_seconds < OFFER_TTL["short_below"]:
+        msg = f"ttl_seconds must be a whole number from {OFFER_TTL['min']} to {ttl_max} (24 h hosted v2 cap)" if (is_v2 and custody == "hosted") else f"ttl_seconds must be a whole number from {OFFER_TTL['min']} to {OFFER_TTL['max']} (30 days)"
+        reasons.append({"code": "bad_ttl", "msg": msg, "detail": detail})
+    elif not is_v2 and ttl_seconds < OFFER_TTL["short_below"]:
         warnings.append({"code": "short_expiry", "msg": f"expiry is {round(ttl_seconds / 60)} min; a take can wait on your receipt through a node warmup. Use {OFFER_TTL['recommended']} (24 h) unless you will be online."})
-    elif ttl_seconds < OFFER_TTL["recommended"]:
+    elif not is_v2 and ttl_seconds < OFFER_TTL["recommended"]:
         warnings.append({"code": "under_24h", "msg": "expiry is under 24 h"})
     has_addr = isinstance(verified_address, str) and bool(verified_address.strip())
     if not has_addr:
         reasons.append({"code": "no_verified_payout_address", "msg": f"no verified payout address for {chain or 'the chain'}: add it to your chains map with ownership proof first. A swap-offer without it never lists, and the book shows nothing."})
     if idempotency_key is not None and not is_idempotency_key(idempotency_key):
         reasons.append({"code": "bad_idempotency_key", "msg": "Idempotency-Key must be 1 to 128 of letters, digits, . _ : -"})
+    # S11.5 ext item 9: a v2 offer adds the node's v2 rules on top of the v1 structural checks above. The give is taken as a
+    # six-decimal POA string and the want as the canonical ask string; validate_v2_offer supplies the supported chain, native want
+    # asset and the want/give minimums (folding only the v2-specific codes, since the envelope errors are already reported).
+    v2_give_s, v2_min = None, None
+    if is_v2:
+        v2_give_s = _v2_give_str(size)
+        if v2_give_s is None and n is not None and n > 0:
+            reasons.append({"code": "v2_give_must_be_string", "msg": "a v2 POA give must be a decimal string with at most 6 decimals (or a positive whole-POA integer); pass a fractional give as a string so no float is signed"})
+        now_is_int = isinstance(now_ts, int) and not isinstance(now_ts, bool)
+        if custody == "self_custody" and not now_is_int:
+            reasons.append({"code": "no_offer_ts", "msg": "a v2 self-custody offer needs now_ts (now, unix seconds) to set expires_ts in the signable body"})
+        want_for_v2 = want_amount_str if want_amount_str is not None else (str(want_amount) if want_amount is not None else None)
+        v2chk = validate_v2_offer(amount=(v2_give_s or ""), want={"chain": chain, "asset": asset, "amount": want_for_v2},
+                                  expires_ts=(now_ts + ttl_seconds if now_is_int else None), ts=now_ts, params=node_params)
+        v2_min = {"want": v2chk["min_want"], "give": v2chk["min_give"]}
+        seen = {r["code"] for r in reasons}
+        for i in v2chk["issues"]:
+            if i["code"] in _V2_OFFER_REASON_CODES and i["code"] not in seen:
+                reasons.append({"code": i["code"], "msg": i["msg"]}); seen.add(i["code"])
+        cutoff = V2_INTENT["intent_cutoff_s"].get(chain)
+        if cutoff is not None and isinstance(ttl_seconds, int) and not isinstance(ttl_seconds, bool) and ttl_seconds <= cutoff:
+            warnings.append({"code": "v2_cutoff_unreachable", "msg": f"expiry {ttl_seconds} s is within the {cutoff} s intent cutoff on {chain}: a v2 take can never reserve it"})
     ok = not reasons
     params = {"amount": n, "chain": chain, "asset": asset, "want_amount": want, "want_amount_str": want_amount_str, "to": verified_address, "ttl": ttl_seconds} if ok else None
-    return {
+    res = {
         "ok": ok, "blocked": not ok, "reasons": reasons, "warnings": warnings, "pair": pair if m else None, "unit": "POA",
         "ttl_seconds": ttl_seconds if ttl_ok else None, "expires_in_hours": round(ttl_seconds / 3600, 1) if ttl_ok else None, "params": params,
         "steps": [
@@ -552,6 +610,28 @@ def maker_offer_plan(pair, poa, want_amount=None, price_per_1m=None, ttl_seconds
                     "wait_for": ["taken", "pending_receipt", "filled", "settled"],
                     "note": "READ minepoa's docs (go.md, skill.md) before each write; an alert never signs for you."} if ok else None), "custody": CUSTODY,
     }
+    if not is_v2:
+        return res
+    # S11.5 ext item 9: a v2 plan carries the version, the attested release marker, the node minimums it checked, and a ready-to-send
+    # request. The request is the hosted GET /api/hosted/swap-offer with asset set explicitly (v2 refuses the USDC default) and an
+    # Idempotency-Key header slot, or the unsigned self-custody swap-offer body the caller's own signer signs. The SDK never signs it.
+    res["version"] = 2
+    res["release"] = "attested"
+    # Strip the internal units so the plan is JSON-safe and parity-identical to JS (which carries units as a BigInt); keep the amount.
+    give_info = v2_min["give"] if v2_min else v2_min_give(node_params)
+    mw = v2_min["want"] if v2_min else None
+    res["min_want"] = ({"chain": mw["chain"], "asset": mw["asset"], "amount": mw["amount"], "source": mw["source"]} if mw else None)
+    res["min_give"] = {"asset": give_info["asset"], "amount": give_info["amount"], "source": give_info["source"]}
+    res["custody_mode"] = custody
+    if not ok:
+        res["request"] = None
+    elif custody == "self_custody":
+        res["request"] = {"custody": "self_custody", "body": {"type": "swap-offer", "amount": v2_give_s, "chain": chain, "asset": asset, "want_amount": want_amount_str, "to": verified_address, "expires_ts": now_ts + ttl_seconds, "v": 2, "release": "attested"}}
+    else:
+        res["request"] = {"custody": "hosted", "method": "GET", "path": "/api/hosted/swap-offer", "query": {"amount": v2_give_s, "chain": chain, "asset": asset, "want_amount": want_amount_str, "to": verified_address, "ttl": ttl_seconds, "v": 2}, "headers": {"Idempotency-Key": idempotency_key}}
+    res["steps"][2] = {"n": 2, "kind": "wallet", "step": "swap-offer", "note": "send the request as given (hosted GET with your Idempotency-Key header, or sign and submit the self-custody body with your own signer); after a timeout read state first, then retry once with the SAME key", "params": params}
+    res["steps"][3] = {"n": 3, "kind": "read", "step": "confirm", "note": "GET /api/explorer/tx/<offer_id>: the body has v: 2 and release: attested"}
+    return res
 
 
 def _pair(book, key):
