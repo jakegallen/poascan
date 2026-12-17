@@ -46,5 +46,35 @@ check("empty ids both modes", I._scan_order([], {}, recovery=True) == [] and I._
 check("all known keeps order on", I._scan_order(["a", "b"], {"a": 1, "b": 1}, recovery=True) == ["a", "b"])
 check("none known reverses on", I._scan_order(["a", "b", "c"], {}, recovery=True) == ["c", "b", "a"])
 
+# Bounded-runs drain: newest-first ordering must not starve the oldest body-less offer when new offers keep arriving.
+# Model the ingest loop's new-id budget only (rechecks of archived ids use a separate RECHECK_PER_RUN budget): each run
+# reads the first NEW_PER_RUN not-yet-archived ids in _scan_order order and archives them (they become "known"); then
+# A fresh offers arrive, appended newest (swap_tx_ids is oldest first, so new ids sit at the end). Pure: no reads.
+def runs_to_read_oldest(backlog, arrive_per_run, max_runs=1000):
+    """Runs until the single oldest body-less id ('old0000') is read, or None if still unread after max_runs."""
+    ids = ["old%04d" % i for i in range(backlog)]   # oldest first; old0000 is the oldest, always last among unknowns
+    known = {}; nxt = 0
+    for run in range(1, max_runs + 1):
+        order = I._scan_order(ids, known, recovery=True)
+        processed = [t for t in order if t not in known][:I.NEW_PER_RUN]
+        if "old0000" in processed: return run
+        for t in processed: known[t] = 1
+        for _ in range(arrive_per_run): ids.append("r%d_%d" % (run, nxt)); nxt += 1   # newest arrivals at the end
+    return None
+
+N = I.NEW_PER_RUN
+# Arrivals below budget: the backlog drains by (N - A) a run, so the oldest surfaces within a bounded, computable count.
+B, A = 3 * N, N // 4
+expect = -(-(B - N) // (N - A)) + 1   # ceil((B - N) / (N - A)) + 1: the first run whose start backlog is <= N
+got = runs_to_read_oldest(B, A)
+check("oldest body-less offer is read within a bounded run count while new offers keep arriving", got is not None and got <= expect)
+check("the bound matches the (N - A) drain rate exactly", got == expect)
+# Freshness is kept too: a run's own newest arrival is read that same run (it is first in newest-first order).
+_ids = ["old%04d" % i for i in range(B)]; _order = I._scan_order(_ids + ["fresh"], {}, recovery=True)
+check("a fresh arrival is read first, ahead of the whole body-less backlog", _order[0] == "fresh")
+# Boundary: when arrivals meet or exceed the budget the backlog cannot drain, so the oldest can be starved. The guard
+# relies on NEW_PER_RUN exceeding the real arrival rate (prod sees far fewer than 20 new swap txs a run).
+check("arrivals at the full budget starve the oldest (documents the boundary)", runs_to_read_oldest(3 * N, N, max_runs=50) is None)
+
 print(("FAIL %d" % len(fails)) if fails else "ok all")
 sys.exit(1 if fails else 0)
