@@ -7,8 +7,12 @@ import {
   V2_INTENT, V2_RESERVE_CODES, isV2Paused, v2MinWant, v2MinGive, validateV2Offer, v2CancelGuard, validateV2Fill,
   buildV2IntentReserve, buildHostedV2IntentReserve, v2IntentStatusPath, hostedV2IntentStatusPath,
   readV2Intent, readV2IntentList, classifyV2FillError, v2PreSignGuard, v2RefSpentGuard, SwapValidationError,
-  V2_LATE_PAYMENT_WINDOW_S, v2ReservationTtl, v2CutoffGuard, v2ReservationLife,
+  V2_LATE_PAYMENT_WINDOW_S, v2ReservationTtl, v2CutoffGuard, v2ReservationLife, v2Outcome,
 } from "../src/index.js";
+
+const PAR = { external_final_k: 3, swap_v2_settle_grace_s: 600, swap_v2_attest_window_s: 1200, swap_v2_att_skew_s: 300 };
+const OFFER_A = "a9d68e89" + "0".repeat(56); // dead-fill audit offer shape
+const OFFER_B = "0af4de6a" + "0".repeat(56);
 
 const goodFill = () => ({ type: "swap-fill", offer: "OFFER1", v: 2, proof: { chain: "solana", ref: "SIG1", raw: "YmFzZTY0" } });
 const codes = (r) => r.issues.map((i) => i.code);
@@ -406,4 +410,134 @@ test("v2_ref_spent: a refused take leaves no reservation state and needs a fresh
   assert.match(V2_RESERVE_CODES.v2_ref_spent, /Nothing was reserved or broadcast/);
   assert.match(V2_RESERVE_CODES.v2_ref_spent, /sign a NEW payment/);
   assert.match(V2_RESERVE_CODES.v2_ref_spent, /never reuse this ref/);
+});
+
+// ---------- S11.5 extension item 10: v2Outcome (dead-fill outcome reader) ----------
+test("v2Outcome: a close escrow refund is a dead fill and wins over a node still reading filled", () => {
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000 },
+    refunds: { refunds: [{ offer: OFFER_A, source: "close_record" }] }, params: PAR, nowTs: 999999 });
+  assert.equal(r.outcome, "refunded_dead_fill");
+  assert.equal(r.refunded, true);
+  assert.equal(r.released, false);
+  assert.equal(r.settling, false);
+  assert.equal(r.source, "close_record");
+});
+
+test("v2Outcome: a POAScan swaps row carrying escrow_refund reads as a dead fill", () => {
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled" }, refunds: { offer: OFFER_A, escrow_refund: { maker: "m" } } });
+  assert.equal(r.outcome, "refunded_dead_fill");
+  assert.equal(r.refunded, true);
+});
+
+test("v2Outcome: a refund wins even when the deadline passed and a quorum was reached", () => {
+  const r = v2Outcome({ offer: OFFER_B, intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000, qualified_attestations: 5 },
+    refunds: { refunds: [{ offer: OFFER_B, source: "close_record" }] }, params: PAR, nowTs: 2805 });
+  assert.equal(r.outcome, "refunded_dead_fill");
+});
+
+test("v2Outcome: a cancel refund (status_refund, with its own txid) is NOT a dead fill", () => {
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000, qualified_attestations: 3 },
+    refunds: { refunds: [{ offer: OFFER_A, source: "status_refund", refund_txid: "0xcancel" }] }, params: PAR, nowTs: 1500 });
+  assert.equal(r.outcome, "released"); // the quorum release stands; the cancel refund is ignored
+  assert.equal(r.refunded, false);
+});
+
+test("v2Outcome: node filled with fill txids past D plus skew, with a checked refund source, is released", () => {
+  // D = 2800 (1000 + 600 + 1200), D + swap_v2_att_skew_s (300) = 3100; refunds supplied (checked, none for the offer)
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000 }, refunds: [], params: PAR, nowTs: 3200 });
+  assert.equal(r.outcome, "released");
+  assert.equal(r.released, true);
+  assert.equal(r.deadlineTs, 2800); // 1000 + 600 + 1200 (skew is added to the release gate, not to deadlineTs)
+  assert.equal(r.source, "deadline");
+});
+
+test("v2Outcome: past D plus skew but no refund source passed is settling (refunds_unknown), never released", () => {
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000 }, params: PAR, nowTs: 3200 });
+  assert.equal(r.outcome, "settling");
+  assert.equal(r.released, false);
+  assert.equal(r.source, "refunds");
+  assert.equal(r.reason.startsWith("refunds_unknown"), true);
+});
+
+test("v2Outcome: past D but before D plus skew is settling (a pending dead-fill refund can still land)", () => {
+  // now 2900 is past D (2800) but before D + skew (3100)
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000 }, refunds: [], params: PAR, nowTs: 2900 });
+  assert.equal(r.outcome, "settling");
+  assert.equal(r.released, false);
+});
+
+test("v2Outcome: a missing swap_v2_att_skew_s keeps the deadline path settling, never guessed", () => {
+  const p = { external_final_k: 3, swap_v2_settle_grace_s: 600, swap_v2_attest_window_s: 1200 }; // no skew
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000 }, refunds: [], params: p, nowTs: 999999 });
+  assert.equal(r.outcome, "settling");
+  assert.equal(r.released, false);
+});
+
+test("v2Outcome: a qualifying external-final count reaching external_final_k releases before D", () => {
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000, qualified_attestations: 3 }, params: PAR, nowTs: 1500 });
+  assert.equal(r.outcome, "released");
+  assert.equal(r.source, "attestations");
+});
+
+test("v2Outcome: filled with too few attesters and before D is settling, never released", () => {
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000, qualified_attestations: 1 }, params: PAR, nowTs: 1500 });
+  assert.equal(r.outcome, "settling");
+  assert.equal(r.released, false);
+});
+
+test("v2Outcome: missing params give settling, not released, and leave deadlineTs null", () => {
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000 }, params: {}, nowTs: 999999 });
+  assert.equal(r.outcome, "settling");
+  assert.equal(r.deadlineTs, null);
+});
+
+test("v2Outcome: a stale node read (filled, no fill txids) never reads released", () => {
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled", fill_txids: [], expires_ts: 1000 }, params: PAR, nowTs: 999999 });
+  assert.equal(r.outcome, "settling");
+});
+
+test("v2Outcome: not filled yet is settling", () => {
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "reserved", expires_ts: 1000 }, params: PAR, nowTs: 1100 });
+  assert.equal(r.outcome, "settling");
+});
+
+test("v2Outcome: a v1 reply returns unknown with reason not_v2", () => {
+  const r = v2Outcome({ intent: { state: "filled", release: "broadcast", broadcast_sig: "sig" } });
+  assert.equal(r.outcome, "unknown");
+  assert.equal(r.reason, "not_v2");
+  assert.equal(r.source, "version");
+});
+
+test("v2Outcome: an explicit v:1 offer is unknown not_v2", () => {
+  assert.equal(v2Outcome({ intent: { state: "filled", v: 1, fill_txids: ["t1"] } }).reason, "not_v2");
+});
+
+test("v2Outcome: no usable intent is unknown with reason no_intent", () => {
+  const r = v2Outcome({ intent: null, refunds: null });
+  assert.equal(r.outcome, "unknown");
+  assert.equal(r.source, "no_intent");
+});
+
+test("v2Outcome: a releaseOf-shaped result (released:true with fillTxids) reads as filled", () => {
+  const r = v2Outcome({ offer: OFFER_A, intent: { released: true, state: "filled", fillTxids: ["t1"], expires_ts: 1000, qualified_attestations: 3 }, params: PAR, nowTs: 1500 });
+  assert.equal(r.outcome, "released");
+});
+
+test("v2Outcome: a fractional external_final_k is rejected (never a silently lowered quorum)", () => {
+  const p = { ...PAR, external_final_k: 2.5 };
+  // 2.5 rejected -> default k=3; a count of 2 is not eligible, before D -> settling
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000, qualified_attestations: 2 }, params: p, nowTs: 1500 });
+  assert.equal(r.outcome, "settling");
+});
+
+test("v2Outcome: balances never override the close-record evidence", () => {
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000 },
+    refunds: { refunds: [{ offer: OFFER_A, source: "close_record" }] }, balances: { maker_delta: "+1000000" }, params: PAR, nowTs: 2805 });
+  assert.equal(r.outcome, "refunded_dead_fill");
+});
+
+test("v2Outcome never throws on junk input", () => {
+  for (const bad of [undefined, {}, { intent: 5 }, { refunds: "x" }, { params: [] }, { intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000 }, nowTs: "nope", params: PAR }]) {
+    assert.doesNotThrow(() => v2Outcome(bad));
+  }
 });

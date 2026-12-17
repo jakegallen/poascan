@@ -86,6 +86,8 @@ FNS = {
     # S11.5 item 6 R1: the single-use ref pre-sign check.
     "v2_ref_spent_guard": lambda c: _ref_spent(c.get("kwargs", {})),
     "v2_pre_sign_guard": lambda c: _pre_sign(c.get("kwargs", {})),
+    # S11.5 extension item 10: dead-fill outcome reader.
+    "v2_outcome": lambda c: _v2_outcome(c.get("kwargs", {})),
 }
 
 
@@ -127,6 +129,13 @@ def _pre_sign(k):
     r = poascan.v2_pre_sign_guard(k.get("list"), taker=k.get("taker"), ref=k.get("ref"))
     return {"ok": r["ok"], "code": r["code"], "spoken_for": r["spoken_for"], "by_you": r["by_you"],
             "active_count": r["active_count"], "held_refs": r["held_refs"]}
+
+
+def _v2_outcome(k):
+    r = poascan.v2_outcome(offer=k.get("offer"), intent=k.get("intent"), refunds=k.get("refunds"),
+                           balances=k.get("balances"), params=k.get("params"), now_ts=k.get("now_ts"))
+    return {"outcome": r["outcome"], "released": r["released"], "refunded": r["refunded"], "settling": r["settling"],
+            "deadline_ts": r["deadline_ts"], "source": r["source"]}
 
 
 def _version():

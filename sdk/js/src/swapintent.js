@@ -525,3 +525,195 @@ export function v2ReservationLife({ reply, chain, nowTs, createdTs } = {}) {
     guidance,
   };
 }
+
+// ---------- S11.5 extension item 10: dead-fill outcome reader (released, refunded_dead_fill, settling, unknown) ----------
+// go.md: a closed v2 offer reads "filled" at the node AFTER a release AND after a dead-fill refund, so filled alone is not a
+// release. releaseOf / release_of calls any filled row released, which is wrong once a dead fill has refunded the maker. v2Outcome
+// combines the close-record escrow refund with the node fill and the attest deadline the way #335's S11.1 fill_outcome does on the
+// POAScan side, so a caller never reads a refunded dead fill as a release. Pure: no network, no keys, no money, never throws.
+const _OUTCOME_CAP = 10000; // sane upper bound on a published external_final_k, matching #335 _NEAR_QUORUM_K_CAP
+
+// A finite numeric /api/params value, or null (a bool is not a number; a non-finite float reads as absent). Mirrors #335 _i.
+function _paramNum(params, key) {
+  const v = params && typeof params === "object" && !Array.isArray(params) ? params[key] : undefined;
+  if (typeof v !== "number" || typeof v === "boolean" || !Number.isFinite(v)) return null;
+  return v;
+}
+// external_final_k from params as an exact integer, or null when absent, a bool, non-finite OR fractional. Mirrors #335 _integral_k:
+// a fractional k is rejected (never truncated down, which would silently lower a quorum).
+function _integralK(params) {
+  const k = _paramNum(params, "external_final_k");
+  if (k == null) return null;
+  if (!Number.isInteger(k)) return null;
+  return k;
+}
+// Distinct external-final attesters a v2 release needs: external_final_k, default 3 when absent, below 1 or non-integral; a usable
+// but absurd value is capped. Mirrors #335 external_final_k (never trivially eligible, never a silently lowered quorum).
+function _externalFinalK(params) {
+  const k = _integralK(params);
+  if (k == null || k < 1) return 3;
+  return Math.min(k, _OUTCOME_CAP);
+}
+// True when a count of distinct qualifying external-final attesters reaches external_final_k. A non-int or negative count is never
+// eligible. Mirrors #335 release_eligible.
+function _releaseEligible(qualifyingCount, params) {
+  if (!Number.isInteger(qualifyingCount)) return false;
+  return qualifyingCount >= _externalFinalK(params);
+}
+// D = expires_ts + swap_v2_settle_grace_s + swap_v2_attest_window_s (the attest deadline), or null when expires_ts or a param is
+// absent (never guessed). Mirrors #335 deadlines()["attest_deadline_ts"]. The intent attestations.deadline_ts is the FILL deadline,
+// not D, so it is never used here.
+function _attestDeadlineTs(expiresTs, params) {
+  if (!Number.isInteger(expiresTs)) return null;
+  const grace = _paramNum(params, "swap_v2_settle_grace_s");
+  const window = _paramNum(params, "swap_v2_attest_window_s");
+  if (grace == null || window == null) return null;
+  return expiresTs + Math.trunc(grace) + Math.trunc(window);
+}
+
+// Does a close-record escrow refund exist for the offer? Accepts an array of refund rows, a refundsByOffer result ({ refunds }),
+// a { refunds: [...] } wrapper, or a POAScan swaps row carrying { escrow_refund }. A cancel refund (source "status_refund", which
+// carries its own txid) is NOT a dead fill and does not count. When offer is null, any dead-fill refund row counts.
+function _hasEscrowRefund(refunds, offer) {
+  let rows = [];
+  if (Array.isArray(refunds)) rows = refunds;
+  else if (refunds && typeof refunds === "object") {
+    if (Array.isArray(refunds.refunds)) rows = refunds.refunds;
+    else if (refunds.escrow_refund && typeof refunds.escrow_refund === "object") {
+      rows = [{ offer: asStr(refunds.offer, 200) ?? asStr(refunds.offer_id, 200), source: "swaps_row" }];
+    }
+  }
+  const want = offer != null ? String(offer).toLowerCase() : null;
+  for (const r of rows) {
+    if (!r || typeof r !== "object") continue;
+    if (r.source === "status_refund") continue; // a cancel refund, not a dead fill
+    const ro = r.offer ?? r.offer_id;
+    const rid = ro != null ? String(ro).toLowerCase() : null;
+    if (want == null) return true;
+    if (rid === want) return true;
+    if (rid == null && (r.source === "swaps_row" || r.source === "close_record")) return true; // keyed to the queried offer
+  }
+  return false;
+}
+
+// Was a refund source actually passed and checked, vs omitted? A deadline-based release is only sound when a dead-fill refund can be
+// ruled out, which needs a supplied source; a missing source reads refunds_unknown, never "no refund". Accepts the same shapes as
+// _hasEscrowRefund: an array (even empty, meaning checked with none for the offer), a { refunds: [...] } wrapper, or a swaps row with
+// escrow_refund.
+function _refundsSupplied(refunds) {
+  if (Array.isArray(refunds)) return true;
+  if (refunds && typeof refunds === "object") {
+    if (Array.isArray(refunds.refunds)) return true;
+    if (refunds.escrow_refund && typeof refunds.escrow_refund === "object") return true;
+  }
+  return false;
+}
+
+// Is the intent a v1 (receipt-path) read rather than a v2 attested one? A v2 read has release "attested" (or no release field on a
+// bare swaps row); a v1 read carries release other than attested, a broadcast_sig, or an explicit v:1 / version 1.
+function _looksV1(intent) {
+  if (!intent || typeof intent !== "object") return false;
+  const rel = asStr(intent.release, 20);
+  if (rel != null && rel.toLowerCase() !== "attested") return true;
+  if (typeof intent.broadcast_sig === "string" && intent.broadcast_sig) return true;
+  const v = intent.v ?? intent.version;
+  if (v === 1 || v === "1" || v === "v1") return true;
+  return false;
+}
+
+// Node "filled" from a swaps row (state === "filled"), a releaseOf result (released === true) or a top-level filled flag.
+function _nodeFilled(intent) {
+  if (!intent || typeof intent !== "object") return false;
+  const state = asStr(intent.state, 20);
+  if (state != null && state.toLowerCase() === "filled") return true;
+  if (intent.released === true) return true;
+  if (intent.filled === true) return true;
+  return false;
+}
+// Fill txids off the intent: fillTxids / fill_txids (an array of non-empty strings), or a single fill_txid / fillTxid.
+function _fillTxids(intent) {
+  if (!intent || typeof intent !== "object") return [];
+  const a = Array.isArray(intent.fillTxids) ? intent.fillTxids : Array.isArray(intent.fill_txids) ? intent.fill_txids : null;
+  if (a) return a.filter((x) => typeof x === "string" && x);
+  const one = asStr(intent.fill_txid, 200) ?? asStr(intent.fillTxid, 200);
+  return one ? [one] : [];
+}
+// The qualified external-final attester count (NOT payment_attestations, which counts every non-maker/taker attester whatever the
+// check: go.md). Read from a published qualified field or an attestations block. An exact integer, else null.
+function _qualifyingCount(intent) {
+  if (!intent || typeof intent !== "object") return null;
+  const direct = asIntNum(intent.qualified_attestations ?? intent.qualifiedAttestations);
+  if (direct != null) return direct;
+  const att = intent.attestations;
+  if (att && typeof att === "object") {
+    return asIntNum(att.qualified_attestations ?? att.external_final_signers ?? att.externalFinalSigners);
+  }
+  return null;
+}
+
+/**
+ * S11.5 extension item 10: the outcome of a v2 attested offer that already carries a final fill, read-only and pure. Tells a true
+ * release from a dead-fill refund, which releaseOf cannot: a closed v2 offer reads "filled" at the node after BOTH. Mirrors #335's
+ * S11.1 fill_outcome and uses the same outcome names.
+ *
+ * Inputs (all optional): offer (64-hex id, matches the refund rows); intent (a minepoa /api/swaps/<id> row, a releaseOf result, or a
+ * readV2Intent result: supplies node fill, fill txids, expires_ts and a qualified external-final count); refunds (an array of refund
+ * rows, a refundsByOffer result, or a swaps row with escrow_refund); balances (optional maker/taker balance view, corroboration only,
+ * NEVER overrides the close-record evidence); params (GET /api/params, for external_final_k and the settle/attest windows); nowTs
+ * (epoch seconds).
+ *
+ * Returns { outcome, released, refunded, settling, deadlineTs, source, reason } where outcome is "released", "refunded_dead_fill",
+ * "settling" or "unknown".
+ *  - "refunded_dead_fill": a close escrow_refund names the offer. Wins over everything: a refund and a late release cannot both
+ *    happen, and the ledger refund is authoritative even while the node still reads filled.
+ *  - "released": v2, node filled WITH fill txids, and EITHER the qualified external-final count reached external_final_k (direct
+ *    proof, no refund source needed) OR the attest deadline D plus swap_v2_att_skew_s passed AND a checked refund source was supplied
+ *    and named no refund. attestations.escrow_open false alone is NOT proof. A stale node read (filled, no fill txids) never releases.
+ *  - "settling": a v2 fill neither refunded nor released yet. Missing params (D or skew unknown, count unknown) give settling, not
+ *    released; and a deadline-based release with no refund source passed reads settling (reason refunds_unknown), never released.
+ *  - "unknown": a v1 offer (reason not_v2) or no usable intent (reason no_intent).
+ * releaseOf is unchanged; for a v2 offer it must not be used alone (see its doc note).
+ */
+export function v2Outcome({ offer = null, intent = null, refunds = null, balances = null, params = null, nowTs = null } = {}) {
+  void balances; // corroboration only; the close-record evidence is authoritative and balances never override it
+  const deadlineTs = intent && typeof intent === "object" ? _attestDeadlineTs(asIntNum(intent.expires_ts ?? intent.expiresTs), params) : null;
+  const base = { deadlineTs };
+  if (_looksV1(intent)) {
+    return { outcome: "unknown", released: false, refunded: false, settling: false, ...base, source: "version", reason: "not_v2" };
+  }
+  if (_hasEscrowRefund(refunds, offer)) {
+    return { outcome: "refunded_dead_fill", released: false, refunded: true, settling: false, ...base, source: "close_record", reason: "escrow refunded to the maker (dead fill: too few qualifying external-final attesters by the deadline)" };
+  }
+  if (!intent || typeof intent !== "object") {
+    return { outcome: "unknown", released: false, refunded: false, settling: false, ...base, source: "no_intent", reason: "no_intent: pass a swaps row, a releaseOf result or a readV2Intent result" };
+  }
+  if (!_nodeFilled(intent)) {
+    return { outcome: "settling", released: false, refunded: false, settling: true, ...base, source: "node", reason: "not filled yet" };
+  }
+  if (_fillTxids(intent).length === 0) {
+    return { outcome: "settling", released: false, refunded: false, settling: true, ...base, source: "node", reason: "filled but no fill txids yet (a stale node read never reads released)" };
+  }
+  const now = asIntNum(nowTs);
+  // Quorum first: a qualifying external-final count reaching external_final_k is direct proof of a release (a dead fill is too FEW
+  // qualifying attesters by the deadline), so it stands on its own and needs no refund source.
+  if (_releaseEligible(_qualifyingCount(intent), params)) {
+    return { outcome: "released", released: true, refunded: false, settling: false, ...base, source: "attestations", reason: "qualified external-final count reached external_final_k: released" };
+  }
+  // Deadline path: a release inferred from "nobody refunded by the deadline". go.md lands a dead-fill refund at the first close later
+  // than D plus swap_v2_att_skew_s, so between D and that close a filled row with no refund row yet can still be a pending dead-fill
+  // refund. Clear the deadline only at D + swap_v2_att_skew_s; the skew is read from params and a missing skew keeps settling (never
+  // guessed). The quorum path above is unaffected by the skew. (Fail-closed reading, stricter than #335 fill_outcome which releases
+  // at plain D; the spec owner can confirm the intended mirror.)
+  const skew = _paramNum(params, "swap_v2_att_skew_s");
+  const deadlinePassed = deadlineTs != null && skew != null && now != null && now >= deadlineTs + Math.trunc(skew);
+  if (deadlinePassed) {
+    // The inference "released because nobody refunded" is only sound with a checked refund source. Without one we cannot rule out a
+    // dead-fill refund that the node still reads as filled, so fail closed to settling rather than read a refunded dead fill as a
+    // release.
+    if (!_refundsSupplied(refunds)) {
+      return { outcome: "settling", released: false, refunded: false, settling: true, ...base, source: "refunds", reason: "refunds_unknown: pass a checked refund source (refundsByOffer or the close escrow_refunds); a deadline release cannot be read without one" };
+    }
+    return { outcome: "released", released: true, refunded: false, settling: false, ...base, source: "deadline", reason: "attest deadline D plus swap_v2_att_skew_s passed with a checked refund source and no refund: released" };
+  }
+  return { outcome: "settling", released: false, refunded: false, settling: true, ...base, source: "node", reason: "filled, no refund, deadline (D plus skew) not passed or unknown and no qualifying quorum yet" };
+}
