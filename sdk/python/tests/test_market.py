@@ -84,6 +84,25 @@ class Market(unittest.TestCase):
         self.assertGreaterEqual(len(q["levels"]), 1)
         self.assertIsInstance(q["levels"][0]["pay"], str)
 
+    def test_best_quote_net_poa_fallback(self):
+        # S10 item 1: poa_net was read only from expected.poa_net, which live 1.1.25 /quote2 does not send (receive_poa / poa_out).
+        self.assertNotIn("poa_net", QUOTE2["expected"])
+        self.assertEqual(best_quote(QUOTE2)["expected"]["poa_net"], "1980000.000000")
+        self.assertEqual(best_quote({"expected": {"receive_poa": "1980000.000000"}})["expected"]["poa_net"], "1980000.000000")
+        self.assertEqual(best_quote({"expected": {"poa_out": "1980000.000000"}})["expected"]["poa_net"], "1980000.000000")
+        # poa_net present wins over the others when they disagree; no raise.
+        self.assertEqual(best_quote({"expected": {"poa_net": "999", "receive_poa": "111", "poa_out": "222"}})["expected"]["poa_net"], "999")
+        # receive_poa null with poa_out present: the null key is skipped, poa_out is used.
+        self.assertEqual(best_quote({"expected": {"poa_net": None, "receive_poa": None, "poa_out": "222"}})["expected"]["poa_net"], "222")
+        # a numeric receive_poa (older bodies) is stringified by _money, never a float.
+        n = best_quote({"expected": {"receive_poa": 1980000}})["expected"]["poa_net"]
+        self.assertEqual(n, "1980000")
+        self.assertIsInstance(n, str)
+        # none present: None. expected missing or not a dict: None, no raise.
+        self.assertIsNone(best_quote({"expected": {"pay": "0.006"}})["expected"]["poa_net"])
+        self.assertIsNone(best_quote({})["expected"]["poa_net"])
+        self.assertIsNone(best_quote({"expected": "nope"})["expected"]["poa_net"])
+
     def test_book_cost_strings(self):
         b = book_cost(BOOK)
         self.assertEqual(b["fee_bp"], 100)

@@ -504,8 +504,8 @@ class TakeFlow(unittest.TestCase):
         base = take_route(state)
 
         def route(env, m, h, p, q, hd, b):
-            if p == f"/api/tx/{ID}":
-                return js({"offer": {"v": 2}})
+            if p == f"/api/explorer/tx/{ID}":
+                return js({"id": ID, "type": "swap-offer", "v": 2})
             return base(env, m, h, p, q, hd, b)
         e = Env(route)
         st = F.MemoryStateStore()
@@ -524,7 +524,7 @@ class TakeFlow(unittest.TestCase):
         base = take_route(state, key_log=keys)
 
         def route(env, m, h, p, q, hd, b):
-            if p == f"/api/tx/{ID}":
+            if p == f"/api/explorer/tx/{ID}":
                 return js({"error": "nope"}, 404)
             return base(env, m, h, p, q, hd, b)
         e = Env(route)

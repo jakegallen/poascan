@@ -239,20 +239,25 @@ class SelfCustodyTests(unittest.TestCase):
         wrong = SC.build_self_custody_fill(None, recv_sig="3" + r["recvSig"][1:], offer_row=r["offer"], taker=r["taker"], **kw)
         self.assertFalse(wrong["ok"]); self.assertEqual(wrong["reason"], "receipt_not_verified")
 
-    def test_s11_4a_offer_version_from_api_tx(self):
+    def test_s11_4a_offer_version_from_api_explorer_tx(self):
         f = V["fillWithReceipt"]
-        kw = dict(signer={"address": f["body"]["from"]}, offer=f["body"]["offer"], chain=f["body"]["proof"]["chain"], ref=f["body"]["proof"]["ref"],
+        offer = f["body"]["offer"]
+        kw = dict(signer={"address": f["body"]["from"]}, offer=offer, chain=f["body"]["proof"]["chain"], ref=f["body"]["proof"]["ref"],
                   nonce=f["body"]["nonce"], cid=f["body"]["cid"], ts=f["body"]["ts"], recv_sig=f["body"]["proof"]["recv_sig"])
-        tx = "/api/tx/" + f["body"]["offer"]
-        # A v2 offer at /api/tx blocks, even with no offer_row (the /api/swaps row carries no v/release).
-        v2 = SC.build_self_custody_fill(MockMinepoa({tx: {"v": 2, "release": "attested"}}), offer_version_cache={}, **kw)
+        tx = "/api/explorer/tx/" + offer
+        # A v2 offer (markers nested under .body, the live explorer shape) blocks, even with no offer_row (the /api/swaps row carries no v/release).
+        v2 = SC.build_self_custody_fill(MockMinepoa({tx: {"id": offer, "type": "swap-offer", "body": {"type": "swap-offer", "v": 2, "release": "attested"}}}), offer_version_cache={}, **kw)
         self.assertFalse(v2["ok"]); self.assertEqual(v2["reason"], "swap_v2_unsupported")
-        # An unreadable /api/tx blocks with swap_v2_unverified, never a v1 build.
+        # An unreadable /api/explorer/tx blocks with swap_v2_unverified, never a v1 build.
         unread = SC.build_self_custody_fill(MockMinepoa({}), offer_version_cache={}, **kw)
         self.assertFalse(unread["ok"]); self.assertEqual(unread["reason"], "swap_v2_unverified")
-        # A v1 body at /api/tx still builds, and the read is cached (one read per offer).
+        # A 200 body that is not this swap offer (id mismatch, wrong type, or a paused/error body) is not trusted as v1: unverified, never built.
+        for bad in [{"id": "0" * 64, "type": "swap-offer", "body": {"type": "swap-offer"}}, {"id": offer, "type": "transfer"}, {"error": "endpoint is temporarily paused"}]:
+            r = SC.build_self_custody_fill(MockMinepoa({tx: bad}), offer_version_cache={}, **kw)
+            self.assertFalse(r["ok"]); self.assertEqual(r["reason"], "swap_v2_unverified")
+        # A confirmed v1 explorer body (id matches, type swap-offer, no v2 markers) still builds, and the read is cached (one read per offer).
         cache = {}
-        mp = MockMinepoa({tx: {"found": True, "state": "open"}})
+        mp = MockMinepoa({tx: {"id": offer, "type": "swap-offer", "body": {"type": "swap-offer", "state": "open"}}})
         built = SC.build_self_custody_fill(mp, offer_version_cache=cache, **kw)
         self.assertTrue(built["ok"])
         self.assertEqual(built["unsigned"], {x: y for x, y in f["body"].items() if x != "sig"})
@@ -262,13 +267,30 @@ class SelfCustodyTests(unittest.TestCase):
 
     def test_s11_4a_resolve_offer_version(self):
         cache = {}
-        v2 = MockMinepoa({"/api/tx/aa": {"offer": {"v": 2}}})
-        self.assertEqual(SC.resolve_offer_version(v2, "aa", cache), {"read": True, "is_v2": True})
-        self.assertEqual(SC.resolve_offer_version(v2, "aa", cache), {"read": True, "is_v2": True})
-        self.assertEqual(sum(1 for m, p in v2.seen if p == "/api/tx/aa"), 1)
-        v1 = MockMinepoa({"/api/tx/bb": {"found": True, "state": "open"}})
-        self.assertEqual(SC.resolve_offer_version(v1, "bb", cache), {"read": True, "is_v2": False})
-        self.assertEqual(SC.resolve_offer_version(MockMinepoa({}), "cc", cache), {"read": False, "is_v2": False})
+        aa, bb, cc, dd, ee, ff = ("a" * 64, "b" * 64, "c" * 64, "d" * 64, "e" * 64, "f" * 64)
+        # v2 markers nested under .body (the live explorer shape); cached after the first read.
+        v2 = MockMinepoa({"/api/explorer/tx/" + aa: {"id": aa, "type": "swap-offer", "body": {"type": "swap-offer", "v": 2}}})
+        self.assertEqual(SC.resolve_offer_version(v2, aa, cache), {"read": True, "is_v2": True})
+        self.assertEqual(SC.resolve_offer_version(v2, aa, cache), {"read": True, "is_v2": True})
+        self.assertEqual(sum(1 for m, p in v2.seen if p == "/api/explorer/tx/" + aa), 1)
+        # confirmed v1 body: id matches, type swap-offer, no v2 markers.
+        v1 = MockMinepoa({"/api/explorer/tx/" + bb: {"id": bb, "type": "swap-offer", "body": {"type": "swap-offer", "state": "open"}}})
+        self.assertEqual(SC.resolve_offer_version(v1, bb, cache), {"read": True, "is_v2": False})
+        # unreadable.
+        self.assertEqual(SC.resolve_offer_version(MockMinepoa({}), cc, cache), {"read": False, "is_v2": False})
+        # id mismatch -> unverified, not cached (a later read of the real body can still confirm it).
+        mism = MockMinepoa({"/api/explorer/tx/" + dd: {"id": "0" * 64, "type": "swap-offer", "body": {"type": "swap-offer"}}})
+        self.assertEqual(SC.resolve_offer_version(mism, dd, cache), {"read": False, "is_v2": False})
+        self.assertNotIn(dd, cache)
+        # wrong type and a 200 error/paused body -> unverified.
+        wrong_type = MockMinepoa({"/api/explorer/tx/" + ee: {"id": ee, "type": "transfer"}})
+        self.assertEqual(SC.resolve_offer_version(wrong_type, ee, cache), {"read": False, "is_v2": False})
+        err_body = MockMinepoa({"/api/explorer/tx/" + ff: {"error": "endpoint is temporarily paused"}})
+        self.assertEqual(SC.resolve_offer_version(err_body, ff, cache), {"read": False, "is_v2": False})
+        # a malformed offer id never hits the network.
+        malformed = MockMinepoa({})
+        self.assertEqual(SC.resolve_offer_version(malformed, "not-hex", cache), {"read": False, "is_v2": False})
+        self.assertEqual(len(malformed.seen), 0)
 
 
     def test_070_w25_duplicate_ref(self):
@@ -297,6 +319,82 @@ class SelfCustodyTests(unittest.TestCase):
         self.assertEqual(r["status"], "unknown, poll"); self.assertFalse(r["resend"])
         self.assertEqual([x[2] for x in mp.seen if x[0] == "POST"], [180.0])
         self.assertTrue(r["reread"]["fill_on_offer"]); self.assertEqual(r["reread"]["fill_txid"], txid)
+        self.assertEqual(len([x for x in mp.seen if x[0] == "POST"]), 1)
+
+    def test_s11_5_submit_v2_intent(self):
+        from poascan.errors import SwapValidationError
+        PATH = "/api/swap-v2-intent"
+        vfill = {"type": "swap-fill", "v": 2, "offer": OFFER, "proof": {"chain": "solana", "ref": "sigABC", "raw": "cmF3"}}
+        # a misshaped fill never sends
+        mp = MockMinepoa({})
+        with self.assertRaises(SwapValidationError):
+            SC.submit_v2_intent(mp, {"type": "swap-fill", "v": 1, "offer": OFFER})
+        self.assertEqual(mp.seen, [])
+        # dry run: no send, targets the intent path, poll is the public status
+        d = SC.submit_v2_intent(mp, vfill)
+        self.assertEqual(d["status"], "dry_run"); self.assertFalse(d["sent"])
+        self.assertEqual(d["request"]["path"], PATH)
+        self.assertEqual(d["poll"], f"/api/swap-v2-intents/{OFFER}")
+        self.assertEqual(mp.seen, [])
+        # stale fill: refused before sending, resign True
+        s = SC.submit_v2_intent(mp, vfill, dry_run=False, approve=lambda p: True, fill_ts=100, node_now_ts=100 + 200)
+        self.assertEqual(s["status"], "stale"); self.assertFalse(s["sent"]); self.assertTrue(s["resign"])
+        self.assertEqual(mp.seen, [])
+        # a fill ts far in the future is a clock skew refusal
+        sk = SC.submit_v2_intent(mp, vfill, dry_run=False, approve=lambda p: True, fill_ts=1000, node_now_ts=1000 - 500)
+        self.assertEqual(sk["status"], "clock_skew"); self.assertFalse(sk["sent"])
+        self.assertEqual(mp.seen, [])
+        # a float fill_ts (e.g. time.time()) is floored, not silently ignored: a stale float still refuses before sending
+        sf = SC.submit_v2_intent(mp, vfill, dry_run=False, approve=lambda p: True, fill_ts=100.9, node_now_ts=300.4)
+        self.assertEqual(sf["status"], "stale"); self.assertFalse(sf["sent"])
+        self.assertEqual(mp.seen, [])
+        # a fresh float fill_ts passes the staleness guard and reaches the send path (floored on both sides)
+        fresh = SC.submit_v2_intent(mp, vfill, dry_run=False, approve=lambda p: False, fill_ts=1000.9, node_now_ts=1000.1)
+        self.assertEqual(fresh["status"], "declined"); self.assertFalse(fresh["sent"])
+        self.assertEqual(mp.seen, [])
+        # a non-number fill_ts must raise, never quietly skip the guard
+        for bad in ("100", True, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                SC.submit_v2_intent(mp, vfill, dry_run=False, approve=lambda p: True, fill_ts=bad, node_now_ts=300)
+        self.assertEqual(mp.seen, [])
+        # declined when approve says no
+        self.assertEqual(SC.submit_v2_intent(mp, vfill, dry_run=False, approve=lambda p: False)["status"], "declined")
+        self.assertEqual(mp.seen, [])
+        # accepted: POST once to the intent path (never /api/submit), reply normalized
+        mp = MockMinepoa({f"POST {PATH}": {"ok": True, "state": "reserved", "ref": "r1"}})
+        r = SC.submit_v2_intent(mp, vfill, dry_run=False, approve=lambda p: True, fill_ts=1000, node_now_ts=1000)
+        self.assertEqual(r["status"], "reserved"); self.assertTrue(r["sent"])
+        self.assertEqual(r["intent"]["ref"], "r1")
+        self.assertEqual([x for x in mp.seen if x[0] == "POST"], [("POST", PATH, {"fill": vfill})])
+        self.assertFalse(any("/api/submit" in str(x) for x in mp.seen))
+        # an idempotent re-POST of the same fill reports duplicate, not an error
+        mp = MockMinepoa({f"POST {PATH}": {"state": "reserved", "idempotent_replay": True}})
+        self.assertEqual(SC.submit_v2_intent(mp, vfill, dry_run=False, approve=lambda p: True)["status"], "duplicate")
+        # a single-use ref refusal reports the code with resend False
+        mp = MockMinepoa({f"POST {PATH}": {"ok": False, "code": "v2_ref_known"}})
+        rk = SC.submit_v2_intent(mp, vfill, dry_run=False, approve=lambda p: True)
+        self.assertEqual(rk["status"], "v2_ref_known"); self.assertFalse(rk["resend"])
+        # R1 v2_ref_spent (single-use ref across ALL offers): a refused take leaves no reservation; steer to a NEW payment
+        mp = MockMinepoa({f"POST {PATH}": HttpErr(409, {"code": "v2_ref_spent"}, "ref spent")})
+        rs = SC.submit_v2_intent(mp, vfill, dry_run=False, approve=lambda p: True)
+        self.assertEqual(rs["status"], "v2_ref_spent"); self.assertFalse(rs["resend"])
+        self.assertTrue(rs["new_ref"]); self.assertEqual(rs["http_status"], 409); self.assertTrue(rs["sent"])
+        self.assertNotEqual(rs.get("intent", {}).get("active"), True)
+        self.assertIn("NEW payment", rs["next"]); self.assertNotIn("do not resend", rs["next"])
+        # same via a 200 body code
+        mp = MockMinepoa({f"POST {PATH}": {"ok": False, "code": "v2_ref_spent"}})
+        rs2 = SC.submit_v2_intent(mp, vfill, dry_run=False, approve=lambda p: True)
+        self.assertEqual(rs2["status"], "v2_ref_spent"); self.assertFalse(rs2["resend"]); self.assertTrue(rs2["new_ref"])
+        self.assertNotEqual(rs2["intent"].get("active"), True)
+        # a timeout is "unknown, poll": re-read the public status, never resubmit
+        class M(MockMinepoa):
+            def request(self, method, path, query=None, body=None, headers=None, max_retries=None, timeout=None):
+                self.seen.append((method, path, body))
+                raise TimeoutError("timed out")
+        mp = M({f"/api/swap-v2-intents/{OFFER}": {"state": "reserved", "ref": "r9"}})
+        u = SC.submit_v2_intent(mp, vfill, dry_run=False, approve=lambda p: True)
+        self.assertEqual(u["status"], "unknown, poll"); self.assertFalse(u["resend"])
+        self.assertEqual(u["reread"]["ref"], "r9")
         self.assertEqual(len([x for x in mp.seen if x[0] == "POST"]), 1)
 
 

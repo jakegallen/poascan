@@ -26,8 +26,9 @@ from .plan import new_idempotency_key, quote_to_take, preflight, fill_confirmed,
 from .swapguard import validate_swap_ask as _validate_swap_ask
 from .selfcustody import resolve_offer_version as _resolve_offer_version
 
-# S11.4(b): the reason_code take_flow returns when it refuses a hosted take of a swap v2 (attested release) offer because the v2
-# hosted intent routes are not wired yet (0.10.0). Not a server flag: an SDK-only, read-only, fail-safe refusal.
+# S11.4(b): the reason_code take_flow returns when it refuses a hosted take of a swap v2 (attested release) offer because its v1
+# /api/swap-intents receipt poll does not apply to v2 (a v2 take goes through the intent path: build_v2_intent_reserve /
+# build_hosted_v2_intent_reserve). Not a server flag: an SDK-only, read-only, fail-safe refusal.
 HOSTED_V2_POLL_UNAVAILABLE = "hosted_v2_poll_unavailable"
 
 OFFER_STAGES = ("open", "taken", "payment_held_awaiting_receipt", "payment_held", "pending_receipt", "receipt_ready", "awaiting_taker_broadcast", "fill_pending", "filled", "attesting", "settled")
@@ -2153,9 +2154,10 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
         return isinstance(err, dict) and (err.get("http_status") == 409 or err.get("httpStatus") == 409)
 
     # S11.4(b): the hosted take (POST /api/hosted/swap-take, then the v1 /api/swap-intents receipt poll) does not apply to a swap v2
-    # (attested release) offer. Until the v2 hosted intent routes are wired (0.10.0), a FRESH hosted take on a positively detected v2
-    # offer is refused here, read-only, with nothing written and nothing sent, so the SDK never runs the v1 receipt flow against a v2
-    # offer. The /api/swaps row carries no v/release, so the version is read from /api/tx (cached, one read per offer, shared with the
+    # (attested release) offer. take_flow does not drive a v2 hosted take (that goes through the intent path:
+    # build_v2_intent_reserve / build_hosted_v2_intent_reserve), so a FRESH hosted take on a positively detected v2 offer is refused
+    # here, read-only, with nothing written and nothing sent, so the SDK never runs the v1 receipt flow against a v2 offer. The
+    # /api/swaps row carries no v/release, so the version is read from /api/explorer/tx (cached, one read per offer, shared with the
     # self-custody guard). An unreadable version proceeds as v1: a hosted take is built and paid by the node, not by an SDK-signed
     # payment, so there is no self-custody fund-loss path here (unlike build_self_custody_fill, which fails closed on an unreadable
     # version). A take that already went out is never blocked on resume.
@@ -2163,7 +2165,7 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
         ver = _resolve_offer_version(minepoa, offer_id, offer_version_cache)
         if ver["is_v2"]:
             return out("unsupported", would=None, reason_code=HOSTED_V2_POLL_UNAVAILABLE, swap_v2=True,
-                       reasons=["hosted take of a swap v2 (attested release) offer is not wired yet: the SDK would poll the v1 receipt flow, which does not apply to v2. Take it through the node intent path when 0.10.0 lands (POST /api/swap-v2-intent, or hosted POST /api/hosted/swap-v2-intent)."])
+                       reasons=["hosted take of a swap v2 (attested release) offer does not run through take_flow: the SDK would poll the v1 receipt flow, which does not apply to v2. Take it through the v2 intent path (build_hosted_v2_intent_reserve for hosted bring-your-own-bytes, or build_v2_intent_reserve around a swap-fill you signed)."])
     if not (isinstance(raw, dict) and raw.get("v") == 1):
         save()
     if take_conflicted():

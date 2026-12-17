@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SwapClient, SWAP_STAGES, OFFER_STATES, POA_UNIT, OFFER_TTL, poa, stageOf, quoteResult, newIdempotencyKey, isIdempotencyKey, idempotencyKeys,
+import { SwapClient, SWAP_STAGES, OFFER_STATES, POA_UNIT, OFFER_TTL, V2_MIN_GIVE_POA, poa, stageOf, quoteResult, newIdempotencyKey, isIdempotencyKey, idempotencyKeys,
   isUnknownWriteOutcome, makerOfferPlan, quoteToTake, preflight, bookReadState, watchAsk, waitForOffer, judgeFill, PoascanError, fillIdOf, fillConfirmed, attestationsOf } from "../src/index.js";
 import * as browser from "../src/index.browser.js";
 import { fileKeyStore } from "../src/keys-file.js";
@@ -54,6 +54,24 @@ test("makerOfferPlan: defaults to 24 h, warns when short, refuses over 30 days, 
   assert.ok(makerOfferPlan({ pair: "bad", poa: 0, verifiedAddress: "x" }).reasons.length >= 3);
   assert.ok(makerOfferPlan({ pair: "SOL-solana", poa: 1, wantAmount: 1, verifiedAddress: "x", idempotencyKey: "bad key!" }).reasons.some((r) => r.code === "bad_idempotency_key"));
   assert.equal(browser.makerOfferPlan({ pair: "SOL-solana", poa: 1, wantAmount: 1, verifiedAddress: "x" }).ok, true);
+});
+
+test("makerOfferPlan: v2 minimum give pre-flight is opt-in (poascan #323 R2)", () => {
+  assert.equal(V2_MIN_GIVE_POA, 1);
+  // off by default: a sub-1-POA give is not blocked (the ladder splits into sub-1-POA rungs; v1 offers may lock less)
+  const off = makerOfferPlan({ pair: "SOL-solana", poa: 0.5, wantAmount: 1, verifiedAddress: "x" });
+  assert.equal(off.ok, true); assert.ok(!off.reasons.some((r) => r.code === "v2_give_below_min"));
+  // opt in with minGive: a give under the floor is refused before signing, and min_give is reported
+  const below = makerOfferPlan({ pair: "SOL-solana", poa: 0.5, wantAmount: 1, verifiedAddress: "x", minGive: V2_MIN_GIVE_POA });
+  assert.equal(below.ok, false);
+  const r = below.reasons.find((x) => x.code === "v2_give_below_min");
+  assert.ok(r && r.min_give === 1);
+  // exactly the floor and above pass
+  assert.ok(!makerOfferPlan({ pair: "SOL-solana", poa: 1, wantAmount: 1, verifiedAddress: "x", minGive: 1 }).reasons.some((x) => x.code === "v2_give_below_min"));
+  assert.equal(makerOfferPlan({ pair: "SOL-solana", poa: 25000, wantAmount: 1, verifiedAddress: "x", minGive: 1 }).ok, true);
+  // a bad size (0 or negative) stays bad_size only, never v2_give_below_min, even with minGive set
+  const zero = makerOfferPlan({ pair: "SOL-solana", poa: 0, wantAmount: 1, verifiedAddress: "x", minGive: 1 });
+  assert.ok(zero.reasons.some((x) => x.code === "bad_size") && !zero.reasons.some((x) => x.code === "v2_give_below_min"));
 });
 
 test("Idempotency-Key helper: valid keys, the same key until done, survives a restart on disk", async () => {

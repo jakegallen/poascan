@@ -374,8 +374,8 @@ test("takeFlow: preflight, intent, approve, signer, take, wait, complete, filled
 });
 
 test("takeFlow (S11.4b): refuses a fresh hosted take of a v2 offer before any send, and still takes a v1 offer", async () => {
-  // Positive v2 (/api/tx shows v:2): unsupported hosted_v2_poll_unavailable, nothing sent, no store write.
-  const v2net = takeNet({ route: async (u) => { if (u.pathname === `/api/tx/${ID}`) return json({ offer: { v: 2 } }); } });
+  // Positive v2 (/api/explorer/tx shows v:2): unsupported hosted_v2_poll_unavailable, nothing sent, no store write.
+  const v2net = takeNet({ route: async (u) => { if (u.pathname === `/api/explorer/tx/${ID}`) return json({ id: ID, type: "swap-offer", v: 2 }); } });
   const store = memoryStateStore();
   const r = await takeFlow(mk(v2net), { offerId: ID, signer: signer(), approve: () => true, store, offerVersionCache: new Map() });
   assert.equal(r.status, "unsupported");
@@ -387,9 +387,9 @@ test("takeFlow (S11.4b): refuses a fresh hosted take of a v2 offer before any se
   // dryRun reports the same refusal.
   const d = await takeFlow(mk(v2net), { offerId: ID, signer: signer(), approve: () => true, dryRun: true, offerVersionCache: new Map() });
   assert.equal(d.status, "unsupported"); assert.equal(d.reasonCode, HOSTED_V2_POLL_UNAVAILABLE);
-  // Unreadable /api/tx is not a v2 block: the hosted v1 take proceeds (the node is the authority, no SDK-signed payment).
+  // Unreadable /api/explorer/tx is not a v2 block: the hosted v1 take proceeds (the node is the authority, no SDK-signed payment).
   const v1net = takeNet({ route: async (u) => {
-    if (u.pathname === `/api/tx/${ID}`) return json({ error: "nope" }, 404);
+    if (u.pathname === `/api/explorer/tx/${ID}`) return json({ error: "nope" }, 404);
     if (u.pathname === "/api/hosted/swap-take") { v1net.takeCount = (v1net.takeCount || 0) + 1; v1net.set(v1net.takeCount === 1 ? "held" : "filled"); return json({ ok: true }); }
     if (u.pathname.startsWith("/api/swap-intents/")) return json(v1net.takeCount ? [{ ref: "R", receipt_ready: true }] : []); } });
   const v1 = await takeFlow(mk(v1net), { offerId: ID, signer: signer(), approve: () => true, pollS: 1, offerVersionCache: new Map() });
