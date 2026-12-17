@@ -46,6 +46,23 @@ V2_ERROR_CODES = {
     "v2_intent_yours":        {"kind": "mine",      "retry": False, "fields": (),                       "guidance": "your own intent already holds this offer; read it, do not open a second"},
     "v2_ref_spent":           {"kind": "hard",      "retry": False, "fields": (),                       "guidance": "this payment ref is single-use and is already spent by a fill or held by a live reservation on another offer; nothing was reserved or broadcast, sign a new payment and retry with the new ref"},
     "v2_give_below_min":      {"kind": "hard",      "retry": False, "fields": ("min_give",),            "guidance": "a new v2 offer must give at least min_give; raise the give before signing (existing offers are not re-checked)"},
+    # S11.5 item 11: the go.md "SWAPS v2" door codes 0.9.1 still passed through as unknown. All carry no field and never retry.
+    # Reservation table doors:
+    "not_v2_offer":           {"kind": "hard",      "retry": False, "fields": (),                       "guidance": "this is not an open v2 offer; take v1 offers through the v1 flow"},
+    "taker_no_verified_link": {"kind": "hard",      "retry": False, "fields": (),                       "guidance": "you have no verified link for the want chain; link first, then reserve"},
+    "payment_mismatch":       {"kind": "hard",      "retry": False, "fields": (),                       "guidance": "the signed payment does not pay want exactly or is not from your verified address; nothing was reserved, re-sign a correct payment"},
+    "chain_unsupported":      {"kind": "hard",      "retry": False, "fields": (),                       "guidance": "v2 intents support solana, ethereum and base only; this chain is unsupported"},
+    "v2_offer_has_fill":      {"kind": "conflict",  "retry": False, "fields": (),                       "guidance": "this offer already has a fill awaiting attestation; never pay again, read the intent state"},
+    "v2_ref_known":           {"kind": "hard",      "retry": False, "fields": (),                       "guidance": "this payment ref was already used on this offer; sign a new payment with a fresh ref"},
+    "v2_cutoff":              {"kind": "conflict",  "retry": False, "fields": (),                       "guidance": "the offer expires within the intent cutoff and cannot be taken; pick another offer"},
+    "v2_no_intent":           {"kind": "hard",      "retry": False, "fields": (),                       "guidance": "no such intent of yours on this offer; nothing is reserved"},
+    # Offer door:
+    "v2_unknown_version":     {"kind": "hard",      "retry": False, "fields": (),                       "guidance": "the offer version is not recognized; rebuild the offer as v2"},
+    "v2_inactive":            {"kind": "hard",      "retry": False, "fields": (),                       "guidance": "this v2 offer is not active; it cannot be taken"},
+    # Fill doors (the node writes the fill; keep polling the intent):
+    "v2_unregistered_ref":    {"kind": "hard",      "retry": False, "fields": (),                       "guidance": "the node has not registered this ref yet; the node writes the fill, keep polling the intent"},
+    "v2_ref_other_taker":     {"kind": "hard",      "retry": False, "fields": (),                       "guidance": "this ref belongs to another taker's intent; sign your own payment with a fresh ref"},
+    "v2_not_landed":          {"kind": "hard",      "retry": False, "fields": (),                       "guidance": "the payment has not landed yet; the node writes the fill, keep polling the intent"},
 }
 
 # fullmatch (not match) everywhere below: Python's "$" also matches just before a trailing newline, so match() would
