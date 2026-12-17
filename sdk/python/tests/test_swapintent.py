@@ -1,4 +1,4 @@
-"""S9 part 2 (unreleased): the v2 intent-path helpers are pure, offline and sign/broadcast nothing. Hermetic: no fixture, no network;
+"""S9 part 2: the v2 intent-path helpers are pure, offline and sign/broadcast nothing. Hermetic: no fixture, no network;
 the builders only shape a request from inputs the caller already signed, and the readers normalize a reply dict. Mirrors
 sdk/js/test/swapintent.test.js."""
 import unittest
@@ -7,7 +7,11 @@ from poascan import (V2_INTENT, V2_RESERVE_CODES, is_v2_paused, v2_min_want, v2_
                      build_v2_intent_reserve, build_hosted_v2_intent_reserve, v2_intent_status_path, hosted_v2_intent_status_path,
                      read_v2_intent, read_v2_intent_list, classify_v2_fill_error, SwapValidationError,
                      V2_LATE_PAYMENT_WINDOW_S, v2_reservation_ttl, v2_cutoff_guard, v2_reservation_life,
-                     v2_pre_sign_guard, v2_ref_spent_guard)
+                     v2_pre_sign_guard, v2_ref_spent_guard, v2_outcome)
+
+PAR = {"external_final_k": 3, "swap_v2_settle_grace_s": 600, "swap_v2_attest_window_s": 1200, "swap_v2_att_skew_s": 300}
+OFFER_A = "a9d68e89" + "0" * 56  # dead-fill audit offer shape
+OFFER_B = "0af4de6a" + "0" * 56
 
 
 def good_fill():
@@ -398,6 +402,119 @@ class TestPreSignGuard(unittest.TestCase):
 
         # the reserve-code string is published for callers
         self.assertIsInstance(V2_RESERVE_CODES["v2_ref_spent"], str)
+
+
+class TestV2Outcome(unittest.TestCase):
+    # S11.5 extension item 10: dead-fill outcome reader. Mirrors swapintent.test.js.
+    def test_close_refund_is_dead_fill_wins_over_filled(self):
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000},
+                       refunds={"refunds": [{"offer": OFFER_A, "source": "close_record"}]}, params=PAR, now_ts=999999)
+        self.assertEqual(r["outcome"], "refunded_dead_fill")
+        self.assertTrue(r["refunded"])
+        self.assertFalse(r["released"])
+        self.assertFalse(r["settling"])
+        self.assertEqual(r["source"], "close_record")
+
+    def test_swaps_row_escrow_refund(self):
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled"}, refunds={"offer": OFFER_A, "escrow_refund": {"maker": "m"}})
+        self.assertEqual(r["outcome"], "refunded_dead_fill")
+
+    def test_refund_wins_over_release(self):
+        r = v2_outcome(offer=OFFER_B, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000, "qualified_attestations": 5},
+                       refunds={"refunds": [{"offer": OFFER_B, "source": "close_record"}]}, params=PAR, now_ts=2805)
+        self.assertEqual(r["outcome"], "refunded_dead_fill")
+
+    def test_cancel_refund_not_dead_fill(self):
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000, "qualified_attestations": 3},
+                       refunds={"refunds": [{"offer": OFFER_A, "source": "status_refund", "refund_txid": "0xcancel"}]}, params=PAR, now_ts=1500)
+        self.assertEqual(r["outcome"], "released")
+        self.assertFalse(r["refunded"])
+
+    def test_released_past_deadline(self):
+        # D = 2800, D + swap_v2_att_skew_s (300) = 3100; a checked refund source (empty) is supplied
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000}, refunds=[], params=PAR, now_ts=3200)
+        self.assertEqual(r["outcome"], "released")
+        self.assertTrue(r["released"])
+        self.assertEqual(r["deadline_ts"], 2800)
+        self.assertEqual(r["source"], "deadline")
+
+    def test_deadline_without_refund_source_is_refunds_unknown(self):
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000}, params=PAR, now_ts=3200)
+        self.assertEqual(r["outcome"], "settling")
+        self.assertFalse(r["released"])
+        self.assertEqual(r["source"], "refunds")
+        self.assertTrue(r["reason"].startswith("refunds_unknown"))
+
+    def test_past_deadline_but_before_skew_is_settling(self):
+        # now 2900 is past D (2800) but before D + skew (3100): a pending dead-fill refund can still land
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000}, refunds=[], params=PAR, now_ts=2900)
+        self.assertEqual(r["outcome"], "settling")
+        self.assertFalse(r["released"])
+
+    def test_missing_skew_keeps_deadline_path_settling(self):
+        p = {"external_final_k": 3, "swap_v2_settle_grace_s": 600, "swap_v2_attest_window_s": 1200}  # no skew
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000}, refunds=[], params=p, now_ts=999999)
+        self.assertEqual(r["outcome"], "settling")
+        self.assertFalse(r["released"])
+
+    def test_released_via_quorum_before_deadline(self):
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000, "qualified_attestations": 3}, params=PAR, now_ts=1500)
+        self.assertEqual(r["outcome"], "released")
+        self.assertEqual(r["source"], "attestations")
+
+    def test_settling_too_few_attesters(self):
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000, "qualified_attestations": 1}, params=PAR, now_ts=1500)
+        self.assertEqual(r["outcome"], "settling")
+        self.assertFalse(r["released"])
+
+    def test_missing_params_settling_null_deadline(self):
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000}, params={}, now_ts=999999)
+        self.assertEqual(r["outcome"], "settling")
+        self.assertIsNone(r["deadline_ts"])
+
+    def test_stale_no_fill_txids_never_released(self):
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": [], "expires_ts": 1000}, params=PAR, now_ts=999999)
+        self.assertEqual(r["outcome"], "settling")
+
+    def test_not_filled_is_settling(self):
+        r = v2_outcome(offer=OFFER_A, intent={"state": "reserved", "expires_ts": 1000}, params=PAR, now_ts=1100)
+        self.assertEqual(r["outcome"], "settling")
+
+    def test_v1_reply_unknown_not_v2(self):
+        r = v2_outcome(intent={"state": "filled", "release": "broadcast", "broadcast_sig": "sig"})
+        self.assertEqual(r["outcome"], "unknown")
+        self.assertEqual(r["reason"], "not_v2")
+        self.assertEqual(r["source"], "version")
+
+    def test_explicit_v1(self):
+        self.assertEqual(v2_outcome(intent={"state": "filled", "v": 1, "fill_txids": ["t1"]})["reason"], "not_v2")
+
+    def test_no_intent_unknown(self):
+        r = v2_outcome(intent=None, refunds=None)
+        self.assertEqual(r["outcome"], "unknown")
+        self.assertEqual(r["source"], "no_intent")
+
+    def test_release_of_shaped_result(self):
+        r = v2_outcome(offer=OFFER_A, intent={"released": True, "state": "filled", "fill_txids": ["t1"], "expires_ts": 1000, "qualified_attestations": 3}, params=PAR, now_ts=1500)
+        self.assertEqual(r["outcome"], "released")
+
+    def test_fractional_k_rejected(self):
+        p = dict(PAR, external_final_k=2.5)
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000, "qualified_attestations": 2}, params=p, now_ts=1500)
+        self.assertEqual(r["outcome"], "settling")
+
+    def test_balances_never_override(self):
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000},
+                       refunds={"refunds": [{"offer": OFFER_A, "source": "close_record"}]}, balances={"maker_delta": "+1000000"}, params=PAR, now_ts=2805)
+        self.assertEqual(r["outcome"], "refunded_dead_fill")
+
+    def test_never_raises_on_junk(self):
+        for bad in [{}, {"intent": 5}, {"refunds": "x"}, {"params": []},
+                    {"intent": {"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000}, "now_ts": "nope", "params": PAR}]:
+            try:
+                v2_outcome(**bad)
+            except Exception as e:  # noqa: BLE001
+                self.fail("v2_outcome raised on %r: %r" % (bad, e))
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { SwapClient, PoascanClient, MinepoaClient, PoascanError, Unauthorized, SlotLatched, Conflict, ReauthRequired, FlowStopped, WaitTimeout, parseWarming, classifyError, normalizeFee,
   offerStageOf, paymentRefFrom, broadcastOf, receiptSignedOf, window as tradeWindow, waitUntilReady, waitFor, settlement, refundsFromRecord, refundsByOffer, refundsFromStatus, unwrapSwapRow, reclaim, createOfferSafe, onceLock, pollJob, redact, redactingLogger,
-  releaseOne, receiptGuard, takeFlow, memoryStateStore, fillTxidOf, takeConflictOf, takeErrorOf, redactTakeError, readMinepoaFill, isLegacyTakingStore, migrateTakeStore, ALERT_TYPES, parseAlert, canonicalJson, alertEvents, alertsReplay, alertsGet, alertsTest, alertsRemove, onEvent, subscribeAlerts, verifyAlertSignature, preflight, makerOfferPlan, fillIdOf, fillConfirmed, attestationsOf, stuckClock, offMarketCheck, askPricePer1M, parseSse } from "../src/index.js";
+  releaseOne, receiptGuard, takeFlow, memoryStateStore, fillTxidOf, takeConflictOf, takeErrorOf, redactTakeError, readMinepoaFill, isLegacyTakingStore, migrateTakeStore, ALERT_TYPES, parseAlert, canonicalJson, alertEvents, alertsReplay, alertsGet, alertsTest, alertsRemove, onEvent, subscribeAlerts, verifyAlertSignature, preflight, makerOfferPlan, fillIdOf, fillConfirmed, attestationsOf, stuckClock, offMarketCheck, askPricePer1M, parseSse, HOSTED_V2_POLL_UNAVAILABLE } from "../src/index.js";
 
 const ID = "ab".repeat(32), MAKER = "poa1Maker";
 const json = (obj, status = 200, h = {}) => new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json", ...h } });
@@ -371,6 +371,30 @@ test("takeFlow: preflight, intent, approve, signer, take, wait, complete, filled
   await store.set(`take:${ID}`, r.record);
   const again = await takeFlow(mk(n), { offerId: ID, signer: signer(), approve: () => true, store });
   assert.equal(again.status, "filled"); assert.equal(takes(n).length, 2);
+});
+
+test("takeFlow (S11.4b): refuses a fresh hosted take of a v2 offer before any send, and still takes a v1 offer", async () => {
+  // Positive v2 (/api/explorer/tx shows v:2): unsupported hosted_v2_poll_unavailable, nothing sent, no store write.
+  const v2net = takeNet({ route: async (u) => { if (u.pathname === `/api/explorer/tx/${ID}`) return json({ id: ID, type: "swap-offer", v: 2 }); } });
+  const store = memoryStateStore();
+  const r = await takeFlow(mk(v2net), { offerId: ID, signer: signer(), approve: () => true, store, offerVersionCache: new Map() });
+  assert.equal(r.status, "unsupported");
+  assert.equal(r.reasonCode, HOSTED_V2_POLL_UNAVAILABLE);
+  assert.equal(HOSTED_V2_POLL_UNAVAILABLE, "hosted_v2_poll_unavailable");
+  assert.equal(r.swapV2, true);
+  assert.equal(takes(v2net).length, 0);                  // the take was never sent
+  assert.equal(store.get(`take:${ID}`), undefined);      // and nothing was written to the store
+  // dryRun reports the same refusal.
+  const d = await takeFlow(mk(v2net), { offerId: ID, signer: signer(), approve: () => true, dryRun: true, offerVersionCache: new Map() });
+  assert.equal(d.status, "unsupported"); assert.equal(d.reasonCode, HOSTED_V2_POLL_UNAVAILABLE);
+  // Unreadable /api/explorer/tx is not a v2 block: the hosted v1 take proceeds (the node is the authority, no SDK-signed payment).
+  const v1net = takeNet({ route: async (u) => {
+    if (u.pathname === `/api/explorer/tx/${ID}`) return json({ error: "nope" }, 404);
+    if (u.pathname === "/api/hosted/swap-take") { v1net.takeCount = (v1net.takeCount || 0) + 1; v1net.set(v1net.takeCount === 1 ? "held" : "filled"); return json({ ok: true }); }
+    if (u.pathname.startsWith("/api/swap-intents/")) return json(v1net.takeCount ? [{ ref: "R", receipt_ready: true }] : []); } });
+  const v1 = await takeFlow(mk(v1net), { offerId: ID, signer: signer(), approve: () => true, pollS: 1, offerVersionCache: new Map() });
+  assert.equal(v1.status, "filled");
+  assert.ok(takes(v1net).length >= 1);
 });
 
 test("takeFlow crash and resume: a take whose outcome was lost resumes with the same key and never takes twice", async () => {

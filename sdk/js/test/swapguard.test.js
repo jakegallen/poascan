@@ -1,4 +1,4 @@
-// S9 part 1 (unreleased): the swap guards fail closed on a bad ask, a bad TTL and every swap v2 flow. Offline and hermetic: the pure
+// S9 part 1: the swap guards fail closed on a bad ask, a bad TTL and every swap v2 flow. Offline and hermetic: the pure
 // validators touch nothing, and the builder cases pass nonce and cid in and use a minepoa stub whose read() throws, so a test that
 // reaches the network fails. Nothing is signed, sent or submitted. Regression matrix for the S9 part 1 tester report.
 import { test } from "node:test";
