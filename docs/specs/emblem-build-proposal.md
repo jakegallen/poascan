@@ -683,3 +683,165 @@ month, volumes $0.15 per GB a month. A second performance-1x with 8 GB is $33 + 
 volume at $3.00, so about $72 a month, plus snapshot storage above the 10 GB monthly free allowance and any bucket
 storage. The earlier $45 to $50 estimate matches a 4 GB performance-1x ($45) plus the volume, not the 8 GB size the app
 runs today.
+
+
+---
+
+## S11.5 extension: POASwap v2-only SDK gaps (0.10.0, P0 for POASwap)
+
+Added Dec 16, 2026. POASwap moved to v2-only swaps (v1 buying off since 6:12 PM PT Dec 16) and is building v2 make and take on
+`@poascan/sdk` 0.9.1+, with a Python server. This extends S11.5 (S9 part 2, 0.10.0 plan gaps) with the gaps POAScan found when it
+checked POASwap's questions against the published 0.9.1 packages (npm `@poascan/sdk@0.9.1` and PyPI `poascan==0.9.1`, from main
+`81f91bd7`, tag `sdk-v0.9.1`) and go.md "SWAPS v2" (read Dec 16, 6:30 PM PT). SDK only: no server flag, no version bump in the
+feature PRs, no publish. Every item ships in JS and Python with the same surface, `.d.ts` entries and parity vectors. The SDK never
+signs, holds keys, broadcasts or sends payment.
+
+Already in 0.9.1 (do not rebuild): `buildV2IntentReserve`, `buildHostedV2IntentReserve`, `readV2Intent`, `readV2IntentList`,
+`v2PreSignGuard`, `v2RefSpentGuard`, `submitV2Intent`, `v2ErrorOf`, `validateV2Offer`, `validateV2Fill`, the reservation
+lifetime and cutoff guards, and `makerOfferPlan` with opt-in `minGive`. Python has a counterpart for every one of them, so
+Python parity for the existing v2 builders is not a gap. Items are listed in the order that unblocks POASwap first.
+
+Open PR overlap: #367 (S11.4(b), ready) makes `takeFlow` refuse a fresh hosted take of a v2 offer with
+`hosted_v2_poll_unavailable` "until the v2 hosted intent routes land (0.10.0)". Item 8 below is those routes, so #367 should land
+first and item 8 then replaces that refusal for callers that opt in. #379 (S11.5 item 5) adds opt-in `v2` guards to
+`createOfferSafe` and `reclaim` but does not produce a v2 offer request; item 9 reuses its guards. #376 (S11.5 item 3,
+`hostedV2Decision` and `classifyHostedV2Reply`) was closed unmerged when its base branch was deleted, and none of it is in main;
+item 8 revives it. #374 (operator pause) and #365 (guidance wording) do not cover these gaps. #335 is the POAScan scanner side of
+the dead-fill outcome (S11.1) and is the source of truth item 10 should mirror.
+
+### 8. Hosted vault v2 `swap-take`: request builder and reply reader (P0)
+
+Branch `feat-sdk-v2-hosted-take` (fresh off main, includes reviving #376's split helper).
+
+**Gap in 0.9.1.** There is no builder for the vault v2 take and no reader that knows the vault reply. `readV2Intent` reads the
+shared fields of `{ok, stage:"reserved", offer, ref, state:"reserved", release:"attested", note, next}` but drops `stage` and
+`note`, and it reports `ok: true` for a v1 `swap-take` reply (`{"stage":"pending_receipt","ref":...}`), so a caller cannot tell
+a v1 held payment from a v2 reservation. `takeFlow` drives the v1 receipt flow on this route.
+
+**Contract.**
+- `buildHostedV2SwapTake({ offer })` / `build_hosted_v2_swap_take(offer)`: returns `{ method: "POST", path:
+  "/api/hosted/swap-take", body: { offer }, auth: "bearer" }`. Pure; it sends nothing. Bearer only: a `pk_`-only account gets the
+  typed reason `hosted_vault_required` with the vault opt-in guidance from #376, and never asks for or prints a key.
+- `readHostedV2SwapTake(reply, { status } = {})` / `read_hosted_v2_swap_take(reply, status=None)`: returns `{ ok, version,
+  stage, state, offer, ref, release, idempotentReplay, fill, fillTxid, next, note, paid, refusal, guidance }`.
+  - `version` is `"v2"` when `release === "attested"` or `stage === "reserved"` with a v2 state; `"v1"` when `stage` is
+    `pending_receipt` or `filled` with `broadcast_sig`; otherwise `"unknown"`. A v1 reply is returned with `version: "v1"` and
+    is never reported as a v2 reservation.
+  - `idempotentReplay: true` means the same intent came back, never a second payment.
+  - A refusal at `stage: "reserve"` gives `paid: false` (the signed payment is held and never broadcast). `take_in_progress`,
+    `v2_payer_changed` and `vault_sign_failed` (stage `sign`) give `paid: false` and `refusal` with the `v2ErrorOf` kind.
+  - `state: "dead"` on Solana after the blockhash expires (1 to 2 minutes) means nothing was paid and a new take is allowed.
+  - `hostedV2IntentStatusPath({ offer, ref })` stays the poll path for step 3 (`GET /api/hosted/swap-v2-intent?offer=&ref=`).
+- Revive `hostedV2Decision` / `hosted_v2_decision` from #376 unchanged in meaning: vault bearer to `swap-take`, own verified
+  address to `/api/hosted/swap-v2-intent`, `pk_`-only to `hosted_vault_required`.
+- `takeFlow` may use these only behind an explicit option (for example `v2: true`), so the default hosted flow stays
+  byte-identical to #367's behavior.
+
+**Edge cases.** Re-call with the same offer; a reply with `ok: false` and no code; a 401 on a `pk_` key; a wrapped `{status,
+body}` reply; an unknown `stage`; a missing `ref`; the raw signed bytes are never in the reply and must never be logged.
+
+**Tests.** Fixtures shaped exactly as go.md documents the vault v2 reply, the v1 `pending_receipt` and `filled` replies, an
+idempotent replay, each of the three extra codes, a reserve-stage refusal and a Solana `dead`. JS and Python, parity vectors.
+
+### 9. v2 maker offer plan and request (P0)
+
+Branch `feat-sdk-v2-maker-offer` (fresh off main; rebase onto #379 if #379 lands first).
+
+**Gap in 0.9.1.** `makerOfferPlan` / `maker_offer_plan` has no v2 output. It returns v1-shaped `params` (`amount, chain, asset,
+want_amount, want_amount_str, to, ttl`) with no `v` and no `release`, and step 2 says to use the swap-offer request that
+`compose(side sell)` returns. Its only v2 feature is the opt-in `minGive` pre-flight (`v2_give_below_min`). No SDK export builds
+the hosted `&v=2` call or the self-custody `swap-offer` body with `"v": 2, "release": "attested"`, and `buildUnsignedTx`
+refuses v2 fields.
+
+**Contract.**
+- `makerOfferPlan` gains `v2: false` (default; output byte-identical to today). With `v2: true` the result adds `version: 2`,
+  `release: "attested"`, and `request`:
+  - hosted: `{ method: "GET", path: "/api/hosted/swap-offer", query: { amount, chain, asset, want_amount, to, ttl, v: 2 } }`, with
+    `asset` always set explicitly (it defaults to USDC, which v2 refuses), and an `Idempotency-Key` header slot.
+  - self-custody: the unsigned body `{ type: "swap-offer", amount, chain, asset, want_amount, to, expires_ts, v: 2, release:
+    "attested" }` for the caller's signer. The SDK does not sign it.
+  - `custody: "hosted" | "self_custody"` selects which; default hosted.
+- With `v2: true`, `minGive` defaults to `V2_MIN_GIVE_POA` (or the `min_give` in `params` when present), and the plan runs
+  `validateV2Offer`: supported chain, native want asset, `v2_want_below_min` (with `min_want`), `v2_give_below_min` (with
+  `min_give`). Reuse #379's guard wiring rather than a second copy.
+- Step 3 (confirm) becomes "GET /api/explorer/tx/<offer_id>: the body has v: 2 and release: attested".
+
+**Edge cases.** A non-native want (USDC) fails with `v2_non_native_want`; want 0 is never accepted; the hosted ttl default is
+3600 s and at most 86400 s (6 h for a maker under the relist limit), while the engine allows up to 30 days for self-custody; an
+offer shorter than the intent cutoff (900 s solana, 3600 s ethereum and base) warns it can never be taken; existing offers are
+never re-checked against the minimum give; the maker ladder keeps its v1 behavior unless `v2: true` is passed through.
+
+**Tests.** `v2` omitted gives byte-identical output; hosted and self-custody v2 requests match the go.md examples; each refusal
+code; `params` minimums override the constants; JS and Python parity vectors.
+
+### 10. Dead-fill outcome reader: released, refunded or settling (P1)
+
+Branch `feat-sdk-v2-outcome`.
+
+**Gap in 0.9.1.** No SDK reader tells a v2 release from a dead-fill refund. `releaseOf` / `release_of` reports `released: true`
+for any `filled` row, but go.md says a closed v2 offer reads `filled` after a release AND after a dead-fill refund.
+`refundsByOffer` / `refunds_by_offer` finds close-record refunds but does not combine them into an outcome. The docs point callers
+at balances or the close `escrow_refunds` by hand.
+
+**Contract.** `v2Outcome({ offer, intent, refunds, balances, params, nowTs })` / `v2_outcome(...)`, pure, returns `{ outcome,
+released, refunded, settling, deadlineTs, source, reason }` where `outcome` is `"released"`, `"refunded_dead_fill"`,
+`"settling"` or `"unknown"`, using the same names as #335's S11.1.
+- `refunded_dead_fill`: the offer is in a close `escrow_refunds` row (from `refundsByOffer` or POAScan's `escrow_refund`).
+- `released`: node state `filled` with fill txids, no refund row, and either the deadline passed with no refund or the qualified
+  attestation count is at least `external_final_k`. `attestations.escrow_open: false` alone is not proof of release.
+- `settling`: filled, no refund yet, deadline not passed or not known. Never reported as released.
+- D = `expires_ts` + `swap_v2_settle_grace_s` + `swap_v2_attest_window_s`, plus `swap_v2_att_skew_s` for the refund close; all
+  read from `params`, never hard-coded. The intent `attestations.deadline_ts` is the fill deadline, not D.
+- Optional `balances`: maker and taker balance changes may confirm, never override, the close-record evidence.
+- `releaseOf` is unchanged; the docs add a note that for v2 it should not be used alone.
+
+**Edge cases.** A refund queued behind `escrow_autorefund_per_close` lands at a later close (settling, then refunded); refund and
+late release cannot both happen; a v1 offer returns `unknown` with reason `not_v2`; missing params give `settling`, not released;
+a stale node read never yields released.
+
+**Tests.** The two known dead-fill offers from the S11 audit (a9d68e89..., 0af4de6a...), a true v2 release, a settling row, a
+refund that lands late, a v1 row, JS and Python parity vectors.
+
+### 11. `v2ErrorOf` covers every go.md v2 door code (P1)
+
+Branch `feat-sdk-v2-error-map-full`.
+
+**Gap in 0.9.1.** `V2_ERROR_CODES` knows 18 codes, including `v2_give_below_min` and `v2_ref_spent`. These go.md v2 codes pass
+through as unknown (`known: false`, kind from status): reservation table `not_v2_offer`, `taker_no_verified_link`,
+`payment_mismatch`, `chain_unsupported`, `v2_offer_has_fill`, `v2_ref_known`, `v2_cutoff`, `v2_no_intent`; offer door
+`v2_unknown_version`, `v2_inactive`; fill doors `v2_unregistered_ref`, `v2_ref_other_taker`, `v2_not_landed`.
+
+**Contract.** Add each with a kind and fixed guidance: `not_v2_offer` hard (use the v1 flow); `taker_no_verified_link` hard (link
+first); `payment_mismatch` hard (nothing reserved); `chain_unsupported` hard; `v2_offer_has_fill` conflict (never pay again);
+`v2_ref_known` hard (this ref was used on this offer, sign a new payment); `v2_cutoff` conflict (offer inside the cutoff);
+`v2_no_intent` hard on a status read (no such intent of yours); `v2_unknown_version` hard; `v2_inactive` hard; `v2_unregistered_ref`,
+`v2_ref_other_taker`, `v2_not_landed` hard (the node writes the fill; keep polling the intent). `retry` stays false for all of
+them. Keep `V2_RESERVE_CODES` and `V2_ERROR_CODES` consistent.
+
+**Edge cases.** Code read from `error` instead of `code`; a 404 with no code while v2 is inactive; 429 rate limited stays
+status-based; unknown future codes still pass through by status.
+
+**Tests.** One case per added code in JS and Python, plus a test that every code named in go.md "SWAPS v2" is known.
+
+### 12. Fee-aware v2 payment check (conditional on minepoa)
+
+Branch `feat-sdk-v2-fee-payment`, only if minepoa says the fee may ride in the payment.
+
+**Status.** Not documented. go.md "Payment" says the v2 payment is "a native transfer of EXACTLY `want.amount` to `want.to`",
+and `payment_mismatch` covers a payment that "does not pay `want` exactly". The 1% is a settlement fee on the POA side: "a 1% fee
+on the POA amount is charged when a swap SETTLES", and for v2 "The settlement fee applies as for v1". Neither go.md nor skill.md
+says whether a separate fee transfer may be in the same transaction as the v2 payment.
+
+**Contract, if allowed.** A pure check of the unsigned payment shape: one transfer of exactly `want.amount` to `want.to`, plus at
+most one fee transfer to the documented fee address, with the fee amount computed the way the node reports it in the `fee`
+field. Anything else fails closed with `payment_mismatch`. If minepoa does not allow it, no code is added and the docs say the
+payment must be exactly `want.amount`.
+
+**Tests.** Exact payment passes; payment plus allowed fee passes only when allowed; wrong fee address, extra instructions, token
+legs and lookup-table keys fail.
+
+### 13. Stale "unreleased" markers (P2, docs)
+
+The source headers of `swapintent` and `swapguard`, `index.d.ts` and the docs headings "Ask and TTL guards (unreleased)" and
+"Swap v2 is refused (unreleased)" in `docs/sdk/safety.md` still say unreleased, although these helpers shipped in 0.9.1. Remove or
+replace the markers with "since 0.9.1" in both languages and regenerate `poascan/sdk_docs.md`.
