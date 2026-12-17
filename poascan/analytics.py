@@ -1124,6 +1124,10 @@ def accounts_series():
 
 def health():
     fl = db.q("SELECT * FROM fetch_log ORDER BY endpoint")
+    from . import dormant as _DM   # WS5: additive dormant/dormant_since per endpoint when the guard is on; off -> rows unchanged
+    if _DM.dormant_on():
+        now = time.time()
+        for r in fl: r.update(_DM.health_fields(r.get("fails"), r.get("last_ok"), now))
     jobs = {r["kind"][4:]: json.loads(r["json"]).get("ran") for r in db.q("SELECT kind, json FROM blobs WHERE kind LIKE 'job:%'")}
     # the tx list: /api/txs since 1.26.98, /api/explorer/txs as its fallback; whichever read last
     live = db.q1("SELECT MAX(last_ok) AS last_ok FROM fetch_log WHERE endpoint IN ('/api/txs', '/api/explorer/txs')")
@@ -1313,6 +1317,8 @@ def feeds():
     rts = RH.routes(out, now); head, ok, core_bad, deg = RH.headline(chain, rts, out)
     fd = dict(state=head, chain=chain, feeds=out, not_ok=bad, ok=ok, routes=rts, core=list(RH.CORE), core_basis=RH.CORE_BASIS,
               core_not_ok=core_bad, degraded=deg)
+    from . import bootgrace as BG   # WS17: forgive a not-OK that is only this-boot staleness (POASCAN_BOOT_GRACE, off: no-op)
+    fd = BG.apply_feeds(fd, rows, now)
     from . import nodewarm as NW
     return NW.apply_feeds(fd, now)
 

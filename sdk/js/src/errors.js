@@ -60,6 +60,34 @@ export class WaitTimeout extends PoascanError {}
 export class FlowStopped extends PoascanError {}
 export const BY_STATUS = { 400: BadRequest, 401: Unauthorized, 403: Forbidden, 404: NotFound, 409: Conflict, 413: BadRequest, 414: BadRequest, 429: RateLimited, 503: Unavailable };
 
+/**
+ * A swap ask, TTL or offer the builders refuse to sign. Extends TypeError so existing catch blocks that expect a thrown
+ * TypeError from the builders still catch it. .code is "swap_validation"; .issues is the list of { code, msg } problems.
+ */
+export class SwapValidationError extends TypeError {
+  constructor(message, { issues = [] } = {}) {
+    super(cleanText(message));
+    this.name = "SwapValidationError";
+    this.code = "swap_validation";
+    this.issues = issues;
+  }
+}
+/**
+ * A swap v2 (attested release) flow this SDK version does not build. Extends PoascanError so existing catch blocks still catch it.
+ * .code is "swap_v2_unsupported". Take a v2 offer through the node intent path (POST /api/swap-v2-intent); this SDK version does not build the v2 fill yet.
+ */
+export class SwapV2UnsupportedError extends PoascanError {
+  constructor(message = "swap v2 take goes through the node intent path (POST /api/swap-v2-intent); this SDK version does not build the v2 fill yet", { reason = null } = {}) {
+    super(message, { code: "swap_v2_unsupported" });
+    this.name = "SwapV2UnsupportedError";
+    if (reason) this.reason = reason;
+  }
+}
+/** True for a SwapV2UnsupportedError or any error whose code is "swap_v2_unsupported". */
+export function isSwapV2Unsupported(e) {
+  return e instanceof SwapV2UnsupportedError || (e && typeof e === "object" && e.code === "swap_v2_unsupported");
+}
+
 /** True when an error body or message says a slot is latched or a duplicate slot. */
 export function isLatched(x) {
   const t = typeof x === "string" ? x : x && typeof x === "object" ? `${x.error ?? ""} ${x.code ?? ""} ${x.message ?? ""}` : "";

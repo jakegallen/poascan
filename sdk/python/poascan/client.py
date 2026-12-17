@@ -4,6 +4,7 @@ Read only: the SDK never signs, never holds keys and never sends payment. Secret
 Safe by default: requests stay on the configured host, redirects are refused, answers are size capped, a long Retry-After fails fast,
 writes are never retried on their own, and server messages lose their links before they reach an exception."""
 import json
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -26,13 +27,35 @@ from . import scan_sync as _scan_sync
 DEFAULT_BASE = "https://poascan.io"
 SWAP_BASE = "https://poaswap.io/api/v1"
 NO_QUERY = {"token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"}
-VERSION = "0.9.0"
+VERSION = "0.9.1"
 MINEPOA_BASE = "https://minepoa.com"
 MINEPOA_ALT_BASE = "https://minepoa.org"
 DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 LIST_KEYS = ("rows", "items", "txs", "results", "tokens", "collections", "events", "domains", "holders", "balances", "records")
 SAFE_METHODS = ("GET", "HEAD", "OPTIONS")   # the only ones retried on their own
 _PORTS = {"http": 80, "https": 443}
+_ORDERS_REVOKE_RE = re.compile(r"^/orders/[^/]+/revoke$")   # S10: the openapi path template for a stash cancel (POASWAP_ORDERS)
+
+
+def _orders_login_error(e):
+    """S10 item 3: turn a 401 from an orders route into an Unauthorized that names the sign-in (no token in the message or body)."""
+    return E.Unauthorized(
+        "orders session required: sign in with poaswap-orders-auth-v1 (POST /api/v1/orders/session) and pass it as session=",
+        getattr(e, "status", 401) or 401, getattr(e, "code", None) or "login_required", getattr(e, "retry_after", None), getattr(e, "body", None))
+
+
+_ALREADY_REVOKED_CODES = ("already_revoked", "order_revoked", "already_done")
+
+
+def _orders_already_revoked(e):
+    """S10 item 2: a 409 that means the order was already revoked (idempotent: treat as success), not too_late. Matches a pinned
+    code exactly, then falls back to the shape regex for a host that spells the same meaning differently. The fallback covers, case
+    insensitively: already_revoked / already-revoked / alreadyrevoked / already_revoke (the revok stem), order_revoked / order-revoked
+    / orderrevoked, and already_done / already-done / alreadydone. too_late and any other 409 code are not matched and still raise."""
+    code = str(getattr(e, "code", "") or "")
+    if code.lower() in _ALREADY_REVOKED_CODES:
+        return True
+    return bool(re.search(r"already[_-]?revok|order[_-]?revoked|already[_-]?done", code, re.I))
 
 
 def _origin(url):
@@ -344,6 +367,141 @@ class SwapClient(_Base, _swap.SwapOps):
             raise
         return _market.book_deltas(reply)
 
+    def book_deltas_stream(self, pair=None, last=None, on_event=None, on_resync=None, stop=None, include_heartbeats=False,
+                           idle_timeout=45.0, max_reconnects=6, fallback_to_polling=True, poll_interval=2.0, polls_before_retry=None, **opts):
+        """S10 item 4 (POASwap #219): follow the live book and trade deltas over GET /book/deltas/stream (SSE), read only and keyless.
+
+        A generator of normalized frames (dicts): "snapshot" / "resync" carry the whole compact book under "snapshot"; offer_added /
+        offer_removed / offer_changed / trade carry the S3 delta fields; "hb" is a heartbeat (hidden unless include_heartbeats). The
+        stream reader reconnects on its own with jittered backoff and resumes with Last-Event-ID (the "v" or "v.<seq>" frame id). A
+        missing heartbeat for idle_timeout (45 s) counts as dead and forces a reconnect. When the host does not serve the route (404,
+        POASWAP_BOOK_DELTAS off) it yields one {"event": "unsupported", "unsupported": True} and ends. After max_reconnects (6) failed
+        connects in a row it falls back to polling GET /book/deltas every poll_interval (clamped to >= 1 s, default 2 s) from the last v
+        seen, unless fallback_to_polling is False (then the stream error is raised). The polling fallback is not permanent: it runs for
+        polls_before_retry reads (default about 60 s worth) and then retries the SSE stream from the last id, so a transient outage does
+        not pin a caller to polling forever; a transient GET /book/deltas error backs off (capped) and keeps polling instead of raising.
+        on_event(frame) fires for each delta, on_resync(snapshot) for a snapshot or resync. Pass a threading.Event as stop= to end it.
+        The 1% fee is anchored server-side; no fee-override is accepted."""
+        _market.no_fee_override(opts)
+        query = {"pair": pair}
+        poll_s = max(1.0, poll_interval if isinstance(poll_interval, (int, float)) and poll_interval > 0 else 2.0)
+        max_polls = (int(polls_before_retry) if isinstance(polls_before_retry, (int, float)) and polls_before_retry > 0
+                     else max(1, round(60.0 / poll_s)))
+
+        def emit(out):
+            try:
+                if out["event"] in ("snapshot", "resync"):
+                    if on_resync:
+                        on_resync(out.get("snapshot"))
+                elif out["event"] != "hb" and on_event:
+                    on_event(out)
+            except Exception:
+                pass
+
+        last_v = None
+        if isinstance(last, str) and last.split(".")[0].isdigit():
+            last_v = int(last.split(".")[0])
+        elif isinstance(last, int):
+            last_v = last
+        resume_id = str(last) if last is not None else None   # full "v.<seq>" id to resume from when the SSE stream is retried
+
+        def run():
+            nonlocal last_v, resume_id
+            while True:   # SSE, then a bounded polling window, then retry the SSE stream (periodic retry, not permanent polling)
+                if stop is not None and stop.is_set():
+                    return
+                try:
+                    for frame in _stream.sse_stream(self, _market.BOOK_DELTAS_STREAM_PATH, query, stop=stop, last_event_id=resume_id,
+                                                    resume=True, idle_timeout=idle_timeout, max_reconnects=max_reconnects, include_heartbeats=True,
+                                                    headers=opts.get("headers")):
+                        out = _market.delta_stream_event(frame)
+                        if isinstance(frame, dict) and frame.get("id") is not None:
+                            resume_id = str(frame["id"])
+                        if isinstance(out.get("v"), int):
+                            last_v = out["v"]
+                        if out["event"] == "hb" and not include_heartbeats:
+                            continue
+                        emit(out)
+                        yield out
+                    return
+                except E.NotFound:
+                    yield {"event": "unsupported", "unsupported": True}
+                    return
+                except E.PoascanError:
+                    if not fallback_to_polling:
+                        raise
+                # Polling fallback: the SSE stream was lost past max_reconnects. Keep the local book in step with GET /book/deltas
+                # for up to max_polls reads, then break out to retry the SSE stream from resume_id.
+                polls = 0
+                backoff = poll_s
+                while polls < max_polls:
+                    if stop is not None and stop.is_set():
+                        return
+                    try:
+                        reply = self.book_deltas(since=last_v, pair=pair, headers=opts.get("headers"))
+                        backoff = poll_s
+                        polls += 1
+                    except E.PoascanError as e:
+                        status = getattr(e, "status", None)
+                        if status is not None and status < 500:
+                            raise
+                        self._sleep(backoff)
+                        backoff = min(backoff * 2, 30.0)
+                        continue
+                    except OSError:
+                        # _request wraps URLError, TimeoutError and ConnectionError as PoascanError, but a read-time OSError it
+                        # does not name (eg ssl.SSLError) reaches here unwrapped. Treat it like a transient 5xx: back off (capped)
+                        # and keep polling, so a non-PoascanError network error does not propagate out of the fallback.
+                        self._sleep(backoff)
+                        backoff = min(backoff * 2, 30.0)
+                        continue
+                    if isinstance(reply, dict) and reply.get("unsupported"):
+                        yield {"event": "unsupported", "unsupported": True}
+                        return
+                    if reply.get("resync") and reply.get("snapshot"):
+                        snap = reply["snapshot"]
+                        out = {"event": "resync", "v": snap.get("v", reply.get("v")), "seq": None, "snapshot": snap}
+                        if isinstance(reply.get("v"), int):
+                            last_v = reply["v"]
+                        emit(out)
+                        yield out
+                    else:
+                        for ev in reply.get("events", []):
+                            out = {"event": ev.get("type"), "seq": None, **ev}
+                            if out.get("v") is None:
+                                out["v"] = reply.get("v")
+                            emit(out)
+                            yield out
+                        if isinstance(reply.get("v"), int):
+                            last_v = reply["v"]
+                    self._sleep(poll_s)
+                # The polling window advanced last_v past the id of the last SSE frame. Resume the retried SSE stream from last_v,
+                # not the stale frame id, or a real host replays every delta the poll already emitted (duplicate on_event calls).
+                if last_v is not None:
+                    try:
+                        resume_v = int(str(resume_id).split(".")[0]) if resume_id is not None else None
+                    except (TypeError, ValueError):
+                        resume_v = None
+                    if resume_v is None or last_v > resume_v:
+                        resume_id = str(last_v)
+
+        return run()
+
+    def my_swaps_pending(self, takes, **opts):
+        """S10 item 5: the pending state of up to 20 of your takes in one read (POST /my/swaps/pending with {"takes": [{"offer", "ref"?}]}).
+        See poascan.market.pending_swaps. Each offer is a 64-hex id and each ref (when given) a base58 Solana signature; more than 20,
+        a bad shape or a key-shaped field raise before the request leaves. Read only and keyless: no session, no key, nothing in a URL.
+        Returns {"rows": [...]} in input order (poa a Decimal string) or {"unsupported": True} when the host answers 404 (no
+        POASWAP_MY_SWAPS_PENDING)."""
+        clean = _market.clean_pending_takes(takes)
+        _market.no_fee_override(opts)
+        try:
+            reply = self.request("POST", _market.MY_SWAPS_PENDING_PATH, body={"takes": clean},
+                                 headers=opts.get("headers"), timeout=opts.get("timeout"), max_retries=opts.get("max_retries"))
+        except E.NotFound:
+            return {"unsupported": True}
+        return _market.pending_swaps(reply)
+
     def maker_overview(self, agent=None, **opts):
         """S6: one Agent's record as a maker (GET /makers), normalized; the counts stay integers and fill_rate stays a Decimal
         string. See poascan.maker.parse_maker_overview. Read only, keyless.
@@ -404,17 +562,33 @@ class SwapClient(_Base, _swap.SwapOps):
         """Wait for a new ask, with a diagnosis when none appears. See poascan.plan.wait_for_offer."""
         return _plan.wait_for_offer(self, **opts)
 
+    def _orders_auth(self, opts):
+        """S10 item 3: pull the poaswap-orders-auth-v1 session (and any caller headers) out of opts and return the request headers. The
+        session travels in Authorization: Bearer only, never in a URL, and is never logged. The SDK keeps no key and never signs."""
+        session = opts.pop("session", None)
+        headers = dict(opts.pop("headers", None) or {})
+        if session is not None:
+            s = str(session).strip()
+            if not s:
+                raise TypeError("session must be a non-empty poaswap-orders-auth-v1 token")
+            headers["Authorization"] = s if s.startswith("Bearer ") else "Bearer " + s
+        return headers
+
     def stash_take(self, offer=None, taker=None, ref=None, payment_b64=None, intent=None, **opts):
         """S5: stash a wallet take so you can finish the swap later from any device with the same wallet (item 19a). Unsigned only:
         pass the wallet's OWN already-signed payment in payment_b64; this never signs or holds a key. Returns the normalized stash
         reply {"ref", "status", "hold_until", "expires_ts", "terminal", "raw"} (status waiting_seller on success). NotFound when
         POASWAP_TAKE_FINISH is off on this POASwap; BadRequest (422) when the payment or ref does not match; Conflict (409) when the
-        offer is gone or not open; Unavailable (503) when the orders store is off. When POASWAP_TAKE_FINISH is off the live spec has
+        offer is gone or not open; Unavailable (503) when the orders store is off. Pass session= for the poaswap-orders-auth-v1 token;
+        without it POASwap answers 401 and this raises Unauthorized naming the sign-in. When POASWAP_TAKE_FINISH is off the live spec has
         no stash route, so instead of a misleading NotFound this returns a reply with "unsupported" True (NotFound stays for an
         unknown ref on a host that has the route). See poascan.taker."""
         req = _taker.build_take_stash(offer=offer, taker=taker, ref=ref, payment_b64=payment_b64, intent=intent)
+        headers = self._orders_auth(opts)
         try:
-            return _taker.parse_take_stash(self.request(req["method"], req["path"], body=req["body"], **opts))
+            return _taker.parse_take_stash(self.request(req["method"], req["path"], body=req["body"], headers=headers, **opts))
+        except E.Unauthorized as e:
+            raise _orders_login_error(e) from None
         except E.NotFound:
             if self._has_stash_route(**opts) is False:
                 return _taker.unsupported_stash(ref)
@@ -422,47 +596,116 @@ class SwapClient(_Base, _swap.SwapOps):
 
     def take_stash_status(self, ref, **opts):
         """S5: read the status of one stashed take (items 18 and 24, My Swaps and pending-take). Status only, never a payment,
-        receipt or key. Returns the normalized reply, or a reply with "unsupported" True when POASWAP_TAKE_FINISH is off (no stash
-        route in the live spec); NotFound stays for an unknown ref on a host that has the route. See poascan.taker."""
+        receipt or key. Pass session= for the poaswap-orders-auth-v1 token. Returns the normalized reply, or a reply with
+        "unsupported" True when POASWAP_TAKE_FINISH is off (no stash route in the live spec); NotFound stays for an unknown ref on a
+        host that has the route. See poascan.taker."""
         r = ref.strip() if isinstance(ref, str) and ref.strip() else None
         if not r:
             raise TypeError("ref is required")
         from urllib.parse import quote as _q
+        headers = self._orders_auth(opts)
         try:
-            return _taker.parse_take_stash(self.request("GET", _taker.TAKE_STASH_PATH + "/" + _q(r, safe=""), **opts))
+            return _taker.parse_take_stash(self.request("GET", _taker.TAKE_STASH_PATH + "/" + _q(r, safe=""), headers=headers, **opts))
+        except E.Unauthorized as e:
+            raise _orders_login_error(e) from None
         except E.NotFound:
             if self._has_stash_route(**opts) is False:
                 return _taker.unsupported_stash(r)
             raise
 
     def cancel_take_stash(self, ref, **opts):
-        """S5: cancel (delete) a pending stashed take (item 25, DELETE /take/stash/<ref>). Returns the normalized reply; a terminal
-        status (revoked) means it is gone. A reply with "unsupported" True when POASWAP_TAKE_FINISH is off (no stash route in the
-        live spec); NotFound stays for an unknown ref on a host that has the route. See poascan.taker."""
+        """S10 item 2 (spec #323): cancel a pending stashed take. A stash is an orders row, so its cancel is the orders revoke, NOT a
+        DELETE: this sends POST /orders/<ref>/revoke with the caller's session and returns {"ref", "order", "nonce_advance", "raw"},
+        where nonce_advance is the UNSIGNED transaction your wallet signs and then sends with submit_take_stash_cancel. The SDK never
+        signs and never retries this write. The method name is unchanged from S5 so callers do not break; the return shape changed (see
+        CHANGELOG). Pass session= (a poaswap-orders-auth-v1 token); without it POASwap answers 401 and this raises Unauthorized naming
+        the sign-in. A revoke of an order already revoked is idempotent and returns as success; 409 too_late (paying or later) raises
+        Conflict and must not be retried. When POASWAP_ORDERS is off the live spec has no /orders/<ref>/revoke route, so this returns a
+        reply with "unsupported" True. See poascan.taker."""
         r = ref.strip() if isinstance(ref, str) and ref.strip() else None
         if not r:
             raise TypeError("ref is required")
         from urllib.parse import quote as _q
+        headers = self._orders_auth(opts)
+        opts.pop("max_retries", None)   # a write forces 0, like JS; drop any caller value so **opts does not collide with max_retries=0
+        path = _taker.ORDERS_PATH + "/" + _q(r, safe="") + "/revoke"
         try:
-            return _taker.parse_take_stash(self.request("DELETE", _taker.TAKE_STASH_PATH + "/" + _q(r, safe=""), **opts))
+            return _taker.parse_orders_revoke(self.request("POST", path, headers=headers, max_retries=0, **opts))
+        except E.Conflict as e:
+            if _orders_already_revoked(e):
+                rev = _taker.parse_orders_revoke(getattr(e, "body", None))
+                if not rev.get("ref"):
+                    rev["ref"] = r
+                return rev
+            raise
+        except E.Unauthorized as e:
+            raise _orders_login_error(e) from None
         except E.NotFound:
-            if self._has_stash_route(**opts) is False:
-                return _taker.unsupported_stash(r)
+            if self._has_orders_revoke_route(**opts) is False:
+                return _taker.unsupported_revoke(r)
             raise
 
-    def _has_stash_route(self, **opts):
-        """S5: feature detect the wallet-take stash routes by reading the live POASwap openapi once (cached on the client). True when
-        the host declares a /take/stash path (POASWAP_TAKE_FINISH on), False when it does not, None when the spec could not be read
-        (then a 404 stays a NotFound, never a fabricated unsupported). Read only; no key, token or payment."""
-        if not hasattr(self, "_stash_route"):
+    def submit_take_stash_cancel(self, ref, signed_tx, **opts):
+        """S10 item 2: finish a stash cancel by sending the wallet's already-signed nonce advance (from cancel_take_stash) to
+        POST /orders/<ref>/revoke/submit. UNSIGNED-in only: pass the signed_tx the wallet produced; the SDK never signs and never
+        retries. Returns {"ref", "order", "raw"}. session=, 401, idempotent-already-revoked and unsupported (POASWAP_ORDERS off) behave
+        as in cancel_take_stash. See poascan.taker."""
+        r = ref.strip() if isinstance(ref, str) and ref.strip() else None
+        if not r:
+            raise TypeError("ref is required")
+        tx = signed_tx.strip() if isinstance(signed_tx, str) and signed_tx.strip() else (signed_tx if isinstance(signed_tx, (dict, list)) else None)
+        if not tx:
+            raise TypeError("signed_tx is required: the wallet's already-signed nonce advance from cancel_take_stash")
+        from urllib.parse import quote as _q
+        headers = self._orders_auth(opts)
+        opts.pop("max_retries", None)   # a write forces 0, like JS; drop any caller value so **opts does not collide with max_retries=0
+        path = _taker.ORDERS_PATH + "/" + _q(r, safe="") + "/revoke/submit"
+        try:
+            rep = _taker.parse_orders_revoke_submit(self.request("POST", path, body={"signed_tx": tx}, headers=headers, max_retries=0, **opts))
+            if not rep.get("ref"):
+                rep["ref"] = r
+            return rep
+        except E.Conflict as e:
+            if _orders_already_revoked(e):
+                rep = _taker.parse_orders_revoke_submit(getattr(e, "body", None))
+                if not rep.get("ref"):
+                    rep["ref"] = r
+                return rep
+            raise
+        except E.Unauthorized as e:
+            raise _orders_login_error(e) from None
+        except E.NotFound:
+            if self._has_orders_revoke_route(**opts) is False:
+                return _taker.unsupported_revoke_submit(r)
+            raise
+
+    def _spec_path_list(self, **opts):
+        """S5/S10: read the live POASwap openapi path list once (cached on the client). None when the spec could not be read (then a 404
+        stays a NotFound, never a fabricated unsupported). Read only; no key, token or payment."""
+        if not hasattr(self, "_spec_paths"):
             try:
                 spec = self.request("GET", "/openapi.json", timeout=opts.get("timeout"))
-                paths = list(spec.get("paths", {}).keys()) if isinstance(spec, dict) and isinstance(spec.get("paths"), dict) else []
-                p = _taker.TAKE_STASH_PATH
-                self._stash_route = any(x == p or x.startswith(p + "/") for x in paths)
+                self._spec_paths = list(spec.get("paths", {}).keys()) if isinstance(spec, dict) and isinstance(spec.get("paths"), dict) else []
             except Exception:
-                self._stash_route = None
-        return self._stash_route
+                self._spec_paths = None
+        return self._spec_paths
+
+    def _has_stash_route(self, **opts):
+        """S5: feature detect the wallet-take stash routes. True when the host declares a /take/stash path (POASWAP_TAKE_FINISH on),
+        False when it does not, None when the spec could not be read."""
+        paths = self._spec_path_list(**opts)
+        if paths is None:
+            return None
+        p = _taker.TAKE_STASH_PATH
+        return any(x == p or x.startswith(p + "/") for x in paths)
+
+    def _has_orders_revoke_route(self, **opts):
+        """S10: feature detect the orders revoke routes. True when the host declares /orders/<ref>/revoke (POASWAP_ORDERS on), False when
+        it does not, None when the spec could not be read."""
+        paths = self._spec_path_list(**opts)
+        if paths is None:
+            return None
+        return any(_ORDERS_REVOKE_RE.match(x) for x in paths)
 
     def prepare_buy(self, offer=None, taker=None, payer=None, idempotency_key=None, slot=None, **opts):
         """S5 (POASwap items 15 and 20): an idempotent Quick Buy prepare. UNSIGNED and keyless: pass only the offer id and the buyer's

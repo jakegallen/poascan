@@ -1,6 +1,7 @@
 // Planning and watching helpers for POASwap. Read only: they return plans as data and read public endpoints.
 // Nothing here signs, holds keys or sends payment, and no step runs by itself. Browser safe: no node: imports.
 import { PoascanError, parseWarming } from "./errors.js";
+import { validateSwapAsk, validateSwapTtl } from "./swapguard.js";
 import { readOfferIntents, otherTakerIntentCheck, readOfferState, receiptAge, spokenForOf, nextTakeReady } from "./intents.js";
 
 /** The stages /track reports, in order. A swap moves through them; the middle ones are not exposed publicly until a fill. */
@@ -9,7 +10,11 @@ export const SWAP_STAGES = Object.freeze(["offered", "taken", "intent", "payment
 export const OFFER_STATES = Object.freeze(["live", "held", "expired_locked", "expired_unlisted", "filled", "cancelled", "refunded", "delisted", "unknown"]);
 /** The named POA unit. Offer sizes and sell amounts are whole POA, never a smaller unit. */
 export const POA_UNIT = Object.freeze({ name: "POA", symbol: "POA", note: "whole POA, not base units" });
-export const OFFER_TTL = Object.freeze({ default: 86400, recommended: 86400, shortBelow: 21600, min: 60, max: 30 * 86400 });
+export const OFFER_TTL = Object.freeze({ default: 86400, recommended: 86400, shortBelow: 21600, min: 61, max: 30 * 86400 });
+// S11.5 (poascan #323 R2): the node's default minimum give on a NEW swap v2 offer, in whole POA. A new v2 offer that locks
+// less fails the post with v2_give_below_min. The SDK mirrors the value; POASwap/minepoa sets and enforces it. Off here unless a
+// caller passes minGive to makerOfferPlan, so the generic offer builder (and the ladder, which may split into sub-1-POA rungs) is unchanged.
+export const V2_MIN_GIVE_POA = 1;
 const KEY_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
 /** Whether a book or offer read is warming or unconfirmed. Fail closed: do not treat it as a maker or payTo mismatch.
@@ -286,17 +291,30 @@ export function isUnknownWriteOutcome(e) {
  * Warns on a short expiry (under 6 h): a take can wait on the maker's receipt through a minepoa warmup.
  */
 export function makerOfferPlan(opts = {}) {
-  const { pair, poa: size, wantAmount, pricePer1M, ttlSeconds = OFFER_TTL.default, verifiedAddress, idempotencyKey } = opts;
+  const { pair, poa: size, wantAmount, pricePer1M, ttlSeconds = OFFER_TTL.default, verifiedAddress, idempotencyKey, minGive = 0 } = opts;
   const reasons = [], warnings = [];
   const m = PAIR_RE.exec(String(pair || ""));
   if (!m) reasons.push({ code: "bad_pair", msg: "pair must look like SOL-solana" });
   const [asset, chain] = m ? [m[1], m[2]] : [null, null];
   const n = Number(size);
   if (!Number.isFinite(n) || n <= 0) reasons.push({ code: "bad_size", msg: "poa must be a positive number of whole POA" });
+  // S11.5 (poascan #323 R2): opt-in pre-flight of the swap v2 minimum give, so a doomed new v2 offer is refused before you sign.
+  // minGive defaults to 0 (off); pass V2_MIN_GIVE_POA for a v2 offer. Never fires on a bad size (handled above) or on an existing offer.
+  const floor = Number(minGive) > 0 ? Number(minGive) : 0;
+  if (floor > 0 && Number.isFinite(n) && n > 0 && n < floor) reasons.push({ code: "v2_give_below_min", msg: `a new v2 offer must lock at least ${floor} POA before it will list`, detail: "v2_give_below_min", min_give: floor });
   let want = wantAmount !== undefined ? Number(wantAmount) : pricePer1M !== undefined && Number.isFinite(n) ? (n / 1e6) * Number(pricePer1M) : NaN;
   if (!Number.isFinite(want) || want <= 0) { reasons.push({ code: "bad_price", msg: "give wantAmount, or pricePer1M" }); want = null; }
+  // S9 part 1: validate an explicit ask against the shared swap limits and carry the canonical signed string (want_amount_str).
+  // A price-derived ask is canonicalized best-effort; the self-custody builder is the hard gate that validates every offer before signing.
+  let wantAmountStr = null;
+  if (want != null && asset) {
+    const src = wantAmount !== undefined ? (typeof wantAmount === "string" ? wantAmount : String(wantAmount)) : String(want);
+    const askv = validateSwapAsk({ chain, asset, amount: src });
+    if (askv.ok) wantAmountStr = askv.canonical;
+    else if (wantAmount !== undefined) reasons.push({ code: "bad_price", msg: "wantAmount is not a valid ask (zero, sub-unit, exponent form, or too many decimals): pass a plain decimal string", detail: (askv.issues.find((i) => i.code !== "unknown_asset_precision") || {}).code || null });
+  }
   const ttl = Number(ttlSeconds);
-  if (!Number.isInteger(ttl) || ttl < OFFER_TTL.min || ttl > OFFER_TTL.max) reasons.push({ code: "bad_ttl", msg: `ttlSeconds must be a whole number from ${OFFER_TTL.min} to ${OFFER_TTL.max} (30 days)` });
+  if (!Number.isInteger(ttl) || ttl < OFFER_TTL.min || ttl > OFFER_TTL.max) reasons.push({ code: "bad_ttl", msg: `ttlSeconds must be a whole number from ${OFFER_TTL.min} to ${OFFER_TTL.max} (30 days)`, detail: !Number.isInteger(ttl) ? "bad_ttl" : (validateSwapTtl(ttl).issues[0] || {}).code || null });
   else if (ttl < OFFER_TTL.shortBelow) warnings.push({ code: "short_expiry", msg: `expiry is ${Math.round(ttl / 60)} min; a take can wait on your receipt through a node warmup. Use ${OFFER_TTL.recommended} (24 h) unless you will be online.` });
   else if (ttl < OFFER_TTL.recommended) warnings.push({ code: "under_24h", msg: "expiry is under 24 h" });
   if (typeof verifiedAddress !== "string" || !verifiedAddress.trim()) {
@@ -304,7 +322,7 @@ export function makerOfferPlan(opts = {}) {
   }
   if (idempotencyKey !== undefined && !isIdempotencyKey(idempotencyKey)) reasons.push({ code: "bad_idempotency_key", msg: "Idempotency-Key must be 1 to 128 of letters, digits, . _ : -" });
   const ok = reasons.length === 0;
-  const params = ok ? { amount: n, chain, asset, want_amount: want, to: verifiedAddress, ttl } : null;
+  const params = ok ? { amount: n, chain, asset, want_amount: want, want_amount_str: wantAmountStr, to: verifiedAddress, ttl } : null;
   return {
     ok, blocked: !ok, reasons, warnings, pair: m ? pair : null, unit: POA_UNIT.name, ttlSeconds: Number.isInteger(ttl) ? ttl : null,
     expiresInHours: Number.isFinite(ttl) ? Math.round((ttl / 3600) * 10) / 10 : null, params,

@@ -14,17 +14,17 @@ import * as FLOW from "./flow.js";
 import * as ALERTS from "./alerts.js";
 import { account as accountRead } from "./account.js";
 import { MakerRecords, listSwaps as listSwapsRead } from "./takes.js";
-import { buildTakeStash, parseTakeStash, unsupportedStash, TAKE_STASH_PATH } from "./taker.js";
+import { buildTakeStash, parseTakeStash, unsupportedStash, TAKE_STASH_PATH, ORDERS_PATH, parseOrdersRevoke, parseOrdersRevokeSubmit, unsupportedRevoke, unsupportedRevokeSubmit } from "./taker.js";
 import { buildBuyPrepare, parseBuyPrepare, unsupportedBuyPrepare, BUY_PREPARE_PATH } from "./takeprep.js";
-import { installMarket, SWAP_FEE_BP, noFeeOverride, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, bookDeltas, BOOK_DELTA_TYPES } from "./market.js";
+import { installMarket, SWAP_FEE_BP, noFeeOverride, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, bookDeltas, BOOK_DELTA_TYPES, BOOK_DELTAS_STREAM_PATH, deltaStreamEvent, pendingSwaps, cleanPendingTakes, MY_SWAPS_PENDING_PATH, MY_SWAPS_PENDING_MAX } from "./market.js";
 import { installMakerSuite } from "./maker.js";
 import { installScanSync, freshHealth, fastIndex, priceFields } from "./scan-sync.js";
 export { SWAP_STAGES, OFFER_STATES, POA_UNIT, OFFER_TTL, poa, stageOf, quoteResult, newIdempotencyKey, isIdempotencyKey, memoryKeyStore, idempotencyKeys,
-  isUnknownWriteOutcome, makerOfferPlan, quoteToTake, preflight, offerStatusVerdict, quoteChecked, composeChecked, routedOfferIds, routedOfferGuard, watchAsk, waitForOffer, fillIdOf, fillConfirmed, attestationsOf, stuckClock, awaitingAttestationOf, awaitingAttestationReason, askPricePer1M, bestSameSideAskPx, offMarketCheck, makerAddr, swapOf, scanOf, spendablePoa, bookReadState, durableInfoOf, NONCE_REFRESH_LAMPORTS } from "./plan.js";
+  isUnknownWriteOutcome, makerOfferPlan, quoteToTake, preflight, offerStatusVerdict, quoteChecked, composeChecked, routedOfferIds, routedOfferGuard, watchAsk, waitForOffer, fillIdOf, fillConfirmed, attestationsOf, stuckClock, awaitingAttestationOf, awaitingAttestationReason, askPricePer1M, bestSameSideAskPx, offMarketCheck, makerAddr, swapOf, scanOf, spendablePoa, bookReadState, durableInfoOf, NONCE_REFRESH_LAMPORTS, V2_MIN_GIVE_POA } from "./plan.js";
 export { OFFER_STAGES, END_STAGES, FLOW_STAGES, offerStageOf, paymentRefFrom, broadcastOf, receiptSignedOf, window, waitUntilReady, waitFor, settlement, refundsByOffer, refundsFromRecord, refundsFromStatus, unwrapSwapRow, reclaim, createOfferSafe, onceLock, memoryLockStore,
   memoryStateStore, pollJob, redact, redactValue, redactingLogger, releaseOne, receiptGuard, takeFlow, noteTakeRef, coalesceTakeReplies, DUPLICATE_REF, fillTxidOf, takeConflictOf, takeErrorOf, redactTakeError, readMinepoaFill, MINEPOA_READ_TIMEOUT_MS, isLegacyTakingStore, migrateTakeStore,
   broadcastHeld, completeCall, signReceipt, readReceiptState, orphanPayment, orderIntents, normalizeIntent, reconcileReceiptSigned, readOfferState, offerOpenOf, checkinOutcome, pollCheckinOutcome, fillEvidence, fillOwnerOf, offerStateOfRow, consistentStage, epochWarmOf, testMarkOf, TAKE_TIMEOUT_MS, TAKER_BROADCAST_TIMEOUT_MS, DURABLE_BUILD_TTL_S,
-  receiptAge, spokenForOf, dedupePendingReceipts, nextTakeReady, takePath, DURABLE_SLOT_TTL_S, DURABLE_SLOT_OBSERVED_MAX_S, SELF_CUSTODY_TAKE_UNSUPPORTED, tradeTiming, TRADE_STEPS, TRADE_STEP_MEDIANS_S, TRADE_RELEASE_MODES, SWAP_RELEASE_ON_QUORUM_AT, releaseModeOf, quorumViaOf, LOOSE_ATTESTATION_OFF_FROM_EPOCH,
+  receiptAge, spokenForOf, dedupePendingReceipts, nextTakeReady, takePath, DURABLE_SLOT_TTL_S, DURABLE_SLOT_OBSERVED_MAX_S, SELF_CUSTODY_TAKE_UNSUPPORTED, HOSTED_V2_POLL_UNAVAILABLE, tradeTiming, TRADE_STEPS, TRADE_STEP_MEDIANS_S, TRADE_RELEASE_MODES, SWAP_RELEASE_ON_QUORUM_AT, releaseModeOf, quorumViaOf, LOOSE_ATTESTATION_OFF_FROM_EPOCH,
   RECEIPT_READ_TIMEOUT_MS, SIGN_CALL_TIMEOUT_MS, SIGN_CALL_MIN_TIMEOUT_MS } from "./flow.js";
 export { ALERT_TYPES, parseAlert, canonicalJson, alertSubscriptionBody, subscribeAlerts, alertsReplay, alertsPending, alertsGet, alertsTest, alertsRemove, verifyAlertSignature, alertEvents, onEvent } from "./alerts.js";
 export { parseSemver, isNewerRelease, updateNotice, checkForUpdate, scheduleUpdateCheck, resetUpdateCheck, isUpdateCheckDisabled } from "./update.js";
@@ -34,7 +34,7 @@ export { PoascanError, BadRequest, Forbidden, Unauthorized, NotFound, RateLimite
 export { parseSse, judgeFill, FillTimeout, STREAMS, DEFAULT_MAX_MESSAGE_BYTES };
 export { swapTakes, rateLabel, parseMakerRecord, MakerRecords, MAKER_ADDR_RE, MAKER_PATH, SWAPS_PATH, MAKER_FRESH_S, MAKER_RETRY_S, MAKER_KEEP_S, NO_RESOLVED_TAKES, TAKE_PATHS } from "./takes.js";
 export { listSwapsRead as listSwaps };
-export { buildTakeStash, parseTakeStash, unsupportedStash, isStashTerminal, TAKE_STASH_PATH, TAKE_STASH_STATES, TAKE_STASH_TERMINAL } from "./taker.js";
+export { buildTakeStash, parseTakeStash, unsupportedStash, isStashTerminal, TAKE_STASH_PATH, TAKE_STASH_STATES, TAKE_STASH_TERMINAL, ORDERS_PATH, ORDERS_REVOKABLE_STATES, parseOrdersRevoke, parseOrdersRevokeSubmit, unsupportedRevoke, unsupportedRevokeSubmit } from "./taker.js";
 export { buildBuyPrepare, parseBuyPrepare, unsupportedBuyPrepare, prepareRefused, BUY_PREPARE_PATH, PREPARE_TX_KINDS, PREPARE_REFUSAL_CODES } from "./takeprep.js";
 export { account, parseAccount, ACCOUNT_PATH, ADDR_RE as ACCOUNT_ADDR_RE } from "./account.js";
 // 0.7.6: exported at runtime (declared in index.d.ts since 0.7.4; Python already exported them), plus JS parity for multiIntentView and otherTakerIntentCheck.
@@ -47,7 +47,7 @@ export const SCAN_OPS = SCAN.OPS, SWAP_OPS = SWAP.OPS, SCAN_SPEC_VERSION = SCAN.
 export const DEFAULT_BASE = "https://poascan.io";
 export const SWAP_BASE = "https://poaswap.io/api/v1";
 const NO_QUERY = new Set(["token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"]);
-export const VERSION = "0.9.0";
+export const VERSION = "0.9.1";
 export const MINEPOA_BASE = "https://minepoa.com";
 export const MINEPOA_ALT_BASE = "https://minepoa.org";
 /** The payout.state values POASwap reports on a /book ask and after a fill. Anything else a future server sends reads as "unknown". */
@@ -227,6 +227,36 @@ function withTimeoutSignal(signal, ms) {
   return c.signal;
 }
 
+// S10 item 3 (spec #323): the orders routes (stash and its revoke) read a poaswap-orders-auth-v1 session. The caller passes it as
+// { session }; it travels in Authorization: Bearer only, never in a URL, and is never logged. The SDK keeps no key and never signs.
+function ordersAuth(opts = {}) {
+  const { session, headers: hIn, ...rest } = opts;
+  const headers = { ...(hIn || {}) };
+  if (session !== undefined && session !== null) {
+    const s = String(session).trim();
+    if (!s) throw new TypeError("session must be a non-empty poaswap-orders-auth-v1 token");
+    headers.Authorization = s.startsWith("Bearer ") ? s : "Bearer " + s;
+  }
+  return { headers, rest };
+}
+/** Turn a 401 from an orders route into an Unauthorized that names the sign-in (no token in the message or body). */
+function ordersLoginError(e) {
+  return new Unauthorized(
+    "orders session required: sign in with poaswap-orders-auth-v1 (POST /api/v1/orders/session) and pass it as { session }",
+    { status: e && e.status != null ? e.status : 401, code: (e && e.code) || "login_required", retryAfter: e ? e.retryAfter : null, body: e ? e.body : null });
+}
+/** The pinned 409 codes that mean the order was already revoked (idempotent: treat as success), not too_late. */
+const ALREADY_REVOKED_CODES = Object.freeze(["already_revoked", "order_revoked", "already_done"]);
+/** A 409 that means the order was already revoked (idempotent: treat as success), not too_late. Matches a pinned code exactly,
+ *  then falls back to the shape regex for a host that spells the same meaning differently. The fallback covers, case insensitively:
+ *  already_revoked / already-revoked / alreadyrevoked / already_revoke (the revok stem), order_revoked / order-revoked / orderrevoked,
+ *  and already_done / already-done / alreadydone. too_late and any other 409 code are not matched and still raise Conflict. */
+function isAlreadyRevoked(e) {
+  const code = e && typeof e.code === "string" ? e.code : "";
+  if (ALREADY_REVOKED_CODES.includes(code.toLowerCase())) return true;
+  return /already[_-]?revok|order[_-]?revoked|already[_-]?done/i.test(code);
+}
+
 function warmingOf(res, d) {
   if (res.status !== 503) return false;
   const h = res.headers;
@@ -264,7 +294,7 @@ SwapClient.OPS = SWAP.OPS; SwapClient.STABILITY = SWAP.STABILITY; SwapClient.SPE
 SWAP.installSwapOps(SwapClient);
 installMarket(SwapClient);   // S1: read-only market wrappers (fx, trades, best quote, book cost, usd price); fee stays server-anchored
 installMakerSuite(SwapClient);   // S6 part 2: read-only maker suite (maker overview, maker toolkit); fee stays server-anchored
-export { SWAP_FEE_BP, noFeeOverride, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, bookDeltas, BOOK_DELTA_TYPES };
+export { SWAP_FEE_BP, noFeeOverride, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, bookDeltas, BOOK_DELTA_TYPES, BOOK_DELTAS_STREAM_PATH, deltaStreamEvent, pendingSwaps, cleanPendingTakes, MY_SWAPS_PENDING_PATH, MY_SWAPS_PENDING_MAX };
 
 /** minepoa.com, the network's own API: the reads the hosted flow needs and the writes your own signer authorizes (flow.js).
  *  Pinned to its host like every client here. A write is sent once: this client never retries one, whatever its method (minepoa's hosted writes are GETs). */
@@ -307,6 +337,86 @@ SwapClient.prototype.stream = function (name, opts = {}) {
   return sseStream(this, path, { ...rest, query, headers, stopWhen: name === "track" ? (e) => e.data?.terminal === true : undefined });
 };
 
+/** S10 item 4 (POASwap #219): follow the live book and trade deltas over GET /book/deltas/stream (SSE), read only and keyless.
+ *  An async generator of normalized frames: snapshot / resync carry the whole compact book under `snapshot`; offer_added /
+ *  offer_removed / offer_changed / trade carry the S3 delta fields; hb is a heartbeat (hidden unless includeHeartbeats). The
+ *  stream reader reconnects on its own with jittered backoff and resumes with Last-Event-ID (the "v" or "v.<seq>" frame id).
+ *  A missing heartbeat for idleTimeoutMs (45 s) counts as dead and forces a reconnect. When the host does not serve the route
+ *  (404, POASWAP_BOOK_DELTAS off) it yields one { event: "unsupported", unsupported: true } and ends. After maxReconnects (6)
+ *  failed connects in a row it falls back to polling GET /book/deltas every pollIntervalMs (clamped to >= 1 s, default 2 s) from
+ *  the last v seen, unless fallbackToPolling is false (then the stream error is thrown). The polling fallback is not permanent: it
+ *  runs for pollsBeforeRetry reads (default about 60 s worth) and then retries the SSE stream from the last id, so a transient
+ *  outage does not pin a caller to polling forever; a transient GET /book/deltas error backs off (capped) and keeps polling
+ *  instead of throwing. onEvent(frame) fires for each delta, onResync(snapshot) for a snapshot or resync. Options: pair, last
+ *  (resume id), signal, idleTimeoutMs, maxReconnects, fallbackToPolling, pollIntervalMs, pollsBeforeRetry, includeHeartbeats, plus
+ *  the sseStream options. The 1% fee is anchored server-side; no fee-override parameter is accepted. */
+SwapClient.prototype.bookDeltasStream = async function* (options = {}) {
+  const { pair, last, onEvent, onResync, signal, includeHeartbeats = false, idleTimeoutMs = 45000, maxReconnects = 6,
+    fallbackToPolling = true, pollIntervalMs = 2000, pollsBeforeRetry, ...rest } = noFeeOverride(options || {});
+  const pn = Number(pollIntervalMs);
+  const pollMs = Math.max(1000, Number.isFinite(pn) && pn > 0 ? pn : 2000);   // clamp the poll cadence to >= 1 s
+  const rn = Number(pollsBeforeRetry);
+  const maxPolls = Math.max(1, Number.isFinite(rn) && rn > 0 ? Math.floor(rn) : Math.round(60000 / pollMs));   // ~60 s of polling, then retry SSE
+  const query = {};
+  if (pair !== undefined && pair !== null) query.pair = pair;
+  const emit = (out) => {
+    if (out.event === "snapshot" || out.event === "resync") { try { onResync?.(out.snapshot); } catch {} }
+    else if (out.event !== "hb") { try { onEvent?.(out); } catch {} }
+  };
+  let lastV = typeof last === "string" ? Number(String(last).split(".")[0]) : (typeof last === "number" ? last : null);
+  if (!Number.isFinite(lastV)) lastV = null;
+  let resumeId = last;   // the full "v.<seq>" frame id to resume from when the SSE stream is retried after a polling window
+  for (;;) {             // SSE, then a bounded polling window, then retry the SSE stream (periodic retry, not permanent polling)
+    if (signal?.aborted) return;
+    try {
+      for await (const frame of sseStream(this, BOOK_DELTAS_STREAM_PATH, { query, resume: true, lastEventId: resumeId, idleTimeoutMs, maxReconnects, includeHeartbeats: true, signal, ...rest })) {
+        const out = deltaStreamEvent(frame);
+        if (frame && frame.id) resumeId = frame.id;
+        if (typeof out.v === "number") lastV = out.v;
+        if (out.event === "hb" && !includeHeartbeats) continue;
+        emit(out);
+        yield out;
+      }
+      return;   // the stream ended cleanly
+    } catch (e) {
+      if (e instanceof NotFound || e?.status === 404) { yield { event: "unsupported", unsupported: true }; return; }
+      if (!fallbackToPolling || !(e instanceof PoascanError)) throw e;   // abort and programmer errors propagate; only a lost stream falls back
+    }
+    // Polling fallback: the SSE stream was lost past maxReconnects. Keep the local book in step with GET /book/deltas for up to
+    // maxPolls reads, then break out of the inner loop to retry the SSE stream from resumeId.
+    let polls = 0;
+    let backoffMs = pollMs;
+    while (polls < maxPolls) {
+      if (signal?.aborted) return;
+      let reply;
+      try { reply = await this.bookDeltas({ since: lastV === null ? undefined : lastV, pair, signal }); backoffMs = pollMs; polls++; }
+      catch (e) {
+        if (signal?.aborted) return;
+        if (!(e instanceof PoascanError) || (e.status != null && e.status < 500)) throw e;   // only a transient server/network error backs off
+        await this._sleep(backoffMs / 1000);
+        backoffMs = Math.min(backoffMs * 2, 30000);
+        continue;
+      }
+      if (reply && reply.unsupported) { yield { event: "unsupported", unsupported: true }; return; }
+      if (reply && reply.resync && reply.snapshot) {
+        const out = { event: "resync", v: reply.snapshot.v ?? reply.v ?? null, seq: null, snapshot: reply.snapshot };
+        if (typeof reply.v === "number") lastV = reply.v;
+        emit(out); yield out;
+      } else if (reply) {
+        for (const ev of reply.events) { const out = { event: ev.type, v: ev.v ?? reply.v ?? null, seq: null, ...ev }; emit(out); yield out; }
+        if (typeof reply.v === "number") lastV = reply.v;
+      }
+      await this._sleep(pollMs / 1000);
+    }
+    // The polling window advanced lastV past the id of the last SSE frame. Resume the retried SSE stream from lastV, not the
+    // stale frame id, or a real host replays every delta the poll already emitted (duplicate onEvent calls, double-applied book).
+    if (lastV !== null) {
+      const resumeV = typeof resumeId === "string" ? Number(String(resumeId).split(".")[0]) : (typeof resumeId === "number" ? resumeId : NaN);
+      if (!Number.isFinite(resumeV) || lastV > resumeV) resumeId = String(lastV);
+    }
+  }
+};
+
 /** Follow one offer to verified, failed or a timeout. Done only when it is filled and payout.state is "verified"; unknown is not done. */
 SwapClient.prototype.watchFill = function (id, opts = {}) { return watchFill(this, id, opts); };
 
@@ -345,9 +455,11 @@ SwapClient.prototype.orphanPayment = function (opts) { return FLOW.orphanPayment
  *  that has the route). */
 SwapClient.prototype.stashTake = async function (args, opts = {}) {
   const { method, path, body } = buildTakeStash(args);
+  const { headers, rest } = ordersAuth(opts);
   try {
-    return parseTakeStash(await this.request(method, path, { ...opts, body }));
+    return parseTakeStash(await this.request(method, path, { ...rest, headers, body }));
   } catch (e) {
+    if (e instanceof Unauthorized) throw ordersLoginError(e);
     if (e instanceof NotFound && (await this._hasStashRoute(opts)) === false) return unsupportedStash(args && typeof args.ref === "string" ? args.ref : null);
     throw e;
   }
@@ -358,38 +470,77 @@ SwapClient.prototype.stashTake = async function (args, opts = {}) {
 SwapClient.prototype.takeStashStatus = async function (ref, opts = {}) {
   const r = typeof ref === "string" && ref.trim() ? ref.trim() : null;
   if (!r) throw new TypeError("ref is required");
+  const { headers, rest } = ordersAuth(opts);
   try {
-    return parseTakeStash(await this.request("GET", `${TAKE_STASH_PATH}/${encodeURIComponent(r)}`, opts));
+    return parseTakeStash(await this.request("GET", `${TAKE_STASH_PATH}/${encodeURIComponent(r)}`, { ...rest, headers }));
   } catch (e) {
+    if (e instanceof Unauthorized) throw ordersLoginError(e);
     if (e instanceof NotFound && (await this._hasStashRoute(opts)) === false) return unsupportedStash(r);
     throw e;
   }
 };
-/** S5: cancel (delete) a pending stashed take (item 25, DELETE /take/stash/{ref}). Resolves to the normalized reply; a terminal
- *  status (revoked) means it is gone. A reply with unsupported true when POASWAP_TAKE_FINISH is off (no stash route in the live
- *  spec); NotFound stays for an unknown ref on a host that has the route. */
+/** S10 item 2 (spec #323): cancel a pending stashed take. A stash is an orders row, so its cancel is the orders revoke, NOT a DELETE:
+ *  this sends POST /orders/{ref}/revoke with the caller's session and resolves to { ref, order, nonce_advance, raw }, where nonce_advance
+ *  is the UNSIGNED transaction your wallet signs and then sends with submitTakeStashCancel. The SDK never signs and never retries this
+ *  write. The method name is unchanged from S5 so callers do not break; the return shape changed (see CHANGELOG). Pass { session } (a
+ *  poaswap-orders-auth-v1 token); without it POASwap answers 401 and this throws Unauthorized naming the sign-in. A revoke of an order
+ *  already revoked is idempotent and resolves as success; 409 too_late (paying or later) throws Conflict and must not be retried. When
+ *  POASWAP_ORDERS is off the live spec has no /orders/{ref}/revoke route, so this resolves to a reply with unsupported true. */
 SwapClient.prototype.cancelTakeStash = async function (ref, opts = {}) {
   const r = typeof ref === "string" && ref.trim() ? ref.trim() : null;
   if (!r) throw new TypeError("ref is required");
+  const { headers, rest } = ordersAuth(opts);
   try {
-    return parseTakeStash(await this.request("DELETE", `${TAKE_STASH_PATH}/${encodeURIComponent(r)}`, opts));
+    return parseOrdersRevoke(await this.request("POST", `${ORDERS_PATH}/${encodeURIComponent(r)}/revoke`, { ...rest, headers, maxRetries: 0 }));
   } catch (e) {
-    if (e instanceof NotFound && (await this._hasStashRoute(opts)) === false) return unsupportedStash(r);
+    if (e instanceof Conflict && isAlreadyRevoked(e)) { const rev = parseOrdersRevoke(e.body); if (!rev.ref) rev.ref = r; return rev; }   // idempotent: already revoked is success
+    if (e instanceof Unauthorized) throw ordersLoginError(e);
+    if (e instanceof NotFound && (await this._hasOrdersRevokeRoute(opts)) === false) return unsupportedRevoke(r);
+    throw e;   // 409 too_late and other refusals stay typed; the SDK never retries this write
+  }
+};
+/** S10 item 2: finish a stash cancel by sending the wallet's already-signed nonce advance (from cancelTakeStash) to
+ *  POST /orders/{ref}/revoke/submit. UNSIGNED-in only: pass signedTx the wallet produced; the SDK never signs and never retries. Resolves
+ *  to { ref, order, raw }. Session, 401, idempotent-already-revoked and unsupported (POASWAP_ORDERS off) behave as in cancelTakeStash. */
+SwapClient.prototype.submitTakeStashCancel = async function (ref, signedTx, opts = {}) {
+  const r = typeof ref === "string" && ref.trim() ? ref.trim() : null;
+  if (!r) throw new TypeError("ref is required");
+  const tx = typeof signedTx === "string" && signedTx.trim() ? signedTx.trim() : (signedTx && typeof signedTx === "object" ? signedTx : null);
+  if (!tx) throw new TypeError("signedTx is required: the wallet's already-signed nonce advance from cancelTakeStash");
+  const { headers, rest } = ordersAuth(opts);
+  try {
+    const rep = parseOrdersRevokeSubmit(await this.request("POST", `${ORDERS_PATH}/${encodeURIComponent(r)}/revoke/submit`, { ...rest, headers, body: { signed_tx: tx }, maxRetries: 0 }));
+    if (!rep.ref) rep.ref = r;
+    return rep;
+  } catch (e) {
+    if (e instanceof Conflict && isAlreadyRevoked(e)) { const rep = parseOrdersRevokeSubmit(e.body); if (!rep.ref) rep.ref = r; return rep; }
+    if (e instanceof Unauthorized) throw ordersLoginError(e);
+    if (e instanceof NotFound && (await this._hasOrdersRevokeRoute(opts)) === false) return unsupportedRevokeSubmit(r);
     throw e;
   }
 };
-/** S5: feature detect the wallet-take stash routes by reading the live POASwap openapi once (cached on the client). Returns true when
- *  the host declares a /take/stash path (POASWAP_TAKE_FINISH on), false when it does not, and null when the spec could not be read
- *  (then a 404 stays a NotFound, never a fabricated unsupported). Read only; no key, token or payment. */
-SwapClient.prototype._hasStashRoute = async function (opts = {}) {
-  if (this._stashRoute === undefined) {
+/** S5/S10: read the live POASwap openapi path list once (cached on the client). null when the spec could not be read (then a 404 stays a
+ *  NotFound, never a fabricated unsupported). Read only; no key, token or payment. */
+SwapClient.prototype._specPathList = async function (opts = {}) {
+  if (this._specPaths === undefined) {
     try {
       const spec = await this.request("GET", "/openapi.json", { timeoutMs: opts.timeoutMs, signal: opts.signal });
-      const paths = spec && typeof spec === "object" && spec.paths && typeof spec.paths === "object" ? Object.keys(spec.paths) : [];
-      this._stashRoute = paths.some((p) => p === TAKE_STASH_PATH || p.startsWith(TAKE_STASH_PATH + "/"));
-    } catch { this._stashRoute = null; }
+      this._specPaths = spec && typeof spec === "object" && spec.paths && typeof spec.paths === "object" ? Object.keys(spec.paths) : [];
+    } catch { this._specPaths = null; }
   }
-  return this._stashRoute;
+  return this._specPaths;
+};
+/** S5: feature detect the wallet-take stash routes. True when the host declares a /take/stash path (POASWAP_TAKE_FINISH on), false when
+ *  it does not, null when the spec could not be read. */
+SwapClient.prototype._hasStashRoute = async function (opts = {}) {
+  const paths = await this._specPathList(opts);
+  return paths === null ? null : paths.some((p) => p === TAKE_STASH_PATH || p.startsWith(TAKE_STASH_PATH + "/"));
+};
+/** S10: feature detect the orders revoke routes. True when the host declares /orders/{ref}/revoke (POASWAP_ORDERS on), false when it does
+ *  not, null when the spec could not be read. */
+SwapClient.prototype._hasOrdersRevokeRoute = async function (opts = {}) {
+  const paths = await this._specPathList(opts);
+  return paths === null ? null : paths.some((p) => /^\/orders\/[^/]+\/revoke$/.test(p));
 };
 /** S5 (POASwap items 15 and 20): an idempotent Quick Buy prepare. UNSIGNED and keyless: pass only the offer id and the buyer's two
  *  public addresses (taker poa1 and payer pubkey); never an amount, key, seed, secret or signed payment. Resolves to the normalized

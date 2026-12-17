@@ -66,12 +66,67 @@ FNS = {
     "fast_index": lambda c: poascan.fast_index(fixture(c["fixture"])),
     "price_fields": lambda c: poascan.price_fields(fixture(c["fixture"])),
     "book_deltas": lambda c: poascan.book_deltas(fixture(c["fixture"])),
+    "delta_stream_event": lambda c: poascan.delta_stream_event(c["args"][0]),
+    "pending_swaps": lambda c: poascan.pending_swaps(fixture(c["fixture"])),
     "rate_label": lambda c: poascan.rate_label(*c["args"]),
     "quorum_via_of": lambda c: poascan.quorum_via_of(*c["args"]),
     "is_idempotency_key": lambda c: poascan.is_idempotency_key(*c["args"]),
     "is_evm_chain": lambda c: poascan.is_evm_chain(*c["args"]),
     "offer_status_verdict": lambda c: poascan.offer_status_verdict(*c["args"]),
+    # S9 part 1 swap guards. units is projected to a string so int (Python) and BigInt (JS) compare equal.
+    "swap_ask": lambda c: _swap_ask(c.get("kwargs", {})),
+    "swap_ttl": lambda c: _swap_ttl(poascan.validate_swap_ttl(c["args"][0])),
+    "swap_offer": lambda c: _swap_offer(c.get("kwargs", {})),
+    "is_swap_v2": lambda c: poascan.is_swap_v2_offer(c["args"][0]),
+    # S11.5 item 5 v2 want minimum and cancel grace.
+    "swap_v2_min_want": lambda c: _swap_v2_min_want(c.get("kwargs", {})),
+    "swap_v2_min_give": lambda c: _swap_v2_min_give(c.get("kwargs", {})),
+    "swap_v2_cancel_grace": lambda c: _swap_v2_cancel_grace(c.get("kwargs", {})),
+    "v2_error_of": lambda c: poascan.v2_error_of(c["args"][0]),
+    # S11.5 item 6 R1: the single-use ref pre-sign check.
+    "v2_ref_spent_guard": lambda c: _ref_spent(c.get("kwargs", {})),
+    "v2_pre_sign_guard": lambda c: _pre_sign(c.get("kwargs", {})),
 }
+
+
+def _swap_v2_min_want(k):
+    r = poascan.check_swap_v2_min_want(asset=k.get("asset"), chain=k.get("chain"), want=k.get("want"), min_want=k.get("min_want"))
+    return {"ok": r["ok"], "issue_codes": [i["code"] for i in r["issues"]], "min_want": r["min_want"]}
+
+
+def _swap_v2_min_give(k):
+    r = poascan.check_swap_v2_min_give(give=k.get("give"), min_give=k.get("min_give"), existing=k.get("existing"))
+    return {"ok": r["ok"], "issue_codes": [i["code"] for i in r["issues"]], "min_give": r["min_give"]}
+
+
+def _swap_v2_cancel_grace(k):
+    r = poascan.check_swap_v2_cancel_grace(expires_ts=k.get("expires_ts"), settle_grace_s=k.get("settle_grace_s"), now=k.get("now"))
+    return {"ok": r["ok"], "issue_codes": [i["code"] for i in r["issues"]], "cancel_after_ts": r["cancel_after_ts"]}
+
+
+def _swap_ask(k):
+    r = poascan.validate_swap_ask(chain=k.get("chain"), asset=k.get("asset"), amount=k.get("amount"), max_ask=k.get("max_ask"))
+    return {"ok": r["ok"], "canonical": r["canonical"], "units": None if r["units"] is None else str(r["units"]), "decimals": r["decimals"], "issue_codes": [i["code"] for i in r["issues"]]}
+
+
+def _swap_ttl(r):
+    return {"ok": r["ok"], "seconds": r["seconds"], "issue_codes": [i["code"] for i in r["issues"]]}
+
+
+def _swap_offer(k):
+    r = poascan.validate_swap_offer(amount=k.get("amount"), want=k.get("want"), expires_ts=k.get("expires_ts"), ts=k.get("ts"))
+    return {"ok": r["ok"], "issue_codes": [i["code"] for i in r["issues"]], "ask_ok": r["ask"]["ok"]}
+
+
+def _ref_spent(k):
+    r = poascan.v2_ref_spent_guard(k.get("list"), ref=k.get("ref"))
+    return {"ok": r["ok"], "code": r["code"], "spent": r["spent"], "new_ref": r["new_ref"], "match_count": r["match_count"]}
+
+
+def _pre_sign(k):
+    r = poascan.v2_pre_sign_guard(k.get("list"), taker=k.get("taker"), ref=k.get("ref"))
+    return {"ok": r["ok"], "code": r["code"], "spoken_for": r["spoken_for"], "by_you": r["by_you"],
+            "active_count": r["active_count"], "held_refs": r["held_refs"]}
 
 
 def _version():

@@ -493,14 +493,23 @@ Every write helper takes two callbacks: `signer(unsigned)` receives the unsigned
 | `intentSettleMs`, `intentSettlePollMs` | `intent_settle`, `intent_settle_poll` | 30 s, 5 s | Post-503 settle |
 | `settleSleep` | `settle_sleep` | real sleep | Injection for tests |
 | n/a | `cache` | none | Python read cache |
+| `offerVersionCache` | `offer_version_cache` | shared | Cache for the per-offer `/api/explorer/tx` version read, shared with the self-custody guard |
 
 Other helpers with options: `window(client, { notices })` (Python `window(swap, notices=False)`) adds the network notices. `waitFor(offerId, stage, { alerts, pollS, timeoutMs, signal, onUpdate, also, throwOnTimeout, now, stuckAfterMs, onStuck, onAwaitingAttestation })` (Python `wait_for(swap, offer_id, stage, alerts, poll, timeout, stop, on_update, also, throw_on_timeout, now, stuck_after, on_stuck, on_awaiting_attestation)`); `onUpdate` is called on each stage change, `also` can end the wait early.
 
 Self-custody takes are not supported through `takeFlow` (`takePath` returns `unsupported`, `self_custody_take_unsupported`): minepoa's take routes are under `/api/hosted`.
 
+A fresh hosted take of a swap v2 (attested release) offer is also refused through `takeFlow`, with `unsupported` and `reasonCode` `hosted_v2_poll_unavailable`, read-only and before anything is sent: the v1 `/api/swap-intents` receipt poll does not apply to v2, so a v2 take goes through the intent path (`buildHostedV2IntentReserve` for hosted bring-your-own-bytes, or `buildV2IntentReserve` around a swap-fill you signed), not `takeFlow`. A hosted take already in flight is never blocked on resume, and an unreadable version proceeds as a v1 hosted take.
+
 ### Post-503 intent settle
 
 A take that gets HTTP 503 `origin_timeout` has an unknown outcome. `takeFlow` polls `swap-intents` for `intentSettleMs` (30 s, every `intentSettlePollMs` 5 s) with the same Idempotency-Key. Found: it adopts the intent and does not resend. Not found after a good read: exactly one retry with the same key. A plain 503 such as `loading_ledger` is not accepted and skips the settle. The defaults are 30000 ms and 5000 ms. Python exports them as `INTENT_SETTLE` and `INTENT_SETTLE_POLL`; the JavaScript types declare `INTENT_SETTLE_MS` and `INTENT_SETTLE_POLL_MS` but the package does not export them at runtime.
+
+## Stash a take, finish it later, and cancel one
+
+A buyer who signed a payment and then closed the tab can stash the take and finish it later from any device with the same wallet. `swap.stashTake({ offer, taker, ref, paymentB64 }, { session })` posts the wallet's OWN already-signed payment; the SDK never signs or holds a key. `swap.takeStashStatus(ref, { session })` reads one stash's status (My Swaps), status only, never a payment or key. These routes and the cancel below sit behind POASwap's orders store and need a `poaswap-orders-auth-v1` session for the taker's wallet. Pass it as `{ session }` (Python `session=`); it travels in `Authorization: Bearer` only, never in a URL, and is never logged. Without a session POASwap answers 401 and the SDK raises `Unauthorized` naming the sign-in (`POST /api/v1/orders/session`). Building that sign-in is a separate helper suite, not these methods.
+
+A stashed take is an orders row, so cancelling it is the orders revoke, not a delete. `swap.cancelTakeStash(ref, { session })` sends `POST /orders/{ref}/revoke` and returns `{ ref, order, nonce_advance, raw }`, where `nonce_advance` is the UNSIGNED transaction your own wallet signs. Sign it yourself, then call `swap.submitTakeStashCancel(ref, signedTx, { session })` to send the signed advance to `/orders/{ref}/revoke/submit`. The SDK never signs and never retries either write. A revoke only works while the order is `checked`, `registered` or `receipt_ready`; once it is `paying` or later POASwap answers 409 `too_late` (the payment may be on chain) and the SDK raises `Conflict` without retrying. Revoking an order that is already revoked is idempotent and resolves as success. When the orders store is off on a host, the live spec has no `/orders/{ref}/revoke` route and the helpers resolve to `{ unsupported: true }` instead of a thrown error. Never send a payment outside the network.
 
 ## Intents, receipts and fills (pure helpers)
 
@@ -531,6 +540,45 @@ A take that gets HTTP 503 `origin_timeout` has an unknown outcome. `takeFlow` po
 - A fill that reached quorum before then releases the old way, at the next full re-derive or checkpoint bake. Attestations made before activation still count toward the 5.
 - A release is keyless and shows on minepoa `GET /api/swaps/<id>`: state `filled` with its fill txids. The offer leaves the open list within about 30 s. After a node restart, filled rows can lag about 25 min, so keep re-reading instead of giving up.
 - Close records have no release field (only `escrow_refunds`). Never read a release from them. `releaseOf` refuses one.
+
+## Taking a v2 offer (the intent path)
+
+Swap v2 (attested release) offers are taken one way only: the node's intent path. You never broadcast the payment yourself and you never submit a v2 fill directly. A payment made outside the intent path cannot release a v2 escrow and PoA cannot reverse it. v1 offers still work today and keep the receipt flow above; the operator may retire v1 later (no date is published, UNVERIFIED), so do not treat v1 as permanent. The SDK holds no keys and signs nothing here: it shapes the request around a fill you already signed but did not broadcast, and reads the intent status the node returns. Every helper is pure (no network, no keys, nothing signed or broadcast).
+
+Two ways to reserve, one taker per offer:
+
+| Path | JavaScript | Python | Sends |
+| --- | --- | --- | --- |
+| Self-custody (you signed the fill) | `buildV2IntentReserve(signedFill)` | `build_v2_intent_reserve(signed_fill)` | `POST /api/swap-v2-intent` `{ fill }` |
+| Hosted (bring your own signed bytes) | `buildHostedV2IntentReserve({ offer, signedTx })` | `build_hosted_v2_intent_reserve(offer=, signed_tx=)` | `POST /api/hosted/swap-v2-intent` `{ offer, signed_tx }` |
+
+Both return `{ method, path, body }` for your client layer to send. The self-custody fill is the `{ type: "swap-fill", offer, v: 2, proof: { chain, ref, raw } }` envelope; `validateV2Fill` / `validate_v2_fill` checks it and the builder throws `SwapValidationError` before anything is sent on a misshaped fill. The hosted `signed_tx` is capped at `V2_INTENT.maxSignedTxChars` (12000).
+
+Status (read only):
+
+| Read | JavaScript | Python | From |
+| --- | --- | --- | --- |
+| Your own intent | `readV2Intent(reply)` | `read_v2_intent(reply)` | the self-custody POST answer, or `GET /api/hosted/swap-v2-intent` with the offer id and payment reference as query parameters (built by `hostedV2IntentStatusPath`) |
+| The public list for an offer | `readV2IntentList(reply)` | `read_v2_intent_list(reply)` | `GET /api/swap-v2-intents/<offer_id>` (`v2IntentStatusPath`) |
+
+`readV2Intent` returns `state` (`reserved`, `broadcast`, `landed`, `dead`), `active` (the state still holds the offer), `release`, `fillTxid`, `ttlS`, `idempotentReplay`, `fillError` / `fillErrorKind`, `attestations` and `paused`. The raw `fill` is passed through untouched and is never logged or rendered by the SDK. `readV2IntentList` returns the rows with `activeCount` and `spokenFor` (another taker holds it: poll, do not resend).
+
+`classifyV2FillError(x)` / `classify_v2_fill_error(x)` sorts a `fill_error_kind` into what to do next: `temporary` (a halt, a busy or frozen node, a rate limit, or an operator pause) means keep polling and do not re-sign; `permanent` (the nonce is used, the fill is too old, or it is past the checkpoint cutoff) means re-sign the same proof with your next nonce and a fresh ts, then POST it again. `isV2Paused(x)` / `is_v2_paused(x)` is true on a `v2_paused` code; a bare pause reads as temporary.
+
+Minimums, cutoffs and cancel grace:
+
+- `v2MinWant(chain, params)` / `v2_min_want(chain, params=)` returns the minimum want for a chain as a Decimal string, reading the value in force from a `GET /api/params` object when present (operator-tunable) and falling back to the documented default: 0.001 SOL on solana, 0.0001 ETH on ethereum, 0.00001 ETH on base. 0 is never accepted, and the native want asset must be SOL (ETH on ethereum and base).
+- `validateV2Offer({ amount, want, expiresTs, ts, params })` / `validate_v2_offer(...)` guards a maker's v2 offer on top of the v1 offer guard: a supported chain, the native want asset, and want at least the minimum. It also enforces the give floor: a new v2 offer must lock at least the minimum give (1 POA by default, operator-tunable), or it raises `v2_give_below_min`, which reports `min_give`. An existing offer already below a later minimum is never re-checked.
+- A v2 offer cannot be taken when it expires within the intent cutoff: 900 s on solana, 3600 s on ethereum and base (`V2_INTENT.intentCutoffS`).
+- `v2CancelGuard({ expiresTs, nowTs, params })` / `v2_cancel_guard(...)`: a maker can cancel an unfilled v2 offer only after `expires_ts` + `swap_v2_settle_grace_s`. The grace is read from `GET /api/params`; there is no documented numeric default, so when it is absent the guard returns `ok: null` with `reason: "grace_unknown"` rather than guessing a value.
+
+A v2 "filled" is not always a release. go.md says `filled` covers both a release and a dead-fill refund to the maker, so read balances (or the close `escrow_refunds`) to tell them apart: do not assume the taker was credited. See the Release detection section above.
+
+A v2 payment ref is single-use across every offer, not just the one you are taking. A ref already spent by a fill, or held by a live reservation (reserved, broadcast or landed) on another offer, is refused with `409 v2_ref_spent` and nothing is reserved or broadcast on that refusal: sign a new payment and retry with the new ref, never re-send the spent one. `v2RefSpentGuard({ list, ref })` / `v2_ref_spent_guard(...)` checks a ref against the public intent list before you sign.
+
+`V2_INTENT` and `V2_RESERVE_CODES` carry the paths, minimums, cutoffs and the reservation refusal codes (`v2_offer_reserved`, `v2_intent_yours`, `v2_cutoff`, `v2_ref_spent`, `v2_paused` and the rest) for reference.
+
+UNVERIFIED (go.md text only, not pinned to a live node): the exact reply field names of the intent routes, the `/api/params` key for the v2 minimum want (`swap_v2_min_want`, `v2_min_want` or `min_want` are tried in order), whether `swap_v2_settle_grace_s` is exposed, and whether swaps v2 are paused right now.
 
 ## Take history and maker record (POAScan 1.26.464, minepoa Dec 9 2026)
 
@@ -641,6 +689,15 @@ POASwap swap alerts: `swap.subscribeAlerts({ agent, offer, url, signer })`, `swa
 - `attestations: { n, k }` (k defaults to 5). When `n >= k` and `att5` is not recorded, `att5` counts as reached now for the ETA only.
 - Medians (11 fills, Dec 4): take to receipt 1:57, receipt to landed 0:50, landed to fill 0:35, fill to first attestation 21:30, fill to escrow 42:13, take to both paid 1:18:45. The attestation and escrow figures are first-seen upper bounds.
 - `stuckClock({ stuckAfterMs, onStuck, onAwaitingAttestation })` fires a one-time warning when a watch stays in one stage too long. It never retries a write.
+
+## Live book deltas (POASwap #219)
+
+Keep a local order book in step cheaply, read only. Two reads, both feature-detected: a host without `POASWAP_BOOK_DELTAS` answers 404 and the SDK says so instead of throwing.
+
+- Polling: `swap.bookDeltas({ since, pair })` (Python `book_deltas(since=, pair=)`) normalizes `GET /book/deltas?since=<v>` to `{ v, resync, events[], snapshot }`. Pass the last `v` you saw as `since` to get only what changed; `resync: true` means you fell behind the ring, so reload from `snapshot` ({ v, pair, asks[], trades[] }). `events[]` are `offer_added`, `offer_removed` (with a `reason`), `offer_changed` (only the fields that moved) and `trade`. Returns `{ unsupported: true }` on a 400 or 404.
+- Stream: `swap.bookDeltasStream({ pair, last, onEvent, onResync, signal })` (Python `book_deltas_stream(pair=, last=, on_event=, on_resync=, stop=)`) follows `GET /book/deltas/stream` over SSE and is an async generator (Python generator) of the same normalized frames: a `snapshot` on connect, then `offer_added` / `offer_removed` / `offer_changed` / `trade`, a `resync` when the server reloads you, and `hb` heartbeats (hidden unless `includeHeartbeats`). `onResync(snapshot)` fires for a snapshot or resync, `onEvent(frame)` for each delta. The reader reconnects on its own with jittered backoff and resumes with `Last-Event-ID` (the `v` or `v.<seq>` frame id); a missing heartbeat for `idleTimeoutMs` (45 s) counts as dead. On a 404 it yields one `{ event: "unsupported", unsupported: true }` and ends. After `maxReconnects` (6) failed connects in a row it falls back to polling `bookDeltas` from the last `v` seen, unless `fallbackToPolling` is false. Read only and keyless: it never signs, pays or takes a fee-override.
+
+Money stays a Decimal string (px exact, poa six-decimal) and `want_lamports` an integer, in both the polling and the stream reads. The 1% swap fee is anchored server-side and only surfaced.
 
 ## Other constants
 
@@ -807,6 +864,7 @@ Details:
 - One tx at a time per key. Wait for its receipt before the next, and wait more than 1 s after being funded. Self-custody reads use a 60 s timeout (`SELF_CUSTODY_READ_TIMEOUT_MS`) because a nonce read has taken 21 s.
 - `poaToMicros` and `microsToPoa` convert whole POA to base units and back as strings. `base58Encode` and `base58Decode` are the codec.
 - `receiptMessage({ offer, taker, ref, chainId })` is the `poa-swapfill-v1:` message the engine verifies in `proof.recv_sig`. It is signed by the key behind `offer.want.to`.
+- `buildSelfCustodyFill` and `buildUnsignedTx` build the v1 fill only. On a v2 offer they refuse with `swap_v2_unsupported` rather than ship a v1 shaped body. Take a v2 offer through the node intent path instead: see [Taking a v2 offer](#swaps) and [Safety model](#safety-model).
 - `SELF_CUSTODY_RECEIPT_ROUTE` describes `POST /api/swap-receipt { offer, ref, recv_sig }` (documented by minepoa, not in its OpenAPI).
 - Constants: `RECEIPT_NOT_VERIFIED` (`receipt_not_verified`), `RECV_SIG_REQUIRED` (`recv_sig_required`), `CHAINS_MAP_UNVERIFIED` (`chains_map_unverified`) and `CHAINS_UPDATE_NEXT_STEP`.
 
@@ -815,6 +873,8 @@ Details:
 Local, no network. It rebuilds the `poa-swapfill-v1` message from the offer terms and checks `recv_sig` against `want.to`: ed25519 for a Solana address, EIP-191 for an EVM address (see [ETH and EVM leg](#eth-and-evm-leg)). It returns `{ verified: true | false | null, reason, signer, message, offer, ref, taker, chain }`. `verified` is null when it cannot tell. Only `true` counts. This is the check taker auto-pay relies on: nobody pays before holding a verifying receipt.
 
 `selfCustodyBroadcastGate` is the read-only version for a taker: `go` only when the taker holds a receipt whose `recv_sig` verifies against the exact offer, ref and terms, and no other taker's intent is signed or broadcast.
+
+This receipt-then-broadcast flow is v1. A swap v2 (attested release) offer is taken through the node intent path instead: you sign the `swap-fill` (or the payment) yourself and never broadcast it, and the SDK only shapes the reservation request (`buildV2IntentReserve`, `buildHostedV2IntentReserve`) and reads the intent status. It signs nothing and broadcasts nothing. See [Taking a v2 offer](#swaps).
 
 ## Maker receipts, by hand or by watcher
 
@@ -1698,6 +1758,20 @@ It stops new offers, takes and payments. A payment already handed to your payer,
 5. If a write outcome is unknown, read state. Do not guess and resend. For a grade or answer, that read is `submissionLanded` (see [Check first, then resend](#check-first-then-resend)).
 6. Use [Emblem Wallet](https://emblemvault.ai) for the signer and payer so keys stay in the wallet. Run it pinned, never installed globally: see [Getting started](#getting-started).
 
+## Ask and TTL guards
+
+The builders validate every self-custody `swap-offer` before it is signed. `validateSwapAsk` requires the ask to be a plain decimal string at the asset's precision (9 for SOL, 18 for ETH), greater than zero, under the SDK's per-asset maximum, and (for SOL) below the 2^64 lamport ceiling. The 2^64 ceiling is the Solana lamport u64, so it bounds SOL only; ETH and other assets are bounded by the per-asset maximum alone. It never rewrites the string, because the string is signed content. `validateSwapTtl` holds the shared window of 61 to 2592000 seconds. A bad ask or TTL throws `SwapValidationError` (a `TypeError`, so old catch blocks still catch it) with `.issues`. The planner shares the same limits, and `createOfferSafe` sends the canonical ask string rather than a truncated float, so a sub-lamport ask can no longer round to zero and misprice an offer.
+
+Numbers are only accepted when their plain form already fits the precision. Pass the ask as a string (not a float) to keep the exact value you sign. Never send payment outside the network.
+
+## Swap v2 is refused
+
+This SDK version never signs or broadcasts a swap v2 (attested release) payment or fill. `isSwapV2Offer` detects a v2 offer row, and every v1 self-custody builder and take path refuses a v2 offer with `swap_v2_unsupported` (a `SwapV2UnsupportedError`, with `isSwapV2Unsupported` to detect it) instead of building a v1 shaped body that would lose funds. Any of `v`, `release`, `raw` or `proof` on a v1 builder throws rather than being dropped. For a v2 offer, take it through the node intent path: the SDK now shapes that request for you (`buildV2IntentReserve` around a swap-fill you signed yourself, or `buildHostedV2IntentReserve` for hosted bring-your-own-bytes) and reads the intent status, but it still signs nothing and broadcasts nothing. You sign the fill or the payment, you never broadcast it yourself, and a payment made outside the intent path cannot release a v2 escrow. See [Taking a v2 offer](#swaps).
+
+The hosted take flow is not a self-custody builder (the node builds and pays), so it does not lose funds on a v2 offer, but its v1 `/api/swap-intents` receipt poll does not apply to v2. So `takeFlow` refuses a fresh hosted take of a positively detected v2 offer with status `unsupported` and `reasonCode` `hosted_v2_poll_unavailable`, read-only and before anything is sent: a v2 take goes through the intent path above, not the v1 hosted poll. A hosted take already in flight is never blocked on resume, and an unreadable version proceeds as a v1 hosted take (the node is the authority).
+
+Two node refusals on that path protect funds and are already in `V2_RESERVE_CODES` on this SDK version. A v2 payment ref is single-use across every offer, so a ref already spent by a fill or held by a live reservation on another offer is refused with `409 v2_ref_spent` with nothing reserved or broadcast: it is hard and non-retryable with the same ref, so sign a new payment and never re-send the spent one (`v2RefSpentGuard` checks a ref before you sign). A new v2 offer must lock at least the minimum give (1 POA by default) or the post is refused with `v2_give_below_min`, which reports `min_give` (`validateV2Offer` raises it). UNVERIFIED: both codes follow go.md / minepoa v0.159.0 and are not pinned to a live node.
+
 ---
 
 # Run an autonomous trading agent
@@ -2185,22 +2259,31 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `bestOffers` | function | `(reply: unknown): BestOffers` | GET /quote2?pick=best_offers normalized (WS23): the n cheapest whole offers that each fully cover the amount, cheapest first, each carrying its own cost_lamports and fully_payable, with the 1% fee surfaced once. |
 | `bestQuote` | function | `(reply: unknown): BestQuote` | GET /quote2 normalized: best execution over whole offers, with the 1% fee surfaced once. |
 | `BOOK_DELTA_TYPES` | const | `readonly ["offer_added", "offer_removed", "offer_changed", "trade"]` | The event types the polling feed carries in events[]. |
+| `BOOK_DELTAS_STREAM_PATH` | const | `"/book/deltas/stream"` | The live book-deltas SSE route (S10 item 4, POASwap #219). |
 | `bookCost` | function | `(book: unknown, options?: { pair?: string }): BookCost` | GET /book flattened to the per-offer cost of taking the whole ask. |
 | `bookDeltas` | function | `(reply: unknown): BookDeltas` | GET /book/deltas?since=<v>[&pair=] normalized (S3, POASwap #219): the polling fallback for live book and trade deltas. |
 | `buildBuyPrepare` | function | `(args: BuyPrepareArgs): { method: "POST"; path: string; headers: Record<string, string>; body: Record<string, any> }` | Build the unsigned POST for an idempotent Quick Buy prepare (items 15 and 20). |
+| `buildHostedV2IntentReserve` | function | `(input: { offer?: string; signedTx?: string }): V2Request` | Build the hosted bring-your-own-bytes reservation request: POST /api/hosted/swap-v2-intent with body { offer, signed_tx }. |
+| `buildV2IntentReserve` | function | `(signedFill: unknown): V2Request` | Build the self-custody reservation request: POST /api/swap-v2-intent with body { fill: <your signed swap-fill v2> }. |
 | `BUY_APPROVALS_V1` | const | `number` | The signing steps of the v1 buy flow (approve, sign_receipt, broadcast): 3. |
 | `BUY_FLOW_V1_STEPS` | const | `readonly BuyFlowStep[]` | The taker's (buyer's) steps in the current v1 flow, in order. |
 | `BUY_PREPARE_PATH` | const | `string` | The POASwap path of the idempotent Quick Buy prepare, relative to the /api/v1 base: /buy/prepare (item 15 alias of /api/wallet/take/prep). |
 | `checkForUpdate` | function | `(options?: Record<string, unknown>): Promise<string \| null>` | Look up the advertised version (cache first, then the network) and print one line if it is newer. |
+| `classifyV2FillError` | function | `(x: unknown): V2FillErrorClass` | Sort a v2 fill error (from a status reply's fill_error_kind, or an error) into what to do next, per go.md: "temporary" a halt, a busy or frozen node, a rate limit, or an operator pause: the node retries by itself (backin... |
+| `cleanPendingTakes` | function | `(takes: PendingTakeInput[]): { offer: string; ref?: string }[]` | Validate and reduce caller takes to the wire shape [{ offer, ref? |
 | `DEFAULT_BASE` | const | `string` | Default POAScan base URL, https://poascan.io. |
 | `DEFAULT_MAX_MESSAGE_BYTES` | const | `number` | Default cap on one streamed message, 1 MiB. |
 | `DEFAULT_MAX_RESPONSE_BYTES` | const | `number` | Default cap on one API answer, in bytes. |
+| `deltaStreamEvent` | function | `(frame: unknown): BookDeltaStreamEvent` | Normalize one book-deltas SSE frame ({ event, id, data } from the stream reader) into the S3 delta shapes. |
 | `fastIndex` | function | `(reply: unknown): FastIndex \| null` | GET /api/v1/health fast_index block normalized. |
 | `FillTimeout` | class | `class extends PoascanError { result: FillResult }` | watchFill ran out of time before the fill was confirmed. |
 | `freshHealth` | function | `(reply: unknown): FreshHealth` | GET /api/v1/health normalized to a compact freshness view. |
 | `fxRate` | function | `(fx: unknown): FxRate` | GET /fx normalized. |
+| `hostedV2IntentStatusPath` | function | `(input: { offer?: string; ref?: string }): string` | The HOSTED status path for your own intent: GET /api/hosted/swap-v2-intent with the offer id and payment reference as query parameters. |
 | `isNewerRelease` | function | `(latest: unknown, current: unknown): boolean` | True only when latest is a stable release newer than current. |
 | `isUpdateCheckDisabled` | function | `(env?: Record<string, string \| undefined>, updateCheck?: boolean): boolean` | Opt-out, CI, or a test runner: do not check. |
+| `isV2ErrorCode` | function | `(code: unknown): boolean` | True when a code is a recognized swap v2 error code. |
+| `isV2Paused` | function | `(x: unknown): boolean` | True when a reply or error says swaps v2 are paused (code v2_paused). |
 | `judgeFill` | function | `(reply: any): { outcome: "verified" \| "failed" \| "expired" \| "waiting"; done: boolean; payoutState: string \| null; filled: boolean; stage: stri...` | Classify one /watch (or /status) reply. |
 | `listSwaps` | function | `(scan: { request: BaseClient["request"] }, options?: ListSwapsOptions): Promise<SwapRow[]>` | GET /api/v1/swaps: the offer rows, each with takes (and take_path on held and filled rows). |
 | `MAKER_ADDR_RE` | const | `RegExp` | A poa1 address, the only input getMakerRecord accepts. |
@@ -2212,6 +2295,8 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `MINEPOA_ALT_BASE` | const | `string` | The alternate minepoa host, https://minepoa.org, tried by minepoa.read() when the default host fails on a retryable error. |
 | `MINEPOA_BASE` | const | `string` | Default minepoa base URL, https://minepoa.com. |
 | `MinepoaClient` | class | `class extends BaseClient { constructor(options?: ClientOptions); read(path: string, i` | minepoa.com, the network's own API: the reads the hosted flow needs and the writes your own signer authorizes (flow.js). |
+| `MY_SWAPS_PENDING_MAX` | const | `20` | The per-call cap: at most 20 takes in one read. |
+| `MY_SWAPS_PENDING_PATH` | const | `"/my/swaps/pending"` | S10 item 5: the batched pending-state read for a set of takes. |
 | `NO_RESOLVED_TAKES` | const | `"No resolved takes"` | The label for a maker with no resolved takes in the window. Show it, never 0%. |
 | `noFeeOverride` | function | `<T extends Record<string, unknown>>(options?: T): T` | Reject any client-side fee-bypass or override parameter before the request leaves. |
 | `parseAccount` | function | `(body: unknown, options?: { addr?: string }): AccountView` | Normalize a GET /api/account/<addr> body. |
@@ -2223,12 +2308,15 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `parseWebhookEvent` | function | `(secret: string, body: string \| Uint8Array, headers: Hdrs, opts?: WOpts): Promise<any>` | Verify, then return the parsed event. |
 | `PAYOUT_STATES` | const | `readonly BookPayoutState[]` | The payout.state values POASwap reports on a /book ask and after a fill. |
 | `payoutStateOf` | function | `(payout: { state?: string \| null } \| null \| undefined): BookPayoutState` | payout.state as one of PAYOUT_STATES. |
+| `pendingSwaps` | function | `(reply: unknown): PendingSwaps` | POST /my/swaps/pending normalized: the per-take pending state in input order under rows[]. |
 | `PoascanClient` | class | `class {` | new PoascanClient().scan.agentProfile("poa1...") and .swap.quote({ pair: "SOL-solana", side: "buy", amount: 0.1 }) scanBaseUrl and swapBaseUrl point each side elsewhere; other options apply to both. |
 | `PREPARE_REFUSAL_CODES` | const | `readonly string[]` | The refusal codes a prepare reuses from /api/wallet/take/prep: the offer is not open, it is about to expire, the pair is unsupported, swaps are paused, both payment slots are busy, or the caller is rate limited. |
 | `PREPARE_TX_KINDS` | const | `readonly ("setup" \| "payment")[]` | The unsigned transaction kinds a prepare returns, in sign order: setup (one-time nonce account, only when it does not exist) then payment. |
 | `prepareRefused` | function | `(error: unknown): BuyPrepareRefusal \| null` | Read a prepare refusal off a thrown PoascanError (or its body). |
 | `priceFields` | function | `(reply: unknown): PriceFields` | GET /api/v1/price normalized. |
 | `rateLabel` | function | `(rate: number \| null \| undefined): string` | "83%" from a release rate (0 to 1; a value above 1 is already a percent), "No resolved takes" for null. |
+| `readV2Intent` | function | `(reply: unknown): V2Intent` | Normalize a single v2 intent status reply (self-custody POST answer or hosted GET answer). |
+| `readV2IntentList` | function | `(reply: unknown): V2IntentList` | Normalize the PUBLIC intent list reply for an offer (GET /api/swap-v2-intents/<offer_id>): an array of [{ ref, taker, state, created, why?, fill? |
 | `recentTrades` | function | `(reply: unknown): RecentTrades` | GET /trades/recent normalized. |
 | `resetUpdateCheck` | function | `(): void` | Clear the cached update check (tests). |
 | `SCAN_OPS` | const | `Record<string, [string, string, string[]]>` | The table of client.scan operations: id to method, path and declared auth headers. |
@@ -2248,6 +2336,23 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `TAKE_PATHS` | const | `readonly TakePath[]` | The take paths a held or filled swap row can carry: hosted, node or self_custody. |
 | `unsupportedBuyPrepare` | function | `(): BuyPrepareReply` | The normalized reply for a prepare on a POASwap where POASWAP_QUICK_BUY_PREP is off (no /buy/prepare in the live spec): the same shape with unsupported true, so callers branch on reply.unsupported without a thrown NotFou... |
 | `updateNotice` | function | `(latest: string, current: string, kind?: "js" \| "python"): string` | Build the one-line newer-version notice. |
+| `V2_ERROR_CODES` | const | `Readonly<Record<string, { kind: V2ErrorKind; retry: boolean; fields: readonly string[]; guidance: string }>>` | code -> { kind, retry, fields, guidance }. |
+| `V2_ERROR_KINDS` | const | `readonly V2ErrorKind[]` | The SDK's own routing vocabulary for a v2 error, independent of the HTTP status: hard the request is wrong as sent; fix it, do not resend as is. |
+| `V2_INTENT` | const | `{` | Constants for the v2 intent path. |
+| `V2_LATE_PAYMENT_WINDOW_S` | const | `number` | S11.5 item 4: reservation lifetime. |
+| `V2_RESERVE_CODES` | const | `Readonly<Record<string, string>>` | Reservation refusal codes from go.md (reference only, no logic): the intent is NOT registered on these, so nothing is broadcast. |
+| `v2CancelGuard` | function | `(input: { expiresTs?: number; nowTs?: number; params?: Record<string, unknown> }): V2CancelGuardResult` | Guard a maker cancel of an unfilled v2 offer (the "cancel" guard). |
+| `v2CutoffGuard` | function | `(input: { expiresTs?: number; nowTs?: number; chain?: string }): V2CutoffGuardResult` | BLOCKER guard for taking a v2 offer: an offer whose remaining life is at or below the per-chain intent cutoff can never be reserved, so a taker must refuse BEFORE signing any payment (nothing is paid). |
+| `v2ErrorOf` | function | `(e: unknown): V2ErrorDescriptor` | Sort a node error into a typed swap v2 descriptor. |
+| `v2IntentStatusPath` | function | `(offerId: string): string` | The PUBLIC status path for an offer: GET /api/swap-v2-intents/<offer_id>. |
+| `v2MinGive` | function | `(params?: Record<string, unknown>): V2MinGive` | The v2 minimum POA GIVE a new offer must lock. |
+| `v2MinWant` | function | `(chain: string, params?: Record<string, unknown>): V2MinWant` | The v2 minimum want for a chain. |
+| `v2PreSignGuard` | function | `(input: { list?: unknown; taker?: string; ref?: string }): V2PreSignGuardResult` | S11.5 item 6, the blocking default before building: never sign a v2 payment for an offer whose intents already hold a reserved, broadcast or landed row (one payment per v2 offer). |
+| `v2RefSpentGuard` | function | `(input: { list?: unknown; ref?: string }): V2RefSpentGuardResult` | S11.5 item 6, R1 (minepoa v0.159.0-ceiling-2283, poascan #323): a v2 payment ref is single-use ACROSS ALL offers. |
+| `v2ReservationLife` | function | `(input: { reply?: unknown; chain?: string; nowTs?: number; createdTs?: number }): V2ReservationLife` | The reservation LIFECYCLE view of a v2 intent, from a status reply (self-custody POST answer, hosted GET answer or one public list row) plus the chain and the current time. |
+| `v2ReservationTtl` | function | `(chain: string, reply?: unknown): V2ReservationTtl` | The reservation lifetime (seconds) for a chain. |
+| `validateV2Fill` | function | `(signedFill: unknown): V2FillCheck` | Validate a signed swap-fill v2 the caller built and signed themselves (NOT broadcast). |
+| `validateV2Offer` | function | `(input: { amount?: string; want?: { chain?: string; asset?: string; amount?: string \| number \| bigint }; expiresTs?: number; ts?: number; params?...` | Guard a v2 offer a maker is about to post (the "offer" guard). |
 | `verifyAny` | function | `(secret: string, body: string \| Uint8Array, headers: Hdrs, opts?: WOpts): Promise<"scan" \| "swap">` | Verify a delivery from either side by its headers. |
 | `verifySwapSignature` | function | `(secret: string, body: string \| Uint8Array, signature: string, timestamp?: string \| number \| null, opts?: WOpts): Promise<true>` | Resolves true for a valid POASwap delivery in either signature form, or throws SignatureError. |
 | `verifyWebhookSignature` | function | `(secret: string, body: string \| Uint8Array, signature: string, timestamp: string \| number, opts?: WOpts): Promise<true>` | Resolves true, or throws SignatureError. |
@@ -2296,6 +2401,7 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `fillOwnerOf` | function | `(intents: unknown[], options?: { ref?: string \| null; taker?: string \| null }): "mine" \| "other" \| null` | Split a fill on a multi-intent offer by who it belongs to (pure). |
 | `fillTxidOf` | function | `(...objs: unknown[]): string \| null` | A fill transaction id from a minepoa swap row, intent, complete reply or status. |
 | `FLOW_STAGES` | const | `readonly string[]` | The stages a take flow saves, in order. |
+| `HOSTED_V2_POLL_UNAVAILABLE` | const | `"hosted_v2_poll_unavailable"` | S11.4(b): the reasonCode takeFlow returns when it refuses a hosted take of a swap v2 (attested release) offer because its v1 /api/swap-intents receipt poll does not apply to v2 (a v2 take goes through the intent path: bu... |
 | `idempotencyKeys` | function | `(store?: KeyStore, options?: { label?: string }): { keyFor(intent: string): Promise<string>; done(intent: string): Promise<void> }` | Crash-safe Idempotency-Key helper. |
 | `installMakerSuite` | const | `(not in the type declarations)` | Install the read-only maker-suite methods on a SwapClient. |
 | `INTENT_SETTLE_MS` | const | `30000` | (W9): after a 503 / origin_timeout on take, poll swap-intents this long before the one same-key retry. |
@@ -2325,7 +2431,7 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `OFFER_OPEN_STATES` | const | `Set<string>` | States in which a minepoa offer still accepts a payment. |
 | `OFFER_STAGES` | const | `readonly OfferStage[]` | The offer stages the SDK reports, in order. |
 | `OFFER_STATES` | const | `readonly OfferState[]` | offer_state values on /swaps and /get_swap_offer. |
-| `OFFER_TTL` | const | `{ readonly default: 86400; readonly recommended: 86400; readonly shortBelow: 21600; readonly min: 60; readonly max: 2592000 }` | Offer lifetime limits in seconds: default and recommended 86400, min 60, max 2592000. |
+| `OFFER_TTL` | const | `{ readonly default: 86400; readonly recommended: 86400; readonly shortBelow: 21600; readonly min: 61; readonly max: 2592000 }` | Offer lifetime limits in seconds: default and recommended 86400, min 61, max 2592000. |
 | `offerOpenOf` | function | `(state: string \| null \| undefined): boolean \| null` | True, false or null: is this offer state still open. |
 | `offerStageOf` | function | `(status: unknown, extra?: unknown): OfferStage \| EndStage \| "unknown"` | One stage name from a POASwap /status reply (and optionally a POAScan swaps row or settlement view). |
 | `offerStateOfRow` | function | `(row: unknown, offer?: string \| null): string \| null` | Offer state from a minepoa /api/swaps/<offer> row (pure). |
@@ -2334,6 +2440,8 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `onceLock` | function | `(store?: { create(n: string): boolean \| Promise<boolean>; has(n: string): boolean \| Promise<boolean>; clear(n: string): void \| Promise<void> }):...` | A once-lock: one step runs one time. |
 | `onEvent` | function | `(client: SwapClient, id: string, handler: (e: SwapAlert \| any) => unknown, options: { token: string; since?: number; signal?: AbortSignal } & Stre...` | Subscribe to one alert's events and call a handler for each. |
 | `orderIntents` | function | `(intents: unknown[]): IntentCandidate[]` | Order the intents on one offer by first taker: earliest intent create time ('created', unix seconds on minepoa /api/swap-intents/<offer>), then list position. |
+| `ORDERS_PATH` | const | `string` | The POASwap orders base, relative to the /api/v1 base: /orders. |
+| `ORDERS_REVOKABLE_STATES` | const | `readonly string[]` | The order states where a revoke still works; paying and any later state answer 409 too_late (the payment may be on chain). |
 | `ORPHAN_REFUND_PATH` | const | `string` | The refund path text shared by the orphan helper and the README. |
 | `orphanPayment` | function | `(client: SwapClient, options?: { offer?: string; offerId?: string; paymentRef?: string; ref?: string; intentId?: string; intent?: string \| { ref?:...` | orphan-payment detection. |
 | `otherTakerIntentCheck` | function | `(intents: unknown[] \| null \| undefined, opts?: { ref?: string \| null; taker?: string \| null; read?: boolean; warming?: boolean; offerState?: st...` | Pure check. |
@@ -2341,6 +2449,8 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `parseLadder` | function | `(body: unknown): { rungs: Record<string, unknown>[]; totalPoa: string \| null; raw: Record<string, unknown> }` | Normalize a server GET /ladder body (client.swap.ladder(...)) into { rungs, totalPoa, raw }. |
 | `parseMakerOverview` | function | `(body: unknown): MakerOverview` | Normalize GET /makers (client.swap.makers({ agent })) into one Agent's maker record. |
 | `parseMakerTools` | function | `(body: unknown): MakerTools` | Normalize GET /maker/tools (client.swap.makerTools({ agent, rl })) into { agent, address, stats, relist, relistNext, composer, note, safety, custody, feeBp, raw }. |
+| `parseOrdersRevoke` | function | `(body: unknown): OrdersRevokeReply` | S10: normalize POST /orders/{ref}/revoke: { ref, order, nonce_advance, raw }. |
+| `parseOrdersRevokeSubmit` | function | `(body: unknown): OrdersRevokeSubmitReply` | S10: normalize POST /orders/{ref}/revoke/submit (the wallet's already-signed advance): { ref, order, raw }. |
 | `parseTakeStash` | function | `(body: unknown): TakeStashReply` | Normalize a stash reply (from POST /take/stash or GET /take/stash/{ref}): { ref, status, holdUntil, expiresTs, terminal, raw }. |
 | `paymentRefFrom` | function | `(obj: unknown): string \| null` | Payment / take ref from a status row, take reply, or minepoa intent. |
 | `poa` | function | `(amount: number): { amount: number; unit: "POA" }` | poa(25000) is { amount: 25000, unit: "POA" }. |
@@ -2407,8 +2517,11 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `TRADE_STEP_MEDIANS_S` | const | `Readonly<TradeTiming["medians"]>` | Observed medians in seconds (POASwap TIMINGS.md, 11 fills, as of 07:45 PT Dec 4): take to receipt 1:57, receipt to SOL landed 0:50, landed to fill 0:35, fill to first attestation 21:30, fill to escrow/credit 42:13, take... |
 | `TRADE_STEPS` | const | `readonly TradeStep[]` | The steps of one trade, in order. |
 | `tradeTiming` | function | `(steps?: Partial<Record<TradeStep, TimeInput>> & Record<string, unknown>, options?: { now?: number \| (() => number); releaseMode?: TradeReleaseMod...` | tradeTiming({ take, receipt, broadcast, landed, fill, att1, att5, released }, { now, releaseMode, attestations, activationAt }): per-step timestamps, the observed durations between steps, and an ETA for "both paid" (rele... |
+| `unsupportedRevoke` | function | `(ref?: string \| null): OrdersRevokeReply` | S10: the normalized reply for a cancel on a POASwap where POASWAP_ORDERS is off (no /orders/{ref}/revoke in the live spec): the revoke shape with unsupported true, so callers branch on reply.unsupported without a thrown... |
+| `unsupportedRevokeSubmit` | function | `(ref?: string \| null): OrdersRevokeSubmitReply` | S10: the unsupported reply for the revoke submit (no nonce_advance leg): { ref, order, unsupported, raw }. |
 | `unsupportedStash` | function | `(ref?: string \| null): TakeStashReply` | S5: the normalized reply for a stash call on a POASwap where POASWAP_TAKE_FINISH is off (the /take/stash route is absent from the live spec): the same shape as a stash reply with unsupported true, so callers branch on re... |
 | `unwrapSwapRow` | function | `(x: unknown): any` | Unwrap POAScan's { offer, events, meta } envelope so payment fields, fill_txid and taker_credit are on the row. |
+| `V2_MIN_GIVE_POA` | const | `1` | S11.5 (poascan #323 R2): the node's default minimum give on a NEW swap v2 offer, in whole POA. |
 | `verifyAlertSignature` | function | `(secret: string, rawBody: string \| Uint8Array, headers: Hdrs, options?: WOpts): Promise<SwapAlert \| null>` | Check a webhook delivery and return the typed alert. |
 | `W18_OBSERVED_LAG_S` | const | `25` | Observed receipt lag in seconds (25) used when none is measured. |
 | `waitFor` | function | `(client: SwapClient, offerId: string, stage: OfferStage \| EndStage, options?: WaitForOptions): Promise<WaitForResult>` | Wait until an offer reaches a stage or ends. |
@@ -2428,8 +2541,12 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `CHAINS_MAP_UNVERIFIED` | const | `"chains_map_unverified"` | ---------- F50: maker chains-map preflight ---------- |
 | `CHAINS_UPDATE_NEXT_STEP` | const | `string` | The next step to tell an Agent whose chains map is unverified. |
 | `checkSignerHook` | function | `(signer: SelfCustodySignerHook, options?: { needAddress?: boolean }): SelfCustodySignerHook` | Validate a caller-supplied signer hook: { address, sign(payload) }. |
+| `checkSwapV2CancelGrace` | function | `(input: { expiresTs?: number; settleGraceS?: number; now?: number }): { ok: boolean; issues: SwapIssue[]; cancelAfterTs: number \| null }` | Check a v2 swap-cancel against the settle grace. |
+| `checkSwapV2MinGive` | function | `(input: { give?: string \| number \| bigint; minGive?: string; existing?: boolean }): { ok: boolean; issues: SwapIssue[]; minGive: string \| null }` | Pre-flight check a NEW v2 offer's give (the POA lock) against the minimum, before anything is signed. |
+| `checkSwapV2MinWant` | function | `(input: { asset?: string; chain?: string; want?: string \| number \| bigint; minWant?: string }): { ok: boolean; issues: SwapIssue[]; minWant: stri...` | Check a v2 want against the per (asset, chain) minimum. |
 | `FILL_SUBMIT_TIMEOUT_MS` | const | `180000` | (W14): default per-request timeout for a self-custody submit (swap-fill and others): 180 s. |
 | `intentRequest` | function | `(options: { offer: string; signedTx: string }): { method: "POST"; path: "/api/hosted/swap-intent"; body: { offer: string; signed_tx: string } }` | Step 1 request: register the taker's SIGNED (not broadcast) external payment. |
+| `isSwapV2Offer` | function | `(row: unknown): boolean` | True when an offer row is a swap v2 (attested release) offer: v is 2 or "2", release is "attested", or a nested offer/body says so. |
 | `microsToPoa` | function | `(micros: string \| number \| bigint): string` | Convert micro-POA to a whole POA string. |
 | `POA_CHAIN_ID` | const | `"poa-mainnet-1"` | The chain id used in receipts and transactions, poa-mainnet-1. |
 | `poaCanonical` | function | `(value: unknown): string` | Canonical JSON: keys sorted at every level, no spaces, JSON string escaping. |
@@ -2442,6 +2559,7 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `receiptMessage` | function | `(options: { offer: Record<string, unknown>; offerId?: string; taker: string; ref: string; chainId?: string; amountMicros?: string \| number }): string` | The maker release receipt message, exactly as the engine verifies it (poa-cli externalReceiptMsg): "poa-swapfill-v1:" + canonical({ chain_id, offer, maker, taker, poa_amount, want_chain, want_asset, want_amount, want_to,... |
 | `RECV_SIG_REQUIRED` | const | `"recv_sig_required"` | The code recv_sig_required: a mainnet fill must carry the receipt signature. |
 | `rereadSubmitOutcome` | function | `(minepoa: unknown, opts?: { txid?: string \| null; offer?: string \| null }): Promise<{ txid: string \| null; receiptRead: boolean; receipt: unknow...` | (W2): after a submit whose outcome is unknown (client timeout, 5xx), re-read the tx receipt (GET /api/receipt/<txid>) and, for a swap-fill, the offer (GET /api/swaps/<offer>) for the fill id. |
+| `resolveOfferVersion` | function | `(minepoa: unknown, offer: string, cache?: Map<string, { isV2: boolean }>): Promise<{ read: boolean; isV2: boolean }>` | Resolve a swap offer's version from the signed offer body at /api/explorer/tx/<offer> (read-only, cached). |
 | `SELF_CUSTODY_READ_TIMEOUT_MS` | const | `60000` | ---------- reads: nonce and chain id ---------- F51 (Dec 4 2026): a minepoa nonce read took 21.5 s. |
 | `SELF_CUSTODY_RECEIPT_ROUTE` | const | `{ method: "POST"; path: "/api/swap-receipt"; documented: true; inOpenapi: false; bodyConfirmed: false; signedBy: string; message: string }` | The documented self-custody receipt route (go.md: "self-custody makers POST a locally-signed receipt to /api/swap-receipt"). |
 | `selfCustodyBroadcastGate` | function | `(minepoa: unknown, options: { offer: string; ref: string; taker?: string; receipt?: string \| { recv_sig?: string; recvSig?: string }; recvSig?: st...` | Taker side, self-custody payment gate (0.6.8 other_taker_intent guard, plus receipt verification). |
@@ -2453,6 +2571,19 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `SUBMISSION_CHECK_MIN_INTERVAL_MS` | const | `number` | the check-first rule for a grade or answer submit (minepoa E176 close: close lists keep only chain-accepted submissions). |
 | `submissionLanded` | function | `(minepoa: unknown, opts?: SubmissionLandedOptions): Promise<SubmissionLanded>` | after a grade or answer submit that timed out or failed ambiguously, check whether it landed BEFORE any resend. |
 | `submitSignedTx` | function | `(minepoa: unknown, signed: Record<string, unknown>, options?: { approve?: (p: unknown) => unknown; dryRun?: boolean; send?: (req: unknown) => unkno...` | Submit a signed unsigned-tx result from your signer hook, and start auto-sign after an offer is accepted. |
+| `submitV2Intent` | function | `(minepoa: unknown, signedFill: Record<string, unknown>, options?: { approve?: (p: unknown) => unknown; dryRun?: boolean; send?: (req: unknown) => u...` | S11.5 item 2: the self-custody v2 intake client. |
+| `SWAP_LIMITS` | const | `{ readonly ttlMin: 61; readonly ttlMax: 2592000; readonly decimals: Readonly<Record<string, number>>; readonly maxAsk: Readonly<Record<string, numb...` | Limits the SDK enforces on a swap ask and TTL. |
+| `SWAP_V2_FIELDS` | const | `readonly string[]` | The frozen set of self-custody tx fields that mean "swap v2" when present on a swap-offer or swap-fill builder input. |
+| `SWAP_V2_MIN_GIVE` | const | `string` | The give (POA lock) asset is always POA at 6 decimals (as validateSwapOffer already treats the escrow). |
+| `SWAP_V2_MIN_WANT` | const | `Readonly<Record<string, Readonly<Record<string, string>>>>` | Per (asset, chain) minimum v2 want, as whole-asset decimal strings. |
+| `swapV2CancelAfter` | function | `(expiresTs?: number, settleGraceS?: number): number \| null` | The earliest unix-seconds time a v2 swap-cancel is allowed: expiresTs + settleGraceS, or null unless both are finite whole-second numbers and settleGraceS >= 0 (fail closed). |
+| `swapV2MinGive` | function | `(): string` | The SDK default minimum v2 give (POA lock) for a new offer, as a whole-POA decimal string. |
+| `swapV2MinWant` | function | `(asset?: string, chain?: string): string \| null` | The minimum v2 want for (asset, chain) as a decimal string, or null when the pair has no published v2 minimum (e.g. |
+| `V2_FILL_CLOCK_SKEW_S` | const | `120` | A fill ts further than this ahead of the node clock is treated as a bad clock (refused, not sent): re-sign with a fresh ts. |
+| `V2_FILL_MAX_AGE_S` | const | `90` | A v2 self-custody fill is stale once it is older than this many seconds: re-sign with the same proof, your next nonce and a fresh ts. |
+| `validateSwapAsk` | function | `(input: { chain?: string; asset?: string; amount?: string \| number \| bigint; maxAsk?: string \| number \| bigint }): SwapAskResult` | Validate a swap ask. |
+| `validateSwapOffer` | function | `(input: { amount?: string; want?: { chain?: string; asset?: string; amount?: string \| number \| bigint }; expiresTs?: number; ts?: number }): Swap...` | Validate a swap offer the self-custody builder is about to sign. |
+| `validateSwapTtl` | function | `(seconds: number): SwapTtlResult` | Validate a swap TTL in whole seconds. |
 | `verifyOfferReceipt` | function | `(options: { offer?: string \| Record<string, unknown>; offerId?: string; ref: string; taker: string; receipt?: string \| { recv_sig?: string; recvS...` | Verify a maker release receipt the taker holds (local, no network). |
 | `verifyPoaSignature` | function | `(body: Record<string, unknown>, address: string): Promise<boolean \| null>` | Verify a PoA tx signature (ed25519 over canonical body without sig) by a poa1 address. |
 
@@ -2568,6 +2699,7 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `HostNotAllowed` | class | `class extends PoascanError {}` | The request would have gone to a host other than the client's configured base URL. |
 | `isLatched` | function | `(x: unknown): boolean` | True when an error body or message says a slot is latched or a duplicate slot. |
 | `isMissing` | function | `(x: unknown): boolean` | True for a result or error that means "no such thing": an answer with found:false, a 404, or an error whose body says found:false. |
+| `isSwapV2Unsupported` | function | `(e: unknown): boolean` | True for a SwapV2UnsupportedError or any error whose code is "swap_v2_unsupported". |
 | `isWarming` | function | `(x: unknown): boolean` | True while minepoa.com is warming up after a restart: a 503 warming error, or an answer whose meta.node_warming is set (POAScan is serving its archive). |
 | `normalizeFee` | function | `(reply: unknown): Fee` | One fee object from a reply that may carry two (a top-level fee and fill.fee) or flat fee_bp, fee_pct, fee_poa fields. |
 | `NotFound` | class | `class extends PoascanError {}` | 404: unknown route or subject. |
@@ -2581,6 +2713,8 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `ResponseTooLarge` | class | `class extends PoascanError {}` | The answer was bigger than maxResponseBytes. |
 | `RetryAfterTooLong` | class | `class extends PoascanError {}` | The server asked to wait longer than maxWaitS. |
 | `SlotLatched` | class | `class extends PoascanError {}` | A "slot latched" or duplicate-slot answer. |
+| `SwapV2UnsupportedError` | class | `class extends PoascanError { reason?: string; }` | A swap v2 (attested release) flow this SDK version does not build. |
+| `SwapValidationError` | class | `class extends TypeError { code: "swap_validation"; issues: { code: string; msg: strin` | A swap ask, TTL or offer the builders refuse to sign. |
 | `Unauthorized` | class | `class extends PoascanError {}` | 401: a missing or refused token. |
 | `Unavailable` | class | `class extends PoascanError {}` | 503: busy or warming; wait retryAfter seconds. |
 | `WaitTimeout` | class | `class extends PoascanError {}` | A wait ran out before the thing it waited for happened. |
@@ -2590,7 +2724,7 @@ These names are exported at runtime but have no type declaration: `installMakerS
 
 Declared in `index.d.ts`. They have no runtime value.
 
-`AccountView`, `AlertType`, `AlertsApi`, `AutoPayHandle`, `AutoPayOptions`, `AutoSignEvent`, `AutoSignHandle`, `AutoSignOptions`, `AutoSignSkipReason`, `AutoSignSummary`, `BestOffer`, `BestOffers`, `BestQuote`, `BestQuoteLevel`, `BookCost`, `BookCostAsk`, `BookDeltaAsk`, `BookDeltaEvent`, `BookDeltaSnapshot`, `BookDeltas`, `BookPayoutState`, `BookReadState`, `BuyFlowStep`, `BuyPrepareArgs`, `BuyPrepareFee`, `BuyPrepareRefusal`, `BuyPrepareReply`, `BuyPrepareSlot`, `BuyPrepareTx`, `CheckinOutcome`, `ClientOptions`, `CompleteCall`, `ComposeCheckedResult`, `DurableBuild`, `EndStage`, `ErrorClass`, `FastIndex`, `FastIndexBackfill`, `Fee`, `FillEvidence`, `FillResult`, `FreshHealth`, `FreshHealthFeed`, `FxRate`, `HostedCall`, `IntentCandidate`, `Journal`, `KeyStore`, `LadderPlan`, `LadderRung`, `ListSwapsOptions`, `LockStore`, `LockStoreLike`, `LoopHandle`, `MakerOfferPlan`, `MakerOriginCounts`, `MakerOverview`, `MakerRecord`, `MakerRecordOptions`, `MakerTools`, `NotifiableLoopHandle`, `OfferCandidate`, `OfferStage`, `OfferState`, `OfferStatusVerdict`, `OnceLock`, `OtherTakerIntentCheck`, `PayerHook`, `PayerPayment`, `PlanReason`, `PlanStep`, `PnlRow`, `PnlSummary`, `PreflightResult`, `PriceFields`, `QuorumVia`, `QuoteCheckedResult`, `QuoteFee`, `QuoteResult`, `ReceiptGuard`, `RecentTradeRow`, `RecentTrades`, `RefundRow`, `RefundsResult`, `ReleaseReport`, `ReleaseRule`, `ReleaseView`, `RiskAction`, `RiskCaps`, `RiskCheck`, `RiskGate`, `RoutedOfferGuard`, `RoutedOfferLeg`, `ScanClient`, `ScopedReceiptRoute`, `SelfCustodySignPayload`, `SelfCustodySignerHook`, `Settlement`, `SignedReconcile`, `SignedReconcileRow`, `Signer`, `SpendablePoa`, `StageEvent`, `StateStore`, `StreamEvent`, `StreamOptions`, `SubmissionLanded`, `SubmissionLandedOptions`, `SwapAlert`, `SwapAlertBase`, `SwapClient`, `SwapDaemonHandle`, `SwapFlowShape`, `SwapFlowSource`, `SwapRow`, `SwapStage`, `SwapTakes`, `TakeConflict`, `TakeConflictHint`, `TakeErrorSnap`, `TakeFlowOptions`, `TakeFlowResult`, `TakePath`, `TakePlan`, `TakeStashArgs`, `TakeStashReply`, `TakeStashState`, `TimeInput`, `TradeReleaseMode`, `TradeStep`, `TradeTiming`, `TradeWindow`, `UnsignedWrite`, `Unsupported`, `WaitForOfferResult`, `WaitForOptions`, `WaitForResult`, `WaitReadyOptions`, `Warming`, `Warning`, `WatchFillOptions`, `WindowOptions`, `WriteOptions`
+`AccountView`, `AlertType`, `AlertsApi`, `AutoPayHandle`, `AutoPayOptions`, `AutoSignEvent`, `AutoSignHandle`, `AutoSignOptions`, `AutoSignSkipReason`, `AutoSignSummary`, `BestOffer`, `BestOffers`, `BestQuote`, `BestQuoteLevel`, `BookCost`, `BookCostAsk`, `BookDeltaAsk`, `BookDeltaEvent`, `BookDeltaSnapshot`, `BookDeltaStreamEvent`, `BookDeltas`, `BookPayoutState`, `BookReadState`, `BuyFlowStep`, `BuyPrepareArgs`, `BuyPrepareFee`, `BuyPrepareRefusal`, `BuyPrepareReply`, `BuyPrepareSlot`, `BuyPrepareTx`, `CheckinOutcome`, `ClientOptions`, `CompleteCall`, `ComposeCheckedResult`, `DurableBuild`, `EndStage`, `ErrorClass`, `FastIndex`, `FastIndexBackfill`, `Fee`, `FillEvidence`, `FillResult`, `FreshHealth`, `FreshHealthFeed`, `FxRate`, `HostedCall`, `IntentCandidate`, `Journal`, `KeyStore`, `LadderPlan`, `LadderRung`, `ListSwapsOptions`, `LockStore`, `LockStoreLike`, `LoopHandle`, `MakerOfferPlan`, `MakerOriginCounts`, `MakerOverview`, `MakerRecord`, `MakerRecordOptions`, `MakerTools`, `NotifiableLoopHandle`, `OfferCandidate`, `OfferStage`, `OfferState`, `OfferStatusVerdict`, `OnceLock`, `OrdersRevokeReply`, `OrdersRevokeSubmitReply`, `OtherTakerIntentCheck`, `PayerHook`, `PayerPayment`, `PendingSwapRow`, `PendingSwaps`, `PendingTakeInput`, `PlanReason`, `PlanStep`, `PnlRow`, `PnlSummary`, `PreflightResult`, `PriceFields`, `QuorumVia`, `QuoteCheckedResult`, `QuoteFee`, `QuoteResult`, `ReceiptGuard`, `RecentTradeRow`, `RecentTrades`, `RefundRow`, `RefundsResult`, `ReleaseReport`, `ReleaseRule`, `ReleaseView`, `RiskAction`, `RiskCaps`, `RiskCheck`, `RiskGate`, `RoutedOfferGuard`, `RoutedOfferLeg`, `ScanClient`, `ScopedReceiptRoute`, `SelfCustodySignPayload`, `SelfCustodySignerHook`, `Settlement`, `SignedReconcile`, `SignedReconcileRow`, `Signer`, `SpendablePoa`, `StageEvent`, `StateStore`, `StreamEvent`, `StreamOptions`, `SubmissionLanded`, `SubmissionLandedOptions`, `SwapAlert`, `SwapAlertBase`, `SwapAskResult`, `SwapClient`, `SwapDaemonHandle`, `SwapFlowShape`, `SwapFlowSource`, `SwapIssue`, `SwapOfferResult`, `SwapRow`, `SwapStage`, `SwapTakes`, `SwapTtlResult`, `TakeConflict`, `TakeConflictHint`, `TakeErrorSnap`, `TakeFlowOptions`, `TakeFlowResult`, `TakePath`, `TakePlan`, `TakeStashArgs`, `TakeStashReply`, `TakeStashState`, `TimeInput`, `TradeReleaseMode`, `TradeStep`, `TradeTiming`, `TradeWindow`, `UnsignedWrite`, `Unsupported`, `V2Attestations`, `V2CancelGuardResult`, `V2CutoffGuardResult`, `V2ErrorDescriptor`, `V2ErrorKind`, `V2FillCheck`, `V2FillErrorClass`, `V2Intent`, `V2IntentList`, `V2IntentRow`, `V2MinGive`, `V2MinWant`, `V2OfferGuardResult`, `V2PreSignGuardResult`, `V2RefSpentGuardResult`, `V2Request`, `V2ReservationLife`, `V2ReservationTtl`, `WaitForOfferResult`, `WaitForOptions`, `WaitForResult`, `WaitReadyOptions`, `Warming`, `Warning`, `WatchFillOptions`, `WindowOptions`, `WriteOptions`
 
 ## `@poascan/sdk/keys-file` (Node only)
 
@@ -2614,7 +2748,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 
 | Name | Kind | Signature or value | What it does |
 | --- | --- | --- | --- |
-| `__version__` | constant | `'0.9.0'` | The installed package version. |
+| `__version__` | constant | `'0.9.1'` | The installed package version. |
 | `account` | function | `(minepoa, addr, **opts)` | account(minepoa, addr): GET /api/account/<addr> (keyless) and return parse_account. |
 | `ALERT_TYPES` | constant | `tuple` | Every POASwap alert type. |
 | `AUTO_PAY_MAX_BACKOFF_S` | constant | `60.0` | Longest auto-pay wait after errors, 60 s. |
@@ -2632,13 +2766,19 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `book_cost` | function | `(book, pair=None)` | GET /book flattened to the per-offer cost of taking the whole ask. |
 | `BOOK_DELTA_TYPES` | constant | `('offer_added', 'offer_removed', 'offer_changed', 'trade')` | The event types the GET /book/deltas polling feed carries in events[]: offer_added, offer_removed, offer_changed, trade. |
 | `book_deltas` | function | `(reply)` | GET /book/deltas?since=<v>[&pair=] normalized (S3, POASwap #219): the polling fallback for live book and trade deltas. |
+| `BOOK_DELTAS_STREAM_PATH` | constant | `'/book/deltas/stream'` | The POASwap path of the live book-deltas SSE stream, relative to the /api/v1 base: /book/deltas/stream (S10 item 4). |
 | `BookPayoutState` | function | `(*args, **kwargs)` | Type of a payout state. |
 | `build_buy_prepare` | function | `(offer=None, taker=None, payer=None, idempotency_key=None, slot=None, **rest)` | Build the unsigned POST for an idempotent Quick Buy prepare (items 15 and 20). |
+| `build_hosted_v2_intent_reserve` | function | `(offer=None, signed_tx=None)` | Build the hosted bring-your-own-bytes reservation request: POST /api/hosted/swap-v2-intent with body {"offer", "signed_tx"}. |
+| `build_v2_intent_reserve` | function | `(signed_fill)` | Build the self-custody reservation request: POST /api/swap-v2-intent with body {"fill": <your signed swap-fill v2>}. |
 | `BUY_APPROVALS_V1` | constant | `3` | The count of signing steps in the v1 buy flow (approve, sign_receipt, broadcast): 3. |
 | `BUY_FLOW_V1_STEPS` | constant | `tuple` | The taker's steps in the current v1 buy flow, in order, each marked signs (a wallet signature from you) or read (a poll); may_collapse marks the ones the v2 fewer-approvals work may fold. |
 | `BUY_PREPARE_PATH` | constant | `'/buy/prepare'` | The POASwap path of the idempotent Quick Buy prepare, relative to the /api/v1 base: /buy/prepare (the item 15 alias of /api/wallet/take/prep). |
+| `classify_v2_fill_error` | function | `(x)` | Sort a v2 fill error (from a status reply's fill_error_kind, or an error) into what to do next, per go.md: "temporary" a halt, a busy or frozen node, a rate limit, or an operator pause: the node retries by itself (backin... |
+| `clean_pending_takes` | function | `(takes)` | Validate and reduce caller takes to the wire shape [{"offer", "ref"?}]. |
 | `Client` | class | `(scan_base='https://poascan.io', swap_base='https://poaswap.io/api/v1', minepoa_base='https://minepoa.com', **kw)` | Client().scan.agent_profile("poa1...") and Client().swap.quote(pair="SOL-solana", side="buy", amount=0.1) scan_base and swap_base point each side elsewhere; every other keyword (timeout, max_retries, max_wait, max_respon... |
 | `DEFAULT_BASE` | constant | `'https://poascan.io'` | Default POAScan base URL, https://poascan.io. |
+| `delta_stream_event` | function | `(frame)` | Normalize one book-deltas SSE frame ({"event", "id", "data"} from the stream reader) into the S3 delta shapes. |
 | `DUPLICATE_REF` | constant | `'duplicate_ref'` | The code for a ref that was already handled: duplicate_ref. |
 | `DURABLE_BUILD_TTL_S` | constant | `900` | Seconds a durable nonce build holds the taker's slot (900). |
 | `END_STAGES` | constant | `('expired', 'cancelled', 'refunded', 'delisted')` | Stages that end an offer: expired, cancelled, refunded, delisted. |
@@ -2652,8 +2792,12 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `FLOW_STAGES` | constant | `tuple` | Stages of a takeFlow, from new to complete. |
 | `fresh_health` | function | `(reply)` | GET /api/v1/health normalized to a compact freshness view. |
 | `fx_rate` | function | `(fx)` | GET /fx normalized. |
+| `hosted_v2_intent_status_path` | function | `(offer=None, ref=None)` | The HOSTED status path for your own intent: GET /api/hosted/swap-v2-intent with the offer id and payment reference as query parameters. |
+| `HOSTED_V2_POLL_UNAVAILABLE` | constant | `'hosted_v2_poll_unavailable'` | reasonCode takeFlow returns when it refuses a hosted take of a swap v2 offer: its v1 receipt poll does not apply to v2. |
 | `INTENT_SETTLE` | constant | `30.0` | Post-503 settle wait in seconds (30). |
 | `INTENT_SETTLE_POLL` | constant | `5.0` | Post-503 settle poll interval in seconds (5). |
+| `is_v2_error_code` | function | `(code)` | True when a code is a recognized swap v2 error code. |
+| `is_v2_paused` | function | `(x)` | True when a reply or error says swaps v2 are paused (code v2_paused). |
 | `judge_fill` | function | `(reply)` | Classify one /watch or /status reply. |
 | `KILL_SWITCH_ENV` | constant | `'POASCAN_KILL_SWITCH'` | The environment variable that halts every new offer, take and payment: POASCAN_KILL_SWITCH. |
 | `LADDER_CURVES` | constant | `('linear', 'geometric')` | The price curves ladder_plan can lay out between the low and high price per 1,000,000 POA (linear, geometric). |
@@ -2667,14 +2811,18 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `MINEPOA_READ_TIMEOUT` | constant | `8.0` | Default minepoa read timeout in seconds (8). |
 | `MinepoaClient` | class | `(base_url='https://minepoa.com', **kw)` | minepoa.com, the network's own API: the reads the hosted flow needs and the writes your own signer authorizes (poascan.flow). |
 | `models` | module |  | Typed models generated from the POASwap spec. |
+| `MY_SWAPS_PENDING_MAX` | constant | `20` | The per-call cap for my_swaps_pending: at most 20 takes in one read (S10 item 5). |
+| `MY_SWAPS_PENDING_PATH` | constant | `'/my/swaps/pending'` | The POASwap path of the batched pending-swaps read, relative to the /api/v1 base: /my/swaps/pending (S10 item 5). |
 | `no_fee_override` | function | `(options)` | Raise on any client-side fee-bypass or override parameter; return the options unchanged when clean. |
 | `NO_RESOLVED_TAKES` | constant | `'No resolved takes'` | The label for a maker with no resolved takes in the window. Show it, never 0%. |
 | `NONCE_REFRESH_LAMPORTS` | constant | `5000` | Lamports (5000) a nonce refresh costs, used by the take plan to check the taker can afford it. |
 | `OFFER_OPEN_STATES` | constant | `set` | Offer states that count as still open (open, live, held, taken, pending_receipt, receipt_ready, payment_held, payment_held_awaiting_receipt). |
 | `OFFER_STAGES` | constant | `tuple` | Stages an offer moves through, from open to filled. |
 | `OFFER_STATES` | constant | `tuple` | The offer states the book reports. |
-| `OFFER_TTL` | constant | `dict` | Offer lifetime limits in seconds: default and recommended 86400, min 60, max 2592000. |
+| `OFFER_TTL` | constant | `dict` | Offer lifetime limits in seconds: default and recommended 86400, min 61, max 2592000. |
 | `OfferState` | function | `(*args, **kwargs)` | Type of an offer state. |
+| `ORDERS_PATH` | constant | `'/orders'` | The POASwap orders base, relative to the /api/v1 base: /orders. A stash ref (the payment signature) is its orders ref. |
+| `ORDERS_REVOKABLE_STATES` | constant | `('checked', 'registered', 'receipt_ready')` | The order states where a revoke still works: checked, registered and receipt_ready; paying and any later state answer 409 too_late. |
 | `ORPHAN_REFUND_PATH` | constant | `str` | How to ask for a refund of an orphan payment. The SDK never moves funds. |
 | `parse_account` | function | `(body, addr=None)` | Normalize a GET /api/account/<addr> body. |
 | `parse_buy_prepare` | function | `(reply)` | Normalize a Quick Buy prepare reply (items 15 and 20). |
@@ -2685,6 +2833,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `parse_swap_event` | function | `(secret, body, headers, tolerance=300, now=None)` | Verify a POASwap delivery, then return its JSON body. |
 | `payout_state_of` | function | `(payout) -> Literal['verified', 'unverified', 'unknown']` | payout.state as one of PAYOUT_STATES. |
 | `PAYOUT_STATES` | constant | `('verified', 'unverified', 'unknown')` | Payout address states: verified, unverified, unknown. |
+| `pending_swaps` | function | `(reply)` | POST /my/swaps/pending normalized: the per-take pending state in input order under "rows". |
 | `POA_CHAIN_ID` | constant | `'poa-mainnet-1'` | The chain id used in receipts and transactions, poa-mainnet-1. |
 | `POA_MICROS` | constant | `1000000` | POA base units in one whole POA (1,000,000; six decimals). |
 | `POA_UNIT` | constant | `dict` | Says POA amounts are whole POA, not base units. |
@@ -2693,6 +2842,8 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `PREPARE_TX_KINDS` | constant | `('setup', 'payment')` | The unsigned transaction kinds a Quick Buy prepare returns, in sign order: setup (one-time nonce account) then payment. |
 | `price_fields` | function | `(reply)` | GET /api/v1/price normalized. |
 | `rate_label` | function | `(rate)` | "83%" from a release rate (0 to 1; a value above 1 is already a percent), "No resolved takes" for None. |
+| `read_v2_intent` | function | `(reply)` | Normalize a single v2 intent status reply (self-custody POST answer or hosted GET answer). |
+| `read_v2_intent_list` | function | `(reply)` | Normalize the PUBLIC intent list reply for an offer (GET /api/swap-v2-intents/<offer_id>): a list of [{"ref", "taker", "state", "created", "why"?, "fill"?}]. |
 | `recent_trades` | function | `(reply)` | GET /trades/recent normalized. |
 | `RELEASE_SOURCE` | constant | `dict` | Where a release is read: minepoa /api/swaps/<id> (state filled with its fill txids), never close records (they carry only escrow_refunds). |
 | `RISK_DEFAULTS` | constant | `dict` | The default risk limits: per trade, per 24 h, open offers and native caps. |
@@ -2708,9 +2859,13 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `SWAP_FEE_BP` | constant | `100` | The 1% POASwap swap fee in basis points (100 = 1%); POASwap sets and applies it once server-side and the SDK only mirrors it, not configurable from here. |
 | `swap_flow_shape` | function | `(info, prefer='auto', now=None)` | swap_flow_shape(info, prefer="auto", now=None): the buy flow shape, feature-detected from a server-info object the caller fetched. |
 | `SWAP_FLOW_VERSIONS` | constant | `('v1', 'v2')` | The buy flow shape versions swap_flow_shape reports: v1 (the current flow) and v2 (fewer buy approvals). |
+| `SWAP_LIMITS` | constant | `dict` | Frozen shared swap limits the ask and TTL validators enforce: ttl_min 61, ttl_max 2592000, per asset decimals and SDK max ask, and the 2^64 lamport ceiling. |
 | `SWAP_RELEASE_ON_QUORUM_AT` | constant | `1796500800` | Unix time (12:00 PM PT, Sat Dec 5 2026) when release moves from the next walk to the fifth attestation. |
 | `SWAP_STAGES` | constant | `tuple` | The swap stages from offered to filled. |
 | `swap_takes` | function | `(row)` | The take history of one swap row, normalized. |
+| `SWAP_V2_FIELDS` | constant | `('v', 'release', 'raw', 'proof')` | The self-custody tx fields that mean swap v2 when present on a swap-offer or swap-fill builder input: v, release, raw, proof. |
+| `SWAP_V2_MIN_GIVE` | constant | `'1'` | The SDK default minimum give (POA lock) for a NEW v2 offer as a whole-POA decimal string (1); the node min_give wins when it refuses, and existing offers are not re-checked. |
+| `SWAP_V2_MIN_WANT` | constant | `dict` | Per (asset, chain) minimum v2 want as whole-asset decimal strings (SOL 0.001 on solana, ETH 0.0001 on ethereum and 0.00001 on base); operator-tunable, the node min_want wins when it refuses. |
 | `SwapClient` | class | `(base_url='https://poaswap.io/api/v1', **kw)` | POASwap: the swap book, quotes and the dry run compose, from POASwap's public spec. |
 | `SwapStage` | function | `(*args, **kwargs)` | Type of a swap stage. |
 | `TAKE_PATHS` | constant | `('hosted', 'node', 'self_custody')` | The take paths a held or filled swap row can carry: hosted, node or self_custody. |
@@ -2723,6 +2878,26 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `TRADE_STEP_MEDIANS_S` | constant | `dict` | Median seconds each trade step took. |
 | `TRADE_STEPS` | constant | `tuple` | The steps of a trade, from take to released. |
 | `unsupported_buy_prepare` | function | `()` | The normalized reply for a prepare on a POASwap where POASWAP_QUICK_BUY_PREP is off (no /buy/prepare in the live spec): the same shape with "unsupported" True, so callers branch on reply["unsupported"] without a raised N... |
+| `v2_cancel_guard` | function | `(expires_ts=None, now_ts=None, params=None)` | Guard a maker cancel of an unfilled v2 offer (the "cancel" guard). |
+| `v2_cutoff_guard` | function | `(expires_ts=None, now_ts=None, chain=None)` | BLOCKER guard for taking a v2 offer: an offer whose remaining life is at or below the per-chain intent cutoff can never be reserved, so a taker must refuse BEFORE signing any payment (nothing is paid). |
+| `V2_ERROR_CODES` | constant | `dict` | Frozen map of a known swap v2 node refusal code to its kind, retry flag, carried fields (min_want and chain, min_give, cancel_after_ts, next_nonce) and a fixed guidance line. |
+| `V2_ERROR_KINDS` | constant | `tuple` | The routing kinds a swap v2 error sorts into: hard, resign, conflict, reserved, mine, paused, retryable, reauth. |
+| `v2_error_of` | function | `(e)` | Sort a node error into a typed swap v2 descriptor: {"code", "known", "kind", "retry", "status", "fields", "guidance"} known is True for a recognized v2 code (kind, retry and guidance come from V2_ERROR_CODES, fields carr... |
+| `V2_FILL_CLOCK_SKEW_S` | constant | `120` | A fill ts more than this many seconds (120) ahead of the node clock is treated as a bad clock and refused, not sent: re-sign with a fresh ts. |
+| `V2_FILL_MAX_AGE_S` | constant | `90` | A v2 self-custody fill is stale once it is older than this many seconds (90): re-sign with the same proof, your next nonce and a fresh ts. |
+| `V2_INTENT` | constant | `dict` | Constants for the v2 intent path: the relative paths, per-chain min_want defaults and native assets, the intent cutoff and reservation TTL seconds, the hosted signed_tx limit and the /api/params keys; per-chain values are UNVERIFIED against a live node. |
+| `v2_intent_status_path` | function | `(offer_id)` | The PUBLIC status path for an offer: GET /api/swap-v2-intents/<offer_id>. |
+| `V2_LATE_PAYMENT_WINDOW_S` | constant | `259200` | The window in seconds a late v2 payment can still land and release an intent after it is freed or dead, so the freed guidance keeps warning not to pay: 259200 (72 h). |
+| `v2_min_give` | function | `(params=None)` | The v2 minimum POA GIVE a new offer must lock. |
+| `V2_MIN_GIVE_POA` | constant | `1` | The node default minimum give on a new swap v2 offer, in whole POA (1). Pass as makerOfferPlan minGive to pre-flight it; a smaller give fails with v2_give_below_min before you sign. POASwap sets and enforces it; the SDK only mirrors it. |
+| `v2_min_want` | function | `(chain, params=None)` | The v2 minimum want for a chain. |
+| `v2_pre_sign_guard` | function | `(intent_list=None, taker=None, ref=None)` | S11.5 item 6, the blocking default before building: never sign a v2 payment for an offer whose intents already hold a reserved, broadcast or landed row (one payment per v2 offer). |
+| `v2_ref_spent_guard` | function | `(intent_list=None, ref=None)` | S11.5 item 6, R1 (minepoa v0.159.0-ceiling-2283, poascan #323): a v2 payment ref is single-use ACROSS ALL offers. |
+| `v2_reservation_life` | function | `(reply=None, chain=None, now_ts=None, created_ts=None)` | The reservation LIFECYCLE view of a v2 intent, from a status reply (self-custody POST answer, hosted GET answer or one public list row) plus the chain and the current time. |
+| `v2_reservation_ttl` | function | `(chain, reply=None)` | The reservation lifetime (seconds) for a chain. |
+| `V2_RESERVE_CODES` | constant | `dict` | The reservation refusal codes from go.md (reference only, no logic): on each the intent is not registered and nothing is broadcast. |
+| `validate_v2_fill` | function | `(signed_fill)` | Validate a signed swap-fill v2 the caller built and signed themselves (NOT broadcast). |
+| `validate_v2_offer` | function | `(amount=None, want=None, expires_ts=None, ts=None, params=None)` | Guard a v2 offer a maker is about to post (the "offer" guard). |
 | `verify_any` | function | `(secret, body, headers, tolerance=300, now=None)` | Verify a delivery from either side by its headers. |
 | `verify_signature` | function | `(secret, body, signature, timestamp, tolerance=300, now=None)` | True when signature matches the raw body and timestamp is within tolerance seconds. |
 | `verify_swap_signature` | function | `(secret, body, signature, timestamp=None, tolerance=300, now=None)` | True for a valid POASwap delivery (either signature form); raises SignatureError otherwise. |
@@ -2766,7 +2941,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `is_stash_terminal` | function | `(status)` | True when a stash status is terminal (filled, expired or revoked); False for any live or unknown state. |
 | `is_unknown_write_outcome` | function | `(e)` | True for an error after which a write may or may not have landed (timeout, network, 5xx, 524). |
 | `ladder_plan` | function | `(pair, poa, steps, *, low_price_per_1m=None, high_price_per_1m=None, curve='linear', ttl_seconds=None, verified_address=None, idempotency_key=None)` | Plan a ladder of maker sell offers for one pair, as data. |
-| `maker_offer_plan` | function | `(pair, poa, want_amount=None, price_per_1m=None, ttl_seconds=None, verified_address=None, idempotency_key=None)` | Plan for posting one sell offer, as data. |
+| `maker_offer_plan` | function | `(pair, poa, want_amount=None, price_per_1m=None, ttl_seconds=None, verified_address=None, idempotency_key=None, min_give=0)` | Plan for posting one sell offer, as data. |
 | `MemoryKeyStore` | class | `()` | In-memory key store. |
 | `MemoryLockStore` | class | `()` | An in-memory once-lock store. |
 | `MemoryStateStore` | class | `()` | In-memory state store {get, set, delete}. |
@@ -2789,6 +2964,8 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `parse_ladder` | function | `(body)` | Normalize a server GET /ladder body (SwapClient().ladder(...)) into {"rungs": [...], "total_poa", "raw"}. |
 | `parse_maker_overview` | function | `(body)` | Normalize GET /makers (SwapClient().makers(agent=...)) into one Agent's maker record. |
 | `parse_maker_tools` | function | `(body)` | Normalize GET /maker/tools (SwapClient().maker_tools(agent=..., rl=...)) into {"agent", "address", "stats", "relist", "relist_next", "composer", "note", "safety", "custody", "fee_bp", "raw"}. |
+| `parse_orders_revoke` | function | `(body)` | S10: normalize POST /orders/{ref}/revoke into {"ref", "order", "nonce_advance", "raw"}. |
+| `parse_orders_revoke_submit` | function | `(body)` | S10: normalize POST /orders/{ref}/revoke/submit (the wallet's already-signed advance) into {"ref", "order", "raw"}. |
 | `parse_take_stash` | function | `(body)` | Normalize a stash reply (from POST /take/stash or GET /take/stash/<ref>): {"ref", "status", "hold_until", "expires_ts", "terminal", "raw"}. |
 | `payment_ref_from` | function | `(obj)` | Payment / take ref from a status row, take reply, or minepoa intent. |
 | `poa` | function | `(amount)` | poa(25000) is {"amount": 25000.0, "unit": "POA"}. |
@@ -2836,6 +3013,8 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `take_path` | function | `(custody=None, hosted_bearer=None, offer=None)` | W23: which take path does this wallet have? |
 | `test_mark_of` | function | `(requested, reply, book_ask=None)` | (item 5): did the test flag stick? |
 | `trade_timing` | function | `(steps=None, now=None, release_mode=None, attestations=None, activation_at=1796500800, quorum_via=None)` | trade_timing({take, receipt, broadcast, landed, fill, att1, att5, released}, now=..., release_mode=..., attestations=...): per-step timestamps, the observed durations between steps, and an eta for "both paid" (released:... |
+| `unsupported_revoke` | function | `(ref=None)` | S10: the normalized reply for a cancel on a POASwap where POASWAP_ORDERS is off (no /orders/{ref}/revoke in the live spec): the revoke shape with "unsupported" True, so callers branch on reply["unsupported"] without a ra... |
+| `unsupported_revoke_submit` | function | `(ref=None)` | S10: the unsupported reply for the revoke submit (no nonce_advance leg): {"ref", "order", "unsupported", "raw"}. |
 | `unsupported_stash` | function | `(ref=None)` | S5: the normalized reply for a stash call on a POASwap where POASWAP_TAKE_FINISH is off (the /take/stash route is absent from the live spec): the stash reply shape with "unsupported" True, so callers branch on reply["uns... |
 | `unwrap_swap_row` | function | `(row)` | Unwrap POAScan's {offer, events, meta} envelope so payment fields, fill_txid and taker_credit are on the row. |
 | `verify_alert_signature` | function | `(secret, raw_body, headers, tolerance=300, now=None)` | Check a webhook delivery and return the typed alert. |
@@ -2853,7 +3032,11 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `base58_encode` | function | `(b)` | Base58 encode bytes. |
 | `build_unsigned_tx` | function | `(minepoa, type, from_=None, signer=None, nonce=None, cid=None, ts=None, now=<built-in function time>, chains_check=True, **fields)` | Build the canonical UNSIGNED PoA tx body, exactly as the minepoa self-custody CLI netBuild does: {...fields, from, nonce: next_nonce, parents: [], ts, cid}. |
 | `check_signer_hook` | function | `(signer, need_address=True)` | Validate a caller-supplied signer hook. |
+| `check_swap_v2_cancel_grace` | function | `(expires_ts=None, settle_grace_s=None, now=None)` | Check a v2 swap-cancel against the settle grace. |
+| `check_swap_v2_min_give` | function | `(give=None, min_give=None, existing=None)` | Pre-flight check a NEW v2 offer's give (the POA lock) against the minimum, before anything is signed. |
+| `check_swap_v2_min_want` | function | `(asset=None, chain=None, want=None, min_want=None)` | Check a v2 want against the per (asset, chain) minimum. |
 | `intent_request` | function | `(offer, signed_tx)` | Step 1 request: register the taker's SIGNED (not broadcast) external payment. |
+| `is_swap_v2_offer` | function | `(row)` | True when an offer row is a swap v2 (attested release) offer: v is 2 or "2", release is "attested", or a nested offer/body says so. |
 | `micros_to_poa` | function | `(micros)` | Convert micro-POA to a whole POA string. |
 | `poa_canonical` | function | `(v)` | Canonical JSON: keys sorted at every level, no spaces. |
 | `poa_to_micros` | function | `(amount)` | Convert whole POA to micro-POA. |
@@ -2862,10 +3045,18 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `read_chain_id` | function | `(minepoa)` | Read minepoa GET /api/params chain_id (read only). |
 | `read_next_nonce` | function | `(minepoa, address)` | Read minepoa GET /api/nonce/<addr> (read only). |
 | `receipt_message` | function | `(offer, offer_id=None, taker=None, ref=None, chain_id='poa-mainnet-1', amount_micros=None)` | The maker release receipt message, exactly as the engine verifies it (poa-cli externalReceiptMsg): "poa-swapfill-v1:" + canonical({chain_id, offer, maker, taker, poa_amount, want_chain, want_asset, want_amount, want_to,... |
+| `resolve_offer_version` | function | `(minepoa, offer, cache=None)` | Resolve a swap offer's version from the signed offer body at /api/explorer/tx/<offer> (read-only, cached). |
 | `self_custody_broadcast_gate` | function | `(minepoa, offer, ref, taker=None, receipt=None, recv_sig=None, offer_row=None, chain_id=None)` | Taker side, self-custody payment gate (0.6.8 other_taker_intent guard, plus receipt verification). |
 | `sign_offer_receipt` | function | `(minepoa, offer, offer_id=None, ref=None, taker=None, receipt_signer=None, chain_id=None, allow_later=False, intents_read=None)` | Maker side, self-custody: sign the release receipt for exactly ONE intent (offer, ref) through the caller's receipt signer hook. |
 | `sign_tx` | function | `(built, signer)` | Hand the signing bytes of an unsigned tx to the caller's signer hook and attach the returned signature. |
 | `submit_signed_tx` | function | `(minepoa, signed, approve=None, dry_run=True, send=None, timeout=180.0, receipt_signer=None, auto_sign=None, auto_sign_options=None)` | Submit a signed PoA tx: POST /api/submit {kind: "tx", body}. |
+| `submit_v2_intent` | function | `(minepoa, signed_fill, approve=None, dry_run=True, send=None, timeout=180.0, fill_ts=None, node_now_ts=None, now=<built-in function time>, max_fill...` | S11.5 item 2: the self-custody v2 intake client. |
+| `swap_v2_cancel_after` | function | `(expires_ts, settle_grace_s)` | The earliest unix-seconds time a v2 swap-cancel is allowed: expires_ts + settle_grace_s. |
+| `swap_v2_min_give` | function | `()` | The SDK default minimum v2 give (POA lock) for a new offer, as a whole-POA decimal string. |
+| `swap_v2_min_want` | function | `(asset, chain)` | The minimum v2 want for (asset, chain) as a decimal string, or None when the pair has no published v2 minimum. |
+| `validate_swap_ask` | function | `(chain=None, asset=None, amount=None, max_ask=None)` | Validate a swap ask. |
+| `validate_swap_offer` | function | `(amount=None, want=None, expires_ts=None, ts=None)` | Validate a swap offer the self-custody builder is about to sign. |
+| `validate_swap_ttl` | function | `(seconds)` | Validate a swap TTL in whole seconds. |
 
 ## Maker auto-sign
 
@@ -2954,6 +3145,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `HostNotAllowed` | class | `(message, status=None, code=None, retry_after=None, body=None, warming=False)` | The request would have gone to a host other than the client's configured base URL. |
 | `is_latched` | function | `(x)` | True when an error body or message says a slot is latched or a duplicate slot. |
 | `is_missing` | function | `(x)` | True for a result or error that means "no such thing": an answer with found false, a 404, or an error whose body says found false. |
+| `is_swap_v2_unsupported` | function | `(e)` | True for a SwapV2UnsupportedError or any error whose code is "swap_v2_unsupported". |
 | `is_warming` | function | `(x)` | True while minepoa.com is warming up after a restart: a 503 warming error, or an answer whose meta.node_warming is set (POAScan is serving its archive). |
 | `normalize_fee` | function | `(reply)` | One fee object from a reply that may carry two (a top-level fee and fill.fee) or flat fee_bp, fee_pct, fee_poa fields. |
 | `NotFound` | class | `(message, status=None, code=None, retry_after=None, body=None, warming=False)` | 404: unknown route or subject. |
@@ -2967,6 +3159,8 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `ResponseTooLarge` | class | `(message, status=None, code=None, retry_after=None, body=None, warming=False)` | The answer was bigger than max_response_bytes. |
 | `RetryAfterTooLong` | class | `(message, status=None, code=None, retry_after=None, body=None, warming=False)` | The server asked to wait longer than max_wait. |
 | `SlotLatched` | class | `(message, status=None, code=None, retry_after=None, body=None, warming=False)` | A "slot latched" or duplicate-slot answer. |
+| `SwapV2UnsupportedError` | class | `(message='swap v2 take goes through the node intent path (POST /api/swap-v2-intent); this SDK version does not build the v2 fill yet', reason=None)` | A swap v2 (attested release) flow this SDK version does not build. |
+| `SwapValidationError` | class | `(message, issues=None)` | A swap ask, TTL or offer the builders refuse to sign. |
 | `Unauthorized` | class | `(message, status=None, code=None, retry_after=None, body=None, warming=False)` | 401: a missing or refused token. |
 | `Unavailable` | class | `(message, status=None, code=None, retry_after=None, body=None, warming=False)` | 503: busy or warming; wait retry_after seconds. |
 | `WaitTimeout` | class | `(message, status=None, code=None, retry_after=None, body=None, warming=False)` | A wait ran out before the thing it waited for happened. |

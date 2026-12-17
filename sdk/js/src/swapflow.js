@@ -34,7 +34,7 @@ const signCount = (steps) => steps.reduce((n, s) => n + (s.signs ? 1 : 0), 0);
 export const BUY_APPROVALS_V1 = signCount(BUY_FLOW_V1_STEPS);
 
 const UNVERIFIED_V2 = Object.freeze([
-  "the exact swap v2 transaction format and cancel rules",
+  "the swap v2 cancel rules (the offer, fill, payment and chains-update transaction shapes are now documented in the swapguard S9 contract)",
   "whether the buy claim/receipt step disappears",
   "batching of cancel plus relist",
 ]);

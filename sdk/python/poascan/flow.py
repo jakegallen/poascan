@@ -23,6 +23,13 @@ from . import intents as _intents
 from concurrent.futures import ThreadPoolExecutor
 
 from .plan import new_idempotency_key, quote_to_take, preflight, fill_confirmed, fill_id_of, stuck_clock, attestations_of, is_idempotency_key, awaiting_attestation_of, ask_price_per_1m, best_same_side_ask_px, off_market_check, maker_addr, book_read_state, swap_of
+from .swapguard import validate_swap_ask as _validate_swap_ask
+from .selfcustody import resolve_offer_version as _resolve_offer_version
+
+# S11.4(b): the reason_code take_flow returns when it refuses a hosted take of a swap v2 (attested release) offer because its v1
+# /api/swap-intents receipt poll does not apply to v2 (a v2 take goes through the intent path: build_v2_intent_reserve /
+# build_hosted_v2_intent_reserve). Not a server flag: an SDK-only, read-only, fail-safe refusal.
+HOSTED_V2_POLL_UNAVAILABLE = "hosted_v2_poll_unavailable"
 
 OFFER_STAGES = ("open", "taken", "payment_held_awaiting_receipt", "payment_held", "pending_receipt", "receipt_ready", "awaiting_taker_broadcast", "fill_pending", "filled", "attesting", "settled")
 END_STAGES = ("expired", "cancelled", "refunded", "delisted")
@@ -1470,11 +1477,6 @@ def reclaim(swap, offer_id, signer, approve, store=None, lock=None, retry_once=F
     return {"status": "verified" if verified else "sent_unverified", "offer": offer_id, "state": state, "key": key}
 
 
-def _trim(n, d):
-    s = f"{float(n):.{d}f}"
-    return s.rstrip("0").rstrip(".") if "." in s else s
-
-
 def create_offer_safe(swap, plan, agent, signer, approve, store=None, lock=None, retry_once=False, min_wait=300.0, send=None, minepoa=None, now=time.time, test=False, allow_off_market=False):
     """Create an offer without ever retrying blind. plan is a maker_offer_plan result (ok must be True); agent is your poa1 address. READ minepoa's offer docs first.
     One send per intent with a stable Idempotency-Key. After a timeout or 5xx the helper does NOT resend: it reads minepoa /api/swaps for your offer (same maker, size and price,
@@ -1541,6 +1543,12 @@ def create_offer_safe(swap, plan, agent, signer, approve, store=None, lock=None,
         rec = dict(rec, off_market_warning=om["reason"] if om["warn"] else None)
     except E.PoascanError:
         pass
+    # S9 part 1: send the canonical ask string, never a float truncated with _trim (which turned a sub-lamport ask into "0" and
+    # mispriced the offer). Refuse when the ask is not a valid plain decimal or rounds to zero at the asset's precision.
+    askv = _validate_swap_ask(chain=p["chain"], asset=p["asset"], amount=p["want_amount_str"] if isinstance(p.get("want_amount_str"), str) else str(p["want_amount"]))
+    if not askv["ok"] or askv["canonical"] == "0":
+        bad = next((i for i in askv["issues"] if i["code"] != "unknown_asset_precision"), {})
+        return {"status": "blocked", "reasons": [f"want_amount is not a valid ask (zero, sub-unit, or not a plain decimal): {bad.get('msg', 'invalid')}"], "ask": askv}
     ap = _approved(approve, {"kind": "swap-offer", "params": p, "idempotency_key": rec["key"], "test": bool(test)})
     if not ap["ok"]:
         return {"status": "declined", "reasons": [ap["reason"]]}
@@ -1549,7 +1557,7 @@ def create_offer_safe(swap, plan, agent, signer, approve, store=None, lock=None,
     rec = dict(rec, attempts=rec["attempts"] + 1)
     store.set(rkey, rec)
     r = _send_write(minepoa, {"method": "GET", "path": "/api/hosted/swap-offer", "headers": {"Idempotency-Key": rec["key"]},
-                              "query": {**{"amount": f"{float(p['amount']):.6f}", "chain": p["chain"], "asset": p["asset"], "want_amount": _trim(p["want_amount"], 9), "to": p["to"], "ttl": p["ttl"]}, **({"test": True} if test else {})}},
+                              "query": {**{"amount": f"{float(p['amount']):.6f}", "chain": p["chain"], "asset": p["asset"], "want_amount": askv["canonical"], "to": p["to"], "ttl": p["ttl"]}, **({"test": True} if test else {})}},
                     signer, "swap-offer", {"params": p}, send)
     if r["status"] == "not_accepted":
         lock.clear(f"create:{rec['key']}:{rec['attempts']}")
@@ -2049,7 +2057,7 @@ def _first_take_intent(minepoa, offer_id):
 def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=None, alerts=None, until="filled", notify=None, on_stage=None, recheck=True, wait_ready=True,
               ready_timeout=45 * 60.0, receipt_timeout=24 * 3600.0, fill_timeout=3600.0, settle_timeout=3600.0, poll=30.0, now=time.time,
               stuck_after=20 * 60.0, on_stuck=None, on_awaiting_attestation=None, key=None, dry_run=False, allow_off_market=False, reset_conflict=False, cache=None, taker=None, auto_complete=False, take_timeout=TAKE_TIMEOUT,
-              custody=None, hosted_bearer=None, intent_settle=None, intent_settle_poll=None, settle_sleep=None):
+              custody=None, hosted_bearer=None, intent_settle=None, intent_settle_poll=None, settle_sleep=None, offer_version_cache=None):
     """The hands-off buy: window, preflight, intent (pinned and rechecked), approve, signer, take, wait for the receipt, complete, wait for the fill (and settlement when until="settled").
     READ minepoa's docs (go.md, skill.md) before relying on this. The SDK never signs and never holds a key: signer({"kind": "take" | "complete" | "job-poll", "request", "intent"}) gets
     the unsigned request and returns {"headers": ...} with your credential (or pass send= to transport it yourself). approve(intent) must return True: put your mandate checks (caps,
@@ -2145,6 +2153,19 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
         err = rec.get("last_take_error") or rec.get("lastTakeError") or {}
         return isinstance(err, dict) and (err.get("http_status") == 409 or err.get("httpStatus") == 409)
 
+    # S11.4(b): the hosted take (POST /api/hosted/swap-take, then the v1 /api/swap-intents receipt poll) does not apply to a swap v2
+    # (attested release) offer. take_flow does not drive a v2 hosted take (that goes through the intent path:
+    # build_v2_intent_reserve / build_hosted_v2_intent_reserve), so a FRESH hosted take on a positively detected v2 offer is refused
+    # here, read-only, with nothing written and nothing sent, so the SDK never runs the v1 receipt flow against a v2 offer. The
+    # /api/swaps row carries no v/release, so the version is read from /api/explorer/tx (cached, one read per offer, shared with the
+    # self-custody guard). An unreadable version proceeds as v1: a hosted take is built and paid by the node, not by an SDK-signed
+    # payment, so there is no self-custody fund-loss path here (unlike build_self_custody_fill, which fails closed on an unreadable
+    # version). A take that already went out is never blocked on resume.
+    if not take_sent():
+        ver = _resolve_offer_version(minepoa, offer_id, offer_version_cache)
+        if ver["is_v2"]:
+            return out("unsupported", would=None, reason_code=HOSTED_V2_POLL_UNAVAILABLE, swap_v2=True,
+                       reasons=["hosted take of a swap v2 (attested release) offer does not run through take_flow: the SDK would poll the v1 receipt flow, which does not apply to v2. Take it through the v2 intent path (build_hosted_v2_intent_reserve for hosted bring-your-own-bytes, or build_v2_intent_reserve around a swap-fill you signed)."])
     if not (isinstance(raw, dict) and raw.get("v") == 1):
         save()
     if take_conflicted():

@@ -6,12 +6,17 @@ The SDK never receives, stores or logs a private key: a signer object that carri
 The hosted bearer path (poascan.flow) is untouched. Stdlib only."""
 import hashlib
 import json
+import math
 import re
 import time
 
 from . import errors as E
 from . import evm as _evm
+from .errors import SwapValidationError, SwapV2UnsupportedError
+from .swapguard import validate_swap_offer, is_swap_v2_offer
 from .intents import (read_offer_intents, multi_intent_view, other_taker_intent_check, offer_state_of_row, checkin_outcome)
+from .swapintent import (V2_INTENT, V2_RESERVE_CODES, validate_v2_fill, build_v2_intent_reserve, read_v2_intent,
+                         v2_intent_status_path, is_v2_paused)
 
 POA_CHAIN_ID = "poa-mainnet-1"
 _B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
@@ -250,6 +255,44 @@ def _read_json(client, path):
         return {"ok": False, "body": getattr(e, "body", None), "status": getattr(e, "status", None), "reason": E.clean_text(str(e), 120)}
 
 
+# S11.4(a): a swap offer row read from /api/swaps carries no v and no release label, so the pure is_swap_v2_offer row check can miss a
+# v2 offer. The signed offer body at GET /api/explorer/tx/<offer_id> (the documented "v2 read fields" endpoint; /api/tx is not
+# documented for this and is paused live) carries the version, so the take guard resolves it there: read-only, cached, one read per
+# offer. A readable body is only proof of v1 when it is actually this offer: the explorer row id must match and the type must be
+# swap-offer (top level or nested under .body); anything else is left unknown so the caller fails closed rather than assume v1. A
+# readable, confirmed body with no v2 markers is v1 (the offer body always carries the version). Only confirmed reads are cached, so a
+# transient miss (or a wrong/error/warming body) can retry.
+_SWAP_V2_TX_CACHE_MAX = 256
+_offer_version_cache = {}  # offer_id -> {"is_v2": bool} (confirmed reads only)
+
+
+def resolve_offer_version(minepoa, offer, cache=None):
+    """Resolve a swap offer's version from the signed offer body at /api/explorer/tx/<offer> (read-only, cached). Returns {read, is_v2}; never throws."""
+    c = _offer_version_cache if cache is None else cache
+    key = str(offer if offer is not None else "")
+    # A malformed offer id is never built into the read path: fail closed (unverified) rather than interpolate it raw.
+    if not _HEX64.match(key):
+        return {"read": False, "is_v2": False}
+    if key in c:
+        return {"read": True, "is_v2": c[key]["is_v2"]}
+    r = _read_json(minepoa, "/api/explorer/tx/" + key)
+    if not r.get("ok") or not isinstance(r.get("body"), dict):
+        return {"read": False, "is_v2": False}
+    b = r["body"]
+    # Only treat "no v2 markers" as v1 when this body is actually this swap offer: id must match and type must be swap-offer
+    # (top level or nested under .body). Any other 200 JSON (an error, a warming notice, a wrong tx) stays unverified and is not cached.
+    nested = b.get("body") if isinstance(b.get("body"), dict) else None
+    id_ok = str(b.get("id") or "") == key
+    type_ok = b.get("type") == "swap-offer" or (nested is not None and nested.get("type") == "swap-offer")
+    if not id_ok or not type_ok:
+        return {"read": False, "is_v2": False}
+    is_v2 = is_swap_v2_offer(b)
+    if len(c) >= _SWAP_V2_TX_CACHE_MAX:
+        c.pop(next(iter(c)))  # evict oldest
+    c[key] = {"is_v2": is_v2}
+    return {"read": True, "is_v2": is_v2}
+
+
 def read_next_nonce(minepoa, address):
     """Read minepoa GET /api/nonce/<addr> (read only)."""
     if not _POA_ADDR.match(str(address or "")):
@@ -365,7 +408,22 @@ def build_unsigned_tx(minepoa, type, from_=None, signer=None, nonce=None, cid=No
     addr = from_ or (_hook_parts(signer)[0] if signer is not None else None)
     if not _POA_ADDR.match(str(addr or "")):
         raise ValueError("from_ (or signer.address) must be a poa1 address")
+    # S9 part 1: refuse swap v2 (attested release) at the builder. No silent drop of v, release, raw or proof; a v other than 2
+    # answers v2_unknown_version at the node. Part 2 adds the real v2 builders; until then take a v2 offer through the node intent path (POST /api/swap-v2-intent).
+    if type in ("swap-offer", "swap-fill"):
+        present = [k for k in ("v", "release", "raw", "proof") if fields.get(k) is not None]
+        if present:
+            bad_v = fields.get("v") is not None and fields.get("v") != 2 and fields.get("v") != "2"
+            raise SwapV2UnsupportedError("unknown swap version on a self-custody builder; the node answers v2_unknown_version" if bad_v else
+                                         "swap v2 take goes through the node intent path (POST /api/swap-v2-intent); this SDK version does not build the v2 fill yet",
+                                         reason="v2_unknown_version" if bad_v else "swap_v2_builder_unavailable")
+    eff_ts = ts if isinstance(ts, int) and not isinstance(ts, bool) else int(now())
     f = _fields_for(type, fields)
+    # S9 part 1: validate the ask, the POA amount and the TTL before signing (runs even when chains_check is False).
+    if type == "swap-offer":
+        off = validate_swap_offer(amount=f["amount"], want=f["want"], expires_ts=f["expires_ts"], ts=eff_ts)
+        if not off["ok"]:
+            raise SwapValidationError("swap-offer failed validation", issues=off["issues"])
     # F50: a self-custody swap-offer is refused by the node unless want.to is the maker's verified chains-map address.
     if type == "swap-offer" and chains_check is not False:
         pre = self_custody_maker_preflight(minepoa, maker=addr, want=f["want"])
@@ -385,7 +443,7 @@ def build_unsigned_tx(minepoa, type, from_=None, signer=None, nonce=None, cid=No
         if not c["read"]:
             return {"ok": False, "reason": f"could not read chain_id: {c['reason']}; pass cid explicitly", "unsigned": None}
         chain_id = c["chain_id"]
-    unsigned = {**f, "from": addr, "nonce": next_nonce, "parents": [], "ts": ts if isinstance(ts, int) else int(now()), "cid": chain_id}
+    unsigned = {**f, "from": addr, "nonce": next_nonce, "parents": [], "ts": eff_ts, "cid": chain_id}
     text = poa_canonical(unsigned)
     return {"ok": True, "unsigned": unsigned, "signing_text": text, "signing_bytes": text.encode("utf-8"), "from": addr, "nonce": next_nonce,
             "cid": chain_id, "note": "unsigned: pass to sign_tx(built, signer). One tx at a time per key; wait for its receipt before the next."}
@@ -592,6 +650,123 @@ def submit_signed_tx(minepoa, signed, approve=None, dry_run=True, send=None, tim
         attached = maybe_start_auto_sign_after_offer(minepoa, signed=signed, txid=txid, receipt_signer=receipt_signer, auto_sign=auto_sign, **(auto_sign_options or {}))
         return {**result, **attached}
     return {**result, **offer_hint}
+
+
+# ---------- S11.5 item 2: self-custody v2 intake client (the only path that submits a signed v2 fill) ----------
+#: A v2 self-custody fill is stale once it is older than this many seconds: re-sign with the same proof, your next nonce and a fresh ts.
+V2_FILL_MAX_AGE_S = 90
+#: A fill_ts further than this ahead of the node clock is treated as a bad clock (refused, not sent): re-sign with a fresh ts.
+V2_FILL_CLOCK_SKEW_S = 120
+
+
+def _coerce_fill_ts(value, label):
+    """None -> None (the staleness guard is skipped). A finite real number -> floored int (so time.time()'s float is accepted, not
+    silently ignored). Any other non-null type (bool, str, inf, nan, ...) raises: a bad ts must not quietly skip the guard and let a
+    stale fill through."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("%s must be a unix-seconds number or None, not %s" % (label, type(value).__name__))
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("%s must be a finite unix-seconds number" % label)
+    return math.floor(value)
+
+
+def _ref_now_ts(node_now_ts, now):
+    """Reference clock in unix seconds: a finite node_now_ts number is floored and used; anything else falls back to now()."""
+    if not isinstance(node_now_ts, bool) and isinstance(node_now_ts, (int, float)) and math.isfinite(node_now_ts):
+        return math.floor(node_now_ts)
+    return int(now())
+
+
+def _v2_reply_code(x):
+    """Read a go.md code from a v2 reply or error body. Never raises."""
+    for src in (x, getattr(x, "body", None)):
+        if isinstance(src, str):
+            return src
+        if isinstance(src, dict):
+            for k in ("code", "error", "reason"):
+                v = src.get(k)
+                if isinstance(v, str) and re.match(r"^[a-z0-9_]{3,40}$", v):
+                    return v
+    return None
+
+
+def submit_v2_intent(minepoa, signed_fill, approve=None, dry_run=True, send=None, timeout=FILL_SUBMIT_TIMEOUT_S,
+                     fill_ts=None, node_now_ts=None, now=time.time, max_fill_age_s=V2_FILL_MAX_AGE_S):
+    """S11.5 item 2: the self-custody v2 intake client. POSTs {"fill": <your signed swap-fill v2>} to /api/swap-v2-intent and NEVER to
+    /api/submit: a v2 payment made outside the intent path cannot release the escrow and PoA cannot reverse it, so any path that would
+    POST /api/submit is refused here (a hard broadcast guard). At most once, never retried, only when dry_run=False and approve() allows.
+    The SDK holds no key and signs nothing: the caller hands in an already-signed, NOT-broadcast fill; the node broadcasts the payment
+    ONCE and writes the fill. Guards before sending: the fill envelope is validated (validate_v2_fill, v: 2 required) and a misshaped
+    fill is refused without sending; when fill_ts is given, a fill older than max_fill_age_s (default 90 s) against node_now_ts (else
+    now()) is "stale" and NOT sent (re-sign with the same proof, your next nonce and a fresh ts), and a fill_ts far ahead of the node
+    clock (> V2_FILL_CLOCK_SKEW_S) is refused as clock skew. The payment ref is single-use: a reply of v2_ref_known, v2_offer_reserved
+    or v2_intent_yours reports the refusal with resend False (read the public intent status, do not resend). v2_ref_spent means the ref
+    is single-use across ALL offers (spent, or held on another offer): nothing is reserved, the refusal carries new_ref True and steers
+    to signing a NEW payment with a fresh ref (never reuse the ref). The reply is normalized by
+    read_v2_intent, exposing idempotent_replay (a safe re-POST of the same fill) and fill_error_kind (temporary: the node retries, keep
+    polling; permanent: re-sign). On a timeout or 5xx the outcome is "unknown, poll": re-read GET /api/swap-v2-intents/<offer>; never
+    resubmit blind. While the intent is unwritten, send no other PoA tx from that address. Returns a dict; nothing is broadcast by this SDK."""
+    v = validate_v2_fill(signed_fill)
+    if not v["ok"]:
+        raise SwapValidationError("will not submit a v2 intent with a misshaped signed fill", issues=v["issues"])
+    request = build_v2_intent_reserve(signed_fill)
+    # Hard broadcast guard: this client only ever reaches the intent path. A /api/submit here would broadcast the payment outside the
+    # intent path, which cannot release the escrow and cannot be reversed. Refuse rather than send.
+    if request["path"] != V2_INTENT["self_custody_path"] or "/api/submit" in request["path"]:
+        raise RuntimeError("refusing to submit a v2 fill anywhere but the intent path (never /api/submit): a v2 payment outside the "
+                           "intent path cannot release the escrow and PoA cannot reverse it")
+    offer = signed_fill.get("offer")
+    poll = v2_intent_status_path(offer) if offer else None
+    base = {"offer": offer, "request": request, "poll": poll, "sent": False, "resend": False}
+    fill_ts = _coerce_fill_ts(fill_ts, "fill_ts")
+    if fill_ts is not None:
+        ref_now = _ref_now_ts(node_now_ts, now)
+        age = ref_now - fill_ts
+        if age > max_fill_age_s:
+            return {**base, "status": "stale", "resign": True, "age_s": age,
+                    "reason": f"the signed fill is {age}s old (over {max_fill_age_s}s): re-sign with the same proof, your next nonce and a fresh ts, then submit"}
+        if age < -V2_FILL_CLOCK_SKEW_S:
+            return {**base, "status": "clock_skew", "resign": True, "age_s": age,
+                    "reason": f"the signed fill ts is {-age}s ahead of the node clock (over {V2_FILL_CLOCK_SKEW_S}s): re-sign with a fresh ts, then submit"}
+    if dry_run is not False:
+        return {**base, "status": "dry_run"}
+    if not callable(approve):
+        raise ValueError("approve is required to submit a v2 intent: nothing is sent without it")
+    ok, why = _approved(approve, {"kind": "self-custody-v2-intent", "offer": offer})
+    if not ok:
+        return {**base, "status": "declined", "reason": E.clean_text(why or "not approved", 200)}
+    try:
+        data = send(request) if send else minepoa.request("POST", request["path"], None, request["body"], max_retries=0, timeout=timeout)
+    except Exception as e:
+        st = getattr(e, "status", None)
+        body = getattr(e, "body", None)
+        code = _v2_reply_code(e) or _v2_reply_code(body)
+        rejected = isinstance(st, int) and 400 <= st < 500 and st not in (408, 429)
+        if code in V2_RESERVE_CODES:
+            new_ref = code == "v2_ref_spent"
+            return {**base, "sent": True, "status": code, "http_status": st, "resend": False,
+                    "reason": V2_RESERVE_CODES[code], **({"new_ref": True} if new_ref else {}),
+                    "next": "sign a NEW payment (a fresh ref) and resubmit; this ref is single-use across all offers, never resend it" if new_ref
+                    else (f"read GET {poll} for the live intent state; do not resend" if poll else "read the public intent state; do not resend")}
+        status = "rejected" if rejected else "unknown, poll"
+        reread = read_v2_intent(_read_json(minepoa, poll)["body"]) if (status == "unknown, poll" and poll) else None
+        return {**base, "sent": True, "status": status, "http_status": st, "paused": is_v2_paused(e) or is_v2_paused(body),
+                "reason": E.clean_text(str((body.get("error") if isinstance(body, dict) else None) or e), 200),
+                **({"reread": reread} if reread else {}),
+                "next": f"read GET {poll} before any retry; never resubmit blind" if poll else "read the public intent state before any retry"}
+    intent = read_v2_intent(data)
+    code = _v2_reply_code(data)
+    if code in V2_RESERVE_CODES:
+        new_ref = code == "v2_ref_spent"
+        return {**base, "sent": True, "status": code, "intent": intent, "reason": V2_RESERVE_CODES[code],
+                **({"new_ref": True} if new_ref else {}),
+                "next": "sign a NEW payment (a fresh ref) and resubmit; this ref is single-use across all offers, never resend it" if new_ref
+                else (f"read GET {poll} for the live intent state; do not resend" if poll else "read the public intent state; do not resend")}
+    status = "duplicate" if intent["idempotent_replay"] else (intent["state"] or "accepted")
+    return {**base, "sent": True, "status": status, "reply": data, "intent": intent,
+            "next": f"poll GET {poll} for the intent state (reserved, broadcast, landed); never resubmit blind" if poll else "poll the public intent state; never resubmit blind"}
 
 
 # ---------- maker release receipt (single offer, single ref) ----------
@@ -824,9 +999,27 @@ def self_custody_broadcast_gate(minepoa, offer, ref, taker=None, receipt=None, r
 
 
 def build_self_custody_fill(minepoa, signer=None, from_=None, offer=None, chain=None, ref=None, recv_sig=None, receipt=None, taker=None,
-                            offer_row=None, nonce=None, cid=None, ts=None, now=time.time, chain_id=None):
+                            offer_row=None, nonce=None, cid=None, ts=None, now=time.time, chain_id=None, v=None, raw=None, proof=None,
+                            offer_version_cache=None):
     """Build the unsigned self-custody swap-fill tx for POST /api/submit. proof.recv_sig is REQUIRED (mainnet: without it the fill never releases).
     When offer_row is passed, recv_sig must verify against the want.to key for this offer, ref and taker, else blocked. Nothing is signed or sent."""
+    # S9 part 1: a v2 fill (v, raw or proof.raw) is not built by this SDK version; refuse rather than build a v1-shaped fill that loses funds.
+    if v is not None or raw is not None or (isinstance(proof, dict) and proof.get("raw") is not None):
+        raise SwapV2UnsupportedError(reason="swap_v2_builder_unavailable")
+    # A v1 pay on a v2 offer is refused by the node after the external payment lands, so this is a funds guard: refuse before paying.
+    if is_swap_v2_offer(offer_row):
+        return {"ok": False, "reason": "swap_v2_unsupported", "offer_row": offer_row, "unsigned": None,
+                "detail": "this offer is swap v2 (attested release); this SDK version does not build the v2 fill yet. Take it through the node intent path (POST /api/swap-v2-intent)."}
+    # S11.4(a): the offer_row above may be a /api/swaps row that carries no v/release, so the pure check cannot confirm v1. For a live
+    # take (a usable minepoa client), resolve the version from the signed offer body at /api/explorer/tx/<offer> and never assume v1 when it is unknown.
+    if offer and minepoa is not None and hasattr(minepoa, "read"):
+        ver = resolve_offer_version(minepoa, offer, offer_version_cache)
+        if not ver["read"]:
+            return {"ok": False, "reason": "swap_v2_unverified", "offer_row": offer_row, "unsigned": None,
+                    "detail": "could not read the offer version at /api/explorer/tx to confirm swap v1; refusing to build a v1-shaped fill that could lose funds on a v2 offer. Retry when minepoa is reachable, or take it through the node intent path (POST /api/swap-v2-intent)."}
+        if ver["is_v2"]:
+            return {"ok": False, "reason": "swap_v2_unsupported", "offer_row": offer_row, "unsigned": None,
+                    "detail": "this offer is swap v2 (attested release) per /api/explorer/tx; this SDK version does not build the v2 fill yet. Take it through the node intent path (POST /api/swap-v2-intent)."}
     sig = recv_sig
     if sig is None and isinstance(receipt, str):
         sig = receipt

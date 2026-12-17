@@ -1,0 +1,404 @@
+"""S9 part 2: the v2 intent-path helpers are pure, offline and sign/broadcast nothing. Hermetic: no fixture, no network;
+the builders only shape a request from inputs the caller already signed, and the readers normalize a reply dict. Mirrors
+sdk/js/test/swapintent.test.js."""
+import unittest
+
+from poascan import (V2_INTENT, V2_RESERVE_CODES, is_v2_paused, v2_min_want, v2_min_give, validate_v2_offer, v2_cancel_guard, validate_v2_fill,
+                     build_v2_intent_reserve, build_hosted_v2_intent_reserve, v2_intent_status_path, hosted_v2_intent_status_path,
+                     read_v2_intent, read_v2_intent_list, classify_v2_fill_error, SwapValidationError,
+                     V2_LATE_PAYMENT_WINDOW_S, v2_reservation_ttl, v2_cutoff_guard, v2_reservation_life,
+                     v2_pre_sign_guard, v2_ref_spent_guard)
+
+
+def good_fill():
+    return {"type": "swap-fill", "offer": "OFFER1", "v": 2, "proof": {"chain": "solana", "ref": "SIG1", "raw": "YmFzZTY0"}}
+
+
+def codes(r):
+    return [i["code"] for i in r["issues"]]
+
+
+class TestV2IntentConstants(unittest.TestCase):
+    def test_paths_and_minimums(self):
+        self.assertEqual(V2_INTENT["self_custody_path"], "/api/swap-v2-intent")
+        self.assertEqual(V2_INTENT["hosted_reserve_path"], "/api/hosted/swap-v2-intent")
+        self.assertEqual(V2_INTENT["public_status_base"], "/api/swap-v2-intents")
+        self.assertEqual(V2_INTENT["min_want"]["solana"], "0.001")
+        self.assertEqual(V2_INTENT["min_want"]["ethereum"], "0.0001")
+        self.assertEqual(V2_INTENT["min_want"]["base"], "0.00001")
+        self.assertEqual(V2_INTENT["max_signed_tx_chars"], 12000)
+        self.assertIsInstance(V2_RESERVE_CODES["v2_offer_reserved"], str)
+
+
+class TestPauseAndMinWant(unittest.TestCase):
+    def test_is_v2_paused(self):
+        self.assertTrue(is_v2_paused({"code": "v2_paused"}))
+        self.assertTrue(is_v2_paused({"body": {"code": "v2_paused"}}))
+        self.assertTrue(is_v2_paused("v2_paused"))
+        self.assertFalse(is_v2_paused({"code": "v2_cutoff"}))
+        self.assertFalse(is_v2_paused(None))
+
+    def test_v2_min_want(self):
+        d = v2_min_want("solana")
+        self.assertEqual(d["amount"], "0.001")
+        self.assertEqual(d["asset"], "SOL")
+        self.assertEqual(d["source"], "default")
+        self.assertEqual(d["units"], 1000000)  # 0.001 SOL in lamports
+        p = v2_min_want("solana", {"swap_v2_min_want": {"solana": "0.002"}})
+        self.assertEqual(p["amount"], "0.002")
+        self.assertEqual(p["source"], "params")
+        self.assertEqual(p["units"], 2000000)
+        self.assertIsNone(v2_min_want("dogecoin")["asset"])
+        self.assertEqual(v2_min_want("ethereum")["asset"], "ETH")
+
+    def test_v2_min_want_bad_params_falls_back(self):
+        bad = v2_min_want("solana", {"swap_v2_min_want": "abc"})
+        self.assertEqual(bad["amount"], "0.001")
+        self.assertEqual(bad["source"], "default")
+        self.assertEqual(bad["units"], 1000000)  # the floor stays in force, not None
+        bad_map = v2_min_want("solana", {"swap_v2_min_want": {"solana": "not-a-number"}})
+        self.assertEqual(bad_map["source"], "default")
+        self.assertEqual(bad_map["units"], 1000000)
+
+    def test_v2_min_give(self):
+        d = v2_min_give()
+        self.assertEqual(d["asset"], "POA")
+        self.assertEqual(d["amount"], "1")
+        self.assertEqual(d["source"], "default")
+        self.assertEqual(d["units"], 1000000)  # 1 POA at 6 decimals
+        p = v2_min_give({"swap_v2_min_give": "2.5"})
+        self.assertEqual(p["amount"], "2.5")
+        self.assertEqual(p["source"], "params")
+        self.assertEqual(p["units"], 2500000)
+        bad = v2_min_give({"swap_v2_min_give": "nope"})
+        self.assertEqual(bad["source"], "default")  # unparseable value falls back, floor never disabled
+        self.assertEqual(bad["units"], 1000000)
+
+
+class TestOfferAndCancelGuards(unittest.TestCase):
+    def test_validate_v2_offer(self):
+        ok = validate_v2_offer(amount="10.000000", want={"chain": "solana", "asset": "SOL", "amount": "0.5"}, expires_ts=2000, ts=1000)
+        self.assertTrue(ok["ok"])
+        below = validate_v2_offer(amount="10.000000", want={"chain": "solana", "asset": "SOL", "amount": "0.0005"}, expires_ts=2000, ts=1000)
+        self.assertIn("v2_want_below_min", codes(below))
+        wrong = validate_v2_offer(amount="10.000000", want={"chain": "solana", "asset": "USDC", "amount": "0.5"}, expires_ts=2000, ts=1000)
+        self.assertIn("v2_non_native_want", codes(wrong))
+        badchain = validate_v2_offer(amount="10.000000", want={"chain": "bitcoin", "asset": "BTC", "amount": "0.5"}, expires_ts=2000, ts=1000)
+        self.assertIn("chain_unsupported", codes(badchain))
+
+    def test_validate_v2_offer_missing_asset(self):
+        no_asset = validate_v2_offer(amount="10.000000", want={"chain": "solana", "amount": "1"}, expires_ts=2000, ts=1000)
+        self.assertIn("v2_non_native_want", codes(no_asset))
+        # the earlier fail-open probe: tiny want under an unparseable params floor is still caught
+        tiny = validate_v2_offer(amount="10.000000", want={"chain": "solana", "asset": "SOL", "amount": "0.0000001"},
+                                 expires_ts=2000, ts=1000, params={"swap_v2_min_want": "abc"})
+        self.assertIn("v2_want_below_min", codes(tiny))
+
+    def test_validate_v2_offer_min_give(self):
+        below = validate_v2_offer(amount="0.5", want={"chain": "solana", "asset": "SOL", "amount": "0.5"}, expires_ts=2000, ts=1000)
+        self.assertIn("v2_give_below_min", codes(below))
+        self.assertEqual(below["min_give"]["amount"], "1")
+        at_floor = validate_v2_offer(amount="1.000000", want={"chain": "solana", "asset": "SOL", "amount": "0.5"}, expires_ts=2000, ts=1000)
+        self.assertNotIn("v2_give_below_min", codes(at_floor))
+        tuned_up = validate_v2_offer(amount="1.000000", want={"chain": "solana", "asset": "SOL", "amount": "0.5"},
+                                     expires_ts=2000, ts=1000, params={"swap_v2_min_give": "2"})
+        self.assertIn("v2_give_below_min", codes(tuned_up))
+
+    def test_v2_cancel_guard(self):
+        unknown = v2_cancel_guard(expires_ts=1000, now_ts=5000, params={})
+        self.assertIsNone(unknown["ok"])
+        self.assertIn("grace_unknown", unknown["reason"])
+        in_grace = v2_cancel_guard(expires_ts=1000, now_ts=1100, params={"swap_v2_settle_grace_s": 600})
+        self.assertFalse(in_grace["ok"])
+        self.assertEqual(in_grace["code"], "v2_cancel_in_grace")
+        self.assertEqual(in_grace["cancel_after_ts"], 1600)
+        past = v2_cancel_guard(expires_ts=1000, now_ts=2000, params={"swap_v2_settle_grace_s": 600})
+        self.assertTrue(past["ok"])
+        self.assertEqual(past["cancel_after_ts"], 1600)
+
+
+class TestFillAndBuilders(unittest.TestCase):
+    def test_validate_and_build(self):
+        self.assertTrue(validate_v2_fill(good_fill())["ok"])
+        bad_v = dict(good_fill(), v=1)
+        self.assertIn("v2_unknown_version", codes(validate_v2_fill(bad_v)))
+        bad_type = dict(good_fill(), type="swap-offer")
+        self.assertIn("v2_bad_request", codes(validate_v2_fill(bad_type)))
+        no_raw = dict(good_fill(), proof={"chain": "solana", "ref": "x"})
+        self.assertIn("v2_bad_request", codes(validate_v2_fill(no_raw)))
+        bad_chain = dict(good_fill(), proof={"chain": "bitcoin", "ref": "x", "raw": "y"})
+        self.assertIn("chain_unsupported", codes(validate_v2_fill(bad_chain)))
+        req = build_v2_intent_reserve(good_fill())
+        self.assertEqual(req, {"method": "POST", "path": "/api/swap-v2-intent", "body": {"fill": good_fill()}})
+        with self.assertRaises(SwapValidationError):
+            build_v2_intent_reserve({"type": "swap-fill", "v": 1})
+
+    def test_hosted_builder(self):
+        req = build_hosted_v2_intent_reserve(offer="OFFER1", signed_tx="AQID")
+        self.assertEqual(req, {"method": "POST", "path": "/api/hosted/swap-v2-intent", "body": {"offer": "OFFER1", "signed_tx": "AQID"}})
+        with self.assertRaises(SwapValidationError):
+            build_hosted_v2_intent_reserve(offer="", signed_tx="AQID")
+        with self.assertRaises(SwapValidationError):
+            build_hosted_v2_intent_reserve(offer="O", signed_tx="")
+        with self.assertRaises(SwapValidationError):
+            build_hosted_v2_intent_reserve(offer="O", signed_tx="A" * 12001)
+
+
+class TestPathsAndReaders(unittest.TestCase):
+    def test_paths(self):
+        self.assertEqual(v2_intent_status_path("OFFER 1"), "/api/swap-v2-intents/OFFER%201")
+        self.assertEqual(hosted_v2_intent_status_path(offer="O1", ref="R1"), "/api/hosted/swap-v2-intent?offer=O1&ref=R1")
+        self.assertEqual(hosted_v2_intent_status_path(), "/api/hosted/swap-v2-intent")
+
+    def test_read_v2_intent(self):
+        r = read_v2_intent({"ok": True, "offer": "O1", "ref": "R1", "state": "landed", "release": "attested",
+                             "fill": {"secret": 1}, "fill_txid": "TX1", "ttl_s": 900, "idempotent_replay": True,
+                             "attestations": {"external_final_signers": 3, "k": 5, "deadline_ts": 2000, "escrow_open": True}})
+        self.assertEqual(r["state"], "landed")
+        self.assertTrue(r["active"])
+        self.assertTrue(r["idempotent_replay"])
+        self.assertEqual(r["ttl_s"], 900)
+        self.assertEqual(r["fill"], {"secret": 1})  # untouched
+        self.assertEqual(r["attestations"]["external_final_signers"], 3)
+        self.assertEqual(r["attestations"]["k"], 5)
+        self.assertFalse(read_v2_intent({"state": "dead", "why": "no landing"})["active"])
+        self.assertTrue(read_v2_intent({"state": "reserved"})["active"])
+
+    def test_read_v2_intent_list(self):
+        lst = read_v2_intent_list([{"ref": "R1", "taker": "poa1a", "state": "broadcast", "created": 1000},
+                                    {"ref": "R2", "taker": "poa1b", "state": "dead"}])
+        self.assertTrue(lst["ok"])
+        self.assertEqual(len(lst["rows"]), 2)
+        self.assertEqual(lst["active_count"], 1)
+        self.assertTrue(lst["spoken_for"])
+        self.assertFalse(lst["rows"][0]["has_fill"])
+        self.assertFalse(read_v2_intent_list([{"state": "dead"}])["spoken_for"])
+        self.assertFalse(read_v2_intent_list(None)["ok"])
+
+
+class TestClassify(unittest.TestCase):
+    def test_classify_v2_fill_error(self):
+        temp = classify_v2_fill_error({"fill_error_kind": "temporary"})
+        self.assertTrue(temp["retry"])
+        self.assertFalse(temp["resign"])
+        perm = classify_v2_fill_error({"fill_error_kind": "permanent"})
+        self.assertFalse(perm["retry"])
+        self.assertTrue(perm["resign"])
+        paused = classify_v2_fill_error({"code": "v2_paused"})
+        self.assertEqual(paused["kind"], "temporary")
+        self.assertTrue(paused["paused"])
+        self.assertFalse(paused["resign"])
+        paused_perm = classify_v2_fill_error({"code": "v2_paused", "fill_error_kind": "permanent"})
+        self.assertTrue(paused_perm["resign"])
+        self.assertIsNone(classify_v2_fill_error({})["kind"])
+
+    def test_v2_reservation_ttl(self):
+        self.assertEqual(v2_reservation_ttl("solana", {"ttl_s": 600}), {"ttl_s": 600, "source": "reply"})
+        self.assertEqual(v2_reservation_ttl("solana", {}), {"ttl_s": 900, "source": "default"})
+        self.assertEqual(v2_reservation_ttl("ethereum", None), {"ttl_s": 3600, "source": "default"})
+        self.assertEqual(v2_reservation_ttl("bitcoin", {}), {"ttl_s": None, "source": None})
+        self.assertEqual(v2_reservation_ttl("base", {"ttl_s": -5})["source"], "default")
+        # a FRACTIONAL ttl_s is rejected (parity with JS Number.isInteger): falls back to the default
+        self.assertEqual(v2_reservation_ttl("solana", {"ttl_s": 600.5}), {"ttl_s": 900, "source": "default"})
+        # an array reply is not a status dict (parity with JS isPlainObject): no reply ttl, default only
+        self.assertEqual(v2_reservation_ttl("solana", [{"ttl_s": 600}]), {"ttl_s": 900, "source": "default"})
+
+    def test_v2_cutoff_guard(self):
+        far = v2_cutoff_guard(expires_ts=10000, now_ts=1000, chain="solana")
+        self.assertTrue(far["ok"])
+        self.assertIsNone(far["code"])
+        self.assertEqual(far["cutoff_s"], 900)
+        self.assertEqual(far["takeable_until_ts"], 9100)
+        near = v2_cutoff_guard(expires_ts=1800, now_ts=1000, chain="solana")
+        self.assertFalse(near["ok"])
+        self.assertEqual(near["code"], "v2_cutoff")
+        self.assertEqual(near["remaining_s"], 800)
+        # exactly at the cutoff is still a block (needs strictly more than the cutoff)
+        self.assertFalse(v2_cutoff_guard(expires_ts=1900, now_ts=1000, chain="solana")["ok"])
+        self.assertTrue(v2_cutoff_guard(expires_ts=5000, now_ts=1000, chain="ethereum")["ok"])
+        self.assertFalse(v2_cutoff_guard(expires_ts=4000, now_ts=1000, chain="ethereum")["ok"])
+        self.assertIsNone(v2_cutoff_guard(expires_ts=5000, now_ts=1000, chain="bitcoin")["ok"])
+        self.assertEqual(v2_cutoff_guard(expires_ts=5000, now_ts=1000, chain="bitcoin")["code"], "chain_unsupported")
+        self.assertIsNone(v2_cutoff_guard(now_ts=1000, chain="solana")["ok"])
+        self.assertIsNone(v2_cutoff_guard(expires_ts=5000, chain="solana")["ok"])
+        # a bool is not a valid timestamp (True is 1 in Python; guard rejects it)
+        self.assertIsNone(v2_cutoff_guard(expires_ts=True, now_ts=1000, chain="solana")["ok"])
+
+    def test_v2_reservation_life(self):
+        held = v2_reservation_life(reply={"state": "reserved", "created": 1000, "ttl_s": 900}, chain="solana", now_ts=1500)
+        self.assertTrue(held["holds_offer"])
+        self.assertFalse(held["freed"])
+        self.assertEqual(held["reserved_until_ts"], 1900)
+        self.assertEqual(held["remaining_s"], 400)
+        self.assertFalse(held["expired"])
+        self.assertEqual(held["ttl_source"], "reply")
+        self.assertEqual(held["late_fill_window_s"], V2_LATE_PAYMENT_WINDOW_S)
+        lapsed = v2_reservation_life(reply={"state": "reserved", "created": 1000}, chain="solana", now_ts=2000)
+        self.assertEqual(lapsed["ttl_source"], "default")
+        self.assertEqual(lapsed["reserved_until_ts"], 1900)
+        self.assertTrue(lapsed["expired"])
+        self.assertFalse(lapsed["holds_offer"])
+        self.assertTrue(lapsed["freed"])
+        self.assertTrue(lapsed["late_fill_possible"])
+        self.assertIn("nothing paid", lapsed["guidance"])
+        self.assertIn("72 h", lapsed["guidance"])
+        dead = v2_reservation_life(reply={"state": "dead"}, chain="ethereum")
+        self.assertTrue(dead["freed"])
+        self.assertFalse(dead["holds_offer"])
+        self.assertIn("offer released", dead["guidance"])
+        bc = v2_reservation_life(reply={"state": "broadcast", "created": 1000, "ttl_s": 900}, chain="solana", now_ts=5000)
+        self.assertTrue(bc["expired"])
+        self.assertTrue(bc["holds_offer"])
+        self.assertFalse(bc["freed"])
+        self.assertIn("never re-sign", bc["guidance"])
+        override = v2_reservation_life(reply={"state": "reserved", "created": 1000, "ttl_s": 900}, created_ts=5000, chain="solana", now_ts=5100)
+        self.assertEqual(override["created_ts"], 5000)
+        self.assertEqual(override["reserved_until_ts"], 5900)
+        self.assertTrue(override["holds_offer"])
+        unknown = v2_reservation_life(reply={"state": "weird"}, chain="solana", now_ts=1)
+        self.assertTrue(unknown["freed"])
+        self.assertFalse(v2_reservation_life(reply=None, chain="solana")["ok"])
+        # an ARRAY reply is not a status dict (parity with JS isPlainObject): ok False, never a freed re-sign invite
+        arr = v2_reservation_life(reply=[{"state": "reserved"}], chain="solana", now_ts=1)
+        self.assertFalse(arr["ok"])
+        self.assertIsNone(arr["state"])
+        self.assertFalse(arr["freed"])
+        # a FRACTIONAL ttl_s is rejected, so the per-chain default applies and the verdict does not flip to freed on a bad float
+        frac = v2_reservation_life(reply={"state": "reserved", "created": 1000, "ttl_s": 100.5}, chain="solana", now_ts=1200)
+        self.assertEqual(frac["ttl_source"], "default")
+        self.assertEqual(frac["reserved_until_ts"], 1900)
+        self.assertTrue(frac["holds_offer"])
+        self.assertFalse(frac["freed"])
+        # a FRACTIONAL created is rejected too: no created_ts, no reserved_until, offer not freed by a bad float
+        frac_created = v2_reservation_life(reply={"state": "reserved", "created": 1000.5, "ttl_s": 900}, chain="solana", now_ts=1200)
+        self.assertIsNone(frac_created["created_ts"])
+        self.assertIsNone(frac_created["reserved_until_ts"])
+        self.assertFalse(frac_created["freed"])
+
+
+class TestRefSpent(unittest.TestCase):
+    # R1 (minepoa v0.159.0-ceiling-2283, POASCAN ask on #323): a v2 payment ref is single-use across ALL offers. A take
+    # refused with v2_ref_spent registers no intent: nothing is reserved or broadcast, so the refused take must leave no
+    # reservation state, and the only safe retry is a NEW payment with a fresh ref (never a resend of the spent ref).
+    def test_refused_take_leaves_no_reservation_state(self):
+        refused = read_v2_intent({"ok": False, "code": "v2_ref_spent", "why": "ref spent on another offer"})
+        self.assertFalse(refused["active"])  # no reservation state after the refusal
+        self.assertIsNone(refused["state"])
+        self.assertIsNone(refused["release"])
+        self.assertIsNone(refused["fill"])  # nothing broadcast, no fill written
+        lst = read_v2_intent_list([{"ref": "OTHERREF", "taker": "poa1other", "state": "reserved", "created": 1000}])
+        self.assertFalse(any(r["ref"] == "MYSPENTREF" for r in lst["rows"]))
+        self.assertIn("single-use across ALL offers", V2_RESERVE_CODES["v2_ref_spent"])
+        self.assertIn("Nothing was reserved or broadcast", V2_RESERVE_CODES["v2_ref_spent"])
+        self.assertIn("sign a NEW payment", V2_RESERVE_CODES["v2_ref_spent"])
+        self.assertIn("never reuse this ref", V2_RESERVE_CODES["v2_ref_spent"])
+
+
+class TestPreSignGuard(unittest.TestCase):
+    def test_v2_pre_sign_guard(self):
+        # free: only a dead row, nothing holds it -> ok True, safe to sign
+        free = v2_pre_sign_guard([{"ref": "R0", "taker": "poaX", "state": "dead"}], taker="poaMe")
+        self.assertTrue(free["ok"])
+        self.assertFalse(free["spoken_for"])
+        self.assertIsNone(free["code"])
+        self.assertEqual(free["active_count"], 0)
+
+        # another taker holds it -> ok False, v2_offer_reserved, held ref surfaced
+        other = v2_pre_sign_guard([{"ref": "R1", "taker": "poaOther", "state": "reserved", "created": 10}], taker="poaMe")
+        self.assertFalse(other["ok"])
+        self.assertEqual(other["code"], "v2_offer_reserved")
+        self.assertFalse(other["by_you"])
+        self.assertEqual(other["held_refs"], ["R1"])
+
+        # the active hold is yours by taker -> v2_intent_yours
+        mine_by_taker = v2_pre_sign_guard([{"ref": "R2", "taker": "poaMe", "state": "broadcast"}], taker="poaMe")
+        self.assertEqual(mine_by_taker["code"], "v2_intent_yours")
+        self.assertTrue(mine_by_taker["by_you"])
+
+        # yours by ref even when the taker string is unknown to us
+        mine_by_ref = v2_pre_sign_guard([{"ref": "R3", "taker": "poaOther", "state": "landed"}], ref="R3")
+        self.assertEqual(mine_by_ref["code"], "v2_intent_yours")
+        self.assertTrue(mine_by_ref["by_you"])
+
+        # a dead row does not hold; a landed row by another does
+        mixed = v2_pre_sign_guard([{"ref": "D", "state": "dead"}, {"ref": "R4", "taker": "poaOther", "state": "landed"}], taker="poaMe")
+        self.assertFalse(mixed["ok"])
+        self.assertEqual(mixed["code"], "v2_offer_reserved")
+        self.assertEqual(mixed["active_count"], 1)
+
+        # unreadable list -> ok None, never a false pass, spoken_for None
+        bad = v2_pre_sign_guard(None, taker="poaMe")
+        self.assertIsNone(bad["ok"])
+        self.assertIsNone(bad["spoken_for"])
+        self.assertIsNone(bad["code"])
+
+        # accepts an already-normalized read_v2_intent_list result
+        norm = read_v2_intent_list([{"ref": "R5", "taker": "poaOther", "state": "reserved"}])
+        self.assertEqual(v2_pre_sign_guard(norm, taker="poaMe")["code"], "v2_offer_reserved")
+
+        # no taker and no ref: another active row still blocks (reserved, not yours)
+        self.assertEqual(v2_pre_sign_guard([{"ref": "R6", "taker": "poaOther", "state": "reserved"}])["code"], "v2_offer_reserved")
+
+        # fail closed on any row the SDK cannot classify: a false pass here signs a wasted v2 payment
+        missing = v2_pre_sign_guard([{"ref": "a"}], taker="poaMe")  # missing state
+        self.assertIsNone(missing["ok"])
+        self.assertIsNone(missing["spoken_for"])
+        self.assertIsNone(missing["code"])
+        self.assertIsNone(v2_pre_sign_guard([{"state": "Reserved", "ref": "a", "taker": "t"}], taker="poaMe")["ok"])  # wrong case
+        self.assertIsNone(v2_pre_sign_guard([{"state": "pending"}], taker="poaMe")["ok"])  # unknown state
+        self.assertIsNone(v2_pre_sign_guard({"intents": [None, "x"]}, taker="poaMe")["ok"])  # non-object rows dropped
+        # one unknown row poisons an otherwise readable list
+        self.assertIsNone(v2_pre_sign_guard([{"ref": "R", "taker": "poaOther", "state": "reserved"}, {"ref": "U", "state": "pending"}], taker="poaMe")["ok"])
+
+    def test_v2_ref_spent_guard(self):
+        # the ref holds a live reservation on another offer -> spent, sign a NEW payment
+        held = v2_ref_spent_guard([{"ref": "REFX", "taker": "poaOther", "state": "reserved", "created": 1}], ref="REFX")
+        self.assertFalse(held["ok"])
+        self.assertEqual(held["code"], "v2_ref_spent")
+        self.assertTrue(held["spent"])
+        self.assertTrue(held["new_ref"])
+        self.assertEqual(held["match_count"], 1)
+        # a refused take reserves nothing: the guard is pure and returns no intent/reservation object
+        self.assertNotIn("intent", held)
+
+        # the ref was spent by a completed fill (landed with a fill present) -> spent
+        by_fill = v2_ref_spent_guard([{"ref": "REFY", "taker": "poaMe", "state": "landed", "fill": {"secret": 1}}], ref="REFY")
+        self.assertEqual(by_fill["code"], "v2_ref_spent")
+        self.assertTrue(by_fill["spent"])
+
+        # the ref appears only on a dead row (no active hold, no fill) -> not spent, safe to use
+        free = v2_ref_spent_guard([{"ref": "REFZ", "taker": "poaOther", "state": "dead"}], ref="REFZ")
+        self.assertTrue(free["ok"])
+        self.assertFalse(free["spent"])
+        self.assertEqual(free["match_count"], 1)
+
+        # the ref is nowhere in the view -> not spent (zero matches)
+        absent = v2_ref_spent_guard([{"ref": "OTHER", "taker": "poaOther", "state": "reserved"}], ref="MINE")
+        self.assertTrue(absent["ok"])
+        self.assertEqual(absent["match_count"], 0)
+
+        # a missing ref cannot be checked -> ok None, fail closed, never a pass
+        no_ref = v2_ref_spent_guard([{"ref": "REFX", "state": "reserved"}])
+        self.assertIsNone(no_ref["ok"])
+        self.assertIsNone(no_ref["spent"])
+
+        # an unreadable list -> ok None, fail closed
+        bad = v2_ref_spent_guard(None, ref="REFX")
+        self.assertIsNone(bad["ok"])
+
+        # accepts an already-normalized read_v2_intent_list result
+        norm = read_v2_intent_list([{"ref": "REFN", "taker": "poaOther", "state": "broadcast"}])
+        self.assertEqual(v2_ref_spent_guard(norm, ref="REFN")["code"], "v2_ref_spent")
+
+        # fail closed on any row the SDK cannot classify, even when the ref itself is not matched
+        self.assertIsNone(v2_ref_spent_guard([{"state": "PENDING", "ref": "r"}], ref="r")["ok"])
+        self.assertIsNone(v2_ref_spent_guard([{"ref": "r", "taker": "t"}], ref="r")["ok"])  # missing state
+        self.assertIsNone(v2_ref_spent_guard([{"ref": "r", "state": "Reserved"}], ref="r")["ok"])  # wrong case
+        self.assertIsNone(v2_ref_spent_guard({"intents": [None, "x"]}, ref="r")["ok"])  # non-object row
+
+        # the reserve-code string is published for callers
+        self.assertIsInstance(V2_RESERVE_CODES["v2_ref_spent"], str)
+
+
+if __name__ == "__main__":
+    unittest.main()

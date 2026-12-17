@@ -1,0 +1,606 @@
+"""S9 part 2: pure, offline helpers for the swap v2 (attested release) INTENT PATH, the only way a v2 offer is taken.
+
+The SDK holds no keys and signs nothing here either: the caller hands in an already-signed, NOT-broadcast fill (self-custody) or
+signed payment bytes (hosted bring-your-own), and these helpers only shape the request the node reserves and read the intent status
+the node returns. No network and no broadcast in this module: every function is a pure transform a client layer sends. Never submit a
+v2 fill directly and never broadcast a v2 payment yourself: a payment made outside the intent path cannot release any v2 escrow and
+PoA cannot reverse it. Mirrors sdk/js/src/swapintent.js. See go.md "Taking a v2 offer (the intent path)"."""
+import re
+from urllib.parse import quote, urlencode
+
+from .errors import SwapValidationError
+from .swapguard import validate_swap_ask, validate_swap_offer
+
+__all__ = ["V2_INTENT", "V2_RESERVE_CODES", "is_v2_paused", "v2_min_want", "v2_min_give", "validate_v2_offer",
+           "v2_cancel_guard", "validate_v2_fill", "build_v2_intent_reserve", "build_hosted_v2_intent_reserve",
+           "v2_intent_status_path", "hosted_v2_intent_status_path", "read_v2_intent", "read_v2_intent_list",
+           "classify_v2_fill_error", "V2_LATE_PAYMENT_WINDOW_S", "v2_reservation_ttl", "v2_cutoff_guard",
+           "v2_reservation_life", "v2_pre_sign_guard", "v2_ref_spent_guard"]
+
+#: Constants for the v2 intent path. Paths are relative to BASE. min_want are the DOCUMENTED defaults in WHOLE asset units; the node
+#: value in force is operator-tunable and read from GET /api/params (see v2_min_want). intent_cutoff_s is the minimum lifetime that
+#: must remain for a reservation; reservation_ttl_s is how long a reservation holds. max_signed_tx_chars is the hosted signed_tx limit.
+#: settle_grace_param is the /api/params key for the cancel grace; there is NO documented numeric default, so when it is absent the
+#: cancel guard reports the grace as unknown rather than guessing. Per-chain values are UNVERIFIED against a live node (go.md text only).
+V2_INTENT = {
+    "self_custody_path": "/api/swap-v2-intent",
+    "hosted_reserve_path": "/api/hosted/swap-v2-intent",
+    "public_status_base": "/api/swap-v2-intents",
+    "min_want": {"solana": "0.001", "ethereum": "0.0001", "base": "0.00001"},
+    "native_asset": {"solana": "SOL", "ethereum": "ETH", "base": "ETH"},
+    "chains": ("solana", "ethereum", "base"),
+    "intent_cutoff_s": {"solana": 900, "ethereum": 3600, "base": 3600},
+    "reservation_ttl_s": {"solana": 900, "ethereum": 3600, "base": 3600},
+    "max_signed_tx_chars": 12000,
+    "min_want_param_keys": ("swap_v2_min_want", "v2_min_want", "min_want"),
+    "settle_grace_param": "swap_v2_settle_grace_s",
+    # the v2 minimum POA GIVE a new offer must lock. min_give is the DOCUMENTED default in WHOLE POA; the node value in force is
+    # operator-tunable and read from GET /api/params (see v2_min_give). The refusal names the value as min_give.
+    "min_give": "1",
+    "min_give_param_keys": ("swap_v2_min_give", "v2_min_give", "min_give"),
+}
+
+#: Reservation refusal codes from go.md (reference only, no logic): the intent is NOT registered on these, so nothing is broadcast.
+V2_RESERVE_CODES = {
+    "not_v2_offer": "not an open v2 offer (take v1 offers through the v1 flow)",
+    "taker_no_verified_link": "you have no verified link for the want chain: LINK first",
+    "payment_mismatch": "the signed payment does not pay want exactly, or is not from your verified address",
+    "chain_unsupported": "v2 intents support solana, ethereum and base only",
+    "v2_offer_reserved": "another taker holds the offer (one payment per v2 offer): read the intent list, do not resend",
+    "v2_intent_yours": "you already hold the active intent on this offer: poll it, do not reserve again",
+    "v2_offer_has_fill": "the offer already has a fill awaiting attestation",
+    "v2_ref_known": "this payment ref was already used on this offer",
+    "v2_ref_spent": "the payment ref is single-use across ALL offers: it was spent by a fill, or is held by a live reservation on another offer. Nothing was reserved or broadcast: sign a NEW payment (a fresh ref) and retry, never reuse this ref.",
+    "v2_cutoff": "the offer expires within the intent cutoff (900 s solana, 3600 s ethereum/base): cannot be taken",
+    "v2_no_intent": "(status call) no such intent of yours",
+    "v2_paused": "swaps v2 are paused: no new reservation is taken",
+}
+
+_INT_RE = re.compile(r"^-?\d+$")
+_UINT_RE = re.compile(r"^\d+$")
+# POA is a 6-decimal money string; this parses a plain decimal POA string to base units for the v2 minimum-give check.
+_POA_DECIMALS = 6
+_POA_DEC_RE = re.compile(r"^[0-9]+(\.[0-9]{1,6})?$")
+
+
+def _poa_units(s):
+    """Parse a plain decimal POA string to base units (int) at 6 decimals, or None when it is not a plain decimal. No float."""
+    if not isinstance(s, str) or not _POA_DEC_RE.match(s):
+        return None
+    int_part, _, frac_part = s.partition(".")
+    return int(int_part + (frac_part + "000000")[:_POA_DECIMALS])
+
+
+def _chain_of(c):
+    return str(c if c is not None else "").lower()
+
+
+def _str(v):
+    return v if isinstance(v, str) else None
+
+
+def _code_of(x):
+    """Read a code from a reply, an error, or a string. Never raises."""
+    if x is None:
+        return None
+    if isinstance(x, str):
+        return x
+    if isinstance(x, dict):
+        if isinstance(x.get("code"), str):
+            return x["code"]
+        b = x.get("body")
+        if isinstance(b, dict) and isinstance(b.get("code"), str):
+            return b["code"]
+        err = x.get("error")
+        if isinstance(err, str) and re.match(r"^[a-z0-9_]{3,40}$", err):
+            return err
+        return None
+    code = getattr(x, "code", None)
+    if isinstance(code, str):
+        return code
+    body = getattr(x, "body", None)
+    if isinstance(body, dict) and isinstance(body.get("code"), str):
+        return body["code"]
+    return None
+
+
+def is_v2_paused(x):
+    """True when a reply or error says swaps v2 are paused (code v2_paused). Pure, never raises."""
+    return _code_of(x) == "v2_paused"
+
+
+def v2_min_want(chain, params=None):
+    """The v2 minimum want for a chain. Reads the value in force from a GET /api/params dict when present (operator-tunable), else the
+    documented default. Returns {"chain", "asset", "amount", "units", "source"} where amount is a Decimal STRING (never a float), units
+    is the base-unit int, and source is "params", "default" or None for an unsupported chain. Pure: no network."""
+    c = _chain_of(chain)
+    asset = V2_INTENT["native_asset"].get(c)
+    if not asset:
+        return {"chain": c, "asset": None, "amount": None, "units": None, "source": None}
+    amount = None
+    units = None
+    source = None
+    if isinstance(params, dict):
+        for key in V2_INTENT["min_want_param_keys"]:
+            v = params.get(key)
+            raw = v.get(c) if isinstance(v, dict) else v
+            if isinstance(raw, str):
+                s = raw
+            elif isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                s = str(raw)
+            else:
+                continue
+            # only accept a params value that parses to valid units; a present but unparseable value must NOT disable the floor
+            parsed = validate_swap_ask(chain=c, asset=asset, amount=s)
+            if parsed["ok"] and parsed["units"] is not None:
+                amount, units, source = s, parsed["units"], "params"
+                break
+    if amount is None:
+        amount, source = V2_INTENT["min_want"][c], "default"
+        parsed = validate_swap_ask(chain=c, asset=asset, amount=amount)
+        units = parsed["units"] if parsed["ok"] else None
+    return {"chain": c, "asset": asset, "amount": amount, "units": units, "source": source}
+
+
+def v2_min_give(params=None):
+    """The v2 minimum POA GIVE a new offer must lock. Reads the value in force from a GET /api/params dict when present
+    (operator-tunable), else the documented default (1 POA). Returns {"asset": "POA", "amount", "units", "source"} where amount is a
+    Decimal STRING (never a float), units is the base-unit int at 6 decimals, and source is "params" or "default". A present but
+    unparseable params value falls back to the default so the floor is never silently disabled. Pure: no network."""
+    amount = None
+    units = None
+    source = None
+    if isinstance(params, dict):
+        for key in V2_INTENT["min_give_param_keys"]:
+            v = params.get(key)
+            if isinstance(v, str):
+                s = v
+            elif isinstance(v, (int, float)) and not isinstance(v, bool):
+                s = str(v)
+            else:
+                continue
+            u = _poa_units(s)
+            if u is not None and u > 0:
+                amount, units, source = s, u, "params"
+                break
+    if amount is None:
+        amount, units, source = V2_INTENT["min_give"], _poa_units(V2_INTENT["min_give"]), "default"
+    return {"asset": "POA", "amount": amount, "units": units, "source": source}
+
+
+def validate_v2_offer(amount=None, want=None, expires_ts=None, ts=None, params=None):
+    """Guard a v2 offer a maker is about to post (the "offer" guard). On top of validate_swap_offer it enforces the v2 rules: the want
+    chain must be a supported v2 chain, the want asset must be the chain's native asset (SOL, or ETH on ethereum/base), and
+    want.amount must be at least the v2 minimum (from params, else the documented default). Returns {"ok", "issues", "min_want"}.
+    Pure: no network, no keys, nothing signed."""
+    base = validate_swap_offer(amount=amount, want=want, expires_ts=expires_ts, ts=ts)
+    issues = list(base["issues"])
+
+    def push(code, msg):
+        issues.append({"code": code, "msg": msg})
+    w = want or {}
+    c = _chain_of(w.get("chain"))
+    minw = v2_min_want(c, params)
+    ming = v2_min_give(params)
+    if c not in V2_INTENT["chains"]:
+        push("chain_unsupported", "v2 offers support solana, ethereum and base only")
+    else:
+        # the native asset must be PRESENT and the chain's native asset; a missing asset must not pass the rule
+        want_asset = str(w.get("asset") or "").upper()
+        if want_asset != minw["asset"]:
+            push("v2_non_native_want", f"a v2 offer must want native {minw['asset']} on {c}")
+        ask_now = validate_swap_ask(chain=c, asset=w.get("asset"), amount=w.get("amount"))
+        if ask_now["ok"] and minw["units"] is not None and ask_now["units"] < minw["units"]:
+            push("v2_want_below_min", f"want is below the v2 minimum of {minw['amount']} {minw['asset']} on {c} ({minw['source']})")
+    # the POA give must lock at least the v2 minimum (only checked when the POA amount itself parsed; a bad amount is already flagged)
+    give_units = _poa_units(amount) if isinstance(amount, str) else None
+    if give_units is not None and ming["units"] is not None and give_units < ming["units"]:
+        push("v2_give_below_min", f"POA give is below the v2 minimum of {ming['amount']} POA ({ming['source']})")
+    return {"ok": len(issues) == 0, "issues": issues, "min_want": minw, "min_give": ming}
+
+
+def v2_cancel_guard(expires_ts=None, now_ts=None, params=None):
+    """Guard a maker cancel of an unfilled v2 offer (the "cancel" guard). A v2 offer can be cancelled only AFTER
+    expires_ts + swap_v2_settle_grace_s; an earlier cancel is refused with v2_cancel_in_grace. Reads the grace from a GET /api/params
+    dict; there is no documented numeric default, so when the grace is absent this returns ok=None with reason "grace_unknown" rather
+    than guessing. Returns {"ok", "code", "cancel_after_ts", "grace_s", "reason"}. ok=True past the grace, False in grace, None
+    unknown. Pure: no network."""
+    if not isinstance(expires_ts, int) or isinstance(expires_ts, bool):
+        return {"ok": None, "code": None, "cancel_after_ts": None, "grace_s": None, "reason": "bad_expires_ts"}
+    g = params.get(V2_INTENT["settle_grace_param"]) if isinstance(params, dict) else None
+    grace_s = None
+    if isinstance(g, int) and not isinstance(g, bool) and g >= 0:
+        grace_s = g
+    elif isinstance(g, str) and _UINT_RE.match(g):
+        grace_s = int(g)
+    if grace_s is None:
+        return {"ok": None, "code": None, "cancel_after_ts": None, "grace_s": None,
+                "reason": "grace_unknown: read swap_v2_settle_grace_s from /api/params"}
+    cancel_after_ts = expires_ts + grace_s
+    if not isinstance(now_ts, int) or isinstance(now_ts, bool):
+        return {"ok": None, "code": None, "cancel_after_ts": cancel_after_ts, "grace_s": grace_s, "reason": "bad_now_ts"}
+    if now_ts < cancel_after_ts:
+        return {"ok": False, "code": "v2_cancel_in_grace", "cancel_after_ts": cancel_after_ts, "grace_s": grace_s,
+                "reason": "still in the settle grace: cancel is refused until cancel_after_ts"}
+    return {"ok": True, "code": None, "cancel_after_ts": cancel_after_ts, "grace_s": grace_s, "reason": "past the settle grace"}
+
+
+def validate_v2_fill(signed_fill):
+    """Validate a signed swap-fill v2 the caller built and signed themselves (NOT broadcast). Shape per go.md:
+    {"type": "swap-fill", "offer", "v": 2, "proof": {"chain", "ref", "raw"}}. This never signs and never inspects key material; it only
+    checks the envelope so the reserve builder fails closed instead of sending a misshaped body. Returns {"ok", "issues"}. Pure."""
+    issues = []
+
+    def push(code, msg):
+        issues.append({"code": code, "msg": msg})
+    if not isinstance(signed_fill, dict):
+        push("v2_bad_request", "the signed fill must be an object")
+        return {"ok": False, "issues": issues}
+    if signed_fill.get("type") != "swap-fill":
+        push("v2_bad_request", 'the signed fill type must be "swap-fill"')
+    if signed_fill.get("v") != 2 or isinstance(signed_fill.get("v"), bool):
+        push("v2_unknown_version", "a v2 fill must carry v: 2 (number)")
+    if not _str(signed_fill.get("offer")):
+        push("v2_bad_request", "the signed fill must carry the offer id as a string")
+    proof = signed_fill.get("proof")
+    if not isinstance(proof, dict):
+        push("v2_bad_request", "the signed fill must carry proof {chain, ref, raw}")
+    else:
+        if _chain_of(proof.get("chain")) not in V2_INTENT["chains"]:
+            push("chain_unsupported", "proof.chain must be solana, ethereum or base")
+        if not _str(proof.get("ref")):
+            push("v2_bad_request", "proof.ref (the payment signature / tx hash) must be a string")
+        if not _str(proof.get("raw")):
+            push("v2_bad_request", "proof.raw (the base64 payment bytes) must be a string")
+    return {"ok": len(issues) == 0, "issues": issues}
+
+
+def build_v2_intent_reserve(signed_fill):
+    """Build the self-custody reservation request: POST /api/swap-v2-intent with body {"fill": <your signed swap-fill v2>}. The signed
+    fill is your authentication; the node broadcasts the payment once and writes YOUR signed fill as-is on landed. This helper neither
+    signs nor broadcasts: it only wraps an already-signed, not-broadcast fill. Raises SwapValidationError on a misshaped fill (nothing
+    is sent). Returns {"method", "path", "body"}. Pure: no network, no keys."""
+    v = validate_v2_fill(signed_fill)
+    if not v["ok"]:
+        raise SwapValidationError("will not reserve a v2 intent with a misshaped signed fill", issues=v["issues"])
+    return {"method": "POST", "path": V2_INTENT["self_custody_path"], "body": {"fill": signed_fill}}
+
+
+def build_hosted_v2_intent_reserve(offer=None, signed_tx=None):
+    """Build the hosted bring-your-own-bytes reservation request: POST /api/hosted/swap-v2-intent with body {"offer", "signed_tx"}.
+    The caller signs the payment from their verified address and does NOT broadcast it. This helper does not sign. Raises
+    SwapValidationError on a missing offer or a missing/oversized signed_tx (over max_signed_tx_chars). Returns {"method", "path",
+    "body"}. Pure: no network, no keys."""
+    issues = []
+    if not _str(offer):
+        issues.append({"code": "v2_bad_request", "msg": "offer id must be a string"})
+    if not _str(signed_tx) or len(signed_tx) == 0:
+        issues.append({"code": "v2_bad_request", "msg": "signed_tx must be a non-empty string"})
+    elif len(signed_tx) > V2_INTENT["max_signed_tx_chars"]:
+        issues.append({"code": "v2_bad_request", "msg": f"signed_tx must be at most {V2_INTENT['max_signed_tx_chars']} characters"})
+    if issues:
+        raise SwapValidationError("will not reserve a hosted v2 intent with a misshaped request", issues=issues)
+    return {"method": "POST", "path": V2_INTENT["hosted_reserve_path"], "body": {"offer": offer, "signed_tx": signed_tx}}
+
+
+def v2_intent_status_path(offer_id):
+    """The PUBLIC status path for an offer: GET /api/swap-v2-intents/<offer_id>. Returns the relative path string. Pure."""
+    return f"{V2_INTENT['public_status_base']}/{quote(str(offer_id if offer_id is not None else ''), safe='')}"
+
+
+def hosted_v2_intent_status_path(offer=None, ref=None):
+    """The HOSTED status path for your own intent: GET /api/hosted/swap-v2-intent with the offer id and payment reference as query parameters. Returns the relative path with query. Pure."""
+    q = [(k, str(v)) for k, v in (("offer", offer), ("ref", ref)) if v is not None]
+    return f"{V2_INTENT['hosted_reserve_path']}?{urlencode(q)}" if q else V2_INTENT["hosted_reserve_path"]
+
+
+_ACTIVE_STATES = frozenset(("reserved", "broadcast", "landed"))
+_KNOWN_STATES = frozenset(("reserved", "broadcast", "landed", "dead"))
+
+
+def _as_str(v, max_len=200):
+    return v[:max_len] if isinstance(v, str) else None
+
+
+def _as_int(v):
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, str) and _INT_RE.match(v):
+        return int(v)
+    return None
+
+
+def _read_attestations(a):
+    if not isinstance(a, dict):
+        return None
+    return {
+        "external_final_signers": _as_int(a.get("external_final_signers")),
+        "k": _as_int(a.get("k")),
+        "deadline_ts": _as_int(a.get("deadline_ts")),
+        "escrow_open": a.get("escrow_open") if isinstance(a.get("escrow_open"), bool) else None,
+    }
+
+
+def read_v2_intent(reply):
+    """Normalize a single v2 intent status reply (self-custody POST answer or hosted GET answer). Returns a dict with ok, offer, ref,
+    state, active, release, fill, fill_txid, next, why, ttl_s, idempotent_replay, fill_error, fill_error_kind, attestations, paused.
+    The raw fill is passed through UNTOUCHED (never shown or logged by this SDK). active is True while the state holds the offer. Pure."""
+    r = reply if isinstance(reply, dict) else {}
+    state = _as_str(r.get("state"), 20)
+    fe_kind = _as_str(r.get("fill_error_kind"), 20)
+    ok = r.get("ok") is True or (r.get("ok") is None and state in _KNOWN_STATES)
+    return {
+        "ok": ok,
+        "offer": _as_str(r.get("offer")),
+        "ref": _as_str(r.get("ref")),
+        "state": state,
+        "active": state in _ACTIVE_STATES,
+        "release": _as_str(r.get("release"), 20),
+        "fill": r.get("fill") if r.get("fill") is not None else None,  # untouched; never render or log
+        "fill_txid": _as_str(r.get("fill_txid")),
+        "next": r.get("next") if r.get("next") is not None else None,
+        "why": _as_str(r.get("why")),
+        "ttl_s": _as_int(r.get("ttl_s")),
+        "idempotent_replay": r.get("idempotent_replay") is True,
+        "fill_error": _as_str(r.get("fill_error")),
+        "fill_error_kind": fe_kind if fe_kind in ("temporary", "permanent") else None,
+        "attestations": _read_attestations(r.get("attestations")),
+        "paused": is_v2_paused(r),
+    }
+
+
+def read_v2_intent_list(reply):
+    """Normalize the PUBLIC intent list reply for an offer (GET /api/swap-v2-intents/<offer_id>): a list of
+    [{"ref", "taker", "state", "created", "why"?, "fill"?}]. Returns {"ok", "rows", "active_count", "spoken_for"}. spoken_for is True
+    when any row holds the offer. The raw fill is never exposed. Pure, never raises."""
+    if isinstance(reply, list):
+        arr = reply
+        ok = True
+    elif isinstance(reply, dict) and isinstance(reply.get("intents"), list):
+        arr = reply["intents"]
+        ok = True
+    else:
+        arr, ok = [], False
+    rows = []
+    dropped_count = 0  # non-object rows the SDK could not classify
+    for x in arr:
+        if not isinstance(x, dict):
+            dropped_count += 1
+            continue
+        state = _as_str(x.get("state"), 20)
+        created = _as_int(x.get("created"))
+        if created is None:
+            created = _as_str(x.get("created"), 40)
+        rows.append({
+            "ref": _as_str(x.get("ref")),
+            "taker": _as_str(x.get("taker")),
+            "state": state,
+            "active": state in _ACTIVE_STATES,
+            "created": created,
+            "why": _as_str(x.get("why")),
+            "has_fill": x.get("fill") is not None,
+        })
+    active_count = sum(1 for r in rows if r["active"])
+    return {"ok": ok, "rows": rows, "active_count": active_count, "spoken_for": active_count > 0, "dropped_count": dropped_count}
+
+
+def _has_unclassifiable_rows(norm):
+    """True when a normalized intent list has a row the SDK cannot classify: a non-object row that was dropped, or a row whose state is
+    not in _KNOWN_STATES (reserved, broadcast, landed, dead) including a missing or wrong-case state. The pre-sign guards fail closed
+    (ok None) on such a list: one unreadable row means the "is this offer/ref free" question cannot be answered, and a false pass signs a
+    wasted v2 payment. On a normalized result that predates dropped_count the field is absent and treated as 0 (no non-object evidence)."""
+    dropped = norm.get("dropped_count")
+    if isinstance(dropped, int) and not isinstance(dropped, bool) and dropped > 0:
+        return True
+    return any(r["state"] not in _KNOWN_STATES for r in norm["rows"])
+
+
+def classify_v2_fill_error(x):
+    """Sort a v2 fill error (from a status reply's fill_error_kind, or an error) into what to do next, per go.md:
+      "temporary"  a halt, a busy or frozen node, a rate limit, or an operator pause: the node retries by itself (backing off up to
+                   10 min). Keep polling; do NOT re-sign.
+      "permanent"  the nonce is used, the fill is too old (past max_tx_age_s) or past the latest checkpoint cutoff: re-SIGN the fill
+                   (same proof, your next nonce, a fresh ts) and POST it to the same route.
+      None         no fill error on this reply.
+    Returns {"kind", "retry", "resign", "paused", "reason"}. retry = keep polling, resign = sign a new fill. Pure."""
+    paused = is_v2_paused(x)
+    kind = None
+    if isinstance(x, dict):
+        k = x.get("fill_error_kind")
+        if not isinstance(k, str):
+            b = x.get("body")
+            k = b.get("fill_error_kind") if isinstance(b, dict) else None
+        if k in ("temporary", "permanent"):
+            kind = k
+    if kind == "permanent":
+        return {"kind": kind, "retry": False, "resign": True, "paused": paused,
+                "reason": "permanent: re-sign the fill (same proof, next nonce, fresh ts) and POST it again"}
+    if kind == "temporary":
+        return {"kind": kind, "retry": True, "resign": False, "paused": paused,
+                "reason": "temporary: the node retries by itself, keep polling, do not re-sign"}
+    if paused:
+        return {"kind": "temporary", "retry": True, "resign": False, "paused": True,
+                "reason": "swaps v2 are paused: the node resumes by itself, keep polling, do not re-sign"}
+    return {"kind": None, "retry": False, "resign": False, "paused": False, "reason": "no fill error"}
+
+
+def v2_pre_sign_guard(intent_list=None, taker=None, ref=None):
+    """S11.5 item 6, the blocking default before building: never sign a v2 payment for an offer whose intents already hold a reserved,
+    broadcast or landed row (one payment per v2 offer). Decide from a FRESH public intent list, GET /api/swap-v2-intents/<offer_id>.
+    Pass the raw list reply (a list, or {"intents": [...]}) or an already-normalized read_v2_intent_list result as intent_list, plus the
+    prospective taker address and, if you already hold one, your own payment ref. Returns
+      {"ok", "code", "reason", "spoken_for", "by_you", "active_count", "held_refs"}:
+      ok True   no active intent holds the offer: safe to build and sign.
+      ok False  code v2_offer_reserved  another taker holds it: read the list, do not sign or resend.
+      ok False  code v2_intent_yours    an active intent is already yours: poll it, do not reserve again.
+      ok None   the list could not be read: read the list before signing; never sign on an unreadable list.
+    Fail closed: an unreadable list is never a pass. Pure, never raises. The raw fill is never read. See go.md "Taking a v2 offer"."""
+    if (isinstance(intent_list, dict) and isinstance(intent_list.get("rows"), list)
+            and isinstance(intent_list.get("active_count"), int) and not isinstance(intent_list.get("active_count"), bool)):
+        norm = intent_list
+    else:
+        norm = read_v2_intent_list(intent_list)
+    if not norm["ok"]:
+        return {"ok": None, "code": None, "spoken_for": None, "by_you": False, "active_count": None, "held_refs": [],
+                "reason": "cannot confirm the offer is free: read GET /api/swap-v2-intents/<offer_id> before signing; never sign on an unreadable intent list"}
+    if _has_unclassifiable_rows(norm):
+        return {"ok": None, "code": None, "spoken_for": None, "by_you": False, "active_count": None, "held_refs": [],
+                "reason": "an intent row has an unknown, missing or wrong-case state (or a non-object row was dropped): read the list again before signing; never sign on an unclassifiable intent list"}
+    active = [r for r in norm["rows"] if r["active"]]
+    held_refs = [r["ref"] for r in active if isinstance(r["ref"], str)]
+    if not active:
+        return {"ok": True, "code": None, "spoken_for": False, "by_you": False, "active_count": 0, "held_refs": [],
+                "reason": "no reserved, broadcast or landed intent holds this offer: safe to build and sign"}
+    t = taker if isinstance(taker, str) and taker else None
+    rf = ref if isinstance(ref, str) and ref else None
+    by_you = any((t is not None and r["taker"] == t) or (rf is not None and r["ref"] == rf) for r in active)
+    if by_you:
+        return {"ok": False, "code": "v2_intent_yours", "reason": V2_RESERVE_CODES["v2_intent_yours"],
+                "spoken_for": True, "by_you": True, "active_count": len(active), "held_refs": held_refs}
+    return {"ok": False, "code": "v2_offer_reserved", "reason": V2_RESERVE_CODES["v2_offer_reserved"],
+            "spoken_for": True, "by_you": False, "active_count": len(active), "held_refs": held_refs}
+
+
+def v2_ref_spent_guard(intent_list=None, ref=None):
+    """S11.5 item 6, R1 (minepoa v0.159.0-ceiling-2283, poascan #323): a v2 payment ref is single-use ACROSS ALL offers. Where
+    v2_pre_sign_guard asks "is THIS offer free", this asks "is THIS ref unspent". Before signing a v2 payment, check a FRESH intent
+    view (which may span offers) for the payment ref you are about to use. A ref already spent by a fill, or held by a live
+    reservation (reserved, broadcast or landed) on ANY offer, must not be reused: the node refuses it with 409 v2_ref_spent and
+    reserves nothing, so the taker signs a NEW payment and retries with a fresh ref. Pass the raw list reply (a list, or
+    {"intents": [...]}) or an already-normalized read_v2_intent_list result as intent_list, plus the prospective payment ref.
+    Returns {"ok", "code", "reason", "spent", "new_ref", "match_count"}:
+      ok True   the ref is not spent or held in this view: safe to use (the node is authoritative via the submit-path 409).
+      ok False  code v2_ref_spent, spent True, new_ref True: the ref is single-use and already spent or held; sign a NEW payment and
+                retry with a fresh ref. Nothing is reserved by this check.
+      ok None   the ref is missing or the list could not be read: read the intent list before signing; never sign on an unreadable
+                list or an unknown ref.
+    Fail closed: an unreadable list or a missing ref is never a pass, and no reservation state is created (pure, reads nothing). The
+    raw fill is never read. Pure, never raises. See go.md "Taking a v2 offer" and the #366 error map (v2_ref_spent)."""
+    rf = ref if isinstance(ref, str) and ref else None
+    if (isinstance(intent_list, dict) and isinstance(intent_list.get("rows"), list)
+            and isinstance(intent_list.get("active_count"), int) and not isinstance(intent_list.get("active_count"), bool)):
+        norm = intent_list
+    else:
+        norm = read_v2_intent_list(intent_list)
+    if rf is None or not norm["ok"]:
+        reason = ("no payment ref to check: pass the ref you are about to sign, and read the fresh intent list before signing"
+                  if rf is None else
+                  "cannot confirm the ref is unspent: read the intent list before signing; never sign on an unreadable list")
+        return {"ok": None, "code": None, "spent": None, "new_ref": False, "match_count": None, "reason": reason}
+    if _has_unclassifiable_rows(norm):
+        return {"ok": None, "code": None, "spent": None, "new_ref": False, "match_count": None,
+                "reason": "an intent row has an unknown, missing or wrong-case state (or a non-object row was dropped): read the intent list again before signing; never sign on an unclassifiable list"}
+    matches = [r for r in norm["rows"] if r["ref"] == rf]
+    spent = any(r["active"] or r["has_fill"] for r in matches)
+    if spent:
+        return {"ok": False, "code": "v2_ref_spent", "reason": V2_RESERVE_CODES["v2_ref_spent"],
+                "spent": True, "new_ref": True, "match_count": len(matches)}
+    return {"ok": True, "code": None, "spent": False, "new_ref": False, "match_count": len(matches),
+            "reason": "this payment ref is not spent or held in the given intent view: safe to use (the node is authoritative via the submit path)"}
+
+
+#: S11.5 item 4: reservation lifetime. A reservation holds the offer for ttl_s; a dead intent, an unknown state or a lapsed reservation
+#: frees it with nothing paid. A late payment can still land for up to this window, so re-reading balances before re-signing avoids a
+#: double pay. go.md "Taking a v2 offer (the intent path)": late-payment detection.
+V2_LATE_PAYMENT_WINDOW_S = 259200  # 72 h
+
+
+def v2_reservation_ttl(chain, reply=None):
+    """The reservation lifetime (seconds) for a chain. Reads ttl_s from an intent reply when present (the node value in force), else the
+    per-chain documented default (900 s solana, 3600 s ethereum/base). Returns {"ttl_s", "source"} where source is "reply", "default" or
+    None for an unsupported chain. Pure: no network."""
+    c = _chain_of(chain)
+    from_reply = _as_int(reply.get("ttl_s")) if isinstance(reply, dict) else None
+    if from_reply is not None and from_reply >= 0:
+        return {"ttl_s": from_reply, "source": "reply"}
+    default = V2_INTENT["reservation_ttl_s"].get(c)
+    if default is None:
+        return {"ttl_s": None, "source": None}
+    return {"ttl_s": default, "source": "default"}
+
+
+def v2_cutoff_guard(expires_ts=None, now_ts=None, chain=None):
+    """BLOCKER guard for taking a v2 offer: an offer whose remaining life is at or below the per-chain intent cutoff can never be
+    reserved, so a taker must refuse BEFORE signing any payment (nothing is paid). This is a hard block (ok False, code v2_cutoff), not a
+    soft warning. cutoff_s is V2_INTENT["intent_cutoff_s"] for the chain (900 s solana, 3600 s ethereum/base). takeable_until_ts is the
+    latest now_ts at which a reservation can still be made (expires_ts - cutoff_s). Returns {"ok", "code", "chain", "cutoff_s",
+    "remaining_s", "takeable_until_ts", "reason"}. ok True = takeable, ok False = inside the cutoff (code v2_cutoff), ok None = unsupported
+    chain or a bad timestamp. Pure: no network."""
+    c = _chain_of(chain)
+    cutoff_s = V2_INTENT["intent_cutoff_s"].get(c)
+    if cutoff_s is None:
+        return {"ok": None, "code": "chain_unsupported", "chain": c, "cutoff_s": None, "remaining_s": None,
+                "takeable_until_ts": None, "reason": "v2 intents support solana, ethereum and base only"}
+    if not isinstance(expires_ts, int) or isinstance(expires_ts, bool):
+        return {"ok": None, "code": None, "chain": c, "cutoff_s": cutoff_s, "remaining_s": None,
+                "takeable_until_ts": None, "reason": "bad_expires_ts"}
+    takeable_until_ts = expires_ts - cutoff_s
+    if not isinstance(now_ts, int) or isinstance(now_ts, bool):
+        return {"ok": None, "code": None, "chain": c, "cutoff_s": cutoff_s, "remaining_s": None,
+                "takeable_until_ts": takeable_until_ts, "reason": "bad_now_ts"}
+    remaining_s = expires_ts - now_ts
+    if remaining_s <= cutoff_s:
+        return {"ok": False, "code": "v2_cutoff", "chain": c, "cutoff_s": cutoff_s, "remaining_s": remaining_s,
+                "takeable_until_ts": takeable_until_ts,
+                "reason": "the offer expires within the %d s intent cutoff on %s: it cannot be taken" % (cutoff_s, c)}
+    return {"ok": True, "code": None, "chain": c, "cutoff_s": cutoff_s, "remaining_s": remaining_s,
+            "takeable_until_ts": takeable_until_ts, "reason": "takeable: more than the intent cutoff remains"}
+
+
+def v2_reservation_life(reply=None, chain=None, now_ts=None, created_ts=None):
+    """The reservation LIFECYCLE view of a v2 intent, from a status reply (self-custody POST answer, hosted GET answer or one public list
+    row) plus the chain and the current time. Computes reserved_until_ts = created + ttl_s (ttl from the reply, else the per-chain
+    default), the seconds left, whether the reservation has expired and whether it still holds the offer. A dead intent, an unknown state
+    or a lapsed reservation (state "reserved" past its ttl) FREES the offer: nothing was paid and the caller may sign a fresh payment.
+    FUNDS SAFETY: even a freed or dead intent can gain a late fill for up to V2_LATE_PAYMENT_WINDOW_S (72 h), so the freed guidance tells
+    the caller to re-read balances and the intent list before re-signing, to avoid paying twice. A broadcast or landed intent is NOT freed
+    by ttl expiry (the payment is already out): poll it to settlement, never re-sign. created_ts may be passed explicitly or read from the
+    reply (created / reserved_at / created_ts). Returns a dict with ok, state, active, holds_offer, freed, created_ts, ttl_s, ttl_source,
+    reserved_until_ts, remaining_s, expired, late_fill_window_s, late_fill_possible, guidance. Pure: no network, no keys, nothing signed."""
+    r = reply if isinstance(reply, dict) else None
+    state = _as_str(r.get("state"), 20) if r is not None else None
+    ttl = v2_reservation_ttl(chain, r)
+    ttl_s, ttl_source = ttl["ttl_s"], ttl["source"]
+    if isinstance(created_ts, int) and not isinstance(created_ts, bool):
+        created = created_ts
+    elif r is not None:
+        created = _as_int(r.get("created"))
+        if created is None:
+            created = _as_int(r.get("reserved_at"))
+        if created is None:
+            created = _as_int(r.get("created_ts"))
+    else:
+        created = None
+    reserved_until_ts = created + ttl_s if (created is not None and ttl_s is not None) else None
+    now = now_ts if (isinstance(now_ts, int) and not isinstance(now_ts, bool)) else None
+    remaining_s = reserved_until_ts - now if (reserved_until_ts is not None and now is not None) else None
+    expired = (remaining_s <= 0) if remaining_s is not None else None
+    active = state in _ACTIVE_STATES
+    # A reserved intent lapses when its ttl passes; broadcast/landed keep the offer regardless of ttl (the payment is already out).
+    reserved_lapsed = state == "reserved" and expired is True
+    holds_offer = active and not reserved_lapsed
+    freed = (state == "dead") or reserved_lapsed or (state is not None and state not in _KNOWN_STATES) or (not active and expired is True)
+    reread = "Re-read balances and the intent list first (a prior payment can still land for up to 72 h), then sign a fresh payment."
+    if state == "dead":
+        guidance = "dead: offer released, nothing paid. " + reread
+    elif reserved_lapsed:
+        guidance = "reservation lapsed: offer released, nothing paid. " + reread
+    elif state == "reserved":
+        guidance = ("reserved: you hold the offer until reserved_until_ts. Broadcast your signed payment through the intent path before "
+                    "then; do not broadcast it yourself.")
+    elif state in ("broadcast", "landed"):
+        guidance = "%s: your payment is out. Poll the intent to settlement; never re-sign (that would pay twice)." % state
+    elif freed:
+        guidance = "no active reservation: the offer is free. " + reread
+    else:
+        guidance = "unknown reservation state: poll the intent list before acting."
+    return {
+        "ok": r is not None,
+        "state": state, "active": active, "holds_offer": holds_offer, "freed": freed,
+        "created_ts": created if created is not None else None, "ttl_s": ttl_s, "ttl_source": ttl_source,
+        "reserved_until_ts": reserved_until_ts, "remaining_s": remaining_s, "expired": expired,
+        "late_fill_window_s": V2_LATE_PAYMENT_WINDOW_S, "late_fill_possible": freed is True,
+        "guidance": guidance,
+    }

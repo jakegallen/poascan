@@ -3,9 +3,11 @@
 // CALLER-SUPPLIED signer hook, attaches the returned signature and submits only when the caller says so and approve() allows it.
 // The SDK never receives, stores or logs a private key: a signer object that carries key material is refused.
 // The hosted bearer path (flow.js) is untouched. Browser safe: WebCrypto only, no node: imports.
-import { cleanText } from "./errors.js";
+import { cleanText, SwapValidationError, SwapV2UnsupportedError } from "./errors.js";
+import { validateSwapOffer, isSwapV2Offer } from "./swapguard.js";
 import { verifyEip191, isEvmChain } from "./evm.js";
 import { readOfferIntents, multiIntentView, otherTakerIntentCheck, offerStateOfRow, checkinOutcome } from "./intents.js";
+import { V2_INTENT, V2_RESERVE_CODES, validateV2Fill, buildV2IntentReserve, readV2Intent, v2IntentStatusPath, isV2Paused } from "./swapintent.js";
 
 export const POA_CHAIN_ID = "poa-mainnet-1";
 const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -254,6 +256,40 @@ async function readJson(client, path) {
   catch (e) { return { ok: false, status: e?.status ?? null, reason: cleanText(String(e?.message || e), 120) }; }
 }
 
+// S11.4(a): a swap offer row read from /api/swaps carries no v and no release label, so the pure isSwapV2Offer row check can miss a
+// v2 offer. The signed offer body at GET /api/explorer/tx/<offer_id> (the documented "v2 read fields" endpoint; /api/tx is not
+// documented for this and is paused live) carries the version, so the take guard resolves it there: read-only, cached, one read per
+// offer. A readable body is only proof of v1 when it is actually this offer: the explorer row id must match and the type must be
+// swap-offer (top level or nested under .body); anything else is left unknown so the caller fails closed rather than assume v1. A
+// readable, confirmed body with no v2 markers is v1 (the offer body always carries the version). Only confirmed reads are cached, so
+// a transient miss (or a wrong/error/warming body) can retry.
+const SWAP_V2_TX_CACHE_MAX = 256;
+const _offerVersionCache = new Map(); // offerId -> { isV2: boolean } (confirmed reads only)
+const OFFER_HEX64 = /^[0-9a-f]{64}$/i;
+
+/** Resolve a swap offer's version from the signed offer body at /api/explorer/tx/<offer> (read-only, cached). Returns { read, isV2 }; never throws. */
+export async function resolveOfferVersion(minepoa, offer, cache = _offerVersionCache) {
+  const key = String(offer ?? "");
+  // A malformed offer id is never built into the read path: fail closed (unverified) rather than interpolate it raw.
+  if (!OFFER_HEX64.test(key)) return { read: false, isV2: false };
+  if (cache && cache.has(key)) return { read: true, isV2: cache.get(key).isV2 };
+  const r = await readJson(minepoa, `/api/explorer/tx/${key}`);
+  if (!r.ok || !r.body || typeof r.body !== "object") return { read: false, isV2: false };
+  const b = r.body;
+  // Only treat "no v2 markers" as v1 when this body is actually this swap offer: id must match and type must be swap-offer
+  // (top level or nested under .body). Any other 200 JSON (an error, a warming notice, a wrong tx) stays unverified and is not cached.
+  const nested = b.body && typeof b.body === "object" ? b.body : null;
+  const idOk = String(b.id ?? "") === key;
+  const typeOk = b.type === "swap-offer" || (nested && nested.type === "swap-offer");
+  if (!idOk || !typeOk) return { read: false, isV2: false };
+  const isV2 = isSwapV2Offer(b);
+  if (cache) {
+    if (cache.size >= SWAP_V2_TX_CACHE_MAX) cache.delete(cache.keys().next().value); // evict oldest
+    cache.set(key, { isV2 });
+  }
+  return { read: true, isV2 };
+}
+
 /** Read minepoa GET /api/nonce/<addr> (read only). { nextNonce, nonce, read, reason }. */
 export async function readNextNonce(minepoa, address) {
   if (!POA_ADDR.test(String(address || ""))) throw new TypeError("address must be a poa1 address");
@@ -349,7 +385,23 @@ function fieldsFor(type, f) {
 export async function buildUnsignedTx(minepoa, { type, from, signer, nonce, cid, ts, now = Date.now, chainsCheck = true, ...fields } = {}) {
   const addr = from ?? signer?.address;
   if (!POA_ADDR.test(String(addr || ""))) throw new TypeError("from (or signer.address) must be a poa1 address");
+  // S9 part 1: refuse swap v2 (attested release) at the builder. No silent drop of v, release, raw or proof; a v other than 2
+  // answers v2_unknown_version at the node. Part 2 adds the real v2 builders; until then take a v2 offer through the node intent path (POST /api/swap-v2-intent).
+  if (type === "swap-offer" || type === "swap-fill") {
+    const present = ["v", "release", "raw", "proof"].filter((k) => fields[k] !== undefined);
+    if (present.length) {
+      const badV = fields.v !== undefined && fields.v !== 2 && fields.v !== "2";
+      throw new SwapV2UnsupportedError(badV ? "unknown swap version on a self-custody builder; the node answers v2_unknown_version" : undefined,
+        { reason: badV ? "v2_unknown_version" : "swap_v2_builder_unavailable" });
+    }
+  }
+  const effTs = Number.isInteger(ts) ? ts : Math.floor(now() / 1000);
   const f = fieldsFor(type, fields);
+  // S9 part 1: validate the ask, the POA amount and the TTL before signing (runs even when chainsCheck is false).
+  if (type === "swap-offer") {
+    const off = validateSwapOffer({ amount: f.amount, want: f.want, expiresTs: f.expires_ts, ts: effTs });
+    if (!off.ok) throw new SwapValidationError("swap-offer failed validation", { issues: off.issues });
+  }
   // F50: a self-custody swap-offer is refused by the node unless want.to is the maker's verified chains-map address.
   if (type === "swap-offer" && chainsCheck !== false) {
     const pre = await selfCustodyMakerPreflight(minepoa, { maker: addr, want: f.want });
@@ -367,7 +419,7 @@ export async function buildUnsignedTx(minepoa, { type, from, signer, nonce, cid,
     if (!c.read) return { ok: false, reason: `could not read chain_id: ${c.reason}; pass cid explicitly`, unsigned: null };
     chainId = c.chainId;
   }
-  const unsigned = { ...f, from: addr, nonce: nextNonce, parents: [], ts: Number.isInteger(ts) ? ts : Math.floor(now() / 1000), cid: chainId };
+  const unsigned = { ...f, from: addr, nonce: nextNonce, parents: [], ts: effTs, cid: chainId };
   const signingText = poaCanonical(unsigned);
   return { ok: true, unsigned, signingText, signingBytes: utf8(signingText), from: addr, nonce: nextNonce, cid: chainId,
     note: "unsigned: pass to signTx(built, signer). One tx at a time per key; wait for its receipt before the next." };
@@ -554,6 +606,124 @@ export async function submitSignedTx(minepoa, signed, { approve, dryRun = true, 
     return { ...result, ...(await attachAutoSignAfterOffer(minepoa, signed, txid, { receiptSigner, autoSign, autoSignOptions })) };
   }
   return { ...result, ...offerHint };
+}
+
+// ---------- S11.5 item 2: self-custody v2 intake client (the only path that submits a signed v2 fill) ----------
+/** A v2 self-custody fill is stale once it is older than this many seconds: re-sign with the same proof, your next nonce and a fresh ts. */
+export const V2_FILL_MAX_AGE_S = 90;
+/** A fill ts further than this ahead of the node clock is treated as a bad clock (refused, not sent): re-sign with a fresh ts. */
+export const V2_FILL_CLOCK_SKEW_S = 120;
+
+/**
+ * null/undefined -> null (the staleness guard is skipped). A finite number -> floored (so Date.now()/1000's float is accepted, not
+ * silently ignored). Any other value (boolean, string, NaN, Infinity, ...) throws: a bad ts must not quietly skip the guard and let a
+ * stale fill through.
+ */
+function coerceFillTs(value, label) {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new TypeError(`${label} must be a finite unix-seconds number or null`);
+  }
+  return Math.floor(value);
+}
+
+/** Reference clock in unix seconds: a finite nodeNowTs number is floored and used; anything else falls back to now(). */
+function refNowTs(nodeNowTs, now) {
+  if (typeof nodeNowTs === "number" && Number.isFinite(nodeNowTs)) return Math.floor(nodeNowTs);
+  return Math.floor(now() / 1000);
+}
+
+/** Read a go.md code from a v2 reply or error body. Never throws. */
+function v2ReplyCode(x) {
+  for (const src of [x, x?.body]) {
+    if (typeof src === "string") return src;
+    if (src && typeof src === "object") {
+      for (const k of ["code", "error", "reason"]) {
+        const v = src[k];
+        if (typeof v === "string" && /^[a-z0-9_]{3,40}$/.test(v)) return v;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * S11.5 item 2: the self-custody v2 intake client. POSTs { fill: <your signed swap-fill v2> } to /api/swap-v2-intent and NEVER to
+ * /api/submit: a v2 payment made outside the intent path cannot release the escrow and PoA cannot reverse it, so any path that would
+ * POST /api/submit is refused here (a hard broadcast guard). At most once, never retried, only when dryRun=false and approve() allows.
+ * The SDK holds no key and signs nothing: the caller hands in an already-signed, NOT-broadcast fill; the node broadcasts the payment
+ * ONCE and writes the fill. Guards before sending: the fill envelope is validated (validateV2Fill, v: 2 required) and a misshaped fill
+ * is refused without sending; when fillTs is given (unix seconds), a fill older than maxFillAgeS (default 90 s) against nodeNowTs (else
+ * now()) is "stale" and NOT sent (re-sign with the same proof, your next nonce and a fresh ts), and a fillTs far ahead of the node
+ * clock (> V2_FILL_CLOCK_SKEW_S) is refused as clock skew. The payment ref is single-use: a reply of v2_ref_known, v2_offer_reserved or
+ * v2_intent_yours reports the refusal with resend false (read the public intent status, do not resend). v2_ref_spent means the ref is
+ * single-use across ALL offers (spent, or held on another offer): nothing is reserved, the refusal carries newRef true and steers to
+ * signing a NEW payment with a fresh ref (never reuse the ref). The reply is normalized by
+ * readV2Intent, exposing idempotentReplay (a safe re-POST of the same fill) and fillErrorKind (temporary: the node retries, keep
+ * polling; permanent: re-sign). On a timeout or 5xx the outcome is "unknown, poll": re-read GET /api/swap-v2-intents/<offer>; never
+ * resubmit blind. While the intent is unwritten, send no other PoA tx from that address. Nothing is broadcast by this SDK.
+ */
+export async function submitV2Intent(minepoa, signedFill, { approve, dryRun = true, send, signal, timeoutMs = FILL_SUBMIT_TIMEOUT_MS, fillTs, nodeNowTs, now = Date.now, maxFillAgeS = V2_FILL_MAX_AGE_S } = {}) {
+  const v = validateV2Fill(signedFill);
+  if (!v.ok) throw new SwapValidationError("will not submit a v2 intent with a misshaped signed fill", { issues: v.issues });
+  const request = buildV2IntentReserve(signedFill);
+  // Hard broadcast guard: this client only ever reaches the intent path. A /api/submit here would broadcast the payment outside the
+  // intent path, which cannot release the escrow and cannot be reversed. Refuse rather than send.
+  if (request.path !== V2_INTENT.selfCustodyPath || request.path.includes("/api/submit")) {
+    throw new Error("refusing to submit a v2 fill anywhere but the intent path (never /api/submit): a v2 payment outside the intent path cannot release the escrow and PoA cannot reverse it");
+  }
+  const offer = signedFill?.offer ?? null;
+  const poll = offer ? v2IntentStatusPath(offer) : null;
+  const base = { offer, request, poll, sent: false, resend: false };
+  const fillTsNum = coerceFillTs(fillTs, "fillTs");
+  if (fillTsNum !== null) {
+    const refNow = refNowTs(nodeNowTs, now);
+    const age = refNow - fillTsNum;
+    if (age > maxFillAgeS) {
+      return { ...base, status: "stale", resign: true, ageS: age,
+        reason: `the signed fill is ${age}s old (over ${maxFillAgeS}s): re-sign with the same proof, your next nonce and a fresh ts, then submit` };
+    }
+    if (age < -V2_FILL_CLOCK_SKEW_S) {
+      return { ...base, status: "clock_skew", resign: true, ageS: age,
+        reason: `the signed fill ts is ${-age}s ahead of the node clock (over ${V2_FILL_CLOCK_SKEW_S}s): re-sign with a fresh ts, then submit` };
+    }
+  }
+  if (dryRun !== false) return { ...base, status: "dry_run" };
+  if (typeof approve !== "function") throw new TypeError("approve is required to submit a v2 intent: nothing is sent without it");
+  const a = await approve({ kind: "self-custody-v2-intent", offer });
+  if (!(a === true || a?.ok === true)) return { ...base, status: "declined", reason: cleanText(a?.reason || "not approved", 200) };
+  let data;
+  try {
+    data = send ? await send(request) : await minepoa.request("POST", request.path, { body: request.body, signal, maxRetries: 0, timeoutMs });
+  } catch (e) {
+    const st = e?.status ?? null;
+    const code = v2ReplyCode(e) ?? v2ReplyCode(e?.body);
+    const rejected = st != null && st >= 400 && st < 500 && st !== 408 && st !== 429;
+    if (code && code in V2_RESERVE_CODES) {
+      const newRef = code === "v2_ref_spent";
+      return { ...base, sent: true, status: code, httpStatus: st, resend: false, reason: V2_RESERVE_CODES[code], ...(newRef ? { newRef: true } : {}),
+        next: newRef ? "sign a NEW payment (a fresh ref) and resubmit; this ref is single-use across all offers, never resend it"
+          : poll ? `read GET ${poll} for the live intent state; do not resend` : "read the public intent state; do not resend" };
+    }
+    const status = rejected ? "rejected" : "unknown, poll";
+    let reread = null;
+    if (status === "unknown, poll" && poll) { const r = await readJson(minepoa, poll); reread = r.ok ? readV2Intent(r.body) : null; }
+    return { ...base, sent: true, status, httpStatus: st, paused: isV2Paused(e) || isV2Paused(e?.body),
+      reason: cleanText(String(e?.body?.error || e?.message || e), 200),
+      ...(reread ? { reread } : {}),
+      next: poll ? `read GET ${poll} before any retry; never resubmit blind` : "read the public intent state before any retry" };
+  }
+  const intent = readV2Intent(data);
+  const code = v2ReplyCode(data);
+  if (code && code in V2_RESERVE_CODES) {
+    const newRef = code === "v2_ref_spent";
+    return { ...base, sent: true, status: code, intent, reason: V2_RESERVE_CODES[code], ...(newRef ? { newRef: true } : {}),
+      next: newRef ? "sign a NEW payment (a fresh ref) and resubmit; this ref is single-use across all offers, never resend it"
+        : poll ? `read GET ${poll} for the live intent state; do not resend` : "read the public intent state; do not resend" };
+  }
+  const status = intent.idempotentReplay ? "duplicate" : (intent.state || "accepted");
+  return { ...base, sent: true, status, reply: data ?? null, intent,
+    next: poll ? `poll GET ${poll} for the intent state (reserved, broadcast, landed); never resubmit blind` : "poll the public intent state; never resubmit blind" };
 }
 
 // ---------- maker release receipt (single offer, single ref) ----------
@@ -744,7 +914,29 @@ export async function selfCustodyBroadcastGate(minepoa, { offer, ref, taker, rec
  * When offer terms are passed (offerRow), recv_sig must verify against the want.to key for this offer, ref and taker, else blocked.
  * Returns { ok: false, reason: "recv_sig_required" | "receipt_not_verified" } when blocked. Nothing is signed or sent.
  */
-export async function buildSelfCustodyFill(minepoa, { signer, from, offer, chain, ref, recvSig, receipt, taker, offerRow, nonce, cid, ts, now = Date.now, chainId } = {}) {
+export async function buildSelfCustodyFill(minepoa, { signer, from, offer, chain, ref, recvSig, receipt, taker, offerRow, nonce, cid, ts, now = Date.now, chainId, v, raw, proof, offerVersionCache } = {}) {
+  // S9 part 1: a v2 fill (v, raw or proof.raw) is not built by this SDK version; refuse rather than build a v1-shaped fill that loses funds.
+  if (v !== undefined || raw !== undefined || (proof && typeof proof === "object" && proof.raw !== undefined)) {
+    throw new SwapV2UnsupportedError(undefined, { reason: "swap_v2_builder_unavailable" });
+  }
+  // A v1 pay on a v2 offer is refused by the node after the external payment lands, so this is a funds guard: refuse before paying.
+  if (isSwapV2Offer(offerRow)) {
+    return { ok: false, reason: "swap_v2_unsupported", offerRow, unsigned: null,
+      detail: "this offer is swap v2 (attested release); this SDK version does not build the v2 fill yet. Take it through the node intent path (POST /api/swap-v2-intent)." };
+  }
+  // S11.4(a): the offerRow above may be a /api/swaps row that carries no v/release, so the pure check cannot confirm v1. For a live
+  // take (a usable minepoa client), resolve the version from the signed offer body at /api/explorer/tx/<offer> and never assume v1 when it is unknown.
+  if (offer && minepoa && typeof minepoa.read === "function") {
+    const ver = await resolveOfferVersion(minepoa, offer, offerVersionCache ?? _offerVersionCache);
+    if (!ver.read) {
+      return { ok: false, reason: "swap_v2_unverified", offerRow, unsigned: null,
+        detail: "could not read the offer version at /api/explorer/tx to confirm swap v1; refusing to build a v1-shaped fill that could lose funds on a v2 offer. Retry when minepoa is reachable, or take it through the node intent path (POST /api/swap-v2-intent)." };
+    }
+    if (ver.isV2) {
+      return { ok: false, reason: "swap_v2_unsupported", offerRow, unsigned: null,
+        detail: "this offer is swap v2 (attested release) per /api/explorer/tx; this SDK version does not build the v2 fill yet. Take it through the node intent path (POST /api/swap-v2-intent)." };
+    }
+  }
   const sig = recvSig ?? (typeof receipt === "string" ? receipt : receipt?.recv_sig ?? receipt?.recvSig);
   if (typeof sig !== "string" || !sig) {
     return { ok: false, reason: RECV_SIG_REQUIRED, unsigned: null,
