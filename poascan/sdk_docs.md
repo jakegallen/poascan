@@ -537,6 +537,7 @@ A stashed take is an orders row, so cancelling it is the orders revoke, not a de
 - A fill that reached quorum before then releases the old way, at the next full re-derive or checkpoint bake. Attestations made before activation still count toward the 5.
 - A release is keyless and shows on minepoa `GET /api/swaps/<id>`: state `filled` with its fill txids. The offer leaves the open list within about 30 s. After a node restart, filled rows can lag about 25 min, so keep re-reading instead of giving up.
 - Close records have no release field (only `escrow_refunds`). Never read a release from them. `releaseOf` refuses one.
+- For a v2 (attested) offer, `releaseOf` / `release_of` must not be used alone: a closed v2 offer reads `filled` at the node after BOTH a true release AND a dead-fill refund to the maker, and `releaseOf` calls both released. Use `v2Outcome` / `v2_outcome` (S11.5 item 10), which reads the close `escrow_refunds`, the fill txids and the attest deadline to tell `released` from `refunded_dead_fill` and `settling`. Pass it a checked refund source; a deadline-based release without one reads `settling` (`refunds_unknown`), never released.
 
 ## Taking a v2 offer (the intent path)
 

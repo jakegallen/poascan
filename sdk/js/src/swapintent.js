@@ -596,6 +596,19 @@ function _hasEscrowRefund(refunds, offer) {
   return false;
 }
 
+// Was a refund source actually passed and checked, vs omitted? A deadline-based release is only sound when a dead-fill refund can be
+// ruled out, which needs a supplied source; a missing source reads refunds_unknown, never "no refund". Accepts the same shapes as
+// _hasEscrowRefund: an array (even empty, meaning checked with none for the offer), a { refunds: [...] } wrapper, or a swaps row with
+// escrow_refund.
+function _refundsSupplied(refunds) {
+  if (Array.isArray(refunds)) return true;
+  if (refunds && typeof refunds === "object") {
+    if (Array.isArray(refunds.refunds)) return true;
+    if (refunds.escrow_refund && typeof refunds.escrow_refund === "object") return true;
+  }
+  return false;
+}
+
 // Is the intent a v1 (receipt-path) read rather than a v2 attested one? A v2 read has release "attested" (or no release field on a
 // bare swaps row); a v1 read carries release other than attested, a broadcast_sig, or an explicit v:1 / version 1.
 function _looksV1(intent) {
@@ -653,10 +666,11 @@ function _qualifyingCount(intent) {
  * "settling" or "unknown".
  *  - "refunded_dead_fill": a close escrow_refund names the offer. Wins over everything: a refund and a late release cannot both
  *    happen, and the ledger refund is authoritative even while the node still reads filled.
- *  - "released": v2, not refunded, node filled WITH fill txids, and either D has passed or the qualified external-final count has
- *    reached external_final_k. attestations.escrow_open false alone is NOT proof. A stale node read (filled, no fill txids) never
- *    releases.
- *  - "settling": a v2 fill neither refunded nor released yet. Missing params (D unknown, count unknown) give settling, not released.
+ *  - "released": v2, node filled WITH fill txids, and EITHER the qualified external-final count reached external_final_k (direct
+ *    proof, no refund source needed) OR the attest deadline D plus swap_v2_att_skew_s passed AND a checked refund source was supplied
+ *    and named no refund. attestations.escrow_open false alone is NOT proof. A stale node read (filled, no fill txids) never releases.
+ *  - "settling": a v2 fill neither refunded nor released yet. Missing params (D or skew unknown, count unknown) give settling, not
+ *    released; and a deadline-based release with no refund source passed reads settling (reason refunds_unknown), never released.
  *  - "unknown": a v1 offer (reason not_v2) or no usable intent (reason no_intent).
  * releaseOf is unchanged; for a v2 offer it must not be used alone (see its doc note).
  */
@@ -680,12 +694,26 @@ export function v2Outcome({ offer = null, intent = null, refunds = null, balance
     return { outcome: "settling", released: false, refunded: false, settling: true, ...base, source: "node", reason: "filled but no fill txids yet (a stale node read never reads released)" };
   }
   const now = asIntNum(nowTs);
-  const deadlinePassed = deadlineTs != null && now != null && now >= deadlineTs;
-  if (deadlinePassed) {
-    return { outcome: "released", released: true, refunded: false, settling: false, ...base, source: "deadline", reason: "attest deadline D passed with no refund: released" };
-  }
+  // Quorum first: a qualifying external-final count reaching external_final_k is direct proof of a release (a dead fill is too FEW
+  // qualifying attesters by the deadline), so it stands on its own and needs no refund source.
   if (_releaseEligible(_qualifyingCount(intent), params)) {
     return { outcome: "released", released: true, refunded: false, settling: false, ...base, source: "attestations", reason: "qualified external-final count reached external_final_k: released" };
   }
-  return { outcome: "settling", released: false, refunded: false, settling: true, ...base, source: "node", reason: "filled, no refund, deadline not passed or unknown and no qualifying quorum yet" };
+  // Deadline path: a release inferred from "nobody refunded by the deadline". go.md lands a dead-fill refund at the first close later
+  // than D plus swap_v2_att_skew_s, so between D and that close a filled row with no refund row yet can still be a pending dead-fill
+  // refund. Clear the deadline only at D + swap_v2_att_skew_s; the skew is read from params and a missing skew keeps settling (never
+  // guessed). The quorum path above is unaffected by the skew. (Fail-closed reading, stricter than #335 fill_outcome which releases
+  // at plain D; the spec owner can confirm the intended mirror.)
+  const skew = _paramNum(params, "swap_v2_att_skew_s");
+  const deadlinePassed = deadlineTs != null && skew != null && now != null && now >= deadlineTs + Math.trunc(skew);
+  if (deadlinePassed) {
+    // The inference "released because nobody refunded" is only sound with a checked refund source. Without one we cannot rule out a
+    // dead-fill refund that the node still reads as filled, so fail closed to settling rather than read a refunded dead fill as a
+    // release.
+    if (!_refundsSupplied(refunds)) {
+      return { outcome: "settling", released: false, refunded: false, settling: true, ...base, source: "refunds", reason: "refunds_unknown: pass a checked refund source (refundsByOffer or the close escrow_refunds); a deadline release cannot be read without one" };
+    }
+    return { outcome: "released", released: true, refunded: false, settling: false, ...base, source: "deadline", reason: "attest deadline D plus swap_v2_att_skew_s passed with a checked refund source and no refund: released" };
+  }
+  return { outcome: "settling", released: false, refunded: false, settling: true, ...base, source: "node", reason: "filled, no refund, deadline (D plus skew) not passed or unknown and no qualifying quorum yet" };
 }

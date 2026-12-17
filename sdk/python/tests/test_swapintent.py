@@ -431,11 +431,31 @@ class TestV2Outcome(unittest.TestCase):
         self.assertFalse(r["refunded"])
 
     def test_released_past_deadline(self):
-        r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000}, params=PAR, now_ts=2805)
+        # D = 2800, D + swap_v2_att_skew_s (300) = 3100; a checked refund source (empty) is supplied
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000}, refunds=[], params=PAR, now_ts=3200)
         self.assertEqual(r["outcome"], "released")
         self.assertTrue(r["released"])
         self.assertEqual(r["deadline_ts"], 2800)
         self.assertEqual(r["source"], "deadline")
+
+    def test_deadline_without_refund_source_is_refunds_unknown(self):
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000}, params=PAR, now_ts=3200)
+        self.assertEqual(r["outcome"], "settling")
+        self.assertFalse(r["released"])
+        self.assertEqual(r["source"], "refunds")
+        self.assertTrue(r["reason"].startswith("refunds_unknown"))
+
+    def test_past_deadline_but_before_skew_is_settling(self):
+        # now 2900 is past D (2800) but before D + skew (3100): a pending dead-fill refund can still land
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000}, refunds=[], params=PAR, now_ts=2900)
+        self.assertEqual(r["outcome"], "settling")
+        self.assertFalse(r["released"])
+
+    def test_missing_skew_keeps_deadline_path_settling(self):
+        p = {"external_final_k": 3, "swap_v2_settle_grace_s": 600, "swap_v2_attest_window_s": 1200}  # no skew
+        r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000}, refunds=[], params=p, now_ts=999999)
+        self.assertEqual(r["outcome"], "settling")
+        self.assertFalse(r["released"])
 
     def test_released_via_quorum_before_deadline(self):
         r = v2_outcome(offer=OFFER_A, intent={"state": "filled", "fill_txids": ["t1"], "expires_ts": 1000, "qualified_attestations": 3}, params=PAR, now_ts=1500)

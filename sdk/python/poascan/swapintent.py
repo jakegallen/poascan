@@ -695,6 +695,21 @@ def _has_escrow_refund(refunds, offer):
     return False
 
 
+def _refunds_supplied(refunds):
+    """Was a refund source actually passed and checked, vs omitted? A deadline-based release is only sound when a dead-fill refund can
+    be ruled out, which needs a supplied source; a missing source reads refunds_unknown, never "no refund". Accepts the same shapes as
+    _has_escrow_refund: a list (even empty, meaning checked with none for the offer), a {"refunds": [...]} wrapper, or a swaps row with
+    escrow_refund."""
+    if isinstance(refunds, list):
+        return True
+    if isinstance(refunds, dict):
+        if isinstance(refunds.get("refunds"), list):
+            return True
+        if isinstance(refunds.get("escrow_refund"), dict):
+            return True
+    return False
+
+
 def _looks_v1(intent):
     """Is the intent a v1 (receipt-path) read rather than a v2 attested one? A v2 read has release "attested" (or no release on a bare
     swaps row); a v1 read carries release other than attested, a broadcast_sig, or an explicit v:1 / version 1."""
@@ -765,10 +780,12 @@ def v2_outcome(offer=None, intent=None, refunds=None, balances=None, params=None
     "refunded_dead_fill", "settling" or "unknown".
       - "refunded_dead_fill": a close escrow_refund names the offer. Wins over everything: a refund and a late release cannot both
         happen, and the ledger refund is authoritative even while the node still reads filled.
-      - "released": v2, not refunded, node filled WITH fill txids, and either D has passed or the qualified external-final count has
-        reached external_final_k. attestations.escrow_open False alone is NOT proof. A stale node read (filled, no fill txids) never
-        releases.
-      - "settling": a v2 fill neither refunded nor released yet. Missing params (D unknown, count unknown) give settling, not released.
+      - "released": v2, node filled WITH fill txids, and EITHER the qualified external-final count reached external_final_k (direct
+        proof, no refund source needed) OR the attest deadline D plus swap_v2_att_skew_s passed AND a checked refund source was
+        supplied and named no refund. attestations.escrow_open False alone is NOT proof. A stale node read (filled, no fill txids)
+        never releases.
+      - "settling": a v2 fill neither refunded nor released yet. Missing params (D or skew unknown, count unknown) give settling, not
+        released; and a deadline-based release with no refund source passed reads settling (reason refunds_unknown), never released.
       - "unknown": a v1 offer (reason not_v2) or no usable intent (reason no_intent).
     release_of is unchanged; for a v2 offer it must not be used alone (see its doc note)."""
     _ = balances  # corroboration only; the close-record evidence is authoritative and balances never override it
@@ -792,8 +809,24 @@ def v2_outcome(offer=None, intent=None, refunds=None, balances=None, params=None
     if len(_fill_txids(intent)) == 0:
         return _out("settling", "node", "filled but no fill txids yet (a stale node read never reads released)", settling=True)
     now = _as_int(now_ts)
-    if deadline_ts is not None and now is not None and now >= deadline_ts:
-        return _out("released", "deadline", "attest deadline D passed with no refund: released", released=True)
+    # Quorum first: a qualifying external-final count reaching external_final_k is direct proof of a release (a dead fill is too FEW
+    # qualifying attesters by the deadline), so it stands on its own and needs no refund source.
     if _release_eligible(_qualifying_count(intent), params):
         return _out("released", "attestations", "qualified external-final count reached external_final_k: released", released=True)
-    return _out("settling", "node", "filled, no refund, deadline not passed or unknown and no qualifying quorum yet", settling=True)
+    # Deadline path: a release inferred from "nobody refunded by the deadline". go.md lands a dead-fill refund at the first close later
+    # than D plus swap_v2_att_skew_s, so between D and that close a filled row with no refund row yet can still be a pending dead-fill
+    # refund. Clear the deadline only at D + swap_v2_att_skew_s; the skew is read from params and a missing skew keeps settling (never
+    # guessed). The quorum path above is unaffected. (Fail-closed reading, stricter than #335 fill_outcome which releases at plain D;
+    # the spec owner can confirm the intended mirror.)
+    skew = _param_num(params, "swap_v2_att_skew_s")
+    if deadline_ts is not None and skew is not None and now is not None and now >= deadline_ts + int(skew):
+        # The inference "released because nobody refunded" is only sound with a checked refund source. Without one we cannot rule out a
+        # dead-fill refund that the node still reads as filled, so fail closed to settling.
+        if not _refunds_supplied(refunds):
+            return _out("settling", "refunds",
+                        "refunds_unknown: pass a checked refund source (refunds_by_offer or the close escrow_refunds); a deadline release cannot be read without one",
+                        settling=True)
+        return _out("released", "deadline",
+                    "attest deadline D plus swap_v2_att_skew_s passed with a checked refund source and no refund: released",
+                    released=True)
+    return _out("settling", "node", "filled, no refund, deadline (D plus skew) not passed or unknown and no qualifying quorum yet", settling=True)

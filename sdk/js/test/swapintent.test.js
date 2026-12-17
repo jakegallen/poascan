@@ -442,12 +442,35 @@ test("v2Outcome: a cancel refund (status_refund, with its own txid) is NOT a dea
   assert.equal(r.refunded, false);
 });
 
-test("v2Outcome: node filled with fill txids past the attest deadline D is released", () => {
-  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000 }, params: PAR, nowTs: 2805 });
+test("v2Outcome: node filled with fill txids past D plus skew, with a checked refund source, is released", () => {
+  // D = 2800 (1000 + 600 + 1200), D + swap_v2_att_skew_s (300) = 3100; refunds supplied (checked, none for the offer)
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000 }, refunds: [], params: PAR, nowTs: 3200 });
   assert.equal(r.outcome, "released");
   assert.equal(r.released, true);
-  assert.equal(r.deadlineTs, 2800); // 1000 + 600 + 1200
+  assert.equal(r.deadlineTs, 2800); // 1000 + 600 + 1200 (skew is added to the release gate, not to deadlineTs)
   assert.equal(r.source, "deadline");
+});
+
+test("v2Outcome: past D plus skew but no refund source passed is settling (refunds_unknown), never released", () => {
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000 }, params: PAR, nowTs: 3200 });
+  assert.equal(r.outcome, "settling");
+  assert.equal(r.released, false);
+  assert.equal(r.source, "refunds");
+  assert.equal(r.reason.startsWith("refunds_unknown"), true);
+});
+
+test("v2Outcome: past D but before D plus skew is settling (a pending dead-fill refund can still land)", () => {
+  // now 2900 is past D (2800) but before D + skew (3100)
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000 }, refunds: [], params: PAR, nowTs: 2900 });
+  assert.equal(r.outcome, "settling");
+  assert.equal(r.released, false);
+});
+
+test("v2Outcome: a missing swap_v2_att_skew_s keeps the deadline path settling, never guessed", () => {
+  const p = { external_final_k: 3, swap_v2_settle_grace_s: 600, swap_v2_attest_window_s: 1200 }; // no skew
+  const r = v2Outcome({ offer: OFFER_A, intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000 }, refunds: [], params: p, nowTs: 999999 });
+  assert.equal(r.outcome, "settling");
+  assert.equal(r.released, false);
 });
 
 test("v2Outcome: a qualifying external-final count reaching external_final_k releases before D", () => {
