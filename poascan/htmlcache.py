@@ -328,6 +328,25 @@ def drop_empty_domains_pins():
         _wake.set()
     return n
 
+# Swap/tx body recovery item 3 (poascan #323): a warmed page is served from last() at any age, so a pin captured during a
+# health-degraded moment (the /swaps page pinned at 6:56 AM PT with Chain, Swaps and Networks as Down) kept serving long
+# after health recovered and the warmer had not come back around to that path. With POASCAN_WARM_MAX_AGE_S set (> 0), a
+# warm pin at least that many seconds old is no longer served as last-good: the request falls through to a fresh render
+# (the warm loop also replaces it on its next pass). Default 0 keeps the any-age behaviour, so the flag-off public
+# surface is byte-identical.
+WARM_MAX_AGE_S = int(os.environ.get("POASCAN_WARM_MAX_AGE_S", "0"))
+
+def warm_pin_expired(k, now=None):
+    """True when POASCAN_WARM_MAX_AGE_S is set and the stored warm copy for k is at least that many seconds old. False
+    when the tunable is 0 (default: served at any age, as today), when k is not a warmed key, or when there is no stored
+    copy. Pure read: no render, no upstream call, does not count a hit."""
+    if WARM_MAX_AGE_S <= 0 or not _pinned_key(k):
+        return False
+    now = now or time.time()
+    with _lock:
+        e = _entry(k)
+    return bool(e and now - e[0] >= WARM_MAX_AGE_S)
+
 def _drop_key(k):
     with _lock:
         _pin.pop(k, None)

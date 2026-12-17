@@ -1704,7 +1704,7 @@ class H(BaseHTTPRequestHandler):
         t = HC.ttl(path, qs) + HC.grace(path, qs)
         for k in self._html_keys(path, qs, seg, bot):
             if HC.fresh(k, t): return True
-            if HC.is_warm(path, qs) and HC.last(k) is not None: return True   # 1.26.275: pinned last-good, any age, no slot
+            if HC.is_warm(path, qs) and HC.last(k) is not None and not HC.warm_pin_expired(k): return True   # 1.26.275: pinned last-good, any age, no slot; recovery item 3: not past POASCAN_WARM_MAX_AGE_S (off by default)
             if HC.restored_ok(k): return True   # 1.26.451: a page reloaded from disk after a restart, no slot
             if path in self.CHEAP_PATHS and HC.within(k, self.CHEAP_STALE) is not None: return True
         return False
