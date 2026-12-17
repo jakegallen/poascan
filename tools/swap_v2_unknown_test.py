@@ -76,6 +76,8 @@ check("a negative count reads 0", V2.unknown_type_rows([{"type": "zz", "n": -4}]
 check("a missing count reads 0", V2.unknown_type_rows([{"type": "zz"}]) == [{"type": "zz", "n": 0}])
 check("whitespace is stripped so ' zz' and 'zz' merge", V2.unknown_type_rows([{"type": " zz", "n": 2}, {"type": "zz", "n": 3}]) == [{"type": "zz", "n": 5}])
 check("a caller known set reclassifies (join unknown when only foo known)", V2.unknown_type_rows([{"type": "join", "n": 2}], known={"foo"}) == [{"type": "join", "n": 2}])
+check("a generator known set is materialized once, not consumed by the first row", V2.unknown_type_rows([{"type": "foo", "n": 1}, {"type": "foo", "n": 2}], known=(t for t in ["foo"])) == [])
+check("a generator known set leaves genuine unknowns surfaced across rows", V2.unknown_type_rows([{"type": "foo", "n": 1}, {"type": "bar", "n": 2}, {"type": "bar", "n": 3}], known=(t for t in ["foo"])) == [{"type": "bar", "n": 5}])
 
 # ---- engine_strings: the /api/protocol summary ----
 es = V2.engine_strings(ROWS)

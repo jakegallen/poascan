@@ -535,12 +535,13 @@ def unknown_type_rows(by_type, known=None):
     reads []. Pure: no database, no upstream read."""
     if not isinstance(by_type, (list, tuple)):
         return []
+    ks = _known_set(known)
     agg = {}
     for r in by_type:
         if not isinstance(r, dict):
             continue
         s = _type_str(r.get("type"))
-        if s is None or is_known_type(s, known):
+        if s is None or s in ks:
             continue
         n = r.get("n")
         n = n if isinstance(n, int) and not isinstance(n, bool) and n >= 0 else 0
