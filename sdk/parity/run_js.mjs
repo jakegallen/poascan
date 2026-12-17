@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, validateSwapAsk, validateSwapTtl, validateSwapOffer, isSwapV2Offer, v2RefSpentGuard, v2PreSignGuard, deltaStreamEvent, pendingSwaps, v2ErrorOf, checkSwapV2MinWant, checkSwapV2MinGive, checkSwapV2CancelGrace } from "../js/src/index.js";
+import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, validateSwapAsk, validateSwapTtl, validateSwapOffer, isSwapV2Offer, v2RefSpentGuard, v2PreSignGuard, v2Outcome, deltaStreamEvent, pendingSwaps, v2ErrorOf, checkSwapV2MinWant, checkSwapV2MinGive, checkSwapV2CancelGrace } from "../js/src/index.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const vectors = JSON.parse(readFileSync(join(HERE, "vectors.json"), "utf8"));
@@ -79,6 +79,9 @@ const FNS = {
   // S11.5 item 6 R1: the single-use ref pre-sign check. Project to the snake_case fields both languages agree on.
   v2_ref_spent_guard: (c) => { const k = c.kwargs || {}; const r = v2RefSpentGuard({ list: k.list, ref: k.ref }); return { ok: r.ok, code: r.code, spent: r.spent, new_ref: r.newRef, match_count: r.matchCount }; },
   v2_pre_sign_guard: (c) => { const k = c.kwargs || {}; const r = v2PreSignGuard({ list: k.list, taker: k.taker, ref: k.ref }); return { ok: r.ok, code: r.code, spoken_for: r.spokenFor, by_you: r.byYou, active_count: r.activeCount, held_refs: r.heldRefs }; },
+  // S11.5 extension item 10: dead-fill outcome reader. Project to the stable fields both languages agree on (the free-text reason
+  // names the per-language helper, so it is left out of the parity comparison; source is identical across languages).
+  v2_outcome: (c) => { const k = c.kwargs || {}; const r = v2Outcome({ offer: k.offer, intent: k.intent, refunds: k.refunds, balances: k.balances, params: k.params, nowTs: k.now_ts }); return { outcome: r.outcome, released: r.released, refunded: r.refunded, settling: r.settling, deadline_ts: r.deadlineTs, source: r.source }; },
 };
 
 const out = { version: pkgVersion, cases: [] };

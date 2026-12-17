@@ -470,6 +470,8 @@ export interface V2CutoffGuardResult { ok: boolean | null; code: string | null; 
 export declare function v2CutoffGuard(input: { expiresTs?: number; nowTs?: number; chain?: string }): V2CutoffGuardResult;
 export interface V2ReservationLife { ok: boolean; state: string | null; active: boolean; holdsOffer: boolean; freed: boolean; createdTs: number | null; ttlS: number | null; ttlSource: "reply" | "default" | null; reservedUntilTs: number | null; remainingS: number | null; expired: boolean | null; lateFillWindowS: number; lateFillPossible: boolean; guidance: string }
 export declare function v2ReservationLife(input: { reply?: unknown; chain?: string; nowTs?: number; createdTs?: number }): V2ReservationLife;
+export interface V2OutcomeResult { outcome: "released" | "refunded_dead_fill" | "settling" | "unknown"; released: boolean; refunded: boolean; settling: boolean; deadlineTs: number | null; source: string; reason: string }
+export declare function v2Outcome(input: { offer?: string | null; intent?: unknown; refunds?: unknown; balances?: unknown; params?: Record<string, unknown>; nowTs?: number }): V2OutcomeResult;
 export declare function isLatched(x: unknown): boolean;
 export interface Warming { warming: boolean; phase: string | null; readyEtaSeconds: number | null; retryAfterSeconds: number | null; startedAt: string | number | null; code: string | null }
 /** Defensive reader for a 503 warm-up body. Never throws. */
