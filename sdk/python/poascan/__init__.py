@@ -34,7 +34,7 @@ from .selfcustody import (POA_CHAIN_ID, SELF_CUSTODY_RECEIPT_ROUTE, poa_canonica
                           V2_FILL_MAX_AGE_S, V2_FILL_CLOCK_SKEW_S, receipt_message,
                           sign_offer_receipt, post_signed_receipt, intent_request, self_custody_broadcast_gate,
                           self_custody_maker_preflight, CHAINS_MAP_UNVERIFIED, CHAINS_UPDATE_NEXT_STEP, SELF_CUSTODY_READ_TIMEOUT_S,
-                          verify_offer_receipt, build_self_custody_fill, reread_submit_outcome, submission_landed, SUBMISSION_CHECK_MIN_INTERVAL_S, SUBMISSION_CHECK_MAX_CHECKS, SUBMISSION_CHECK_MAX_WAIT_S, FILL_SUBMIT_TIMEOUT_S, RECEIPT_NOT_VERIFIED, RECV_SIG_REQUIRED)
+                          verify_offer_receipt, build_self_custody_fill, resolve_offer_version, reread_submit_outcome, submission_landed, SUBMISSION_CHECK_MIN_INTERVAL_S, SUBMISSION_CHECK_MAX_CHECKS, SUBMISSION_CHECK_MAX_WAIT_S, FILL_SUBMIT_TIMEOUT_S, RECEIPT_NOT_VERIFIED, RECV_SIG_REQUIRED)
 from .autosign import (auto_sign_receipts, offer_terms_of, compare_offer_terms, reset_auto_sign_dedupe, maybe_start_auto_sign_after_offer, AUTO_SIGN_ONE_LINER, AUTO_SIGN_POLL_S, AUTO_SIGN_MIN_POLL_S,
                        AUTO_SIGN_MAX_BACKOFF_S, AUTO_SIGN_READ_TIMEOUT_S, AUTO_SIGN_SKIP_REASONS, AutoSignHandle)
 from .autopay import (auto_pay_receipts, check_payer_hook, memo_of, reset_auto_pay_dedupe, AutoPayHandle, AUTO_PAY_POLL_S, AUTO_PAY_MIN_POLL_S,
@@ -71,7 +71,7 @@ __all__ = ["offer_status_verdict", "swap_takes", "parse_maker_record", "rate_lab
            "POA_CHAIN_ID", "SELF_CUSTODY_RECEIPT_ROUTE", "poa_canonical", "base58_encode", "base58_decode", "poa_txid", "poa_to_micros", "micros_to_poa",
            "check_signer_hook", "read_next_nonce", "read_chain_id", "build_unsigned_tx", "sign_tx", "submit_signed_tx", "submit_v2_intent",
            "V2_FILL_MAX_AGE_S", "V2_FILL_CLOCK_SKEW_S", "receipt_message",
-           "sign_offer_receipt", "post_signed_receipt", "intent_request", "self_custody_broadcast_gate",
+           "sign_offer_receipt", "post_signed_receipt", "intent_request", "self_custody_broadcast_gate", "resolve_offer_version",
            "SWAP_LIMITS", "SWAP_V2_FIELDS", "validate_swap_ask", "validate_swap_ttl", "validate_swap_offer", "is_swap_v2_offer",
            "SWAP_V2_MIN_WANT", "swap_v2_min_want", "check_swap_v2_min_want", "SWAP_V2_MIN_GIVE", "swap_v2_min_give", "check_swap_v2_min_give", "swap_v2_cancel_after", "check_swap_v2_cancel_grace",
            "V2_ERROR_CODES", "V2_ERROR_KINDS", "v2_error_of", "is_v2_error_code",

@@ -256,6 +256,40 @@ async function readJson(client, path) {
   catch (e) { return { ok: false, status: e?.status ?? null, reason: cleanText(String(e?.message || e), 120) }; }
 }
 
+// S11.4(a): a swap offer row read from /api/swaps carries no v and no release label, so the pure isSwapV2Offer row check can miss a
+// v2 offer. The signed offer body at GET /api/explorer/tx/<offer_id> (the documented "v2 read fields" endpoint; /api/tx is not
+// documented for this and is paused live) carries the version, so the take guard resolves it there: read-only, cached, one read per
+// offer. A readable body is only proof of v1 when it is actually this offer: the explorer row id must match and the type must be
+// swap-offer (top level or nested under .body); anything else is left unknown so the caller fails closed rather than assume v1. A
+// readable, confirmed body with no v2 markers is v1 (the offer body always carries the version). Only confirmed reads are cached, so
+// a transient miss (or a wrong/error/warming body) can retry.
+const SWAP_V2_TX_CACHE_MAX = 256;
+const _offerVersionCache = new Map(); // offerId -> { isV2: boolean } (confirmed reads only)
+const OFFER_HEX64 = /^[0-9a-f]{64}$/i;
+
+/** Resolve a swap offer's version from the signed offer body at /api/explorer/tx/<offer> (read-only, cached). Returns { read, isV2 }; never throws. */
+export async function resolveOfferVersion(minepoa, offer, cache = _offerVersionCache) {
+  const key = String(offer ?? "");
+  // A malformed offer id is never built into the read path: fail closed (unverified) rather than interpolate it raw.
+  if (!OFFER_HEX64.test(key)) return { read: false, isV2: false };
+  if (cache && cache.has(key)) return { read: true, isV2: cache.get(key).isV2 };
+  const r = await readJson(minepoa, `/api/explorer/tx/${key}`);
+  if (!r.ok || !r.body || typeof r.body !== "object") return { read: false, isV2: false };
+  const b = r.body;
+  // Only treat "no v2 markers" as v1 when this body is actually this swap offer: id must match and type must be swap-offer
+  // (top level or nested under .body). Any other 200 JSON (an error, a warming notice, a wrong tx) stays unverified and is not cached.
+  const nested = b.body && typeof b.body === "object" ? b.body : null;
+  const idOk = String(b.id ?? "") === key;
+  const typeOk = b.type === "swap-offer" || (nested && nested.type === "swap-offer");
+  if (!idOk || !typeOk) return { read: false, isV2: false };
+  const isV2 = isSwapV2Offer(b);
+  if (cache) {
+    if (cache.size >= SWAP_V2_TX_CACHE_MAX) cache.delete(cache.keys().next().value); // evict oldest
+    cache.set(key, { isV2 });
+  }
+  return { read: true, isV2 };
+}
+
 /** Read minepoa GET /api/nonce/<addr> (read only). { nextNonce, nonce, read, reason }. */
 export async function readNextNonce(minepoa, address) {
   if (!POA_ADDR.test(String(address || ""))) throw new TypeError("address must be a poa1 address");
@@ -880,7 +914,7 @@ export async function selfCustodyBroadcastGate(minepoa, { offer, ref, taker, rec
  * When offer terms are passed (offerRow), recv_sig must verify against the want.to key for this offer, ref and taker, else blocked.
  * Returns { ok: false, reason: "recv_sig_required" | "receipt_not_verified" } when blocked. Nothing is signed or sent.
  */
-export async function buildSelfCustodyFill(minepoa, { signer, from, offer, chain, ref, recvSig, receipt, taker, offerRow, nonce, cid, ts, now = Date.now, chainId, v, raw, proof } = {}) {
+export async function buildSelfCustodyFill(minepoa, { signer, from, offer, chain, ref, recvSig, receipt, taker, offerRow, nonce, cid, ts, now = Date.now, chainId, v, raw, proof, offerVersionCache } = {}) {
   // S9 part 1: a v2 fill (v, raw or proof.raw) is not built by this SDK version; refuse rather than build a v1-shaped fill that loses funds.
   if (v !== undefined || raw !== undefined || (proof && typeof proof === "object" && proof.raw !== undefined)) {
     throw new SwapV2UnsupportedError(undefined, { reason: "swap_v2_builder_unavailable" });
@@ -889,6 +923,19 @@ export async function buildSelfCustodyFill(minepoa, { signer, from, offer, chain
   if (isSwapV2Offer(offerRow)) {
     return { ok: false, reason: "swap_v2_unsupported", offerRow, unsigned: null,
       detail: "this offer is swap v2 (attested release); this SDK version does not build the v2 fill yet. Take it through the node intent path (POST /api/swap-v2-intent)." };
+  }
+  // S11.4(a): the offerRow above may be a /api/swaps row that carries no v/release, so the pure check cannot confirm v1. For a live
+  // take (a usable minepoa client), resolve the version from the signed offer body at /api/explorer/tx/<offer> and never assume v1 when it is unknown.
+  if (offer && minepoa && typeof minepoa.read === "function") {
+    const ver = await resolveOfferVersion(minepoa, offer, offerVersionCache ?? _offerVersionCache);
+    if (!ver.read) {
+      return { ok: false, reason: "swap_v2_unverified", offerRow, unsigned: null,
+        detail: "could not read the offer version at /api/explorer/tx to confirm swap v1; refusing to build a v1-shaped fill that could lose funds on a v2 offer. Retry when minepoa is reachable, or take it through the node intent path (POST /api/swap-v2-intent)." };
+    }
+    if (ver.isV2) {
+      return { ok: false, reason: "swap_v2_unsupported", offerRow, unsigned: null,
+        detail: "this offer is swap v2 (attested release) per /api/explorer/tx; this SDK version does not build the v2 fill yet. Take it through the node intent path (POST /api/swap-v2-intent)." };
+    }
   }
   const sig = recvSig ?? (typeof receipt === "string" ? receipt : receipt?.recv_sig ?? receipt?.recvSig);
   if (typeof sig !== "string" || !sig) {

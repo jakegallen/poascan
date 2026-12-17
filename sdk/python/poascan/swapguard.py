@@ -201,13 +201,14 @@ def validate_swap_offer(amount=None, want=None, expires_ts=None, ts=None):
 
 
 def is_swap_v2_offer(row):
-    """True when an offer row is a swap v2 (attested release) offer: v is 2 or "2", release is "attested", or a nested offer says so."""
+    """True when an offer row is a swap v2 (attested release) offer: v is 2 or "2", release is "attested", or a nested offer/body says so."""
     if not isinstance(row, dict):
         return False
 
     def look(o):
         return isinstance(o, dict) and (o.get("v") == 2 or o.get("v") == "2" or o.get("release") == "attested")
-    return look(row) or look(row.get("offer"))
+    # An explorer row (GET /api/explorer/tx) nests the signed offer under .body, so check there too, not only the top level and .offer.
+    return look(row) or look(row.get("offer")) or look(row.get("body"))
 
 
 #: Per (asset, chain) minimum v2 want, whole-asset decimal strings. SDK constants, operator-tunable: the node carries the live

@@ -255,6 +255,44 @@ def _read_json(client, path):
         return {"ok": False, "body": getattr(e, "body", None), "status": getattr(e, "status", None), "reason": E.clean_text(str(e), 120)}
 
 
+# S11.4(a): a swap offer row read from /api/swaps carries no v and no release label, so the pure is_swap_v2_offer row check can miss a
+# v2 offer. The signed offer body at GET /api/explorer/tx/<offer_id> (the documented "v2 read fields" endpoint; /api/tx is not
+# documented for this and is paused live) carries the version, so the take guard resolves it there: read-only, cached, one read per
+# offer. A readable body is only proof of v1 when it is actually this offer: the explorer row id must match and the type must be
+# swap-offer (top level or nested under .body); anything else is left unknown so the caller fails closed rather than assume v1. A
+# readable, confirmed body with no v2 markers is v1 (the offer body always carries the version). Only confirmed reads are cached, so a
+# transient miss (or a wrong/error/warming body) can retry.
+_SWAP_V2_TX_CACHE_MAX = 256
+_offer_version_cache = {}  # offer_id -> {"is_v2": bool} (confirmed reads only)
+
+
+def resolve_offer_version(minepoa, offer, cache=None):
+    """Resolve a swap offer's version from the signed offer body at /api/explorer/tx/<offer> (read-only, cached). Returns {read, is_v2}; never throws."""
+    c = _offer_version_cache if cache is None else cache
+    key = str(offer if offer is not None else "")
+    # A malformed offer id is never built into the read path: fail closed (unverified) rather than interpolate it raw.
+    if not _HEX64.match(key):
+        return {"read": False, "is_v2": False}
+    if key in c:
+        return {"read": True, "is_v2": c[key]["is_v2"]}
+    r = _read_json(minepoa, "/api/explorer/tx/" + key)
+    if not r.get("ok") or not isinstance(r.get("body"), dict):
+        return {"read": False, "is_v2": False}
+    b = r["body"]
+    # Only treat "no v2 markers" as v1 when this body is actually this swap offer: id must match and type must be swap-offer
+    # (top level or nested under .body). Any other 200 JSON (an error, a warming notice, a wrong tx) stays unverified and is not cached.
+    nested = b.get("body") if isinstance(b.get("body"), dict) else None
+    id_ok = str(b.get("id") or "") == key
+    type_ok = b.get("type") == "swap-offer" or (nested is not None and nested.get("type") == "swap-offer")
+    if not id_ok or not type_ok:
+        return {"read": False, "is_v2": False}
+    is_v2 = is_swap_v2_offer(b)
+    if len(c) >= _SWAP_V2_TX_CACHE_MAX:
+        c.pop(next(iter(c)))  # evict oldest
+    c[key] = {"is_v2": is_v2}
+    return {"read": True, "is_v2": is_v2}
+
+
 def read_next_nonce(minepoa, address):
     """Read minepoa GET /api/nonce/<addr> (read only)."""
     if not _POA_ADDR.match(str(address or "")):
@@ -961,7 +999,8 @@ def self_custody_broadcast_gate(minepoa, offer, ref, taker=None, receipt=None, r
 
 
 def build_self_custody_fill(minepoa, signer=None, from_=None, offer=None, chain=None, ref=None, recv_sig=None, receipt=None, taker=None,
-                            offer_row=None, nonce=None, cid=None, ts=None, now=time.time, chain_id=None, v=None, raw=None, proof=None):
+                            offer_row=None, nonce=None, cid=None, ts=None, now=time.time, chain_id=None, v=None, raw=None, proof=None,
+                            offer_version_cache=None):
     """Build the unsigned self-custody swap-fill tx for POST /api/submit. proof.recv_sig is REQUIRED (mainnet: without it the fill never releases).
     When offer_row is passed, recv_sig must verify against the want.to key for this offer, ref and taker, else blocked. Nothing is signed or sent."""
     # S9 part 1: a v2 fill (v, raw or proof.raw) is not built by this SDK version; refuse rather than build a v1-shaped fill that loses funds.
@@ -971,6 +1010,16 @@ def build_self_custody_fill(minepoa, signer=None, from_=None, offer=None, chain=
     if is_swap_v2_offer(offer_row):
         return {"ok": False, "reason": "swap_v2_unsupported", "offer_row": offer_row, "unsigned": None,
                 "detail": "this offer is swap v2 (attested release); this SDK version does not build the v2 fill yet. Take it through the node intent path (POST /api/swap-v2-intent)."}
+    # S11.4(a): the offer_row above may be a /api/swaps row that carries no v/release, so the pure check cannot confirm v1. For a live
+    # take (a usable minepoa client), resolve the version from the signed offer body at /api/explorer/tx/<offer> and never assume v1 when it is unknown.
+    if offer and minepoa is not None and hasattr(minepoa, "read"):
+        ver = resolve_offer_version(minepoa, offer, offer_version_cache)
+        if not ver["read"]:
+            return {"ok": False, "reason": "swap_v2_unverified", "offer_row": offer_row, "unsigned": None,
+                    "detail": "could not read the offer version at /api/explorer/tx to confirm swap v1; refusing to build a v1-shaped fill that could lose funds on a v2 offer. Retry when minepoa is reachable, or take it through the node intent path (POST /api/swap-v2-intent)."}
+        if ver["is_v2"]:
+            return {"ok": False, "reason": "swap_v2_unsupported", "offer_row": offer_row, "unsigned": None,
+                    "detail": "this offer is swap v2 (attested release) per /api/explorer/tx; this SDK version does not build the v2 fill yet. Take it through the node intent path (POST /api/swap-v2-intent)."}
     sig = recv_sig
     if sig is None and isinstance(receipt, str):
         sig = receipt
