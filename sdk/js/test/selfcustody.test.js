@@ -232,6 +232,63 @@ test("#120 buildSelfCustodyFill: requires recv_sig; verifies it when offer terms
   assert.equal(wrong.ok, false); assert.equal(wrong.reason, "receipt_not_verified");
 });
 
+test("S11.4a buildSelfCustodyFill resolves the offer version from /api/explorer/tx when the row lacks v/release", async () => {
+  const f = V.fillWithReceipt;
+  const offer = f.body.offer;
+  const base = { signer: { address: f.body.from }, offer, chain: f.body.proof.chain, ref: f.body.proof.ref,
+    nonce: f.body.nonce, cid: f.body.cid, ts: f.body.ts, recvSig: f.body.proof.recv_sig };
+  const txPath = `/api/explorer/tx/${offer}`;
+  // A v2 offer (markers nested under .body, the live explorer shape) blocks, even with no offerRow (the /api/swaps row carries no v/release).
+  const v2 = await SC.buildSelfCustodyFill(mockMinepoa({ [txPath]: { id: offer, type: "swap-offer", body: { type: "swap-offer", v: 2, release: "attested" } } }), { ...base, offerVersionCache: new Map() });
+  assert.equal(v2.ok, false); assert.equal(v2.reason, "swap_v2_unsupported");
+  // An unreadable /api/explorer/tx blocks with swap_v2_unverified, never a v1 build.
+  const unread = await SC.buildSelfCustodyFill(mockMinepoa({}), { ...base, offerVersionCache: new Map() });
+  assert.equal(unread.ok, false); assert.equal(unread.reason, "swap_v2_unverified");
+  // A 200 body that is not this swap offer (id mismatch, wrong type, or a paused/error body) is not trusted as v1: unverified, never built.
+  for (const bad of [{ id: "0".repeat(64), type: "swap-offer", body: { type: "swap-offer" } }, { id: offer, type: "transfer" }, { error: "endpoint is temporarily paused" }]) {
+    const r = await SC.buildSelfCustodyFill(mockMinepoa({ [txPath]: bad }), { ...base, offerVersionCache: new Map() });
+    assert.equal(r.ok, false); assert.equal(r.reason, "swap_v2_unverified");
+  }
+  // A confirmed v1 explorer body (id matches, type swap-offer, no v2 markers) still builds, and the read is cached (one read per offer).
+  const cache = new Map();
+  const mp = mockMinepoa({ [txPath]: { id: offer, type: "swap-offer", body: { type: "swap-offer", state: "open" } } });
+  const built = await SC.buildSelfCustodyFill(mp, { ...base, offerVersionCache: cache });
+  assert.equal(built.ok, true);
+  const { sig, ...unsigned } = f.body;
+  assert.deepEqual(built.unsigned, unsigned);
+  assert.equal(mp.seen.filter(([, p]) => p === txPath).length, 1);
+  await SC.buildSelfCustodyFill(mp, { ...base, offerVersionCache: cache });
+  assert.equal(mp.seen.filter(([, p]) => p === txPath).length, 1, "second build reuses the cached version, no extra /api/explorer/tx read");
+});
+
+test("S11.4a resolveOfferVersion reads /api/explorer/tx once per offer and confirms identity before reporting v1/v2", async () => {
+  const cache = new Map();
+  const aa = "a".repeat(64), bb = "b".repeat(64), cc = "c".repeat(64), dd = "d".repeat(64), ee = "e".repeat(64), f0 = "f".repeat(64);
+  // v2 markers nested under .body (the live explorer shape); cached after the first read.
+  const v2 = mockMinepoa({ [`/api/explorer/tx/${aa}`]: { id: aa, type: "swap-offer", body: { type: "swap-offer", v: 2 } } });
+  assert.deepEqual(await SC.resolveOfferVersion(v2, aa, cache), { read: true, isV2: true });
+  assert.deepEqual(await SC.resolveOfferVersion(v2, aa, cache), { read: true, isV2: true });
+  assert.equal(v2.seen.filter(([, p]) => p === `/api/explorer/tx/${aa}`).length, 1);
+  // confirmed v1 body: id matches, type swap-offer, no v2 markers.
+  const v1 = mockMinepoa({ [`/api/explorer/tx/${bb}`]: { id: bb, type: "swap-offer", body: { type: "swap-offer", state: "open" } } });
+  assert.deepEqual(await SC.resolveOfferVersion(v1, bb, cache), { read: true, isV2: false });
+  // unreadable.
+  assert.deepEqual(await SC.resolveOfferVersion(mockMinepoa({}), cc, cache), { read: false, isV2: false });
+  // id mismatch -> unverified, not cached (a later read of the real body can still confirm it).
+  const mism = mockMinepoa({ [`/api/explorer/tx/${dd}`]: { id: "0".repeat(64), type: "swap-offer", body: { type: "swap-offer" } } });
+  assert.deepEqual(await SC.resolveOfferVersion(mism, dd, cache), { read: false, isV2: false });
+  assert.equal(cache.has(dd), false);
+  // wrong type and a 200 error/paused body -> unverified.
+  const wrongType = mockMinepoa({ [`/api/explorer/tx/${ee}`]: { id: ee, type: "transfer" } });
+  assert.deepEqual(await SC.resolveOfferVersion(wrongType, ee, cache), { read: false, isV2: false });
+  const errBody = mockMinepoa({ [`/api/explorer/tx/${f0}`]: { error: "endpoint is temporarily paused" } });
+  assert.deepEqual(await SC.resolveOfferVersion(errBody, f0, cache), { read: false, isV2: false });
+  // a malformed offer id never hits the network.
+  const malformed = mockMinepoa({});
+  assert.deepEqual(await SC.resolveOfferVersion(malformed, "not-hex", cache), { read: false, isV2: false });
+  assert.equal(malformed.seen.length, 0);
+});
+
 test("0.7.0 W25: coalesceTakeReplies and noteTakeRef count a same-ref double take as one", async () => {
   const F = await import("../src/flow.js");
   const c = F.coalesceTakeReplies("offerA", [{ ref: "sameRef" }, { data: { ref: "sameRef" } }]);

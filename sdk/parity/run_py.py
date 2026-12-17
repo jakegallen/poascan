@@ -28,6 +28,18 @@ def _ladder(p):
             "reason_codes": [r["code"] for r in p["reasons"]]}
 
 
+def _maker_plan(p):
+    # maker_offer_plan(v2=...) projected to the v2 fields and the flattened request both runners must agree on. Money stays a string.
+    req = p.get("request") or {}
+    q = req.get("query") or req.get("body") or {}
+    return {"ok": p["ok"], "version": p.get("version"), "release": p.get("release"), "custody_mode": p.get("custody_mode"),
+            "req_custody": req.get("custody"), "req_path": req.get("path"), "req_amount": q.get("amount"), "req_asset": q.get("asset"),
+            "req_chain": q.get("chain"), "req_want": q.get("want_amount"), "req_ttl": q.get("ttl"), "req_expires": q.get("expires_ts"),
+            "req_v": q.get("v"), "req_release": q.get("release"), "req_has_idem_slot": "headers" in req,
+            "min_give_amount": (p.get("min_give") or {}).get("amount"), "min_want_amount": (p.get("min_want") or {}).get("amount"),
+            "reason_codes": [r["code"] for r in p["reasons"]], "warning_codes": [r["code"] for r in p["warnings"]]}
+
+
 def _maker_ov(o):
     # parse_maker_overview output projected to a flat shape both runners emit. Every field is a string, integer, boolean or None
     # (no raw float), so the two languages serialize the same bytes.
@@ -55,6 +67,7 @@ FNS = {
     "routed_offer_ids": lambda c: poascan.routed_offer_ids(fixture(c["fixture"])),
     "routed_offer_guard": lambda c: poascan.routed_offer_guard(fixture(c["fixture"])),
     "ladder_plan": lambda c: _ladder(poascan.ladder_plan(**c.get("kwargs", {}))),
+    "maker_plan": lambda c: _maker_plan(poascan.maker_offer_plan(**c.get("kwargs", {}))),
     # S1 (SDK 0.9.0) read-only market normalizers over the pinned POASwap 1.1.25 bodies. Pure: no socket, no key, no money.
     "fx_rate": lambda c: poascan.fx_rate(fixture(c["fixture"]) if c.get("fixture") else c["args"][0]),
     "recent_trades": lambda c: poascan.recent_trades(fixture(c["fixture"])),
@@ -86,6 +99,8 @@ FNS = {
     # S11.5 item 6 R1: the single-use ref pre-sign check.
     "v2_ref_spent_guard": lambda c: _ref_spent(c.get("kwargs", {})),
     "v2_pre_sign_guard": lambda c: _pre_sign(c.get("kwargs", {})),
+    # S11.5 extension item 10: dead-fill outcome reader.
+    "v2_outcome": lambda c: _v2_outcome(c.get("kwargs", {})),
 }
 
 
@@ -127,6 +142,13 @@ def _pre_sign(k):
     r = poascan.v2_pre_sign_guard(k.get("list"), taker=k.get("taker"), ref=k.get("ref"))
     return {"ok": r["ok"], "code": r["code"], "spoken_for": r["spoken_for"], "by_you": r["by_you"],
             "active_count": r["active_count"], "held_refs": r["held_refs"]}
+
+
+def _v2_outcome(k):
+    r = poascan.v2_outcome(offer=k.get("offer"), intent=k.get("intent"), refunds=k.get("refunds"),
+                           balances=k.get("balances"), params=k.get("params"), now_ts=k.get("now_ts"))
+    return {"outcome": r["outcome"], "released": r["released"], "refunded": r["refunded"], "settling": r["settling"],
+            "deadline_ts": r["deadline_ts"], "source": r["source"]}
 
 
 def _version():

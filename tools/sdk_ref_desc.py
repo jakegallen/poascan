@@ -36,6 +36,7 @@ DESC = {
     "ACCOUNT_PATH": "The minepoa account route, /api/account/<addr>.", "ACCOUNT_ADDR_RE": "Pattern a poa1 address must match.",
     "POA_CHAIN_ID": "The chain id used in receipts and transactions, poa-mainnet-1.", "POA_UNIT": "Says POA amounts are whole POA, not base units.",
     "OFFER_TTL": "Offer lifetime limits in seconds: default and recommended 86400, min 61, max 2592000.",
+    "V2_MIN_GIVE_POA": "The node default minimum give on a new swap v2 offer, in whole POA (1). Pass as makerOfferPlan minGive to pre-flight it; a smaller give fails with v2_give_below_min before you sign. POASwap sets and enforces it; the SDK only mirrors it.",
     "SWAP_LIMITS": "Frozen shared swap limits the ask and TTL validators enforce: ttl_min 61, ttl_max 2592000, per asset decimals and SDK max ask, and the 2^64 lamport ceiling.",
     "SWAP_V2_FIELDS": "The self-custody tx fields that mean swap v2 when present on a swap-offer or swap-fill builder input: v, release, raw, proof.",
     "SWAP_V2_MIN_WANT": "Per (asset, chain) minimum v2 want as whole-asset decimal strings (SOL 0.001 on solana, ETH 0.0001 on ethereum and 0.00001 on base); operator-tunable, the node min_want wins when it refuses.",
@@ -100,6 +101,7 @@ DESC = {
     "Unavailable": "503: busy or warming; wait retryAfter seconds.", "FillTimeout": "watchFill ran out of time before the fill was confirmed.",
     "SignatureError": "A webhook signature was missing, stale or wrong.", "RiskLimits": "The risk gate class returned by risk_limits.",
     "MemoryUsageLog": "The in-memory usage log behind the rolling 24 h cap.", "MemoryLockStore": "An in-memory once-lock store.",
+    "HOSTED_V2_POLL_UNAVAILABLE": "reasonCode takeFlow returns when it refuses a hosted take of a swap v2 offer: its v1 receipt poll does not apply to v2.",
     # functions
     "signWebhook": "Sign a webhook body with a secret, as the server does: HMAC-SHA256 over timestamp + '.' + body.",
     "updateNotice": "Build the one-line newer-version notice.", "resetUpdateCheck": "Clear the cached update check (tests).",

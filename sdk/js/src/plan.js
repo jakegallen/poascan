@@ -3,6 +3,7 @@
 import { PoascanError, parseWarming } from "./errors.js";
 import { validateSwapAsk, validateSwapTtl } from "./swapguard.js";
 import { readOfferIntents, otherTakerIntentCheck, readOfferState, receiptAge, spokenForOf, nextTakeReady } from "./intents.js";
+import { validateV2Offer, v2MinGive, V2_INTENT } from "./swapintent.js";
 
 /** The stages /track reports, in order. A swap moves through them; the middle ones are not exposed publicly until a fill. */
 export const SWAP_STAGES = Object.freeze(["offered", "taken", "intent", "payment_held", "receipt", "broadcast", "fill_pending", "filled"]);
@@ -11,6 +12,25 @@ export const OFFER_STATES = Object.freeze(["live", "held", "expired_locked", "ex
 /** The named POA unit. Offer sizes and sell amounts are whole POA, never a smaller unit. */
 export const POA_UNIT = Object.freeze({ name: "POA", symbol: "POA", note: "whole POA, not base units" });
 export const OFFER_TTL = Object.freeze({ default: 86400, recommended: 86400, shortBelow: 21600, min: 61, max: 30 * 86400 });
+// S11.5 (poascan #323 R2): the node's default minimum give on a NEW swap v2 offer, in whole POA. A new v2 offer that locks
+// less fails the post with v2_give_below_min. The SDK mirrors the value; POASwap/minepoa sets and enforces it. Off here unless a
+// caller passes minGive to makerOfferPlan, so the generic offer builder (and the ladder, which may split into sub-1-POA rungs) is unchanged.
+export const V2_MIN_GIVE_POA = 1;
+// S11.5 extension item 9 (poascan #323): ttl bounds for a hosted swap v2 maker offer. Hosted offers default to 1 h and are capped
+// at 24 h (the maker relist limit; the node enforces the cap, the SDK mirrors it); a self-custody v2 offer keeps the engine's 30-day
+// max (OFFER_TTL.max). Module-private: not a public export, so it adds no reference row. The intent cutoff (V2_INTENT.intentCutoffS)
+// is a separate, shorter lifetime below which a v2 offer can never be taken; it is surfaced as a warning, not a hard floor here.
+const V2_HOSTED_TTL = Object.freeze({ default: 3600, max: 86400 });
+// The validateV2Offer issue codes that makerOfferPlan({ v2: true }) folds into its own reasons. The envelope codes (bad_poa_amount,
+// bad_expiry, bad_ts and the ask codes) are already reported by the structural checks above, so only the v2-specific ones are taken.
+const V2_OFFER_REASON_CODES = new Set(["chain_unsupported", "v2_non_native_want", "v2_want_below_min", "v2_give_below_min"]);
+// A v2 POA give must be a six-decimal POA string (money is a string, never a float, so no float enters a signable body or the hosted
+// query). A positive whole-POA integer number is accepted as its exact string; a fractional number is refused (pass it as a string).
+function v2GiveStr(size) {
+  if (typeof size === "number" && Number.isInteger(size) && size > 0) return String(size);
+  if (typeof size === "string") { const s = size.trim(); if (/^\d+(\.\d{1,6})?$/.test(s)) return s; }
+  return null;
+}
 const KEY_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
 /** Whether a book or offer read is warming or unconfirmed. Fail closed: do not treat it as a maker or payTo mismatch.
@@ -287,13 +307,26 @@ export function isUnknownWriteOutcome(e) {
  * Warns on a short expiry (under 6 h): a take can wait on the maker's receipt through a minepoa warmup.
  */
 export function makerOfferPlan(opts = {}) {
-  const { pair, poa: size, wantAmount, pricePer1M, ttlSeconds = OFFER_TTL.default, verifiedAddress, idempotencyKey } = opts;
+  const { pair, poa: size, wantAmount, pricePer1M, verifiedAddress, idempotencyKey, minGive = 0 } = opts;
+  // S11.5 ext item 9: opt in to swap v2. v2 false (default) is byte-identical to before. custody picks the request shape (hosted,
+  // the default, or self_custody); nowTs (unix seconds) sets the self-custody body's expires_ts and is required for self_custody.
+  const isV2 = opts.v2 === true;
+  const custody = opts.custody === "self_custody" ? "self_custody" : "hosted";
+  const nowTs = opts.nowTs;
+  const ttlSeconds = opts.ttlSeconds === undefined ? (isV2 ? V2_HOSTED_TTL.default : OFFER_TTL.default) : opts.ttlSeconds;
+  const ttlMax = isV2 && custody === "hosted" ? V2_HOSTED_TTL.max : OFFER_TTL.max;
   const reasons = [], warnings = [];
   const m = PAIR_RE.exec(String(pair || ""));
   if (!m) reasons.push({ code: "bad_pair", msg: "pair must look like SOL-solana" });
   const [asset, chain] = m ? [m[1], m[2]] : [null, null];
   const n = Number(size);
   if (!Number.isFinite(n) || n <= 0) reasons.push({ code: "bad_size", msg: "poa must be a positive number of whole POA" });
+  // S11.5 (poascan #323 R2): opt-in pre-flight of the swap v2 minimum give, so a doomed new v2 offer is refused before you sign.
+  // minGive defaults to 0 (off); pass V2_MIN_GIVE_POA for a v2 offer. Never fires on a bad size (handled above) or on an existing offer.
+  // v1 opt-in numeric floor. With v2: true, validateV2Offer below owns the v2_give_below_min check (reading the node minimum from
+  // params), so the numeric floor is skipped to avoid a duplicate reason.
+  const floor = Number(minGive) > 0 ? Number(minGive) : 0;
+  if (!isV2 && floor > 0 && Number.isFinite(n) && n > 0 && n < floor) reasons.push({ code: "v2_give_below_min", msg: `a new v2 offer must lock at least ${floor} POA before it will list`, detail: "v2_give_below_min", min_give: floor });
   let want = wantAmount !== undefined ? Number(wantAmount) : pricePer1M !== undefined && Number.isFinite(n) ? (n / 1e6) * Number(pricePer1M) : NaN;
   if (!Number.isFinite(want) || want <= 0) { reasons.push({ code: "bad_price", msg: "give wantAmount, or pricePer1M" }); want = null; }
   // S9 part 1: validate an explicit ask against the shared swap limits and carry the canonical signed string (want_amount_str).
@@ -306,16 +339,30 @@ export function makerOfferPlan(opts = {}) {
     else if (wantAmount !== undefined) reasons.push({ code: "bad_price", msg: "wantAmount is not a valid ask (zero, sub-unit, exponent form, or too many decimals): pass a plain decimal string", detail: (askv.issues.find((i) => i.code !== "unknown_asset_precision") || {}).code || null });
   }
   const ttl = Number(ttlSeconds);
-  if (!Number.isInteger(ttl) || ttl < OFFER_TTL.min || ttl > OFFER_TTL.max) reasons.push({ code: "bad_ttl", msg: `ttlSeconds must be a whole number from ${OFFER_TTL.min} to ${OFFER_TTL.max} (30 days)`, detail: !Number.isInteger(ttl) ? "bad_ttl" : (validateSwapTtl(ttl).issues[0] || {}).code || null });
-  else if (ttl < OFFER_TTL.shortBelow) warnings.push({ code: "short_expiry", msg: `expiry is ${Math.round(ttl / 60)} min; a take can wait on your receipt through a node warmup. Use ${OFFER_TTL.recommended} (24 h) unless you will be online.` });
-  else if (ttl < OFFER_TTL.recommended) warnings.push({ code: "under_24h", msg: "expiry is under 24 h" });
+  if (!Number.isInteger(ttl) || ttl < OFFER_TTL.min || ttl > ttlMax) reasons.push({ code: "bad_ttl", msg: isV2 && custody === "hosted" ? `ttlSeconds must be a whole number from ${OFFER_TTL.min} to ${ttlMax} (24 h hosted v2 cap)` : `ttlSeconds must be a whole number from ${OFFER_TTL.min} to ${OFFER_TTL.max} (30 days)`, detail: !Number.isInteger(ttl) ? "bad_ttl" : (validateSwapTtl(ttl).issues[0] || {}).code || null });
+  else if (!isV2 && ttl < OFFER_TTL.shortBelow) warnings.push({ code: "short_expiry", msg: `expiry is ${Math.round(ttl / 60)} min; a take can wait on your receipt through a node warmup. Use ${OFFER_TTL.recommended} (24 h) unless you will be online.` });
+  else if (!isV2 && ttl < OFFER_TTL.recommended) warnings.push({ code: "under_24h", msg: "expiry is under 24 h" });
   if (typeof verifiedAddress !== "string" || !verifiedAddress.trim()) {
     reasons.push({ code: "no_verified_payout_address", msg: `no verified payout address for ${chain || "the chain"}: add it to your chains map with ownership proof first. A swap-offer without it never lists, and the book shows nothing.` });
   }
   if (idempotencyKey !== undefined && !isIdempotencyKey(idempotencyKey)) reasons.push({ code: "bad_idempotency_key", msg: "Idempotency-Key must be 1 to 128 of letters, digits, . _ : -" });
+  // S11.5 ext item 9: a v2 offer adds the node's v2 rules on top of the v1 structural checks above. The give is taken as a
+  // six-decimal POA string and the want as the canonical ask string; validateV2Offer supplies the supported chain, native want
+  // asset and the want/give minimums (folding only the v2-specific codes, since the envelope errors are already reported).
+  let v2GiveS = null, v2Min = null;
+  if (isV2) {
+    v2GiveS = v2GiveStr(size);
+    if (v2GiveS === null && Number.isFinite(n) && n > 0) reasons.push({ code: "v2_give_must_be_string", msg: "a v2 POA give must be a decimal string with at most 6 decimals (or a positive whole-POA integer); pass a fractional give as a string so no float is signed" });
+    if (custody === "self_custody" && !Number.isInteger(nowTs)) reasons.push({ code: "no_offer_ts", msg: "a v2 self-custody offer needs nowTs (now, unix seconds) to set expires_ts in the signable body" });
+    const v2chk = validateV2Offer({ amount: v2GiveS ?? "", want: { chain, asset, amount: wantAmountStr ?? (wantAmount !== undefined ? String(wantAmount) : null) }, expiresTs: Number.isInteger(nowTs) ? nowTs + ttl : undefined, ts: nowTs, params: opts.params });
+    v2Min = { want: v2chk.minWant, give: v2chk.minGive };
+    for (const i of v2chk.issues) if (V2_OFFER_REASON_CODES.has(i.code) && !reasons.some((r) => r.code === i.code)) reasons.push({ code: i.code, msg: i.msg });
+    const cutoff = V2_INTENT.intentCutoffS[chain];
+    if (cutoff != null && Number.isInteger(ttl) && ttl <= cutoff) warnings.push({ code: "v2_cutoff_unreachable", msg: `expiry ${ttl} s is within the ${cutoff} s intent cutoff on ${chain}: a v2 take can never reserve it` });
+  }
   const ok = reasons.length === 0;
   const params = ok ? { amount: n, chain, asset, want_amount: want, want_amount_str: wantAmountStr, to: verifiedAddress, ttl } : null;
-  return {
+  const res = {
     ok, blocked: !ok, reasons, warnings, pair: m ? pair : null, unit: POA_UNIT.name, ttlSeconds: Number.isInteger(ttl) ? ttl : null,
     expiresInHours: Number.isFinite(ttl) ? Math.round((ttl / 3600) * 10) / 10 : null, params,
     steps: [
@@ -330,6 +377,25 @@ export function makerOfferPlan(opts = {}) {
       waitFor: ["taken", "pending_receipt", "filled", "settled"], note: "READ minepoa's docs (go.md, skill.md) before each write; an alert never signs for you." } : null,
     custody: "The SDK never signs, holds keys or sends payment. Never send payment outside the network.",
   };
+  if (!isV2) return res;
+  // S11.5 ext item 9: a v2 plan carries the version, the attested release marker, the node minimums it checked, and a ready-to-send
+  // request. The request is the hosted GET /api/hosted/swap-offer with asset set explicitly (v2 refuses the USDC default) and an
+  // Idempotency-Key header slot, or the unsigned self-custody swap-offer body the caller's own signer signs. The SDK never signs it.
+  res.version = 2;
+  res.release = "attested";
+  // Strip the internal units (a BigInt) so the plan is JSON-safe and parity-identical to Python; the decimal amount string is kept.
+  const giveInfo = v2Min ? v2Min.give : v2MinGive(opts.params);
+  res.minWant = v2Min && v2Min.want ? { chain: v2Min.want.chain, asset: v2Min.want.asset, amount: v2Min.want.amount, source: v2Min.want.source } : null;
+  res.minGive = { asset: giveInfo.asset, amount: giveInfo.amount, source: giveInfo.source };
+  res.custodyMode = custody;
+  res.request = ok
+    ? (custody === "self_custody"
+        ? { custody: "self_custody", body: { type: "swap-offer", amount: v2GiveS, chain, asset, want_amount: wantAmountStr, to: verifiedAddress, expires_ts: nowTs + ttl, v: 2, release: "attested" } }
+        : { custody: "hosted", method: "GET", path: "/api/hosted/swap-offer", query: { amount: v2GiveS, chain, asset, want_amount: wantAmountStr, to: verifiedAddress, ttl, v: 2 }, headers: { "Idempotency-Key": idempotencyKey ?? null } })
+    : null;
+  res.steps[2] = { n: 2, kind: "wallet", step: "swap-offer", note: "send `request` as given (hosted GET with your Idempotency-Key header, or sign and submit the self-custody body with your own signer); after a timeout read state first, then retry once with the SAME key", params };
+  res.steps[3] = { n: 3, kind: "read", step: "confirm", note: "GET /api/explorer/tx/<offer_id>: the body has v: 2 and release: attested" };
+  return res;
 }
 
 const BOOK_PAIR = (book, key) => (book?.pairs || []).find((p) => p.key === key);

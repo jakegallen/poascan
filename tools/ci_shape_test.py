@@ -71,8 +71,12 @@ def main():
     check('--log-opts="--all"' in wf, "gitleaks scans the full history")
     check("--exit-code 1" in wf, "gitleaks fails its job on a finding")
 
-    # this test is wired into the test job.
-    check("tools/ci_shape_test.py" in wf, "ci_shape_test wired into the workflow")
+    # the sharded runner drives the suite and this test is in its canonical list.
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import run_tests
+    check("tools/run_tests.py --shard" in wf, "the sharded runner drives the suite")
+    check("ci_shape_test.py" in run_tests.load_all(),
+          "ci_shape_test is in the canonical test list")
 
     # .gitleaks.toml parses, extends default, carries an allowlist.
     with open(os.path.join(ROOT, ".gitleaks.toml"), "rb") as f:
