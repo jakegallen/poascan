@@ -10,7 +10,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import poascan  # noqa: E402
-from poascan import (MinepoaClient, SwapClient, SWAP_STAGES, OFFER_STATES, POA_UNIT, OFFER_TTL, poa, stage_of, quote_result, new_idempotency_key, is_idempotency_key,
+from poascan import (MinepoaClient, SwapClient, SWAP_STAGES, OFFER_STATES, POA_UNIT, OFFER_TTL, V2_MIN_GIVE_POA, poa, stage_of, quote_result, new_idempotency_key, is_idempotency_key,
                      IdempotencyKeys, FileKeyStore, FileStateStore, is_unknown_write_outcome, maker_offer_plan, judge_fill, PoascanError, book_read_state)  # noqa: E402
 from test_hardening import FakeOpener  # noqa: E402
 from test_stream import Clock, W, ID, js, sse, ev  # noqa: E402
@@ -93,6 +93,23 @@ class PlanTests(unittest.TestCase):
             self.assertIn("bad_ttl", [r["code"] for r in maker_offer_plan("SOL-solana", 1, want_amount=1, verified_address="x", ttl_seconds=ttl)["reasons"]])
         self.assertGreaterEqual(len(maker_offer_plan("bad", 0, verified_address="x")["reasons"]), 3)
         self.assertIn("bad_idempotency_key", [r["code"] for r in maker_offer_plan("SOL-solana", 1, want_amount=1, verified_address="x", idempotency_key="bad key!")["reasons"]])
+
+    def test_maker_offer_plan_v2_min_give(self):
+        # poascan #323 R2: the v2 minimum give pre-flight is opt-in; off by default so the ladder and v1 offers are unchanged.
+        self.assertEqual(V2_MIN_GIVE_POA, 1)
+        off = maker_offer_plan("SOL-solana", 0.5, want_amount=1, verified_address="x")
+        self.assertTrue(off["ok"])
+        self.assertNotIn("v2_give_below_min", [r["code"] for r in off["reasons"]])
+        below = maker_offer_plan("SOL-solana", 0.5, want_amount=1, verified_address="x", min_give=V2_MIN_GIVE_POA)
+        self.assertFalse(below["ok"])
+        r = next(x for x in below["reasons"] if x["code"] == "v2_give_below_min")
+        self.assertEqual(r["min_give"], 1)
+        self.assertNotIn("v2_give_below_min", [x["code"] for x in maker_offer_plan("SOL-solana", 1, want_amount=1, verified_address="x", min_give=1)["reasons"]])
+        self.assertTrue(maker_offer_plan("SOL-solana", 25000, want_amount=1, verified_address="x", min_give=1)["ok"])
+        zero = maker_offer_plan("SOL-solana", 0, want_amount=1, verified_address="x", min_give=1)
+        codes = [x["code"] for x in zero["reasons"]]
+        self.assertIn("bad_size", codes)
+        self.assertNotIn("v2_give_below_min", codes)
 
     def test_idempotency(self):
         k = new_idempotency_key("offer SOL")

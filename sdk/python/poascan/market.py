@@ -3,6 +3,7 @@ book cost and USD price. Each one routes through the hosted SwapClient, so the 1
 server-side and carried through in the cost and fee fields. Read only and keyless: these never sign, pay, hold a key, or take a
 fee-override parameter. Money stays as the server's Decimal strings and integers; nothing here parses it to a float, so no
 precision is lost."""
+import re
 
 # The 1% swap fee. POASwap sets and applies it once, server-side; the SDK only mirrors it. It is not configurable from here.
 SWAP_FEE_BP = 100
@@ -45,6 +46,24 @@ def _flag(v):
     return v is True
 
 
+def _tri_flag(v):
+    """A strict bool passes through; any non-bool the server sent (str, int, missing) reads as None, not a silent False."""
+    return v if isinstance(v, bool) else None
+
+
+def _net_poa(expected):
+    """S10 item 1: the net POA a quote2 buyer receives after the 1% fee. POASwap sends it under one of three keys across spec
+    versions: poa_net (newest), receive_poa, or poa_out. Return the first present, preferring poa_net then receive_poa when more
+    than one is sent and they disagree; a present key with a null value is skipped. Kept as a Decimal string through _money(),
+    never recomputed from poa_gross and the fee, never a float. None when none of the three is present."""
+    e = expected if isinstance(expected, dict) else {}
+    for k in ("poa_net", "receive_poa", "poa_out"):
+        v = e.get(k)
+        if v is not None:
+            return _money(v)
+    return None
+
+
 def fx_rate(fx):
     """GET /fx normalized. rate is the Decimal SOL/USD string, or None when the server marks it stale (never a guess)."""
     f = fx if isinstance(fx, dict) else {}
@@ -74,7 +93,7 @@ def best_quote(reply):
         "side": d.get("side"),
         "amount_poa": _money(d.get("amount_poa")),
         "expected": {"pay": _money(expected.get("pay")), "pay_atomic": _money(expected.get("pay_atomic")),
-                     "pay_asset": expected.get("pay_asset"), "poa_gross": _money(expected.get("poa_gross")), "poa_net": _money(expected.get("poa_net"))},
+                     "pay_asset": expected.get("pay_asset"), "poa_gross": _money(expected.get("poa_gross")), "poa_net": _net_poa(expected)},
         # The 1% fee POASwap applied to this quote. applied is "once"; the SDK never adds it a second time.
         "fee": {"bp": fee.get("bp"), "poa": _money(fee.get("poa")), "applied": fee.get("applied"), "paid_by": fee.get("paid_by")},
         "avg_price_per_1m": _money(d.get("avg_price_per_1m")),
@@ -245,6 +264,18 @@ def _delta_event(ev):
     return out
 
 
+def _compact_book(snap):
+    """The whole compact book a snapshot or resync carries ({v, pair, asks[], trades[]}), each row normalized by the S3 shapes
+    (money a Decimal string, want_lamports an integer). A non-dict or missing list reads as empty, never a guess."""
+    s = snap if isinstance(snap, dict) else {}
+    return {
+        "v": s.get("v"),
+        "pair": s.get("pair"),
+        "asks": [_delta_ask(a) for a in (s.get("asks") if isinstance(s.get("asks"), list) else []) if isinstance(a, dict)],
+        "trades": [_delta_trade(t) for t in (s.get("trades") if isinstance(s.get("trades"), list) else []) if isinstance(t, dict)],
+    }
+
+
 def book_deltas(reply):
     """GET /book/deltas?since=<v>[&pair=] normalized (S3, POASwap #219): the polling fallback for live book and trade deltas.
     Returns {v, resync, events[], snapshot}. events[] are offer_added / offer_removed / offer_changed / trade, each money field
@@ -258,10 +289,119 @@ def book_deltas(reply):
         "v": d.get("v"),
         "resync": _flag(d.get("resync")),
         "events": [_delta_event(e) for e in events if isinstance(e, dict)],
-        "snapshot": {
-            "v": snap.get("v"),
-            "pair": snap.get("pair"),
-            "asks": [_delta_ask(a) for a in (snap.get("asks") if isinstance(snap.get("asks"), list) else []) if isinstance(a, dict)],
-            "trades": [_delta_trade(t) for t in (snap.get("trades") if isinstance(snap.get("trades"), list) else []) if isinstance(t, dict)],
-        } if snap else None,
+        "snapshot": _compact_book(snap) if snap else None,
     }
+
+
+# S10 item 4 (POASwap #219): the live book-deltas SSE route. Feature-detected: a host without POASWAP_BOOK_DELTAS answers 404.
+BOOK_DELTAS_STREAM_PATH = "/book/deltas/stream"
+
+
+def _parse_delta_id(sid):
+    """Parse the SSE id POASwap stamps on each book-deltas frame: "v" or "v.<seq>". Returns (v, seq) ints, or (None, None)."""
+    if sid is None or sid == "":
+        return None, None
+    parts = str(sid).split(".")
+    v = int(parts[0]) if parts[0].isdigit() else None
+    seq = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+    return v, seq
+
+
+def delta_stream_event(frame):
+    """Normalize one book-deltas SSE frame ({"event", "id", "data"} from the stream reader) into the S3 delta shapes. snapshot and
+    resync carry the whole compact book under "snapshot"; offer_added / offer_removed / offer_changed / trade carry the normalized
+    event fields; hb is a heartbeat with no body. v and seq come from the frame id (data["v"] wins for the version when present)."""
+    f = frame if isinstance(frame, dict) else {}
+    name = f.get("event") or "message"
+    data = f.get("data") if isinstance(f.get("data"), dict) else {}
+    id_v, seq = _parse_delta_id(f.get("id"))
+    if name == "hb":
+        return {"event": "hb", "v": id_v, "seq": seq}
+    if name in ("snapshot", "resync"):
+        return {"event": name, "v": data.get("v", id_v), "seq": seq, "snapshot": _compact_book(data)}
+    if name in BOOK_DELTA_TYPES:
+        norm = _delta_event({**data, "type": name})
+        out = {"event": name, "seq": seq}
+        out.update(norm)
+        out["v"] = norm.get("v") if norm.get("v") is not None else id_v
+        return out
+    return {"event": name, "v": id_v, "seq": seq, "data": f.get("data")}
+
+
+# S10 item 5: the batched pending-state read for a set of takes. POST /my/swaps/pending with {"takes": [{"offer", "ref"?}]}, at
+# most 20, each offer a 64-hex id and each ref (when given) a base58 Solana signature. Read only and keyless: no session, no key,
+# nothing in a URL; a key-shaped field anywhere in a take is refused before the request leaves. Feature-detected: a host without
+# POASWAP_MY_SWAPS_PENDING answers 404 and the client returns {"unsupported": True}.
+# The POST route for the batched pending-state read.
+MY_SWAPS_PENDING_PATH = "/my/swaps/pending"
+# The per-call cap: at most 20 takes in one read.
+MY_SWAPS_PENDING_MAX = 20
+_PENDING_HEX64 = re.compile(r"^[0-9a-f]{64}$", re.I)
+# A base58 Solana tx signature (no 0, O, I or l); 64 bytes encodes to about 86 to 88 chars, kept loose on both ends.
+_PENDING_SIG_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{64,100}$")
+# Any field that looks like key material is refused: this route takes no session and no key, so none should ever be here.
+_PENDING_SECRET_KEYS = ("privkey", "private_key", "privateKey", "secret", "secretKey", "secret_key", "seed", "mnemonic", "sk",
+                        "keypair", "key", "token", "authorization", "password", "session")
+
+
+def clean_pending_takes(takes):
+    """Validate and reduce caller takes to the wire shape [{"offer", "ref"?}]. Raises ValueError on an empty list, more than 20,
+    a bad offer or ref, or any key-shaped field. Returns a fresh list carrying only offer and ref, in input order."""
+    if not isinstance(takes, (list, tuple)):
+        raise ValueError("takes must be a list of {offer, ref?}")
+    if len(takes) == 0:
+        raise ValueError("takes must have at least one {offer, ref?}")
+    if len(takes) > MY_SWAPS_PENDING_MAX:
+        raise ValueError(f"takes is limited to {MY_SWAPS_PENDING_MAX} per call, got {len(takes)}")
+    out = []
+    for i, t in enumerate(takes):
+        row = t if isinstance(t, dict) else {}
+        leak = [k for k in _PENDING_SECRET_KEYS if k in row]
+        if leak:
+            raise ValueError(f"takes[{i}] must not carry key material ({', '.join(leak)}); pass only {{offer, ref?}}")
+        offer = row.get("offer") if isinstance(row.get("offer"), str) else (row.get("offer_id") if isinstance(row.get("offer_id"), str) else None)
+        if not offer or not _PENDING_HEX64.match(offer):
+            raise ValueError(f"takes[{i}].offer must be a 64-hex offer id")
+        one = {"offer": offer}
+        ref = row.get("ref")
+        if ref is not None:
+            if not isinstance(ref, str) or not _PENDING_SIG_RE.match(ref):
+                raise ValueError(f"takes[{i}].ref must be a base58 Solana signature when given")
+            one["ref"] = ref
+        out.append(one)
+    return out
+
+
+def _pending_row(r):
+    """Normalize one /my/swaps/pending row. Money (poa) stays a Decimal string; the three state flags are strict booleans when the
+    server sent a bool and None otherwise (a non-bool is unknown, not False); payment is passed through only when the server sent it."""
+    o = r if isinstance(r, dict) else {}
+    out = {
+        "offer_id": o.get("offer_id", o.get("offer")),
+        "offer_state": o.get("offer_state", o.get("state")),
+        "label": o.get("label"),
+        "filled": _tri_flag(o.get("filled")),
+        "refunded": _tri_flag(o.get("refunded")),
+        "pending": _tri_flag(o.get("pending")),
+        "poa": _money(o.get("poa")),
+    }
+    if "payment" in o:
+        out["payment"] = o["payment"]
+    return out
+
+
+def pending_swaps(reply):
+    """POST /my/swaps/pending normalized: the per-take pending state in input order under "rows". The server echoes rows under
+    rows, swaps or takes (or a bare list); each is normalized, poa kept as a Decimal string. Nothing here signs, pays or holds a key."""
+    d = reply if isinstance(reply, dict) else {}
+    if isinstance(reply, list):
+        rows = reply
+    elif isinstance(d.get("rows"), list):
+        rows = d["rows"]
+    elif isinstance(d.get("swaps"), list):
+        rows = d["swaps"]
+    elif isinstance(d.get("takes"), list):
+        rows = d["takes"]
+    else:
+        rows = []
+    return {"rows": [_pending_row(r) for r in rows]}

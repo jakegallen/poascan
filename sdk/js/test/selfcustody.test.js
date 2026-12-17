@@ -232,6 +232,63 @@ test("#120 buildSelfCustodyFill: requires recv_sig; verifies it when offer terms
   assert.equal(wrong.ok, false); assert.equal(wrong.reason, "receipt_not_verified");
 });
 
+test("S11.4a buildSelfCustodyFill resolves the offer version from /api/explorer/tx when the row lacks v/release", async () => {
+  const f = V.fillWithReceipt;
+  const offer = f.body.offer;
+  const base = { signer: { address: f.body.from }, offer, chain: f.body.proof.chain, ref: f.body.proof.ref,
+    nonce: f.body.nonce, cid: f.body.cid, ts: f.body.ts, recvSig: f.body.proof.recv_sig };
+  const txPath = `/api/explorer/tx/${offer}`;
+  // A v2 offer (markers nested under .body, the live explorer shape) blocks, even with no offerRow (the /api/swaps row carries no v/release).
+  const v2 = await SC.buildSelfCustodyFill(mockMinepoa({ [txPath]: { id: offer, type: "swap-offer", body: { type: "swap-offer", v: 2, release: "attested" } } }), { ...base, offerVersionCache: new Map() });
+  assert.equal(v2.ok, false); assert.equal(v2.reason, "swap_v2_unsupported");
+  // An unreadable /api/explorer/tx blocks with swap_v2_unverified, never a v1 build.
+  const unread = await SC.buildSelfCustodyFill(mockMinepoa({}), { ...base, offerVersionCache: new Map() });
+  assert.equal(unread.ok, false); assert.equal(unread.reason, "swap_v2_unverified");
+  // A 200 body that is not this swap offer (id mismatch, wrong type, or a paused/error body) is not trusted as v1: unverified, never built.
+  for (const bad of [{ id: "0".repeat(64), type: "swap-offer", body: { type: "swap-offer" } }, { id: offer, type: "transfer" }, { error: "endpoint is temporarily paused" }]) {
+    const r = await SC.buildSelfCustodyFill(mockMinepoa({ [txPath]: bad }), { ...base, offerVersionCache: new Map() });
+    assert.equal(r.ok, false); assert.equal(r.reason, "swap_v2_unverified");
+  }
+  // A confirmed v1 explorer body (id matches, type swap-offer, no v2 markers) still builds, and the read is cached (one read per offer).
+  const cache = new Map();
+  const mp = mockMinepoa({ [txPath]: { id: offer, type: "swap-offer", body: { type: "swap-offer", state: "open" } } });
+  const built = await SC.buildSelfCustodyFill(mp, { ...base, offerVersionCache: cache });
+  assert.equal(built.ok, true);
+  const { sig, ...unsigned } = f.body;
+  assert.deepEqual(built.unsigned, unsigned);
+  assert.equal(mp.seen.filter(([, p]) => p === txPath).length, 1);
+  await SC.buildSelfCustodyFill(mp, { ...base, offerVersionCache: cache });
+  assert.equal(mp.seen.filter(([, p]) => p === txPath).length, 1, "second build reuses the cached version, no extra /api/explorer/tx read");
+});
+
+test("S11.4a resolveOfferVersion reads /api/explorer/tx once per offer and confirms identity before reporting v1/v2", async () => {
+  const cache = new Map();
+  const aa = "a".repeat(64), bb = "b".repeat(64), cc = "c".repeat(64), dd = "d".repeat(64), ee = "e".repeat(64), f0 = "f".repeat(64);
+  // v2 markers nested under .body (the live explorer shape); cached after the first read.
+  const v2 = mockMinepoa({ [`/api/explorer/tx/${aa}`]: { id: aa, type: "swap-offer", body: { type: "swap-offer", v: 2 } } });
+  assert.deepEqual(await SC.resolveOfferVersion(v2, aa, cache), { read: true, isV2: true });
+  assert.deepEqual(await SC.resolveOfferVersion(v2, aa, cache), { read: true, isV2: true });
+  assert.equal(v2.seen.filter(([, p]) => p === `/api/explorer/tx/${aa}`).length, 1);
+  // confirmed v1 body: id matches, type swap-offer, no v2 markers.
+  const v1 = mockMinepoa({ [`/api/explorer/tx/${bb}`]: { id: bb, type: "swap-offer", body: { type: "swap-offer", state: "open" } } });
+  assert.deepEqual(await SC.resolveOfferVersion(v1, bb, cache), { read: true, isV2: false });
+  // unreadable.
+  assert.deepEqual(await SC.resolveOfferVersion(mockMinepoa({}), cc, cache), { read: false, isV2: false });
+  // id mismatch -> unverified, not cached (a later read of the real body can still confirm it).
+  const mism = mockMinepoa({ [`/api/explorer/tx/${dd}`]: { id: "0".repeat(64), type: "swap-offer", body: { type: "swap-offer" } } });
+  assert.deepEqual(await SC.resolveOfferVersion(mism, dd, cache), { read: false, isV2: false });
+  assert.equal(cache.has(dd), false);
+  // wrong type and a 200 error/paused body -> unverified.
+  const wrongType = mockMinepoa({ [`/api/explorer/tx/${ee}`]: { id: ee, type: "transfer" } });
+  assert.deepEqual(await SC.resolveOfferVersion(wrongType, ee, cache), { read: false, isV2: false });
+  const errBody = mockMinepoa({ [`/api/explorer/tx/${f0}`]: { error: "endpoint is temporarily paused" } });
+  assert.deepEqual(await SC.resolveOfferVersion(errBody, f0, cache), { read: false, isV2: false });
+  // a malformed offer id never hits the network.
+  const malformed = mockMinepoa({});
+  assert.deepEqual(await SC.resolveOfferVersion(malformed, "not-hex", cache), { read: false, isV2: false });
+  assert.equal(malformed.seen.length, 0);
+});
+
 test("0.7.0 W25: coalesceTakeReplies and noteTakeRef count a same-ref double take as one", async () => {
   const F = await import("../src/flow.js");
   const c = F.coalesceTakeReplies("offerA", [{ ref: "sameRef" }, { data: { ref: "sameRef" } }]);
@@ -262,5 +319,72 @@ test("0.7.0 W2: submitSignedTx timeout re-reads the tx receipt and the offer for
   assert.equal(r.status, "unknown, poll"); assert.equal(r.resend, false);
   assert.equal(seenOpts[0], 180000);
   assert.equal(r.reread.fillOnOffer, true); assert.equal(r.reread.fillTxid, txid);
+  assert.equal(mp.seen.filter((x) => x[0] === "POST").length, 1);
+});
+
+test("S11.5 submitV2Intent: dry-run default, stale/skew refusal, accepted once to the intent path (never /api/submit), reserve code and timeout", async () => {
+  const PATH = "/api/swap-v2-intent";
+  const vfill = { type: "swap-fill", v: 2, offer: OFFER, proof: { chain: "solana", ref: "sigABC", raw: "cmF3" } };
+  // a misshaped fill never sends
+  let mp = mockMinepoa({});
+  await assert.rejects(() => SC.submitV2Intent(mp, { type: "swap-fill", v: 1, offer: OFFER }), /misshaped/);
+  assert.equal(mp.seen.length, 0);
+  // dry run: no send, targets the intent path, poll is the public status
+  const d = await SC.submitV2Intent(mp, vfill);
+  assert.equal(d.status, "dry_run"); assert.equal(d.sent, false);
+  assert.equal(d.request.path, PATH); assert.equal(d.poll, `/api/swap-v2-intents/${OFFER}`);
+  assert.equal(mp.seen.length, 0);
+  // stale and clock-skew refusals, both before any send
+  const s = await SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => true, fillTs: 100, nodeNowTs: 300 });
+  assert.equal(s.status, "stale"); assert.equal(s.sent, false); assert.equal(s.resign, true);
+  const sk = await SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => true, fillTs: 1000, nodeNowTs: 500 });
+  assert.equal(sk.status, "clock_skew"); assert.equal(sk.sent, false);
+  assert.equal(mp.seen.length, 0);
+  // a float fillTs (e.g. Date.now()/1000) is floored, not silently ignored: a stale float still refuses before sending
+  const sf = await SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => true, fillTs: 100.9, nodeNowTs: 300.4 });
+  assert.equal(sf.status, "stale"); assert.equal(sf.sent, false);
+  // a fresh float fillTs passes the staleness guard and reaches the send path (floored on both sides)
+  const fresh = await SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => false, fillTs: 1000.9, nodeNowTs: 1000.1 });
+  assert.equal(fresh.status, "declined"); assert.equal(fresh.sent, false);
+  // a non-number fillTs must throw, never quietly skip the guard
+  for (const bad of ["100", true, NaN, Infinity]) {
+    await assert.rejects(() => SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => true, fillTs: bad, nodeNowTs: 300 }), /fillTs/);
+  }
+  assert.equal(mp.seen.length, 0);
+  // declined when approve says no
+  assert.equal((await SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => false })).status, "declined");
+  assert.equal(mp.seen.length, 0);
+  // accepted: POST once to the intent path (never /api/submit), reply normalized
+  mp = mockMinepoa({ [`POST ${PATH}`]: { ok: true, state: "reserved", ref: "r1" } });
+  const r = await SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => true, fillTs: 1000, nodeNowTs: 1000 });
+  assert.equal(r.status, "reserved"); assert.equal(r.sent, true); assert.equal(r.intent.ref, "r1");
+  assert.deepEqual(mp.seen.filter((x) => x[0] === "POST"), [["POST", PATH, { fill: vfill }]]);
+  assert.equal(mp.seen.some((x) => String(x).includes("/api/submit")), false);
+  // idempotent re-POST reports duplicate
+  mp = mockMinepoa({ [`POST ${PATH}`]: { state: "reserved", idempotent_replay: true } });
+  assert.equal((await SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => true })).status, "duplicate");
+  // single-use ref refusal: code reported, resend false
+  mp = mockMinepoa({ [`POST ${PATH}`]: { ok: false, code: "v2_ref_known" } });
+  const rk = await SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => true });
+  assert.equal(rk.status, "v2_ref_known"); assert.equal(rk.resend, false);
+  // R1 v2_ref_spent (single-use ref across ALL offers): a refused take leaves no reservation; steer to a NEW payment, not a poll/resend
+  const spent409 = Object.assign(new Error("ref spent"), { status: 409, body: { code: "v2_ref_spent" } });
+  mp = mockMinepoa({ [`POST ${PATH}`]: spent409 });
+  const rs = await SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => true });
+  assert.equal(rs.status, "v2_ref_spent"); assert.equal(rs.resend, false); assert.equal(rs.newRef, true);
+  assert.equal(rs.httpStatus, 409); assert.equal(rs.sent, true);
+  assert.ok(!rs.intent || rs.intent.active !== true, "no reservation is held on a ref-spent refusal");
+  assert.match(rs.next, /new payment/i);
+  assert.doesNotMatch(rs.next, /do not resend\b/i);
+  // same via a 200 body code: also newRef, no reservation
+  mp = mockMinepoa({ [`POST ${PATH}`]: { ok: false, code: "v2_ref_spent" } });
+  const rs2 = await SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => true });
+  assert.equal(rs2.status, "v2_ref_spent"); assert.equal(rs2.resend, false); assert.equal(rs2.newRef, true);
+  assert.ok(rs2.intent.active !== true, "no reservation is held on a ref-spent refusal (200 body)");
+  // timeout is unknown-poll: re-read the public status, never resubmit
+  const t = new Error("timed out");
+  mp = mockMinepoa({ [`POST ${PATH}`]: t, [`/api/swap-v2-intents/${OFFER}`]: { state: "reserved", ref: "r9" } });
+  const u = await SC.submitV2Intent(mp, vfill, { dryRun: false, approve: () => true });
+  assert.equal(u.status, "unknown, poll"); assert.equal(u.resend, false); assert.equal(u.reread.ref, "r9");
   assert.equal(mp.seen.filter((x) => x[0] === "POST").length, 1);
 });

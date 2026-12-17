@@ -85,3 +85,51 @@ def unsupported_stash(ref=None):
     the live spec): the stash reply shape with "unsupported" True, so callers branch on reply["unsupported"] without a raised NotFound."""
     return {"ref": ref if isinstance(ref, str) and ref else None, "status": None, "hold_until": None,
             "expires_ts": None, "terminal": False, "unsupported": True, "raw": {}}
+
+
+# S10 item 2 (spec jakegallen/poascan#323): a stashed take is an orders row, so its CANCEL is the orders revoke, not a DELETE of
+# /take/stash. Revoke returns an UNSIGNED nonce advance that the caller's OWN wallet signs; the SDK never signs, holds a key, or retries
+# a write. A stash ref IS its orders ref (the payment signature, confirmed by POASwap), so the same ref goes straight to the orders
+# routes. The routes sit behind POASwap's POASWAP_ORDERS flag and need a poaswap-orders-auth-v1 session (item 3); when the flag is off
+# they answer 404 and the helpers report unsupported. A revoke only works in a checked, registered or receipt_ready order; paying and any
+# later state answer 409 too_late because the payment may already be on chain.
+
+#: The POASwap orders base, relative to the /api/v1 base: /orders. A stash ref (the payment signature) is its orders ref.
+ORDERS_PATH = "/orders"
+#: The order states where a revoke still works; paying and any later state answer 409 too_late (the payment may be on chain).
+ORDERS_REVOKABLE_STATES = ("checked", "registered", "receipt_ready")
+
+
+def _nonce_advance_of(d):
+    for k in ("nonce_advance", "nonceAdvance", "tx", "unsigned_tx", "advance"):
+        v = d.get(k)
+        if (isinstance(v, str) and v) or isinstance(v, (dict, list)):
+            return v
+    return None
+
+
+def parse_orders_revoke(body):
+    """S10: normalize POST /orders/{ref}/revoke into {"ref", "order", "nonce_advance", "raw"}. nonce_advance is the UNSIGNED transaction
+    the caller's OWN wallet signs and then sends with submit_take_stash_cancel; the SDK never signs it. order is the server's order field
+    as sent, passed through untouched; raw keeps the whole body. A revoke reply never carries a key or a payment."""
+    d = body if isinstance(body, dict) else {}
+    return {"ref": d.get("ref") if isinstance(d.get("ref"), str) and d.get("ref") else None,
+            "order": d.get("order"), "nonce_advance": _nonce_advance_of(d), "raw": d}
+
+
+def parse_orders_revoke_submit(body):
+    """S10: normalize POST /orders/{ref}/revoke/submit (the wallet's already-signed advance) into {"ref", "order", "raw"}. No further tx:
+    the revoke is final once the signed advance lands."""
+    d = body if isinstance(body, dict) else {}
+    return {"ref": d.get("ref") if isinstance(d.get("ref"), str) and d.get("ref") else None, "order": d.get("order"), "raw": d}
+
+
+def unsupported_revoke(ref=None):
+    """S10: the normalized reply for a cancel on a POASwap where POASWAP_ORDERS is off (no /orders/{ref}/revoke in the live spec): the
+    revoke shape with "unsupported" True, so callers branch on reply["unsupported"] without a raised NotFound."""
+    return {"ref": ref if isinstance(ref, str) and ref else None, "order": None, "nonce_advance": None, "unsupported": True, "raw": {}}
+
+
+def unsupported_revoke_submit(ref=None):
+    """S10: the unsupported reply for the revoke submit (no nonce_advance leg): {"ref", "order", "unsupported", "raw"}."""
+    return {"ref": ref if isinstance(ref, str) and ref else None, "order": None, "unsupported": True, "raw": {}}

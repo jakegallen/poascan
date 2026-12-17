@@ -1,4 +1,4 @@
-// S9 part 1 (unreleased): the swap guards fail closed on a bad ask, a bad TTL and every swap v2 flow. Offline and hermetic: the pure
+// S9 part 1: the swap guards fail closed on a bad ask, a bad TTL and every swap v2 flow. Offline and hermetic: the pure
 // validators touch nothing, and the builder cases pass nonce and cid in and use a minepoa stub whose read() throws, so a test that
 // reaches the network fails. Nothing is signed, sent or submitted. Regression matrix for the S9 part 1 tester report.
 import { test } from "node:test";
@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   SWAP_LIMITS, SWAP_V2_FIELDS, validateSwapAsk, validateSwapTtl, validateSwapOffer, isSwapV2Offer,
+  SWAP_V2_MIN_WANT, swapV2MinWant, checkSwapV2MinWant, SWAP_V2_MIN_GIVE, swapV2MinGive, checkSwapV2MinGive, swapV2CancelAfter, checkSwapV2CancelGrace,
   SwapValidationError, SwapV2UnsupportedError, isSwapV2Unsupported, PoascanError,
   buildUnsignedTx, buildSelfCustodyFill,
 } from "../src/index.js";
@@ -150,4 +151,92 @@ test("SwapValidationError is a TypeError and SwapV2UnsupportedError is a Poascan
   assert.equal(isSwapV2Unsupported(new SwapV2UnsupportedError()), true);
   assert.equal(isSwapV2Unsupported({ code: "swap_v2_unsupported" }), true);
   assert.equal(isSwapV2Unsupported(new Error("nope")), false);
+});
+
+// S11.5 item 5: v2 want minimum and cancel grace (pure, offline).
+test("SWAP_V2_MIN_WANT is frozen with the per (asset, chain) minimums", () => {
+  assert.equal(SWAP_V2_MIN_WANT.SOL.solana, "0.001");
+  assert.equal(SWAP_V2_MIN_WANT.ETH.ethereum, "0.0001");
+  assert.equal(SWAP_V2_MIN_WANT.ETH.base, "0.00001");
+  assert.throws(() => { SWAP_V2_MIN_WANT.SOL = {}; });
+});
+
+test("swapV2MinWant resolves the pair or null, case-insensitive on chain and asset", () => {
+  assert.equal(swapV2MinWant("SOL", "solana"), "0.001");
+  assert.equal(swapV2MinWant("eth", "BASE"), "0.00001");
+  assert.equal(swapV2MinWant("ETH", "ethereum"), "0.0001");
+  assert.equal(swapV2MinWant("USDC", "solana"), null);   // no v2 minimum for USDC
+  assert.equal(swapV2MinWant("ETH", "polygon"), null);   // chain not published
+  assert.equal(swapV2MinWant(undefined, undefined), null);
+});
+
+test("checkSwapV2MinWant refuses below-min, an unsupported asset and an unparsable want; accepts at or above", () => {
+  // at the minimum and above: ok
+  assert.equal(checkSwapV2MinWant({ asset: "SOL", chain: "solana", want: "0.001" }).ok, true);
+  assert.equal(checkSwapV2MinWant({ asset: "SOL", chain: "solana", want: "1" }).ok, true);
+  assert.equal(checkSwapV2MinWant({ asset: "ETH", chain: "base", want: 0.0001 }).ok, true);
+  // below the minimum: refused, carries min_want, asset, chain
+  const low = checkSwapV2MinWant({ asset: "SOL", chain: "solana", want: "0.0009" });
+  assert.equal(low.ok, false);
+  assert.equal(low.issues[0].code, "v2_want_below_min");
+  assert.equal(low.issues[0].min_want, "0.001");
+  assert.equal(low.issues[0].chain, "solana");
+  assert.equal(low.minWant, "0.001");
+  // USDC default / unset asset: refused with v2_asset_required
+  assert.equal(checkSwapV2MinWant({ asset: "USDC", chain: "solana", want: "5" }).issues[0].code, "v2_asset_required");
+  assert.equal(checkSwapV2MinWant({ chain: "solana", want: "5" }).issues[0].code, "v2_asset_required");
+  // the asset gate runs first: a node-published minWant cannot smuggle a want into an unaccepted asset (USDC)
+  const smuggle = checkSwapV2MinWant({ asset: "USDC", chain: "solana", want: "5", minWant: "1" });
+  assert.equal(smuggle.ok, false);
+  assert.equal(smuggle.issues[0].code, "v2_asset_required");
+  assert.equal(smuggle.minWant, null);
+  // unparsable want: fail closed
+  assert.equal(checkSwapV2MinWant({ asset: "SOL", chain: "solana", want: "0x10" }).issues[0].code, "v2_want_unparsable");
+  assert.equal(checkSwapV2MinWant({ asset: "SOL", chain: "solana", want: 1e-12 }).issues[0].code, "v2_want_unparsable"); // exponent string
+  // a node-published min_want overrides the constant
+  const over = checkSwapV2MinWant({ asset: "SOL", chain: "solana", want: "0.01", minWant: "0.02" });
+  assert.equal(over.ok, false);
+  assert.equal(over.issues[0].min_want, "0.02");
+});
+
+test("checkSwapV2MinGive refuses a new offer below the 1 POA minimum, skips existing offers, fails closed on an unparsable give", () => {
+  assert.equal(SWAP_V2_MIN_GIVE, "1");
+  assert.equal(swapV2MinGive(), "1");
+  // at and above the minimum: ok
+  assert.equal(checkSwapV2MinGive({ give: "1" }).ok, true);
+  assert.equal(checkSwapV2MinGive({ give: "5" }).ok, true);
+  assert.equal(checkSwapV2MinGive({ give: 1 }).ok, true);
+  // below the minimum: refused, carries min_give
+  const low = checkSwapV2MinGive({ give: "0.5" });
+  assert.equal(low.ok, false);
+  assert.equal(low.issues[0].code, "v2_give_below_min");
+  assert.equal(low.issues[0].min_give, "1");
+  assert.equal(low.minGive, "1");
+  // existing offers are not re-checked: skipped even below the minimum
+  assert.equal(checkSwapV2MinGive({ give: "0.1", existing: true }).ok, true);
+  // unparsable give: fail closed (no network, pure)
+  assert.equal(checkSwapV2MinGive({ give: "0x10" }).issues[0].code, "v2_give_unparsable");
+  assert.equal(checkSwapV2MinGive({ give: 1e-12 }).issues[0].code, "v2_give_unparsable"); // exponent string
+  assert.equal(checkSwapV2MinGive({ give: "1.0000001" }).issues[0].code, "v2_give_unparsable"); // more than 6 POA decimals
+  // a node-published min_give overrides the default
+  const over = checkSwapV2MinGive({ give: "1.5", minGive: "2" });
+  assert.equal(over.ok, false);
+  assert.equal(over.issues[0].min_give, "2");
+});
+
+test("swapV2CancelAfter and checkSwapV2CancelGrace block a cancel inside the grace, fail closed on unknowns", () => {
+  assert.equal(swapV2CancelAfter(1000, 3600), 4600);
+  assert.equal(swapV2CancelAfter(1000, -1), null);
+  assert.equal(swapV2CancelAfter(1.5, 3600), null);
+  // before the grace end: blocked, carries cancel_after_ts
+  const inGrace = checkSwapV2CancelGrace({ expiresTs: 1000, settleGraceS: 3600, now: 4599 });
+  assert.equal(inGrace.ok, false);
+  assert.equal(inGrace.issues[0].code, "v2_cancel_in_grace");
+  assert.equal(inGrace.issues[0].cancel_after_ts, 4600);
+  assert.equal(inGrace.cancelAfterTs, 4600);
+  // at or after: allowed
+  assert.equal(checkSwapV2CancelGrace({ expiresTs: 1000, settleGraceS: 3600, now: 4600 }).ok, true);
+  // uncomputable grace or now: fail closed
+  assert.equal(checkSwapV2CancelGrace({ expiresTs: 1000, settleGraceS: null, now: 9999 }).issues[0].code, "v2_cancel_grace_unknown");
+  assert.equal(checkSwapV2CancelGrace({ expiresTs: 1000, settleGraceS: 3600, now: null }).issues[0].code, "v2_cancel_grace_unknown");
 });

@@ -11,6 +11,10 @@ export const OFFER_STATES = Object.freeze(["live", "held", "expired_locked", "ex
 /** The named POA unit. Offer sizes and sell amounts are whole POA, never a smaller unit. */
 export const POA_UNIT = Object.freeze({ name: "POA", symbol: "POA", note: "whole POA, not base units" });
 export const OFFER_TTL = Object.freeze({ default: 86400, recommended: 86400, shortBelow: 21600, min: 61, max: 30 * 86400 });
+// S11.5 (poascan #323 R2): the node's default minimum give on a NEW swap v2 offer, in whole POA. A new v2 offer that locks
+// less fails the post with v2_give_below_min. The SDK mirrors the value; POASwap/minepoa sets and enforces it. Off here unless a
+// caller passes minGive to makerOfferPlan, so the generic offer builder (and the ladder, which may split into sub-1-POA rungs) is unchanged.
+export const V2_MIN_GIVE_POA = 1;
 const KEY_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
 /** Whether a book or offer read is warming or unconfirmed. Fail closed: do not treat it as a maker or payTo mismatch.
@@ -287,13 +291,17 @@ export function isUnknownWriteOutcome(e) {
  * Warns on a short expiry (under 6 h): a take can wait on the maker's receipt through a minepoa warmup.
  */
 export function makerOfferPlan(opts = {}) {
-  const { pair, poa: size, wantAmount, pricePer1M, ttlSeconds = OFFER_TTL.default, verifiedAddress, idempotencyKey } = opts;
+  const { pair, poa: size, wantAmount, pricePer1M, ttlSeconds = OFFER_TTL.default, verifiedAddress, idempotencyKey, minGive = 0 } = opts;
   const reasons = [], warnings = [];
   const m = PAIR_RE.exec(String(pair || ""));
   if (!m) reasons.push({ code: "bad_pair", msg: "pair must look like SOL-solana" });
   const [asset, chain] = m ? [m[1], m[2]] : [null, null];
   const n = Number(size);
   if (!Number.isFinite(n) || n <= 0) reasons.push({ code: "bad_size", msg: "poa must be a positive number of whole POA" });
+  // S11.5 (poascan #323 R2): opt-in pre-flight of the swap v2 minimum give, so a doomed new v2 offer is refused before you sign.
+  // minGive defaults to 0 (off); pass V2_MIN_GIVE_POA for a v2 offer. Never fires on a bad size (handled above) or on an existing offer.
+  const floor = Number(minGive) > 0 ? Number(minGive) : 0;
+  if (floor > 0 && Number.isFinite(n) && n > 0 && n < floor) reasons.push({ code: "v2_give_below_min", msg: `a new v2 offer must lock at least ${floor} POA before it will list`, detail: "v2_give_below_min", min_give: floor });
   let want = wantAmount !== undefined ? Number(wantAmount) : pricePer1M !== undefined && Number.isFinite(n) ? (n / 1e6) * Number(pricePer1M) : NaN;
   if (!Number.isFinite(want) || want <= 0) { reasons.push({ code: "bad_price", msg: "give wantAmount, or pricePer1M" }); want = null; }
   // S9 part 1: validate an explicit ask against the shared swap limits and carry the canonical signed string (want_amount_str).

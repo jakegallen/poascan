@@ -29,6 +29,20 @@ const money = (v) => {
   return v === v ? String(v) : null;   // fall back to a string form for any other finite value, never a float type
 };
 const flag = (v) => v === true;
+// A strict boolean passes through; any non-boolean the server sent (string, number, missing) reads as null, not a silent false.
+const triFlag = (v) => (v === true || v === false ? v : null);
+
+// S10 item 1: the net POA a quote2 buyer receives after the 1% fee. POASwap sends this under one of three keys across spec
+// versions: poa_net (newest), receive_poa, or poa_out. Read the first one present, preferring poa_net then receive_poa when
+// more than one is sent and they disagree; a present key with a null value is skipped (not "present"). Kept as a Decimal string
+// through money(), never recomputed from poa_gross and the fee, never a float. Returns null when none of the three is present.
+const netPoa = (expected) => {
+  const e = expected && typeof expected === "object" ? expected : {};
+  for (const k of ["poa_net", "receive_poa", "poa_out"]) {
+    if (e[k] !== null && e[k] !== undefined) return money(e[k]);
+  }
+  return null;
+};
 
 // Feature detection (SDK rule): a host on an older POASwap that does not know the pick param answers 400 or 404. Return
 // { unsupported: true } for those two, the same shape the S5 to S7 helpers use, instead of throwing; rethrow anything else.
@@ -69,7 +83,7 @@ export function bestQuote(reply) {
     quote_id: d.quote_id ?? null,
     side: d.side ?? null,
     amount_poa: money(d.amount_poa),
-    expected: { pay: money(expected.pay), pay_atomic: money(expected.pay_atomic), pay_asset: expected.pay_asset ?? null, poa_gross: money(expected.poa_gross), poa_net: money(expected.poa_net) },
+    expected: { pay: money(expected.pay), pay_atomic: money(expected.pay_atomic), pay_asset: expected.pay_asset ?? null, poa_gross: money(expected.poa_gross), poa_net: netPoa(expected) },
     // The 1% fee POASwap applied to this quote. applied is "once"; the SDK never adds it a second time.
     fee: { bp: fee.bp ?? null, poa: money(fee.poa), applied: fee.applied ?? null, paid_by: fee.paid_by ?? null },
     avg_price_per_1m: money(d.avg_price_per_1m),
@@ -226,6 +240,18 @@ function deltaEvent(ev) {
   return out;
 }
 
+// The whole compact book a snapshot or resync carries ({ v, pair, asks[], trades[] }), each row normalized by the S3 shapes
+// (money stays a Decimal string, want_lamports an integer). A non-object or missing list reads as empty, never a guess.
+function compactBook(snap) {
+  const s = snap && typeof snap === "object" ? snap : {};
+  return {
+    v: s.v ?? null,
+    pair: s.pair ?? null,
+    asks: (Array.isArray(s.asks) ? s.asks : []).filter((a) => a && typeof a === "object").map(deltaAsk),
+    trades: (Array.isArray(s.trades) ? s.trades : []).filter((t) => t && typeof t === "object").map(deltaTrade),
+  };
+}
+
 /** GET /book/deltas?since=<v>[&pair=] normalized (S3, POASwap #219): the polling fallback for live book and trade deltas.
  *  Returns { v, resync, events[], snapshot }. events[] are offer_added / offer_removed / offer_changed / trade, each money
  *  field a Decimal string and want_lamports an integer; offer_removed carries a reason (expired, cancelled, delisted, taken,
@@ -239,13 +265,108 @@ export function bookDeltas(reply) {
     v: d.v ?? null,
     resync: flag(d.resync),
     events: events.filter((e) => e && typeof e === "object").map(deltaEvent),
-    snapshot: snap ? {
-      v: snap.v ?? null,
-      pair: snap.pair ?? null,
-      asks: (Array.isArray(snap.asks) ? snap.asks : []).filter((a) => a && typeof a === "object").map(deltaAsk),
-      trades: (Array.isArray(snap.trades) ? snap.trades : []).filter((t) => t && typeof t === "object").map(deltaTrade),
-    } : null,
+    snapshot: snap ? compactBook(snap) : null,
   };
+}
+
+/** The live book-deltas SSE route (S10 item 4, POASwap #219). Feature-detected: a host without POASWAP_BOOK_DELTAS answers 404. */
+export const BOOK_DELTAS_STREAM_PATH = "/book/deltas/stream";
+
+// Parse the SSE event id POASwap stamps on each book-deltas frame: "v" or "v.<seq>". Returns { v, seq } as integers (null when absent).
+function parseDeltaId(id) {
+  if (id === undefined || id === null || id === "") return { v: null, seq: null };
+  const [a, b] = String(id).split(".");
+  const v = /^\d+$/.test(a) ? Number(a) : null;
+  const seq = b !== undefined && /^\d+$/.test(b) ? Number(b) : null;
+  return { v, seq };
+}
+
+/** Normalize one book-deltas SSE frame ({ event, id, data } from the stream reader) into the S3 delta shapes. snapshot and resync
+ *  carry the whole compact book under `snapshot`; offer_added / offer_removed / offer_changed / trade carry the normalized event
+ *  fields; hb is a heartbeat with no body. `v` and `seq` come from the frame's id (data.v wins for the version when present). */
+export function deltaStreamEvent(frame) {
+  const f = frame && typeof frame === "object" ? frame : {};
+  const name = f.event || "message";
+  const data = f.data && typeof f.data === "object" ? f.data : {};
+  const { v: idV, seq } = parseDeltaId(f.id);
+  if (name === "hb") return { event: "hb", v: idV, seq };
+  if (name === "snapshot" || name === "resync") return { event: name, v: data.v ?? idV, seq, snapshot: compactBook(data) };
+  if (BOOK_DELTA_TYPES.includes(name)) {
+    const norm = deltaEvent({ ...data, type: name });
+    return { event: name, seq, ...norm, v: norm.v ?? idV };
+  }
+  return { event: name, v: idV, seq, data: f.data };
+}
+
+// S10 item 5: the batched pending-state read for a set of takes. POST /my/swaps/pending with { takes: [{ offer, ref? }] },
+// at most 20, each offer a 64-hex id and each ref (when given) a base58 Solana signature. Read only and keyless: no session,
+// no key, nothing in a URL; a key-shaped field anywhere in a take is refused before the request leaves. Feature-detected: a
+// host without POASWAP_MY_SWAPS_PENDING answers 404 and the client returns { unsupported: true }.
+// The POST route for the batched pending-state read.
+export const MY_SWAPS_PENDING_PATH = "/my/swaps/pending";
+// The per-call cap: at most 20 takes in one read.
+export const MY_SWAPS_PENDING_MAX = 20;
+const PENDING_HEX64 = /^[0-9a-f]{64}$/i;
+// A base58 Solana tx signature (no 0, O, I or l); 64 bytes encodes to about 86 to 88 chars, kept loose on both ends.
+const PENDING_SIG_RE = /^[1-9A-HJ-NP-Za-km-z]{64,100}$/;
+// Any field that looks like key material is refused: this route takes no session and no key, so none should ever be here.
+const PENDING_SECRET_KEYS = ["privkey", "private_key", "privateKey", "secret", "secretKey", "secret_key", "seed", "mnemonic", "sk", "keypair", "key", "token", "authorization", "password", "session"];
+
+/** Validate and reduce caller takes to the wire shape [{ offer, ref? }]. Throws TypeError on an empty list, more than 20, a bad
+ *  offer or ref, or any key-shaped field. Returns a fresh array carrying only offer and ref, in input order. */
+export function cleanPendingTakes(takes) {
+  if (!Array.isArray(takes)) throw new TypeError("takes must be an array of { offer, ref? }");
+  if (takes.length === 0) throw new TypeError("takes must have at least one { offer, ref? }");
+  if (takes.length > MY_SWAPS_PENDING_MAX) throw new TypeError(`takes is limited to ${MY_SWAPS_PENDING_MAX} per call, got ${takes.length}`);
+  return takes.map((t, i) => {
+    const row = t && typeof t === "object" && !Array.isArray(t) ? t : {};
+    const leak = PENDING_SECRET_KEYS.filter((k) => Object.prototype.hasOwnProperty.call(row, k));
+    if (leak.length) throw new TypeError(`takes[${i}] must not carry key material (${leak.join(", ")}); pass only { offer, ref? }`);
+    const offer = typeof row.offer === "string" ? row.offer : typeof row.offer_id === "string" ? row.offer_id : null;
+    if (!offer || !PENDING_HEX64.test(offer)) throw new TypeError(`takes[${i}].offer must be a 64-hex offer id`);
+    const out = { offer };
+    if (row.ref !== undefined && row.ref !== null) {
+      if (typeof row.ref !== "string" || !PENDING_SIG_RE.test(row.ref)) throw new TypeError(`takes[${i}].ref must be a base58 Solana signature when given`);
+      out.ref = row.ref;
+    }
+    return out;
+  });
+}
+
+/** Normalize one /my/swaps/pending row. Money (poa) stays a Decimal string; the three state flags are strict booleans when the
+ *  server sent a boolean and null otherwise (a non-boolean is unknown, not false); payment is passed through only when sent. */
+function pendingRow(r) {
+  const o = r && typeof r === "object" ? r : {};
+  const out = {
+    offer_id: o.offer_id ?? o.offer ?? null,
+    offer_state: o.offer_state ?? o.state ?? null,
+    label: o.label ?? null,
+    filled: triFlag(o.filled),
+    refunded: triFlag(o.refunded),
+    pending: triFlag(o.pending),
+    poa: money(o.poa),
+  };
+  if (o.payment !== undefined) out.payment = o.payment;
+  return out;
+}
+
+/** POST /my/swaps/pending normalized: the per-take pending state in input order under rows[]. The server echoes rows under rows,
+ *  swaps or takes (or a bare list); each is normalized, poa kept as a Decimal string. Nothing here signs, pays or holds a key. */
+export function pendingSwaps(reply) {
+  const d = reply && typeof reply === "object" ? reply : {};
+  const rows = Array.isArray(d) ? d
+    : Array.isArray(d.rows) ? d.rows
+    : Array.isArray(d.swaps) ? d.swaps
+    : Array.isArray(d.takes) ? d.takes
+    : [];
+  return { rows: rows.map(pendingRow) };
+}
+
+/** A host without POASWAP_MY_SWAPS_PENDING answers 404: return { unsupported: true } for that one status, rethrow anything else
+ *  (local validation errors throw before the request, so a 400 here is a real bad request and is not swallowed). */
+function myPendingUnsupported(e) {
+  if (e && e.status === 404) return { unsupported: true };
+  throw e;
 }
 
 /** Install the read-only market wrappers on a SwapClient class. Each routes through the hosted endpoint so the fee stays server-anchored. */
@@ -271,5 +392,14 @@ export function installMarket(Cls) {
     if (since !== undefined && since !== null) query.since = since;
     if (pair !== undefined && pair !== null) query.pair = pair;
     return this.request("GET", "/book/deltas", { query, signal, headers, timeoutMs, maxRetries }).then(bookDeltas, pickUnsupported);
+  };
+  /** S10 item 5: the pending state of up to 20 of your takes in one read (POST /my/swaps/pending with { takes: [{ offer, ref? }] }).
+   *  Each offer is a 64-hex id and each ref (when given) a base58 Solana signature; more than 20, a bad shape or a key-shaped field
+   *  throw before the request leaves. Read only and keyless: no session, no key, nothing in a URL. Returns { rows } in input order,
+   *  poa a Decimal string, or { unsupported: true } when the host answers 404 (no POASWAP_MY_SWAPS_PENDING). */
+  Cls.prototype.mySwapsPending = function (takes, options = {}) {
+    const clean = cleanPendingTakes(takes);
+    const { signal, headers, timeoutMs, maxRetries } = noFeeOverride(options || {});
+    return this.request("POST", MY_SWAPS_PENDING_PATH, { body: { takes: clean }, signal, headers, timeoutMs, maxRetries }).then(pendingSwaps, myPendingUnsupported);
   };
 }
