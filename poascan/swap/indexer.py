@@ -1,6 +1,6 @@
 """Swap jobs for the host scheduler: the open-offer book (/api/swaps, 60 s), swap tx details (once each) and the
 SOL/ETH USD reference (CoinGecko, 15 min). Upstream reads go through the host's rate-limited client."""
-import json, re, time, logging, urllib.request, datetime, math
+import json, re, time, logging, urllib.request, datetime, math, os
 from . import host as H, config as C
 
 log = logging.getLogger("poascan.swap")
@@ -55,6 +55,11 @@ MISS_RUNS = 2
 DROP_AFTER_S = 3600   # a pending swap tx the node does not know is dropped only once it is this old
 RECHECK_S, RECHECK_SLOW_S, SLOW_AFTER_S = 600, 3600, 86400
 NEW_PER_RUN, RECHECK_PER_RUN = 20, 5
+# Swap body recovery (POASCAN_SWAP_RECOVERY, default off). swap_tx_ids() is oldest first, so a backlog of body-less old
+# offers (a tx whose detail read keeps coming back empty) can spend the whole NEW_PER_RUN budget before a fresh live
+# offer is ever read. With the flag on, ids not yet archived in swap_events are taken newest first, so a new offer is
+# not starved by the backlog; known pending ids keep their order for the rechecks. Flag off: the scan order is unchanged.
+RECOVERY = os.environ.get("POASCAN_SWAP_RECOVERY", "") in ("1", "true")
 _miss = {}   # offer_id -> consecutive book reads without it (memory only)
 _all = [False]   # first run after start: every settled offer is resolved once under these rules
 
@@ -395,12 +400,22 @@ def _is_final(d, marks):
     m = marks.get(d.get("id"))
     return bool(d.get("final")) or bool(m and m[1])
 
+def _scan_order(ids, known, recovery=None):
+    """The order ingest_events reads the archived swap txs in. With POASCAN_SWAP_RECOVERY on, ids not yet in swap_events
+    (not in known) are taken newest first so a backlog of body-less old offers cannot spend the whole NEW_PER_RUN budget
+    before a fresh live offer is read; ids already in swap_events keep their order (oldest first) for the rechecks. Flag
+    off: ids are returned unchanged (oldest first, as swap_tx_ids returns them). Pure: no reads, stable for equal input."""
+    if recovery is None: recovery = RECOVERY
+    if not recovery: return list(ids)
+    kn = set(known)
+    return [t for t in ids if t in kn] + [t for t in ids if t not in kn][::-1]
+
 def ingest_events(now):
     """Read each archived swap tx's detail once, then re-read the pending (non-final) ones until final; resolve offers."""
     known = {r["txid"]: r for r in H.q("SELECT txid, offer_id, final, checked, dropped, first_seen FROM swap_events")}
     ids = H.swap_tx_ids(); marks = H.tx_marks(ids); touched = set(); new = rech = 0
     fx_up = H.fast_index_up() if hasattr(H, "fast_index_up") else False   # 1.26.283: a final swap tx's body can come from the fast index
-    for tid in ids:
+    for tid in _scan_order(ids, known):
         k = known.get(tid)
         if k and (k["final"] or k["dropped"]): continue
         m = marks.get(tid); final_mark = bool(m and m[1])   # the core feed (incl. the fast-index sync) already marks it final
