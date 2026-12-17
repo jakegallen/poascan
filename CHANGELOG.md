@@ -11,6 +11,34 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.9.1: swap v2 intent path, v2 guards, offer-version check and S10 market reads (`@poascan/sdk` and `poascan`)
+Patch bump covering every SDK change merged since 0.9.0: S9 parts 1 and 2, S10 parts 1 to 4 and the S10 review round, S11.4(a), S11.5 items 1, 2, 4, 5 and 6 and the opt-in minimum-give pre-flight, and S11.6 docs, from the Emblem Build spec (poascan#323). Read only and keyless: the SDK never signs, never holds a key and never sends payment. The 1% swap fee stays set and applied once server-side and is only surfaced, never overridden. Mostly additive; one return shape changed, noted below.
+
+#### Added
+- S9 part 1 (#360): pure module `swapguard` with `SWAP_LIMITS`, `validateSwapAsk` / `validate_swap_ask`, `validateSwapTtl` / `validate_swap_ttl`, `validateSwapOffer` / `validate_swap_offer`, `isSwapV2Offer` / `is_swap_v2_offer` and `SWAP_V2_FIELDS`, plus typed errors `SwapValidationError` and `SwapV2UnsupportedError`.
+- S9 part 2 (#369): swap v2 self-custody intent path in `swapintent`: `buildV2IntentReserve` / `build_v2_intent_reserve` (POST /api/swap-v2-intent), `buildHostedV2IntentReserve` / `build_hosted_v2_intent_reserve`, the status and list readers `readV2Intent` / `read_v2_intent` and `readV2IntentList` / `read_v2_intent_list`, `classifyV2FillError` / `classify_v2_fill_error`, and `validateV2Fill`, `v2CancelGuard`, `v2MinWant`, `validateV2Offer`, `isV2Paused` and their Python mirrors.
+- S11.5 item 2 (#370): `submitV2Intent` / `submit_v2_intent`, the self-custody v2 intake client. It posts the signed fill only to /api/swap-v2-intent, never to /api/submit, sends at most once, refuses a stale or clock-skewed fill, and reports single-use ref codes without resending. After a timeout or 5xx the outcome is "unknown, poll": re-read the intent status and never resubmit blind.
+- S11.5 item 1 (#366): swap v2 node error map, which turns a known v2 node code into its kind and fields (`min_want`, `cancel_after_ts`, `next_nonce`) and passes unknown codes through by HTTP status alone.
+- S11.5 item 4 (#372): `v2CutoffGuard` / `v2_cutoff_guard` blocks an offer whose remaining life is at or below the per-chain intent cutoff before any payment is signed; `v2ReservationLife` / `v2_reservation_life` and `v2ReservationTtl` / `v2_reservation_ttl` read the reservation lifecycle and TTL.
+- S11.5 item 6 (#373): pre-sign hold check that blocks signing a v2 payment when another taker holds the offer (`v2_offer_reserved`) or an active intent is already yours (`v2_intent_yours`), and fails closed when the intent list cannot be read.
+- S11.5 item 5 (#371): `SWAP_V2_MIN_WANT`, `swapV2MinWant` / `swap_v2_min_want`, `checkSwapV2MinWant` / `check_swap_v2_min_want`, `swapV2CancelAfter` / `swap_v2_cancel_after` and `checkSwapV2CancelGrace` / `check_swap_v2_cancel_grace`. Pure and offline; read `swap_v2_settle_grace_s` from GET /api/params.
+- S11.5 (#378): opt-in v2 minimum-give pre-flight. `makerOfferPlan` / `maker_offer_plan` take `minGive` / `min_give`, default 0 (off); when set, a give below it fails with `v2_give_below_min`. New constant `V2_MIN_GIVE_POA` (1 whole POA).
+- S11.4(a) (#364): `resolveOfferVersion` / `resolve_offer_version` reads the offer body at GET /api/explorer/tx/<offer> (one read per offer, cached only when the body's id matches and its type is a swap offer). For a live take, `buildSelfCustodyFill` / `build_self_custody_fill` uses it and refuses with `swap_v2_unsupported` for a v2 offer or `swap_v2_unverified` when the version cannot be read, so a v1 fill is never built against a v2 offer.
+- S10 (#362): `swap.bookDeltasStream` / `book_deltas_stream` (read-only SSE reader over /book/deltas/stream with resume, heartbeat timeout and polling fallback), `swap.mySwapsPending` / `my_swaps_pending` (pending state of up to 20 takes in one call), and `submitTakeStashCancel` / `submit_take_stash_cancel` for the wallet's already-signed nonce advance, with a `session` option sent only as a Bearer header.
+
+#### Changed
+- S9 part 1 (#360): `buildUnsignedTx` / `build_unsigned_tx` validates the POA amount, ask and TTL for `swap-offer` before signing; `swap-offer` and `swap-fill` refuse v2 fields with `SwapV2UnsupportedError`; `buildSelfCustodyFill` / `build_self_custody_fill` refuses a v2 offer row. The shared TTL floor is 61 s (was 60).
+- S10 part 2 (#362), return shape changed: `cancelTakeStash` / `cancel_take_stash` now cancels a stash as the orders revoke (POST /orders/{ref}/revoke) and returns `{ ref, order, nonce_advance, raw }`, where `nonce_advance` is the unsigned transaction the caller's own wallet signs.
+- S10 review round (#362 follow-up): `pendingSwaps` / `pending_swaps` flags read a non-boolean as null; `bookDeltasStream` / `book_deltas_stream` clamps the polling fallback to at least 1 s and retries the stream later.
+
+#### Fixed
+- S10 part 1 (#362): `bestQuote` / `best_quote` now reads the net POA from `expected.poa_net`, then `expected.receive_poa`, then `expected.poa_out`, so it is no longer always null on the live quote2 body.
+- S10 part 2 (#362): Python `cancel_take_stash` and `submit_take_stash_cancel` no longer raise when a caller passes `max_retries`.
+- S10 review round: `isAlreadyRevoked` matches pinned 409 codes exactly, and the Python polling fallback treats a read-time `OSError` as transient.
+
+#### Docs
+- S11.6 (#375): "Taking a v2 offer" in docs/sdk/swaps.md, with notes in self-custody.md and safety.md.
+
 ### SDK S11.5 item 5: v2 want minimum and cancel grace guards (`@poascan/sdk` and `poascan`)
 Spec poascan#323, workstream S9/S11, S11.5 item 5. Read only, keyless, offline, additive. No version bump. No POAScan app route, OpenAPI path or MCP tool changed; the pinned counts stay at 146 OpenAPI paths and 63 MCP tools with every flag off.
 
