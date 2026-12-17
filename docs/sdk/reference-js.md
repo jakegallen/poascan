@@ -159,6 +159,7 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `fillOwnerOf` | function | `(intents: unknown[], options?: { ref?: string \| null; taker?: string \| null }): "mine" \| "other" \| null` | Split a fill on a multi-intent offer by who it belongs to (pure). |
 | `fillTxidOf` | function | `(...objs: unknown[]): string \| null` | A fill transaction id from a minepoa swap row, intent, complete reply or status. |
 | `FLOW_STAGES` | const | `readonly string[]` | The stages a take flow saves, in order. |
+| `HOSTED_V2_POLL_UNAVAILABLE` | const | `"hosted_v2_poll_unavailable"` | S11.4(b): the reasonCode takeFlow returns when it refuses a hosted take of a swap v2 (attested release) offer because its v1 /api/swap-intents receipt poll does not apply to v2 (a v2 take goes through the intent path: bu... |
 | `idempotencyKeys` | function | `(store?: KeyStore, options?: { label?: string }): { keyFor(intent: string): Promise<string>; done(intent: string): Promise<void> }` | Crash-safe Idempotency-Key helper. |
 | `installMakerSuite` | const | `(not in the type declarations)` | Install the read-only maker-suite methods on a SwapClient. |
 | `INTENT_SETTLE_MS` | const | `30000` | (W9): after a 503 / origin_timeout on take, poll swap-intents this long before the one same-key retry. |

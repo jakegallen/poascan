@@ -499,6 +499,39 @@ class TakeFlow(unittest.TestCase):
             self.assertEqual(w[4]["authorization"], "Bearer test-token-123456")
             self.assertNotIn("test-token", json.dumps(w[3]))
 
+    def test_s11_4b_refuses_fresh_hosted_take_of_v2_offer(self):
+        state = {}
+        base = take_route(state)
+
+        def route(env, m, h, p, q, hd, b):
+            if p == f"/api/explorer/tx/{ID}":
+                return js({"id": ID, "type": "swap-offer", "v": 2})
+            return base(env, m, h, p, q, hd, b)
+        e = Env(route)
+        st = F.MemoryStateStore()
+        r = self.run_flow(e, store=st, offer_version_cache={})
+        self.assertEqual(r["status"], "unsupported")
+        self.assertEqual(r["reason_code"], F.HOSTED_V2_POLL_UNAVAILABLE)
+        self.assertEqual(F.HOSTED_V2_POLL_UNAVAILABLE, "hosted_v2_poll_unavailable")
+        self.assertTrue(r["swap_v2"])
+        self.assertEqual(len(e.calls("/api/hosted/swap-take")), 0)   # the take was never sent
+        self.assertIsNone(st.get(f"take:{ID}"))                       # and nothing was written to the store
+        d = self.run_flow(e, dry_run=True, offer_version_cache={})
+        self.assertEqual(d["reason_code"], F.HOSTED_V2_POLL_UNAVAILABLE)
+
+    def test_s11_4b_unreadable_version_proceeds_as_v1(self):
+        state, keys = {}, []
+        base = take_route(state, key_log=keys)
+
+        def route(env, m, h, p, q, hd, b):
+            if p == f"/api/explorer/tx/{ID}":
+                return js({"error": "nope"}, 404)
+            return base(env, m, h, p, q, hd, b)
+        e = Env(route)
+        r = self.run_flow(e, offer_version_cache={})
+        self.assertEqual(r["status"], "filled")
+        self.assertGreaterEqual(len(e.calls("/api/hosted/swap-take")), 1)
+
     def test_crash_resume_same_key_never_twice(self):
         state, keys = {}, []
         e = Env(take_route(state, key_log=keys))

@@ -493,10 +493,13 @@ Every write helper takes two callbacks: `signer(unsigned)` receives the unsigned
 | `intentSettleMs`, `intentSettlePollMs` | `intent_settle`, `intent_settle_poll` | 30 s, 5 s | Post-503 settle |
 | `settleSleep` | `settle_sleep` | real sleep | Injection for tests |
 | n/a | `cache` | none | Python read cache |
+| `offerVersionCache` | `offer_version_cache` | shared | Cache for the per-offer `/api/explorer/tx` version read, shared with the self-custody guard |
 
 Other helpers with options: `window(client, { notices })` (Python `window(swap, notices=False)`) adds the network notices. `waitFor(offerId, stage, { alerts, pollS, timeoutMs, signal, onUpdate, also, throwOnTimeout, now, stuckAfterMs, onStuck, onAwaitingAttestation })` (Python `wait_for(swap, offer_id, stage, alerts, poll, timeout, stop, on_update, also, throw_on_timeout, now, stuck_after, on_stuck, on_awaiting_attestation)`); `onUpdate` is called on each stage change, `also` can end the wait early.
 
 Self-custody takes are not supported through `takeFlow` (`takePath` returns `unsupported`, `self_custody_take_unsupported`): minepoa's take routes are under `/api/hosted`.
+
+A fresh hosted take of a swap v2 (attested release) offer is also refused through `takeFlow`, with `unsupported` and `reasonCode` `hosted_v2_poll_unavailable`, read-only and before anything is sent: the v1 `/api/swap-intents` receipt poll does not apply to v2, so a v2 take goes through the intent path (`buildHostedV2IntentReserve` for hosted bring-your-own-bytes, or `buildV2IntentReserve` around a swap-fill you signed), not `takeFlow`. A hosted take already in flight is never blocked on resume, and an unreadable version proceeds as a v1 hosted take.
 
 ### Post-503 intent settle
 
@@ -1765,6 +1768,8 @@ Numbers are only accepted when their plain form already fits the precision. Pass
 
 This SDK version never signs or broadcasts a swap v2 (attested release) payment or fill. `isSwapV2Offer` detects a v2 offer row, and every v1 self-custody builder and take path refuses a v2 offer with `swap_v2_unsupported` (a `SwapV2UnsupportedError`, with `isSwapV2Unsupported` to detect it) instead of building a v1 shaped body that would lose funds. Any of `v`, `release`, `raw` or `proof` on a v1 builder throws rather than being dropped. For a v2 offer, take it through the node intent path: the SDK now shapes that request for you (`buildV2IntentReserve` around a swap-fill you signed yourself, or `buildHostedV2IntentReserve` for hosted bring-your-own-bytes) and reads the intent status, but it still signs nothing and broadcasts nothing. You sign the fill or the payment, you never broadcast it yourself, and a payment made outside the intent path cannot release a v2 escrow. See [Taking a v2 offer](#swaps).
 
+The hosted take flow is not a self-custody builder (the node builds and pays), so it does not lose funds on a v2 offer, but its v1 `/api/swap-intents` receipt poll does not apply to v2. So `takeFlow` refuses a fresh hosted take of a positively detected v2 offer with status `unsupported` and `reasonCode` `hosted_v2_poll_unavailable`, read-only and before anything is sent: a v2 take goes through the intent path above, not the v1 hosted poll. A hosted take already in flight is never blocked on resume, and an unreadable version proceeds as a v1 hosted take (the node is the authority).
+
 Two node refusals on that path protect funds and are already in `V2_RESERVE_CODES` on this SDK version. A v2 payment ref is single-use across every offer, so a ref already spent by a fill or held by a live reservation on another offer is refused with `409 v2_ref_spent` with nothing reserved or broadcast: it is hard and non-retryable with the same ref, so sign a new payment and never re-send the spent one (`v2RefSpentGuard` checks a ref before you sign). A new v2 offer must lock at least the minimum give (1 POA by default) or the post is refused with `v2_give_below_min`, which reports `min_give` (`validateV2Offer` raises it). UNVERIFIED: both codes follow go.md / minepoa v0.159.0 and are not pinned to a live node.
 
 ---
@@ -2396,6 +2401,7 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `fillOwnerOf` | function | `(intents: unknown[], options?: { ref?: string \| null; taker?: string \| null }): "mine" \| "other" \| null` | Split a fill on a multi-intent offer by who it belongs to (pure). |
 | `fillTxidOf` | function | `(...objs: unknown[]): string \| null` | A fill transaction id from a minepoa swap row, intent, complete reply or status. |
 | `FLOW_STAGES` | const | `readonly string[]` | The stages a take flow saves, in order. |
+| `HOSTED_V2_POLL_UNAVAILABLE` | const | `"hosted_v2_poll_unavailable"` | S11.4(b): the reasonCode takeFlow returns when it refuses a hosted take of a swap v2 (attested release) offer because its v1 /api/swap-intents receipt poll does not apply to v2 (a v2 take goes through the intent path: bu... |
 | `idempotencyKeys` | function | `(store?: KeyStore, options?: { label?: string }): { keyFor(intent: string): Promise<string>; done(intent: string): Promise<void> }` | Crash-safe Idempotency-Key helper. |
 | `installMakerSuite` | const | `(not in the type declarations)` | Install the read-only maker-suite methods on a SwapClient. |
 | `INTENT_SETTLE_MS` | const | `30000` | (W9): after a 503 / origin_timeout on take, poll swap-intents this long before the one same-key retry. |
@@ -2787,6 +2793,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `fresh_health` | function | `(reply)` | GET /api/v1/health normalized to a compact freshness view. |
 | `fx_rate` | function | `(fx)` | GET /fx normalized. |
 | `hosted_v2_intent_status_path` | function | `(offer=None, ref=None)` | The HOSTED status path for your own intent: GET /api/hosted/swap-v2-intent with the offer id and payment reference as query parameters. |
+| `HOSTED_V2_POLL_UNAVAILABLE` | constant | `'hosted_v2_poll_unavailable'` | reasonCode takeFlow returns when it refuses a hosted take of a swap v2 offer: its v1 receipt poll does not apply to v2. |
 | `INTENT_SETTLE` | constant | `30.0` | Post-503 settle wait in seconds (30). |
 | `INTENT_SETTLE_POLL` | constant | `5.0` | Post-503 settle poll interval in seconds (5). |
 | `is_v2_error_code` | function | `(code)` | True when a code is a recognized swap v2 error code. |

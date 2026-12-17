@@ -156,10 +156,13 @@ Every write helper takes two callbacks: `signer(unsigned)` receives the unsigned
 | `intentSettleMs`, `intentSettlePollMs` | `intent_settle`, `intent_settle_poll` | 30 s, 5 s | Post-503 settle |
 | `settleSleep` | `settle_sleep` | real sleep | Injection for tests |
 | n/a | `cache` | none | Python read cache |
+| `offerVersionCache` | `offer_version_cache` | shared | Cache for the per-offer `/api/explorer/tx` version read, shared with the self-custody guard |
 
 Other helpers with options: `window(client, { notices })` (Python `window(swap, notices=False)`) adds the network notices. `waitFor(offerId, stage, { alerts, pollS, timeoutMs, signal, onUpdate, also, throwOnTimeout, now, stuckAfterMs, onStuck, onAwaitingAttestation })` (Python `wait_for(swap, offer_id, stage, alerts, poll, timeout, stop, on_update, also, throw_on_timeout, now, stuck_after, on_stuck, on_awaiting_attestation)`); `onUpdate` is called on each stage change, `also` can end the wait early.
 
 Self-custody takes are not supported through `takeFlow` (`takePath` returns `unsupported`, `self_custody_take_unsupported`): minepoa's take routes are under `/api/hosted`.
+
+A fresh hosted take of a swap v2 (attested release) offer is also refused through `takeFlow`, with `unsupported` and `reasonCode` `hosted_v2_poll_unavailable`, read-only and before anything is sent: the v1 `/api/swap-intents` receipt poll does not apply to v2, so a v2 take goes through the intent path (`buildHostedV2IntentReserve` for hosted bring-your-own-bytes, or `buildV2IntentReserve` around a swap-fill you signed), not `takeFlow`. A hosted take already in flight is never blocked on resume, and an unreadable version proceeds as a v1 hosted take.
 
 ### Post-503 intent settle
 
