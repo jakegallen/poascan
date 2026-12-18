@@ -5,6 +5,7 @@ import contextlib, hashlib, json, os, re, threading, time
 from . import config as C, market as M, store as S, host as H, state as ST, indexer as IX
 
 OFFER = re.compile(r"^/api/swaps/([A-Za-z0-9_-]{1,128})$")   # after /status and /price-history
+INTENTS = re.compile(r"^/api/swap-v2-intents/([0-9a-fA-F]{64})$")   # WS9 item 5: per-offer v2 reservation intents (lowercased), flag-gated
 
 EVENT = {"swap-offer": "offered", "swap-fill": "filled", "swap-cancel": "cancelled"}
 
@@ -338,8 +339,11 @@ def offer_json(oid):
     offer = enrich([r])[0]
     on = getattr(H, "swap_v2_on", None)   # WS9: proof/payer and release block on the detail only when on; off by default keeps it byte-identical
     if on and on():
-        _apply_fill_proof(offer, S.fill_body(oid))
-        _apply_release(offer, _safe_params())   # qualifying_count stays unset until the attest-batch ingest lands (carried forward)
+        body = S.fill_body(oid)
+        _apply_fill_proof(offer, body)
+        qc = getattr(H, "swap_v2_offer_qualifying_count", None)
+        qualifying = qc(offer, body) if qc else None   # node qualified_attestations, else ingested from the offer's attest-batch entries (external-final only, maker/taker excluded)
+        _apply_release(offer, _safe_params(), qualifying)
     return dict(offer=offer, events=ev)
 
 # Response cache (SC-004): each swap route's data is built once per data version and reused for at most CACHE_TTL s.
@@ -365,6 +369,16 @@ def _build(path):
     if path == "/api/swaps/status": return M.swap_status_api(), False
     if path == "/api/swaps/price-history": return M.price_history(), True
     if path == "/api/price": return M.price(), False
+    mi = INTENTS.match(path)
+    if mi:
+        # WS9 item 5 (POASCAN_SWAP_V2): the per-offer v2 reservation intents, lowercase 64-hex offer id. The host helper
+        # returns None when the flag is off, the id is not accepted, or there was never a good read, so the route is a
+        # 404 (absent) with the flag off and byte-identical. Read-only; never a full-book poll.
+        get = getattr(H, "swap_v2_intents", None)
+        rows = get(mi.group(1).lower()) if get else None
+        if rows is None:
+            raise KeyError(path)
+        return {"offer": mi.group(1).lower(), "intents": rows}, False
     m = OFFER.match(path)
     if m:
         d = offer_json(m.group(1))

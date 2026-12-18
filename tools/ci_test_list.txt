@@ -158,6 +158,7 @@ swap_v2_unknown_test.py
 swap_v2_offer_json_test.py
 swap_v2_wiring_test.py
 swap_v2_route_test.py
+swap_v2_intents_route_test.py
 swap_v2_outcome_test.py
 swap_v2_attestation_test.py
 swap_v2_reservation_test.py

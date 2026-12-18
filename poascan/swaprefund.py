@@ -184,9 +184,9 @@ def state_html(o, counts=True):
         pl = PHASE_LABEL.get(o.get("phase")) if isinstance(o.get("phase"), str) else None
         if pl:
             out += f' <span class="tag">{E(pl)}</span>'
-        qa = o.get("payment_attestations")
-        if not (isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0):
-            qa = o.get("qualified_attestations")
+        # WS9 item 4: qualified_attestations is the qualifying external-final count; payment_attestations is NOT it
+        # (go.md: it counts every attester whatever the check), so it is never read as progress toward k here. fill_attestations is the last fallback.
+        qa = o.get("qualified_attestations")
         if not (isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0):
             fa = o.get("fill_attestations")
             qa = fa if isinstance(fa, int) and not isinstance(fa, bool) and fa >= 0 else None
@@ -215,11 +215,9 @@ def held_detail_rows(o):
         rows.append(("Payment landed", "Yes"))
     elif o.get("payment_landed") is False:
         rows.append(("Payment landed", "No"))
-    qa = o.get("payment_attestations")
-    if not (isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0):
-        qa = o.get("qualified_attestations")
+    qa = o.get("qualified_attestations")   # WS9 item 4: the qualifying external-final count, not payment_attestations
     if isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0:
-        rows.append(("Payment attestations", str(qa)))
+        rows.append(("Qualified attestations", str(qa)))
     fa = o.get("fill_attestations")
     if isinstance(fa, int) and not isinstance(fa, bool) and fa >= 0:
         rows.append(("Fill attestations", str(fa)))

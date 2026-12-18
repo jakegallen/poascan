@@ -229,6 +229,27 @@ def qualifying_count_from_batches(bodies, maker=None, taker=None):
     return qualifying_attesters(entries, maker=maker, taker=taker)
 
 
+def offer_qualifying_count(offer, body):
+    """WS9 S11.2/S11.5: the qualifying external-final attester count for a v2 offer's release block, for _apply_release.
+
+    Confirmed source order: the node-published ``qualified_attestations`` is the qualifying external-final count and is
+    authoritative when present (a non-negative int). When the node has not published one, ingest it from the offer's
+    attest-batch entries (``attest_batch_entries`` is tolerant to the UNVERIFIED live tx shape, reads [] on anything
+    unrecognized) carried in the swap-fill body, counting only external-final attesters with the offer's maker and taker
+    excluded (``qualifying_attesters``). Returns a non-negative int, or None when neither source yields one, so
+    ``release_view`` leaves ``release_eligible`` out rather than read a missing count as not-eligible. Pure: no database,
+    no upstream read, so it is testable with a synthetic offer and body."""
+    if not isinstance(offer, dict):
+        return None
+    qa = offer.get("qualified_attestations")
+    if isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0:
+        return qa
+    ents = attest_batch_entries(body)
+    if not ents:
+        return None
+    return qualifying_attesters(ents, maker=offer.get("maker"), taker=offer.get("taker"))
+
+
 def release_eligible(qualifying_count, params):
     """True when the count of distinct qualifying external-final attesters reaches external_final_k. A non-int or
     negative count is never eligible."""

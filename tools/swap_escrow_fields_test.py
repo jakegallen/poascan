@@ -160,14 +160,14 @@ with mock.patch.object(SR, "_close_records", return_value=[]):
 
 # ---- held detail rows (swap detail UI) ----
 detail_iso = SR.held_detail_rows(dict(status="held", state_label="Pending", payment_landed=True,
-                                      payment_landed_at=ISO, payment_attestations=2, fill_attestations=[{"id": "x"}]))
+                                      payment_landed_at=ISO, qualified_attestations=2, fill_attestations=[{"id": "x"}]))
 labs = [k for k, _ in detail_iso]
 check("held detail shows Payment landed as a time, and both attestation counts",
-      labs == ["Payment landed", "Payment attestations", "Fill attestations"]
+      labs == ["Payment landed", "Qualified attestations", "Fill attestations"]   # WS9 item 4: the qualified count, not payment_attestations
       and "2" in detail_iso[1][1] and detail_iso[2][1] == "1" and nodash("".join(v for _, v in detail_iso)))
 check("held detail hides Payment landed when it is absent",
-      SR.held_detail_rows(dict(status="held", state_label="Pending", payment_attestations=3))
-      == [("Payment attestations", "3")])
+      SR.held_detail_rows(dict(status="held", state_label="Pending", qualified_attestations=3))
+      == [("Qualified attestations", "3")])
 check("held detail shows Yes / No for a bare bool, and is empty for a non-held offer",
       SR.held_detail_rows(dict(status="held", payment_landed=True)) == [("Payment landed", "Yes")]
       and SR.held_detail_rows(dict(status="held", payment_landed=False)) == [("Payment landed", "No")]

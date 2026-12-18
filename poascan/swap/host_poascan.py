@@ -154,6 +154,12 @@ def swap_v2_attest_pair(qualified_count, params):
     qualified external-final count is known, from the shared helper. Pure, no DB and no upstream read."""
     from .. import swapv2 as _V2
     return _V2.attest_pair(qualified_count, params)
+def swap_v2_offer_qualifying_count(offer, body):
+    """WS9 S11.5: the qualifying external-final attester count for a v2 offer's release block (the node-published
+    qualified_attestations when present, else ingested from the offer's attest-batch entries with maker/taker excluded),
+    or None, from the shared helper. Pure, no DB and no upstream read."""
+    from .. import swapv2 as _V2
+    return _V2.offer_qualifying_count(offer, body)
 
 # ---- S11.3: read-only reservation intents for an OPEN v2 offer (POASCAN_SWAP_V2, off by default) ----
 import re as _re, threading as _threading, time as _time   # noqa: E402

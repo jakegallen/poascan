@@ -451,7 +451,7 @@ def api(path, qs):
         d, retry = MR.api(m.group(1))
         if d is None: raise Unavailable("maker record not available yet, retry in %ds" % (retry or 30))
         return d, False
-    if path == "/api/price" or path.startswith("/api/swaps/"): return SW.api(path, qs)   # the swap module's other routes (price, status, price-history, the per-offer detail)
+    if path == "/api/price" or path.startswith("/api/swaps/") or path.startswith("/api/swap-v2-intents/"): return SW.api(path, qs)   # the swap module's other routes (price, status, price-history, the per-offer detail, and the WS9 per-offer v2 intents, 404 when the flag is off)
     if path == "/api/agents/new-per-day": return G.new_per_day(), True
     if path == "/api/concentration": return A.concentration(), False
     if path == "/api/clusters":
