@@ -1909,7 +1909,7 @@ class H(BaseHTTPRequestHandler):
                     path, qs, seg, bot = self._bits()
                     for k in self._html_keys(path, qs, seg, bot):
                         a = HC.age(k)
-                        if a is not None and a <= HC.PIN_MAX_AGE_S:
+                        if a is not None and a <= HC.PIN_MAX_AGE_S and not HC.warm_pin_expired(k):   # recovery item 3: do not serve a warm pin past POASCAN_WARM_MAX_AGE_S under shed either (off by default; non-warm keys are never gated)
                             h = HC.last(k); break
                     if not h:   # 1.26.451: the page's last checkpoint on /data (Agent, tx and close pages) before the Busy card
                         for k in self._html_keys(path, qs, seg, bot):

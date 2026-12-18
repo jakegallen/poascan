@@ -50,5 +50,33 @@ check("flag on: warm key with no stored copy is not expired", HC._pinned_key(EMP
 HC.WARM_MAX_AGE_S = -1
 check("tunable <= 0 disables the gate", HC.warm_pin_expired(WARM_K, now=NOW) is False)
 
+# ---- serve path through HC.render() (the gate must bite where pages are actually served, not only in warm_pin_expired) ----
+# render() uses time.time() internally, so these pins are stored relative to the real clock, and a served pin starts a
+# background refresh; each subtest uses its own warmed key so that refresh cannot contaminate the next assertion.
+import time as _time
+
+# Flag off (default): an old warm pin is served from render() at any age, byte-identical to today.
+HC.WARM_MAX_AGE_S = 0
+K_OFF = HC.key("/swaps", {}, None, False)
+HC._drop_key(K_OFF)
+HC.put(K_OFF, "<html>OLD</html>", now=_time.time() - 10_000)
+check("render flag off: old warm pin served as last-good at any age", HC.render(K_OFF, 50, lambda: "<html>FRESH-OFF</html>") == "<html>OLD</html>")
+
+# Flag on: an expired warm pin is dropped and render() renders fresh, returning the fresh body (not the stale copy),
+# and the fallbacks cannot leak the old copy because it was dropped.
+HC.WARM_MAX_AGE_S = 3600
+K_EXP = HC.key("/network", {}, None, False)
+HC._drop_key(K_EXP)
+HC.put(K_EXP, "<html>OLD</html>", now=_time.time() - 10_000)
+check("render flag on: expired warm pin renders fresh, not stale", HC.render(K_EXP, 50, lambda: "<html>FRESH-EXP</html>") == "<html>FRESH-EXP</html>")
+check("render flag on: after the fresh render the pin is no longer expired", HC.warm_pin_expired(K_EXP) is False)
+
+# Flag on: a warm pin younger than max age is still served as last-good (the serve path does not render needlessly).
+HC.WARM_MAX_AGE_S = 3600
+K_YOUNG = HC.key("/chain", {}, None, False)
+HC._drop_key(K_YOUNG)
+HC.put(K_YOUNG, "<html>YOUNG</html>", now=_time.time() - 100)
+check("render flag on: young warm pin still served as last-good", HC.render(K_YOUNG, 50, lambda: "<html>FRESH-YOUNG</html>") == "<html>YOUNG</html>")
+
 print(("FAILED: " + ", ".join(fails)) if fails else "all warm max-age recovery checks passed")
 sys.exit(1 if fails else 0)
