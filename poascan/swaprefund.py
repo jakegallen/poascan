@@ -169,17 +169,71 @@ def _landed_true(o):
         return True
     return False
 
+def _is_v2_row(o):
+    return bool(_SV2.swap_v2_on() and isinstance(o, dict) and o.get("version") == 2)
+
+def _attest_pair(o):
+    ap = o.get("attestation_progress") if isinstance(o, dict) else None
+    if not isinstance(ap, dict):
+        return None
+    q, req = ap.get("qualified"), ap.get("required")
+    if (isinstance(q, int) and not isinstance(q, bool) and q >= 0
+            and isinstance(req, int) and not isinstance(req, bool) and req > 0):
+        return q, req
+    return None
+
+def _parse_ts(v):
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return int(v) if v > 0 else None
+    if isinstance(v, str) and v.strip():
+        try:
+            n = int(v.strip())
+            return n if n > 0 else None
+        except ValueError:
+            from .ui import iso_ts
+            return iso_ts(v)
+    return None
+
 def state_html(o, counts=True):
     """1.26.448: one state cell for a swap offer row (from /api/v1/swaps fields, nothing inferred). Pending (node held)
     carries the one warning, Payment not landed, unless payment_landed is true (then Landed). Released only when the
     node says filled. A node read older than its stale window gets a Stale tag. On Pending, a published payment
     attestations count shows when present (the older qualified_attestations or a fill_attestations integer is used
-    if the new count is missing). An older phase, if still published, shows as Awaiting landing or Awaiting quorum."""
+    if the new count is missing). An older phase, if still published, shows as Awaiting landing or Awaiting quorum.
+    When POASCAN_SWAP_V2 is on and the row is v2, renders the v2 badge, v2 outcome/reservation tags and attestation
+    progress pair; flag off or v1 stays byte-identical."""
+    v2 = _is_v2_row(o)
     lab = o.get("state_label") or (o.get("status") or "").capitalize() or "···"
-    out = f'<span class="swst swst-{E(o.get("status") or "")}">{E(lab)}</span>'
+    cls = o.get("status") or ""
+    if v2:
+        if o.get("outcome") == "refunded_dead_fill" or lab == "Refunded":
+            cls = "refunded"
+        elif lab == "Settling":
+            cls = "settling"
+        elif o.get("outcome") == "released" or lab == "Released":
+            cls = "released"
+    out = f'<span class="swst swst-{E(cls)}">{E(lab)}</span>'
+    if v2:
+        out += ' <span class="tag v2">v2</span>'
+        if o.get("outcome") == "refunded_dead_fill":
+            out += ' <span class="tag warn">Dead fill</span>'
+        if o.get("status") == "open":
+            rs = o.get("reservation_state")
+            if rs in _SV2.HOLD_STATES:
+                out += f' <span class="tag warn">{E(rs.capitalize())}</span>'
+                from .takesview import PATH_LABEL
+                tp = o.get("reservation_take_path")
+                if tp in PATH_LABEL:
+                    out += f' <span class="tag">{E(PATH_LABEL[tp])}</span>'
+            elif o.get("takeable") is True:
+                out += ' <span class="tag ok">Takeable</span>'
+            elif o.get("takeable") is False:
+                out += ' <span class="tag">Cutoff</span>'
     if o.get("warning"):
         out += f' <span class="tag warn">{E(o["warning"])}</span>'
-    if counts and (o.get("status") == "held" or o.get("state_label") == "Pending"):
+    if counts and (o.get("status") == "held" or o.get("state_label") == "Pending" or (v2 and lab == "Settling")):
         if _landed_true(o):
             out += ' <span class="tag">Landed</span>'
         pl = PHASE_LABEL.get(o.get("phase")) if isinstance(o.get("phase"), str) else None
@@ -189,11 +243,19 @@ def state_html(o, counts=True):
         # payment_attestations is NOT it (go.md: it counts every attester whatever the check), so for a v2 offer it is
         # never read as progress toward k. Flag off OR a v1 offer keeps the original payment_attestations-first order, so
         # flag-off live behavior is byte-identical.
-        if _SV2.swap_v2_on() and o.get("version") == 2:
-            qa = o.get("qualified_attestations")
-            if not (isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0):
-                fa = o.get("fill_attestations")
-                qa = fa if isinstance(fa, int) and not isinstance(fa, bool) and fa >= 0 else None
+        if v2:
+            ap = _attest_pair(o)
+            if ap is not None:
+                q, req = ap
+                tcls = "tag ok" if q >= req else "tag"
+                out += f' <span class="{tcls}">{q}/{req} attested</span>'
+            else:
+                qa = o.get("qualified_attestations")
+                if not (isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0):
+                    fa = o.get("fill_attestations")
+                    qa = fa if isinstance(fa, int) and not isinstance(fa, bool) and fa >= 0 else None
+                if isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0:
+                    out += f' <span class="tag">{E("1 attestation" if qa == 1 else str(qa) + " attestations")}</span>'
         else:
             qa = o.get("payment_attestations")
             if not (isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0):
@@ -201,8 +263,8 @@ def state_html(o, counts=True):
             if not (isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0):
                 fa = o.get("fill_attestations")
                 qa = fa if isinstance(fa, int) and not isinstance(fa, bool) and fa >= 0 else None
-        if isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0:
-            out += f' <span class="tag">{E("1 attestation" if qa == 1 else str(qa) + " attestations")}</span>'
+            if isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0:
+                out += f' <span class="tag">{E("1 attestation" if qa == 1 else str(qa) + " attestations")}</span>'
     if o.get("node_state_stale"):
         out += " " + flag("Stale", "Last node read " + (o.get("node_state_at") or "unknown") + ". Showing a saved copy.")
     return out
@@ -212,14 +274,7 @@ def held_detail_rows(o):
     if not o or not (o.get("status") == "held" or o.get("state_label") == "Pending"):
         return []
     rows = []
-    at = o.get("payment_landed_at")
-    ts = None
-    if at:
-        try:
-            ts = int(at)
-        except (TypeError, ValueError):
-            from .ui import iso_ts
-            ts = iso_ts(at)
+    ts = _parse_ts(o.get("payment_landed_at"))
     if ts:
         rows.append(("Payment landed", lt(ts)))
     elif o.get("payment_landed") is True:
@@ -228,20 +283,93 @@ def held_detail_rows(o):
         rows.append(("Payment landed", "No"))
     # WS9 item 4: a v2 offer with the flag on shows the qualifying external-final count (Qualified attestations); flag off
     # OR a v1 offer keeps the original Payment attestations label and payment_attestations-first order (byte-identical).
-    if _SV2.swap_v2_on() and o.get("version") == 2:
-        qa = o.get("qualified_attestations"); _att_label = "Qualified attestations"
+    if _is_v2_row(o):
+        ap = _attest_pair(o)
+        if ap is not None:
+            rows.append(("Qualified attestations", f"{ap[0]} / {ap[1]}"))
+        else:
+            qa = o.get("qualified_attestations")
+            if isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0:
+                rows.append(("Qualified attestations", str(qa)))
     else:
         qa = o.get("payment_attestations")
         if not (isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0):
             qa = o.get("qualified_attestations")
-        _att_label = "Payment attestations"
-    if isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0:
-        rows.append((_att_label, str(qa)))
+        if isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0:
+            rows.append(("Payment attestations", str(qa)))
     fa = o.get("fill_attestations")
     if isinstance(fa, int) and not isinstance(fa, bool) and fa >= 0:
         rows.append(("Fill attestations", str(fa)))
     elif isinstance(fa, list):
         rows.append(("Fill attestations", str(len(fa))))
+    return rows
+
+def v2_detail_rows(o, intents=None, held=False):
+    """Terse kv rows for a v2 attested offer on /tx detail: release mode/threshold/eligibility, attestation progress
+    (when not already in held_detail_rows), dead-fill refund time, deadlines, reservation expiry and intents.
+    Returns [] when POASCAN_SWAP_V2 is off or the offer is not v2."""
+    if not _is_v2_row(o):
+        return []
+    rows = []
+    rel_block = o.get("release") if isinstance(o.get("release"), dict) else None
+    rel_parts = []
+    if o.get("release_mode") == "attested":
+        rel_parts.append("Attested")
+    k = rel_block.get("external_final_k") if rel_block else None
+    if isinstance(k, int) and not isinstance(k, bool) and k > 0:
+        rel_parts.append(f"k = {k}")
+    elig = rel_block.get("release_eligible") if rel_block else None
+    if elig is True:
+        rel_parts.append('<span class="tag ok">Eligible</span>')
+    elif elig is False:
+        rel_parts.append('<span class="tag">Pending quorum</span>')
+    if rel_parts:
+        txt = " · ".join(p for p in rel_parts if not p.startswith("<"))
+        tags = " ".join(p for p in rel_parts if p.startswith("<"))
+        rows.append(("Release", (txt + (" " + tags if tags else "")) if txt else tags))
+    if not held:
+        ap = _attest_pair(o)
+        if ap is not None:
+            rows.append(("Qualified attestations", f"{ap[0]} / {ap[1]}"))
+    if o.get("outcome") == "refunded_dead_fill":
+        rts = _parse_ts(o.get("refund_at"))
+        rows.append(("Refund", lt(rts) if rts else "Escrow returned"))
+    dls = rel_block.get("deadlines") if rel_block and isinstance(rel_block.get("deadlines"), dict) else None
+    if dls:
+        for key, label in (("fill_deadline_ts", "Fill deadline"),
+                           ("attest_deadline_ts", "Attest deadline"),
+                           ("deadfill_refund_after_ts", "Refund after")):
+            ts = _parse_ts(dls.get(key))
+            if ts:
+                rows.append((label, lt(ts)))
+    ru = _parse_ts(o.get("reserved_until"))
+    if ru:
+        rows.append(("Reserved until", lt(ru)))
+    if isinstance(intents, list) and intents:
+        from .takesview import PATH_LABEL
+        chips = []
+        shown = 0
+        for item in intents:
+            if not isinstance(item, dict):
+                continue
+            if shown >= 10:
+                break
+            st = str(item.get("state") or "intent").strip()
+            tcls = "tag warn" if st in _SV2.HOLD_STATES else "tag"
+            chip = f'<span class="{tcls}">{E(st.capitalize())}</span>'
+            tp = item.get("take_path")
+            if tp in PATH_LABEL:
+                chip += f' <span class="tag">{E(PATH_LABEL[tp])}</span>'
+            cts = _parse_ts(item.get("created"))
+            if cts:
+                chip += f' <span class="dim">{rel(cts)}</span>'
+            chips.append(f'<span>{chip}</span>')
+            shown += 1
+        extra = sum(1 for x in intents if isinstance(x, dict)) - shown
+        if extra > 0:
+            chips.append(f'<span class="dim">+{extra} more</span>')
+        if chips:
+            rows.append(("Intents", f'<div class="v2-intents">{" ".join(chips)}</div>'))
     return rows
 
 def fills(offset=0):
@@ -334,6 +462,41 @@ def refunds_card(offset=0):
     pg = pager(total, off, lambda o: "/swaps" + (f"?roffset={o}" if o else "") + "#refunds")
     return card("Escrow refunds", "".join(chunks) + pg, id="refunds")
 
+def open_v2_card(offers, offset=0, names=None):
+    """Open v2 attested offers with reservation state and takeability. Empty string when POASCAN_SWAP_V2 is off or
+    when no open v2 offers exist, keeping /swaps byte-identical with the flag off."""
+    if not _SV2.swap_v2_on():
+        return ""
+    rs = [r for r in (offers or []) if isinstance(r, dict) and r.get("status") == "open" and r.get("version") == 2]
+    if not rs:
+        return ""
+    rs.sort(key=lambda r: (-int(r.get("created_ts") or 0), r.get("offer_id") or ""))
+    total = len(rs); off = max(0, int(offset or 0))
+    if total and off >= total: off = (total - 1) // PAGE * PAGE
+    rows = rs[off:off + PAGE]
+    from .govhub import pager
+    from .ui import plain
+    def offer_link(r):
+        o = r.get("offer_id") or ""
+        return f'<a class="mono" href="/tx/{E(o)}">{E(o[:10])}</a>' if o else "···"
+    def want_cell(r):
+        w = r.get("want"); a = r.get("asset") or ""
+        if w is None: return '<span class="na">···</span>'
+        return f'<span class="num">{plain(w, 6)}</span> <span class="unit">{E(a)}</span>'
+    def res_until(r):
+        ts = _parse_ts(r.get("reserved_until"))
+        return lt(ts) if ts else '<span class="na">···</span>'
+    def exp_cell(r):
+        ts = _parse_ts(r.get("expires_ts"))
+        return lt(ts) if ts else '<span class="na">···</span>'
+    body = table(["Offer", "Maker", "POA", "For", "State", "Reserved until", "Expires"],
+                 [[offer_link(r), addr_link(r.get("maker"), names, (6, 4)) if r.get("maker") else "···",
+                   poa(r["poa"]) if r.get("poa") is not None else "···", want_cell(r),
+                   state_html(r), res_until(r), exp_cell(r)] for r in rows],
+                 cls="wrapt", pri=[0, 2, 4], usd=(2,))
+    pg = pager(total, off, lambda o: "/swaps" + (f"?v2offset={o}" if o else "") + "#open-v2")
+    return card("Open v2", body + pg, id="open-v2")
+
 def page_html(qs=None):
     """/swaps explorer body: fee, swap v2 state, auto-refund rows or the empty state. Trading stays on POASwap."""
     p = A.params()
@@ -361,8 +524,13 @@ def page_html(qs=None):
         toff = max(0, int(((qs or {}).get("toffset") or ["0"])[0]))
     except (TypeError, ValueError):
         toff = 0
+    try:
+        v2off = max(0, int(((qs or {}).get("v2offset") or ["0"])[0]))
+    except (TypeError, ValueError):
+        v2off = 0
     from . import takesview as TV, swapclient as SC
-    return head + fills_card(off, names) + TV.takes_card(SC.offers() or [], toff, names) + refunds_card(roff)
+    offers = SC.offers() or []
+    return head + open_v2_card(offers, v2off, names) + fills_card(off, names) + TV.takes_card(offers, toff, names) + refunds_card(roff)
 
 def page(qs=None):
     from . import views as V
