@@ -755,3 +755,34 @@ test("v2PauseHeldDecision keeps polling a fresh held fill and re-signs a stale o
   assert.equal(tuned.stale, true);
   assert.equal(tuned.resign, true);
 });
+
+test("v2PauseHeldDecision honors a params-only pause (swap_v2_paused) with no error reply", () => {
+  // a stale held fill, offer open, pause reported only by the GET /api/params flag: re-sign (same as a reply-reported pause)
+  const viaParams = v2PauseHeldDecision({ state: {}, fillTs: 1000, nowTs: 1000 + 1800, offerExpiresTs: 9999999999, params: { swap_v2_paused: true } });
+  assert.equal(viaParams.paused, true);
+  assert.equal(viaParams.stale, true);
+  assert.equal(viaParams.resign, true);
+  // "1" and "true" string forms also read as paused; a fresh held fill keeps polling
+  const freshParams = v2PauseHeldDecision({ fillTs: 1000, nowTs: 1500, params: { swap_v2_paused: "1" } });
+  assert.equal(freshParams.paused, true);
+  assert.equal(freshParams.retry, true);
+  assert.equal(freshParams.resign, false);
+  // not paused: a falsey flag leaves the decision un-paused
+  const off = v2PauseHeldDecision({ fillTs: 1000, nowTs: 1500, params: { swap_v2_paused: false } });
+  assert.equal(off.paused, false);
+});
+
+test("v2PauseHeldDecision fails closed on a stale held fill when the offer open state is unknown", () => {
+  // stale (age known, >= max) but no offerExpiresTs: offerOpen is unknown, so do NOT re-sign blind
+  const noExpiry = v2PauseHeldDecision({ state: { code: "v2_paused" }, fillTs: 1000, nowTs: 1000 + 1800 });
+  assert.equal(noExpiry.stale, true);
+  assert.equal(noExpiry.offerOpen, null);
+  assert.equal(noExpiry.resign, false);
+  assert.equal(noExpiry.retry, false);
+  // an invalid offerExpiresTs reads the same as omitted (offerOpen unknown, fail closed)
+  const badExpiry = v2PauseHeldDecision({ state: { code: "v2_paused" }, fillTs: 1000, nowTs: 2800, offerExpiresTs: "soon" });
+  assert.equal(badExpiry.stale, true);
+  assert.equal(badExpiry.offerOpen, null);
+  assert.equal(badExpiry.resign, false);
+  assert.equal(badExpiry.retry, false);
+});

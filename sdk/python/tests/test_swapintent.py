@@ -580,6 +580,35 @@ class TestOperatorPause(unittest.TestCase):
         self.assertTrue(tuned["stale"])
         self.assertTrue(tuned["resign"])
 
+    def test_v2_pause_held_decision_params_only_pause(self):
+        # a stale held fill, offer open, pause reported only by the GET /api/params flag: re-sign (same as a reply-reported pause)
+        via_params = v2_pause_held_decision(state={}, fill_ts=1000, now_ts=1000 + 1800, offer_expires_ts=9999999999, params={"swap_v2_paused": True})
+        self.assertTrue(via_params["paused"])
+        self.assertTrue(via_params["stale"])
+        self.assertTrue(via_params["resign"])
+        # "1" string form also reads as paused; a fresh held fill keeps polling
+        fresh_params = v2_pause_held_decision(fill_ts=1000, now_ts=1500, params={"swap_v2_paused": "1"})
+        self.assertTrue(fresh_params["paused"])
+        self.assertTrue(fresh_params["retry"])
+        self.assertFalse(fresh_params["resign"])
+        # a falsey flag leaves the decision un-paused
+        off = v2_pause_held_decision(fill_ts=1000, now_ts=1500, params={"swap_v2_paused": False})
+        self.assertFalse(off["paused"])
+
+    def test_v2_pause_held_decision_fail_closed_unknown_offer_open(self):
+        # stale (age known, >= max) but no offer_expires_ts: offer_open is unknown, so do NOT re-sign blind
+        no_expiry = v2_pause_held_decision(state={"code": "v2_paused"}, fill_ts=1000, now_ts=1000 + 1800)
+        self.assertTrue(no_expiry["stale"])
+        self.assertIsNone(no_expiry["offer_open"])
+        self.assertFalse(no_expiry["resign"])
+        self.assertFalse(no_expiry["retry"])
+        # an invalid offer_expires_ts reads the same as omitted (offer_open unknown, fail closed)
+        bad_expiry = v2_pause_held_decision(state={"code": "v2_paused"}, fill_ts=1000, now_ts=2800, offer_expires_ts="soon")
+        self.assertTrue(bad_expiry["stale"])
+        self.assertIsNone(bad_expiry["offer_open"])
+        self.assertFalse(bad_expiry["resign"])
+        self.assertFalse(bad_expiry["retry"])
+
 if __name__ == "__main__":
     unittest.main()
 

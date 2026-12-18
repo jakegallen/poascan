@@ -1002,12 +1002,21 @@ export const V2_MAX_TX_AGE_S = 1800;
 export const V2_MAX_TX_AGE_PARAM = "max_tx_age_s";
 export const V2_PAUSED_PARAM = "swap_v2_paused";
 
+// Shared operator-pause read: a pause reported either by a status/error reply (code v2_paused) or by the swap_v2_paused flag on a GET
+// /api/params object. v2ReservePauseGuard and v2PauseHeldDecision both read it so the params flag is honored identically. Pure.
+function v2PausedFrom(state, params) {
+  const p = isPlainObject(params) ? params : null;
+  const flag = p ? p[V2_PAUSED_PARAM] : undefined;
+  const paramPaused = flag === true || flag === "true" || flag === 1 || flag === "1";
+  return isV2Paused(state) || paramPaused;
+}
+
 /**
  * The v2 held-fill max age in seconds: the value in force from a GET /api/params object when present (operator-tunable), else the
  * documented default (1800). A held fill older than this is stale and the node reports it permanent. Pure: no network.
  */
 export function v2MaxTxAgeS(params) {
-  const p = params && typeof params === "object" ? params : null;
+  const p = isPlainObject(params) ? params : null;
   const g = p ? p[V2_MAX_TX_AGE_PARAM] : null;
   const n = typeof g === "number" && Number.isFinite(g) && Number.isInteger(g) && g > 0 ? g
     : typeof g === "string" && /^\d+$/.test(g) && parseInt(g, 10) > 0 ? parseInt(g, 10) : null;
@@ -1021,10 +1030,7 @@ export function v2MaxTxAgeS(params) {
  * otherwise. Pure: no network, no keys, nothing signed.
  */
 export function v2ReservePauseGuard({ state, params } = {}) {
-  const p = params && typeof params === "object" ? params : null;
-  const flag = p ? p[V2_PAUSED_PARAM] : undefined;
-  const paramPaused = flag === true || flag === "true" || flag === 1 || flag === "1";
-  const paused = isV2Paused(state) || paramPaused;
+  const paused = v2PausedFrom(state, params);
   if (paused) return { ok: false, code: "v2_paused", paused: true, reason: "swaps v2 are paused: no new reservation is taken, do not build or sign a payment" };
   return { ok: true, code: null, paused: false, reason: "not paused: a new reservation may be built" };
 }
@@ -1037,10 +1043,11 @@ export function v2ReservePauseGuard({ state, params } = {}) {
  * { state, fillTs, nowTs, offerExpiresTs?, params? } where state is a status/error reply (or the paused code), fillTs is when the held
  * fill was signed and nowTs is the caller's clock (both unix seconds). Returns
  * { paused, ageS, maxTxAgeS, stale, resign, retry, offerOpen, code, reason }. Fail closed: when paused but the age is unknown, resign
- * is false and retry is true (keep polling, never re-sign blind). This never signs. Pure: no network.
+ * is false and retry is true (keep polling, never re-sign blind); and a stale fill is only re-signed when the offer is confirmed open
+ * (offerOpen true), so an omitted or invalid offerExpiresTs (offerOpen null) returns resign false, retry false. This never signs. Pure.
  */
 export function v2PauseHeldDecision({ state, fillTs, nowTs, offerExpiresTs, params } = {}) {
-  const paused = isV2Paused(state);
+  const paused = v2PausedFrom(state, params);
   const maxTxAgeS = v2MaxTxAgeS(params);
   const ft = asIntNum(fillTs), nt = asIntNum(nowTs);
   const ageS = ft != null && nt != null && nt >= ft ? nt - ft : null;
@@ -1051,10 +1058,13 @@ export function v2PauseHeldDecision({ state, fillTs, nowTs, offerExpiresTs, para
   }
   const stale = ageS != null ? ageS >= maxTxAgeS : null;
   if (stale === true) {
+    if (offerOpen === true) {
+      return { paused: true, ageS, maxTxAgeS, stale: true, resign: true, retry: false, offerOpen: true, code: "v2_paused", reason: `held fill is at or past max_tx_age_s (${maxTxAgeS} s) and the offer is open: re-sign (same proof, next nonce, fresh ts)` };
+    }
     if (offerOpen === false) {
       return { paused: true, ageS, maxTxAgeS, stale: true, resign: false, retry: false, offerOpen: false, code: "v2_paused", reason: "held fill is past max_tx_age_s but the offer has closed: it can no longer be taken, stop" };
     }
-    return { paused: true, ageS, maxTxAgeS, stale: true, resign: true, retry: false, offerOpen, code: "v2_paused", reason: `held fill is at or past max_tx_age_s (${maxTxAgeS} s): re-sign (same proof, next nonce, fresh ts) while the offer is open` };
+    return { paused: true, ageS, maxTxAgeS, stale: true, resign: false, retry: false, offerOpen: null, code: "v2_paused", reason: "held fill is past max_tx_age_s but the offer's open state is unknown (no valid offerExpiresTs): fail closed, do not re-sign until the offer is confirmed open" };
   }
   return { paused: true, ageS, maxTxAgeS, stale, resign: false, retry: true, offerOpen, code: "v2_paused", reason: stale == null ? "paused and the held fill age is unknown: keep polling, do not re-sign" : "paused but the held fill is within max_tx_age_s: the node retries by itself, keep polling" };
 }

@@ -1124,14 +1124,20 @@ def v2_max_tx_age_s(params=None):
     return V2_MAX_TX_AGE_S
 
 
+def _v2_paused_from(state, params):
+    """Shared operator-pause read: a pause reported either by a status/error reply (code v2_paused) or by the swap_v2_paused flag on a
+    GET /api/params dict. v2_reserve_pause_guard and v2_pause_held_decision both read it so the params flag is honored identically. Pure."""
+    flag = params.get(V2_PAUSED_PARAM) if isinstance(params, dict) else None
+    param_paused = flag is True or flag == "true" or flag == 1 or flag == "1"
+    return is_v2_paused(state) or param_paused
+
+
 def v2_reserve_pause_guard(state=None, params=None):
     """Pre-reserve operator-pause guard: while swaps v2 are paused the node takes NO new reservation, so a taker must not build or sign
     a payment for a new reservation. state is an optional status/error reply (or the paused code string) and params an optional GET
     /api/params dict carrying swap_v2_paused. Returns {"ok", "code", "paused", "reason"}: ok=False (do not reserve) when paused,
     ok=True otherwise. Pure: no network, no keys, nothing signed."""
-    flag = params.get(V2_PAUSED_PARAM) if isinstance(params, dict) else None
-    param_paused = flag is True or flag == "true" or flag == 1 or flag == "1"
-    paused = is_v2_paused(state) or param_paused
+    paused = _v2_paused_from(state, params)
     if paused:
         return {"ok": False, "code": "v2_paused", "paused": True,
                 "reason": "swaps v2 are paused: no new reservation is taken, do not build or sign a payment"}
@@ -1145,9 +1151,10 @@ def v2_pause_held_decision(state=None, fill_ts=None, now_ts=None, offer_expires_
     and it must be re-signed (same proof, next nonce, fresh ts) WHILE THE OFFER IS STILL OPEN; a closed offer can no longer be taken.
     state is a status/error reply (or the paused code), fill_ts is when the held fill was signed and now_ts is the caller's clock
     (both unix seconds). Returns {"paused", "age_s", "max_tx_age_s", "stale", "resign", "retry", "offer_open", "code", "reason"}.
-    Fail closed: when paused but the age is unknown, resign is False and retry is True (keep polling, never re-sign blind). This never
-    signs. Pure: no network."""
-    paused = is_v2_paused(state)
+    Fail closed: when paused but the age is unknown, resign is False and retry is True (keep polling, never re-sign blind); and a stale
+    fill is only re-signed when the offer is confirmed open (offer_open True), so an omitted or invalid offer_expires_ts (offer_open
+    None) returns resign False, retry False. This never signs. Pure: no network."""
+    paused = _v2_paused_from(state, params)
     max_age = v2_max_tx_age_s(params)
     ft = _as_int(fill_ts)
     nt = _as_int(now_ts)
@@ -1159,13 +1166,17 @@ def v2_pause_held_decision(state=None, fill_ts=None, now_ts=None, offer_expires_
                 "offer_open": offer_open, "code": None, "reason": "swaps v2 are not paused on this reply"}
     stale = (age_s >= max_age) if age_s is not None else None
     if stale is True:
+        if offer_open is True:
+            return {"paused": True, "age_s": age_s, "max_tx_age_s": max_age, "stale": True, "resign": True, "retry": False,
+                    "offer_open": True, "code": "v2_paused",
+                    "reason": f"held fill is at or past max_tx_age_s ({max_age} s) and the offer is open: re-sign (same proof, next nonce, fresh ts)"}
         if offer_open is False:
             return {"paused": True, "age_s": age_s, "max_tx_age_s": max_age, "stale": True, "resign": False, "retry": False,
                     "offer_open": False, "code": "v2_paused",
                     "reason": "held fill is past max_tx_age_s but the offer has closed: it can no longer be taken, stop"}
-        return {"paused": True, "age_s": age_s, "max_tx_age_s": max_age, "stale": True, "resign": True, "retry": False,
-                "offer_open": offer_open, "code": "v2_paused",
-                "reason": f"held fill is at or past max_tx_age_s ({max_age} s): re-sign (same proof, next nonce, fresh ts) while the offer is open"}
+        return {"paused": True, "age_s": age_s, "max_tx_age_s": max_age, "stale": True, "resign": False, "retry": False,
+                "offer_open": None, "code": "v2_paused",
+                "reason": "held fill is past max_tx_age_s but the offer's open state is unknown (no valid offer_expires_ts): fail closed, do not re-sign until the offer is confirmed open"}
     return {"paused": True, "age_s": age_s, "max_tx_age_s": max_age, "stale": stale, "resign": False, "retry": True,
             "offer_open": offer_open, "code": "v2_paused",
             "reason": "paused and the held fill age is unknown: keep polling, do not re-sign" if stale is None
