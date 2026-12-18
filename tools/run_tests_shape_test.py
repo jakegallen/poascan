@@ -5,7 +5,7 @@ Pure and keyless: imports tools/run_tests.py and reads tools/ci_test_list.txt
 and .github/workflows/deploy.yml as files. No server, no DB, no network.
 
 It proves:
-  - the canonical list has 304 unique tests, smoke_test.py first, every file on
+  - the canonical list has 305 unique tests, smoke_test.py first, every file on
     disk in tools/ (this is the list the PR diffs against today's deploy.yml);
   - the browser set is exactly the Playwright-launching tests and every browser
     and CI-env test is in the canonical list;
@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.join(ROOT, "tools"))
 
 import run_tests as R  # noqa: E402
 
-EXPECTED_COUNT = 304
+EXPECTED_COUNT = 305
 
 fails = []
 
