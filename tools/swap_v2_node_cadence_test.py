@@ -164,6 +164,34 @@ check("starve: near-quorum row enters the capped window (not starved by older lo
 check("starve: the oldest low-count row still gets a slot too", "2" * 64 in starved)
 check("starve: window cap of 2 is honored (exactly two rows scanned)", len(starved) == 2)
 
+# ---------------- v2 window ordering: a v2 near-quorum row (its own k, not v1's 4) is not starved ----------------
+# The v1 tier key COALESCE(node_atts, qualified_atts, 0) >= 4 misses a v2 row near its own external_final_k: such a
+# row carries node_atts=0 (COALESCE then reads 0, not qualified_atts) and sits below v1's fixed 4, so a plain
+# oldest-first window would starve it behind older low-count rows and hide its release a cadence. The v2 tier clause
+# (qualified_atts >= k) brings it forward. Published external_final_k = 3.
+H.write("DELETE FROM swaps")
+H.write("DELETE FROM swap_events")
+V2_STARVE_ROWS = [
+    # offer_id, body, node_atts, qualified_atts, node_checked
+    ("5" * 64, V2_BODY, 0, None, OLDEST),     # low count, oldest attempt: slow-due (past slow cadence)
+    ("6" * 64, V2_BODY, 0, None, OLDER),      # low count, next oldest: slow-due
+    ("7" * 64, V2_BODY, 0, 3, NEAR),          # v2 near quorum at k=3; node_atts=0 so the v1 COALESCE tier misses it, fast-due
+]
+for oid, body, nat, qat, checked in V2_STARVE_ROWS:
+    H.write("INSERT INTO swaps(offer_id, status, node_state, node_atts, qualified_atts, node_checked, updated) VALUES(?,?,?,?,?,?,?)",
+            (oid, "held", "held", nat, qat, checked, NOW))
+    H.write("INSERT INTO swap_events(txid, offer_id, kind, addr, ts, json, final, dropped) VALUES(?,?,?,?,?,?,?,?)",
+            ("tx-" + oid, oid, "swap-offer", "poa1maker", NOW - 5000, json.dumps(body), 1, 0))
+H.params = lambda: {"external_final_k": 3}
+IX.NODE_V2_SCAN_MAX = 2
+try:
+    v2_starved = set(IX.node_candidates(NOW, limit=100))
+finally:
+    IX.NODE_V2_SCAN_MAX = _orig_window
+check("v2 starve: near-quorum v2 row (qualified_atts=k, node_atts 0) enters the capped window", "7" * 64 in v2_starved)
+check("v2 starve: the oldest low-count v2 row still gets a slot too", "5" * 64 in v2_starved)
+check("v2 starve: window cap of 2 is honored (exactly two rows scanned)", len(v2_starved) == 2)
+
 print()
 if fails:
     print("FAILED %d: %s" % (len(fails), ", ".join(fails)))

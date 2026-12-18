@@ -129,6 +129,11 @@ def swap_v2_near_quorum_fast(is_v2, count, params, v1_threshold):
     and get no speed-up at all when that param is absent or invalid (never v1's fixed 4). Pure, no DB, no upstream read."""
     from .. import swapv2 as _V2
     return _V2.near_quorum_fast(is_v2, count, params, v1_threshold)
+def swap_v2_near_quorum_threshold(params):
+    """WS9 S11.2: the v2 fast-cadence attestation count (external_final_k from /api/params), or None when the param is
+    absent or invalid (a v2 row then stays on the slow cadence, never v1's fixed 4). Pure, no DB, no upstream read."""
+    from .. import swapv2 as _V2
+    return _V2.near_quorum_threshold_v2(params)
 def swap_v2_parse_fill(body, taker_chains=None):
     """WS9: read-only proof {chain, ref, raw, payer} for a v2 attested swap-fill body, from the shared parser, or None.
     payer binds only from the taker's verified chains-map on the proof chain, never guessed elsewhere."""

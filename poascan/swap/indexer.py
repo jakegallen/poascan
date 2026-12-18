@@ -313,25 +313,29 @@ def node_candidates(now, limit=NODE_PER_RUN):
     (the fast cadence is the shortest, so a row newer than it can be neither fast nor slow due). This trims the
     store.offer_bodies read set and keeps the returned set identical to the un-prefiltered scan.
 
-    The NODE_V2_SCAN_MAX window orders attestation-rich rows (COALESCE(node_atts, qualified_atts) at or over
-    NODE_NEAR_QUORUM) first, then oldest attempt first within each tier. A row near release otherwise gets starved
-    behind more than NODE_V2_SCAN_MAX older low-count rows and never enters the window, so its release stays hidden a
-    cadence. The tier key is the same count _node_due reads, so under the window it never adds or drops a due row; it
+    The NODE_V2_SCAN_MAX window orders near-quorum rows first, then oldest attempt first within each tier. A v1 row is
+    near quorum at COALESCE(node_atts, qualified_atts) >= NODE_NEAR_QUORUM; a v2 row is near quorum at its own
+    external_final_k from /api/params (qualified_atts >= k), and never at v1's fixed 4, so a v2 row with no published k
+    stays in the slow tier like _node_due reads it. A row near release otherwise gets starved behind more than
+    NODE_V2_SCAN_MAX older low-count rows and never enters the window, so its release stays hidden a cadence. The tier
+    key matches the count _node_due reads for each row kind, so under the window it never adds or drops a due row; it
     only brings the near-quorum ones forward. Pure ordering, flag on only; the flag-off v1 SQL below is unchanged."""
     if H.swap_v2_on():
+        params = H.params() or {}
+        k = H.swap_v2_near_quorum_threshold(params)   # v2 fast-cadence count (external_final_k), None when unpublished
         rows = H.q(
             "SELECT offer_id, node_atts, qualified_atts, node_checked FROM swaps "
             "WHERE COALESCE(node_state,'') <> 'filled' AND (status IN ('filled','held') OR node_state='held' "
             "OR offer_id IN (SELECT offer_id FROM swap_events WHERE kind='swap-fill' AND dropped=0)) "
             "AND (node_checked IS NULL OR node_checked <= ?) "
-            "ORDER BY (CASE WHEN COALESCE(node_atts, qualified_atts, 0) >= ? THEN 0 ELSE 1 END), "
+            "ORDER BY (CASE WHEN COALESCE(node_atts, qualified_atts, 0) >= ? "
+            "OR (? IS NOT NULL AND COALESCE(qualified_atts, 0) >= ?) THEN 0 ELSE 1 END), "
             "COALESCE(node_checked, 0), offer_id LIMIT ?",
-            (now - NODE_RECHECK_NEAR_QUORUM_S, NODE_NEAR_QUORUM, NODE_V2_SCAN_MAX))
+            (now - NODE_RECHECK_NEAR_QUORUM_S, NODE_NEAR_QUORUM, k, k, NODE_V2_SCAN_MAX))
         if not rows:
             return []
         from . import store as S
         bodies = S.offer_bodies([r["offer_id"] for r in rows])
-        params = H.params() or {}
         out = []
         for r in rows:
             v2 = H.swap_v2_version(bodies.get(r["offer_id"]))[0] == 2
