@@ -485,8 +485,8 @@ def api(path, qs):
         d = V2.status_data()
         # diagnostics: POAScan's OWN serve/reliability signals, named apart from the upstream probe latency. The p50/p95
         # in endpoints[] above are minepoa fetch latency; page_cache.self_render_ms is POAScan's own warm-render latency.
-        diag = dict(restarts=STARTS, mem_guard=GD.telemetry(), page_cache=HC.state(),
-                    note="endpoints[].p50/p95 are the upstream minepoa probe; page_cache.self_render_ms and page_cache.warm_paths are POAScan's own render latency and warm-set health")
+        diag = dict(restarts=STARTS, mem_guard=GD.telemetry(), page_cache=HC.state(), sheds=APT.sheds(60),
+                    note="endpoints[].p50/p95 are the upstream minepoa probe; page_cache.self_render_ms and page_cache.warm_paths are POAScan's own render latency and warm-set health; sheds counts requests turned away (503 busy, 429 rate_limited) in the last 60 min by reason and route")
         return dict(endpoints=d["eps"], incidents=[dict(start=a, end=b, what=w, fails=f) for a, b, w, f in d["inc"]], anchors=d["anchors"], last_checkpoint_change=d["last_cp_change"],
                     segment=SG.CURRENT, segments=SG.all_info(), genesis_cut=SG.cut(), diagnostics=diag, **V.joins_fields()), False
     if path == "/api/telemetry":   # 6a: in-process API telemetry (per-minute counts by surface, success rate, p50/p95, top route templates)

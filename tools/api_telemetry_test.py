@@ -62,6 +62,23 @@ def unit():
           any(t["endpoint"] == "/api/v1/epoch/{n}/record" for t in top)
           and not any("/epoch/7/" in t["endpoint"] for t in top))
 
+    # sheds by reason: 503 -> busy, 429 -> rate_limited, counted for PAGES too (not just API surfaces)
+    APT._mins.clear()
+    APT.record("/api/v1/txs", 503, 2.0, "application/json")              # API busy shed
+    APT.record("/address/poa19xk7qmfexample8z", 503, 2.0, "text/html")   # PAGE busy shed (must still count)
+    for _ in range(3): APT.record("/tx/" + "a" * 64, 429, 1.0, "text/html")  # PAGE rate-cap sheds
+    APT.record("/api/v1/health", 200, 5.0, "application/json")           # a success: never a shed
+    sh = APT.sheds(60)
+    check("sheds total counts every turned-away request", sh["total"] == 5)
+    check("sheds split 503 busy vs 429 rate_limited", sh["by_reason"] == {"busy": 2, "rate_limited": 3})
+    check("sheds top_endpoints collapses ids and ranks the worst route",
+          sh["top_endpoints"][0]["endpoint"] == "/tx/{hash}" and sh["top_endpoints"][0]["count"] == 3)
+    # page sheds (address/tx HTML) never inflate the API request totals; only the 2 API-surface hits (the 503 on
+    # /api/v1/txs and the 200 on /api/v1/health) count as requests.
+    check("page sheds do not inflate the API request total", APT.snapshot(60)["requests"] == 2)
+    check("snapshot carries the same sheds summary", APT.snapshot(60)["sheds"]["by_reason"] == {"busy": 2, "rate_limited": 3})
+    APT._mins.clear()
+
     # bounded: template cap holds and recording never raises on junk
     APT._mins.clear()
     for i in range(APT.MAX_TMPL + 50): APT.record(f"/api/v1/x{i}", 200, 1.0)
