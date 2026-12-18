@@ -6,6 +6,7 @@ import time
 
 S = importlib.import_module("poascan.swap.store")
 H = importlib.import_module("poascan.swap.host")
+M = importlib.import_module("poascan.swap.market")   # sibling, no cycle: nothing imports pnl
 FEE_BP = 100
 
 
@@ -26,7 +27,6 @@ def _poa_usd(rows):
         if u and poa and want:
             return float(u) * float(want) / float(poa)
     try:
-        from . import market as M
         p = M.price() or {}
         return p.get("usd_per_poa")
     except Exception:
@@ -36,7 +36,6 @@ def _poa_usd(rows):
 def rows_for(a):
     now = time.time()
     raw = [S.effective(dict(r), now) for r in H.q("SELECT * FROM swaps WHERE (maker=? OR taker=?) ORDER BY COALESCE(fill_ts, created_ts) ASC, offer_id", (a, a))]
-    from . import market as M
     ref = M.v2_refunded_ids(raw)   # S11.1: a v2 dead-fill refund is not a trade this address made, exclude from pnl
     out = []
     for r in raw:
