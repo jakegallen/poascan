@@ -148,6 +148,7 @@ sealgap_test.py
 swapfields_test.py
 swap_recovery_test.py
 swap_recovery_body_test.py
+swap_recovery_warm_test.py
 swap_v2_scan_test.py
 swap_v2_rows_test.py
 swap_v2_fill_test.py
