@@ -710,6 +710,7 @@ export declare function takePath(options?: { custody?: "hosted" | "vault" | "sel
   hostedCall: { method: "POST"; path: string; body: Record<string, unknown>; headers: Record<string, string> }; wouldSend: false; sent: false; note: string };
 export declare const SELF_CUSTODY_TAKE_UNSUPPORTED: "self_custody_take_unsupported";
 export declare const HOSTED_V2_POLL_UNAVAILABLE: "hosted_v2_poll_unavailable";
+export declare const SWAP_V2_UNVERIFIED: "swap_v2_unverified";
 export declare const RECEIPT_READ_TIMEOUT_MS: number;
 export declare const SIGN_CALL_TIMEOUT_MS: number;
 export declare const SIGN_CALL_MIN_TIMEOUT_MS: number;

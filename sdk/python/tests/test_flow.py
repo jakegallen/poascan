@@ -469,7 +469,7 @@ class Writes(unittest.TestCase):
 
         def route(env, m, h, p, q, hd, b):
             if p == "/api/hosted/swap-offer":
-                return js({"offer_id": ID})
+                return js({"offer_id": ID, "v": 2, "release": "attested"})
             if p == "/api/swaps":
                 return js([])
             return js(READY)
@@ -477,6 +477,66 @@ class Writes(unittest.TestCase):
         r = F.create_offer_safe(e.swap, plan, ME, signer, yes, store=F.MemoryStateStore(), v2=True)
         self.assertEqual((r["status"], r["offer_id"]), ("created", ID))
         self.assertEqual(len(e.calls("/api/hosted/swap-offer")), 1)
+        # poascan #323 item 1: the hosted request carried v: 2
+        self.assertEqual(e.calls("/api/hosted/swap-offer")[0][3].get("v"), "2")
+
+    def test_create_offer_safe_v2_fails_closed_unless_attested(self):
+        # poascan #323 item 1: a v2 offer is reported created only when it confirms v: 2 AND release: attested
+        plan = poascan.maker_offer_plan("SOL-solana", 5, want_amount=0.01, ttl_seconds=3600, verified_address="So" + "1" * 40)
+
+        def make(offer_reply, explorer_reply=None):
+            def route(env, m, h, p, q, hd, b):
+                if p == "/api/hosted/swap-offer":
+                    return js(offer_reply)
+                if p == f"/api/explorer/tx/{ID}":
+                    return explorer_reply if explorer_reply is not None else js({"error": "nope"}, 404)
+                if p == "/api/swaps":
+                    return js([])
+                return js(READY)
+            return Env(route)
+        # reply confirms directly
+        r = F.create_offer_safe(make({"offer_id": ID, "v": 2, "release": "attested"}).swap, plan, ME, signer, yes, store=F.MemoryStateStore(), v2=True)
+        self.assertEqual(r["status"], "created")
+        # reply silent but explorer confirms
+        r = F.create_offer_safe(make({"offer_id": ID}, js({"id": ID, "type": "swap-offer", "v": 2, "release": "attested"})).swap, plan, ME, signer, yes, store=F.MemoryStateStore(), v2=True)
+        self.assertEqual(r["status"], "created")
+        # reply v1, explorer agrees v1 -> fail closed
+        r = F.create_offer_safe(make({"offer_id": ID, "v": 1}, js({"id": ID, "type": "swap-offer", "v": 1})).swap, plan, ME, signer, yes, store=F.MemoryStateStore(), v2=True)
+        self.assertEqual((r["status"], r["reason_code"]), ("v2_unverified", "swap_v2_unverified"))
+        # v:2 but no release and explorer unreadable -> fail closed
+        r = F.create_offer_safe(make({"offer_id": ID, "v": 2}).swap, plan, ME, signer, yes, store=F.MemoryStateStore(), v2=True)
+        self.assertEqual((r["status"], r["reason_code"]), ("v2_unverified", "swap_v2_unverified"))
+
+    def test_create_offer_safe_v2_recovery_verifies_via_explorer(self):
+        # poascan #323 item 1: the recovery (found) path also confirms v: 2 + attested, from /api/explorer/tx
+        plan = poascan.maker_offer_plan("SOL-solana", 5, want_amount=0.1, ttl_seconds=3600, verified_address="So" + "1" * 40)
+        row = {"offer_id": ID, "maker": ME, "poa": 5, "want_amount": 0.1, "created_ts": time.time() + 5}
+
+        def make(explorer_reply):
+            seen = {"sent": False}
+
+            def route(env, m, h, p, q, hd, b):
+                if p == "/api/hosted/swap-offer":
+                    seen["sent"] = True
+                    return js({"error": "gateway"}, 524)
+                if p == f"/api/explorer/tx/{ID}":
+                    return explorer_reply
+                if p == "/api/swaps":
+                    return js([row]) if seen["sent"] else js([])
+                return js(READY)
+            return Env(route)
+        # explorer confirms v2 + attested -> found
+        e = make(js({"id": ID, "type": "swap-offer", "v": 2, "release": "attested"}))
+        st = F.MemoryStateStore()
+        F.create_offer_safe(e.swap, plan, ME, signer, yes, store=st, v2=True)
+        r = F.create_offer_safe(e.swap, plan, ME, signer, yes, store=st, v2=True)
+        self.assertEqual((r["status"], r["offer_id"]), ("found", ID))
+        # explorer says v1 -> fail closed
+        e2 = make(js({"id": ID, "type": "swap-offer", "v": 1}))
+        st2 = F.MemoryStateStore()
+        F.create_offer_safe(e2.swap, plan, ME, signer, yes, store=st2, v2=True)
+        r2 = F.create_offer_safe(e2.swap, plan, ME, signer, yes, store=st2, v2=True)
+        self.assertEqual((r2["status"], r2["reason_code"]), ("v2_unverified", "swap_v2_unverified"))
 
     def test_create_offer_safe_v2_off_is_identical(self):
         # a want below the v2 minimum is NOT blocked when v2 is off: the v1 path sends as before (byte-identical)
@@ -560,6 +620,10 @@ def take_route(state, fail_take=None, key_log=None):
         if p == f"/status/{ID}":
             s = state.get("s", "open")
             return js({"state": "filled", "fill_id": FILL} if s == "filled" else {"state": "open", "take_pending": True, "receipt_ready": True} if s == "held" else {"state": "open"})
+        # poascan #323 item 2: an offer's version is read from /api/explorer/tx; default it to a readable v1 swap-offer so v1 flows
+        # proceed (tests that need a v2 or an unreadable version override this).
+        if p == f"/api/explorer/tx/{ID}":
+            return js({"id": ID, "type": "swap-offer", "v": 1})
         return js({}, 404)
     return route
 
@@ -603,18 +667,23 @@ class TakeFlow(unittest.TestCase):
         d = self.run_flow(e, dry_run=True, offer_version_cache={})
         self.assertEqual(d["reason_code"], F.HOSTED_V2_POLL_UNAVAILABLE)
 
-    def test_s11_4b_unreadable_version_proceeds_as_v1(self):
-        state, keys = {}, []
-        base = take_route(state, key_log=keys)
+    def test_s11_4b_unreadable_version_fails_closed(self):
+        # poascan #323 item 2: an unreadable /api/explorer/tx now fails closed with swap_v2_unverified, never a v1 take
+        for explorer in (js({"error": "nope"}, 404), js({"error": "warming"}, 503), js("not a dict", 200)):
+            state, keys = {}, []
+            base = take_route(state, key_log=keys)
 
-        def route(env, m, h, p, q, hd, b):
-            if p == f"/api/explorer/tx/{ID}":
-                return js({"error": "nope"}, 404)
-            return base(env, m, h, p, q, hd, b)
-        e = Env(route)
-        r = self.run_flow(e, offer_version_cache={})
-        self.assertEqual(r["status"], "filled")
-        self.assertGreaterEqual(len(e.calls("/api/hosted/swap-take")), 1)
+            def route(env, m, h, p, q, hd, b, _ex=explorer):
+                if p == f"/api/explorer/tx/{ID}":
+                    return _ex
+                return base(env, m, h, p, q, hd, b)
+            e = Env(route)
+            st = F.MemoryStateStore()
+            r = self.run_flow(e, store=st, offer_version_cache={})
+            self.assertEqual(r["status"], "unsupported")
+            self.assertEqual(r["reason_code"], "swap_v2_unverified")
+            self.assertEqual(len(e.calls("/api/hosted/swap-take")), 0)   # the take was never sent
+            self.assertIsNone(st.get(f"take:{ID}"))                       # and nothing was written to the store
 
     def test_crash_resume_same_key_never_twice(self):
         state, keys = {}, []

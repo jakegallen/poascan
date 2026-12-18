@@ -636,6 +636,9 @@ class HostedV2SplitTest(unittest.TestCase):
         self.assertTrue(byo["needs_signed_tx"])
         self.assertEqual(hosted_v2_decision(offer, account={})["reason_code"], "hosted_vault_required")
         self.assertEqual(hosted_v2_decision("OFR", account={"vault": True})["reason_code"], "swap_v2_unverified")
+        # poascan #323 item 3: the hint points at the live /api/explorer/tx route, never the paused /api/tx one
+        self.assertIn("/api/explorer/tx/", HOSTED_V2_CODES["swap_v2_unverified"])
+        self.assertNotIn("/api/tx/", HOSTED_V2_CODES["swap_v2_unverified"])
         self.assertEqual(hosted_v2_decision({"id": "OFR", "v": 1})["route"], HOSTED_V2_ROUTES["v1_hosted"])
         self.assertEqual(hosted_v2_decision({"id": "OFR", "v": 2, "chain": "tron"})["reason_code"], "chain_unsupported")
 
