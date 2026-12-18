@@ -188,8 +188,9 @@ def swap_v2_intents(offer_id):
     now = _time.time()
     with _V2_INTENTS_LOCK:
         hit = _V2_INTENTS.get(offer_id)
-    if hit and now - hit[0] < V2_INTENTS_TTL_S:
-        return hit[1]
+        if hit and now - hit[0] < V2_INTENTS_TTL_S:
+            _V2_INTENTS.move_to_end(offer_id)   # LRU on read: a hot offer bumps recency too, so a flood of new offer ids evicts a cold offer first, not this one
+            return hit[1]
     try:
         d = _I.fetch("/api/swap-v2-intents/" + offer_id, timeout=8, endpoint=V2_INTENTS_EP, soft=True)
     except Exception:

@@ -132,6 +132,24 @@ try:
     check("cap honoured: third open v2 row not read", "reservation_state" in big[0] and "reservation_state" in big[1] and "reservation_state" not in big[2])
     A.V2_INTENTS_MAX = 25
 
+    # NTH: POASCAN_V2_RESERVE_BUDGET_S stops starting new reads past a wall-clock budget; the first open v2 row is always read
+    _rt = A.time.monotonic
+    try:
+        os.environ.pop("POASCAN_V2_RESERVE_BUDGET_S", None)   # budget off (default): all open v2 rows read, up to the cap
+        trio = [row(offer_id="openv2a"), row(offer_id="openv2a"), row(offer_id="openv2a")]
+        A._apply_v2_reservation(trio, now=NOW)
+        check("budget off: all open v2 rows read", all("reservation_state" in r for r in trio))
+        os.environ["POASCAN_V2_RESERVE_BUDGET_S"] = "1.0"   # budget on, clock jumps past it right after the first read
+        ticks = iter([0.0, 1.5, 2.0, 2.5])
+        A.time.monotonic = lambda: next(ticks)
+        trio2 = [row(offer_id="openv2a"), row(offer_id="openv2a"), row(offer_id="openv2a")]
+        A._apply_v2_reservation(trio2, now=NOW)
+        check("budget on: first row always read", "reservation_state" in trio2[0])
+        check("budget on: later rows skipped past the budget", "reservation_state" not in trio2[1] and "reservation_state" not in trio2[2])
+    finally:
+        A.time.monotonic = _rt
+        os.environ.pop("POASCAN_V2_RESERVE_BUDGET_S", None)
+
     # absent host hook: no fields, no error
     H.swap_v2_intents = None
     r_x = row(offer_id="openv2a")

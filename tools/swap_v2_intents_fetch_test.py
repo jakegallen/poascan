@@ -87,5 +87,23 @@ check("re-stored offer kept (recency bump, not evicted by a flood)", survivor in
 check("cache still bounded after the flood", len(HP._V2_INTENTS) == MAX)
 HP._V2_INTENTS.clear()
 
+# ---------------- nice-to-have: a cache READ also bumps recency (LRU on read, not only on store) ----------------
+import time as _t
+os.environ["POASCAN_SWAP_V2"] = "1"
+HP._V2_INTENTS.clear()
+base = _t.time()                                   # fresh timestamps so the read is a within-TTL cache hit, not a fetch
+read_ids = ["%064x" % (0xbb00 + i) for i in range(MAX)]
+for oid in read_ids:
+    HP._v2_intents_store(oid, base, [{"ref": oid}])   # oldest-stored first
+oldest = read_ids[0]
+sent_before = len(SENT)
+got = H.swap_v2_intents(oldest)                    # a within-TTL hit: must move the offer to the most-recent end
+check("read hit served from cache (no opener call)", got == [{"ref": oldest}] and len(SENT) == sent_before)
+HP._v2_intents_store("%064x" % 0xcc00, base, [{"ref": "new"}])   # a NEW id, cache full: one eviction of the current oldest
+check("read bumps recency: the just-read offer survives the next eviction", oldest in HP._V2_INTENTS)
+check("the now-oldest UNREAD offer was evicted instead", read_ids[1] not in HP._V2_INTENTS)
+HP._V2_INTENTS.clear()
+os.environ.pop("POASCAN_SWAP_V2", None)
+
 print(("FAIL %d" % len(fails)) if fails else "ALL OK")
 sys.exit(1 if fails else 0)
