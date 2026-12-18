@@ -134,6 +134,36 @@ check("prefilter: returned set is unchanged by the pre-filter", on_k2 == {"a" * 
 H.params = lambda: {"external_final_k": 3}
 check("on: limit caps the returned count", len(IX.node_candidates(NOW, limit=2)) == 2)
 
+# ---------------- window ordering: a near-quorum row is not starved past NODE_V2_SCAN_MAX older low-count rows ----------------
+# A fresh database: two low-count rows checked long ago (oldest), and one near-quorum row checked more recently but
+# still fast-due. With the scan window set to 2, the oldest-first order alone would hold the two low-count rows and
+# drop the near-quorum one, hiding its release a cadence. The near-quorum tier brings it into the window instead.
+H.write("DELETE FROM swaps")
+H.write("DELETE FROM swap_events")
+OLDEST = NOW - (IX.NODE_RECHECK_S + 500)     # past the slow cadence, checked long ago
+OLDER = NOW - (IX.NODE_RECHECK_S + 400)       # also past the slow cadence
+STARVE_ROWS = [
+    # offer_id, body, node_atts, qualified_atts, node_checked
+    ("2" * 64, V1_BODY, 0, None, OLDEST),     # low count, oldest attempt: slow-due
+    ("3" * 64, V1_BODY, 0, None, OLDER),      # low count, next oldest: slow-due
+    ("4" * 64, V1_BODY, 5, None, NEAR),       # near quorum (>= NODE_NEAR_QUORUM), newer attempt: fast-due
+]
+for oid, body, nat, qat, checked in STARVE_ROWS:
+    H.write("INSERT INTO swaps(offer_id, status, node_state, node_atts, qualified_atts, node_checked, updated) VALUES(?,?,?,?,?,?,?)",
+            (oid, "held", "held", nat, qat, checked, NOW))
+    H.write("INSERT INTO swap_events(txid, offer_id, kind, addr, ts, json, final, dropped) VALUES(?,?,?,?,?,?,?,?)",
+            ("tx-" + oid, oid, "swap-offer", "poa1maker", NOW - 5000, json.dumps(body), 1, 0))
+H.params = lambda: {}
+_orig_window = IX.NODE_V2_SCAN_MAX
+IX.NODE_V2_SCAN_MAX = 2
+try:
+    starved = set(IX.node_candidates(NOW, limit=100))
+finally:
+    IX.NODE_V2_SCAN_MAX = _orig_window
+check("starve: near-quorum row enters the capped window (not starved by older low-count rows)", "4" * 64 in starved)
+check("starve: the oldest low-count row still gets a slot too", "2" * 64 in starved)
+check("starve: window cap of 2 is honored (exactly two rows scanned)", len(starved) == 2)
+
 print()
 if fails:
     print("FAILED %d: %s" % (len(fails), ", ".join(fails)))

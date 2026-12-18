@@ -311,14 +311,22 @@ def node_candidates(now, limit=NODE_PER_RUN):
     A SQL pre-filter keeps only rows that are never checked or at least fast-due (node_checked <= now minus
     NODE_RECHECK_NEAR_QUORUM_S), so the NODE_V2_SCAN_MAX window never holds a row that _node_due would reject anyway
     (the fast cadence is the shortest, so a row newer than it can be neither fast nor slow due). This trims the
-    store.offer_bodies read set and keeps the returned set identical to the un-prefiltered scan."""
+    store.offer_bodies read set and keeps the returned set identical to the un-prefiltered scan.
+
+    The NODE_V2_SCAN_MAX window orders attestation-rich rows (COALESCE(node_atts, qualified_atts) at or over
+    NODE_NEAR_QUORUM) first, then oldest attempt first within each tier. A row near release otherwise gets starved
+    behind more than NODE_V2_SCAN_MAX older low-count rows and never enters the window, so its release stays hidden a
+    cadence. The tier key is the same count _node_due reads, so under the window it never adds or drops a due row; it
+    only brings the near-quorum ones forward. Pure ordering, flag on only; the flag-off v1 SQL below is unchanged."""
     if H.swap_v2_on():
         rows = H.q(
             "SELECT offer_id, node_atts, qualified_atts, node_checked FROM swaps "
             "WHERE COALESCE(node_state,'') <> 'filled' AND (status IN ('filled','held') OR node_state='held' "
             "OR offer_id IN (SELECT offer_id FROM swap_events WHERE kind='swap-fill' AND dropped=0)) "
             "AND (node_checked IS NULL OR node_checked <= ?) "
-            "ORDER BY COALESCE(node_checked, 0), offer_id LIMIT ?", (now - NODE_RECHECK_NEAR_QUORUM_S, NODE_V2_SCAN_MAX))
+            "ORDER BY (CASE WHEN COALESCE(node_atts, qualified_atts, 0) >= ? THEN 0 ELSE 1 END), "
+            "COALESCE(node_checked, 0), offer_id LIMIT ?",
+            (now - NODE_RECHECK_NEAR_QUORUM_S, NODE_NEAR_QUORUM, NODE_V2_SCAN_MAX))
         if not rows:
             return []
         from . import store as S
