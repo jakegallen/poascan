@@ -186,15 +186,15 @@ def api(path, qs):
         h = A.health(); st = A.status(); fd = A.feeds()   # ok, state, chain and feeds: the same per-feed state as Network > Health and the pill
         from . import indexer as _IX
         load = _IX.bytes_1h()   # upstream response bytes (compressed) in the last 60 minutes, per endpoint key
-        from . import hosted as _HO, routewatch as _RW, upstream as _UP
+        from . import hosted as _HO, routewatch as _RW, upstream as _UP, swapv2 as _SV
+        tc = A.tx_counts()   # one cached scan reused for txs_indexed and (flag on) the swap v2 unknown-type rows
         hd = dict(ok=fd["ok"], state=fd["state"], chain=fd["chain"], core=fd["core"], core_basis=fd["core_basis"], core_not_ok=fd["core_not_ok"], degraded=fd["degraded"],
                     routes=fd["routes"], feeds=fd["feeds"], node_warming=fd.get("node_warming"), swap_route=_HO.swap_route(), route_halts=_RW.state(), upstream_host=_UP.current_host(), upstream=_UP.public(), load_1h=dict(total_bytes=sum(load.values()), by_endpoint=load,
                     txlist_every_s=_IX._txlist_every[0], txlist_reads_1h=_IX.txlist_events_1h()), tx_reads=_IX.shed_state(), address_reads=dict(agent_list=V._roster_skips[0], read_path=V._roster_skips[1], agent_list_fresh_s=V.ROSTER_FRESH_S), started=STARTED, commit=COMMIT, live_last_ok=h["live_last_ok"], node_as_of=st.get("as_of"), node_stale=st.get("stale"),
-                    txs_indexed=A.tx_counts()["n"], jobs=h["jobs"], loops=_IX.loop_state(), census=G.census_clock(), endpoints=h["endpoints"], fast_index=FX.public_state(), page_cache=HC.state(), crawler_address=crawl_addr_stats(), crawl_limit=CC.state(), boot=boot_state())
+                    txs_indexed=tc["n"], jobs=h["jobs"], loops=_IX.loop_state(), census=G.census_clock(), endpoints=h["endpoints"], fast_index=FX.public_state(), page_cache=HC.state(), crawler_address=crawl_addr_stats(), crawl_limit=CC.state(), boot=boot_state())
         if fd.get("warming"):   # WS17 boot grace (POASCAN_BOOT_GRACE); absent when off, so the flag-off body is unchanged
             hd["warming"] = True; hd["warming_ends_at"] = fd.get("warming_ends_at")
-        return HE.stamp(hd), False   # WS4 health edge (POASCAN_HEALTH_EDGE); pass through when off, so the flag-off body is unchanged
-
+        return HE.stamp(_SV.apply_health(hd, tc.get("by_type"))), False   # WS4 health edge (POASCAN_HEALTH_EDGE) + WS9 swap v2 unknown types (POASCAN_SWAP_V2); both pass through when off, so the flag-off body is unchanged
     if path == "/api/routes":   # 1.26.188: route halts from POAScan's existing probes (routewatch.py)
         from . import routewatch as _RW
         return _RW.public(), False
@@ -451,7 +451,7 @@ def api(path, qs):
         d, retry = MR.api(m.group(1))
         if d is None: raise Unavailable("maker record not available yet, retry in %ds" % (retry or 30))
         return d, False
-    if path == "/api/price" or path.startswith("/api/swaps/"): return SW.api(path, qs)   # the swap module's other routes (price, status, price-history, the per-offer detail)
+    if path == "/api/price" or path.startswith("/api/swaps/") or path.startswith("/api/swap-v2-intents/"): return SW.api(path, qs)   # the swap module's other routes (price, status, price-history, the per-offer detail, and the WS9 per-offer v2 intents, 404 when the flag is off)
     if path == "/api/agents/new-per-day": return G.new_per_day(), True
     if path == "/api/concentration": return A.concentration(), False
     if path == "/api/clusters":

@@ -91,3 +91,38 @@ def receipt_signed():
 def fill_submitted():
     """Offer ids with any archived swap-fill tx that is not dropped (final or not)."""
     return {e["offer_id"] for e in H.q("SELECT DISTINCT offer_id FROM swap_events WHERE kind='swap-fill' AND dropped=0")}
+
+def _unwrap(j):
+    """Parse a stored swap tx json into its body dict (unwrapping a {"body": {...}} envelope), or None."""
+    try: b = json.loads(j or "")
+    except (ValueError, TypeError): return None
+    if not isinstance(b, dict): return None
+    inner = b.get("body")
+    return inner if isinstance(inner, dict) else b
+
+def offer_bodies(oids):
+    """{offer_id: swap-offer body dict} for offers whose swap-offer tx is already archived here (swap_events), a final
+    body preferred. Read only and local: no upstream read, and an offer with no stored body is absent from the map (the
+    caller then reads it as v1). Used by the WS9 version/release_mode enrichment behind POASCAN_SWAP_V2."""
+    out = {}
+    uniq = [o for o in dict.fromkeys(oids) if o]
+    for i in range(0, len(uniq), 400):
+        chunk = uniq[i:i + 400]
+        ph = ",".join("?" * len(chunk))
+        for e in H.q("SELECT offer_id, json FROM swap_events WHERE kind='swap-offer' AND dropped=0 AND offer_id IN (%s) "
+                     "ORDER BY final DESC, ts DESC" % ph, tuple(chunk)):
+            oid = e["offer_id"]
+            if oid in out: continue   # first row wins: a final body, else the newest
+            b = _unwrap(e.get("json"))
+            if b is not None: out[oid] = b
+    return out
+
+def fill_body(oid):
+    """The swap-fill body dict for an offer (a final body preferred, else the newest not-dropped), or None. Read only
+    and local, the same pattern as offer_bodies: no upstream read, and an offer with no archived swap-fill reads None.
+    Used by the WS9 proof/payer enrichment on the per-offer detail behind POASCAN_SWAP_V2."""
+    if not oid: return None
+    for e in H.q("SELECT json FROM swap_events WHERE kind='swap-fill' AND dropped=0 AND offer_id=? "
+                 "ORDER BY final DESC, ts DESC LIMIT 1", (oid,)):
+        return _unwrap(e.get("json"))
+    return None

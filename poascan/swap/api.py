@@ -5,6 +5,7 @@ import contextlib, hashlib, json, os, re, threading, time
 from . import config as C, market as M, store as S, host as H, state as ST, indexer as IX
 
 OFFER = re.compile(r"^/api/swaps/([A-Za-z0-9_-]{1,128})$")   # after /status and /price-history
+INTENTS = re.compile(r"^/api/swap-v2-intents/([0-9a-fA-F]{64})$")   # WS9 item 5: per-offer v2 reservation intents (lowercased), flag-gated
 
 EVENT = {"swap-offer": "offered", "swap-fill": "filled", "swap-cancel": "cancelled"}
 
@@ -60,7 +61,143 @@ def enrich(rows):
         if er:
             r["escrow_refund"] = er
         _expiry_fields(r)
+    on = getattr(H, "swap_v2_on", None)   # WS9 (POASCAN_SWAP_V2): a host without the hook, or the flag off, skips this
+    if on and on():   # off by default: when off this block is skipped and the rows are byte-identical
+        _apply_versions(rows, S.offer_bodies([r.get("offer_id") for r in rows]))
+        pr = _safe_params()
+        _apply_v2_outcome(rows, pr)        # S11.1: a v2 "filled" is refunded/settling/released, not always Released
+        _apply_v2_attestation(rows, pr)    # S11.2: v2 attestation progress and the held landing warning
+        _apply_v2_reservation(rows)        # S11.3: reservation state and takeable for open v2 offers (on-demand node read)
     return rows
+
+V2_INTENTS_MAX = 25   # cap the on-demand intent reads per build: open v2 offers are few, so this is never a full-book poll
+
+def _reserve_budget_s():
+    """Optional wall-clock budget for the on-demand reservation reads in one /api/swaps build
+    (POASCAN_V2_RESERVE_BUDGET_S, default 0 = no budget, the prior behavior). A positive value stops starting new reads
+    once that many seconds of this build have elapsed, so a slow run of up to V2_INTENTS_MAX soft reads can never stall
+    the build for their full sum. The first open v2 row is always read. Only consulted on the flag-on path."""
+    try:
+        v = float(os.environ.get("POASCAN_V2_RESERVE_BUDGET_S", "0") or "0")
+    except ValueError:
+        return 0.0
+    return v if v > 0 else 0.0
+
+def _apply_v2_reservation(rows, now=None):
+    """WS9 (POASCAN_SWAP_V2) S11.3: add the reservation state and a takeable flag to OPEN v2 offer rows. Only reached
+    from the flag-on block, so with the flag off /api/v1/swaps is byte-identical and no field is added. For each open v2
+    row (status 'open', version 2) read its reservation intents on demand through the host (H.swap_v2_intents: cached and
+    backed off, open v2 offers only, never a full-book poll; an absent host hook or a read that returned None leaves the
+    row unchanged) and merge the pure reservation fields (H.swap_v2_reservation_fields): reservation_state, reserved_until,
+    reservation_take_path (held only) and takeable. The read is capped at V2_INTENTS_MAX offers per build and, when
+    POASCAN_V2_RESERVE_BUDGET_S is set, at that wall-clock budget as well (default off, first row always read); a non-open
+    or v1 row is never read. The field math is pure (swapv2.reservation_fields); the only side effect is the guarded host
+    read."""
+    get = getattr(H, "swap_v2_intents", None)
+    fields = getattr(H, "swap_v2_reservation_fields", None)
+    if get is None or fields is None: return
+    now = time.time() if now is None else now
+    budget = _reserve_budget_s()
+    start = time.monotonic()
+    read = 0
+    for r in rows:
+        if r.get("version") != 2 or r.get("status") != "open": continue
+        if read >= V2_INTENTS_MAX: break
+        if budget and read and time.monotonic() - start >= budget: break   # wall-clock budget (default off): stop starting new soft reads, first row always read
+        read += 1
+        intents = get(r.get("offer_id"))
+        if intents is None: continue   # no host hook result or a failed read: leave the row as-is
+        r.update(fields(intents, r.get("chain"), r.get("expires_ts"), now))
+
+def _apply_versions(rows, bodies):
+    """WS9: tag each offer row with version (1 or 2) and release_mode ('receipt' or 'attested') from its archived
+    swap-offer body, via the host's shared detector. An offer with no stored body reads as v1/receipt, never guessed up
+    to v2, and no upstream read is made. Pure over the rows and the pre-fetched body map so it is testable with a fake
+    body map and no database."""
+    detect = H.swap_v2_version
+    for r in rows:
+        version, release_mode = detect(bodies.get(r.get("offer_id")))
+        r["version"] = version
+        r["release_mode"] = release_mode
+
+def _apply_v2_outcome(rows, params, now=None):
+    """WS9 (POASCAN_SWAP_V2) S11.1: correct the money-facing fields of a v2 attested offer that has a final swap-fill.
+    Only reached from the flag-on block, so with the flag off /api/v1/swaps stays byte-identical. A v1 or non-filled row
+    is untouched. A v2 row with a final fill reads one of three outcomes (host's shared swap_v2_fill_outcome):
+      refunded_dead_fill: state_label 'Refunded', money_moved false, taker_credit (and _at, _txid) null, refund_at the
+        close time from the escrow_refund join, additive outcome 'refunded_dead_fill'. Never 'Released'.
+      released: state_label 'Released', additive outcome 'released'; money_moved and taker_credit stay as settled.
+      None (settling): state_label 'Settling', no outcome field; money_moved and taker_credit left as read.
+    Pure over the rows, the params map and now: the escrow_refund join is already on each row from enrich(), and no
+    database or upstream read happens here. qualified_attestations (node published) is passed as the qualifying count
+    when present; until the node publishes one, release rests on the deadline alone (UNVERIFIED: whether the node's
+    qualified_attestations is the external-final qualifying count)."""
+    fo = getattr(H, "swap_v2_fill_outcome", None)
+    if fo is None: return
+    now = time.time() if now is None else now
+    for r in rows:
+        if r.get("version") != 2: continue
+        if r.get("status") != "filled" and r.get("node_state") != "filled": continue
+        er = r.get("escrow_refund")
+        node_filled = r.get("node_state") == "filled"
+        qc = r.get("qualified_attestations")
+        outcome = fo(bool(er), node_filled, now, r.get("expires_ts"), params or {}, qc if isinstance(qc, int) and not isinstance(qc, bool) else None)
+        if outcome == "refunded_dead_fill":
+            r["state_label"] = "Refunded"; r["money_moved"] = False
+            r["taker_credit"] = None; r["taker_credit_at"] = None; r["taker_credit_txid"] = None
+            at = er.get("close_ts") if isinstance(er, dict) else None
+            if at: r["refund_at"] = at
+            r["outcome"] = "refunded_dead_fill"
+        elif outcome == "released":
+            r["state_label"] = "Released"; r["outcome"] = "released"
+        else:
+            r["state_label"] = "Settling"   # outcome left out (null): not yet refunded or released
+
+def _v2_has_fill(r):
+    """S11.2 nice-to-have 1: true only when the row carries real evidence of a v2 swap-fill: a fill txid or ts, a
+    non-empty node fill-attestation set, a node 'filled' state, or a filled timeline event. A held offer on its own is
+    not proof of a fill, so this keeps the attestation pass from overwriting a node-published payment_landed false on
+    held alone. A fill_attestations of 0 or an empty list is an empty set, not evidence of a fill, so it does not
+    count: only a positive count or a non-empty list does. A positive integer counts, and so does an integral float
+    (JSON often decodes a whole-number count as 3.0): a float that is_integer() and above 0 reads as that count. A
+    non-integral float (2.5) is not a recognised count. A string (even "0" or "3"), a bool, or any other non
+    int/float/list value is not a recognised count and is never read as a fill (a bare truthy test would have let "0"
+    through)."""
+    if r.get("fill_txid") or r.get("fill_ts") or r.get("fill_basis"): return True
+    fa = r.get("fill_attestations")
+    if isinstance(fa, (list, tuple, set)) and fa: return True
+    if isinstance(fa, int) and not isinstance(fa, bool) and fa > 0: return True
+    if isinstance(fa, float) and fa.is_integer() and fa > 0: return True
+    if r.get("node_state") == "filled": return True
+    tl = r.get("timeline")
+    return bool(tl and any(isinstance(e, dict) and e.get("event") == "filled" for e in tl))
+
+def _apply_v2_attestation(rows, params):
+    """WS9 (POASCAN_SWAP_V2) S11.2: correct a v2 offer row's attestation-progress and payment-landing display. Only
+    reached from the flag-on block, so with the flag off /api/v1/swaps is byte-identical and no field is added or
+    removed. A v1 row and an untagged row are left untouched. For a v2 row:
+      * payment_attestations is NOT the qualified external-final count (go.md: it counts every attester whatever the
+        check), so it is dropped from the row: it must never read as progress toward k.
+      * an additive attestation_progress pair {qualified, required} is added only when the node published a qualified
+        count (the row carries qualified_attestations, feature-detected; the live field name is UNVERIFIED). When no
+        qualified count is known no pair is added, never a false "0 of k".
+      * a v2 fill only exists after the payment is final, so a held v2 row that carries fill evidence never shows
+        "Payment not landed": the PENDING_WARNING warning is cleared and payment_landed reads true. The clear is gated
+        on _v2_has_fill(r) (a fill txid/ts, node fill attestations, a node 'filled' state or a filled timeline event):
+        held on its own is not proof of a fill, so a node-published payment_landed false on a held row with no fill
+        evidence is left as the node sent it, never overwritten.
+    Pure over the rows and params map (the qualified count is already on each row from node_fields); no database or
+    upstream read happens here, so it is testable with synthetic rows."""
+    ap = getattr(H, "swap_v2_attest_pair", None)
+    for r in rows:
+        if r.get("version") != 2: continue
+        if r.get("warning") == PENDING_WARNING and _v2_has_fill(r):
+            r["warning"] = None            # a v2 fill exists on this row, so the payment is final
+            r["payment_landed"] = True
+        r.pop("payment_attestations", None)   # not the qualified v2 count; never shown as progress toward k
+        pair = ap(r.get("qualified_attestations"), params or {}) if ap else None
+        if pair is not None:
+            r["attestation_progress"] = pair   # {qualified, required}: only when the node published a qualified count
 
 STATE_LABEL = {"held": "Pending", "open": "Open", "expired": "Expired", "cancelled": "Cancelled", "delisted": "Delisted", "refunded": "Refunded"}
 PENDING_WARNING = "Payment not landed"
@@ -159,12 +296,55 @@ class MissingOffer(Exception):
         self.offer_id = offer_id
         super().__init__("offer not found")
 
+def _apply_fill_proof(offer, body):
+    """WS9 (POASCAN_SWAP_V2) per-offer detail only: on a v2 attested offer, add proof {chain, ref, raw} and payer from
+    a pre-fetched swap-fill body. payer is the taker's verified chains-map address on the proof chain
+    (offer['taker_chains']), left out when that map has no entry for the chain (never guessed elsewhere). Skipped for a
+    v1 offer or a body with no proof dict, so a v1 detail stays byte-identical. A blank proof field is omitted, never
+    sent as null. Pure over the offer dict and the body (no database, no upstream read): testable with a synthetic
+    offer and body. Not called on the list rows, so /api/v1/swaps carries no proof or payer."""
+    if offer.get("version") != 2: return   # version is set by _apply_versions in enrich only when the flag is on
+    proof = H.swap_v2_parse_fill(body, offer.get("taker_chains"))
+    if not proof: return
+    p = {k: proof[k] for k in ("chain", "ref", "raw") if proof.get(k) is not None}
+    if p: offer["proof"] = p
+    if proof.get("payer"): offer["payer"] = proof["payer"]
+
+def _apply_release(offer, params, qualifying_count=None):
+    """WS9 (POASCAN_SWAP_V2) per-offer detail only: on a v2 attested offer, add a read-only release block
+    {external_final_k, deadlines, release_eligible?} from the offer's expires_ts and /api/params via the host's shared
+    helper. release_eligible is included only when a qualifying external-final attester count is known (an attest-batch
+    ingest sets it); until then it is left out, never guessed. Skipped for a v1 or untagged offer, so a v1 detail stays
+    byte-identical. Pure over the offer dict and the params map (no database, no upstream read)."""
+    if offer.get("version") != 2: return   # version is set by _apply_versions in enrich only when the flag is on
+    view = H.swap_v2_release_view(offer.get("expires_ts"), params or {}, qualifying_count)
+    if view: offer["release"] = view
+
+def _safe_params():
+    """WS9 per-offer detail: /api/params for the v2 release block, degrading to {} when the host has no params hook or
+    the read raises, so a params outage never errors a detail that the flag turned on (the release block falls back to
+    its defaults). Off by default this is never called."""
+    pr = getattr(H, "params", None)
+    if not pr: return {}
+    try:
+        return pr() or {}
+    except Exception:
+        return {}
+
 def offer_json(oid):
     """One offer with its fill and cancel events, or None."""
     r = S.offer(oid)
     if not r: return None
     ev = [{k: e[k] for k in ("txid", "kind", "addr", "ts", "final")} for e in S.events(oid) if not e["dropped"]]
-    return dict(offer=enrich([r])[0], events=ev)
+    offer = enrich([r])[0]
+    on = getattr(H, "swap_v2_on", None)   # WS9: proof/payer and release block on the detail only when on; off by default keeps it byte-identical
+    if on and on():
+        body = S.fill_body(oid)
+        _apply_fill_proof(offer, body)
+        qc = getattr(H, "swap_v2_offer_qualifying_count", None)
+        qualifying = qc(offer, body) if qc else None   # node qualified_attestations, else ingested from the offer's attest-batch entries (external-final only, maker/taker excluded)
+        _apply_release(offer, _safe_params(), qualifying)
+    return dict(offer=offer, events=ev)
 
 # Response cache (SC-004): each swap route's data is built once per data version and reused for at most CACHE_TTL s.
 # The version moves when the swap job writes (every 60 s), a swap tx is stored or finalizes, the USD reference, the
@@ -258,6 +438,26 @@ def api(path, qs):
     """(rows_or_obj, is_list) for a swap API path, or raises KeyError or MissingOffer.
     In-process /api/swaps/status is the local book and the POASwap flag, so open_offers is the live count.
     The HTTP request path does not use this: server.py serves the pinned clearance copy."""
+    mi = INTENTS.match(path)
+    if mi:
+        # WS9 item 5 (POASCAN_SWAP_V2): per-offer v2 reservation intents. Handled OUTSIDE the cached build so the upstream
+        # read never runs under _cached's analytics lock. Gated on a cheap LOCAL check (flag on, the offer exists, is open
+        # and is v2) BEFORE any minepoa read, so an arbitrary 64-hex id from the public cannot fan out an upstream fetch.
+        oid = mi.group(1).lower()
+        on = getattr(H, "swap_v2_on", None)
+        if not (on and on()):
+            raise KeyError(path)                       # flag off: the route is absent (404), byte-identical
+        r = S.offer(oid)
+        if not r or r.get("status") != "open":
+            raise MissingOffer(oid)                    # unknown or not open: 404, no upstream read
+        body = S.offer_bodies([oid]).get(oid)
+        ver = H.swap_v2_version(body)[0] if body else 1
+        if ver != 2:
+            raise MissingOffer(oid)                    # not a confirmed v2 offer: 404, no upstream read
+        rows = H.swap_v2_intents(oid)                  # the host's own cache + rate-limited client, NOT under the analytics lock
+        if rows is None:
+            raise MissingOffer(oid)
+        return {"offer": oid, "intents": rows}, False
     data, is_list, _ = _cached(path)
     if path == "/api/swaps/status": data = _fresh_age(data)
     if path == "/api/swaps" and is_list:

@@ -14,6 +14,7 @@ it is unreleased) and params_change (/api/params keys added, removed or changed)
 A check that fails keeps the last good hash; past STALE_S without a good check the state is flagged Stale."""
 import hashlib, json, logging, os, re, time, urllib.error, urllib.request, zlib
 from . import db
+from . import swapv2 as _SV
 
 log = logging.getLogger("poascan.protocol")
 BASE = "https://minepoa.com"
@@ -498,7 +499,7 @@ def api(kind=None, limit=500):
         r.pop("detail", None)
         r["server_only"] = r["kind"] == "release" and r.get("release_txid") in so
         r["verifiable"] = None if r["kind"] != "release" else not r["server_only"]
-    return dict(source="minepoa_release_and_client_files", checked_at=m.get("last_check"), last_ok_ts=m.get("last_ok"),
+    out = dict(source="minepoa_release_and_client_files", checked_at=m.get("last_check"), last_ok_ts=m.get("last_ok"),
                 stale=stale(now), stale_after_s=STALE_S, check_errors=m.get("errors"),
                 files=[dict(file=FILE_NAMES[f], url=BASE + p, sha256=(m.get("files") or {}).get(f, {}).get("sha"), bytes=(m.get("files") or {}).get(f, {}).get("bytes"),
                             first_seen=(m.get("files") or {}).get(f, {}).get("first_seen"), last_ok=(m.get("files") or {}).get(f, {}).get("last_ok")) for f, p, _ in FILES],
@@ -509,3 +510,10 @@ def api(kind=None, limit=500):
                      "server_only (release rows): its client_sha256 and web_client_sha256 equal the previous signed release's, so only server, worker or params hashes moved; "
                      "none of those names a public file, so verifiable is false.",
                 url="https://poascan.io/governance?tab=protocol")
+    # WS9 (POASCAN_SWAP_V2, off): with the flag on, add engine_strings (the recognized tx-type vocabulary and the types
+    # seen in the archive split recognized/unknown) from the one cached tx_counts() by_type, no new read. Off: no import,
+    # no key, /api/protocol byte-identical.
+    if _SV.swap_v2_on():
+        from . import analytics as _A
+        out = _SV.apply_protocol(out, (_A.tx_counts() or {}).get("by_type"))
+    return out

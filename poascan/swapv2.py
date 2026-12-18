@@ -1,0 +1,613 @@
+"""Swap v2 (attested release) read helpers (proposal workstream 9, POASCAN_SWAP_V2, off by default).
+
+Pure, read-only building blocks for recognizing minepoa's attested swap v2 and computing its deadlines from
+/api/params. Nothing here reads the database, calls minepoa or touches the public surface: it is wired into the swap
+indexer and /api/v1/swaps behind POASCAN_SWAP_V2. With the flag off every helper is an identity pass through, so the
+146 OpenAPI paths and 63 MCP tools and the /api/health and /api/protocol bodies are unchanged.
+
+Live contract (minepoa v0.158.3-winb, swap_v2_from_ts 1797024600):
+  * An offer is v2 when its swap-offer tx body carries "v": 2 and "release": "attested", for native SOL on solana or
+    native ETH on ethereum or base only. /api/swaps rows carry no v and no release label, so detection reads the body.
+  * Release needs external_final_k (3) distinct external-final attesters (neither maker nor taker), through
+    attest-batch entries that are external-final. A loose {"kind": "att"} attestation never counts for v2.
+  * Deadlines come from /api/params: fill by expires + settle_grace; attest by that + attest_window (D); a dead fill
+    (fewer than k qualifying attestations by D) refunds to the maker after D + att_skew.
+"""
+import json
+import math
+import os
+
+
+def swap_v2_on():
+    """POASCAN_SWAP_V2 on. Off by default keeps /api/v1/swaps byte-identical and adds no version or release_mode field.
+
+    Spec rule 3: a flag is on only for the exact strings "1" or "true" (no strip, no case fold), so "disabled",
+    "flase", "True ", "2", "on" and every other value read off."""
+    return os.environ.get("POASCAN_SWAP_V2", "0") in ("1", "true")
+
+
+# Native pay assets a v2 attested offer is allowed on: (asset, chain).
+V2_PAIRS = frozenset({("SOL", "solana"), ("ETH", "ethereum"), ("ETH", "base")})
+
+
+def detect_version(body):
+    """(version, release_mode) for a swap-offer tx body: version 2 and release_mode "attested" when the body says
+    "v": 2 and "release": "attested" for a native SOL or ETH pair (want.asset / want.chain), else version 1 and
+    "receipt". A non-dict body, a non-native pair or a missing marker all read v1, never guessed up to v2."""
+    if not isinstance(body, dict):
+        return (1, "receipt")
+    want = body.get("want") if isinstance(body.get("want"), dict) else {}
+    pair = (want.get("asset"), want.get("chain"))
+    if body.get("v") == 2 and body.get("release") == "attested" and pair in V2_PAIRS:
+        return (2, "attested")
+    return (1, "receipt")
+
+
+def is_v2(body):
+    """True when the swap-offer tx body is an attested v2 offer."""
+    return detect_version(body)[0] == 2
+
+
+def _i(params, key):
+    """A finite numeric /api/params value, or None (a bool is not a number; Infinity and NaN read as absent so a
+    flag-on detail falls back to the default instead of erroring on int())."""
+    v = params.get(key) if isinstance(params, dict) else None
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
+    return v
+
+
+def _nonneg_int(v):
+    """A non-negative int from v, else 0. A bool, None or non-numeric reads 0; a finite integral float (3.0) reads as
+    that int; a fractional or non-finite float reads 0. Never raises."""
+    if isinstance(v, bool):
+        return 0
+    if isinstance(v, int):
+        return v if v >= 0 else 0
+    if isinstance(v, float) and math.isfinite(v) and v >= 0 and v == int(v):
+        return int(v)
+    return 0
+
+
+def _integral_k(params):
+    """external_final_k from /api/params as an exact integer, or None when absent, non-numeric, a bool, non-finite OR
+    fractional. A fractional k (2.5) is rejected rather than truncated: truncating would silently lower a quorum (2.5
+    reading as 2), so a non-integral published k reads as absent and each caller falls back to its own safe direction
+    (external_final_k() -> default 3, near_quorum_threshold_v2() -> None, slow cadence). Pure."""
+    k = _i(params, "external_final_k")
+    if k is None:
+        return None
+    if isinstance(k, float) and k != int(k):
+        return None
+    return int(k)
+
+
+_NEAR_QUORUM_K_CAP = 10000   # a sane upper bound on the published k, so a bogus 1e300 cannot become a huge int
+
+
+def external_final_k(params):
+    """Distinct external-final attesters a v2 release needs: external_final_k from /api/params, default 3 when absent,
+    below 1 or not an exact integer. A 0 or negative k would otherwise make release_eligible(0, ...) read true with no
+    attesters, and a fractional k would truncate downward, so an invalid, missing or non-integral value reads as the
+    safe default, never trivially eligible and never a silently lowered quorum. A usable but absurdly large k (e.g. a
+    mis-published 1e300) is capped at _NEAR_QUORUM_K_CAP, matching near_quorum_threshold_v2(), so it can never become a
+    runaway int; the cap is far above any real attester count, so a legitimate k is untouched."""
+    k = _integral_k(params)
+    if k is None or k < 1:
+        return 3
+    return min(k, _NEAR_QUORUM_K_CAP)
+
+
+def near_quorum_threshold_v2(params):
+    """The attestation count at which a held v2 fill is rechecked on the fast node cadence instead of the slow one, or
+    None for no near-quorum speed-up. It is external_final_k from /api/params when that is a usable value (a finite
+    number, not a bool, at least 1), else None. Unlike external_final_k(), a missing, non-numeric, bool or sub-1 value
+    does NOT fall back to the default 3 and NEVER to v1's fixed 4: a v2 row with no published k is rechecked on the slow
+    cadence only. A usable but absurdly large k (e.g. a mis-published 1e300) is capped at _NEAR_QUORUM_K_CAP so it can
+    never become a runaway int; the cap is far above any real attester count, so a legitimate k is untouched. A
+    fractional k is rejected (None), never truncated down to a lower quorum. Pure: no database, no upstream read."""
+    k = _integral_k(params)
+    if k is None or k < 1:
+        return None
+    return min(k, _NEAR_QUORUM_K_CAP)
+
+
+def near_quorum_fast(is_v2_row, count, params, v1_threshold):
+    """Whether a held fill qualifies for the fast near-quorum recheck at its current attestation count. A v1 row keeps
+    today's rule, count >= v1_threshold (the indexer's NODE_NEAR_QUORUM). A v2 row uses near_quorum_threshold_v2(params):
+    count >= external_final_k when that param is usable, and no speed-up at all (always False) when it is missing or
+    invalid, never v1's 4. count is read as a non-negative int (a bool, None or non-numeric reads 0); an integral float
+    such as 3.0 (a JSON number) reads as that int, a fractional or non-finite float reads 0. v1_threshold is read as a
+    plain non-negative int, so a bad v1_threshold reads 0 and any count qualifies (the safe direction, never hides a
+    release). Pure: no database, no upstream read, so it is testable with synthetic params."""
+    c = _nonneg_int(count)
+    if is_v2_row:
+        k = near_quorum_threshold_v2(params)
+        return k is not None and c >= k
+    t = v1_threshold if isinstance(v1_threshold, int) and not isinstance(v1_threshold, bool) and v1_threshold >= 0 else 0
+    return c >= t
+
+
+def deadlines(expires_ts, params):
+    """v2 timing from an offer's expires_ts and /api/params, or None when expires_ts is missing:
+      fill_deadline_ts         = expires_ts + swap_v2_settle_grace_s
+      attest_deadline_ts (D)   = fill_deadline_ts + swap_v2_attest_window_s
+      deadfill_refund_after_ts = D + swap_v2_att_skew_s
+    A missing param leaves its field and everything downstream of it None (never guessed)."""
+    if not isinstance(expires_ts, (int, float)) or isinstance(expires_ts, bool):
+        return None
+    exp = int(expires_ts)
+    grace = _i(params, "swap_v2_settle_grace_s")
+    window = _i(params, "swap_v2_attest_window_s")
+    skew = _i(params, "swap_v2_att_skew_s")
+    fill = exp + int(grace) if grace is not None else None
+    d = fill + int(window) if (fill is not None and window is not None) else None
+    refund = d + int(skew) if (d is not None and skew is not None) else None
+    return dict(fill_deadline_ts=fill, attest_deadline_ts=d, deadfill_refund_after_ts=refund)
+
+
+def is_external_final(att):
+    """A v2 payment attestation that counts toward release: an attest-batch entry whose kind is external-final. A loose
+    {"kind": "att"} attestation, or anything that is not a dict, does not count."""
+    return isinstance(att, dict) and att.get("kind") == "external-final"
+
+
+def _att_id(att):
+    """The attester identity of an attest-batch entry: its "attester" (or legacy "id") stripped of surrounding
+    whitespace, as a non-empty string, else None, so a blank or missing identity is ignored rather than counted and
+    " a" and "a" are the same attester. Case is kept as-is: Solana base58 ids are case-sensitive, so lowercasing
+    would wrongly merge distinct attesters."""
+    if not isinstance(att, dict):
+        return None
+    raw = att.get("attester")
+    if not isinstance(raw, str) or not raw.strip():
+        raw = att.get("id")
+    return _s(raw.strip()) if isinstance(raw, str) else None
+
+
+def qualifying_attesters(atts, maker=None, taker=None):
+    """Count of distinct external-final attesters for a v2 release, over an iterable of attest-batch
+    entries: keep only external-final ones (is_external_final), read each one's attester identity (_att_id), drop the
+    maker and the taker by identity, and count the distinct remainder. A loose {"kind": "att"} attestation, a non-dict
+    entry, an entry with no attester identity, and a repeat of the same attester are all ignored; a non-list input
+    reads 0. maker and taker exclude only when they are non-empty strings (None or non-string bounds exclude nothing).
+    This is the qualifying_count that release_view / release_eligible read; it is pure (no database, no upstream read),
+    so it is testable with a synthetic attest-batch."""
+    if not isinstance(atts, (list, tuple)):
+        return 0
+    excluded = {b.strip() for b in (maker, taker) if isinstance(b, str) and b.strip()}
+    seen = set()
+    for att in atts:
+        if not is_external_final(att):
+            continue
+        who = _att_id(att)
+        if who is None or who in excluded:
+            continue
+        seen.add(who)
+    return len(seen)
+
+
+# Container keys an attest-batch tx body may carry its entries under. The live node shape is not pinned in this branch
+# (UNVERIFIED), so the reader is tolerant: the first non-empty list-valued key wins and a bare list body is its own
+# entries. An unrecognized shape, or only empty lists, reads [], which counts 0 and so is never trivially eligible (the
+# safe direction).
+_BATCH_KEYS = ("atts", "attestations", "entries", "batch", "items")
+
+
+def attest_batch_entries(body):
+    """The attestation entries carried by an attest-batch tx body, as a list, for qualifying_attesters. A body that is
+    itself a list is its own entries; a dict body reads the first recognized non-empty list-valued container key
+    (_BATCH_KEYS), so an empty list under an earlier key does not shadow a populated later key
+    ({"atts": [], "entries": [a]} reads [a]); anything else, or only empty lists, reads []. Entries pass through as
+    stored (a non-dict or non-external-final entry is judged later by is_external_final / qualifying_attesters, not
+    here), so this only locates the list. Pure: no database, no upstream read."""
+    if isinstance(body, list):
+        return list(body)
+    if not isinstance(body, dict):
+        return []
+    for k in _BATCH_KEYS:
+        v = body.get(k)
+        if isinstance(v, list) and v:
+            return list(v)
+    return []
+
+
+def qualifying_count_from_batches(bodies, maker=None, taker=None):
+    """qualifying_count for a v2 release aggregated over one or more attest-batch tx bodies: flatten each body's entries
+    (attest_batch_entries) and count the distinct qualifying attesters across all of them under qualifying_attesters
+    semantics (external-final only, maker and taker excluded by identity, distinct, loose {"kind": "att"} ignored). A
+    non-list bodies reads 0; an unrecognized batch shape contributes no entries, so the count can only read low, never
+    trivially eligible. This is the qualifying_count an attest-batch ingest passes to release_view / _apply_release; it
+    is pure (no database, no upstream read), so it is testable with synthetic batches."""
+    if not isinstance(bodies, (list, tuple)):
+        return 0
+    entries = []
+    for b in bodies:
+        entries.extend(attest_batch_entries(b))
+    return qualifying_attesters(entries, maker=maker, taker=taker)
+
+
+def offer_qualifying_count(offer, body):
+    """WS9 S11.2/S11.5: the qualifying external-final attester count for a v2 offer's release block, for _apply_release.
+
+    Confirmed source order: the node-published ``qualified_attestations`` is the qualifying external-final count and is
+    authoritative when present (a non-negative int). When the node has not published one, ingest it from the offer's
+    attest-batch entries (``attest_batch_entries`` is tolerant to the UNVERIFIED live tx shape, reads [] on anything
+    unrecognized) carried in the swap-fill body, counting only external-final attesters with the offer's maker and taker
+    excluded (``qualifying_attesters``). Returns a non-negative int, or None when neither source yields one, so
+    ``release_view`` leaves ``release_eligible`` out rather than read a missing count as not-eligible. Pure: no database,
+    no upstream read, so it is testable with a synthetic offer and body."""
+    if not isinstance(offer, dict):
+        return None
+    qa = offer.get("qualified_attestations")
+    if isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0:
+        return qa
+    ents = attest_batch_entries(body)
+    if not ents:
+        return None
+    return qualifying_attesters(ents, maker=offer.get("maker"), taker=offer.get("taker"))
+
+
+def release_eligible(qualifying_count, params):
+    """True when the count of distinct qualifying external-final attesters reaches external_final_k. A non-int or
+    negative count is never eligible."""
+    if not isinstance(qualifying_count, int) or isinstance(qualifying_count, bool):
+        return False
+    return qualifying_count >= external_final_k(params)
+
+
+def fill_outcome(has_escrow_refund, node_filled, now, expires_ts, params, qualifying_count=None):
+    """Outcome of a v2 attested offer that already has a final swap-fill (S11.1), read-only and pure:
+      "refunded_dead_fill"  a close recorded an escrow refund for the offer (a dead fill: too few qualifying external
+                            final attesters by the deadline, so the maker's escrow went back). This wins over
+                            everything: a refund and a late release cannot both happen, and the ledger's refund is
+                            authoritative, so it is returned even when the node still reads filled.
+      "released"            no escrow refund, the node says filled, and either the attest deadline D has passed or a
+                            qualifying external-final attester count has reached external_final_k.
+      None                  settling: a v2 fill that is neither refunded nor released yet (also a ledger fill the node
+                            has not confirmed, which must never read released).
+    has_escrow_refund is whether an escrow_refund join exists for the offer (close basis.escrow_refunds). node_filled is
+    the node's own filled. now is epoch seconds. D is deadlines(expires_ts, params)["attest_deadline_ts"]; a missing
+    param leaves D None and the deadline alone never releases (only a real qualifying count can). A non-int
+    qualifying_count is ignored (release_eligible reads it false). No database, no upstream read, so it is testable with
+    synthetic inputs."""
+    if has_escrow_refund:
+        return "refunded_dead_fill"
+    if not node_filled:
+        return None
+    d = (deadlines(expires_ts, params) or {}).get("attest_deadline_ts")
+    if d is not None and isinstance(now, (int, float)) and not isinstance(now, bool) and now >= d:
+        return "released"
+    if release_eligible(qualifying_count, params):
+        return "released"
+    return None
+
+
+def release_view(expires_ts, params, qualifying_count=None):
+    """Read-only v2 release summary for the per-offer detail: the external_final_k threshold a release needs, the
+    deadline block (deadlines()), and release_eligible only when a qualifying external-final attester count is known.
+
+    external_final_k always reads (default 3 when /api/params omits it). deadlines is the fill/attest/dead-fill block,
+    None when expires_ts is missing and None in any field whose param is absent (never guessed). release_eligible is
+    added only when qualifying_count is a real int (an attest-batch ingest sets it); until that count exists it is left
+    out, never sent as false, so a client cannot read a missing count as "not eligible". Pure: no database, no upstream
+    read, so it is testable with a synthetic expires_ts and params map."""
+    out = dict(external_final_k=external_final_k(params), deadlines=deadlines(expires_ts, params))
+    if isinstance(qualifying_count, int) and not isinstance(qualifying_count, bool):
+        out["release_eligible"] = release_eligible(qualifying_count, params)
+    return out
+
+
+def attest_pair(qualified_count, params):
+    """Read-only (qualified, required) attestation-progress pair for a v2 attested offer (S11.2), or None when no
+    qualified external-final count is known.
+
+    required is external_final_k from /api/params (default 3). qualified is the node-published qualified external-final
+    count. A non-int, bool or negative qualified_count reads unknown and returns None: until the node publishes a
+    qualified field no pair is shown, never a false "0 of k". payment_attestations is NOT this count: go.md says
+    payment_attestations counts every attester except maker and taker whatever the check, so it is not the qualified
+    external-final set and must not read as progress toward k. The node's qualified field name is UNVERIFIED (a
+    poa_insights change is reported as coming); the caller feature-detects it (node_fields surfaces
+    qualified_attestations) and passes the count here, or None when absent. Pure: no database, no upstream read, so it
+    is testable with a synthetic count and params map."""
+    if not isinstance(qualified_count, int) or isinstance(qualified_count, bool) or qualified_count < 0:
+        return None
+    return dict(qualified=qualified_count, required=external_final_k(params))
+
+
+# ---------------- S11.3 reservation states for open v2 offers (POASCAN_SWAP_V2, off by default) ----------------
+# An intent row holds the offer (one taker per offer, the node's rule) while its state is one of these. Any other state,
+# including a dead intent, frees the offer so another taker can reserve it.
+HOLD_STATES = frozenset({"reserved", "broadcast", "landed"})
+# take_path values POAScan recognizes today (poascan/swap/indexer.py, poascan/takesview.py). A v2 intent's take_path is
+# UNVERIFIED, so an unrecognized value passes through as None, never breaks the row.
+TAKE_PATHS = frozenset({"hosted", "node", "self_custody"})
+# Reservation ttl and the "expires inside the cutoff" window per chain, in seconds (go.md SWAPS v2: 900 s on solana,
+# 3600 s on ethereum and base). The intent response's own ttl_s is preferred when present; this is the fallback ttl and
+# the takeable cutoff. An offer on an unknown chain has no cutoff, so takeable reads unknown rather than guessed.
+V2_CUTOFF_S = {"solana": 900, "ethereum": 3600, "base": 3600}
+
+# Container keys the GET /api/swap-v2-intents/<offer_id> response may carry its rows under. The live shape is UNVERIFIED
+# in this branch, so the reader is tolerant (mirroring attest_batch_entries): a bare list is its own rows, else the first
+# non-empty list-valued key wins; anything else reads no rows (the safe direction: no phantom reservation).
+_INTENT_KEYS = ("intents", "rows", "reservations", "items", "entries")
+
+
+def intent_rows(body):
+    """The intent rows carried by a GET /api/swap-v2-intents/<offer_id> response, as a list. A list body is its own
+    rows; a dict body reads the first recognized non-empty list-valued key (_INTENT_KEYS), so an empty list under an
+    earlier key does not shadow a populated later key; anything else, or only empty lists, reads []. Rows pass through as
+    stored (a non-dict row, or a row with no hold state, is judged later by holding_intent, not here). Pure: no DB, no
+    upstream read."""
+    if isinstance(body, list):
+        return list(body)
+    if not isinstance(body, dict):
+        return []
+    for k in _INTENT_KEYS:
+        v = body.get(k)
+        if isinstance(v, list) and v:
+            return list(v)
+    return []
+
+
+def _pos_int(v):
+    """v as a positive int (finite and > 0), else None: a missing, bool, non-numeric, non-finite or non-positive value
+    reads absent, never guessed."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
+    return int(v) if v > 0 else None
+
+
+def reservation_ttl_s(chain, intent=None):
+    """The reservation ttl in seconds: the intent response's own ttl_s when it is a positive finite number, else the
+    chain fallback (900 s solana, 3600 s ethereum and base), else None for an unknown chain. Pure."""
+    if isinstance(intent, dict):
+        t = _pos_int(intent.get("ttl_s"))
+        if t is not None:
+            return t
+    return V2_CUTOFF_S.get(chain)
+
+
+def _take_path(v):
+    """A recognized take_path (hosted, node, self_custody), else None: an unverified v2 take_path passes through as null,
+    never breaks the row."""
+    return v if v in TAKE_PATHS else None
+
+
+def holding_intent(intents):
+    """The one intent row that holds an offer (state in HOLD_STATES: reserved, broadcast or landed), the newest by
+    created when more than one somehow holds (one taker per offer is the node's rule; POAScan only reads, so it reports
+    the latest). None when nothing holds or intents is not a list. A non-dict row, or a row with no hold state, is
+    ignored. Pure: no DB, no upstream read."""
+    if not isinstance(intents, (list, tuple)):
+        return None
+    held = [i for i in intents if isinstance(i, dict) and i.get("state") in HOLD_STATES]
+    if not held:
+        return None
+    return max(held, key=lambda i: (_pos_int(i.get("created")) or 0))
+
+
+def reservation_fields(intents, chain, expires_ts, now):
+    """Additive reservation fields for an OPEN v2 offer row (S11.3), pure and read-only. Returns only the keys that
+    apply, so a free offer carries no reservation_* fields and a reader never mistakes an absent read for a free offer:
+      reservation_state      the holding intent's state (reserved, broadcast or landed) when an intent holds the offer.
+                             A free offer (no holding intent) and a dead intent leave it out, never a null or made-up value.
+      reserved_until         created + ttl of the holding intent (ttl prefers the intent's ttl_s, else the chain
+                             fallback), when both are known; left out otherwise.
+      reservation_take_path  the holding intent's take_path when recognized (hosted, node, self_custody), else null (an
+                             unverified value passes through as null, never breaks the row). Present only when held.
+      takeable               False when an intent holds the offer, or the offer expires within the chain cutoff (900 s
+                             solana, 3600 s ethereum and base) of now; True when free and past the cutoff. Left out when
+                             the chain cutoff or expires_ts is unknown (unknown, never guessed), unless an intent holds
+                             the offer (then it is False regardless of the cutoff).
+    The caller passes a pre-fetched intents list (the host read is separate), so this is testable with synthetic
+    intents. No DB, no upstream read."""
+    out = {}
+    held = holding_intent(intents)
+    if held is not None:
+        out["reservation_state"] = held.get("state")
+        created = _pos_int(held.get("created"))
+        ttl = reservation_ttl_s(chain, held)
+        if created is not None and ttl is not None:
+            out["reserved_until"] = created + ttl
+        out["reservation_take_path"] = _take_path(held.get("take_path"))
+        out["takeable"] = False   # one taker per offer: a held offer is not takeable, whatever the cutoff
+        return out
+    cutoff = V2_CUTOFF_S.get(chain)
+    exp = expires_ts if isinstance(expires_ts, (int, float)) and not isinstance(expires_ts, bool) else None
+    if cutoff is not None and exp is not None and isinstance(now, (int, float)) and not isinstance(now, bool):
+        out["takeable"] = (int(exp) - int(now)) > cutoff
+    return out
+
+
+def _s(v):
+    """A non-empty string, else None (so a blank or non-string proof field reads as absent, never guessed)."""
+    return v if isinstance(v, str) and v else None
+
+
+# Cap on proof.raw carried in the per-offer detail, so a hostile or oversized on-chain reference cannot bloat the
+# /api/v1/swaps/<offer_id> response. Chosen to comfortably hold a real tx signature or a small raw dict; anything
+# larger is bounded rather than dropped (the ref string still points at the on-chain proof).
+RAW_MAX_CHARS = 2048
+
+
+def _cap_raw(raw):
+    """proof.raw bounded for the per-offer detail. A string longer than RAW_MAX_CHARS is truncated to that length with a
+    trailing "...[truncated]" marker; a dict or list whose compact JSON form exceeds RAW_MAX_CHARS (or is not
+    JSON-serializable) is replaced by a summary {"_truncated": True, "chars": n}; anything within bound, and any other
+    type (including None), passes through as stored. Pure: no database, no upstream read."""
+    if isinstance(raw, str):
+        return raw[:RAW_MAX_CHARS] + "...[truncated]" if len(raw) > RAW_MAX_CHARS else raw
+    if isinstance(raw, (dict, list)):
+        try:
+            n = len(json.dumps(raw, separators=(",", ":"), default=str))
+        except (TypeError, ValueError):
+            n = RAW_MAX_CHARS + 1
+        return {"_truncated": True, "chars": n} if n > RAW_MAX_CHARS else raw
+    return raw
+
+
+def parse_fill(body, taker_chains=None):
+    """Read-only proof and payer for a v2 attested swap-fill tx body, or None when there is nothing to read.
+
+    A v2 fill settles external-chain and carries proof {"chain", "ref", "raw"} and no recv_sig: the receipt
+    signature is the v1 model, so its absence must not fail this parse. Returns
+    dict(chain, ref, raw, payer) when body is a dict with a proof dict, else None. chain and ref read as a
+    non-empty string or None; raw is the on-chain payment reference bounded by _cap_raw (an oversized string is
+    truncated, an oversized dict/list is summarized), None when absent. payer is the taker's verified chains-map
+    address on the proof chain when taker_chains is a
+    {chain: address} map that has that chain, else None (never inferred from anything but the map)."""
+    if not isinstance(body, dict):
+        return None
+    proof = body.get("proof")
+    if not isinstance(proof, dict):
+        return None
+    chain = _s(proof.get("chain"))
+    ref = _s(proof.get("ref"))
+    raw = _cap_raw(proof.get("raw"))
+    payer = None
+    if chain and isinstance(taker_chains, dict):
+        payer = _s(taker_chains.get(chain))
+    return dict(chain=chain, ref=ref, raw=raw, payer=payer)
+
+
+# Unknown tx type tracking (WS9, POASCAN_SWAP_V2 off by default). minepoa v0.158 adds swap v2 tx types and may add more
+# that a POAScan release does not yet recognize. The indexer already stores every tx under its own "type" (a new type is
+# never dropped), so these pure helpers only classify stored types against a recognized vocabulary so a new on-chain type
+# is surfaced generically rather than silently ignored: unknown_type_rows feeds /api/health indexer.unknown_types and
+# engine_strings feeds /api/protocol engine_strings, both wired behind the flag via apply_health and apply_protocol (so
+# with the flag off those two routes gain no key and 146 OpenAPI paths and 63 MCP tools are unchanged). ENGINE_TYPES is a
+# conservative default taken from POAScan's own /chain/txs filter vocabulary plus the swap v2 pay types; the authoritative
+# minepoa v0.158 type list is UNVERIFIED, so the recognized set is the caller's to pass and ENGINE_TYPES is only the
+# fallback. Pure: no database, no upstream read, so every helper is testable with synthetic rows.
+# _ENGINE_FLOOR pins the types POAScan indexes today, including every swap lifecycle key (swap-offer, swap-fill,
+# swap-cancel) the swap package EVENT list carries, so the floor cannot fall behind that list. swapv2 does not reach
+# into the swap package: it enters the explorer only via host.py (the smoke_test swap boundary), so pulling EVENT here
+# would cross that boundary and is instead pinned in the floor and asserted by the drift guard in
+# tools/swap_v2_unknown_test.py (tests may read EVENT directly). The one live-code source folded in is
+# htmlcache.TX_TYPES (the /chain/txs type filter), a local guarded import so swapv2 stays importable standalone and
+# pure; a stale or failed import can only read a real type unknown, never accept an unknown one as known (the safe
+# direction, since an omitted known type surfaces as a false unknown rather than silently swallowing a new on-chain
+# type). Pure: no database, no upstream read.
+_ENGINE_FLOOR = frozenset({
+    "challenge", "grade", "grade-sealed", "attest-batch", "join", "transfer",
+    "beacon", "swap-offer", "swap-fill", "swap-cancel", "chains-update", "identity-link",
+})
+
+
+def _build_engine_types():
+    types = set(_ENGINE_FLOOR)
+    try:
+        from .htmlcache import TX_TYPES
+        types.update(t for t in TX_TYPES if isinstance(t, str) and t.strip())
+    except Exception:
+        pass
+    return frozenset(types)
+
+
+ENGINE_TYPES = _build_engine_types()
+
+
+def _type_str(t):
+    """A tx type as a non-empty string stripped of surrounding whitespace, else None, so a missing, blank or non-string
+    type is never counted as a distinct unknown type and " join" and "join" are the same type."""
+    return t.strip() if isinstance(t, str) and t.strip() else None
+
+
+def _known_set(known):
+    """The recognized vocabulary to classify against: the caller's set when given, else the ENGINE_TYPES fallback. A
+    caller value is coerced to a frozenset of its stripped non-empty string members, so a bare string names the single
+    type it is (known="join" means only "join"), never the set of its characters (which would let "jo" read known by
+    substring); a dict names its keys, any other iterable (a generator, a set view) is materialized the same way, and a
+    non-string, non-iterable (or bytes) value falls back to ENGINE_TYPES."""
+    if known is None:
+        return ENGINE_TYPES
+    if isinstance(known, str):
+        s = known.strip()
+        return frozenset({s}) if s else frozenset()
+    if isinstance(known, (bytes, bytearray)):
+        return ENGINE_TYPES
+    if isinstance(known, dict):
+        known = known.keys()
+    try:
+        members = list(known)
+    except TypeError:
+        return ENGINE_TYPES
+    return frozenset(m.strip() for m in members if isinstance(m, str) and m.strip())
+
+
+def is_known_type(t, known=None):
+    """True when a tx type string is in the recognized engine vocabulary (the caller's known set, or ENGINE_TYPES). A
+    non-string, blank or unrecognized type reads False so it is surfaced as unknown rather than quietly accepted."""
+    s = _type_str(t)
+    return s is not None and s in _known_set(known)
+
+
+def unknown_type_rows(by_type, known=None):
+    """The unknown-type rows for /api/health indexer.unknown_types, from tx_counts()-style [{"type", "n"}] rows: keep
+    only rows whose type is a non-empty string not in the recognized vocabulary, coerce each count to a non-negative int
+    (a missing, bool, float, negative or garbage count reads 0), sum repeats of the same type, and return
+    [{"type": t, "n": n}] sorted by count descending then type ascending (deterministic, stable output). A row that is
+    not a dict, or whose type is blank or non-string, is dropped (it is not a distinct unknown type); a non-list input
+    reads []. Pure: no database, no upstream read."""
+    if not isinstance(by_type, (list, tuple)):
+        return []
+    ks = _known_set(known)
+    agg = {}
+    for r in by_type:
+        if not isinstance(r, dict):
+            continue
+        s = _type_str(r.get("type"))
+        if s is None or s in ks:
+            continue
+        n = r.get("n")
+        n = n if isinstance(n, int) and not isinstance(n, bool) and n >= 0 else 0
+        agg[s] = agg.get(s, 0) + n
+    return [dict(type=t, n=agg[t]) for t in sorted(agg, key=lambda k: (-agg[k], k))]
+
+
+def engine_strings(by_type=None, known=None):
+    """The engine_strings summary for /api/protocol: the recognized tx-type vocabulary POAScan's engine understands, and
+    (when tx_counts()-style [{"type", "n"}] rows are given) the distinct types actually seen in the archive split into
+    recognized and unknown. Returns {"known": [...recognized types, sorted...], "seen": [...distinct non-empty types
+    seen, sorted...], "unknown": [...seen types not recognized, sorted...]}; with no rows, seen and unknown are empty.
+    Pure: no database, no upstream read, so it is testable with synthetic rows."""
+    ks = _known_set(known)
+    seen = set()
+    if isinstance(by_type, (list, tuple)):
+        for r in by_type:
+            if isinstance(r, dict):
+                s = _type_str(r.get("type"))
+                if s is not None:
+                    seen.add(s)
+    return dict(known=sorted(ks), seen=sorted(seen), unknown=sorted(s for s in seen if s not in ks))
+
+
+def apply_health(body, by_type, known=None):
+    """The /api/health wiring. With POASCAN_SWAP_V2 off, return body unchanged (identity), so /api/health stays
+    byte-identical and gains no indexer key. With the flag on, set body["indexer"]["unknown_types"] from
+    tx_counts()-style by_type rows (unknown_type_rows), preserving any existing indexer keys. The server passes the
+    by_type it already has from the one cached tx_counts(), so this adds no database or minepoa read. Pure otherwise:
+    mutates and returns the given body, no upstream read."""
+    if not swap_v2_on():
+        return body
+    ind = body.get("indexer")
+    if not isinstance(ind, dict):
+        ind = {}
+    ind["unknown_types"] = unknown_type_rows(by_type, known)
+    body["indexer"] = ind
+    return body
+
+
+def apply_protocol(out, by_type, known=None):
+    """The /api/protocol wiring. With POASCAN_SWAP_V2 off, return out unchanged (identity), so /api/protocol stays
+    byte-identical and gains no engine_strings key. With the flag on, set out["engine_strings"] (engine_strings) from
+    tx_counts()-style by_type rows. Pure otherwise: mutates and returns the given out, no upstream read."""
+    if not swap_v2_on():
+        return out
+    out["engine_strings"] = engine_strings(by_type, known)
+    return out

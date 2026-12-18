@@ -114,6 +114,109 @@ def swap_flag():
 def swap_flag_version():
     from .. import swapflag as _F
     return _F.version()
+def swap_v2_on():
+    """WS9 (POASCAN_SWAP_V2, off by default): whether the attested swap v2 version/release_mode fields are exposed on
+    the swap rows. A host without this hook reads off (no v2 fields)."""
+    from .. import swapv2 as _V2
+    return _V2.swap_v2_on()
+def swap_v2_version(body):
+    """WS9: (version, release_mode) for a swap-offer body, from the shared detector. v1/receipt for a non-v2 body."""
+    from .. import swapv2 as _V2
+    return _V2.detect_version(body)
+def swap_v2_near_quorum_fast(is_v2, count, params, v1_threshold):
+    """WS9 S11.2: whether a held fill qualifies for the fast node-recheck cadence at its current attestation count,
+    from the shared helper. v1 rows compare count against v1_threshold; v2 rows use external_final_k from /api/params
+    and get no speed-up at all when that param is absent or invalid (never v1's fixed 4). Pure, no DB, no upstream read."""
+    from .. import swapv2 as _V2
+    return _V2.near_quorum_fast(is_v2, count, params, v1_threshold)
+def swap_v2_near_quorum_threshold(params):
+    """WS9 S11.2: the v2 fast-cadence attestation count (external_final_k from /api/params), or None when the param is
+    absent or invalid (a v2 row then stays on the slow cadence, never v1's fixed 4). Pure, no DB, no upstream read."""
+    from .. import swapv2 as _V2
+    return _V2.near_quorum_threshold_v2(params)
+def swap_v2_parse_fill(body, taker_chains=None):
+    """WS9: read-only proof {chain, ref, raw, payer} for a v2 attested swap-fill body, from the shared parser, or None.
+    payer binds only from the taker's verified chains-map on the proof chain, never guessed elsewhere."""
+    from .. import swapv2 as _V2
+    return _V2.parse_fill(body, taker_chains)
+def swap_v2_release_view(expires_ts, params, qualifying_count=None):
+    """WS9: read-only v2 release summary (external_final_k, the deadline block, release_eligible only when a qualifying
+    external-final count is known) from the shared helper. Pure, no DB and no upstream read."""
+    from .. import swapv2 as _V2
+    return _V2.release_view(expires_ts, params, qualifying_count)
+def swap_v2_fill_outcome(has_escrow_refund, node_filled, now, expires_ts, params, qualifying_count=None):
+    """WS9 S11.1: the outcome of a v2 attested offer with a final swap-fill (refunded_dead_fill, released or None for
+    settling) from the shared helper. Pure, no DB and no upstream read."""
+    from .. import swapv2 as _V2
+    return _V2.fill_outcome(has_escrow_refund, node_filled, now, expires_ts, params, qualifying_count)
+def swap_v2_attest_pair(qualified_count, params):
+    """WS9 S11.2: the read-only (qualified, required) attestation-progress pair for a v2 offer, or None when no
+    qualified external-final count is known, from the shared helper. Pure, no DB and no upstream read."""
+    from .. import swapv2 as _V2
+    return _V2.attest_pair(qualified_count, params)
+def swap_v2_offer_qualifying_count(offer, body):
+    """WS9 S11.5: the qualifying external-final attester count for a v2 offer's release block (the node-published
+    qualified_attestations when present, else ingested from the offer's attest-batch entries with maker/taker excluded),
+    or None, from the shared helper. Pure, no DB and no upstream read."""
+    from .. import swapv2 as _V2
+    return _V2.offer_qualifying_count(offer, body)
+
+# ---- S11.3: read-only reservation intents for an OPEN v2 offer (POASCAN_SWAP_V2, off by default) ----
+import re as _re, threading as _threading, time as _time   # noqa: E402
+from collections import OrderedDict as _OrderedDict   # noqa: E402
+_V2_INTENTS = _OrderedDict()           # offer_id -> (fetched_at, rows): the last good copy, for the 503 stale fallback
+_V2_INTENTS_MAX = 256                  # bound: evict the oldest offer, never flush the whole cache
+_V2_INTENTS_LOCK = _threading.Lock()
+V2_INTENTS_TTL_S = 20                   # a good read is reused this long: at most one upstream read per offer per window
+V2_INTENTS_EP = "/api/swap-v2-intents/:id"   # the fetch_log endpoint key (its own backoff, separate from the book read)
+
+def _v2_intents_store(offer_id, now, rows):
+    """Store a good intents read and bound the cache. Re-inserts the offer at the most-recent end, then evicts the
+    OLDEST offer one at a time while over _V2_INTENTS_MAX, so a hot offer's last-good copy survives a flood of new
+    offer ids instead of the whole cache being flushed. Holds the lock; never raises."""
+    with _V2_INTENTS_LOCK:
+        if offer_id in _V2_INTENTS:
+            del _V2_INTENTS[offer_id]      # re-insert so this offer moves to the most-recent end
+        _V2_INTENTS[offer_id] = (now, rows)
+        while len(_V2_INTENTS) > _V2_INTENTS_MAX:
+            _V2_INTENTS.popitem(last=False)   # drop the oldest offer only, keep every other last-good copy
+
+
+def swap_v2_intents(offer_id):
+    """WS9 S11.3 (POASCAN_SWAP_V2): the read-only reservation intents for ONE open v2 offer, as a list, or None when the
+    offer could not be read. On demand only, never a full-book poll: the swap api calls this for an open v2 offer while
+    the flag is on. A good read is cached V2_INTENTS_TTL_S (one upstream read per offer per window) and goes through the
+    host's rate-limited, backed-off minepoa.com client (fetch handles 503 warming and 429). On any failure the last good
+    copy is returned so a 503 keeps the previous reservation view, or None when there was never a good read. Never raises
+    and never writes. UNVERIFIED: the live GET /api/swap-v2-intents/<id> route and its body shape are not probed in this
+    branch; intent_rows tolerates a bare list or a wrapped list and anything else reads no rows."""
+    from .. import swapv2 as _V2
+    if not _V2.swap_v2_on():
+        return None
+    if not isinstance(offer_id, str) or not _re.fullmatch(r"[0-9a-f]{64}", offer_id):
+        return None   # same shape the indexer allowlist accepts for /api/swap-v2-intents/<id> (swaps/<id> style)
+    from .. import indexer as _I
+    now = _time.time()
+    with _V2_INTENTS_LOCK:
+        hit = _V2_INTENTS.get(offer_id)
+        if hit and now - hit[0] < V2_INTENTS_TTL_S:
+            _V2_INTENTS.move_to_end(offer_id)   # LRU on read: a hot offer bumps recency too, so a flood of new offer ids evicts a cold offer first, not this one
+            return hit[1]
+    try:
+        d = _I.fetch("/api/swap-v2-intents/" + offer_id, timeout=8, endpoint=V2_INTENTS_EP, soft=True)
+    except Exception:
+        return hit[1] if hit else None    # Busy, Shed, Missing, Notice: keep the last good copy, never hammer
+    if d is _I.NOT_MODIFIED:
+        return hit[1] if hit else None
+    rows = _V2.intent_rows(d)
+    _v2_intents_store(offer_id, now, rows)
+    return rows
+
+def swap_v2_reservation_fields(intents, chain, expires_ts, now):
+    """WS9 S11.3: the read-only reservation fields (reservation_state, reserved_until, reservation_take_path, takeable)
+    for an open v2 offer row, from the shared helper. Pure, no DB and no upstream read."""
+    from .. import swapv2 as _V2
+    return _V2.reservation_fields(intents, chain, expires_ts, now)
 def fetch_log(endpoint):
     """Last ok / last error of the host's scheduled read of an upstream endpoint (no extra upstream call)."""
     return _db.q1("SELECT last_ok, last_err, err, fails FROM fetch_log WHERE endpoint=?", (endpoint,)) or {}
