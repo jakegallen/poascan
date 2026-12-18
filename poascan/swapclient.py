@@ -62,6 +62,12 @@ def offer(oid):
     """/api/v1/swaps/<offer_id>: {offer, events} or None."""
     try: return _call("/swaps/" + oid) if oid else None
     except Exception: return None
+def intents(oid):
+    """/api/swap-v2-intents/<offer_id>: {offer, intents} or None (POASCAN_SWAP_V2 on, open v2 offers only)."""
+    from . import swapv2 as _SV2
+    if not oid or not _SV2.swap_v2_on(): return None
+    try: return _call("/swap-v2-intents/" + oid)
+    except Exception: return None
 def price_history():
     """/api/v1/swaps/price-history."""
     try: return _call("/swaps/price-history") or []

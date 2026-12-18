@@ -2414,6 +2414,10 @@ table.erows{width:100%;border-collapse:collapse}table.erows td{padding:0}
 }
 .swst{font-weight:600;color:var(--bone-1)}
 .swst-held{color:var(--amber)}
+.swst-settling,.swst-refunded{color:var(--amber)}
+.swst-released{color:var(--green)}
+.tag.v2{color:var(--gold-mid);border-color:var(--gold-edge);text-transform:lowercase;letter-spacing:.02em}
+.v2-intents{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 /* 1.26.451 (390 px pass): touch targets. Short table links (E9, #1) and the footer's shortest link were under 24 px
    wide; a transparent hit area grows them on touch screens without moving any text. */
 @media (pointer:coarse){
