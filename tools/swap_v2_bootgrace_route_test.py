@@ -115,7 +115,6 @@ check("both off: no warming key", "warming" not in h and "warming_ends_at" not i
 check("both off: no swap v2 indexer key", "indexer" not in h)
 check("both off: protocol has no engine_strings key", "engine_strings" not in P.api())
 
-import re   # noqa: E402
 src = open(__file__, encoding="utf-8").read()
 check("no em or en dash", "\u2013" not in src and "\u2014" not in src)
 
