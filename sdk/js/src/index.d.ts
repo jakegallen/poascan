@@ -1081,3 +1081,21 @@ export declare function parseBuyPrepare(reply: unknown): BuyPrepareReply;
 export declare function unsupportedBuyPrepare(): BuyPrepareReply;
 /** Read a prepare refusal off a thrown PoascanError (or its body): { code, busyUntil, retryAfterS, raw }, or null when it is not a known refusal. Pure. */
 export declare function prepareRefused(error: unknown): BuyPrepareRefusal | null;
+
+// S11.5 extension item 12 (spec section 12): fee-aware shape check for a signed Solana v2 swap payment.
+export interface V2PaymentWant { chain?: string; asset?: string; to: string; lamports?: string | number | bigint; amount?: string | number | bigint; custody?: string }
+export interface V2PaymentFeeLeg { to: string; lamports: string | number | bigint }
+export interface V2PaymentLeg { to: string; lamports: string }
+export interface V2PaymentVerdict { ok: boolean; reason: "payment_mismatch" | "chain_unsupported" | "hosted_out_of_scope" | null; detail: string | null; want: V2PaymentLeg | null; fee: V2PaymentLeg | null }
+export interface SolanaPaymentDecode { ok: boolean; error?: string; version?: "legacy" | 0; numSignatures?: number; staticKeys?: string[]; lookups?: number; transfers?: V2PaymentTransfer[]; instructions?: number; allSystem?: boolean }
+export interface V2PaymentTransfer { from: string; to: string; lamports: string }
+/** The Solana System Program id (base58). */
+export declare const SYSTEM_PROGRAM_ID: string;
+/** The reasons checkV2PaymentShape returns: payment_mismatch (shape) plus the scope reasons chain_unsupported and hosted_out_of_scope. */
+export declare const V2_PAYMENT_REASONS: readonly ("payment_mismatch" | "chain_unsupported" | "hosted_out_of_scope")[];
+/** The documented POASwap 1% fee for a want in lamports: ceil(want * 100 / 10000), floor 1. Exact (BigInt). The shape check never hardcodes this; it reads feeLeg.lamports. */
+export declare function expectedV2FeeLamports(wantLamports: string | number | bigint): string | null;
+/** Decode a signed Solana transaction (legacy or v0) into its System transfers. Pure, fails closed (no throw). */
+export declare function decodeSolanaPayment(paymentB64: string): SolanaPaymentDecode;
+/** Fee-aware v2 Solana payment shape check (item 12). Pure: no key, no network, no signature verification. */
+export declare function checkV2PaymentShape(args: { paymentB64: string; want: V2PaymentWant; feeLeg?: V2PaymentFeeLeg | null; taker: string }): V2PaymentVerdict;
