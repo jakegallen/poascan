@@ -2,6 +2,8 @@
 uses a JSDoc or docstring first and falls back to this table; tools/sdk_docs_test.py fails when a public name has neither, so a new
 export cannot ship undocumented. Keys are the JavaScript name or the Python name. No em dashes."""
 DESC = {
+    "SYSTEM_PROGRAM_ID": "The Solana System Program id (the all-zero pubkey, base58 11111111111111111111111111111111); a v2 payment's transfer and fee instructions must target it.",
+    "V2_PAYMENT_REASONS": "The reasons a v2 Solana payment-shape check refuses: payment_mismatch, chain_unsupported, hosted_out_of_scope.",
     # S11.5 item 3 swap v2 hosted take split (unreleased)
     "HOSTED_V2": "The hosted take routes for a swap v2 offer: take_path /api/hosted/swap-take (vault bearer), intent_path /api/hosted/swap-v2-intent (own verified address), link_auto_path /api/link-auto (pk_-only opt-in).",
     "HOSTED_V2_ROUTES": "The route labels hostedV2Decision returns: hosted_vault_take, hosted_byo_intent and v1_hosted.",
