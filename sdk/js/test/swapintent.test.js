@@ -443,6 +443,9 @@ test("hostedV2Decision: own verified address, pk_-only, unknown and non-v2", () 
   assert.equal(pk.reasonCode, "hosted_vault_required");
   // a bare offer-id string is an unknown version: fail closed, do not assume v1
   assert.equal(hostedV2Decision({ offer: "OFR", account: { vault: true } }).reasonCode, "swap_v2_unverified");
+  // poascan #323 item 3: the hint points at the live /api/explorer/tx route, never the paused /api/tx one
+  assert.match(HOSTED_V2_CODES.swap_v2_unverified, /\/api\/explorer\/tx\//);
+  assert.ok(!/\/api\/tx\//.test(HOSTED_V2_CODES.swap_v2_unverified));
   // a known non-2 version routes to the v1 hosted flow
   assert.equal(hostedV2Decision({ offer: { id: "OFR", v: 1 } }).route, HOSTED_V2_ROUTES.v1Hosted);
   // an unsupported want chain

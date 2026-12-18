@@ -788,6 +788,39 @@ async function withOfferTakeLock(offerId, fn) {
 const seenTakeRefs = new Map();   // offer -> Set(ref)
 export const DUPLICATE_REF = "duplicate_ref";
 
+// poascan #323: the reason code the SDK returns when it cannot confirm a swap v2 (attested release) offer and so fails closed.
+// createOfferSafe({ v2: true }) returns it when the created or recovered offer does not come back v: 2 AND release: "attested", and
+// takeFlow returns it when the per-offer version read at /api/explorer/tx is unreadable (never a silent v1 fallback). SDK-only.
+export const SWAP_V2_UNVERIFIED = "swap_v2_unverified";
+
+// poascan #323 item 1: read a v2/attested signal from a create reply or an /api/explorer/tx body. "v2_attested" only when v is 2 AND
+// release is "attested" (top level, or nested under .offer / .body); "not_v2" when either field is present but not that; "unknown"
+// when neither field is present so a network read is still worth trying. Pure: no network, no keys, no money moved.
+const v2AttestedSignal = (obj) => {
+  if (!obj || typeof obj !== "object") return "unknown";
+  const pick = (k) => { for (const layer of [obj, obj.offer, obj.body]) if (layer && typeof layer === "object" && layer[k] != null) return layer[k]; return undefined; };
+  const v = pick("v"), release = pick("release");
+  if (v === undefined && release === undefined) return "unknown";
+  if ((v === 2 || v === "2") && release === "attested") return "v2_attested";
+  return "not_v2";
+};
+
+// poascan #323 item 1: confirm an offer createOfferSafe created or recovered is genuinely v: 2 AND release: "attested", from the
+// create reply or, when the reply is silent, GET /api/explorer/tx/<offer_id>. Returns { ok, source, signal?, error? }. Never throws.
+async function confirmV2Attested(reply, offerId, minepoa, signal) {
+  const fromReply = v2AttestedSignal(reply);
+  if (fromReply === "v2_attested") return { ok: true, source: "reply" };
+  if (isHex64(offerId) && minepoa && typeof minepoa.read === "function") {
+    try {
+      const body = await minepoa.read(`/api/explorer/tx/${offerId}`, { signal });
+      const sig = v2AttestedSignal(body);
+      if (sig === "v2_attested") return { ok: true, source: "explorer" };
+      return { ok: false, source: "explorer", signal: sig };
+    } catch (e) { return { ok: false, source: "explorer_error", error: cleanText(e?.message || e, 80) }; }
+  }
+  return { ok: false, source: "reply", signal: fromReply };
+}
+
 /** W25: did an earlier take on this offer already return this ref? Records it. { duplicateRef, oneTakeCount, refsSeen }. */
 export function noteTakeRef(offerId, ref) {
   if (typeof ref !== "string" || !ref) return { duplicateRef: false, oneTakeCount: null, refsSeen: [] };
@@ -990,8 +1023,16 @@ export async function createOfferSafe(swap, { plan, agent, signer, approve, stor
   };
   if (rec && rec.attempts >= 1) {
     const hit = await found().catch(() => null);
-    if (hit) { await store.set(rkey, { ...rec, offerId: hit.offer_id ?? hit.id ?? null, done: true }); return { status: "found", offerId: hit.offer_id ?? hit.id ?? null, offer: hit }; }
-    if (rec.done) return { status: "found", offerId: rec.offerId };
+    if (hit) {
+      const oid = hit.offer_id ?? hit.id ?? null;
+      await store.set(rkey, { ...rec, offerId: oid, done: true });
+      if (v2 === true) { const vr = await confirmV2Attested(hit, oid, minepoa, signal); if (!vr.ok) return { status: "v2_unverified", reasonCode: SWAP_V2_UNVERIFIED, offerId: oid, offer: hit, v2Check: vr, reasons: ["recovered an offer that could not be confirmed v: 2 and release: attested: fail closed rather than report it as your v2 offer"] }; }
+      return { status: "found", offerId: oid, offer: hit };
+    }
+    if (rec.done) {
+      if (v2 === true) { const vr = await confirmV2Attested(null, rec.offerId, minepoa, signal); if (!vr.ok) return { status: "v2_unverified", reasonCode: SWAP_V2_UNVERIFIED, offerId: rec.offerId, v2Check: vr, reasons: ["recovered an offer that could not be confirmed v: 2 and release: attested: fail closed rather than report it as your v2 offer"] }; }
+      return { status: "found", offerId: rec.offerId };
+    }
     if (rec.attempts >= 2) return { status: "unknown", reasons: ["two sends with the same key and no offer found: stop and report UNKNOWN"] };
     const w = await window(swap, { signal });
     if (!retryOnce || !w.ready || (now() - Date.parse(rec.firstAt)) / 1000 < minWaitS) return { status: "pending_unknown", reasons: [`not found yet: wait (at least ${minWaitS} s, a ready window), then call again with retryOnce: true`], window: w };
@@ -1028,13 +1069,18 @@ export async function createOfferSafe(swap, { plan, agent, signer, approve, stor
   if (!(await lock.acquire(`create:${rec.key}:${rec.attempts + 1}`))) throw new FlowStopped("the create once-lock is held: read state, do not resend");
   rec = { ...rec, attempts: rec.attempts + 1 };
   await store.set(rkey, rec);
-  const r = await sendWrite(minepoa, { method: "GET", path: "/api/hosted/swap-offer", query: { amount: Number(p.amount).toFixed(6), chain: p.chain, asset: p.asset, want_amount: askv.canonical, to: p.to, ttl: p.ttl, ...(test ? { test: true } : {}) }, headers: { "Idempotency-Key": rec.key } },
+  // poascan #323 item 1: a v2 offer sends v: 2 on the hosted request (matching the v2 plan request in plan.js), so the node builds an
+  // attested-release offer rather than the v1 default. A v1 caller (v2 falsy) sends the same bytes as before.
+  const r = await sendWrite(minepoa, { method: "GET", path: "/api/hosted/swap-offer", query: { amount: Number(p.amount).toFixed(6), chain: p.chain, asset: p.asset, want_amount: askv.canonical, to: p.to, ttl: p.ttl, ...(v2 === true ? { v: 2 } : {}), ...(test ? { test: true } : {}) }, headers: { "Idempotency-Key": rec.key } },
     { signer, kind: "swap-offer", context: { params: p }, send, signal });
   if (r.status === "not_accepted") { await lock.clear(`create:${rec.key}:${rec.attempts}`); await store.set(rkey, { ...rec, attempts: rec.attempts - 1 }); return { status: "not_accepted", retryAfterS: r.retryAfterS }; }
   if (r.status === "sent" || r.status === "pending") {
     const id = r.data?.offer_id ?? r.data?.offer ?? r.data?.id ?? null;
     await store.set(rkey, { ...rec, offerId: id, done: r.status === "sent" });
     const tm = testMarkOf(!!test, r.data, null);
+    // poascan #323 item 1: a v2 offer is confirmed v: 2 AND release: attested (from the reply or /api/explorer/tx) before it is
+    // reported created or pending; anything that comes back v1 or non-attested fails closed, so a v2 caller never gets a v1 offer.
+    if (v2 === true) { const vr = await confirmV2Attested(r.data, id, minepoa, signal); if (!vr.ok) return { status: "v2_unverified", reasonCode: SWAP_V2_UNVERIFIED, offerId: id, reply: r.data, key: rec.key, v2Check: vr, reasons: ["the offer was created but could not be confirmed v: 2 and release: attested: fail closed rather than report it created"] }; }
     return { status: r.status === "sent" ? "created" : "pending", offerId: id, reply: r.data, job: r.job, key: rec.key, testRequested: !!test, testAccepted: tm.accepted, testMark: tm };
   }
   return { status: r.status, key: rec.key, reasons: ["outcome unknown: do not resend; read minepoa /api/swaps, then call again"] };
@@ -1345,11 +1391,13 @@ export async function takeFlow(swap, opts = {}) {
   // (attested release) offer. takeFlow does not drive a v2 hosted take (that goes through the intent path: buildV2IntentReserve /
   // buildHostedV2IntentReserve), so a FRESH hosted take on a positively detected v2 offer is refused here, read-only, with nothing
   // written and nothing sent, so the SDK never runs the v1 receipt flow against a v2 offer. The /api/swaps row carries no v/release,
-  // so the version is read from /api/explorer/tx (cached, one read per offer, shared with the self-custody guard). An unreadable
-  // version proceeds as v1: a hosted take is built and paid by the node, not by an SDK-signed payment, so there is no self-custody
-  // fund-loss path here (unlike buildSelfCustodyFill, which fails closed on an unreadable version). A take already out is never blocked on resume.
+  // so the version is read from /api/explorer/tx (cached, one read per offer, shared with the self-custody guard). poascan #323 item 2:
+  // an unreadable version now fails closed with swap_v2_unverified (matching the self-custody builder) rather than proceeding as v1,
+  // so the SDK never runs the v1 receipt flow against an offer whose version it could not confirm. A take already out is never blocked on resume.
   if (!takeSent()) {
     const ver = await resolveOfferVersion(minepoa, offerId, opts.offerVersionCache);
+    if (!ver.read) return out("unsupported", { would: null, reasonCode: SWAP_V2_UNVERIFIED, swapV2: null,
+      reasons: ["could not read the offer version at /api/explorer/tx to confirm swap v1: refusing a hosted take that could run the v1 receipt flow against a v2 (attested release) offer. Retry when minepoa is reachable, or take it through the v2 intent path (buildHostedV2IntentReserve for hosted bring-your-own-bytes, or buildV2IntentReserve around a swap-fill you signed)."] });
     if (ver.isV2) return out("unsupported", { would: null, reasonCode: HOSTED_V2_POLL_UNAVAILABLE, swapV2: true,
       reasons: ["hosted take of a swap v2 (attested release) offer does not run through takeFlow: the SDK would poll the v1 receipt flow, which does not apply to v2. Take it through the v2 intent path (buildHostedV2IntentReserve for hosted bring-your-own-bytes, or buildV2IntentReserve around a swap-fill you signed)."] });
   }

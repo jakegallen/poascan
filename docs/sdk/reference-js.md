@@ -279,6 +279,7 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `subscribeAlerts` | function | `(client: SwapClient, options: { agent: string; offer?: string; url?: string; signer: (u: { kind: "alert-subscribe"; body: Record<string, unknown>;...` | Subscribe to swap alerts. |
 | `SWAP_RELEASE_ON_QUORUM_AT` | const | `1796500800` | Unix seconds when release-on-5th-attestation activates: 2026-12-05 20:00 UTC, 12:00 PM PT. |
 | `SWAP_STAGES` | const | `readonly SwapStage[]` | The stages /track reports, in order. |
+| `SWAP_V2_UNVERIFIED` | const | `"swap_v2_unverified"` | poascan #323: the reason code the SDK returns when it cannot confirm a swap v2 (attested release) offer and so fails closed. |
 | `swapOf` | function | `(client: SwapClient \| PoascanClient \| { swap?: SwapClient }): SwapClient \| unknown` | A SwapClient, or the .swap side of a PoascanClient. |
 | `TAKE_STASH_PATH` | const | `string` | The POASwap path of the wallet-take stash, relative to the /api/v1 base: /take/stash. |
 | `TAKE_STASH_STATES` | const | `readonly TakeStashState[]` | The states a stashed take moves through: waiting_seller, receipt_ready, broadcast, claim_ready, filled, expired, revoked. |

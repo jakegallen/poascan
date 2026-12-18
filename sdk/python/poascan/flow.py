@@ -32,6 +32,11 @@ from .selfcustody import resolve_offer_version as _resolve_offer_version
 # build_hosted_v2_intent_reserve). Not a server flag: an SDK-only, read-only, fail-safe refusal.
 HOSTED_V2_POLL_UNAVAILABLE = "hosted_v2_poll_unavailable"
 
+# poascan #323: the reason code the SDK returns when it cannot confirm a swap v2 (attested release) offer and so fails closed.
+# create_offer_safe(v2=True) returns it when the created or recovered offer does not come back v: 2 AND release: "attested", and
+# take_flow returns it when the per-offer version read at /api/explorer/tx is unreadable (never a silent v1 fallback). SDK-only.
+SWAP_V2_UNVERIFIED = "swap_v2_unverified"
+
 OFFER_STAGES = ("open", "taken", "payment_held_awaiting_receipt", "payment_held", "pending_receipt", "receipt_ready", "awaiting_taker_broadcast", "fill_pending", "filled", "attesting", "settled")
 END_STAGES = ("expired", "cancelled", "refunded", "delisted")
 FLOW_STAGES = ("new", "preflighted", "intent", "approved", "taking", "taken", "payment_held_awaiting_receipt", "receipt_ready", "awaiting_taker_broadcast", "completing", "fill_pending", "filled", "settled", "ended")
@@ -41,6 +46,45 @@ _HEX = re.compile(r"[0-9a-fA-F]{64}")
 
 def _hex(s):
     return bool(_HEX.fullmatch(str(s)))
+
+
+def _v2_attested_signal(obj):
+    """poascan #323 item 1: read a v2/attested signal from a create reply or an /api/explorer/tx body. "v2_attested" only when v is 2
+    AND release is "attested" (top level, or nested under .offer / .body); "not_v2" when either field is present but not that; "unknown"
+    when neither field is present so a network read is still worth trying. Pure: no network, no keys, no money moved."""
+    if not isinstance(obj, dict):
+        return "unknown"
+
+    def pick(k):
+        for layer in (obj, obj.get("offer"), obj.get("body")):
+            if isinstance(layer, dict) and layer.get(k) is not None:
+                return layer.get(k)
+        return None
+    v = pick("v")
+    release = pick("release")
+    if v is None and release is None:
+        return "unknown"
+    if (v == 2 or v == "2") and release == "attested":
+        return "v2_attested"
+    return "not_v2"
+
+
+def _confirm_v2_attested(reply, offer_id, minepoa):
+    """poascan #323 item 1: confirm an offer create_offer_safe created or recovered is genuinely v: 2 AND release: "attested", from
+    the create reply or, when the reply is silent, GET /api/explorer/tx/<offer_id>. Returns {ok, source, signal?, error?}. Never throws."""
+    from_reply = _v2_attested_signal(reply)
+    if from_reply == "v2_attested":
+        return {"ok": True, "source": "reply"}
+    if _hex(offer_id) and minepoa is not None and hasattr(minepoa, "read"):
+        try:
+            body = _minepoa_read(minepoa, "/api/explorer/tx/" + str(offer_id))
+            sig = _v2_attested_signal(body)
+            if sig == "v2_attested":
+                return {"ok": True, "source": "explorer"}
+            return {"ok": False, "source": "explorer", "signal": sig}
+        except E.PoascanError as e:
+            return {"ok": False, "source": "explorer_error", "error": E.clean_text(str(e), 80)}
+    return {"ok": False, "source": "reply", "signal": from_reply}
 
 
 def _iso(t=None):
@@ -1529,8 +1573,16 @@ def create_offer_safe(swap, plan, agent, signer, approve, store=None, lock=None,
         if hit:
             oid = hit.get("offer_id") or hit.get("id")
             store.set(rkey, dict(rec, offer_id=oid, done=True))
+            if v2 is True:
+                vr = _confirm_v2_attested(hit, oid, minepoa)
+                if not vr["ok"]:
+                    return {"status": "v2_unverified", "reason_code": SWAP_V2_UNVERIFIED, "reasonCode": SWAP_V2_UNVERIFIED, "offer_id": oid, "offer": hit, "v2_check": vr, "reasons": ["recovered an offer that could not be confirmed v: 2 and release: attested: fail closed rather than report it as your v2 offer"]}
             return {"status": "found", "offer_id": oid, "offer": hit}
         if rec.get("done"):
+            if v2 is True:
+                vr = _confirm_v2_attested(None, rec.get("offer_id"), minepoa)
+                if not vr["ok"]:
+                    return {"status": "v2_unverified", "reason_code": SWAP_V2_UNVERIFIED, "reasonCode": SWAP_V2_UNVERIFIED, "offer_id": rec.get("offer_id"), "v2_check": vr, "reasons": ["recovered an offer that could not be confirmed v: 2 and release: attested: fail closed rather than report it as your v2 offer"]}
             return {"status": "found", "offer_id": rec.get("offer_id")}
         if rec["attempts"] >= 2:
             return {"status": "unknown", "reasons": ["two sends with the same key and no offer found: stop and report UNKNOWN"]}
@@ -1577,8 +1629,10 @@ def create_offer_safe(swap, plan, agent, signer, approve, store=None, lock=None,
         raise E.FlowStopped("the create once-lock is held: read state, do not resend")
     rec = dict(rec, attempts=rec["attempts"] + 1)
     store.set(rkey, rec)
+    # poascan #323 item 1: a v2 offer sends v: 2 on the hosted request (matching the v2 plan request in plan.py), so the node builds an
+    # attested-release offer rather than the v1 default. A v1 caller (v2 falsy) sends the same bytes as before.
     r = _send_write(minepoa, {"method": "GET", "path": "/api/hosted/swap-offer", "headers": {"Idempotency-Key": rec["key"]},
-                              "query": {**{"amount": f"{float(p['amount']):.6f}", "chain": p["chain"], "asset": p["asset"], "want_amount": askv["canonical"], "to": p["to"], "ttl": p["ttl"]}, **({"test": True} if test else {})}},
+                              "query": {**{"amount": f"{float(p['amount']):.6f}", "chain": p["chain"], "asset": p["asset"], "want_amount": askv["canonical"], "to": p["to"], "ttl": p["ttl"]}, **({"v": 2} if v2 is True else {}), **({"test": True} if test else {})}},
                     signer, "swap-offer", {"params": p}, send)
     if r["status"] == "not_accepted":
         lock.clear(f"create:{rec['key']}:{rec['attempts']}")
@@ -1589,6 +1643,12 @@ def create_offer_safe(swap, plan, agent, signer, approve, store=None, lock=None,
         oid = d.get("offer_id") or d.get("offer") or d.get("id")
         store.set(rkey, dict(rec, offer_id=oid, done=r["status"] == "sent"))
         tm = test_mark_of(bool(test), r["data"], None)
+        # poascan #323 item 1: a v2 offer is confirmed v: 2 AND release: attested (from the reply or /api/explorer/tx) before it is
+        # reported created or pending; anything that comes back v1 or non-attested fails closed, so a v2 caller never gets a v1 offer.
+        if v2 is True:
+            vr = _confirm_v2_attested(r["data"], oid, minepoa)
+            if not vr["ok"]:
+                return {"status": "v2_unverified", "reason_code": SWAP_V2_UNVERIFIED, "reasonCode": SWAP_V2_UNVERIFIED, "offer_id": oid, "reply": r["data"], "key": rec["key"], "v2_check": vr, "reasons": ["the offer was created but could not be confirmed v: 2 and release: attested: fail closed rather than report it created"]}
         return {"status": "created" if r["status"] == "sent" else "pending", "offer_id": oid, "reply": r["data"], "job": r["job"], "key": rec["key"],
                 "test_requested": bool(test), "testRequested": bool(test), "test_accepted": tm["accepted"], "testAccepted": tm["accepted"], "test_mark": tm, "testMark": tm}
     return {"status": r["status"], "key": rec["key"], "reasons": ["outcome unknown: do not resend; read minepoa /api/swaps, then call again"]}
@@ -2179,11 +2239,14 @@ def take_flow(swap, offer_id, signer, approve, store=None, minepoa=None, send=No
     # build_v2_intent_reserve / build_hosted_v2_intent_reserve), so a FRESH hosted take on a positively detected v2 offer is refused
     # here, read-only, with nothing written and nothing sent, so the SDK never runs the v1 receipt flow against a v2 offer. The
     # /api/swaps row carries no v/release, so the version is read from /api/explorer/tx (cached, one read per offer, shared with the
-    # self-custody guard). An unreadable version proceeds as v1: a hosted take is built and paid by the node, not by an SDK-signed
-    # payment, so there is no self-custody fund-loss path here (unlike build_self_custody_fill, which fails closed on an unreadable
-    # version). A take that already went out is never blocked on resume.
+    # self-custody guard). poascan #323 item 2: an unreadable version now fails closed with swap_v2_unverified (matching the
+    # self-custody builder) rather than proceeding as v1, so the SDK never runs the v1 receipt flow against an offer whose version it
+    # could not confirm. A take that already went out is never blocked on resume.
     if not take_sent():
         ver = _resolve_offer_version(minepoa, offer_id, offer_version_cache)
+        if not ver["read"]:
+            return out("unsupported", would=None, reason_code=SWAP_V2_UNVERIFIED, swap_v2=None,
+                       reasons=["could not read the offer version at /api/explorer/tx to confirm swap v1: refusing a hosted take that could run the v1 receipt flow against a v2 (attested release) offer. Retry when minepoa is reachable, or take it through the v2 intent path (build_hosted_v2_intent_reserve for hosted bring-your-own-bytes, or build_v2_intent_reserve around a swap-fill you signed)."])
         if ver["is_v2"]:
             return out("unsupported", would=None, reason_code=HOSTED_V2_POLL_UNAVAILABLE, swap_v2=True,
                        reasons=["hosted take of a swap v2 (attested release) offer does not run through take_flow: the SDK would poll the v1 receipt flow, which does not apply to v2. Take it through the v2 intent path (build_hosted_v2_intent_reserve for hosted bring-your-own-bytes, or build_v2_intent_reserve around a swap-fill you signed)."])

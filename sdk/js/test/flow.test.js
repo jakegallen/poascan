@@ -32,6 +32,9 @@ function net(over = {}) {
     if (p.endsWith("/compose")) return json({ ready: true, summary: { sol_needed: { nonce_rent: 0.001 } } });
     if (p.includes("/status/")) return st.statusFn ? st.statusFn() : json(st.status);
     if (p === "/api/swaps") return json(st.minepoaSwaps);
+    // poascan #323 item 2: an offer's version is read from /api/explorer/tx; default it to a readable v1 swap-offer so v1 flows proceed
+    // (tests that need a v2 or an unreadable version override this via `route`).
+    if (p.startsWith("/api/explorer/tx/")) return json({ id: p.split("/").pop(), type: "swap-offer", v: 1 });
     if (p.startsWith("/api/swap-intents/")) return json(st.intents);
     if (p === "/api/hosted/swap-take") { st.takes++; return st.takeFn ? st.takeFn(st.takes) : json({ ok: true }); }
     if (p.startsWith("/api/v1/swaps/")) return json(st.scanRow || { offer_id: ID, status: "held" });
@@ -294,7 +297,7 @@ test("createOfferSafe: never a blind retry. A timeout leads to a read, not a sec
 
 test("S11.5 item 5: v2 want-min and cancel-grace guards fire on the builders; off is byte-identical", async () => {
   let sends = 0;
-  const countSend = async (u) => { if (u.pathname === "/api/hosted/swap-offer") { sends++; return json({ offer_id: ID }); } };
+  const countSend = async (u) => { if (u.pathname === "/api/hosted/swap-offer") { sends++; return json({ offer_id: ID, v: 2, release: "attested" }); } };
   // want below the v2 minimum (0.001 SOL): refused before approve or send
   const planLow = makerOfferPlan({ pair: "SOL-solana", poa: 25000, wantAmount: 0.0005, verifiedAddress: "HwZm" });
   const nLow = net({ minepoaSwaps: [], route: countSend });
@@ -310,11 +313,13 @@ test("S11.5 item 5: v2 want-min and cancel-grace guards fire on the builders; of
   const nOk = net({ minepoaSwaps: [], route: countSend });
   const rOk = await createOfferSafe(mk(nOk), { plan: planOk, agent: MAKER, signer: signer(), approve: () => true, v2: true, allowOffMarket: true });
   assert.equal(rOk.status, "created"); assert.equal(rOk.offerId, ID); assert.equal(sends, 1);
+  assert.ok(nOk.st.log.some((l) => l.p === "/api/hosted/swap-offer" && /[?&]v=2(&|$)/.test(l.q)));   // poascan #323 item 1: v: 2 on the hosted request
   // v2 off: the same sub-min want is NOT blocked (byte-identical v1 path): it sends
   sends = 0;
   const nOff = net({ minepoaSwaps: [], route: countSend });
   const rOff = await createOfferSafe(mk(nOff), { plan: planLow, agent: MAKER, signer: signer(), approve: () => true, allowOffMarket: true });
   assert.equal(rOff.status, "created"); assert.equal(sends, 1);
+  assert.ok(nOff.st.log.some((l) => l.p === "/api/hosted/swap-offer" && !/[?&]v=2(&|$)/.test(l.q)));   // v1 path is byte-identical: no v=2
   // reclaim: a v2 cancel inside the settle grace is refused before any read or send
   const nGrace = net({ status: { state: "expired_locked", receipt_waiting: false } });
   const inGrace = await reclaim(mk(nGrace), ID, { signer: signer(), approve: () => true, v2: true, expiresTs: 1_000_000, params: { swap_v2_settle_grace_s: 3600 }, now: () => (1_000_000 + 100) * 1000 });
@@ -331,6 +336,53 @@ test("S11.5 item 5: v2 want-min and cancel-grace guards fire on the builders; of
   const past = await reclaim(mk(nPast), ID, { signer: signer(), approve: () => true, v2: true, expiresTs: 1_000_000, params: { swap_v2_settle_grace_s: 3600 }, now: () => (1_000_000 + 4000) * 1000 });
   assert.equal(past.status, "verified");
   assert.equal(nPast.st.log.filter((l) => l.p === "/api/hosted/swap-cancel").length, 1);
+});
+
+test("poascan #323 item 1: createOfferSafe v2 confirms v:2 + release attested on the create path, else fails closed", async () => {
+  const planOk = makerOfferPlan({ pair: "SOL-solana", poa: 25000, wantAmount: 0.02, verifiedAddress: "HwZm" });
+  const opt = { plan: planOk, agent: MAKER, signer: signer(), approve: () => true, v2: true, allowOffMarket: true };
+  // reply confirms v:2 + release attested -> created
+  const nReply = net({ minepoaSwaps: [], route: async (u) => { if (u.pathname === "/api/hosted/swap-offer") return json({ offer_id: ID, v: 2, release: "attested" }); } });
+  assert.equal((await createOfferSafe(mk(nReply), opt)).status, "created");
+  // reply silent, /api/explorer/tx confirms v:2 + release attested -> created
+  const nExp = net({ minepoaSwaps: [], route: async (u) => {
+    if (u.pathname === "/api/hosted/swap-offer") return json({ offer_id: ID });
+    if (u.pathname === `/api/explorer/tx/${ID}`) return json({ id: ID, type: "swap-offer", v: 2, release: "attested" }); } });
+  assert.equal((await createOfferSafe(mk(nExp), opt)).status, "created");
+  // reply is v1 and explorer agrees v1 -> fail closed, never created
+  const nV1 = net({ minepoaSwaps: [], route: async (u) => {
+    if (u.pathname === "/api/hosted/swap-offer") return json({ offer_id: ID, v: 1 });
+    if (u.pathname === `/api/explorer/tx/${ID}`) return json({ id: ID, type: "swap-offer", v: 1 }); } });
+  const rV1 = await createOfferSafe(mk(nV1), opt);
+  assert.equal(rV1.status, "v2_unverified"); assert.equal(rV1.reasonCode, "swap_v2_unverified"); assert.equal(rV1.offerId, ID);
+  // v:2 but release missing (not attested) and explorer unreadable -> fail closed
+  const nNoRel = net({ minepoaSwaps: [], route: async (u) => {
+    if (u.pathname === "/api/hosted/swap-offer") return json({ offer_id: ID, v: 2 });
+    if (u.pathname === `/api/explorer/tx/${ID}`) return json({ error: "nope" }, 404); } });
+  const rNoRel = await createOfferSafe(mk(nNoRel), opt);
+  assert.equal(rNoRel.status, "v2_unverified"); assert.equal(rNoRel.reasonCode, "swap_v2_unverified");
+});
+
+test("poascan #323 item 1: createOfferSafe v2 recovery path verifies via explorer, fails closed when it cannot confirm", async () => {
+  const plan = makerOfferPlan({ pair: "SOL-solana", poa: 25000, wantAmount: 0.012, verifiedAddress: "HwZm" });
+  const offerRow = (ts) => ({ offer_id: ID, maker: MAKER, poa: 25000, want: { amount: 0.012 }, created_ts: ts });
+  const seedAttempt = async () => {
+    const c0 = clk(), store = memoryStateStore(), lock = onceLock();
+    const base = { plan, agent: MAKER, signer: signer(), approve: () => true, store, lock, now: c0.now, v2: true, allowOffMarket: true };
+    const tn = net({ minepoaSwaps: [], route: async (u) => { if (u.pathname === "/api/hosted/swap-offer") throw new TypeError("fetch failed: timeout"); } });
+    assert.equal((await createOfferSafe(mk(tn, c0), base)).status, "unknown");   // attempts -> 1
+    return { base, ts: Math.floor(c0.now() / 1000), c0 };
+  };
+  // recovery that confirms v:2 + attested via /api/explorer/tx -> found
+  { const { base, ts, c0 } = await seedAttempt();
+    const nOk = net({ minepoaSwaps: [offerRow(ts)], route: async (u) => { if (u.pathname === `/api/explorer/tx/${ID}`) return json({ id: ID, type: "swap-offer", v: 2, release: "attested" }); } });
+    const r = await createOfferSafe(mk(nOk, c0), base);
+    assert.equal(r.status, "found"); assert.equal(r.offerId, ID); }
+  // recovery where the explorer read is v1 -> fail closed, not found
+  { const { base, ts, c0 } = await seedAttempt();
+    const nV1 = net({ minepoaSwaps: [offerRow(ts)], route: async (u) => { if (u.pathname === `/api/explorer/tx/${ID}`) return json({ id: ID, type: "swap-offer", v: 1 }); } });
+    const r = await createOfferSafe(mk(nV1, c0), base);
+    assert.equal(r.status, "v2_unverified"); assert.equal(r.reasonCode, "swap_v2_unverified"); assert.equal(r.offerId, ID); }
 });
 
 test("onceLock runs a step one time", async () => {
@@ -428,14 +480,19 @@ test("takeFlow (S11.4b): refuses a fresh hosted take of a v2 offer before any se
   // dryRun reports the same refusal.
   const d = await takeFlow(mk(v2net), { offerId: ID, signer: signer(), approve: () => true, dryRun: true, offerVersionCache: new Map() });
   assert.equal(d.status, "unsupported"); assert.equal(d.reasonCode, HOSTED_V2_POLL_UNAVAILABLE);
-  // Unreadable /api/explorer/tx is not a v2 block: the hosted v1 take proceeds (the node is the authority, no SDK-signed payment).
-  const v1net = takeNet({ route: async (u) => {
-    if (u.pathname === `/api/explorer/tx/${ID}`) return json({ error: "nope" }, 404);
-    if (u.pathname === "/api/hosted/swap-take") { v1net.takeCount = (v1net.takeCount || 0) + 1; v1net.set(v1net.takeCount === 1 ? "held" : "filled"); return json({ ok: true }); }
-    if (u.pathname.startsWith("/api/swap-intents/")) return json(v1net.takeCount ? [{ ref: "R", receipt_ready: true }] : []); } });
-  const v1 = await takeFlow(mk(v1net), { offerId: ID, signer: signer(), approve: () => true, pollS: 1, offerVersionCache: new Map() });
-  assert.equal(v1.status, "filled");
-  assert.ok(takes(v1net).length >= 1);
+  // poascan #323 item 2: an unreadable /api/explorer/tx now fails closed with swap_v2_unverified, not a v1 take.
+  for (const explorer of [() => json({ error: "nope" }, 404), () => json({ error: "warming" }, 503), () => json("not json at all", 200)]) {
+    const store = memoryStateStore();
+    const un = takeNet({ route: async (u) => {
+      if (u.pathname === `/api/explorer/tx/${ID}`) return explorer();
+      if (u.pathname === "/api/hosted/swap-take") { un.takeCount = (un.takeCount || 0) + 1; un.set(un.takeCount === 1 ? "held" : "filled"); return json({ ok: true }); }
+      if (u.pathname.startsWith("/api/swap-intents/")) return json(un.takeCount ? [{ ref: "R", receipt_ready: true }] : []); } });
+    const r = await takeFlow(mk(un), { offerId: ID, signer: signer(), approve: () => true, pollS: 1, store, offerVersionCache: new Map() });
+    assert.equal(r.status, "unsupported");
+    assert.equal(r.reasonCode, "swap_v2_unverified");
+    assert.equal(takes(un).length, 0);                   // the take was never sent
+    assert.equal(store.get(`take:${ID}`), undefined);    // and nothing was written to the store
+  }
 });
 
 test("takeFlow crash and resume: a take whose outcome was lost resumes with the same key and never takes twice", async () => {

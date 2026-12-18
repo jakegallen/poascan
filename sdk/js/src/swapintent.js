@@ -548,13 +548,13 @@ export const HOSTED_V2_ROUTES = Object.freeze({
 export const HOSTED_V2_CODES = Object.freeze({
   hosted_vault_required: "this is a pk_-only account: a hosted take of a v2 offer needs a vault. Opt a mining address into a vault first (go.md \"EXISTING ACCOUNTS: already mining?\" option (a)), then POST /api/link-auto to link it. Never share, paste or send your key.",
   own_verified_use_byo_intent: "an own verified-address account does NOT use the bearer-only /api/hosted/swap-take: it signs its own payment (do NOT broadcast) and reserves via POST /api/hosted/swap-v2-intent. Route with hostedV2Decision and build the body with buildHostedV2IntentReserve.",
-  swap_v2_unverified: "the offer version could not be read: resolve it from GET /api/tx/<offer> before a hosted take (fail closed, do not assume v1).",
+  swap_v2_unverified: "the offer version could not be read: resolve it from GET /api/explorer/tx/<offer> before a hosted take (fail closed, do not assume v1).",
   not_v2_offer: "not a v2 offer: take it through the v1 hosted flow, not the v2 intent split.",
   chain_unsupported: "v2 hosted takes support solana, ethereum and base only.",
 });
 
 // Resolve a v2 verdict from an offer input without a network read. true = v2, false = not v2, null = unknown (caller must resolve
-// from GET /api/tx). Accepts a bare offer-id string (always unknown), or an object carrying isV2 / v / version / release.
+// from GET /api/explorer/tx). Accepts a bare offer-id string (always unknown), or an object carrying isV2 / v / version / release.
 function offerIsV2(offer) {
   if (offer == null || typeof offer === "string") return null;
   if (typeof offer !== "object") return null;

@@ -111,6 +111,7 @@ DESC = {
     "SignatureError": "A webhook signature was missing, stale or wrong.", "RiskLimits": "The risk gate class returned by risk_limits.",
     "MemoryUsageLog": "The in-memory usage log behind the rolling 24 h cap.", "MemoryLockStore": "An in-memory once-lock store.",
     "HOSTED_V2_POLL_UNAVAILABLE": "reasonCode takeFlow returns when it refuses a hosted take of a swap v2 offer: its v1 receipt poll does not apply to v2.",
+    "SWAP_V2_UNVERIFIED": "reasonCode the SDK returns when it cannot confirm a swap v2 (attested release) offer and fails closed: createOfferSafe({v2:true}) when the offer is not confirmed v:2 and release attested, and takeFlow when the version read at /api/explorer/tx is unreadable.",
     # functions
     "signWebhook": "Sign a webhook body with a secret, as the server does: HMAC-SHA256 over timestamp + '.' + body.",
     "updateNotice": "Build the one-line newer-version notice.", "resetUpdateCheck": "Clear the cached update check (tests).",

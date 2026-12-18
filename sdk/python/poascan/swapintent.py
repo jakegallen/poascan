@@ -631,14 +631,14 @@ HOSTED_V2_ROUTES = {
 HOSTED_V2_CODES = {
     "hosted_vault_required": "this is a pk_-only account: a hosted take of a v2 offer needs a vault. Opt a mining address into a vault first (go.md \"EXISTING ACCOUNTS: already mining?\" option (a)), then POST /api/link-auto to link it. Never share, paste or send your key.",
     "own_verified_use_byo_intent": "an own verified-address account does NOT use the bearer-only /api/hosted/swap-take: it signs its own payment (do NOT broadcast) and reserves via POST /api/hosted/swap-v2-intent. Route with hosted_v2_decision and build the body with build_hosted_v2_intent_reserve.",
-    "swap_v2_unverified": "the offer version could not be read: resolve it from GET /api/tx/<offer> before a hosted take (fail closed, do not assume v1).",
+    "swap_v2_unverified": "the offer version could not be read: resolve it from GET /api/explorer/tx/<offer> before a hosted take (fail closed, do not assume v1).",
     "not_v2_offer": "not a v2 offer: take it through the v1 hosted flow, not the v2 intent split.",
     "chain_unsupported": "v2 hosted takes support solana, ethereum and base only.",
 }
 
 
 def _offer_is_v2(offer):
-    """true=v2, false=not v2, None=unknown (resolve from GET /api/tx). Pure. Accepts an offer-id string or an offer dict."""
+    """true=v2, false=not v2, None=unknown (resolve from GET /api/explorer/tx). Pure. Accepts an offer-id string or an offer dict."""
     if offer is None or isinstance(offer, str):
         return None
     if not isinstance(offer, dict):
