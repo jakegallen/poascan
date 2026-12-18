@@ -11,6 +11,17 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.9.4: swap v2 safety fixes for offer creation and hosted takes (`@poascan/sdk` and `poascan`)
+Patch bump covering every SDK change merged since 0.9.3: the three Swap v2 safety fixes in #398, from the Emblem Build spec (poascan#323). Read only and keyless: the SDK never signs, never holds a key and never sends payment. The 1% swap fee stays set and applied once server-side and is only surfaced, never overridden. v1 callers (v2 omitted) send the same bytes as before.
+
+#### Changed
+- #398 item 1, behavior change: `createOfferSafe({ v2: true })` / `create_offer_safe(v2=True)` now sends `v: 2` on the hosted swap-offer request, matching the v2 plan request, and confirms the created or recovered offer comes back `v: 2` AND `release: "attested"`, from the reply or `GET /api/explorer/tx/<offer_id>`. Anything v1 or non-attested fails closed with status `v2_unverified` and reason code `swap_v2_unverified` instead of being reported created or found.
+- #398 item 2, behavior change: `takeFlow` / `take_flow` now fails closed with `swap_v2_unverified` when the per-offer version read at `/api/explorer/tx` fails or returns an unconfirmable body, instead of silently proceeding as v1. This matches the self-custody builder guard. A take already out is never blocked on resume.
+- #398 item 3: the `swap_v2_unverified` hint now points callers at `GET /api/explorer/tx/<offer>` rather than the paused `GET /api/tx/<offer>`.
+
+#### Added
+- `SWAP_V2_UNVERIFIED` reason-code export in both SDKs.
+
 ### SDK 0.9.3: fee-aware Solana v2 payment shape check and swap v2 operator pause (`@poascan/sdk` and `poascan`)
 Patch bump covering every SDK change merged since 0.9.2: the S11.5 extension item 12 same-transaction 1% POASwap fee check (#389) and S11.5 item 7 operator pause (#374), from the Emblem Build spec (poascan#323). Read only and keyless: the SDK never signs, never holds a key and never sends payment. The 1% swap fee stays set and applied once server-side and is only surfaced, never overridden. Additive; no default path changes.
 
