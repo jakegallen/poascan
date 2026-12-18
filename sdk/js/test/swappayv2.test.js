@@ -201,6 +201,37 @@ test("fails closed on garbage base64 and refuses a float want", () => {
   assert.equal(checkV2PaymentShape({ paymentB64: p, want: { ...WANT, lamports: 1.5 }, feeLeg: FEE, taker: TAKER }).ok, false);
 });
 
+test("funds exactness: unsafe-integer Numbers are rejected, bigint and string above MAX_SAFE stay exact", () => {
+  // At 2^53 and above a Number can no longer hold the value exactly, so a Number must be refused in every lamports slot rather than
+  // silently rounded. The exact value is only expressible as a decimal string or a bigint.
+  const UNSAFE_NUM = 2 ** 53;              // 9007199254740992, Number.isSafeInteger === false
+  const BIG = "9007199254740993";          // 2^53 + 1, exact only as a string or a bigint
+  const BIG_FEE = expectedV2FeeLamports(BIG);
+  assert.equal(BIG_FEE, "90071992547410"); // ceil(9007199254740993 * 100 / 10000)
+
+  // expectedV2FeeLamports: the unsafe Number is rejected (null); the string and bigint are exact.
+  assert.equal(expectedV2FeeLamports(UNSAFE_NUM), null);
+  assert.equal(expectedV2FeeLamports(Number.MAX_SAFE_INTEGER + 1), null);
+  assert.equal(expectedV2FeeLamports(9007199254740993n), BIG_FEE);
+
+  const p = buildPayment({ keys: KEYS, transfers: [
+    { fromKey: TAKER, toKey: WANT_TO, lamports: BIG },
+    { fromKey: TAKER, toKey: FEE_TO, lamports: BIG_FEE },
+  ] });
+
+  // want.lamports as an unsafe Number is rejected (no silent rounding into a false match).
+  assert.equal(checkV2PaymentShape({ paymentB64: p, want: { ...WANT, lamports: UNSAFE_NUM }, feeLeg: { to: FEE_TO, lamports: BIG_FEE }, taker: TAKER }).ok, false);
+
+  // want.lamports as a bigint above MAX_SAFE is exact and passes against the matching on-chain transfer.
+  const okBig = checkV2PaymentShape({ paymentB64: p, want: { ...WANT, lamports: 9007199254740993n }, feeLeg: { to: FEE_TO, lamports: BIG_FEE }, taker: TAKER });
+  assert.equal(okBig.ok, true);
+  assert.equal(okBig.want.lamports, BIG);
+
+  // feeLeg.lamports as an unsafe Number is rejected; as a string it is accepted.
+  assert.equal(checkV2PaymentShape({ paymentB64: p, want: { ...WANT, lamports: BIG }, feeLeg: { to: FEE_TO, lamports: UNSAFE_NUM }, taker: TAKER }).ok, false);
+  assert.equal(checkV2PaymentShape({ paymentB64: p, want: { ...WANT, lamports: BIG }, feeLeg: { to: FEE_TO, lamports: BIG_FEE }, taker: TAKER }).ok, true);
+});
+
 test("the browser entry exports the item 12 check too", () => {
   assert.equal(typeof browser.checkV2PaymentShape, "function");
   assert.equal(typeof browser.decodeSolanaPayment, "function");

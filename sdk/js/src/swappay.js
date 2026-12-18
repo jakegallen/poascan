@@ -33,11 +33,13 @@ export const V2_PAYMENT_REASONS = Object.freeze(["payment_mismatch", "chain_unsu
 
 // ---- pure helpers (no key, no network, no node global) ----
 
-// A non-negative integer as a string, from an integer Number, a bigint, or a decimal-free string. Floats, negatives and junk are
-// rejected (null), because lamports are an exact u64 count and must never pass through a float.
+// A non-negative integer as a string, from a safe-integer Number, a bigint, or a decimal-free string. Floats, negatives, unsafe
+// integers (> 2^53 - 1, which a Number can no longer represent exactly) and junk are rejected (null), because lamports are an exact
+// u64 count and must never pass through a value a Number has silently rounded. A u64 above Number.MAX_SAFE_INTEGER must be given as a
+// decimal string or a bigint.
 function u64Str(v) {
   if (typeof v === "bigint") return v >= 0n ? v.toString() : null;
-  if (typeof v === "number") return Number.isInteger(v) && v >= 0 ? String(v) : null;
+  if (typeof v === "number") return Number.isSafeInteger(v) && v >= 0 ? String(v) : null;
   if (typeof v === "string") return /^[0-9]+$/.test(v.trim()) ? v.trim().replace(/^0+(?=\d)/, "") : null;
   return null;
 }
