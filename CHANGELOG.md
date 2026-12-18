@@ -709,6 +709,11 @@ Hardening, in both languages. Existing method names and answer shapes are unchan
 - A server's error message is untrusted: links and URLs are stripped from `error.message` (`str(error)`). `error.body` stays the raw answer.
 - A `Retry-After` above the cap used to be waited for at the cap and retried; it now raises `RetryAfterTooLong`.
 
+## [1.26.465] - 2026-12-18
+
+### Shed-by-reason counts on `/api/status` (busy-errors step 1)
+First step of the busy-errors reduction (#147 Work-for-Build item 2, target 2%): make what the server turns away visible, by reason and by route, so the biggest contributor can be fixed next instead of guessed at. `/api/status` `diagnostics` gains a `sheds` block: `total`, `by_reason` (`busy` = 503 heavy-slot / warming / upstream, `rate_limited` = 429 per-client cap) and `top_endpoints` (the route templates that shed most) over the last 60 minutes. The same summary is added to `/api/telemetry`. Counts come from the in-process telemetry ring (`apitel`) already wired at the single per-response choke point; sheds are tallied for every route including the address and tx PAGES (the heaviest shedders), while page sheds never inflate the API request totals. Template keys only, no IPs, addresses or client ids; resets on restart. Additive: no existing `/api/status` or `/api/telemetry` key changes, and no shedding behavior changes (this measures, it does not yet fix).
+
 ## [1.26.464] - 2026-12-09
 Swap take history and maker records.
 
