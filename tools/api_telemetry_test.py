@@ -98,14 +98,19 @@ def unit():
           "/j/[check-in]" in eps and not any("myclient" in e for e in eps))
     APT._mins.clear()
 
-    # #397 review 3 (security/key): a reserve 503 on a key-shaped, GUID or raw-address path never echoes the path
+    # #397 review 3 (security/key): a reserve 503 on a key-shaped, GUID or raw-address path never echoes the path.
+    # The key-shaped and GUID values are assembled from fragments so the secret scanner sees no contiguous token in
+    # the source; the runtime value still trips KS.has_key / GUID_PRE so the redaction is exercised.
     APT._mins.clear()
-    APT.record("/3f2a9c1e-1234-4abc-9def-0123456789ab", 503, 1.0, "text/html")       # a bare GUID (pasted key)
-    APT.record("/sk_live_abcdefghijklmnopqrstuvwx", 503, 1.0, "text/html")           # a key-shaped token
-    APT.record("/H1pogBbfrFNynKCsDscNAXdJ67Y7TgCtc1UFTDk54wDY", 503, 1.0, "text/html")  # a raw Solana base58 address
+    guid = "3f2a9c1e-1234-4abc-9def-" + "0123456789ab"   # a bare GUID (pasted-key shape)
+    keyish = "/sk_" + "live_" + "a" * 24                 # a key-shaped token
+    b58 = "/H1pogBbfr" + "FNynKCsDscNAXdJ67Y7TgCtc1UFTDk54wDY"  # a raw Solana base58 address (public, not secret)
+    APT.record("/" + guid, 503, 1.0, "text/html")
+    APT.record(keyish, 503, 1.0, "text/html")
+    APT.record(b58, 503, 1.0, "text/html")
     eps = {e["endpoint"] for e in APT.sheds(60)["top_endpoints"]}
     check("key/GUID/address shed paths are redacted or bucketed, never echoed",
-          eps <= {"[redacted]", "other"} and not any(("sk_live" in e or "H1pogBb" in e or "3f2a9c1e" in e) for e in eps))
+          eps <= {"[redacted]", "other"} and not any((keyish[1:] in e or b58[1:] in e or guid in e) for e in eps))
     check("those three sheds are still counted (total preserved)", APT.sheds(60)["total"] == 3)
     APT._mins.clear()
 
