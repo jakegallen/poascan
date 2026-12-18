@@ -489,6 +489,16 @@ export interface HostedV2SwapTakeReply { ok: boolean; version: "v2" | "v1" | "un
 export declare function readHostedV2SwapTake(reply: unknown, opts?: { status?: number }): HostedV2SwapTakeReply;
 export interface V2OutcomeResult { outcome: "released" | "refunded_dead_fill" | "settling" | "unknown"; released: boolean; refunded: boolean; settling: boolean; deadlineTs: number | null; source: string; reason: string }
 export declare function v2Outcome(input: { offer?: string | null; intent?: unknown; refunds?: unknown; balances?: unknown; params?: Record<string, unknown>; nowTs?: number }): V2OutcomeResult;
+
+// S11.5 item 7 (operator pause): the held-fill max age, the pre-reserve pause guard and the held-fill pause decision. Pure; no network, no keys, nothing signed.
+export declare const V2_MAX_TX_AGE_S: number;
+export declare const V2_MAX_TX_AGE_PARAM: string;
+export declare const V2_PAUSED_PARAM: string;
+export declare function v2MaxTxAgeS(params?: Record<string, unknown>): number;
+export interface V2ReservePauseGuardResult { ok: boolean; code: "v2_paused" | null; paused: boolean; reason: string }
+export declare function v2ReservePauseGuard(input?: { state?: unknown; params?: Record<string, unknown> }): V2ReservePauseGuardResult;
+export interface V2PauseHeldDecisionResult { paused: boolean; ageS: number | null; maxTxAgeS: number; stale: boolean | null; resign: boolean; retry: boolean; offerOpen: boolean | null; code: "v2_paused" | null; reason: string }
+export declare function v2PauseHeldDecision(input?: { state?: unknown; fillTs?: number; nowTs?: number; offerExpiresTs?: number; params?: Record<string, unknown> }): V2PauseHeldDecisionResult;
 export declare function isLatched(x: unknown): boolean;
 export interface Warming { warming: boolean; phase: string | null; readyEtaSeconds: number | null; retryAfterSeconds: number | null; startedAt: string | number | null; code: string | null }
 /** Defensive reader for a 503 warm-up body. Never throws. */
