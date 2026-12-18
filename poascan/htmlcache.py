@@ -328,7 +328,7 @@ def drop_empty_domains_pins():
         _wake.set()
     return n
 
-# Swap/tx body recovery item 3 (poascan #323): a warmed page is served from last() at any age, so a pin captured during a
+# Swap/tx body recovery item 3 (poascan issue 323): a warmed page is served from last() at any age, so a pin captured during a
 # health-degraded moment (the /swaps page pinned at 6:56 AM PT with Chain, Swaps and Networks as Down) kept serving long
 # after health recovered and the warmer had not come back around to that path. With POASCAN_WARM_MAX_AGE_S set (> 0), a
 # warm pin at least that many seconds old is no longer served as last-good: the request falls through to a fresh render
