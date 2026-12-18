@@ -369,16 +369,6 @@ def _build(path):
     if path == "/api/swaps/status": return M.swap_status_api(), False
     if path == "/api/swaps/price-history": return M.price_history(), True
     if path == "/api/price": return M.price(), False
-    mi = INTENTS.match(path)
-    if mi:
-        # WS9 item 5 (POASCAN_SWAP_V2): the per-offer v2 reservation intents, lowercase 64-hex offer id. The host helper
-        # returns None when the flag is off, the id is not accepted, or there was never a good read, so the route is a
-        # 404 (absent) with the flag off and byte-identical. Read-only; never a full-book poll.
-        get = getattr(H, "swap_v2_intents", None)
-        rows = get(mi.group(1).lower()) if get else None
-        if rows is None:
-            raise KeyError(path)
-        return {"offer": mi.group(1).lower(), "intents": rows}, False
     m = OFFER.match(path)
     if m:
         d = offer_json(m.group(1))
@@ -448,6 +438,26 @@ def api(path, qs):
     """(rows_or_obj, is_list) for a swap API path, or raises KeyError or MissingOffer.
     In-process /api/swaps/status is the local book and the POASwap flag, so open_offers is the live count.
     The HTTP request path does not use this: server.py serves the pinned clearance copy."""
+    mi = INTENTS.match(path)
+    if mi:
+        # WS9 item 5 (POASCAN_SWAP_V2): per-offer v2 reservation intents. Handled OUTSIDE the cached build so the upstream
+        # read never runs under _cached's analytics lock. Gated on a cheap LOCAL check (flag on, the offer exists, is open
+        # and is v2) BEFORE any minepoa read, so an arbitrary 64-hex id from the public cannot fan out an upstream fetch.
+        oid = mi.group(1).lower()
+        on = getattr(H, "swap_v2_on", None)
+        if not (on and on()):
+            raise KeyError(path)                       # flag off: the route is absent (404), byte-identical
+        r = S.offer(oid)
+        if not r or r.get("status") != "open":
+            raise MissingOffer(oid)                    # unknown or not open: 404, no upstream read
+        body = S.offer_bodies([oid]).get(oid)
+        ver = H.swap_v2_version(body)[0] if body else 1
+        if ver != 2:
+            raise MissingOffer(oid)                    # not a confirmed v2 offer: 404, no upstream read
+        rows = H.swap_v2_intents(oid)                  # the host's own cache + rate-limited client, NOT under the analytics lock
+        if rows is None:
+            raise MissingOffer(oid)
+        return {"offer": oid, "intents": rows}, False
     data, is_list, _ = _cached(path)
     if path == "/api/swaps/status": data = _fresh_age(data)
     if path == "/api/swaps" and is_list:

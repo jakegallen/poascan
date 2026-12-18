@@ -49,41 +49,65 @@ check("unrecognized body is None (never guessed)", V2.offer_qualifying_count({},
 check("non-dict offer is None", V2.offer_qualifying_count("x", {"atts": [ef("a")]}) is None)
 check("bad node count falls back to ingest", V2.offer_qualifying_count({"qualified_attestations": True}, {"atts": [ef("a")]}) == 1)
 
-# ---- GET /api/swap-v2-intents/<id> route (api._build), host stubbed ----
-real = getattr(H, "swap_v2_intents", None)
-try:
-    H.swap_v2_intents = lambda oid: None   # flag off / bad id / no read
-    try:
-        API._build("/api/swap-v2-intents/" + HEX)
-        check("intents route: None from host is a 404", False)
-    except KeyError:
-        check("intents route: None from host is a 404", True)
+# ---- GET /api/swap-v2-intents/<id> route (api.api, OUTSIDE the cached build), gates + host stubbed ----
+# The route is gated on a LOCAL check (flag on, S.offer exists+open, v2) BEFORE any minepoa read, so an arbitrary 64-hex
+# id can never fan out an upstream fetch. Stub H.swap_v2_on, S.offer, S.offer_bodies, H.swap_v2_version, H.swap_v2_intents.
+_sv = {k: getattr(API.H, k, None) for k in ("swap_v2_on", "swap_v2_version", "swap_v2_intents")}
+_so, _sob = API.S.offer, API.S.offer_bodies
 
+
+def route(oid, s_offer=None, v2=True, intents=None):
     seen = {}
-    H.swap_v2_intents = lambda oid: (seen.__setitem__("oid", oid) or [{"taker": "poa1x", "state": "reserved"}])
-    data, is_list = API._build("/api/swap-v2-intents/" + "A" * 64)
-    check("intents route: lowercases the offer id for the host", seen.get("oid") == HEX)
-    check("intents route: returns the lowercased offer", data.get("offer") == HEX)
-    check("intents route: passes the host rows through as intents", data.get("intents") == [{"taker": "poa1x", "state": "reserved"}])
-    check("intents route: not a list body", is_list is False)
-
+    API.H.swap_v2_on = lambda: True
+    API.S.offer = lambda o: s_offer
+    API.S.offer_bodies = lambda ids: {HEX: {"v": 2}} if s_offer else {}
+    API.H.swap_v2_version = lambda b: (2 if v2 else 1, "attested" if v2 else "receipt")
+    API.H.swap_v2_intents = lambda o: (seen.__setitem__("oid", o) or intents)
     try:
-        API._build("/api/swap-v2-intents/not-hex")
-        check("intents route: a non-hex id does not match the route", False)
+        d, is_list = API.api("/api/swap-v2-intents/" + oid, {})
+        return ("ok", d, is_list, seen)
+    except API.MissingOffer:
+        return ("missing", None, None, seen)
     except KeyError:
-        check("intents route: a non-hex id does not match the route", True)
-finally:
-    if real is not None:
-        H.swap_v2_intents = real
+        return ("absent", None, None, seen)
 
-# ---- swaprefund shows the qualified count, never payment_attestations ----
-o = {"status": "held", "payment_attestations": 9, "qualified_attestations": 2}
-html = SR.state_html(o, counts=True)
-check("state_html shows the qualified count", "2 attestations" in html)
-check("state_html does not show payment_attestations as progress", "9 attestations" not in html)
-rows = dict(SR.held_detail_rows({"status": "held", "payment_attestations": 9, "qualified_attestations": 2}))
-check("held_detail_rows carries Qualified attestations", rows.get("Qualified attestations") == "2")
-check("held_detail_rows has no Payment attestations row", "Payment attestations" not in rows)
+
+try:
+    API.H.swap_v2_on = lambda: False
+    try:
+        API.api("/api/swap-v2-intents/" + HEX, {}); check("flag off: route absent (KeyError/404)", False)
+    except KeyError:
+        check("flag off: route absent (KeyError/404)", True)
+
+    check("unknown offer: 404, no upstream read", route(HEX, s_offer=None, intents=[{"x": 1}])[0] == "missing")
+    check("not-open offer: 404", route(HEX, s_offer={"status": "cancelled"}, intents=[{"x": 1}])[0] == "missing")
+    check("open but not v2: 404, no upstream read", route(HEX, s_offer={"status": "open"}, v2=False, intents=[{"x": 1}])[3].get("oid") is None)
+    check("open v2 but no good read: 404", route(HEX, s_offer={"status": "open"}, v2=True, intents=None)[0] == "missing")
+    kind, d, is_list, seen = route("A" * 64, s_offer={"status": "open"}, v2=True, intents=[{"taker": "poa1x", "state": "reserved"}])
+    check("open v2: returns the lowercased offer + intents", kind == "ok" and d.get("offer") == HEX and d.get("intents") == [{"taker": "poa1x", "state": "reserved"}] and is_list is False)
+    check("open v2: the host is called with the lowercased id", seen.get("oid") == HEX)
+    check("a non-hex id does not match the route regex", API.INTENTS.match("/api/swap-v2-intents/not-hex") is None)
+finally:
+    for k, v in _sv.items():
+        if v is not None:
+            setattr(API.H, k, v)
+    API.S.offer, API.S.offer_bodies = _so, _sob
+
+# ---- swaprefund: flag on + v2 shows the qualified count; flag off OR v1 keeps payment_attestations (byte-identical) ----
+os.environ["POASCAN_SWAP_V2"] = "1"
+ov2 = {"status": "held", "version": 2, "payment_attestations": 9, "qualified_attestations": 2}
+html = SR.state_html(ov2, counts=True)
+check("flag on + v2: state_html shows the qualified count, not payment_attestations", "2 attestations" in html and "9 attestations" not in html)
+rows = dict(SR.held_detail_rows(ov2))
+check("flag on + v2: held_detail_rows carries Qualified attestations", rows.get("Qualified attestations") == "2" and "Payment attestations" not in rows)
+# a v1 offer, flag on: unchanged (payment_attestations)
+html_v1 = SR.state_html({"status": "held", "payment_attestations": 9, "qualified_attestations": 2}, counts=True)
+check("flag on + v1 offer: state_html keeps payment_attestations", "9 attestations" in html_v1)
+# flag off: byte-identical, payment_attestations
+os.environ["POASCAN_SWAP_V2"] = "0"
+check("flag off: state_html shows payment_attestations (byte-identical)", "9 attestations" in SR.state_html({"status": "held", "payment_attestations": 9, "qualified_attestations": 2}, counts=True))
+check("flag off: held_detail_rows keeps Payment attestations", dict(SR.held_detail_rows({"status": "held", "payment_attestations": 9})).get("Payment attestations") == "9")
+os.environ.pop("POASCAN_SWAP_V2", None)
 
 print()
 if fails:

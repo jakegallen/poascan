@@ -2,6 +2,7 @@
 txid or refund_txid when present). Cap 20, then Next. Parses unknown shapes without failing."""
 import contextlib
 from . import analytics as A
+from . import swapv2 as _SV2
 from .ui import E, addr_link, poa, table, utc, na, card, flag, rel, lt
 
 # Named field on a public close (basis.escrow_refunds, or the same key at the top of the record).
@@ -184,12 +185,22 @@ def state_html(o, counts=True):
         pl = PHASE_LABEL.get(o.get("phase")) if isinstance(o.get("phase"), str) else None
         if pl:
             out += f' <span class="tag">{E(pl)}</span>'
-        # WS9 item 4: qualified_attestations is the qualifying external-final count; payment_attestations is NOT it
-        # (go.md: it counts every attester whatever the check), so it is never read as progress toward k here. fill_attestations is the last fallback.
-        qa = o.get("qualified_attestations")
-        if not (isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0):
-            fa = o.get("fill_attestations")
-            qa = fa if isinstance(fa, int) and not isinstance(fa, bool) and fa >= 0 else None
+        # WS9 item 4 (POASCAN_SWAP_V2 + a v2 offer only): qualified_attestations is the qualifying external-final count;
+        # payment_attestations is NOT it (go.md: it counts every attester whatever the check), so for a v2 offer it is
+        # never read as progress toward k. Flag off OR a v1 offer keeps the original payment_attestations-first order, so
+        # flag-off live behavior is byte-identical.
+        if _SV2.swap_v2_on() and o.get("version") == 2:
+            qa = o.get("qualified_attestations")
+            if not (isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0):
+                fa = o.get("fill_attestations")
+                qa = fa if isinstance(fa, int) and not isinstance(fa, bool) and fa >= 0 else None
+        else:
+            qa = o.get("payment_attestations")
+            if not (isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0):
+                qa = o.get("qualified_attestations")
+            if not (isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0):
+                fa = o.get("fill_attestations")
+                qa = fa if isinstance(fa, int) and not isinstance(fa, bool) and fa >= 0 else None
         if isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0:
             out += f' <span class="tag">{E("1 attestation" if qa == 1 else str(qa) + " attestations")}</span>'
     if o.get("node_state_stale"):
@@ -215,9 +226,17 @@ def held_detail_rows(o):
         rows.append(("Payment landed", "Yes"))
     elif o.get("payment_landed") is False:
         rows.append(("Payment landed", "No"))
-    qa = o.get("qualified_attestations")   # WS9 item 4: the qualifying external-final count, not payment_attestations
+    # WS9 item 4: a v2 offer with the flag on shows the qualifying external-final count (Qualified attestations); flag off
+    # OR a v1 offer keeps the original Payment attestations label and payment_attestations-first order (byte-identical).
+    if _SV2.swap_v2_on() and o.get("version") == 2:
+        qa = o.get("qualified_attestations"); _att_label = "Qualified attestations"
+    else:
+        qa = o.get("payment_attestations")
+        if not (isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0):
+            qa = o.get("qualified_attestations")
+        _att_label = "Payment attestations"
     if isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0:
-        rows.append(("Qualified attestations", str(qa)))
+        rows.append((_att_label, str(qa)))
     fa = o.get("fill_attestations")
     if isinstance(fa, int) and not isinstance(fa, bool) and fa >= 0:
         rows.append(("Fill attestations", str(fa)))

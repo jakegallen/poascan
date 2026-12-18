@@ -155,7 +155,7 @@ st = SR.state_html(held)
 check("Pending view shows the count when present, and Payment not landed when payment_landed is false",
       "Pending" in st and "Payment not landed" in st and "1 attestation" in st
       and "Landed" not in st and "Awaiting" not in st and "%" not in st and nodash(st))
-held_l = dict(held, payment_landed=True, qualified_attestations=3)   # WS9 item 4: the display reads the qualified count, not payment_attestations
+held_l = dict(held, payment_landed=True, payment_attestations=3)
 held_l["warning"] = SA.node_fields(dict(held, payment_landed=1, status="held"))["warning"]
 stl = SR.state_html(held_l)
 check("Pending view shows Landed and no Payment not landed warning when payment_landed is true",
