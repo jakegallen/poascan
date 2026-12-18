@@ -79,6 +79,36 @@ def unit():
     check("snapshot carries the same sheds summary", APT.snapshot(60)["sheds"]["by_reason"] == {"busy": 2, "rate_limited": 3})
     APT._mins.clear()
 
+    # #397 review 1: a health-report 503 (/api/health, /api/v1/health answer 503 when the feed is degraded) is NOT a shed
+    APT._mins.clear()
+    APT.record("/api/health", 503, 1.0, "application/json")
+    APT.record("/api/v1/health", 503, 1.0, "application/json")
+    APT.record("/api/v1/health/", 503, 1.0, "application/json")   # trailing slash variant
+    sh = APT.sheds(60)
+    check("health-report 503s are excluded from busy sheds", sh["total"] == 0 and sh["by_reason"] == {})
+    check("a health 429 is still a shed (only the status-503 is excluded)",
+          (APT.record("/api/health", 429, 1.0, "application/json"), APT.sheds(60)["by_reason"].get("rate_limited"))[1] == 1)
+    APT._mins.clear()
+
+    # #397 review 2 (privacy): /j check-in paths never store the version/client; they collapse to /j/[check-in]
+    APT._mins.clear()
+    for _ in range(4): APT.record("/j/v2.4/myclient/start", 429, 1.0, "text/html")
+    eps = {e["endpoint"] for e in APT.sheds(60)["top_endpoints"]}
+    check("check-in paths redact to /j/[check-in] (no client id stored)",
+          "/j/[check-in]" in eps and not any("myclient" in e for e in eps))
+    APT._mins.clear()
+
+    # #397 review 3 (security/key): a reserve 503 on a key-shaped, GUID or raw-address path never echoes the path
+    APT._mins.clear()
+    APT.record("/3f2a9c1e-1234-4abc-9def-0123456789ab", 503, 1.0, "text/html")       # a bare GUID (pasted key)
+    APT.record("/sk_live_abcdefghijklmnopqrstuvwx", 503, 1.0, "text/html")           # a key-shaped token
+    APT.record("/H1pogBbfrFNynKCsDscNAXdJ67Y7TgCtc1UFTDk54wDY", 503, 1.0, "text/html")  # a raw Solana base58 address
+    eps = {e["endpoint"] for e in APT.sheds(60)["top_endpoints"]}
+    check("key/GUID/address shed paths are redacted or bucketed, never echoed",
+          eps <= {"[redacted]", "other"} and not any(("sk_live" in e or "H1pogBb" in e or "3f2a9c1e" in e) for e in eps))
+    check("those three sheds are still counted (total preserved)", APT.sheds(60)["total"] == 3)
+    APT._mins.clear()
+
     # bounded: template cap holds and recording never raises on junk
     APT._mins.clear()
     for i in range(APT.MAX_TMPL + 50): APT.record(f"/api/v1/x{i}", 200, 1.0)
