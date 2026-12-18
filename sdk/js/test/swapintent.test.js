@@ -10,6 +10,7 @@ import {
   V2_LATE_PAYMENT_WINDOW_S, v2ReservationTtl, v2CutoffGuard, v2ReservationLife, v2Outcome,
   HOSTED_V2, HOSTED_V2_ROUTES, HOSTED_V2_CODES, hostedV2Decision, classifyHostedV2Reply,
   buildHostedV2SwapTake, readHostedV2SwapTake,
+  V2_MAX_TX_AGE_S, V2_MAX_TX_AGE_PARAM, V2_PAUSED_PARAM, v2MaxTxAgeS, v2ReservePauseGuard, v2PauseHeldDecision,
 } from "../src/index.js";
 
 const PAR = { external_final_k: 3, swap_v2_settle_grace_s: 600, swap_v2_attest_window_s: 1200, swap_v2_att_skew_s: 300 };
@@ -685,4 +686,103 @@ test("v2Outcome never throws on junk input", () => {
   for (const bad of [undefined, {}, { intent: 5 }, { refunds: "x" }, { params: [] }, { intent: { state: "filled", fill_txids: ["t1"], expires_ts: 1000 }, nowTs: "nope", params: PAR }]) {
     assert.doesNotThrow(() => v2Outcome(bad));
   }
+});
+
+test("v2MaxTxAgeS reads the value in force from params, else the documented default", () => {
+  assert.equal(V2_MAX_TX_AGE_S, 1800);
+  assert.equal(V2_MAX_TX_AGE_PARAM, "max_tx_age_s");
+  assert.equal(v2MaxTxAgeS(null), 1800);
+  assert.equal(v2MaxTxAgeS({}), 1800);
+  assert.equal(v2MaxTxAgeS({ max_tx_age_s: 600 }), 600);
+  assert.equal(v2MaxTxAgeS({ max_tx_age_s: "900" }), 900);
+  // bad or non-positive values fall back to the default, never 0 or negative
+  assert.equal(v2MaxTxAgeS({ max_tx_age_s: 0 }), 1800);
+  assert.equal(v2MaxTxAgeS({ max_tx_age_s: -5 }), 1800);
+  assert.equal(v2MaxTxAgeS({ max_tx_age_s: 1.5 }), 1800);
+  assert.equal(v2MaxTxAgeS({ max_tx_age_s: true }), 1800);
+});
+
+test("v2ReservePauseGuard blocks a new reservation while paused, from a reply or the params flag", () => {
+  assert.equal(V2_PAUSED_PARAM, "swap_v2_paused");
+  assert.equal(v2ReservePauseGuard({}).ok, true);
+  assert.equal(v2ReservePauseGuard({ state: {} }).ok, true);
+  assert.equal(v2ReservePauseGuard({ state: { code: "v2_paused" } }).ok, false);
+  assert.equal(v2ReservePauseGuard({ state: "v2_paused" }).ok, false);
+  assert.equal(v2ReservePauseGuard({ params: { swap_v2_paused: true } }).ok, false);
+  assert.equal(v2ReservePauseGuard({ params: { swap_v2_paused: "true" } }).ok, false);
+  assert.equal(v2ReservePauseGuard({ params: { swap_v2_paused: "1" } }).ok, false);
+  assert.equal(v2ReservePauseGuard({ params: { swap_v2_paused: false } }).ok, true);
+  const blocked = v2ReservePauseGuard({ state: { code: "v2_paused" } });
+  assert.equal(blocked.code, "v2_paused");
+  assert.equal(blocked.paused, true);
+});
+
+test("v2PauseHeldDecision keeps polling a fresh held fill and re-signs a stale one while the offer is open", () => {
+  // not paused: nothing to do here
+  const notPaused = v2PauseHeldDecision({ state: {}, fillTs: 1000, nowTs: 2000 });
+  assert.equal(notPaused.paused, false);
+  assert.equal(notPaused.resign, false);
+  assert.equal(notPaused.retry, false);
+  // paused, fresh (within default 1800 s): keep polling, never re-sign
+  const fresh = v2PauseHeldDecision({ state: { code: "v2_paused" }, fillTs: 1000, nowTs: 1500 });
+  assert.equal(fresh.paused, true);
+  assert.equal(fresh.ageS, 500);
+  assert.equal(fresh.stale, false);
+  assert.equal(fresh.retry, true);
+  assert.equal(fresh.resign, false);
+  // paused, stale (>= max_tx_age_s), offer still open: re-sign
+  const stale = v2PauseHeldDecision({ state: { code: "v2_paused" }, fillTs: 1000, nowTs: 1000 + 1800, offerExpiresTs: 9999999999 });
+  assert.equal(stale.stale, true);
+  assert.equal(stale.resign, true);
+  assert.equal(stale.retry, false);
+  assert.equal(stale.offerOpen, true);
+  // paused, stale, but the offer has closed: cannot be taken, stop (never re-sign a dead offer)
+  const closed = v2PauseHeldDecision({ state: { code: "v2_paused" }, fillTs: 1000, nowTs: 5000, offerExpiresTs: 4000 });
+  assert.equal(closed.stale, true);
+  assert.equal(closed.offerOpen, false);
+  assert.equal(closed.resign, false);
+  assert.equal(closed.retry, false);
+  // paused but age unknown: fail closed to keep-polling, never re-sign blind
+  const unknown = v2PauseHeldDecision({ state: { code: "v2_paused" } });
+  assert.equal(unknown.paused, true);
+  assert.equal(unknown.ageS, null);
+  assert.equal(unknown.stale, null);
+  assert.equal(unknown.retry, true);
+  assert.equal(unknown.resign, false);
+  // operator-tuned max age is honored
+  const tuned = v2PauseHeldDecision({ state: { code: "v2_paused" }, fillTs: 1000, nowTs: 1700, offerExpiresTs: 9999999999, params: { max_tx_age_s: 600 } });
+  assert.equal(tuned.maxTxAgeS, 600);
+  assert.equal(tuned.stale, true);
+  assert.equal(tuned.resign, true);
+});
+
+test("v2PauseHeldDecision honors a params-only pause (swap_v2_paused) with no error reply", () => {
+  // a stale held fill, offer open, pause reported only by the GET /api/params flag: re-sign (same as a reply-reported pause)
+  const viaParams = v2PauseHeldDecision({ state: {}, fillTs: 1000, nowTs: 1000 + 1800, offerExpiresTs: 9999999999, params: { swap_v2_paused: true } });
+  assert.equal(viaParams.paused, true);
+  assert.equal(viaParams.stale, true);
+  assert.equal(viaParams.resign, true);
+  // "1" and "true" string forms also read as paused; a fresh held fill keeps polling
+  const freshParams = v2PauseHeldDecision({ fillTs: 1000, nowTs: 1500, params: { swap_v2_paused: "1" } });
+  assert.equal(freshParams.paused, true);
+  assert.equal(freshParams.retry, true);
+  assert.equal(freshParams.resign, false);
+  // not paused: a falsey flag leaves the decision un-paused
+  const off = v2PauseHeldDecision({ fillTs: 1000, nowTs: 1500, params: { swap_v2_paused: false } });
+  assert.equal(off.paused, false);
+});
+
+test("v2PauseHeldDecision fails closed on a stale held fill when the offer open state is unknown", () => {
+  // stale (age known, >= max) but no offerExpiresTs: offerOpen is unknown, so do NOT re-sign blind
+  const noExpiry = v2PauseHeldDecision({ state: { code: "v2_paused" }, fillTs: 1000, nowTs: 1000 + 1800 });
+  assert.equal(noExpiry.stale, true);
+  assert.equal(noExpiry.offerOpen, null);
+  assert.equal(noExpiry.resign, false);
+  assert.equal(noExpiry.retry, false);
+  // an invalid offerExpiresTs reads the same as omitted (offerOpen unknown, fail closed)
+  const badExpiry = v2PauseHeldDecision({ state: { code: "v2_paused" }, fillTs: 1000, nowTs: 2800, offerExpiresTs: "soon" });
+  assert.equal(badExpiry.stale, true);
+  assert.equal(badExpiry.offerOpen, null);
+  assert.equal(badExpiry.resign, false);
+  assert.equal(badExpiry.retry, false);
 });

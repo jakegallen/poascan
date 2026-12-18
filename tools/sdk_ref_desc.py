@@ -2,6 +2,9 @@
 uses a JSDoc or docstring first and falls back to this table; tools/sdk_docs_test.py fails when a public name has neither, so a new
 export cannot ship undocumented. Keys are the JavaScript name or the Python name. No em dashes."""
 DESC = {
+    "V2_MAX_TX_AGE_S": "The documented default seconds a held v2 fill stays valid before the node reports it permanent and it must be re-signed (1800).",
+    "V2_MAX_TX_AGE_PARAM": "The GET /api/params key for the operator-tunable held-fill max age that supersedes the 1800 s default: max_tx_age_s.",
+    "V2_PAUSED_PARAM": "The GET /api/params flag that reports an operator pause of swaps v2 before an error reply comes back: swap_v2_paused.",
     "SYSTEM_PROGRAM_ID": "The Solana System Program id (the all-zero pubkey, base58 11111111111111111111111111111111); a v2 payment's transfer and fee instructions must target it.",
     "V2_PAYMENT_REASONS": "The reasons a v2 Solana payment-shape check refuses: payment_mismatch, chain_unsupported, hosted_out_of_scope.",
     # S11.5 item 3 swap v2 hosted take split (unreleased)
