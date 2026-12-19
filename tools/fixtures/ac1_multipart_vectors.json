@@ -1,0 +1,617 @@
+{
+ "protocol": "AC1",
+ "vectors_version": "1.0.0",
+ "generated": "2026-12-03",
+ "note": "Conformance vectors for AC1 decoders. For each vector, decode txs (in the order given, and in any other order) and compare with expect: every record listed must be present with every field shown, and no other record may exist. Fields not shown are not checked. Addresses and txids are made up; hashes are real sha256. tx = {id, from_addr, to_addr, ts, nonce, memo}; nonce is the author nonce of the transaction. Reference decoder: ac1-decode.mjs next to this archive; runner: conformance/run.mjs.",
+ "vectors": [
+  {
+   "name": "inline-note",
+   "why": "One transaction, one record. The record id is the txid.",
+   "txs": [
+    {
+     "id": "tx001",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 100,
+     "nonce": 1,
+     "memo": "AC1|t|hello ledger"
+    }
+   ],
+   "expect": [
+    {
+     "id": "tx001",
+     "kind": "inline",
+     "author": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "text": "hello ledger"
+    }
+   ]
+  },
+  {
+   "name": "multipart-sealed",
+   "why": "Two parts and a seal from one author assemble and verify.",
+   "txs": [
+    {
+     "id": "tx002",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 100,
+     "nonce": 1,
+     "memo": "AC1|m|aaaa1111|01/02|first half, "
+    },
+    {
+     "id": "tx003",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 101,
+     "nonce": 2,
+     "memo": "AC1|m|aaaa1111|02/02|second half"
+    },
+    {
+     "id": "tx004",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 102,
+     "nonce": 3,
+     "memo": "AC1|s|aaaa1111|sha256:8b4756ee8369020609b69fad9fc7e13db5500dbfd410b70e50a4d2a03e37c7bc"
+    }
+   ],
+   "expect": [
+    {
+     "id": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:aaaa1111",
+     "kind": "multipart",
+     "author": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "text": "first half, second half",
+     "complete": true,
+     "verified": true,
+     "contested": false
+    }
+   ]
+  },
+  {
+   "name": "read-order-independent",
+   "why": "The same three transactions read seal first, parts reversed. Same record.",
+   "txs": [
+    {
+     "id": "tx007",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 102,
+     "nonce": 3,
+     "memo": "AC1|s|bbbb2222|sha256:8ab63e29a4ba14e4e1688f9c15e5af90895421358c945b0431f85d66977bd3d2"
+    },
+    {
+     "id": "tx006",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 101,
+     "nonce": 2,
+     "memo": "AC1|m|bbbb2222|02/02|two"
+    },
+    {
+     "id": "tx005",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 100,
+     "nonce": 1,
+     "memo": "AC1|m|bbbb2222|01/02|one "
+    }
+   ],
+   "expect": [
+    {
+     "id": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:bbbb2222",
+     "kind": "multipart",
+     "author": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "text": "one two",
+     "complete": true,
+     "verified": true,
+     "contested": false
+    }
+   ]
+  },
+  {
+   "name": "foreign-part-later",
+   "why": "Another address sends a later part reusing the msgid and seq. It must not replace the part or the byline: it is a different (incomplete) record under its own author.",
+   "txs": [
+    {
+     "id": "tx008",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 100,
+     "nonce": 1,
+     "memo": "AC1|m|cccc3333|01/02|the author "
+    },
+    {
+     "id": "tx009",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 101,
+     "nonce": 2,
+     "memo": "AC1|m|cccc3333|02/02|wrote this"
+    },
+    {
+     "id": "tx010",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 102,
+     "nonce": 3,
+     "memo": "AC1|s|cccc3333|sha256:899aeeafafe0cc6309b9eb8b978ba69810a71c3b8bb1bb2b18008f00141b90cc"
+    },
+    {
+     "id": "tx011",
+     "from_addr": "poa1OtherBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 500,
+     "nonce": 7,
+     "memo": "AC1|m|cccc3333|02/02|was replaced"
+    }
+   ],
+   "expect": [
+    {
+     "id": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:cccc3333",
+     "kind": "multipart",
+     "author": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "text": "the author wrote this",
+     "complete": true,
+     "verified": true,
+     "contested": false
+    },
+    {
+     "id": "poa1OtherBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB:cccc3333",
+     "kind": "multipart",
+     "author": "poa1OtherBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+     "complete": false,
+     "verified": false,
+     "contested": false
+    }
+   ]
+  },
+  {
+   "name": "foreign-part-earlier",
+   "why": "Another address sends a part for the msgid BEFORE the author does. A first-seen rule that ignores the author would break the seal; the record must still verify.",
+   "txs": [
+    {
+     "id": "tx012",
+     "from_addr": "poa1OtherBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 50,
+     "nonce": 7,
+     "memo": "AC1|m|dddd4444|01/02|squatted "
+    },
+    {
+     "id": "tx013",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 100,
+     "nonce": 1,
+     "memo": "AC1|m|dddd4444|01/02|genuine "
+    },
+    {
+     "id": "tx014",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 101,
+     "nonce": 2,
+     "memo": "AC1|m|dddd4444|02/02|text"
+    },
+    {
+     "id": "tx015",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 102,
+     "nonce": 3,
+     "memo": "AC1|s|dddd4444|sha256:844ebe8a4526f11ceea1e17409458342f7ca0245311439f9aa162636e9f26269"
+    }
+   ],
+   "expect": [
+    {
+     "id": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:dddd4444",
+     "kind": "multipart",
+     "author": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "text": "genuine text",
+     "complete": true,
+     "verified": true,
+     "contested": false
+    },
+    {
+     "id": "poa1OtherBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB:dddd4444",
+     "kind": "multipart",
+     "author": "poa1OtherBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+     "complete": false,
+     "verified": false,
+     "contested": false
+    }
+   ]
+  },
+  {
+   "name": "identical-resend",
+   "why": "The author sends the same part twice (a retry). Not a conflict: counted as a re-send, record unchanged.",
+   "txs": [
+    {
+     "id": "tx016",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 100,
+     "nonce": 1,
+     "memo": "AC1|m|eeee5555|01/01|once"
+    },
+    {
+     "id": "tx017",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 130,
+     "nonce": 2,
+     "memo": "AC1|m|eeee5555|01/01|once"
+    },
+    {
+     "id": "tx018",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 131,
+     "nonce": 3,
+     "memo": "AC1|s|eeee5555|sha256:200651a8b2d5912f692db89468a7d47d86a3ed6844f48f1b15f2be1d9c9a7e5e"
+    }
+   ],
+   "expect": [
+    {
+     "id": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:eeee5555",
+     "kind": "multipart",
+     "author": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "text": "once",
+     "complete": true,
+     "verified": true,
+     "contested": false,
+     "resends": 1
+    }
+   ]
+  },
+  {
+   "name": "author-rewrite-later",
+   "why": "The author writes a different chunk for a held slot 40 nonces later. First written stays canonical; the record is CONTESTED and lists the variant with its nonce gap.",
+   "txs": [
+    {
+     "id": "tx019",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 100,
+     "nonce": 1,
+     "memo": "AC1|m|ffff6666|01/02|original "
+    },
+    {
+     "id": "tx020",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 101,
+     "nonce": 2,
+     "memo": "AC1|m|ffff6666|02/02|ending"
+    },
+    {
+     "id": "tx021",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 102,
+     "nonce": 3,
+     "memo": "AC1|s|ffff6666|sha256:63992f0ff9ee4cf6c0868155189a689fde56974748460c9c8b4d2876c3a05281"
+    },
+    {
+     "id": "tx022",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 9000,
+     "nonce": 42,
+     "memo": "AC1|m|ffff6666|02/02|rewrite"
+    }
+   ],
+   "expect": [
+    {
+     "id": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:ffff6666",
+     "kind": "multipart",
+     "author": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "text": "original ending",
+     "complete": true,
+     "verified": true,
+     "contested": true,
+     "variants": [
+      {
+       "seq": 2,
+       "canonical_txid": "tx020",
+       "others": [
+        {
+         "txid": "tx022",
+         "value": "rewrite",
+         "nonce_gap": 40
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "seal-matches-later-variant",
+   "why": "Two different writes for one slot, and the seal matches the LATER one. Canonical is still the first; it fails the seal, and the record says the seal matches a non-canonical variant. Read newest first to show the result does not depend on read order.",
+   "txs": [
+    {
+     "id": "tx025",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 102,
+     "nonce": 3,
+     "memo": "AC1|s|gggg7777|sha256:16367aacb67a4a017c8da8ab95682ccb390863780f7114dda0a0e0c55644c7c4"
+    },
+    {
+     "id": "tx024",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 101,
+     "nonce": 2,
+     "memo": "AC1|m|gggg7777|01/01|second"
+    },
+    {
+     "id": "tx023",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 100,
+     "nonce": 1,
+     "memo": "AC1|m|gggg7777|01/01|first"
+    }
+   ],
+   "expect": [
+    {
+     "id": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:gggg7777",
+     "kind": "multipart",
+     "author": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "text": "first",
+     "complete": true,
+     "verified": false,
+     "contested": true,
+     "seal_matches_noncanonical": true,
+     "variants": [
+      {
+       "seq": 1,
+       "canonical_txid": "tx023",
+       "others": [
+        {
+         "txid": "tx024",
+         "value": "second",
+         "nonce_gap": 1
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "missing-seal",
+   "why": "All parts present, no seal: incomplete, not verified.",
+   "txs": [
+    {
+     "id": "tx026",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 100,
+     "nonce": 1,
+     "memo": "AC1|m|hhhh8888|01/02|no "
+    },
+    {
+     "id": "tx027",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 101,
+     "nonce": 2,
+     "memo": "AC1|m|hhhh8888|02/02|seal"
+    }
+   ],
+   "expect": [
+    {
+     "id": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:hhhh8888",
+     "kind": "multipart",
+     "author": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "text": "no seal",
+     "complete": false,
+     "verified": false,
+     "contested": false
+    }
+   ]
+  },
+  {
+   "name": "seal-mismatch",
+   "why": "Complete, but the text does not hash to the seal. Shown as a mismatch, never hidden.",
+   "txs": [
+    {
+     "id": "tx028",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 100,
+     "nonce": 1,
+     "memo": "AC1|m|iiii9999|01/01|what was sent"
+    },
+    {
+     "id": "tx029",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 101,
+     "nonce": 2,
+     "memo": "AC1|s|iiii9999|sha256:ec367b1fa9e947901ad90826febb6e2629be60deb161a3839cd7697d6e1adfa7"
+    }
+   ],
+   "expect": [
+    {
+     "id": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:iiii9999",
+     "kind": "multipart",
+     "author": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "text": "what was sent",
+     "complete": true,
+     "verified": false,
+     "contested": false
+    }
+   ]
+  },
+  {
+   "name": "competing-seals",
+   "why": "Two seals for one record. The first written is canonical; the second is listed as a variant.",
+   "txs": [
+    {
+     "id": "tx030",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 100,
+     "nonce": 1,
+     "memo": "AC1|m|jjjj0000|01/01|text"
+    },
+    {
+     "id": "tx032",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 300,
+     "nonce": 9,
+     "memo": "AC1|s|jjjj0000|sha256:ed886d735b3ed7db324ddfcfa30187c3fac4182f623a79e2b8c54ebf92a38a3a"
+    },
+    {
+     "id": "tx031",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 101,
+     "nonce": 2,
+     "memo": "AC1|s|jjjj0000|sha256:982d9e3eb996f559e633f4d194def3761d909f5a3b647d1a851fead67c32c9d1"
+    }
+   ],
+   "expect": [
+    {
+     "id": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:jjjj0000",
+     "kind": "multipart",
+     "author": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "text": "text",
+     "complete": true,
+     "verified": true,
+     "contested": true,
+     "variants": [
+      {
+       "seq": 0,
+       "canonical_txid": "tx031",
+       "others": [
+        {
+         "txid": "tx032",
+         "value": "ed886d735b3ed7db324ddfcfa30187c3fac4182f623a79e2b8c54ebf92a38a3a",
+         "nonce_gap": 7
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "conflicting-totals",
+   "why": "Parts of one record declare different totals. The first-written part sets the length; the record is contested.",
+   "txs": [
+    {
+     "id": "tx033",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 100,
+     "nonce": 1,
+     "memo": "AC1|m|kkkk1212|01/02|a"
+    },
+    {
+     "id": "tx034",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 101,
+     "nonce": 2,
+     "memo": "AC1|m|kkkk1212|02/03|b"
+    },
+    {
+     "id": "tx035",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 102,
+     "nonce": 3,
+     "memo": "AC1|s|kkkk1212|sha256:fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603"
+    }
+   ],
+   "expect": [
+    {
+     "id": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:kkkk1212",
+     "kind": "multipart",
+     "author": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "text": "ab",
+     "parts_total": 2,
+     "complete": true,
+     "verified": true,
+     "contested": true,
+     "total_conflict": true
+    }
+   ]
+  },
+  {
+   "name": "malformed-envelope",
+   "why": "An AC1 memo that does not parse (here a seal clipped by the 140-char memo cap) is kept as a malformed record, not dropped.",
+   "txs": [
+    {
+     "id": "tx036",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 100,
+     "nonce": 1,
+     "memo": "AC1|s|llll3434|sha256:0123abcd"
+    }
+   ],
+   "expect": [
+    {
+     "id": "tx036",
+     "kind": "malformed",
+     "author": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "raw": "AC1|s|llll3434|sha256:0123abcd"
+    }
+   ]
+  },
+  {
+   "name": "anchors",
+   "why": "Blob and bundle anchors carry a hash, never content. Non-AC1 memos are ignored.",
+   "txs": [
+    {
+     "id": "tx037",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 100,
+     "nonce": 1,
+     "memo": "AC1|b|sha256:139d544b821b13ebea14f1b0fe18577222e415c2966e3a3511c4196055232202|report.md"
+    },
+    {
+     "id": "tx038",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 101,
+     "nonce": 2,
+     "memo": "AC1|d|sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945|12|daily"
+    },
+    {
+     "id": "tx039",
+     "from_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "to_addr": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "ts": 102,
+     "nonce": 3,
+     "memo": "gm"
+    }
+   ],
+   "expect": [
+    {
+     "id": "tx037",
+     "kind": "blob",
+     "author": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "hash": "139d544b821b13ebea14f1b0fe18577222e415c2966e3a3511c4196055232202",
+     "hint": "report.md"
+    },
+    {
+     "id": "tx038",
+     "kind": "bundle",
+     "author": "poa1AuthorAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+     "hash": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+     "count": 12,
+     "hint": "daily"
+    }
+   ]
+  }
+ ]
+}

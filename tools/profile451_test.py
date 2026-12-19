@@ -29,7 +29,7 @@ def page(a, q=""):
 h = page(A1)
 check("tab: Swaps chip with the count", re.search(r'\?tab=swaps"[^>]*>Swaps <small>4</small>', h) is not None)
 h = page(A1, "tab=swaps")
-body = h.split('id="swaps"')[1] if 'id="swaps"' in h else ""
+body = (h.split('id="swaps"')[1] if 'id="swaps"' in h else "").split('id="pnl"')[0]
 check("Offers card renders", bool(body) and ">Offers<" in h)
 check("labels: Pending with Payment not landed, Released, Open, Filled (a ledger fill the node has not confirmed)",
       "Pending" in body and "Payment not landed" in body and "Released" in body and "Open" in body and "Filled" in body)
@@ -37,7 +37,7 @@ check("side: Maker for its own offers, Taker for the one it took", body.count(">
 check("a fill links its tx", "/tx/" + "ab" * 32 in body)
 check("no fee text and no dash on the tab", "1%" not in body and "fee" not in body.lower() and "\u2014" not in body and "\u2013" not in body)
 h2 = page(A2, "tab=swaps")
-check("20 a page with Next", "offset=20" in h2 and h2.split('id="swaps"')[1].count("<tr") <= 21 + 1)
+check("20 a page with Next", "offset=20" in h2 and h2.split('id="swaps"')[1].split('id="pnl"')[0].count("<tr") <= 21 + 1)
 p2 = page(A2, "tab=swaps&offset=20").split('id="swaps"')[1].split("</section>")[0]
 check(f"page 2 shows the other 12 ({p2.count('<tr') - 1} rows)", p2.count("<tr") - 1 == 12)
 h3 = page(A3)

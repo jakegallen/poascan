@@ -982,6 +982,11 @@ def last_eligible():
             if n > out.get(a, -1): out[a] = n
     return out
 
+# Dec 9 2026: "Established until E<n>" warns when the estimated drop is this many closes away or fewer. go.md: standing
+# "lasts ~6 days (26 epochs) without a passing answer", "once or twice a day is ideal" and "a missed day is safe". 8 closes is
+# about 48 h at 6 h epochs: two missed days, so the warning starts while one missed day is still safe. Documented on /about.
+ESTAB_WARN_CLOSES = 8
+
 def established_expiry_est(a):
     """When an established Agent is removed under minepoa's engine (estfold.py): close L + estab_ttl + 1, where L is its last
     challenge_eligible close in this segment (-1 when none). established_expires_basis says how. All None when not
@@ -991,11 +996,13 @@ def established_expiry_est(a):
     from . import estfold as F
     est, le, _ = established_fold(); L = le.get(a)
     out = dict(established_expires_epoch_est=None, established_expires_basis=None, last_challenge_eligible_epoch=L,
-               established_expires_closes_left=None, established_expires_ts_est=None)
+               established_expires_closes_left=None, established_expires_ts_est=None,
+               established_until_epoch=None, established_warn=False, established_warn_closes=ESTAB_WARN_CLOSES)
     if a not in est: return out
     pp = params(); ttl = _X.estab_ttl(); Lr = -1 if L is None else L; n = F.drop_close(Lr, ttl); o = open_epoch(); cur = o.get("epoch")
     if cur is None or n < cur: return out
     out.update(established_expires_epoch_est=n, established_expires_closes_left=n - cur + 1,
+               established_until_epoch=n, established_warn=n - cur + 1 <= ESTAB_WARN_CLOSES,
                established_expires_ts_est=int(o["est_close"] + (n - cur) * (o.get("period") or 21600)) if o.get("est_close") else None,
                established_expires_basis=(f"minepoa's engine rule, time an estimate: last challenge_eligible close {L} + estab_ttl {ttl} + 1" if L is not None else
                                           f"minepoa's engine rule, time an estimate: no challenge_eligible close in this segment (L = -1) + estab_ttl {ttl} + 1"))
@@ -1117,6 +1124,10 @@ def accounts_series():
 
 def health():
     fl = db.q("SELECT * FROM fetch_log ORDER BY endpoint")
+    from . import dormant as _DM   # WS5: additive dormant/dormant_since per endpoint when the guard is on; off -> rows unchanged
+    if _DM.dormant_on():
+        now = time.time()
+        for r in fl: r.update(_DM.health_fields(r.get("fails"), r.get("last_ok"), now))
     jobs = {r["kind"][4:]: json.loads(r["json"]).get("ran") for r in db.q("SELECT kind, json FROM blobs WHERE kind LIKE 'job:%'")}
     # the tx list: /api/txs since 1.26.98, /api/explorer/txs as its fallback; whichever read last
     live = db.q1("SELECT MAX(last_ok) AS last_ok FROM fetch_log WHERE endpoint IN ('/api/txs', '/api/explorer/txs')")
@@ -1306,6 +1317,8 @@ def feeds():
     rts = RH.routes(out, now); head, ok, core_bad, deg = RH.headline(chain, rts, out)
     fd = dict(state=head, chain=chain, feeds=out, not_ok=bad, ok=ok, routes=rts, core=list(RH.CORE), core_basis=RH.CORE_BASIS,
               core_not_ok=core_bad, degraded=deg)
+    from . import bootgrace as BG   # WS17: forgive a not-OK that is only this-boot staleness (POASCAN_BOOT_GRACE, off: no-op)
+    fd = BG.apply_feeds(fd, rows, now)
     from . import nodewarm as NW
     return NW.apply_feeds(fd, now)
 

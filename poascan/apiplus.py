@@ -55,7 +55,7 @@ def profile(key, cursor=None):
         rewards=dict(lifetime=ad.get("lifetime_rewards", ad.get("rewards_total")), as_of=ad.get("rewards_as_of"), behind=ad.get("rewards_behind"),
                      by_segment=ad.get("rewards_by_segment")),
         standing=pick(st, ("established", "state", "at_risk", "last_challenge_eligible_epoch", "established_expires_epoch_est",
-                           "established_expires_closes_left", "established_expires_ts_est")),
+                           "established_expires_closes_left", "established_expires_ts_est", "established_until_epoch", "established_warn")),
         earn=pick(er, ("found", "headline", "tone", "verdict")) if er is not None else None,
         wallet=dict(binding=ad.get("wallet_binding"), addresses=ad.get("addresses")),
         governance=pick(gv, ("score", "level", "closes_left", "established", "rewards")),

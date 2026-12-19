@@ -162,7 +162,7 @@ test("judgeFill: only filled plus payout verified is done", () => {
   assert.equal(judgeFill({ ...W({ stage: "filled", filled: true }), ...pay("unverified") }).outcome, "waiting");
   assert.equal(judgeFill(W({ stage: "filled", filled: true })).done, false);                  // no payout reported
   assert.equal(judgeFill({ ...W({ stage: "offered", filled: false }), ...pay("verified") }).done, false);   // address verified on an open offer is not a fill
-  assert.equal(judgeFill(W({ stage: "expired", filled: false })).outcome, "failed");
+  assert.equal(judgeFill(W({ stage: "expired", filled: false })).outcome, "expired");
   assert.equal(judgeFill(W({ stage: "cancelled" })).outcome, "failed");
   assert.equal(judgeFill({ watch: { stage: "filled", filled: true, payout: { state: "verified" } } }).done, true);
   assert.equal(judgeFill(null).outcome, "waiting");
@@ -205,7 +205,7 @@ test("watchFill: polling stays gentle: at most one request per 3 s over the whol
 
 test("watchFill: failed states end it at once; 404 not yet seen keeps waiting; errors back off", async () => {
   const clk = clock();
-  const c = watchClient(() => json(W({ stage: "expired", filled: false })), clk);
+  const c = watchClient(() => json(W({ stage: "cancelled", filled: false })), clk);
   const r = await c.watchFill(ID, { useStream: false, now: clk.now });
   assert.equal(r.outcome, "failed"); assert.equal(r.done, false);
   const clk2 = clock(), starts = [];
@@ -264,9 +264,9 @@ test("SDK stays read only: no stream or watcher request uses a body or a method 
 });
 
 // ---- typed models and the pinned spec
-test("quote and book are in the pinned 1.1.8 spec with their query params", async () => {
+test("quote and book are in the pinned spec with their query params", async () => {
   const { SWAP_SPEC_VERSION } = await import("../src/index.js");
-  assert.equal(SWAP_SPEC_VERSION, "1.1.9");
+  assert.equal(SWAP_SPEC_VERSION, "1.1.25");
   assert.ok(SWAP_OPS.quote && SWAP_OPS.book);
   const f = fakeFetch(() => json({ quote_id: "q" }));
   await new SwapClient({ fetch: f }).quote({ route: "best", usd: 5 });
@@ -333,4 +333,21 @@ test("watchFill settles from a track stage payout and from a status fallback", a
   const r2 = await c2.watchFill(ID, { now: clk2.now, random: () => 0 });
   assert.equal(r2.done, true);
   assert.equal(r2.payoutState, "verified");
+});
+
+test("payoutStateOf never reads missing or unknown as verified; both entries export it", async () => {
+  const { payoutStateOf, PAYOUT_STATES } = await import("../src/index.js");
+  assert.deepEqual([...PAYOUT_STATES], ["verified", "unverified", "unknown"]);
+  for (const [x, want] of [[{ state: "verified" }, "verified"], [{ state: "unverified" }, "unverified"], [{ state: "unknown" }, "unknown"],
+    [{ state: "VERIFIED" }, "unknown"], [{ state: "new-state" }, "unknown"], [{}, "unknown"], [null, "unknown"], [undefined, "unknown"], ["verified", "unknown"]]) assert.equal(payoutStateOf(x), want);
+  assert.equal(browser.payoutStateOf({ state: "verified" }), "verified");
+});
+
+test("a stream asks with Accept (plus Last-Event-ID) only: no header a browser preflight would refuse", async () => {
+  const f = fakeFetch(() => sse(["id: 3\nevent: snapshot\ndata: {}\n\n"]));
+  await collect(swap(f).stream("book", { stopOnEnd: true, maxReconnects: 0, lastEventId: "3" }), 1);
+  const h = f.calls[0].init.headers;
+  const names = Object.keys(h).map((k) => k.toLowerCase()).filter((k) => k !== "user-agent");
+  assert.deepEqual(names.sort(), ["accept", "last-event-id"]);
+  assert.match(new SwapClient().userAgent, /^poascan-js\/\d+\.\d+\.\d+ \(\+https:\/\/github\.com\/jakegallen\/poascan/);
 });

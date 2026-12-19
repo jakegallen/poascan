@@ -33,7 +33,7 @@ def no_hustle(s):
 
 def tracked():
     out = subprocess.run(["git", "ls-files"], cwd=ROOT, capture_output=True, text=True).stdout.split()
-    skip = ("CHANGELOG.md", "tools/walletsafe_test.py", "data/census.csv")   # history and this test's own patterns
+    skip = ("CHANGELOG.md", "tools/walletsafe_test.py", "data/census.csv", "poascan/combined_prompt.txt")   # history, this test's own patterns, and POASwap's combined prompt (byte identical to poaswap.io)
     return [f for f in out if f not in skip and os.path.splitext(f)[1] in (".py", ".js", ".json", ".md", ".txt", ".html", ".toml", ".css")]
 
 def main():

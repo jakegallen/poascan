@@ -1,0 +1,114 @@
+// Parity runner (JavaScript). Evaluates every case in vectors.json against the sdk/js exports and prints
+// a JSON object { version, cases: [{ id, fn, out }] } to stdout. Pure and read-only: no network, no keys,
+// no money. The Python runner (run_py.py) does the same, and parity.py compares the two after normalizing
+// key casing. Usage: node sdk/parity/run_js.mjs
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
+import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, makerOfferPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, validateSwapAsk, validateSwapTtl, validateSwapOffer, isSwapV2Offer, v2RefSpentGuard, v2PreSignGuard, v2Outcome, deltaStreamEvent, pendingSwaps, v2ErrorOf, checkSwapV2MinWant, checkSwapV2MinGive, checkSwapV2CancelGrace, hostedV2Decision, classifyHostedV2Reply, buildHostedV2SwapTake, readHostedV2SwapTake } from "../js/src/index.js";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const vectors = JSON.parse(readFileSync(join(HERE, "vectors.json"), "utf8"));
+const pkgVersion = JSON.parse(readFileSync(join(HERE, "..", "js", "package.json"), "utf8")).version;
+const fixture = (name) => JSON.parse(readFileSync(join(HERE, "fixtures", `${name}.json`), "utf8"));
+
+// quotePlan takes a single camelCase options object; vectors keep kwargs in snake_case so both languages share one file.
+const toCamel = (s) => s.replace(/_([a-z0-9])/g, (_, c) => c.toUpperCase());
+const camelKeys = (obj) => Object.fromEntries(Object.entries(obj).map(([k, v]) => [toCamel(k), v]));
+
+// parseMakerOverview / parseMakerTools projected to the flat snake_case shape run_py.py emits, so the comparison dodges the
+// camelCase vs snake_case edge. Every projected field is a string, integer, boolean or null (no raw float), so the two languages
+// serialize the same bytes.
+const makerOv = (o) => ({ address: o.address, found: o.found, offers: o.counts.offers, open: o.counts.open,
+  filled: o.counts.filled, closed: o.counts.closed, fill_rate: o.fillRate, median_fill_s: o.medianFillS,
+  thin: o.thin, basis: o.basis, first_ts: o.firstTs, last_ts: o.lastTs, thin_below: o.thinBelow });
+const makerToolsProj = (o) => ({ agent: o.agent, fee_bp: o.feeBp, relist_next: o.relistNext,
+  relist_poa: o.relist.map((r) => (r.poa ?? null)), relist_want: o.relist.map((r) => (r.want_amount ?? null)),
+  relist_suggested: o.relist.map((r) => (r.suggested_price ?? null)), stats_fill_rate: o.stats.map((s) => (s.fill_rate ?? null)),
+  stats_median_px: o.stats.map((s) => (s.median_fill_px ?? null)), composer_pairs: o.composer.map((c) => (c.pair ?? null)) });
+
+const FNS = {
+  poa: (c) => poa(...c.args),
+  maker_overview: (c) => makerOv(parseMakerOverview(fixture(c.fixture))),
+  maker_tools: (c) => makerToolsProj(parseMakerTools(fixture(c.fixture))),
+  stage_of: (c) => stageOf(...c.args),
+  book_read_state: (c) => bookReadState(...c.args),
+  quote_plan: (c) => quotePlan(camelKeys(c.kwargs || {})),
+  routed_offer_ids: (c) => routedOfferIds(fixture(c.fixture)),
+  routed_offer_guard: (c) => routedOfferGuard(fixture(c.fixture)),
+  // ladderPlan carries BigInt micros internally; project to the price and want strings (and reason codes) both languages must
+  // agree on. Keys are snake_case in both runners so the normalizer compares them directly. The option names are mapped by hand
+  // because the generic camelKeys lowercases the "m" in "per_1m".
+  ladder_plan: (c) => {
+    const k = c.kwargs || {};
+    const p = ladderPlan({ pair: k.pair, poa: k.poa, steps: k.steps, curve: k.curve,
+      lowPricePer1M: k.low_price_per_1m, highPricePer1M: k.high_price_per_1m,
+      ttlSeconds: k.ttl_seconds, verifiedAddress: k.verified_address, idempotencyKey: k.idempotency_key });
+    return { ok: p.ok, price_low: p.priceLow, price_high: p.priceHigh,
+      prices: p.rungs.map((r) => r.pricePer1M), wants: p.rungs.map((r) => (r.params ? r.params.want_amount : null)),
+      reason_codes: p.reasons.map((r) => r.code) };
+  },
+  // S11.5 ext item 9: makerOfferPlan({ v2 }). Projected to the v2 fields and the flattened request both runners must agree on
+  // (money stays a string). Option names are mapped by hand because camelKeys would mangle per_1m and nowTs.
+  maker_plan: (c) => {
+    const k = c.kwargs || {};
+    const p = makerOfferPlan({ pair: k.pair, poa: k.poa, wantAmount: k.want_amount, pricePer1M: k.price_per_1m,
+      ttlSeconds: k.ttl_seconds, verifiedAddress: k.verified_address, idempotencyKey: k.idempotency_key,
+      v2: k.v2, custody: k.custody, nowTs: k.now_ts, params: k.params });
+    const req = p.request || {};
+    const q = req.query || req.body || {};
+    return { ok: p.ok, version: p.version ?? null, release: p.release ?? null, custody_mode: p.custodyMode ?? null,
+      req_custody: req.custody ?? null, req_path: req.path ?? null, req_amount: q.amount ?? null, req_asset: q.asset ?? null,
+      req_chain: q.chain ?? null, req_want: q.want_amount ?? null, req_ttl: q.ttl ?? null, req_expires: q.expires_ts ?? null,
+      req_v: q.v ?? null, req_release: q.release ?? null, req_has_idem_slot: "headers" in req,
+      min_give_amount: (p.minGive || {}).amount ?? null, min_want_amount: (p.minWant || {}).amount ?? null,
+      reason_codes: p.reasons.map((r) => r.code), warning_codes: p.warnings.map((r) => r.code) };
+  },
+  // S1 (SDK 0.9.0) read-only market normalizers over the pinned POASwap 1.1.25 bodies. Pure: no socket, no key, no money.
+  fx_rate: (c) => fxRate(c.fixture ? fixture(c.fixture) : c.args[0]),
+  recent_trades: (c) => recentTrades(fixture(c.fixture)),
+  best_quote: (c) => bestQuote(fixture(c.fixture)),
+  book_cost: (c) => bookCost(fixture(c.fixture), { pair: (c.kwargs && c.kwargs.pair) || undefined }),
+  best_offer: (c) => bestOffer(fixture(c.fixture)),
+  best_offers: (c) => bestOffers(fixture(c.fixture)),
+  fresh_health: (c) => freshHealth(fixture(c.fixture)),
+  fast_index: (c) => fastIndex(fixture(c.fixture)),
+  price_fields: (c) => priceFields(fixture(c.fixture)),
+  book_deltas: (c) => bookDeltas(fixture(c.fixture)),
+  delta_stream_event: (c) => deltaStreamEvent(c.args[0]),
+  pending_swaps: (c) => pendingSwaps(fixture(c.fixture)),
+  rate_label: (c) => rateLabel(...c.args),
+  quorum_via_of: (c) => quorumViaOf(...c.args),
+  is_idempotency_key: (c) => isIdempotencyKey(...c.args),
+  is_evm_chain: (c) => isEvmChain(...c.args),
+  offer_status_verdict: (c) => offerStatusVerdict(...c.args),
+  // S9 part 1 swap guards. units is projected to a string so BigInt (JS) and int (Python) compare equal.
+  swap_ask: (c) => { const k = c.kwargs || {}; const r = validateSwapAsk({ chain: k.chain, asset: k.asset, amount: k.amount, maxAsk: k.max_ask }); return { ok: r.ok, canonical: r.canonical, units: r.units == null ? null : String(r.units), decimals: r.decimals, issue_codes: r.issues.map((i) => i.code) }; },
+  swap_ttl: (c) => { const r = validateSwapTtl(c.args[0]); return { ok: r.ok, seconds: r.seconds, issue_codes: r.issues.map((i) => i.code) }; },
+  swap_offer: (c) => { const k = c.kwargs || {}; const r = validateSwapOffer({ amount: k.amount, want: k.want, expiresTs: k.expires_ts, ts: k.ts }); return { ok: r.ok, issue_codes: r.issues.map((i) => i.code), ask_ok: r.ask.ok }; },
+  is_swap_v2: (c) => isSwapV2Offer(c.args[0]),
+  // S11.5 item 5 v2 want minimum and cancel grace.
+  swap_v2_min_want: (c) => { const k = c.kwargs || {}; const r = checkSwapV2MinWant({ asset: k.asset, chain: k.chain, want: k.want, minWant: k.min_want }); return { ok: r.ok, issue_codes: r.issues.map((i) => i.code), min_want: r.minWant }; },
+  swap_v2_min_give: (c) => { const k = c.kwargs || {}; const r = checkSwapV2MinGive({ give: k.give, minGive: k.min_give, existing: k.existing }); return { ok: r.ok, issue_codes: r.issues.map((i) => i.code), min_give: r.minGive }; },
+  swap_v2_cancel_grace: (c) => { const k = c.kwargs || {}; const r = checkSwapV2CancelGrace({ expiresTs: k.expires_ts, settleGraceS: k.settle_grace_s, now: k.now }); return { ok: r.ok, issue_codes: r.issues.map((i) => i.code), cancel_after_ts: r.cancelAfterTs }; },
+  v2_error_of: (c) => v2ErrorOf(c.args[0]),
+  // S11.5 item 6 R1: the single-use ref pre-sign check. Project to the snake_case fields both languages agree on.
+  v2_ref_spent_guard: (c) => { const k = c.kwargs || {}; const r = v2RefSpentGuard({ list: k.list, ref: k.ref }); return { ok: r.ok, code: r.code, spent: r.spent, new_ref: r.newRef, match_count: r.matchCount }; },
+  v2_pre_sign_guard: (c) => { const k = c.kwargs || {}; const r = v2PreSignGuard({ list: k.list, taker: k.taker, ref: k.ref }); return { ok: r.ok, code: r.code, spoken_for: r.spokenFor, by_you: r.byYou, active_count: r.activeCount, held_refs: r.heldRefs }; },
+  // S11.5 item 3 + extension item 8: the hosted v2 take split and the swap-take builder/reader. Project to the shared snake_case fields.
+  hosted_v2_decision: (c) => { const k = c.kwargs || {}; const r = hostedV2Decision({ offer: k.offer, account: k.account }); return { ok: r.ok, route: r.route, path: r.path, reason_code: r.reasonCode, needs_signed_tx: r.needsSignedTx }; },
+  classify_hosted_v2_reply: (c) => { const r = classifyHostedV2Reply((c.kwargs || {}).reply); return { idempotent_replay: r.idempotentReplay, code: r.code, stage: r.stage, nothing_paid: r.nothingPaid, dead: r.dead, resign: r.resign }; },
+  build_hosted_v2_swap_take: (c) => { const k = c.kwargs || {}; const r = buildHostedV2SwapTake({ offer: k.offer, account: k.account }); return { ok: r.ok, path: r.path, offer: r.body ? r.body.offer : null, auth: r.auth, reason_code: r.reasonCode ?? null }; },
+  read_hosted_v2_swap_take: (c) => { const k = c.kwargs || {}; const r = readHostedV2SwapTake(k.reply, { status: k.status }); return { ok: r.ok, version: r.version, stage: r.stage, state: r.state, paid: r.paid, idempotent_replay: r.idempotentReplay, refusal_code: r.refusal ? r.refusal.code : null, refusal_kind: r.refusal ? r.refusal.kind : null, why: r.why, guidance: r.guidance }; },
+  // S11.5 extension item 10: dead-fill outcome reader. Project to the stable fields both languages agree on (the free-text reason
+  // names the per-language helper, so it is left out of the parity comparison; source is identical across languages).
+  v2_outcome: (c) => { const k = c.kwargs || {}; const r = v2Outcome({ offer: k.offer, intent: k.intent, refunds: k.refunds, balances: k.balances, params: k.params, nowTs: k.now_ts }); return { outcome: r.outcome, released: r.released, refunded: r.refunded, settling: r.settling, deadline_ts: r.deadlineTs, source: r.source }; },
+};
+
+const out = { version: pkgVersion, cases: [] };
+for (const c of vectors.cases) {
+  const fn = FNS[c.fn];
+  if (!fn) throw new Error(`unknown fn in vectors.json: ${c.fn}`);
+  out.cases.push({ id: c.id, fn: c.fn, out: fn(c) });
+}
+process.stdout.write(JSON.stringify(out));

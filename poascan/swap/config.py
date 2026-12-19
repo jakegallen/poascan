@@ -13,6 +13,15 @@ START_URL = _env("SWAP_START_URL", "https://poascan.io/start")       # where a n
 UPSTREAM = "https://minepoa.com"                          # the network's own swap flow; never a third party
 
 SWAPS_LIVE = True       # True: swaps on minepoa.com are live (since 2026-10-23); False: pre-launch preview with a "Coming soon" button
+# WS3 price parity (POASCAN_PRICE_PARITY, default off): POAScan's USD figures follow POASwap, the venue that settles the
+# fills, instead of its own float math over every fill. Flag off changes nothing. POASWAP_API_BASE is where the read-only
+# /api/v1/price and /api/v1/fx reads go (poaswap.io); nothing is ever written there.
+PRICE_PARITY = _env("POASCAN_PRICE_PARITY", "") in ("1", "true")
+POASWAP_API_BASE = _env("POASWAP_API_BASE", "https://poaswap.io").rstrip("/")
+# WS10 POASwap market mirror (POASCAN_POASWAP_MARKET, default off): POAScan's /swaps page shows POASwap's read-only
+# floor-first cost, recent trades, FX and price (no trade buttons), so Agents see the same numbers on both sites. Flag
+# off changes nothing and the route and MCP tool do not exist; the reads reuse POASWAP_API_BASE. Nothing is written there.
+POASWAP_MARKET = _env("POASCAN_POASWAP_MARKET", "") in ("1", "true")
 STATS_WINDOW = "all"    # stats row: "all" shows cumulative Trades and Volume, "24h" the last 24 hours
 FRESH_S = 900           # swaps data older than this (or a failed last fetch) reads as "being upgraded"
 SWAPS_EP = "/api/swaps" # upstream endpoint the indexer polls (60 s, with the host's backoff)

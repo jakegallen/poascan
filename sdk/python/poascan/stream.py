@@ -11,15 +11,27 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from . import errors as E
+from .plan import fill_confirmed, stuck_clock
 
 DEFAULT_MAX_MESSAGE_BYTES = 1024 * 1024
 # The public POASwap streams. Last-Event-ID is sent only on book (/stream) and agent (/agent/stream).
 STREAMS = {"book": "/stream", "fills": "/fills/stream", "track": "/track/stream", "agent": "/agent/stream"}
-RESUME_STREAMS = {"/stream", "/agent/stream"}
-_FAILED = {"cancelled", "canceled", "expired", "delisted", "failed", "rejected", "refunded"}
+RESUME_STREAMS = {"/stream", "/agent/stream", "/book/deltas/stream"}
+# The payout.state values POASwap reports on a /book ask and after a fill. Anything else a future server sends reads as "unknown".
+BookPayoutState = Literal["verified", "unverified", "unknown"]
+PAYOUT_STATES = ("verified", "unverified", "unknown")
+
+
+def payout_state_of(payout) -> BookPayoutState:
+    """payout.state as one of PAYOUT_STATES. A missing payout, a missing state or a value this version does not know is "unknown", never "verified"."""
+    s = payout.get("state") if isinstance(payout, dict) else None
+    return s if s in PAYOUT_STATES else "unknown"
+
+
+_FAILED = {"cancelled", "canceled", "delisted", "failed", "rejected", "refunded"}
 _NO_QUERY = {"token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization", "page"}
 
 
@@ -46,6 +58,9 @@ def parse_sse(fp, max_message_bytes=DEFAULT_MAX_MESSAGE_BYTES):
         if pending > max_message_bytes:
             raise E.ResponseTooLarge(f"one stream message is larger than max_message_bytes ({max_message_bytes})")
         if line.startswith(":"):
+            c = line[1:].strip()
+            if c.lower().startswith("hb") or c.lower().startswith("heartbeat"):
+                yield ("hb", ident, c, retry)
             continue
         name, _, value = line.partition(":")
         if value.startswith(" "):
@@ -94,7 +109,7 @@ def sse_stream(client, path, query=None, stop=None, last_event_id=None, base_bac
         while True:
             check()
             reason, wait = "closed by the server", None
-            hd = {"User-Agent": client.user_agent, "Accept": "text/event-stream", "Cache-Control": "no-cache"}
+            hd = {"User-Agent": client.user_agent, "Accept": "text/event-stream"}
             if headers:
                 hd.update({k: v for k, v in headers.items() if v is not None})
             if do_resume and last_id not in (None, ""):
@@ -233,19 +248,30 @@ def _payout_of(r):
 
 def judge_fill(reply):
     """Classify one /watch or /status reply. Done only when the offer is filled and payout.state is exactly "verified".
-    Unknown, missing or any other payout state is not done. Returns {"outcome": "verified"|"failed"|"waiting", "done", "payout_state", "filled", "stage"}."""
+    Unknown, missing or any other payout state is not done. An offer that ran out unfilled is its own outcome, "expired" (it can still fill late, so watch_fill waits a short grace window).
+    Returns {"outcome": "verified"|"failed"|"expired"|"waiting", "done", "payout_state", "filled", "stage"}."""
     r = reply if isinstance(reply, dict) else {}
     w = r["watch"] if isinstance(r.get("watch"), dict) else r
     stage, status = str(w.get("stage") or w.get("state") or "").lower(), str(w.get("status") or "").lower()
     payout = _payout_of(r)
     ps = payout.get("state") if isinstance(payout, dict) and isinstance(payout.get("state"), str) else None
-    filled = w.get("filled") is True or stage == "filled" or status in ("released", "filled")
-    out = {"payout_state": ps, "filled": filled, "stage": stage or status}
-    if not filled and (stage in _FAILED or status in _FAILED):
+    claimed = w.get("filled") is True or stage in ("filled", "fill_pending") or status in ("released", "filled")
+    confirmed = fill_confirmed(r) or fill_confirmed(w) or (claimed and ps == "verified")
+    filled = claimed or confirmed
+    out_stage = "fill_pending" if claimed and not confirmed else (stage or status)
+    out = {"payout_state": ps, "filled": filled, "stage": out_stage}
+    if not claimed and not confirmed and (stage.startswith("expired") or status.startswith("expired")):
+        return {"outcome": "expired", "done": False, **out}
+    if not claimed and not confirmed and (stage in _FAILED or status in _FAILED):
         return {"outcome": "failed", "done": False, **out}
     if filled and ps == "verified":
-        return {"outcome": "verified", "done": True, **out}
+        return {"outcome": "verified", "done": True, **{**out, "stage": out_stage or "filled"}}
     return {"outcome": "waiting", "done": False, **out}
+
+
+def _iso_now():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
 class FillTimeout(E.PoascanError):
@@ -260,7 +286,7 @@ class FillTimeout(E.PoascanError):
 class FillResult:
     """done is True only for outcome "verified" (filled and payout.state "verified")."""
     done: bool
-    outcome: str            # "verified", "failed" or "timeout"
+    outcome: str            # "verified", "failed", "expired" or "timeout"
     reason: str
     id: str
     stage: Optional[str] = None
@@ -271,18 +297,26 @@ class FillResult:
 
 
 def watch_fill(client, offer_id, timeout=600.0, use_stream=True, min_interval=3.0, wait=20, max_backoff=60.0, throw_on_timeout=False,
-               stop=None, now=time.monotonic, rand=_random.random):
+               stop=None, now=time.monotonic, rand=_random.random, expiry_grace=120.0, on_stage=None, alerts=None,
+               stuck_after=20 * 60.0, on_stuck=None, on_awaiting_attestation=None):
     """Follow one offer (64-hex id) until it is verified, failed or the timeout passes. Read only: GET /track/stream and GET /watch/{id}.
 
     Done only when the offer is filled and payout.state is "verified". A filled offer whose payout is "unknown" keeps waiting until the
     timeout, then the result says done False (or FillTimeout is raised with throw_on_timeout=True).
+    An expired, unfilled offer is the outcome "expired" after expiry_grace seconds (120); a fill inside that window still counts. "failed" is
+    cancelled, delisted, rejected or refunded. on_stage(event) gets a dict with stage, filled, payout_state, outcome, source, at and elapsed_s on
+    each change; an exception in it never breaks the watch.
+    alerts={"id", "token"} (0.6.0): wake from your swap alert subscription (each alert for this offer, and network events) instead of /track/stream.
     Polling sends at most one request every min_interval seconds (3 at least 1), longer after errors; wait is the long-poll window (at most 25)."""
     if not re.fullmatch(r"[0-9a-fA-F]{64}", str(offer_id)):
         raise ValueError("offer_id must be a 64-hex offer id")
     min_s = max(1.0, float(min_interval or 3.0))
     t0 = now()
     deadline = t0 + timeout
-    st = {"last": None, "since": None, "start": -1e18, "errs": 0}
+    st = {"last": None, "since": None, "start": -1e18, "errs": 0, "expired_at": None, "note": None}
+    def _fwd(cb):
+        return (lambda ev: cb(dict(ev, offer=offer_id))) if cb else None
+    watch = stuck_clock(stuck_after=stuck_after, on_stuck=_fwd(on_stuck), on_awaiting_attestation=_fwd(on_awaiting_attestation), now=now)
 
     def left():
         return deadline - now()
@@ -301,7 +335,23 @@ def watch_fill(client, offer_id, timeout=600.0, use_stream=True, min_interval=3.
         j = judge_fill(st["last"]) if st["last"] is not None else {}
         return FillResult(outcome == "verified", outcome, reason, offer_id, j.get("stage") or None, bool(j.get("filled")), j.get("payout_state"), st["last"], now() - t0)
 
+    def note(j, source):
+        if j:
+            watch(j.get("stage"), {"offer": offer_id})
+        if on_stage and j:
+            k = (j.get("stage"), j.get("payout_state"), j.get("outcome"), j.get("filled"))
+            if k != st["note"]:
+                st["note"] = k
+                try:
+                    on_stage({"stage": j.get("stage") or None, "filled": bool(j.get("filled")), "payout_state": j.get("payout_state"), "outcome": j.get("outcome"),
+                              "source": source, "at": _iso_now(), "elapsed_s": now() - t0})
+                except Exception:
+                    pass
+        return j
+
     def timed_out():
+        if st["expired_at"] is not None:
+            return result("expired", "the offer expired unfilled")
         j = judge_fill(st["last"]) if st["last"] is not None else {"filled": False, "payout_state": None}
         r = result("timeout", "not done: " + (f"filled, but payout.state is {j.get('payout_state') or 'not reported'}, not verified" if j.get("filled") else "not filled yet")
                    + f" when the {timeout:g} s timeout passed")
@@ -314,6 +364,11 @@ def watch_fill(client, offer_id, timeout=600.0, use_stream=True, min_interval=3.
             return result("verified", "filled and payout.state is verified")
         if j["outcome"] == "failed":
             return result("failed", f"the offer ended as {j['stage']}")
+        if j["outcome"] == "expired":
+            if st["expired_at"] is None:
+                st["expired_at"] = now()
+            if now() - st["expired_at"] >= expiry_grace:
+                return result("expired", f"the offer expired unfilled and stayed so for {expiry_grace:g} s")
         return None
 
     def read(long_poll):
@@ -330,7 +385,7 @@ def watch_fill(client, offer_id, timeout=600.0, use_stream=True, min_interval=3.
             k = ((r or {}).get("watch") or {}).get("state_key") or ((r or {}).get("next") or {}).get("since")
             if k:
                 st["since"] = k
-            return judge_fill(r)
+            return note(judge_fill(r), "watch")
         except E.NotFound:
             st["errs"] += 1   # not ingested yet
             return {"outcome": "waiting", "done": False}
@@ -356,7 +411,7 @@ def watch_fill(client, offer_id, timeout=600.0, use_stream=True, min_interval=3.
             r = client.status_by_offer_id(offer_id)
             if r is not None:
                 st["last"] = r
-            return judge_fill(r)
+            return note(judge_fill(r), "status")
         except E.PoascanError:
             return judge_fill(st["last"]) if st["last"] is not None else {"outcome": "waiting", "done": False}
 
@@ -378,14 +433,26 @@ def watch_fill(client, offer_id, timeout=600.0, use_stream=True, min_interval=3.
         if use_stream:
             last_read = now()
             try:
-                for ev in sse_stream(client, STREAMS["track"], {"offer": offer_id}, stop=stop, include_heartbeats=True, max_reconnects=3,
-                                     stop_when=lambda e: isinstance(e["data"], dict) and e["data"].get("terminal") is True):
+                if alerts and alerts.get("id") and alerts.get("token"):
+                    from .alerts import alert_events
+
+                    def _src():
+                        for a in alert_events(client, alerts["id"], alerts["token"], since=alerts.get("since") or 0, stop=stop, include_heartbeats=True, max_reconnects=3):
+                            if a.get("heartbeat"):
+                                yield {"event": "hb", "data": None}
+                            elif a.get("offer_id") == offer_id or a.get("network"):
+                                yield {"event": "stage", "data": None}
+                    source = _src()
+                else:
+                    source = sse_stream(client, STREAMS["track"], {"offer": offer_id}, stop=stop, include_heartbeats=True, max_reconnects=3,
+                                        stop_when=lambda e: isinstance(e["data"], dict) and e["data"].get("terminal") is True)
+                for ev in source:
                     if left() <= 0:
                         return timed_out()
                     data = ev["data"] if isinstance(ev.get("data"), dict) else None
                     if data and ev["event"] in ("stage", "end"):
                         st["last"] = data
-                        s = settle(judge_fill(data))
+                        s = settle(note(judge_fill(data), "stream"))
                         if s:
                             return s
                     if ev["event"] == "hb" and now() - last_read < 15:

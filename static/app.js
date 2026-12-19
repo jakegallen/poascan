@@ -570,7 +570,7 @@ function pris(root){$$("table.pri",root).forEach(function(tb){var hs=tb.tHead?Ar
  if(tb.dataset.pri)return;tb.dataset.pri=1;
  function tog(tr){if(!tr||tr.classList.contains("xrow")||!tr.querySelector("td.pl"))return;var nx=tr.nextElementSibling;
   var xi=tr.querySelector(".xi");if(nx&&nx.classList.contains("xrow")){nx.remove();tr.classList.remove("open");tr.setAttribute("aria-expanded","false");if(xi)xi.textContent="+";return}
-  var dl="";hs.forEach(function(h,i){if(h.classList.contains("p")||!tr.cells[i])return;dl+="<div><dt>"+h.textContent.replace(/[↕↑↓]/g,"")+"</dt><dd>"+tr.cells[i].innerHTML+"</dd></div>"});
+  var dl="";hs.forEach(function(h,i){if(h.classList.contains("p")||!tr.cells[i])return;dl+="<div><dt>"+escH(h.textContent.replace(/[↕↑↓]/g,""))+"</dt><dd>"+tr.cells[i].innerHTML+"</dd></div>"});
   var x=D.createElement("tr");x.className="xrow";x.innerHTML='<td colspan="'+hs.length+'"><dl>'+dl+"</dl></td>";tr.after(x);tr.classList.add("open");tr.setAttribute("aria-expanded","true");if(xi)xi.textContent="−";paintIds(x)}
  tb.addEventListener("click",function(e){if(innerWidth>640||e.target.closest("a,button,input,summary"))return;tog(e.target.closest("tbody tr"))});
  tb.addEventListener("keydown",function(e){if(innerWidth>640||(e.key!=="Enter"&&e.key!==" ")||e.target.closest("a,button"))return;var tr=e.target.closest("tbody tr");if(tr){e.preventDefault();tog(tr)}});
@@ -592,6 +592,14 @@ paintIds();times();charts();sortables();pris();usdInit();tick();
 (function clk(){setTimeout(function(){tick();clk()},1000-Date.now()%1000+8)})();   /* on the second, so the last minute ticks evenly */
 if($("#score")){scoreSlide();setInterval(scoreSlide,BM.on&&!RM?1000:5000);benchInit()}
 if(BM.demo)D.addEventListener("poa:demo",function(e){var d=e.detail||{};if(d.score)scoreIngest(d.score);if(d.snap)apply(d.snap)});   /* dev only: the server sets data-demo only with POASCAN_DEV_DEMO=1 */
+/* Graded pager (1.26.465): Back and Next swap one page of rows in place; never infinite scroll */
+D.addEventListener("click",function(e){var b=e.target.closest&&e.target.closest(".pg-btn");if(!b||b.disabled)return;e.preventDefault();
+ var cb=b.closest(".cb"),tb=cb&&$("tbody",cb),pg=b.closest(".pager");if(!tb||!pg)return;b.disabled=true;
+ fetch(b.dataset.pg,{headers:{Accept:"application/json"}}).then(function(r){if(!r.ok)throw 0;return r.json()}).then(function(d){
+  tb.innerHTML=d.html;paintIds(tb);times(tb);pris(cb);if($(".utog"))usdApply(usdOn());
+  var t=D.createElement("div");t.innerHTML=d.pager;var np=t.firstElementChild;if(np)pg.replaceWith(np);
+  var r=cb.getBoundingClientRect();if(r.top<0)cb.scrollIntoView({block:"start"})})
+ .catch(function(){b.disabled=false;b.textContent="Retry"})});
 /* Load more: appends the next keyset page to the card's table; the button carries the next cursor */
 D.addEventListener("click",function(e){var b=e.target.closest&&e.target.closest(".more-btn");if(!b||b.disabled)return;e.preventDefault();
  var tb=$("tbody",b.closest(".cb"));if(!tb)return;b.disabled=true;b.textContent="Loading";

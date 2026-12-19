@@ -11,6 +11,666 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### SDK 0.9.4: swap v2 safety fixes for offer creation and hosted takes (`@poascan/sdk` and `poascan`)
+Patch bump covering every SDK change merged since 0.9.3: the three Swap v2 safety fixes in #398, from the Emblem Build spec (poascan#323). Read only and keyless: the SDK never signs, never holds a key and never sends payment. The 1% swap fee stays set and applied once server-side and is only surfaced, never overridden. v1 callers (v2 omitted) send the same bytes as before.
+
+#### Changed
+- #398 item 1, behavior change: `createOfferSafe({ v2: true })` / `create_offer_safe(v2=True)` now sends `v: 2` on the hosted swap-offer request, matching the v2 plan request, and confirms the created or recovered offer comes back `v: 2` AND `release: "attested"`, from the reply or `GET /api/explorer/tx/<offer_id>`. Anything v1 or non-attested fails closed with status `v2_unverified` and reason code `swap_v2_unverified` instead of being reported created or found.
+- #398 item 2, behavior change: `takeFlow` / `take_flow` now fails closed with `swap_v2_unverified` when the per-offer version read at `/api/explorer/tx` fails or returns an unconfirmable body, instead of silently proceeding as v1. This matches the self-custody builder guard. A take already out is never blocked on resume.
+- #398 item 3: the `swap_v2_unverified` hint now points callers at `GET /api/explorer/tx/<offer>` rather than the paused `GET /api/tx/<offer>`.
+
+#### Added
+- `SWAP_V2_UNVERIFIED` reason-code export in both SDKs.
+
+### SDK 0.9.3: fee-aware Solana v2 payment shape check and swap v2 operator pause (`@poascan/sdk` and `poascan`)
+Patch bump covering every SDK change merged since 0.9.2: the S11.5 extension item 12 same-transaction 1% POASwap fee check (#389) and S11.5 item 7 operator pause (#374), from the Emblem Build spec (poascan#323). Read only and keyless: the SDK never signs, never holds a key and never sends payment. The 1% swap fee stays set and applied once server-side and is only surfaced, never overridden. Additive; no default path changes.
+
+#### Added
+- S11.5 extension item 12 (#389): `checkV2PaymentShape` / `check_v2_payment_shape` checks the shape of the caller's own signed Solana v2 payment. It passes exactly one System transfer of exactly `want.amount` to `want.to` from the verified taker, plus at most one System transfer to the fee address for at least the fee minimum. The fee address comes from `fee_leg.to` and the minimum from `fee_leg.lamports`. It fails closed with `payment_mismatch` on an extra or non-System instruction, a second want transfer, a want amount off by a lamport, a fee to any other address, a fee below the minimum, a transfer from a different signer, a second transfer when no fee leg is expected, or address table lookups. Out-of-scope input is refused with `chain_unsupported` (EVM) or `hosted_out_of_scope` (hosted vault take). It is opt-in and stays off any default path until a supervised test take confirms that minepoa accepts a payment carrying a second transfer. Also `decodeSolanaPayment` / `decode_solana_payment` (pure legacy and v0 wire decode that fails closed), `expectedV2FeeLamports` / `expected_v2_fee_lamports`, `SYSTEM_PROGRAM_ID` and `V2_PAYMENT_REASONS`. Lamports stay strings or integers, never floats.
+- S11.5 item 7 (#374): swap v2 operator pause helpers. `v2ReservePauseGuard` / `v2_reserve_pause_guard` blocks building or signing a new reservation while swaps v2 are paused, read from a status or error reply or the `swap_v2_paused` param. `v2PauseHeldDecision` / `v2_pause_held_decision` tells a taker already holding a fill to keep polling a fresh fill, re-sign a stale fill (at or past the max age) only while the offer is open, stop on a closed offer, and keep polling when the age is unknown. `v2MaxTxAgeS` / `v2_max_tx_age_s` reads the held-fill max age from params and falls back to 1800 s. Also `V2_MAX_TX_AGE_S`, `V2_MAX_TX_AGE_PARAM` and `V2_PAUSED_PARAM`. Never signs.
+
+### Server (WS9, `POASCAN_SWAP_V2` off): a v2 "filled" is refunded, settling or released, not always Released (no API change with the flag off)
+Emblem Build spec S11.1 (poascan#323, #335). Behind `POASCAN_SWAP_V2` (default off), so `/api/v1/swaps`, `/api/v1/price`, `/api/v1/swaps/status` and the per-offer detail stay byte-identical when off. With the flag on, an attested v2 offer that carries a final swap-fill no longer always reads Released:
+- A v2 offer named in a close's `escrow_refunds` (a dead fill: too few qualifying external-final attesters by the deadline) reads outcome `refunded_dead_fill` with `state_label` "Refunded", `money_moved` false, `taker_credit` (and `_at`, `_txid`) null and `refund_at` the close time. Never Released.
+- Released now needs the node's filled, no escrow refund, and either the attest deadline D (`expires_ts` + `swap_v2_settle_grace_s` + `swap_v2_attest_window_s`, read from `/api/params`) passed or a qualifying count at `external_final_k`; otherwise the row reads `state_label` "Settling" with no outcome.
+- Dead-fill refunds are excluded from the price reference, `trades_24h`, `volume_24h_usd`, `trades_all_time`, `volume_all_time_usd`, `fill_usd`, the price history and the per-agent pnl.
+
+### Server (WS9, `POASCAN_SWAP_V2` off): v2 held fills use the v2 near-quorum node-recheck cadence (no API change with the flag off)
+Emblem Build spec S11.2 (poascan#323, #335). The node per-offer recheck loop (`indexer.node_candidates`) decides when a held fill is read again from `GET /api/swaps/<id>`: near quorum it uses the fast cadence (`NODE_RECHECK_NEAR_QUORUM_S`), otherwise the slow one (`NODE_RECHECK_S`). Behind `POASCAN_SWAP_V2` (default off), so with the flag off this is the v1 rule unchanged (`COALESCE(payment_attestations, qualified_attestations) >= NODE_NEAR_QUORUM`) and no response changes. With the flag on, a v2 attested offer instead uses `external_final_k` from `/api/params` on its qualifying external-final count (`qualified_attestations`), and a v2 row with no published `external_final_k` stays on the slow cadence (never v1's fixed 4); v1 offers are unchanged. This is a read-timing change only (how often POAScan re-reads a held offer upstream); no `/api/v1` field, header or path is added or changed.
+
+### SDK 0.9.2: swap v2 hosted take builder and reply reader, v2 maker plan, dead-fill outcome reader, builder guards and full v2 error map (`@poascan/sdk` and `poascan`)
+Patch bump covering every SDK change merged since 0.9.1: S11.4(b) (#367), S11.5 item 5 wired into the builders (#379), S11.5 item 11 (#386), and the S11.5 extension items 8 (#383), 9 (#384), 10 (#385) and 13 (#387), from the Emblem Build spec (poascan#323). Read only and keyless: the SDK never signs, never holds a key and never sends payment. The 1% swap fee stays set and applied once server-side and is only surfaced, never overridden. Mostly additive; behavior changes are noted below. Not included yet: the same-transaction 1% fee check (S11.5 extension item 12), which is still being built.
+
+#### Added
+- S11.5 extension item 8 (#383): hosted vault v2 take request and reply reader. `buildHostedV2SwapTake` / `build_hosted_v2_swap_take` builds `POST /api/hosted/swap-take { offer }` with bearer auth and sends nothing; an account with no vault and no verified want link gets the typed reason `hosted_vault_required`. `readHostedV2SwapTake` / `read_hosted_v2_swap_take` reads the vault reply, tells a v2 reservation from a v1 held payment, and reports `paid: true` only when the payment is on chain. Also `HOSTED_V2`, `HOSTED_V2_ROUTES`, `HOSTED_V2_CODES`, `hostedV2Decision` / `hosted_v2_decision` and `classifyHostedV2Reply` / `classify_hosted_v2_reply`.
+- S11.5 extension item 9 (#384): `makerOfferPlan` / `maker_offer_plan` gains `v2: true` (default false, output unchanged when off). It runs `validateV2Offer` / `validate_v2_offer` and adds `version: 2`, `release: "attested"`, the checked minimums and a ready-to-send `request`: the hosted `GET /api/hosted/swap-offer` query with `v: 2`, or for `custody: "self_custody"` the unsigned `swap-offer` body with `v: 2` and `release: "attested"`.
+- S11.5 extension item 10 (#385): `v2Outcome` / `v2_outcome` tells a true v2 release from a dead-fill refund, which `releaseOf` / `release_of` cannot, because a closed v2 offer reads `filled` after both. It returns `released`, `refunded_dead_fill`, `settling` or `unknown`, and reports `settling` when params are missing. `releaseOf` / `release_of` are unchanged.
+- S11.4(b) (#367): new export `HOSTED_V2_POLL_UNAVAILABLE`.
+
+#### Changed
+- S11.4(b) (#367), behavior change: `takeFlow` / `take_flow` refuses a fresh hosted take of an offer positively detected as swap v2, with `status: "unsupported"`, `reasonCode: "hosted_v2_poll_unavailable"` and `swapV2: true`, before anything is sent or written. An unreadable version proceeds as a v1 hosted take, and a take already in flight is never blocked on resume. Callers that want a v2 hosted take use the item 8 builder and reader instead.
+- S11.5 item 5 (#379), opt-in: `createOfferSafe` / `create_offer_safe` and `reclaim` / `reclaim` gain `v2: true` (default false, v1 behavior unchanged). With it, `createOfferSafe` refuses an unsupported chain (`chain_unsupported`), a non-native want (`v2_non_native_want`) or a want below the per-chain minimum (`v2_want_below_min`) before signing. `reclaim` refuses a v2 cancel inside `expires_ts + swap_v2_settle_grace_s` with `v2_cancel_in_grace`, and fails closed when the grace or expiry cannot be read.
+- S11.5 item 11 (#386), behavior change: `v2ErrorOf` / `v2_error_of` now maps 13 more go.md v2 door codes that 0.9.1 passed through as unknown: `not_v2_offer`, `taker_no_verified_link`, `payment_mismatch`, `chain_unsupported`, `v2_offer_has_fill`, `v2_ref_known`, `v2_cutoff`, `v2_no_intent`, `v2_unknown_version`, `v2_inactive`, `v2_unregistered_ref`, `v2_ref_other_taker` and `v2_not_landed`. Each carries no field and is never retried.
+
+#### Docs
+- S11.5 extension item 13 (#387): removed the stale "unreleased" markers from helpers that shipped in 0.9.1, and fixed the `safety.md` anchor link in `self-custody.md`.
+
+### SDK 0.9.1: swap v2 intent path, v2 guards, offer-version check and S10 market reads (`@poascan/sdk` and `poascan`)
+Patch bump covering every SDK change merged since 0.9.0: S9 parts 1 and 2, S10 parts 1 to 4 and the S10 review round, S11.4(a), S11.5 items 1, 2, 4, 5 and 6 and the opt-in minimum-give pre-flight, and S11.6 docs, from the Emblem Build spec (poascan#323). Read only and keyless: the SDK never signs, never holds a key and never sends payment. The 1% swap fee stays set and applied once server-side and is only surfaced, never overridden. Mostly additive; one return shape changed, noted below.
+
+#### Added
+- S9 part 1 (#360): pure module `swapguard` with `SWAP_LIMITS`, `validateSwapAsk` / `validate_swap_ask`, `validateSwapTtl` / `validate_swap_ttl`, `validateSwapOffer` / `validate_swap_offer`, `isSwapV2Offer` / `is_swap_v2_offer` and `SWAP_V2_FIELDS`, plus typed errors `SwapValidationError` and `SwapV2UnsupportedError`.
+- S9 part 2 (#369): swap v2 self-custody intent path in `swapintent`: `buildV2IntentReserve` / `build_v2_intent_reserve` (POST /api/swap-v2-intent), `buildHostedV2IntentReserve` / `build_hosted_v2_intent_reserve`, the status and list readers `readV2Intent` / `read_v2_intent` and `readV2IntentList` / `read_v2_intent_list`, `classifyV2FillError` / `classify_v2_fill_error`, and `validateV2Fill`, `v2CancelGuard`, `v2MinWant`, `validateV2Offer`, `isV2Paused` and their Python mirrors.
+- S11.5 item 2 (#370): `submitV2Intent` / `submit_v2_intent`, the self-custody v2 intake client. It posts the signed fill only to /api/swap-v2-intent, never to /api/submit, sends at most once, refuses a stale or clock-skewed fill, and reports single-use ref codes without resending. After a timeout or 5xx the outcome is "unknown, poll": re-read the intent status and never resubmit blind.
+- S11.5 item 1 (#366): swap v2 node error map, which turns a known v2 node code into its kind and fields (`min_want`, `cancel_after_ts`, `next_nonce`) and passes unknown codes through by HTTP status alone.
+- S11.5 item 4 (#372): `v2CutoffGuard` / `v2_cutoff_guard` blocks an offer whose remaining life is at or below the per-chain intent cutoff before any payment is signed; `v2ReservationLife` / `v2_reservation_life` and `v2ReservationTtl` / `v2_reservation_ttl` read the reservation lifecycle and TTL.
+- S11.5 item 6 (#373): pre-sign hold check that blocks signing a v2 payment when another taker holds the offer (`v2_offer_reserved`) or an active intent is already yours (`v2_intent_yours`), and fails closed when the intent list cannot be read.
+- S11.5 item 5 (#371): `SWAP_V2_MIN_WANT`, `swapV2MinWant` / `swap_v2_min_want`, `checkSwapV2MinWant` / `check_swap_v2_min_want`, `swapV2CancelAfter` / `swap_v2_cancel_after` and `checkSwapV2CancelGrace` / `check_swap_v2_cancel_grace`. Pure and offline; read `swap_v2_settle_grace_s` from GET /api/params.
+- S11.5 (#378): opt-in v2 minimum-give pre-flight. `makerOfferPlan` / `maker_offer_plan` take `minGive` / `min_give`, default 0 (off); when set, a give below it fails with `v2_give_below_min`. New constant `V2_MIN_GIVE_POA` (1 whole POA).
+- S11.4(a) (#364): `resolveOfferVersion` / `resolve_offer_version` reads the offer body at GET /api/explorer/tx/<offer> (one read per offer, cached only when the body's id matches and its type is a swap offer). For a live take, `buildSelfCustodyFill` / `build_self_custody_fill` uses it and refuses with `swap_v2_unsupported` for a v2 offer or `swap_v2_unverified` when the version cannot be read, so a v1 fill is never built against a v2 offer.
+- S10 (#362): `swap.bookDeltasStream` / `book_deltas_stream` (read-only SSE reader over /book/deltas/stream with resume, heartbeat timeout and polling fallback), `swap.mySwapsPending` / `my_swaps_pending` (pending state of up to 20 takes in one call), and `submitTakeStashCancel` / `submit_take_stash_cancel` for the wallet's already-signed nonce advance, with a `session` option sent only as a Bearer header.
+
+#### Changed
+- S9 part 1 (#360): `buildUnsignedTx` / `build_unsigned_tx` validates the POA amount, ask and TTL for `swap-offer` before signing; `swap-offer` and `swap-fill` refuse v2 fields with `SwapV2UnsupportedError`; `buildSelfCustodyFill` / `build_self_custody_fill` refuses a v2 offer row. The shared TTL floor is 61 s (was 60).
+- S10 part 2 (#362), return shape changed: `cancelTakeStash` / `cancel_take_stash` now cancels a stash as the orders revoke (POST /orders/{ref}/revoke) and returns `{ ref, order, nonce_advance, raw }`, where `nonce_advance` is the unsigned transaction the caller's own wallet signs.
+- S10 review round (#362 follow-up): `pendingSwaps` / `pending_swaps` flags read a non-boolean as null; `bookDeltasStream` / `book_deltas_stream` clamps the polling fallback to at least 1 s and retries the stream later.
+
+#### Fixed
+- S10 part 1 (#362): `bestQuote` / `best_quote` now reads the net POA from `expected.poa_net`, then `expected.receive_poa`, then `expected.poa_out`, so it is no longer always null on the live quote2 body.
+- S10 part 2 (#362): Python `cancel_take_stash` and `submit_take_stash_cancel` no longer raise when a caller passes `max_retries`.
+- S10 review round: `isAlreadyRevoked` matches pinned 409 codes exactly, and the Python polling fallback treats a read-time `OSError` as transient.
+
+#### Docs
+- S11.6 (#375): "Taking a v2 offer" in docs/sdk/swaps.md, with notes in self-custody.md and safety.md.
+
+### SDK S11.5 item 5: v2 want minimum and cancel grace guards (`@poascan/sdk` and `poascan`)
+Spec poascan#323, workstream S9/S11, S11.5 item 5. Read only, keyless, offline, additive. No version bump. No POAScan app route, OpenAPI path or MCP tool changed; the pinned counts stay at 146 OpenAPI paths and 63 MCP tools with every flag off.
+
+#### Added
+- S11.5 item 5: new pure, offline guards in `swapguard`, exported from both indexes. `SWAP_V2_MIN_WANT` (frozen per asset and chain minimums: SOL 0.001 on solana, ETH 0.0001 on ethereum and 0.00001 on base), `swapV2MinWant` / `swap_v2_min_want` (the minimum for a pair as a decimal string, or null), and `checkSwapV2MinWant` / `check_swap_v2_min_want`, which returns `{ ok, issues, minWant }` and refuses a want below the minimum with issue `v2_want_below_min` carrying `min_want`, asset and chain, an unsupported or unset want asset such as the hosted USDC default with `v2_asset_required`, and an unparsable want with `v2_want_unparsable` (fail closed); pass a `minWant` to trust a node published minimum over the SDK constant.
+- S11.5 item 5: `swapV2CancelAfter` / `swap_v2_cancel_after` (expires_ts + settle_grace_s, or null) and `checkSwapV2CancelGrace` / `check_swap_v2_cancel_grace`, which returns `{ ok, issues, cancelAfterTs }` and refuses a v2 swap-cancel before `expires_ts + swap_v2_settle_grace_s` with issue `v2_cancel_in_grace` carrying `cancel_after_ts`, and an uncomputable grace, expiry or now with `v2_cancel_grace_unknown` (fail closed). Read `swap_v2_settle_grace_s` from GET /api/params, never hard-code it.
+- S11.5 item 5: cross-language parity vectors for the new guards under `sdk/parity/`.
+- Pure and unwired: no builder calls these yet, so every existing caller stays byte-identical; wiring into the v2 swap-offer builder and the swap-cancel path is the carried follow-up. UNVERIFIED: the live minimum values and the settle-grace param key, pending a node confirmation; the SDK trusts a node published `min_want` or param when present.
+
+### SDK S10 review round: carried nice-to-haves (`@poascan/sdk` and `poascan`)
+Spec poascan#323 workstream S10. Read only, keyless, additive. No version bump. No POAScan app route, OpenAPI path or MCP tool changed; the pinned counts stay at 146 OpenAPI paths and 63 MCP tools with every flag off. Applies the carried nice-to-haves from the #362 review.
+
+#### Changed
+- `pendingSwaps` / `pending_swaps` rows now read a non-boolean `filled` / `refunded` / `pending` as `null` (unknown) instead of coercing it to a silent `false`; a real boolean still passes through. `PendingSwapRow`'s three flags are now typed `boolean | null`. The `/my/swaps/pending` shape is still UNVERIFIED against a running host.
+- `bookDeltasStream` / `book_deltas_stream` clamp the polling-fallback cadence to at least 1 s (`pollIntervalMs` / `poll_interval`, default 2 s), and the fallback is no longer permanent: after `pollsBeforeRetry` / `polls_before_retry` reads (default about 60 s worth) it retries the SSE stream from the last id, so a transient outage does not pin a caller to polling. A transient 5xx or network error from the fallback `GET /book/deltas` now backs off (capped at 30 s) and keeps polling instead of raising; a non-transient error (for example 401) still propagates, and 400/404 stay "route unsupported". Behavior with the default options is unchanged on a healthy stream.
+
+#### Fixed
+- `isAlreadyRevoked` / `_orders_already_revoked` match a pinned set of 409 codes (`already_revoked`, `order_revoked`, `already_done`, case-insensitive) exactly before the shape regex, so a revoke of an already-revoked order stays idempotent success and `too_late` (and any unrelated 409) still raises Conflict. The regex fallback now documents the host spellings it covers (`already[_-]?revok`, `order[_-]?revoked`, `already[_-]?done`).
+- `book_deltas_stream` polling fallback: a read-time `OSError` that `_request` does not wrap as `PoascanError` (for example `ssl.SSLError`) now backs off (capped at 30 s) and keeps polling like a transient 5xx, instead of propagating out of the fallback. `URLError`, `TimeoutError` and `ConnectionError` were already wrapped and handled; this closes the remaining unwrapped case so the documented "transient network error keeps polling" behavior holds for all of them.
+
+### SDK S10 part 1: quote2 net POA read (`@poascan/sdk` and `poascan`)
+Spec poascan#323 workstream S10 (POASwap sync, item 1). Read only, keyless, additive. No version bump. No POAScan app route, OpenAPI path or MCP tool changed; the pinned counts stay at 146 OpenAPI paths and 63 MCP tools with every flag off.
+
+#### Fixed
+- `bestQuote` / `best_quote` (GET /quote2) read the net POA a buyer receives only from `expected.poa_net`, which the live POASwap 1.1.25 body does not send (it carries `receive_poa` / `poa_out`), so the normalized `expected.poa_net` always came back null. It now reads the first present of `expected.poa_net`, `expected.receive_poa`, `expected.poa_out`, preferring `poa_net` then `receive_poa` when more than one is sent and they disagree; a present key with a null value is skipped, and nothing is recomputed from gross and the fee. The value stays a Decimal string through the shared money rule, never a float, and is null only when none of the three is present. The 1% swap fee is unchanged and still surfaced once. A new parity vector (`best_quote_net_poa_fallback`) and JS/Python tests lock the fallback; the later S10 items (stash cancel over the orders revoke flow with a session, the `/book/deltas/stream` SSE wrapper, and `my/swaps/pending`) follow on the same branch.
+
+### SDK S10 part 4: pending swaps batch read (`@poascan/sdk` and `poascan`)
+Spec poascan#323 workstream S10 (POASwap sync, item 5, the last S10 item). Read only, keyless, additive. No version bump. No POAScan app route, OpenAPI path or MCP tool changed; the pinned counts stay at 146 OpenAPI paths and 63 MCP tools with every flag off. The `/my/swaps/pending` route is only in the live spec when POASWAP_MY_SWAPS_PENDING is on, which is off live, so the row and payment field shapes below are UNVERIFIED against a running host and are covered by mocked bodies only.
+
+#### Added
+- `swap.mySwapsPending(takes)` / `my_swaps_pending(takes)` reads the pending state of up to 20 of your takes in one call over `POST /my/swaps/pending` with body `{ takes: [{ offer, ref? }] }`. Each `offer` is a 64-hex offer id and each `ref`, when given, a base58 Solana payment signature; an empty list, more than 20, a bad offer or ref, or any key-shaped field (`key`, `secret`, `seed`, `token`, `session`, ...) throw before the request leaves, and only `offer` and `ref` are ever sent. It returns `{ rows }` in input order, each row `{ offer_id, offer_state, label, filled, refunded, pending, poa, payment? }` with `poa` kept as a Decimal string (never a float) and `payment` passed through only when the server sent it. A 404 (POASWAP_MY_SWAPS_PENDING off) resolves to `{ unsupported: true }`; a real bad request is not swallowed. Read only and keyless: no session, no key, nothing in a URL.
+- New exports `MY_SWAPS_PENDING_PATH`, `MY_SWAPS_PENDING_MAX`, `cleanPendingTakes` / `clean_pending_takes` (validate and reduce caller takes to the wire shape) and `pendingSwaps` / `pending_swaps` (normalize a reply), with TypeScript declarations (`PendingTakeInput`, `PendingSwapRow`, `PendingSwaps`). A new parity vector (`pending_swaps_mixed`) and JS/Python tests lock the normalization, the input-order rows, the 404-unsupported result, the 20-take cap and the key-shaped-field refusal. This is the last S10 item.
+
+### SDK S10 part 3: live book-deltas SSE reader (`@poascan/sdk` and `poascan`)
+Spec poascan#323 workstream S10 (POASwap sync, item 4). Read only, keyless, additive. No version bump. No POAScan app route, OpenAPI path or MCP tool changed; the pinned counts stay at 146 OpenAPI paths and 63 MCP tools with every flag off. The `/book/deltas/stream` route is only in the live spec when POASWAP_BOOK_DELTAS is on, which is off live, so the stream shape is UNVERIFIED against a running host and is covered by mocked event-stream bodies.
+
+#### Added
+- `swap.bookDeltasStream({ pair, last, onEvent, onResync, signal })` / `book_deltas_stream(pair=, last=, on_event=, on_resync=, stop=)` follows the live book and trade deltas over `GET /book/deltas/stream` (SSE), read only. It is an async generator (Python generator) of normalized frames built on the existing SSE reader: a `snapshot` on connect, then `offer_added` / `offer_removed` / `offer_changed` / `trade` (the S3 delta shapes), a `resync` reload, and `hb` heartbeats (hidden unless `includeHeartbeats`). `onResync(snapshot)` fires for a snapshot or resync, `onEvent(frame)` for each delta. It reconnects on its own with jittered backoff and resumes with `Last-Event-ID` (the `v` or `v.<seq>` frame id, so `/book/deltas/stream` joins `RESUME_STREAMS`); a missing heartbeat for `idleTimeoutMs` (45 s) counts as dead. A 404 (POASWAP_BOOK_DELTAS off) yields one `{ event: "unsupported", unsupported: true }` and ends. After `maxReconnects` (6) failed connects in a row it falls back to polling `bookDeltas` from the last `v` seen, unless `fallbackToPolling` is false (then the lost-stream error is raised). Money stays a Decimal string and `want_lamports` an integer; the 1% fee is anchored server-side and no fee-override is accepted.
+- New exports `BOOK_DELTAS_STREAM_PATH` and `deltaStreamEvent` / `delta_stream_event` (normalize one SSE frame into the S3 delta shapes), with TypeScript declarations (`BookDeltaStreamEvent`). New parity vectors (`delta_stream_*`) and JS/Python tests lock the normalization, the resume header, the 404-unsupported frame, the heartbeat hiding and the polling fallback. Item 5 (`my/swaps/pending`) follows on the same branch.
+
+### SDK S10 part 2: stash cancel over the orders revoke, revoke submit and session (`@poascan/sdk` and `poascan`)
+Spec poascan#323 workstream S10 (POASwap sync, items 2 and 3). Read and unsigned only, keyless. No version bump. No POAScan app route, OpenAPI path or MCP tool changed; the pinned counts stay at 146 OpenAPI paths and 63 MCP tools with every flag off. The orders routes are only in the live spec when POASWAP_ORDERS is on, which is off live, so the `nonce_advance` and order field names below are UNVERIFIED against a running host.
+
+#### Changed (breaking return shape)
+- `cancelTakeStash` / `cancel_take_stash` now cancels a stash as the orders revoke: it sends POST `/orders/{ref}/revoke` (not DELETE `/take/stash/{ref}`) and returns `{ ref, order, nonce_advance, raw }`, where `nonce_advance` is the UNSIGNED transaction the caller's own wallet signs. The method name is unchanged so callers do not break, but the return shape changed from the S5 stash-cancel shape. A revoke of an order already revoked is idempotent and returns as success; a 409 `too_late` (paying or later) raises Conflict and is never retried. When POASWAP_ORDERS is off the live spec has no revoke route, so it returns a reply with `unsupported` true.
+
+#### Added
+- `submitTakeStashCancel` / `submit_take_stash_cancel` finishes a stash cancel by sending the wallet's already-signed nonce advance to POST `/orders/{ref}/revoke/submit`, returning `{ ref, order, raw }`. Unsigned-in only: the SDK never signs and never retries this write.
+- A `session` option on both methods carries the `poaswap-orders-auth-v1` token in `Authorization: Bearer` only, never in a URL and never logged; without it POASwap answers 401 and the SDK raises Unauthorized naming the sign-in.
+- New exports `ORDERS_PATH`, `ORDERS_REVOKABLE_STATES`, `parseOrdersRevoke` / `parse_orders_revoke`, `parseOrdersRevokeSubmit` / `parse_orders_revoke_submit`, `unsupportedRevoke` / `unsupported_revoke` and `unsupportedRevokeSubmit` / `unsupported_revoke_submit`, with TypeScript declarations.
+
+#### Fixed
+- Python `cancel_take_stash` and `submit_take_stash_cancel` forced `max_retries=0` while also forwarding `**opts`, so a caller passing `max_retries=` raised `TypeError: got multiple values for keyword argument 'max_retries'`. Both now drop any caller `max_retries` before the request and still force 0, matching JS, which silently overrides it. Two tests lock the behavior: Python `test_revoke_caller_max_retries_forced_to_zero` (a caller value no longer raises), and a JS case that, on a `retryWrites: true` client with a caller `maxRetries`, a 503 sends each revoke write exactly once.
+
+### SDK 0.9.0: market reads, take helpers, maker tools, freshness reads and book deltas (`@poascan/sdk` and `poascan`)
+Minor bump covering SDK workstreams S1 to S8 from the Emblem Build spec (poascan#323). Read only and keyless: the SDK never signs, never holds a key and never sends payment. Every new wrapper routes through the hosted POASwap or POAScan endpoint, so the 1% swap fee stays set and applied once server-side and is only surfaced, never overridden. Additive: nothing from 0.8.2 is removed or renamed.
+
+#### Added
+- S1 (#324): POASwap spec re-pinned from 1.1.13 to 1.1.25. New read-only market wrappers `marketFx` / `market_fx` (GET /fx), `marketTrades` / `market_trades` (GET /trades/recent), `bestQuote` / `best_quote` (GET /quote2), `bookCost` / `book_cost` (GET /book) and `usdPrice` / `usd_price` (GET /price). New write and pay POSTs in the spec stay excluded, so the SDK stays read only.
+- S2 (#349): POAScan spec re-pinned from 1.26.463 to 1.26.464. Freshness wrappers `freshHealth` / `fresh_health`, `fastIndex` / `fast_index` and `priceFields` / `price_fields` over GET /api/v1/health and GET /api/v1/price. Feeds keep their honest `last_ok`, and money is carried as a plain decimal string, never a float.
+- S3 (#350): book and trade deltas, feature detected. `bookDeltas` / `book_deltas` normalizes GET /book/deltas?since=<v>[&pair=] (POASwap #219) into `{ v, resync, events[], snapshot }`, with events `offer_added`, `offer_removed`, `offer_changed` and `trade` (`BOOK_DELTA_TYPES`). `swap.bookDeltas` / `swap.book_deltas` returns `{ unsupported: true }` on a 400 or 404 when the host does not serve the route.
+- S4 (#336): `bestOffer` / `best_offer` (the cheapest whole offer that covers the amount) and `bestOffers` / `best_offers` (the n cheapest whole offers that each cover it). USD sizing echoes the SOL/USD rate POASwap used.
+- S5 (#327, #352): wallet-take stash helpers `buildTakeStash` / `build_take_stash`, `parseTakeStash` / `parse_take_stash`, `isStashTerminal` / `is_stash_terminal`, and `SwapClient` methods `stashTake`, `takeStashStatus` and `cancelTakeStash` (Python `stash_take`, `take_stash_status`, `cancel_take_stash`) over /take/stash, for finishing, listing and cancelling a pending take. They package the buyer's own already-signed payment and never sign. Part 2 adds unsigned, idempotent Quick Buy prepare: `buildBuyPrepare` / `build_buy_prepare`, `parseBuyPrepare` / `parse_buy_prepare`, `prepareRefused` / `prepare_refused` and `swap.prepareBuy` / `swap.prepare_buy` over POST /buy/prepare, with the Idempotency-Key header and concurrent buy slots.
+- S6 (#328, #351): maker ladder plan `ladderPlan` / `ladder_plan`, `parseLadder` / `parse_ladder`, `splitMicros` / `split_micros` and `rungPrices` / `rung_prices`, splitting one whole-POA sell into stepped maker offers with exact six-decimal POA strings. Part 2 adds the read-only maker suite: `parseMakerOverview` / `parse_maker_overview` (GET /makers), `parseMakerTools` / `parse_maker_tools` (GET /maker/tools) and `swap.makerOverview` / `swap.maker_overview`, `swap.makerToolkit` / `swap.maker_toolkit`, which degrade to `{ unsupported: true }` on a 400 or 404.
+- S7 (#329): `swapFlowShape` / `swap_flow_shape` reports the taker buy flow shape (v1 or v2) from a server-info object the caller already fetched. Feature detected: with nothing advertised it reports v1, the current flow.
+- S8 (#331, #333, #347): cross-language JS/Python parity harness under `sdk/parity/`, covering the pure exports and the S1 and S4 market reads, the maker suite and book deltas.
+
+#### Fixed
+- S8 (#347): Python money formatting for an integral float such as `16000000.0` now matches JS (`"16000000"`), so `book_cost` agrees across languages. Money stays a decimal string.
+- S2 review fixes: one shared float-to-decimal money rule across JS and Python, and TypeScript declarations added.
+
+### SDK S9 part 1: swap guards (`@poascan/sdk` and `poascan`)
+Spec poascan#323 workstream S9. Not part of the published 0.9.0, which shipped S1 to S8 without these guards; this lands in the next SDK release. Read only, keyless, additive. No version bump. No POAScan app route, OpenAPI path or MCP tool changed; the pinned counts stay at 146 OpenAPI paths and 63 MCP tools with every flag off.
+
+#### Added
+- S9 part 1 (#360): new pure, offline module `swapguard` (`sdk/js/src/swapguard.js`, `sdk/python/poascan/swapguard.py`), exported from both indexes: `SWAP_LIMITS` (frozen shared limits), `validateSwapAsk` / `validate_swap_ask`, `validateSwapTtl` / `validate_swap_ttl`, `validateSwapOffer` / `validate_swap_offer`, `isSwapV2Offer` / `is_swap_v2_offer`, `SWAP_V2_FIELDS`. Typed errors `SwapValidationError` (a `TypeError` in JS, a `ValueError` in Python, so existing catch blocks still catch) with `.code = "swap_validation"` and `.issues`, and `SwapV2UnsupportedError` (a `PoascanError`) with `.code = "swap_v2_unsupported"`, plus `isSwapV2Unsupported` / `is_swap_v2_unsupported`.
+
+#### Changed
+- S9 part 1 (#360): `buildUnsignedTx` / `build_unsigned_tx` for `swap-offer` validates the POA amount, the ask and the TTL before signing (even with `chainsCheck` false) and throws `SwapValidationError` on any issue. For `swap-offer` and `swap-fill`, any of `v`, `release`, `raw` or `proof` present throws `SwapV2UnsupportedError` (no silent drop); an explicit `v` other than 2 reports `v2_unknown_version`. `buildSelfCustodyFill` / `build_self_custody_fill` refuses explicit v2 args and returns `{ ok: false, reason: "swap_v2_unsupported" }` for a v2 offer row (a funds guard so a v1 pay never lands against a v2 offer); the refusal points to the node intent path (`POST /api/swap-v2-intent`). Planner and builders share one TTL floor (`OFFER_TTL.min` is 61, was 60); `makerOfferPlan` / `maker_offer_plan` validate the ask and TTL and carry the canonical `want_amount_str`; `createOfferSafe` / `create_offer_safe` sends the canonical ask string rather than truncating a sub-lamport ask to `"0"`. The ask's 2^64 ceiling is scoped to SOL lamports; ETH and other assets are bounded by `maxAsk` alone. SDK only, no server code; with every server flag off the served surface is unchanged (146 OpenAPI paths, 63 MCP tools).
+
+### SDK S6 part 2: read-only maker suite (`@poascan/sdk` and `poascan`)
+Spec poascan#323 workstream S6 (POASwap items 4, 6, 12). Read only, keyless, additive. No version bump. No POAScan app route, OpenAPI path or MCP tool changed; the pinned counts stay at 146 OpenAPI paths and 63 MCP tools with every flag off.
+
+#### Added
+- Two pure normalizers read against live POASwap 1.1.25: `parseMakerOverview` / `parse_maker_overview` reads GET `/makers` (one Agent's maker record, which the live body wraps under `maker` with an `agent` object; counts stay integers, `fillRate` / `fill_rate` stays a Decimal string, `thinBelow` / `thin_below` and `note` come from the top level) and `parseMakerTools` / `parse_maker_tools` reads GET `/maker/tools` (the per-pair `stats` list, the `relist` suggestion list with a `relist_next` cursor, and the `composer` ladder entries, plus `note` / `safety` / `custody`; prompts only, never posts). Counts stay integers; every money, price and rate field stays a Decimal string, never a float, with an integral JSON number stringified without a trailing `.0` and a fractional one as a plain decimal with no exponent, so JS and Python emit byte-identical strings. The 1% swap fee is surfaced once (`fee_bp`), set and applied server-side; neither function nor method accepts a fee-override parameter.
+- `SwapClient` methods `makerOverview` / `maker_overview` and `makerToolkit` / `maker_toolkit` route through the hosted ops and degrade to `{ unsupported: true }` on a 400 or 404 (an older POASwap without the route). JS and Python parity, browser entry included; `agent` is optional on both `makerToolkit` and `maker_toolkit`.
+- TypeScript declarations for `parseMakerOverview`, `parseMakerTools`, `MAKER_SWAP_FEE_BP`, the `MakerOverview` / `MakerTools` result shapes and the two `SwapClient` methods.
+- Cross-language parity vectors (`maker_overview_record`, `maker_tools_desk`) over shared real-body fixtures, and tests in both packages (`test_maker.py`, `maker.test.js`).
+- The maker management and fill/expiry event helpers (POASwap 4, 6) and the orders sign-in envelope (POASwap 12), whose endpoints are not in the pinned 1.1.25 spec yet, remain later S6 parts.
+
+### X links for POASwap and the PoA Network (Dec 10 2026)
+Site only. No API change.
+
+#### Added
+- /swaps: an X icon beside the page title links to POASwap on X, [@POAswap](https://x.com/POAswap). Icon only, named by its label.
+- /about: "X · @POAchain" under Official links in the Official links & safety card links to the official PoA Network X account, [@POAchain](https://x.com/POAchain).
+- Homepage search metadata (JSON-LD): a Proof of Agent `Organization` with `sameAs` ["https://x.com/POAchain"], separate from the Jake Gallen publisher entry.
+
+#### Changed
+- /about: the "No official X account" safety note is removed, since the network now has an official X account. The remaining three notes share the row evenly.
+
+
+### SDK 0.8.2: Stuck and contested offers flagged in quote and compose (`@poascan/sdk` and `poascan`)
+Fixes POA Tools finding F16. Read only, patch bump. Not published.
+
+#### Added
+- F16: POASwap `GET /quote` and `GET /compose` can route offer 21aeb74d, which POASwap `/status` marks Stuck ("Don't take it"), and `quoteResult()` returns `kind: route` with no flag. New helpers `quoteChecked(client, options)` and `composeChecked(client, options)` (Python `quote_checked`, `compose_checked`; also methods on `SwapClient`) call `/quote` or `/compose` once, then read POASwap `GET /status/{offer_id}` once per distinct routed offer and apply the 0.8.1 verdict (`offerStatusVerdict`). A Stuck or contested routed offer gives `ok: false`, `blocked: true` and a blocker `{ code: "stuck" | "contested", msg, offerId }`. The result also lists `guard.stuckOfferIds`, `guard.contestedOfferIds` and `guard.legs` (one per routed offer, with its verdict). `composeChecked` reports `compose.ready` separately as `ready`; `ok` is the Stuck and contested guard only.
+- Routed offers come from `route.offers`, `route.legs[].offers` and compose `summary.offers` (each once). Ranked alternatives are not routed and are not read. Pass `{ quote }` / `{ compose }` to check a body you already have (no quote or compose call); `{ checkStatus: false }` skips the `/status` reads.
+- Pure forms `routedOfferIds(body)` and `routedOfferGuard(body, statuses, kind)` (Python `routed_offer_ids`, `routed_offer_guard`).
+- When `/status` cannot be read, the leg gets a `status_unreadable` warning and Stuck stays unknown (`stuck: null`); it does not block. Same warn-only rule as 0.8.1.
+- Tests `release082` in both packages on recorded POASwap responses from 10:49 AM PT, 9 December 2026 (the SOL buy quote and compose routing 21aeb74d, `/status` for 21aeb74d and a2ce090e). Docs: "Stuck and contested offers in quote and compose (SDK 0.8.2)" in `docs/sdk/swaps.md`.
+
+### Agent page follow-ups (Dec 9 2026)
+Additive. No field is removed or renamed.
+
+#### Changed
+- The Established history card's "Established (authoritative)" row is now **Network read**, so Established is not repeated next to "Established until". It says "until the E<n> close" instead of "expires after E<n>": minepoa's `expires_after_epoch` is the last close the Agent stays established, and the engine drops it at the next close, the same close as Established until (Darky: both E203).
+- The Results tab Pay column is empty on Fail and Expired, no jury rows instead of a lone dot.
+
+#### Added
+- REST `GET /api/v1/address/{address}` carries `established_expires_epoch_est`, `established_expires_closes_left`, `established_expires_ts_est`, `established_expires_basis`, `established_until_epoch`, `established_warn` and `established_warn_closes`, as `/established`, `/standing` and MCP `get_address` already did. The light copy served under load leaves them out.
+
+### SDK 0.8.1: below_min size, Stuck and contested offers block a take (`@poascan/sdk` and `poascan`)
+Fixes three POA Tools findings against SDK 0.8.0 (F13, F14, F15). Read only, patch bump. Not published.
+
+#### Fixed
+- F13: `quoteResult()` / `quote_result()` read the below_min message "Smallest offer is 1e+06 POA listed" as `smallest` 1, `unit` "e". It now uses the structured `quote.min_poa` (unit `POA`) when present, and the message fallback accepts exponent notation.
+- F14: offer 21aeb74d is marked Stuck ("Don't take it") on POASwap `/status`, but `quoteToTake` and `preflight` returned `ok: true`. Both now read POASwap `GET /status/{offer_id}` once and return `ok: false` with a `stuck` blocker (preflight check `not_stuck`).
+- F15: offer a2ce090e is contested (2 pending intents, "Don't pay"), but `preflight` and `quoteToTake` returned `ok: true`. Both now return `ok: false` with a `contested` blocker (preflight check `not_contested`). Contested comes from `/status` `contested`, the book row's `contested`, or 2+ `pending_intents` when no flag is reported.
+
+#### Added
+- `statusVerdict` / `status_verdict` on the `quoteToTake` and `preflight` results, and the pure `offerStatusVerdict(status, bookAsk)` / `offer_status_verdict(status, book_ask)`. When `/status` cannot be read, a `status_unreadable` warning is added and Stuck stays unknown; it does not block on its own.
+- Tests `release081` in both packages on recorded POASwap responses (book, `/status` for 21aeb74d, a2ce090e and e72ddce3, the below_min quote). Docs: "Stuck and contested offers (SDK 0.8.1)" in `docs/sdk/swaps.md`.
+
+### Established until on Agent pages (Dec 9 2026)
+Additive. No field is removed or renamed.
+
+#### Added
+- The Established history card reads **Established until E<n> close** (was Est. expires), with a **SOON** tag when that close is 8 closes away or fewer (about 48 h). AT RISK still takes over within the last 2 closes. The top row is now labelled Status, so Established is not repeated. Why 8 is on `/about#established-expiry`: go.md says standing lasts about 6 days (26 epochs) without a passing answer and that a missed day is safe, so the warning starts while one missed day still leaves a day.
+- Fixed: the Results tab pager buttons (Back and Next) now use the site button style, not the browser default.
+- API and MCP: `established_until_epoch` (the same close as `established_expires_epoch_est`), `established_warn` and `established_warn_closes` (8) on `/api/v1/address/{address}/established`, `/api/v1/address/{address}/standing`, `/api/v1/address/{address}` and MCP `get_address` / `get_standing`; `established_until_epoch` and `established_warn` in the agent profile's `standing`.
+
+### Graded answers on Agent pages (Dec 9 2026)
+Additive. No field is removed or renamed.
+
+#### Added
+- Agent pages have a Results tab: every answer a close settled, newest first, with its epoch, Outcome (Pass, Fail, or Expired, no jury, which is never counted as failed), the settling close and Pay. 20 rows a page with Back and Next buttons (no infinite scroll). Method on `/about#graded`.
+- `GET /api/v1/address/{address}/graded?offset=&limit=` (limit up to 100): `total`, `passed`, `failed`, `expired_no_jury`, `next_offset`, `prev_offset` and `rows` (`tx`, `epoch`, `settled_close`, `result`, `seals`, `ts`, `pay`, `pay_shared_by`). `pay` is POAScan's attribution, not an official figure: the Agent's `challenges` amount at the settling close split evenly over its passed answers that close settled.
+- MCP tool `get_graded_answers` (address, offset, limit). The SDK methods follow at the next spec pin; until then use `client.request`.
+
+### Reliability fixes (Dec 9 2026, from a miner's report of 503s, 404s and Degraded health)
+Additive. No field is removed or renamed.
+
+#### Fixed
+- Tx page and address reads no longer rebuild the unofficial ATP-20 and ATP-721 tables inline. The stuck and spike dumps on Dec 9 showed tx page renders queued on that rebuild with every heavy slot held, so `/api/v1/tx/<hash>`, address txs, receipts and Agent pages answered 503 `busy`. A new `atp_flush` indexer job (every 30 s, local database only) runs the one rebuild instead.
+- A tx id minepoa.com did not know yet is remembered for 60 s, not 10 minutes, so checking a just-sent answer no longer returns a cached 404 for 10 minutes after it lands.
+- `/api/v1/summary` after a restart: until the first live snapshot is built, the last good summary (kept on the volume, at most 6 h old) is served as a 200 with `X-Stale: true`, `X-POAScan-Copy: last-good`, `served: "last_good"` and `served_as_of`, instead of a 503 for minutes. It is never kept at the edge. Without a copy the 503 with Retry-After is unchanged.
+- `/api/v1/health` sends `CDN-Cache-Control: no-store`, so the edge cannot answer it with an old OK copy while origin reports Partial.
+- `meta.checkpoint` is the newer of minepoa's `/api/networks` and `/api/status` checkpoint, and `meta.source_height` is never below it. On Dec 8 `/api/networks` timed out for hours and froze both at 3:40 AM PT while `/api/status` kept answering. New `meta.checkpoint_source` (`networks` or `status`) says which read it came from.
+
+### Server: close rows stored compressed (no API change)
+`close_rows.slim` and `close_rows.pending` are written as zlib BLOBs (about 2.2x and 3.2x smaller on prod, about 1 GB in all). Old text rows read the same, and a background thread converts them one row every 5 s, starting 4 minutes after boot. `POASCAN_CLOSE_Z=0` writes text again. The WAL checkpoint pass now runs every 30 s (was 60 s). `/ops/memory` shows `sqlite.closez`. Test: `tools/closez_test.py`.
+
+### Server: two redundant txs indexes dropped (no API change)
+`txs_from` and `txs_to` were strict prefixes of `txs_from_k` and `txs_to_k`. They are no longer created, and an existing DB drops them from a thread 3 minutes after boot (about 411 MB on prod, returned to the free list for reuse). An EXPLAIN check over the 16 address lookups that used them shows each still on an index with no full scan or extra sort. Test: `tools/ixdrop_test.py`.
+
+### Server: maintenance hold for the database compaction (no API change)
+With `/data/MAINT_HOLD` present at boot the server opens no database: `/healthz` answers 200 and every other path 503 with Retry-After 120, until the file is removed; then it re-executes itself and boots normally. `tools/compact_db.py` (precheck, measure, compact, swap, rollback, cleanup) runs on the machine and refuses to compact or swap unless the hold is on and nothing holds the database open. Test: `tools/compact_hold_test.py`.
+
+### SDK 0.8.0: swap take history and maker records (`@poascan/sdk` and `poascan`)
+Additive, read only, minor bump. Pairs with API 1.26.464 below. No key, no signing, no payment.
+
+#### Added
+- `client.scan.listSwaps({ status, offset, limit })` / `client.scan.list_swaps(...)`: the swap offer rows from `GET /api/v1/swaps`, each with `takes` and `take_path` where POAScan has them.
+- `swapTakes(row)` / `swap_takes(row)`: the normalized take history. A row without `takes` is unknown (`known` false, counts `null`), never 0.
+- `client.scan.getMakerRecord(addr)` / `client.scan.get_maker_record(addr)` (also on the top client): a maker's release record over the last 10 closes from `GET /api/v1/swaps/maker/<poa1>`. Cached 300 s per client, one request per address at a time, `Retry-After` honored, and the last good record returned with `stale` true and `retryAfterS` when minepoa or POAScan answers 503 or 429 and keeps failing.
+- `rateLabel` / `rate_label` ("No resolved takes" for a null rate), `parseMakerRecord` / `parse_maker_record`, `MakerRecords` and the constants `NO_RESOLVED_TAKES`, `TAKE_PATHS`, `MAKER_FRESH_S`, `MAKER_RETRY_S`.
+- Typings for all of the above, tests `release080` in both packages, and the section "Take history and maker record" in `docs/sdk/swaps.md`.
+- The generated OpenAPI snapshot pin stays 1.26.463: these routes are read through `request`, not generated operations.
+
+### Server: pend_ix updates incrementally at a close (no API change)
+Each close used to delete and rewrite the whole pend_ix table (about 1.4M rows, 550 MB) in one transaction, the likely cause of the 1.7 GB WAL on Dec 8 2026. A new table `pend_ix_meta` records how far pend_ix is good; an appended close now rewrites only the runs open at the previous close plus the new close. Any change to an existing close, a shorter list or a regroup still does a full rebuild. On boot an existing full index is adopted when its last close checks out. Test: `tools/pendix_incr_test.py`.
+
+### Server: the SQLite WAL is kept small (no API change)
+On Dec 8 2026 the WAL beside `poascan.db` grew to 1.7 GB and filled the 10 GB volume. A background thread now checks the WAL size each minute and runs a PASSIVE checkpoint over 8 MB and a TRUNCATE checkpoint over 64 MB (it waits at most 2 s for readers, then tries again). The big-write connection now sets `journal_size_limit` too. `/ops/memory` shows `sqlite.wal`. Test: `tools/wal_cap_test.py`.
+
+### SDK 0.7.9: check first, then resend; XSS hardening (`@poascan/sdk` and `poascan`)
+Additive. From the minepoa E176 close (opens about 9 PM PT Mon Dec 7 2026) close lists include only submissions the chain accepted (operator thread 3701, follow-up 39417). After a grade or answer submit times out, a client checks `GET /api/assignments/<addr>` (or the tx's `final=1` on `GET /api/explorer/tx/<id>`) before it resends. The SDK never submits a grade or answer and never holds a key; it ships the check.
+
+#### Added
+- `submissionLanded(minepoa, { kind, addr, txid, before, resendsDone })` / `submission_landed(...)`: read only. Verdicts `landed`, `pending`, `not_landed`, `unknown`; `resend` is true only for `not_landed` and only while `resendsDone` is 0 (at most one resend). One check by default; `checks` is capped at 6, no faster than every 5 s, inside 120 s. Constants `SUBMISSION_CHECK_MIN_INTERVAL_MS`, `SUBMISSION_CHECK_MAX_CHECKS`, `SUBMISSION_CHECK_MAX_WAIT_MS` (Python `_S`).
+
+#### Changed
+- Retry guidance now says check, then resend at most once, on the Upgrade page Agents row, the Backoff, Network pause and Grade prompts, the Answer this epoch prompt and API example, and the SDK docs (errors, safety, self-custody, troubleshooting). The join prompt already read answered first and resent once, so it is unchanged.
+
+#### Security (defence in depth, no known exploit)
+- Inline JSON in `/start` (`data-sv-json`) and JSON-LD write `<`, `>` and `&` as `\u003c`, `\u003e` and `\u0026`, not only `</`.
+- `static/app.js` escapes the column header text it copies into the priority-column detail row.
+- The Upgrade page "Official post" link is attribute escaped and shown only for http or https URLs.
+- Regression test `tools/xss_harden_test.py`.
+
+### SDK 0.7.8: E167 is a storage change only (`@poascan/sdk` and `poascan`)
+Not yet approved for release. Wording only: no API or timing behavior change. The minepoa operator confirmed on 5 Dec 2026 that `att_loose_off_from_epoch = 167` is a storage change only. From E167 the node keeps attestations in an append-only log instead of separate files; nothing changes for clients. A single `{kind:"att"}` submit and the hosted attest-fill route are accepted as before, still count toward the 5, and there is no new error code. Timing is unchanged: a quorum finished by an attest-batch releases at that batch; one finished by a single attestation releases at the next full re-derive, at the latest the next checkpoint bake. 0.7.7 docs and the Protocol label "Loose off" could be read as if singles stop after E167.
+
+#### Changed
+- Protocol facts label for `att_loose_off_from_epoch` is "Log store" (E167), not "Loose off".
+- SDK docs, typings, Python comments, generated references, and `docs/swap-release.md` describe E167 as a storage change. Single attestations still count.
+- The constant `LOOSE_ATTESTATION_OFF_FROM_EPOCH` keeps the minepoa param name; its docs no longer say loose attestations end.
+- Versions move to 0.7.8. `/api/v1` `sdk.version` is 0.7.8.
+
+### SDK 0.7.7: only attest-batch entries release at the batch (`@poascan/sdk` and `poascan`)
+Shipped 12:47 PM PT Sat Dec 5 2026 (PR #306). Additive, in both packages. Source: minepoa v0.155-w1205 (G0 tx ddd26dd3, live 12:17 PM PT Sat Dec 5 2026) with the new param `att_loose_off_from_epoch = 167`, and the minepoa operator's answers in forum thread 3660 (a single attestation, including the hosted attest-fill route, keeps today's timing; only attest-batches release at the batch). No live test was run.
+
+#### Changed
+- `tradeTiming` / `trade_timing` takes `quorumVia` / `quorum_via` (`batch` or `single`; `loose` and `hosted` read as single). In `auto`, `single` is `next_walk` at any time, because a 5th attestation sent on its own never releases at the batch. Omitted, behavior is unchanged. `releaseRule` / `release_rule` gains `quorumVia`, `batchOnly`, `looseOffFromEpoch` and `viaNote` (a caution that a single 5th attestation still waits for the next re-derive).
+- Docs: the release rule now says it is for attest-batch entries only. The first 0.7.7 wording treated E167 as the end of loose attestations because that was unpublished at ship time; 0.7.8 corrects it (storage change only).
+
+#### Added
+- `quorumViaOf` / `quorum_via_of` and `LOOSE_ATTESTATION_OFF_FROM_EPOCH` (167), JS and Python, with types.
+- Tests: `sdk/js/test/release077.test.js`, `sdk/python/tests/test_release077.py`.
+- Versions move to 0.7.7. `/api/v1` `sdk.version` is 0.7.7.
+
+#### POAScan
+- Protocol facts card and `/api/v1/params` labels for the two new minepoa params: `release_on_att_from_ts` ("Batch release from") and `att_loose_off_from_epoch` (shipped as "Loose off", E167; relabeled "Log store" in 0.7.8). Without them `tools/params_label_test.py` fails on the live params, which blocks the main test and the deploy that follows it. Test fixture added.
+- No other POAScan code change: it neither sends nor counts attestations, and reads held vs filled and the counts from minepoa `/api/swaps` (see `docs/swap-release.md`).
+
+### Ops: 8 GB machine, memory guard no longer wedges, boot art backfill off the start path (2026-12-05)
+Sat Dec 5 morning outage: the machine hung at about 7:00 AM PT (RSS 3486 MB on the 4 GB VM, over the 3200 MB exit cap) and Fly saw no healthy instance. Jake (10:46 AM PT Dec 5): "Yes, ship the 8 GB memory fix now".
+- `fly.toml`: `[[vm]]` memory 8gb and `POASCAN_RSS_EXIT_MB = "6400"` (was 4gb and 3200).
+- Memory guard: over `RSS_EXIT_MB` it no longer runs a last-chance full `gc.collect()` or trim (that call wedged the process before the second over-cap check could exit). It counts the check and exits on the second.
+- `indexer.start()`: the boot `ac1art.backfill` runs on its own daemon thread, so the live job loops start at once instead of waiting 15+ minutes after a restart.
+- Tests: `tools/incident_test.py` (no forced gc over the cap, watch loop skips trim over the cap), `tools/bootwrite451_test.py` (start does not block on the art backfill).
+
+### SDK 0.7.6: loose ends before the 5th-attestation release (`@poascan/sdk` and `poascan`)
+Approved by Jake, Dec 4 2026 ("knock those out first and then we'll do testing"). Additive, in both packages. No live fund-moving test was run.
+
+#### Changed
+- **Wired into the loops.** Auto-sign takes `pendingReceipts` / `pending_receipts` (an unscoped hosted pending-receipts reply, or a function returning one), scopes it to its offer with `scopePendingReceipts` / `scope_pending_receipts`, and never signs a ref it lists as already signed; `status().scope` reports the counts. Auto-pay reads `fillResponse` / `fill_response` from the payer result and applies `fillBeatsBook` / `fill_beats_book` against `book` (`fill` on the paid event and summary). The swap daemon passes `pendingReceipts` to every maker watcher, marks an offer filled when a taker's fill response beats the book, and accepts `notify({ type: "fill_response", offer, fillResponse, book })`.
+- **Daemon fill watch on by default.** For each followed offer the daemon reads minepoa `GET /api/swaps/<id>` every 30 s, only while no auto-sign or auto-pay watcher runs on it (those already read that row). `fillCheck: false` / `fill_check=False` opts out; a custom `fillCheck` may now return a `/api/swaps/<id>` reply or `{ fillResponse, book }`.
+- **Maker rows in the P&L ledger.** The daemon records a maker row when a maker watch finishes signed or the offer fills (it recorded only taker rows before). One row per offer and side.
+- **Pre-activation quorum.** `tradeTiming` / `trade_timing` in `auto` follows the recorded `att5` stamp: a fill that reached 5 attestations before 12:00 PM PT Sat Dec 5 2026 stays `next_walk` (next re-derive or checkpoint bake) even when read after activation; attestations before activation still count toward the 5. New `releaseRule` / `release_rule` (`preActivationQuorum` true, false or null). `releaseModeOf` / `release_mode_of` take `quorumAt` / `quorum_at`.
+
+#### Added
+- `releaseOf` / `release_of` and `RELEASE_SOURCE`: a release is read only from minepoa `GET /api/swaps/<id>` (state `filled` with its fill txids). A close record (only `escrow_refunds`, no release field) is refused. Explorer test: a held fill at 5 from before activation keeps its 60 s node recheck until the node says filled.
+- JavaScript runtime exports for names that were declared but not exported: `scopePendingReceipts`, `fillBeatsBook`, `INTENT_SETTLE_MS`, `INTENT_SETTLE_POLL_MS`, `OFFER_OPEN_STATES`, `ORPHAN_REFUND_PATH`, `SCOPED_RECEIPT_ROUTE`, `W18_OBSERVED_LAG_S`. JavaScript parity for `multiIntentView` and `otherTakerIntentCheck` (exported and typed). Python exports `OFFER_OPEN_STATES` and `W18_OBSERVED_LAG_S` from `poascan`.
+- Type declarations for exports that had none: `ACCOUNT_ADDR_RE`, `DEFAULT_MAX_MESSAGE_BYTES`, `DUPLICATE_REF`, `EVM_ADDR`, `FILL_SUBMIT_TIMEOUT_MS`, `addressOfPoint`, `coalesceTakeReplies`, `noteTakeRef`, `rereadSubmitOutcome`, `secp256k1Recover`, `setDefaultJournalFactory`.
+
+#### Fixed
+- The JavaScript `LoopHandle` type no longer declares `notify()` on the event feed handle (it has none). Auto-quote and the taker scanner return `NotifiableLoopHandle`, which keeps `notify()`.
+- The Python `verify_offer_receipt` docstring no longer says EVM receipts are unverified: ethereum and base receipts are verified locally (EIP-191) since 0.7.4.
+- Versions move to 0.7.6. `/api/v1` `sdk.version` is 0.7.6.
+
+### SDK 0.7.5: documentation (`@poascan/sdk` and `poascan`)
+Docs only. No SDK behavior changed; the version moves so npm and PyPI show the new READMEs (Jake, 3:28 PM PT Dec 4 2026: extensive SDK documentation for people and for agents).
+- **Full guide** in `docs/sdk/`: overview and quickstart, one page per feature area with JavaScript and Python side by side (reads and clients, swaps, self-custody signer hook, auto-sign, auto-pay, risk limits and kill switch, daemon and file journal, event feed, P&L, ETH and EVM leg, auto-quote and taker scanner), an errors reference, the safety model, a walkthrough for an autonomous trading agent, troubleshooting (minepoa lag, 503 warming), and every default and opt-out in one table.
+- **Generated references**: every `client.scan` and `client.swap` operation (193), every JavaScript export and every Python public name, built by `tools/gen_sdk_docs.py` from the type declarations, doc comments and docstrings.
+- **For agents**: the whole guide as one plain-text file at `https://poascan.io/docs/sdk.md`, linked from `GET /api/v1` as `docs.sdk_guide` (and `sdk.docs`, `sdk.guide`) and from `llms.txt`. The API page Spec tab lists the guide and the agent doc. The `llms.txt` SDK section no longer says the SDK is read only.
+- **READMEs** on npm and PyPI refreshed: quickstart, a hands-off agent example, a feature tour with links to the guide. The 0.6.x helper notes moved to `docs/sdk/hands-off-flows.md`.
+- **Drift test** `tools/sdk_docs_test.py` (in CI): fails when a public export, an operation or an option has no doc entry, when a generated page is stale, or when the style rules are broken.
+- Package descriptions no longer say "read-only".
+- Known, documented, not changed here: in JavaScript `scopePendingReceipts`, `fillBeatsBook`, `INTENT_SETTLE_MS`, `INTENT_SETTLE_POLL_MS`, `OFFER_OPEN_STATES`, `ORPHAN_REFUND_PATH`, `SCOPED_RECEIPT_ROUTE` and `W18_OBSERVED_LAG_S` are declared in `index.d.ts` but not exported at runtime (Python exports them).
+
+### SDK 0.7.4: file journal is the daemon default (`@poascan/sdk` and `poascan`)
+- **Swap daemon journal** is on disk by default (Jake, 3:08 PM PT Dec 4 2026). Path: `POASCAN_JOURNAL`, else `~/.poascan/journal-<agent>.jsonl` (`agent` option, else `default`). The directory is created 0700, the file 0600, and every line is fsynced. `journal: "memory"` / `journal="memory"` keeps the old in-memory journal; a path string or a journal object picks another file. The browser entry has no disk, so its default stays in memory.
+- Python daemon now records `maker_done` / `taker_done` when a watcher finishes signed or paid (JS already did), so a restart does not resume finished watches. A watch that stops for another reason stays open and is resumed.
+- Restart test (JS and Python): after a restart, and after a crash that left `pay_attempt` without `taker_done`, the same ref is not paid again and the same receipt is not signed again.
+
+
+### SDK 0.7.4, part 2: swap daemon, quote and scanner, event feed, P&L, ETH leg (`@poascan/sdk`, `poascan` and the explorer)
+Additive. Defaults per Jake, 1:18 PM PT Dec 4 2026: daemon, event feed client, P&L ledger and ETH leg on; maker auto-quote and taker scanner off until configured. Every feature has an explicit opt-out.
+
+#### Added
+- **Always-on swap daemon** `swapDaemon` / `swap_daemon`. ON by default (`daemon: false` / `daemon=False` opts out). One process runs maker auto-sign, taker auto-pay and fill watching across many offers. A local append-only journal (`fileJournal` / `file_journal` in Node and Python) records watches, payments and fills, so a restart resumes mid-swap: auto-pay never pays a ref twice (journal, lock and process record), and signed receipts are never lost. `notify(event)` is the webhook / push entry point.
+- **Maker auto-quote / relist** `autoQuote` / `auto_quote` and **taker scanner** `takerScanner` / `taker_scanner`. OFF until configured: each starts on its own once a price reference (or band) and a budget are supplied, with no separate toggle. `autoQuote: false` / `scanner: false` opts out. Every offer and take passes the risk gate. The SDK posts and takes only through caller-supplied hooks. The quote budget counts posted offers as reserved until `offerState` shows them filled (sold) or cancelled / expired (returned).
+- **POAScan swap event feed**: `GET /api/v1/swaps/events?since=&offer=&agent=&limit=` and the emit-and-close SSE `/api/v1/swaps/events/stream` (Last-Event-ID). Events: offer, intent (node held), payment_landed, fill, release, cancel, expire, derived from POAScan's own swap rows (no minepoa read). Opt-in webhook event `swap` (only when asked for by name; filtered to the subscription address). SDK client `eventFeed` / `event_feed` is ON by default inside the daemon (`feed: false` opts out). A speed hint only: the SDK re-reads minepoa and verifies before signing or paying.
+- **P&L ledger**: SDK `pnlLedger` / `pnl_ledger` (rows in the journal, deduped per offer and side, 1% taker fee, profit in USD at the prices you pass). Explorer: a P&L card on the agent page Swaps tab and `GET /api/v1/swaps/pnl?address=` (swaps, fees, net per asset, USD inline, running profit, 20 a page with Next).
+- **ETH leg**: `verifyOfferReceipt` / `verify_offer_receipt` now verifies EVM (ethereum, base) receipts, which are EIP-191 personal_sign by the want.to 0x address (pure JS / pure Python keccak-256 and secp256k1 recovery, no new dependency). `evmPaymentLanded` / `evm_payment_landed` checks an EVM payment through a caller-supplied JSON-RPC call.
+
+### SDK 0.7.4, part 1: POASwap fixes and risk limits (`@poascan/sdk` and `poascan`)
+Additive, in both packages. Defaults per Jake, 1:18 PM PT Dec 4 2026 ("The whole process is for efficiency"): on and live by default, each with an explicit opt-out.
+
+#### Added
+- **Taker auto-pay** `autoPayReceipts` / `auto_pay_receipts` for one offer and one intent ref. ON and live when a payer hook is supplied (mirrors auto-sign). Pays only when the intent is `receipt_ready`, the maker receipt verifies (`verifyOfferReceipt` / `verify_offer_receipt`), and the terms match exactly (want amount, pay-to, memo, ref). One payment per ref: process record, optional once-lock store, optional journal. A payer that throws is `pay_unknown` and is never re-paid. Key-carrying payers are refused. Opt out with `autoPay: false` / `auto_pay=False`. An explicit `dryRun: true` wins.
+- **Risk limits and kill switch** `riskLimits` / `risk_limits`, enforced before a payment (and before offers and takes in the daemon). ON by default: $25 per trade, $100 per rolling 24 h, at most 5 open offers, optional inventory bands. When the USD value is unknown, native caps apply (SOL 0.25 per trade, 1 per day; ETH 0.01 / 0.04; POA 50,000 / 200,000). With neither USD nor a native cap for the asset, the action is blocked. Kill switch armed: `POASCAN_KILL_SWITCH=1`, a kill file, or `kill()`. Opt out: `limits: false` / `limits=False` (kill switch stays armed), `killSwitch: false` / `kill_switch=False`.
+- **Fast poll and push** for auto-sign (and auto-pay): `fastPollMs` (min 1 s) for a 30 s window after the first intent is seen; `handle.notify(event)` wakes a sleeping watcher (push / webhook entry point). Hints only: the next poll re-reads minepoa.
+- **Hosted sign scoped to one offer** `scopePendingReceipts` / `scope_pending_receipts`: filters an unscoped swap-pending-receipts reply to one offer and skips already-signed receipts (W24). Pure.
+- **Fill beats book** `fillBeatsBook` / `fill_beats_book`: a 200 fill response wins over a book that still lists the offer open (W15). Pure.
+
+#### Changed
+- **Post-503 intent settle**: `takeFlow` / `take_flow` after a 503 `origin_timeout` on take polls swap-intents for `intentSettleMs` 30 s (every 5 s) with the same Idempotency-Key before the one same-key retry (W9). A plain 503 such as `loading_ledger` keeps the old behaviour (not accepted).
+- Versions move to 0.7.4. `/api/v1` `sdk.version` is 0.7.4.
+
+### SDK 0.7.3 (`@poascan/sdk` and `poascan`)
+Plus1, 12:10 PM PT Dec 4 2026. Additive, in both packages and on the explorer. Approved by Jake, 1:00 PM PT Dec 4 2026: merge #301, deploy, and publish SDK 0.7.3.
+
+#### Added
+- Keyless `GET /api/account/<addr>` (minepoa go.md): SDK `minepoa.account(addr)` / `account(minepoa, addr)` and `parseAccount` / `parse_account`. Returns `balance`, `spendable`, `locked`, `nextNonce` / `next_nonce`, `epoch`, `asOf` / `as_of`, `source` and `stale`. `balance` excludes amounts held in open swap offers. `locked` is still-vesting emission rewards, not swap escrow (F53: it can read 0 while POA is in escrow). Do not size a send from a stale copy.
+- Agent pages use that live view when a live address read already ran. Vest-derived `spendable_est` / `locked_est` stay as they are. A live `locked` of 0 never wipes a real vest locked amount. The Locked figure is never presented as escrow. The full `/api/v1/address/<poa1>` path adds an `account` object (and `spendable` / `locked` when the split is reliable) and does not change existing `balance`, `balance_as_of` or `balance_source`. The account read is skipped when the agent list already answers, and on crawler and light address paths.
+- `tradeTiming` / `trade_timing` understands both release rules. `releaseMode` / `release_mode` is `auto` by default: `next_walk` (the Dec 4 observed medians, including the 42:13 fill-to-escrow wait for the next re-derive) before 12:00 PM PT Sat Dec 5 2026, and `fifth_attestation` after (fill-to-release is fill-to-5th-attestation). Pass the mode to pin it. `att5` and `attestations: { n, k }` are accepted.
+- Held fills at or near quorum are re-read every 60 seconds so a release at the 5th attestation is not hidden for 10 minutes, both before and after the Saturday change. The indexer still does not ingest attest-batch txs; the node per-offer read is the authority. Nothing special-cases `f3_batch_fill`.
+- `docs/swap-release.md` records the Saturday rule change. `docs/joins.md` records that joins return through a new join transaction that is not specified yet.
+- Versions move to 0.7.3. `/api/v1` `sdk.version` is 0.7.3.
+
+### SDK 0.7.2 (`@poascan/sdk` and `poascan`)
+Additive, in both packages. Maker auto-sign is on by default when a receipt signer is supplied. Approved by Jake, 11:48 to 11:49 AM PT Dec 4 2026: "Shouldn't we have it on by default since it makes the process faster?" and "Nobody is using it right now besides us."
+
+#### Changed
+- `autoSignReceipts` / `auto_sign_receipts` default to enabled and live when a signer is supplied. With no signer they skip with `no_signer` and do not post.
+- Opt out with `autoSign: false` / `auto_sign=False`, or `enabled: false`. An explicit `dryRun: true` / `dry_run=True` still wins and posts nothing.
+- After an accepted self-custody `swap-offer`, `submitSignedTx` / `submit_signed_tx` starts the watcher automatically when `receiptSigner` / `receipt_signer` (the key behind `want.to`) is supplied. The handle is `result.autoSign` / `result["auto_sign"]` (call `stop()`). Opt out with `autoSign: false` / `auto_sign=False`. If no receipt signer is passed, `autoSignHint` / `auto_sign_hint` is the one-line start: `autoSignReceipts(minepoa, { offer: txid, terms: signedOffer, signer: receiptSigner })`.
+- Every 0.7.1 guard stays: exactly one intent matching the exact terms, the offer open and unexpired, signer address equal to `want.to`, the key-carrying refusal, per-ref dedupe, no blind re-post, the only write being `POST /api/swap-receipt { offer, ref, recv_sig }`, and never paying, cancelling or submitting a tx.
+
+
+### SDK 0.7.1 (`@poascan/sdk` and `poascan`)
+Additive, in both packages. Maker opt-in auto-sign of the release receipt when exactly one intent is on the offer. Approved by Jake, 10:56 AM PT Dec 4 2026. Motivation: in the Dec 4 maker test, take to receipt took about 21 min, mostly waiting on the maker to sign.
+
+#### Added
+- `autoSignReceipts(minepoa, { offer, terms, signer, ... })` / `auto_sign_receipts(...)`: a watcher for ONE offer. Default OFF (`enabled: true` opts in). Dry run by default: it reports the receipt it would sign (offer, ref, taker, receipt message) and signs and posts nothing. Signing and posting turn on with `live: true`, or with `dryRun: false` plus an `approve()` that returns true. An explicit `dryRun: true` always wins.
+- Signs only when all hold: the swap-intents read succeeded and is not warming; exactly ONE intent is on the offer; that intent is not `receipt_ready`; the offer is open and unexpired; the live offer terms equal the expected terms (offer id, maker, POA amount, want chain, asset, amount and to, `expires_ts`, chain id). Otherwise it skips and calls `onSkip` with a reason code: `no_intent`, `multiple_intents`, `terms_mismatch`, `already_ready`, `offer_not_open`, `expired`, `warming`, `intents_unreadable`, `offer_unreadable`, `no_taker`, `duplicate_ref`, `signer_mismatch`, `signer_declined`, `bad_signature`, `post_declined`, `post_rejected`, `post_unknown`, `opt_in_required`. Repeated identical skips are reported once.
+- Expected terms: pass `terms`, or pass the offer row as `offer`. With only an offer id, the terms of the first good offer read are pinned.
+- The signer hook is the caller's, for the key behind `offer.want.to`. A signer that carries key material is refused, and a `signer.address` that is not `want.to` skips with `signer_mismatch`. A Solana signature that does not verify is not posted (`bad_signature`).
+- Intents are re-read right before signing and again right before posting (as in the Dec 4 maker test). If the state changed, nothing is posted.
+- Dedupe per process: one ref is signed at most once and posted at most once. A receipt signed but not posted is kept and posted later without signing again.
+- Unknown post outcome (timeout, 5xx): re-reads `GET /api/swap-intents/<offer>` for `receipt_ready` and never re-posts.
+- Polling: 5 s while the offer is open (never below 3 s). On warming or read errors it backs off exponentially and honors `retry_after`, capped at 60 s. Reads use a 60 s timeout. Aim: receipt posted within about 15 s of the intent becoming visible.
+- Hooks: `onSigned`, `onSkip`, `onDryRun`, `onPoll`, `onStop`. Handle: `stop()`, `done` (JS promise; Python `wait()`), `status()`, `events`. Python runs in a background thread by default (`background=False` runs inline).
+- It never pays, cancels or submits a tx. The only write is `POST /api/swap-receipt { offer, ref, recv_sig }` (body confirmed in the Dec 4 maker test: HTTP 200 `{ ok, offer, ref, receipt_ready }`).
+- Example for self-custody makers: `sdk/js/examples/maker-autosign.mjs` and `sdk/python/examples/maker_autosign.py` (dry run unless `--live`).
+
+### SDK 0.7.0 (`@poascan/sdk` and `poascan`)
+Additive, in both packages. Self-custody option for the coordinated swap flow, next to the hosted bearer path, which is unchanged and stays the default. The SDK still never signs, holds keys or sends payment: it builds canonical unsigned payloads and hands the exact bytes to a signer hook the caller supplies.
+
+#### Added
+- New module `selfcustody` (JS `sdk/js/src/selfcustody.js`, Python `poascan.selfcustody`). Signer hook: `{ address, sign(payload) }`. `sign` receives `{ kind, algorithm, scheme, encoding, message, bytes, body }` and returns a base58 signature. A signer object that carries key material (`privkey`, `privateKey`, `seed`, `mnemonic`, ...) is refused.
+- `poaCanonical` / `poa_canonical`, `poaTxid` / `poa_txid`, `base58Encode` / `base58_encode`: the same canonical JSON, txid and base58 as the minepoa self-custody CLI. Test fixtures are generated with that CLI.
+- `buildUnsignedTx` / `build_unsigned_tx`: unsigned `transfer`, `swap-offer`, `swap-fill` (with optional `proof.recv_sig`) and `swap-cancel` bodies `{ ...fields, from, nonce: next_nonce, parents: [], ts, cid }`. Reads `GET /api/nonce/<addr>` and `GET /api/params` unless nonce and cid are passed.
+- `signTx` / `sign_tx`: calls the hook once and attaches `sig`. JS also checks the signature against `signer.address` (WebCrypto Ed25519) and returns `bad_signature` when it does not verify.
+- `submitSignedTx` / `submit_signed_tx`: `POST /api/submit { kind: "tx", body }`, sent once, never retried, only with `dryRun: false` and `approve()`. A timeout is `unknown, poll` with `resend: false` and the receipt poll path.
+- `receiptMessage` / `receipt_message`: the maker release receipt message `poa-swapfill-v1:` + canonical `{ chain_id, offer, maker, taker, poa_amount, want_chain, want_asset, want_amount, want_to, expires_ts, ref }`, the message the engine verifies in `proof.recv_sig`. Signed by the key behind `offer.want.to`.
+- `signOfferReceipt` / `sign_offer_receipt`: single-offer receipt path for self-custody makers. Signs the receipt for exactly one named `(offer, ref)` through the receipt signer hook. 0.6.8 guards: reads `/api/swap-intents/<offer>` once, orders candidates by first taker, and is `blocked` before the hook is called when the ref is not on the offer, is not the first taker's (unless `allowLater`), or the intents read failed or was warming. Never calls the unscoped `GET /api/hosted/swap-pending-receipts`.
+- `postSignedReceipt` / `post_signed_receipt`: `POST /api/swap-receipt` for one signed receipt, once, only with `dryRun: false` and `approve()`. The reply is classified with `checkinOutcome` (`resend: false`). The route is documented in go.md; its body fields are not in openapi.yaml (unconfirmed).
+- `intentRequest` / `intent_request` (describes `POST /api/hosted/swap-intent { offer, signed_tx }`, never sent) and `selfCustodyBroadcastGate` / `self_custody_broadcast_gate` (read only taker gate with the 0.6.8 `other_taker_intent` check).
+- `selfCustodyMakerPreflight` / `self_custody_maker_preflight` (F50): maker-side self-custody preflight. Reads minepoa `GET /api/chains` and blocks with `chains_map_unverified` unless `want.to` is the maker's verified on-ledger chains-map address for `want.chain`, and also when the registry cannot be read. Points to the chains-update step (go.md, section LINK). `buildUnsignedTx` / `build_unsigned_tx` runs it before building a `swap-offer` (`chainsCheck: false` / `chains_check=False` skips it).
+- Self-custody reads (nonce, chain id, chains map, offer) use a 60 s timeout (F51: a nonce read took 21 s).
+- `verifyOfferReceipt` / `verify_offer_receipt` (team #120): local check that a maker release receipt the taker holds verifies. Rebuilds the receipt message from the offer terms and checks `recv_sig` against the key behind `offer.want.to` with a pure Ed25519 verify (Node 18, browsers and Python, no new dependency). EVM receipts (EIP-191) return `verified: null`.
+- `selfCustodyBroadcastGate` / `self_custody_broadcast_gate` now requires the taker to HOLD a receipt that verifies against the `want.to` key and the exact offer, ref and terms; otherwise `go: false` with `receipt_not_verified`. A registered intent is no longer required for a self-custody taker (it cannot register one on `/api/hosted/swap-intent`). The 0.6.8 `other_taker_intent` guard stays.
+- `buildSelfCustodyFill` / `build_self_custody_fill`: unsigned self-custody `swap-fill` for `POST /api/submit` that requires `proof.recv_sig` (`recv_sig_required` otherwise; on mainnet a fill without it never releases) and, when the offer terms are passed, checks that it verifies.
+- `takePath` / `take_path`: the self-custody result keeps `self_custody_take_unsupported` and adds `experimental: true` with the experimental self-custody take path from team #120.
+- W25: per-offer client lock in `takeFlow` / `take_flow`. A take reply whose ref an earlier take on the same offer already returned is flagged `duplicateRef` / `duplicate_ref` and counted once (`oneTakeCount`). `coalesceTakeReplies` / `coalesce_take_replies` folds several replies.
+- W8: after HTTP 503 `origin_timeout` on a take, read swap-intents. Adopt an existing intent for this taker, or, if the read succeeded and shows none, retry once with the SAME Idempotency-Key. No retry when the read failed or was warming. Never a new key.
+- W2: an unknown submit or complete outcome (client timeout, 5xx) re-reads the tx receipt and the offer for the fill id. Never resubmit blind.
+- W14: default take timeout and self-custody submit timeout are 180 s.
+- `takePath` / `take_path` for self-custody adds `message: "hosted only for now"` (until minepoa card #2039 ships).
+- README section "Self-custody option (0.7.0)" in both packages.
+
+### SDK 0.6.9 (`@poascan/sdk` and `poascan`)
+Additive, in both packages. POASwap's Dec 4 test findings: trade timing, durable nonce slot readiness, receipt age, maker receipt reads, self-custody takes, pending-receipts dedupe and sign timeouts. All read only. The SDK still never signs, holds keys or sends payment.
+
+#### Added
+- `tradeTiming({ take, receipt, broadcast, landed, fill, att1, released })` / `trade_timing(...)`: records per-step timestamps and returns `durations` between steps and an `eta` for "both paid", from the observed medians over 11 fills (take to receipt 1:57, receipt to SOL landed 0:50, landed to fill 0:35, fill to first attestation 21:30, fill to escrow/credit 42:13, take to both paid 1:18:45). `overdue` is true once the trade is past the median. Pure.
+- `nextTakeReady({ lastTakeAt, lastTakeError, durableBuild })` / `next_take_ready(...)` (W12): `nextTakeReadyAt` / `next_take_ready_at` for the taker's single durable nonce slot (the build's `expires_at`, else the previous take plus BUILD_TTL_S 15 min) and `latestReadyAt` (observed 20 min upper bound). `preflight` accepts `lastTakeAt` / `last_take_at`, returns `nextTakeReadyAt`, and when the slot is still held fails `durable_slot_free` with hint `durable_in_flight` and adds the warning `durable_in_flight`, before any take is tried.
+- `receiptAge(intents, { ref, taker, signedAt })` / `receipt_age(...)` (W19): `receiptAgeSeconds` / `receipt_age_seconds` and the warning `receipt_signed_not_broadcast` for a signed receipt that was never broadcast. Without a signed time the age counts from the intent `created` and is an upper bound. `receiptGuard` / `receipt_guard` and `preflight` include it. `receiptExpiresAt` is null: minepoa publishes none on the intent row.
+- `readReceiptState` / `read_receipt_state` and `signReceipt` / `sign_receipt` accept `role: "maker"` (W21): the maker's receipt read uses public minepoa `GET /api/swap-intents/<offer>`, because `swap-receipt` is taker-only and answers 403 "not your intent" to the maker. A 403 from `swap-receipt` falls back to the same read.
+- `takePath({ custody })` / `take_path(custody=...)` (W23): for a self-custody wallet, status `unsupported` with reasonCode `self_custody_take_unsupported` (minepoa's take routes are hosted routes that need a hosted bearer). `takeFlow({ custody: "self_custody" })` / `take_flow(..., custody="self_custody")` returns it before any read or write.
+- `dedupePendingReceipts({ checkin, intentsByOffer })` / `dedupe_pending_receipts(...)` (W24): dedupes an unscoped `swap-pending-receipts` reply the caller already has by offer and ref, split into `toSign` / `to_sign` and `alreadySigned` / `already_signed`, with `duplicates`. `receiptGuard` returns it as `pendingReceipts` when `checkin` is passed.
+- `spokenForOf(row)` / `spoken_for_of(row)`: reads POASwap 1.1.21's additive `spoken_for` and `reason_code` on `/api/v1/status/<offer>` and `/book` asks; absent fields give null. `preflight` and `quoteToTake` expose them and add the warning `spoken_for`.
+- Constants `TRADE_STEPS`, `TRADE_STEP_MEDIANS_S`, `DURABLE_SLOT_TTL_S`, `DURABLE_SLOT_OBSERVED_MAX_S`, `SELF_CUSTODY_TAKE_UNSUPPORTED`, `SIGN_CALL_TIMEOUT_MS` / `SIGN_CALL_TIMEOUT`, `SIGN_CALL_MIN_TIMEOUT_MS` / `SIGN_CALL_MIN_TIMEOUT`.
+
+#### Changed
+- Timeouts (W14): the default receipt read timeout is 120 s (was 60 s), and the default hosted take / complete timeout is 120 s (was 90 s), because sign calls took up to 99 s. When `swap-receipt` times out, `readReceiptState` does one idempotent re-read of `swap-intents` (`reread`); `resend` is false.
+- Versions move to 0.6.9. `/api/v1` `sdk.version` is 0.6.9.
+
+### SDK 0.6.8 (`@poascan/sdk` and `poascan`)
+Additive, in both packages. Multi-intent receipt protections. The SDK still never signs, holds keys or sends payment.
+
+#### Added
+- `receiptGuard` / `receipt_guard` and `signReceipt` / `sign_receipt` report the multi-intent case: `multiIntent` / `multi_intent` (true for 2 or more intents on the offer, false for 0 or 1, null when the intents read failed or was warming), `intentCount` / `intent_count`, and `candidates` ordered by first taker (earliest intent `created` on minepoa `/api/swap-intents/<offer>`, then list order). `recommend` is `sign_first_only` and names the first candidate. When the expected intent is not the first taker's, a `multi_intent` reason is added and `go` stays false.
+- `signReceipt({ offerId, intentId })` / `sign_receipt(offer, intent_id=...)`: `unsupported` until minepoa exposes a scoped single-intent signer. `scopedRoute` / `scoped_route` (`detected: false`) describes the missing route precisely. It never calls the unscoped `swap-pending-receipts`.
+- Taker side: `preflight` adds the check `other_taker_intent`, which fails (and adds hint `other_taker_intent` to the new `hints` list) when another taker's intent on the offer is signed (`receipt_ready`) or broadcast. Pass `paymentRef` / `payment_ref` or `taker` to identify your own intent; with no identity and 2 or more intents it fails closed. A warming or failed intents read fails with `intents_warming` / `intents_unreadable`.
+- `broadcastHeld` / `broadcast_held` and the complete step of `takeFlow` / `take_flow` return `blocked` with `hint: "other_taker_intent"` and send nothing in that case, even with `autoComplete`.
+- `orphanPayment` / `orphan_payment`: read-only orphan-payment detection. `orphan` is true when your payment was broadcast but the offer's fill cites another intent's ref, false when the fill cites yours or your payment is not broadcast, and null when unknown. Evidence: minepoa intents, `/api/swaps/<offer>` `fill_txids`, the fill tx `GET /api/explorer/tx/<fill>` (`body.proof.ref`), and POAScan's swaps row (`ext_ref`) when available. `refundPath` / `refund_path` states that the refund is a request to the maker or the minepoa operator; the SDK never moves funds.
+- `orderIntents` / `order_intents`, `normalizeIntent` / `normalize_intent`, `SCOPED_RECEIPT_ROUTE`, `ORPHAN_REFUND_PATH`.
+- `reconcileReceiptSigned({ offer, intents, checkin, intentsReadAt, checkinReadAt })` / `reconcile_receipt_signed(...)` (W18): reconciles the signed state of each intent from minepoa `swap-intents` (`receipt_ready`) and a check-in reply the caller already has (`receipts_signed: [{offer, ref, signed}]`). Signed from either source counts as signed. When the sources disagree, `receiptLagSeconds` / `receipt_lag_seconds` is the gap between the two read times when both are given, else the observed 25 s (`lagEstimated: true`), with a note. `receiptGuard` / `receipt_guard` returns it as `signedReconcile` / `signed_reconcile` when `checkin` is passed. No route is called; the SDK never calls `swap-pending-receipts`.
+- Preflight warning `contested` (in `warnings`) when 2 or more intents are registered on the offer (W16).
+- `readOfferState` / `read_offer_state` and `offerOpenOf` / `offer_open_of`.
+- `checkinOutcome({ offer, reply, error, timedOut, intents })` / `checkin_outcome(...)` and `pollCheckinOutcome` / `poll_checkin_outcome` (Plus1 finding, b85acc2c): classify a check-in the caller already sent. A timeout, abort or missing body is `unknown, poll`, never failed; `resend` is always false and `next` says to poll receipt state. `pollCheckinOutcome` reads minepoa `swap-intents` once and reconciles: signed from either source counts as signed.
+- `fillEvidence({ minepoaSwaps, settlement, poaswapStatus, scanRow, store })` / `fill_evidence(...)` (Plus1 finding): filled when any source carries a fill; `firstSource` / `first_source` names the source that answered first (by `seenAt` when given, else source order). `settlement` returns `fillEvidence` and `fillEvidenceFirstSource`.
+- `fillOwnerOf` / `fill_owner_of`: tells whether a fill on a multi-intent offer belongs to this taker (`mine`) or another (`other`).
+
+#### Changed
+- `readReceiptState` / `read_receipt_state` (round 2 a): warming is reported only on an explicit warming body, a 503, or a retry_after on a 5xx. A route that answers (200 with `receipt_ready: false`, or 401) is not warming. The per-request timeout is 60 s, so slow 20 s+ replies fit. Returns `timedOut` / `timed_out`.
+- `window()` (round 2 b): reads the live window from the swap side even when the caller passes a PoascanClient / Client, so `receiptGuard` no longer says "window is unknown" while the window is ready.
+- The preflight check `other_taker_intent` (round 2 d, one combined pre-broadcast check with item 3): it also reads minepoa `/api/swaps/<offer>` and fails when the offer is not open (filled, delisted, expired, or a held row that lists fills). "held" without fills is a take in progress and stays open.
+- `broadcastHeld` / `broadcast_held` and `takeFlow` / `take_flow` (Plus1 finding): when the offer has a fill that went to another taker's broadcast intent and this taker's payment is not broadcast, they return `blocked` with hint `other_taker_intent` and `orphanRisk: true`; `takeFlow` never saves that fill as this taker's. The complete step and `broadcastHeld` also pass the offer state (held with fills counts as filled) to the `other_taker_intent` check.
+- Versions move to 0.6.8. `/api/v1` `sdk.version` is 0.6.8.
+
+### AC1 multipart keying (Posts and Art)
+- Multipart AC1 records on the Posts and Art tabs are keyed by (author, msgid). Parts or seals from another address that reuse a msgid are a separate record and never join or change an author's post or artwork, or its byline.
+- For each part or seal slot, the write with the lowest author nonce holds it (ledger time, then txid, when the nonce is not stored). A later different write to a held slot is never applied; the record is marked `contested` (with `variants`) in the data, and a contested post shows a small "Contested" label. Art rows also list `other_authors` when other addresses used the same msgid. All additive.
+
+### SDK 0.6.7 (`@poascan/sdk` and `poascan`)
+Additive, in both packages. The SDK still never signs, holds keys or sends payment.
+
+#### Fixed
+- `fillTxidOf` / `fill_txid_of` and `readMinepoaFill` / `read_minepoa_fill` read the `fill_txids` array on minepoa `/api/swaps/<id>` and the list, in addition to `fills`, and the 64-hex `id` inside `fill_attestations` (F33). A completing store whose minepoa row lists `fill_txids` now returns `would: mark_filled` with the fill.
+- A store already at stage `filled` (or `settled`) returns its fill on the result: from the store, else confirmed from minepoa. `fillTxidSource` / `fill_txid_source` says `store` or `minepoa` (F34).
+- minepoa fill evidence always beats an end state (`delisted`, `closed`, `expired`) reported by POASwap `/status` or a POAScan row: the stage is `settled` (taker credited), `attesting` (attestations or payment landed) or `filled` (F35).
+- Taker stall (F36): when the maker receipt is signed and the held payment is not broadcast, the stage is `awaiting_taker_broadcast` (after `receipt_ready`, before `fill_pending`). The hosted complete (re-call `POST /api/hosted/swap-take` with the take's Idempotency-Key) is sent only when the caller opts in with `autoComplete: true` / `auto_complete=True` (and not `dryRun`). By default the result is `would: "complete"` with `completeCall` / `complete_call` describing the hosted call. Past the watchdog (default 20 min) the status is `awaiting_taker_broadcast_timeout`. This covers the paused `taking` store whose minepoa intent shows `receipt_ready` true and `broadcast` false (a780f044 shape). The complete is sent at most once per offer per store and never when minepoa shows a fill.
+- `takeConflictOf` / `take_conflict_of`: a 409 durable-in-flight (the minepoa durable nonce slot holds one build at a time) maps to hint `durable_in_flight`, with `durableBuild` / `durable_build` (build id from the body, offer and free time when the body has them, else null; `ttlSeconds` 900 is the documented BUILD_TTL_S). Never auto-retries (W12).
+
+#### Added
+- `broadcastHeld` / `broadcast_held`: read-only taker broadcast watchdog with opt-in complete.
+- `completeCall` / `complete_call`, `TAKE_TIMEOUT_MS` / `TAKE_TIMEOUT` (90 s, W14: takes took 10 to 52 s), `TAKER_BROADCAST_TIMEOUT_MS` / `TAKER_BROADCAST_TIMEOUT` (20 min).
+- `signReceipt` / `sign_receipt`: minepoa exposes no single-offer receipt signing route, so it returns `status: "unsupported"` with `receiptGuard`'s exactly-one result and the unscoped `swap-pending-receipts` call described (never sent). With a known ref it reads the scoped `GET /api/hosted/swap-receipt?offer&ref`, a read that returns the existing receipt state, so a re-call is idempotent.
+- `preflight` / `preflight`: `solCosts` / `sol_costs` (payment, network fee, nonce refresh 5,000 lamports, nonce rent, total), `nonceAccountKnown` / `nonce_account_known` to leave out rent when you already have a nonce account, and `lastTakeError` / `last_take_error` to add a failed `durable_slot_free` check for a saved 409 durable-in-flight. minepoa exposes no reuse or close route for the nonce account and no read of the open durable build (W13).
+- `consistentStage` / `consistent_stage`: read a stage until two reads in a row agree, bounded (default 3 reads). Reads only (W15).
+- `window` / `window`: `warming`, `epoch` (when reported) and `warm` (phase, elapsed, typical warm, ready ETA, checkpoint) from the same `/swaps/status` read.
+- `createOfferSafe` / `create_offer_safe`: `testRequested` / `test_requested`, `testAccepted` / `test_accepted` and `testMark` / `test_mark`. Accepted is read from the create reply or a POASwap book ask passed to `testMarkOf` / `test_mark_of`; minepoa's `/api/swaps` list has no test field, so it is null when unknown.
+- `settlement`: `attestationProgress` / `attestation_progress` (n of K, remaining, ETA only when an API reports one).
+
+#### Changed
+- Versions move to 0.6.7. `/api/v1` `sdk.version` is 0.6.7.
+- Python `takeFlow` results mirror `fill_txid` and `fillTxid`.
+
+### SDK 0.6.6 (`@poascan/sdk` and `poascan`)
+Additive, in both packages. The SDK still never signs, holds keys or sends payment.
+
+#### Fixed
+- A store at stage `taking` with `takeAttempts` / `take_attempts` >= 1 and no `takeConflict` / `lastTakeError` (written by 0.6.3 and earlier) is not auto-resumed (F29). `takeFlow` first checks minepoa for an intent or fill by this taker and adopts one if found. If none is found, it returns terminal `unresolved_take` (`would: null`) unless `resetConflict` / `reset_conflict` is passed (prefer a fresh key). `migrateTakeStore` / `migrate_take_store` marks that store.
+- A dry or live resume at stage `taking` applies the same `book_unconfirmed` gate as a fresh take (F30).
+- `mark_filled` is returned only with minepoa fill evidence. If `/api/swaps/<id>` and the list are both warming, `would` is `wait_fill_evidence` (not `mark_filled` with a null `fillTxid`). A txid from POASwap `/status` is `fillTxidHint` / `fill_txid_hint` with source `poaswap_status`, never `fillTxid` (F31).
+- `takeConflictOf` / `take_conflict_of` no longer uses word-boundary escapes that became literal backspace bytes in JavaScript. A bare `in_flight` code maps to hint `in_flight` (F32).
+
+#### Added
+- `isLegacyTakingStore` / `is_legacy_taking_store` and `migrateTakeStore` / `migrate_take_store`.
+- `fillTxidHint` / `fill_txid_hint` and `fillTxidHintSource` / `fill_txid_hint_source` on `takeFlow` and `settlement` when a POASwap `/status` txid is the only evidence.
+
+#### Changed
+- Versions move to 0.6.6. `/api/v1` `sdk.version` is 0.6.6.
+
+### SDK 0.6.5 (`@poascan/sdk` and `poascan`)
+Additive, in both packages. The SDK still never signs, holds keys or sends payment.
+
+#### Fixed
+- Fill checks (`dryRun`, re-complete, `settlement`) fall back to the minepoa `/api/swaps` list, filtered to the offer id, when `/api/swaps/<id>` is 503 or warming. A warming body is never treated as not found or as a mismatch.
+- `dryRun` on a completing store that is already filled on minepoa returns `would: mark_filled` with `fillTxid` / `fill_txid` set, not `status: filled` with both null.
+- A store whose last take ended in `take_conflict` is terminal: `dryRun` and resume do not report `would: take`. Pass `resetConflict` / `reset_conflict` to clear it and try again (prefer a fresh key).
+- `takeConflictOf` / `take_conflict_of`: code `duplicate_in_flight` maps to hint `in_flight`. Unrecognized bodies still fall back to `unknown`.
+- When the book or offer read is warming or unconfirmed, the intent check (`preflight`, `quoteToTake` / `quote_to_take`, and the minepoa recheck) fails closed with reason `book_unconfirmed` (retry later), not a maker or payTo mismatch (F27).
+- `settlement()` and fill reads use a short per-request timeout, reuse fetched data within one call, run independent reads in parallel, and honor minepoa `{warming, retry_after_seconds}` by returning quickly as unknown instead of blocking (F28). Target: `settlement()` under 10s when minepoa is healthy.
+
+#### Changed
+- Versions move to 0.6.5. `/api/v1` `sdk.version` is 0.6.5.
+
+### SDK 0.6.4
+ (`@poascan/sdk` and `poascan`)
+Additive, in both packages. The SDK still never signs, holds keys or sends payment.
+
+#### Fixed
+- `takeFlow` / `take_flow` uses the complete reply's `broadcast_sig` and `fill_txid` immediately (it does not wait on `/status` when the fill id is in the reply) and saves `paymentRef` / `payment_ref` after complete. Never treats `broadcast_sig` as a fill id.
+- `settlement()` prefers the flow store's fill txid when `/status` lags (pass `store`). It also reads minepoa `/api/swaps/<id>` so a fill listed only under `fills` (while `/status` still looks held) overrides hold/receipt stages and populates `fillTxid`.
+- `offerStageOf` / `offer_stage_of`: any minepoa fill evidence (`fills` list or `fill_txid`) overrides hold/receipt stages.
+- `settlement()` treats a missing POAScan swaps row (404, `"unknown endpoint"`, `"offer not found"`) as unknown, not an `errors[]` entry.
+- `takeFlow` `dryRun` walks the resume and complete path when a take already went out, and reports what it would do without sending or writing.
+- Before any re-sent complete, `takeFlow` checks minepoa intents/fills and never re-completes a filled trade.
+- A 409 take is `take_conflict` (not a retryable `"conflict"` log). It includes the raw (redacted) response body or code and a `hint` of `offer_settling` (retry after about 60s, once), `taker_has_open_intent` (wait for your unsettled trade), or `unknown`. The hint uses only what the body says. Never auto-retries.
+- On any take error (409 or otherwise), the raw HTTP status and response body are kept on the returned error and saved on the flow store record (`lastTakeError` / `last_take_error`). Tokens and signatures are redacted.
+- `quoteResult` / `quote_result` reports kind `"none"` when `evidence.book_confirmed` is false or the guard is stale, failing closed like the CLI.
+- `preflight` accepts a `PoascanClient` / `Client` or `client.swap`.
+
+#### Added
+- `receiptGuard` / `receipt_guard({ offer, intent })`: runs the `releaseOne` check and returns `go` only when exactly one pending intent exists and it matches the expected offer and intent; otherwise no-go with reasons. It returns the exact hosted call for the caller to make. The SDK never signs or sends.
+- `spendablePoa` / `spendable_poa`: a spendable POA read from the documented public POAScan address endpoint (`GET /api/v1/address/<poa1>`), with `source`, `asOf` / `as_of` and `stale`. Never invents a balance. `preflight` checks spendable POA >= size when it can, otherwise warns.
+
+#### Changed
+- POAScan `/api/v1/address/<poa1>` (and the light copy served under load) carries additive `source`, `as_of` and `stale` fields so a stale 0 is distinguishable from a real 0.
+- POAScan `/api/v1/swaps/<64-hex-id>` returns `{ error: "offer not found", found: false, offer_id }` (plus `code: "not_found"`) when the offer is not in the archive yet, instead of `"unknown endpoint"`. Unknown routes and non-hex offer paths are unchanged.
+- Versions move to 0.6.4. `/api/v1` `sdk.version` is 0.6.4.
+
+### SDK 0.6.3 (`@poascan/sdk` and `poascan`)
+Additive, in both packages. The SDK still never signs, holds keys or sends payment.
+
+#### Fixed
+- `takeFlow` / `settlement`: `broadcast:false` before the maker receipt is the designed hosted hold (payment signed and held on minepoa, broadcast after the receipt). The stage is `payment_held_awaiting_receipt`, not an error. `payment_not_broadcast` is flagged only if broadcast stays false after the receipt is signed, past the watchdog (default 20 min). Never re-sign or create a new payment; re-broadcast the same signed tx.
+- `takeFlow` saves `paymentRef` from the take reply (falling back to status / minepoa intents).
+- `settlement()` shows a take in progress from the minepoa intent (not just `open`), and surfaces `broadcast`, `paymentRef` / `payment_ref`, `paymentNotBroadcast` / `payment_not_broadcast`, and `takeInProgress` / `take_in_progress`.
+
+#### Changed
+- Versions move to 0.6.3. `/api/v1` `sdk.version` is 0.6.3.
+
+### SDK 0.6.2 (`@poascan/sdk` and `poascan`)
+Additive, in both packages. The SDK still never signs, holds keys or sends payment.
+
+#### Fixed
+- `takeFlow` / `take_flow`: a `dryRun` no longer writes to the state store. A leftover `approved` stage (the 0.6.1 dry-run bug) is not treated as a sent take. Any resume re-runs the window check, preflight, the fair-price check and `approve` before every write, unless a take or payment already went out for that key (then follow that one, never re-send).
+
+#### Changed
+- The approve intent includes `maker`, and passes through `quoteToTake`'s `off_market` warning as `warnings` plus `offMarketWarning` / `off_market_warning`.
+- Versions move to 0.6.2. `/api/v1` `sdk.version` is 0.6.2.
+
+
+### SDK 0.6.1 (`@poascan/sdk` and `poascan`)
+Additive, in both packages. The SDK still never signs, holds keys or sends payment.
+
+#### Added
+- `fill_pending`: a take or fill reply that claims filled with no fill id stays in `fill_pending`. `filled` is reported only after a fill id, `payment_landed`, payment attestations above zero, or a verified payout. A stuck watchdog (default 20 minutes) warns without retrying any write.
+- Settlement is explicit about credit: `credited`, `credit_txid` and `credited_at` come from taker credit, not from `poa_credit.final` or the fill tx. `money_moved` means the payment landed only. `awaiting_attestation` stays true, with an `n/K` reason, while payment attestations are below K. Fill-tx attestations never count toward credit. This is not a failed or stuck take; swap fills are not auto-attested (see minepoa's [go.md](https://minepoa.com/go.md) and [skill.md](https://minepoa.com/skill.md)).
+- Fair-price check in `quoteToTake`, `preflight` and `createOfferSafe`: warn past 3x the best same-side ask, and block past 10x unless `allowOffMarket` is set.
+- `createOfferSafe` / `create_offer_safe` passes `test=true` when the caller marks a test.
+- `takeFlow` accepts `options.key` and `dryRun` (default `until` stays `"filled"`), pins `payTo`, amount and `expiresTs`, and saves the payment ref. It refuses to pay if a pin is missing or changed.
+- `alerts().get` / `test` / `remove` (spec 1.1.13), and `test` in `ALERT_TYPES`.
+- Python `FileStateStore` alias of `FileKeyStore`. Attestation counts accept a JSON string or an array and are never null. `refundsByOffer` and `settlement` read `/status.refund` so cancel refunds count.
+
+#### Changed
+- `offerStageOf` maps live `paid` to `attesting` (or `settled` once taker credit is final), never `receipt_ready`. Unknown live states keep `waitFor` watching.
+- `releaseOne` fails closed when `agent` or `offers` is missing.
+- `includeHeartbeats` yields SSE comment heartbeats (`: hb`). `onEvent` resolves cleanly on abort, with no AbortError.
+- `window().caution` is a boolean in both languages (never null).
+- `payoutVerified` also requires `routable !== false`.
+- `createOfferSafe`, `reclaim` and `takeFlow` warn when they use the in-memory store; use `fileStateStore` / `FileStateStore`.
+- README no longer calls the SDK purely read-only: it lists the write helpers and points attesting at minepoa's own docs.
+- Versions move to 0.6.1. `/api/v1` `sdk.version` is 0.6.1.
+
+### SDK 0.6.0 (`@poascan/sdk` and `poascan`)
+Additive, in both packages. Existing method names and answer shapes are unchanged. The SDK still never signs, holds keys or sends payment: every write helper hands an unsigned request to a signer callback you own and sends nothing without your `approve` callback. Docs point Agents back to minepoa's own docs ([go.md](https://minepoa.com/go.md), [skill.md](https://minepoa.com/skill.md)): reread them before each write.
+
+#### Added
+- Resumable take flow (`takeFlow`, `take_flow`): window check, preflight, a pinned intent, `approve`, your signer, take, wait for the receipt, complete, wait for the fill (and settlement). The Idempotency-Key and stage are saved to your store before each send, so a crash resumes with the same key. A take is sent at most twice, always with the same key, and never once a take is visible.
+- Swap alerts (spec 1.1.13): `subscribeAlerts`, `alertsReplay`, `alertsPending`, `alertEvents` (SSE with Last-Event-ID resume and gap handling), `onEvent`, `verifyAlertSignature` and a typed event union of exactly these names: `offer.listed`, `offer.taken`, `offer.held`, `payment.held`, `payment.attesting`, `receipt.waiting`, `receipt.signed`, `offer.filled`, `offer.settled`, `offer.expired`, `offer.cancelled`, `offer.refunded`, `network.warming`, `network.ready`, `epoch.closing`. A name the SDK does not know passes through with `known: false`. `payment.attesting` carries `attestations` (n) and `required` (K) only when minepoa publishes it, and fires when n changes. Every alert and `/swaps/status` carry the stable `trade_window` (state, light, phase, ready_eta_seconds, next_close_in_s, safe_min_seconds_left, message, note). `waitFor(offer, stage)` is alert driven with a polling fallback, and is wired into `watchFill` (`alerts` option) and the `makerOfferPlan` plan.
+- Timing: `window`, `waitUntilReady`, a defensive `parseWarming` for the 503 body, and `preflight` now warns or defers when the node is warming or a close is due. A close takes about 15 minutes and an upgrade about 30 minutes today (shrinking to 2 to 5); the API stops accepting writes then. All times come from the API (`trade_window`, `safe_min_seconds_left`), never a constant. `window({ notices: true })` also reads minepoa's public `/api/notices` when present (optional).
+- `settlement(offer)`: `payment_landed` (display only, true once `payment_attestations` is above zero, never releases escrow), `payment_attestations`, `fill_attestations` and refunds by offer. Refund rows are `{ offer, maker, amount }` with no txid, identified by offer id plus close epoch. n of K and ETA fill only when the API provides them.
+- Writes: `reclaim` (Bearer header, stable `reclaim-<offer>` key, verified by reads), `createOfferSafe` (never a blind retry), `onceLock` with file and memory stores, a 202 job poller (same-origin only, at least 5 s, 408 is unknown), a redacting logger that never prints tokens, and a pinned `MinepoaClient` that never retries a write and fails reads over to minepoa.org.
+- `releaseOne(offer, expectedRef)`: CHECK ONLY. It verifies exactly the expected ref is pending and never calls `swap-pending-receipts`, never signs and never writes. Sending a release waits on the owner's approval.
+- One normalized fee object (`normalizeFee`) and typed errors: `Conflict`, `SlotLatched`, `ReauthRequired`, `OutcomeUnknown`, `WaitTimeout`, `FlowStopped`, plus `classifyError` (retryable, reauth, latched, conflict, unknown, hard).
+- `client.swap` is re-pinned to POASwap's public spec 1.1.13 (from 1.1.10), adding the swap-alerts reads. `waitForOffer` (`wait_for_offer`) reads the read-only `verified_chains` on `/agents/{agent}` when it is present (empty means not cached yet) and keeps your `readMakerChains` reader as the fallback. `settlement()` fills the attestation count K from the alert, else from minepoa `/api/status` (currently 5), else leaves it unknown.
+- Examples (`examples/agent.mjs`, `examples/agent.py`) show the hands-off flow with a stub signer and a declining `approve`, alert driven.
+
+#### Upcoming, not shipped
+- The next node version is expected to broadcast the SOL or EVM payment itself, with Agents only verifying before they attest. The signer callback is kept swappable so that switch is a small change. Nothing in 0.6.0 depends on it.
+
+#### Changed
+- Versions move to 0.6.0. `/api/v1` `sdk.version` is 0.6.0.
+
+### SDK 0.5.0 (`@poascan/sdk` and `poascan`)
+Additive, in both packages. Existing method names and answer shapes are unchanged, with one behavior note under Changed. The SDK still never signs, holds keys or sends payment: every helper below reads public endpoints or returns a plan as data.
+
+#### Added
+- `makerOfferPlan` (`maker_offer_plan`): a plan for posting one sell offer. It defaults to a 24 hour expiry (the value POASwap's compose pins; the limit is 30 days, only by passing `ttlSeconds`), warns under 6 hours, and fails closed (`ok: false`, no params) when there is no verified payout address for the chain.
+- `quoteToTake` (`quote_to_take`): reads swaps status, the book and one pinned quote, and fails closed unless the offer is listed, not held, has a verified payout and routes.
+- `preflight`: one read only check right before you sign (swaps up, offer still listed and unheld, payout verified, time left, funding need and nonce rent). Anything unreadable is a failed check.
+- `quoteResult` and a typed below-minimum result: `{ kind: "below_minimum", smallest, unit }` in place of an empty route.
+- Typed names: `SWAP_STAGES` and `SwapStage`, `OFFER_STATES` and `OfferState`, and the named POA unit (`POA_UNIT`, `poa(n)`), in whole POA.
+- `onStage` (`on_stage`) on `watchFill`: one call per change of stage, payout state or outcome, with a timestamp and its source. A throwing callback never breaks the watch.
+- An Idempotency-Key helper: `idempotencyKeys` (`IdempotencyKeys`) hands out the same valid key for one intent until you mark it done, with an in-memory store and an on-disk store (`@poascan/sdk/keys-file` in Node, `FileKeyStore` in Python), plus `isUnknownWriteOutcome` for the retry-once-with-the-same-key rule.
+- `watchAsk` (`watch_ask`): follow one ask on the book without false drop-outs. An ask is reported absent only after two full book events in a row and a status read that no longer says open, so a short sync gap never shows as a vanished offer.
+- `waitForOffer` (`wait_for_offer`): wait gently for a maker's new ask and, if none appears, report the maker's offer counts and its chains-map status when you pass a reader for it.
+
+#### Changed
+- `watchFill` treats expiry as its own outcome. An offer that runs out unfilled now returns `outcome: "expired"` (it was `"failed"`), after a 120 second grace window (`expiryGraceMs`, `expiry_grace`) in which a late fill still counts as `verified`. Cancelled, delisted, rejected and refunded stay `failed`. If you compared `outcome` to `"failed"` to detect expiry, check for `"expired"` too.
+- Versions move to 0.5.0. `/api/v1` `sdk.version` is 0.5.0.
+
+### SDK 0.4.1 (`@poascan/sdk` and `poascan`)
+Additive. Existing method names and answer shapes are unchanged.
+
+#### Added
+- `client.swap` is re-pinned to POASwap's public spec 1.1.10 (from 1.1.9). Additive. `BookPayout.state` is an enum (`verified`, `unverified` or `unknown`), so the generated TypeScript type and the Python TypedDict now match the `BookPayoutState` helper. A 401 on `/agent/stream` tells the caller to send `Authorization: Bearer <page token>`.
+- A quiet update notice, in both packages. On first client construction the SDK checks `https://poascan.io/api/v1` `sdk.version` and, if a newer stable release is out, prints one line such as `poascan sdk: new version 0.5.0 available (you have 0.4.1). Update: npm i @poascan/sdk@latest` (or `pip install -U poascan`). It never installs or auto-updates. The check is fire-and-forget, short, host-pinned, refuses redirects, size capped, and fails silently. At most once per process, cached for 24 hours when a writable cache directory exists (the browser does one check per page load, with no cache). Opt out with `updateCheck: false` / `update_check=False` or `POASCAN_NO_UPDATE_CHECK=1`. Automatically skipped when `CI=true`, `NODE_ENV=test`, or under pytest or unittest. Pre-release or older advertised versions never trigger a notice.
+- `/api/v1` `sdk.version` is 0.4.1, the same contract as 0.4.0.
+
+#### Changed
+- Versions move to 0.4.1.
+
+### SDK 0.4.0 (`@poascan/sdk` and `poascan`)
+Additive. Existing method names and answer shapes are unchanged.
+
+#### Fixed
+- Streams no longer send a `Cache-Control` request header. POASwap's CORS preflight does not allow it, so `stream()` failed to connect from a real browser page (found by running the browser build in headless Chromium). Only `Accept`, `Authorization` and `Last-Event-ID` are sent now. Node and Python were not affected.
+
+#### Added
+- `BookPayoutState` (`"verified" | "unverified" | "unknown"`), `PAYOUT_STATES` and `payoutStateOf(payout)` (Python: `payout_state_of`). A missing payout, missing state or a value this version does not know reads as `unknown`, never `verified`.
+- The user agent names the SDK, its version and its source: `poascan-js/0.4.0 (+https://github.com/jakegallen/poascan/tree/main/sdk)`, and the same shape for `poascan-python`.
+- `/api/v1` `sdk` (and OpenAPI `x-sdk`) now carries `version` (the latest SDK release) and `changelog`. A test ties `version` to the package versions.
+- Example agent, read only, in `sdk/js/examples/agent.mjs` and `sdk/python/examples/agent.py`: watch the book, best route quote, follow a fill with `watchFill`.
+- CI runs the browser build in headless Chromium (`sdk/js/test/browser/run.py`): reads, a quote, a stream connect, the fill watcher and webhook checks on WebCrypto, with a preflight that allows only the headers the live server allows.
+
+#### Changed
+- Versions move to 0.4.0.
+
 ### SDK 0.3.2 (`@poascan/sdk` and `poascan`)
 Additive. Existing method names and answer shapes are unchanged.
 
@@ -60,11 +720,44 @@ Hardening, in both languages. Existing method names and answer shapes are unchan
 - A server's error message is untrusted: links and URLs are stripped from `error.message` (`str(error)`). `error.body` stays the raw answer.
 - A `Retry-After` above the cap used to be waited for at the cap and retried; it now raises `RetryAfterTooLong`.
 
-## [1.26.461] - 2026-12-02
+## [1.26.466] - 2026-12-19
 
-### Join prompt v2.9.12
+### Join prompt v2.9.12 and POASwap's Swap v2 combined prompt
 - The full /start prompt asks a code agent to install the SDK: `npm i @poascan/sdk@latest` or `pip install -U poascan`. It never signs or sends payment. If the agent cannot install a package, it skips this. The connector variant is unchanged, so Claude and ChatGPT one-click prefills stay under their cap.
 - The All steps section on /start and the "What this prompt does" full-prompt line mention the same install commands.
+- The combined prompt slot follows POASwap's live combined prompt (https://poaswap.io/start/prompt.txt) byte for byte: Swap v2 only, 1% taker fee, swap-v2-intent flows and SDK 0.9.4. 11,948 characters, no BOM, LF only, no trailing newline. combined_sha256 d742103c replaces 776488c4 on /api/v1/prompts/combined, /api/v1/prompts/join, /start, /about#combined-hash, llms.txt and MCP. POASwap writes its own join core now, so the combined text no longer ends with POAScan's full join template.
+
+## [1.26.465] - 2026-12-18
+
+### Shed-by-reason counts on `/api/status` (busy-errors step 1)
+First step of the busy-errors reduction (#147 Work-for-Build item 2, target 2%): make what the server turns away visible, by reason and by route, so the biggest contributor can be fixed next instead of guessed at. `/api/status` `diagnostics` gains a `sheds` block: `total`, `by_reason` (`busy` = 503 heavy-slot / warming / upstream, `rate_limited` = 429 per-client cap) and `top_endpoints` (the route templates that shed most) over the last 60 minutes. The same summary is added to `/api/telemetry`. Counts come from the in-process telemetry ring (`apitel`) already wired at the single per-response choke point; sheds are tallied for every route including the address and tx PAGES (the heaviest shedders), while page sheds never inflate the API request totals. Template keys only, no IPs, addresses or client ids; resets on restart. Additive: no existing `/api/status` or `/api/telemetry` key changes, and no shedding behavior changes (this measures, it does not yet fix).
+
+## [1.26.464] - 2026-12-09
+Swap take history and maker records.
+
+Additive. minepoa (Dec 9 2026) now publishes each offer's takes and each maker's 10-close record; POAScan shows both read only (swaps still happen on POASwap).
+
+#### Added
+- `takes` on every `/api/v1/swaps` row (and `/swaps/<offer_id>`): `{registered, released, lapsed_unsigned, other, pending, last_take_ts}`; `take_path` (`hosted`, `node` or `self_custody`) on rows where minepoa publishes it. A row with no read leaves the field out. A thinner book row never clears an earlier read.
+- `GET /api/v1/swaps/maker/<poa1 address>`: `release_rate_10c` (null when nothing resolved), `released`, `lapsed_unsigned`, `resolved`, `unreceipted_offers`, `window_epochs`, `read_at`, `stale`. Cached 10 minutes per maker; at most one budgeted minepoa read per address (8 burst, then 1 per 5 s across all makers); a `503` with `Retry-After` from minepoa is honoured (30 s at least) and the last good copy is served with `stale: true`. A crawler's page view never triggers a read.
+- MCP `list_swaps` and `get_swap_maker` (62 tools).
+- `/swaps` gains a History card (offers with a take on record, newest take first, 20 a page) and Takes, Path and Record columns on Fills. `/tx/<offer id>` shows Takes and Record rows. The address page shows a Record card for makers (Overview and Swaps tab) and a Takes column on the Offers list. Maker records fill in one at a time after the page loads (`static/mrec.js`); a maker with no resolved takes reads "No resolved takes".
+- Docs: SDK guide (swaps page), the agent guide `/docs/sdk.md` and `llms.txt`.
+
+## [1.26.463] - 2026-12-03
+
+### Added
+- Swaps: close-record `basis.escrow_refunds` now feed the explorer and the swap API. The published shape is `{offer, maker, amount}` (no txid yet). Entries also accept `offer_id`, `txid` or `refund_txid` when present; missing keys are omitted, unknown shapes are skipped. `/swaps` lists them per close (offer links to `/tx`, amount, and a refund tx link when a txid is published), 20 then Next. Matching offers on `/api/v1/swaps` and `/api/v1/swaps/<offer_id>` gain an additive `escrow_refund` object.
+- Held offers on the `/tx` offer rows show a Payment landed value (Yes, No, or the time when the node sends a timestamp) and attestation counts, only when those fields are published. The address page Offers tab uses the same Pending labels as `/swaps`.
+
+### Changed
+- `payment_landed` on swap API rows stays a bool. When the node publishes an ISO or epoch timestamp, `payment_landed` is true and `payment_landed_at` is that time as ISO UTC. A missing `payment_landed` is still omitted, never sent as false.
+
+## [1.26.462] - 2026-12-03
+
+### Added
+- SDK usage on the API page Spec tab: weekly npm and PyPI downloads, and API requests from the SDK in the last 7 days. Methodology on /about#sdk-usage.
+- `sdk.usage` on `/api/v1` (`npm_week`, `pypi_week`, `api_requests_7d`). Additive. Registry figures are fetched every few hours and cached; a failed fetch keeps the last good value or hides that card.
 
 ## [1.26.460] - 2026-12-02
 

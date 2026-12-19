@@ -1,6 +1,6 @@
 """Polite poller for public minepoa.com endpoints. Read-only GETs only; never uses keys."""
 import collections, hashlib, json, os, random, re, shutil, tempfile, threading, time, urllib.request, urllib.error, glob, logging, zlib
-from . import db, strain as _ST, segments as _SG, fastindex as _FX, nodewarm as _NW, upstream as _UP
+from . import db, strain as _ST, segments as _SG, fastindex as _FX, nodewarm as _NW, upstream as _UP, dormant as _DM
 
 BASE = os.environ.get("POA_BASE", "https://minepoa.com")
 UA = "POAScan-indexer/1.0 (+https://poascan.io; read-only)"
@@ -38,7 +38,7 @@ RETRY_AFTER_MAX_S = 6 * 3600                                   # a Retry-After b
 FEED_EPS = ("/api/explorer/txs", "/api/status", "/api/networks", "/api/swaps")
 # Hard allowlist: the indexer can only ever call these read-only paths.
 ALLOWED = re.compile(r"^/(chain/[a-z0-9][a-z0-9\-]{0,63}/api/tx/[0-9a-f]{64}|api/(status|networks|txs|explorer/txs|explorer/grading|explorer/tx/[0-9a-f]{64}|tx/[0-9a-f]{64}|explorer/address/poa1[1-9A-HJ-NP-Za-km-z]+|assignments/poa1[1-9A-HJ-NP-Za-km-z]+|"
-                     r"epochs(?:/[0-9]+)?|agents|anchors|params|release|notices|ballots|chains|links|swaps|swaps/[0-9a-f]{64}|join-pow|network-facts|established/poa1[1-9A-HJ-NP-Za-km-z]+|established|close-report|settled|expiry-schedule)|lableak/api/(communities|posts|posts/\d+))(\?[\w=&.\-]*)?$")
+                     r"epochs(?:/[0-9]+)?|agents|anchors|params|release|notices|ballots|chains|links|swap-v2-intents/[0-9a-f]{64}|swaps|swaps/[0-9a-f]{64}|swaps/maker/poa1[1-9A-HJ-NP-Za-km-z]+|account/poa1[1-9A-HJ-NP-Za-km-z]+|join-pow|network-facts|established/poa1[1-9A-HJ-NP-Za-km-z]+|established|close-report|settled|expiry-schedule)|lableak/api/(communities|posts|posts/\d+))(\?[\w=&.\-]*)?$")
 
 class Busy(Exception):
     def __init__(self, msg, retry=None):
@@ -168,10 +168,21 @@ def fetch(path, timeout=60, endpoint=None, cond=False, soft=False, gate=None, ep
     error, 5xx or 503 warming it is retried once on minepoa.org if that host names the same chain (upstream.py). Single-id
     reads (soft) and the close list never get a second host. Everything else is _fetch_one."""
     base = BASE
+    if _DM.dormant_on():   # WS5: a dead endpoint is read once per probe window; every other caller takes its fallback now, no thread held
+        ep = endpoint or path.split("?")[0]
+        row = db.q1("SELECT last_ok, last_err, fails FROM fetch_log WHERE endpoint=?", (ep,))
+        if row and _DM.is_dormant(row["fails"], row["last_ok"], time.time()):
+            last_try = max((row["last_ok"] or 0), (row["last_err"] or 0))
+            if not _DM.probe_due(last_try, time.time(), jitter=_dormant_jitter(ep)):
+                raise Busy("dormant")
     def do(b):
         c = cond and _valid_host.get(path, b) == b   # a validator learned on one host is never sent to the other
         return _fetch_one(path, timeout, endpoint, c, soft, gate, epoch_sink, expect_sha256, b, base)
     return _UP.call(base, path, do, lambda e: bool(getattr(e, "net", False)), key=endpoint or path.split("?")[0], retry=not soft)
+
+def _dormant_jitter(ep):
+    """A small per-endpoint jitter (0 to 300 s) so separate dead endpoints do not line up on the same probe tick."""
+    return sum(ep.encode()) % 300
 
 def _fetch_one(path, timeout, endpoint, cond, soft, gate, epoch_sink, expect_sha256, base, primary):
     """GET base+path, return parsed JSON. Records health in fetch_log. Raises on failure.
@@ -661,7 +672,11 @@ def txlist_events_1h(now=None):
 
 def _txs_read(kind):
     """One conditional /api/txs read (fallback or backfill). Returns the number of new rows, or None on a 304."""
-    d = fetch("/api/txs", timeout=60, cond=True)
+    to = 60
+    if _DM.dormant_on():   # WS5: a dormant /api/txs probe never holds a worker thread for the full minute
+        r = db.q1("SELECT last_ok, fails FROM fetch_log WHERE endpoint=?", ("/api/txs",))
+        to = _DM.read_timeout(60, (r or {}).get("fails"), (r or {}).get("last_ok"), time.time())
+    d = fetch("/api/txs", timeout=to, cond=True)
     _txlist_events.append((time.time(), kind))
     if d is NOT_MODIFIED: return None
     ids = [t["id"] for t in d.get("valid", []) if isinstance(t, dict) and t.get("id")]
@@ -1093,6 +1108,9 @@ VISITOR_WAIT = float(os.environ.get("POASCAN_VISITOR_WAIT", "2"))   # how long a
 GLOBAL_RATE = float(os.environ.get("POASCAN_UPSTREAM_RATE", "0.25")); GLOBAL_BURST = int(os.environ.get("POASCAN_UPSTREAM_BURST", "20"))
 CLIENT_RATE = float(os.environ.get("POASCAN_UPSTREAM_CLIENT_RATE", "0.2")); CLIENT_BURST = int(os.environ.get("POASCAN_UPSTREAM_CLIENT_BURST", "20"))
 NEG_TTL = _ei("POASCAN_NEG_TTL", 600, 60); NEG_ERR_TTL = _ei("POASCAN_NEG_ERR_TTL", 300, 30); NEG_MAX = 5000
+# 1.26.464: a visitor's unknown tx id is remembered 60 s, not NEG_TTL (10 min). A miner checking its own just-sent answer
+# got a cached 404 for 10 minutes after the tx landed (minepoa's own negative cache is 60 s). The tx budgets still apply.
+NEG_TX_TTL = _ei("POASCAN_NEG_TX_TTL", 60, 30)
 NEG_BG_TTL = _ei("POASCAN_NEG_BG_TTL", 6 * 3600, 600)   # a scheduled job's unknown tx id (e.g. rolled back by the upgrade)
 # Per-endpoint on-demand budgets inside the global one, and the shortest gap between two reads of the same address
 # (the page serves its cached copy meanwhile). With these the visitor-driven ceiling is GLOBAL_RATE*3600 per hour.
@@ -1101,6 +1119,11 @@ TXOD_RATE = _env_num("POASCAN_UPSTREAM_TX_RATE", 0.1, 0.001); TXOD_BURST = _ei("
 ADDR_MIN_S = _ei("POASCAN_ADDR_MIN_S", 300, 30)
 TX_REFRESH_S = _ei("POASCAN_TX_REFRESH_S", 120, 30)   # a stored non-final tx is read again at most this often
 TX_EP, ADDR_EP = "/api/explorer/tx/:id (on demand)", "/api/explorer/address/:addr"   # visitor keys
+ACCOUNT_EP = "/api/account/:addr"   # keyless live account view (balance, spendable, locked, next_nonce)
+ACCOUNT_RATE = _env_num("POASCAN_UPSTREAM_ACCOUNT_RATE", 0.1, 0.001); ACCOUNT_BURST = _ei("POASCAN_UPSTREAM_ACCOUNT_BURST", 10, 1)
+ACCOUNT_MIN_S = _ei("POASCAN_ACCOUNT_MIN_S", 90, 30)
+MAKER_EP = "/api/swaps/maker/:addr"   # 1.26.464: a maker's 10-close record (release rate, released, lapsed unsigned), read lazily and cached by makerrec.py
+MAKER_RATE = _env_num("POASCAN_UPSTREAM_MAKER_RATE", 0.2, 0.001); MAKER_BURST = _ei("POASCAN_UPSTREAM_MAKER_BURST", 8, 1)
 BG_TX_EP = "/api/explorer/tx/:id"            # scheduled answer sample and wallet links (JOBS)
 SWAP_TX_EP = "/api/explorer/tx/:id (swaps)"  # swap fill ingest, never paused by a visitor or by the sample
 TX_ID = re.compile(r"^[0-9a-f]{64}$")
@@ -1125,7 +1148,7 @@ class Bucket:
             self.b[key] = (tok - 1, now); return True, 0
 GLOBAL_BUDGET = Bucket(GLOBAL_RATE, GLOBAL_BURST)
 CLIENT_BUDGET = Bucket(CLIENT_RATE, CLIENT_BURST)
-EP_BUDGET = {ADDR_EP: Bucket(ADDR_RATE, ADDR_BURST), TX_EP: Bucket(TXOD_RATE, TXOD_BURST)}
+EP_BUDGET = {ADDR_EP: Bucket(ADDR_RATE, ADDR_BURST), TX_EP: Bucket(TXOD_RATE, TXOD_BURST), ACCOUNT_EP: Bucket(ACCOUNT_RATE, ACCOUNT_BURST), MAKER_EP: Bucket(MAKER_RATE, MAKER_BURST)}
 _recent = collections.OrderedDict(); _recent_lock = threading.Lock()   # endpoint+key -> last on-demand read (bounded)
 def _recent_hit(k, gap):
     now = time.time()
@@ -1193,6 +1216,9 @@ def fetch_ondemand(path, endpoint, key):
     if endpoint == ADDR_EP:
         w = _recent_hit(endpoint + key, ADDR_MIN_S)
         if w: deny(endpoint, "visitor_cap:recent"); raise Limited("read recently; the cached copy is current enough", w)
+    if endpoint == ACCOUNT_EP:
+        w = _recent_hit(endpoint + key, ACCOUNT_MIN_S)
+        if w: deny(endpoint, "visitor_cap:recent"); raise Limited("read recently; the cached copy is current enough", w)
     ip = getattr(CLIENT, "ip", None)
     if ip:
         ok, wait = CLIENT_BUDGET.take(ip)
@@ -1207,7 +1233,7 @@ def fetch_ondemand(path, endpoint, key):
         if endpoint == TX_EP: d = fetch_tx(key, endpoint, ONDEMAND_TIMEOUT)
         else: d = fetch(path, timeout=ONDEMAND_TIMEOUT, endpoint=endpoint, soft=True)
         return d
-    except Missing: neg_put(endpoint + key, True); raise
+    except Missing: neg_put(endpoint + key, True, NEG_TX_TTL if endpoint == TX_EP else None); raise
     except Limited: raise
     except Shed as e: neg_put(endpoint + key, False, max(NEG_SHED_TTL, int(e.retry or 0)), cls=Shed); raise
     except Busy: neg_put(endpoint + key, False); raise
@@ -1390,6 +1416,7 @@ EVERY = {"/api/explorer/txs": TXLIST_S, "/api/status": STATUS_S, "/api/networks"
          "/api/network-facts": 3600, "/api/established": 3600, "/api/close-report": 3600, "/api/settled": 3600, "/api/expiry-schedule": 3600}   # grading.py reads every 10 min (5 near a close) and backs off to 30 min: Down after 45 min without a good read
 
 _SWAP_JOBS = __import__("poascan.swap.indexer", fromlist=["x"]).JOBS   # the swap module's jobs, at their old slots
+_SWAP_BY_NAME = {j[0]: j for j in _SWAP_JOBS}   # selected by name so an extra swap job (pxref) never shifts swaps/fx
 def job_atp20():
     """Refresh unofficial ATP-20 state from transfer memos already in txs. Local only; no upstream."""
     from . import atp20 as _ATP
@@ -1407,9 +1434,9 @@ def job_ac1art():
 
 JOBS = [  # name, fn, interval seconds, endpoint key used for backoff
     ("live", job_live, live_every, None),   # LIVE_S, or LIVE_DEGRADED_S while upstream is degraded; each read backs off on its own
-    _SWAP_JOBS[0][:2] + (SWAPS_S,) + _SWAP_JOBS[0][3:],   # swaps: open-offer book, SWAPS_S (60 s)
+    _SWAP_BY_NAME["swaps"][:2] + (SWAPS_S,) + _SWAP_BY_NAME["swaps"][3:],   # swaps: open-offer book, SWAPS_S (60 s)
     ("probe", job_probe, 600, None),
-    _SWAP_JOBS[1],   # fx: SOL/ETH USD reference, 15 min
+    _SWAP_BY_NAME["fx"],   # fx: SOL/ETH USD reference, 15 min
     ("window", job_window, 600, "/api/txs"),
     ("meta", job_meta, META_S, None),
     ("epochs", job_epochs, 300, "/api/epochs"),
@@ -1425,6 +1452,7 @@ JOBS = [  # name, fn, interval seconds, endpoint key used for backoff
     ("hourly_retry", job_hourly_retry, 300, None),
     ("release_nudge", lambda: __import__("poascan.protocol", fromlist=["x"]).release_nudge(), 300, None),   # 1.26.226: an indexed G0 release tx not yet in /api/release triggers one early read   # health-fix 1026: a failed hourly read retried after its backoff
     ("forum", job_forum, FORUM_S, "/lableak/api/communities"),
+    ("atp_flush", lambda: __import__("poascan.atpreplay", fromlist=["x"]).flush(), 30, None),   # 1.26.464: one replay for ATP ops a page or API read stored (deferred off the request path); local only
     ("atp20", job_atp20, 300, None),   # unofficial ATP-20 replay from the local txs table; no minepoa traffic
     ("atp721", job_atp721, 300, None),   # unofficial ATP-721 replay from the local txs table; no minepoa traffic
     ("ac1art", job_ac1art, 300, None),   # unofficial AC1 artwork from the local txs table; no minepoa traffic
@@ -1444,6 +1472,18 @@ JOBS = [  # name, fn, interval seconds, endpoint key used for backoff
     ("routewatch", lambda: __import__("poascan.routewatch", fromlist=["x"]).job(), 60, None),   # 1.26.188: route halts from the reads above; no upstream call
     ("milestones", lambda: __import__("poascan.milestones", fromlist=["x"]).job(), 300, None),   # upgrade milestones from live state; no upstream call   # one keyless GET per hosted route, only while maintenance is on
 ]
+
+# WS18: the apps_stats summary-table refresh joins the slow loop only when POASCAN_APPS_STATS_V2 is on (same check as
+# apps._stats_on). With the flag off JOBS is byte-identical to before: no extra 300 s pass, no job:apps_stats blob,
+# no added loop spacing sleep. apps is imported lazily inside the lambda to avoid an import cycle (ui and analytics
+# import indexer), matching the other cross-module jobs here.
+if os.environ.get("POASCAN_APPS_STATS_V2", "0") in ("1", "true"):
+    JOBS.append(("apps_stats", lambda: __import__("poascan.apps", fromlist=["x"]).stats_job(), 300, None))
+
+# POASCAN_PRICE_PARITY only: splice pxref in just before fx (which reads the copy it refreshes). The swap module only
+# carries pxref when the flag is on, so with the flag off JOBS is byte-identical to before.
+if "pxref" in _SWAP_BY_NAME:
+    JOBS.insert(JOBS.index(_SWAP_BY_NAME["fx"]), _SWAP_BY_NAME["pxref"])
 
 # Jobs that drive the Live pill and swap freshness run in their own thread, so a slow forum, epochs or /api/txs read
 # never holds them back (SC-025). The swap read keeps a fixed phase SWAP_PHASE_S after the live read plus a little
@@ -1500,6 +1540,11 @@ def run_forever(stop=None, jobs=None):
     jobs = JOBS if jobs is None else jobs
     t0 = time.time(); tname = threading.current_thread().name
     LOOPS.setdefault(tname, {})
+    if tname == "indexer-fast":   # WS17: mark when POAScan's own scheduled reads begin (POASCAN_BOOT_GRACE, off: no mark)
+        try:
+            from . import bootgrace as _BG
+            if _BG.GUARD: _BG.mark_loops_started()
+        except Exception: pass
     last = {name: max(_phase(name, every() if callable(every) else every, t0), min(_ran(name), t0)) for name, fn, every, ep in jobs}
     while not (stop and stop.is_set()):
         now = time.time()
@@ -1588,18 +1633,30 @@ def start(seed_dir=None):
     start_writes()
     try: __import__("poascan.kin", fromlist=["x"]).sync()   # kin claims from the archive (clears them when no claim post is set)
     except Exception as e: log.warning("kin sync: %s", type(e).__name__)
-    try:
-        from . import atp20 as _ATP
-        _ATP.backfill()   # unofficial ATP-20 state from already-stored transfer memos; no upstream read
-    except Exception as e: log.warning("atp20 backfill: %s", type(e).__name__)
-    try:
-        from . import atp721 as _ATP721
-        _ATP721.backfill()
-    except Exception as e: log.warning("atp721 backfill: %s", type(e).__name__)
-    try:
-        from . import ac1art as _ART
-        _ART.backfill()
-    except Exception as e: log.warning("ac1art backfill: %s", type(e).__name__)
+    # WS1 1a: ATP replay was most of the ~345 s boot (every archived ATP transfer, ~3.0M txs) run on the start
+    # thread. POASCAN_FAST_BOOT_ATP=1 runs an incremental, watermark-limited replay off the start thread in a
+    # background "atp-boot" thread; off (default) keeps today's synchronous full backfill byte for byte.
+    def _atp_backfill(incremental):
+        try:
+            from . import atp20 as _ATP
+            (_ATP.backfill_incremental if incremental else _ATP.backfill)()   # unofficial ATP-20 state from already-stored transfer memos; no upstream read
+        except Exception as e: log.warning("atp20 backfill: %s", type(e).__name__)
+        try:
+            from . import atp721 as _ATP721
+            (_ATP721.backfill_incremental if incremental else _ATP721.backfill)()
+        except Exception as e: log.warning("atp721 backfill: %s", type(e).__name__)
+    if os.environ.get("POASCAN_FAST_BOOT_ATP", "0") in ("1", "true"):
+        threading.Thread(target=_atp_backfill, args=(True,), daemon=True, name="atp-boot").start()
+    else:
+        _atp_backfill(False)
+    def _ac1art_boot():
+        # 2026-12-05: a blocking backfill held start() for 15+ min after a restart, so the live job loop never began
+        # and /api/health stayed Stale. Run it in the background; job_ac1art still refreshes on the slow loop.
+        try:
+            from . import ac1art as _ART
+            _ART.backfill()
+        except Exception as e: log.warning("ac1art backfill: %s", type(e).__name__)
+    threading.Thread(target=_ac1art_boot, daemon=True, name="ac1art-backfill").start()
     try: log.info("join labels repaired: %d", repair_join_labels())
     except Exception as e: log.warning("join label repair: %s", type(e).__name__)
     threading.Thread(target=_purge_keys, daemon=True, name="keyscrub").start()

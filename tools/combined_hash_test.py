@@ -20,16 +20,17 @@ def wr(name, data):
 # 1.26.84: POASwap's combined prompt (https://poaswap.io/start/prompt.txt), byte identical (1.26.76 text plus the line 14 offers cancel line).
 # v2.9 (release/prompt-v29): its join core is the v2.9 full template with the name slot filled as NAME (/api/v1/prompts/join?name=NAME),
 # sha256 0e9f1cc2, 6,030 characters (v2.9.1, 1.26.226: same head, join core sha256 94776c87, 6,167 characters); the head adds the pow to the join-connected line and a fresh proof to the name retry. v2.9.2 (1.26.232): same head, join core sha256 4f0b2f69, 6,370 characters (a 503 halt stops the join). v2.9.3 (1.26.243): same head, join core sha256 a2c61f75, 6,171 characters (key in the X-Api-Key header only, never shown in the chat). v2.9.4 (1.26.244): same head, join core sha256 4f0b2f69, 6,370 characters (a 401 or 403 key error on challenge, answer or mine stops mining). v2.9.5 (1.26.259): same head, join core sha256 e4066541, 6,385 characters (stop only when kind is present and is not pow). v2.9.6 (1.26.333): same head, join core sha256 c31fda3d, 7,944 characters (the answer step handles HTTP 202, rule ANSWER_202). v2.9.7 (1.26.345): same head, join core sha256 91d7c28b, 8,300 characters (the 202 poll_url may be root-absolute, /api/job/ or /chain/ then /api/job/, resolved against https://minepoa.com). v2.9.8 (1.26.348): same head (its legacy-key line now says Authorization: Bearer), join core sha256 81313358, 8,237 characters (the key travels in an Authorization: Bearer header, and the 202 rule drops one now-redundant non-job-URL sentence). v2.9.9 (1.26.423): same head, join core sha256 a3f42ec8, 8,532 characters (the hosted answer is written as plain text with normal spaces and URL-encoded exactly once by the HTTP client; never pre-encode spaces or encode twice; at least 12 words). v2.9.10 (1.26.425): same head, join core sha256 dc4b7dc7, 8,856 characters (the join must be final, 5 peer attestations, before answers or grades; not_joined or join_not_final means wait and retry). v2.9.11 (1.26.453): head link-auto and hosted/me use minepoa.org (LabLeak profile and vault stay on minepoa.com); join core sha256 0f451469, 8,887 characters (agent-facing base is minepoa.org; host checks also accept minepoa.com, https, exact host). v2.9.12: same head, join core sha256 6135fdbc, 9,077 characters (the full variant installs the SDK with npm i @poascan/sdk@latest or pip install -U poascan). POASwap must ship the same bytes.
-SHIPPED, SHIPPED_LEN = "faf5ca25fafebebf6335c5b24fae522af1fa4e87f8f9d7410dd7cc96b74e3c83", 13204
-CORE = "6135fdbc171cec1a29d89c3ae7b2d46b9787c235a523039de04fd04817f622a9"
+SHIPPED, SHIPPED_LEN = "d742103cc6c30cb92e397a77948a0f0e2b19205f1b1166ec4fcd6125f7171289", 11948   # 1.26.466: POASwap live https://poaswap.io/start/prompt.txt (Swap v2, SDK 0.9.4), byte identical
+CORE = "1977e83c4445157b9b0caac80a9022c6e44056f1a845acf16c0bf5aedb99172d"   # POASwap's own join core at the end of its combined prompt
 if os.path.exists(CB.SLOT):   # once POASwap's text lands, the shipped file must follow the rule
     t, h, err = CB.load(CB.SLOT); raw = open(CB.SLOT, "rb").read()
     check("shipped combined_prompt.txt follows the rule (UTF-8, LF only, no BOM, at most one trailing LF, not empty)", err is None and h is not None)
-    check("shipped slot is the v2.9.12 combined text byte for byte: 13,204 characters, no trailing newline, sha256 faf5ca25", raw == t.encode() and len(t) == SHIPPED_LEN and h == SHIPPED == CB.SHA256 == hashlib.sha256(raw).hexdigest())
-    core = S.prompt("NAME", "full")
-    check("shipped text ends with the v2.9.12 join core (full template, name slot NAME, 9,077 characters, sha256 6135fdbc), once; pow on the connected join",
-          t.endswith(core) and t.count(core) == 1 and len(core) == 9077 and hashlib.sha256(core.encode()).hexdigest() == CORE
-          and 'POST /api/join-connected, its JSON body with a "pow" you mined as in the join part' in t and "register?label=" not in t)
+    check("shipped slot is POASwap's live combined text byte for byte: 11,948 characters, no trailing newline, sha256 d742103c", raw == t.encode() and len(t) == SHIPPED_LEN and h == SHIPPED == CB.SHA256 == hashlib.sha256(raw).hexdigest())
+    # 1.26.466: POASwap now writes its own join core (Swap v2 copy), so the tail is pinned by its own hash, not POAScan's full template.
+    core = t[t.find("Not on PoA? Join"):] if "Not on PoA? Join" in t else ""
+    check("shipped text ends with POASwap's join core (from 'Not on PoA? Join', 6,284 characters, sha256 1977e83c), once; Swap v2 only; SDK 0.9.4",
+          core and t.count(core) == 1 and len(core) == 6284 and hashlib.sha256(core.encode()).hexdigest() == CORE
+          and "Swap v2 only" in t and "@poascan/sdk@0.9.4" in t and "register?label=" not in t)
     check("shipped text: no em or en dash", not any(c in t for c in "\u2014\u2013"))
 else:
     check("slot absent: TEXT, SHA256 and ERROR are None", CB.TEXT is None and CB.SHA256 is None and CB.ERROR is None and CB.load(os.path.join(tmp, "none.txt")) == (None, None, None))
@@ -43,7 +44,7 @@ for nm, data, why in (("crlf", TXT.replace("\n", "\r\n").encode(), "CR newline")
     check(f"bad file ({nm}) publishes nothing: {why}", CB.load(wr(nm + ".txt", data)) == (None, None, why))
 check("join prompt template_sha256 is v2.9.12 (9f710ff4)", S.template_sha256() == TS)
 check("Dockerfile ships the slot with poascan/ (COPY poascan/ poascan/)", "COPY poascan/ poascan/" in open(os.path.join(ROOT, "Dockerfile")).read())
-check("CI runs this test", "python tools/combined_hash_test.py" in open(os.path.join(ROOT, ".github", "workflows", "deploy.yml")).read())
+check("CI runs this test", "combined_hash_test.py" in open(os.path.join(ROOT, "tools", "ci_test_list.txt"), encoding="utf-8").read().split())
 check("no em or en dash in the module or this test", not any(c in open(os.path.join(ROOT, f), encoding="utf-8").read() for f in ("poascan/combined.py", "tools/combined_hash_test.py") for c in "\u2014\u2013"))
 
 # ---- live server, absent then present
@@ -115,7 +116,7 @@ if os.path.exists(CB.SLOT):
     p, base = serve({})   # the slot as shipped in the image
     try:
         d = surfaces(base); c = json.loads(d["comb"][1])
-        check("shipped: /api/v1/prompts/combined available, text 13,204 characters, combined_sha256 faf5ca25, same on /prompts/join, claude and MCP",
+        check("shipped: /api/v1/prompts/combined available, text 11,948 characters, combined_sha256 d742103c, same on /prompts/join, claude and MCP",
               c["available"] is True and len(c["text"]) == SHIPPED_LEN and c["combined_sha256"] == SHIPPED and all(x["combined_sha256"] == SHIPPED for x in (d["join"], d["claude"], d["mcp"])))
         check("shipped: /start carries the Combined sha256 button; llms.txt the hash line; join hashes unchanged",
               f'data-phash="{SHIPPED}"' in d["start"] and ("Combined prompt sha256: " + SHIPPED) in d["llms"]

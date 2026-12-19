@@ -1,10 +1,11 @@
 """SQLite storage for POAScan. One file, WAL mode, one connection per thread."""
 from . import keysafe as _KS
-import os, sqlite3, threading, json, time
+import os, re, sqlite3, threading, json, time
 
 DB_PATH = os.environ.get("POASCAN_DB", os.path.join(os.path.dirname(__file__), "..", "data", "poascan.db"))
 _local = threading.local()
 _wlock = threading.Lock()
+WAL_LIMIT = 16 * 1024 * 1024   # journal_size_limit: the WAL file is cut back to this after a checkpoint resets it
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS txs(
@@ -12,8 +13,6 @@ CREATE TABLE IF NOT EXISTS txs(
   invited_by TEXT, epoch INTEGER, ts INTEGER, atts INTEGER, k INTEGER, final INTEGER,
   first_seen INTEGER, last_seen INTEGER, source TEXT);
 CREATE INDEX IF NOT EXISTS txs_ts ON txs(ts DESC);
-CREATE INDEX IF NOT EXISTS txs_from ON txs(from_addr, ts DESC);
-CREATE INDEX IF NOT EXISTS txs_to ON txs(to_addr, ts DESC);
 CREATE INDEX IF NOT EXISTS txs_type ON txs(type, ts DESC);
 CREATE INDEX IF NOT EXISTS txs_from_k ON txs(from_addr, ts DESC, id DESC);
 CREATE INDEX IF NOT EXISTS txs_from_type ON txs(from_addr, type, ts DESC);   -- 1.26.235: one Agent's txs of one type (grading tab, answer counts) without scanning every tx of that type
@@ -54,8 +53,8 @@ CREATE TABLE IF NOT EXISTS visit_referrers(day TEXT NOT NULL, domain TEXT NOT NU
 CREATE TABLE IF NOT EXISTS visit_uniques(day TEXT PRIMARY KEY, uniques INTEGER NOT NULL DEFAULT 0,
   segments INTEGER NOT NULL DEFAULT 1) WITHOUT ROWID;
 -- daily event counts (1.23.0): every key comes from a fixed allowlist or pattern in visits.py (route template, tool name, prompt id, tag)
--- 1.26.44 adds 'pjoin' (/api/v1/prompts/join fetches by registry client id); init() rebuilds an older table to allow it
-CREATE TABLE IF NOT EXISTS visit_counts(day TEXT NOT NULL, metric TEXT NOT NULL CHECK (metric IN ('api','mcp','client','prompt','tag','device','country','edge','search','404','5xx','ms','pjoin')),
+-- 1.26.44 adds 'pjoin' (/api/v1/prompts/join fetches by registry client id); 1.26.462 adds 'sdk' (SDK User-Agent, language and version only); init() rebuilds an older table to allow them
+CREATE TABLE IF NOT EXISTS visit_counts(day TEXT NOT NULL, metric TEXT NOT NULL CHECK (metric IN ('api','mcp','client','prompt','tag','device','country','edge','search','404','5xx','ms','pjoin','sdk')),
   key TEXT NOT NULL CHECK (length(key) <= 64), n INTEGER NOT NULL DEFAULT 0 CHECK (n >= 0), PRIMARY KEY (day, metric, key)) WITHOUT ROWID;
 -- daily network rollup (1.24.0, poascan/network.py): per UTC day aggregates of archived txs and snapshots, updated incrementally
 CREATE TABLE IF NOT EXISTS network_daily(day INTEGER PRIMARY KEY, txs TEXT, snaps TEXT, updated INTEGER);
@@ -114,7 +113,7 @@ def conn():
         c.row_factory = sqlite3.Row
         c.execute("PRAGMA journal_mode=WAL")
         c.execute("PRAGMA synchronous=NORMAL")
-        c.execute("PRAGMA journal_size_limit=16777216")   # 1.26.161: the WAL file is cut back to 16 MB after a checkpoint (it had grown to 77 MB)
+        c.execute("PRAGMA journal_size_limit=%d" % WAL_LIMIT)   # 1.26.161: the WAL file is cut back to 16 MB after a checkpoint (it had grown to 77 MB)
         _local.c = c
         with _conn_lock: _conn_live += 1
         _local.h = _Closer(c)   # replaces (and closes) any earlier holder on this thread
@@ -159,6 +158,7 @@ def init():
         from . import atp721 as _ATP721
         _ATP721.init(conn())
         _visit_counts_pjoin()
+        _visit_counts_sdk()
         _segments()
         fl = {r[1] for r in conn().execute("PRAGMA table_info(fetch_log)")}   # 1.26.147: hard_err (the last failure that slows the feed), run401
         for col in ("hard_err", "run401"):
@@ -186,6 +186,18 @@ def _visit_counts_pjoin():
     if not r or "'pjoin'" in r[0]: return
     new = r[0].replace("'ms')", "'ms','pjoin')", 1).replace("visit_counts(", "visit_counts_new(", 1).replace("IF NOT EXISTS ", "", 1)
     if "'pjoin'" not in new: raise RuntimeError("visit_counts CHECK not recognised; not migrating")
+    c.commit()
+    c.executescript("BEGIN IMMEDIATE; DROP TABLE IF EXISTS visit_counts_new; " + new + "; INSERT INTO visit_counts_new(day,metric,key,n) SELECT day,metric,key,n FROM visit_counts;"
+                    " DROP TABLE visit_counts; ALTER TABLE visit_counts_new RENAME TO visit_counts; COMMIT;")
+
+def _visit_counts_sdk():
+    """1.26.462: add 'sdk' to the visit_counts metric CHECK, same rebuild as _visit_counts_pjoin. Idempotent.
+    After a prior rebuild SQLite stores the name quoted (CREATE TABLE "visit_counts"(), so a plain visit_counts( replace misses."""
+    c = conn(); r = c.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='visit_counts'").fetchone()
+    if not r or "'sdk'" in r[0]: return
+    sql = r[0].replace("'pjoin')", "'pjoin','sdk')", 1)
+    new = re.sub(r"CREATE TABLE (IF NOT EXISTS )?[\"']?visit_counts[\"']?\(", "CREATE TABLE visit_counts_new(", sql, count=1)
+    if "'sdk'" not in new or "visit_counts_new(" not in new: raise RuntimeError("visit_counts CHECK not recognised; not migrating")
     c.commit()
     c.executescript("BEGIN IMMEDIATE; DROP TABLE IF EXISTS visit_counts_new; " + new + "; INSERT INTO visit_counts_new(day,metric,key,n) SELECT day,metric,key,n FROM visit_counts;"
                     " DROP TABLE visit_counts; ALTER TABLE visit_counts_new RENAME TO visit_counts; COMMIT;")
@@ -317,7 +329,7 @@ def _regroup_reindex(CS):
     """pend_ix for kinds _regroup_closes moved (cannot run under db.init's write lock)."""
     kinds = list(dict.fromkeys(_REGROUP_REINDEX)); _REGROUP_REINDEX.clear()
     for k in kinds:
-        CS._index(k)
+        CS._index(k, full=True)   # regrouped rows: never incremental
 
 def _records_of_kind(c, CS, k):
     """Full close records of one kind: close_rows when present (raw sha/bytes kept), else a leftover list blob."""
@@ -325,7 +337,7 @@ def _records_of_kind(c, CS, k):
     if rows:
         out = []
         for slim, pending, ppos, raw_sha, raw_b in rows:
-            e = CS.join(json.loads(slim), json.loads(pending) if pending is not None else None, ppos)
+            e = CS.join(json.loads(CS._txt(slim)), json.loads(CS._txt(pending)) if pending is not None else None, ppos)
             if raw_sha or raw_b is not None:
                 if not isinstance(e, dict): e = {"_val": e}
                 e = dict(e); e["_raw"] = (raw_sha, raw_b)
@@ -421,6 +433,7 @@ def _big_conn():
     writer thread after every close."""
     c = sqlite3.connect(DB_PATH, timeout=30, check_same_thread=False)
     c.execute("PRAGMA synchronous=NORMAL")
+    c.execute("PRAGMA journal_size_limit=%d" % WAL_LIMIT)   # 1.26.464: this connection runs the biggest transactions (pend_ix rebuild), so it must also cut the WAL back when it restarts it
     return c
 
 def write(sql, args=(), many=False):
@@ -516,3 +529,98 @@ def get_blob(kind):
 
 def add_snap(kind, obj, ts=None):
     write("INSERT INTO snaps(kind, ts, json) VALUES(?,?,?)", (kind, int(ts or time.time()), json.dumps(obj)))
+
+
+# ---- 1.26.464: bounded WAL. On Dec 8 2026 the WAL reached 1.7 GB beside a 7.7 GB DB on a 10 GB volume and the disk filled.
+# A WAL only shrinks when a checkpoint has copied every frame back AND no reader still pins an older snapshot; with
+# many overlapping request threads the automatic PASSIVE checkpoint can go a long time without that quiet moment.
+# This thread checks the file size every WAL_CKPT_S: over WAL_SOFT it runs a PASSIVE checkpoint, over WAL_HARD a
+# TRUNCATE one (waits up to WAL_BUSY_MS for readers, then gives up and tries again next round). It holds no lock of
+# ours, never reads a table, and never runs while the WAL is small.
+WAL_CKPT_S = int(os.environ.get("POASCAN_WAL_CKPT_S", "30"))   # Dec 9 2026: 60 -> 30 s (peaks of 256 MB at 60 s)
+WAL_SOFT = 8 * 1024 * 1024
+WAL_HARD = 64 * 1024 * 1024
+WAL_BUSY_MS = 2000
+WAL_WARN = 256 * 1024 * 1024
+_wal = {"runs": 0, "truncates": 0, "busy": 0, "last_ts": None, "last_mode": None, "size_before": None, "size_after": None, "max_seen": 0}
+_wal_thread = None
+
+def wal_size():
+    try: return os.path.getsize(DB_PATH + "-wal")
+    except OSError: return 0
+
+def wal_checkpoint_once(soft=None, hard=None):
+    """One pass: nothing when the WAL is below `soft`, PASSIVE below `hard`, TRUNCATE at or above it.
+    Returns (mode, busy, size_before, size_after); mode None when it did nothing. Never raises."""
+    soft = WAL_SOFT if soft is None else soft; hard = WAL_HARD if hard is None else hard
+    before = wal_size()
+    _wal["max_seen"] = max(_wal["max_seen"], before)
+    if before < soft: return (None, 0, before, before)
+    mode = "TRUNCATE" if before >= hard else "PASSIVE"
+    busy = 0
+    try:
+        c = sqlite3.connect(DB_PATH, timeout=WAL_BUSY_MS / 1000.0, isolation_level=None)
+        try:
+            c.execute("PRAGMA busy_timeout=%d" % WAL_BUSY_MS)
+            c.execute("PRAGMA journal_size_limit=%d" % WAL_LIMIT)
+            busy = c.execute("PRAGMA wal_checkpoint(%s)" % mode).fetchone()[0]
+        finally:
+            c.close()
+    except sqlite3.Error:
+        busy = 1
+    after = wal_size()
+    _wal.update(runs=_wal["runs"] + 1, last_ts=int(time.time()), last_mode=mode, size_before=before, size_after=after)
+    if mode == "TRUNCATE": _wal["truncates"] += 1
+    if busy: _wal["busy"] += 1
+    return (mode, busy, before, after)
+
+def _wal_loop():
+    import logging
+    log = logging.getLogger("poascan.wal")
+    last_warn = 0
+    while True:
+        time.sleep(WAL_CKPT_S)
+        try:
+            mode, busy, before, after = wal_checkpoint_once()
+            if after >= WAL_WARN and time.time() - last_warn > 600:
+                last_warn = time.time()
+                log.warning("WAL %d MB after a %s checkpoint (busy=%s): a reader or a long write is holding it open", after >> 20, mode, busy)
+        except Exception:
+            pass
+
+def start_wal_checkpointer():
+    """Start the checkpoint thread once (server main). Safe to call twice."""
+    global _wal_thread
+    if _wal_thread is not None and _wal_thread.is_alive(): return _wal_thread
+    _wal_thread = threading.Thread(target=_wal_loop, daemon=True, name="walckpt"); _wal_thread.start()
+    return _wal_thread
+
+def wal_stats():
+    d = dict(_wal); d["wal_bytes"] = wal_size(); d["limit_bytes"] = WAL_LIMIT; d["every_s"] = WAL_CKPT_S
+    return d
+
+
+# ---- Dec 9 2026: txs_from(from_addr, ts DESC) and txs_to(to_addr, ts DESC) were strict prefixes of txs_from_k and
+# txs_to_k (same columns in the same order, plus id DESC), so every lookup they served is served the same way by the
+# longer index. Together about 411 MB on prod. Dropped off the boot path (a DROP walks every page), from a thread.
+REDUNDANT_INDEXES = ("txs_from", "txs_to")
+
+def drop_redundant_indexes():
+    """Drop each index in REDUNDANT_INDEXES that still exists. Idempotent. Returns the names dropped."""
+    out = []
+    for ix in REDUNDANT_INDEXES:
+        if q1("SELECT name FROM sqlite_master WHERE type='index' AND name=?", (ix,)):
+            write(f"DROP INDEX IF EXISTS {ix}"); out.append(ix)
+    return out
+
+def start_index_cleanup(delay_s=None):
+    delay_s = int(os.environ.get("POASCAN_IXDROP_DELAY_S", "180")) if delay_s is None else delay_s
+    def run():
+        import logging
+        time.sleep(delay_s)
+        try:
+            d = drop_redundant_indexes()
+            if d: logging.getLogger("poascan.db").info("dropped redundant indexes: %s", ", ".join(d))
+        except Exception as e:
+            logging.getLogger("poascan.db").warning("index cleanup: %s", type(e).__name__)
+    t = threading.Thread(target=run, daemon=True, name="ixdrop"); t.start(); return t

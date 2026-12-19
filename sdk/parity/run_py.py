@@ -1,0 +1,202 @@
+"""Parity runner (Python). Evaluates every case in vectors.json against the sdk/python exports and prints
+a JSON object {"version", "cases": [{"id", "fn", "out"}]} to stdout. Pure and read-only: no network, no keys,
+no money. The JavaScript runner (run_js.mjs) does the same, and parity.py compares the two after normalizing
+key casing. Usage: python3 sdk/parity/run_py.py"""
+import json
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "python"))
+import poascan  # noqa: E402
+
+with open(os.path.join(HERE, "vectors.json")) as f:
+    VECTORS = json.load(f)
+
+
+def fixture(name):
+    with open(os.path.join(HERE, "fixtures", f"{name}.json")) as f:
+        return json.load(f)
+
+
+def _ladder(p):
+    # ladder_plan carries integer micros internally; project to the price and want strings (and reason codes) both languages must
+    # agree on. Keys match the JS runner so the normalizer compares them directly.
+    return {"ok": p["ok"], "price_low": p["price_low"], "price_high": p["price_high"],
+            "prices": [r["price_per_1m"] for r in p["rungs"]],
+            "wants": [(r["params"]["want_amount"] if r.get("params") else None) for r in p["rungs"]],
+            "reason_codes": [r["code"] for r in p["reasons"]]}
+
+
+def _maker_plan(p):
+    # maker_offer_plan(v2=...) projected to the v2 fields and the flattened request both runners must agree on. Money stays a string.
+    req = p.get("request") or {}
+    q = req.get("query") or req.get("body") or {}
+    return {"ok": p["ok"], "version": p.get("version"), "release": p.get("release"), "custody_mode": p.get("custody_mode"),
+            "req_custody": req.get("custody"), "req_path": req.get("path"), "req_amount": q.get("amount"), "req_asset": q.get("asset"),
+            "req_chain": q.get("chain"), "req_want": q.get("want_amount"), "req_ttl": q.get("ttl"), "req_expires": q.get("expires_ts"),
+            "req_v": q.get("v"), "req_release": q.get("release"), "req_has_idem_slot": "headers" in req,
+            "min_give_amount": (p.get("min_give") or {}).get("amount"), "min_want_amount": (p.get("min_want") or {}).get("amount"),
+            "reason_codes": [r["code"] for r in p["reasons"]], "warning_codes": [r["code"] for r in p["warnings"]]}
+
+
+def _maker_ov(o):
+    # parse_maker_overview output projected to a flat shape both runners emit. Every field is a string, integer, boolean or None
+    # (no raw float), so the two languages serialize the same bytes.
+    c = o["counts"]
+    return {"address": o["address"], "found": o["found"], "offers": c["offers"], "open": c["open"],
+            "filled": c["filled"], "closed": c["closed"], "fill_rate": o["fill_rate"], "median_fill_s": o["median_fill_s"],
+            "thin": o["thin"], "basis": o["basis"], "first_ts": o["first_ts"], "last_ts": o["last_ts"], "thin_below": o["thin_below"]}
+
+
+def _maker_tools(o):
+    # parse_maker_tools output projected to the fields both runners must agree on; money and prices stay strings in the lists.
+    return {"agent": o["agent"], "fee_bp": o["fee_bp"], "relist_next": o["relist_next"],
+            "relist_poa": [r.get("poa") for r in o["relist"]], "relist_want": [r.get("want_amount") for r in o["relist"]],
+            "relist_suggested": [r.get("suggested_price") for r in o["relist"]], "stats_fill_rate": [s.get("fill_rate") for s in o["stats"]],
+            "stats_median_px": [s.get("median_fill_px") for s in o["stats"]], "composer_pairs": [c.get("pair") for c in o["composer"]]}
+
+
+FNS = {
+    "poa": lambda c: poascan.poa(*c["args"]),
+    "maker_overview": lambda c: _maker_ov(poascan.parse_maker_overview(fixture(c["fixture"]))),
+    "maker_tools": lambda c: _maker_tools(poascan.parse_maker_tools(fixture(c["fixture"]))),
+    "stage_of": lambda c: poascan.stage_of(*c["args"]),
+    "book_read_state": lambda c: poascan.book_read_state(*c["args"]),
+    "quote_plan": lambda c: poascan.quote_plan(**c.get("kwargs", {})),
+    "routed_offer_ids": lambda c: poascan.routed_offer_ids(fixture(c["fixture"])),
+    "routed_offer_guard": lambda c: poascan.routed_offer_guard(fixture(c["fixture"])),
+    "ladder_plan": lambda c: _ladder(poascan.ladder_plan(**c.get("kwargs", {}))),
+    "maker_plan": lambda c: _maker_plan(poascan.maker_offer_plan(**c.get("kwargs", {}))),
+    # S1 (SDK 0.9.0) read-only market normalizers over the pinned POASwap 1.1.25 bodies. Pure: no socket, no key, no money.
+    "fx_rate": lambda c: poascan.fx_rate(fixture(c["fixture"]) if c.get("fixture") else c["args"][0]),
+    "recent_trades": lambda c: poascan.recent_trades(fixture(c["fixture"])),
+    "best_quote": lambda c: poascan.best_quote(fixture(c["fixture"])),
+    "book_cost": lambda c: poascan.book_cost(fixture(c["fixture"]), (c.get("kwargs") or {}).get("pair")),
+    "best_offer": lambda c: poascan.best_offer(fixture(c["fixture"])),
+    "best_offers": lambda c: poascan.best_offers(fixture(c["fixture"])),
+    "fresh_health": lambda c: poascan.fresh_health(fixture(c["fixture"])),
+    "fast_index": lambda c: poascan.fast_index(fixture(c["fixture"])),
+    "price_fields": lambda c: poascan.price_fields(fixture(c["fixture"])),
+    "book_deltas": lambda c: poascan.book_deltas(fixture(c["fixture"])),
+    "delta_stream_event": lambda c: poascan.delta_stream_event(c["args"][0]),
+    "pending_swaps": lambda c: poascan.pending_swaps(fixture(c["fixture"])),
+    "rate_label": lambda c: poascan.rate_label(*c["args"]),
+    "quorum_via_of": lambda c: poascan.quorum_via_of(*c["args"]),
+    "is_idempotency_key": lambda c: poascan.is_idempotency_key(*c["args"]),
+    "is_evm_chain": lambda c: poascan.is_evm_chain(*c["args"]),
+    "offer_status_verdict": lambda c: poascan.offer_status_verdict(*c["args"]),
+    # S9 part 1 swap guards. units is projected to a string so int (Python) and BigInt (JS) compare equal.
+    "swap_ask": lambda c: _swap_ask(c.get("kwargs", {})),
+    "swap_ttl": lambda c: _swap_ttl(poascan.validate_swap_ttl(c["args"][0])),
+    "swap_offer": lambda c: _swap_offer(c.get("kwargs", {})),
+    "is_swap_v2": lambda c: poascan.is_swap_v2_offer(c["args"][0]),
+    # S11.5 item 5 v2 want minimum and cancel grace.
+    "swap_v2_min_want": lambda c: _swap_v2_min_want(c.get("kwargs", {})),
+    "swap_v2_min_give": lambda c: _swap_v2_min_give(c.get("kwargs", {})),
+    "swap_v2_cancel_grace": lambda c: _swap_v2_cancel_grace(c.get("kwargs", {})),
+    "v2_error_of": lambda c: poascan.v2_error_of(c["args"][0]),
+    # S11.5 item 6 R1: the single-use ref pre-sign check.
+    "v2_ref_spent_guard": lambda c: _ref_spent(c.get("kwargs", {})),
+    "v2_pre_sign_guard": lambda c: _pre_sign(c.get("kwargs", {})),
+    # S11.5 item 3 + extension item 8: the hosted v2 take split and the swap-take builder/reader.
+    "hosted_v2_decision": lambda c: _hosted_decision(c.get("kwargs", {})),
+    "classify_hosted_v2_reply": lambda c: _classify_hosted(c.get("kwargs", {})),
+    "build_hosted_v2_swap_take": lambda c: _build_hosted_take(c.get("kwargs", {})),
+    "read_hosted_v2_swap_take": lambda c: _read_hosted_take(c.get("kwargs", {})),
+    # S11.5 extension item 10: dead-fill outcome reader.
+    "v2_outcome": lambda c: _v2_outcome(c.get("kwargs", {})),
+}
+
+
+def _hosted_decision(k):
+    r = poascan.hosted_v2_decision(k.get("offer"), account=k.get("account"))
+    return {"ok": r["ok"], "route": r["route"], "path": r["path"], "reason_code": r["reason_code"], "needs_signed_tx": r["needs_signed_tx"]}
+
+
+def _classify_hosted(k):
+    r = poascan.classify_hosted_v2_reply(k.get("reply"))
+    return {"idempotent_replay": r["idempotent_replay"], "code": r["code"], "stage": r["stage"], "nothing_paid": r["nothing_paid"], "dead": r["dead"], "resign": r["resign"]}
+
+
+def _build_hosted_take(k):
+    r = poascan.build_hosted_v2_swap_take(k.get("offer"), account=k.get("account"))
+    return {"ok": r["ok"], "path": r["path"], "offer": r["body"]["offer"] if r.get("body") else None, "auth": r["auth"], "reason_code": r.get("reason_code")}
+
+
+def _read_hosted_take(k):
+    r = poascan.read_hosted_v2_swap_take(k.get("reply"), status=k.get("status"))
+    return {"ok": r["ok"], "version": r["version"], "stage": r["stage"], "state": r["state"], "paid": r["paid"], "idempotent_replay": r["idempotent_replay"],
+            "refusal_code": r["refusal"]["code"] if r["refusal"] else None, "refusal_kind": r["refusal"]["kind"] if r["refusal"] else None,
+            "why": r["why"], "guidance": r["guidance"]}
+
+
+def _swap_v2_min_want(k):
+    r = poascan.check_swap_v2_min_want(asset=k.get("asset"), chain=k.get("chain"), want=k.get("want"), min_want=k.get("min_want"))
+    return {"ok": r["ok"], "issue_codes": [i["code"] for i in r["issues"]], "min_want": r["min_want"]}
+
+
+def _swap_v2_min_give(k):
+    r = poascan.check_swap_v2_min_give(give=k.get("give"), min_give=k.get("min_give"), existing=k.get("existing"))
+    return {"ok": r["ok"], "issue_codes": [i["code"] for i in r["issues"]], "min_give": r["min_give"]}
+
+
+def _swap_v2_cancel_grace(k):
+    r = poascan.check_swap_v2_cancel_grace(expires_ts=k.get("expires_ts"), settle_grace_s=k.get("settle_grace_s"), now=k.get("now"))
+    return {"ok": r["ok"], "issue_codes": [i["code"] for i in r["issues"]], "cancel_after_ts": r["cancel_after_ts"]}
+
+
+def _swap_ask(k):
+    r = poascan.validate_swap_ask(chain=k.get("chain"), asset=k.get("asset"), amount=k.get("amount"), max_ask=k.get("max_ask"))
+    return {"ok": r["ok"], "canonical": r["canonical"], "units": None if r["units"] is None else str(r["units"]), "decimals": r["decimals"], "issue_codes": [i["code"] for i in r["issues"]]}
+
+
+def _swap_ttl(r):
+    return {"ok": r["ok"], "seconds": r["seconds"], "issue_codes": [i["code"] for i in r["issues"]]}
+
+
+def _swap_offer(k):
+    r = poascan.validate_swap_offer(amount=k.get("amount"), want=k.get("want"), expires_ts=k.get("expires_ts"), ts=k.get("ts"))
+    return {"ok": r["ok"], "issue_codes": [i["code"] for i in r["issues"]], "ask_ok": r["ask"]["ok"]}
+
+
+def _ref_spent(k):
+    r = poascan.v2_ref_spent_guard(k.get("list"), ref=k.get("ref"))
+    return {"ok": r["ok"], "code": r["code"], "spent": r["spent"], "new_ref": r["new_ref"], "match_count": r["match_count"]}
+
+
+def _pre_sign(k):
+    r = poascan.v2_pre_sign_guard(k.get("list"), taker=k.get("taker"), ref=k.get("ref"))
+    return {"ok": r["ok"], "code": r["code"], "spoken_for": r["spoken_for"], "by_you": r["by_you"],
+            "active_count": r["active_count"], "held_refs": r["held_refs"]}
+
+
+def _v2_outcome(k):
+    r = poascan.v2_outcome(offer=k.get("offer"), intent=k.get("intent"), refunds=k.get("refunds"),
+                           balances=k.get("balances"), params=k.get("params"), now_ts=k.get("now_ts"))
+    return {"outcome": r["outcome"], "released": r["released"], "refunded": r["refunded"], "settling": r["settling"],
+            "deadline_ts": r["deadline_ts"], "source": r["source"]}
+
+
+def _version():
+    v = getattr(poascan, "__version__", None)
+    if v:
+        return v
+    try:
+        with open(os.path.join(HERE, "..", "python", "pyproject.toml")) as f:
+            for line in f:
+                s = line.strip()
+                if s.startswith("version"):
+                    return s.split("=", 1)[1].strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return None
+
+
+out = {"version": _version(), "cases": []}
+for c in VECTORS["cases"]:
+    fn = FNS.get(c["fn"])
+    if fn is None:
+        raise SystemExit(f"unknown fn in vectors.json: {c['fn']}")
+    out["cases"].append({"id": c["id"], "fn": c["fn"], "out": fn(c)})
+sys.stdout.write(json.dumps(out))

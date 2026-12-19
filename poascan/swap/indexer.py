@@ -1,6 +1,6 @@
 """Swap jobs for the host scheduler: the open-offer book (/api/swaps, 60 s), swap tx details (once each) and the
 SOL/ETH USD reference (CoinGecko, 15 min). Upstream reads go through the host's rate-limited client."""
-import json, re, time, logging, urllib.request
+import json, re, time, logging, urllib.request, datetime, math, os
 from . import host as H, config as C
 
 log = logging.getLogger("poascan.swap")
@@ -55,6 +55,11 @@ MISS_RUNS = 2
 DROP_AFTER_S = 3600   # a pending swap tx the node does not know is dropped only once it is this old
 RECHECK_S, RECHECK_SLOW_S, SLOW_AFTER_S = 600, 3600, 86400
 NEW_PER_RUN, RECHECK_PER_RUN = 20, 5
+# Swap body recovery (POASCAN_SWAP_RECOVERY, default off). swap_tx_ids() is oldest first, so a backlog of body-less old
+# offers (a tx whose detail read keeps coming back empty) can spend the whole NEW_PER_RUN budget before a fresh live
+# offer is ever read. With the flag on, ids not yet archived in swap_events are taken newest first, so a new offer is
+# not starved by the backlog; known pending ids keep their order for the rechecks. Flag off: the scan order is unchanged.
+RECOVERY = os.environ.get("POASCAN_SWAP_RECOVERY", "") in ("1", "true")
 _miss = {}   # offer_id -> consecutive book reads without it (memory only)
 _all = [False]   # first run after start: every settled offer is resolved once under these rules
 
@@ -70,11 +75,18 @@ def _book_status(exp, now, state=None):
 # GET /api/swaps/<offer_id> is the authority for held (pending: the external payment has not been confirmed, escrow
 # locked) and filled (released). The public book omits both, so known in-flight offers (a swap-fill tx, a filled or held
 # row) are read here, cache-first: NODE_PER_RUN a run, each at most every NODE_RECHECK_S, none after the node says
-# filled. A failed read (503 while tx lookup is degraded) keeps the last good node_state; readers tag it stale.
+# filled. Held offers at or near quorum (payment_attestations >= NODE_NEAR_QUORUM) are rechecked every
+# NODE_RECHECK_NEAR_QUORUM_S so a release at the 5th attestation is not hidden for 10 minutes, both before
+# activation (still waiting on the next re-derive) and after (the attest-batch that reaches 5 releases immediately).
+# Attest-batch txs are not ingested here: the node per-offer read is the authority for counts and state.
+# Nothing special-cases f3_batch_fill (minepoa refuses those batches only until the Saturday Dec 5 2026 change).
+# A failed read (503 while tx lookup is degraded) keeps the last good node_state; readers tag it stale.
 NODE_EP = "/api/swaps/:id"
 NODE_STATES = ("open", "held", "filled", "expired", "cancelled", "refunded")
-NODE_PER_RUN, NODE_RECHECK_S = 3, 600
+NODE_PER_RUN, NODE_RECHECK_S, NODE_RECHECK_NEAR_QUORUM_S = 3, 600, 60
+NODE_NEAR_QUORUM = 4
 NODE_STALE_S = 1800
+NODE_V2_SCAN_MAX = 300   # POASCAN_SWAP_V2 only: cap on in-flight rows pulled into the per-row v2 cadence pass (flag off: unused)
 LANDED_KEYS = ("payment_landed",)
 # New names first. attestation_count and attestations_count are earlier aliases. qualified_attestations is the dropped name, used only when payment_attestations is absent.
 ATTS_KEYS = ("payment_attestations", "attestation_count", "attestations_count")
@@ -87,6 +99,59 @@ def _as_int(v):
     if isinstance(v, bool) or not isinstance(v, int) or v < 0:
         return None
     return v
+
+
+def _parse_landed(v):
+    """(landed, landed_at): bool and optional unix time. Accepts a bool, an ISO time, or an epoch in the
+    plausible unix range (1e9 to 4e9). Missing or garbage is (None, None), never inferred (a missing
+    payment_landed is never false). Integer 0 or 1 is not a timestamp and not a bool. String true/false
+    (and yes/no) are bools. Never raises."""
+    if v is None or isinstance(v, bool):
+        return (v, None) if isinstance(v, bool) else (None, None)
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        try:
+            if isinstance(v, float) and not math.isfinite(v):
+                return None, None
+            x = float(v)
+        except (TypeError, ValueError, OverflowError):
+            return None, None
+        if 1_000_000_000 <= x <= 4_000_000_000:
+            return True, int(x)
+        return None, None
+    if not isinstance(v, str):
+        return None, None
+    t = v.strip()
+    if not t:
+        return None, None
+    low = t.lower()
+    if low in ("true", "yes"):
+        return True, None
+    if low in ("false", "no"):
+        return False, None
+    if t.isdigit() or (t[0] in "+-" and t[1:].isdigit()):
+        try:
+            return _parse_landed(int(t))
+        except (TypeError, ValueError, OverflowError):
+            return None, None
+    try:
+        d = datetime.datetime.fromisoformat(t.replace("Z", "+00:00").replace(" ", "T"))
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=datetime.timezone.utc)
+        ts = int(d.timestamp())
+        if 1_000_000_000 <= ts <= 4_000_000_000:
+            return True, ts
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None, None
+    return None, None
+
+def _landed_pair(o):
+    """payment_landed on a book or per-offer object (or its offer wrapper)."""
+    if not isinstance(o, dict):
+        return None, None
+    src = o.get("offer") if isinstance(o.get("offer"), dict) and "payment_landed" in o.get("offer") else o
+    if not isinstance(src, dict) or "payment_landed" not in src:
+        return None, None
+    return _parse_landed(src.get("payment_landed"))
 
 def _phase(v):
     """Only the two earlier node phases, kept as a fallback. Any other value is unknown, never coerced."""
@@ -160,7 +225,7 @@ def _node_doc(d):
     st = o.get("state") if isinstance(o.get("state"), str) else d.get("state")
     st = st.strip().lower() if isinstance(st, str) else None
     if st not in NODE_STATES: st = None
-    landed = next((o[k] for k in LANDED_KEYS if isinstance(o.get(k), bool)), None)
+    landed, _landed_at = _landed_pair(o)
     atts = next((_as_int(o[k]) for k in ATTS_KEYS if _as_int(o.get(k)) is not None), None)
     fatts = next((x for k in FILL_KEYS if (x := _fill_atts(o.get(k))) is not None), None)
     phase = _phase(o.get("phase"))
@@ -169,24 +234,124 @@ def _node_doc(d):
         atts = qatts
     return st, landed, atts, fatts, phase, qatts
 
+TAKE_KEYS = ("registered", "released", "lapsed_unsigned", "other", "pending")
+TAKE_PATHS = ("hosted", "node", "self_custody")
+
+def _take_ts(v):
+    """last_take_ts as unix seconds: an int or float in the plausible range, or an ISO time. Anything else is None."""
+    if isinstance(v, bool) or v is None: return None
+    if isinstance(v, (int, float)):
+        return int(v) if math.isfinite(v) and 1_000_000_000 <= v <= 4_000_000_000 else None
+    if isinstance(v, str) and v.strip():
+        try:
+            d = datetime.datetime.fromisoformat(v.strip().replace("Z", "+00:00").replace(" ", "T"))
+            if d.tzinfo is None: d = d.replace(tzinfo=datetime.timezone.utc)
+            return int(d.timestamp())
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None
+    return None
+
+def _takes_doc(d):
+    """(takes, take_path) from a book or per-offer body (minepoa, Dec 9 2026): takes is {registered, released, lapsed_unsigned,
+    other, pending, last_take_ts}, counts are real ints of 0 or more, last_take_ts is unix seconds or None. take_path is
+    hosted, node or self_custody. A missing or malformed field is None, never 0, so a thinner row never clears a richer one."""
+    if not isinstance(d, dict): return None, None
+    o = d.get("offer") if isinstance(d.get("offer"), dict) else d
+    t = o.get("takes")
+    takes = None
+    if isinstance(t, dict):
+        takes = {k: _as_int(t.get(k)) for k in TAKE_KEYS}
+        takes["last_take_ts"] = _take_ts(t.get("last_take_ts"))
+        if all(v is None for v in takes.values()): takes = None
+    tp = o.get("take_path")
+    tp = tp.strip().lower() if isinstance(tp, str) else None
+    return takes, (tp if tp in TAKE_PATHS else None)
+
+def _write_takes(offer, d, now):
+    """Store takes and take_path from one body, only the parts it carries."""
+    takes, tp = _takes_doc(d)
+    if takes is not None: H.write("UPDATE swaps SET takes_json=? WHERE offer_id=?", (json.dumps(takes, separators=(",", ":")), offer))
+    if tp is not None: H.write("UPDATE swaps SET take_path=? WHERE offer_id=?", (tp, offer))
+
 def apply_node(offer, d, now):
     """Store one good per-offer read. Returns the node state or None when the body has none.
     payment_landed, payment_attestations, fill_attestations, and the older phase and
     qualified_attestations, are written from this body only (None when missing)."""
     st, landed, atts, fatts, phase, qatts = _node_doc(d)
+    _, landed_at = _landed_pair(d)
+    _write_takes(offer, d, now)
     if not st:
         H.write("UPDATE swaps SET node_checked=?, node_err=? WHERE offer_id=?", (now, "no state", offer)); return None
-    H.write("UPDATE swaps SET node_state=?, node_state_ts=?, node_checked=?, node_err=NULL, payment_landed=?, node_atts=?, node_fill_atts=?, node_phase=?, qualified_atts=?, updated=? WHERE offer_id=?",
-            (st, now, now, None if landed is None else (1 if landed else 0), atts, _fill_store(fatts), phase, qatts, now, offer))
+    H.write("UPDATE swaps SET node_state=?, node_state_ts=?, node_checked=?, node_err=NULL, payment_landed=?, payment_landed_at=?, node_atts=?, node_fill_atts=?, node_phase=?, qualified_atts=?, updated=? WHERE offer_id=?",
+            (st, now, now, None if landed is None else (1 if landed else 0), landed_at, atts, _fill_store(fatts), phase, qatts, now, offer))
     return st
+
+def _node_due(now, is_v2, count, params, node_checked):
+    """Whether an in-flight offer is due for a node recheck now. A row near quorum rechecks on the fast cadence
+    (NODE_RECHECK_NEAR_QUORUM_S), the rest on the slow one (NODE_RECHECK_S). swapv2.near_quorum_fast decides
+    near-quorum: a v1 row at NODE_NEAR_QUORUM, a v2 row at external_final_k from /api/params and no speed-up at all
+    when that param is absent or invalid (never v1's fixed 4). A never-checked row (node_checked None) is always due.
+    Pure: no database, no upstream read."""
+    if node_checked is None:
+        return True
+    fast = H.swap_v2_near_quorum_fast(is_v2, count, params, NODE_NEAR_QUORUM)
+    return node_checked <= now - (NODE_RECHECK_NEAR_QUORUM_S if fast else NODE_RECHECK_S)
+
 
 def node_candidates(now, limit=NODE_PER_RUN):
     """Offers to read: a fill was submitted, or POAScan has them filled or held, the node has not said filled yet, and
-    the last attempt is older than NODE_RECHECK_S. Oldest attempt first."""
+    the last attempt is older than NODE_RECHECK_S (NODE_RECHECK_NEAR_QUORUM_S when payment_attestations or
+    qualified_attestations is at least NODE_NEAR_QUORUM). Oldest attempt first.
+
+    POASCAN_SWAP_V2 (off by default): a v2 attested offer uses the v2 near-quorum rule instead, external_final_k from
+    /api/params on its qualifying external-final count (qualified_attestations), and a v2 row with no published
+    external_final_k stays on the slow cadence (never v1's fixed 4). The flag-off path is the v1 SQL below, unchanged.
+    v2 detection reads the offer's archived swap-offer body (store.offer_bodies); read only and local, no upstream read.
+
+    A SQL pre-filter keeps only rows that are never checked or at least fast-due (node_checked <= now minus
+    NODE_RECHECK_NEAR_QUORUM_S), so the NODE_V2_SCAN_MAX window never holds a row that _node_due would reject anyway
+    (the fast cadence is the shortest, so a row newer than it can be neither fast nor slow due). This trims the
+    store.offer_bodies read set and keeps the returned set identical to the un-prefiltered scan.
+
+    The NODE_V2_SCAN_MAX window orders near-quorum rows first, then oldest attempt first within each tier. A v1 row is
+    near quorum at COALESCE(node_atts, qualified_atts) >= NODE_NEAR_QUORUM; a v2 row is near quorum at its own
+    external_final_k from /api/params (qualified_atts >= k), and never at v1's fixed 4, so a v2 row with no published k
+    stays in the slow tier like _node_due reads it. A row near release otherwise gets starved behind more than
+    NODE_V2_SCAN_MAX older low-count rows and never enters the window, so its release stays hidden a cadence. The tier
+    key matches the count _node_due reads for each row kind, so under the window it never adds or drops a due row; it
+    only brings the near-quorum ones forward. Pure ordering, flag on only; the flag-off v1 SQL below is unchanged."""
+    if H.swap_v2_on():
+        params = H.params() or {}
+        k = H.swap_v2_near_quorum_threshold(params)   # v2 fast-cadence count (external_final_k), None when unpublished
+        rows = H.q(
+            "SELECT offer_id, node_atts, qualified_atts, node_checked FROM swaps "
+            "WHERE COALESCE(node_state,'') <> 'filled' AND (status IN ('filled','held') OR node_state='held' "
+            "OR offer_id IN (SELECT offer_id FROM swap_events WHERE kind='swap-fill' AND dropped=0)) "
+            "AND (node_checked IS NULL OR node_checked <= ?) "
+            "ORDER BY (CASE WHEN COALESCE(node_atts, qualified_atts, 0) >= ? "
+            "OR (? IS NOT NULL AND COALESCE(qualified_atts, 0) >= ?) THEN 0 ELSE 1 END), "
+            "COALESCE(node_checked, 0), offer_id LIMIT ?",
+            (now - NODE_RECHECK_NEAR_QUORUM_S, NODE_NEAR_QUORUM, k, k, NODE_V2_SCAN_MAX))
+        if not rows:
+            return []
+        from . import store as S
+        bodies = S.offer_bodies([r["offer_id"] for r in rows])
+        out = []
+        for r in rows:
+            v2 = H.swap_v2_version(bodies.get(r["offer_id"]))[0] == 2
+            nat, qat = r["node_atts"], r["qualified_atts"]
+            count = qat if v2 else (nat if nat is not None else qat)   # v2: external-final count; v1: COALESCE(node_atts, qualified_atts)
+            if _node_due(now, v2, count, params, r["node_checked"]):
+                out.append(r["offer_id"])
+                if len(out) >= int(limit):
+                    break
+        return out
     return [r["offer_id"] for r in H.q(
         "SELECT offer_id FROM swaps WHERE COALESCE(node_state,'') <> 'filled' AND (status IN ('filled','held') OR node_state='held' "
         "OR offer_id IN (SELECT offer_id FROM swap_events WHERE kind='swap-fill' AND dropped=0)) "
-        "AND (node_checked IS NULL OR node_checked <= ?) ORDER BY COALESCE(node_checked, 0), offer_id LIMIT ?", (now - NODE_RECHECK_S, int(limit)))]
+        "AND (node_checked IS NULL OR node_checked <= CASE WHEN COALESCE(node_atts, qualified_atts, 0) >= ? THEN ? ELSE ? END) "
+        "ORDER BY COALESCE(node_checked, 0), offer_id LIMIT ?",
+        (NODE_NEAR_QUORUM, now - NODE_RECHECK_NEAR_QUORUM_S, now - NODE_RECHECK_S, int(limit)))]
 
 def job_node_states(now=None):
     now = int(now or time.time())
@@ -261,7 +426,9 @@ def apply_book(d, now):
         _st, landed, atts, fatts, phase, qatts = _node_doc(o)
         sets, args = [], []
         if landed is not None:
+            _, landed_at = _landed_pair(o)
             sets.append("payment_landed=?"); args.append(1 if landed else 0)
+            sets.append("payment_landed_at=?"); args.append(landed_at)
         if atts is not None:
             sets.append("node_atts=?"); args.append(atts)
         if fatts is not None:
@@ -272,6 +439,7 @@ def apply_book(d, now):
             sets.append("qualified_atts=?"); args.append(qatts)
         if sets:
             H.write("UPDATE swaps SET " + ", ".join(sets) + ", updated=? WHERE offer_id=?", (*args, now, o["offer_id"]))
+        _write_takes(o["offer_id"], o, now)
     listed = {o["offer_id"] for o in d if isinstance(o, dict) and o.get("offer_id")}
     for k in list(_miss):
         if k in listed: _miss.pop(k, None)
@@ -289,12 +457,60 @@ def _is_final(d, marks):
     m = marks.get(d.get("id"))
     return bool(d.get("final")) or bool(m and m[1])
 
+def _scan_order(ids, known, recovery=None):
+    """The order ingest_events reads the archived swap txs in. With POASCAN_SWAP_RECOVERY on, ids not yet in swap_events
+    (not in known) are taken newest first so a backlog of body-less old offers cannot spend the whole NEW_PER_RUN budget
+    before a fresh live offer is read; ids already in swap_events keep their order (oldest first) for the rechecks. Flag
+    off: ids are returned unchanged (oldest first, as swap_tx_ids returns them). Pure: no reads, stable for equal input."""
+    if recovery is None: recovery = RECOVERY
+    if not recovery: return list(ids)
+    kn = set(known)
+    return [t for t in ids if t in kn] + [t for t in ids if t not in kn][::-1]
+
+def _parse_stored_body(raw):
+    """Parse a swap_events.json body. None when empty, not a dict, an empty dict, or truncated past parse (the body is
+    stored as json.dumps(b)[:20000], so a long body can be cut mid-JSON). Pure: no reads."""
+    if not raw: return None
+    try:
+        b = json.loads(raw) if isinstance(raw, str) else raw
+    except Exception:
+        return None
+    return b if isinstance(b, dict) and b else None
+
+def recovered_body(txid):
+    """The swap tx body POAScan stored while indexing the offer or fill (swap_events.json), for the archive fallback on
+    /api/v1/tx when neither the node nor the fast index can serve it. No upstream read. None when nothing is stored or
+    the stored JSON does not parse. The caller gates this on POASCAN_SWAP_RECOVERY."""
+    if not txid: return None
+    try:
+        row = H.q1("SELECT json FROM swap_events WHERE txid=?", (txid,))
+    except Exception:
+        return None
+    return _parse_stored_body(row["json"] if row else None)
+
+def is_thin_archive(body):
+    """True when an archived body carries no tx detail (only epoch, and maybe the sampled answer): the body-less case
+    swap body recovery fills. Pure."""
+    if not isinstance(body, dict): return True
+    return not any(k not in ("epoch", "answer") for k in body)
+
+def recover_archive_body(thin_body, stored):
+    """Given a thin archive body and a stored swap body, return (body, recovered). When the archive body is thin and a
+    stored body exists, the stored body is used with the archived epoch kept (and the sampled answer when the stored
+    body has none); otherwise the thin body is returned unchanged and recovered is False. Pure: no reads, no env."""
+    if not is_thin_archive(thin_body) or not isinstance(stored, dict) or not stored:
+        return thin_body, False
+    body = dict(stored)
+    body["epoch"] = thin_body.get("epoch")
+    if thin_body.get("answer"): body.setdefault("answer", thin_body["answer"])
+    return body, True
+
 def ingest_events(now):
     """Read each archived swap tx's detail once, then re-read the pending (non-final) ones until final; resolve offers."""
     known = {r["txid"]: r for r in H.q("SELECT txid, offer_id, final, checked, dropped, first_seen FROM swap_events")}
     ids = H.swap_tx_ids(); marks = H.tx_marks(ids); touched = set(); new = rech = 0
     fx_up = H.fast_index_up() if hasattr(H, "fast_index_up") else False   # 1.26.283: a final swap tx's body can come from the fast index
-    for tid in ids:
+    for tid in _scan_order(ids, known):
         k = known.get(tid)
         if k and (k["final"] or k["dropped"]): continue
         m = marks.get(tid); final_mark = bool(m and m[1])   # the core feed (incl. the fast-index sync) already marks it final
@@ -390,14 +606,43 @@ def resolve(offer, now=None):
                 "updated=? WHERE offer_id=?", (st, now, offer))
 
 def job_fx():
-    """Public USD reference for SOL/ETH (CoinGecko simple price). Display only; POA itself has no market price."""
+    """Public USD reference for SOL/ETH (CoinGecko simple price). Display only; POA itself has no market price.
+    With POASCAN_PRICE_PARITY on, SOL follows the reference /api/v1/fx (the venue that settles the fills) when it is fresh,
+    and CoinGecko is only the fallback; a fallback rate past STALE_FX_S reads as null so the site shows no USD rather
+    than a guessed one. Flag off this is the same direct CoinGecko read as before, byte for byte. ETH stays on CoinGecko
+    (the reference /api/v1/fx is SOL-USD only; UNVERIFIED whether it will carry ETH)."""
     try:
         req = urllib.request.Request("https://api.coingecko.com/api/v3/simple/price?ids=solana,ethereum&vs_currencies=usd", headers={"User-Agent": H.UA})
         with urllib.request.urlopen(req, timeout=20) as r: d = json.loads(r.read())
         fx = {"SOL": d.get("solana", {}).get("usd"), "ETH": d.get("ethereum", {}).get("usd"), "src": "CoinGecko"}
+        if not C.PRICE_PARITY:
+            if fx["SOL"] or fx["ETH"]: H.put_blob("fx", fx)
+            return
+        from . import reference as R
+        rate, as_of, stale = R.fx_rate("SOL")
+        if rate is not None and not stale:
+            fx["SOL"] = str(rate); fx["src"] = R.SRC; fx["as_of"] = as_of
+        else:                                            # reference stale or null: the fresh CoinGecko read, stamped now
+            fx["as_of"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(time.time())))
         if fx["SOL"] or fx["ETH"]: H.put_blob("fx", fx)
     except Exception as e:
         log.warning("fx: %s", e)
 
+def job_pxref():
+    """POASCAN_PRICE_PARITY only: refresh the reference /api/v1/price and /api/v1/fx off the request path, so the readers
+    (reference.market_price, reference.fx_rate, used by market._price_parity and job_fx) stay memory-only and no request
+    ever waits on the reference venue. Each refresh honors reference.POLL_S and is single flight. No-op when the flag is off."""
+    if not C.PRICE_PARITY:
+        return
+    from . import reference as R
+    R.refresh("price")
+    R.refresh("fx")
+
 # name, fn, interval seconds, upstream endpoint key for the host's backoff
-JOBS = [("swaps", job_swaps, 60, C.SWAPS_EP), ("fx", job_fx, 900, None)]
+JOBS = [("swaps", job_swaps, 60, C.SWAPS_EP)]
+JOBS.append(("fx", job_fx, 900, None))
+# pxref is appended last (only when the flag is on) so "swaps" stays index 0 and "fx" index 1 for the host, which
+# splices those two slots by index and reinserts pxref just before fx in its own list. With POASCAN_PRICE_PARITY off
+# the job list is byte-identical to before.
+if C.PRICE_PARITY:
+    JOBS.append(("pxref", job_pxref, 60, None))

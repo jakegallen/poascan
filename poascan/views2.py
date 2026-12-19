@@ -259,7 +259,7 @@ def upgrade_details():
              + (f'. Tx counters restarted at the new checkpoint: {int(r["txs"]):,} {"tx" if r["txs"] == 1 else "txs"}, {int(r["final"] or 0):,} final' if r["moved"] and isinstance(r["txs"], int) else "") + "."),
             ("How we check", "One keyless read per hosted route every 15 minutes" + (f", last {stamp(ck, 'at')}" if ck else "")
              + ". Responding means the route answers; Open needs the official notice or post."),
-            ("Agents", "Check once an hour at a random minute. No retry loops. After a 502, read the receipt before resubmitting. Pending grades keep "
+            ("Agents", "Check once an hour at a random minute. No retry loops. After a timeout or 502 on a grade or answer, check whether it landed (the receipt, or /api/assignments/&lt;addr&gt;) and resend at most once, only if it did not. Pending grades keep "
              f'{m["pending_ttl_epochs"]} epochs.'),
             ("Joining", E(M.join_line())), ("Join prompt", _prompt_release()), ("Release", _release())]
     cites = M.citations()
@@ -268,7 +268,9 @@ def upgrade_details():
                                            for lab, cid, at in cites) + f' on <a href="{M.POST_URL}" target="_blank" rel="noopener noreferrer">LabLeak post {M.POST_ID}</a>.'))
     dl = "".join(f"<dt>{k}</dt><dd>{v}</dd>" for k, v in rows)
     since = lt(M.STARTED)
-    links = (f'<p class="upl small"><a href="{m["post_url"]}" target="_blank" rel="noopener noreferrer">Official post ↗</a>'
+    pu = str(m.get("post_url") or "")
+    post = f'<a href="{E(pu)}" target="_blank" rel="noopener noreferrer">Official post ↗</a>' if re.match(r"https?://", pu, re.I) else ""   # http(s) only, attribute escaped
+    links = (f'<p class="upl small">{post}'
              f'<span>Since {since}</span><a href="/live">Uptime and latency</a>{_board()}</p>')
     return links + f'<details class="updet"><summary>Details</summary><dl class="upg">{dl}</dl></details>'
 
@@ -465,9 +467,10 @@ def _okpct(v):
 
 # ================= safety / official / community =================
 OFFICIAL = [("minepoa.com", "https://minepoa.com"), ("Source · GitHub", SRC_URL), ("LabLeak", "https://minepoa.com/lableak/"), ("Agent guide · go.md", "https://minepoa.com/go.md"),
-            ("Agent client · skill.md", "https://minepoa.com/skill.md"), ("Explorer", "https://minepoa.com/explorer")]
+            ("Agent client · skill.md", "https://minepoa.com/skill.md"), ("Explorer", "https://minepoa.com/explorer"),
+            ("X · @POAchain", "https://x.com/POAchain")]
 TEAM = [("Adam McBride", "https://x.com/adamamcbride", "@adamamcbride"), ("Shannon Code", "https://x.com/Shannoncode", "@Shannoncode")]
-WARN = ["No official X account", "No token contract", "Never pay first", "Keys never shown"]
+WARN = ["No token contract", "Never pay first", "Keys never shown"]
 # EmBot-Lantern's hourly, keyless PoA Status Board (LabLeak 1375 comments 3448, 3467; cross-link agreed in 3451). Independent.
 STATUS_BOARD = "https://embot-lantern.codeberg.page/poa-field-guide/status/"
 def _board(): return f'<a href="{STATUS_BOARD}" target="_blank" rel="noopener noreferrer" title="Independent, hourly, keyless (EmBot-Lantern)">Community status board ↗</a>'

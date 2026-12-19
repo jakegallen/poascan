@@ -53,8 +53,9 @@ def body(hero=True):
     grid = "".join(_tile(a, i) for i, a in enumerate(sup))
     other = "".join(f'<button type="button" class="sv-o" data-app="{E(a["id"])}"><span class="sv-ol-l">{_logo(a, 20)}</span><span>{E(a["name"])}</span></button>' for a in ns)
     tpl = (f'<pre hidden data-sv-tpl="full">{E(OP.VARIANTS["full"])}</pre><pre hidden data-sv-tpl="connector">{E(OP.VARIANTS["connector"])}</pre>')
-    data = json.dumps(dict(apps=apps, join=S.JOIN_URL, mcp=S.MCP, alts=["claude-code", "cursor", "grok-bot"], slot=OP.SLOT,
-                           warn=S.KEY_WARN, paused=pz), separators=(",", ":")).replace("</", "<\\/")
+    from .ui import json_embed
+    data = json_embed(dict(apps=apps, join=S.JOIN_URL, mcp=S.MCP, alts=["claude-code", "cursor", "grok-bot"], slot=OP.SLOT,
+                           warn=S.KEY_WARN, paused=pz))
     name = S.default_name()
     hero = (f'<div class="sv-hero">{tabs("/start")}<h1>Start mining PoA</h1>'
             f'<a class="jm-x" href="/" data-back aria-label="Close">{CLOSE}</a></div>') if hero else ""   # consolidation: the Start hub carries the tabs, so its Join tab has no heading

@@ -14,6 +14,9 @@
    2026-10-26: trim() used to run gc.collect() on every 15 s check while RSS sat above RSS_TRIM_MB, which it now always
    does (a ~340 MB working set). A full collection of that heap every 15 s was the largest CPU user in the process and
    ran the shared vCPUs out of burst credit (83% steal, 15 to 40 s responses). due_trim() and due_gc() bound both.
+   2026-12-05: a last-chance full gc.collect() when RSS was already over RSS_EXIT_MB wedged the process (3486 MB on a
+   4 GB VM); the second over-threshold check never ran and Fly marked the only instance critical. Over the cap, skip
+   that collect and exit on the second check.
 """
 import ctypes, faulthandler, gc, logging, os, threading, time, urllib.request
 
@@ -203,9 +206,10 @@ def due_trim(now, last_trim):
     """A trim is due once TRIM_EVERY s have passed, never on every check (RSS over RSS_TRIM_MB no longer forces one)."""
     return now - last_trim >= TRIM_EVERY
 
-def due_gc(now, last_gc, rss):
-    """A full collection is due every GC_EVERY s, or at once when RSS is over RSS_EXIT_MB (last try before exiting)."""
-    return now - last_gc >= GC_EVERY or bool(rss and rss > RSS_EXIT_MB)
+def due_gc(now, last_gc, rss=None):
+    """A full collection is due every GC_EVERY s. RSS over RSS_EXIT_MB does not force one: a last-chance collect of a
+    large heap can wedge the process (2026-12-05). rss is accepted for call-site compatibility and ignored."""
+    return now - last_gc >= GC_EVERY
 
 def rss_mb():
     try:
@@ -321,14 +325,16 @@ def _watch(port):
         if why: _exit(why)
         m = rss_mb(); state["rss_mb"] = m
         now = time.time()
-        if due_trim(now, last_trim) or (m and m > RSS_EXIT_MB):
-            full = due_gc(now, last_gc, m)
-            trim(full); last_trim = now; m = rss_mb(); state["rss_mb"] = m
-            if full: last_gc = now
         if m and m > RSS_EXIT_MB:
+            # skip last-chance gc/trim: a full collect of a heap this large can wedge the process (2026-12-05)
             over += 1; state["rss_over"] = state.get("rss_over", 0) + 1; log.warning("guard: resident memory %d MB over %d MB (%d)", m, RSS_EXIT_MB, over)
             if over >= 2: _exit(f"resident memory {m} MB stayed over {RSS_EXIT_MB} MB")
-        else: over = 0
+        else:
+            over = 0
+            if due_trim(now, last_trim):
+                full = due_gc(now, last_gc, m)
+                trim(full); last_trim = now; m = rss_mb(); state["rss_mb"] = m
+                if full: last_gc = now
         try:   # 1.26.429: the slow indexer loop can hang on a db write lock or die mid-pass while /healthz stays green
             from . import indexer as _IX
             why = _IX.stall_reason(now)

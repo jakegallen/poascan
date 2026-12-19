@@ -130,7 +130,7 @@ for later reads, quotes and fill watching. The SDK never signs or sends payment.
 prefills are already within 53 URL characters of the 8,500 cap, and those chat apps often cannot npm or pip. Block ids unchanged."""
 
 VERSION = "v2.9.12"
-UPDATED_TS = "2026-12-03T03:58:00Z"   # when this wording shipped (UTC), served by /api/v1/prompts/join; tools/stamp_release.py sets it at ship time
+UPDATED_TS = "2026-12-19T18:57:00Z"   # when this wording shipped (UTC), served by /api/v1/prompts/join; tools/stamp_release.py sets it at ship time
 
 # One line for the /upgrade Details "Join prompt" row (with UPDATED_TS shown in the reader's time plus UTC).
 RELEASE_NOTE = "The full join prompt installs the SDK (npm i @poascan/sdk@latest or pip install -U poascan) for later reads, quotes and fill watching."

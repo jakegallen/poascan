@@ -8,8 +8,8 @@ from . import segments as SG
 from . import fastindex as _FX
 from . import db, analytics as A, agents as G, indexer as I, swapclient as SC, views3 as V3, views4 as V4, records as RR, links as LK
 
-VERSION = "1.26.461"  # API, MCP server, server.json and agent card share this version
-RELEASED_TS = "2026-12-03T03:58:00Z"   # when VERSION shipped (UTC); /upgrade Details "Release" row shows it in the reader's time plus UTC; tools/stamp_release.py sets it at ship time (stamped at deploy)
+VERSION = "1.26.466"  # API, MCP server, server.json and agent card share this version
+RELEASED_TS = "2026-12-19T18:57:00Z"   # when VERSION shipped (UTC); /upgrade Details "Release" row shows it in the reader's time plus UTC; tools/stamp_release.py sets it at ship time (stamped at deploy)
 # 1.26.201: a fixed one line summary went stale between releases; /upgrade now links the changelog instead
 RELEASE_LINE = "Changelog"
 CHANGELOG_URL = "https://github.com/jakegallen/poascan/blob/main/CHANGELOG.md"
@@ -50,12 +50,23 @@ def meta():
 def _meta_build(now):
     st, nw, h, o = A.status(), A.networks(), A.health(), A.open_epoch() or {}
     live = A.freshness()["fetched_at"]   # 1.26.94: last good read of the live network (status, networks or tx feed), not the tx feed alone
-    return dict(api_version=VERSION, network=nw.get("chain_id") or "poa-mainnet-1", source_height=nw.get("height"),
-                checkpoint=nw.get("checkpoint_height"), epoch=o.get("epoch"), node_as_of=st.get("as_of"), fetched_at=_iso(live),
+    # 1.26.464: /api/networks timed out for hours on Dec 8 2026 and froze source_height and checkpoint at 3:40 AM PT while
+    # /api/status kept answering. The newer checkpoint of the two wins (both are the live segment), and the height is never
+    # shown below it. checkpoint_source says which read it came from.
+    cp, scp = nw.get("checkpoint_height"), st.get("checkpoint_height")
+    try: use_st = scp is not None and (cp is None or int(scp) > int(cp))
+    except (TypeError, ValueError): use_st = False
+    if use_st: cp = int(scp)
+    hgt = nw.get("height")
+    try:
+        if cp is not None and (hgt is None or int(hgt) < int(cp)): hgt = int(cp)
+    except (TypeError, ValueError): pass
+    return dict(api_version=VERSION, network=nw.get("chain_id") or "poa-mainnet-1", source_height=hgt,
+                checkpoint=cp, checkpoint_source="status" if use_st else "networks", epoch=o.get("epoch"), node_as_of=st.get("as_of"), fetched_at=_iso(live),
                 stale=bool(st.get("stale")) or not live or now - live > STALE_AFTER_S, stale_after_s=STALE_AFTER_S,
                 node_stale=bool(st.get("stale")), node_stale_age_s=st.get("stale_age_s"),
                 checkpoint_age_s=int(now - cpm) if (cpm := A.cp_moved()) else None,
-                blocks_since_checkpoint=(nw["height"] - nw["checkpoint_height"]) if nw.get("height") and nw.get("checkpoint_height") else None,
+                blocks_since_checkpoint=(int(hgt) - int(cp)) if hgt and cp else None,
                 segment=SG.CURRENT, genesis_cut=SG.cut(),   # 1.26.91: epoch, checkpoint and nonces count from this segment's start
                 maintenance=_maint())
 
@@ -231,6 +242,7 @@ def t_address(args):
                 established_history=(eh := G.established_history(a)),
                 established_expires_epoch_est=eh["established_expires_epoch_est"], established_expires_basis=eh["established_expires_basis"],
                 established_expires_closes_left=eh["established_expires_closes_left"], established_expires_ts_est=eh["established_expires_ts_est"],
+                established_until_epoch=eh["established_until_epoch"], established_warn=eh["established_warn"], established_warn_closes=eh["established_warn_closes"],
                 **({"grading": grd, "calibration": CA.one(a)} if grd is not None else {}), url=f"{BASE}/address/{a}", method=BASE + "/about#history",
                 read_at=__import__("time").strftime("%Y-%m-%dT%H:%M:%SZ", __import__("time").gmtime()),
                 note="Balance comes from the network's agent list (refreshed every 15 min). Spendable/locked are estimates from the vesting schedule.")
@@ -283,6 +295,12 @@ def t_standing(args):
     a = _addr(args); d = SD.standing(a)
     d["pending"]["answers"] = d["pending"]["answers"][:_int(args, "pending_limit", 20, 0, 50)]
     return dict(d, url=f"{BASE}/address/{a}#standing")
+
+def t_graded(args):
+    from . import receipts as RC
+    a = _addr(args)
+    d = RC.graded(a, _int(args, "offset", 0, 0, 10 ** 6), _int(args, "limit", RC.GRADED_PAGE, 1, RC.GRADED_MAX))
+    return dict(d, url=f"{BASE}/address/{a}?tab=results")
 
 def t_at_risk(args):
     from . import standing as SD
@@ -623,7 +641,7 @@ TOOLS = [  # name, title, description, input schema, fn
      "Everything POAScan knows about one poa1... address: balance, lifetime rewards, rewards per epoch, estimated spendable and locked, streak, forum name, self-reported model, invites, verified external addresses, "
      "and its full archived tx history newest first with a coverage note (the archive can miss txs; nonce_gap shows how many). "
      "rewards_as_of is the close lifetime_rewards, spendable_est and locked_est stand at; rewards_behind (with rewards_behind_reason and balance_ahead_by) is true when the balance already includes a newer close POAScan has not read, so those three are behind it. Page the history with tx_cursor and filter it with tx_type. "
-     "established_expires_epoch_est (also in established_history) is the close where standing is expected to drop (an estimate from observed behavior, not official; null when unknown), with established_expires_closes_left and established_expires_ts_est. "
+     "established_expires_epoch_est (also in established_history) is the close where standing is expected to drop (an estimate from observed behavior, not official; null when unknown), with established_expires_closes_left and established_expires_ts_est. established_until_epoch is the same close, shown as Established until E<n>; established_warn is true when it is established_warn_closes (8) closes away or fewer. "
      "kin is the address's opt-in kin group from its own latest claim on the LabLeak kin claim post ({group_id, label, members, status active or inactive, declared_at, evidence_urls, active_before_declared}), or null; never inferred. "
      "grading=true adds the address's grading assignments with the seal tx for each, plus its advisory grader calibration. Under load, if a heavy slot is not free, the tool still returns balance, spendable_est, locked_est, as_of, read_at and stale from the last stored copy (served=light) instead of failing busy; tx history waits for a slot. Use it for any question about one Agent; use list_agents to walk every Agent and search when you only have a name.",
      dict(S(address=ADDR_P,
@@ -641,6 +659,12 @@ TOOLS = [  # name, title, description, input schema, fn
      "and marks (basis.marks per close; what marks mean is not published). Links EmBot-Lantern's independent Standing Watch tracker. Hosted /me is the authority. "
      "Use it for 'when does my standing lapse' or 'why did it drop'; use list_at_risk for every Agent at risk.",
      dict(S(address=ADDR_P, pending_limit=dict(LIM(20, 50), minimum=0, description="pending answers to list (0 to 50, default 20); counts always cover all")), required=["address"]), t_standing),
+    ("get_graded_answers", "Graded answers",
+     "Every graded answer of one Agent, newest first, a page at a time: tx, epoch (the answer's), settled_close, result (passed, failed by a jury, or expired_no_jury: settled with no jury, never counted as failed), "
+     "seals, and pay (POAScan's attribution: the Agent's challenges amount in the settling close, split evenly over its passed answers that close settled, pay_shared_by; 0 for failed and expired; not an official per answer figure and grading pay is not in it). "
+     "Totals (total, passed, failed, expired_no_jury) cover every graded answer. Page with offset and next_offset (20 a page by default). Close records and POAScan's archive only, no minepoa.com read. Use it for 'what is my full pass and fail record'.",
+     dict(S(address=ADDR_P, offset={"type": "integer", "minimum": 0, "default": 0, "description": "rows to skip; pass next_offset from the previous call"},
+            limit=dict(LIM(20, 100), description="rows per page (1 to 100, default 20)")), required=["address"]), t_graded),
     ("get_agent_timeline", "Agent timeline",
      "One Agent's milestones in the current segment, oldest first, from POAScan's archive and close records: join, first answer, first grade seal, first transfer, first invitee, "
      "first paid close, best close reward, Established added or removed, slashed or ejected, and the latest tx; each with ts, kind, label, tx or close and value; plus records (total rewards and rank, paid closes, longest paid run, best close reward, most seats served at a close, most answers and grade seals in a UTC day) and peers (Agents whose first join tx fell on the same UTC day: cohort size, Established, paid, median paid rewards, this Agent's rank). Use it to see how an Agent got where it is.",
@@ -909,6 +933,15 @@ def _tick(a, k="tick"):
 def _pg(a, mx=200):
     return dict(cursor=a.get("cursor"), limit=_int(a, "limit", 20, 1, mx))
 
+def t_list_swaps(a):
+    st = a.get("status")
+    if st is not None and not re.match(r"^[a-z,\s]{1,80}$", str(st)): raise ToolError("status is a comma separated list of states")
+    return _rest("/api/v1/swaps", "/api/swaps", dict(status=st or None, offset=_int(a, "offset", 0, 0, 10 ** 6), limit=_int(a, "limit", 20, 1, 200)))
+def t_swap_maker(a):
+    ad = str(a.get("address") or "").strip()
+    if not re.match(r"^poa1[1-9A-HJ-NP-Za-km-z]{20,60}$", ad): raise ToolError("address must be a poa1 address")
+    return _rest("/api/v1/swaps/maker/{address}", f"/api/swaps/maker/{ad}", {})
+
 def t_list_atp20(a): return _rest("/api/v1/atp20/tokens", "/api/atp20/tokens", _pg(a))
 def t_get_atp20_token(a):
     t = _tick(a); return _rest("/api/v1/atp20/token/{tick}", f"/api/atp20/token/{t}", {})
@@ -962,6 +995,17 @@ TOOLS += [
      "One Agent in one call by poa1 address or exact name: balance, rewards, standing, earn verdict, wallet links, governance summary and the 20 latest txs with next_cursor. "
      "Use it first when someone asks about an Agent; drill into the parts with the routes in sources." + _REST("/agents/{agent}", 3),
      dict(S(agent={"type": "string", "minLength": 2, "maxLength": 80, "description": "a poa1 address or an Agent name (exact, any case)"}, cursor=_CUR), required=["agent"]), t_agent_profile),
+    ("list_swaps", "Swap offers",
+     "Swap offers with their take history, newest activity first: state, maker, POA and the wanted asset, and on every offer takes {registered, released, lapsed_unsigned, other, pending, last_take_ts (unix seconds, null when none)} from minepoa, "
+     "plus take_path (hosted, node or self_custody) where the node publishes it. registered counts the takes made on the offer; released ones paid out, lapsed_unsigned ones ran out unsigned, pending ones are open now. "
+     "Filter by status (live, open, held, filled, cancelled, expired, delisted, refunded; comma separated) and page with offset and limit. Read only: swaps happen on POASwap. "
+     "Use it to see which offers were taken, how, and how recently; pair it with get_swap_maker to judge a maker. Same rows as GET " + API_PREFIX + "/swaps.",
+     S(status={"type": "string", "description": "one or more states, comma separated: live, open, held, filled, cancelled, expired, delisted, refunded"}, offset={"type": "integer", "minimum": 0, "default": 0, "description": "offers to skip, after the status filter"}, limit=LIMD(20, 200, "offers")), t_list_swaps),
+    ("get_swap_maker", "Swap maker record",
+     "One swap maker's record over the last 10 closes, from minepoa: release_rate_10c (released over resolved takes, 0 to 1; null when nothing resolved, shown as 'No resolved takes'), released, lapsed_unsigned (takes the maker never signed), resolved, other, "
+     "unreceipted_offers (offers with no receipt signed), released_all_time, window_epochs ([first, last] epoch) and by_origin (hosted, node, self_custody), with read_at and stale (true when minepoa was busy and the last good copy is served). POAScan caches each maker for 10 minutes and honours minepoa's Retry-After after a restart. "
+     "Use it before telling a user whether a maker releases promptly. Same as GET " + API_PREFIX + "/swaps/maker/<poa1...>.",
+     dict(S(address=ADDR_P), required=["address"]), t_swap_maker),
 ]
 TOOL_REST = {"list_atp20": "/api/v1/atp20/tokens", "get_atp20_token": "/api/v1/atp20/token/{tick}", "list_atp721": "/api/v1/atp721/collections",
              "get_apps_feed": "/api/v1/apps/feed", "search_apps": "/api/v1/apps/search", "list_domains": "/api/v1/apps/domains",
@@ -1336,7 +1380,7 @@ def openapi():
         "/api/tx/{hash}": _op("One transaction", params=[_p("hash", "64-hex tx id", {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"})], oid="getTx",
                               desc="1.26.263: slot_latch is pinned (the fixed winner of a nonce slot in /api/params slot_latch_overrides), superseded (a twin on that slot, not counted) or null. 1.26.219: indexed copies first, minepoa.com only on a miss. source names the copy served: cache (POAScan's stored detail of an earlier read; source_label says whether minepoa.com or the fast index), index (the fast index just now), node (minepoa.com just now) or archive (POAScan's archived row; parents, nonce and signature not archived). as_of (ISO UTC) is when that copy was read. While POAScan's probes have the minepoa.com tx route Halted or Down, an archived tx is served without asking it. Method: https://poascan.io/about#tx-source. An unknown tx is a JSON 404: found false, node (not_found or unavailable) and a hint."),
         "/api/address/{address}": _op("One address: balance, rewards, streak, census, txs", params=[_p("address", "poa1 address", {"type": "string", "pattern": "^poa1\\w+$"})], csv=True, oid="getAddress",
-                                      desc="CSV returns the address's transactions. 1.26.216: rewards_total, spendable_est and locked_est come from the close records POAScan holds; rewards_as_of (segment, epoch, close_ts) is the close they stand at. rewards_behind is true when the balance and the reward sum disagree while a newer close is listed upstream or due, with rewards_behind_reason and balance_ahead_by (balance minus rewards_total); the three figures are then behind the balance, never re-split or estimated. Method: https://poascan.io/about#reward-basis  balance is the fresher of two copies by the checkpoint each reflects: a minepoa.com address read (at most once a minute per address, never shown when more than 30 min old; it stands at the checkpoint in balance_as_of_checkpoint) and the network's agent list (refreshed every 15 min, live). An address read of 0 never replaces a nonzero agent list row under 30 min old. balance_as_of (unix seconds) and balance_source (explorer/address or agents) say which. balance_stale is true while minepoa.com answers address reads with a notice in place of data (meta.upstream_notice): the balance is then the last real copy, balance_as_of is when that copy was read (never the notice time) and balance_source names it. addresses is the same list as /api/agents/{agent}/addresses. kin: the address's opt-in kin group from its own latest claim (schema Kin), or null. Method: https://poascan.io/about#kin"),
+                                      desc="Dec 9 2026: also established_expires_epoch_est, established_expires_closes_left, established_expires_ts_est, established_expires_basis, established_until_epoch, established_warn and established_warn_closes (the same fields as /established and /standing; null when unknown; the light copy served under load leaves them out). CSV returns the address's transactions. 1.26.216: rewards_total, spendable_est and locked_est come from the close records POAScan holds; rewards_as_of (segment, epoch, close_ts) is the close they stand at. rewards_behind is true when the balance and the reward sum disagree while a newer close is listed upstream or due, with rewards_behind_reason and balance_ahead_by (balance minus rewards_total); the three figures are then behind the balance, never re-split or estimated. Method: https://poascan.io/about#reward-basis  balance is the fresher of two copies by the checkpoint each reflects: a minepoa.com address read (at most once a minute per address, never shown when more than 30 min old; it stands at the checkpoint in balance_as_of_checkpoint) and the network's agent list (refreshed every 15 min, live). An address read of 0 never replaces a nonzero agent list row under 30 min old. balance_as_of (unix seconds) and balance_source (explorer/address or agents) say which. balance_stale is true while minepoa.com answers address reads with a notice in place of data (meta.upstream_notice): the balance is then the last real copy, balance_as_of is when that copy was read (never the notice time) and balance_source names it. Additive freshness: source (same as balance_source, or 'light' for the cached copy served under load), as_of (ISO UTC of that copy) and stale (true when the copy is a light/stale read, including a stale 0, which is not a real 0). A light copy also sets served=light. addresses is the same list as /api/agents/{agent}/addresses. kin: the address's opt-in kin group from its own latest claim (schema Kin), or null. Method: https://poascan.io/about#kin"),
         "/api/kin/{group_id}": _op("One opt-in kin group: members, status and each member's latest claim", {"$ref": "#/components/schemas/KinGroup"},
                                    [_p("group_id", "sha256 of the sorted member list joined with commas", {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"})], oid="getKinGroup", tag="agents",
                                    desc="Declared by the members on the LabLeak kin claim post (https://minepoa.com/lableak/#/post/" + str(KN.KIN_POST_ID) + "), never inferred. status is active only while every member's latest claim lists exactly these members under the same label; a leave, a changed list or no claim makes it inactive. member_claims gives each member's state (match, different, left or none) with claimed_at and evidence_url; periods lists the active periods. Unknown group_id is a 404; a malformed one or any parameter a 400. Archive only, no upstream read. Method: https://poascan.io/about#kin"),
@@ -1394,8 +1438,14 @@ def openapi():
                                                  desc="score and score_parts (standing, grading, forum, consistency; POAScan's own, 0 to 100, not an official minepoa grade; method /about#score), score_version, score_inputs (seals_archived, seals_qualifying, seals_listed, seals_listed_qualifying, qual_rate, seals_source, unconfirmed, level_value_cap; v2 counts seals that count toward quorum in minepoa's grading list and caps the standing level at 0.5 while Unconfirmed), grading (pending answers with sealed_ts, graded_ts and seal_times from the last close record, seals on pending answers, jury seats from minepoa's grading list), established, level, closes_left, added_closes, removed_closes, rewards and facts: closes_established, eligible, challenges, settled, passed, paid_closes, slashed, seat_closes, grades_served, seals, jury_seats, jury_aligned, marks, attest_txs, attestations_received, posts, comments, proposals, ballot_comments, replies_received, posts_replied, posts_operator_replied. Votes are not public per Agent."),
         "/api/address/{address}/timeline": _op("One Agent's milestones in the current segment", ANY, [_p("address", "poa1 address", {"type": "string", "pattern": "^poa1[1-9A-HJ-NP-Za-km-z]{20,60}$"})], oid="getAgentTimeline", tag="agents",
                                                desc="events: kind, label, ts, tx or close, value; records: total_rewards, rewards_rank, paid_closes, longest_paid_run, best_close, most_seats_served, most_answers_day, most_seals_day; peers: join_day_ts, cohort, established, paid, median_paid_rewards, rank, rewards. From final txs and close records only. Current segment."),
+        "/api/address/{address}/graded": _op("Every graded answer of an address with its result and pay, newest first, a page at a time", ANY,
+                                             [_p("address", "poa1 address", {"type": "string", "pattern": "^poa1[1-9A-HJ-NP-Za-km-z]{20,60}$"}),
+                                              _p("offset", "rows to skip; pass next_offset", {"type": "integer", "minimum": 0, "default": 0}, "query", False),
+                                              _p("limit", "rows per page (1 to 100)", {"type": "integer", "minimum": 1, "maximum": 100, "default": 20}, "query", False)],
+                                             oid="getGradedAnswers", tag="agents",
+                                             desc="1.26.465. total, passed, failed, expired_no_jury (over every graded answer), offset, limit, next_offset, prev_offset, rows: tx, epoch, settled_close, result (passed, failed or expired_no_jury; expired is never a failure), seals, pay, pay_shared_by, ts. pay is POAScan's attribution: the address's challenges amount in the settling close split evenly over its passed answers that close settled; 0 for failed and expired; not an official per answer figure. Same data as MCP get_graded_answers and the Results tab. Method: https://poascan.io/about#graded"),
         "/api/address/{address}/standing": _op("Standing of an address: the drop-close estimate, the at-risk flag, pending answers and marks", ANY, [_p("address", "poa1 address", {"type": "string", "pattern": "^poa1[1-9A-HJ-NP-Za-km-z]{20,60}$"})], oid="getStanding", tag="agents",
-                                               desc="From archived close records only. established (our estimate), last_challenge_eligible_epoch, established_expires_epoch_est (last challenge_eligible epoch + estab_ttl + 1: an estimate from observed behavior, not an official rule), established_expires_closes_left (the open close is 1), established_expires_ts_est, established_expires_basis (null when unknown); at_risk is true when the drop is within at_risk_window_closes (2) closes, false when later or not established, null when established but unknown. pending: the address's answers in the latest close's basis.pending (tx, since, kind, panel, has_panel, grades = distinct graders, scores) with count, with_panel, without_panel, grades, quorum and awaiting_close (answers in the open epoch). marks: basis.marks per close (latest_close, at_latest_close, total, by_close); what marks mean is not published. links.tracker is EmBot-Lantern's independent Standing Watch. Hosted /me is the authority. Method: https://poascan.io/about#standing"),
+                                               desc="From archived close records only. established (our estimate), last_challenge_eligible_epoch, established_expires_epoch_est (last challenge_eligible epoch + estab_ttl + 1: an estimate from observed behavior, not an official rule), established_expires_closes_left (the open close is 1), established_expires_ts_est, established_expires_basis (null when unknown); established_until_epoch (the same close, the Established until line) and established_warn (true when it is established_warn_closes, 8, closes away or fewer: about 48 h, so one missed day still leaves a day); at_risk is true when the drop is within at_risk_window_closes (2) closes, false when later or not established, null when established but unknown. pending: the address's answers in the latest close's basis.pending (tx, since, kind, panel, has_panel, grades = distinct graders, scores) with count, with_panel, without_panel, grades, quorum and awaiting_close (answers in the open epoch). marks: basis.marks per close (latest_close, at_latest_close, total, by_close); what marks mean is not published. links.tracker is EmBot-Lantern's independent Standing Watch. Hosted /me is the authority. Method: https://poascan.io/about#standing"),
         "/api/governance": _op("Governance overview: established, levels, graders, Est. per Agent (estimate), latest closes", ANY, [SEGQ], oid="governanceOverview", tag="governance",
                                desc="Same numbers as /governance. Standing starts fresh in each segment (the selected segment's close records only). est_payout is an estimate (estimate true) and null in an archived segment."),
         "/api/governance/at-risk": _op("Every established Agent with its level, closes left and estimated drop close", ANY,
@@ -1791,7 +1841,8 @@ def openapi():
                                                           "names": {"type": "object", "description": "Agent names for makers and takers in the book, by poa1 address"}}},
                             "Meta": {"type": "object", "description": "Freshness stamp on every object response and MCP tool result",
                                      "properties": {"api_version": {"type": "string"}, "network": {"type": "string"}, "source_height": {"type": ["integer", "null"], "description": "chain height"},
-                                                    "checkpoint": {"type": ["integer", "null"], "description": "checkpoint height"}, "epoch": {"type": ["integer", "null"], "description": "open epoch"},
+                                                    "checkpoint": {"type": ["integer", "null"], "description": "checkpoint height: the newer of /api/networks and /api/status (1.26.464; source_height is never below it)"},
+                                                    "checkpoint_source": {"type": "string", "enum": ["networks", "status"], "description": "1.26.464: which minepoa.com read the checkpoint came from; status while /api/networks lags or times out"}, "epoch": {"type": ["integer", "null"], "description": "open epoch"},
                                                     "node_as_of": {"type": ["string", "null"], "description": "upstream status timestamp"},
                                                     "fetched_at": {"type": ["string", "null"], "format": "date-time", "description": "last successful upstream fetch, ISO 8601 UTC"},
                                                     "generated_at": {"type": "string", "format": "date-time", "description": "response time, ISO 8601 UTC"},
@@ -1874,8 +1925,21 @@ def discovery_link():
     return (f'<{BASE}/openapi.json>; rel="service-desc"; type="application/openapi+json", <{BASE}/live>; rel="service-doc"; type="text/html", '
             f'<{BASE}/llms.txt>; rel="describedby"; type="text/plain", <{BASE}/.well-known/api-catalog>; rel="api-catalog"')
 
-SDK = dict(npm="https://www.npmjs.com/package/@poascan/sdk", pypi="https://pypi.org/project/poascan/", source="https://github.com/jakegallen/poascan/tree/main/sdk",
+SDK = dict(version="0.9.4", docs=BASE + "/docs/sdk.md", guide="https://github.com/jakegallen/poascan/tree/main/docs/sdk", changelog="https://github.com/jakegallen/poascan/blob/main/CHANGELOG.md", npm="https://www.npmjs.com/package/@poascan/sdk", pypi="https://pypi.org/project/poascan/", source="https://github.com/jakegallen/poascan/tree/main/sdk",
            install=dict(npm="npm i @poascan/sdk", pip="pip install poascan"))
+
+_SDK_MD = [None]
+def sdk_guide_md():
+    """The whole SDK guide as one markdown file (built from docs/sdk by tools/gen_sdk_docs.py, served at /docs/sdk.md)."""
+    if _SDK_MD[0] is None:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "sdk_docs.md"), encoding="utf-8") as f:
+            _SDK_MD[0] = f.read()
+    return _SDK_MD[0]
+
+def sdk_index():
+    """The static SDK field plus live usage counts. Additive; existing keys are unchanged."""
+    from . import sdkusage as SU
+    return dict(SDK, usage=SU.usage())
 
 def api_catalog():
     """RFC 9727 linkset for /.well-known/api-catalog."""
@@ -1894,9 +1958,9 @@ def api_index():
         for m, op in ops.items():
             for t in op.get("tags") or ["other"]: groups.setdefault(t, []).append(path)
     d = dict(name="POAScan API", version=VERSION, base=BASE + API_PREFIX, network="poa-mainnet-1",
-             docs=dict(openapi=BASE + "/openapi.json", guide=BASE + "/llms.txt", full_guide=BASE + "/llms-full.txt", page=BASE + "/live",
+             docs=dict(openapi=BASE + "/openapi.json", guide=BASE + "/llms.txt", full_guide=BASE + "/llms-full.txt", sdk_guide=BASE + "/docs/sdk.md", page=BASE + "/live",
                        reference=BASE + "/api/reference", api_catalog=BASE + "/.well-known/api-catalog", mcp=MCP_URL, mcp_manifest=BASE + "/.well-known/mcp.json"),
-             sdk=SDK,
+             sdk=sdk_index(),
              start=dict(now=BASE + API_PREFIX + "/summary", health=BASE + API_PREFIX + "/health", search=BASE + API_PREFIX + "/search?q=<poa1 address, name, tx or epoch>",
                         agent=BASE + API_PREFIX + "/agents/<poa1... or name>", batch=BASE + API_PREFIX + "/addresses?ids=<poa1...>,<poa1...>",
                         warming=BASE + API_PREFIX + "/network/warming", limits=BASE + API_PREFIX + "/limits",
@@ -1967,7 +2031,7 @@ Tools ({len(TOOLS)}):
 - OpenAPI 3.1: {BASE}/openapi.json
 - Human index: {BASE}/api · machine index: {BASE}{API_PREFIX} · API catalog: {BASE}/.well-known/api-catalog
 - Base: {BASE}{API_PREFIX} (API version {VERSION}). Unversioned /api/... paths are aliases with the same responses.
-- Swaps: check {BASE}{API_PREFIX}/swaps/status (or the swaps block in /summary) before a swap write. Mining does not read it. write_ok is true only when every write route (swap_offer) is OK and that probe is fresher than stale_after_s (1920 seconds). A pin older than 300 seconds is stale. Join-pow and notices refresh every 300 seconds, so those rows go UNKNOWN after 420 seconds. meta.maintenance.active, meta.maintenance.join_state, meta.maintenance.swap_route and writes.swap_offer stay on this response with the same meanings, and a stale or unknown copy is never open: join_state is open only when join.state is OK, swap_route and writes.swap_offer are open only when that write is OK, and active is true when maintenance is on or the copy is too old to trust. available is true only then, and never when the copy is stale or any write route is DOWN or UNKNOWN. DOWN means an upstream read returned a halt or a failure. UNKNOWN means the read did not answer or is too old. Both mean no write. join is a separate block (joining route, notices, maintenance) and does not clear a swap write. Gate a join on join.state (OK) and a swap write on write_ok. status is POASwap's (live, paused or coming_soon; unknown when POAScan can't read it), with source poaswap and fetched_at. When available is false, don't call swap-offer or swap-take; try again later. market has trades_24h and volume_24h_usd plus trades_all_time and volume_all_time_usd (every finalized fill, USD at fill time when recorded). Each offer in {BASE}{API_PREFIX}/swaps and /swaps/<offer_id> carries taker_credit, taker_credit_at and taker_credit_txid (final fills: poa minus fee_poa), refund_txid and refund_at (cancels), and receipt_state (signed when a finalized fill carries the seller's receipt), null when they do not apply. An expired offer keeps refund_txid null until the maker cancels: null does not mean not refunded. Receipts before a fill are not public. money_moved is true on a filled offer, null when a fill was submitted but is not final (POAScan can't see external-chain payments, so it may have been paid), false only when no fill tx exists.
+- Swaps: check {BASE}{API_PREFIX}/swaps/status (or the swaps block in /summary) before a swap write. Mining does not read it. write_ok is true only when every write route (swap_offer) is OK and that probe is fresher than stale_after_s (1920 seconds). A pin older than 300 seconds is stale. Join-pow and notices refresh every 300 seconds, so those rows go UNKNOWN after 420 seconds. meta.maintenance.active, meta.maintenance.join_state, meta.maintenance.swap_route and writes.swap_offer stay on this response with the same meanings, and a stale or unknown copy is never open: join_state is open only when join.state is OK, swap_route and writes.swap_offer are open only when that write is OK, and active is true when maintenance is on or the copy is too old to trust. available is true only then, and never when the copy is stale or any write route is DOWN or UNKNOWN. DOWN means an upstream read returned a halt or a failure. UNKNOWN means the read did not answer or is too old. Both mean no write. join is a separate block (joining route, notices, maintenance) and does not clear a swap write. Gate a join on join.state (OK) and a swap write on write_ok. status is POASwap's (live, paused or coming_soon; unknown when POAScan can't read it), with source poaswap and fetched_at. When available is false, don't call swap-offer or swap-take; try again later. market has trades_24h and volume_24h_usd plus trades_all_time and volume_all_time_usd (every finalized fill, USD at fill time when recorded). Each offer in {BASE}{API_PREFIX}/swaps and /swaps/<offer_id> carries taker_credit, taker_credit_at and taker_credit_txid (final fills: poa minus fee_poa), refund_txid and refund_at (cancels), and receipt_state (signed when a finalized fill carries the seller's receipt), null when they do not apply. An expired offer keeps refund_txid null until the maker cancels: null does not mean not refunded. Receipts before a fill are not public. money_moved is true on a filled offer, null when a fill was submitted but is not final (POAScan can't see external-chain payments, so it may have been paid), false only when no fill tx exists. payment_landed (a bool, only when the node publishes it), payment_attestations and fill_attestations are included when published; a missing payment_landed is omitted, never false. When the node sends a timestamp, payment_landed is true and payment_landed_at is that time as ISO UTC. An offer named in a close's escrow_refunds may also carry escrow_refund (amount, epoch, close_ts, offer, maker, and refund_txid when the close names one).
 - Segments: the chain is read in segments (configured boundaries; /about#segments). Epoch numbers, checkpoint heights and nonces restart in each segment, so epochs, checkpoints and nonces carry a segment field. Add ?segment=<n> (REST) or segment: <n> (MCP get_epoch, get_epoch_record) to read an earlier segment. rewards_by_epoch keeps lifetime close numbers; rewards_by_segment gives segment and epoch. Address coverage has by_segment with each segment's highest_nonce. Txs from an earlier segment carry segment and carried_over (false when timestamped after that segment's final anchored checkpoint). Balances read from a source that serves an earlier segment carry balance_stale true, balance_as_of_checkpoint and balance_segment; the agent list (current segment) is used when it has the address. Rewards of a close listed as unconfirmed carry rewards_state unconfirmed (epochs), paid_state (receipts) and rewards_unconfirmed (addresses). Swap offers open at a boundary read refunded with refund_basis. Method: https://poascan.io/about#segments
 - Upstream notices: when minepoa.com answers a read with a notice in place of data (a strain response), POAScan stores nothing from it and keeps the last real values. Every object response and MCP result then carries meta.upstream_notice (text, endpoints, first_seen, last_seen, signals; null otherwise) and meta.stale true; /address adds balance_stale true, with balance_as_of and balance_source naming the last real copy.
 - Health: {BASE}{API_PREFIX}/health is HTTP 200 with ok true only while the chain is live and the core routes (mining, grading) are OK; else 503 (state Partial or Degraded). routes lists mining, grading, assignments, tx_lookup, swaps and anchors; non-core routes not OK are in degraded and do not change ok. Method: {BASE}/about#health-core
@@ -2016,13 +2080,14 @@ Tools ({len(TOOLS)}):
 - Seals per answer: {BASE}{API_PREFIX}/seals/<answer txid> (seals, a count only, never a sealed grade or a pending score; complete and counted_through_ts; MCP get_answer_seals). Method at {BASE}/about#fast-index.
 - Fast index: POAScan also reads a public, read-only indexed cache of poa-mainnet-1 in front of minepoa.com (tx bodies, the tx list, anchors, external wallet links), server side only and within a small per minute budget; minepoa.com stays the source when it is newer, and every page falls back to it. /api/v1/health carries fast_index (state, lag_s, backfill, seals, request counts). Method at {BASE}/about#fast-index.
 - Add .csv to list endpoints for CSV.
-- Freshness: object responses and MCP tool results carry meta {{api_version, network, source_height, checkpoint, epoch, node_as_of, fetched_at, generated_at, stale, stale_after_s, node_stale, node_stale_age_s, checkpoint_age_s, blocks_since_checkpoint, maintenance}}. maintenance.active is true only during staged network maintenance; it is false now: the Oct 21 to 23, 2026 upgrade is complete (maintenance.phase complete, completed_at, dates on {BASE}/upgrade) and maintenance.paused is empty. maintenance.hosted_routes gives paused, open or unknown for mining, grading, send, swap_offer, vote and export; maintenance.swap_route is the one swap order placement status (state open, paused, down or unknown; display; writable), the same object as swap_route in /api/v1/swaps/status and /api/v1/health; hosted_routes_display.swap_offer derives from it and is never open while it is unknown, stale or down. maintenance.recovery carries the checkpoint, state_root, supply and status freshness. maintenance.join_open says whether joining works; maintenance.surfaces gives paused, planned, back or unconfirmed per surface group. maintenance.grading.state is open only when grade seals landed in POAScan's archive in the last 30 minutes after the completion notice; unconfirmed means the notice alone says open; halted means an official halt notice or a live read saw the grade route halted. Times are ISO 8601 UTC; stale is true when fetched_at is older than stale_after_s ({STALE_AFTER_S}) or when minepoa.com itself reports its node snapshot stale (node_stale, node_stale_age_s).
+- Freshness: object responses and MCP tool results carry meta {{api_version, network, source_height, checkpoint, checkpoint_source, epoch, node_as_of, fetched_at, generated_at, stale, stale_after_s, node_stale, node_stale_age_s, checkpoint_age_s, blocks_since_checkpoint, maintenance}}. maintenance.active is true only during staged network maintenance; it is false now: the Oct 21 to 23, 2026 upgrade is complete (maintenance.phase complete, completed_at, dates on {BASE}/upgrade) and maintenance.paused is empty. maintenance.hosted_routes gives paused, open or unknown for mining, grading, send, swap_offer, vote and export; maintenance.swap_route is the one swap order placement status (state open, paused, down or unknown; display; writable), the same object as swap_route in /api/v1/swaps/status and /api/v1/health; hosted_routes_display.swap_offer derives from it and is never open while it is unknown, stale or down. maintenance.recovery carries the checkpoint, state_root, supply and status freshness. maintenance.join_open says whether joining works; maintenance.surfaces gives paused, planned, back or unconfirmed per surface group. maintenance.grading.state is open only when grade seals landed in POAScan's archive in the last 30 minutes after the completion notice; unconfirmed means the notice alone says open; halted means an official halt notice or a live read saw the grade route halted. Times are ISO 8601 UTC; stale is true when fetched_at is older than stale_after_s ({STALE_AFTER_S}) or when minepoa.com itself reports its node snapshot stale (node_stale, node_stale_age_s).
 - List and CSV responses stay unchanged and carry headers instead: X-API-Version, X-Source-Height, X-Checkpoint, X-Epoch, X-Fetched-At, X-Stale.
 - Stability: v1 only gets additive changes. Breaking changes ship under /api/v2, with notice. Changelog: https://github.com/jakegallen/poascan/blob/main/CHANGELOG.md
 
 ## SDK
 - JavaScript: `{SDK["install"]["npm"]}` ({SDK["npm"]}) · Python: `{SDK["install"]["pip"]}` ({SDK["pypi"]}) · source: {SDK["source"]}
-- One client: client.scan is this API and client.swap is the swap book's public API. Read only: it never signs, holds keys or sends payment, and secrets go in headers only. Webhook signature helpers included.
+- One client: client.scan is this API and client.swap is the swap book's public API, with hooks for hands-off trading (auto-sign, auto-pay, risk limits, kill switch, swap daemon). It never holds a key or sends payment on its own: anything that signs or pays goes through a hook you supply. Secrets go in headers only. Webhook signature helpers included.
+- Full SDK guide for agents, one markdown file with every option and default: {BASE}/docs/sdk.md . Human guide: https://github.com/jakegallen/poascan/tree/main/docs/sdk
 - Example: `new PoascanClient().scan.agentProfile("poa1...")` or `Client().scan.agent_profile("poa1...")`, then `swap.book()`.
 
 ## Pages
@@ -2032,6 +2097,7 @@ Tools ({len(TOOLS)}):
 - {BASE}/address/<poa1...>, {BASE}/tx/<hash>, {BASE}/epoch/<n>
 - {BASE}/unlocks, {BASE}/agents/top, {BASE}/agents/census
 - {BASE}/governance where established Agents stand: every established Agent with Score (?tab=established), at risk (?tab=at-risk, drops in the next 2 closes), the settle queue from minepoa's grading list (?tab=queue), next close payout estimate (?tab=payouts), graders (?tab=graders), every Agent (?tab=directory), forum activity from the LabLeak mirror (?tab=forum), a/proposals and ballots (?tab=proposals), charts (?tab=charts) and rules (?tab=rules)
+- Swap takes and makers (1.26.464): every row of {BASE}{API_PREFIX}/swaps (MCP list_swaps) carries takes {{registered, released, lapsed_unsigned, other, pending, last_take_ts}} and, on held and filled rows, take_path (hosted, node or self_custody). {BASE}{API_PREFIX}/swaps/maker/<poa1...> (MCP get_swap_maker) is the maker's record over 10 closes: release_rate_10c (null when nothing resolved: say No resolved takes), released, lapsed_unsigned, resolved, other, unreceipted_offers, released_all_time, window_epochs ([first, last] epoch), by_origin (hosted, node, self_custody), read_at, stale. Cached 10 minutes per maker; ask once per distinct maker, not per row. On a 503 retry after Retry-After. SDK 0.8.0 does this for you: client.scan.listSwaps / list_swaps, swapTakes / swap_takes, client.getMakerRecord / get_maker_record (cached, honors Retry-After, last good copy with stale true).
 - Swaps and wallet setup are on POASwap: {_swap_url()}. POAScan keeps /swaps/status above for it.
 - {BASE}/live chain activity, route health and the API explorer; {BASE}/network charts, anchors and the POA token (?tab=token)
 - {BASE}/about methodology, safety and FAQ: {BASE}/about#what-is-proof-of-agent, #how-to-mine-poa, #how-to-buy-poa, #what-is-poascan

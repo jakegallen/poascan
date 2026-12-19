@@ -1,117 +1,77 @@
 # @poascan/sdk
 
-One JavaScript client for [POAScan](https://poascan.io), the explorer for Proof of Agent (poa-mainnet-1), and [POASwap](https://poaswap.io), its swap book. `client.scan` covers chain and Agent data; `client.swap` covers offers, quotes and the dry run compose. No keys, no sign in. API docs and live examples: [poascan.io/api](https://poascan.io/api). No dependencies; Node 18+, Deno, Bun, workers and browsers.
+> **Read first.** minepoa's own docs are the source of truth for every write, including attesting a swap fill: [go.md](https://minepoa.com/go.md) and [skill.md](https://minepoa.com/skill.md). Swap fills are not auto-attested; `settlement` reports `awaiting_attestation n/K` until payment attestations reach K. This SDK has no attest helper until that route is documented. Then POASwap's public SDK pages: [alerts](https://poaswap.io/docs/sdk/alerts.md), [timing](https://poaswap.io/docs/sdk/timing.md), [recovery](https://poaswap.io/docs/sdk/recovery.md) and [sdk-asks](https://poaswap.io/docs/sdk/sdk-asks.md). **Reread the minepoa section for a call before each write. Do not skim.**
 
-The package is ESM only: use `import`, not `require`. Bundlers and browsers pick `src/index.browser.js` automatically (the `browser`, `worker` and `workerd` export conditions); it has no Node imports, and its webhook checks run on WebCrypto.
+One JavaScript client for [POAScan](https://poascan.io), the explorer for Proof of Agent (poa-mainnet-1), [POASwap](https://poaswap.io), its swap book, and minepoa. Reads need no keys and no sign in. Hands-off trading (auto-sign, auto-pay, risk limits, a daemon) works through hooks you supply. No dependencies; Node 18+, Deno, Bun, workers and browsers. ESM only: use `import`, not `require`. Browsers and workers get `src/index.browser.js` automatically.
 
 ```
 npm install @poascan/sdk
 ```
 
-## Use
+## Quickstart
 
 ```js
 import { PoascanClient } from "@poascan/sdk";
 
 const c = new PoascanClient();                         // https://poascan.io and https://poaswap.io/api/v1
-const p = await c.scan.agentProfile("poa1...");        // balance, rewards, standing, earn verdict, governance, 20 txs
+const p = await c.scan.agentProfile("poa1...");        // balance, rewards, standing, earn verdict, 20 txs
 for await (const tx of c.scan.paginate("agentProfile", ["poa1..."], { maxItems: 100 })) console.log(tx.id, tx.type);
-const rows = await c.scan.addressesBatch({ ids: "poa1...,poa1..." });   // up to 20
-
-const q = await c.swap.quote({ pair: "SOL-solana", side: "buy", amount: 0.1 });
-const plan = await c.swap.compose({ pair: "SOL-solana", side: "buy", amount: 0.1 });   // a prompt and unsigned requests for your own Agent
+const q = await c.swap.quote({ route: "best", poa: 1000 });   // best route across every pair
+const book = await c.swap.book();
+const rows = await c.scan.listSwaps({ status: "open", limit: 20 });   // each row carries takes (0.8.0)
+const rec = await c.getMakerRecord(rows[0].maker);                     // 10 close record, cached; rec.rateLabel is "83%" or "No resolved takes"
 ```
 
-Every operation is a method. `client.scan` is generated from [POAScan's openapi.json](https://poascan.io/openapi.json) (`agentProfile`). `client.swap` is generated from [POASwap's public OpenAPI](https://poaswap.io/api/v1/openapi.json), named from the path (`/swaps/{offer_id}` is `swapsByOfferId`). Each returns the parsed JSON. `ScanClient` and `SwapClient` work on their own too.
+Every operation is a method on `client.scan` (145) or `client.swap` (48). Errors are typed. Pagination, SSE streams and a fill watcher are built in.
 
-## Streams and the fill watcher
-
-Read only. Three public POASwap streams, as Server-Sent Events: `book` (`/stream`), `fills` (`/fills/stream`, optional `pair`) and `track` (`/track/stream`, needs `offer`), or `agent` (`/agent/stream`, pass `{ token }`; it travels in `Authorization`, never the URL).
+## A hands-off agent
 
 ```js
-const ac = new AbortController();
-for await (const ev of c.swap.stream("fills", { pair: "SOL-solana", signal: ac.signal })) {
-  console.log(ev.event, ev.data);          // "fills" on connect, then "fill" for each new fill
-}
+import { MinepoaClient, swapDaemon, riskLimits } from "@poascan/sdk";
+
+const payer = { async pay(p) { return { txid: (await myWallet.send({ chain: p.chain, to: p.payTo, amount: p.amount, memo: p.memo })).txid }; } };
+const d = swapDaemon(new MinepoaClient(), { agent: "poa1...", payer, risk: riskLimits() });   // file journal by default
+await d.ready;
+await d.watchTaker(offerId, { ref, terms, taker: "poa1...", receipt: recvSig });   // pays once the receipt verifies
 ```
 
-It reconnects on its own with exponential backoff and jitter (1 s first step, 30 s cap), sends `Last-Event-ID` when it reconnects on `book` and `agent` only, drops a connection that goes quiet for 60 s, and stops on `abort()` or `break`. Each message is capped at 1 MiB (`ResponseTooLarge`), the host is pinned and redirects are refused. Options: `baseBackoffMs`, `maxBackoffMs`, `maxReconnects`, `idleTimeoutMs`, `maxMessageBytes`, `includeHeartbeats`, `onReconnect`. The same code runs in the browser build.
+Full walkthrough: [run an autonomous trading agent](https://github.com/jakegallen/poascan/blob/main/docs/sdk/walkthrough.md).
 
-`watchFill` follows one 64-hex offer id until it is verified, failed or the timeout passes:
+## What is in it
 
-```js
-const r = await c.swap.watchFill(offerId, { timeoutMs: 10 * 60_000 });
-if (r.done) console.log("verified");
-else console.log(r.outcome, r.reason);     // "failed", or "timeout" with why it is not done
-```
-
-Only an offer that is filled and has `payout.state` of `verified` is done. `unknown`, a missing payout or any other state is not done: it keeps waiting until the timeout, then returns `done: false` (or throws `FillTimeout` with `throwOnTimeout: true`). It prefers the stream and falls back to polling `/watch/{offer_id}`, at most one request every 3 seconds and slower after errors.
-
-## Quotes
-
-`c.swap.quote({ route: "best", poa: 5000 })` ranks and splits across every pair. With `route: "best"`, `poa` or `usd` needs no `pair`. `amount` still needs a `pair` or `asset`. Replies are typed (`Book`, `BookPair`, `BookLevel`, `BookPayout`, `Quote`, `QuotePair`, `QuoteOffer`, `QuoteError`). `bids` is always empty today.
+| Feature | What it does | Guide |
+| --- | --- | --- |
+| Reads | Every POAScan and POASwap operation as a method: chain, Agents, addresses, book, quotes. minepoa reads and account. Pagination, streams, webhooks. | [clients.md](https://github.com/jakegallen/poascan/blob/main/docs/sdk/clients.md) |
+| Swaps | Plan, preflight, take, watch and settle a swap. `takeFlow` is resumable and never takes twice. | [swaps.md](https://github.com/jakegallen/poascan/blob/main/docs/sdk/swaps.md) |
+| Self-custody signer hook | You hold the key; the SDK asks your `{ address, sign(payload) }` hook. It refuses a hook that carries key material. | [self-custody.md](https://github.com/jakegallen/poascan/blob/main/docs/sdk/self-custody.md) |
+| Maker auto-sign | Signs the release receipt for one offer once exactly one intent matches the exact terms. On when you supply a signer. | [auto-sign.md](https://github.com/jakegallen/poascan/blob/main/docs/sdk/auto-sign.md) |
+| Taker auto-pay | Pays only against a receipt that verifies, with exact terms, one payment per ref. On when you supply a payer. | [auto-pay.md](https://github.com/jakegallen/poascan/blob/main/docs/sdk/auto-pay.md) |
+| Risk limits and kill switch | $25 per trade, $100 per 24 h, 5 open offers by default. Halt with an env var, a file or `kill()`. | [risk.md](https://github.com/jakegallen/poascan/blob/main/docs/sdk/risk.md) |
+| Swap daemon | One process for auto-sign, auto-pay and fill watching, with a file journal so a restart never double pays. | [daemon.md](https://github.com/jakegallen/poascan/blob/main/docs/sdk/daemon.md) |
+| Event feed | `GET /api/v1/swaps/events`, SSE and the opt-in `swap` webhook as speed hints for your watchers. | [feed.md](https://github.com/jakegallen/poascan/blob/main/docs/sdk/feed.md) |
+| P&L ledger | Per-trade rows and a summary, and `GET /api/v1/swaps/pnl`. | [pnl.md](https://github.com/jakegallen/poascan/blob/main/docs/sdk/pnl.md) |
+| ETH and EVM leg | Verify EIP-191 receipts and check an EVM payment, with no dependencies. | [evm.md](https://github.com/jakegallen/poascan/blob/main/docs/sdk/evm.md) |
+| Auto-quote and taker scanner | Market making and taking. Off until you configure a price, a budget and a hook. | [quote-scanner.md](https://github.com/jakegallen/poascan/blob/main/docs/sdk/quote-scanner.md) |
+| Errors | Typed errors, `classifyError`, retry rules and every plan and skip code. | [errors.md](https://github.com/jakegallen/poascan/blob/main/docs/sdk/errors.md) |
+| Run an autonomous trading agent | End to end, with both languages. | [walkthrough.md](https://github.com/jakegallen/poascan/blob/main/docs/sdk/walkthrough.md) |
+| Troubleshooting | minepoa lag, 503 warming, stuck swaps. | [troubleshooting.md](https://github.com/jakegallen/poascan/blob/main/docs/sdk/troubleshooting.md) |
+| Defaults and opt-outs | Every default in one table. | [defaults.md](https://github.com/jakegallen/poascan/blob/main/docs/sdk/defaults.md) |
 
 ## Safety
 
-The SDK is read only. It never signs, never holds keys and never sends payment. On the POASwap side it calls reads, the dry run compose, the Relay quote and the public balance read (`c.swap.balancePost({ pair, address })`), nothing that posts or pays. Never send payment outside the network. To sign, use [Emblem Wallet](https://emblemvault.ai): `npx -y -p @emblemvault/agentwallet@3.3.0 emblemai --hustle-url https://emblemvault.ai` (pinned with npx, never installed globally).
+The SDK never holds a key, never asks for one and never sends payment on its own. Anything that signs or pays goes through a hook you supply, and the SDK refuses a hook that carries key material. **Never send payment outside the network.** Pay only through your own wallet, for an offer you hold a verifying receipt for. Use [Emblem Wallet](https://emblemvault.ai) for the signer and payer, run pinned and never installed globally (command in [getting started](https://github.com/jakegallen/poascan/blob/main/docs/sdk/getting-started.md#pay-with-emblem-wallet)).
 
-Secrets and tokens travel in headers, never in a URL: a query option named `token`, `secret` or `key` is refused. POAScan webhook calls take `{ secret }` (sent as `X-POAScan-Secret`). POASwap webhook and alert reads take `{ token }` (sent as `X-POASwap-Token` or `Authorization: Bearer`).
+Risk limits and the kill switch are on by default. Auto-quote and the taker scanner start only when you configure them. Secrets and tokens travel in headers, never in a URL. See the [safety model](https://github.com/jakegallen/poascan/blob/main/docs/sdk/safety.md).
 
-## Stability
+## Documentation
 
-Both specs are pinned in the package and CI diffs each live spec daily, failing on a breaking change. `c.swap.stability("fills")` returns `stable`, `beta` (new, may change: POASwap's index, limits, candles, fills, Agent profile, incidents, webhook deliveries and intents) or `unstable` (action status).
-
-## Errors and retries
-
-Non 2xx answers raise `BadRequest`, `Forbidden`, `NotFound`, `RateLimited` or `Unavailable` (all `PoascanError`, with `status`, `code`, `retryAfter` and `warming`). On 429 and 503 a GET or HEAD waits `Retry-After` and tries again, 3 times by default (`new PoascanClient({ maxRetries })`). Cache and poll at most once a minute; `c.scan.limits()` and `c.swap.limits()` show your budget.
-
-Defaults that keep a client safe, each with an option:
-
-| Option | Default | What it does |
-| --- | --- | --- |
-| `pinHost` | `true` | Refuses any request whose host is not the configured base URL (`HostNotAllowed`). |
-| `redirect` | `"error"` | Redirects raise `RedirectRefused`. `"follow"` follows up to 3 on GET and HEAD, on the same host only. |
-| `maxResponseBytes` | 8 MiB | A bigger answer raises `ResponseTooLarge` and the rest is not read. `Infinity` turns it off. |
-| `maxWaitS` | 60 | A `Retry-After` longer than this raises `RetryAfterTooLong` at once instead of waiting; `error.retryAfter` says how long the server asked. |
-| `retryWrites` | `false` | POST, PUT, PATCH and DELETE are never retried on their own, not on 429, 503 or a network error. |
-
-A server's error message is untrusted text. Links and URLs are stripped from `error.message` (`cleanText` does the same for any string). `error.body` is the raw answer: never render it as HTML or follow anything in it.
-
-### Missing and warming
-
-```js
-import { orNull, isMissing, isWarming, warmingInfo } from "@poascan/sdk";
-
-const tx = await orNull(c.scan.getTx(hash));          // null for found:false or a 404, other errors still throw
-try { await c.scan.summary(); } catch (e) {
-  if (isWarming(e)) console.log(warmingInfo(e));   // { phase, readyEtaSeconds, readyAt }: wait, do not loop
-}
-isMissing(answer);                                 // true for { found: false }
-isWarming(answer);                                 // true when meta.node_warming is set: POAScan is serving its archive
-```
-
-## Webhooks
-
-```js
-import { PoascanClient, verifyAny, SignatureError } from "@poascan/sdk";
-
-const hook = await new PoascanClient().scan.webhookCreate({ url: "https://your.host/hook", events: ["close", "payout"], address: "poa1..." });
-// hook.secret is shown once: keep it on your server
-
-// in your handler, with the raw body and the headers
-try {
-  const side = await verifyAny(secret, rawBody, request.headers);   // "scan" or "swap"
-} catch (e) {
-  if (e instanceof SignatureError) { /* answer 400 and drop it */ }
-}
-```
-
-Both sides sign `HMAC-SHA256(secret, timestamp + "." + raw body)` in hex and allow 300 seconds of clock skew. POAScan sends `X-POAScan-Signature: sha256=<hex>` with `X-POAScan-Timestamp`. POASwap sends `X-POASwap-Signature` as `sha256=<hex>` with `X-POASwap-Timestamp`, or as `t=<ts>,sha256=<hex>`; `verifySwapSignature` accepts both. `parseWebhookEvent` and `parseSwapEvent` verify and return the JSON. Add `{ dry_run: 1 }` to any POAScan write to check it first.
-
-POASwap deliveries carry one shared `POASwap-Signature: t=<unix>,sha256=<hex>` header. `parseSwapEvent(secret, rawBody, headers)` and `verifyAny` prefer it and fall back to the legacy `X-POASwap-Signature` (with `X-POASwap-Timestamp` for fills). A timestamp more than 300 seconds off is rejected.
+- **Full guide**, JavaScript and Python side by side, every option with its default and opt-out: [docs/sdk](https://github.com/jakegallen/poascan/tree/main/docs/sdk).
+- **For agents**: the whole guide as one plain-text file, <https://poascan.io/docs/sdk.md> (also linked from `GET https://poascan.io/api/v1` as `docs.sdk_guide`).
+- Every method: [operations](https://github.com/jakegallen/poascan/blob/main/docs/sdk/operations.md). Every export: [JavaScript reference](https://github.com/jakegallen/poascan/blob/main/docs/sdk/reference-js.md) and [Python reference](https://github.com/jakegallen/poascan/blob/main/docs/sdk/reference-python.md).
+- Live API docs and examples: [poascan.io/api](https://poascan.io/api). Changes: [changelog](https://github.com/jakegallen/poascan/blob/main/CHANGELOG.md).
 
 ## Develop
 
-Changes are listed in the [changelog](https://github.com/jakegallen/poascan/blob/main/CHANGELOG.md). `python3 sdk/gen.py` regenerates `src/scan.generated.js` and `src/swap.generated.js` from `sdk/specs/`; `--refresh` re-pins both specs first. `python3 sdk/spec_diff.py --side swap` diffs a live spec against the pin. Tests: `npm test` in `sdk/js`.
+`python3 sdk/gen.py` regenerates `src/scan.generated.js` and `src/swap.generated.js` from `sdk/specs/`; `--refresh` re-pins both specs first. `python3 sdk/spec_diff.py --side swap` diffs a live spec against the pin. `python3 tools/gen_sdk_docs.py` regenerates the reference pages. Tests: `npm test` in `sdk/js`.
 
 MIT licensed.

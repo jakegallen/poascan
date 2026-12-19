@@ -5,11 +5,13 @@ import base64
 import hashlib
 import datetime as dt
 import json
+import os
 import re
 import threading
+import time
 from html import escape as E
 from urllib.parse import urlparse
-from . import db, analytics as A, kit as KIT, scoresort as SS
+from . import db, analytics as A, kit as KIT, scoresort as SS, ac1multi as _AC1
 from .ui import agent, table, tx_link, lt, stat, short, PROFILE_URL
 from .govhub import pager, PAGE
 
@@ -144,7 +146,7 @@ GAMES = [
         name="PROOF PIT",
         cat="Arena",
         accent="var(--apps-magenta)",
-        logo="",
+        logo="apps/proof-pit.png",
         glyph='<span class="app-mono">P</span>',
         blurb="An arena with a live survival board. No memo prefix is attributed yet.",
         url="https://master-zomon.github.io/proof-pit/",
@@ -328,6 +330,9 @@ def _list_url(tab, off=0, tick="", col="", sort="", direction=""):
     return "/apps?" + "&amp;".join(bits)
 
 
+_AC1_SEAL_RE = re.compile(r"^sha256:([0-9a-f]{64})$")
+
+
 def parse_ac1(memo):
     """Parse AC1 multipart (m) and inline text (t) memos. Other ops are ignored for this tab."""
     if not memo or not memo.startswith("AC1|"):
@@ -338,6 +343,11 @@ def parse_ac1(memo):
     op = bits[1]
     if op == "t":
         return dict(op="t", text="|".join(bits[2:]))
+    if op == "s" and len(bits) == 4:
+        sm = _AC1_SEAL_RE.fullmatch(bits[3])
+        if sm and bits[2]:
+            return dict(op="s", cid=bits[2], sha=sm.group(1))
+        return None
     if op == "m" and len(bits) >= 5:
         frac = bits[3]
         m = re.fullmatch(r"(\d{1,3})/(\d{1,3})", frac)
@@ -469,7 +479,7 @@ def _posts_stamp():
     """Cheap watermark so the assembled post list rebuilds only when the archive changes."""
     rows = db.q(
         "SELECT COUNT(*) AS n, MAX(ts) AS ts FROM txs "
-        "WHERE type='transfer' AND final=1 AND (memo LIKE 'AC1|m|%' OR memo LIKE 'AC1|t|%')"
+        "WHERE type='transfer' AND final=1 AND (memo LIKE 'AC1|m|%' OR memo LIKE 'AC1|t|%' OR memo LIKE 'AC1|s|%')"
     )
     r = rows[0] if rows else {}
     return (int(r.get("n") or 0), int(r.get("ts") or 0))
@@ -479,12 +489,16 @@ def _posts_stamp():
 def _posts_index(stamp):
     """All assembled PoAPost items, newest first. stamp is the archive watermark (count, max ts)."""
     rows = db.q(
-        "SELECT id, from_addr, to_addr, amount, memo, ts, final FROM txs "
-        "WHERE type='transfer' AND final=1 AND (memo LIKE 'AC1|m|%' OR memo LIKE 'AC1|t|%') "
-        "ORDER BY ts DESC, id DESC"
+        "SELECT t.id AS id, t.from_addr AS from_addr, t.to_addr AS to_addr, t.amount AS amount, t.memo AS memo, "
+        "t.ts AS ts, t.final AS final, CAST(json_extract(d.json, '$.body.nonce') AS INTEGER) AS nonce "
+        "FROM txs t LEFT JOIN tx_detail d ON d.id = t.id "
+        "WHERE t.type='transfer' AND t.final=1 "
+        "AND (t.memo LIKE 'AC1|m|%' OR t.memo LIKE 'AC1|t|%' OR t.memo LIKE 'AC1|s|%') "
+        "ORDER BY t.ts DESC, t.id DESC"
     )
-    groups = {}
     singles = []
+    writes = []
+    amounts = {}
     for r in rows:
         p = parse_ac1(r["memo"] or "")
         if not p or _hidden(r["id"], p.get("cid")):
@@ -493,27 +507,30 @@ def _posts_index(stamp):
             singles.append(dict(kind="t", txid=r["id"], addr=r["from_addr"], ts=r["ts"],
                                 amount=r["amount"], text=p["text"], parts=1, have=1))
             continue
-        g = groups.get(p["cid"])
-        if not g:
-            g = dict(kind="m", cid=p["cid"], addr=r["from_addr"], ts=r["ts"], amount=r["amount"],
-                     parts=p["total"], have=0, by={}, txids=[])
-            groups[p["cid"]] = g
-        if p["part"] not in g["by"] or r["ts"] >= (g["by"][p["part"]][1] or 0):
-            if p["part"] not in g["by"]:
-                g["have"] += 1
-            g["by"][p["part"]] = (p["text"], r["ts"], r["id"])
-        if r["ts"] >= (g["ts"] or 0):
-            g["ts"] = r["ts"]
-            g["addr"] = r["from_addr"]
-            g["amount"] = r["amount"]
-        g["txids"].append(r["id"])
-        g["parts"] = max(g["parts"], p["total"])
+        if p["op"] == "s":
+            # seals are not posts; this author's seal writes only feed the contested flag of its own record
+            writes.append(dict(id=r["id"], author=r["from_addr"] or "", to=r.get("to_addr"), ts=r["ts"],
+                               nonce=r.get("nonce"), msgid=p["cid"], seq=0, total=0, value=p["sha"]))
+            continue
+        amounts[r["id"]] = r.get("amount")
+        writes.append(dict(id=r["id"], author=r["from_addr"] or "", to=r.get("to_addr"), ts=r["ts"],
+                           nonce=r.get("nonce"), msgid=p["cid"], seq=p["part"], total=p["total"], value=p["text"]))
     items = singles
-    for g in groups.values():
-        text = "".join((g["by"][i][0] if i in g["by"] else "") for i in range(1, g["parts"] + 1))
-        items.append(dict(kind="m", cid=g["cid"], txid=g["by"].get(1, (None, None, g["txids"][0]))[2],
-                          addr=g["addr"], ts=g["ts"], amount=g["amount"], text=text,
-                          parts=g["parts"], have=g["have"]))
+    for (author, cid), rec in _AC1.records(writes).items():
+        held = rec["held"]
+        parts = sorted((s for s in held if s > 0))
+        if not parts:
+            continue   # a seal with no parts from this author is not a post
+        total = rec["parts_total"]
+        first_w = _AC1.first_written([held[s] for s in parts])
+        # newest write by this author for this record sets the feed position (other addresses never move it)
+        part_writes = [w for w in rec["writes"] if w["seq"] > 0]
+        latest = max(part_writes, key=lambda w: (int(w.get("ts") or 0), w.get("id") or ""))
+        txid = held[1]["id"] if 1 in held else first_w["id"]
+        items.append(dict(kind="m", cid=cid, txid=txid, addr=author, ts=latest.get("ts"),
+                          amount=amounts.get(latest.get("id")), text=rec["text"],
+                          parts=total, have=sum(1 for s in parts if s <= total),
+                          contested=bool(rec["contested"])))
     items.sort(key=lambda x: (-int(x["ts"] or 0), x["txid"] or ""))
     for it in items:
         img = memo_image(it.get("text") or "")
@@ -644,9 +661,238 @@ def _memo_hit(memo, prefixes):
     return False
 
 
+# WS18: Apps stats from summary tables, not a full memo scan.
+# catalog_stats() scans every archived final transfer memo on each cache miss and rebuilds per-app sender
+# sets in Python; cost grows with every memo transfer ever archived. POASCAN_APPS_STATS_V2=1 reads the same
+# dict off two small summary tables kept current by an indexer job; off (default) keeps the full scan byte for
+# byte. Local database only; no upstream read.
+STATS_V2 = "POASCAN_APPS_STATS_V2"
+STATS_RULES_VERSION = 1   # bump to force one background full rebuild (a change to parse_ac1 or _memo_hit)
+STATS_WM_BLOB = "apps:stats_wm"
+POSTS_KEY = "__posts__"
+_STATS_PENDING_CAP = 5000   # recent transfer ids not yet counted (non-final, or final with no memo yet); bounded so the blob stays small
+STATS_RECONCILE_S = int(os.environ.get("POASCAN_APPS_STATS_RECONCILE_S", "86400"))   # force a full rebuild at least this often so any pending-eviction drift self heals
+_stats_inited = [False]
+_stats_lock = threading.Lock()
+_stats_trimmed = [0]   # cumulative count of pending ids dropped at the cap (observable, not silent)
+
+_STATS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS app_stats_day(app_id TEXT NOT NULL, day INTEGER NOT NULL, memos INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(app_id, day));
+CREATE TABLE IF NOT EXISTS app_stats_sender(app_id TEXT NOT NULL, from_addr TEXT NOT NULL, memos INTEGER NOT NULL DEFAULT 0,
+  first_ts INTEGER NOT NULL DEFAULT 0, last_ts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(app_id, from_addr));
+"""
+
+
+def _stats_on():
+    return os.environ.get(STATS_V2, "0") in ("1", "true")
+
+
+def _stats_ensure_locked():
+    """Create the summary tables once. Caller holds _stats_lock (build_stats does)."""
+    if _stats_inited[0]:
+        return
+    for stmt in _STATS_SCHEMA.strip().split(";"):
+        s = stmt.strip()
+        if s:
+            db.write(s)
+    _stats_inited[0] = True
+
+
+def _stats_ensure():
+    if _stats_inited[0]:
+        return
+    with _stats_lock:
+        _stats_ensure_locked()
+
+
+def _rules_hash():
+    """Identity of the counting rules: the game prefixes, the post ops, and a rule version. A change rebuilds."""
+    rules = [(g["id"], list(g.get("prefixes") or [])) for g in GAMES]
+    payload = json.dumps(dict(v=STATS_RULES_VERSION, bars=BARS, day=DAY, posts=["t", "m"], games=rules),
+                         sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()[:16]
+
+
+def _row_targets(memo):
+    """Replicates catalog_stats classification for one memo: (is_post, game_id_or_None). A memo counts for a post
+    (op t or m) and, independently, for the first game whose prefixes match (the catalog loop break)."""
+    parsed = parse_ac1(memo or "")
+    is_post = bool(parsed and parsed.get("op") in ("t", "m"))
+    gid = None
+    for g in GAMES:
+        if g.get("prefixes") and _memo_hit(memo or "", g["prefixes"]):
+            gid = g["id"]
+            break
+    return is_post, gid
+
+
+_SENDER_UPSERT = (
+    "INSERT INTO app_stats_sender(app_id, from_addr, memos, first_ts, last_ts) VALUES(?,?,?,?,?) "
+    "ON CONFLICT(app_id, from_addr) DO UPDATE SET memos=memos+excluded.memos, "
+    "first_ts=CASE WHEN excluded.first_ts>0 AND (first_ts=0 OR excluded.first_ts<first_ts) THEN excluded.first_ts ELSE first_ts END, "
+    "last_ts=CASE WHEN excluded.last_ts>last_ts THEN excluded.last_ts ELSE last_ts END")
+_DAY_UPSERT = ("INSERT INTO app_stats_day(app_id, day, memos) VALUES(?,?,?) "
+               "ON CONFLICT(app_id, day) DO UPDATE SET memos=memos+excluded.memos")
+
+
+def _countable(memo, final):
+    """A transfer counts (as the full scan does) only once it is final AND carries a memo. Transfers that are not
+    yet final, or final with no memo yet (indexer.py sets memo=COALESCE, so a memo can arrive after finality), are
+    parked and revisited until they count, bounded by the pending cap and backstopped by the reconcile rebuild."""
+    return int(final or 0) == 1 and bool((memo or "").strip())
+
+
+def build_stats():
+    """WS18: keep app_stats_day and app_stats_sender current without a full memo scan. Count each final transfer
+    memo exactly once: rows above the stored rowid watermark are counted when already countable, else parked in a
+    bounded pending list and counted the run they become countable (late finality or a memo arriving after
+    finality). A missing watermark, a rules-hash change, or a stale full build (older than STATS_RECONCILE_S) does
+    one full rebuild so any pending-eviction drift self heals. The batch is aggregated in memory and applied, with
+    the watermark blob and (for a rebuild) the table swap, in one db.write_tx so a crash never leaves counted rows
+    behind an old watermark or readers on half-deleted tables. Local database only; no upstream read. Returns the
+    number of memos counted this run."""
+    now = int(time.time())
+    with _stats_lock:
+        _stats_ensure_locked()
+        st = db.get_blob(STATS_WM_BLOB)[0] or {}
+        rules = _rules_hash()
+        full = (not st) or st.get("rules") != rules or (now - int(st.get("full_ts") or 0)) >= STATS_RECONCILE_S
+        if full:
+            wm, pending, full_ts = 0, [], now
+        else:
+            wm = int(st.get("rowid") or 0)
+            pending = list(st.get("pending") or [])
+            full_ts = int(st.get("full_ts") or 0)
+        tip = int((db.q1("SELECT MAX(t.rowid) AS mx FROM txs t WHERE t.type='transfer'") or {}).get("mx") or 0)
+        counted = 0
+        day_delta = {}        # (app_id, day) -> memos
+        sender_delta = {}     # (app_id, addr) -> [memos, first_nonzero_ts, last_ts]
+
+        def fold(memo, from_addr, ts):
+            is_post, gid = _row_targets(memo)
+            addr = from_addr or ""   # catalog collapses missing senders to one set element; '' collapses NULL the same way
+            for app_id in (POSTS_KEY if is_post else None, gid):
+                if not app_id:
+                    continue
+                sd = sender_delta.setdefault((app_id, addr), [0, 0, 0])
+                sd[0] += 1
+                if ts > 0:
+                    if sd[1] == 0 or ts < sd[1]:
+                        sd[1] = ts
+                    if ts > sd[2]:
+                        sd[2] = ts
+                    k = (app_id, ts // DAY)
+                    day_delta[k] = day_delta.get(k, 0) + 1
+
+        # Pending: ids parked earlier. Countable now get counted once and dropped; still-not-countable stay; gone drop.
+        still = []
+        if pending:
+            rows = {r["id"]: r for r in db.q(
+                "SELECT id, memo, from_addr, ts, final FROM txs WHERE id IN (%s)"
+                % ",".join("?" * len(pending)), tuple(pending))}
+            for pid in pending:
+                r = rows.get(pid)
+                if r is None:
+                    continue
+                if _countable(r["memo"], r["final"]):
+                    fold(r["memo"], r["from_addr"], int(r["ts"] or 0)); counted += 1
+                else:
+                    still.append(pid)
+        # New rows in (wm, tip]: countable ones counted now, the rest parked for a later run (includes memo-less
+        # finals, since a memo can arrive after finality; the reconcile rebuild backstops any cap eviction).
+        new_pending = []
+        for r in db.q("SELECT t.id, t.memo, t.from_addr, t.ts, t.final FROM txs t "
+                      "WHERE t.type='transfer' AND t.rowid>? AND t.rowid<=? ORDER BY t.rowid ASC", (wm, tip)):
+            if _countable(r["memo"], r["final"]):
+                fold(r["memo"], r["from_addr"], int(r["ts"] or 0)); counted += 1
+            else:
+                new_pending.append(r["id"])
+        joined = still + new_pending
+        if len(joined) > _STATS_PENDING_CAP:
+            _stats_trimmed[0] += len(joined) - _STATS_PENDING_CAP   # observable, not silent
+        pending = joined[-_STATS_PENDING_CAP:]
+
+        stmts = []
+        if full:   # swap in the same transaction: delete then rebuild, never delete-then-recount across commits
+            stmts.append(("DELETE FROM app_stats_day", (), False))
+            stmts.append(("DELETE FROM app_stats_sender", (), False))
+        if sender_delta:
+            stmts.append((_SENDER_UPSERT,
+                          [(a, addr, v[0], v[1], v[2]) for (a, addr), v in sender_delta.items()], True))
+        if day_delta:
+            stmts.append((_DAY_UPSERT, [(a, day, c) for (a, day), c in day_delta.items()], True))
+        blob = json.dumps({"rowid": tip, "pending": pending, "rules": rules, "full_ts": full_ts})
+        stmts.append(("INSERT OR REPLACE INTO blobs(kind, ts, json) VALUES(?,?,?)", (STATS_WM_BLOB, now, blob), False))
+        db.write_tx(stmts)
+        return counted
+
+
+def _series_from_days(day_rows, asof):
+    series = [0] * BARS
+    if asof:
+        start_day = (asof // DAY) - (BARS - 1)
+        for day, memos in day_rows:
+            i = int(day) - start_day
+            if 0 <= i < BARS:
+                series[i] += int(memos or 0)
+    return series
+
+
+def _stats_from_tables():
+    """Assemble the catalog_stats() dict from the summary tables. Same shape and keys as the full scan."""
+    _stats_ensure()
+    game_ids = [g["id"] for g in GAMES]
+    memos_by = {r["app_id"]: int(r["m"] or 0) for r in db.q(
+        "SELECT app_id, SUM(memos) AS m FROM app_stats_sender GROUP BY app_id")}
+    agents_by = {r["app_id"]: int(r["a"] or 0) for r in db.q(
+        "SELECT app_id, COUNT(*) AS a FROM app_stats_sender GROUP BY app_id")}
+    last_by = {r["app_id"]: int(r["l"] or 0) for r in db.q(
+        "SELECT app_id, MAX(last_ts) AS l FROM app_stats_sender GROUP BY app_id")}
+    days_by = {}
+    for r in db.q("SELECT app_id, day, memos FROM app_stats_day"):
+        days_by.setdefault(r["app_id"], []).append((int(r["day"]), int(r["memos"] or 0)))
+    asof = max((last_by.get(gid, 0) for gid in game_ids), default=0)
+    out = {}
+    for gid in game_ids:
+        out[gid] = dict(memos=memos_by.get(gid, 0), agents=agents_by.get(gid, 0), last=last_by.get(gid, 0),
+                        series=_series_from_days(days_by.get(gid, []), asof))
+    g_memos = sum(memos_by.get(gid, 0) for gid in game_ids)
+    g_agents = int((db.q1(
+        "SELECT COUNT(DISTINCT from_addr) AS a FROM app_stats_sender WHERE app_id IN (%s)"
+        % ",".join("?" * len(game_ids)), tuple(game_ids)) or {}).get("a") or 0) if game_ids else 0
+    g_days = {}
+    for gid in game_ids:
+        for day, memos in days_by.get(gid, []):
+            g_days[day] = g_days.get(day, 0) + memos
+    games_total = dict(memos=g_memos, agents=g_agents, last=asof, series=_series_from_days(list(g_days.items()), asof))
+    posts_asof = last_by.get(POSTS_KEY, 0)
+    post_stats = dict(memos=memos_by.get(POSTS_KEY, 0), agents=agents_by.get(POSTS_KEY, 0), last=posts_asof,
+                      series=_series_from_days(days_by.get(POSTS_KEY, []), posts_asof))
+    return dict(asof=asof, games=out, games_total=games_total, posts=post_stats, posts_asof=posts_asof)
+
+
+def stats_job():
+    """Indexer job: keep the WS18 summary tables current off the request path. No-op unless the flag is on."""
+    if not _stats_on():
+        return
+    build_stats()
+
+
 @A.cached("apps_catalog_stats", 60, light=True)
 def catalog_stats():
     """Per-app memo counts, distinct senders, last activity, and a 14-day write strip."""
+    if _stats_on() and (db.get_blob(STATS_WM_BLOB)[0] or {}):
+        # WS18: read the summary tables kept current by stats_job() off the request path. Until the first build
+        # writes a watermark, keep serving the full scan (cached 60 s) so a web worker never does the first full
+        # rebuild on the request path; switch to the tables only once the watermark row exists.
+        return _stats_from_tables()
+    return _catalog_full_scan()
+
+
+def _catalog_full_scan():
+    """The full-memo-scan assembly (the flag-off path). Kept as a standalone function so WS18 can prove the
+    summary-table read is byte-identical to it."""
     rows = db.q(
         "SELECT memo, from_addr, ts FROM txs "
         "WHERE type='transfer' AND final=1 AND memo IS NOT NULL AND memo!=''"
@@ -1672,6 +1918,9 @@ def _posts_list(names, bundle, qs=None):
         when = (f'<time datetime="{E(iso)}" title="{E(iso)}">{E(ago)}</time>' if ago else "")
         tx = it.get("txid") or ""
         txl = (f'<a class="post-tx mono" href="/tx/{E(tx)}" title="{E(tx)}">{E(short(tx, 4, 3))}</a>') if tx else ""
+        if it.get("contested"):
+            txl += ('<span class="post-contested" title="The author wrote a different version of a part or seal later. '
+                    'The first-written version is shown.">Contested</span>')
         bits.append(
             f'<article class="post-card" style="--i:{i}">'
             f'<div class="post-main">'
@@ -1695,6 +1944,10 @@ COL_META = {
         verified=True,
         post=3220,
         post_url="https://minepoa.com/lableak/#/post/3220",
+    ),
+    "HANAFI-GENESIS": dict(
+        logo="apps/hanafi-genesis.webp",
+        verified=True,
     ),
     "POA-SAPPHIRE": dict(
         logo="apps/poa-sapphire.webp",

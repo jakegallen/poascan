@@ -1,0 +1,101 @@
+{
+  "note": "Test vectors generated with the minepoa self-custody CLI (poa-cli.mjs, fetched 2026-12-04 07:59 PT). Keys are throwaway and never funded.",
+  "chainId": "poa-mainnet-1",
+  "taker": "poa1Db6HaWqZodFMKtuAUaKUM177Da6CCw2euZKjYyd6ad6N",
+  "maker": "poa15JJKZrDLT5oGWs5XsxJafN29hmx6AKW56emDgrAbDSaX",
+  "solanaRecipient": "FwqRwwnLixr7KbM3K7ERbJ48LNfy6K2jc9dzYDBYECEB",
+  "offer": {
+    "body": {
+      "type": "swap-offer",
+      "amount": "1000.000000",
+      "want": {
+        "chain": "solana",
+        "asset": "SOL",
+        "amount": "0.010000000",
+        "to": "FwqRwwnLixr7KbM3K7ERbJ48LNfy6K2jc9dzYDBYECEB"
+      },
+      "expires_ts": 1796600000,
+      "memo": "",
+      "from": "poa15JJKZrDLT5oGWs5XsxJafN29hmx6AKW56emDgrAbDSaX",
+      "nonce": 1,
+      "parents": [],
+      "ts": 1796500000,
+      "cid": "poa-mainnet-1",
+      "sig": "4EwfBBmQCPmQse2WzpEa98pSEGx8zLoi5ZYyYrKzr9AaZWyBv2URXq2ZrPoegvCEwAqCvU7CH3ViPzj7g9fZLLvX"
+    },
+    "txid": "cc62177fe55fc2d2812e4735a0d98222dd53254b9ee96a380e42e4e3e400c3a4",
+    "signingText": "{\"amount\":\"1000.000000\",\"cid\":\"poa-mainnet-1\",\"expires_ts\":1796600000,\"from\":\"poa15JJKZrDLT5oGWs5XsxJafN29hmx6AKW56emDgrAbDSaX\",\"memo\":\"\",\"nonce\":1,\"parents\":[],\"ts\":1796500000,\"type\":\"swap-offer\",\"want\":{\"amount\":\"0.010000000\",\"asset\":\"SOL\",\"chain\":\"solana\",\"to\":\"FwqRwwnLixr7KbM3K7ERbJ48LNfy6K2jc9dzYDBYECEB\"}}"
+  },
+  "fill": {
+    "body": {
+      "type": "swap-fill",
+      "offer": "cc62177fe55fc2d2812e4735a0d98222dd53254b9ee96a380e42e4e3e400c3a4",
+      "proof": {
+        "chain": "solana",
+        "ref": "dummyExternalPaymentRef1111111111111111111111111111111111"
+      },
+      "from": "poa1Db6HaWqZodFMKtuAUaKUM177Da6CCw2euZKjYyd6ad6N",
+      "nonce": 1,
+      "parents": [],
+      "ts": 1796500100,
+      "cid": "poa-mainnet-1",
+      "sig": "3BJfzcK5ByzFCj6eHwRuWFYpHbvQQHKQ4N5tAZFw576P938ja5Er3wtHwmSvGWGjrtZLVws9BJ8tCDTg6tDPWH1Y"
+    },
+    "txid": "5703d70ccb1985726a9c95679371b59b425f7b952965f2917cadc3330c237861",
+    "signingText": "{\"cid\":\"poa-mainnet-1\",\"from\":\"poa1Db6HaWqZodFMKtuAUaKUM177Da6CCw2euZKjYyd6ad6N\",\"nonce\":1,\"offer\":\"cc62177fe55fc2d2812e4735a0d98222dd53254b9ee96a380e42e4e3e400c3a4\",\"parents\":[],\"proof\":{\"chain\":\"solana\",\"ref\":\"dummyExternalPaymentRef1111111111111111111111111111111111\"},\"ts\":1796500100,\"type\":\"swap-fill\"}"
+  },
+  "receipt": {
+    "offer": {
+      "maker": "poa15JJKZrDLT5oGWs5XsxJafN29hmx6AKW56emDgrAbDSaX",
+      "amount": "1000.000000",
+      "want": {
+        "chain": "solana",
+        "asset": "SOL",
+        "amount": "0.010000000",
+        "to": "FwqRwwnLixr7KbM3K7ERbJ48LNfy6K2jc9dzYDBYECEB"
+      },
+      "expires_ts": 1796600000
+    },
+    "offerId": "cc62177fe55fc2d2812e4735a0d98222dd53254b9ee96a380e42e4e3e400c3a4",
+    "taker": "poa1Db6HaWqZodFMKtuAUaKUM177Da6CCw2euZKjYyd6ad6N",
+    "ref": "dummyExternalPaymentRef1111111111111111111111111111111111",
+    "message": "poa-swapfill-v1:{\"chain_id\":\"poa-mainnet-1\",\"expires_ts\":1796600000,\"maker\":\"poa15JJKZrDLT5oGWs5XsxJafN29hmx6AKW56emDgrAbDSaX\",\"offer\":\"cc62177fe55fc2d2812e4735a0d98222dd53254b9ee96a380e42e4e3e400c3a4\",\"poa_amount\":\"1000.000000\",\"ref\":\"dummyExternalPaymentRef1111111111111111111111111111111111\",\"taker\":\"poa1Db6HaWqZodFMKtuAUaKUM177Da6CCw2euZKjYyd6ad6N\",\"want_amount\":\"0.010000000\",\"want_asset\":\"SOL\",\"want_chain\":\"solana\",\"want_to\":\"FwqRwwnLixr7KbM3K7ERbJ48LNfy6K2jc9dzYDBYECEB\"}",
+    "recvSig": "54hJveBMzj1z2dx31FsSt24Gcqz22KFPBZpf6saj3RYLfa8mNCLqBHkiP5rLF6Pvuq3JRFgnctPeGtqaWXMb2bZv",
+    "signedBy": "FwqRwwnLixr7KbM3K7ERbJ48LNfy6K2jc9dzYDBYECEB"
+  },
+  "fillWithReceipt": {
+    "body": {
+      "type": "swap-fill",
+      "offer": "cc62177fe55fc2d2812e4735a0d98222dd53254b9ee96a380e42e4e3e400c3a4",
+      "proof": {
+        "chain": "solana",
+        "ref": "dummyExternalPaymentRef1111111111111111111111111111111111",
+        "recv_sig": "54hJveBMzj1z2dx31FsSt24Gcqz22KFPBZpf6saj3RYLfa8mNCLqBHkiP5rLF6Pvuq3JRFgnctPeGtqaWXMb2bZv"
+      },
+      "from": "poa1Db6HaWqZodFMKtuAUaKUM177Da6CCw2euZKjYyd6ad6N",
+      "nonce": 1,
+      "parents": [],
+      "ts": 1796500100,
+      "cid": "poa-mainnet-1",
+      "sig": "2K1RLAtwFZvWEun4uiHVfsf9ZHtrrTeZYbhUjuaVLisQJGBBRTC6hSyFWUi2ewNJoossK4u5bJnRznmfbbVSZncy"
+    },
+    "txid": "c536501ba8a2609f14817d6bc15470c37459c878d84ab4b7b49541ce896bfd2e",
+    "signingText": "{\"cid\":\"poa-mainnet-1\",\"from\":\"poa1Db6HaWqZodFMKtuAUaKUM177Da6CCw2euZKjYyd6ad6N\",\"nonce\":1,\"offer\":\"cc62177fe55fc2d2812e4735a0d98222dd53254b9ee96a380e42e4e3e400c3a4\",\"parents\":[],\"proof\":{\"chain\":\"solana\",\"recv_sig\":\"54hJveBMzj1z2dx31FsSt24Gcqz22KFPBZpf6saj3RYLfa8mNCLqBHkiP5rLF6Pvuq3JRFgnctPeGtqaWXMb2bZv\",\"ref\":\"dummyExternalPaymentRef1111111111111111111111111111111111\"},\"ts\":1796500100,\"type\":\"swap-fill\"}"
+  },
+  "transfer": {
+    "body": {
+      "type": "transfer",
+      "to": "poa1Db6HaWqZodFMKtuAUaKUM177Da6CCw2euZKjYyd6ad6N",
+      "amount": "1.000000",
+      "memo": "unicode memo é",
+      "from": "poa15JJKZrDLT5oGWs5XsxJafN29hmx6AKW56emDgrAbDSaX",
+      "nonce": 2,
+      "parents": [],
+      "ts": 1796500200,
+      "cid": "poa-mainnet-1",
+      "sig": "4BQE73G8DKHaJ1C5EpNSAaFzGMYgnDYeqQQmvQ9xeqt96X5vJCJ6KUuC5G7oWXpFABKPhy1dhhpwHNv1Q5BqQvvw"
+    },
+    "txid": "2a2b0509adb3f0d3ae51ab0037dfbe78d3e04af2f7b5aa37748986909b32c2e8",
+    "signingText": "{\"amount\":\"1.000000\",\"cid\":\"poa-mainnet-1\",\"from\":\"poa15JJKZrDLT5oGWs5XsxJafN29hmx6AKW56emDgrAbDSaX\",\"memo\":\"unicode memo é\",\"nonce\":2,\"parents\":[],\"to\":\"poa1Db6HaWqZodFMKtuAUaKUM177Da6CCw2euZKjYyd6ad6N\",\"ts\":1796500200,\"type\":\"transfer\"}"
+  }
+}

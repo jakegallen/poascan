@@ -29,7 +29,7 @@ c = CS.slim(kind)
 CS.json.loads = real
 check(f"a new close parses one slim record ({len(parsed)})", len(parsed) == 1 and len(c) == 4)
 check("the earlier records are the same objects", all(x is y for x, y in zip(a, c[:3])))
-check("every record reads like a fresh parse", json.dumps(c) == json.dumps([json.loads(r["slim"]) for r in db.q("SELECT slim FROM close_rows WHERE kind=? ORDER BY pos", (kind,))]))
+check("every record reads like a fresh parse", json.dumps(c) == json.dumps([json.loads(CS._txt(r["slim"])) for r in db.q("SELECT slim FROM close_rows WHERE kind=? ORDER BY pos", (kind,))]))
 check("loc points at each row", [e.loc[1] for e in c] == [r["pos"] for r in db.q("SELECT pos FROM close_rows WHERE kind=? ORDER BY pos", (kind,))])
 check("pending of a reused record still reads its own row", len(A.pending_of(c[1]) or {}) == 50 and next(iter(A.pending_of(c[1]))).startswith("01"))
 # a changed row (same position) is parsed again
@@ -47,5 +47,5 @@ check("an address repeated across closes is one string", s4[0]["from"] is s5[2][
 check("equal jury seats are one dict", s4[0]["jury"][0] is s5[1]["jury"][0])
 check("aligned True and aligned 1 stay apart", s4[0]["jury"][1]["aligned"] == 1 and type(s4[0]["jury"][1]["aligned"]) is int and s4[0]["jury"][0]["aligned"] is True)
 check("empty lists are one list", s4[0]["losers"] is s5[0]["winners"])
-check("the shared records still read like a fresh parse", json.dumps(e) == json.dumps([json.loads(r["slim"]) for r in db.q("SELECT slim FROM close_rows WHERE kind=? ORDER BY pos", (kind,))]))
+check("the shared records still read like a fresh parse", json.dumps(e) == json.dumps([json.loads(CS._txt(r["slim"])) for r in db.q("SELECT slim FROM close_rows WHERE kind=? ORDER BY pos", (kind,))]))
 print("FAILED: " + "; ".join(fails) if fails else "all ok"); sys.exit(1 if fails else 0)

@@ -103,6 +103,8 @@ def standing(a):
                 last_challenge_eligible_epoch=x["last_challenge_eligible_epoch"],
                 established_expires_epoch_est=x["established_expires_epoch_est"], established_expires_closes_left=x["established_expires_closes_left"],
                 established_expires_ts_est=x["established_expires_ts_est"], established_expires_basis=x["established_expires_basis"],
+                established_until_epoch=x["established_until_epoch"], established_warn=bool(est and x["established_warn"]),
+                established_warn_closes=x["established_warn_closes"],
                 at_risk=at_risk_of(x) if est else False, at_risk_window_closes=AT_RISK_CLOSES,
                 open_epoch=o.get("epoch"), last_close=int(e["epoch"]) if e else None,
                 pending=pending(a), marks=marks(a),

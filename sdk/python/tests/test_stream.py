@@ -93,6 +93,18 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(req.get_header("Accept"), "text/event-stream")
         self.assertIsNone(req.data)
 
+    def test_stream_headers_stay_browser_safe_and_payout_state_helper(self):
+        c = swap(lambda n, req: sse(ev("snapshot", {"v": 3}, 3)), base_url="https://poaswap.io/api/v1")
+        take(c.stream("book", max_reconnects=0, last_event_id="3"), 1)
+        names = sorted(k.lower() for k, _ in c._opener.calls[0].header_items() if k.lower() != "user-agent")
+        self.assertEqual(names, ["accept", "last-event-id"])
+        self.assertRegex(c.user_agent, r"^poascan-python/\d+\.\d+\.\d+ \(\+https://github\.com/jakegallen/poascan")
+        import poascan as P
+        self.assertEqual(P.PAYOUT_STATES, ("verified", "unverified", "unknown"))
+        for x, want in [({"state": "verified"}, "verified"), ({"state": "unverified"}, "unverified"), ({"state": "VERIFIED"}, "unknown"), ({"state": "new"}, "unknown"),
+                        ({}, "unknown"), (None, "unknown"), ("verified", "unknown")]:
+            self.assertEqual(P.payout_state_of(x), want)
+
     def test_bad_arguments(self):
         c = swap(lambda n, req: sse(""))
         with self.assertRaises(ValueError):
@@ -208,7 +220,7 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(judge_fill({**f, "payout": {"state": "unverified"}})["outcome"], "waiting")
         self.assertFalse(judge_fill(f)["done"])
         self.assertFalse(judge_fill({**W(stage="offered", filled=False), "payout": {"state": "verified"}})["done"])
-        self.assertEqual(judge_fill(W(stage="expired", filled=False))["outcome"], "failed")
+        self.assertEqual(judge_fill(W(stage="expired", filled=False))["outcome"], "expired")
         self.assertEqual(judge_fill(W(stage="cancelled"))["outcome"], "failed")
         self.assertEqual(judge_fill(None)["outcome"], "waiting")
 
@@ -255,7 +267,7 @@ class WatchTests(unittest.TestCase):
 
     def test_failed_404_and_error_backoff(self):
         clk = Clock()
-        r = wclient(lambda n, req: js(W(stage="expired", filled=False)), clk).watch_fill(ID, use_stream=False, now=clk.now)
+        r = wclient(lambda n, req: js(W(stage="cancelled", filled=False)), clk).watch_fill(ID, use_stream=False, now=clk.now)
         self.assertEqual((r.outcome, r.done), ("failed", False))
         clk2, starts = Clock(), []
 
@@ -315,7 +327,7 @@ class WatchTests(unittest.TestCase):
 class SpecTests(unittest.TestCase):
     def test_pinned_spec_and_models(self):
         from poascan import _swap_models as M
-        self.assertEqual(SwapClient.SPEC_VERSION, "1.1.9")
+        self.assertEqual(SwapClient.SPEC_VERSION, "1.1.25")
         for name in ("Book", "BookLevel", "BookPair", "BookPayout", "Quote", "QuotePair", "QuoteOffer", "QuoteError"):
             self.assertTrue(hasattr(M, name), name)
         self.assertIn("bids", M.BookPair.__annotations__)

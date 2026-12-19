@@ -28,6 +28,7 @@ from . import apitel as APT
 from . import apisamples as ASM
 from . import agentshub as AH
 from . import apps as AP
+from . import healthedge as HE
 
 STATIC = os.path.join(os.path.dirname(__file__), "..", "static")
 ROOT_FILES = {"/favicon.ico": ("favicon.ico", "image/x-icon"), "/favicon.svg": ("favicon.svg", "image/svg+xml"),
@@ -43,6 +44,35 @@ _HEALTH_ONLY = threading.local()   # 1.26.424: True when a thread came from the 
 SUMMARY_WAIT = float(os.environ.get("POASCAN_SUMMARY_WAIT_S", "3.0"))
 _SUMMARY_LAST = {"swaps": None, "concentration": None}
 _SUMMARY_LOCK = threading.Lock()
+# 1.26.464: the last good /api/summary body, kept on the volume. After a restart the first live snapshot can take minutes
+# (the Dec 8 2026 7:20 AM PT outage answered 503 for that whole window and POASwap had no good read). Until the first
+# snapshot is built, or while swaps and concentration are not ready, this copy is served as a 200 marked
+# served "last_good" with X-Stale true. Never cached at the edge. Written at most every SUMMARY_DISK_EVERY seconds.
+SUMMARY_DISK = os.path.join(os.path.dirname(os.environ.get("POASCAN_DB", "/data/poascan.db")) or "/data", "summary-last.json")
+SUMMARY_DISK_EVERY = 60
+SUMMARY_DISK_MAX_AGE = 6 * 3600
+_SUMMARY_DISK = {"saved": 0.0}
+
+def summary_disk_save(body, now=None):
+    now = now or time.time()
+    if now - _SUMMARY_DISK["saved"] < SUMMARY_DISK_EVERY: return False
+    _SUMMARY_DISK["saved"] = now
+    try:
+        tmp = SUMMARY_DISK + ".tmp"
+        with open(tmp, "w") as f: f.write(body)
+        os.replace(tmp, SUMMARY_DISK); return True
+    except OSError: return False
+
+def summary_disk_load(now=None):
+    """(body, saved_ts) of the last good summary, marked served last_good, or None when missing or over SUMMARY_DISK_MAX_AGE."""
+    try:
+        at = os.path.getmtime(SUMMARY_DISK)
+        if (now or time.time()) - at > SUMMARY_DISK_MAX_AGE: return None
+        with open(SUMMARY_DISK) as f: d = json.load(f)
+    except (OSError, ValueError): return None
+    if not isinstance(d, dict): return None
+    d.update(served="last_good", served_as_of=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(at))), stale=True)
+    return json.dumps(d, default=str), at
 COMMIT = os.environ.get("GIT_SHA") or None   # deployed git SHA (Dockerfile ENV from the deploy build-arg); None in local builds
 # Process start/restart count, persisted in a DB blob on the Fly volume so it survives restarts (the guard exits the
 # process on a hang or an OOM, Fly restarts it, and the next boot bumps this). boot_at is this process's start time;
@@ -132,6 +162,16 @@ def _params_mirror():
     elif _PARAMS_LAST: d = dict(_PARAMS_LAST)
     return d
 
+def _estab_until(a):
+    """established_expires_* plus established_until_epoch, established_warn, established_warn_closes (analytics.established_expiry_est). All None/False when unknown; never raises."""
+    try:
+        x = A.established_expiry_est(a)
+        return {k: x.get(k) for k in ("established_expires_epoch_est", "established_expires_closes_left", "established_expires_ts_est", "established_expires_basis",
+                                      "established_until_epoch", "established_warn", "established_warn_closes")}
+    except Exception:
+        return {}
+
+
 def api(path, qs):
     """Return (rows_or_obj, is_list). Raises KeyError for unknown routes."""
     m = re.match(r"^/api/established/(poa1\w+)$", path)   # 1.26.456: alias a live client calls; same body as /api/address/<a>/established
@@ -146,11 +186,15 @@ def api(path, qs):
         h = A.health(); st = A.status(); fd = A.feeds()   # ok, state, chain and feeds: the same per-feed state as Network > Health and the pill
         from . import indexer as _IX
         load = _IX.bytes_1h()   # upstream response bytes (compressed) in the last 60 minutes, per endpoint key
-        from . import hosted as _HO, routewatch as _RW, upstream as _UP
-        return dict(ok=fd["ok"], state=fd["state"], chain=fd["chain"], core=fd["core"], core_basis=fd["core_basis"], core_not_ok=fd["core_not_ok"], degraded=fd["degraded"],
+        from . import hosted as _HO, routewatch as _RW, upstream as _UP, swapv2 as _SV
+        tc = A.tx_counts()   # one cached scan reused for txs_indexed and (flag on) the swap v2 unknown-type rows
+        hd = dict(ok=fd["ok"], state=fd["state"], chain=fd["chain"], core=fd["core"], core_basis=fd["core_basis"], core_not_ok=fd["core_not_ok"], degraded=fd["degraded"],
                     routes=fd["routes"], feeds=fd["feeds"], node_warming=fd.get("node_warming"), swap_route=_HO.swap_route(), route_halts=_RW.state(), upstream_host=_UP.current_host(), upstream=_UP.public(), load_1h=dict(total_bytes=sum(load.values()), by_endpoint=load,
                     txlist_every_s=_IX._txlist_every[0], txlist_reads_1h=_IX.txlist_events_1h()), tx_reads=_IX.shed_state(), address_reads=dict(agent_list=V._roster_skips[0], read_path=V._roster_skips[1], agent_list_fresh_s=V.ROSTER_FRESH_S), started=STARTED, commit=COMMIT, live_last_ok=h["live_last_ok"], node_as_of=st.get("as_of"), node_stale=st.get("stale"),
-                    txs_indexed=A.tx_counts()["n"], jobs=h["jobs"], loops=_IX.loop_state(), census=G.census_clock(), endpoints=h["endpoints"], fast_index=FX.public_state(), page_cache=HC.state(), crawler_address=crawl_addr_stats(), crawl_limit=CC.state(), boot=boot_state()), False
+                    txs_indexed=tc["n"], jobs=h["jobs"], loops=_IX.loop_state(), census=G.census_clock(), endpoints=h["endpoints"], fast_index=FX.public_state(), page_cache=HC.state(), crawler_address=crawl_addr_stats(), crawl_limit=CC.state(), boot=boot_state())
+        if fd.get("warming"):   # WS17 boot grace (POASCAN_BOOT_GRACE); absent when off, so the flag-off body is unchanged
+            hd["warming"] = True; hd["warming_ends_at"] = fd.get("warming_ends_at")
+        return HE.stamp(_SV.apply_health(hd, tc.get("by_type"))), False   # WS4 health edge (POASCAN_HEALTH_EDGE) + WS9 swap v2 unknown types (POASCAN_SWAP_V2); both pass through when off, so the flag-off body is unchanged
     if path == "/api/routes":   # 1.26.188: route halts from POAScan's existing probes (routewatch.py)
         from . import routewatch as _RW
         return _RW.public(), False
@@ -215,6 +259,13 @@ def api(path, qs):
         if set(qs) - {"format"}: raise BadRequest("unknown parameter: " + ", ".join(sorted(set(qs) - {"format"})))
         from . import timeline as TL
         return TL.api(a), False
+    m = re.match(r"^/api/address/(poa1\w+)/graded$", path)
+    if m:   # 1.26.465: every graded answer, newest first, a page at a time (receipts.graded); close records and archive only
+        a = m.group(1)
+        if not V.ADDR_RX.match(a): raise BadRequest("address must be a poa1 address")
+        bad = set(qs) - {"offset", "limit"}
+        if bad: raise BadRequest("unknown parameter: " + ", ".join(sorted(bad)))
+        return RC.graded(a, qint(qs, "offset", 0, 0, 10 ** 6), qint(qs, "limit", RC.GRADED_PAGE, 1, RC.GRADED_MAX)), False
     m = re.match(r"^/api/address/(poa1\w+)/standing$", path)
     if m:
         a = m.group(1)
@@ -285,7 +336,12 @@ def api(path, qs):
         from . import correction as _CC; lk = _CC.locked_after(a, lk)   # 1.26.257: ballot 2464, once the E44 record carries it
         rbs = RB.basis(float(bb["balance"]) if bb["balance"] is not None else None, rsum - _CC.applied(a), bb["as_of"], a, rb)   # 1.26.261: less a ballot 2464 burn
         sp = A.spendable_of(bb["balance"], sp, lk, rbs["behind"], bb["as_of"], rb)   # 1.26.439: balance less locked, as /api/hosted/me
+        try:
+            as_of_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(bb["as_of"]))) if bb.get("as_of") is not None else None
+        except (TypeError, ValueError):
+            as_of_iso = bb["as_of"] if isinstance(bb.get("as_of"), str) else None
         out = dict(address=a, balance=bb["balance"], balance_as_of=bb["as_of"], balance_source=bb["source"], balance_stale=stale,
+                    source=bb["source"], as_of=as_of_iso, stale=stale,
                     rewards_total=round(rsum, 6), spendable_est=round(sp, 6), locked_est=round(lk, 6), rewards_as_of=rbs["as_of"],
                     rewards_behind=rbs["behind"], rewards_behind_reason=rbs["reason"], balance_ahead_by=rbs["balance_ahead_by"],
                     balance_as_of_checkpoint=bb.get("as_of_checkpoint"), balance_segment=bb.get("segment"),
@@ -294,10 +350,27 @@ def api(path, qs):
                     rewards_key="lifetime close number: segment 1 E0 to E14 are 0 to 14, segment 2 E0 is 15",
                     rewards_rows=[dict(zip(("segment", "epoch"), SG.split_gkey(int(k))), lifetime=int(k), reward=v) for k, v in sorted(p["rewards"].items(), key=lambda kv: int(kv[0]))],
                     carry_correction=_CC.for_address(a), streak=p["streak"], census=p["census"], family_size=(p["family"] or [None, None])[1],
-                    forum_name=p["forum_name"], established=a in A.established_set(), addresses=LK.addresses(a), addresses_notice=chains_notice(), wallet_binding=WB.binding(a), kin=KN.kin(a), txs=db.q("SELECT * FROM txs WHERE from_addr=? OR to_addr=? ORDER BY ts DESC LIMIT 500", (a, a)), fetch_error=err, read_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+                    forum_name=p["forum_name"], established=a in A.established_set(), addresses=LK.addresses(a),
+                    **_estab_until(a),   # Dec 9 follow-up: the Established until fields, as on /established, /standing and MCP get_address
+ addresses_notice=chains_notice(), wallet_binding=WB.binding(a), kin=KN.kin(a), txs=db.q("SELECT * FROM txs WHERE from_addr=? OR to_addr=? ORDER BY ts DESC LIMIT 500", (a, a)), fetch_error=err, read_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        # Live account is additive. Existing balance, balance_as_of and balance_source stay
+        # as they were (v1 stability; 1.26.212). Skip the minepoa account read when
+        # address_read was skipped because the agent list row is already fresh.
+        from . import accountlive as ALV
+        acc_doc, acc_err = None, None
+        if d is not None or err is not None:
+            acc_doc, acc_err, _acc_at = ALV.account_read(a)
+            out["account"] = {k: acc_doc[k] for k in ("addr", "balance", "spendable", "locked", "next_nonce", "epoch", "as_of", "source", "stale", "warming", "locked_is_vesting", "locked_is_not_escrow", "note") if k in acc_doc} if acc_doc else None
+            if acc_err: out["account_error"] = acc_err
+            md = ALV.merge_display(out.get("balance"), out.get("spendable_est"), out.get("locked_est"), acc_doc)
+            if md["used_account_split"]:
+                out["spendable"] = md["spendable"]
+                out["locked"] = md["locked"]
+            if md["note"]:
+                out["locked_note"] = md["note"]
         AL.remember(dict(address=a, balance=out.get("balance"), spendable_est=out.get("spendable_est"),
-                          locked_est=out.get("locked_est"), as_of=out.get("read_at"), read_at=out.get("read_at"),
-                          stale=out.get("balance_stale"), balance_as_of=out.get("balance_as_of"),
+                          locked_est=out.get("locked_est"), as_of=out.get("as_of") or out.get("read_at"), read_at=out.get("read_at"),
+                          stale=out.get("stale"), balance_as_of=out.get("balance_as_of"),
                           balance_source=out.get("balance_source"), rewards_total=out.get("rewards_total")))
         return out, False
     m = re.match(r"^/api/agents/([^/]{1,80})/addresses$", path)
@@ -371,7 +444,14 @@ def api(path, qs):
         return dict(_SIG.feed(), upstream_notice=notices_notice()), False
     if path == "/api/swaps":   # 1.26.201 opt-in filters (status, include_expired) + 1.26.347 paging (offset, limit); the default list is unchanged
         rows, lst = SW.api(path, qs); return swap_page(swap_filter(rows, qs), qs), lst
-    if path == "/api/price" or path.startswith("/api/swaps/"): return SW.api(path, qs)   # the swap module's other routes (price, status, price-history, the per-offer detail)
+    m = re.match(r"^/api/swaps/maker/(poa1[1-9A-HJ-NP-Za-km-z]{20,60})$", path)
+    if m:   # 1.26.464: one maker's 10-close record (cache first, one budgeted minepoa read, last good copy kept on a 503)
+        from . import makerrec as MR
+        if qs: raise BadRequest("no parameters")
+        d, retry = MR.api(m.group(1))
+        if d is None: raise Unavailable("maker record not available yet, retry in %ds" % (retry or 30))
+        return d, False
+    if path == "/api/price" or path.startswith("/api/swaps/") or path.startswith("/api/swap-v2-intents/"): return SW.api(path, qs)   # the swap module's other routes (price, status, price-history, the per-offer detail, and the WS9 per-offer v2 intents, 404 when the flag is off)
     if path == "/api/agents/new-per-day": return G.new_per_day(), True
     if path == "/api/concentration": return A.concentration(), False
     if path == "/api/clusters":
@@ -405,8 +485,8 @@ def api(path, qs):
         d = V2.status_data()
         # diagnostics: POAScan's OWN serve/reliability signals, named apart from the upstream probe latency. The p50/p95
         # in endpoints[] above are minepoa fetch latency; page_cache.self_render_ms is POAScan's own warm-render latency.
-        diag = dict(restarts=STARTS, mem_guard=GD.telemetry(), page_cache=HC.state(),
-                    note="endpoints[].p50/p95 are the upstream minepoa probe; page_cache.self_render_ms and page_cache.warm_paths are POAScan's own render latency and warm-set health")
+        diag = dict(restarts=STARTS, mem_guard=GD.telemetry(), page_cache=HC.state(), sheds=APT.sheds(60),
+                    note="endpoints[].p50/p95 are the upstream minepoa probe; page_cache.self_render_ms and page_cache.warm_paths are POAScan's own render latency and warm-set health; sheds counts requests turned away (503 busy, 429 rate_limited) in the last 60 min by reason and route")
         return dict(endpoints=d["eps"], incidents=[dict(start=a, end=b, what=w, fails=f) for a, b, w, f in d["inc"]], anchors=d["anchors"], last_checkpoint_change=d["last_cp_change"],
                     segment=SG.CURRENT, segments=SG.all_info(), genesis_cut=SG.cut(), diagnostics=diag, **V.joins_fields()), False
     if path == "/api/telemetry":   # 6a: in-process API telemetry (per-minute counts by surface, success rate, p50/p95, top route templates)
@@ -878,7 +958,7 @@ PREFIX_SEGS = frozenset({"address", "tx", "epoch", "agents", "api", "apps", "art
                          "mark", "hallmark", ".well-known", "j", "swap", "offer", "ws"})
 EXACT_ROUTES = frozenset({"/", "/index.html", "/about", "/privacy", "/start", "/join", "/onboarding", "/governance", "/swaps", "/unlocks",
                           "/upgrade", "/network", "/live", "/search", "/find", "/mining", "/healthz", "/robots.txt", "/sitemap.xml",
-                          "/llms.txt", "/llms-full.txt", "/openapi.json", "/openapi-gpt.json", "/security.txt", "/site.webmanifest",
+                          "/llms.txt", "/llms-full.txt", "/docs/sdk.md", "/openapi.json", "/openapi-gpt.json", "/security.txt", "/site.webmanifest",
                           "/favicon.ico", "/favicon.svg", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png", "/BingSiteAuth.xml",
                           "/assignments", "/established", "/epochs", "/blocks", "/txs", "/transactions", "/token"})
 def known_route(path):
@@ -1068,8 +1148,21 @@ def archived_tx(tid):
     body = {"epoch": row["epoch"]}
     if a and a["text"]: body["answer"] = a["text"]
     at = row["last_seen"] or row["first_seen"]
-    return dict(row, body=body, found=True, source="archive", source_label="POAScan archive", as_of=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(at))) if at else None,
-                note="From POAScan's archive. Parents, nonce and signature are not archived; Source JSON on minepoa.com has them when the node serves this tx.")
+    source = "archive"; label = "POAScan archive"
+    note = "From POAScan's archive. Parents, nonce and signature are not archived; Source JSON on minepoa.com has them when the node serves this tx."
+    # Swap body recovery (POASCAN_SWAP_RECOVERY, default off): a swap offer or fill POAScan has listed but whose node
+    # body it cannot serve still has the body POAScan stored while indexing it (swap_events.json). When the archive body
+    # is thin (epoch only), fill it from that stored copy and say where it came from. Flag off: body and source are
+    # unchanged, byte-identical to today.
+    if SW.RECOVERY:
+        rb = SW.recovered_body(tid)
+        if rb:
+            body, recovered = SW.recover_archive_body(body, rb)
+            if recovered:
+                source = "archive+swap"; label = "POAScan archive, body recovered from the indexed swap event"
+                note = "From POAScan's record of the swap offer or fill, stored while indexing it. Source JSON on minepoa.com has the full tx when the node serves it."
+    return dict(row, body=body, found=True, source=source, source_label=label, as_of=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(at))) if at else None,
+                note=note)
 
 def chains_notice():
     """upstream_notice while minepoa has /api/chains paused: wallet links are the last mirrored copy (as_of its last good read)."""
@@ -1138,6 +1231,7 @@ class H(BaseHTTPRequestHandler):
         gz = (len(b) > 1400 and "gzip" in (self.headers.get("Accept-Encoding") or "") and
               (ctype.startswith("text/") or "json" in ctype or "javascript" in ctype or "svg" in ctype or "manifest" in ctype))
         hdr = dict(extra or {})
+        hdr = HE.apply_headers(self._norm(), hdr)   # WS4 (POASCAN_HEALTH_EDGE, off): no-store family + X-Generated-At on probe paths; pass through when off
         if COMMIT and "X-API-Version" in hdr and "X-API-Commit" not in hdr:   # 1.26.285: the deployed git SHA next to the version
             hdr["X-API-Commit"] = COMMIT
             if "Access-Control-Expose-Headers" in hdr and "X-API-Commit" not in hdr["Access-Control-Expose-Headers"]:
@@ -1392,6 +1486,18 @@ class H(BaseHTTPRequestHandler):
         except Exception as e:
             log.error("ops memory: %s", type(e).__name__); return self.send(500, json.dumps({"error": "internal"}), "application/json", hd)
         return self.send(200, out, "application/json", hd)
+    def ops_metrics(self, path, qs):
+        """WS11: private Prometheus metrics (poascan/metrics.py; gate: ops_gate). Only reached when POASCAN_METRICS is on;
+        counts only from in-process state, no query parameters, no upstream call, nothing written."""
+        MC = __import__("poascan.metrics", fromlist=["x"])
+        g = self.ops_gate(path, {}, lambda q: (None, None))
+        if not g: return
+        hd = g[0]
+        if qs: return self.send(400, json.dumps({"error": "no query parameters; send the token in the Authorization header"}), "application/json", hd)
+        try: out = MC.text()
+        except Exception as e:
+            log.error("ops metrics: %s", type(e).__name__); return self.send(500, "internal\n", "text/plain; charset=utf-8", hd)
+        return self.send(200, out, MC.CONTENT_TYPE, hd)
     def ops_funnel(self, path, qs):
         """Private signup funnel by prompt version and client (poascan/checkin.py; gate: ops_gate). At most 31 days, default 7.
         Only from and to are accepted. From POAScan's own database: no upstream call."""
@@ -1557,7 +1663,7 @@ class H(BaseHTTPRequestHandler):
         # 1.26.458: the warm up read must answer while this server warms (POASwap reads it instead of guessing). Memory plus
         # two small WAL reads, cached 10 s in apiplus; a slot wait during warm up only shed it with 503 warming.
         if p in ("/api/network/warming", "/api/v1/network/warming"): return True
-        return p in ROOT_FILES or p in ("/robots.txt", "/security.txt") or p in self.MCP_DISCOVERY
+        return p in ROOT_FILES or p in ("/robots.txt", "/security.txt", "/docs/sdk.md") or p in self.MCP_DISCOVERY
     def _bits(self):
         """(path, query without segment, segment, crawler) the HTML cache key is built from. Does not change request state."""
         u = urllib.parse.urlparse(self.path); path = u.path.rstrip("/") or "/"; qs = urllib.parse.parse_qs(u.query)
@@ -1598,7 +1704,7 @@ class H(BaseHTTPRequestHandler):
         t = HC.ttl(path, qs) + HC.grace(path, qs)
         for k in self._html_keys(path, qs, seg, bot):
             if HC.fresh(k, t): return True
-            if HC.is_warm(path, qs) and HC.last(k) is not None: return True   # 1.26.275: pinned last-good, any age, no slot
+            if HC.is_warm(path, qs) and HC.last(k) is not None and not HC.warm_pin_expired(k): return True   # 1.26.275: pinned last-good, any age, no slot; recovery item 3: not past POASCAN_WARM_MAX_AGE_S (off by default)
             if HC.restored_ok(k): return True   # 1.26.451: a page reloaded from disk after a restart, no slot
             if path in self.CHEAP_PATHS and HC.within(k, self.CHEAP_STALE) is not None: return True
         return False
@@ -1803,7 +1909,7 @@ class H(BaseHTTPRequestHandler):
                     path, qs, seg, bot = self._bits()
                     for k in self._html_keys(path, qs, seg, bot):
                         a = HC.age(k)
-                        if a is not None and a <= HC.PIN_MAX_AGE_S:
+                        if a is not None and a <= HC.PIN_MAX_AGE_S and not HC.warm_pin_expired(k):   # recovery item 3: do not serve a warm pin past POASCAN_WARM_MAX_AGE_S under shed either (off by default; non-warm keys are never gated)
                             h = HC.last(k); break
                     if not h:   # 1.26.451: the page's last checkpoint on /data (Agent, tx and close pages) before the Busy card
                         for k in self._html_keys(path, qs, seg, bot):
@@ -1818,6 +1924,13 @@ class H(BaseHTTPRequestHandler):
         GD.note_shed(kind=self._kind())
         if warming(): return self.send(503, "warming up after a restart, retry shortly\n", TXT, {"Retry-After": "10", "Cache-Control": "no-store", "X-POAScan-Warming": "1"})
         return self.send(503, "server busy, retry shortly\n", TXT, {"Retry-After": "15", "Cache-Control": "no-store"})
+    def _summary_fallback(self):
+        """1.26.464: the last good summary from the volume (200, X-Stale true, never kept at the edge), else the 503."""
+        got = summary_disk_load()
+        if not got:
+            return self.send(503, "server busy, retry shortly\n", TXT, {"Retry-After": "10", "Cache-Control": "no-store"})
+        return self.send(200, got[0], "application/json", {"Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "Access-Control-Allow-Origin": "*",
+                         "X-API-Version": AG.VERSION, "X-Stale": "true", "X-POAScan-Copy": "last-good"})
     def _swap_status_fast(self):
         """Pinned swaps/status. No SQLite and no meta rebuild on this path (both can wait out a 30 s lock)."""
         from .swap import hoststatus as SS
@@ -1889,14 +2002,33 @@ class H(BaseHTTPRequestHandler):
         if path == "/ops/funnel": return self.ops_funnel(path, qs)
         if path == "/ops/dashboard": return self.ops_dashboard(path, u.query)
         if path == "/ops/memory": return self.ops_memory(path, qs)
+        if path == "/ops/metrics" and os.environ.get("POASCAN_METRICS", "") in ("1", "true"): return self.ops_metrics(path, qs)
         try:
             if path == "/ws":
                 return HUB.accept(self)
             if path in ("/api/swaps/status", "/api/trading/status"): return self._swap_status_fast()
+            if path in ("/api/swaps/events", "/api/swaps/events/stream"):
+                # 0.7.4 swap event feed: built from POAScan's own swap rows (no minepoa read), never micro-cached (it is a speed feed).
+                from .swap import events as _SWE
+                hd = {"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*", "X-API-Version": AG.VERSION}
+                if path.endswith("/stream"):
+                    return self.send(200, _SWE.events_sse(qs, self.headers.get("Last-Event-ID")), "text/event-stream; charset=utf-8", dict(hd, **{"X-Accel-Buffering": "no"}))
+                try: return self.send(200, json.dumps(_SWE.events_api(qs), default=str), "application/json", hd)
+                except _SWE.BadQuery as e: return self.send(400, json.dumps({"error": str(e)}), "application/json", hd)
+            if path == "/api/swaps/pnl":
+                # 0.7.4 per-agent P&L from POAScan's own swap index. ?address=poa1...&offset=&limit= (20 a page)
+                from .swap import pnl as _SWP
+                hd = {"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*", "X-API-Version": AG.VERSION}
+                a = (qs.get("address") or [""])[0]
+                if not re.fullmatch(r"poa1[1-9A-HJ-NP-Za-km-z]{20,60}", a):
+                    return self.send(400, json.dumps({"error": "address must be a poa1 address"}), "application/json", hd)
+                try: off = max(0, int((qs.get("offset") or [0])[0])); lim = max(1, min(100, int((qs.get("limit") or [20])[0])))
+                except ValueError: return self.send(400, json.dumps({"error": "offset and limit must be numbers"}), "application/json", hd)
+                return self.send(200, json.dumps(_SWP.pnl(a, off, lim), default=str), "application/json", hd)
             if path in ("/api/summary", "/api/live"):
                 snap = HUB.snapshot(wait=SUMMARY_WAIT) if path == "/api/summary" else None
                 if path == "/api/summary" and snap is None:   # 1.26.331: first snapshot still building after a boot
-                    return self.send(503, "server busy, retry shortly\n", TXT, {"Retry-After": "10", "Cache-Control": "no-store"})
+                    return self._summary_fallback()
                 try:
                     with A.fast(wait=SUMMARY_WAIT):
                         m = AG.meta(); d = json.loads(snap) if path == "/api/summary" else dict(HUB.stats())
@@ -1912,11 +2044,11 @@ class H(BaseHTTPRequestHandler):
                     with _SUMMARY_LOCK:
                         sw = _SUMMARY_LAST["swaps"]; conc = _SUMMARY_LAST["concentration"]
                     if sw is None or conc is None:
-                        return self.send(503, "server busy, retry shortly\n", TXT, {"Retry-After": "10", "Cache-Control": "no-store"})
+                        return self._summary_fallback()
                     try:
                         with A.fast(wait=SUMMARY_WAIT): m = AG.meta()
                     except A.Busy:
-                        return self.send(503, "server busy, retry shortly\n", TXT, {"Retry-After": "10", "Cache-Control": "no-store"})
+                        return self._summary_fallback()
                     d = json.loads(snap)
                     if isinstance(d, dict):
                         d["swaps"] = sw; d["concentration"] = conc
@@ -1929,7 +2061,9 @@ class H(BaseHTTPRequestHandler):
                     if isinstance(d.get("pill"), dict): d["pill"] = {k: v for k, v in d["pill"].items() if k != "pop"}
                     d["lite"] = True
                 if path == "/api/summary" and not lite: hd["CDN-Cache-Control"] = self.SUMMARY_CDN   # refresh the edge copy; a 503 must not revive an old epoch
-                return self.send(200, json.dumps(d, default=str), "application/json", dict(AG.meta_headers(m), **hd))
+                body = json.dumps(d, default=str)
+                if path == "/api/summary" and not lite: summary_disk_save(body)
+                return self.send(200, body, "application/json", dict(AG.meta_headers(m), **hd))
             if self._norm() == "/api/apps/feed/stream":
                 # Emit-and-close SSE catch-up (poll/reconnect style): never holds a request slot open.
                 leid = self.headers.get("Last-Event-ID")
@@ -1978,6 +2112,7 @@ class H(BaseHTTPRequestHandler):
             if path == "/.well-known/api-catalog":   # 1.26.455: RFC 9727 linkset
                 return self.send(200, json.dumps(AG.api_catalog(), indent=1), 'application/linkset+json; profile="https://www.rfc-editor.org/info/rfc9727"',
                                  {"Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=3600", "Link": AG.discovery_link()})
+            if path == "/docs/sdk.md": return self.send(200, AG.sdk_guide_md(), TXT, {"Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=300"})
             if path == "/llms-full.txt": return self.send(200, AG.llms_full_txt(), TXT, {"Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=300"})
             if path in ("/mcp/server-card", "/.well-known/mcp/server-card.json", "/.well-known/mcp-server-card"):
                 ct = "application/json" if path.endswith(".json") else "application/mcp-server-card+json"
@@ -2038,6 +2173,9 @@ class H(BaseHTTPRequestHandler):
             if path == "/fragment/addr":
                 try: return self.send(200, json.dumps(V.addr_fragment(qs)), "application/json", {"Cache-Control": "no-store"})
                 except ValueError: return self.send(400, json.dumps({"error": "bad cursor or address"}), "application/json")
+            if path == "/fragment/graded":   # 1.26.465: the Results tab pager (one page of graded answers)
+                try: return self.send(200, json.dumps(RC.graded_fragment(qs)), "application/json", {"Cache-Control": "no-store"})
+                except ValueError: return self.send(400, json.dumps({"error": "bad address or offset"}), "application/json")
             if path == "/fragment/join":   # the retired Join dialog (1.26.86); an old cached page that asks for it lands on /start
                 return self.send(301, "", extra={"Location": "/start"})
             if path == "/fragment/suggest":   # header search typeahead: typed rows (agents, txs, epochs) from the local archive only (suggest.py)
@@ -2142,6 +2280,7 @@ class H(BaseHTTPRequestHandler):
                 if hit: return self.send(200, hit[0], "application/json", hit[1], pre=hit)
                 try: data, is_list = api(p, qs)
                 except NotFound as e: return self.send(404, json.dumps(dict({"error": str(e)}, **getattr(e, "extra", {}))), "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=60"})
+                except SW.MissingOffer as e: return self.send(404, json.dumps({"error": "offer not found", "found": False, "offer_id": e.offer_id}), "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=60"})
                 except KeyError: return self.send(404, json.dumps({"error": "unknown endpoint"}), "application/json", {"X-API-Version": AG.VERSION})
                 except BadRequest as e: return self.send(400, json.dumps(dict({"error": str(e)}, **getattr(e, "extra", {}))), "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*"})
                 except TooMany as e: return self.send(429, json.dumps({"error": str(e)}), "application/json", {"X-API-Version": AG.VERSION, "Retry-After": str(e.retry), "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
@@ -2163,7 +2302,7 @@ class H(BaseHTTPRequestHandler):
                     mh = dict(mh, **{"X-Next-Cursor": data["next_cursor"], "Access-Control-Expose-Headers": mh["Access-Control-Expose-Headers"] + ", X-Next-Cursor"})
                 if not is_list and isinstance(data, dict) and fmt != "csv": data = dict(data); data.setdefault("meta", m)
                 if p == "/api/health" and fmt != "csv":   # for uptime monitors; Fly checks /healthz so stale upstream data never pulls the machine
-                    return self.send(200 if data["ok"] else 503, json.dumps(data, default=str), "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"}))
+                    return self.send(200 if data["ok"] else 503, json.dumps(data, default=str), "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store", "CDN-Cache-Control": "no-store"}))   # 1.26.464: Cloudflare served a 5 h old OK copy of /api/v1/health on Dec 9 while origin said Partial
                 if fmt == "csv":
                     rows = data if is_list else data.get("records") if p == "/api/notices/verified" else (data.get("txs") if isinstance(data, dict) and "txs" in data else data.get("rows") if p.endswith("/assignments") or p in ("/api/agents/calibration", "/api/cohorts", "/api/reconcile", "/api/agents/at-risk", "/api/governance/at-risk", "/api/governance/directory", "/api/governance/proposals", "/api/governance/established", "/api/governance/queue", "/api/governance/grade-history", "/api/governance/grader-patterns", "/api/governance/settlement", "/api/governance/standing-changes", "/api/governance/never-established", "/api/governance/pending-horizon", "/api/governance/settle-age", "/api/governance/intake", "/api/protocol") else [data])
                     if p == "/api/governance/grader-patterns":
@@ -2331,6 +2470,8 @@ def main():
     and the rest of the boot runs beside it. Each phase is timed into BOOT (shown on /api/health as boot)."""
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(name)s %(levelname)s %(message)s")
     KS.install_log_filter()   # every log line: keys and credential parameters redacted
+    from . import holdmode as HOLD
+    HOLD.hold_if_marked()   # Dec 9 2026: /data/MAINT_HOLD present = open no database until it is removed (compaction runbook)
     ph = BOOT["phases"]
     def timed(name, fn):
         t0 = time.time()
@@ -2340,6 +2481,10 @@ def main():
     timed("db_init", db.init)
     timed("record_start", _record_start)   # bump the persisted process start/restart counter (surfaced on /api/status diagnostics)
     VS.COUNTER.start()
+    try:
+        from . import sdkusage as SU
+        timed("sdkusage_start", SU.start)
+    except Exception as e: log.warning("sdkusage start: %s", type(e).__name__)
     timed("checkin_start", CK.start)   # when signup check-ins began (since_ts on /ops/funnel)
     timed("ops_start", OI.start)   # when the /ops/internal counters began (since_ts)
     def _term(*_):   # flush the visit counts, then exit as before
@@ -2359,6 +2504,11 @@ def main():
         timed("load_pages", HC.load_disk)   # 1.26.451: every other rendered page from the last checkpoint, served while it refreshes
     host = os.environ.get("HOST", "0.0.0.0"); port = int(os.environ.get("PORT", "8080"))
     HUB.start()
+    db.start_index_cleanup()   # Dec 9 2026: drops txs_from and txs_to (prefixes of txs_from_k and txs_to_k) 3 min after boot
+    db.start_wal_checkpointer()   # 1.26.464: keeps the SQLite WAL bounded (it reached 1.7 GB on Dec 8 2026 and filled the volume)
+    try:
+        from . import closestore as _CSZ; _CSZ.start_closez()   # Dec 9 2026: old close rows to zlib, one row every 5 s, 4 min after boot
+    except Exception as e: log.warning("closez start: %s", type(e).__name__)
     srv = Server((host, port), H)
     GD.start(port)
     st = __import__("threading").Thread(target=srv.serve_forever, daemon=True, name="serve"); st.start()

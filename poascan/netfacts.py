@@ -86,7 +86,9 @@ def _num(v):
     try: return float(v)
     except (TypeError, ValueError): return 0.0
 
-FOLDED = {"att_cap_skip_verifiers": "att_cap_skip_from_epoch"}   # 1.26.437: keys shown inside another key's row (tools/params_label_test.py)
+FOLDED = {"att_cap_skip_verifiers": "att_cap_skip_from_epoch",   # 1.26.437: keys shown inside another key's row (tools/params_label_test.py)
+          "swap_v2_deadfill_from_ts": "swap_v2_from_ts", "swap_v2_payer_bind_from_ts": "swap_v2_from_ts", "swap_v2_attest_window_s": "swap_v2_from_ts",
+          "swap_v2_settle_grace_s": "swap_v2_from_ts", "swap_v2_att_skew_s": "swap_v2_from_ts", "external_final_attesters": "external_final_k"}
 
 def params_extra(p=None):
     """[{key, label, value, text}] for the v0.84 params keys present in /api/params (POAScan's hourly copy, no extra read).
@@ -174,6 +176,47 @@ def params_extra(p=None):
     ol = p.get("att_open_log_from_epoch")   # 1.26.438: minepoa v0.142, att records kept only in the open epoch log plus unpacked seals from this epoch (#1724)
     if isinstance(ol, int) and not isinstance(ol, bool):
         out.append(dict(key="att_open_log_from_epoch", label="Open records", value=ol, text=f"E{ol}"))
+    # minepoa v0.155-w1205 (live 12:17 PM PT Dec 5 2026): the attest-batch that brings a fill to 5 qualifying attestations releases its escrow.
+    # att_loose_off_from_epoch is a storage change only (append-only log instead of separate files). Clients are unchanged, so the label is "Log store", not "Loose off".
+    rb = p.get("release_on_att_from_ts")
+    if isinstance(rb, (int, float)) and not isinstance(rb, bool):
+        out.append(dict(key="release_on_att_from_ts", label="Batch release from", value=int(rb), text=_plain_ts(rb)))
+    lo = p.get("att_loose_off_from_epoch")
+    if isinstance(lo, int) and not isinstance(lo, bool):
+        out.append(dict(key="att_loose_off_from_epoch", label="Log store", value=lo, text=f"E{lo}"))
+    # minepoa v0.159.0-ceiling-2283: from this close an Agent's ceiling counts late-settled passing work (the max of in-window and late-settled)
+    cw = p.get("ceiling_settled_work_from_epoch")
+    if isinstance(cw, int) and not isinstance(cw, bool):
+        out.append(dict(key="ceiling_settled_work_from_epoch", label="Ceiling counts late work from", value=cw, text=f"E{cw}"))
+    # minepoa v0.158.3-winb (live 1:30 PM PT Dec 11 2026): attested swap v2. One row for the six swap_v2_* keys, one for external finality.
+    def _dur(s):
+        s = int(s)
+        return f"{s // 3600}h" if s and s % 3600 == 0 else (f"{s // 60}m" if s and s % 60 == 0 else f"{s}s")
+    def _n(v):
+        return isinstance(v, (int, float)) and not isinstance(v, bool)
+    sv = p.get("swap_v2_from_ts")
+    if _n(sv):
+        v = dict(from_ts=int(sv))
+        bits = [_plain_ts(sv)]
+        for k, name in (("swap_v2_deadfill_from_ts", "dead fill"), ("swap_v2_payer_bind_from_ts", "payer bind")):
+            x = p.get(k)
+            if _n(x):
+                v[k[8:]] = int(x)
+                if int(x) != int(sv): bits.append(f"{name} {_plain_ts(x)}")
+        for k, name in (("swap_v2_attest_window_s", "attest"), ("swap_v2_settle_grace_s", "grace"), ("swap_v2_att_skew_s", "skew")):
+            x = p.get(k)
+            if _n(x):
+                v[k[8:]] = int(x)
+                bits.append(f"{_dur(x)} {name}")
+        out.append(dict(key="swap_v2_from_ts", label="Swap v2", value=v, text=" · ".join(bits)))
+    ek = p.get("external_final_k")
+    if _n(ek):
+        ea = p.get("external_final_attesters")
+        out.append(dict(key="external_final_k", label="External finality", value=dict(k=int(ek), attesters=ea if isinstance(ea, str) else None),
+                        text=f"{int(ek)}" + (f" · {ea}" if isinstance(ea, str) and ea else "")))
+    cf = p.get("cp_fallback_from_height")
+    if isinstance(cf, int) and not isinstance(cf, bool):
+        out.append(dict(key="cp_fallback_from_height", label="CP fallback", value=cf, text=f"H{cf:,}"))
     return out
 
 
@@ -645,10 +688,16 @@ def addr_row(a, derived_established):
     tag = '<span class="tag ok">YES</span>' if auth else '<span class="tag">NO</span>'
     bits = []
     if info["since"] is not None: bits.append(f'since E{E(str(info["since"]))}')
-    if info["expires"] is not None: bits.append(f'expires after E{E(str(info["expires"]))}')
+    if info["expires"] is not None:
+        # Dec 9 follow-up: minepoa's expires_after_epoch is the last close the Agent stays established; the engine drops it at
+        # the next close (drop = L + estab_ttl + 1, analytics/estfold). Say it as "until the E<n> close", the same close as the
+        # Established until row, so the two rows agree in wording.
+        try: until = int(info["expires"]) + 1
+        except (TypeError, ValueError): until = None
+        if until is not None: bits.append(f'<span title="minepoa\'s expires_after_epoch {E(str(info["expires"]))}: the last close it stays established; dropped at the next close">until the E{until} close</span>')
     det = (' <span class="dim">· ' + " · ".join(bits) + "</span>") if bits else ""
     drift = flag("Drift", "POAScan's derivation disagrees with the authoritative set for this address.", tone="bad") if auth != bool(derived_established) else ""
-    return ("Established (authoritative)", f'{tag}{det} {drift}')
+    return ("Network read", f'{tag}{det} {drift}')   # Dec 9 follow-up: was "Established (authoritative)", which repeated Established on the card
 
 
 # ---------------------------------------------------------------- close report card (Network > Overview)

@@ -58,6 +58,49 @@ def _ext(chain, addr, tx=False):
     if not e: return f'<span class="mono">{E(short(addr, 6, 4))}</span>'
     return f'<a class="mono" href="{e[1 if tx else 0]}{E(addr)}" target="_blank" rel="noopener noreferrer">{E(short(addr, 6, 4))} ↗</a>'
 
+def take_rows(o):
+    """1.26.464: Takes (counts, last take, take_path when published) and the maker's 10-close Record, for one offer row."""
+    from . import takesview as TV, makerrec as MR
+    rows = TV.detail_rows(o)
+    if o.get("maker"): rows.append(("Record", MR.html(o["maker"], "chips")))
+    return rows
+
+def _v2_extra_rows(o, oid, ch, held, include_proof=True, include_intents=False):
+    """Additive v2 detail rows (release, deadlines, intents, payer, proof) when POASCAN_SWAP_V2 is on and offer is v2."""
+    from . import swapv2 as _SV2
+    if not (_SV2.swap_v2_on() and o.get("version") == 2):
+        return []
+    from .swaprefund import v2_detail_rows
+    intents = None
+    if include_intents and oid and o.get("status") == "open":
+        iv = SC.intents(oid)
+        if isinstance(iv, dict) and isinstance(iv.get("intents"), list):
+            intents = iv["intents"]
+    rows = v2_detail_rows(o, intents=intents, held=held)
+    pr = o.get("proof") if isinstance(o.get("proof"), dict) else None
+    pch = ((pr.get("chain") if pr else None) or ch or "").lower()
+    if o.get("payer"):
+        rows.append(("Payer", f'{net_logo(pch)}{_ext(pch, o["payer"])}'))
+    if include_proof and pr and pr.get("ref"):
+        rows.append(("Proof", f'{net_logo(pch)}{_ext(pch, pr["ref"], tx=True)}'))
+    return rows
+
+def offer_tx_rows(oid):
+    """1.26.464: the Offer, Takes and Record rows for a swap-offer tx itself (/tx/<offer id>); [] when POAScan has no row for it."""
+    o = ((SC.offer(oid) or {}).get("offer")) if oid else None
+    if not o: return []
+    from .swaprefund import state_html, held_detail_rows
+    ch = (o["chain"] or "").lower(); asset = E(o["asset"] or "")
+    held = o.get("status") == "held" or o.get("state_label") == "Pending"
+    o2 = dict(o)
+    if held and (o.get("payment_landed") is not None or o.get("payment_landed_at")): o2.pop("warning", None)
+    from . import swapv2 as _SV2
+    has_v2_ap = bool(_SV2.swap_v2_on() and o.get("version") == 2 and isinstance(o.get("attestation_progress"), dict))
+    out = [("Offer", f'{net_logo(ch)}<b>POA / {asset}</b> {state_html(o2, counts=not (held or has_v2_ap))}')]
+    if held: out.extend(held_detail_rows(o))
+    out.extend(_v2_extra_rows(o, oid, ch, held, include_proof=True, include_intents=True))
+    return out + take_rows(o)
+
 def tx_rows(b, nm=None):
     """Offer and payment-proof rows for swap txs on /tx: pair, amounts, maker and the external-chain payment."""
     out = []; oid = b.get("offer") or ""; pr = b.get("proof") or {}
@@ -68,9 +111,20 @@ def tx_rows(b, nm=None):
         out.append(("To", addr_link(o["maker"], nm, (48, 0)) + ' <span class="dim small">maker</span>'))
         out.append(("Amount", f'<span class="num">{plain(o["poa"], 6)}</span> <span class="unit">POA</span> for <span class="num">{plain(o["want"], 6)}</span> <span class="unit">{asset}</span>'
                     + (f' <span class="dim small">· taker gets {plain(net, 6)} POA after the {fee * 100:g}% fee</span>' if net else "")))
-        from .swaprefund import state_html   # 1.26.448: Pending (node held) with Payment not landed, Released when the node says filled
-        out.append(("Offer", f'{net_logo(ch)}<b>POA / {asset}</b> {state_html(o)}'
+        from .swaprefund import state_html, held_detail_rows
+        # 1.26.463: held offers get Payment landed and attestation counts as their own rows, so those tags stay off the Offer cell
+        held = o.get("status") == "held" or o.get("state_label") == "Pending"
+        o2 = dict(o)
+        if held and (o.get("payment_landed") is not None or o.get("payment_landed_at")):
+            o2.pop("warning", None)
+        from . import swapv2 as _SV2
+        has_v2_ap = bool(_SV2.swap_v2_on() and o.get("version") == 2 and isinstance(o.get("attestation_progress"), dict))
+        out.append(("Offer", f'{net_logo(ch)}<b>POA / {asset}</b> {state_html(o2, counts=not (held or has_v2_ap))}'
                     f'<div class="mono wrap small">{E(oid)}</div>'))
+        if held:
+            out.extend(held_detail_rows(o))
+        out.extend(_v2_extra_rows(o, oid, ch, held, include_proof=not bool(pr.get("ref")), include_intents=False))
+        out.extend(take_rows(o))
     elif oid:
         out.append(("Offer", f'<span class="mono wrap">{E(oid)}</span>'))
     if pr.get("ref"):

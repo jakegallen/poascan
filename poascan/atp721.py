@@ -270,7 +270,9 @@ def ingest(rows, source=""):
                w["total"], w["fee"], w["fee_tick"], w["burn_pct"], w["max_per_addr"], w["title"], w["memo"],
                w["ts"], w["nonce"], w["final"], w["source"], w["valid"], w["reason"]) for w in writes], many=True)
     if changed or any(not known.get(w["txid"]) for w in writes):
-        replay()
+        from . import atpreplay as AR   # 1.26.464: a request path source defers to the atp_flush job
+        if source in AR.DEFER_SOURCES: AR.defer()
+        else: AR.replay()
     return len(writes)
 
 
@@ -284,6 +286,44 @@ def backfill():
     n = ingest([dict(r) for r in rows], "backfill")
     from . import atpreplay as AR
     AR.ensure()
+    return n
+
+
+# WS1 1a: bump to force a full ATP-721 boot replay on the next boot.
+REPLAY_VERSION = 1
+WM_BLOB = "atp:watermark:721"
+VER_BLOB = "atp:replay_version:721"
+
+
+def _tip_rowid():
+    """Highest txs rowid among stored ATP-721 transfer memos (0 when none)."""
+    r = db.q1("SELECT MAX(t.rowid) AS mx FROM txs t WHERE t.type='transfer' AND t.memo LIKE 'ATP-721|%'")
+    return int((r and r["mx"]) or 0)
+
+
+def backfill_incremental():
+    """WS1 1a: same output as backfill(), but replay only the ATP-721 transfer memos archived above the stored
+    rowid watermark. A full replay runs when the watermark blob is missing or REPLAY_VERSION changed. The tip is
+    read before the batch, so a row archived mid-pass is left to the live ingest hook and re-read (idempotently)
+    on the next boot. Local database only."""
+    _ensure()
+    wm = db.get_blob(WM_BLOB)[0] or {}
+    ver = db.get_blob(VER_BLOB)[0] or {}
+    full = (not wm) or (int(ver.get("v") or 0) != REPLAY_VERSION)
+    tip = _tip_rowid()
+    since = 0 if full else int(wm.get("rowid") or 0)
+    rows = [dict(r) for r in db.q(
+        """SELECT t.id, t.type, t.from_addr, t.to_addr, t.amount, t.memo, t.ts, t.final, t.source,
+                  CAST(json_extract(d.json, '$.body.nonce') AS INTEGER) AS nonce
+           FROM txs t LEFT JOIN tx_detail d ON d.id = t.id
+           WHERE t.type='transfer' AND t.memo LIKE 'ATP-721|%' AND t.rowid > ? AND t.rowid <= ?
+           ORDER BY t.rowid ASC""", (since, tip))]
+    n = ingest(rows, "backfill") if rows else 0
+    from . import atpreplay as AR
+    AR.ensure()
+    last_ts = max([int(r.get("ts") or 0) for r in rows] + [int(wm.get("ts") or 0)])
+    db.put_blob(WM_BLOB, {"rowid": tip, "ts": last_ts})
+    db.put_blob(VER_BLOB, {"v": REPLAY_VERSION})
     return n
 
 

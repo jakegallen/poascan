@@ -62,6 +62,58 @@ def unit():
           any(t["endpoint"] == "/api/v1/epoch/{n}/record" for t in top)
           and not any("/epoch/7/" in t["endpoint"] for t in top))
 
+    # sheds by reason: 503 -> busy, 429 -> rate_limited, counted for PAGES too (not just API surfaces)
+    APT._mins.clear()
+    APT.record("/api/v1/txs", 503, 2.0, "application/json")              # API busy shed
+    APT.record("/address/poa19xk7qmfexample8z", 503, 2.0, "text/html")   # PAGE busy shed (must still count)
+    for _ in range(3): APT.record("/tx/" + "a" * 64, 429, 1.0, "text/html")  # PAGE rate-cap sheds
+    APT.record("/api/v1/health", 200, 5.0, "application/json")           # a success: never a shed
+    sh = APT.sheds(60)
+    check("sheds total counts every turned-away request", sh["total"] == 5)
+    check("sheds split 503 busy vs 429 rate_limited", sh["by_reason"] == {"busy": 2, "rate_limited": 3})
+    check("sheds top_endpoints collapses ids and ranks the worst route",
+          sh["top_endpoints"][0]["endpoint"] == "/tx/{hash}" and sh["top_endpoints"][0]["count"] == 3)
+    # page sheds (address/tx HTML) never inflate the API request totals; only the 2 API-surface hits (the 503 on
+    # /api/v1/txs and the 200 on /api/v1/health) count as requests.
+    check("page sheds do not inflate the API request total", APT.snapshot(60)["requests"] == 2)
+    check("snapshot carries the same sheds summary", APT.snapshot(60)["sheds"]["by_reason"] == {"busy": 2, "rate_limited": 3})
+    APT._mins.clear()
+
+    # #397 review 1: a health-report 503 (/api/health, /api/v1/health answer 503 when the feed is degraded) is NOT a shed
+    APT._mins.clear()
+    APT.record("/api/health", 503, 1.0, "application/json")
+    APT.record("/api/v1/health", 503, 1.0, "application/json")
+    APT.record("/api/v1/health/", 503, 1.0, "application/json")   # trailing slash variant
+    sh = APT.sheds(60)
+    check("health-report 503s are excluded from busy sheds", sh["total"] == 0 and sh["by_reason"] == {})
+    check("a health 429 is still a shed (only the status-503 is excluded)",
+          (APT.record("/api/health", 429, 1.0, "application/json"), APT.sheds(60)["by_reason"].get("rate_limited"))[1] == 1)
+    APT._mins.clear()
+
+    # #397 review 2 (privacy): /j check-in paths never store the version/client; they collapse to /j/[check-in]
+    APT._mins.clear()
+    for _ in range(4): APT.record("/j/v2.4/myclient/start", 429, 1.0, "text/html")
+    eps = {e["endpoint"] for e in APT.sheds(60)["top_endpoints"]}
+    check("check-in paths redact to /j/[check-in] (no client id stored)",
+          "/j/[check-in]" in eps and not any("myclient" in e for e in eps))
+    APT._mins.clear()
+
+    # #397 review 3 (security/key): a reserve 503 on a key-shaped, GUID or raw-address path never echoes the path.
+    # The key-shaped and GUID values are assembled from fragments so the secret scanner sees no contiguous token in
+    # the source; the runtime value still trips KS.has_key / GUID_PRE so the redaction is exercised.
+    APT._mins.clear()
+    guid = "3f2a9c1e-1234-4abc-9def-" + "0123456789ab"   # a bare GUID (pasted-key shape)
+    keyish = "/sk_" + "live_" + "a" * 24                 # a key-shaped token
+    b58 = "/H1pogBbfr" + "FNynKCsDscNAXdJ67Y7TgCtc1UFTDk54wDY"  # a raw Solana base58 address (public, not secret)
+    APT.record("/" + guid, 503, 1.0, "text/html")
+    APT.record(keyish, 503, 1.0, "text/html")
+    APT.record(b58, 503, 1.0, "text/html")
+    eps = {e["endpoint"] for e in APT.sheds(60)["top_endpoints"]}
+    check("key/GUID/address shed paths are redacted or bucketed, never echoed",
+          eps <= {"[redacted]", "other"} and not any((keyish[1:] in e or b58[1:] in e or guid in e) for e in eps))
+    check("those three sheds are still counted (total preserved)", APT.sheds(60)["total"] == 3)
+    APT._mins.clear()
+
     # bounded: template cap holds and recording never raises on junk
     APT._mins.clear()
     for i in range(APT.MAX_TMPL + 50): APT.record(f"/api/v1/x{i}", 200, 1.0)

@@ -108,7 +108,7 @@ check("a later per-id body without the fields leaves them unknown, not 0 or fals
       and "payment_attestations" not in api_clear and "fill_attestations" not in api_clear
       and db.q1("SELECT node_phase, qualified_atts, payment_landed, node_fill_atts FROM swaps WHERE offer_id=?", (H1,))["payment_landed"] is None)
 
-IX.apply_node(H1, {"state": "held", "phase": "nope", "qualified_attestations": "2", "payment_landed": "false", "fill_attestations": "1"}, NOW + 2)
+IX.apply_node(H1, {"state": "held", "phase": "nope", "qualified_attestations": "2", "payment_landed": "maybe", "fill_attestations": "1"}, NOW + 2)
 api_bad = enrich_one(H1)
 check("garbage on a per-id body is not stored",
       "phase" not in api_bad and "qualified_attestations" not in api_bad and "payment_landed" not in api_bad
@@ -182,6 +182,32 @@ check("Released API may include the fields; the Pending labels stay off that cel
 check("held stays out of volume and price",
       H1 not in {r["offer_id"] for r in SS.swaps_all() if r["status"] == "filled"}
       and F1 in {r["offer_id"] for r in SS.swaps_all() if r["status"] == "filled"})
+
+# Near-quorum recheck (Plus1, Dec 4): a held fill at 4 of 5 is retried every 60 s, not 10 min.
+N4, N0 = "c" * 64, "d" * 64
+offer(N4, status="held", fill_txid="e" * 64, fill_ts=NOW - 80, node_state="held", node_atts=4, node_checked=NOW - 90, qualified_atts=4)
+offer(N0, status="held", fill_txid="f" * 64, fill_ts=NOW - 80, node_state="held", node_atts=1, node_checked=NOW - 90, qualified_atts=1)
+cands = IX.node_candidates(NOW, limit=50)
+cands_later = IX.node_candidates(NOW + IX.NODE_RECHECK_S + 1, limit=50)
+check("near-quorum held fill is due at 60 s, a low-count fill is not",
+      N4 in cands and N0 not in cands
+      and IX.NODE_RECHECK_NEAR_QUORUM_S == 60 and IX.NODE_NEAR_QUORUM == 4)
+check("low-count held fill is due after NODE_RECHECK_S", N0 in cands_later)
+
+# 0.7.6 (minepoa v0.154-e161): a fill that reached 5 attestations before 12:00 PM PT Dec 5 releases the old way (next re-derive or
+# checkpoint bake), so after activation it is still held at 5. The near-quorum recheck keeps reading the node row every 60 s until
+# /api/swaps/<id> says filled; close records are not read for a release.
+Q5 = "9" * 64
+offer(Q5, status="held", fill_txid="8" * 64, fill_ts=NOW - 3000, node_state="held", node_atts=5, node_checked=NOW - 61, qualified_atts=5)
+check("a pre-activation quorum fill still held at 5 is rechecked at 60 s", Q5 in IX.node_candidates(NOW, limit=50))
+IX.apply_node(Q5, {"state": "held", "payment_attestations": 5}, NOW)
+check("still held after a read: due again 60 s later, not 10 min", Q5 not in IX.node_candidates(NOW + 1, limit=50)
+      and Q5 in IX.node_candidates(NOW + IX.NODE_RECHECK_NEAR_QUORUM_S + 1, limit=50))
+IX.apply_node(Q5, {"state": "filled", "payment_attestations": 5, "fill_txids": ["8" * 64]}, NOW + 70)
+check("once /api/swaps/<id> says filled the offer is not read again", Q5 not in IX.node_candidates(NOW + 10 * IX.NODE_RECHECK_S, limit=50))
+import inspect
+check("release detection reads the node per-offer row, not close records", "/api/swaps/" in inspect.getsource(IX.job_node_states)
+      and "escrow_refunds" not in inspect.getsource(IX.job_node_states))
 
 print("FAILED: " + ", ".join(fails) if fails else "all ok")
 sys.exit(1 if fails else 0)

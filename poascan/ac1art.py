@@ -7,7 +7,7 @@ the Art tab automatically. This module never fetches a remote image and never em
 SVG. Incomplete or failed seals are skipped.
 """
 import base64, hashlib, os, re, threading, time
-from . import db
+from . import db, ac1multi as _AC1
 
 CID_RE = re.compile(r"^[0-9a-f]{8,32}$")
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -326,42 +326,80 @@ def assemble(cid, rows=None):
         like_m = "AC1|m|" + cid + "|%"
         like_s = "AC1|s|" + cid + "|%"
         rows = db.q(
-            "SELECT id, from_addr, memo, ts, final FROM txs "
-            "WHERE type='transfer' AND final=1 AND (memo LIKE ? OR memo LIKE ?) "
-            "ORDER BY ts, id",
+            "SELECT t.id AS id, t.from_addr AS from_addr, t.to_addr AS to_addr, t.memo AS memo, t.ts AS ts, t.final AS final, "
+            "CAST(json_extract(d.json, '$.body.nonce') AS INTEGER) AS nonce "
+            "FROM txs t LEFT JOIN tx_detail d ON d.id = t.id "
+            "WHERE t.type='transfer' AND t.final=1 AND (t.memo LIKE ? OR t.memo LIKE ?) "
+            "ORDER BY t.ts, t.id",
             (like_m, like_s),
         )
-    parts, seals, author = {}, [], None
+    by_author = {}
     for r in rows:
         p = parse_ac1_art(r.get("memo") or "")
         if not p or p.get("cid") != cid:
             continue
-        ts, tid = int(r.get("ts") or 0), r.get("id") or ""
-        if p["op"] == "m":
-            prev = parts.get(p["part"])
-            if prev is None or (ts, tid) < (prev[0], prev[1]):
-                parts[p["part"]] = (ts, tid, p["text"], p["total"], r.get("from_addr"))
-        elif p["op"] == "s":
-            seals.append((ts, tid, p["sha"], r.get("from_addr")))
-    if not parts:
+        a = r.get("from_addr") or ""
+        seal = p["op"] == "s"
+        by_author.setdefault(a, []).append(dict(
+            id=r.get("id") or "", author=a, to=r.get("to_addr"), ts=int(r.get("ts") or 0), nonce=r.get("nonce"),
+            msgid=cid, seq=0 if seal else p["part"], total=0 if seal else p["total"],
+            value=p["sha"] if seal else p["text"]))
+    if not any(w["seq"] > 0 for ws in by_author.values() for w in ws):
         return dict(ok=False, reason="no_parts", cid=cid)
-    totals = {v[3] for v in parts.values()}
-    if len(totals) != 1:
-        return dict(ok=False, reason="mixed_total", cid=cid)
-    total = next(iter(totals))
-    if total > MAX_PARTS:
-        return dict(ok=False, reason="too_many_parts", cid=cid, total=total)
-    missing = [i for i in range(1, total + 1) if i not in parts]
-    if missing:
-        return dict(ok=False, reason="incomplete", cid=cid, have=len(parts), total=total, missing=missing)
-    if not seals:
-        return dict(ok=False, reason="no_seal", cid=cid, have=len(parts), total=total)
-    seals.sort(key=lambda x: (x[0], x[1]))
-    seal_sha = seals[0][2]
-    joined = "".join(parts[i][2] for i in range(1, total + 1))
-    if len(joined) > MAX_JOINED:
-        return dict(ok=False, reason="too_large", cid=cid)
-    joined_sha = hashlib.sha256(joined.encode("utf-8")).hexdigest()
+    # One record per author. Another address reusing the msgid never joins or changes this author's parts or seal.
+    recs = _AC1.records([w for ws in by_author.values() for w in ws])
+    cands = []
+    for (a, _mid), rec in recs.items():
+        held = rec["held"]
+        if not any(s > 0 for s in held):
+            continue
+        c = dict(author=a, rec=rec, ok=False, reason=None)
+        total = rec["parts_total"]
+        c["total"] = total
+        if total > MAX_PARTS:
+            c["reason"] = "too_many_parts"
+        else:
+            missing = [i for i in range(1, total + 1) if i not in held]
+            if missing:
+                c.update(reason="incomplete", have=len([s for s in held if 0 < s <= total]), missing=missing)
+            elif 0 not in held:
+                c.update(reason="no_seal", have=len([s for s in held if 0 < s <= total]))
+            else:
+                joined = "".join(held[i]["value"] for i in range(1, total + 1))
+                if len(joined) > MAX_JOINED:
+                    c["reason"] = "too_large"
+                else:
+                    js = hashlib.sha256(joined.encode("utf-8")).hexdigest()
+                    c.update(joined=joined, joined_sha=js, seal_sha=held[0]["value"])
+                    if js != held[0]["value"]:
+                        c["reason"] = "seal_mismatch"
+                    else:
+                        c["ok"] = True
+        first = _AC1.first_written([w for w in rec["writes"]])
+        c["first"] = (first.get("ts") or 0, first.get("id") or "")
+        cands.append(c)
+    good = [c for c in cands if c["ok"]]
+    pick = min(good or cands, key=lambda c: c["first"])
+    rec = pick["rec"]
+    flags = dict(contested=bool(rec["contested"]))
+    if rec["variants"]:
+        flags["variants"] = rec["variants"]
+    if len(set(a for (a, _m) in recs)) > 1:
+        # other addresses wrote parts or seals under this msgid: separate records, listed, never applied here
+        flags["other_authors"] = sorted(set(a for (a, _m) in recs) - {pick["author"]})
+    if not pick["ok"]:
+        out = dict(ok=False, reason=pick["reason"], cid=cid, total=pick.get("total"))
+        for k in ("have", "missing", "joined_sha", "seal_sha"):
+            if k in pick:
+                out[k] = pick[k]
+        out.update(flags)
+        return out
+    parts = {i: (None, None, rec["held"][i]["value"], None, pick["author"]) for i in range(1, pick["total"] + 1)}
+    seals = [(rec["held"][0].get("ts") or 0, rec["held"][0].get("id") or "", rec["held"][0]["value"], pick["author"])]
+    total = pick["total"]
+    joined = pick["joined"]
+    joined_sha = pick["joined_sha"]
+    seal_sha = pick["seal_sha"]
     if joined_sha != seal_sha:
         return dict(ok=False, reason="seal_mismatch", cid=cid, joined_sha=joined_sha, seal_sha=seal_sha,
                     have=total, total=total)
@@ -384,7 +422,7 @@ def assemble(cid, rows=None):
     info = raster_info(raw, mime)
     return dict(ok=True, reason=None, cid=cid, joined_sha=joined_sha, seal_sha=seal_sha,
                 file_sha=file_sha, mime=mime, raw=raw, have=total, total=total,
-                addr=author, seal_txid=seals[0][1], seal_ts=seals[0][0],
+                addr=author, seal_txid=seals[0][1], seal_ts=seals[0][0], **flags,
                 width=info.get("width"), height=info.get("height"),
                 frames=info.get("frames") or 1, ms=info.get("ms"))
 
@@ -482,7 +520,7 @@ def _describe(cid, assembled=None, via=None, gif=None, still=None, reason=None, 
                     frames=known.get("frames") or 1, ms=known.get("ms"))
     name = known.get("name") or cid
     blurb = known.get("blurb") or _blurb(info)
-    return dict(
+    out = dict(
         id=cid, name=name, credit=known.get("credit"), blurb=blurb,
         addr=(assembled or {}).get("addr") or known.get("addr"),
         official=OFFICIAL, official_note=OFFICIAL_NOTE,
@@ -498,7 +536,12 @@ def _describe(cid, assembled=None, via=None, gif=None, still=None, reason=None, 
         mime=(assembled or {}).get("mime") or known.get("mime"),
         seal_txid=(assembled or {}).get("seal_txid"),
         seal_ts=(assembled or {}).get("seal_ts"),
+        contested=bool((assembled or {}).get("contested")),
     )
+    for k in ("variants", "other_authors"):
+        if (assembled or {}).get(k):
+            out[k] = assembled[k]
+    return out
 
 
 def _keep(cid, out, g0):

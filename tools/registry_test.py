@@ -14,7 +14,7 @@ def check(name, ok):
     print(("ok   " if ok else "FAIL ") + name); ok or fails.append(name)
 
 # sha256 of poascan/indexer.py ALLOWED.pattern (1.26.98: adds the keyless /chain/<id>/api/tx/<txid> and /api/tx/<txid> reads on minepoa.com); review any change
-ALLOWED_SHA = "f665e2b04a61e8c096420248db54a19c07d67c33e9e4d1de59f0067ddd21f999"   # 1.26.448: + swaps/<64 hex> (keyless public per-offer node state, at most 3 a run, each offer rechecked at most every 10 min). facts cross check: + network-facts, established (+ /<poa1 addr>), close-report, settled and expiry-schedule (all keyless public GETs on minepoa.com, read through indexer.fetch on the same hourly cadence). 1.26.232: + join-pow (keyless, every 5 min, kind and bits only). 1.26.187: + links (the bulk keyless /api/links list, addr and vault publicId; 1.26.158 added assignments/<poa1 addr>). 1.26.324: + /api/epochs/<n> (keyless public per-epoch close body; the index at /api/epochs was already allowlisted)
+ALLOWED_SHA = "5d31d943eeda97e565ff7076a2534f3b6cf29e342c9637f1ead57c2626d7cdce"   # WS9 (POASCAN_SWAP_V2, #335): + swap-v2-intents/<64 hex> (keyless public per-offer v2 reservation/intent rows on minepoa.com, read-only GET, pulled only by the flag-gated v2 scanner cadence; flag off never calls it). Still minepoa-only, no poaswap. 1.26.464: + swaps/maker/<poa1 addr> (keyless public 10-close maker record; one GET per address, cached 10 min, visitor budget 8 burst then 1 per 5 s, never from a crawler). + account/<poa1 addr> (keyless live account view: balance, spendable, locked, next_nonce). 1.26.448: + swaps/<64 hex> (keyless public per-offer node state, at most 3 a run; near-quorum held fills rechecked every 60 s, others every 10 min). facts cross check: + network-facts, established (+ /<poa1 addr>), close-report, settled and expiry-schedule (all keyless public GETs on minepoa.com, read through indexer.fetch on the same hourly cadence). 1.26.232: + join-pow (keyless, every 5 min, kind and bits only). 1.26.187: + links (the bulk keyless /api/links list, addr and vault publicId; 1.26.158 added assignments/<poa1 addr>). 1.26.324: + /api/epochs/<n> (keyless public per-epoch close body; the index at /api/epochs was already allowlisted)
 
 def js_code(n=2000):
     """Run the app.js generator logic (same alphabet and mapping) with Python's CSPRNG standing in for getRandomValues."""
@@ -53,10 +53,14 @@ def unit():
     for dp, _, fs in os.walk(os.path.join(ROOT, "poascan")):
         for fn in fs:
             if not fn.endswith(".py"): continue
-            s = open(os.path.join(dp, fn)).read()
+            path = os.path.join(dp, fn); rel = os.path.relpath(path, ROOT).replace(os.sep, "/")
+            s = open(path).read()
             if fn == "swapflag.py":   # the one allowed read: POASwap's public swap status, plain GET, nothing else
                 check("swapflag.py: only the public status URL, GET only, no regcode", "regcode" not in s and "data=" not in s and "method=" not in s
                       and set(re.findall(r"https://poaswap\.io[^\s\"',)]*", s)) <= {"https://poaswap.io/api/v1/swaps/status", "https://poaswap.io/start"}); continue
+            if rel == "poascan/swap/reference.py":   # the other allowed read: POASwap's public price and fx, plain GET, nothing else
+                check("swap/reference.py: only the public price and fx routes, GET only, no regcode", "regcode" not in s and "data=" not in s and "method=" not in s
+                      and set(re.findall(r"/api/v1/[a-z]+", s)) <= {"/api/v1/price", "/api/v1/fx"}); continue
             if "urlopen" in s or "http.client" in s or "socket" in s:
                 check(f"outbound module {fn} never names poaswap", "poaswap" not in s.lower() and "regcode" not in s)
     from poascan import indexer as IX
