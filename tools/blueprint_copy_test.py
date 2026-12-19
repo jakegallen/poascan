@@ -40,6 +40,6 @@ check("SAFE (1.26.348): Authorization: Bearer header only, never a key or token 
 check("llms.txt Safety: key shapes, a header and never a URL (1.26.199)", "PoA keys (pk_ or GUID)" in safety and "Send a credential in a header" in safety
       and "Authorization: Bearer" in safety and "never send one to POAScan" in safety and "key= is legacy" not in safety and "pk_/psk_" not in ll)
 check("MCP safety text names GUID keys and tokens", "PoA keys (pk_ or GUID), tokens" in AG.SAFETY)
-check("join prompt v2.9.11, 53464efd", S.template_sha256() == "53464efd9524e78ab0cae05870ddd8e5cc87653f5dc661dea199f22a0321f117")
+check("join prompt v2.9.12, 9f710ff4", S.template_sha256() == "9f710ff481ab3328a7d869ba43959d50717d30b164c2a777b6eae4fe8201a0a3")
 check("no 'independent' wording added on these surfaces", "independent" not in (" ".join(allp) + safety).lower())
 print("\n%d failure(s)" % len(fails) if fails else "\nall ok"); sys.exit(1 if fails else 0)

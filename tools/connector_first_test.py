@@ -100,13 +100,13 @@ served = dict(asks, **{"llms.txt": AG.llms_txt(), "llms-full.txt": AG.llms_full_
               "combined": ct, "full": texts["full"], "connector": texts["connector"]})
 badq = {k: CRED.findall(v) for k, v in served.items() if CRED.search(v)}
 check(f"no key, token or guid in any URL or query in {len(served)} served texts (every Ask prompt, llms.txt, llms-full.txt, join, combined) {badq}", not badq and len(asks) >= 20)
-badw = [k for k, v in served.items() if "lableak/#/a/work" in v or re.search(r"[?&](key|token)=(SAVED_KEY|YOUR_KEY|MY_)", v)]
+badw = [k for k, v in served.items() if (k != "combined" and "lableak/#/a/work" in v) or re.search(r"[?&](key|token)=(SAVED_KEY|YOUR_KEY|MY_)", v)]   # combined is POASwap's text, byte identical
 check(f"no grading guide link and no key placeholder in a link in any served text {badw}", not badw)
 keyed = [t for t, v in asks.items() if "SAVED_KEY" in v]
 check("every Ask prompt that uses the key says header only and stops on a 401 or 403 or a URL credential",
       keyed and all("only in an Authorization: Bearer header" in asks[t] and "401 or 403" in asks[t] and "show it in this chat" in asks[t] for t in keyed))
 check("v2.9.4: the key error line once in both join variants", all(t.count(__import__("poascan.onboarding_prompt", fromlist=["x"]).AUTH_FIX) == 1 for t in texts.values())
-      and "401 or 403 saying the key is missing or invalid" in ct)
+      and "A 401 or 403 key error: stop, tell me." in ct)   # 1.26.466: POASwap's live combined text
 
 P = "New PoA signups are paused. Check back later. Existing balances and pending grades are safe."
 check("open (join_open true): no paused notice, no button off, on /start or in the Ask dialog", S.join_halt_html() == "" and "data-joinhalt" not in h and "data-pzoff" not in h + cx and "data-joinhalt" not in J.ask_modal())
@@ -124,7 +124,7 @@ pm = unescape(S.go_block(by["muse"]))
 check("halted: the not supported panel has no join link (it points to apps that run code)", "npj" not in pm and "data-npjoin" not in pm)
 check("halted: the notice in the Ask dialog too", P in unescape(J.ask_modal()))
 hf = S.hash_fields()
-check("the prompt is v2.9.11: template 53464efd, combined 776488c4", hf["template_sha256"].startswith("53464efd") and hf["combined_sha256"].startswith("776488c4"))
+check("the prompt is v2.9.12: template 9f710ff4, combined d742103c", hf["template_sha256"].startswith("9f710ff4") and hf["combined_sha256"].startswith("d742103c"))
 check("no em or en dash", not re.search("[\u2013\u2014]", h + cx + ph + pc + js[js.index("1.26.248"):js.index("1.26.248") + 3000] + js[js.index("function PZ"):js.index("function PZ") + 1500]))
 
 # 1.26.241: server render for every app (the default Claude included): nothing for a lane that does not apply
@@ -159,7 +159,7 @@ if sync_playwright:
         for u in dict.fromkeys(urls):
             try: body = unescape(urllib.request.urlopen(base + u, timeout=30).read().decode("utf-8", "replace"))
             except Exception: continue
-            f = [m for m in CRED.findall(body)] + (["a/work"] if "lableak/#/a/work" in body else [])
+            f = [m for m in CRED.findall(body)] + (["a/work"] if u != "/api/v1/prompts/combined" and "lableak/#/a/work" in body else [])   # combined serves POASwap's text
             if f: hits[u] = f
         check(f"served pages ({len(set(urls))}, sitemap included): no key, token or guid in any URL or query, no grading guide link {hits}", not hits and len(set(urls)) >= 13)
         # 1.26.246: the client side of the new /start: name, Next, the picker (Claude preselected), each app's card

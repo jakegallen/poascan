@@ -101,7 +101,7 @@ def main():
           and [x for x in r["rows"] if x["address"] == NEXT][0]["marks_latest"] == 2)
     check("tracker: EmBot-Lantern's Standing Watch, https, no query or referral code", SD.TRACKER == "https://embot-lantern.codeberg.page/poa-field-guide/standing/" and "?" not in SD.TRACKER and SD.TRACKER_BY == "EmBot-Lantern")
     from poascan import start as S
-    check("join prompt template_sha256 is v2.9.11 (53464efd)", S.template_sha256() == "53464efd9524e78ab0cae05870ddd8e5cc87653f5dc661dea199f22a0321f117")
+    check("join prompt template_sha256 is v2.9.12 (9f710ff4)", S.template_sha256() == "9f710ff481ab3328a7d869ba43959d50717d30b164c2a777b6eae4fe8201a0a3")
     fixture_checks()
     sp = socket.socket(); sp.bind(("127.0.0.1", 0)); port = sp.getsockname()[1]; sp.close(); base = f"http://127.0.0.1:{port}"
     env = dict(os.environ, PORT=str(port), HOST="127.0.0.1", POASCAN_INDEXER="0", POA_BASE="http://127.0.0.1:9", SWAP_FLAG_URL="")

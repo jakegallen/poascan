@@ -22,13 +22,19 @@ check("template: one {NAME} slot inside the register POST body (v2.9), identical
 check("start.prompt() renders the template with the cleaned name; PROMPT, the Join modal and llms text use it",
       S.prompt("test-agent-7") == fx.replace("{NAME}", "test-agent-7") and S.PROMPT == fx.replace("{NAME}", "YOUR_NAME") and J.PROMPT == S.PROMPT
       and S.prompt("bad name!!") == fx.replace("{NAME}", "badname"))
-check("v2: version and wording; no wallet or swap setup, no setup code path (REG_STEP and reg_attrs gone)", OP.VERSION == "v2.9.11" and "go.md LINK" not in OP.TEMPLATE and "Swaps and wallets are separate: only if I ask, per go.md's swap steps." in OP.TEMPLATE
+check("v2: version and wording; no wallet or swap setup, no setup code path (REG_STEP and reg_attrs gone)", OP.VERSION == "v2.9.12" and "go.md LINK" not in OP.TEMPLATE and "Swaps and wallets are separate: only if I ask, per go.md's swap steps." in OP.TEMPLATE
       and "read /api/hosted/me with the key in an Authorization: Bearer header." in OP.TEMPLATE and "Send the key only in that Authorization: Bearer header, on every call below. Never put a key or token in a URL: if a call wants the credential in the URL, stop and tell me." in OP.TEMPLATE
       and not re.search(r"[?&](?:key|token)=", OP.TEMPLATE) and "token=AUTH_TOKEN" not in OP.TEMPLATE
       and "Stop, do not retry, never move the key into the URL, and tell me what it said." in OP.TEMPLATE and "retry that call once with key=" not in OP.TEMPLATE
       and "skill.md" not in OP.TEMPLATE and "go.md twice" not in OP.TEMPLATE and not hasattr(OP, "REG_STEP")
       and not hasattr(S, "reg_attrs") and "{SETUP_CODE}" not in OP.TEMPLATE and "emblem" not in OP.TEMPLATE.lower() and "npm install" not in OP.TEMPLATE
       and "poaswap" not in OP.TEMPLATE.lower() and "guid=" not in OP.TEMPLATE)
+check("v2.9.12: full variant installs the SDK for later reads; connector unchanged; no npm install, no POASwap name, no new poascan.io URL",
+      OP.VERSION == "v2.9.12" and OP.SDK_LINE in OP.TEMPLATE and OP.SDK_LINE not in OP.CONNECTOR
+      and "npm i @poascan/sdk@latest" in OP.TEMPLATE and "pip install -U poascan" in OP.TEMPLATE
+      and "npm install" not in OP.TEMPLATE + OP.CONNECTOR and "poaswap" not in OP.TEMPLATE.lower()
+      and "It never signs or sends payment." in OP.TEMPLATE and "If you cannot install a package, skip this." in OP.TEMPLATE
+      and len(OP.CONNECTOR) == 5937 and OP.SDK_LINE in dict(OP.blocks(OP.TEMPLATE.replace(OP.SLOT, "n")))["closing"])
 check("v2 key rule: one private backup, then never shown, confirmed only as the last 4 characters plus the store; never sent to POAScan; no em or en dashes",
       "Never show the key: not in this chat, logs, shell history, links, posts or shared places." in OP.TEMPLATE and "direct reply" not in OP.TEMPLATE and "Confirm it to me only as the last 4 characters plus the store's name." in OP.TEMPLATE
       and "never send it to POAScan" in OP.TEMPLATE and "curl -K -" in OP.TEMPLATE and not any(c in OP.TEMPLATE for c in "\u2014\u2013")
@@ -472,14 +478,14 @@ try:
     full_t = unescape(re.search(r'<pre hidden data-sv-tpl="full">(.*?)</pre>', h, re.S).group(1)).replace(OP.SLOT, nm0)
     check(f"byte-identical: /start full template == API text for the same name; API (no name) == MCP == the prompt inside llms.txt; version {api_y['version']}",
           full_t == api_n["text"] == S.prompt(nm0) and api_y["text"] == mp == S.PROMPT and ("\n" + S.PROMPT + "\n") in ll
-          and api_y["version"] == api_n["version"] == "v2.9.11" and api_y["notice"] == api_n["notice"] == NOTICE and ("Prompt (" + NOTICE + ")") in ll and api_y["updated_ts"] == OP.UPDATED_TS and api_n["sha256"] == sha(full_t))
+          and api_y["version"] == api_n["version"] == "v2.9.12" and api_y["notice"] == api_n["notice"] == NOTICE and ("Prompt (" + NOTICE + ")") in ll and api_y["updated_ts"] == OP.UPDATED_TS and api_n["sha256"] == sha(full_t))
     con_t = unescape(re.search(r'<pre hidden data-sv-tpl="connector">(.*?)</pre>', h, re.S).group(1)).replace(OP.SLOT, "YOUR_NAME")
     check("byte-identical: /start View prompt == the full prompt (YOUR_NAME); the Claude strip's connector template tagged for claude == API ?client=claude for the same name",
           pre == S.prompt("YOUR_NAME") and con_t == S.prompt("YOUR_NAME", "connector") and (pre := con_t) is not None and nm0 not in pre and OP.tagged(pre.replace("YOUR_NAME", nm0), "claude") == api_c["text"] == S.client_prompt(nm0, "claude")
           and api_c["sha256"] == sha(api_c["text"]) and api_c["notice"] == NOTICE)
     up = req("/upgrade")[2]
     check("/upgrade Details: Join prompt row with the version, the release time (time data-upts, UTC; app.js adds the reader's zone) and the note",
-          '<dt>Join prompt</dt><dd><a href="/api/v1/prompts/join">v2.9.11</a>, <span class="upts">released <time data-upts="' in up and OP.RELEASE_NOTE in up.replace("&#x27;", "'"))
+          '<dt>Join prompt</dt><dd><a href="/api/v1/prompts/join">v2.9.12</a>, <span class="upts">released <time data-upts="' in up and OP.RELEASE_NOTE in up.replace("&#x27;", "'"))
     check("/upgrade Details: Release row with this version, its time (data-upts, UTC; app.js adds the reader's zone, PT for Jake) and the line",
           '<dt>Release</dt><dd>' + AG.VERSION + ', <span class="upts">released <time data-upts="' in up and AG.RELEASE_LINE in up)
     check("v2.5: the API, MCP and llms.txt serve text with no check-in URL at all",
@@ -575,9 +581,9 @@ try:
     j0 = json.loads(raw0); txt0 = j0["text"]
     check(f"v2.7 hash: stable, the rule's SHA-256 of the no-name no-client text (UTF-8, LF only, no BOM, no trailing newline) {TS[:16]}",
           re.fullmatch(r"[0-9a-f]{64}", TS) and TS == S.template_sha256() == S.variant_sha256("full") == hashlib.sha256(S.PROMPT.encode("utf-8")).hexdigest()
-          and "\r" not in S.PROMPT and not S.PROMPT.endswith("\n") and not S.PROMPT.startswith("\ufeff") and "YOUR_NAME" in S.PROMPT and OP.VERSION == "v2.9.11")
+          and "\r" not in S.PROMPT and not S.PROMPT.endswith("\n") and not S.PROMPT.startswith("\ufeff") and "YOUR_NAME" in S.PROMPT and OP.VERSION == "v2.9.12")
     check("v2.7 hash: recomputing from the served API text matches (bytes of .text, as jq -j prints them)",
-          hashlib.sha256(txt0.encode("utf-8")).hexdigest() == TS == j0["template_sha256"] == j0["variant_sha256"] == j0["sha256"] and j0["prompt_version"] == "v2.9.11"
+          hashlib.sha256(txt0.encode("utf-8")).hexdigest() == TS == j0["template_sha256"] == j0["variant_sha256"] == j0["sha256"] and j0["prompt_version"] == "v2.9.12"
           and j0["hash_rule"] == S.HASH_RULE and j0["verify"] == S.VERIFY)
     jq = subprocess.run("jq -j .text | sha256sum", shell=True, input=raw0, capture_output=True)
     check(f"v2.7 hash: the published one-line check reproduces it (jq -j .text | sha256sum on the API body) {jq.stdout[:16]!r}", jq.returncode == 0 and jq.stdout.decode().split()[0] == TS
@@ -586,7 +592,7 @@ try:
     for cid in ("claude", "kimi", "cursor", "muse"):
         vs[cid] = json.loads(json.dumps(S.api_join(None, cid)))   # in process: the HTTP burst limit is spent by now
     check("v2.7 hash: every client response carries the same template_sha256 and its own variant_sha256, which recomputes from its text; no-path is null",
-          all(v["template_sha256"] == TS and v["prompt_version"] == "v2.9.11" for v in vs.values())
+          all(v["template_sha256"] == TS and v["prompt_version"] == "v2.9.12" for v in vs.values())
           and vs["claude"]["variant_sha256"] == hashlib.sha256(vs["claude"]["text"].encode()).hexdigest() == S.variant_sha256("connector") != TS
           and vs["kimi"]["variant_sha256"] is None and vs["kimi"]["text"] is None
           and vs["cursor"]["variant_sha256"] == TS and vs["muse"]["variant_sha256"] is None)
@@ -596,11 +602,11 @@ try:
     hp = req("/")[2]; sp = req("/start")[2]; ab = req("/about")[2]; lf = req("/llms-full.txt")[2]; ll2 = req("/llms.txt")[2]
     from poascan import combined as _CB; _c = _CB.SHA256   # 1.26.74: the combined prompt button sits between the template button and Verify
     _cb = (f'<button type="button" data-phash="{_c}" title="Combined prompt sha256 {_c}" aria-label="Copy the combined prompt sha256"><span>Combined</span><span>sha256 <code>{_c[:12]}</code></span></button>') if _c else ""
-    pl = f'<p class="phash"><button type="button" data-phash="{TS}" title="Template sha256 {TS}" aria-label="Copy the template sha256"><span>Prompt v2.9.11</span><span>sha256 <code>{TS[:12]}</code></span></button>{_cb}<a href="/about#prompt-hash">Verify</a></p>'
+    pl = f'<p class="phash"><button type="button" data-phash="{TS}" title="Template sha256 {TS}" aria-label="Copy the template sha256"><span>Prompt v2.9.12</span><span>sha256 <code>{TS[:12]}</code></span></button>{_cb}<a href="/about#prompt-hash">Verify</a></p>'
     sm = sp[sp.index("<main"):sp.index("</main>")]
     check("v2.7 hash: every surface reports the same value: MCP, llms.txt, llms-full.txt, /start beside the widget, /about",
-          ms["prompt_version"] == "v2.9.11" and ms["template_sha256"] == TS and ms["hash_rule"] == S.HASH_RULE and hashlib.sha256(ms["prompt"].encode()).hexdigest() == TS
-          and all(("Prompt version: v2.9.11\nTemplate sha256: " + TS) in x and ("Verify: `" + S.VERIFY + "`") in x for x in (ll2, lf))
+          ms["prompt_version"] == "v2.9.12" and ms["template_sha256"] == TS and ms["hash_rule"] == S.HASH_RULE and hashlib.sha256(ms["prompt"].encode()).hexdigest() == TS
+          and all(("Prompt version: v2.9.12\nTemplate sha256: " + TS) in x and ("Verify: `" + S.VERIFY + "`") in x for x in (ll2, lf))
           and sm.count(pl) == 1 and sm.index("data-pnote") < sm.index('class="phash"') < sm.index("sv-view")
           and 'id="prompt-hash"' in ab and TS in ab and "jq -j .text | sha256sum" in ab and not any(c in pl + ab for c in "\u2014\u2013"))
     oa = json.loads(req("/openapi.json")[2])["components"]["schemas"]["JoinPrompt"]["properties"]
