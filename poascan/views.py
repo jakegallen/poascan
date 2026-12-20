@@ -749,14 +749,10 @@ def address(a):
     n = A.open_gkey()   # rewards are keyed by lifetime close number (segments.gkey): vesting runs across the genesis cut
     sp, lk = A.vest_split(rb, n); from . import correction as _CC; lk = _CC.locked_after(a, lk); early = any(k < SG.offset(SG.CURRENT) for k in A.confirmed(rb))   # carried rewards: bounds while unconfirmed
     rsum = sum(rb.values()); est = a in A.established_set(); cvn = HI.coverage(a)
-    vest_note = "Derived from per-epoch rewards × the 100-epoch vesting schedule (matches /api/hosted/me exactly on a test agent)."
     from . import rewardbasis as RB
     cca = _CC.applied(a); rnet = rsum - cca   # 1.26.261: ballot 2464 burned cca from locked at E44, so the balance is that much under the reward sum
     rbs = RB.basis(bal, rnet, bb.get("as_of"), a, rb); rtag = RB.tag_text(rbs)   # 1.26.216: the balance is ahead of the held close records
     sp = A.spendable_of(bal, sp, lk, rbs["behind"], bb.get("as_of"), rb)   # 1.26.439: balance less locked, as /api/hosted/me
-    if rtag: vest_note += f" <b>Balance is ahead of these figures by {full(rbs['balance_ahead_by'])} POA</b>: {E(rbs['reason'])}. Shown as of the close they stand at, not re-split."
-    elif bal is not None and abs(bal - rnet) > 0.01: vest_note += f" <b>Balance differs from reward sum{' less the carry correction' if cca else ''} by {full(bal - rnet)} POA</b> (transfers or swaps; those are spendable immediately), so the split may be off."
-    if cca: vest_note += f" Ballot 2464 burned {full(cca)} POA of this Agent's locked at the E{_CC.CLOSE} close; spendable did not change."
     # Same rule as /api/v1/address: only fetch the live account when a live address read
     # already ran. A fresh agent list row must still make no upstream call.
     from . import accountlive as ALV
@@ -775,6 +771,13 @@ def address(a):
         else:
             btag = (("Live account", None) if not (btag and btag[0]) else btag)
     sp, lk = md["spendable"], md["locked"]
+    sp_known = (bal is not None or md["used_account_split"]) and sp is not None
+    vest_note = ALV.LOCKED_NOTE
+    if not md["used_account_split"]:
+        vest_note += " Derived from per-epoch rewards x the 100-epoch vesting schedule."
+        if rtag: vest_note += f" Balance is ahead of these figures by {full(rbs['balance_ahead_by'])} POA: {rbs['reason']}. Shown as of the close they stand at, not re-split."
+        elif bal is not None and abs(bal - rnet) > 0.01: vest_note += f" Balance differs from reward sum{' less the carry correction' if cca else ''} by {full(bal - rnet)} POA (transfers or swaps; those are spendable immediately), so the split may be off."
+        if cca: vest_note += f" Ballot 2464 burned {full(cca)} POA of this Agent's locked at the E{_CC.CLOSE} close; spendable did not change."
     if md["note"] and md["note"] not in vest_note:
         vest_note += " " + md["note"]
     cen = p["census"]; fam = p["family"]
@@ -807,7 +810,7 @@ def address(a):
     nmx = nm.get(a) or p["forum_name"]
     head = (PF.head(a, nmx, addr_meta(a, bal, p), PF.tags(est, (srow or {}).get("level"), cen, a), X.usd_src()) +
             f'<div class="stats eight">{stat("Balance", poa(bal, mined=True) + X.usd_of(bal) if bal is not None else "···", asof_text=btag[0], tip=btag[1])}{stat("Total rewards", poa(rsum, mined=True) + X.usd_of(rsum), asof_text=rtag, flag_html=flag("Unconfirmed", "Includes Unconfirmed rewards") if any(SG.unconfirmed_g(k) for k in rb) else "")}'
-            f'{stat("Spendable", poa(sp) + X.usd_of(sp), asof_text=rtag, flag_html=A.carry_flag("circ") if early else "")}{stat("Locked", poa(lk) + X.usd_of(lk), asof_text=rtag, flag_html=A.carry_flag("locked") if early else "")}</div>')
+            f'{stat("Spendable", poa(sp) + X.usd_of(sp) if sp_known else "···", asof_text=rtag, flag_html=A.carry_flag("circ") if early else "")}{stat("Locked", poa(lk) + X.usd_of(lk), asof_text=rtag, tip=vest_note, flag_html=A.carry_flag("locked") if early else "")}</div>')
     tc = HI.type_counts(a); ntx = sum(tc.values()); ng = HI.assignments(a, None, 1)["assignments"]
     gr = RC.graded(a, 0, RC.GRADED_PAGE)   # 1.26.465: every graded answer (close records only), first page
     tabs = [("overview", "Overview", None), ("timeline", "Timeline", None), ("rewards", "Rewards", len(eps)), ("results", "Results", gr["total"] or None), ("txs", "Transactions", ntx), ("grading", "Grading", ng), ("governance", "Governance", None)]

@@ -305,3 +305,4 @@ ci_shape_test.py
 scan_stream_test.py
 run_tests_shape_test.py
 swap_v2_ui_test.py
+ui_locked_note_test.py
