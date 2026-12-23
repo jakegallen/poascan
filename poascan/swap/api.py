@@ -221,7 +221,7 @@ def _apply_round8_fill_link(rows, fill_events, refunds):
                 r["takes_json"] = None   # WS27 item 5: omit, do not send 0/0
 
 
-def _settle_from_node(r, s, read_explorer, refunds):
+def _settle_from_node(r, s, read_explorer, refunds, r8=False):
     """Apply read-only settlement to a row from a GET /api/swaps/<id> body (parsed by swapv2.node_settlement): a final
     node fill or cancel wins over a stale open/expired/delisted/held row (never over a cancel_txid or an escrow refund).
     On a node 'filled' set status filled with an additive status_basis 'node', a read-time node_state 'filled' (so
@@ -239,7 +239,7 @@ def _settle_from_node(r, s, read_explorer, refunds):
         if fill and read_explorer is not None and (not taker or r.get("fill_ts") is None):
             tx = read_explorer(fill)   # confirm the fill tx and read its taker (from_addr) and ts
             kind, final = H.swap_v2_settlement_kind(tx) if isinstance(tx, dict) else (None, False)
-            if isinstance(tx, dict) and kind == "fill":   # WS27 item 3: the explorer fill lags final while Fast index is down; a swap-fill tx (final or not) still names the taker + ts
+            if isinstance(tx, dict) and kind == "fill" and (r8 or final):   # flag off: final-only (byte-identical to main). WS27 item 3 (r8 on): the explorer fill lags final while Fast index is down, so a swap-fill tx (final or not) still names the taker + ts
                 taker = taker or tx.get("from_addr")
                 fill_ts = tx.get("ts")
         r["status"] = "filled"; r.setdefault("status_basis", "node")
@@ -387,7 +387,7 @@ def _apply_explorer(rows, bodies, refunds, now=None, r8=False):
         if not performed:
             continue                      # over budget: leave for a later build (cache warms)
         if nb is not None:
-            _settle_from_node(r, node_settle(nb), read_explorer, refunds)
+            _settle_from_node(r, node_settle(nb), read_explorer, refunds, r8=r8)
             if r8 and node_fill_count is not None:
                 r["_node_fill_n"] = node_fill_count(nb)   # WS27 item 3: read-time only; popped before output; gates the 1/1 takes derivation
         elif sev.get(oid):                # node 404 (pruned): confirm a stored pending event via the explorer

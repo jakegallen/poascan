@@ -204,11 +204,14 @@ check("fix4: refunded filled row omits takes", "takes" not in on[REFU])
 check("fix4: refunded row still carries its escrow_refund", on[REFU].get("escrow_refund") is not None)
 
 # ---------------- flag off (only POASCAN_SWAP_V2 on): byte-identical, every Round 8 branch skipped ----------------
-off = enrich([FILLROW, CANCELROW, OPENV2, OFFERED], False)
+off = enrich([FILLROW, CANCELROW, OPENV2, OFFERED, NFFILL], False)
 check("flag off: filled row taker stays null (no event link)", off[FILLROW].get("taker") is None)
 check("flag off: no derived takes / takes_basis", off[FILLROW].get("takes_basis") is None and off[FILLROW].get("takes") is None)
 check("flag off: open v2 row stays open (no prio-3 settle)", off[OPENV2]["status"] == "open")
 check("flag off: no offered timeline entry", not any(e.get("event") == "offered" for e in (off[OFFERED].get("timeline") or [])))
+# reviewer follow-up: _settle_from_node's dropped-final is gated on r8; flag off requires final, so a NON-final
+# node fill tx does NOT link the taker (byte-identical to main), while flag on (fix2 above) does.
+check("flag off: a non-final node fill tx does not link the taker (final still required)", off[NFFILL].get("taker") is None)
 
 # ---------------- item 4: list build merges a remembered ingested offer ----------------
 def offer_json(oid, flag):
