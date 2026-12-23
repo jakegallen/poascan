@@ -2438,3 +2438,4 @@ p.na{margin:0;padding:var(--s5) var(--s4);text-align:center;color:var(--bone-3);
 @media(max-width:900px){.mrec.kit-figs{grid-template-columns:repeat(2,minmax(0,1fr))}.mrec.kit-figs>div:nth-child(3n+1){border-left:var(--hair)}.mrec.kit-figs>div:nth-child(odd){border-left:0}.mrec.kit-figs>div:nth-child(n+3){border-top:var(--hair)}.mrec.kit-figs>div:nth-child(n+4){border-top:var(--hair)}}
 /* /swaps: POASwap X icon beside the page title (Dec 10 2026). */
 .swaphead{display:flex;align-items:center;gap:12px}.swaphead h1{margin:0 0 12px}.swaphead .swapx{margin:0 0 12px;width:32px;height:32px}
+.swapstale{margin:0 0 10px}

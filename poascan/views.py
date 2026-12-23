@@ -455,7 +455,7 @@ def tx(tid):
     if b.get("answer"): rows.append(("Answer", f'<blockquote>{E(b["answer"])}</blockquote>'))
     skip = ("type", "parents", "sig", "nonce", "cid", "answer", "from", "ts", "epoch")
     sw = X.tx_rows(b, nm) if b.get("offer") or b.get("proof") else []
-    if d.get("type") == "swap-offer" and not sw: sw = X.offer_tx_rows(tid)   # 1.26.464: the offer's own tx shows its state, takes and maker record
+    if d.get("type") == "swap-offer" and not sw: sw = X.offer_tx_rows(tid, nm)   # 1.26.464: the offer's own tx shows its state, takes and maker record
     if sw:
         rows[3:5] = [r for r in sw if r[0] in ("To", "Amount")] or rows[3:5]
         rows += [r for r in sw if r[0] not in ("To", "Amount")]; skip += ("offer", "proof")

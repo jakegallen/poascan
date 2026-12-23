@@ -299,7 +299,15 @@ function apply(s){if(!s||s.t&&s.t!=="snap")return;
   var be=$('[data-live="bm_ep"]');if(be&&s.epoch.n!=null)be.textContent=s.epoch.n}
  if(s.frags)Object.keys(s.frags).forEach(function(id){var el=D.getElementById(id);if(el&&el.dataset.h!==String(s.frags[id].length+":"+s.frags[id].slice(-40))){el.innerHTML=s.frags[id];el.dataset.h=s.frags[id].length+":"+s.frags[id].slice(-40);paintIds(el);times(el);tick()}});
  var bq=$(".bench");if(bq)bq.classList.toggle("quiet",s.live===false);
- mergeFeed(s.feed);setTicker(s.ticker);liveRows(s);scoreLive(s);if(BM.on)tkIngest(tkFeed(s.feed));hsApply(s);pourLive(s)}
+ mergeFeed(s.feed);setTicker(s.ticker);liveRows(s);scoreLive(s);if(BM.on)tkIngest(tkFeed(s.feed));hsApply(s);refreshStripTime(s);pourLive(s)}
+/* /swaps: PAGE_VOLATILE blanks the header status strip Updated time in the page ETag, so a cached copy can keep an old
+   stamp. A live /ws snapshot (or the polling fallback) writes the fresh time onto the strip. */
+function refreshStripTime(s){if(location.pathname!=="/swaps"||!s)return;
+ var ts=0,pop=s.pill&&s.pill.pop,m=pop&&String(pop).match(/data-upts="(\d+)"/);
+ if(m)ts=+m[1];else if(s.as_of){var p=Date.parse(s.as_of);if(!isNaN(p))ts=Math.floor(p/1000)}
+ if(!ts)return;
+ $$("#livepill time[data-upts]").forEach(function(t){if(+t.dataset.upts===ts)return;t.dataset.upts=String(ts);t.setAttribute("datetime",new Date(ts*1000).toISOString().slice(0,19)+"Z");delete t.dataset.done});
+ upts($("#livepill")||D)}
 
 /* 1.26.157 hero freshness: stale data is flagged, never shown as current. The Home headline numbers (and Holders) get a Stale tag
    when the snapshot says the live read is stale or the node is, or when the newest data's as_of is over HS_S old because no
@@ -319,7 +327,7 @@ function hsInit(){var k=$(".kpis[data-asof]");if(!k)return;HS.el=k;HS.asof=+k.da
  var f=$(".hstale .qbox",k);HS.why=f?f.textContent:"";setInterval(hsCheck,15000);D.addEventListener("visibilitychange",function(){if(!D.hidden)hsCheck()});hsCheck()}
 
 /* transport: WebSocket with backoff, polling fallback */
-var ws=null,fails=0,pollT=null,wantLive=!!($("#feed")||$("#tracker")||$("#ticker")||$("[data-live]"));
+var ws=null,fails=0,pollT=null,wantLive=!!($("#feed")||$("#tracker")||$("#ticker")||$("[data-live]")||location.pathname==="/swaps");
 function poll(){fetch("/api/summary",{cache:"no-store"}).then(function(r){return r.json()}).then(apply).catch(function(){})}
 function startPoll(){if(!pollT){poll();pollT=setInterval(poll,15000)}}
 function stopPoll(){if(pollT){clearInterval(pollT);pollT=null}}

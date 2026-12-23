@@ -308,3 +308,4 @@ swap_v2_ui_test.py
 ui_locked_note_test.py
 swap_v2_status_polish_test.py
 swap_explorer_tx_test.py
+swap_round8_ui_test.py

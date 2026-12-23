@@ -2,7 +2,7 @@
 on /tx. Everything here reads the swap module through its API (swapclient), never its tables."""
 from html import escape as E
 from . import swapclient as SC
-from .ui import plain, stat, addr_link, short
+from .ui import plain, stat, addr_link, short, tx_link
 
 # ---------------- USD: one reference, from /api/v1/price ----------------
 def _sig(v, n): return float(f"{v:.{n}g}") if v else v
@@ -65,6 +65,40 @@ def take_rows(o):
     if o.get("maker"): rows.append(("Record", MR.html(o["maker"], "chips")))
     return rows
 
+def _filled_or_settling(o):
+    """True when the offer is filled, or a v2 fill still settling."""
+    if not isinstance(o, dict):
+        return False
+    if o.get("status") == "filled":
+        return True
+    return o.get("state_label") in ("Settling", "Released", "Filled")
+
+def _taker_of(o, events=None):
+    """Taker address from the offer, else the swap-fill event addr."""
+    t = o.get("taker") if isinstance(o, dict) else None
+    if t:
+        return t
+    for e in events or []:
+        if not isinstance(e, dict):
+            continue
+        kind = e.get("kind") or e.get("event")
+        if kind in ("swap-fill", "filled") and e.get("addr"):
+            return e["addr"]
+    return None
+
+def fill_party_rows(o, events=None, nm=None):
+    """Taker and Fill tx rows for a filled or Settling offer. Missing values are omitted."""
+    if not _filled_or_settling(o):
+        return []
+    rows = []
+    taker = _taker_of(o, events)
+    if taker:
+        rows.append(("Taker", addr_link(taker, nm, (48, 0))))
+    ft = o.get("fill_txid")
+    if ft:
+        rows.append(("Fill tx", tx_link(ft)))
+    return rows
+
 def _v2_extra_rows(o, oid, ch, held, include_proof=True, include_intents=False):
     """Additive v2 detail rows (release, deadlines, intents, payer, proof) when POASCAN_SWAP_V2 is on and offer is v2."""
     from . import swapv2 as _SV2
@@ -85,10 +119,12 @@ def _v2_extra_rows(o, oid, ch, held, include_proof=True, include_intents=False):
         rows.append(("Proof", f'{net_logo(pch)}{_ext(pch, pr["ref"], tx=True)}'))
     return rows
 
-def offer_tx_rows(oid):
+def offer_tx_rows(oid, nm=None):
     """1.26.464: the Offer, Takes and Record rows for a swap-offer tx itself (/tx/<offer id>); [] when POAScan has no row for it."""
-    o = ((SC.offer(oid) or {}).get("offer")) if oid else None
+    d = SC.offer(oid) if oid else None
+    o = (d.get("offer") if isinstance(d, dict) else None)
     if not o: return []
+    ev = d.get("events") if isinstance(d, dict) else None
     from .swaprefund import state_html, held_detail_rows
     ch = (o["chain"] or "").lower(); asset = E(o["asset"] or "")
     held = o.get("status") == "held" or o.get("state_label") == "Pending"
@@ -99,12 +135,15 @@ def offer_tx_rows(oid):
     out = [("Offer", f'{net_logo(ch)}<b>POA / {asset}</b> {state_html(o2, counts=not (held or has_v2_ap))}')]
     if held: out.extend(held_detail_rows(o))
     out.extend(_v2_extra_rows(o, oid, ch, held, include_proof=True, include_intents=True))
+    out.extend(fill_party_rows(o, ev, nm))
     return out + take_rows(o)
 
 def tx_rows(b, nm=None):
     """Offer and payment-proof rows for swap txs on /tx: pair, amounts, maker and the external-chain payment."""
     out = []; oid = b.get("offer") or ""; pr = b.get("proof") or {}
-    o = ((SC.offer(oid) or {}).get("offer")) if oid else None
+    d = SC.offer(oid) if oid else None
+    o = (d.get("offer") if isinstance(d, dict) else None)
+    ev = d.get("events") if isinstance(d, dict) else None
     if o:
         ch = (o["chain"] or "").lower(); asset = E(o["asset"] or "")
         fee = (o.get("fee_bp") or 100) / 1e4; net = o["poa"] * (1 - fee) if o["poa"] else None
@@ -124,6 +163,7 @@ def tx_rows(b, nm=None):
         if held:
             out.extend(held_detail_rows(o))
         out.extend(_v2_extra_rows(o, oid, ch, held, include_proof=not bool(pr.get("ref")), include_intents=False))
+        out.extend(fill_party_rows(o, ev, nm))
         out.extend(take_rows(o))
     elif oid:
         out.append(("Offer", f'<span class="mono wrap">{E(oid)}</span>'))
