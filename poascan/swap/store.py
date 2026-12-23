@@ -137,6 +137,23 @@ def settlement_events(oids):
                 d[key] = dict(txid=e["txid"], addr=e["addr"], ts=e["ts"], final=bool(e["final"]))
     return out
 
+def fill_events(oids):
+    """{offer_id: {txid, addr, ts, final}} of the EARLIEST not-dropped swap-fill EVENT per offer (final or not),
+    matching resolve()'s earliest-wins rule (ORDER BY ts, txid). Read only and local, same chunking as offer_bodies.
+    WS27 item 3 links a filled row's taker and fill_ts from this even when the event is not final (the explorer fill
+    lags while Fast index is down). An offer with no stored swap-fill is absent from the map."""
+    out = {}
+    uniq = [o for o in dict.fromkeys(oids) if o]
+    for i in range(0, len(uniq), 400):
+        chunk = uniq[i:i + 400]
+        ph = ",".join("?" * len(chunk))
+        for e in H.q("SELECT offer_id, txid, addr, ts, final FROM swap_events WHERE kind='swap-fill' AND dropped=0 "
+                     "AND offer_id IN (%s) ORDER BY ts, txid" % ph, tuple(chunk)):
+            oid = e["offer_id"]
+            if oid in out: continue   # earliest wins, matching resolve()
+            out[oid] = dict(txid=e["txid"], addr=e["addr"], ts=e["ts"], final=bool(e["final"]))
+    return out
+
 def fill_body(oid):
     """The swap-fill body dict for an offer (a final body preferred, else the newest not-dropped), or None. Read only
     and local, the same pattern as offer_bodies: no upstream read, and an offer with no archived swap-fill reads None.

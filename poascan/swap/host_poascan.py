@@ -123,6 +123,11 @@ def swap_v2_version(body):
     """WS9: (version, release_mode) for a swap-offer body, from the shared detector. v1/receipt for a non-v2 body."""
     from .. import swapv2 as _V2
     return _V2.detect_version(body)
+def swap_v2_round8_on():
+    """WS27: whether the swap v2 Round 8 display/list fixes are on (POASCAN_SWAP_V2_ROUND8_FIXES and POASCAN_SWAP_V2).
+    A host without this hook reads off, so the module stays byte-identical. From the shared helper."""
+    from .. import swapv2 as _V2
+    return _V2.round8_on()
 def swap_v2_near_quorum_fast(is_v2, count, params, v1_threshold):
     """WS9 S11.2: whether a held fill qualifies for the fast node-recheck cadence at its current attestation count,
     from the shared helper. v1 rows compare count against v1_threshold; v2 rows use external_final_k from /api/params

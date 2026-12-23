@@ -1058,6 +1058,35 @@ PAGE_VOLATILE = [(MPID, b""), (re.compile(rb'(data-close="[\d.]+">)[^<]*'), rb"\
                  (re.compile(rb'(<span class="sp-f"><span class="upts">Updated <time )data-upts="\d+" datetime="[^"]+">[^<]*'), rb"\1"),
                  (re.compile(rb'(<div class="ring hring ering aring" style="--f:)[\d.]+(" data-aring data-now=")\d+'), rb"\1\2")]   # the header status note's read time (1.26.169); the Network anchor ring's fill and now stamp, which app.js redraws every second (1.26.397)
 PAGE_CACHE = "public, max-age=15, s-maxage=30, stale-while-revalidate=15"
+# WS27 (POASCAN_SWAP_V2_ROUND8_FIXES): the swap read paths whose edge caching Round 8 tightens.
+_ROUND8_SWAP_RX = re.compile(r"^/api/swaps(/[0-9a-fA-F]{64})?$")
+ROUND8_SWAP_CC = "public, max-age=15, s-maxage=15, stale-while-revalidate=15, stale-if-error=0"
+def _round8_swap_api(p):
+    """True for a swap read path (/api/swaps, /api/swaps/<id>, /api/status) when the Round 8 flag is on. Off by default,
+    so the cache headers stay byte-identical."""
+    if not (p == "/api/status" or _ROUND8_SWAP_RX.match(p or "")):
+        return False
+    try:
+        from . import swapv2 as _SV2
+        return _SV2.round8_on()
+    except Exception:
+        return False
+# WS27 item 2: the last good serialized body of each swap read path, kept in memory (bounded). Served 200 X-Stale/no-store
+# when a fresh read would be shed by the slot gate or the swap cache raises Busy on a cold miss, so a cache-busted read
+# does not get the plain-text 503. Populated only on a successful swap 200, only when the Round 8 flag is on.
+_SWAP_LASTGOOD = {}
+_SWAP_LASTGOOD_LOCK = threading.Lock()
+_SWAP_LASTGOOD_MAX = 300
+def _swap_lastgood_put(path, body):
+    with _SWAP_LASTGOOD_LOCK:
+        _SWAP_LASTGOOD[path] = (body, time.time())
+        if len(_SWAP_LASTGOOD) > _SWAP_LASTGOOD_MAX:
+            old = min(_SWAP_LASTGOOD.items(), key=lambda kv: kv[1][1])[0]
+            _SWAP_LASTGOOD.pop(old, None)
+def _swap_lastgood_get(path):
+    with _SWAP_LASTGOOD_LOCK:
+        hit = _SWAP_LASTGOOD.get(path)
+    return hit[0] if hit else None
 def page_etag(b):
     for r, k in PAGE_VOLATILE: b = r.sub(k, b)
     return 'W/"' + hashlib.sha1(b).hexdigest()[:16] + '"'
@@ -1901,6 +1930,7 @@ class H(BaseHTTPRequestHandler):
         cached at the edge) or the small branded busy page; the API, MCP and data files keep the plain text 503.
         1.26.316: a crawler reuses the visitor last-good copy. Search crawlers get Retry-After 60 when there is no copy,
         so Googlebot is not told to retry in 3 seconds. The Busy card is only sent as 503, never 200 or 403."""
+        if self._swap_stale(): return   # WS27 item 2: a shed swap read serves its last-good copy instead of the plain 503
         bkt = self._shed_bucket()
         if self._html_shed_ok():
             h = None
@@ -1931,6 +1961,19 @@ class H(BaseHTTPRequestHandler):
             return self.send(503, "server busy, retry shortly\n", TXT, {"Retry-After": "10", "Cache-Control": "no-store"})
         return self.send(200, got[0], "application/json", {"Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "Access-Control-Allow-Origin": "*",
                          "X-API-Version": AG.VERSION, "X-Stale": "true", "X-POAScan-Copy": "last-good"})
+    def _swap_stale(self, p=None):
+        """WS27 item 2: send the last good swap body for path p (200, X-Stale true, never kept at the edge) and return
+        True, or return False when the Round 8 flag is off, p is not a swap read path, or there is no last-good copy.
+        p defaults to the normalized request path (so it works from the slot shed too)."""
+        p = p if p is not None else self._norm()
+        if not _round8_swap_api(p):
+            return False
+        lg = _swap_lastgood_get(p)
+        if lg is None:
+            return False
+        self.send(200, lg, "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*",
+                  "X-Stale": "true", "Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "X-POAScan-Copy": "last-good"})
+        return True
     def _swap_status_fast(self):
         """Pinned swaps/status. No SQLite and no meta rebuild on this path (both can wait out a 30 s lock)."""
         from .swap import hoststatus as SS
@@ -2280,15 +2323,22 @@ class H(BaseHTTPRequestHandler):
                 if hit: return self.send(200, hit[0], "application/json", hit[1], pre=hit)
                 try: data, is_list = api(p, qs)
                 except NotFound as e: return self.send(404, json.dumps(dict({"error": str(e)}, **getattr(e, "extra", {}))), "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=60"})
-                except SW.MissingOffer as e: return self.send(404, json.dumps({"error": "offer not found", "found": False, "offer_id": e.offer_id}), "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=60"})
+                except SW.MissingOffer as e:
+                    h404 = {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=60"}
+                    if _round8_swap_api(p): h404 = dict(h404, **{"Cache-Control": "no-store", "CDN-Cache-Control": "no-store"})   # WS27 item 1: do not let the edge cache a 404 for a not-yet-indexed offer
+                    return self.send(404, json.dumps({"error": "offer not found", "found": False, "offer_id": e.offer_id}), "application/json", h404)
                 except KeyError: return self.send(404, json.dumps({"error": "unknown endpoint"}), "application/json", {"X-API-Version": AG.VERSION})
                 except BadRequest as e: return self.send(400, json.dumps(dict({"error": str(e)}, **getattr(e, "extra", {}))), "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*"})
                 except TooMany as e: return self.send(429, json.dumps({"error": str(e)}), "application/json", {"X-API-Version": AG.VERSION, "Retry-After": str(e.retry), "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
-                except (SW.Busy, A.Busy) as e: return self.send(503, json.dumps({"error": str(e)}), "application/json", {"X-API-Version": AG.VERSION, "Retry-After": "10", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
+                except (SW.Busy, A.Busy) as e:
+                    if self._swap_stale(p): return   # WS27 item 2: a cold swap Busy serves the last-good copy, not the 503
+                    return self.send(503, json.dumps({"error": str(e)}), "application/json", {"X-API-Version": AG.VERSION, "Retry-After": "10", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
                 except Unavailable as e: return self.send(503, json.dumps({"error": str(e)}), "application/json", {"X-API-Version": AG.VERSION, "Retry-After": "60", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
                 m = AG.meta(); mh = AG.meta_headers(m)
                 try: tag = SW.etag(p) if fmt != "csv" else None   # swap list routes: weak ETag of the data (SC-010)
-                except (SW.Busy, A.Busy) as e: return self.send(503, json.dumps({"error": str(e)}), "application/json", {"X-API-Version": AG.VERSION, "Retry-After": "10", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
+                except (SW.Busy, A.Busy) as e:
+                    if self._swap_stale(p): return   # WS27 item 2
+                    return self.send(503, json.dumps({"error": str(e)}), "application/json", {"X-API-Version": AG.VERSION, "Retry-After": "10", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
                 if tag and p == "/api/swaps" and any(k in qs for k in ("offset", "limit", "status", "include_expired")):
                     # 1.26.347: fold the filter/paging params into the ETag so a filtered or paged copy never shares one
                     # with the full list (which would 304 the wrong body); the default list keeps the base tag.
@@ -2313,9 +2363,13 @@ class H(BaseHTTPRequestHandler):
                         from . import horizon as _HZ; rows = _HZ.csv_rows(rows)
                     name = p.strip("/").replace("/", "_") + ".csv"
                     return self.send(200, to_csv(rows), "text/csv; charset=utf-8", dict(mh, **{"Content-Disposition": f'attachment; filename="{name}"', "Access-Control-Allow-Origin": "*"}))
-                hd = dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": (self.TXS_CDN if p == "/api/txs" else "max-age=15")})
+                _cc = self.TXS_CDN if p == "/api/txs" else (ROUND8_SWAP_CC if _round8_swap_api(p) else "max-age=15")   # WS27 item 1: swap reads get s-maxage=15 + stale-if-error=0 so the edge never serves a copy older than 30 s
+                hd = dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc})
                 if p in AG.DEPRECATED: hd.update(AG.deprecation_headers(p))   # 1.26.455: still served, successor named
-                b = self.prep(json.dumps(data, default=str), "application/json")
+                _raw = json.dumps(data, default=str)
+                if _round8_swap_api(p) and not (p == "/api/swaps" and any(k in qs for k in ("offset", "limit", "status", "include_expired"))):
+                    _swap_lastgood_put(p, _raw)   # WS27 item 2: remember the default swap body to serve on a later shed/Busy
+                b = self.prep(_raw, "application/json")
                 if not tag and p not in MICRO_SKIP: _micro_put(ck, b, hd)
                 return self.send(200, b, "application/json", hd)
             qs = HC.canon_qs(path, qs); V.REQ.qs = qs   # 1.26.280: every cached page drops keys it does not vary on so a buster reuses the canonical render (a no-op for unlisted paths); the key in _bits drops the same keys

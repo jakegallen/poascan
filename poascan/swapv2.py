@@ -27,6 +27,13 @@ def swap_v2_on():
     return os.environ.get("POASCAN_SWAP_V2", "0") in ("1", "true")
 
 
+def round8_on():
+    """WS27 (swap v2 Round 8 fixes): POASCAN_SWAP_V2_ROUND8_FIXES on AND POASCAN_SWAP_V2 on. Off by default keeps every
+    response byte-identical (headers, taker/fill/takes, timeline, list membership). Same exact-string rule as
+    swap_v2_on, and gated under swap_v2_on so the Round 8 display/caching fixes only apply where v2 itself is on."""
+    return swap_v2_on() and os.environ.get("POASCAN_SWAP_V2_ROUND8_FIXES", "0") in ("1", "true")
+
+
 # Native pay assets a v2 attested offer is allowed on: (asset, chain).
 V2_PAIRS = frozenset({("SOL", "solana"), ("ETH", "ethereum"), ("ETH", "base")})
 
