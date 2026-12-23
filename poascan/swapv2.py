@@ -709,6 +709,27 @@ def node_settlement(body):
     return dict(state=st, fill_txid=fill, cancel_txid=cancel, taker=taker)
 
 
+def node_fill_count(body):
+    """WS27 (POASCAN_SWAP_V2_ROUND8_FIXES) item 3: the number of DISTINCT valid 64-hex fill txids a minepoa GET
+    /api/swaps/<id> body names (across fill_txids / fill_tx_ids and a scalar fill_txid), reading the body's own "offer"
+    wrapper when present (mirrors node_settlement). 0 when none, so the caller can tell a single known fill (1, derive
+    1/1 takes) from several (>1, do not derive). Kept separate from node_settlement so that helper's exact-equality shape
+    is untouched. Pure: no database, no upstream read."""
+    if not isinstance(body, dict):
+        return 0
+    o = body.get("offer") if isinstance(body.get("offer"), dict) else body
+    ids = set()
+    for src in (o, body):
+        for k in _FILL_TXIDS_KEYS:
+            v = src.get(k)
+            if isinstance(v, (list, tuple)):
+                ids.update(h for h in (_hexid(x) for x in v) if h)
+        h = _hexid(src.get("fill_txid"))
+        if h:
+            ids.add(h)
+    return len(ids)
+
+
 # Unknown tx type tracking (WS9, POASCAN_SWAP_V2 off by default). minepoa v0.158 adds swap v2 tx types and may add more
 # that a POAScan release does not yet recognize. The indexer already stores every tx under its own "type" (a new type is
 # never dropped), so these pure helpers only classify stored types against a recognized vocabulary so a new on-chain type

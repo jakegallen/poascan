@@ -1964,9 +1964,19 @@ class H(BaseHTTPRequestHandler):
     def _swap_stale(self, p=None):
         """WS27 item 2: send the last good swap body for path p (200, X-Stale true, never kept at the edge) and return
         True, or return False when the Round 8 flag is off, p is not a swap read path, or there is no last-good copy.
-        p defaults to the normalized request path (so it works from the slot shed too)."""
+        p defaults to the normalized request path (so it works from the slot shed too). Round 8 fix: the last-good copy
+        is the DEFAULT body only (_swap_lastgood_put stores it only for an unfiltered JSON read), so a request that
+        carries a filter, paging or format param (status, include_expired, offset, limit, format) must NOT be answered
+        with it; such a request falls through to today's 503 instead of getting the wrong (unfiltered / wrong-format)
+        body."""
         p = p if p is not None else self._norm()
         if not _round8_swap_api(p):
+            return False
+        try:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        except Exception:
+            qs = {"_": None}   # unparseable query: be safe, do not serve the default copy
+        if any(k in qs for k in ("status", "include_expired", "offset", "limit", "format")):
             return False
         lg = _swap_lastgood_get(p)
         if lg is None:
@@ -2347,7 +2357,8 @@ class H(BaseHTTPRequestHandler):
                 if tag:
                     mh = dict(mh, **{"ETag": tag, "Access-Control-Expose-Headers": mh["Access-Control-Expose-Headers"] + ", ETag"})
                     if tag in [t.strip() for t in (self.headers.get("If-None-Match") or "").split(",")]:
-                        return self.send(304, b"", "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=15"}))
+                        _cc304 = ROUND8_SWAP_CC if _round8_swap_api(p) else "max-age=15"   # WS27 item 1: a 304 for a swap read carries the same bounded edge headers as its 200, so the edge never pins a stale copy
+                        return self.send(304, b"", "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc304}))
                 if isinstance(data, dict) and data.get("next_cursor"):
                     mh = dict(mh, **{"X-Next-Cursor": data["next_cursor"], "Access-Control-Expose-Headers": mh["Access-Control-Expose-Headers"] + ", X-Next-Cursor"})
                 if not is_list and isinstance(data, dict) and fmt != "csv": data = dict(data); data.setdefault("meta", m)
