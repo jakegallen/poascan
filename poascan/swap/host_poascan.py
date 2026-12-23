@@ -301,6 +301,89 @@ def swap_explorer_tx(txid):
     val = _I.public_tx(d) if isinstance(d, dict) else None   # redact a grade seal (a swap tx is unaffected)
     _explorer_tx_store(txid, now, val)
     return val
+
+def swap_explorer_tx_cached(txid):
+    """WS25 Round 2: True when txid is already in the explorer cache and still fresh (a peek, no fetch, no flag gate on
+    the predicate). The budget uses this so a cache hit does not count against EXPLORER_MAX. A bad id reads False."""
+    if not isinstance(txid, str):
+        return False
+    t = txid.lower()
+    if not _re.fullmatch(r"[0-9a-f]{64}", t):
+        return False
+    now = _time.time()
+    with _EXPLORER_TX_LOCK:
+        hit = _EXPLORER_TX.get(t)
+        return bool(hit and now - hit[0] < EXPLORER_TX_TTL_S)
+
+# ---- WS25 Round 2: the node per-offer read GET /api/swaps/<id>, bounded and cached (POASCAN_SWAP_V2, off) ----
+# The settlement second source. Same bounded, cached, soft, flag-gated contract as swap_explorer_tx, with its own LRU
+# cache and its own fetch_log backoff key (separate from the scheduled node-recheck job, so an on-demand read never
+# disturbs the job's cadence accounting). Never writes a swap row, never raises. Returns the per-offer body dict or None.
+_NODE_OFFER = _OrderedDict()
+_NODE_OFFER_MAX = 256
+_NODE_OFFER_LOCK = _threading.Lock()
+NODE_OFFER_TTL_S = 60
+NODE_OFFER_EP = "/api/swaps/:id (swap v2 status)"
+
+def _node_offer_store(oid, now, val):
+    with _NODE_OFFER_LOCK:
+        if oid in _NODE_OFFER:
+            del _NODE_OFFER[oid]
+        _NODE_OFFER[oid] = (now, val)
+        while len(_NODE_OFFER) > _NODE_OFFER_MAX:
+            _NODE_OFFER.popitem(last=False)
+
+def swap_node_offer(oid):
+    """WS25 Round 2 (POASCAN_SWAP_V2): the minepoa GET /api/swaps/<id> per-offer body for ONE offer, as a dict, or None.
+    On demand only, bounded and cached (NODE_OFFER_TTL_S, LRU, _NODE_OFFER_MAX), soft, through the host's rate-limited,
+    backed-off client. A 404 is negative-cached (reads None); any other failure returns the last good copy, else None.
+    Never writes a swap row or any table, never raises. Flag-gated: None when POASCAN_SWAP_V2 is off."""
+    from .. import swapv2 as _V2
+    if not _V2.swap_v2_on():
+        return None
+    if not isinstance(oid, str):
+        return None
+    oid = oid.lower()
+    if not _re.fullmatch(r"[0-9a-f]{64}", oid):
+        return None
+    from .. import indexer as _I
+    now = _time.time()
+    with _NODE_OFFER_LOCK:
+        hit = _NODE_OFFER.get(oid)
+        if hit and now - hit[0] < NODE_OFFER_TTL_S:
+            _NODE_OFFER.move_to_end(oid)
+            return hit[1]
+    try:
+        d = _I.fetch("/api/swaps/" + oid, timeout=8, endpoint=NODE_OFFER_EP, soft=True)
+    except _I.Missing:
+        _node_offer_store(oid, now, None)
+        return None
+    except Exception:
+        return hit[1] if hit else None
+    if d is _I.NOT_MODIFIED:
+        return hit[1] if hit else None
+    val = d if isinstance(d, dict) else None
+    _node_offer_store(oid, now, val)
+    return val
+
+def swap_node_offer_cached(oid):
+    """WS25 Round 2: True when oid is already in the node-offer cache and still fresh (a peek, no fetch), so a cache hit
+    does not count against the explorer budget. A bad id reads False."""
+    if not isinstance(oid, str):
+        return False
+    o = oid.lower()
+    if not _re.fullmatch(r"[0-9a-f]{64}", o):
+        return False
+    now = _time.time()
+    with _NODE_OFFER_LOCK:
+        hit = _NODE_OFFER.get(o)
+        return bool(hit and now - hit[0] < NODE_OFFER_TTL_S)
+
+def swap_v2_node_settlement(body):
+    """WS25 Round 2: read-only settlement facts (state, fill_txid, cancel_txid, taker) from a GET /api/swaps/<id> body,
+    from the shared helper. Pure, no DB and no upstream read."""
+    from .. import swapv2 as _V2
+    return _V2.node_settlement(body)
 def fetch_log(endpoint):
     """Last ok / last error of the host's scheduled read of an upstream endpoint (no extra upstream call)."""
     return _db.q1("SELECT last_ok, last_err, err, fails FROM fetch_log WHERE endpoint=?", (endpoint,)) or {}

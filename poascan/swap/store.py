@@ -144,22 +144,3 @@ def fill_bodies(oids):
             b = _unwrap(e.get("json"))
             if b is not None: out[oid] = b
     return out
-
-def settlement_events(oids):
-    """{offer_id: {"fill": row, "cancel": row}} of the newest not-dropped swap-fill and swap-cancel EVENT per offer
-    (each row: txid, addr, ts, final), final or not. Read only and local, same chunking as offer_bodies. This lets the
-    WS25 explorer pass confirm a placeholder (non-final) fill or cancel against minepoa by its already-known txid,
-    without a per-offer query and without inventing a txid. An offer with no such event is absent from the map."""
-    out = {}
-    uniq = [o for o in dict.fromkeys(oids) if o]
-    for i in range(0, len(uniq), 400):
-        chunk = uniq[i:i + 400]
-        ph = ",".join("?" * len(chunk))
-        for e in H.q("SELECT offer_id, txid, kind, addr, ts, final FROM swap_events WHERE dropped=0 "
-                     "AND kind IN ('swap-fill','swap-cancel') AND offer_id IN (%s) "
-                     "ORDER BY final DESC, ts DESC" % ph, tuple(chunk)):
-            d = out.setdefault(e["offer_id"], {})
-            key = "fill" if e["kind"] == "swap-fill" else "cancel"
-            if key not in d:   # first row wins per kind: a final event, else the newest
-                d[key] = dict(txid=e["txid"], addr=e["addr"], ts=e["ts"], final=bool(e["final"]))
-    return out

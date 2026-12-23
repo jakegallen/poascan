@@ -123,6 +123,60 @@ HP._EXPLORER_TX.clear()
 HP._explorer_tx_store(OID, 1000, None)
 check("a negative (not-found) copy is stored", OID in HP._EXPLORER_TX and HP._EXPLORER_TX[OID][1] is None)
 HP._EXPLORER_TX.clear()
+
+# ---------------- cache-peek predicate (budget: a hit is free) ----------------
+os.environ["POASCAN_SWAP_V2"] = "1"
+HP._EXPLORER_TX.clear(); calls.clear(); _result["mode"] = "ok"
+check("peek: not cached before any read", HP.swap_explorer_tx_cached(OID) is False)
+H.swap_explorer_tx(OID)
+check("peek: cached after a read", HP.swap_explorer_tx_cached(OID) is True)
+check("peek: bad id reads False", HP.swap_explorer_tx_cached("zzz") is False)
+HP._EXPLORER_TX.clear()
+os.environ.pop("POASCAN_SWAP_V2", None)
+
+# ---------------- node per-offer read GET /api/swaps/<id>: same bounded/cached contract ----------------
+os.environ["POASCAN_SWAP_V2"] = "1"
+NODE_BODY = {"state": "filled", "fill_txids": [OID], "takes": {"registered": 1, "released": 1}}
+ncalls = []
+_nmode = {"mode": "ok"}
+def fake_node_fetch(path, timeout=None, endpoint=None, cond=False, soft=False, **k):
+    ncalls.append((path, endpoint, soft))
+    m = _nmode["mode"]
+    if m == "ok": return dict(NODE_BODY)
+    if m == "missing": raise I.Missing("not found")
+    if m == "busy": raise I.Busy("HTTP 503", 30)
+    return I.NOT_MODIFIED
+_base_fetch = fake_fetch
+def router(path, **k):   # swap_node_offer and swap_explorer_tx share indexer.fetch; route by path
+    if path.startswith("/api/swaps/"):
+        return fake_node_fetch(path, **k)
+    return _base_fetch(path, **k)
+I.fetch = router
+
+HP._NODE_OFFER.clear()
+_nmode["mode"] = "ok"
+nb = H.swap_node_offer(OID)
+check("node read: returns the per-offer body", nb == NODE_BODY)
+check("node read: soft read on /api/swaps/<id> with its own endpoint key", ncalls[-1][0] == "/api/swaps/" + OID and ncalls[-1][2] is True and ncalls[-1][1] == HP.NODE_OFFER_EP)
+nn = len(ncalls)
+check("node read: a second call within TTL is cached (no fetch)", H.swap_node_offer(OID) == NODE_BODY and len(ncalls) == nn)
+check("node peek: cached is True", HP.swap_node_offer_cached(OID) is True)
+HP._NODE_OFFER.clear(); ncalls.clear(); _nmode["mode"] = "missing"
+check("node read: 404 reads None and is negative-cached", H.swap_node_offer(OID) is None and H.swap_node_offer(OID) is None and len(ncalls) == 1)
+HP._NODE_OFFER.clear(); ncalls.clear(); _nmode["mode"] = "busy"
+check("node read: 503 with no prior copy reads None", H.swap_node_offer(OID) is None)
+HP._NODE_OFFER[OID] = (0, NODE_BODY)
+check("node read: 503 keeps the last good copy", H.swap_node_offer(OID) == NODE_BODY)
+HP._NODE_OFFER.clear(); ncalls.clear()
+check("node read: bad id refused before any fetch", H.swap_node_offer("a" * 63) is None and not ncalls)
+os.environ.pop("POASCAN_SWAP_V2", None)
+check("node read: flag off reads None", H.swap_node_offer(OID) is None)
+os.environ["POASCAN_SWAP_V2"] = "1"
+HP._NODE_OFFER.clear()
+for i in range(HP._NODE_OFFER_MAX + 3):
+    HP._node_offer_store("%064x" % i, 1000 + i, {"n": i})
+check("node cache bounded at the max", len(HP._NODE_OFFER) == HP._NODE_OFFER_MAX)
+HP._NODE_OFFER.clear()
 os.environ.pop("POASCAN_SWAP_V2", None)
 
 print(("FAIL %d" % len(fails)) if fails else "ALL OK")

@@ -16,6 +16,7 @@ Live contract (minepoa v0.158.3-winb, swap_v2_from_ts 1797024600):
 import json
 import math
 import os
+import re as _re
 
 
 def swap_v2_on():
@@ -634,6 +635,71 @@ def offer_row_from_tx(tx, now=None):
         status=_book_status(exp, now),
         memo=b.get("memo") or tx.get("memo"),
     )
+
+
+# The node per-offer read GET /api/swaps/<id> (the same endpoint the node-recheck job reads) carries the offer's
+# authoritative state and, when settled, its fill or cancel txid, a taker and a takes count. These are the bounded
+# second source the WS25 Round 2 fixes use to settle an offer with no stored fill/cancel event: a final fill or cancel
+# here wins over a stale expired/open/delisted/held row (the late-fill and late-cancel requirement). Pure interpretation
+# only; the bounded, cached read is host_poascan.swap_node_offer.
+_NODE_STATES = frozenset({"open", "held", "filled", "expired", "cancelled", "refunded"})
+_FILL_TXIDS_KEYS = ("fill_txids", "fill_tx_ids")
+_CANCEL_TXIDS_KEYS = ("cancel_txids", "cancel_tx_ids")
+_TAKER_KEYS = ("taker", "taker_addr", "taken_by", "filled_by")
+_HEX64 = _re.compile(r"^[0-9a-f]{64}$")
+
+
+def _hexid(v):
+    """v as a lowercased 64-hex id, else None (so a blank, short or non-hex value is ignored, never used as a txid)."""
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if _HEX64.match(s):
+            return s
+    return None
+
+
+def _last_hexid(v):
+    """The last valid 64-hex id in v (a scalar id, or a list of them), else None. A list's last entry is the most
+    recent landed fill/cancel; a scalar is itself. Anything else reads None. Pure."""
+    if isinstance(v, str):
+        return _hexid(v)
+    if isinstance(v, (list, tuple)):
+        ids = [h for h in (_hexid(x) for x in v) if h]
+        return ids[-1] if ids else None
+    return None
+
+
+def node_settlement(body):
+    """Read-only settlement facts from a minepoa GET /api/swaps/<id> per-offer body, or None when body is not a dict:
+    dict(state, fill_txid, cancel_txid, taker). state is the node's own state (one of _NODE_STATES) or None when absent
+    or unrecognized; fill_txid is the newest 64-hex in fill_txids (or a scalar fill_txid); cancel_txid likewise from
+    cancel_txids / cancel_txid; taker is the taker address when the body names one (taker / taker_addr / taken_by /
+    filled_by), else None (never inferred here, the caller may link it from the fill tx). The body's own "offer" wrapper
+    is read when present (mirrors _node_doc). Pure: no database, no upstream read, so it is testable with a synthetic
+    body."""
+    if not isinstance(body, dict):
+        return None
+    o = body.get("offer") if isinstance(body.get("offer"), dict) else body
+    st = o.get("state") if isinstance(o.get("state"), str) else body.get("state")
+    st = st.strip().lower() if isinstance(st, str) else None
+    if st not in _NODE_STATES:
+        st = None
+    fill = None
+    for k in _FILL_TXIDS_KEYS:
+        fill = _last_hexid(o.get(k)) or _last_hexid(body.get(k))
+        if fill:
+            break
+    if not fill:
+        fill = _hexid(o.get("fill_txid")) or _hexid(body.get("fill_txid"))
+    cancel = None
+    for k in _CANCEL_TXIDS_KEYS:
+        cancel = _last_hexid(o.get(k)) or _last_hexid(body.get(k))
+        if cancel:
+            break
+    if not cancel:
+        cancel = _hexid(o.get("cancel_txid")) or _hexid(body.get("cancel_txid"))
+    taker = next((_s(o.get(k)) for k in _TAKER_KEYS if _s(o.get(k))), None)
+    return dict(state=st, fill_txid=fill, cancel_txid=cancel, taker=taker)
 
 
 # Unknown tx type tracking (WS9, POASCAN_SWAP_V2 off by default). minepoa v0.158 adds swap v2 tx types and may add more

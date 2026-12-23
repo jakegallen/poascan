@@ -138,17 +138,8 @@ def _apply_versions(rows, bodies, fill_bodies=None):
         r["release_mode"] = release_mode
 
 
-EXPLORER_MAX = 25   # cap on-demand /api/explorer/tx reads per enrich build: open/unresolved v2 offers are few, so this is never a full-book poll
-
-
-def _takes_from_tx(tx):
-    """The read-only takes dict from an explorer tx body, via the indexer's shared _takes_doc so the shape matches the
-    stored takes_json, or None when absent. Pure over the tx, no DB, no upstream read."""
-    try:
-        takes, _tp = IX._takes_doc(H.swap_v2_tx_body(tx))
-    except Exception:
-        return None
-    return takes
+EXPLORER_MAX = 25   # cap on-demand minepoa reads (explorer tx + node per-offer) per enrich build. Only a NEW upstream
+# fetch counts; a cache hit is free, so a warm cache resolves every row and the list converges with the detail.
 
 
 def _takes_all_zero(takes):
@@ -161,8 +152,7 @@ def _takes_all_zero(takes):
 
 
 def _row_takes_missing(r):
-    """True when a row carries no takes count yet (no takes_json, or an all-zero one). Used to decide whether to pull a
-    real count from the explorer tx for a filled v2 offer (WS25 item 4). Pure."""
+    """True when a row carries no real takes count yet (no takes_json, or an all-zero one). Pure."""
     tj = r.get("takes_json")
     if not tj:
         return True
@@ -172,64 +162,123 @@ def _row_takes_missing(r):
         return True
 
 
+def _node_takes(nb):
+    """The takes dict from a GET /api/swaps/<id> body, via the indexer's shared _takes_doc so the shape matches the
+    stored takes_json, or None. The node per-offer body is the real takes source; explorer offer/fill txs carry none.
+    Pure over the body."""
+    try:
+        takes, _tp = IX._takes_doc(nb)
+    except Exception:
+        return None
+    return takes
+
+
+def _settle_from_node(r, s, nb, read_explorer, refunds):
+    """Apply read-only settlement to a row from a GET /api/swaps/<id> body: a final node fill or cancel wins over a
+    stale open/expired/delisted/held row (never over a cancel_txid or an escrow refund). On a node 'filled' set status
+    filled with an additive status_basis 'node', a read-time node_state 'filled' (so node_fields reads Released and
+    settle reads money_moved true), the fill txid from the node's fill_txids, and the taker from the node body or, when
+    the node omits it, from the fill tx's from_addr (confirmed a final swap-fill via the explorer read). On a node
+    'cancelled' set status cancelled with the node's cancel txid and clear taker/fill. Takes (item 4) come from the node
+    body whatever the state. Stored rows are untouched; only the read-time row dict is edited."""
+    oid = r.get("offer_id")
+    takes = _node_takes(nb)
+    if takes is not None and not _takes_all_zero(takes) and _row_takes_missing(r):
+        r["takes_json"] = json.dumps(takes, separators=(",", ":"))   # item 4: real takes count from the node per-offer body
+    if r.get("cancel_txid") or refunds.get(oid):
+        return   # never override a linked cancel or a published escrow refund
+    st = (s or {}).get("state")
+    if st == "filled":
+        fill = s.get("fill_txid")
+        taker = r.get("taker") or s.get("taker")
+        fill_ts = None
+        if fill and read_explorer is not None and (not taker or r.get("fill_ts") is None):
+            tx = read_explorer(fill)   # confirm the fill tx and read its taker (from_addr) and ts
+            kind, final = H.swap_v2_settlement_kind(tx) if isinstance(tx, dict) else (None, False)
+            if isinstance(tx, dict) and final and kind == "fill":
+                taker = taker or tx.get("from_addr")
+                fill_ts = tx.get("ts")
+        r["status"] = "filled"; r.setdefault("status_basis", "node")
+        r["node_state"] = "filled"   # read-time only: drives Released + money_moved
+        if taker and not r.get("taker"): r["taker"] = taker
+        if fill and not r.get("fill_txid"): r["fill_txid"] = fill
+        if r.get("fill_ts") is None and fill_ts is not None: r["fill_ts"] = fill_ts
+        r["fill_basis"] = r.get("fill_basis") or "node"
+    elif st == "cancelled":
+        r["status"] = "cancelled"; r.setdefault("status_basis", "node")
+        if s.get("cancel_txid") and not r.get("cancel_txid"): r["cancel_txid"] = s["cancel_txid"]
+        r["taker"] = None; r["fill_txid"] = None; r["fill_ts"] = None
+
+
 def _apply_explorer(rows, bodies, refunds, now=None):
-    """WS25 (POASCAN_SWAP_V2) items 1, 2 and 4: finish v2 status from minepoa GET /api/explorer/tx/<id> when the local
-    archive is thin, bounded and cached. For each row, at most:
-      item 1: when the row is still v1 and its archived swap-offer body is thin, read the offer's explorer tx and, if it
-        says v == 2, tag the row v2/attested.
-      item 2: for a v2 offer that is not yet resolved filled/cancelled but has a known (placeholder, maybe non-final)
-        swap-fill or swap-cancel EVENT, read that event's explorer tx; a final swap-fill marks the offer filled at read
-        time (status filled, status_basis explorer, read-time node_state filled so it reads filled/Released with
-        money moved, taker and fill txid from the known event), a final swap-cancel marks it cancelled.
-      item 4: for a v2 offer that reads filled but carries no real takes count, read the offer's explorer tx and surface
-        its takes count.
-    At most EXPLORER_MAX explorer reads per build, each cached and LRU-bounded by the host; a missing host hook, an
-    unreadable id or anything short of positive evidence leaves the row as stored (the safe direction). No DB write. The
+    """WS25 (POASCAN_SWAP_V2) items 1, 2 and 4, bounded and cached. Two minepoa sources, both single-id, LRU-cached and
+    rate-limited through the host:
+      * GET /api/explorer/tx/<offer_id> for the version fallback (item 1): when a row is still v1 and its archived
+        swap-offer body is thin, tag it v2/attested if the explorer offer tx says v == 2.
+      * GET /api/swaps/<offer_id>, the node per-offer read (the same endpoint the node-recheck job uses), for settlement
+        (items 2 and 4): a final node fill or cancel wins over a stale open/expired/delisted/held row, linking the taker
+        and fill txid (from the node's fill_txids, taker confirmed from the fill tx), setting money moved, and surfacing
+        the real takes count. This is the second settlement source for offers with no stored fill/cancel event, and it is
+        the only public source of a takes count (explorer txs carry none).
+    Budget: at most EXPLORER_MAX NEW upstream fetches per build; a cache hit is FREE (does not count), so a warm cache
+    resolves every row and the list converges with the single-row detail. Candidates are processed in priority order so
+    a tight budget is spent on the rows that matter: a filled row still missing its taker/fill/takes first, then an
+    unresolved non-open row (expired/delisted/held, a hidden late fill or cancel), then open rows last. No DB write; the
     only side effect is the guarded, bounded host read; all interpretation is pure (swapv2)."""
-    get = getattr(H, "swap_explorer_tx", None)
+    explorer = getattr(H, "swap_explorer_tx", None)
+    node = getattr(H, "swap_node_offer", None)
     is_thin = getattr(H, "swap_v2_is_thin", None)
-    settlement_kind = getattr(H, "swap_v2_settlement_kind", None)
-    if get is None or is_thin is None or settlement_kind is None:
+    node_settle = getattr(H, "swap_v2_node_settlement", None)
+    xpeek = getattr(H, "swap_explorer_tx_cached", None)
+    npeek = getattr(H, "swap_node_offer_cached", None)
+    if is_thin is None:
         return
-    now = time.time() if now is None else now
-    sev = S.settlement_events([r.get("offer_id") for r in rows]) if hasattr(S, "settlement_events") else {}
-    reads = 0
-    for r in rows:
-        if reads >= EXPLORER_MAX:
-            break
+    budget = [EXPLORER_MAX]
+
+    def read_explorer(key):
+        if explorer is None:
+            return None
+        fresh = not (xpeek and xpeek(key))
+        if fresh and budget[0] <= 0:
+            return None            # over budget: do not start a NEW fetch (a cached copy would have been free)
+        tx = explorer(key)
+        if fresh:
+            budget[0] -= 1
+        return tx
+
+    def read_node(key):
+        if node is None:
+            return None
+        fresh = not (npeek and npeek(key))
+        if fresh and budget[0] <= 0:
+            return None
+        nb = node(key)
+        if fresh:
+            budget[0] -= 1
+        return nb
+
+    def prio(r):
+        st = r.get("status")
+        if st == "filled" and (not r.get("fill_txid") or not r.get("taker") or _row_takes_missing(r)):
+            return 0   # a known fill missing its taker/fill/takes: a cheap, high-value link (item 5 and 4)
+        if st in ("expired", "delisted", "held"):
+            return 1   # an unresolved non-open row that may hide a late fill or cancel (item 2)
+        return 2       # open rows last (usually genuinely open; the reservation pass handles open v2)
+
+    for i in sorted(range(len(rows)), key=lambda j: prio(rows[j])):
+        r = rows[i]
         oid = r.get("offer_id")
         if r.get("version") != 2 and is_thin(bodies.get(oid)):   # item 1: version fallback via the offer's explorer tx
-            tx = get(oid); reads += 1
+            tx = read_explorer(oid)
             if isinstance(tx, dict) and H.swap_v2_version(H.swap_v2_tx_body(tx))[0] == 2:
                 r["version"], r["release_mode"] = 2, "attested"
-        if r.get("version") != 2:
-            continue
         resolved = r.get("status") in ("filled", "cancelled") or r.get("cancel_txid") or refunds.get(oid)
-        if not resolved:   # item 2: confirm a placeholder fill/cancel against minepoa by its already-known txid
-            s = sev.get(oid) or {}
-            ev = s.get("fill") or s.get("cancel")
-            if ev and reads < EXPLORER_MAX:
-                tx = get(ev.get("txid")); reads += 1
-                kind, final = settlement_kind(tx)
-                if final and kind == "fill":
-                    r["status"] = "filled"; r["status_basis"] = "explorer"
-                    r["node_state"] = "filled"   # read-time only: node_fields -> Released, settle -> money_moved True
-                    r["taker"] = r.get("taker") or ev.get("addr")
-                    r["fill_txid"] = r.get("fill_txid") or ev.get("txid")
-                    if r.get("fill_ts") is None: r["fill_ts"] = ev.get("ts")
-                    r["fill_basis"] = r.get("fill_basis") or "explorer"
-                    tk = _takes_from_tx(tx)
-                    if tk is not None and not _takes_all_zero(tk): r["takes_json"] = json.dumps(tk, separators=(",", ":"))
-                elif final and kind == "cancel":
-                    r["status"] = "cancelled"; r["status_basis"] = "explorer"
-                    r["cancel_txid"] = r.get("cancel_txid") or ev.get("txid")
-                    if r.get("cancel_ts") is None: r["cancel_ts"] = ev.get("ts")
-                    r["taker"] = None; r["fill_txid"] = None; r["fill_ts"] = None
-        elif r.get("status") == "filled" and _row_takes_missing(r) and reads < EXPLORER_MAX:   # item 4: real takes count for a filled v2 offer
-            tx = get(oid); reads += 1
-            tk = _takes_from_tx(tx)
-            if tk is not None and not _takes_all_zero(tk):
-                r["takes_json"] = json.dumps(tk, separators=(",", ":"))
+        need_link = r.get("status") == "filled" and (not r.get("fill_txid") or not r.get("taker"))
+        need_takes = r.get("status") == "filled" and _row_takes_missing(r)
+        if node_settle is not None and node is not None and (not resolved or need_link or need_takes):
+            nb = read_node(oid)
+            if nb is not None:
+                _settle_from_node(r, node_settle(nb), nb, read_explorer, refunds)
 
 
 def _apply_node_filled(rows, refunds):
