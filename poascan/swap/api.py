@@ -28,10 +28,21 @@ def enrich(rows):
     refunds = H.escrow_refunds() if hasattr(H, "escrow_refunds") else {}
     ep = getattr(H, "epoch_of_ts", None)   # optional host hook: network epoch of a ledger timestamp
     ST.correct(rows)
+    on = getattr(H, "swap_v2_on", None)   # WS9 (POASCAN_SWAP_V2): a host without the hook, or the flag off, skips every v2 pass
+    flag = bool(on and on())              # off by default: when off the version/explorer/node-filled passes are skipped and the rows are byte-identical
+    if flag:
+        # WS25 items 1, 2, 4: tag version/release (local fallback), confirm thin or placeholder bodies against minepoa
+        # (bounded, cached explorer reads), and mark a node- or explorer-confirmed fill BEFORE node_fields/settle run,
+        # so state_label, settle and the v2 passes all see the corrected status. All stored rows are untouched.
+        bodies = S.offer_bodies([r.get("offer_id") for r in rows])
+        fbs = S.fill_bodies([r.get("offer_id") for r in rows]) if hasattr(S, "fill_bodies") else {}
+        _apply_versions(rows, bodies, fbs)
+        _apply_explorer(rows, bodies, refunds)
+        _apply_node_filled(rows, refunds)
     for r in rows:
         tl = [dict(event=EVENT.get(e["kind"], e["kind"]), ts=e["ts"], txid=e["txid"]) for e in ev.get(r["offer_id"], [])]
         if r.get("status") == "expired" and r.get("expires_ts"): tl.append(dict(event="expired", ts=r["expires_ts"]))
-        if r.get("fill_basis") == "balances" and not any(x["txid"] == r["fill_txid"] for x in tl): tl.append(dict(event=EVENT.get("swap-fill", "filled"), ts=r["fill_ts"], txid=r["fill_txid"]))
+        if r.get("fill_basis") in ("balances", "explorer") and r.get("fill_txid") and not any(x.get("txid") == r["fill_txid"] for x in tl): tl.append(dict(event=EVENT.get("swap-fill", "filled"), ts=r.get("fill_ts"), txid=r["fill_txid"]))
         if r.get("status") == "refunded" and r.get("refund_basis"): tl.append(dict(event="refunded", ts=r["refund_basis"]["ts"], txid=r["refund_basis"].get("notice_txid")))
         if tl: r["timeline"] = tl
         m = _verified(ch, r.get("maker"))
@@ -61,9 +72,7 @@ def enrich(rows):
         if er:
             r["escrow_refund"] = er
         _expiry_fields(r)
-    on = getattr(H, "swap_v2_on", None)   # WS9 (POASCAN_SWAP_V2): a host without the hook, or the flag off, skips this
-    if on and on():   # off by default: when off this block is skipped and the rows are byte-identical
-        _apply_versions(rows, S.offer_bodies([r.get("offer_id") for r in rows]))
+    if flag:   # off by default: when off this block is skipped and the rows are byte-identical (version was set above)
         pr = _safe_params()
         _apply_v2_outcome(rows, pr)        # S11.1: a v2 "filled" is refunded/settling/released, not always Released
         _apply_v2_attestation(rows, pr)    # S11.2: v2 attestation progress and the held landing warning
@@ -109,16 +118,137 @@ def _apply_v2_reservation(rows, now=None):
         if intents is None: continue   # no host hook result or a failed read: leave the row as-is
         r.update(fields(intents, r.get("chain"), r.get("expires_ts"), now))
 
-def _apply_versions(rows, bodies):
-    """WS9: tag each offer row with version (1 or 2) and release_mode ('receipt' or 'attested') from its archived
-    swap-offer body, via the host's shared detector. An offer with no stored body reads as v1/receipt, never guessed up
-    to v2, and no upstream read is made. Pure over the rows and the pre-fetched body map so it is testable with a fake
-    body map and no database."""
+def _apply_versions(rows, bodies, fill_bodies=None):
+    """WS9/WS25: tag each offer row with version (1 or 2) and release_mode ('receipt' or 'attested'). The archived
+    swap-offer body wins through the host's shared detector. WS25: when that reads v1 and the swap-offer body is thin or
+    missing (a {"epoch": null} placeholder archived while Tx lookup is halted), fall back to the archived swap-fill body
+    (detect_version_fallback: a v2 swap-fill body tags the offer v2 attested); a real v1 body is never guessed up, and
+    an offer with no v2 signal stays v1/receipt. No upstream read here (the bounded explorer fallback is _apply_explorer).
+    Pure over the rows and the two pre-fetched body maps, so it is testable with fake maps and no database."""
     detect = H.swap_v2_version
+    fallback = getattr(H, "swap_v2_detect_fallback", None)   # WS25: thin/missing body fallback; a host without it skips it
+    fb = fill_bodies or {}
     for r in rows:
-        version, release_mode = detect(bodies.get(r.get("offer_id")))
+        oid = r.get("offer_id")
+        body = bodies.get(oid)
+        version, release_mode = detect(body)
+        if version != 2 and fallback:
+            version, release_mode = fallback(body, fb.get(oid))
         r["version"] = version
         r["release_mode"] = release_mode
+
+
+EXPLORER_MAX = 25   # cap on-demand /api/explorer/tx reads per enrich build: open/unresolved v2 offers are few, so this is never a full-book poll
+
+
+def _takes_from_tx(tx):
+    """The read-only takes dict from an explorer tx body, via the indexer's shared _takes_doc so the shape matches the
+    stored takes_json, or None when absent. Pure over the tx, no DB, no upstream read."""
+    try:
+        takes, _tp = IX._takes_doc(H.swap_v2_tx_body(tx))
+    except Exception:
+        return None
+    return takes
+
+
+def _takes_all_zero(takes):
+    """True when a takes dict carries no positive count (a filled offer should carry at least one), so a thin all-zero
+    takes never overwrites, and an all-zero stored takes is treated as unknown. Pure."""
+    if not isinstance(takes, dict):
+        return True
+    return not any(isinstance(takes.get(k), int) and not isinstance(takes.get(k), bool) and takes.get(k) > 0
+                   for k in ("registered", "released", "lapsed_unsigned", "other", "pending"))
+
+
+def _row_takes_missing(r):
+    """True when a row carries no takes count yet (no takes_json, or an all-zero one). Used to decide whether to pull a
+    real count from the explorer tx for a filled v2 offer (WS25 item 4). Pure."""
+    tj = r.get("takes_json")
+    if not tj:
+        return True
+    try:
+        return _takes_all_zero(json.loads(tj))
+    except (ValueError, TypeError):
+        return True
+
+
+def _apply_explorer(rows, bodies, refunds, now=None):
+    """WS25 (POASCAN_SWAP_V2) items 1, 2 and 4: finish v2 status from minepoa GET /api/explorer/tx/<id> when the local
+    archive is thin, bounded and cached. For each row, at most:
+      item 1: when the row is still v1 and its archived swap-offer body is thin, read the offer's explorer tx and, if it
+        says v == 2, tag the row v2/attested.
+      item 2: for a v2 offer that is not yet resolved filled/cancelled but has a known (placeholder, maybe non-final)
+        swap-fill or swap-cancel EVENT, read that event's explorer tx; a final swap-fill marks the offer filled at read
+        time (status filled, status_basis explorer, read-time node_state filled so it reads filled/Released with
+        money moved, taker and fill txid from the known event), a final swap-cancel marks it cancelled.
+      item 4: for a v2 offer that reads filled but carries no real takes count, read the offer's explorer tx and surface
+        its takes count.
+    At most EXPLORER_MAX explorer reads per build, each cached and LRU-bounded by the host; a missing host hook, an
+    unreadable id or anything short of positive evidence leaves the row as stored (the safe direction). No DB write. The
+    only side effect is the guarded, bounded host read; all interpretation is pure (swapv2)."""
+    get = getattr(H, "swap_explorer_tx", None)
+    is_thin = getattr(H, "swap_v2_is_thin", None)
+    settlement_kind = getattr(H, "swap_v2_settlement_kind", None)
+    if get is None or is_thin is None or settlement_kind is None:
+        return
+    now = time.time() if now is None else now
+    sev = S.settlement_events([r.get("offer_id") for r in rows]) if hasattr(S, "settlement_events") else {}
+    reads = 0
+    for r in rows:
+        if reads >= EXPLORER_MAX:
+            break
+        oid = r.get("offer_id")
+        if r.get("version") != 2 and is_thin(bodies.get(oid)):   # item 1: version fallback via the offer's explorer tx
+            tx = get(oid); reads += 1
+            if isinstance(tx, dict) and H.swap_v2_version(H.swap_v2_tx_body(tx))[0] == 2:
+                r["version"], r["release_mode"] = 2, "attested"
+        if r.get("version") != 2:
+            continue
+        resolved = r.get("status") in ("filled", "cancelled") or r.get("cancel_txid") or refunds.get(oid)
+        if not resolved:   # item 2: confirm a placeholder fill/cancel against minepoa by its already-known txid
+            s = sev.get(oid) or {}
+            ev = s.get("fill") or s.get("cancel")
+            if ev and reads < EXPLORER_MAX:
+                tx = get(ev.get("txid")); reads += 1
+                kind, final = settlement_kind(tx)
+                if final and kind == "fill":
+                    r["status"] = "filled"; r["status_basis"] = "explorer"
+                    r["node_state"] = "filled"   # read-time only: node_fields -> Released, settle -> money_moved True
+                    r["taker"] = r.get("taker") or ev.get("addr")
+                    r["fill_txid"] = r.get("fill_txid") or ev.get("txid")
+                    if r.get("fill_ts") is None: r["fill_ts"] = ev.get("ts")
+                    r["fill_basis"] = r.get("fill_basis") or "explorer"
+                    tk = _takes_from_tx(tx)
+                    if tk is not None and not _takes_all_zero(tk): r["takes_json"] = json.dumps(tk, separators=(",", ":"))
+                elif final and kind == "cancel":
+                    r["status"] = "cancelled"; r["status_basis"] = "explorer"
+                    r["cancel_txid"] = r.get("cancel_txid") or ev.get("txid")
+                    if r.get("cancel_ts") is None: r["cancel_ts"] = ev.get("ts")
+                    r["taker"] = None; r["fill_txid"] = None; r["fill_ts"] = None
+        elif r.get("status") == "filled" and _row_takes_missing(r) and reads < EXPLORER_MAX:   # item 4: real takes count for a filled v2 offer
+            tx = get(oid); reads += 1
+            tk = _takes_from_tx(tx)
+            if tk is not None and not _takes_all_zero(tk):
+                r["takes_json"] = json.dumps(tk, separators=(",", ":"))
+
+
+def _apply_node_filled(rows, refunds):
+    """WS25 (POASCAN_SWAP_V2) item 1: at read time, a row the node already says is filled reads filled. When
+    node_state == 'filled' and status is open, held or delisted, set status 'filled' with an additive status_basis
+    'node' (stored rows untouched). A stale node_state still counts: a node 'filled' is authoritative unless an escrow
+    refund exists. Never overwrites cancelled, expired or refunded, a row with a cancel_txid, or a row with an escrow
+    refund. fill_txid and fill_ts are left as stored (null until the fill is linked), never invented. Applied before
+    node_fields so state_label, settle and the v2 passes see the corrected status. Pure over the rows and the
+    escrow-refund map; no DB or upstream read."""
+    for r in rows:
+        if r.get("node_state") != "filled":
+            continue
+        if r.get("status") not in ("open", "held", "delisted"):
+            continue
+        if r.get("cancel_txid") or refunds.get(r.get("offer_id")):
+            continue
+        r["status"] = "filled"
+        r.setdefault("status_basis", "node")
 
 def _apply_v2_outcome(rows, params, now=None):
     """WS9 (POASCAN_SWAP_V2) S11.1: correct the money-facing fields of a v2 attested offer that has a final swap-fill.
@@ -331,11 +461,34 @@ def _safe_params():
     except Exception:
         return {}
 
+def _ingest_offer(oid):
+    """WS25 (POASCAN_SWAP_V2) item 3: a read-only offer row synthesized from the minepoa explorer tx for an offer id
+    POAScan has not archived yet (a new offer 404s for minutes before the indexer stores it). Bounded and cached: the
+    one explorer read is the host's cached, LRU-bounded, rate-limited read, so a fast fill is not lost to repeated
+    404s and the public cannot fan out a fetch with an arbitrary id. Returns a swaps-row dict or None (flag off, no host
+    hook, unreadable, or not a swap-offer). No DB write; the synthesized row flows through enrich like a stored one."""
+    on = getattr(H, "swap_v2_on", None)
+    if not (on and on()):
+        return None
+    get = getattr(H, "swap_explorer_tx", None)
+    row_from_tx = getattr(H, "swap_v2_offer_row_from_tx", None)
+    if get is None or row_from_tx is None:
+        return None
+    tx = get(oid)
+    if not isinstance(tx, dict):
+        return None
+    return row_from_tx(tx)
+
+
 def offer_json(oid):
-    """One offer with its fill and cancel events, or None."""
+    """One offer with its fill and cancel events, or None. WS25 item 3: when the offer is not archived yet, ingest it
+    from the minepoa explorer tx (bounded, cached) so a brand-new offer reads instead of 404ing; an ingested offer has
+    no local events yet."""
     r = S.offer(oid)
-    if not r: return None
-    ev = [{k: e[k] for k in ("txid", "kind", "addr", "ts", "final")} for e in S.events(oid) if not e["dropped"]]
+    ev = [{k: e[k] for k in ("txid", "kind", "addr", "ts", "final")} for e in S.events(oid) if not e["dropped"]] if r else []
+    if not r:
+        r = _ingest_offer(oid)
+        if not r: return None
     offer = enrich([r])[0]
     on = getattr(H, "swap_v2_on", None)   # WS9: proof/payer and release block on the detail only when on; off by default keeps it byte-identical
     if on and on():

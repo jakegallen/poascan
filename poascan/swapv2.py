@@ -475,6 +475,167 @@ def parse_fill(body, taker_chains=None):
     return dict(chain=chain, ref=ref, raw=raw, payer=payer)
 
 
+# ---------------- WS25 swap v2 status polish (POASCAN_SWAP_V2, off by default) ----------------
+# Pure, read-only helpers for the Round 7 status fixes (poascan issue 323): detect v2 when the archived swap-offer body is
+# thin, read v/release and settlement from a minepoa GET /api/explorer/tx/<id> detail, and synthesize a read-only offer
+# row for the on-miss ingest. Nothing here reads the database, calls minepoa or touches the public surface; the bounded,
+# cached explorer READ lives in the host (host_poascan.swap_explorer_tx) and these only interpret its result. With the
+# flag off none of this is reached, so /api/v1/swaps stays byte-identical.
+
+
+def _num(v):
+    """A finite float from v (an int, float or numeric string), else None. A bool or non-finite reads None. Pure."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v) if math.isfinite(v) else None
+    if isinstance(v, str) and v.strip():
+        try:
+            f = float(v.strip())
+        except ValueError:
+            return None
+        return f if math.isfinite(f) else None
+    return None
+
+
+def _num_int(v):
+    """A plausible unix-seconds / integer value from v as an int, else None (via _num). Pure."""
+    n = _num(v)
+    return int(n) if n is not None else None
+
+
+def is_thin_offer_body(body):
+    """True when a swap-offer body cannot confirm the offer's version: not a dict, or a dict that carries neither a
+    version marker ("v") nor the offer terms ("want" dict or "amount") (for example the {"epoch": null} placeholder
+    archived while Tx lookup is halted). A real v1 offer body (offer terms, no "v") is NOT thin, so it is never guessed
+    up to v2; a body that already names "v" is not thin either (detect_version reads it). Pure, read-only."""
+    if not isinstance(body, dict):
+        return True
+    if "v" in body:
+        return False
+    return not (isinstance(body.get("want"), dict) or body.get("amount") is not None)
+
+
+def fill_is_v2(fill_body):
+    """True when an archived swap-fill body signals a v2 attested fill: body["v"] == 2, or (no explicit "v") a v2 proof
+    shape, a proof dict with a non-empty chain and ref (a v2 fill settles external-chain and carries proof, no recv_sig).
+    An explicit "v" == 1 is never a v2 signal; a placeholder, non-dict or absent body is no signal. Pure, read-only."""
+    if not isinstance(fill_body, dict):
+        return False
+    v = fill_body.get("v")
+    if v == 2:
+        return True
+    if v == 1:
+        return False
+    proof = fill_body.get("proof")
+    return isinstance(proof, dict) and _s(proof.get("chain")) is not None and _s(proof.get("ref")) is not None
+
+
+def detect_version_fallback(offer_body, fill_body=None, intents_seen=False):
+    """(version, release_mode) with the WS25 fallback for a thin or missing archived swap-offer body. detect_version
+    wins when the offer body is a clear v2. Otherwise, when the offer body is thin or missing (is_thin_offer_body) and
+    an independent v2 signal exists, read (2, "attested"): the signal is a v2 swap-fill body (fill_is_v2) or a cached v2
+    intent read that returned rows for the offer (intents_seen). A real v1 offer body, or a thin body with no v2 signal,
+    stays (1, "receipt"); a non-thin body is never guessed up. Pure, read-only (the caller pre-fetches both bodies)."""
+    version, release_mode = detect_version(offer_body)
+    if version == 2:
+        return (2, "attested")
+    if not is_thin_offer_body(offer_body):
+        return (1, "receipt")
+    if fill_is_v2(fill_body) or bool(intents_seen):
+        return (2, "attested")
+    return (1, "receipt")
+
+
+def tx_body(tx):
+    """The inner body dict of a minepoa explorer tx detail (GET /api/explorer/tx/<id>), unwrapping a {"body": {...}}
+    envelope; a dict tx with no body dict is its own body; anything else is None. Pure, read-only. UNVERIFIED: the live
+    explorer body shape for swap txs is not pinned in this branch, so every reader below is tolerant."""
+    if not isinstance(tx, dict):
+        return None
+    b = tx.get("body")
+    if isinstance(b, dict):
+        return b
+    return tx
+
+
+# Markers a minepoa explorer tx detail may carry to say a tx is final/landed (UNVERIFIED live shape, so the reader is
+# tolerant: a truthy "final" OR a recognized finality word under "state"/"status"). An unrecognized shape reads not
+# final, so a settlement is applied only on positive evidence (the safe direction).
+_FINAL_WORDS = frozenset({"final", "finalized", "landed", "settled", "released", "confirmed", "filled"})
+
+
+def tx_is_final(tx):
+    """True when an explorer tx detail reads final/landed: tx["final"] is truthy (True, 1 or "1"), or a "state"/"status"
+    value is a recognized finality word (_FINAL_WORDS). Anything else reads not final. Pure, read-only."""
+    if not isinstance(tx, dict):
+        return False
+    if tx.get("final") in (True, 1, "1"):
+        return True
+    for k in ("state", "status"):
+        v = tx.get(k)
+        if isinstance(v, str) and v.strip().lower() in _FINAL_WORDS:
+            return True
+    return False
+
+
+def settlement_kind(tx):
+    """('fill'|'cancel'|None, final) for an explorer tx detail: 'fill' when its type is swap-fill, 'cancel' when
+    swap-cancel, else None; final is tx_is_final(tx). A None kind or a not-final tx means the caller applies no
+    settlement (the safe direction). Pure, read-only."""
+    if not isinstance(tx, dict):
+        return (None, False)
+    typ = tx.get("type")
+    kind = "fill" if typ == "swap-fill" else "cancel" if typ == "swap-cancel" else None
+    return (kind, tx_is_final(tx))
+
+
+def _book_status(expires_ts, now):
+    """'expired' when expires_ts is a past time, else 'open' (the book status a synthesized offer starts at). Pure."""
+    exp = _num(expires_ts)
+    if exp is not None and isinstance(now, (int, float)) and not isinstance(now, bool) and exp <= now:
+        return "expired"
+    return "open"
+
+
+def offer_row_from_tx(tx, now=None):
+    """A read-only swaps-row dict synthesized from a minepoa explorer swap-offer tx detail, for the on-miss ingest
+    (WS25 item 3): a new offer 404s on POAScan for minutes before the indexer archives it, so the per-offer detail reads
+    this synthesized row instead. Returns None when tx is not a swap-offer detail or carries no offer id. Offer terms
+    come from the tx body (amount, want.chain/asset/amount/to, expires_ts, memo); maker is the tx from_addr; created_ts
+    is the tx ts; status is open or expired by expires_ts. No fill or taker is inferred here (the explorer settlement
+    pass adds those). No DB write. Pure over the tx dict."""
+    import time as _t
+    if not isinstance(tx, dict):
+        return None
+    typ = tx.get("type")
+    if typ not in (None, "swap-offer"):
+        return None
+    b = tx_body(tx) or {}
+    oid = _s(tx.get("id")) or _s(b.get("offer")) or _s(b.get("offer_id"))
+    if not oid:
+        return None
+    want = b.get("want") if isinstance(b.get("want"), dict) else None
+    if typ != "swap-offer" and want is None and b.get("amount") is None:
+        return None   # not recognizable as a swap offer: do not synthesize
+    now = _t.time() if now is None else now
+    exp = _num_int(b.get("expires_ts"))
+    return dict(
+        offer_id=oid,
+        maker=_s(tx.get("from_addr")) or _s(b.get("maker")),
+        poa=_num(b.get("amount") if b.get("amount") is not None else tx.get("amount")),
+        chain=(want or {}).get("chain"),
+        asset=(want or {}).get("asset"),
+        want=_num((want or {}).get("amount")),
+        pay_to=(want or {}).get("to"),
+        expires_ts=exp,
+        created_ts=_num_int(tx.get("ts")),
+        last_open_seen=None,
+        status=_book_status(exp, now),
+        memo=b.get("memo") or tx.get("memo"),
+    )
+
+
 # Unknown tx type tracking (WS9, POASCAN_SWAP_V2 off by default). minepoa v0.158 adds swap v2 tx types and may add more
 # that a POAScan release does not yet recognize. The indexer already stores every tx under its own "type" (a new type is
 # never dropped), so these pure helpers only classify stored types against a recognized vocabulary so a new on-chain type
