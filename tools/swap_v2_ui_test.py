@@ -170,7 +170,9 @@ try:
     s_held = SR.state_html(V2_HELD)
     check("v2 held: 2/3 attested progress tag", '2/3 attested' in s_held and 'tag v2">v2<' in s_held, s_held)
     s_set = SR.state_html(V2_SET)
-    check("v2 settling: swst-settling + 2/3 attested", 'swst-settling' in s_set and '2/3 attested' in s_set, s_set)
+    check("v2 settling: Filled, settling + swst-settling + 2/3 attested",
+          'Filled, settling' in s_set and 'swst-settling' in s_set and '2/3 attested' in s_set
+          and V2_SET["state_label"] == "Settling", s_set)
     s_rel = SR.state_html(V2_REL)
     check("v2 released: swst-released + v2", 'swst-released' in s_rel and 'tag v2">v2<' in s_rel, s_rel)
     s_dead = SR.state_html(V2_DEAD)
