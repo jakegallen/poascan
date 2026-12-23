@@ -196,14 +196,15 @@ def _parse_ts(v):
             return iso_ts(v)
     return None
 
-def state_html(o, counts=True):
+def state_html(o, counts=True, stale=True):
     """1.26.448: one state cell for a swap offer row (from /api/v1/swaps fields, nothing inferred). Pending (node held)
     carries the one warning, Payment not landed, unless payment_landed is true (then Landed). Released only when the
     node says filled. A node read older than its stale window gets a Stale tag. On Pending, a published payment
     attestations count shows when present (the older qualified_attestations or a fill_attestations integer is used
     if the new count is missing). An older phase, if still published, shows as Awaiting landing or Awaiting quorum.
     When POASCAN_SWAP_V2 is on and the row is v2, renders the v2 badge, v2 outcome/reservation tags and attestation
-    progress pair; flag off or v1 stays byte-identical."""
+    progress pair; flag off or v1 stays byte-identical. A v2 Settling row reads Filled, settling in the UI; the JSON
+    state_label stays Settling. stale=False omits the per-row Stale tag (the Fills card shows one notice instead)."""
     v2 = _is_v2_row(o)
     lab = o.get("state_label") or (o.get("status") or "").capitalize() or "···"
     cls = o.get("status") or ""
@@ -214,7 +215,8 @@ def state_html(o, counts=True):
             cls = "settling"
         elif o.get("outcome") == "released" or lab == "Released":
             cls = "released"
-    out = f'<span class="swst swst-{E(cls)}">{E(lab)}</span>'
+    disp = "Filled, settling" if (v2 and lab == "Settling") else lab
+    out = f'<span class="swst swst-{E(cls)}">{E(disp)}</span>'
     if v2:
         out += ' <span class="tag v2">v2</span>'
         if o.get("outcome") == "refunded_dead_fill":
@@ -265,7 +267,7 @@ def state_html(o, counts=True):
                 qa = fa if isinstance(fa, int) and not isinstance(fa, bool) and fa >= 0 else None
             if isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0:
                 out += f' <span class="tag">{E("1 attestation" if qa == 1 else str(qa) + " attestations")}</span>'
-    if o.get("node_state_stale"):
+    if stale and o.get("node_state_stale"):
         out += " " + flag("Stale", "Last node read " + (o.get("node_state_at") or "unknown") + ". Showing a saved copy.")
     return out
 
@@ -393,13 +395,14 @@ def fills_card(offset=0, names=None):
         t = r.get("fill_ts") or r.get("created_ts")
         return rel(int(t)) if t else "···"
     from . import takesview as TV, makerrec as MR
+    notice = '<p class="cov dim small swapstale">Stale. Showing a saved copy.</p>' if any(r.get("node_state_stale") for r in rows) else ""
     body = table(["Offer", "Maker", "POA", "State", "Takes", "Path", "Record", "When"],
                  [[offer(r), addr_link(r.get("maker"), names, (6, 4)) if r.get("maker") else "···",
-                   poa(r["poa"]) if r.get("poa") is not None else "···", state_html(r), TV.chips(r.get("takes")),
+                   poa(r["poa"]) if r.get("poa") is not None else "···", state_html(r, stale=False), TV.chips(r.get("takes")),
                    TV.path_html(r.get("take_path")), MR.html(r["maker"], "rate") if r.get("maker") else "···", when(r)] for r in rows],
                  cls="wrapt", pri=[0, 2, 3], usd=(2,))
     pg = pager(total, off, lambda o: "/swaps" + (f"?offset={o}" if o else "") + "#fills")
-    return card("Fills", body + pg, id="fills")
+    return card("Fills", notice + body + pg, id="fills")
 
 def _epoch_href(epoch, segment=None):
     try:
@@ -462,12 +465,28 @@ def refunds_card(offset=0):
     pg = pager(total, off, lambda o: "/swaps" + (f"?roffset={o}" if o else "") + "#refunds")
     return card("Escrow refunds", "".join(chunks) + pg, id="refunds")
 
+_FILL_LABELS = {"Settling", "Released", "Filled"}
+
+def _open_v2_row(r):
+    """True for an open v2 row that has not already signaled a fill. A list row can still read status open while
+    node_state, fill_txid or state_label already show the fill; those stay out of Open v2."""
+    if not (isinstance(r, dict) and r.get("status") == "open" and r.get("version") == 2):
+        return False
+    if r.get("node_state") == "filled":
+        return False
+    if r.get("fill_txid"):
+        return False
+    if r.get("state_label") in _FILL_LABELS:
+        return False
+    return True
+
 def open_v2_card(offers, offset=0, names=None):
     """Open v2 attested offers with reservation state and takeability. Empty string when POASCAN_SWAP_V2 is off or
-    when no open v2 offers exist, keeping /swaps byte-identical with the flag off."""
+    when no open v2 offers exist, keeping /swaps byte-identical with the flag off. Rows that already signal a fill
+    are left out even if status still reads open."""
     if not _SV2.swap_v2_on():
         return ""
-    rs = [r for r in (offers or []) if isinstance(r, dict) and r.get("status") == "open" and r.get("version") == 2]
+    rs = [r for r in (offers or []) if _open_v2_row(r)]
     if not rs:
         return ""
     rs.sort(key=lambda r: (-int(r.get("created_ts") or 0), r.get("offer_id") or ""))
