@@ -161,6 +161,31 @@ def swap_v2_offer_qualifying_count(offer, body):
     from .. import swapv2 as _V2
     return _V2.offer_qualifying_count(offer, body)
 
+# ---- WS25 swap v2 status polish: pure swapv2 helpers routed through the host (the swap boundary: swap/*.py reaches
+# POAScan only via host.py). Each delegates straight to swapv2; all pure, no DB and no upstream read. ----
+def swap_v2_detect_fallback(offer_body, fill_body=None, intents_seen=False):
+    """WS25: (version, release_mode) with the thin/missing-offer-body fallback (a v2 swap-fill body or a cached v2 intent
+    read tags a thin offer v2); a real v1 body is never guessed up. From the shared helper."""
+    from .. import swapv2 as _V2
+    return _V2.detect_version_fallback(offer_body, fill_body, intents_seen)
+def swap_v2_is_thin(body):
+    """WS25: whether a swap-offer body is thin or missing (cannot confirm the version), from the shared helper."""
+    from .. import swapv2 as _V2
+    return _V2.is_thin_offer_body(body)
+def swap_v2_tx_body(tx):
+    """WS25: the inner body dict of a minepoa explorer tx detail, from the shared helper."""
+    from .. import swapv2 as _V2
+    return _V2.tx_body(tx)
+def swap_v2_settlement_kind(tx):
+    """WS25: ('fill'|'cancel'|None, final) for an explorer tx detail, from the shared helper."""
+    from .. import swapv2 as _V2
+    return _V2.settlement_kind(tx)
+def swap_v2_offer_row_from_tx(tx, now=None):
+    """WS25: a read-only swaps-row dict synthesized from an explorer swap-offer tx (the on-miss ingest), or None, from
+    the shared helper. No DB write."""
+    from .. import swapv2 as _V2
+    return _V2.offer_row_from_tx(tx, now)
+
 # ---- S11.3: read-only reservation intents for an OPEN v2 offer (POASCAN_SWAP_V2, off by default) ----
 import re as _re, threading as _threading, time as _time   # noqa: E402
 from collections import OrderedDict as _OrderedDict   # noqa: E402
@@ -217,6 +242,148 @@ def swap_v2_reservation_fields(intents, chain, expires_ts, now):
     for an open v2 offer row, from the shared helper. Pure, no DB and no upstream read."""
     from .. import swapv2 as _V2
     return _V2.reservation_fields(intents, chain, expires_ts, now)
+
+# ---- WS25 swap v2 status polish: bounded, cached minepoa GET /api/explorer/tx/<id> reads (POASCAN_SWAP_V2, off) ----
+# The Round 7 fixes read the minepoa explorer tx of an offer (v/release when the archived body is thin), of a known
+# but placeholder swap-fill/swap-cancel (confirm finality), and of a not-yet-archived offer (on-miss ingest). Each id is
+# read at most once per EXPLORER_TX_TTL_S window and the cache is LRU-bounded, so a flood of new ids never flushes a hot
+# offer's copy and a fast fill is not re-fetched. The read is soft (single-id, no redirect follow) through the host's
+# rate-limited, backed-off minepoa client; it never writes a swap row or any table (unlike indexer.get_tx_detail) and
+# never raises. A genuinely unknown id is negative-cached for the window so a public 64-hex id cannot fan out repeats.
+_EXPLORER_TX = _OrderedDict()            # txid -> (fetched_at, detail-or-None): last good copy, incl. negative (not found)
+_EXPLORER_TX_MAX = 256                   # bound: evict the oldest id, never flush the whole cache
+_EXPLORER_TX_LOCK = _threading.Lock()
+EXPLORER_TX_TTL_S = 60                   # a read (good or not-found) is reused this long: at most one upstream read per id per window
+EXPLORER_TX_EP = "/api/explorer/tx/:id (swap v2 status)"   # its own fetch_log backoff, separate from the book and the sample reads
+
+def _explorer_tx_store(txid, now, val):
+    """Store one explorer read (a detail dict, or None for a not-found id) and bound the cache. Re-inserts the id at the
+    most-recent end, then evicts the OLDEST id while over the bound. Holds the lock; never raises."""
+    with _EXPLORER_TX_LOCK:
+        if txid in _EXPLORER_TX:
+            del _EXPLORER_TX[txid]
+        _EXPLORER_TX[txid] = (now, val)
+        while len(_EXPLORER_TX) > _EXPLORER_TX_MAX:
+            _EXPLORER_TX.popitem(last=False)
+
+def swap_explorer_tx(txid):
+    """WS25 (POASCAN_SWAP_V2): the minepoa GET /api/explorer/tx/<id> detail for ONE id (an offer, fill or cancel txid)
+    as a dict, or None. On demand only, bounded and cached (EXPLORER_TX_TTL_S, LRU, _EXPLORER_TX_MAX). The read is soft
+    through the host's rate-limited, backed-off client; a 404 (unknown id) is negative-cached and reads None, and on any
+    other failure the last good copy is returned, else None. Never writes a swap row or any table, never raises.
+    Flag-gated: None when POASCAN_SWAP_V2 is off, so the explorer path does not exist with the flag off. UNVERIFIED:
+    the explorer tx body shape for swap txs is not pinned in this branch; swapv2.tx_body / settlement_kind read it
+    tolerantly and apply a status change only on positive evidence."""
+    from .. import swapv2 as _V2
+    if not _V2.swap_v2_on():
+        return None
+    if not isinstance(txid, str):
+        return None
+    txid = txid.lower()
+    if not _re.fullmatch(r"[0-9a-f]{64}", txid):
+        return None
+    from .. import indexer as _I
+    now = _time.time()
+    with _EXPLORER_TX_LOCK:
+        hit = _EXPLORER_TX.get(txid)
+        if hit and now - hit[0] < EXPLORER_TX_TTL_S:
+            _EXPLORER_TX.move_to_end(txid)
+            return hit[1]
+    try:
+        d = _I.fetch("/api/explorer/tx/" + txid, timeout=8, endpoint=EXPLORER_TX_EP, soft=True)
+    except _I.Missing:
+        _explorer_tx_store(txid, now, None)      # unknown id: negative-cache so repeats do not hammer minepoa
+        return None
+    except Exception:
+        return hit[1] if hit else None            # Busy, Shed, Notice, Limited: keep the last good copy, never hammer
+    if d is _I.NOT_MODIFIED:
+        return hit[1] if hit else None
+    val = _I.public_tx(d) if isinstance(d, dict) else None   # redact a grade seal (a swap tx is unaffected)
+    _explorer_tx_store(txid, now, val)
+    return val
+
+def swap_explorer_tx_cached(txid):
+    """WS25 Round 2: True when txid is already in the explorer cache and still fresh (a peek, no fetch, no flag gate on
+    the predicate). The budget uses this so a cache hit does not count against EXPLORER_MAX. A bad id reads False."""
+    if not isinstance(txid, str):
+        return False
+    t = txid.lower()
+    if not _re.fullmatch(r"[0-9a-f]{64}", t):
+        return False
+    now = _time.time()
+    with _EXPLORER_TX_LOCK:
+        hit = _EXPLORER_TX.get(t)
+        return bool(hit and now - hit[0] < EXPLORER_TX_TTL_S)
+
+# ---- WS25 Round 2: the node per-offer read GET /api/swaps/<id>, bounded and cached (POASCAN_SWAP_V2, off) ----
+# The settlement second source. Same bounded, cached, soft, flag-gated contract as swap_explorer_tx, with its own LRU
+# cache and its own fetch_log backoff key (separate from the scheduled node-recheck job, so an on-demand read never
+# disturbs the job's cadence accounting). Never writes a swap row, never raises. Returns the per-offer body dict or None.
+_NODE_OFFER = _OrderedDict()
+_NODE_OFFER_MAX = 256
+_NODE_OFFER_LOCK = _threading.Lock()
+NODE_OFFER_TTL_S = 60
+NODE_OFFER_EP = "/api/swaps/:id (swap v2 status)"
+
+def _node_offer_store(oid, now, val):
+    with _NODE_OFFER_LOCK:
+        if oid in _NODE_OFFER:
+            del _NODE_OFFER[oid]
+        _NODE_OFFER[oid] = (now, val)
+        while len(_NODE_OFFER) > _NODE_OFFER_MAX:
+            _NODE_OFFER.popitem(last=False)
+
+def swap_node_offer(oid):
+    """WS25 Round 2 (POASCAN_SWAP_V2): the minepoa GET /api/swaps/<id> per-offer body for ONE offer, as a dict, or None.
+    On demand only, bounded and cached (NODE_OFFER_TTL_S, LRU, _NODE_OFFER_MAX), soft, through the host's rate-limited,
+    backed-off client. A 404 is negative-cached (reads None); any other failure returns the last good copy, else None.
+    Never writes a swap row or any table, never raises. Flag-gated: None when POASCAN_SWAP_V2 is off."""
+    from .. import swapv2 as _V2
+    if not _V2.swap_v2_on():
+        return None
+    if not isinstance(oid, str):
+        return None
+    oid = oid.lower()
+    if not _re.fullmatch(r"[0-9a-f]{64}", oid):
+        return None
+    from .. import indexer as _I
+    now = _time.time()
+    with _NODE_OFFER_LOCK:
+        hit = _NODE_OFFER.get(oid)
+        if hit and now - hit[0] < NODE_OFFER_TTL_S:
+            _NODE_OFFER.move_to_end(oid)
+            return hit[1]
+    try:
+        d = _I.fetch("/api/swaps/" + oid, timeout=8, endpoint=NODE_OFFER_EP, soft=True)
+    except _I.Missing:
+        _node_offer_store(oid, now, None)
+        return None
+    except Exception:
+        return hit[1] if hit else None
+    if d is _I.NOT_MODIFIED:
+        return hit[1] if hit else None
+    val = d if isinstance(d, dict) else None
+    _node_offer_store(oid, now, val)
+    return val
+
+def swap_node_offer_cached(oid):
+    """WS25 Round 2: True when oid is already in the node-offer cache and still fresh (a peek, no fetch), so a cache hit
+    does not count against the explorer budget. A bad id reads False."""
+    if not isinstance(oid, str):
+        return False
+    o = oid.lower()
+    if not _re.fullmatch(r"[0-9a-f]{64}", o):
+        return False
+    now = _time.time()
+    with _NODE_OFFER_LOCK:
+        hit = _NODE_OFFER.get(o)
+        return bool(hit and now - hit[0] < NODE_OFFER_TTL_S)
+
+def swap_v2_node_settlement(body):
+    """WS25 Round 2: read-only settlement facts (state, fill_txid, cancel_txid, taker) from a GET /api/swaps/<id> body,
+    from the shared helper. Pure, no DB and no upstream read."""
+    from .. import swapv2 as _V2
+    return _V2.node_settlement(body)
 def fetch_log(endpoint):
     """Last ok / last error of the host's scheduled read of an upstream endpoint (no extra upstream call)."""
     return _db.q1("SELECT last_ok, last_err, err, fails FROM fetch_log WHERE endpoint=?", (endpoint,)) or {}

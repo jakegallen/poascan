@@ -117,6 +117,26 @@ def offer_bodies(oids):
             if b is not None: out[oid] = b
     return out
 
+def settlement_events(oids):
+    """{offer_id: {"fill": row, "cancel": row}} of the newest not-dropped swap-fill and swap-cancel EVENT per offer
+    (each row: txid, addr, ts, final), final or not. Read only and local, same chunking as offer_bodies. The WS25
+    explorer pass uses this as the PRUNED-offer fallback: when the node per-offer read GET /api/swaps/<id> 404s (minepoa
+    pruned the offer), a stored non-final fill/cancel event is confirmed against the explorer by its already-known txid,
+    never inventing one. An offer with no such event is absent from the map."""
+    out = {}
+    uniq = [o for o in dict.fromkeys(oids) if o]
+    for i in range(0, len(uniq), 400):
+        chunk = uniq[i:i + 400]
+        ph = ",".join("?" * len(chunk))
+        for e in H.q("SELECT offer_id, txid, kind, addr, ts, final FROM swap_events WHERE dropped=0 "
+                     "AND kind IN ('swap-fill','swap-cancel') AND offer_id IN (%s) "
+                     "ORDER BY final DESC, ts DESC" % ph, tuple(chunk)):
+            d = out.setdefault(e["offer_id"], {})
+            key = "fill" if e["kind"] == "swap-fill" else "cancel"
+            if key not in d:   # first row wins per kind: a final event, else the newest
+                d[key] = dict(txid=e["txid"], addr=e["addr"], ts=e["ts"], final=bool(e["final"]))
+    return out
+
 def fill_body(oid):
     """The swap-fill body dict for an offer (a final body preferred, else the newest not-dropped), or None. Read only
     and local, the same pattern as offer_bodies: no upstream read, and an offer with no archived swap-fill reads None.
@@ -126,3 +146,21 @@ def fill_body(oid):
                  "ORDER BY final DESC, ts DESC LIMIT 1", (oid,)):
         return _unwrap(e.get("json"))
     return None
+
+def fill_bodies(oids):
+    """{offer_id: swap-fill body dict} for offers whose swap-fill tx is archived (a final body preferred, else the
+    newest not-dropped), the batch form of fill_body with the same chunking as offer_bodies. Read only and local: no
+    upstream read, and an offer with no archived swap-fill is absent from the map. Used by the WS25 version fallback
+    (a thin swap-offer body plus a v2 swap-fill body tags the offer v2)."""
+    out = {}
+    uniq = [o for o in dict.fromkeys(oids) if o]
+    for i in range(0, len(uniq), 400):
+        chunk = uniq[i:i + 400]
+        ph = ",".join("?" * len(chunk))
+        for e in H.q("SELECT offer_id, json FROM swap_events WHERE kind='swap-fill' AND dropped=0 AND offer_id IN (%s) "
+                     "ORDER BY final DESC, ts DESC" % ph, tuple(chunk)):
+            oid = e["offer_id"]
+            if oid in out: continue   # first row wins: a final body, else the newest
+            b = _unwrap(e.get("json"))
+            if b is not None: out[oid] = b
+    return out
