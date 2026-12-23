@@ -64,7 +64,7 @@ def enrich(rows):
             try: r["takes"] = json.loads(tk)
             except ValueError: pass
         if tp: r["take_path"] = tp
-        for k in ("node_state_ts", "node_checked", "node_err", "node_atts", "node_phase", "qualified_atts", "node_fill_atts", "payment_landed_at"): r.pop(k, None)
+        for k in ("node_state_ts", "node_checked", "node_err", "node_atts", "node_phase", "qualified_atts", "node_fill_atts", "payment_landed_at", "_ingested"): r.pop(k, None)
         if "payment_landed" in r and r["payment_landed"] is None: r.pop("payment_landed")
         if nf.get("payment_landed_at"):
             r["payment_landed_at"] = nf["payment_landed_at"]
@@ -192,32 +192,39 @@ def _settle_from_stored_event(r, ev, read_explorer, refunds):
     if r.get("cancel_txid") or refunds.get(r.get("offer_id")) or read_explorer is None:
         return
     fill = ev.get("fill"); cancel = ev.get("cancel")
-    chosen = fill or cancel
-    if not chosen:
-        return
-    tx = read_explorer(chosen.get("txid"))
-    kind, final = H.swap_v2_settlement_kind(tx) if isinstance(tx, dict) else (None, False)
-    if not final:
-        return
-    if kind == "fill" and fill:
-        r["status"] = "filled"; r.setdefault("status_basis", "explorer"); r["node_state"] = "filled"
-        if not r.get("taker"): r["taker"] = tx.get("from_addr") or fill.get("addr")
-        if not r.get("fill_txid"): r["fill_txid"] = fill.get("txid")
-        if r.get("fill_ts") is None: r["fill_ts"] = tx.get("ts") or fill.get("ts")
-        r["fill_basis"] = r.get("fill_basis") or "explorer"
-    elif kind == "cancel" and cancel:
-        r["status"] = "cancelled"; r.setdefault("status_basis", "explorer")
-        if not r.get("cancel_txid"): r["cancel_txid"] = cancel.get("txid")
-        r["taker"] = None; r["fill_txid"] = None; r["fill_ts"] = None
+    # a final fill wins; when the fill event is not final, fall back to a final cancel (both-events case)
+    if fill:
+        tx = read_explorer(fill.get("txid"))
+        kind, final = H.swap_v2_settlement_kind(tx) if isinstance(tx, dict) else (None, False)
+        if final and kind == "fill":
+            r["status"] = "filled"; r.setdefault("status_basis", "explorer"); r["node_state"] = "filled"
+            if not r.get("taker"): r["taker"] = tx.get("from_addr") or fill.get("addr")
+            if not r.get("fill_txid"): r["fill_txid"] = fill.get("txid")
+            if r.get("fill_ts") is None: r["fill_ts"] = tx.get("ts") or fill.get("ts")
+            r["fill_basis"] = r.get("fill_basis") or "explorer"
+            return
+    if cancel:
+        tx = read_explorer(cancel.get("txid"))
+        kind, final = H.swap_v2_settlement_kind(tx) if isinstance(tx, dict) else (None, False)
+        if final and kind == "cancel":
+            r["status"] = "cancelled"; r.setdefault("status_basis", "explorer")
+            if not r.get("cancel_txid"): r["cancel_txid"] = cancel.get("txid")
+            r["taker"] = None; r["fill_txid"] = None; r["fill_ts"] = None
 
 
 def _settle_prio(r, has_event, now):
-    """The settlement-read priority of a row, or None when it should get no settlement read. 0: a filled row still
-    missing its taker or fill txid (the cheap, high-value link, item 5). 1: a stored pending settlement event (any age),
-    or a delisted/held row (active mismatches that may hide a late fill/cancel). 2: a RECENTLY expired row (within
-    EXPIRED_LOOKBACK_S) with no stored event. None: an ancient expired row (pruned on minepoa) and an open row (usually
+    """The settlement-read priority of a row, or None when it should get no settlement read. An INGESTED row (the
+    synthesized detail of an unarchived offer, _ingested set) ALWAYS gets its one settlement read (prio 0), whatever its
+    status or age: it is not in the DB, so the node-recheck job never ran on it, and a brand-new fast-filled open offer
+    or a >EXPIRED_LOOKBACK_S-expired one would otherwise read open/expired. This only affects the single-row detail
+    build (list rows are never ingested, so the 997-row list budget is unchanged). Otherwise: 0 a filled row still
+    missing its taker or fill txid (the cheap, high-value link, item 5); 1 a stored pending settlement event (any age)
+    or a delisted/held row (active mismatches that may hide a late fill/cancel); 2 a RECENTLY expired row (within
+    EXPIRED_LOOKBACK_S) with no stored event; None an ancient expired row (pruned on minepoa) and an open row (usually
     genuinely open; the node-recheck job plus _apply_node_filled cover an open fast-fill). Keeps a tight budget on the
     rows that actually mismatch. Pure."""
+    if r.get("_ingested"):
+        return 0
     st = r.get("status")
     if st == "filled":
         return 0 if (not r.get("fill_txid") or not r.get("taker")) else None
@@ -557,7 +564,10 @@ def _ingest_offer(oid):
     tx = get(oid)
     if not isinstance(tx, dict):
         return None
-    return row_from_tx(tx)
+    row = row_from_tx(tx)
+    if row is not None:
+        row["_ingested"] = True   # internal marker: force the one node settlement read in _apply_explorer (popped before output)
+    return row
 
 
 def offer_json(oid):

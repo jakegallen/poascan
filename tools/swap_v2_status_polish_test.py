@@ -65,9 +65,14 @@ ANCIENT_EXP = "a" * 64       # ancient expired, no stored event: NOT probed (bou
 PRUNED = "9" * 64            # ancient expired, node 404s, but a stored non-final fill event -> explorer fallback
 REFUND = "c" * 64            # recently expired v2 with an escrow refund: a node fill must NOT override it
 OPEN_V1 = "b" * 64           # genuinely open: no settlement read, stays open
-INGEST = "1" * 64            # not archived: ingested then node-settled
+INGEST = "1" * 64            # not archived: ingested then node-settled (recently expired)
+INGEST_OPEN = "2" * 64       # not archived, brand-new fast fill: synth status open (expires_ts > now) -> forced settle
+INGEST_OLD = "3" * 64        # not archived, >6h-expired: synth status expired past the window -> forced settle
+PRUNED_BOTH = "7" * 64       # pruned, stored NON-final fill + final cancel: fill-not-final falls back to the cancel
 FILLF, FILLD, FILLP, FILL3 = "f1" + "0" * 62, "d1" + "0" * 62, "90" + "0" * 62, "13" + "0" * 62
-CANCEL1 = "e1" + "0" * 62
+FILL_IO, FILL_IOLD, FILL_NF = "20" + "0" * 62, "30" + "0" * 62, "70" + "0" * 62
+CANCEL1, CANCEL_FIN = "e1" + "0" * 62, "7c" + "0" * 62
+TAKER_IO, TAKER_IOLD = "poa1takerio", "poa1takeriold"
 
 OFFERS = {
     FFCB: dict(offer_id=FFCB, maker=MAKER, status="filled", node_state="filled", poa=100.0, fee_bp=100, expires_ts=RECENT),
@@ -75,6 +80,7 @@ OFFERS = {
     LATE_CANCEL_V1: dict(offer_id=LATE_CANCEL_V1, maker=MAKER, status="expired", poa=50.0, fee_bp=100, expires_ts=RECENT_CANCEL),
     ANCIENT_EXP: dict(offer_id=ANCIENT_EXP, maker=MAKER, status="expired", poa=100.0, fee_bp=100, expires_ts=ANCIENT),
     PRUNED: dict(offer_id=PRUNED, maker=MAKER, status="expired", poa=100.0, fee_bp=100, expires_ts=ANCIENT),
+    PRUNED_BOTH: dict(offer_id=PRUNED_BOTH, maker=MAKER, status="expired", poa=100.0, fee_bp=100, expires_ts=ANCIENT),
     REFUND: dict(offer_id=REFUND, maker=MAKER, status="expired", poa=100.0, fee_bp=100, expires_ts=RECENT),
     OPEN_V1: dict(offer_id=OPEN_V1, maker=MAKER, status="open", poa=50.0, fee_bp=100, expires_ts=NOW + 10000),
 }
@@ -84,6 +90,7 @@ OFFER_BODIES = {
     LATE_CANCEL_V1: {"want": {"asset": "SOL", "chain": "solana"}},    # real v1 body
     ANCIENT_EXP: {"v": 2, "release": "attested", "want": {"asset": "SOL", "chain": "solana"}},
     PRUNED: {"v": 2, "release": "attested", "want": {"asset": "SOL", "chain": "solana"}},
+    PRUNED_BOTH: {"v": 2, "release": "attested", "want": {"asset": "SOL", "chain": "solana"}},
     REFUND: {"v": 2, "release": "attested", "want": {"asset": "SOL", "chain": "solana"}},
     OPEN_V1: {"want": {"asset": "SOL", "chain": "solana"}},
 }
@@ -99,6 +106,14 @@ EXPLORER = {   # offer txs (swap-offer, body.v 2) and fill txs (swap-fill, final
     DELIST: {"id": DELIST, "type": "swap-offer", "body": {"v": 2, "release": "attested", "want": {"asset": "SOL", "chain": "solana"}}},
     INGEST: {"id": INGEST, "type": "swap-offer", "from_addr": MAKER, "ts": RECENT,
              "body": {"v": 2, "release": "attested", "amount": 100, "want": {"asset": "SOL", "chain": "solana", "amount": 1.0, "to": "solto"}, "expires_ts": RECENT}},
+    INGEST_OPEN: {"id": INGEST_OPEN, "type": "swap-offer", "from_addr": MAKER, "ts": NOW,
+                  "body": {"v": 2, "release": "attested", "amount": 100, "want": {"asset": "SOL", "chain": "solana", "amount": 1.0, "to": "solto"}, "expires_ts": NOW + 10000}},
+    INGEST_OLD: {"id": INGEST_OLD, "type": "swap-offer", "from_addr": MAKER, "ts": ANCIENT,
+                 "body": {"v": 2, "release": "attested", "amount": 100, "want": {"asset": "SOL", "chain": "solana", "amount": 1.0, "to": "solto"}, "expires_ts": ANCIENT}},
+    FILL_IO: {"id": FILL_IO, "type": "swap-fill", "final": 1, "from_addr": TAKER_IO, "ts": NOW, "body": {"v": 2, "proof": {"chain": "solana", "ref": "rio"}}},
+    FILL_IOLD: {"id": FILL_IOLD, "type": "swap-fill", "final": 1, "from_addr": TAKER_IOLD, "ts": ANCIENT, "body": {"v": 2, "proof": {"chain": "solana", "ref": "riold"}}},
+    FILL_NF: {"id": FILL_NF, "type": "swap-fill", "final": 0, "from_addr": TAKERP, "ts": RECENT, "body": {"v": 2, "proof": {"chain": "solana", "ref": "rnf"}}},
+    CANCEL_FIN: {"id": CANCEL_FIN, "type": "swap-cancel", "final": 1, "from_addr": MAKER, "ts": RECENT, "body": {"v": 2}},
     FILLF: {"id": FILLF, "type": "swap-fill", "final": 1, "from_addr": TAKER1, "ts": RECENT, "body": {"v": 2, "proof": {"chain": "solana", "ref": "rf"}}},
     FILLD: {"id": FILLD, "type": "swap-fill", "final": 1, "from_addr": TAKER2, "ts": RECENT, "body": {"v": 2, "proof": {"chain": "solana", "ref": "rd"}}},
     FILLP: {"id": FILLP, "type": "swap-fill", "final": 1, "from_addr": TAKERP, "ts": RECENT, "body": {"v": 2, "proof": {"chain": "solana", "ref": "rp"}}},
@@ -111,8 +126,15 @@ NODE = {   # GET /api/swaps/<id>: no takes, no taker; PRUNED and ANCIENT_EXP are
     REFUND: nbody("filled", fills=[FILLD]),       # node says filled, but the escrow refund must win
     OPEN_V1: nbody("open"),
     INGEST: nbody("filled", fills=[FILL3]),
+    INGEST_OPEN: nbody("filled", fills=[FILL_IO]),
+    INGEST_OLD: nbody("filled", fills=[FILL_IOLD]),
+    # PRUNED_BOTH is intentionally ABSENT (node 404)
 }
-SETTLE_EVENTS = {PRUNED: {"fill": dict(txid=FILLP, addr=TAKERP, ts=RECENT, final=False)}}   # stored non-final fill event
+SETTLE_EVENTS = {
+    PRUNED: {"fill": dict(txid=FILLP, addr=TAKERP, ts=RECENT, final=False)},   # stored non-final fill event
+    PRUNED_BOTH: {"fill": dict(txid=FILL_NF, addr=TAKERP, ts=RECENT, final=False),   # fill not final -> fall back to the cancel
+                  "cancel": dict(txid=CANCEL_FIN, addr=MAKER, ts=RECENT, final=True)},
+}
 
 class FakeStore:
     def offer(self, oid): return dict(OFFERS[oid]) if oid in OFFERS else None
@@ -171,7 +193,7 @@ def enrich(oids, flag):
     finally:
         os.environ.pop("POASCAN_SWAP_V2", None)
 
-on = enrich([FFCB, DELIST, LATE_CANCEL_V1, ANCIENT_EXP, PRUNED, REFUND, OPEN_V1], True)
+on = enrich([FFCB, DELIST, LATE_CANCEL_V1, ANCIENT_EXP, PRUNED, PRUNED_BOTH, REFUND, OPEN_V1], True)
 
 # #5 carry-forward: node-filled row links taker + fill from the fill tx (node body carries neither)
 f = on[FFCB]
@@ -202,6 +224,10 @@ check("bound: ancient expired offer id was never read", ANCIENT_EXP not in H.nca
 pr = on[PRUNED]
 check("pruned: node 404 -> stored-event explorer fallback settles it filled", pr["status"] == "filled" and pr["state_label"] == "Released")
 check("pruned: taker + fill linked via the explorer fallback, status_basis explorer", pr.get("taker") == TAKERP and pr.get("fill_txid") == FILLP and pr.get("status_basis") == "explorer")
+
+# nice-to-have: a pruned offer with BOTH a non-final fill event and a final cancel event falls back to the cancel
+pb = on[PRUNED_BOTH]
+check("pruned both-events: non-final fill falls back to the final cancel -> cancelled", pb["status"] == "cancelled" and pb.get("cancel_txid") == CANCEL_FIN and not pb.get("fill_txid"))
 
 # refund row: a node fill must NOT override the escrow refund
 check("refund row is NOT overridden to filled", on[REFUND]["status"] == "expired" and on[REFUND].get("status_basis") != "node")
@@ -261,7 +287,16 @@ check("ingest: node-settled to filled / Released with taker + fill + money moved
       ing and ing["offer"]["status"] == "filled" and ing["offer"]["state_label"] == "Released"
       and ing["offer"].get("taker") == TAKER3 and ing["offer"].get("fill_txid") == FILL3 and ing["offer"].get("money_moved") is True)
 check("ingest: flag off does not ingest (404 as before)", offer_json(INGEST, False) is None)
-check("ingest: an unknown id still reads None", offer_json("2" * 64, True) is None)
+
+# regression: an INGESTED offer is force-settled regardless of open status or the expiry window
+io = offer_json(INGEST_OPEN, True)   # brand-new fast fill: synth status open (expires_ts > now)
+check("ingest open: a fast-filled brand-new open offer settles to filled (forced node read, not left open)",
+      io and io["offer"]["status"] == "filled" and io["offer"].get("taker") == TAKER_IO and io["offer"].get("fill_txid") == FILL_IO and io["offer"].get("money_moved") is True)
+iold = offer_json(INGEST_OLD, True)   # >6h expired: outside EXPIRED_LOOKBACK_S
+check("ingest old: a >6h-expired ingested offer settles to filled (forced node read, not left expired)",
+      iold and iold["offer"]["status"] == "filled" and iold["offer"].get("taker") == TAKER_IOLD and iold["offer"].get("fill_txid") == FILL_IOLD)
+check("ingest: the internal _ingested marker never leaks to output", io and "_ingested" not in io["offer"] and iold and "_ingested" not in iold["offer"])
+check("ingest: an unknown id still reads None", offer_json("4" * 64, True) is None)
 
 print()
 if fails:
