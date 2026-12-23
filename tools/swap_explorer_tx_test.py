@@ -136,7 +136,7 @@ os.environ.pop("POASCAN_SWAP_V2", None)
 
 # ---------------- node per-offer read GET /api/swaps/<id>: same bounded/cached contract ----------------
 os.environ["POASCAN_SWAP_V2"] = "1"
-NODE_BODY = {"state": "filled", "fill_txids": [OID], "takes": {"registered": 1, "released": 1}}
+NODE_BODY = {"offer_id": OID, "state": "filled", "fill_txids": [OID], "maker": "poa1m", "expires_ts": 1, "as_of": 2, "checkpoint_height": 3, "stale_age_s": 4}
 ncalls = []
 _nmode = {"mode": "ok"}
 def fake_node_fetch(path, timeout=None, endpoint=None, cond=False, soft=False, **k):
