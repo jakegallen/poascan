@@ -13,6 +13,7 @@ kill_timeout = 10
   POASCAN_SWAP_RECOVERY = "1"   # swap body recovery (#390): newest-first ingest scan + stored swap body fallback on /api/v1/tx
   POASCAN_WARM_MAX_AGE_S = "3600"   # warm pin max age (PR 392): a warmed page older than 1 h renders fresh instead of serving a stale pin
   POASCAN_SWAP_V2 = "1"   # swap v2 scan and API fields (#335): v2 version, release_mode, reservation and outcome fields on /api/v1/swaps
+  POASCAN_SWAP_V2_ROUND8_FIXES = "1"   # swap v2 Round 8 fixes (#403, WS27 on #323): no cached 404s, tighter edge caching, taker/takes/timeline and list fixes; needs POASCAN_SWAP_V2 on
   MALLOC_ARENA_MAX = "2"   # fewer glibc arenas: request threads stop fragmenting memory into per-thread pools
   MALLOC_MMAP_THRESHOLD_ = "131072"   # 1.26.234: a fixed threshold; glibc raised it after each big free, so 128 KB to 32 MB blocks (page text, JSON reads) landed in the heap and fragmented it
   MALLOC_TRIM_THRESHOLD_ = "131072"   # 1.26.234: hand free heap tops back sooner (the guard also trims every 60 s)
