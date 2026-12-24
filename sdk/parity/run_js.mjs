@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, makerOfferPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, validateSwapAsk, validateSwapTtl, validateSwapOffer, isSwapV2Offer, v2RefSpentGuard, v2PreSignGuard, v2Outcome, deltaStreamEvent, pendingSwaps, v2ErrorOf, checkSwapV2MinWant, checkSwapV2MinGive, checkSwapV2CancelGrace, hostedV2Decision, classifyHostedV2Reply, buildHostedV2SwapTake, readHostedV2SwapTake } from "../js/src/index.js";
+import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, makerOfferPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, validateSwapAsk, validateSwapTtl, validateSwapOffer, isSwapV2Offer, v2RefSpentGuard, v2PreSignGuard, v2Outcome, deltaStreamEvent, pendingSwaps, v2ErrorOf, checkSwapV2MinWant, checkSwapV2MinGive, checkSwapV2CancelGrace, hostedV2Decision, classifyHostedV2Reply, buildHostedV2SwapTake, readHostedV2SwapTake, paymentLandedMark, v2StatusGate, parseStartAgent, v2FeeUnlock, readV2Fee, readV2Take, v2SwapRowFields, readSwapTx, v2HungTakeRecovery } from "../js/src/index.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const vectors = JSON.parse(readFileSync(join(HERE, "vectors.json"), "utf8"));
@@ -103,6 +103,18 @@ const FNS = {
   // S11.5 extension item 10: dead-fill outcome reader. Project to the stable fields both languages agree on (the free-text reason
   // names the per-language helper, so it is left out of the parity comparison; source is identical across languages).
   v2_outcome: (c) => { const k = c.kwargs || {}; const r = v2Outcome({ offer: k.offer, intent: k.intent, refunds: k.refunds, balances: k.balances, params: k.params, nowTs: k.now_ts }); return { outcome: r.outcome, released: r.released, refunded: r.refunded, settling: r.settling, deadline_ts: r.deadlineTs, source: r.source }; },
+  // WS30 (SDK Swap v2 Round 11): the new pure helpers. Projected to the stable fields both runners agree on; free-text reasons are left
+  // out of the comparison (they are identical across languages but not load-bearing for parity).
+  payment_landed_mark: (c) => paymentLandedMark(...c.args),
+  v2_status_gate: (c) => { const k = c.kwargs || {}; const r = v2StatusGate(k.status, { health: k.health }); return { list_ok: r.listOk, take_ok: r.takeOk, basis: r.basis }; },
+  parse_start_agent: (c) => { const r = parseStartAgent((c.kwargs || {}).json); return { supported: r.supported, lot_min_poa: r.lotMinPoa, fee_memo: r.fee.memoPrefix, separate_tx: r.fee.separateTx, fee_endpoint: r.endpoints.fee, link_auto: r.endpoints.linkAuto }; },
+  // v2FeeUnlock reads camelCase evidence keys in JS; the shared vectors keep them snake_case, so map them here (like maker_plan).
+  v2_fee_unlock: (c) => { const e = (c.kwargs || {}).evidence || {}; const tr = e.take_ref ? { readable: e.take_ref.readable, successful: e.take_ref.successful, paidTo: e.take_ref.paid_to, paidAmount: e.take_ref.paid_amount, isFeeTx: e.take_ref.is_fee_tx } : e.take_ref; const r = v2FeeUnlock({ offerState: e.offer_state, paymentLanded: e.payment_landed, intentState: e.intent_state, paymentSent: e.payment_sent, takeRef: tr, want: e.want }); return { unlock: r.unlock, basis: r.basis }; },
+  read_v2_fee: (c) => { const k = c.kwargs || {}; const r = readV2Fee(k.reply, { status: k.status }); return { fee_due: r.feeDue, paid: r.paid, recovered: r.recovered, gated: r.gated, warming: r.warming, chain: r.chain, lamports: r.lamports == null ? null : String(r.lamports), vault: r.vault }; },
+  read_v2_take: (c) => { const k = c.kwargs || {}; const r = readV2Take(k.reply, { status: k.status }); return { ok: r.ok, state: r.state, paid: r.paid, idempotent_replay: r.idempotentReplay, gated: r.gated }; },
+  v2_swap_row_fields: (c) => { const r = v2SwapRowFields((c.kwargs || {}).row); return { fee_bp_basis: r.feeBpBasis, fee_bp_basis_known: r.feeBpBasisKnown, state_label: r.stateLabel, cancelled: r.cancelled, expired: r.expired }; },
+  read_swap_tx: (c) => { const r = readSwapTx((c.kwargs || {}).body); return { kind: r.kind, state: r.state, offer: r.offer, placeholder: r.placeholder, final: r.final }; },
+  v2_hung_take_recovery: (c) => { const k = c.kwargs || {}; const r = v2HungTakeRecovery({ intentList: k.intent_list, stored: k.stored, taker: k.taker }); return { adopt: r.adopt, resign: r.resign, by_you: r.byYou, state: r.state }; },
 };
 
 const out = { version: pkgVersion, cases: [] };

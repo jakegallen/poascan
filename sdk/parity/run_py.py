@@ -106,7 +106,59 @@ FNS = {
     "read_hosted_v2_swap_take": lambda c: _read_hosted_take(c.get("kwargs", {})),
     # S11.5 extension item 10: dead-fill outcome reader.
     "v2_outcome": lambda c: _v2_outcome(c.get("kwargs", {})),
+    # WS30 (SDK Swap v2 Round 11): the new pure helpers, projected to the stable fields both runners agree on.
+    "payment_landed_mark": lambda c: poascan.payment_landed_mark(*c["args"]),
+    "v2_status_gate": lambda c: _ws30_gate(c.get("kwargs", {})),
+    "parse_start_agent": lambda c: _ws30_agent(c.get("kwargs", {})),
+    "v2_fee_unlock": lambda c: _ws30_unlock(c.get("kwargs", {})),
+    "read_v2_fee": lambda c: _ws30_read_fee(c.get("kwargs", {})),
+    "read_v2_take": lambda c: _ws30_read_take(c.get("kwargs", {})),
+    "v2_swap_row_fields": lambda c: _ws30_row(c.get("kwargs", {})),
+    "read_swap_tx": lambda c: _ws30_read_tx(c.get("kwargs", {})),
+    "v2_hung_take_recovery": lambda c: _ws30_hung(c.get("kwargs", {})),
 }
+
+
+def _ws30_gate(k):
+    r = poascan.v2_status_gate(k.get("status"), k.get("health"))
+    return {"list_ok": r["list_ok"], "take_ok": r["take_ok"], "basis": r["basis"]}
+
+
+def _ws30_agent(k):
+    r = poascan.parse_start_agent(k.get("json"))
+    return {"supported": r["supported"], "lot_min_poa": r["lot_min_poa"], "fee_memo": r["fee"]["memo_prefix"],
+            "separate_tx": r["fee"]["separate_tx"], "fee_endpoint": r["endpoints"]["fee"], "link_auto": r["endpoints"]["link_auto"]}
+
+
+def _ws30_unlock(k):
+    r = poascan.v2_fee_unlock(k.get("evidence"))
+    return {"unlock": r["unlock"], "basis": r["basis"]}
+
+
+def _ws30_read_fee(k):
+    r = poascan.read_v2_fee(k.get("reply"), status=k.get("status"))
+    return {"fee_due": r["fee_due"], "paid": r["paid"], "recovered": r["recovered"], "gated": r["gated"], "warming": r["warming"],
+            "chain": r["chain"], "lamports": None if r["lamports"] is None else str(r["lamports"]), "vault": r["vault"]}
+
+
+def _ws30_read_take(k):
+    r = poascan.read_v2_take(k.get("reply"), status=k.get("status"))
+    return {"ok": r["ok"], "state": r["state"], "paid": r["paid"], "idempotent_replay": r["idempotent_replay"], "gated": r["gated"]}
+
+
+def _ws30_row(k):
+    r = poascan.v2_swap_row_fields(k.get("row"))
+    return {"fee_bp_basis": r["fee_bp_basis"], "fee_bp_basis_known": r["fee_bp_basis_known"], "state_label": r["state_label"], "cancelled": r["cancelled"], "expired": r["expired"]}
+
+
+def _ws30_read_tx(k):
+    r = poascan.read_swap_tx(k.get("body"))
+    return {"kind": r["kind"], "state": r["state"], "offer": r["offer"], "placeholder": r["placeholder"], "final": r["final"]}
+
+
+def _ws30_hung(k):
+    r = poascan.v2_hung_take_recovery(intent_list=k.get("intent_list"), stored=k.get("stored"), taker=k.get("taker"))
+    return {"adopt": r["adopt"], "resign": r["resign"], "by_you": r["by_you"], "state": r["state"]}
 
 
 def _hosted_decision(k):

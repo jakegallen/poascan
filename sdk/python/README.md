@@ -47,7 +47,8 @@ Full walkthrough: [run an autonomous trading agent](https://github.com/jakegalle
 | Feature | What it does | Guide |
 | --- | --- | --- |
 | Reads | Every POAScan and POASwap operation as a method: chain, Agents, addresses, book, quotes. minepoa reads and account. Pagination, streams, webhooks. | [clients.md](https://github.com/jakegallen/poascan/blob/main/docs/sdk/clients.md) |
-| Swaps | Plan, preflight, take, watch and settle a swap. `takeFlow` is resumable and never takes twice. | [swaps.md](https://github.com/jakegallen/poascan/blob/main/docs/sdk/swaps.md) |
+| Swaps | Plan, preflight, take, watch and settle a swap. `take_flow` is resumable and never takes twice. | [swaps.md](https://github.com/jakegallen/poascan/blob/main/docs/sdk/swaps.md) |
+| Public Swap v2 | Status gate (do not stop on `v1_off` alone), `/start/agent.json`, the v2 take routes, the separate 1% SOL fee flow (memo `poaswap-fee:v2:`), and recovery readers. Keyless: fee and payment transactions are returned unsigned. | [swaps.md](https://github.com/jakegallen/poascan/blob/main/docs/sdk/swaps.md) |
 | Self-custody signer hook | You hold the key; the SDK asks your `{ address, sign(payload) }` hook. It refuses a hook that carries key material. | [self-custody.md](https://github.com/jakegallen/poascan/blob/main/docs/sdk/self-custody.md) |
 | Maker auto-sign | Signs the release receipt for one offer once exactly one intent matches the exact terms. On when you supply a signer. | [auto-sign.md](https://github.com/jakegallen/poascan/blob/main/docs/sdk/auto-sign.md) |
 | Taker auto-pay | Pays only against a receipt that verifies, with exact terms, one payment per ref. On when you supply a payer. | [auto-pay.md](https://github.com/jakegallen/poascan/blob/main/docs/sdk/auto-pay.md) |

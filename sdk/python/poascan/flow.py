@@ -25,6 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from .plan import new_idempotency_key, quote_to_take, preflight, fill_confirmed, fill_id_of, stuck_clock, attestations_of, is_idempotency_key, awaiting_attestation_of, ask_price_per_1m, best_same_side_ask_px, off_market_check, maker_addr, book_read_state, swap_of
 from .swapguard import validate_swap_ask as _validate_swap_ask
 from .swapintent import v2_min_want as _v2_min_want, v2_cancel_guard as _v2_cancel_guard
+from .swapgate import v2_status_gate as _v2_status_gate
 from .selfcustody import resolve_offer_version as _resolve_offer_version
 
 # S11.4(b): the reason_code take_flow returns when it refuses a hosted take of a swap v2 (attested release) offer because its v1
@@ -130,6 +131,38 @@ def payment_ref_from(obj):
               obj.get("broadcast_sig"), obj.get("txid"), obj.get("sig"), obj.get("signature")):
         if isinstance(v, str) and v:
             return v
+    return None
+
+
+def payment_landed_mark(raw):
+    """WS30 item 4 / WS26 item 6: read a payment_landed value by the strict rule. Returns True only for a real landed signal (the
+    boolean True, the number 1, the string "1", "true"/"yes"/"landed", a unix-time number, or an ISO or unix-time string); False for an
+    explicit not-landed (False, 0, "0", "false", "no", "none", "null", "pending", "not_landed"); and None for anything unrecognized or
+    absent. This fixes the old bug where the strings "false" and "no" (any non-empty string) read as landed. PURE."""
+    if raw is True:
+        return True
+    if raw is False:
+        return False
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return True if raw > 0 else False
+    if isinstance(raw, float):
+        return True if raw > 0 else (False if raw == 0 else None)
+    if isinstance(raw, str):
+        s = raw.strip().lower()
+        if s == "":
+            return None
+        if s in ("false", "no", "0", "none", "null", "pending", "not_landed"):
+            return False
+        if s in ("true", "yes", "1", "landed"):
+            return True
+        if s.isdigit() and len(s) >= 10:
+            return True
+        try:
+            from datetime import datetime
+            datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            return True
+        except (ValueError, TypeError):
+            return None
     return None
 
 
@@ -572,19 +605,36 @@ def epoch_warm_of(st):
     return out
 
 
-def window(swap, notices=False):
+def window(swap, notices=False, v2=False):
     """The trade window, read from POASwap /swaps/status (trade_window). Never raises on a read failure: state "unknown" (or "warming" for a 503 warm-up).
-    Returns {state, light, phase, ready_eta_seconds, next_close_in_s, safe_min_seconds_left, message, available, ready, defer, caution, notice, known, read_error}.
+    Returns {state, light, phase, ready_eta_seconds, next_close_in_s, safe_min_seconds_left, message, available, ready, defer, caution, notice, known, read_error, v2_gate}.
     An epoch close takes about 15 min and an upgrade about 30 min today (shrinking to 2 to 5 min); the API stops accepting writes in those windows.
-    Every number comes from the API, none is a constant. notices=True also reads minepoa's public /api/notices once (optional, additive)."""
+    Every number comes from the API, none is a constant. notices=True also reads minepoa's public /api/notices once (optional, additive).
+    v2=True fills v2_gate from the WS30 status gate; then available is False alone does not defer the window."""
     w = {"state": "unknown", "light": None, "phase": None, "ready_eta_seconds": None, "next_close_in_s": None, "safe_min_seconds_left": None, "message": None, "note": None,
          "available": None, "ready": False, "defer": False, "caution": False, "notice": None, "known": False, "read_error": None,
          # 0.6.7 (item 4): epoch / warm state, from the same /swaps/status read (no extra calls).
-         "warming": None, "epoch": None, "warm": None}
+         "warming": None, "epoch": None, "warm": None,
+         # WS30 item 1: the Swap v2 status gate, filled only when v2=True is passed.
+         "v2_gate": None}
     try:
         # 0.6.8 (round 2 b): read the live window from the swap side even when the caller passes a Client (which has .swap, not swaps_status).
         st = swap_of(swap).swaps_status() or {}
         w["available"] = True if st.get("available") is True else False if st.get("available") is False else None
+        if v2:
+            gate = _v2_status_gate(st)
+            hard = bool(st and (st.get("v2_paused") is True or st.get("code") in ("v2_paused", "maintenance") or st.get("status") in ("v2_paused", "maintenance") or st.get("maintenance") is True))
+            if gate["basis"] == "closed" and not hard:
+                health = None
+                try:
+                    sw = swap_of(swap)
+                    if hasattr(sw, "health"):
+                        h = sw.health()
+                        health = h if isinstance(h, dict) else None
+                except Exception:
+                    health = None
+                gate = _v2_status_gate(st, health)
+            w["v2_gate"] = gate
         w.update(epoch_warm_of(st))
         tw = st.get("trade_window")
         if isinstance(tw, dict):
@@ -615,8 +665,10 @@ def window(swap, notices=False):
                     break
         except Exception:
             pass
-    w["ready"] = w["state"] == "ready" and w["available"] is not False and not (w["notice"] and re.search("pause", w["notice"]["text"], re.I))
-    w["defer"] = w["state"] in ("epoch_closing", "closing", "warming") or w["available"] is False
+    # WS30 item 1: for a v2 window the status gate decides the availability dimension, not the v1 available flag (which reads False while v2 is live).
+    avail_blocks = (w["v2_gate"]["take_ok"] is not True) if w["v2_gate"] else (w["available"] is False)
+    w["ready"] = w["state"] == "ready" and not avail_blocks and not (w["notice"] and re.search("pause", w["notice"]["text"], re.I))
+    w["defer"] = w["state"] in ("epoch_closing", "closing", "warming") or avail_blocks
     w["caution"] = bool(w["state"] == "recovering" or (w["notice"] and not w["defer"]))
     return w
 
@@ -1081,8 +1133,8 @@ def settlement(swap, offer_id, scan=None, epochs=(), required=None, store=None, 
         return _first((row or {}).get(k), (st or {}).get(k))
     pa_info, fa_info = attestations_of(get("payment_attestations")), attestations_of(get("fill_attestations"))
     pa, fa = pa_info["count"], fa_info["count"]
-    raw = get("payment_landed")
-    landed = raw if isinstance(raw, bool) else (True if raw not in ("", 0, "0", None) and isinstance(raw, (str, int, float)) else None)
+    # WS26 item 6: read payment_landed by the strict rule so the strings "false" and "no" are not treated as landed.
+    landed = payment_landed_mark(get("payment_landed"))
     derived = False
     if landed is not True and pa > 0:
         landed, derived = True, True

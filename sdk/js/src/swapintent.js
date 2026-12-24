@@ -617,7 +617,9 @@ export function hostedV2Decision({ offer, account } = {}) {
   }
   if (vault) {
     return { ...base, ok: true, route: HOSTED_V2_ROUTES.vaultTake, method: "POST", path: HOSTED_V2.takePath,
-      body: offerId ? { offer: offerId } : null, pollPath: offerId ? v2IntentStatusPath(offerId) : V2_INTENT.publicStatusBase,
+      // WS24 leftover: with no offer id there is no per-offer status to poll. The bare /api/swap-v2-intents base is 404 on minepoa,
+      // so return null rather than a path that cannot be read. Only a per-offer path is a real poll target.
+      body: offerId ? { offer: offerId } : null, pollPath: offerId ? v2IntentStatusPath(offerId) : null,
       reason: "vault (bearer) account: the node builds and pays via POST /api/hosted/swap-take, then poll the intent status" };
   }
   if (verifiedWantLink) {

@@ -701,7 +701,9 @@ def hosted_v2_decision(offer=None, account=None):
     if vault:
         return {**base, "ok": True, "route": HOSTED_V2_ROUTES["vault_take"], "method": "POST", "path": HOSTED_V2["take_path"],
                 "body": {"offer": offer_id} if offer_id else None,
-                "poll_path": v2_intent_status_path(offer_id) if offer_id else V2_INTENT["public_status_base"],
+                # WS24 leftover: with no offer id there is no per-offer status to poll. The bare /api/swap-v2-intents base is 404 on
+                # minepoa, so return None rather than a path that cannot be read.
+                "poll_path": v2_intent_status_path(offer_id) if offer_id else None,
                 "reason": "vault (bearer) account: the node builds and pays via POST /api/hosted/swap-take, then poll the intent status"}
     if verified_want_link:
         return {**base, "ok": True, "route": HOSTED_V2_ROUTES["byo_intent"], "method": "POST", "path": HOSTED_V2["intent_path"],

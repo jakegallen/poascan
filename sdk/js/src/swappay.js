@@ -170,11 +170,14 @@ function fail(detail, reason) { return { ok: false, reason: reason || "payment_m
  *    feeLeg     - the server's fee leg { to:<base58>, lamports:<u64 minimum> } or null/undefined when the server sent no fee leg. The
  *                 fee address is NEVER hardcoded; it is read from feeLeg.to, and feeLeg.lamports is the minimum accepted fee.
  *    taker      - the verified taker's paying Solana pubkey (base58). Every transfer must come from it.
+ *    allowBundledFee - WS30 item 4: false by default. For Swap v2 agent.json sets separate_tx:true, so a fee transfer bundled into the
+ *                 payment FAILS by default; the payment must be exactly want.lamports to want.to and nothing else. Pass true only to
+ *                 accept the retired same-tx shape (at most one extra transfer to feeLeg.to of at least feeLeg.lamports).
  *  Returns { ok, reason, detail, want:{ to, lamports }, fee:{ to, lamports }|null }.
- *  Passes when: exactly one transfer of exactly want.lamports to want.to from taker, plus AT MOST one transfer to feeLeg.to from taker
- *  of at least feeLeg.lamports, and NOTHING else (no extra or non-System instruction, no second want transfer, no fee elsewhere, no
- *  fee below the minimum, no lookup tables). */
-export function checkV2PaymentShape({ paymentB64, want, feeLeg, taker } = {}) {
+ *  Passes when: exactly one transfer of exactly want.lamports to want.to from taker, and NOTHING else (no extra or non-System
+ *  instruction, no second want transfer, no lookup tables); with allowBundledFee:true, at most one transfer to feeLeg.to from taker of
+ *  at least feeLeg.lamports is also allowed. */
+export function checkV2PaymentShape({ paymentB64, want, feeLeg, taker, allowBundledFee = false } = {}) {
   const w = want && typeof want === "object" ? want : null;
   if (!w) return fail("want { chain, asset, to, lamports } is required");
   // Scope: Solana native SOL only.
@@ -222,6 +225,9 @@ export function checkV2PaymentShape({ paymentB64, want, feeLeg, taker } = {}) {
   const others = t.filter((x) => x !== wantLegs[0]);
   let feeFound = null;
   if (others.length) {
+    // WS30 item 4: for Swap v2 the payment is exactly want.amount to want.to. agent.json says the 1% fee is its own transaction
+    // (separate_tx: true), so a bundled fee transfer FAILS by default. Opt in with allowBundledFee:true to accept the old same-tx shape.
+    if (!allowBundledFee) return fail("the v2 fee must be a separate transaction (agent.json separate_tx:true); a fee transfer bundled into the payment is refused. Pass allowBundledFee:true only for the retired same-tx shape");
     if (!feeTo) return fail("the payment has a second transfer but no fee leg was expected");
     const other = others[0];
     if (other.to !== feeTo) return fail("the second transfer goes to an address that is not the fee address");

@@ -207,7 +207,7 @@ A stashed take is an orders row, so cancelling it is the orders revoke, not a de
 
 ## Taking a v2 offer (the intent path)
 
-Swap v2 (attested release) offers are taken one way only: the node's intent path. You never broadcast the payment yourself and you never submit a v2 fill directly. A payment made outside the intent path cannot release a v2 escrow and PoA cannot reverse it. v1 offers still work today and keep the receipt flow above; the operator may retire v1 later (no date is published, UNVERIFIED), so do not treat v1 as permanent. The SDK holds no keys and signs nothing here: it shapes the request around a fill you already signed but did not broadcast, and reads the intent status the node returns. Every helper is pure (no network, no keys, nothing signed or broadcast).
+Swap v2 (attested release) offers are taken one way only: the node's intent path. You never broadcast the payment yourself and you never submit a v2 fill directly. A payment made outside the intent path cannot release a v2 escrow and PoA cannot reverse it. v1 is off (`POASWAP_V1_OFF=1`), Swap v2 only; the receipt flow above is kept for reference and for any node that re-enables v1, but do not expect a live v1 book. The SDK holds no keys and signs nothing here: it shapes the request around a fill you already signed but did not broadcast, and reads the intent status the node returns. Every helper is pure (no network, no keys, nothing signed or broadcast).
 
 Two ways to reserve, one taker per offer:
 
@@ -363,6 +363,52 @@ Keep a local order book in step cheaply, read only. Two reads, both feature-dete
 - Stream: `swap.bookDeltasStream({ pair, last, onEvent, onResync, signal })` (Python `book_deltas_stream(pair=, last=, on_event=, on_resync=, stop=)`) follows `GET /book/deltas/stream` over SSE and is an async generator (Python generator) of the same normalized frames: a `snapshot` on connect, then `offer_added` / `offer_removed` / `offer_changed` / `trade`, a `resync` when the server reloads you, and `hb` heartbeats (hidden unless `includeHeartbeats`). `onResync(snapshot)` fires for a snapshot or resync, `onEvent(frame)` for each delta. The reader reconnects on its own with jittered backoff and resumes with `Last-Event-ID` (the `v` or `v.<seq>` frame id); a missing heartbeat for `idleTimeoutMs` (45 s) counts as dead. On a 404 it yields one `{ event: "unsupported", unsupported: true }` and ends. After `maxReconnects` (6) failed connects in a row it falls back to polling `bookDeltas` from the last `v` seen, unless `fallbackToPolling` is false. Read only and keyless: it never signs, pays or takes a fee-override.
 
 Money stays a Decimal string (px exact, poa six-decimal) and `want_lamports` an integer, in both the polling and the stream reads. The 1% swap fee is anchored server-side and only surfaced.
+
+## Public Swap v2 trading (Round 11)
+
+Public Swap v2 trading goes through POASwap's wallet routes and minepoa's self-custody intent. Every helper below is pure (no network, no keys, nothing signed or broadcast) unless it names a client; the SDK never signs, never holds a key and never sends a payment. **Never send a payment outside the network**: a v2 escrow is released only by the node, and a payment made any other way cannot be reversed.
+
+### Status gate: do not stop on `v1_off` alone
+
+The live status reads `status: "paused"`, `code: "v1_off"`, `available: false` while Swap v2 is live, so the old `available !== true` check refuses v2 trades. Use the gate instead.
+
+- `v2StatusGate(status, { health })` / `v2_status_gate(status, health=None)` returns `{ listOk, takeOk, basis, reasons, v2Basis, v2Gate }`. When the status carries real boolean `v2_write_ok` and `v2_take_ok`, they decide (`basis: "fields"`). When they are absent (or not real booleans, so a string `"true"` is ignored), it falls back to `/api/health`: `swaps.live === true` or `available === true` means v2 is live (`basis: "health_fallback"`). `take_paused.paused === true` refuses taking. A real `v2_paused`, maintenance, or an unreadable status with no usable health is `closed`. It never stops on `v1_off`, `available: false`, `state: "unknown"` or top-level `stale` alone. `v2_basis` / `v2_gate` (POAScan WS29) are passed through.
+- `readV2StatusGate(client)` / `read_v2_status_gate(client)` does at most one status GET and, only when the booleans are absent, one `/api/health` GET.
+- `quoteToTake(client, offer, { v2: true })`, `preflight(client, { offerId, v2: true })` and `window(swap, { v2: true })` use the gate for v2 offers instead of the v1 `available` flag; v1 behaviour is unchanged.
+
+### `/start/agent.json` discovery
+
+- `readStartAgent(fetchLike)` / `read_start_agent(fetch_like)` reads `https://poaswap.io/start/agent.json`; `parseStartAgent(json)` / `parse_start_agent(json)` is the pure parse. It validates `version === 1` (any other version returns `supported: false` and the built-in defaults), and returns `{ endpoints, lotMinPoa, fee, statusGate }`. Every path is treated as data: only a relative path, a path on `https://poaswap.io`, or a link-auto path on `https://minepoa.com` / `https://minepoa.org` is kept; a URL to any other host is dropped and never followed. A 404 or bad JSON returns `supported: false`, never a throw.
+- `lotMinPoaOf(agent)` / `lot_min_poa_of(agent)` returns the lot minimum: `lot_min_poa` from `agent.json` when present, else `1`. The lot minimum is **1 POA**, never 100.
+
+### List and take routes
+
+`link-auto` is a `POST` (`POST https://minepoa.com/api/link-auto`). The node broadcasts the self-custody payment; the agent never broadcasts it.
+
+- `buildV2WalletCheck({ offer, taker })` / `build_v2_wallet_check(offer=, taker=)` builds `POST /api/wallet/v2/check`; `readV2WalletCheck` reads the offer terms.
+- `buildV2Take({ offer, signedTx, idempotencyKey })` / `build_v2_take(offer=, signed_tx=, idempotency_key=)` builds `POST /api/v1/v2/take` with an `Idempotency-Key` header (1 to 128 of letters, digits and `. _ : -`). `readV2Take` returns `{ ok, ref, state, idempotentReplay, paid }`; `state` is `reserved`, `broadcast` or `landed`, and an `idempotent_replay` is never a second payment.
+- Self-custody stays the default through minepoa `POST /api/swap-v2-intent` (`buildV2IntentReserve`). `buildV2SelfCustodyTake({ fill, idempotencyKey })` builds the optional POASwap proxy `POST /api/v1/v2/self-custody` and carries a ready minepoa fallback with the **same signed fill**; `readV2SelfCustodyTake` reads a 404 `not_found` / `unknown API route` as unsupported and hands you the fallback (never re-sign).
+
+### The two 1% fees
+
+There are two separate 1% fees; keep them apart.
+
+1. The **POA network settlement fee** is taken once from the escrow in POA at release, so the taker is credited 99% (`taker_credit`). It is set and applied server-side and only surfaced, never overridden.
+2. **POASwap's 1% SOL fee** is its own Solana transaction sent after the fill, with a memo that starts `poaswap-fee:v2:<offer_id>`. It is never bundled into the payment (`agent.json` `fee.separate_tx: true`).
+
+- `buildV2Fee({ offer, payer })` / `build_v2_fee(offer=, payer=)` builds `POST /api/wallet/v2/fee`; `buildV2FeeCheck({ offer, payer, txid })` builds `POST /api/wallet/v2/fee-check`. These `/api/wallet/v2/*` routes need `?wallet=live` while the wallet switch is off, so the builders add it by default (pass `walletLive: false` / `wallet_live=False` to drop it once the switch is on). A 404 `not_found` on these routes reads as **wallet route gated** (pass `?wallet=live`), not "offer missing".
+- `readV2Fee` returns the UNSIGNED `tx`, `send`, `lamports` and `fee`; the SDK signs and sends nothing. The fee vault is read from the reply, never hardcoded. `409 fee_paid` means the fee is already paid: `{ feeDue: false, paid: true, recovered: true }`, and you must never build another fee tx. `409 not_taken` means no fee is due yet; `409 bad_chain` stops; a `503 warming` retries after `retry_after_seconds` / `Retry-After`, bounded. `readV2FeeCheck` reads `paid` (done), `pending` (keep polling gently), `failed` / `short` / `missing` (unpaid) and `409 tx_reused` (stop).
+- `verifyV2FeeMemo(memo, offer)` / `verify_v2_fee_memo(memo, offer)` checks a decoded fee memo starts with `poaswap-fee:v2:` and names this offer (a memo that names another offer is refused).
+- `v2FeeUnlock(evidence)` / `v2_fee_unlock(evidence)` decides whether it is safe to build a fee request at all: only after the main payment was actually sent (the offer is filled or held; `payment_landed` is a real landed marker read by `paymentLandedMark`; an intent is broadcast, landed or filled; a successful take-ref tx paid this offer's `want.to` the wanted amount; or `POST /api/wallet/v2/payment` reported `sent: true`). It refuses an open offer, a reserved-only intent, an unrelated or fee-tx signature, an unsuccessful or unreadable take ref (fail closed), and always refuses an expired, cancelled, refunded or void offer.
+- `checkV2PaymentShape` refuses a fee transfer bundled into the v2 payment by default (`separate_tx: true`); pass `allowBundledFee: true` / `allow_bundled_fee=True` only for the retired same-tx shape. The EVM fee stays a separate transaction too.
+
+### Explorer and recovery readers
+
+- `v2SwapRowFields(row)` / `v2_swap_row_fields(row)` surfaces `fee_bp_basis` (`"offer"` / `"params"`), `taker_credit`, `state_label` (`Settling` / `Released` / `Refunded` / `Filled` / `Cancelled` / `Expired`), `release_mode`, `node_state` and `chains_as_of` / `chains_age_s`, and reads Cancelled and Expired as distinct. A missing `fee_bp_basis` on a Settling row is unknown (`feeBpBasisKnown: false`), not an error.
+- `resolveSwapTx(minepoa, id, body, { cache })` / `resolve_swap_tx(minepoa, id, body, cache=)` re-reads a placeholder swap-fill / swap-cancel body (for example `{ epoch: null }`) from minepoa `GET /api/explorer/tx/<id>`, bounded and cached; a final swap-cancel reads cancelled, never expired-by-guess.
+- `v2HungTakeRecovery({ intentList, stored, taker })` / `v2_hung_take_recovery(intent_list=, stored=, taker=)` reads the intent list (and the stored take record) before any re-sign: if this taker already holds an intent or a fill, it adopts it and never signs a second payment.
+
+Emblem Wallet stays the recommended noncustodial wallet for signing (install per the pinned command in [Self-custody](self-custody.md)). The SDK never asks for a key.
 
 ## Other constants
 

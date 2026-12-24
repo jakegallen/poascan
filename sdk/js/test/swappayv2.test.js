@@ -75,17 +75,30 @@ test("passes with no fee leg (want transfer only)", () => {
   assert.equal(v.fee, null);
 });
 
-test("passes with a fee leg at the minimum and above it", () => {
+test("passes with a fee leg at the minimum and above it (same-tx opt-in)", () => {
   for (const feeLamports of ["10000", "15000"]) {
     const p = buildPayment({ keys: KEYS, transfers: [
       { fromKey: TAKER, toKey: WANT_TO, lamports: "1000000" },
       { fromKey: TAKER, toKey: FEE_TO, lamports: feeLamports },
     ] });
-    const v = checkV2PaymentShape({ paymentB64: p, want: WANT, feeLeg: FEE, taker: TAKER });
+    // WS30 item 4: a bundled fee needs the explicit same-tx opt-in; the default refuses it (separate_tx).
+    const v = checkV2PaymentShape({ paymentB64: p, want: WANT, feeLeg: FEE, taker: TAKER, allowBundledFee: true });
     assert.equal(v.ok, true, `${feeLamports}: ${v.detail}`);
     assert.equal(v.fee.lamports, feeLamports);
     assert.equal(v.fee.to, FEE_TO);
   }
+});
+
+test("WS30 item 4: the default refuses a bundled fee, the exact single payment passes", () => {
+  const bundled = buildPayment({ keys: KEYS, transfers: [
+    { fromKey: TAKER, toKey: WANT_TO, lamports: "1000000" },
+    { fromKey: TAKER, toKey: FEE_TO, lamports: "10000" },
+  ] });
+  const refused = checkV2PaymentShape({ paymentB64: bundled, want: WANT, feeLeg: FEE, taker: TAKER });
+  assert.equal(refused.ok, false);
+  assert.match(refused.detail, /separate transaction/);
+  const exact = buildPayment({ keys: KEYS, transfers: [{ fromKey: TAKER, toKey: WANT_TO, lamports: "1000000" }] });
+  assert.equal(checkV2PaymentShape({ paymentB64: exact, want: WANT, feeLeg: FEE, taker: TAKER }).ok, true);
 });
 
 test("passes on a v0 message with zero lookups", () => {
@@ -101,7 +114,7 @@ test("fails: fee below the minimum", () => {
     { fromKey: TAKER, toKey: WANT_TO, lamports: "1000000" },
     { fromKey: TAKER, toKey: FEE_TO, lamports: "9999" },
   ] });
-  const v = checkV2PaymentShape({ paymentB64: p, want: WANT, feeLeg: FEE, taker: TAKER });
+  const v = checkV2PaymentShape({ paymentB64: p, want: WANT, feeLeg: FEE, taker: TAKER, allowBundledFee: true });
   assert.equal(v.ok, false);
   assert.equal(v.reason, "payment_mismatch");
   assert.match(v.detail, /below the minimum/);
@@ -112,7 +125,7 @@ test("fails: fee to the wrong address", () => {
     { fromKey: TAKER, toKey: WANT_TO, lamports: "1000000" },
     { fromKey: TAKER, toKey: OTHER, lamports: "10000" },
   ] });
-  assert.equal(checkV2PaymentShape({ paymentB64: p, want: WANT, feeLeg: FEE, taker: TAKER }).ok, false);
+  assert.equal(checkV2PaymentShape({ paymentB64: p, want: WANT, feeLeg: FEE, taker: TAKER, allowBundledFee: true }).ok, false);
 });
 
 test("fails: two fee legs", () => {
@@ -167,7 +180,7 @@ test("fails: a fee leg when none was expected (no feeLeg passed)", () => {
     { fromKey: TAKER, toKey: WANT_TO, lamports: "1000000" },
     { fromKey: TAKER, toKey: FEE_TO, lamports: "10000" },
   ] });
-  const v = checkV2PaymentShape({ paymentB64: p, want: WANT, feeLeg: null, taker: TAKER });
+  const v = checkV2PaymentShape({ paymentB64: p, want: WANT, feeLeg: null, taker: TAKER, allowBundledFee: true });
   assert.equal(v.ok, false);
   assert.match(v.detail, /no fee leg was expected/);
 });
@@ -222,14 +235,14 @@ test("funds exactness: unsafe-integer Numbers are rejected, bigint and string ab
   // want.lamports as an unsafe Number is rejected (no silent rounding into a false match).
   assert.equal(checkV2PaymentShape({ paymentB64: p, want: { ...WANT, lamports: UNSAFE_NUM }, feeLeg: { to: FEE_TO, lamports: BIG_FEE }, taker: TAKER }).ok, false);
 
-  // want.lamports as a bigint above MAX_SAFE is exact and passes against the matching on-chain transfer.
-  const okBig = checkV2PaymentShape({ paymentB64: p, want: { ...WANT, lamports: 9007199254740993n }, feeLeg: { to: FEE_TO, lamports: BIG_FEE }, taker: TAKER });
+  // want.lamports as a bigint above MAX_SAFE is exact and passes against the matching on-chain transfer (same-tx opt-in).
+  const okBig = checkV2PaymentShape({ paymentB64: p, want: { ...WANT, lamports: 9007199254740993n }, feeLeg: { to: FEE_TO, lamports: BIG_FEE }, taker: TAKER, allowBundledFee: true });
   assert.equal(okBig.ok, true);
   assert.equal(okBig.want.lamports, BIG);
 
   // feeLeg.lamports as an unsafe Number is rejected; as a string it is accepted.
-  assert.equal(checkV2PaymentShape({ paymentB64: p, want: { ...WANT, lamports: BIG }, feeLeg: { to: FEE_TO, lamports: UNSAFE_NUM }, taker: TAKER }).ok, false);
-  assert.equal(checkV2PaymentShape({ paymentB64: p, want: { ...WANT, lamports: BIG }, feeLeg: { to: FEE_TO, lamports: BIG_FEE }, taker: TAKER }).ok, true);
+  assert.equal(checkV2PaymentShape({ paymentB64: p, want: { ...WANT, lamports: BIG }, feeLeg: { to: FEE_TO, lamports: UNSAFE_NUM }, taker: TAKER, allowBundledFee: true }).ok, false);
+  assert.equal(checkV2PaymentShape({ paymentB64: p, want: { ...WANT, lamports: BIG }, feeLeg: { to: FEE_TO, lamports: BIG_FEE }, taker: TAKER, allowBundledFee: true }).ok, true);
 });
 
 test("the browser entry exports the item 12 check too", () => {

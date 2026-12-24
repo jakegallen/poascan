@@ -499,6 +499,37 @@ export interface V2ReservePauseGuardResult { ok: boolean; code: "v2_paused" | nu
 export declare function v2ReservePauseGuard(input?: { state?: unknown; params?: Record<string, unknown> }): V2ReservePauseGuardResult;
 export interface V2PauseHeldDecisionResult { paused: boolean; ageS: number | null; maxTxAgeS: number; stale: boolean | null; resign: boolean; retry: boolean; offerOpen: boolean | null; code: "v2_paused" | null; reason: string }
 export declare function v2PauseHeldDecision(input?: { state?: unknown; fillTs?: number; nowTs?: number; offerExpiresTs?: number; params?: Record<string, unknown> }): V2PauseHeldDecisionResult;
+// WS30 item 1 and 2: the Swap v2 status gate and the /start/agent.json discovery.
+export interface V2StatusGate { listOk: boolean; takeOk: boolean; basis: "fields" | "health_fallback" | "closed"; reasons: string[]; v2Basis: unknown; v2Gate: unknown }
+export declare function v2StatusGate(status: unknown, opts?: { health?: unknown }): V2StatusGate;
+export declare function readV2StatusGate(client: unknown, opts?: { signal?: AbortSignal }): Promise<V2StatusGate & { status: unknown; healthRead: boolean }>;
+export interface StartAgent { supported: boolean; version: number | null; baseUrl: string; endpoints: { book: string; quote: string; hostedTake: string; selfCustodyTake: string; fee: string; feeCheck: string; linkAuto: string; linkAutoAlt?: string | null }; endpointMethods?: Record<string, string | null>; lotMinPoa: number; fee: { rateBps: number; currency: string; separateTx: boolean; memoPrefix: string }; statusGate: { endpoint: string; fields: string[]; fallbackEndpoint: string; fallbackFields: string[] }; supportedReason?: string }
+export declare function parseStartAgent(json: unknown): StartAgent;
+export declare function readStartAgent(fetchLike?: unknown, opts?: { signal?: AbortSignal }): Promise<StartAgent>;
+export declare function lotMinPoaOf(agent: unknown): number;
+// WS30 items 3 and 4: POASwap Swap v2 take routes and the 1% SOL fee flow. Pure builders and readers; the SDK signs and sends nothing.
+export interface V2Request { method: string; path: string; headers: Record<string, string>; body: Record<string, unknown> }
+export declare function buildV2WalletCheck(input: { offer: string; taker: string; walletLive?: boolean }): V2Request;
+export declare function readV2WalletCheck(reply: unknown, opts?: { status?: number }): { ok: boolean; gated: boolean; offer: unknown; chain: string | null; fee: unknown; method: string | null; feeAfterTake: boolean | null; never: unknown; code: string | null };
+export declare function buildV2Payment(input: { offer: string; chain?: string; ref?: string; walletLive?: boolean }): V2Request;
+export declare function readV2Payment(reply: unknown, opts?: { status?: number }): { ok: boolean; sent: boolean | null; chain: string | null; offer: string | null; gated: boolean; never: unknown };
+export declare function buildV2Take(input: { offer: string; signedTx: string; payer?: string; chain?: string; idempotencyKey: string }): V2Request;
+export declare function readV2Take(reply: unknown, opts?: { status?: number }): { ok: boolean; ref: string | null; state: string | null; idempotentReplay: boolean; paid: boolean; gated: boolean; code: string | null };
+export declare function buildV2SelfCustodyTake(input: { fill: unknown; idempotencyKey?: string }): V2Request & { fallback: { method: string; path: string; body: Record<string, unknown> } };
+export declare function readV2SelfCustodyTake(reply: unknown, opts?: { status?: number; fallback?: unknown; fill?: unknown }): { supported: boolean; useFallback: boolean; ok: boolean; ref: string | null; state: string | null; fallback: unknown; code: string | null };
+export declare function buildV2Fee(input: { offer: string; payer: string; chain?: string; ref?: string; walletLive?: boolean }): V2Request;
+export declare function readV2Fee(reply: unknown, opts?: { status?: number; retryAfterHeader?: number }): Record<string, unknown>;
+export declare function verifyV2FeeMemo(memo: unknown, offer: string): { ok: boolean; reason: string | null };
+export declare function buildV2FeeCheck(input: { offer: string; payer: string; txid: string; chain?: string; walletLive?: boolean }): V2Request;
+export declare function readV2FeeCheck(reply: unknown, opts?: { status?: number }): Record<string, unknown>;
+export declare function v2FeeUnlock(evidence?: Record<string, unknown>): { unlock: boolean; basis: string; reason: string };
+// WS30 item 5: the v2 explorer / swap row fields.
+export declare function v2SwapRowFields(row: unknown): { feeBpBasis: "offer" | "params" | null; feeBpBasisKnown: boolean; takerCredit: unknown; stateLabel: string | null; releaseMode: string | null; nodeState: string | null; chainsAsOf: unknown; chainsAgeS: number | null; cancelled: boolean; expired: boolean };
+// WS30 item 4 (WS26 items 2 and 3): recovery readers.
+export declare function swapTxPlaceholder(body: unknown): boolean;
+export declare function readSwapTx(body: unknown): { kind: string | null; state: string | null; offer: string | null; epoch: number | null; placeholder: boolean; final: boolean };
+export declare function resolveSwapTx(minepoa: unknown, id: string, body: unknown, opts?: { cache?: Record<string, unknown>; signal?: AbortSignal }): Promise<{ kind: string | null; state: string | null; offer: string | null; epoch: number | null; placeholder: boolean; final: boolean; resolved: boolean; cached: boolean; unreadable: boolean }>;
+export declare function v2HungTakeRecovery(input?: { intentList?: unknown; stored?: unknown; taker?: string }): { adopt: boolean; resign: boolean; reason: string; ref: string | null; state: string; byYou: boolean };
 export declare function isLatched(x: unknown): boolean;
 export interface Warming { warming: boolean; phase: string | null; readyEtaSeconds: number | null; retryAfterSeconds: number | null; startedAt: string | number | null; code: string | null }
 /** Defensive reader for a 503 warm-up body. Never throws. */
@@ -513,6 +544,8 @@ export declare const OFFER_STAGES: readonly OfferStage[];
 export declare const END_STAGES: readonly EndStage[];
 export declare const FLOW_STAGES: readonly string[];
 export declare function offerStageOf(status: unknown, extra?: unknown): OfferStage | EndStage | "unknown";
+/** WS30 item 4 / WS26 item 6: read a payment_landed value by the strict rule. true only for a real landed signal, false for an explicit not-landed, null for unknown. */
+export declare function paymentLandedMark(raw: unknown): boolean | null;
 /** A fill txid from a minepoa swap row, intent, complete reply or status. Never treats broadcast_sig as a fill. */
 export declare function fillTxidOf(...objs: unknown[]): string | null;
 export type TakeConflictHint = "offer_settling" | "taker_has_open_intent" | "in_flight" | "unknown";
