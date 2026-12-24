@@ -35,6 +35,8 @@ def enrich(rows):
     r8 = bool(r8on and r8on())            # off by default: when off every Round 8 branch below is skipped (byte-identical)
     r9on = getattr(H, "swap_v2_round9_on", None)   # WS28 item B: taker_credit fallback (POASCAN_SWAP_V2_ROUND9_FIXES, gated under v2)
     r9 = bool(r9on and r9on())            # off by default: when off settle gets no fallback and the credit is byte-identical
+    r10on = getattr(H, "swap_v2_round10_on", None)   # WS29 item 3: fee_bp_basis on every filled row (POASCAN_SWAP_V2_ROUND10_FIXES, gated under v2)
+    r10 = bool(r10on and r10on())         # off by default: when off settle adds no fee_bp_basis on own-fee rows (byte-identical)
     r9_fee_bp = r9_fee_basis = None
     if r9:   # one params read per build: swap_fee_bp from the cached /api/params mirror, else pnl's default 100
         r9_fee_bp = _params_fee_bp(_safe_params())
@@ -75,7 +77,7 @@ def enrich(rows):
             if mk:
                 if mk[0] is not None: r["fill_atts"] = int(mk[0])
                 if mk[1] is not None: r["fill_final"] = bool(mk[1])
-        r.update(settle(r, r["offer_id"] in rs, r["offer_id"] in fs, fee_bp_fallback=r9_fee_bp, fee_bp_basis=r9_fee_basis))
+        r.update(settle(r, r["offer_id"] in rs, r["offer_id"] in fs, fee_bp_fallback=r9_fee_bp, fee_bp_basis=r9_fee_basis, r10=r10))
         nf = node_fields(r)
         r.update(nf)
         tk = r.pop("takes_json", None); tp = r.pop("take_path", None)
@@ -444,8 +446,11 @@ def _apply_v2_outcome(rows, params, now=None):
         if outcome == "refunded_dead_fill":
             r["state_label"] = "Refunded"; r["money_moved"] = False
             r["taker_credit"] = None; r["taker_credit_at"] = None; r["taker_credit_txid"] = None
-            if r.get("fee_bp_basis"):   # WS28 item B: a round9 fallback fee is not real on a refunded dead fill; drop it
-                r.pop("fee_bp_basis", None); r.pop("fee_poa", None)   # own-fee_bp rows have no fee_bp_basis, so they are untouched
+            basis = r.get("fee_bp_basis")
+            if basis:   # WS28 item B / WS29 item 3: a fee is not real on a refunded dead fill; always drop the basis label
+                r.pop("fee_bp_basis", None)
+                if basis in ("params", "default"):   # a round9 fallback fee_poa is not real either; an own-fee "offer" fee_poa is left as computed (taker_credit/fee_poa unchanged)
+                    r.pop("fee_poa", None)
             at = er.get("close_ts") if isinstance(er, dict) else None
             if at: r["refund_at"] = at
             r["outcome"] = "refunded_dead_fill"
@@ -575,7 +580,7 @@ def _params_fee_bp(params):
         return None   # WS28 nice-to-have: a negative or > 10000 bp blob is corrupt; fall back to the default 100
     return v
 
-def settle(r, signed, submitted=False, fee_bp_fallback=None, fee_bp_basis=None):
+def settle(r, signed, submitted=False, fee_bp_fallback=None, fee_bp_basis=None, r10=False):
     """Settlement fields from the archived public txs only (no extra reads). taker_credit: on a filled offer (its
     swap-fill is final), poa minus fee_poa, at the fill tx time. refund_txid: on a cancelled offer, the final swap-cancel
     that returned the escrow. An expired offer keeps refund_txid null until the maker cancels; null is not proof the
@@ -587,6 +592,8 @@ def settle(r, signed, submitted=False, fee_bp_fallback=None, fee_bp_basis=None):
     if r.get("status") == "filled" and r.get("fill_txid"):
         if r.get("poa") and r.get("fee_bp") is not None:
             out["taker_credit"] = round(r["poa"] - round(r["poa"] * r["fee_bp"] / 10000, 6), 6)
+            if r10:   # WS29 item 3: the credit used the row's OWN fee_bp; label it (held is excluded, status is filled). taker_credit and fee_poa are unchanged.
+                out["fee_bp_basis"] = "offer"
         elif fee_bp_fallback is not None and r.get("poa") and r.get("fee_bp") is None:
             # WS28 item B: no own fee_bp; credit from the params/default fee in basis points, same formula as above and
             # the same fee_poa as line 66, plus an additive fee_bp_basis so readers know it was not the row's own value.

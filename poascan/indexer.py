@@ -827,6 +827,38 @@ def job_hourly_retry(now=None):
         time.sleep(1)
     return n
 
+# WS29 (POASCAN_SWAP_V2_ROUND10_FIXES) item 5: refresh the /api/chains blob sooner than the hourly job_hourly_meta read
+# when a new finalized chains-update tx has been archived, so a newly verified link shows within minutes instead of up to
+# an hour, WITHOUT a fixed faster poll. One conditional /api/chains read at most once per CHAINS_NUDGE_MIN_S; the hourly
+# read stays the backstop. The job is appended to JOBS only when the Round 10 flag is on, so with it off JOBS, EVERY and
+# every /api/chains response are byte-identical to 5950071d.
+CHAINS_EP = "/api/chains"
+CHAINS_NUDGE_MIN_S = 300
+
+def job_chains_nudge(now=None):
+    """One conditional /api/chains read when a newer finalized chains-update tx is archived than the last good chains
+    read, at most once per CHAINS_NUDGE_MIN_S. Read only (If-None-Match), no write upstream, no visitor data. A 304 or a
+    backoff does nothing. Self-limiting: a successful read moves last_ok to now, so the next chains-update ts is no longer
+    newer than it until another one lands (a burst stays one read per 5 min)."""
+    now = int(now or time.time())
+    r = db.q1("SELECT MAX(ts) AS t FROM txs WHERE type='chains-update' AND final=1") or {}
+    upd = r.get("t")
+    if not upd:
+        return 0
+    f = db.q1("SELECT last_ok, last_err FROM fetch_log WHERE endpoint=?", (CHAINS_EP,)) or {}
+    last = max(f.get("last_ok") or 0, f.get("last_err") or 0)
+    if last and (upd <= last or now - last < CHAINS_NUDGE_MIN_S):
+        return 0   # nothing newer than the last read, or inside the 5 min floor: the hourly backstop covers it
+    if not can_fetch(CHAINS_EP):
+        skip_backoff(CHAINS_EP); return 0
+    try:
+        d = fetch(CHAINS_EP, cond=True)
+        if d is not NOT_MODIFIED:
+            db.put_blob("chains", d)
+    except Busy as e:
+        log.warning("chains nudge: %s", e)
+    return 1
+
 EPOCHS_GAP_S = 1200
 
 JOIN_POW_S = 300   # 1.26.232: one keyless GET /api/join-pow at most every 5 min; a 503 halt backs off to its Retry-After (an hour now)
@@ -1479,6 +1511,12 @@ JOBS = [  # name, fn, interval seconds, endpoint key used for backoff
 # import indexer), matching the other cross-module jobs here.
 if os.environ.get("POASCAN_APPS_STATS_V2", "0") in ("1", "true"):
     JOBS.append(("apps_stats", lambda: __import__("poascan.apps", fromlist=["x"]).stats_job(), 300, None))
+
+# WS29 item 5: the /api/chains freshness nudge joins the slow loop only when POASCAN_SWAP_V2_ROUND10_FIXES is on (with
+# POASCAN_SWAP_V2). With the flag off JOBS is byte-identical: no extra 60 s pass and no early chains read. The job itself
+# is gated to at most one read per 5 min; the hourly job_hourly_meta read stays the backstop.
+if os.environ.get("POASCAN_SWAP_V2_ROUND10_FIXES", "0") in ("1", "true") and os.environ.get("POASCAN_SWAP_V2", "0") in ("1", "true"):
+    JOBS.append(("chains_nudge", job_chains_nudge, 60, CHAINS_EP))
 
 # POASCAN_PRICE_PARITY only: splice pxref in just before fx (which reads the copy it refreshes). The swap module only
 # carries pxref when the flag is on, so with the flag off JOBS is byte-identical to before.

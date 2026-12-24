@@ -162,6 +162,32 @@ def _params_mirror():
     elif _PARAMS_LAST: d = dict(_PARAMS_LAST)
     return d
 
+_CHAINS_LAST = {}   # WS29 item 5: last non-empty chains blob copy, served if a later blob read is empty or the DB is locked
+def _round10_srv():
+    """WS29: POASCAN_SWAP_V2_ROUND10_FIXES on AND POASCAN_SWAP_V2 on. Off by default, so the item 5 chains path is dormant
+    and every /api/chains response is byte-identical to 5950071d."""
+    try:
+        from . import swapv2 as _SV2
+        return _SV2.round10_on()
+    except Exception:
+        return False
+
+def _chains_body():
+    """WS29 item 5: the /api/chains (and /api/v1/chains) body with an in-memory last-good copy, so a shed or DB-locked
+    blob read never blanks the map, plus the additive chains_as_of (ISO UTC of the last good chains read) and chains_age_s
+    copy-age fields. upstream_notice behavior is unchanged. Only used when the Round 10 flag is on; the flag-off path is
+    the inline blob read in api(), byte-identical to 5950071d."""
+    try: d = dict(db.get_blob("chains")[0] or {})
+    except Exception: d = {}
+    if d: _CHAINS_LAST.clear(); _CHAINS_LAST.update(d)
+    elif _CHAINS_LAST: d = dict(_CHAINS_LAST)
+    n = chains_notice()
+    if n: d["upstream_notice"] = n
+    ok = I.last_ok("/api/chains")
+    d["chains_as_of"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(ok))) if ok else None
+    d["chains_age_s"] = (int(time.time()) - int(ok)) if ok else None
+    return d
+
 def _estab_until(a):
     """established_expires_* plus established_until_epoch, established_warn, established_warn_closes (analytics.established_expiry_est). All None/False when unknown; never raises."""
     try:
@@ -535,6 +561,8 @@ def api(path, qs):
         return A.network_events((qs.get("type") or [None])[0], (qs.get("limit") or ["20"])[0]), False
     if path == "/api/params": return _params_mirror(), False   # slot-exempt (_is_params); last-good blob copy, emission keys included
     if path == "/api/chains":   # address map; upstream_notice is added only while minepoa has /api/chains paused (keys stay addresses otherwise)
+        if _round10_srv():   # WS29 item 5: last-good copy + chains_as_of/chains_age_s (additive); flag off keeps the inline read below
+            return _chains_body(), False
         d = dict(db.get_blob("chains")[0] or {}); n = chains_notice()
         if n: d["upstream_notice"] = n
         return d, False
@@ -1662,6 +1690,21 @@ class H(BaseHTTPRequestHandler):
         a last-good in-memory fallback (_params_mirror). It never reads upstream on the request path, so it takes no heavy
         slot: an API storm must not shed /api/params with 503, and both URLs return the same bytes (emission keys included)."""
         return self._norm() == "/api/params"
+    def _is_chains(self):
+        """WS29 item 5 (round10): /api/chains and its /api/v1 alias are a local blob read with an in-memory last-good
+        copy (_chains_body), like /api/params, so an API storm never sheds them with 503 'server busy'. Off by default
+        this returns False and /api/chains keeps its slot-gated path (byte-identical to 5950071d). A direct-origin hit,
+        a key-shaped or credential query, or ?segment= falls through to the normal gated path, where _get's
+        cf_origin_blocked / key_guard / segment handling runs exactly once (security rule, mirrors the swap fast path)."""
+        if self._norm() != "/api/chains" or not _round10_srv():
+            return False
+        if self._cf_origin_reject() or self._key_guard_reject():
+            return False
+        try:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        except Exception:
+            return False
+        return "segment" not in qs
     def _txs_micro_parts(self):
         """(p, qs, fmt, selected, explicit) for /api/txs JSON, else None. Matches the micro-cache key _get uses,
         without changing this thread's segment."""
@@ -1897,7 +1940,7 @@ class H(BaseHTTPRequestHandler):
         finally: AL.exit_light()
     def _gated(self, fn):
         if self._ua_throttled(): return   # 1.26.287: before any slot or render
-        if self._is_health() or self._is_free() or self._mcp_light() or self._is_snapshot() or self._is_moved() or self._chart_ready() or self._is_swap_status() or self._is_params() or self._is_doc_ready() or self._txs_micro_hit(): return fn()
+        if self._is_health() or self._is_free() or self._mcp_light() or self._is_snapshot() or self._is_moved() or self._chart_ready() or self._is_swap_status() or self._is_params() or self._is_chains() or self._is_doc_ready() or self._txs_micro_hit(): return fn()
         if self._swap_cache_serve(): return   # WS28 item C1: a fresh /api/swaps or /api/swaps/<id> copy answers with no heavy slot (flag off: no-op)
         if self._is_address_light_path(): return self._address_gated(fn)   # 1.26.319: get_address / /api/address light copy when no heavy slot
         path = self._path_only()
