@@ -832,6 +832,12 @@ def _overlay_sig():
     with _OVERLAY_LOCK:
         return tuple((k, v[1].get("status"), v[1].get("version")) for k, v in _OVERLAY.items())
 
+def _is_refunded(d):
+    """WS29 item 2 (round3): a refunded offer or a refunded dead fill. A refunded dead fill keeps status "filled" with
+    outcome "refunded_dead_fill" (its escrow went back, no taker was credited), so it must never receive a credit, a
+    fee_bp_basis, a fill_txid or a taker from the overlay. Pure, read-only."""
+    return isinstance(d, dict) and (d.get("status") == "refunded" or d.get("outcome") == "refunded_dead_fill")
+
 def _overlay_fee_basis(r):
     """WS29 item 2 (round2 fix): re-derive fee_bp_basis for a row the overlay left or made filled when the overlay did
     not carry one. settle() ran on the row BEFORE the overlay promoted it (an open row has no taker_credit and no
@@ -851,10 +857,11 @@ def _apply_overlay(rows):
     matches the single-row detail. A v2-known row is upgraded to version 2 (never back to 1). Then by lifecycle rank:
       * detail rank > list rank: full promote, the detail's status and money/display fields win (open/delisted -> filled,
         etc.), so the list catches up to a fill/cancel the book has not stored yet.
-      * detail rank == list rank (same status, e.g. both filled): fill FORWARD only the fields the list row is missing or
-        null (taker_credit, fee_poa, fill_txid, fill_ts, fee_bp_basis, node_state, ...), never overwriting a value the
-        list row already has, so a filled list row with taker_credit null picks up the detail's credit without any field
-        moving backward.
+      * detail rank == list rank: fill FORWARD only the fields the list row is missing or null (taker_credit, fee_poa,
+        fill_txid, fill_ts, fee_bp_basis, node_state, ...), and ONLY when the exact status string matches AND neither
+        side is a refunded dead fill, so a filled list row with taker_credit null picks up the detail's credit without
+        any field moving backward and a Refunded or Cancelled row never receives a credit/fill from a same-rank detail
+        (filled, cancelled and refunded all share rank 2). An existing non-null value is never overwritten.
       * detail rank < list rank: the list row wins (never moved backward).
     After the merge, fee_bp_basis is re-derived for a promoted/filled own-fee row the overlay did not carry one for, so a
     promote never loses the "offer" label settle() would have set had the row been filled when settle() ran. Read only
@@ -878,8 +885,8 @@ def _apply_overlay(rows):
                     continue
                 if snap.get(k) is not None:
                     r[k] = snap[k]
-        elif dr == lr:
-            for k in _OVERLAY_KEYS:   # equal rank: fill forward only what the list row is missing/null (never backward)
+        elif dr == lr and snap.get("status") == r.get("status") and not _is_refunded(r) and not _is_refunded(snap):
+            for k in _OVERLAY_KEYS:   # same exact status, neither refunded: fill forward only what the list row is missing/null (never backward)
                 if k in ("status", "release_mode"):
                     continue
                 if snap.get(k) is not None and r.get(k) is None:

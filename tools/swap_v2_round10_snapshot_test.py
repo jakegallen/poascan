@@ -127,6 +127,44 @@ API._apply_overlay(pr3)
 check("MF2: a promoted refunded dead fill never gets fee_bp_basis", "fee_bp_basis" not in pr3[0])
 API._OVERLAY.clear()
 
+# ---------------- round-3 MUST-FIX: equal-rank fill-forward is gated on EXACT status + not refunded ----------------
+RF = "ef" + "0" * 62
+# 1a: a Refunded list row must not receive taker_credit/fee_bp_basis/fill_txid/taker from an older filled detail
+API._OVERLAY.clear()
+API._overlay_remember(row(RF, status="filled", taker_credit=24.75, fee_bp_basis="offer", fill_txid="f" * 64, taker=TAKER))
+refr = [row(RF, status="refunded", taker_credit=None)]
+API._apply_overlay(refr)
+check("MF3b: a Refunded list row keeps status refunded (not overwritten)", refr[0]["status"] == "refunded")
+check("MF3b: a Refunded list row receives no taker_credit / fee_bp_basis / fill_txid / taker from a filled detail",
+      refr[0].get("taker_credit") is None and "fee_bp_basis" not in refr[0] and not refr[0].get("fill_txid") and not refr[0].get("taker"))
+# 1b: a refunded dead fill still reads status "filled" (outcome refunded_dead_fill); an older filled detail must not write to it
+API._OVERLAY.clear()
+API._overlay_remember(row(RF, status="filled", taker_credit=24.75, fee_bp_basis="offer", fill_txid="f" * 64, taker=TAKER))
+dead = [row(RF, status="filled", outcome="refunded_dead_fill", taker_credit=None)]
+API._apply_overlay(dead)
+check("MF3b: a refunded dead fill (status filled) receives no credit/fill fields from an older filled detail",
+      dead[0].get("taker_credit") is None and "fee_bp_basis" not in dead[0] and not dead[0].get("fill_txid") and not dead[0].get("taker"))
+# 1c: a refunded-dead-fill DETAIL must not write onto a plain filled list row at equal rank either
+API._OVERLAY.clear()
+API._overlay_remember(row(RF, status="filled", outcome="refunded_dead_fill", fill_txid="f" * 64, taker=TAKER))
+plain = [row(RF, status="filled", taker_credit=None)]
+API._apply_overlay(plain)
+check("MF3b: a refunded-dead-fill detail never fills a plain filled row (no fill_txid/taker written)",
+      not plain[0].get("fill_txid") and not plain[0].get("taker"))
+# 2: a cancelled list row must not take fill fields from a filled detail (status-boundary, same rank 2)
+API._OVERLAY.clear()
+API._overlay_remember(row(RF, status="filled", taker_credit=24.75, fill_txid="f" * 64, taker=TAKER))
+canc = [row(RF, status="cancelled", cancel_txid="ca" + "0" * 62)]
+API._apply_overlay(canc)
+check("MF3b: a Cancelled list row keeps status cancelled and takes no fill fields", canc[0]["status"] == "cancelled" and not canc[0].get("fill_txid") and not canc[0].get("taker"))
+# 3: the MF1 win still holds: both genuinely filled, non-refunded -> taker_credit 24.75 fills forward
+API._OVERLAY.clear()
+API._overlay_remember(row(RF, status="filled", taker_credit=24.75, fee_poa=0.25, fill_txid="f" * 64))
+good = [row(RF, status="filled", taker_credit=None)]
+API._apply_overlay(good)
+check("MF3b: a legitimate both-filled non-refunded row still fills forward taker_credit 24.75", good[0]["taker_credit"] == 24.75)
+API._OVERLAY.clear()
+
 # ---------------- item 11: fee_bp_basis on every filled row (enrich with fakes) ----------------
 EXP = NOW - 7200; PAST = NOW - 7200
 PARAMS = {"swap_fee_bp": 100, "external_final_k": 3, "swap_v2_settle_grace_s": 600, "swap_v2_attest_window_s": 1800, "swap_v2_att_skew_s": 300}
