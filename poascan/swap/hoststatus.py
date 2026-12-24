@@ -206,6 +206,7 @@ def render(facts, extra, built_at, now):
         body["state"] = "upgrading"
     else:
         body["state"] = "unknown"
+    _apply_v2_gate(body, facts, write_ok, flag, writes)   # WS29 item 1 (off by default): additive v2_write_ok / v2_take_ok / v2_basis / v2_gate and the v1_off state polish
     body["message"] = message if message is not None else body.get("message")
     # Keys the book and the upstream read own. Absent until that build runs, never omitted.
     if "open_offers" not in body: body["open_offers"] = None
@@ -227,6 +228,38 @@ def render(facts, extra, built_at, now):
         body["last_incident"] = _last_incident_from(facts, now)
     _legacy(body)
     return body
+
+
+def _round10():
+    try:
+        from .. import swapv2 as _V2
+        return _V2.round10_on()
+    except Exception:
+        return False
+
+
+def _apply_v2_gate(body, facts, write_ok, flag, writes):
+    """WS29 (POASCAN_SWAP_V2_ROUND10_FIXES) item 1: add the additive top-level v2_write_ok and v2_take_ok booleans (the
+    v2 launch gate, separate from v1 write_ok), v2_basis, and v2_gate {"list": "v2_write_ok", "take": "v2_take_ok"} to
+    the status body, and polish state. Off by default this adds nothing and does not touch state, so the body is
+    byte-identical to 5950071d. status, available, message, reason, stale and write_stale are never changed here.
+
+    The booleans come from swapv2.v2_status_gate over the POASwap flag POAScan already holds (the existing 60 s poll, no
+    new POASwap read) ANDed with POAScan's own write_ok. When v2_write_ok is true and state is "unknown" only because
+    the flag is POASwap's v1_off launch pause (a fresh, healthy OK write route, not a real DOWN), emit state
+    "available"; a real DOWN write route keeps today's value."""
+    if not _round10():
+        return
+    from .. import swapv2 as _V2
+    gate = _V2.v2_status_gate((facts or {}).get("flag_gate") or {}, write_ok)
+    body["v2_write_ok"] = gate["v2_write_ok"]
+    body["v2_take_ok"] = gate["v2_take_ok"]
+    body["v2_basis"] = gate["v2_basis"]
+    body["v2_gate"] = {"list": "v2_write_ok", "take": "v2_take_ok"}
+    g = (facts or {}).get("flag_gate") or {}
+    if (gate["v2_write_ok"] and body.get("state") == "unknown" and flag == "paused"
+            and g.get("code") == "v1_off" and writes.get("state") != "DOWN"):
+        body["state"] = "available"   # a confirmed v1_off launch pause with healthy writes is available for v2, not unknown
 
 
 def _legacy(body):
@@ -331,12 +364,15 @@ def _facts(now):
     w = db.get_blob(HO.WRITE_BLOB)[0] or {}
     wst = w.get("state") if w.get("state") in ("open", "paused", "down", "unknown") else None
     writes = {"swap_offer": {"kind": _kind_write(wst), "ts": w.get("checked_at"), "probe": wst}}
-    flag_status, flag_basis = None, None
+    flag_status, flag_basis, flag_gate = None, None, None
     try:
         from . import market as MK
         flg = MK._flag()
         if flg:
             flag_status, flag_basis = flg.get("status"), flg.get("basis")
+            # WS29 item 1: the inputs the pure v2 status gate reads (swapflag.current carries code / v2_write_ok /
+            # v2_take_ok / take_paused only when the Round 10 flag is on). Stored for render; internal only.
+            flag_gate = {k: flg.get(k) for k in ("basis", "status", "code", "swaps_live", "v2_write_ok", "v2_take_ok", "take_paused")}
     except Exception:
         pass
     halted_routes = []
@@ -347,7 +383,7 @@ def _facts(now):
     except Exception:
         halted_routes = []
     return dict(join_route=join_route, notices=notices, maintenance=maintenance, writes=writes,
-                flag_status=flag_status, flag_basis=flag_basis, halted_routes=halted_routes)
+                flag_status=flag_status, flag_basis=flag_basis, flag_gate=flag_gate, halted_routes=halted_routes)
 
 
 def _extra():
