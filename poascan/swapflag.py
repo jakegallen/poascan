@@ -86,10 +86,31 @@ def current(now=None, live=True):
         return dict(base, status="unknown", available=False, swaps_live=None, reason="poaswap_stale", message=LABEL["unknown"],
                     open_offer_count=None, updated_at=d.get("updated_at"), url=url, version=d.get("version"), basis="expired")
     st = d["status"]; n = d.get("open_offer_count")
-    return dict(base, status=st, available=d["available"], swaps_live=d.get("swaps_live") if isinstance(d.get("swaps_live"), bool) else None,
-                reason=d.get("reason") if isinstance(d.get("reason"), str) else None, message=clean(d.get("message")) or LABEL[st],
-                open_offer_count=n if isinstance(n, int) and not isinstance(n, bool) else None, updated_at=d.get("updated_at"),
-                url=url, version=d.get("version"), basis="poaswap")
+    out = dict(base, status=st, available=d["available"], swaps_live=d.get("swaps_live") if isinstance(d.get("swaps_live"), bool) else None,
+               reason=d.get("reason") if isinstance(d.get("reason"), str) else None, message=clean(d.get("message")) or LABEL[st],
+               open_offer_count=n if isinstance(n, int) and not isinstance(n, bool) else None, updated_at=d.get("updated_at"),
+               url=url, version=d.get("version"), basis="poaswap")
+    _r10_fields(out, d)   # WS29 item 1 (POASCAN_SWAP_V2_ROUND10_FIXES, off by default): additive code / v2_write_ok / v2_take_ok / take_paused
+    return out
+
+def _r10_fields(out, d):
+    """WS29 (POASCAN_SWAP_V2_ROUND10_FIXES) item 1: keep POASwap's code, v2_write_ok, v2_take_ok and take_paused.paused
+    from the validated flag body onto POAScan's read (only when the flag is on; off by default this adds nothing, so a
+    flag-off copy is byte-identical to 5950071d). Only real booleans are kept for the two v2 flags and take_paused.paused;
+    a string, int or null is ignored (the status gate then falls back). code is kept only as a string. No new POASwap read:
+    this runs on the existing 60 s swapflag poll copy."""
+    try:
+        from . import swapv2 as _V2
+        if not _V2.round10_on():
+            return
+    except Exception:
+        return
+    code = d.get("code")
+    out["code"] = code if isinstance(code, str) else None
+    out["v2_write_ok"] = _V2.real_bool(d.get("v2_write_ok"))
+    out["v2_take_ok"] = _V2.real_bool(d.get("v2_take_ok"))
+    tp = d.get("take_paused")
+    out["take_paused"] = _V2.real_bool(tp.get("paused")) if isinstance(tp, dict) else None
 
 def _reset():
     """Tests only: back to never reached."""

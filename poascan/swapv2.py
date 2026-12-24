@@ -42,8 +42,53 @@ def round9_on():
     return swap_v2_on() and os.environ.get("POASCAN_SWAP_V2_ROUND9_FIXES", "0") in ("1", "true")
 
 
+def round10_on():
+    """WS29 (swap v2 Round 10 fixes): POASCAN_SWAP_V2_ROUND10_FIXES on AND POASCAN_SWAP_V2 on. Off by default keeps every
+    response byte-identical to 5950071d (status fields, list bodies, headers, 503s, the /swaps HTML and /api/chains).
+    Same exact-string rule as swap_v2_on, gated under swap_v2_on. Independent of round8_on and round9_on, but items touch
+    their code, so Round 8 and Round 9 behavior stays intact when all are on (they are on in prod)."""
+    return swap_v2_on() and os.environ.get("POASCAN_SWAP_V2_ROUND10_FIXES", "0") in ("1", "true")
+
+
 # Native pay assets a v2 attested offer is allowed on: (asset, chain).
 V2_PAIRS = frozenset({("SOL", "solana"), ("ETH", "ethereum"), ("ETH", "base")})
+
+
+def real_bool(v):
+    """v when it is a real bool (True or False), else None. A string, int, float or null reads None (so a POASwap
+    v2_write_ok sent as a string or null is ignored and the caller falls back). Pure."""
+    return v if isinstance(v, bool) else None
+
+
+def v2_status_gate(flag, write_ok):
+    """WS29 (POASCAN_SWAP_V2_ROUND10_FIXES) item 1, pure: the additive v2 gate for GET /api/v1/swaps/status, as
+    dict(v2_write_ok, v2_take_ok, v2_basis). flag is the POASwap flag as POAScan reads it, a dict with keys basis,
+    status, code, swaps_live, v2_write_ok, v2_take_ok, take_paused (each may be absent or a wrong type). write_ok is
+    POAScan's own local swap-write clearance (a stale or failed probe reads false), so a healthy POASwap read never
+    reads v2_write_ok true while POAScan's own write route is down.
+
+      * poaswap basis: when flag basis is "poaswap" AND POASwap sent BOTH v2_write_ok and v2_take_ok as real bools,
+        v2_write_ok is the POASwap value ANDed with write_ok; v2_take_ok is the POASwap value as sent; v2_basis
+        "poaswap".
+      * fallback: v2_write_ok = write_ok AND basis "poaswap" AND swaps_live true AND (status "live" OR (status
+        "paused" AND code "v1_off")); v2_take_ok = v2_write_ok AND take_paused is not True; v2_basis "fallback". Any
+        other pause, coming_soon, an expired or fallback basis, or an unknown read is false.
+
+    Pure: no DB, no upstream read, so it is testable with a synthetic flag."""
+    f = flag if isinstance(flag, dict) else {}
+    wok = bool(write_ok)
+    basis = f.get("basis")
+    pw = real_bool(f.get("v2_write_ok"))
+    pt = real_bool(f.get("v2_take_ok"))
+    if basis == "poaswap" and pw is not None and pt is not None:
+        return dict(v2_write_ok=bool(pw and wok), v2_take_ok=bool(pt), v2_basis="poaswap")
+    status = f.get("status")
+    code = f.get("code")
+    swaps_live = f.get("swaps_live") is True
+    launch_ok = status == "live" or (status == "paused" and code == "v1_off")
+    wr = bool(wok and basis == "poaswap" and swaps_live and launch_ok)
+    tk = bool(wr and f.get("take_paused") is not True)
+    return dict(v2_write_ok=wr, v2_take_ok=tk, v2_basis="fallback")
 
 
 def detect_version(body):
@@ -715,6 +760,30 @@ def node_settlement(body):
         cancel = _hexid(o.get("cancel_txid")) or _hexid(body.get("cancel_txid"))
     taker = next((_s(o.get(k)) for k in _TAKER_KEYS if _s(o.get(k))), None)
     return dict(state=st, fill_txid=fill, cancel_txid=cancel, taker=taker)
+
+
+def node_cancel_txids(body):
+    """WS29 (POASCAN_SWAP_V2_ROUND10_FIXES) item 4: every valid 64-hex cancel txid a minepoa GET /api/swaps/<id> body
+    names (cancel_txids / cancel_tx_ids and a scalar cancel_txid), reading the body's own "offer" wrapper when present
+    (mirrors node_settlement). Deduped, order preserved. [] when none or the body is not a dict. The orphan-cancel linker
+    intersects this with the archived thin-body cancel txids to recover an offer link. Pure: no database, no upstream read."""
+    if not isinstance(body, dict):
+        return []
+    o = body.get("offer") if isinstance(body.get("offer"), dict) else body
+    ids = []
+    for src in (o, body):
+        for k in _CANCEL_TXIDS_KEYS:
+            v = src.get(k)
+            if isinstance(v, (list, tuple)):
+                ids.extend(h for h in (_hexid(x) for x in v) if h)
+        h = _hexid(src.get("cancel_txid"))
+        if h:
+            ids.append(h)
+    seen, out = set(), []
+    for h in ids:
+        if h not in seen:
+            seen.add(h); out.append(h)
+    return out
 
 
 def node_fill_count(body):

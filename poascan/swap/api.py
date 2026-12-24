@@ -35,6 +35,8 @@ def enrich(rows):
     r8 = bool(r8on and r8on())            # off by default: when off every Round 8 branch below is skipped (byte-identical)
     r9on = getattr(H, "swap_v2_round9_on", None)   # WS28 item B: taker_credit fallback (POASCAN_SWAP_V2_ROUND9_FIXES, gated under v2)
     r9 = bool(r9on and r9on())            # off by default: when off settle gets no fallback and the credit is byte-identical
+    r10on = getattr(H, "swap_v2_round10_on", None)   # WS29 item 3: fee_bp_basis on every filled row (POASCAN_SWAP_V2_ROUND10_FIXES, gated under v2)
+    r10 = bool(r10on and r10on())         # off by default: when off settle adds no fee_bp_basis on own-fee rows (byte-identical)
     r9_fee_bp = r9_fee_basis = None
     if r9:   # one params read per build: swap_fee_bp from the cached /api/params mirror, else pnl's default 100
         r9_fee_bp = _params_fee_bp(_safe_params())
@@ -48,10 +50,12 @@ def enrich(rows):
         bodies = S.offer_bodies([r.get("offer_id") for r in rows])
         fbs = S.fill_bodies([r.get("offer_id") for r in rows]) if hasattr(S, "fill_bodies") else {}
         _apply_versions(rows, bodies, fbs)
-        _apply_explorer(rows, bodies, refunds, r8=r8)
+        _apply_explorer(rows, bodies, refunds, r8=r8, r10=r10)
         _apply_node_filled(rows, refunds)
         if r8:
             _apply_round8_fill_link(rows, fev, refunds)   # WS27 item 3: taker/fill_ts from the stored (non-final) swap-fill event, plus the 1/1 takes derivation
+        if r10:
+            _apply_v2_seen(rows)   # WS29 item 2: remember v2 offers and never emit v1 for a known one again (before the v2 passes read version)
     for r in rows:
         tl = [dict(event=EVENT.get(e["kind"], e["kind"]), ts=e["ts"], txid=e["txid"]) for e in ev.get(r["offer_id"], [])]
         if r.get("status") == "expired" and r.get("expires_ts"): tl.append(dict(event="expired", ts=r["expires_ts"]))
@@ -63,6 +67,8 @@ def enrich(rows):
             if r.get("created_ts") and not any(x.get("event") == "offered" for x in tl):   # offered entry from created_ts when no swap-offer event is archived
                 tl.insert(0, dict(event="offered", ts=r["created_ts"], txid=r.get("offer_id")))
         if r.get("status") == "refunded" and r.get("refund_basis"): tl.append(dict(event="refunded", ts=r["refund_basis"]["ts"], txid=r["refund_basis"].get("notice_txid")))
+        if r10 and r.get("status") == "cancelled" and r.get("status_basis") == "node" and r.get("cancel_txid") and not any(x.get("event") == "cancelled" for x in tl):
+            tl.append(dict(event="cancelled", ts=r.get("cancel_ts"), txid=r["cancel_txid"]))   # WS29 item 4: a read-time (node) cancel has no stored swap-cancel event yet; still show the cancelled step
         if tl: r["timeline"] = tl
         m = _verified(ch, r.get("maker"))
         if m: r["maker_chains"] = m
@@ -75,7 +81,7 @@ def enrich(rows):
             if mk:
                 if mk[0] is not None: r["fill_atts"] = int(mk[0])
                 if mk[1] is not None: r["fill_final"] = bool(mk[1])
-        r.update(settle(r, r["offer_id"] in rs, r["offer_id"] in fs, fee_bp_fallback=r9_fee_bp, fee_bp_basis=r9_fee_basis))
+        r.update(settle(r, r["offer_id"] in rs, r["offer_id"] in fs, fee_bp_fallback=r9_fee_bp, fee_bp_basis=r9_fee_basis, r10=r10))
         nf = node_fields(r)
         r.update(nf)
         tk = r.pop("takes_json", None); tp = r.pop("take_path", None)
@@ -289,7 +295,7 @@ def _settle_from_stored_event(r, ev, read_explorer, refunds):
             r["taker"] = None; r["fill_txid"] = None; r["fill_ts"] = None
 
 
-def _settle_prio(r, has_event, now, r8=False):
+def _settle_prio(r, has_event, now, r8=False, r10=False):
     """The settlement-read priority of a row, or None when it should get no settlement read. An INGESTED row (the
     synthesized detail of an unarchived offer, _ingested set) ALWAYS gets its one settlement read (prio 0), whatever its
     status or age: it is not in the DB, so the node-recheck job never ran on it, and a brand-new fast-filled open offer
@@ -313,12 +319,14 @@ def _settle_prio(r, has_event, now, r8=False):
         exp = r.get("expires_ts")
         if isinstance(exp, (int, float)) and not isinstance(exp, bool) and (now - exp) <= EXPIRED_LOOKBACK_S:
             return 2
+        if r10:
+            return 5   # WS29 item 4: an expired row with no stored settlement, beyond EXPIRED_LOOKBACK_S, checked against the node (lowest priority, inside the same bounded budget, cache-first) so a late cancel reads Cancelled not Expired
     if r8 and st == "open" and r.get("version") == 2:
         return 3   # WS27 item 4: a stored open v2 row, lowest priority, so list and detail agree on a fast fill
     return None
 
 
-def _apply_explorer(rows, bodies, refunds, now=None, r8=False):
+def _apply_explorer(rows, bodies, refunds, now=None, r8=False, r10=False):
     """WS25 (POASCAN_SWAP_V2) items 1 and 2, bounded and cached. Two minepoa sources, both single-id, LRU-cached and
     rate-limited through the host:
       * GET /api/explorer/tx/<offer_id> for the version fallback (item 1): when a row is still v1 and its archived
@@ -372,7 +380,7 @@ def _apply_explorer(rows, bodies, refunds, now=None, r8=False):
 
     def work(r):
         oid = r.get("offer_id")
-        sp = _settle_prio(r, bool(sev.get(oid)), now, r8)
+        sp = _settle_prio(r, bool(sev.get(oid)), now, r8, r10)
         thin_v1 = r.get("version") != 2 and is_thin(bodies.get(oid))
         if sp is not None:
             return sp
@@ -388,7 +396,7 @@ def _apply_explorer(rows, bodies, refunds, now=None, r8=False):
                 r["version"], r["release_mode"] = 2, "attested"
         if node_settle is None or node is None:
             continue
-        if _settle_prio(r, bool(sev.get(oid)), now, r8) is None:
+        if _settle_prio(r, bool(sev.get(oid)), now, r8, r10) is None:
             continue
         performed, nb = read_node(oid)
         if not performed:
@@ -444,8 +452,11 @@ def _apply_v2_outcome(rows, params, now=None):
         if outcome == "refunded_dead_fill":
             r["state_label"] = "Refunded"; r["money_moved"] = False
             r["taker_credit"] = None; r["taker_credit_at"] = None; r["taker_credit_txid"] = None
-            if r.get("fee_bp_basis"):   # WS28 item B: a round9 fallback fee is not real on a refunded dead fill; drop it
-                r.pop("fee_bp_basis", None); r.pop("fee_poa", None)   # own-fee_bp rows have no fee_bp_basis, so they are untouched
+            basis = r.get("fee_bp_basis")
+            if basis:   # WS28 item B / WS29 item 3: a fee is not real on a refunded dead fill; always drop the basis label
+                r.pop("fee_bp_basis", None)
+                if basis in ("params", "default"):   # a round9 fallback fee_poa is not real either; an own-fee "offer" fee_poa is left as computed (taker_credit/fee_poa unchanged)
+                    r.pop("fee_poa", None)
             at = er.get("close_ts") if isinstance(er, dict) else None
             if at: r["refund_at"] = at
             r["outcome"] = "refunded_dead_fill"
@@ -575,7 +586,7 @@ def _params_fee_bp(params):
         return None   # WS28 nice-to-have: a negative or > 10000 bp blob is corrupt; fall back to the default 100
     return v
 
-def settle(r, signed, submitted=False, fee_bp_fallback=None, fee_bp_basis=None):
+def settle(r, signed, submitted=False, fee_bp_fallback=None, fee_bp_basis=None, r10=False):
     """Settlement fields from the archived public txs only (no extra reads). taker_credit: on a filled offer (its
     swap-fill is final), poa minus fee_poa, at the fill tx time. refund_txid: on a cancelled offer, the final swap-cancel
     that returned the escrow. An expired offer keeps refund_txid null until the maker cancels; null is not proof the
@@ -587,6 +598,8 @@ def settle(r, signed, submitted=False, fee_bp_fallback=None, fee_bp_basis=None):
     if r.get("status") == "filled" and r.get("fill_txid"):
         if r.get("poa") and r.get("fee_bp") is not None:
             out["taker_credit"] = round(r["poa"] - round(r["poa"] * r["fee_bp"] / 10000, 6), 6)
+            if r10:   # WS29 item 3: the credit used the row's OWN fee_bp; label it (held is excluded, status is filled). taker_credit and fee_poa are unchanged.
+                out["fee_bp_basis"] = "offer"
         elif fee_bp_fallback is not None and r.get("poa") and r.get("fee_bp") is None:
             # WS28 item B: no own fee_bp; credit from the params/default fee in basis points, same formula as above and
             # the same fee_poa as line 66, plus an additive fee_bp_basis so readers know it was not the row's own value.
@@ -735,6 +748,152 @@ def _merge_ingested(data, now=None):
     return merged
 
 
+# WS29 (POASCAN_SWAP_V2_ROUND10_FIXES) item 2: one coherent snapshot. The per-offer detail build (offer_json) is the
+# freshest read of an offer (it reads the node directly). The stored /api/swaps list can lag it (the book read is 60 s
+# and a rebuild re-enriches every row), so list and detail could disagree (a detail filled while the list still read
+# open, or a version flipping 1 then 2). Round 10 keeps a bounded in-memory map of the newest detail result per offer and
+# overlays it onto the list rows the stored book is behind on, and a bounded set of offers known v2 so a thin or
+# budget-exhausted build never downgrades one to v1. Read only, no DB write, no extra upstream read. Folded into
+# _version() so a cached list cannot omit a just-seen detail. Off by default: none of this is reached and the list,
+# detail and /swaps HTML are byte-identical to 5950071d.
+_OVERLAY = _OrderedDict()
+_OVERLAY_LOCK = threading.Lock()
+_OVERLAY_MAX = 256
+_OVERLAY_KEYS = ("status", "version", "release_mode", "taker", "fill_txid", "fill_ts", "taker_credit",
+                 "fee_poa", "fee_bp_basis", "node_state", "status_basis", "state_label", "money_moved", "outcome")
+_V2_SEEN = _OrderedDict()
+_V2_SEEN_LOCK = threading.Lock()
+_V2_SEEN_MAX = 4096
+_STATUS_RANK = {"open": 0, "delisted": 0, "held": 1, "expired": 1, "filled": 2, "cancelled": 2, "refunded": 2}
+
+def _rank(st):
+    """How far along an offer's lifecycle a status is, so the overlay never moves a row backward. Open/delisted 0,
+    held/expired 1, a settled status (filled, cancelled, refunded) 2. An unknown status reads 0 (never ahead)."""
+    return _STATUS_RANK.get(st, 0)
+
+def _r10():
+    """WS29 item 2: Round 10 on (host hook, gated under POASCAN_SWAP_V2). A host without the hook, or the flag off,
+    reads False, so the overlay, the v2-seen memory and the snapshot folding are skipped and the list is byte-identical."""
+    fn = getattr(H, "swap_v2_round10_on", None)
+    return bool(fn and fn())
+
+def _v2_seen_add(oid):
+    with _V2_SEEN_LOCK:
+        if oid in _V2_SEEN:
+            del _V2_SEEN[oid]
+        _V2_SEEN[oid] = True
+        while len(_V2_SEEN) > _V2_SEEN_MAX:
+            _V2_SEEN.popitem(last=False)
+
+def _v2_seen_has(oid):
+    with _V2_SEEN_LOCK:
+        return oid in _V2_SEEN
+
+def _apply_v2_seen(rows):
+    """WS29 item 2: remember every offer this build knows is v2 (stored body, fill body, explorer fallback or a detail),
+    bounded LRU, and set version 2 on any row a later thin or budget-exhausted build left at v1, so a known v2 offer is
+    never emitted as version 1 again. Pure over the rows and the bounded map; the LRU never raises."""
+    for r in rows:
+        oid = r.get("offer_id")
+        if not oid:
+            continue
+        if r.get("version") == 2:
+            _v2_seen_add(oid)
+        elif _v2_seen_has(oid):
+            r["version"] = 2
+            r["release_mode"] = "attested"
+
+def _overlay_remember(offer):
+    """WS29 item 2: remember the newest per-offer DETAIL result (money and version fields) so the /api/swaps list can
+    overlay a row the stored book is behind on. Bounded LRU. Returns True when this moved the offer forward (a new
+    offer, a higher-rank status, or a v2 upgrade) so the caller can refresh the /swaps snapshot. Never raises."""
+    if not isinstance(offer, dict):
+        return False
+    oid = offer.get("offer_id")
+    if not oid:
+        return False
+    snap = {k: offer.get(k) for k in _OVERLAY_KEYS if offer.get(k) is not None}
+    snap["_rank"] = _rank(offer.get("status"))
+    with _OVERLAY_LOCK:
+        prev = _OVERLAY.get(oid)
+        if oid in _OVERLAY:
+            del _OVERLAY[oid]
+        _OVERLAY[oid] = (time.time(), snap)
+        while len(_OVERLAY) > _OVERLAY_MAX:
+            _OVERLAY.popitem(last=False)
+    if prev is None:
+        return True
+    p = prev[1]
+    return snap["_rank"] > p.get("_rank", 0) or (snap.get("version") == 2 and p.get("version") != 2)
+
+def _overlay_sig():
+    """A stable signature of the overlay (offer id, status, version per entry), folded into _version() so a cached list
+    rebuilds when a detail moves an offer forward. Empty tuple when nothing is remembered."""
+    with _OVERLAY_LOCK:
+        return tuple((k, v[1].get("status"), v[1].get("version")) for k, v in _OVERLAY.items())
+
+def _is_refunded(d):
+    """WS29 item 2 (round3): a refunded offer or a refunded dead fill. A refunded dead fill keeps status "filled" with
+    outcome "refunded_dead_fill" (its escrow went back, no taker was credited), so it must never receive a credit, a
+    fee_bp_basis, a fill_txid or a taker from the overlay. Pure, read-only."""
+    return isinstance(d, dict) and (d.get("status") == "refunded" or d.get("outcome") == "refunded_dead_fill")
+
+def _overlay_fee_basis(r):
+    """WS29 item 2 (round2 fix): re-derive fee_bp_basis for a row the overlay left or made filled when the overlay did
+    not carry one. settle() ran on the row BEFORE the overlay promoted it (an open row has no taker_credit and no
+    fee_bp_basis), so a promote open->filled would otherwise lose the "offer" label the detail has. Mirror settle(): a
+    filled row with a fill_txid, an own fee_bp and a real credit reads "offer"; a refunded dead fill keeps none; the
+    params/default fallback label is carried from the detail (it cannot be recomputed here without the fee), never
+    invented. Idempotent: a row that already carries a basis is left alone. Pure."""
+    if r.get("fee_bp_basis") or r.get("status") != "filled" or not r.get("fill_txid"):
+        return
+    if r.get("outcome") == "refunded_dead_fill":
+        return
+    if r.get("fee_bp") is not None and r.get("taker_credit") is not None:
+        r["fee_bp_basis"] = "offer"
+
+def _apply_overlay(rows):
+    """WS29 item 2: overlay the remembered detail result onto each list row the stored book is behind on, so the list
+    matches the single-row detail. A v2-known row is upgraded to version 2 (never back to 1). Then by lifecycle rank:
+      * detail rank > list rank: full promote, the detail's status and money/display fields win (open/delisted -> filled,
+        etc.), so the list catches up to a fill/cancel the book has not stored yet.
+      * detail rank == list rank: fill FORWARD only the fields the list row is missing or null (taker_credit, fee_poa,
+        fill_txid, fill_ts, fee_bp_basis, node_state, ...), and ONLY when the exact status string matches AND neither
+        side is a refunded dead fill, so a filled list row with taker_credit null picks up the detail's credit without
+        any field moving backward and a Refunded or Cancelled row never receives a credit/fill from a same-rank detail
+        (filled, cancelled and refunded all share rank 2). An existing non-null value is never overwritten.
+      * detail rank < list rank: the list row wins (never moved backward).
+    After the merge, fee_bp_basis is re-derived for a promoted/filled own-fee row the overlay did not carry one for, so a
+    promote never loses the "offer" label settle() would have set had the row been filled when settle() ran. Read only
+    over the rows and the bounded map."""
+    if not rows:
+        return rows
+    with _OVERLAY_LOCK:
+        snaps = {k: v[1] for k, v in _OVERLAY.items()}
+    for r in rows:
+        oid = r.get("offer_id")
+        snap = snaps.get(oid) if oid else None
+        if not snap:
+            continue
+        if snap.get("version") == 2 and r.get("version") != 2:
+            r["version"] = 2
+            r["release_mode"] = snap.get("release_mode") or "attested"
+        dr, lr = snap.get("_rank", 0), _rank(r.get("status"))
+        if dr > lr:
+            for k in _OVERLAY_KEYS:   # full promote: the detail is further along, its fields win
+                if k == "release_mode":
+                    continue
+                if snap.get(k) is not None:
+                    r[k] = snap[k]
+        elif dr == lr and snap.get("status") == r.get("status") and not _is_refunded(r) and not _is_refunded(snap):
+            for k in _OVERLAY_KEYS:   # same exact status, neither refunded: fill forward only what the list row is missing/null (never backward)
+                if k in ("status", "release_mode"):
+                    continue
+                if snap.get(k) is not None and r.get(k) is None:
+                    r[k] = snap[k]
+        _overlay_fee_basis(r)
+    return rows
+
 def _ingest_offer(oid):
     """WS25 (POASCAN_SWAP_V2) item 3: a read-only offer row synthesized from the minepoa explorer tx for an offer id
     POAScan has not archived yet (a new offer 404s for minutes before the indexer stores it). Bounded and cached: the
@@ -781,6 +940,12 @@ def offer_json(oid):
     if ingested:   # WS27 item 4 / WS28 item A: remember the ingested+enriched offer (Round 8 or Round 9) so the /api/swaps list is not missing it
         if _r8_or_r9():
             _ingested_remember(offer)
+    if _r10():   # WS29 item 2: remember this detail so the list overlays it; refresh the /swaps snapshot when it moved an offer forward
+        if _overlay_remember(offer):
+            fn = getattr(H, "swap_snapshot_changed", None)
+            if fn:
+                try: fn()
+                except Exception: pass
     on = getattr(H, "swap_v2_on", None)   # WS9: proof/payer and release block on the detail only when on; off by default keeps it byte-identical
     if on and on():
         body = S.fill_body(oid)
@@ -809,12 +974,15 @@ def _version():
            H.swap_flag_version() if hasattr(H, "swap_flag_version") else None)   # the host's swap flag (POAScan: each POASwap read)
     if _r8_or_r9():                              # WS27 item 6 / WS28 item A: fold the remembered-ingested set into the
         ver = ver + (_ingested_sig(),)           # version (Round 8 or Round 9) so a just-remembered offer cannot be omitted
+    if _r10():                                   # WS29 item 2: fold the detail overlay so a cached list rebuilds when a
+        ver = ver + (_overlay_sig(),)            # detail moves an offer forward (list and HTML catch up within CACHE_TTL)
     return ver                                   # by a cached list for up to CACHE_TTL; off by default the version is byte-identical
 
 def _build(path):
     if path == "/api/swaps":
         data = enrich(S.swaps_all())
         if _r8_or_r9(): data = _merge_ingested(data)   # WS27 item 4 / WS28 item A: include a fast-filled, not-yet-archived offer (Round 8 or Round 9)
+        if _r10(): data = _apply_overlay(data)   # WS29 item 2: overlay the newest per-offer detail so list and detail agree
         return data, True
     if path == "/api/swaps/status": return M.swap_status_api(), False
     if path == "/api/swaps/price-history": return M.price_history(), True

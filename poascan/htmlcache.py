@@ -267,6 +267,29 @@ def drop_protocol_pins():
         _wake.set()
     return n
 
+def _is_swaps_key(k):
+    return bool(k) and k[0] == "/swaps"
+
+def drop_swaps_pins():
+    """WS29 (POASCAN_SWAP_V2_ROUND10_FIXES) item 2: drop every stored /swaps copy (every segment, visitor or crawler,
+    any offset) so the next render or warm pass follows the current swap snapshot. Called when a per-offer detail moved
+    an offer forward (a fill, a cancel or a v2 upgrade the stored list was behind on), so the /swaps page catches up to
+    the list and detail within the warm cadence instead of sitting on an older pin. No upstream read. Only reached behind
+    the Round 10 flag (the caller is gated), so with the flag off no /swaps pin is ever dropped."""
+    n = 0
+    with _lock:
+        keys = [k for k in list(_pin) + list(_c) if _is_swaps_key(k)]
+        for k in keys:
+            if k in _pin:
+                _pin.pop(k, None); n += 1
+            old = _c.pop(k, None)
+            if old:
+                _bytes[0] -= old[2]
+                n += 1
+    if n:
+        _wake.set()
+    return n
+
 def _protocol_event_ts():
     """Newest first_seen of a release or params_change in the local protocol_events table, or None. Stored copy only."""
     try:

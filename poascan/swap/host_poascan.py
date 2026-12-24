@@ -133,6 +133,20 @@ def swap_v2_round9_on():
     A host without this hook reads off, so the module stays byte-identical to d6cb5286. From the shared helper."""
     from .. import swapv2 as _V2
     return _V2.round9_on()
+def swap_snapshot_changed():
+    """WS29 item 4/2: a per-offer detail moved an offer forward (fill, cancel or v2 upgrade). Drop the warmed /swaps
+    page pins so the page follows the list and detail within the warm cadence. Local only, no upstream read; best effort
+    (a missing htmlcache or a drop failure never breaks the detail response)."""
+    try:
+        from .. import htmlcache as _HC
+        _HC.drop_swaps_pins()
+    except Exception:
+        pass
+def swap_v2_round10_on():
+    """WS29: whether the swap v2 Round 10 backend fixes are on (POASCAN_SWAP_V2_ROUND10_FIXES and POASCAN_SWAP_V2).
+    A host without this hook reads off, so the module stays byte-identical to 5950071d. From the shared helper."""
+    from .. import swapv2 as _V2
+    return _V2.round10_on()
 def swap_v2_near_quorum_fast(is_v2, count, params, v1_threshold):
     """WS9 S11.2: whether a held fill qualifies for the fast node-recheck cadence at its current attestation count,
     from the shared helper. v1 rows compare count against v1_threshold; v2 rows use external_final_k from /api/params
@@ -394,6 +408,11 @@ def swap_v2_node_settlement(body):
     from the shared helper. Pure, no DB and no upstream read."""
     from .. import swapv2 as _V2
     return _V2.node_settlement(body)
+def swap_v2_node_cancel_txids(body):
+    """WS29 item 4: every valid 64-hex cancel txid a GET /api/swaps/<id> body names, from the shared helper, so the
+    orphan-cancel linker can match a thin-body archived swap-cancel to its offer. Pure, no DB and no upstream read."""
+    from .. import swapv2 as _V2
+    return _V2.node_cancel_txids(body)
 def swap_v2_node_fill_count(body):
     """WS27 item 3: the count of DISTINCT valid fill txids a GET /api/swaps/<id> body names, from the shared helper, so a
     row read filled by a node naming several fills does not get a 1/1 takes. Pure, no DB and no upstream read."""

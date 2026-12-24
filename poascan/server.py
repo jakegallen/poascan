@@ -162,6 +162,32 @@ def _params_mirror():
     elif _PARAMS_LAST: d = dict(_PARAMS_LAST)
     return d
 
+_CHAINS_LAST = {}   # WS29 item 5: last non-empty chains blob copy, served if a later blob read is empty or the DB is locked
+def _round10_srv():
+    """WS29: POASCAN_SWAP_V2_ROUND10_FIXES on AND POASCAN_SWAP_V2 on. Off by default, so the item 5 chains path is dormant
+    and every /api/chains response is byte-identical to 5950071d."""
+    try:
+        from . import swapv2 as _SV2
+        return _SV2.round10_on()
+    except Exception:
+        return False
+
+def _chains_body():
+    """WS29 item 5: the /api/chains (and /api/v1/chains) body with an in-memory last-good copy, so a shed or DB-locked
+    blob read never blanks the map, plus the additive chains_as_of (ISO UTC of the last good chains read) and chains_age_s
+    copy-age fields. upstream_notice behavior is unchanged. Only used when the Round 10 flag is on; the flag-off path is
+    the inline blob read in api(), byte-identical to 5950071d."""
+    try: d = dict(db.get_blob("chains")[0] or {})
+    except Exception: d = {}
+    if d: _CHAINS_LAST.clear(); _CHAINS_LAST.update(d)
+    elif _CHAINS_LAST: d = dict(_CHAINS_LAST)
+    n = chains_notice()
+    if n: d["upstream_notice"] = n
+    ok = I.last_ok("/api/chains")
+    d["chains_as_of"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(ok))) if ok else None
+    d["chains_age_s"] = (int(time.time()) - int(ok)) if ok else None
+    return d
+
 def _estab_until(a):
     """established_expires_* plus established_until_epoch, established_warn, established_warn_closes (analytics.established_expiry_est). All None/False when unknown; never raises."""
     try:
@@ -535,6 +561,8 @@ def api(path, qs):
         return A.network_events((qs.get("type") or [None])[0], (qs.get("limit") or ["20"])[0]), False
     if path == "/api/params": return _params_mirror(), False   # slot-exempt (_is_params); last-good blob copy, emission keys included
     if path == "/api/chains":   # address map; upstream_notice is added only while minepoa has /api/chains paused (keys stay addresses otherwise)
+        if _round10_srv():   # WS29 item 5: last-good copy + chains_as_of/chains_age_s (additive); flag off keeps the inline read below
+            return _chains_body(), False
         d = dict(db.get_blob("chains")[0] or {}); n = chains_notice()
         if n: d["upstream_notice"] = n
         return d, False
@@ -1080,12 +1108,13 @@ def _round8_swap_api(p):
     except Exception:
         return False
 def _round8_or_9_swap_api(p):
-    """WS28 round9: a swap read path (/api/swaps, /api/swaps/<id>, /api/status) with Round 8 OR Round 9 on. Round 9 must
-    deliver the swap cache policy, last-good copy and stale serving independently of Round 8, so the item C call sites
-    gate on either flag instead of Round 8 alone. Both off by default, so flag-off bytes stay identical to d6cb5286."""
+    """WS28 round9 / WS29 round10: a swap read path (/api/swaps, /api/swaps/<id>, /api/status) with Round 8 OR Round 9 OR
+    Round 10 on. Round 9 and Round 10 each must deliver the swap cache policy, last-good copy and stale serving
+    independently of Round 8 (and of each other), so these call sites gate on any of the three flags. All off by default,
+    so flag-off bytes stay identical to 5950071d."""
     if not (p == "/api/status" or _ROUND8_SWAP_RX.match(p or "")):
         return False
-    return _round8_swap_api(p) or _round9_on()
+    return _round8_swap_api(p) or _round9_on() or _round10_srv()
 # WS27 item 2: the last good serialized body of each swap read path, kept in memory (bounded). Served 200 X-Stale/no-store
 # when a fresh read would be shed by the slot gate or the swap cache raises Busy on a cold miss, so a cache-busted read
 # does not get the plain-text 503. Populated only on a successful swap 200, only when the Round 8 flag is on.
@@ -1103,6 +1132,22 @@ def _swap_lastgood_get(path):
         hit = _SWAP_LASTGOOD.get(path)
     return hit[0] if hit else None
 _SWAP_LASTGOOD_MAX_AGE = 120   # WS28 item C1: a last-good copy older than this is not served; today's 503 is kept instead
+_SWAP_LASTGOOD_MAX_AGE_R10 = 600   # WS29 item 2: Round 10 serves a stale copy up to this old (stale-while-revalidate), 503 only on a true cold boot
+_SWAP_BG = set()
+_SWAP_BG_LOCK = threading.Lock()
+def _swap_bg_rebuild(p):
+    """WS29 item 2 (round10): trigger one background SW rebuild for swap read path p so a stale-served copy is refreshed
+    (stale-while-revalidate). Single-flight per path, never blocks the request, never raises."""
+    with _SWAP_BG_LOCK:
+        if p in _SWAP_BG:
+            return
+        _SWAP_BG.add(p)
+    def _run():
+        try: SW._cached(p)
+        except Exception: pass
+        finally:
+            with _SWAP_BG_LOCK: _SWAP_BG.discard(p)
+    threading.Thread(target=_run, daemon=True, name="swapbg").start()
 def _swap_lastgood_hit(path):
     """(body, age_seconds) of the last good copy for path, or None. WS28: lets _swap_stale bound how stale a served copy
     may be."""
@@ -1662,6 +1707,21 @@ class H(BaseHTTPRequestHandler):
         a last-good in-memory fallback (_params_mirror). It never reads upstream on the request path, so it takes no heavy
         slot: an API storm must not shed /api/params with 503, and both URLs return the same bytes (emission keys included)."""
         return self._norm() == "/api/params"
+    def _is_chains(self):
+        """WS29 item 5 (round10): /api/chains and its /api/v1 alias are a local blob read with an in-memory last-good
+        copy (_chains_body), like /api/params, so an API storm never sheds them with 503 'server busy'. Off by default
+        this returns False and /api/chains keeps its slot-gated path (byte-identical to 5950071d). A direct-origin hit,
+        a key-shaped or credential query, or ?segment= falls through to the normal gated path, where _get's
+        cf_origin_blocked / key_guard / segment handling runs exactly once (security rule, mirrors the swap fast path)."""
+        if self._norm() != "/api/chains" or not _round10_srv():
+            return False
+        if self._cf_origin_reject() or self._key_guard_reject():
+            return False
+        try:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        except Exception:
+            return False
+        return "segment" not in qs
     def _txs_micro_parts(self):
         """(p, qs, fmt, selected, explicit) for /api/txs JSON, else None. Matches the micro-cache key _get uses,
         without changing this thread's segment."""
@@ -1897,7 +1957,7 @@ class H(BaseHTTPRequestHandler):
         finally: AL.exit_light()
     def _gated(self, fn):
         if self._ua_throttled(): return   # 1.26.287: before any slot or render
-        if self._is_health() or self._is_free() or self._mcp_light() or self._is_snapshot() or self._is_moved() or self._chart_ready() or self._is_swap_status() or self._is_params() or self._is_doc_ready() or self._txs_micro_hit(): return fn()
+        if self._is_health() or self._is_free() or self._mcp_light() or self._is_snapshot() or self._is_moved() or self._chart_ready() or self._is_swap_status() or self._is_params() or self._is_chains() or self._is_doc_ready() or self._txs_micro_hit(): return fn()
         if self._swap_cache_serve(): return   # WS28 item C1: a fresh /api/swaps or /api/swaps/<id> copy answers with no heavy slot (flag off: no-op)
         if self._is_address_light_path(): return self._address_gated(fn)   # 1.26.319: get_address / /api/address light copy when no heavy slot
         path = self._path_only()
@@ -2016,20 +2076,26 @@ class H(BaseHTTPRequestHandler):
             qs = {"_": None}   # unparseable query: be safe, do not serve the default copy
         if "format" in qs:
             return False   # a format param (csv) has no stored copy; fall through to the 503
-        r9 = _round9_on()
+        r10 = _round10_srv()
+        swr = _round9_on() or r10   # the filter-capable, age-bounded stale-while-revalidate branch (Round 9 or Round 10)
         filtered = any(k in qs for k in ("status", "include_expired", "offset", "limit"))
-        if filtered and not r9:
+        if filtered and not swr:
             # WS27: the stored copy is the DEFAULT body only, so a filter/paging request falls through to today's 503.
             return False
-        if not r9:
+        if not swr:
             lg = _swap_lastgood_get(p)
             if lg is None:
                 return False
         else:
-            # WS28 item C1: bound the staleness of a served copy; older than the bound keeps today's 503.
+            # WS28 item C1 / WS29 item 2: bound the staleness of a served copy; older than the bound keeps today's 503.
+            # Round 10 widens the bound to _SWAP_LASTGOOD_MAX_AGE_R10 (stale-while-revalidate) and triggers one background
+            # rebuild so the served copy is refreshed; a true cold boot (no copy at all) still 503s.
+            maxage = _SWAP_LASTGOOD_MAX_AGE_R10 if r10 else _SWAP_LASTGOOD_MAX_AGE
             hit = _swap_lastgood_hit(p)
-            if hit is None or hit[1] > _SWAP_LASTGOOD_MAX_AGE:
+            if hit is None or hit[1] > maxage:
                 return False
+            if r10:
+                _swap_bg_rebuild(p)
             lg = hit[0]
             if filtered and p == "/api/swaps":
                 # WS28 item C1: the stored copy is the full default list; apply swap_filter/swap_page per request so a
@@ -2053,9 +2119,10 @@ class H(BaseHTTPRequestHandler):
     def _swap_cache_serve(self):
         """WS28 item C1: serve GET /api/swaps or /api/swaps/<id> from the SW response cache with no heavy slot when a
         fresh copy exists (never a cold build). Returns True when it answered, False to fall through to normal gating
-        (Round 9 flag off, not a swap read, a csv/format request, or no fresh copy). Reuses swap_filter/swap_page and
-        the same ETag/cache headers as the slot-gated path, so a cache hit no longer sheds under a full heavy pool."""
-        if not _round9_on():
+        (Round 9 and Round 10 both off, not a swap read, a csv/format request, or no fresh copy). Reuses
+        swap_filter/swap_page and the same ETag/cache headers as the slot-gated path, so a cache hit no longer sheds
+        under a full heavy pool."""
+        if not (_round9_on() or _round10_srv()):
             return False
         if getattr(self, "command", "GET") != "GET":
             return False
@@ -2104,6 +2171,8 @@ class H(BaseHTTPRequestHandler):
             _raw = json.dumps(rows, default=str)
             if _round8_or_9_swap_api(p) and not (p == "/api/swaps" and any(k in qs for k in ("offset", "limit", "status", "include_expired"))):
                 _swap_lastgood_put(p, _raw)   # remember the default body for a later shed (same gate as the slot path)
+            elif _round10_srv() and p == "/api/swaps":
+                _swap_lastgood_put(p, json.dumps(data, default=str))   # WS29 item 2: a filtered/paged read still refreshes last-good from the FULL list
             self.send(200, self.prep(_raw, "application/json"), "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc}))
             return True
         d = data

@@ -313,3 +313,8 @@ swap_v2_round8_headers_test.py
 swap_round8_ui_test.py
 swap_v2_round9_test.py
 swap_v2_round9_headers_test.py
+swap_v2_round10_status_test.py
+swap_v2_round10_snapshot_test.py
+swap_v2_round10_cancel_test.py
+swap_v2_round10_chains_test.py
+swap_v2_round10_headers_test.py

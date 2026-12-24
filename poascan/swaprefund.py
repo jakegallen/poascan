@@ -5,6 +5,14 @@ from . import analytics as A
 from . import swapv2 as _SV2
 from .ui import E, addr_link, poa, table, utc, na, card, flag, rel, lt
 
+def _round10():
+    """WS29: POASCAN_SWAP_V2_ROUND10_FIXES on (with POASCAN_SWAP_V2). Off by default, so the Fills stale banner is
+    byte-identical to 5950071d."""
+    try:
+        return _SV2.round10_on()
+    except Exception:
+        return False
+
 # Named field on a public close (basis.escrow_refunds, or the same key at the top of the record).
 CLOSE_FIELD = "escrow_refunds"
 PAGE = 20
@@ -395,7 +403,16 @@ def fills_card(offset=0, names=None):
         t = r.get("fill_ts") or r.get("created_ts")
         return rel(int(t)) if t else "···"
     from . import takesview as TV, makerrec as MR
-    notice = '<p class="cov dim small swapstale">Stale. Showing a saved copy.</p>' if any(r.get("node_state_stale") for r in rows) else ""
+    def _stale_shown(r):
+        # WS29 (POASCAN_SWAP_V2_ROUND10_FIXES) item 2: a node_state_stale row whose settlement is already known (the node
+        # says filled, or a final fill is linked) is not a saved copy of an unknown state, so it must not trigger the
+        # banner. Off by default this is any(node_state_stale), byte-identical to 5950071d.
+        if not r.get("node_state_stale"):
+            return False
+        if _round10() and (r.get("node_state") == "filled" or r.get("fill_txid")):
+            return False
+        return True
+    notice = '<p class="cov dim small swapstale">Stale. Showing a saved copy.</p>' if any(_stale_shown(r) for r in rows) else ""
     body = table(["Offer", "Maker", "POA", "State", "Takes", "Path", "Record", "When"],
                  [[offer(r), addr_link(r.get("maker"), names, (6, 4)) if r.get("maker") else "···",
                    poa(r["poa"]) if r.get("poa") is not None else "···", state_html(r, stale=False), TV.chips(r.get("takes")),

@@ -388,6 +388,9 @@ def job_swaps():
     backfill_offer_fields(now)
     try: job_node_states(now)
     except Exception as e: log.warning("node states: %s", type(e).__name__)
+    if getattr(H, "swap_v2_round10_on", None) and H.swap_v2_round10_on():   # WS29 item 4: recover thin-body cancels (off by default)
+        try: link_orphan_cancels(now)
+        except Exception as e: log.warning("cancel link: %s", type(e).__name__)
     for r in H.q("SELECT s.offer_id, s.fill_txid, e.json AS body FROM swaps s JOIN swap_events e ON e.txid=s.fill_txid WHERE s.status='filled' AND (s.ext_ref IS NULL OR s.ext_ref='')"):
         ref = _ref_from_stored(r["fill_txid"], r["body"])   # local swap_events and tx_detail only, no upstream call
         if ref: H.write("UPDATE swaps SET ext_ref=? WHERE offer_id=?", (ref, r["offer_id"]))
@@ -604,6 +607,101 @@ def resolve(offer, now=None):
         exp = r.get("expires_ts"); st = "expired" if exp is not None and exp <= now else ("open" if (r.get("last_open_seen") or 0) >= now - 180 else "delisted")
         H.write("UPDATE swaps SET status=?, taker=NULL, fill_txid=NULL, fill_ts=NULL, ext_ref=NULL, fill_usd=NULL, cancel_txid=NULL, cancel_ts=NULL, "
                 "updated=? WHERE offer_id=?", (st, now, offer))
+
+# WS29 (POASCAN_SWAP_V2_ROUND10_FIXES) item 4: a swap-cancel whose archived body is the thin {"epoch": null} placeholder
+# (Tx lookup halted) carries no body.offer, so ingest_swap_tx stores it with offer_id NULL and resolve() never flips the
+# offer, which then reads Expired. Recover the link, bounded, from the node's per-offer cancel_txids (a cancelled node
+# body naming the archived thin cancel) or a fuller stored cancel body from tx_detail, and store it so resolve() sets the
+# offer cancelled with its cancel_txid and cancel_ts. Gated under the Round 10 flag (called from job_swaps only when on),
+# so with the flag off nothing here runs and the stored state is byte-identical to 5950071d.
+CANCEL_LINK_PER_RUN = 5
+CANCEL_CURSOR_BLOB = "swap_cancel_cursor"   # persisted rotating cursor so successive runs cover ALL expired-unsettled offers
+
+def _cancel_cursor():
+    """The last offer_id the cancel linker's node pass advanced past, so the next run resumes after it instead of
+    re-reading the same first few rows every time (the rank-6 starvation bug). Empty string restarts from the top."""
+    try:
+        return (H.get_blob(CANCEL_CURSOR_BLOB)[0] or {}).get("after") or ""
+    except Exception:
+        return ""
+
+def _set_cancel_cursor(after):
+    try:
+        H.put_blob(CANCEL_CURSOR_BLOB, {"after": after or ""})
+    except Exception:
+        pass
+
+def _stored_cancel_offer(txid):
+    """An offer id named by a fuller stored swap-cancel body (the core tx_detail), for a thin-body archived cancel, or
+    None. Local read only, no upstream call; never guesses (only body.offer / body.offer_id is used)."""
+    try:
+        row = H.q1("SELECT json FROM tx_detail WHERE id=?", (txid,))
+    except Exception:
+        return None
+    if not row or not row.get("json"):
+        return None
+    try:
+        d = json.loads(row["json"])
+    except Exception:
+        return None
+    b = d.get("body") if isinstance(d, dict) and isinstance(d.get("body"), dict) else d
+    if not isinstance(b, dict):
+        return None
+    oid = b.get("offer") or b.get("offer_id")
+    return oid if isinstance(oid, str) and re.fullmatch(r"[0-9a-f]{64}", oid) else None
+
+def _orphan_cancel_candidates(limit, after):
+    """A rotating window of expired offers with no stored final fill/cancel linked: the offers a thin-body cancel may
+    belong to. Ordered by offer_id (unique, a clean cursor) and resumed after the previous run's last offer_id, so over
+    successive runs the window advances through ALL expired-unsettled offers (not just the first few), then wraps. A
+    filled, cancelled or refunded offer is never a candidate (it keeps its state). Bounded by limit per run."""
+    return [r["offer_id"] for r in H.q(
+        "SELECT offer_id FROM swaps WHERE status='expired' AND fill_txid IS NULL AND cancel_txid IS NULL "
+        "AND offer_id NOT IN (SELECT offer_id FROM swap_events WHERE offer_id IS NOT NULL AND dropped=0 "
+        "AND kind IN ('swap-fill','swap-cancel')) "
+        "AND offer_id > ? ORDER BY offer_id LIMIT ?", (after or "", int(limit)))]
+
+def link_orphan_cancels(now=None):
+    """Link archived thin-body final swap-cancels (offer_id NULL) to their offer and resolve() them cancelled. Bounded:
+    at most CANCEL_LINK_PER_RUN candidate offers a run. First the cheap local path (a fuller stored cancel body in
+    tx_detail naming body.offer), then the node per-offer cancel_txids for a bounded set of expired, unsettled offers.
+    Only when the Round 10 flag is on. Read only upstream (the node read is the cached, soft host hook); the only writes
+    are POAScan's own swap_events offer_id link and resolve()."""
+    now = int(now or time.time())
+    orphans = {r["txid"] for r in H.q("SELECT txid FROM swap_events WHERE kind='swap-cancel' AND final=1 AND dropped=0 "
+                                      "AND (offer_id IS NULL OR offer_id='')")}
+    if not orphans:
+        return 0
+    n = 0
+    # 1) local: a fuller stored cancel body names the offer (no upstream read)
+    for txid in list(orphans):
+        oid = _stored_cancel_offer(txid)
+        if oid and H.q1("SELECT 1 AS x FROM swaps WHERE offer_id=?", (oid,)):
+            H.write("UPDATE swap_events SET offer_id=? WHERE txid=? AND (offer_id IS NULL OR offer_id='')", (oid, txid))
+            resolve(oid, now); orphans.discard(txid); n += 1
+    if not orphans:
+        return n
+    # 2) node per-offer cancel_txids for a bounded set of expired, unsettled offers
+    node = getattr(H, "swap_node_offer", None)
+    settle = getattr(H, "swap_v2_node_settlement", None)
+    ctxids = getattr(H, "swap_v2_node_cancel_txids", None)
+    if node is None or settle is None or ctxids is None:
+        return n
+    after = _cancel_cursor()
+    cands = _orphan_cancel_candidates(CANCEL_LINK_PER_RUN, after)
+    # advance the cursor so the next run resumes after this window; a short batch (reached the end) wraps to the top
+    _set_cancel_cursor(cands[-1] if len(cands) >= CANCEL_LINK_PER_RUN else "")
+    for oid in cands:
+        nb = node(oid)
+        if not isinstance(nb, dict):
+            continue   # 404 (pruned) or budget: keep the stored state
+        if (settle(nb) or {}).get("state") != "cancelled":
+            continue
+        match = next((t for t in ctxids(nb) if t in orphans), None)
+        if match:
+            H.write("UPDATE swap_events SET offer_id=? WHERE txid=? AND (offer_id IS NULL OR offer_id='')", (oid, match))
+            resolve(oid, now); orphans.discard(match); n += 1
+    return n
 
 def job_fx():
     """Public USD reference for SOL/ETH (CoinGecko simple price). Display only; POA itself has no market price.
