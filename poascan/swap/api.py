@@ -868,6 +868,22 @@ def _cached(path):
     finally:
         lk.release()
 
+def cached_fresh(path):
+    """WS28 item C1 (read-only): the cached (data, is_list, tag) for a swap read path when a copy is present and under
+    CACHE_TTL for the current version, WITHOUT building (None on a miss or a version change). For /api/swaps the rows
+    carry read-time expiry (S.effective), exactly as api() returns them, so the server applies only swap_filter and
+    swap_page. The HTTP layer serves a swap read from here with no heavy slot and never a cold build on this path; a
+    path with no fresh copy falls through to the normal slot-gated build."""
+    now = time.time(); ver = _version()
+    with _rc_lock:
+        hit = _rc.get(path)
+        if not (hit and hit[1] == ver and now - hit[0] < CACHE_TTL):
+            return None
+        data, is_list, tag = hit[2]
+    if path == "/api/swaps" and is_list:
+        data = [S.effective(dict(r), now) for r in data]   # mirror api(): honour expiry on this copy
+    return data, is_list, tag
+
 def _fresh_age(d):
     """The status copy may be up to CACHE_TTL s old: its age field is recomputed per request."""
     ok = H.fetch_log(C.SWAPS_EP).get("last_ok")
