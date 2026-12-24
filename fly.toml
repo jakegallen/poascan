@@ -15,6 +15,7 @@ kill_timeout = 10
   POASCAN_SWAP_V2 = "1"   # swap v2 scan and API fields (#335): v2 version, release_mode, reservation and outcome fields on /api/v1/swaps
   POASCAN_SWAP_V2_ROUND8_FIXES = "1"   # swap v2 Round 8 fixes (#403, WS27 on #323): no cached 404s, tighter edge caching, taker/takes/timeline and list fixes; needs POASCAN_SWAP_V2 on
   POASCAN_SWAP_V2_ROUND9_FIXES = "1"   # swap v2 Round 9 fixes (#406, WS28 on #323): list ordering before ?limit, taker_credit on detail-ingested fills, 503 and detail cache headers; needs POASCAN_SWAP_V2 on
+  POASCAN_SWAP_V2_ROUND10_FIXES = "1"   # swap v2 Round 10 fixes (#408, WS29 on #323): v2_write_ok/v2_take_ok status contract, coherent snapshot, fee_bp_basis on filled rows, cancelled vs expired, /api/chains freshness; needs POASCAN_SWAP_V2 on
   MALLOC_ARENA_MAX = "2"   # fewer glibc arenas: request threads stop fragmenting memory into per-thread pools
   MALLOC_MMAP_THRESHOLD_ = "131072"   # 1.26.234: a fixed threshold; glibc raised it after each big free, so 128 KB to 32 MB blocks (page text, JSON reads) landed in the heap and fragmented it
   MALLOC_TRIM_THRESHOLD_ = "131072"   # 1.26.234: hand free heap tops back sooner (the guard also trims every 60 s)
