@@ -338,6 +338,28 @@ check("IND: _build omits the remembered offer with both flags off (byte-identica
 check("IND: _version folds the ingested signature under Round 9 alone", len(ver_on) == len(ver_off) + 1)
 API._INGESTED.clear()
 
+# ============================================================ must-fix 3: a malformed remembered row never crashes ==
+# A corrupt (non-dict) remembered entry must be skipped by _merge_ingested, not dict()/sorted() into a raise.
+API._INGESTED.clear()
+STORED_M = [row("SM1", status="filled", fill_ts=1000)]
+with API._INGESTED_LOCK:
+    for k, bad in (("bad1", "not-a-dict"), ("bad2", None), ("bad3", 5), ("bad4", [1, 2])):
+        API._INGESTED[k] = (time.time(), bad)
+    API._INGESTED["okgood"] = (time.time(), {"offer_id": "GOOD", "status": "filled", "fill_ts": 1500})
+_r9(True)
+raised = None
+try:
+    mm = API._merge_ingested([dict(r) for r in STORED_M])
+except Exception as e:
+    mm = []; raised = e
+finally:
+    _clear_flags()
+check("MAL: a non-dict remembered row does not raise in _merge_ingested", raised is None)
+check("MAL: the four non-dict rows are skipped (not-a-dict / None / 5 / [1,2])", all(b not in ids(mm) for b in ("bad1", "bad2", "bad3", "bad4")))
+check("MAL: only the valid remembered offer and the stored row survive, sorted", ids(mm) == ["GOOD", "SM1"])
+check("MAL: every merged row is a dict", all(isinstance(r, dict) for r in mm))
+API._INGESTED.clear()
+
 print()
 if fails:
     print("FAILED %d check(s): %s" % (len(fails), ", ".join(fails)))

@@ -720,6 +720,8 @@ def _merge_ingested(data, now=None):
             if oid in have:
                 del _INGESTED[oid]; continue   # archived now: the stored list carries it, forget the copy
             _, offer = _INGESTED[oid]
+            if not isinstance(offer, dict):
+                continue   # WS28: a non-dict remembered entry is skipped, never dict()/sorted() into a raise
             extra.append(dict(offer))
     if not extra:
         return data
