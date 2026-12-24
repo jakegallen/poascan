@@ -141,6 +141,30 @@ cold("/api/swaps")
 h = TH("/api/v1/swaps")
 check("C: no fresh copy -> fast path falls through to normal gating", h._swap_cache_serve() is False and not h.sent)
 
+# --- SEC (#406 round 2, must-fix 1): the fast path runs in _gated BEFORE _get's cf_origin_blocked()/key_guard()/?segment=
+# checks, so a request those would refuse must FALL THROUGH to the normal gated path (which sends the 403/400), never be
+# answered from the SW cache. With r9=1 and a warm cache so a fall-through below is the guard, not a cold miss. ---
+_r9(True)
+warm("/api/swaps", [dict(r) for r in ROWS], True, 'W/"sec"')
+h = TH("/api/v1/swaps")
+check("SEC: control, a plain hit is served from the warm cache (200)", h._swap_cache_serve() is True and h.sent and h.sent[0][0] == 200)
+# a direct-origin hit (POASCAN_CF_ONLY on, a public non-Cloudflare Fly-Client-IP) falls through, serving nothing here
+os.environ["POASCAN_CF_ONLY"] = "on"
+h = TH("/api/v1/swaps"); h.headers = _hdrs({"User-Agent": "r9", "Fly-Client-IP": "8.8.8.8"})
+check("SEC: a blocked direct-origin hit does NOT serve from cache (falls through)", h._swap_cache_serve() is False and not h.sent)
+os.environ.pop("POASCAN_CF_ONLY", None)
+# a key-shaped / credential query falls through so the normal path can 400 it (never cached, echoed or served)
+for q in ("?key=abc", "?token=x"):
+    h = TH("/api/v1/swaps" + q)
+    check("SEC: a credential query (%s) does NOT serve from cache (falls through)" % q, h._swap_cache_serve() is False and not h.sent)
+# an archived-segment read stays on the normal path (the fast path has no segment-selected copy)
+h = TH("/api/v1/swaps?segment=bogus")
+check("SEC: ?segment= stays on the normal path (fast path declines)", h._swap_cache_serve() is False and not h.sent)
+# once no guard trips, the plain hit is served again (the fall-through is the guard, not a dead cache)
+h = TH("/api/v1/swaps")
+check("SEC: a plain hit is served again once the guards do not trip", h._swap_cache_serve() is True and h.sent and h.sent[0][0] == 200)
+cold("/api/swaps"); SRV._SWAP_LASTGOOD.clear()   # leave r9 on: case 11 below runs under the flag
+
 # --- case 11: a last-good full list answers ?status=filled, filtered, X-Stale: true, no-store (on a shed) ---
 cold("/api/swaps"); SRV._SWAP_LASTGOOD.clear()
 SRV._swap_lastgood_put("/api/swaps", json.dumps([dict(r) for r in ROWS]))

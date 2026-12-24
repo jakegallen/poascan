@@ -1467,21 +1467,34 @@ class H(BaseHTTPRequestHandler):
         refused. 1.26.258: the check reads Fly-Client-IP, not the connecting peer. On Fly every request arrives from the
         proxy's private address, so the old peer exemption let every direct poascan.fly.dev hit through (POASwap's
         guard.py reads the header the same way). Returns True after sending the 403, else False (let the request through)."""
+        if not self._cf_origin_reject(): return False
+        self.send(403, "Direct origin access is not allowed; use poascan.io\n", TXT, {"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow"})
+        return True
+    def _cf_origin_reject(self):
+        """WS28 round9: True when cf_origin_blocked() would refuse this request (POASCAN_CF_ONLY on and a public,
+        non-Cloudflare direct origin hit), with no side effect. The swap cache fast path (_swap_cache_serve) runs
+        before _get's cf_origin_blocked(), so it consults this predicate and falls through to the normal gated path
+        when it is true, so the 403 is sent exactly once (there), never bypassed by a cached copy."""
         if not cf_only_on(): return False
         fci = (self.headers.get("Fly-Client-IP") or "").strip()
         if not fci or CIP.is_cloudflare(fci): return False   # no edge header (local run, Fly internal, health) or a real Cloudflare edge: the normal path
         path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
         if path in ("/healthz", "/api/health"): return False   # never block a Fly or uptime health check, whatever its source address
         if CIP.is_internal(fci): return False   # loopback, private or link-local client: Fly internal, not a public direct hit
-        self.send(403, "Direct origin access is not allowed; use poascan.io\n", TXT, {"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow"})
         return True
     def key_guard(self):
         """Anything key-shaped in the path or query, or a credential parameter, is refused before routing:
         never fetched upstream, never logged, stored, cached, echoed or redirected."""
-        raw = self.path or ""; q = raw.partition("?")[2]
-        if not (KS.has_key(raw) or KS.has_cred_param(q) or KS.has_guid_value(raw)): return False
+        if not self._key_guard_reject(): return False
         log.warning("refused a request with a key-shaped value (not logged)")
         self.send(400, KS.WARN + "\n", TXT, {"Cache-Control": "no-store"}); return True
+    def _key_guard_reject(self):
+        """WS28 round9: True when key_guard() would refuse this request (a key-shaped path/query value or a credential
+        parameter), with no side effect (no log, no send). Consulted by the swap cache fast path so a credential-bearing
+        request falls through to the normal gated path, where the 400 is sent exactly once, rather than being answered
+        from cache."""
+        raw = self.path or ""; q = raw.partition("?")[2]
+        return bool(KS.has_key(raw) or KS.has_cred_param(q) or KS.has_guid_value(raw))
     def ops_gate(self, path, qs, parse=VS.parse_range):
         """Shared gate for the private /ops JSON: without POASCAN_STATS_TOKEN set, or without the right Bearer token, the
         normal 404 page, byte for byte. Rate limited per IP; never cached, indexed or CORS-enabled.
@@ -2045,6 +2058,11 @@ class H(BaseHTTPRequestHandler):
         try:
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         except Exception:
+            return False
+        if self._cf_origin_reject() or self._key_guard_reject() or "segment" in qs:
+            # WS28 round9 security: this fast path runs in _gated BEFORE _get's cf_origin_blocked()/key_guard()/?segment=
+            # checks, so a request those would refuse (a direct-origin hit, a key-shaped/credential value, or an
+            # archived-segment read) must fall through to the normal gated path where the 403/400/segment handling runs.
             return False
         if "format" in qs:   # csv is served through the normal slot path (rare); the fast path is JSON only
             return False
