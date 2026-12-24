@@ -1079,6 +1079,13 @@ def _round8_swap_api(p):
         return _SV2.round8_on()
     except Exception:
         return False
+def _round8_or_9_swap_api(p):
+    """WS28 round9: a swap read path (/api/swaps, /api/swaps/<id>, /api/status) with Round 8 OR Round 9 on. Round 9 must
+    deliver the swap cache policy, last-good copy and stale serving independently of Round 8, so the item C call sites
+    gate on either flag instead of Round 8 alone. Both off by default, so flag-off bytes stay identical to d6cb5286."""
+    if not (p == "/api/status" or _ROUND8_SWAP_RX.match(p or "")):
+        return False
+    return _round8_swap_api(p) or _round9_on()
 # WS27 item 2: the last good serialized body of each swap read path, kept in memory (bounded). Served 200 X-Stale/no-store
 # when a fresh read would be shed by the slot gate or the swap cache raises Busy on a cold miss, so a cache-busted read
 # does not get the plain-text 503. Populated only on a successful swap 200, only when the Round 8 flag is on.
@@ -2001,7 +2008,7 @@ class H(BaseHTTPRequestHandler):
         with it; such a request falls through to today's 503 instead of getting the wrong (unfiltered / wrong-format)
         body."""
         p = p if p is not None else self._norm()
-        if not _round8_swap_api(p):
+        if not _round8_or_9_swap_api(p):
             return False
         try:
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
@@ -2079,7 +2086,7 @@ class H(BaseHTTPRequestHandler):
         cache policy; the default body is remembered as last-good (same gate as the slot path). No build, no slot."""
         data, is_list, tag = cached
         m = AG.meta(); mh = AG.meta_headers(m)
-        _cc = ROUND8_SWAP_CC if _round8_swap_api(p) else "max-age=15"   # same policy the slot-gated path uses for these paths
+        _cc = ROUND8_SWAP_CC if _round8_or_9_swap_api(p) else "max-age=15"   # same policy the slot-gated path uses for these paths (Round 8 or Round 9)
         if is_list:
             try:
                 rows = swap_page(swap_filter(data, qs), qs)
@@ -2095,7 +2102,7 @@ class H(BaseHTTPRequestHandler):
                 if tag in [t.strip() for t in (self.headers.get("If-None-Match") or "").split(",")]:
                     return self.send(304, b"", "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc})) or True
             _raw = json.dumps(rows, default=str)
-            if _round8_swap_api(p) and not (p == "/api/swaps" and any(k in qs for k in ("offset", "limit", "status", "include_expired"))):
+            if _round8_or_9_swap_api(p) and not (p == "/api/swaps" and any(k in qs for k in ("offset", "limit", "status", "include_expired"))):
                 _swap_lastgood_put(p, _raw)   # remember the default body for a later shed (same gate as the slot path)
             self.send(200, self.prep(_raw, "application/json"), "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc}))
             return True
@@ -2103,7 +2110,7 @@ class H(BaseHTTPRequestHandler):
         if isinstance(d, dict):
             d = dict(d); d.setdefault("meta", m)
         _raw = json.dumps(d, default=str)
-        if _round8_swap_api(p):
+        if _round8_or_9_swap_api(p):
             _swap_lastgood_put(p, _raw)
         self.send(200, self.prep(_raw, "application/json"), "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc}))
         return True
@@ -2458,7 +2465,7 @@ class H(BaseHTTPRequestHandler):
                 except NotFound as e: return self.send(404, json.dumps(dict({"error": str(e)}, **getattr(e, "extra", {}))), "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=60"})
                 except SW.MissingOffer as e:
                     h404 = {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=60"}
-                    if _round8_swap_api(p): h404 = dict(h404, **{"Cache-Control": "no-store", "CDN-Cache-Control": "no-store"})   # WS27 item 1: do not let the edge cache a 404 for a not-yet-indexed offer
+                    if _round8_or_9_swap_api(p): h404 = dict(h404, **{"Cache-Control": "no-store", "CDN-Cache-Control": "no-store"})   # WS27 item 1: do not let the edge cache a 404 for a not-yet-indexed offer (Round 8 or Round 9)
                     return self.send(404, json.dumps({"error": "offer not found", "found": False, "offer_id": e.offer_id}), "application/json", h404)
                 except KeyError: return self.send(404, json.dumps({"error": "unknown endpoint"}), "application/json", {"X-API-Version": AG.VERSION})
                 except BadRequest as e: return self.send(400, json.dumps(dict({"error": str(e)}, **getattr(e, "extra", {}))), "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*"})
@@ -2480,7 +2487,7 @@ class H(BaseHTTPRequestHandler):
                 if tag:
                     mh = dict(mh, **{"ETag": tag, "Access-Control-Expose-Headers": mh["Access-Control-Expose-Headers"] + ", ETag"})
                     if tag in [t.strip() for t in (self.headers.get("If-None-Match") or "").split(",")]:
-                        _cc304 = ROUND8_SWAP_CC if _round8_swap_api(p) else "max-age=15"   # WS27 item 1: a 304 for a swap read carries the same bounded edge headers as its 200, so the edge never pins a stale copy
+                        _cc304 = ROUND8_SWAP_CC if _round8_or_9_swap_api(p) else "max-age=15"   # WS27 item 1: a 304 for a swap read carries the same bounded edge headers as its 200, so the edge never pins a stale copy (Round 8 or Round 9)
                         return self.send(304, b"", "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc304}))
                 if isinstance(data, dict) and data.get("next_cursor"):
                     mh = dict(mh, **{"X-Next-Cursor": data["next_cursor"], "Access-Control-Expose-Headers": mh["Access-Control-Expose-Headers"] + ", X-Next-Cursor"})
@@ -2497,11 +2504,11 @@ class H(BaseHTTPRequestHandler):
                         from . import horizon as _HZ; rows = _HZ.csv_rows(rows)
                     name = p.strip("/").replace("/", "_") + ".csv"
                     return self.send(200, to_csv(rows), "text/csv; charset=utf-8", dict(mh, **{"Content-Disposition": f'attachment; filename="{name}"', "Access-Control-Allow-Origin": "*"}))
-                _cc = self.TXS_CDN if p == "/api/txs" else (ROUND8_SWAP_CC if _round8_swap_api(p) else "max-age=15")   # WS27 item 1: swap reads get s-maxage=15 + stale-if-error=0 so the edge never serves a copy older than 30 s
+                _cc = self.TXS_CDN if p == "/api/txs" else (ROUND8_SWAP_CC if _round8_or_9_swap_api(p) else "max-age=15")   # WS27 item 1: swap reads get s-maxage=15 + stale-if-error=0 so the edge never serves a copy older than 30 s (Round 8 or Round 9)
                 hd = dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc})
                 if p in AG.DEPRECATED: hd.update(AG.deprecation_headers(p))   # 1.26.455: still served, successor named
                 _raw = json.dumps(data, default=str)
-                if _round8_swap_api(p) and not (p == "/api/swaps" and any(k in qs for k in ("offset", "limit", "status", "include_expired"))):
+                if _round8_or_9_swap_api(p) and not (p == "/api/swaps" and any(k in qs for k in ("offset", "limit", "status", "include_expired"))):
                     _swap_lastgood_put(p, _raw)   # WS27 item 2: remember the default swap body to serve on a later shed/Busy
                 b = self.prep(_raw, "application/json")
                 if not tag and p not in MICRO_SKIP: _micro_put(ck, b, hd)

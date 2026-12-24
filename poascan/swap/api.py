@@ -755,6 +755,15 @@ def _ingest_offer(oid):
     return row
 
 
+def _r8_or_r9():
+    """WS28 item A: Round 8 OR Round 9 on. The ingested-remember (offer_json), the version fold (_version) and the
+    merged list (_build) must run under Round 9 alone, independent of Round 8, so these call sites gate on either flag.
+    A host without the hooks, or both flags off, reads False, so the response stays byte-identical to d6cb5286."""
+    r8 = getattr(H, "swap_v2_round8_on", None)
+    r9 = getattr(H, "swap_v2_round9_on", None)
+    return bool((r8 and r8()) or (r9 and r9()))
+
+
 def offer_json(oid):
     """One offer with its fill and cancel events, or None. WS25 item 3: when the offer is not archived yet, ingest it
     from the minepoa explorer tx (bounded, cached) so a brand-new offer reads instead of 404ing; an ingested offer has
@@ -767,9 +776,8 @@ def offer_json(oid):
         if not r: return None
         ingested = True
     offer = enrich([r])[0]
-    if ingested:   # WS27 item 4: remember the ingested+enriched offer so the /api/swaps list is not missing it
-        r8 = getattr(H, "swap_v2_round8_on", None)
-        if r8 and r8():
+    if ingested:   # WS27 item 4 / WS28 item A: remember the ingested+enriched offer (Round 8 or Round 9) so the /api/swaps list is not missing it
+        if _r8_or_r9():
             _ingested_remember(offer)
     on = getattr(H, "swap_v2_on", None)   # WS9: proof/payer and release block on the detail only when on; off by default keeps it byte-identical
     if on and on():
@@ -797,16 +805,14 @@ def _version():
     ver = (v.get("u"), v.get("n"), v.get("e"), v.get("f"), v.get("d"), fl.get("last_ok"), fl.get("last_err"), fl.get("fails"),
            tuple(H.blob_ts(k) for k in ("fx", "chains", "status", "epochs")) if hasattr(H, "blob_ts") else None,
            H.swap_flag_version() if hasattr(H, "swap_flag_version") else None)   # the host's swap flag (POAScan: each POASwap read)
-    r8 = getattr(H, "swap_v2_round8_on", None)   # WS27 item 6: fold the remembered-ingested set into the version so a
-    if r8 and r8():                              # just-remembered offer cannot be omitted by a cached list for up to CACHE_TTL
-        ver = ver + (_ingested_sig(),)           # off by default this branch is skipped and the version is byte-identical
-    return ver
+    if _r8_or_r9():                              # WS27 item 6 / WS28 item A: fold the remembered-ingested set into the
+        ver = ver + (_ingested_sig(),)           # version (Round 8 or Round 9) so a just-remembered offer cannot be omitted
+    return ver                                   # by a cached list for up to CACHE_TTL; off by default the version is byte-identical
 
 def _build(path):
     if path == "/api/swaps":
         data = enrich(S.swaps_all())
-        r8 = getattr(H, "swap_v2_round8_on", None)
-        if r8 and r8(): data = _merge_ingested(data)   # WS27 item 4: include a fast-filled, not-yet-archived offer
+        if _r8_or_r9(): data = _merge_ingested(data)   # WS27 item 4 / WS28 item A: include a fast-filled, not-yet-archived offer (Round 8 or Round 9)
         return data, True
     if path == "/api/swaps/status": return M.swap_status_api(), False
     if path == "/api/swaps/price-history": return M.price_history(), True

@@ -312,6 +312,32 @@ check("B flag off: a fee_bp-null filled row has taker_credit null (no fallback)"
 check("B flag off: no fee_bp_basis is added", "fee_bp_basis" not in off[FILL6])
 check("B flag off: an OWN fee_bp row still gets its own credit (unchanged)", off[FILL8].get("taker_credit") == 9.95)
 
+# ============================================================ must-fix 2: Round 9 independent of Round 8 ===========
+# With POASCAN_SWAP_V2=1, ROUND8 off, ROUND9 on, item A must still run through _build and _version: a remembered offer
+# the stored list does not carry is merged into /api/swaps, and the ingested signature is folded into the cache version
+# so a cached list cannot omit it. (_r9 here sets Round 8 OFF, Round 9 ON; _build/_version gate on _r8_or_r9.)
+API.S = BStore(); API.H = BHost(); API.ST = BState()
+remember(row("I9999", status="filled", fill_ts=NOW))   # not in BStore.swaps_all() (which returns only FILL6)
+_PARAMS_BOX["p"] = dict(PARAMS)
+_r9(True)
+try:
+    r8_now, r9_now = V2.round8_on(), V2.round9_on()
+    built, _ = API._build("/api/swaps")
+    ver_on = API._version()
+finally:
+    _clear_flags()
+check("IND: the independent path is Round 8 OFF, Round 9 ON", r8_now is False and r9_now is True)
+check("IND: _build merges a remembered offer under Round 9 alone", "I9999" in ids(built))
+_r9(False)
+try:
+    built_off, _ = API._build("/api/swaps")
+    ver_off = API._version()
+finally:
+    _clear_flags()
+check("IND: _build omits the remembered offer with both flags off (byte-identical)", "I9999" not in ids(built_off))
+check("IND: _version folds the ingested signature under Round 9 alone", len(ver_on) == len(ver_off) + 1)
+API._INGESTED.clear()
+
 print()
 if fails:
     print("FAILED %d check(s): %s" % (len(fails), ", ".join(fails)))

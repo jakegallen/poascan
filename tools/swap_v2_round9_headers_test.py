@@ -53,8 +53,11 @@ def _hdrs(d):
         if v is not None: m[k] = v
     return m
 def _r9(on):
+    # WS28 round9 must-fix 2: exercise the INDEPENDENT path, Round 9 on with Round 8 OFF (POASCAN_SWAP_V2=1,
+    # POASCAN_SWAP_V2_ROUND8_FIXES unset, POASCAN_SWAP_V2_ROUND9_FIXES=1), so item C must still deliver ROUND8_SWAP_CC,
+    # the last-good copy and the stale serve under Round 9 alone.
     if on:
-        os.environ["POASCAN_SWAP_V2"] = "1"; os.environ["POASCAN_SWAP_V2_ROUND8_FIXES"] = "1"; os.environ["POASCAN_SWAP_V2_ROUND9_FIXES"] = "1"
+        os.environ["POASCAN_SWAP_V2"] = "1"; os.environ.pop("POASCAN_SWAP_V2_ROUND8_FIXES", None); os.environ["POASCAN_SWAP_V2_ROUND9_FIXES"] = "1"
     else:
         for k in ("POASCAN_SWAP_V2", "POASCAN_SWAP_V2_ROUND8_FIXES", "POASCAN_SWAP_V2_ROUND9_FIXES"): os.environ.pop(k, None)
 def _clear():
@@ -244,7 +247,7 @@ def _serve_and_probe(flag_on):
     env.update(PORT=str(port), HOST="127.0.0.1", POASCAN_DB=os.path.join(tdir, "t.db"), POASCAN_INDEXER="0",
                POA_BASE="http://127.0.0.1:9", POASCAN_SEGMENTS="1")
     if flag_on:
-        env.update(POASCAN_SWAP_V2="1", POASCAN_SWAP_V2_ROUND8_FIXES="1", POASCAN_SWAP_V2_ROUND9_FIXES="1")
+        env.update(POASCAN_SWAP_V2="1", POASCAN_SWAP_V2_ROUND9_FIXES="1")   # must-fix 2: Round 9 independent of Round 8 (r8 unset)
     proc = subprocess.Popen([sys.executable, "-m", "poascan.server"], cwd=ROOT, env=env,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     B = "http://127.0.0.1:%d" % port
