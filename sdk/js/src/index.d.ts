@@ -503,7 +503,7 @@ export declare function v2PauseHeldDecision(input?: { state?: unknown; fillTs?: 
 export interface V2StatusGate { listOk: boolean; takeOk: boolean; basis: "fields" | "health_fallback" | "closed"; reasons: string[]; v2Basis: unknown; v2Gate: unknown }
 export declare function v2StatusGate(status: unknown, opts?: { health?: unknown }): V2StatusGate;
 export declare function readV2StatusGate(client: unknown, opts?: { signal?: AbortSignal }): Promise<V2StatusGate & { status: unknown; healthRead: boolean }>;
-export interface StartAgent { supported: boolean; version: number | null; baseUrl: string; endpoints: { book: string; quote: string; hostedTake: string; selfCustodyTake: string; fee: string; feeCheck: string; linkAuto: string }; lotMinPoa: number; fee: { rateBps: number; currency: string; separateTx: boolean; memoPrefix: string }; statusGate: { endpoint: string; fields: string[]; fallbackEndpoint: string; fallbackFields: string[] }; supportedReason?: string }
+export interface StartAgent { supported: boolean; version: number | null; baseUrl: string; endpoints: { book: string; quote: string; hostedTake: string; selfCustodyTake: string; fee: string; feeCheck: string; linkAuto: string; linkAutoAlt?: string | null }; endpointMethods?: Record<string, string | null>; lotMinPoa: number; fee: { rateBps: number; currency: string; separateTx: boolean; memoPrefix: string }; statusGate: { endpoint: string; fields: string[]; fallbackEndpoint: string; fallbackFields: string[] }; supportedReason?: string }
 export declare function parseStartAgent(json: unknown): StartAgent;
 export declare function readStartAgent(fetchLike?: unknown, opts?: { signal?: AbortSignal }): Promise<StartAgent>;
 export declare function lotMinPoaOf(agent: unknown): number;

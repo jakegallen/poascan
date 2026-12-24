@@ -109,13 +109,25 @@ export async function readV2StatusGate(client, { signal } = {}) {
 
 // Keep only a path this SDK is allowed to follow: a relative path, a path on poaswap.io, or a link-auto path on a minepoa host.
 // Anything else (a foreign host) is dropped to null, never followed. Every path in agent.json is treated as data, not trusted.
+// Accepts the live object form { method, path } (and link_auto's alt) as well as a bare string; always returns the safe path string.
 function safePath(v) {
+  // Live contract: each endpoint is an object { method, path } (link_auto also carries an alt host). Read the path out of it.
+  if (v && typeof v === "object" && !Array.isArray(v)) return safePath(v.path);
   if (typeof v !== "string" || !v.trim()) return null;
   const s = v.trim();
-  if (s.startsWith("/")) return s;                         // relative path on the base
+  if (s.startsWith("/")) {
+    // Reject a protocol-relative ("//host") or backslash-escaped ("/\\host") path that is really a foreign host, not a local path.
+    if (s.length >= 2 && (s[1] === "/" || s[1] === "\\")) return null;
+    return s;                                              // a real relative path on the base
+  }
   if (s === POASWAP_ORIGIN || s.startsWith(POASWAP_ORIGIN + "/")) return s;
   for (const h of MINEPOA_LINK_HOSTS) if (s === h || s.startsWith(h + "/")) return s;
   return null;                                             // a URL to another host: dropped
+}
+
+// The HTTP method an endpoint advertises in the object form { method, path }, upper-cased; null for the bare-string form.
+function endpointMethod(v) {
+  return v && typeof v === "object" && typeof v.method === "string" ? v.method.toUpperCase() : null;
 }
 
 /**
@@ -136,6 +148,13 @@ export function parseStartAgent(json) {
     fee: safePath(ep.fee) || START_AGENT_DEFAULTS.endpoints.fee,
     feeCheck: safePath(ep.fee_check) || START_AGENT_DEFAULTS.endpoints.feeCheck,
     linkAuto: safePath(ep.link_auto) || START_AGENT_DEFAULTS.endpoints.linkAuto,
+    // link_auto's object form also advertises an alt host; keep it only if it is a safe minepoa link-auto host.
+    linkAutoAlt: (ep.link_auto && typeof ep.link_auto === "object" ? safePath(ep.link_auto.alt) : null) || null,
+  };
+  // The advertised HTTP method per endpoint, kept from the object form { method, path } (null when the doc used a bare string).
+  const endpointMethods = {
+    book: endpointMethod(ep.book), quote: endpointMethod(ep.quote), hostedTake: endpointMethod(ep.hosted_take),
+    selfCustodyTake: endpointMethod(ep.self_custody_take), fee: endpointMethod(ep.fee), feeCheck: endpointMethod(ep.fee_check), linkAuto: endpointMethod(ep.link_auto),
   };
   const f = j.fee && typeof j.fee === "object" ? j.fee : {};
   const fee = {
@@ -152,7 +171,7 @@ export function parseStartAgent(json) {
     fallbackFields: Array.isArray(sg.fallback_fields) ? sg.fallback_fields.filter((x) => typeof x === "string") : [...START_AGENT_DEFAULTS.statusGate.fallbackFields],
   };
   const lotMinPoa = Number.isFinite(j.lot_min_poa) && j.lot_min_poa > 0 ? j.lot_min_poa : START_AGENT_DEFAULTS.lotMinPoa;
-  return { supported: true, version: 1, baseUrl: base, endpoints, lotMinPoa, fee, statusGate };
+  return { supported: true, version: 1, baseUrl: base, endpoints, endpointMethods, lotMinPoa, fee, statusGate };
 }
 
 /**

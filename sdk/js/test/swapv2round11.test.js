@@ -90,6 +90,40 @@ test("7: agent.json parses, a foreign-host endpoint is dropped, 404 gives suppor
   assert.equal(gone.supported, false);
 });
 
+// ---- 7b: the live OBJECT endpoint form { method, path } (and link_auto alt) ----
+test("7b: agent.json object endpoints read path + method; foreign-host path rejected; alt kept", () => {
+  const liveObj = {
+    version: 1, base_url: "https://poaswap.io",
+    endpoints: {
+      book: { method: "GET", path: "/api/v1/book" },
+      hosted_take: { method: "POST", path: "/api/v2/take" },                 // a changed advertised path, must be read not overridden
+      self_custody_take: { method: "POST", path: "/api/v2/self-custody" },
+      fee: { method: "POST", path: "/api/wallet/v2/fee" },
+      fee_check: { method: "POST", path: "/api/wallet/v2/fee-check" },
+      link_auto: { method: "POST", path: "https://minepoa.com/api/link-auto", alt: "https://minepoa.org/api/link-auto" },
+      quote: { method: "GET", path: "https://evil.example/api/v1/quote" },   // foreign host: dropped to the default
+    },
+    lot_min_poa: 1, fee: { rate_bps: 100, currency: "SOL", separate_tx: true, memo_prefix: "poaswap-fee:v2:" },
+  };
+  const a = parseStartAgent(liveObj);
+  assert.equal(a.supported, true);
+  assert.equal(a.endpoints.hostedTake, "/api/v2/take");                       // advertised path read, not the built-in default
+  assert.equal(a.endpointMethods.hostedTake, "POST");
+  assert.equal(a.endpoints.linkAuto, "https://minepoa.com/api/link-auto");
+  assert.equal(a.endpoints.linkAutoAlt, "https://minepoa.org/api/link-auto");
+  assert.equal(a.endpoints.quote, "/api/v1/quote");                          // foreign-host path rejected -> default
+  assert.ok(!JSON.stringify(a.endpoints).includes("evil.example"));
+});
+
+// ---- 7c: protocol-relative and backslash-escaped paths are rejected ----
+test("7c: '//host' and '/\\\\host' paths are rejected (foreign host, not a local path)", () => {
+  const a = parseStartAgent({ version: 1, lot_min_poa: 1, fee: { rate_bps: 100, currency: "SOL", separate_tx: true, memo_prefix: "poaswap-fee:v2:" },
+    endpoints: { book: "//evil.example/book", quote: "/\\evil.example/q" } });
+  assert.equal(a.endpoints.book, "/api/v1/book");                            // // -> rejected -> default
+  assert.equal(a.endpoints.quote, "/api/v1/quote");                          // /\ -> rejected -> default
+  assert.ok(!JSON.stringify(a.endpoints).includes("evil.example"));
+});
+
 // ---- 8: fee builder ?wallet=live default; option removes; 404 reads gated ----
 test("8: buildV2Fee adds ?wallet=live by default, walletLive:false removes it, 404 reads gated", () => {
   assert.match(buildV2Fee({ offer: OFFER, payer: "p" }).path, /\?wallet=live$/);

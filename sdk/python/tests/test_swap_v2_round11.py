@@ -122,6 +122,34 @@ class WS30(unittest.TestCase):
                 return {}
         self.assertFalse(read_start_agent(lambda u: R())["supported"])
 
+    # 7b: the live OBJECT endpoint form {method, path} (and link_auto alt)
+    def test_agent_json_object_endpoints(self):
+        live_obj = {"version": 1, "base_url": "https://poaswap.io",
+                    "endpoints": {"book": {"method": "GET", "path": "/api/v1/book"},
+                                  "hosted_take": {"method": "POST", "path": "/api/v2/take"},
+                                  "self_custody_take": {"method": "POST", "path": "/api/v2/self-custody"},
+                                  "fee": {"method": "POST", "path": "/api/wallet/v2/fee"},
+                                  "fee_check": {"method": "POST", "path": "/api/wallet/v2/fee-check"},
+                                  "link_auto": {"method": "POST", "path": "https://minepoa.com/api/link-auto", "alt": "https://minepoa.org/api/link-auto"},
+                                  "quote": {"method": "GET", "path": "https://evil.example/api/v1/quote"}},
+                    "lot_min_poa": 1, "fee": {"rate_bps": 100, "currency": "SOL", "separate_tx": True, "memo_prefix": "poaswap-fee:v2:"}}
+        a = parse_start_agent(live_obj)
+        self.assertTrue(a["supported"])
+        self.assertEqual(a["endpoints"]["hosted_take"], "/api/v2/take")
+        self.assertEqual(a["endpoint_methods"]["hosted_take"], "POST")
+        self.assertEqual(a["endpoints"]["link_auto"], "https://minepoa.com/api/link-auto")
+        self.assertEqual(a["endpoints"]["link_auto_alt"], "https://minepoa.org/api/link-auto")
+        self.assertEqual(a["endpoints"]["quote"], "/api/v1/quote")
+        self.assertNotIn("evil.example", str(a["endpoints"]))
+
+    # 7c: protocol-relative and backslash-escaped paths are rejected
+    def test_agent_json_protocol_relative_rejected(self):
+        a = parse_start_agent({"version": 1, "lot_min_poa": 1, "fee": {"rate_bps": 100, "currency": "SOL", "separate_tx": True, "memo_prefix": "poaswap-fee:v2:"},
+                               "endpoints": {"book": "//evil.example/book", "quote": "/\\evil.example/q"}})
+        self.assertEqual(a["endpoints"]["book"], "/api/v1/book")
+        self.assertEqual(a["endpoints"]["quote"], "/api/v1/quote")
+        self.assertNotIn("evil.example", str(a["endpoints"]))
+
     # 8
     def test_fee_wallet_live(self):
         self.assertTrue(build_v2_fee(offer=OFFER, payer="p")["path"].endswith("?wallet=live"))

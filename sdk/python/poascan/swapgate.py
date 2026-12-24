@@ -119,11 +119,17 @@ def read_v2_status_gate(client, signal=None):
 
 def _safe_path(v):
     """Keep only a path this SDK may follow: a relative path, a path on poaswap.io, or a link-auto path on a minepoa host. Any URL to
-    another host is dropped to None, never followed. Every path in agent.json is treated as data, not trusted."""
+    another host is dropped to None, never followed. Every path in agent.json is treated as data, not trusted. Accepts the live object
+    form {"method", "path"} (and link_auto's alt) as well as a bare string; always returns the safe path string."""
+    if isinstance(v, dict):
+        return _safe_path(v.get("path"))
     if not isinstance(v, str) or not v.strip():
         return None
     s = v.strip()
     if s.startswith("/"):
+        # Reject a protocol-relative ("//host") or backslash-escaped ("/\\host") path that is really a foreign host, not a local path.
+        if len(s) >= 2 and s[1] in ("/", "\\"):
+            return None
         return s
     if s == _POASWAP_ORIGIN or s.startswith(_POASWAP_ORIGIN + "/"):
         return s
@@ -131,6 +137,11 @@ def _safe_path(v):
         if s == h or s.startswith(h + "/"):
             return s
     return None
+
+
+def _endpoint_method(v):
+    """The HTTP method an endpoint advertises in the object form {"method", "path"}, upper-cased; None for the bare-string form."""
+    return v["method"].upper() if isinstance(v, dict) and isinstance(v.get("method"), str) else None
 
 
 def parse_start_agent(json_body):
@@ -152,6 +163,14 @@ def parse_start_agent(json_body):
         "fee": _safe_path(ep.get("fee")) or d["endpoints"]["fee"],
         "fee_check": _safe_path(ep.get("fee_check")) or d["endpoints"]["fee_check"],
         "link_auto": _safe_path(ep.get("link_auto")) or d["endpoints"]["link_auto"],
+        # link_auto's object form also advertises an alt host; keep it only if it is a safe minepoa link-auto host.
+        "link_auto_alt": (_safe_path(ep["link_auto"].get("alt")) if isinstance(ep.get("link_auto"), dict) else None) or None,
+    }
+    # The advertised HTTP method per endpoint, kept from the object form {"method", "path"} (None when the doc used a bare string).
+    endpoint_methods = {
+        "book": _endpoint_method(ep.get("book")), "quote": _endpoint_method(ep.get("quote")), "hosted_take": _endpoint_method(ep.get("hosted_take")),
+        "self_custody_take": _endpoint_method(ep.get("self_custody_take")), "fee": _endpoint_method(ep.get("fee")),
+        "fee_check": _endpoint_method(ep.get("fee_check")), "link_auto": _endpoint_method(ep.get("link_auto")),
     }
     f = j.get("fee") if isinstance(j.get("fee"), dict) else {}
     fee = {
@@ -169,7 +188,7 @@ def parse_start_agent(json_body):
     }
     lm = j.get("lot_min_poa")
     lot_min_poa = lm if isinstance(lm, (int, float)) and not isinstance(lm, bool) and lm > 0 else d["lot_min_poa"]
-    return {"supported": True, "version": 1, "base_url": base, "endpoints": endpoints, "lot_min_poa": lot_min_poa, "fee": fee, "status_gate": status_gate}
+    return {"supported": True, "version": 1, "base_url": base, "endpoints": endpoints, "endpoint_methods": endpoint_methods, "lot_min_poa": lot_min_poa, "fee": fee, "status_gate": status_gate}
 
 
 def read_start_agent(fetch_like=None, signal=None):

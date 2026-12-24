@@ -725,13 +725,6 @@ export interface Offer {
   expires_ts?: number;
   ext_ref?: string | null;
   fee_bp?: number | null;
-  fee_bp_basis?: "offer" | "params" | null;
-  taker_credit?: unknown | null;
-  state_label?: "Settling" | "Released" | "Refunded" | "Filled" | "Cancelled" | "Expired" | null;
-  release_mode?: string | null;
-  node_state?: string | null;
-  chains_as_of?: number | string | null;
-  chains_age_s?: number | null;
   fee_poa?: number;
   fill_attestations?: unknown | null;
   fill_atts?: number;
