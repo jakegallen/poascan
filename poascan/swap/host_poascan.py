@@ -133,6 +133,15 @@ def swap_v2_round9_on():
     A host without this hook reads off, so the module stays byte-identical to d6cb5286. From the shared helper."""
     from .. import swapv2 as _V2
     return _V2.round9_on()
+def swap_snapshot_changed():
+    """WS29 item 4/2: a per-offer detail moved an offer forward (fill, cancel or v2 upgrade). Drop the warmed /swaps
+    page pins so the page follows the list and detail within the warm cadence. Local only, no upstream read; best effort
+    (a missing htmlcache or a drop failure never breaks the detail response)."""
+    try:
+        from .. import htmlcache as _HC
+        _HC.drop_swaps_pins()
+    except Exception:
+        pass
 def swap_v2_round10_on():
     """WS29: whether the swap v2 Round 10 backend fixes are on (POASCAN_SWAP_V2_ROUND10_FIXES and POASCAN_SWAP_V2).
     A host without this hook reads off, so the module stays byte-identical to 5950071d. From the shared helper."""

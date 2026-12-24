@@ -1108,12 +1108,13 @@ def _round8_swap_api(p):
     except Exception:
         return False
 def _round8_or_9_swap_api(p):
-    """WS28 round9: a swap read path (/api/swaps, /api/swaps/<id>, /api/status) with Round 8 OR Round 9 on. Round 9 must
-    deliver the swap cache policy, last-good copy and stale serving independently of Round 8, so the item C call sites
-    gate on either flag instead of Round 8 alone. Both off by default, so flag-off bytes stay identical to d6cb5286."""
+    """WS28 round9 / WS29 round10: a swap read path (/api/swaps, /api/swaps/<id>, /api/status) with Round 8 OR Round 9 OR
+    Round 10 on. Round 9 and Round 10 each must deliver the swap cache policy, last-good copy and stale serving
+    independently of Round 8 (and of each other), so these call sites gate on any of the three flags. All off by default,
+    so flag-off bytes stay identical to 5950071d."""
     if not (p == "/api/status" or _ROUND8_SWAP_RX.match(p or "")):
         return False
-    return _round8_swap_api(p) or _round9_on()
+    return _round8_swap_api(p) or _round9_on() or _round10_srv()
 # WS27 item 2: the last good serialized body of each swap read path, kept in memory (bounded). Served 200 X-Stale/no-store
 # when a fresh read would be shed by the slot gate or the swap cache raises Busy on a cold miss, so a cache-busted read
 # does not get the plain-text 503. Populated only on a successful swap 200, only when the Round 8 flag is on.
@@ -1131,6 +1132,22 @@ def _swap_lastgood_get(path):
         hit = _SWAP_LASTGOOD.get(path)
     return hit[0] if hit else None
 _SWAP_LASTGOOD_MAX_AGE = 120   # WS28 item C1: a last-good copy older than this is not served; today's 503 is kept instead
+_SWAP_LASTGOOD_MAX_AGE_R10 = 600   # WS29 item 2: Round 10 serves a stale copy up to this old (stale-while-revalidate), 503 only on a true cold boot
+_SWAP_BG = set()
+_SWAP_BG_LOCK = threading.Lock()
+def _swap_bg_rebuild(p):
+    """WS29 item 2 (round10): trigger one background SW rebuild for swap read path p so a stale-served copy is refreshed
+    (stale-while-revalidate). Single-flight per path, never blocks the request, never raises."""
+    with _SWAP_BG_LOCK:
+        if p in _SWAP_BG:
+            return
+        _SWAP_BG.add(p)
+    def _run():
+        try: SW._cached(p)
+        except Exception: pass
+        finally:
+            with _SWAP_BG_LOCK: _SWAP_BG.discard(p)
+    threading.Thread(target=_run, daemon=True, name="swapbg").start()
 def _swap_lastgood_hit(path):
     """(body, age_seconds) of the last good copy for path, or None. WS28: lets _swap_stale bound how stale a served copy
     may be."""
@@ -2059,20 +2076,26 @@ class H(BaseHTTPRequestHandler):
             qs = {"_": None}   # unparseable query: be safe, do not serve the default copy
         if "format" in qs:
             return False   # a format param (csv) has no stored copy; fall through to the 503
-        r9 = _round9_on()
+        r10 = _round10_srv()
+        swr = _round9_on() or r10   # the filter-capable, age-bounded stale-while-revalidate branch (Round 9 or Round 10)
         filtered = any(k in qs for k in ("status", "include_expired", "offset", "limit"))
-        if filtered and not r9:
+        if filtered and not swr:
             # WS27: the stored copy is the DEFAULT body only, so a filter/paging request falls through to today's 503.
             return False
-        if not r9:
+        if not swr:
             lg = _swap_lastgood_get(p)
             if lg is None:
                 return False
         else:
-            # WS28 item C1: bound the staleness of a served copy; older than the bound keeps today's 503.
+            # WS28 item C1 / WS29 item 2: bound the staleness of a served copy; older than the bound keeps today's 503.
+            # Round 10 widens the bound to _SWAP_LASTGOOD_MAX_AGE_R10 (stale-while-revalidate) and triggers one background
+            # rebuild so the served copy is refreshed; a true cold boot (no copy at all) still 503s.
+            maxage = _SWAP_LASTGOOD_MAX_AGE_R10 if r10 else _SWAP_LASTGOOD_MAX_AGE
             hit = _swap_lastgood_hit(p)
-            if hit is None or hit[1] > _SWAP_LASTGOOD_MAX_AGE:
+            if hit is None or hit[1] > maxage:
                 return False
+            if r10:
+                _swap_bg_rebuild(p)
             lg = hit[0]
             if filtered and p == "/api/swaps":
                 # WS28 item C1: the stored copy is the full default list; apply swap_filter/swap_page per request so a
@@ -2096,9 +2119,10 @@ class H(BaseHTTPRequestHandler):
     def _swap_cache_serve(self):
         """WS28 item C1: serve GET /api/swaps or /api/swaps/<id> from the SW response cache with no heavy slot when a
         fresh copy exists (never a cold build). Returns True when it answered, False to fall through to normal gating
-        (Round 9 flag off, not a swap read, a csv/format request, or no fresh copy). Reuses swap_filter/swap_page and
-        the same ETag/cache headers as the slot-gated path, so a cache hit no longer sheds under a full heavy pool."""
-        if not _round9_on():
+        (Round 9 and Round 10 both off, not a swap read, a csv/format request, or no fresh copy). Reuses
+        swap_filter/swap_page and the same ETag/cache headers as the slot-gated path, so a cache hit no longer sheds
+        under a full heavy pool."""
+        if not (_round9_on() or _round10_srv()):
             return False
         if getattr(self, "command", "GET") != "GET":
             return False
@@ -2147,6 +2171,8 @@ class H(BaseHTTPRequestHandler):
             _raw = json.dumps(rows, default=str)
             if _round8_or_9_swap_api(p) and not (p == "/api/swaps" and any(k in qs for k in ("offset", "limit", "status", "include_expired"))):
                 _swap_lastgood_put(p, _raw)   # remember the default body for a later shed (same gate as the slot path)
+            elif _round10_srv() and p == "/api/swaps":
+                _swap_lastgood_put(p, json.dumps(data, default=str))   # WS29 item 2: a filtered/paged read still refreshes last-good from the FULL list
             self.send(200, self.prep(_raw, "application/json"), "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc}))
             return True
         d = data
