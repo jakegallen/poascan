@@ -1,7 +1,7 @@
 """The module's HTTP surface. The host server calls api() for JSON; it takes paths without the
 /v1 prefix (the host maps /api/v1/... onto /api/...). The explorer side reads swaps only through these same routes
 (poascan/swapclient.py): /api/v1/price, /api/v1/swaps, /api/v1/swaps/status, /api/v1/swaps/price-history, /api/v1/swaps/<offer_id>."""
-import contextlib, hashlib, json, os, re, threading, time
+import contextlib, hashlib, json, math, os, re, threading, time
 from collections import OrderedDict as _OrderedDict
 from . import config as C, market as M, store as S, host as H, state as ST, indexer as IX
 
@@ -33,6 +33,13 @@ def enrich(rows):
     flag = bool(on and on())              # off by default: when off the version/explorer/node-filled passes are skipped and the rows are byte-identical
     r8on = getattr(H, "swap_v2_round8_on", None)   # WS27: Round 8 display fixes (POASCAN_SWAP_V2_ROUND8_FIXES, gated under v2)
     r8 = bool(r8on and r8on())            # off by default: when off every Round 8 branch below is skipped (byte-identical)
+    r9on = getattr(H, "swap_v2_round9_on", None)   # WS28 item B: taker_credit fallback (POASCAN_SWAP_V2_ROUND9_FIXES, gated under v2)
+    r9 = bool(r9on and r9on())            # off by default: when off settle gets no fallback and the credit is byte-identical
+    r9_fee_bp = r9_fee_basis = None
+    if r9:   # one params read per build: swap_fee_bp from the cached /api/params mirror, else pnl's default 100
+        r9_fee_bp = _params_fee_bp(_safe_params())
+        r9_fee_basis = "params" if r9_fee_bp is not None else "default"
+        if r9_fee_bp is None: r9_fee_bp = 100   # pnl.FEE_BP; a params outage never errors, never a DB write
     fev = S.fill_events([r.get("offer_id") for r in rows]) if (r8 and hasattr(S, "fill_events")) else {}
     if flag:
         # WS25 items 1, 2, 4: tag version/release (local fallback), confirm thin or placeholder bodies against minepoa
@@ -68,7 +75,7 @@ def enrich(rows):
             if mk:
                 if mk[0] is not None: r["fill_atts"] = int(mk[0])
                 if mk[1] is not None: r["fill_final"] = bool(mk[1])
-        r.update(settle(r, r["offer_id"] in rs, r["offer_id"] in fs))
+        r.update(settle(r, r["offer_id"] in rs, r["offer_id"] in fs, fee_bp_fallback=r9_fee_bp, fee_bp_basis=r9_fee_basis))
         nf = node_fields(r)
         r.update(nf)
         tk = r.pop("takes_json", None); tp = r.pop("take_path", None)
@@ -437,6 +444,8 @@ def _apply_v2_outcome(rows, params, now=None):
         if outcome == "refunded_dead_fill":
             r["state_label"] = "Refunded"; r["money_moved"] = False
             r["taker_credit"] = None; r["taker_credit_at"] = None; r["taker_credit_txid"] = None
+            if r.get("fee_bp_basis"):   # WS28 item B: a round9 fallback fee is not real on a refunded dead fill; drop it
+                r.pop("fee_bp_basis", None); r.pop("fee_poa", None)   # own-fee_bp rows have no fee_bp_basis, so they are untouched
             at = er.get("close_ts") if isinstance(er, dict) else None
             if at: r["refund_at"] = at
             r["outcome"] = "refunded_dead_fill"
@@ -558,7 +567,15 @@ def _expiry_fields(r, now=None):
 def _iso(ts):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(ts))) if ts else None
 
-def settle(r, signed, submitted=False):
+def _params_fee_bp(params):
+    """swap_fee_bp from the cached /api/params mirror as a finite number, or None (a bool is not a number; Infinity/NaN
+    read as absent). WS28 item B: the taker_credit fallback fee in basis points when a filled row has no own fee_bp."""
+    v = params.get("swap_fee_bp") if isinstance(params, dict) else None
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0 or v > 10000:
+        return None   # WS28 nice-to-have: a negative or > 10000 bp blob is corrupt; fall back to the default 100
+    return v
+
+def settle(r, signed, submitted=False, fee_bp_fallback=None, fee_bp_basis=None):
     """Settlement fields from the archived public txs only (no extra reads). taker_credit: on a filled offer (its
     swap-fill is final), poa minus fee_poa, at the fill tx time. refund_txid: on a cancelled offer, the final swap-cancel
     that returned the escrow. An expired offer keeps refund_txid null until the maker cancels; null is not proof the
@@ -570,6 +587,13 @@ def settle(r, signed, submitted=False):
     if r.get("status") == "filled" and r.get("fill_txid"):
         if r.get("poa") and r.get("fee_bp") is not None:
             out["taker_credit"] = round(r["poa"] - round(r["poa"] * r["fee_bp"] / 10000, 6), 6)
+        elif fee_bp_fallback is not None and r.get("poa") and r.get("fee_bp") is None:
+            # WS28 item B: no own fee_bp; credit from the params/default fee in basis points, same formula as above and
+            # the same fee_poa as line 66, plus an additive fee_bp_basis so readers know it was not the row's own value.
+            # Never overwrites an own-fee_bp credit (the branch above). No fee_bp is written to the row or the DB.
+            out["taker_credit"] = round(r["poa"] - round(r["poa"] * fee_bp_fallback / 10000, 6), 6)
+            out["fee_poa"] = round(r["poa"] * fee_bp_fallback / 10000, 6)
+            out["fee_bp_basis"] = fee_bp_basis
         out["taker_credit_at"] = _iso(r.get("fill_ts")); out["taker_credit_txid"] = r["fill_txid"]
     # 1.26.448: true only when the node says filled (released). A final ledger fill or a signed receipt alone is not
     # proof: a held fill waits on the external payment with the maker's escrow locked. Unknown (null) until the node answers.
@@ -654,11 +678,41 @@ def _ingested_sig():
     with _INGESTED_LOCK:
         return tuple(sorted(_INGESTED))
 
+def _coalesce_ts(r):
+    """The COALESCE(fill_ts, cancel_ts, created_ts, last_open_seen) key swaps_all() orders by, as a finite number, or
+    None when the first non-None value is absent or non-numeric (a bool is not a number; Infinity/NaN read as absent).
+    Matches SQL COALESCE: stops at the first non-None field. Pure, never raises."""
+    if not isinstance(r, dict):
+        return None
+    for k in ("fill_ts", "cancel_ts", "created_ts", "last_open_seen"):
+        v = r.get(k)
+        if v is not None:
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                return None   # non-numeric coalesced key: sorts last
+            return v
+    return None
+
+def _merge_sort_key(r):
+    """Ascending sort key that reproduces COALESCE(...) DESC with a missing/non-numeric key last, under Python's stable
+    sort: a present value sorts before any missing one, and -value orders higher values first. Ties keep input order
+    (stored before ingested, then remembered order), so the merged list matches swaps_all()."""
+    v = _coalesce_ts(r)
+    if v is None:
+        return (1, 0.0)
+    return (0, -v)
+
 def _merge_ingested(data, now=None):
     """Append the remembered ingested offers the stored list does not already carry (WS27 item 4), so a fast-filled,
     not-yet-archived offer appears in /api/swaps. An offer is dropped once the stored list carries it (archived now);
     otherwise it is kept (no TTL expiry, bounded only by _INGESTED_MAX) so it does not fall out while Fast index is
-    down. Read-only."""
+    down. Read-only.
+
+    WS28 item A (POASCAN_SWAP_V2_ROUND9_FIXES): when the flag is on, sort the merged list by the same key swaps_all()
+    uses, COALESCE(fill_ts, cancel_ts, created_ts, last_open_seen) DESC, with a stable sort so stored rows keep their
+    relative order and ties stay stored-before-ingested (then remembered order). A missing/non-numeric key sorts last
+    and never raises (a malformed remembered row is skipped by _coalesce_ts, not dropped). Done here, inside _build,
+    before the response cache stores the list, so swap_filter/swap_page/ETag/CSV all page over one order. When nothing
+    merged, data is returned unchanged (flag on or off). Flag off: byte-identical (data + extra, appended)."""
     have = {r.get("offer_id") for r in data if isinstance(r, dict)}
     extra = []
     with _INGESTED_LOCK:
@@ -666,8 +720,19 @@ def _merge_ingested(data, now=None):
             if oid in have:
                 del _INGESTED[oid]; continue   # archived now: the stored list carries it, forget the copy
             _, offer = _INGESTED[oid]
+            if not isinstance(offer, dict):
+                continue   # WS28: a non-dict remembered entry is skipped, never dict()/sorted() into a raise
             extra.append(dict(offer))
-    return data + extra if extra else data
+    if not extra:
+        return data
+    merged = data + extra
+    r9 = getattr(H, "swap_v2_round9_on", None)
+    if r9 and r9():
+        try:
+            merged = sorted(merged, key=_merge_sort_key)   # stable: ties keep stored-before-ingested, then remembered order
+        except Exception:
+            merged = data + extra   # never raise on a malformed row; fall back to the appended order
+    return merged
 
 
 def _ingest_offer(oid):
@@ -692,6 +757,15 @@ def _ingest_offer(oid):
     return row
 
 
+def _r8_or_r9():
+    """WS28 item A: Round 8 OR Round 9 on. The ingested-remember (offer_json), the version fold (_version) and the
+    merged list (_build) must run under Round 9 alone, independent of Round 8, so these call sites gate on either flag.
+    A host without the hooks, or both flags off, reads False, so the response stays byte-identical to d6cb5286."""
+    r8 = getattr(H, "swap_v2_round8_on", None)
+    r9 = getattr(H, "swap_v2_round9_on", None)
+    return bool((r8 and r8()) or (r9 and r9()))
+
+
 def offer_json(oid):
     """One offer with its fill and cancel events, or None. WS25 item 3: when the offer is not archived yet, ingest it
     from the minepoa explorer tx (bounded, cached) so a brand-new offer reads instead of 404ing; an ingested offer has
@@ -704,9 +778,8 @@ def offer_json(oid):
         if not r: return None
         ingested = True
     offer = enrich([r])[0]
-    if ingested:   # WS27 item 4: remember the ingested+enriched offer so the /api/swaps list is not missing it
-        r8 = getattr(H, "swap_v2_round8_on", None)
-        if r8 and r8():
+    if ingested:   # WS27 item 4 / WS28 item A: remember the ingested+enriched offer (Round 8 or Round 9) so the /api/swaps list is not missing it
+        if _r8_or_r9():
             _ingested_remember(offer)
     on = getattr(H, "swap_v2_on", None)   # WS9: proof/payer and release block on the detail only when on; off by default keeps it byte-identical
     if on and on():
@@ -734,16 +807,14 @@ def _version():
     ver = (v.get("u"), v.get("n"), v.get("e"), v.get("f"), v.get("d"), fl.get("last_ok"), fl.get("last_err"), fl.get("fails"),
            tuple(H.blob_ts(k) for k in ("fx", "chains", "status", "epochs")) if hasattr(H, "blob_ts") else None,
            H.swap_flag_version() if hasattr(H, "swap_flag_version") else None)   # the host's swap flag (POAScan: each POASwap read)
-    r8 = getattr(H, "swap_v2_round8_on", None)   # WS27 item 6: fold the remembered-ingested set into the version so a
-    if r8 and r8():                              # just-remembered offer cannot be omitted by a cached list for up to CACHE_TTL
-        ver = ver + (_ingested_sig(),)           # off by default this branch is skipped and the version is byte-identical
-    return ver
+    if _r8_or_r9():                              # WS27 item 6 / WS28 item A: fold the remembered-ingested set into the
+        ver = ver + (_ingested_sig(),)           # version (Round 8 or Round 9) so a just-remembered offer cannot be omitted
+    return ver                                   # by a cached list for up to CACHE_TTL; off by default the version is byte-identical
 
 def _build(path):
     if path == "/api/swaps":
         data = enrich(S.swaps_all())
-        r8 = getattr(H, "swap_v2_round8_on", None)
-        if r8 and r8(): data = _merge_ingested(data)   # WS27 item 4: include a fast-filled, not-yet-archived offer
+        if _r8_or_r9(): data = _merge_ingested(data)   # WS27 item 4 / WS28 item A: include a fast-filled, not-yet-archived offer (Round 8 or Round 9)
         return data, True
     if path == "/api/swaps/status": return M.swap_status_api(), False
     if path == "/api/swaps/price-history": return M.price_history(), True
@@ -804,6 +875,22 @@ def _cached(path):
         return data, is_list, tag
     finally:
         lk.release()
+
+def cached_fresh(path):
+    """WS28 item C1 (read-only): the cached (data, is_list, tag) for a swap read path when a copy is present and under
+    CACHE_TTL for the current version, WITHOUT building (None on a miss or a version change). For /api/swaps the rows
+    carry read-time expiry (S.effective), exactly as api() returns them, so the server applies only swap_filter and
+    swap_page. The HTTP layer serves a swap read from here with no heavy slot and never a cold build on this path; a
+    path with no fresh copy falls through to the normal slot-gated build."""
+    now = time.time(); ver = _version()
+    with _rc_lock:
+        hit = _rc.get(path)
+        if not (hit and hit[1] == ver and now - hit[0] < CACHE_TTL):
+            return None
+        data, is_list, tag = hit[2]
+    if path == "/api/swaps" and is_list:
+        data = [S.effective(dict(r), now) for r in data]   # mirror api(): honour expiry on this copy
+    return data, is_list, tag
 
 def _fresh_age(d):
     """The status copy may be up to CACHE_TTL s old: its age field is recomputed per request."""
