@@ -138,6 +138,38 @@ check("13: resolve() set the offer cancelled", r and r["status"] == "cancelled")
 check("13: the recovered cancel_txid is stored", r and r["cancel_txid"] == CTX)
 check("13: cancel_ts is the cancel tx time", r and r["cancel_ts"] == OLD + 60)
 check("13: the orphan swap-cancel event now links to the offer", (db.q1("SELECT offer_id FROM swap_events WHERE txid=?", (CTX,)) or {}).get("offer_id") == LOID)
+
+# ============================================================ round-2 MUST-FIX 3: the rotating cursor reaches rank 6+ ===
+# Seven expired, unsettled offers ordered by offer_id; only the 6th (beyond the 5-per-run window) was cancelled on the
+# node. A fixed top-5 window never reaches it; the persisted cursor must advance over successive runs until it does.
+IX._set_cancel_cursor("")
+OFFERS7 = ["%02d" % i + "0" * 62 for i in range(7)]   # "00..", "01.." ... "06.." ascending by offer_id
+TGT = OFFERS7[5]                                        # the rank-6 target (the 4812b252-style row)
+CTX_T = "cc" + "0" * 62
+for o in OFFERS7:
+    db.write("INSERT INTO swaps(offer_id, maker, status, expires_ts, poa, fee_bp, updated) VALUES(?,?,?,?,?,?,?)",
+             (o, MAKER, "expired", OLD, 10.0, 100, NOW))
+db.write("INSERT INTO swap_events(txid, offer_id, kind, addr, ts, json, final, checked, dropped, first_seen) VALUES(?,?,?,?,?,?,?,?,?,?)",
+         (CTX_T, None, "swap-cancel", MAKER, OLD + 90, '{"epoch": null}', 1, NOW, 0, OLD))
+calls = []
+def fake_node7(oid):
+    calls.append(oid)
+    return {"state": "cancelled", "cancel_txids": [CTX_T]} if oid == TGT else {"state": "expired"}
+IX.H.swap_node_offer = fake_node7
+
+# run 1: the window is the first 5 offer_ids (00..04); the target is not reached, nothing linked, budget bounded
+calls.clear(); IX.link_orphan_cancels(NOW)
+check("MF3: run 1 reads at most CANCEL_LINK_PER_RUN offers (bounded)", len(calls) <= IX.CANCEL_LINK_PER_RUN)
+check("MF3: run 1 does not reach the rank-6 target", TGT not in calls)
+check("MF3: after run 1 the target is still expired", (db.q1("SELECT status FROM swaps WHERE offer_id=?", (TGT,)) or {})["status"] == "expired")
+
+# run 2: the cursor advanced, so the window now covers the target; it gets its node cancel_txids and is linked
+calls.clear(); IX.link_orphan_cancels(NOW)
+check("MF3: run 2 reaches the target via the advanced cursor", TGT in calls)
+check("MF3: run 2 is still bounded to CANCEL_LINK_PER_RUN reads", len(calls) <= IX.CANCEL_LINK_PER_RUN)
+r7 = db.q1("SELECT status, cancel_txid FROM swaps WHERE offer_id=?", (TGT,))
+check("MF3: resolve() set the rank-6 target cancelled", r7 and r7["status"] == "cancelled" and r7["cancel_txid"] == CTX_T)
+check("MF3: a genuinely expired sibling (no cancel) stays expired", (db.q1("SELECT status FROM swaps WHERE offer_id=?", (OFFERS7[0],)) or {})["status"] == "expired")
 _clear()
 
 print()

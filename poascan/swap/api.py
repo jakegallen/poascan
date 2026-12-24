@@ -760,7 +760,7 @@ _OVERLAY = _OrderedDict()
 _OVERLAY_LOCK = threading.Lock()
 _OVERLAY_MAX = 256
 _OVERLAY_KEYS = ("status", "version", "release_mode", "taker", "fill_txid", "fill_ts", "taker_credit",
-                 "fee_poa", "node_state", "status_basis", "state_label", "money_moved", "outcome")
+                 "fee_poa", "fee_bp_basis", "node_state", "status_basis", "state_label", "money_moved", "outcome")
 _V2_SEEN = _OrderedDict()
 _V2_SEEN_LOCK = threading.Lock()
 _V2_SEEN_MAX = 4096
@@ -832,12 +832,33 @@ def _overlay_sig():
     with _OVERLAY_LOCK:
         return tuple((k, v[1].get("status"), v[1].get("version")) for k, v in _OVERLAY.items())
 
+def _overlay_fee_basis(r):
+    """WS29 item 2 (round2 fix): re-derive fee_bp_basis for a row the overlay left or made filled when the overlay did
+    not carry one. settle() ran on the row BEFORE the overlay promoted it (an open row has no taker_credit and no
+    fee_bp_basis), so a promote open->filled would otherwise lose the "offer" label the detail has. Mirror settle(): a
+    filled row with a fill_txid, an own fee_bp and a real credit reads "offer"; a refunded dead fill keeps none; the
+    params/default fallback label is carried from the detail (it cannot be recomputed here without the fee), never
+    invented. Idempotent: a row that already carries a basis is left alone. Pure."""
+    if r.get("fee_bp_basis") or r.get("status") != "filled" or not r.get("fill_txid"):
+        return
+    if r.get("outcome") == "refunded_dead_fill":
+        return
+    if r.get("fee_bp") is not None and r.get("taker_credit") is not None:
+        r["fee_bp_basis"] = "offer"
+
 def _apply_overlay(rows):
     """WS29 item 2: overlay the remembered detail result onto each list row the stored book is behind on, so the list
-    matches the single-row detail. A v2-known row is upgraded to version 2 (never back to 1). A row whose remembered
-    detail is at a higher lifecycle rank (filled/held/cancelled over open/delisted, etc.) takes the detail's status and
-    money/display fields; an equal or lower rank leaves the stored row (the list row wins), so a row never moves
-    backward. Read only over the rows and the bounded map."""
+    matches the single-row detail. A v2-known row is upgraded to version 2 (never back to 1). Then by lifecycle rank:
+      * detail rank > list rank: full promote, the detail's status and money/display fields win (open/delisted -> filled,
+        etc.), so the list catches up to a fill/cancel the book has not stored yet.
+      * detail rank == list rank (same status, e.g. both filled): fill FORWARD only the fields the list row is missing or
+        null (taker_credit, fee_poa, fill_txid, fill_ts, fee_bp_basis, node_state, ...), never overwriting a value the
+        list row already has, so a filled list row with taker_credit null picks up the detail's credit without any field
+        moving backward.
+      * detail rank < list rank: the list row wins (never moved backward).
+    After the merge, fee_bp_basis is re-derived for a promoted/filled own-fee row the overlay did not carry one for, so a
+    promote never loses the "offer" label settle() would have set had the row been filled when settle() ran. Read only
+    over the rows and the bounded map."""
     if not rows:
         return rows
     with _OVERLAY_LOCK:
@@ -850,12 +871,20 @@ def _apply_overlay(rows):
         if snap.get("version") == 2 and r.get("version") != 2:
             r["version"] = 2
             r["release_mode"] = snap.get("release_mode") or "attested"
-        if snap.get("_rank", 0) > _rank(r.get("status")):
-            for k in _OVERLAY_KEYS:
+        dr, lr = snap.get("_rank", 0), _rank(r.get("status"))
+        if dr > lr:
+            for k in _OVERLAY_KEYS:   # full promote: the detail is further along, its fields win
                 if k == "release_mode":
                     continue
                 if snap.get(k) is not None:
                     r[k] = snap[k]
+        elif dr == lr:
+            for k in _OVERLAY_KEYS:   # equal rank: fill forward only what the list row is missing/null (never backward)
+                if k in ("status", "release_mode"):
+                    continue
+                if snap.get(k) is not None and r.get(k) is None:
+                    r[k] = snap[k]
+        _overlay_fee_basis(r)
     return rows
 
 def _ingest_offer(oid):

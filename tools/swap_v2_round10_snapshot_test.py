@@ -84,6 +84,49 @@ s0 = API._overlay_sig()
 API._overlay_remember(row("e" * 64, status="filled"))
 check("2(version): the overlay signature changes when a detail is remembered", API._overlay_sig() != s0)
 
+# ---------------- round-2 MUST-FIX 1: equal-rank merge fills forward null fields (the taker_credit lag) ----------------
+FF = "ff" + "0" * 62
+API._OVERLAY.clear()
+API._overlay_remember(row(FF, status="filled", version=2, taker_credit=24.75, fee_poa=0.25, fill_txid="f" * 64, fill_ts=NOW))
+eq = [row(FF, status="filled", version=2, taker_credit=None)]
+API._apply_overlay(eq)
+check("MF1: an equal-rank filled list row picks up taker_credit 24.75 from the detail", eq[0]["taker_credit"] == 24.75)
+check("MF1: the equal-rank merge also fills the missing fill_txid/fill_ts", eq[0]["fill_txid"] == "f" * 64 and eq[0]["fill_ts"] == NOW)
+# equal rank never overwrites a value the list row already has
+API._OVERLAY.clear()
+API._overlay_remember(row(FF, status="filled", taker_credit=99.0))
+eq2 = [row(FF, status="filled", taker_credit=5.0)]
+API._apply_overlay(eq2)
+check("MF1: an equal-rank merge never overwrites an existing non-null value", eq2[0]["taker_credit"] == 5.0)
+# a lower-rank detail never regresses a filled row
+API._OVERLAY.clear()
+API._overlay_remember(row(FF, status="open"))
+lo = [row(FF, status="filled", taker_credit=7.0)]
+API._apply_overlay(lo)
+check("MF1: a lower-rank (open) detail never pulls a filled row back to open", lo[0]["status"] == "filled" and lo[0]["taker_credit"] == 7.0)
+
+# ---------------- round-2 MUST-FIX 2: a promote open->filled keeps/derives fee_bp_basis ----------------
+PF = "fe" + "0" * 62
+# detail carries no fee_bp_basis -> re-derived "offer" from the promoted row's own fee_bp
+API._OVERLAY.clear()
+API._overlay_remember(row(PF, status="filled", taker_credit=9.9, fee_poa=0.1, fill_txid="f" * 64, fill_ts=NOW))
+pr = [row(PF, status="open", fee_bp=100)]
+API._apply_overlay(pr)
+check("MF2: a promoted open->filled own-fee row re-derives fee_bp_basis 'offer'", pr[0]["status"] == "filled" and pr[0]["fee_bp_basis"] == "offer")
+# detail carries the params fallback label -> carried through the promote
+API._OVERLAY.clear()
+API._overlay_remember(row(PF, status="filled", taker_credit=9.9, fee_poa=0.1, fee_bp_basis="params", fill_txid="f" * 64))
+pr2 = [row(PF, status="open", fee_bp=None)]
+API._apply_overlay(pr2)
+check("MF2: a promoted fallback row carries fee_bp_basis 'params'", pr2[0]["fee_bp_basis"] == "params")
+# a refunded dead fill never gets fee_bp_basis, even when promoted
+API._OVERLAY.clear()
+API._overlay_remember(row(PF, status="filled", outcome="refunded_dead_fill", taker_credit=None, fill_txid="f" * 64))
+pr3 = [row(PF, status="open", fee_bp=100)]
+API._apply_overlay(pr3)
+check("MF2: a promoted refunded dead fill never gets fee_bp_basis", "fee_bp_basis" not in pr3[0])
+API._OVERLAY.clear()
+
 # ---------------- item 11: fee_bp_basis on every filled row (enrich with fakes) ----------------
 EXP = NOW - 7200; PAST = NOW - 7200
 PARAMS = {"swap_fee_bp": 100, "external_final_k": 3, "swap_v2_settle_grace_s": 600, "swap_v2_attest_window_s": 1800, "swap_v2_att_skew_s": 300}

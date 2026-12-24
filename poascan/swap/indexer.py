@@ -615,6 +615,21 @@ def resolve(offer, now=None):
 # offer cancelled with its cancel_txid and cancel_ts. Gated under the Round 10 flag (called from job_swaps only when on),
 # so with the flag off nothing here runs and the stored state is byte-identical to 5950071d.
 CANCEL_LINK_PER_RUN = 5
+CANCEL_CURSOR_BLOB = "swap_cancel_cursor"   # persisted rotating cursor so successive runs cover ALL expired-unsettled offers
+
+def _cancel_cursor():
+    """The last offer_id the cancel linker's node pass advanced past, so the next run resumes after it instead of
+    re-reading the same first few rows every time (the rank-6 starvation bug). Empty string restarts from the top."""
+    try:
+        return (H.get_blob(CANCEL_CURSOR_BLOB)[0] or {}).get("after") or ""
+    except Exception:
+        return ""
+
+def _set_cancel_cursor(after):
+    try:
+        H.put_blob(CANCEL_CURSOR_BLOB, {"after": after or ""})
+    except Exception:
+        pass
 
 def _stored_cancel_offer(txid):
     """An offer id named by a fuller stored swap-cancel body (the core tx_detail), for a thin-body archived cancel, or
@@ -635,14 +650,16 @@ def _stored_cancel_offer(txid):
     oid = b.get("offer") or b.get("offer_id")
     return oid if isinstance(oid, str) and re.fullmatch(r"[0-9a-f]{64}", oid) else None
 
-def _orphan_cancel_candidates(now, limit):
-    """Expired offers with no stored final fill/cancel linked, newest first, bounded: the offers a thin-body cancel may
-    belong to. A filled, cancelled or refunded offer is never a candidate (it keeps its state)."""
+def _orphan_cancel_candidates(limit, after):
+    """A rotating window of expired offers with no stored final fill/cancel linked: the offers a thin-body cancel may
+    belong to. Ordered by offer_id (unique, a clean cursor) and resumed after the previous run's last offer_id, so over
+    successive runs the window advances through ALL expired-unsettled offers (not just the first few), then wraps. A
+    filled, cancelled or refunded offer is never a candidate (it keeps its state). Bounded by limit per run."""
     return [r["offer_id"] for r in H.q(
         "SELECT offer_id FROM swaps WHERE status='expired' AND fill_txid IS NULL AND cancel_txid IS NULL "
         "AND offer_id NOT IN (SELECT offer_id FROM swap_events WHERE offer_id IS NOT NULL AND dropped=0 "
         "AND kind IN ('swap-fill','swap-cancel')) "
-        "ORDER BY COALESCE(expires_ts, created_ts, 0) DESC LIMIT ?", (int(limit),))]
+        "AND offer_id > ? ORDER BY offer_id LIMIT ?", (after or "", int(limit)))]
 
 def link_orphan_cancels(now=None):
     """Link archived thin-body final swap-cancels (offer_id NULL) to their offer and resolve() them cancelled. Bounded:
@@ -670,7 +687,11 @@ def link_orphan_cancels(now=None):
     ctxids = getattr(H, "swap_v2_node_cancel_txids", None)
     if node is None or settle is None or ctxids is None:
         return n
-    for oid in _orphan_cancel_candidates(now, CANCEL_LINK_PER_RUN):
+    after = _cancel_cursor()
+    cands = _orphan_cancel_candidates(CANCEL_LINK_PER_RUN, after)
+    # advance the cursor so the next run resumes after this window; a short batch (reached the end) wraps to the top
+    _set_cancel_cursor(cands[-1] if len(cands) >= CANCEL_LINK_PER_RUN else "")
+    for oid in cands:
         nb = node(oid)
         if not isinstance(nb, dict):
             continue   # 404 (pruned) or budget: keep the stored state
