@@ -571,8 +571,8 @@ def _params_fee_bp(params):
     """swap_fee_bp from the cached /api/params mirror as a finite number, or None (a bool is not a number; Infinity/NaN
     read as absent). WS28 item B: the taker_credit fallback fee in basis points when a filled row has no own fee_bp."""
     v = params.get("swap_fee_bp") if isinstance(params, dict) else None
-    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
-        return None
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0 or v > 10000:
+        return None   # WS28 nice-to-have: a negative or > 10000 bp blob is corrupt; fall back to the default 100
     return v
 
 def settle(r, signed, submitted=False, fee_bp_fallback=None, fee_bp_basis=None):

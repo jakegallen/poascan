@@ -293,6 +293,9 @@ check("B7: fee_bp_basis is 'default'", on7[FILL6].get("fee_bp_basis") == "defaul
 check("B7: _params_fee_bp returns None when swap_fee_bp is absent", API._params_fee_bp({"external_final_k": 3}) is None)
 check("B7: _params_fee_bp reads a real value", API._params_fee_bp({"swap_fee_bp": 100}) == 100)
 check("B7: _params_fee_bp rejects a bool / non-finite", API._params_fee_bp({"swap_fee_bp": True}) is None and API._params_fee_bp({"swap_fee_bp": float("inf")}) is None)
+check("B7: _params_fee_bp rejects a negative or > 10000 bp (corrupt blob -> default 100)",
+      API._params_fee_bp({"swap_fee_bp": -1}) is None and API._params_fee_bp({"swap_fee_bp": 10001}) is None)
+check("B7: _params_fee_bp accepts the 0 and 10000 bounds", API._params_fee_bp({"swap_fee_bp": 0}) == 0 and API._params_fee_bp({"swap_fee_bp": 10000}) == 10000)
 
 # item 8: a row with its OWN fee_bp 50 -> credit uses 50, no fallback, no fee_bp_basis
 check("B8: own fee_bp 50 gives credit 9.95 (own value, not the fallback)", on[FILL8].get("taker_credit") == 9.95)
