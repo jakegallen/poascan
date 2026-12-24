@@ -499,6 +499,14 @@ export interface V2ReservePauseGuardResult { ok: boolean; code: "v2_paused" | nu
 export declare function v2ReservePauseGuard(input?: { state?: unknown; params?: Record<string, unknown> }): V2ReservePauseGuardResult;
 export interface V2PauseHeldDecisionResult { paused: boolean; ageS: number | null; maxTxAgeS: number; stale: boolean | null; resign: boolean; retry: boolean; offerOpen: boolean | null; code: "v2_paused" | null; reason: string }
 export declare function v2PauseHeldDecision(input?: { state?: unknown; fillTs?: number; nowTs?: number; offerExpiresTs?: number; params?: Record<string, unknown> }): V2PauseHeldDecisionResult;
+// WS30 item 1 and 2: the Swap v2 status gate and the /start/agent.json discovery.
+export interface V2StatusGate { listOk: boolean; takeOk: boolean; basis: "fields" | "health_fallback" | "closed"; reasons: string[]; v2Basis: unknown; v2Gate: unknown }
+export declare function v2StatusGate(status: unknown, opts?: { health?: unknown }): V2StatusGate;
+export declare function readV2StatusGate(client: unknown, opts?: { signal?: AbortSignal }): Promise<V2StatusGate & { status: unknown; healthRead: boolean }>;
+export interface StartAgent { supported: boolean; version: number | null; baseUrl: string; endpoints: { book: string; quote: string; hostedTake: string; selfCustodyTake: string; fee: string; feeCheck: string; linkAuto: string }; lotMinPoa: number; fee: { rateBps: number; currency: string; separateTx: boolean; memoPrefix: string }; statusGate: { endpoint: string; fields: string[]; fallbackEndpoint: string; fallbackFields: string[] }; supportedReason?: string }
+export declare function parseStartAgent(json: unknown): StartAgent;
+export declare function readStartAgent(fetchLike?: unknown, opts?: { signal?: AbortSignal }): Promise<StartAgent>;
+export declare function lotMinPoaOf(agent: unknown): number;
 export declare function isLatched(x: unknown): boolean;
 export interface Warming { warming: boolean; phase: string | null; readyEtaSeconds: number | null; retryAfterSeconds: number | null; startedAt: string | number | null; code: string | null }
 /** Defensive reader for a 503 warm-up body. Never throws. */
@@ -513,6 +521,8 @@ export declare const OFFER_STAGES: readonly OfferStage[];
 export declare const END_STAGES: readonly EndStage[];
 export declare const FLOW_STAGES: readonly string[];
 export declare function offerStageOf(status: unknown, extra?: unknown): OfferStage | EndStage | "unknown";
+/** WS30 item 4 / WS26 item 6: read a payment_landed value by the strict rule. true only for a real landed signal, false for an explicit not-landed, null for unknown. */
+export declare function paymentLandedMark(raw: unknown): boolean | null;
 /** A fill txid from a minepoa swap row, intent, complete reply or status. Never treats broadcast_sig as a fill. */
 export declare function fillTxidOf(...objs: unknown[]): string | null;
 export type TakeConflictHint = "offer_settling" | "taker_has_open_intent" | "in_flight" | "unknown";

@@ -14,6 +14,7 @@ from typing import Literal, get_args
 from . import errors as E
 from .swapguard import validate_swap_ask, validate_swap_ttl
 from .swapintent import validate_v2_offer, v2_min_give, V2_INTENT
+from .swapgate import v2_status_gate
 
 SwapStage = Literal["offered", "taken", "intent", "payment_held", "receipt", "broadcast", "fill_pending", "filled"]
 OfferState = Literal["live", "held", "expired_locked", "expired_unlisted", "filled", "cancelled", "refunded", "delisted", "unknown"]
@@ -729,9 +730,29 @@ def _read_offer_status(swap, offer_id):
         return None
 
 
-def quote_to_take(client, offer_id, allow_off_market=False):
+def _v2_gate_for(client, status):
+    """WS30 item 1: the Swap v2 availability gate for a take plan. Runs v2_status_gate on the status already read; when that is closed
+    only because the v2 booleans are absent (not a hard pause), reads /api/health once and re-runs the fallback. Returns the gate."""
+    gate = v2_status_gate(status)
+    hard = bool(status and (status.get("v2_paused") is True or status.get("code") in ("v2_paused", "maintenance")
+                            or status.get("status") in ("v2_paused", "maintenance") or status.get("maintenance") is True))
+    if gate["basis"] == "closed" and not hard:
+        health = None
+        try:
+            sw = swap_of(client)
+            if hasattr(sw, "health"):
+                h = sw.health()
+                health = h if isinstance(h, dict) else None
+        except Exception:
+            health = None
+        gate = v2_status_gate(status, health)
+    return gate
+
+
+def quote_to_take(client, offer_id, allow_off_market=False, v2=False):
     """Plan for taking one open offer, as data. Reads swaps status, the book and one pinned quote. Fails closed: "ok" is False unless the offer is
-    on the book, not held, its payout is verified, and the quote routes it. Nothing is taken."""
+    on the book, not held, its payout is verified, and the quote routes it. Nothing is taken. For a v2 offer pass v2=True so availability is
+    decided by the WS30 status gate (v2_write_ok / v2_take_ok, or the health fallback) instead of the v1 available flag."""
     _check_hex(offer_id)
     reasons, warnings = [], []
     try:
@@ -749,7 +770,11 @@ def quote_to_take(client, offer_id, allow_off_market=False):
         return {"ok": False, "blocked": True, "reasons": reasons, "warnings": warnings, "offer": None, "quote": None, "result": None, "steps": [], "custody": CUSTODY}
     # 0.8.1: one extra read of POASwap /status/{offer_id}, the verdict source for Stuck and contested (F14, F15).
     offer_status = _read_offer_status(swap_of(client), offer_id)
-    if not (status or {}).get("available") is True:
+    if v2:
+        gate = _v2_gate_for(client, status)
+        if not gate["take_ok"]:
+            reasons.append({"code": "swaps_unavailable", "msg": f"swaps v2 are not available for taking right now ({gate['basis']}): {gate['reasons'][0] if gate['reasons'] else 'closed'}"})
+    elif not (status or {}).get("available") is True:
         reasons.append({"code": "swaps_unavailable", "msg": "swaps are not available right now"})
     hit = _find_ask(book, offer_id)
     if not hit:
@@ -878,10 +903,11 @@ def spendable_poa(client, address, scan=None):
 
 
 def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_off_market=False, address=None, size=None, last_take_error=None, nonce_account_known=None, taker=None, payment_ref=None, minepoa=None,
-              last_take_at=None, now=None):
+              last_take_at=None, now=None, v2=False):
     """One pre-flight: swaps available, the pinned offer still on the book and unheld with a verified payout, time left, and the funding need and
     nonce rent from a read-only compose. Accepts a SwapClient or a Client (uses client.swap). When address is set, checks spendable POA
-    against size when a public read is available, otherwise warns. Never invents a balance. Fails closed: anything unreadable is a failed check."""
+    against size when a public read is available, otherwise warns. Never invents a balance. Fails closed: anything unreadable is a failed check.
+    For a v2 offer pass v2=True so the availability check is the WS30 status gate, not the v1 available flag."""
     swap = swap_of(client)
     checks, warnings = [], []
 
@@ -891,8 +917,13 @@ def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_o
     st = None
     try:
         st = swap.swaps_status()
-        up = (st or {}).get("available") is True
-        add("swaps_available", up, "available" if up else "swaps are not available")
+        if v2:
+            gate = _v2_gate_for(client, st)
+            add("swaps_available", gate["take_ok"], (f"v2 available for taking ({gate['basis']})" if gate["take_ok"]
+                else f"v2 not available for taking ({gate['basis']}): {gate['reasons'][0] if gate['reasons'] else 'closed'}"))
+        else:
+            up = (st or {}).get("available") is True
+            add("swaps_available", up, "available" if up else "swaps are not available")
     except Exception as e:  # unreadable is a failed check
         add("swaps_available", False, f"could not read: {e}")
     ask, pair_key, funding, rent, sn = None, (pair.replace("-", "|") if pair else None), None, None, {}

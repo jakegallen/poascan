@@ -7,6 +7,7 @@ import { PoascanError, Unauthorized, FlowStopped, WaitTimeout, ReauthRequired, S
 import { newIdempotencyKey, quoteToTake, preflight, fillConfirmed, fillIdOf, stuckClock, attestationsOf, isIdempotencyKey, awaitingAttestationOf, askPricePer1M, bestSameSideAskPx, offMarketCheck, makerAddr, bookReadState, swapOf } from "./plan.js";
 import { validateSwapAsk } from "./swapguard.js";
 import { v2MinWant, v2CancelGuard } from "./swapintent.js";
+import { v2StatusGate } from "./swapgate.js";
 import { resolveOfferVersion } from "./selfcustody.js";
 import { alertEvents } from "./alerts.js";
 import { readOfferIntents, multiIntentView, otherTakerIntentCheck, orphanPayment as orphanPaymentImpl, reconcileReceiptSigned, fillEvidence, offerStateOfRow, fillOwnerOf, SCOPED_RECEIPT_ROUTE, ORPHAN_REFUND_PATH,
@@ -40,6 +41,30 @@ export function paymentRefFrom(obj) {
     obj.take?.ref, obj.take?.payment_ref, obj.payment?.ref, obj.payment?.payment_ref,
     obj.broadcast_sig, obj.txid, obj.sig, obj.signature]) {
     if (typeof v === "string" && v) return v;
+  }
+  return null;
+}
+
+/**
+ * WS30 item 4 / WS26 item 6: read a payment_landed value by the strict rule. Returns true only for a real landed signal (the boolean
+ * true, the number 1, the string "1", "true"/"yes"/"landed", a unix-time number, or an ISO or unix-time string); false for an explicit
+ * not-landed (false, 0, "0", "false", "no", "none", "null", "pending", "not_landed"); and null for anything unrecognized or absent.
+ * This fixes the old bug where the strings "false" and "no" (any non-empty string) read as landed. PURE.
+ */
+export function paymentLandedMark(raw) {
+  if (raw === true) return true;
+  if (raw === false) return false;
+  if (raw === 1) return true;
+  if (raw === 0) return false;
+  if (typeof raw === "number") return Number.isFinite(raw) && raw > 0 ? true : null;
+  if (typeof raw === "string") {
+    const s = raw.trim().toLowerCase();
+    if (s === "") return null;
+    if (["false", "no", "0", "none", "null", "pending", "not_landed"].includes(s)) return false;
+    if (["true", "yes", "1", "landed"].includes(s)) return true;
+    if (/^\d{10,}$/.test(s)) return true;                 // a unix-time marker (seconds or ms)
+    if (!Number.isNaN(Date.parse(raw))) return true;      // an ISO time marker
+    return null;                                          // an unrecognized string is unknown, never landed
   }
   return null;
 }
@@ -364,15 +389,27 @@ export function epochWarmOf(st) {
   return out;
 }
 
-export async function window(swap, { signal, notices = false } = {}) {
+export async function window(swap, { signal, notices = false, v2 = false } = {}) {
   const w = { state: "unknown", light: null, phase: null, readyEtaSeconds: null, nextCloseInS: null, safeMinSecondsLeft: null, message: null, note: null, available: null,
     ready: false, defer: false, caution: false, notice: null, known: false, readError: null,
     // 0.6.7 (item 4): epoch / warm state, from the same /swaps/status read (no extra calls).
-    warming: null, epoch: null, warm: null };
+    warming: null, epoch: null, warm: null,
+    // WS30 item 1: the Swap v2 status gate, filled only when v2:true is passed. available === false alone does not defer a v2 window.
+    v2Gate: null };
   try {
     // 0.6.8 (round 2 b): read the live window from the swap side even when the caller passes a PoascanClient (which has .swap, not swapsStatus).
     const st = await swapOf(swap).swapsStatus({ signal });
     w.available = st?.available === true ? true : st?.available === false ? false : null;
+    if (v2) {
+      let gate = v2StatusGate(st, {});
+      if (gate.basis === "closed" && !(st && (st.v2_paused === true || st.code === "v2_paused" || st.status === "v2_paused" || st.maintenance === true || st.code === "maintenance"))) {
+        let health = null;
+        try { const sw = swapOf(swap); if (sw && typeof sw.health === "function") { const h = await sw.health({ signal }); health = h && typeof h === "object" ? h : null; } }
+        catch (e) { if (signal?.aborted) throw e; health = null; }
+        gate = v2StatusGate(st, { health });
+      }
+      w.v2Gate = gate;
+    }
     Object.assign(w, epochWarmOf(st));
     const tw = st?.trade_window;
     if (tw && typeof tw === "object") {
@@ -396,8 +433,11 @@ export async function window(swap, { signal, notices = false } = {}) {
       if (hit) w.notice = { text: cleanText(hit.msg ?? hit.text ?? hit.message ?? hit.title ?? "", 300), starts: hit.starts_at ?? hit.start ?? hit.issued_ts ?? null, ends: hit.ends_at ?? hit.end ?? hit.expires_ts ?? null };
     } catch { /* optional */ }
   }
-  w.ready = w.state === "ready" && w.available !== false && !(w.notice && /pause/i.test(w.notice.text));
-  w.defer = ["epoch_closing", "closing", "warming"].includes(w.state) || w.available === false;
+  // WS30 item 1: for a v2 window the status gate (v2_take_ok or the health fallback) decides the availability dimension, not the v1
+  // available flag; the live status reads available false while v2 is live, so available === false alone must not defer a v2 window.
+  const availBlocks = w.v2Gate ? w.v2Gate.takeOk !== true : w.available === false;
+  w.ready = w.state === "ready" && !availBlocks && !(w.notice && /pause/i.test(w.notice.text));
+  w.defer = ["epoch_closing", "closing", "warming"].includes(w.state) || availBlocks;
   w.caution = w.state === "recovering" || !!(w.notice && !w.defer);
   return w;
 }
@@ -717,8 +757,8 @@ export async function settlement(swap, offerId, { scan, signal, epochs = [], req
   const get = (k) => firstDef(row?.[k], st?.[k]);
   const paInfo = attestationsOf(get("payment_attestations")), faInfo = attestationsOf(get("fill_attestations"));
   const pa = paInfo.count, fa = faInfo.count;
-  const raw = get("payment_landed");
-  let landed = raw === true || raw === false ? raw : typeof raw === "string" || typeof raw === "number" ? (raw !== "" && raw !== 0 && raw !== "0" ? true : null) : null;
+  // WS26 item 6: read payment_landed by the strict rule so the strings "false" and "no" are not treated as landed.
+  let landed = paymentLandedMark(get("payment_landed"));
   let derived = false;
   if (landed !== true && pa > 0) { landed = true; derived = true; }
   let k = asNum(firstDef(get("attestations_needed"), get("attestations_required"), get("payment_attestations_needed"), required)), kSource = k === null ? null : "api";

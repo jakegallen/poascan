@@ -4,6 +4,7 @@ import { PoascanError, parseWarming } from "./errors.js";
 import { validateSwapAsk, validateSwapTtl } from "./swapguard.js";
 import { readOfferIntents, otherTakerIntentCheck, readOfferState, receiptAge, spokenForOf, nextTakeReady } from "./intents.js";
 import { validateV2Offer, v2MinGive, V2_INTENT } from "./swapintent.js";
+import { v2StatusGate } from "./swapgate.js";
 
 /** The stages /track reports, in order. A swap moves through them; the middle ones are not exposed publicly until a fill. */
 export const SWAP_STAGES = Object.freeze(["offered", "taken", "intent", "payment_held", "receipt", "broadcast", "fill_pending", "filled"]);
@@ -447,11 +448,26 @@ async function readOfferStatus(swap, offerId, signal) {
   catch (e) { if (signal?.aborted) throw e; return null; }
 }
 
+// WS30 item 1: the Swap v2 availability gate for a take plan. Runs v2StatusGate on the status already read; when that is closed only
+// because the v2 booleans are absent (not a hard pause), reads /api/health once and re-runs the fallback. Returns the gate. For a v2
+// offer this replaces the v1 `status.available !== true` stop: the live status reads paused / v1_off / available false while v2 is live.
+async function v2GateFor(client, status, signal) {
+  let gate = v2StatusGate(status, {});
+  if (gate.basis === "closed" && !(status && (status.v2_paused === true || status.code === "v2_paused" || status.status === "v2_paused" || status.maintenance === true || status.code === "maintenance"))) {
+    let health = null;
+    try { const swap = swapOf(client); if (swap && typeof swap.health === "function") { const h = await swap.health({ signal }); health = h && typeof h === "object" ? h : null; } }
+    catch (e) { if (signal?.aborted) throw e; health = null; }
+    gate = v2StatusGate(status, { health });
+  }
+  return gate;
+}
+
 /**
  * Plan for taking one open offer, as data. Reads /swaps/status, /book and one pinned /quote. Fails closed: ok is false unless the offer is on
- * the book, not held, its payout is verified, and the quote routes it. Nothing is taken. Returns { ok, reasons, warnings, offer, quote, result, steps }.
+ * the book, not held, its payout is verified, and the quote routes it. Nothing is taken. For a v2 offer pass v2:true so availability is
+ * decided by the WS30 status gate (v2_write_ok / v2_take_ok, or the health fallback) instead of the v1 available flag. Returns { ok, reasons, warnings, offer, quote, result, steps }.
  */
-export async function quoteToTake(client, offerId, { signal, allowOffMarket = false } = {}) {
+export async function quoteToTake(client, offerId, { signal, allowOffMarket = false, v2 = false } = {}) {
   if (!isHex64(offerId)) throw new TypeError("offerId must be a 64-hex offer id");
   const reasons = [], warnings = [];
   let status = null, book = null, offerStatus = null;
@@ -471,7 +487,10 @@ export async function quoteToTake(client, offerId, { signal, allowOffMarket = fa
     reasons.push({ code: "book_unconfirmed", msg: "the book or offer read is warming or unconfirmed; retry later" });
     return { ok: false, blocked: true, reasons, warnings, offer: null, quote: null, result: null, steps: [], custody: "The SDK never signs, holds keys or sends payment." };
   }
-  if (status?.available !== true) reasons.push({ code: "swaps_unavailable", msg: "swaps are not available right now" });
+  if (v2) {
+    const gate = await v2GateFor(client, status, signal);
+    if (!gate.takeOk) reasons.push({ code: "swaps_unavailable", msg: `swaps v2 are not available for taking right now (${gate.basis}): ${gate.reasons[0] || "closed"}` });
+  } else if (status?.available !== true) reasons.push({ code: "swaps_unavailable", msg: "swaps are not available right now" });
   const hit = findAsk(book, offerId);
   if (!hit) reasons.push({ code: "not_on_book", msg: "the offer is not on the book (taken, expired, cancelled or not listed yet)" });
   let quote = null, result = null;
@@ -578,12 +597,19 @@ export async function spendablePoa(client, address, { signal, scan } = {}) {
   return { address: addr, poa, spendable, source: source ?? null, asOf, stale, found: !!found, warning: poa == null && spendable == null ? "address response had no spendable or balance field" : null, raw: row };
 }
 
-export async function preflight(client, { offerId, pair, side = "buy", amount, signal, allowOffMarket = false, address, size, lastTakeError, nonceAccountKnown = null, taker = null, paymentRef = null, minepoa = null, lastTakeAt = null, now = Date.now } = {}) {
+export async function preflight(client, { offerId, pair, side = "buy", amount, signal, allowOffMarket = false, address, size, lastTakeError, nonceAccountKnown = null, taker = null, paymentRef = null, minepoa = null, lastTakeAt = null, now = Date.now, v2 = false } = {}) {
   const swap = swapOf(client);
   const checks = []; const warnings = [];
   const add = (name, ok, detail) => checks.push({ name, ok: !!ok, detail });
   let st = null;
-  try { st = await swap.swapsStatus({ signal }); add("swaps_available", st?.available === true, st?.available === true ? "available" : "swaps are not available"); }
+  try {
+    st = await swap.swapsStatus({ signal });
+    if (v2) {
+      // WS30 item 1: for a v2 offer the availability check is the status gate, not the v1 available flag.
+      const gate = await v2GateFor(client, st, signal);
+      add("swaps_available", gate.takeOk, gate.takeOk ? `v2 available for taking (${gate.basis})` : `v2 not available for taking (${gate.basis}): ${gate.reasons[0] || "closed"}`);
+    } else add("swaps_available", st?.available === true, st?.available === true ? "available" : "swaps are not available");
+  }
   catch (e) { add("swaps_available", false, `could not read: ${e?.message || e}`); }
   let ask = null, pairKey = pair ? pair.replace("-", "|") : null;
   if (offerId) {
