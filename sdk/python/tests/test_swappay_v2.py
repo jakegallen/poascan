@@ -91,8 +91,9 @@ def test_passes_no_fee_leg():
 
 def test_passes_fee_at_min_and_above():
     for fee_lamports in ("10000", "15000"):
+        # WS30 item 4: a bundled fee needs the explicit same-tx opt-in; the default refuses it (separate_tx).
         v = check_v2_payment_shape(payment_b64=pay([(TAKER, WANT_TO, "1000000"), (TAKER, FEE_TO, fee_lamports)]),
-                                   want=WANT, fee_leg=FEE, taker=TAKER)
+                                   want=WANT, fee_leg=FEE, taker=TAKER, allow_bundled_fee=True)
         assert v["ok"] is True, "%s: %s" % (fee_lamports, v["detail"])
         assert v["fee"]["lamports"] == fee_lamports
         assert v["fee"]["to"] == FEE_TO
@@ -108,7 +109,7 @@ def test_passes_v0_zero_lookups():
 
 def test_fail_fee_below_minimum():
     v = check_v2_payment_shape(payment_b64=pay([(TAKER, WANT_TO, "1000000"), (TAKER, FEE_TO, "9999")]),
-                               want=WANT, fee_leg=FEE, taker=TAKER)
+                               want=WANT, fee_leg=FEE, taker=TAKER, allow_bundled_fee=True)
     assert v["ok"] is False
     assert v["reason"] == "payment_mismatch"
     assert "below the minimum" in v["detail"]
@@ -116,7 +117,7 @@ def test_fail_fee_below_minimum():
 
 def test_fail_fee_wrong_address():
     v = check_v2_payment_shape(payment_b64=pay([(TAKER, WANT_TO, "1000000"), (TAKER, OTHER, "10000")]),
-                               want=WANT, fee_leg=FEE, taker=TAKER)
+                               want=WANT, fee_leg=FEE, taker=TAKER, allow_bundled_fee=True)
     assert v["ok"] is False
 
 
@@ -161,9 +162,19 @@ def test_fail_from_wrong_signer():
 
 def test_fail_unexpected_fee_leg():
     v = check_v2_payment_shape(payment_b64=pay([(TAKER, WANT_TO, "1000000"), (TAKER, FEE_TO, "10000")]),
-                               want=WANT, fee_leg=None, taker=TAKER)
+                               want=WANT, fee_leg=None, taker=TAKER, allow_bundled_fee=True)
     assert v["ok"] is False
     assert "no fee leg was expected" in v["detail"]
+
+
+def test_ws30_default_refuses_bundled_fee():
+    # WS30 item 4: the default refuses a bundled fee (separate_tx); the exact single payment passes.
+    bundled = pay([(TAKER, WANT_TO, "1000000"), (TAKER, FEE_TO, "10000")])
+    refused = check_v2_payment_shape(payment_b64=bundled, want=WANT, fee_leg=FEE, taker=TAKER)
+    assert refused["ok"] is False
+    assert "separate transaction" in refused["detail"]
+    exact = pay([(TAKER, WANT_TO, "1000000")])
+    assert check_v2_payment_shape(payment_b64=exact, want=WANT, fee_leg=FEE, taker=TAKER)["ok"] is True
 
 
 def test_fail_lookup_tables():

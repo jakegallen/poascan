@@ -192,7 +192,7 @@ def _fail(detail, reason="payment_mismatch"):
     return {"ok": False, "reason": reason, "detail": detail, "want": None, "fee": None}
 
 
-def check_v2_payment_shape(payment_b64=None, want=None, fee_leg=None, taker=None):
+def check_v2_payment_shape(payment_b64=None, want=None, fee_leg=None, taker=None, allow_bundled_fee=False):
     """Fee-aware v2 Solana payment shape check (spec section 12). PURE: no key, no network, no signature verification (the node does
     that).
     want    - {"chain": "solana", "asset": "SOL", "to": <base58>, "lamports": <u64>} (lamports may be given as want["lamports"] or
@@ -201,9 +201,9 @@ def check_v2_payment_shape(payment_b64=None, want=None, fee_leg=None, taker=None
               address is NEVER hardcoded; it is read from fee_leg["to"], and fee_leg["lamports"] is the minimum accepted fee.
     taker   - the verified taker's paying Solana pubkey (base58). Every transfer must come from it.
     Returns {"ok", "reason", "detail", "want": {"to", "lamports"} | None, "fee": {"to", "lamports"} | None}.
-    Passes when: exactly one transfer of exactly want.lamports to want.to from taker, plus AT MOST one transfer to fee_leg["to"] from
-    taker of at least fee_leg["lamports"], and NOTHING else (no extra or non-System instruction, no second want transfer, no fee
-    elsewhere, no fee below the minimum, no lookup tables)."""
+    allow_bundled_fee - WS30 item 4: False by default. For Swap v2 agent.json sets separate_tx:true, so a fee transfer bundled into the
+    payment FAILS by default; the payment must be exactly want.lamports to want.to and nothing else. Pass True only to accept the
+    retired same-tx shape (at most one extra transfer to fee_leg["to"] of at least fee_leg["lamports"])."""
     if not isinstance(want, dict):
         return _fail("want {chain, asset, to, lamports} is required")
     chain = want["chain"].lower() if isinstance(want.get("chain"), str) else None
@@ -271,6 +271,10 @@ def check_v2_payment_shape(payment_b64=None, want=None, fee_leg=None, taker=None
     others = [x for x in transfers if x is not want_legs[0]]
     fee_found = None
     if others:
+        # WS30 item 4: for Swap v2 the payment is exactly want.amount to want.to. agent.json says the 1% fee is its own transaction
+        # (separate_tx: True), so a bundled fee transfer FAILS by default. Opt in with allow_bundled_fee=True for the old same-tx shape.
+        if not allow_bundled_fee:
+            return _fail("the v2 fee must be a separate transaction (agent.json separate_tx:true); a fee transfer bundled into the payment is refused. Pass allow_bundled_fee=True only for the retired same-tx shape")
         if not fee_to:
             return _fail("the payment has a second transfer but no fee leg was expected")
         other = others[0]

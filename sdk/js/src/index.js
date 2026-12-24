@@ -12,6 +12,8 @@ export * from "./selfcustody.js";
 export * from "./swapguard.js";
 export * from "./swapintent.js";
 export * from "./swapgate.js";
+export * from "./swapwallet.js";
+export * from "./swaprecover.js";
 export * from "./swapv2errors.js";
 export * from "./autosign.js";
 export * from "./autopay.js";

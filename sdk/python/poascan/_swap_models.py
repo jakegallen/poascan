@@ -193,6 +193,13 @@ class Offer(TypedDict, total=False):
     expires_ts: int
     ext_ref: Optional[str]
     fee_bp: Optional[int]
+    fee_bp_basis: Optional[Literal['offer', 'params']]
+    taker_credit: Optional[Any]
+    state_label: Optional[Literal['Settling', 'Released', 'Refunded', 'Filled', 'Cancelled', 'Expired']]
+    release_mode: Optional[str]
+    node_state: Optional[str]
+    chains_as_of: Optional[Any]
+    chains_age_s: Optional[int]
     fee_poa: float
     fill_attestations: Optional[Any]
     fill_atts: int
