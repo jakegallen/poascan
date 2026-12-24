@@ -50,7 +50,7 @@ def enrich(rows):
         bodies = S.offer_bodies([r.get("offer_id") for r in rows])
         fbs = S.fill_bodies([r.get("offer_id") for r in rows]) if hasattr(S, "fill_bodies") else {}
         _apply_versions(rows, bodies, fbs)
-        _apply_explorer(rows, bodies, refunds, r8=r8)
+        _apply_explorer(rows, bodies, refunds, r8=r8, r10=r10)
         _apply_node_filled(rows, refunds)
         if r8:
             _apply_round8_fill_link(rows, fev, refunds)   # WS27 item 3: taker/fill_ts from the stored (non-final) swap-fill event, plus the 1/1 takes derivation
@@ -65,6 +65,8 @@ def enrich(rows):
             if r.get("created_ts") and not any(x.get("event") == "offered" for x in tl):   # offered entry from created_ts when no swap-offer event is archived
                 tl.insert(0, dict(event="offered", ts=r["created_ts"], txid=r.get("offer_id")))
         if r.get("status") == "refunded" and r.get("refund_basis"): tl.append(dict(event="refunded", ts=r["refund_basis"]["ts"], txid=r["refund_basis"].get("notice_txid")))
+        if r10 and r.get("status") == "cancelled" and r.get("status_basis") == "node" and r.get("cancel_txid") and not any(x.get("event") == "cancelled" for x in tl):
+            tl.append(dict(event="cancelled", ts=r.get("cancel_ts"), txid=r["cancel_txid"]))   # WS29 item 4: a read-time (node) cancel has no stored swap-cancel event yet; still show the cancelled step
         if tl: r["timeline"] = tl
         m = _verified(ch, r.get("maker"))
         if m: r["maker_chains"] = m
@@ -291,7 +293,7 @@ def _settle_from_stored_event(r, ev, read_explorer, refunds):
             r["taker"] = None; r["fill_txid"] = None; r["fill_ts"] = None
 
 
-def _settle_prio(r, has_event, now, r8=False):
+def _settle_prio(r, has_event, now, r8=False, r10=False):
     """The settlement-read priority of a row, or None when it should get no settlement read. An INGESTED row (the
     synthesized detail of an unarchived offer, _ingested set) ALWAYS gets its one settlement read (prio 0), whatever its
     status or age: it is not in the DB, so the node-recheck job never ran on it, and a brand-new fast-filled open offer
@@ -315,12 +317,14 @@ def _settle_prio(r, has_event, now, r8=False):
         exp = r.get("expires_ts")
         if isinstance(exp, (int, float)) and not isinstance(exp, bool) and (now - exp) <= EXPIRED_LOOKBACK_S:
             return 2
+        if r10:
+            return 5   # WS29 item 4: an expired row with no stored settlement, beyond EXPIRED_LOOKBACK_S, checked against the node (lowest priority, inside the same bounded budget, cache-first) so a late cancel reads Cancelled not Expired
     if r8 and st == "open" and r.get("version") == 2:
         return 3   # WS27 item 4: a stored open v2 row, lowest priority, so list and detail agree on a fast fill
     return None
 
 
-def _apply_explorer(rows, bodies, refunds, now=None, r8=False):
+def _apply_explorer(rows, bodies, refunds, now=None, r8=False, r10=False):
     """WS25 (POASCAN_SWAP_V2) items 1 and 2, bounded and cached. Two minepoa sources, both single-id, LRU-cached and
     rate-limited through the host:
       * GET /api/explorer/tx/<offer_id> for the version fallback (item 1): when a row is still v1 and its archived
@@ -374,7 +378,7 @@ def _apply_explorer(rows, bodies, refunds, now=None, r8=False):
 
     def work(r):
         oid = r.get("offer_id")
-        sp = _settle_prio(r, bool(sev.get(oid)), now, r8)
+        sp = _settle_prio(r, bool(sev.get(oid)), now, r8, r10)
         thin_v1 = r.get("version") != 2 and is_thin(bodies.get(oid))
         if sp is not None:
             return sp
@@ -390,7 +394,7 @@ def _apply_explorer(rows, bodies, refunds, now=None, r8=False):
                 r["version"], r["release_mode"] = 2, "attested"
         if node_settle is None or node is None:
             continue
-        if _settle_prio(r, bool(sev.get(oid)), now, r8) is None:
+        if _settle_prio(r, bool(sev.get(oid)), now, r8, r10) is None:
             continue
         performed, nb = read_node(oid)
         if not performed:

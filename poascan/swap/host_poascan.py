@@ -399,6 +399,11 @@ def swap_v2_node_settlement(body):
     from the shared helper. Pure, no DB and no upstream read."""
     from .. import swapv2 as _V2
     return _V2.node_settlement(body)
+def swap_v2_node_cancel_txids(body):
+    """WS29 item 4: every valid 64-hex cancel txid a GET /api/swaps/<id> body names, from the shared helper, so the
+    orphan-cancel linker can match a thin-body archived swap-cancel to its offer. Pure, no DB and no upstream read."""
+    from .. import swapv2 as _V2
+    return _V2.node_cancel_txids(body)
 def swap_v2_node_fill_count(body):
     """WS27 item 3: the count of DISTINCT valid fill txids a GET /api/swaps/<id> body names, from the shared helper, so a
     row read filled by a node naming several fills does not get a 1/1 takes. Pure, no DB and no upstream read."""

@@ -762,6 +762,30 @@ def node_settlement(body):
     return dict(state=st, fill_txid=fill, cancel_txid=cancel, taker=taker)
 
 
+def node_cancel_txids(body):
+    """WS29 (POASCAN_SWAP_V2_ROUND10_FIXES) item 4: every valid 64-hex cancel txid a minepoa GET /api/swaps/<id> body
+    names (cancel_txids / cancel_tx_ids and a scalar cancel_txid), reading the body's own "offer" wrapper when present
+    (mirrors node_settlement). Deduped, order preserved. [] when none or the body is not a dict. The orphan-cancel linker
+    intersects this with the archived thin-body cancel txids to recover an offer link. Pure: no database, no upstream read."""
+    if not isinstance(body, dict):
+        return []
+    o = body.get("offer") if isinstance(body.get("offer"), dict) else body
+    ids = []
+    for src in (o, body):
+        for k in _CANCEL_TXIDS_KEYS:
+            v = src.get(k)
+            if isinstance(v, (list, tuple)):
+                ids.extend(h for h in (_hexid(x) for x in v) if h)
+        h = _hexid(src.get("cancel_txid"))
+        if h:
+            ids.append(h)
+    seen, out = set(), []
+    for h in ids:
+        if h not in seen:
+            seen.add(h); out.append(h)
+    return out
+
+
 def node_fill_count(body):
     """WS27 (POASCAN_SWAP_V2_ROUND8_FIXES) item 3: the number of DISTINCT valid 64-hex fill txids a minepoa GET
     /api/swaps/<id> body names (across fill_txids / fill_tx_ids and a scalar fill_txid), reading the body's own "offer"
