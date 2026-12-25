@@ -932,12 +932,27 @@ def _apply_overlay(rows):
         _overlay_fee_basis(r)
     return rows
 
-def apply_list_overlay(rows):
+def apply_list_overlay(rows, settle=False):
     """WS33 item 3: apply the in-memory detail overlay to stored /api/swaps rows so a last-good list served under load
     does not show an offer as open that a detail has already seen filled or cancelled. Reuses _apply_overlay (the same
-    rank-aware merge the fresh list build uses), so it never moves a row backward. Pure over the rows and the bounded
-    overlay map; the overlay map is only populated when Round 10 is on (as in prod), so with it off this is a no-op."""
-    return _apply_overlay(rows)
+    rank-aware merge the fresh list build uses), so it never moves a row backward.
+
+    With settle=True (the status filter paths), ALSO consult the CURRENT stored-row status in one local batch read and
+    promote a row the INDEXER has since marked filled/cancelled/refunded (a stored move the detail overlay never saw),
+    so a frozen last-good copy cannot list an indexer-filled offer as open. Rank-aware, never moves a row backward. The
+    stored read is local only (store.statuses), no upstream read; it never raises."""
+    rows = _apply_overlay(rows)
+    if settle and rows:
+        try:
+            ids = [r.get("offer_id") for r in rows if isinstance(r, dict) and r.get("offer_id")]
+            cur = S.statuses(ids)
+            for r in rows:
+                st = cur.get(r.get("offer_id"))
+                if st in ("filled", "cancelled", "refunded") and _rank(st) > _rank(r.get("status")):
+                    r["status"] = st   # the open filter then drops it
+        except Exception:
+            pass
+    return rows
 
 def overlay_signature():
     """WS33 item 3: a cheap in-memory signature of the detail overlay (no DB, no upstream read), so the server can tell

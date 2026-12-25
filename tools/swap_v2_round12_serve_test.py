@@ -141,6 +141,56 @@ reset()
 h = TH("/tx/" + OID)
 check("4: /tx/<id> with no stored copy declines (the caller then sends the Busy card)", h._tx_swap_lastgood() is False and not h.sent)
 
+# ===================== round 2 item 1a: a THIN warm copy is REFRESHED, a RICH copy is kept =========================
+reset()
+WID = "3" * 64
+SRV._swap_detail_warm_from_list(json.dumps([{"offer_id": WID, "status": "open", "poa": "100"}]))
+with SRV._SWAP_DETAIL_LG_LOCK:
+    _b0, _t0, thin0 = SRV._SWAP_DETAIL_LG[WID]
+check("1a: a warm copy from the list is THIN", thin0 is True)
+with SRV._SWAP_DETAIL_LG_LOCK:   # age it past the 600 s serve bound
+    SRV._SWAP_DETAIL_LG[WID] = (_b0, _t0 - 700, True)
+SRV._swap_detail_warm_from_list(json.dumps([{"offer_id": WID, "status": "open", "poa": "250"}]))
+with SRV._SWAP_DETAIL_LG_LOCK:
+    _b1, _t1, thin1 = SRV._SWAP_DETAIL_LG[WID]
+check("1a: the aged THIN copy is REFRESHED (fresh timestamp), not skipped to age out", (time.time() - _t1) < 5 and thin1 is True)
+check("1a: the refreshed THIN copy carries the fresh row", json.loads(_b1)["offer"]["poa"] == "250")
+SRV._swap_detail_lg_put(WID, DETAIL_BODY)   # a RICH authoritative copy (thin False)
+SRV._swap_detail_warm_from_list(json.dumps([{"offer_id": WID, "status": "open", "poa": "999"}]))
+with SRV._SWAP_DETAIL_LG_LOCK:
+    _b2, _t2, thin2 = SRV._SWAP_DETAIL_LG[WID]
+check("1a: a RICH copy is NOT clobbered by a later warm-from-list", thin2 is False and _b2 == DETAIL_BODY)
+
+# ===================== round 2 item 1b: post-boot warmup from LOCAL rows, no minepoa reads =========================
+reset()
+import poascan.swap.store as _STORE
+_orig_all = _STORE.swaps_all
+PB = "4" * 64
+EXP = "5" * 64
+_STORE.swaps_all = lambda: [{"offer_id": PB, "status": "open", "poa": "500"}, {"offer_id": EXP, "status": "expired"}]
+n = SRV._warm_detail_lastgood_from_db()
+check("1b: post-boot warmup populates the store from local rows only", n == 1 and SRV._swap_detail_lg_hit(PB) is not None)
+check("1b: a non-eligible (expired) local row is not warmed", SRV._swap_detail_lg_hit(EXP) is None)
+flags(False)
+reset()
+check("1b: flag off, post-boot warmup is a no-op (byte-identical boot, no phase, empty store)",
+      SRV._warm_detail_lastgood_from_db() == 0 and not SRV._SWAP_DETAIL_LG)
+flags(True)
+_STORE.swaps_all = _orig_all
+
+# ===================== round 2 item 3a: status=open drops an INDEXER-filled stored row (no detail overlay) =========
+reset()
+A2, B2 = "6" * 64, "7" * 64
+SRV._swap_lastgood_put("/api/swaps", json.dumps([{"offer_id": A2, "status": "open"}, {"offer_id": B2, "status": "open"}]))
+_orig_statuses = APIM.S.statuses
+APIM.S.statuses = lambda ids: {B2: "filled", A2: "open"}   # the indexer stored row for B2 is filled, no detail overlay
+h = TH("/api/swaps?status=open")
+ok = h._swap_stale()
+served = json.loads(h.sent[0][1]) if ok and h.sent else []
+ids = [r.get("offer_id") for r in served]
+check("3a: status=open drops an offer the INDEXER stored row has filled (no detail overlay)", ok is True and A2 in ids and B2 not in ids)
+APIM.S.statuses = _orig_statuses
+
 # ===================== tests 8/9: HTTP 426 on the no-slot cache and shed paths =====================================
 reset()
 F._state.update(body={"status": "live", "available": True, "swaps_live": True, "url": "https://poaswap.io",

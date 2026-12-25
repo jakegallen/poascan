@@ -1181,22 +1181,40 @@ def _swap_detail_lg_put(oid, body):
     if not oid:
         return
     with _SWAP_DETAIL_LG_LOCK:
-        _SWAP_DETAIL_LG[oid] = (body, time.time())
+        _SWAP_DETAIL_LG[oid] = (body, time.time(), False)   # thin=False: an authoritative detail body (with events)
         if len(_SWAP_DETAIL_LG) > _SWAP_DETAIL_LG_MAX:
             old = min(_SWAP_DETAIL_LG.items(), key=lambda kv: kv[1][1])[0]
             _SWAP_DETAIL_LG.pop(old, None)
 def _swap_detail_lg_hit(oid):
-    """(body, age_seconds) of the surviving detail last-good copy for offer id oid, or None."""
+    """(body, age_seconds) of the surviving detail last-good copy for offer id oid, or None. The stored tuple is
+    (body, ts, thin); thin is read only by the warmers, so readers keep using index 0 (body) and 1 (ts)."""
     if not oid:
         return None
     with _SWAP_DETAIL_LG_LOCK:
         hit = _SWAP_DETAIL_LG.get(oid)
     return (hit[0], time.time() - hit[1]) if hit else None
+def _swap_warm_eligible(r, now):
+    """A list/stored row worth a warm detail copy: open/delisted/held, or filled within _SWAP_DETAIL_WARM_FILLED_S."""
+    st = r.get("status")
+    if st in ("open", "delisted", "held"):
+        return True
+    if st == "filled":
+        ft = r.get("fill_ts")
+        return isinstance(ft, (int, float)) and not isinstance(ft, bool) and now - ft <= _SWAP_DETAIL_WARM_FILLED_S
+    return False
+def _swap_detail_warm_put(key, r, now):
+    """Store a THIN warm detail copy (caller holds _SWAP_DETAIL_LG_LOCK). A THIN copy is REFRESHED from the fresh row +
+    a fresh timestamp (so it does not age past the 600 s bound while the offer is still in fresh /api/swaps responses);
+    a RICH authoritative copy (thin False, from _swap_detail_lg_put, carrying real events) is never clobbered."""
+    existing = _SWAP_DETAIL_LG.get(key)
+    if existing is not None and not existing[2]:
+        return   # keep the rich copy
+    _SWAP_DETAIL_LG[key] = (json.dumps({"offer": r, "events": []}, default=str), now, True)
 def _swap_detail_warm_from_list(body):
     """WS33 item 1: warm thin detail last-good copies from a freshly stored /api/swaps list body. Local data only, no
-    minepoa reads: the list rows were already built. setdefault semantics, so a richer real detail body (with events)
-    is never clobbered by a thin {offer, events: []} copy. Only open/delisted/held and recently filled offers are
-    warmed, so a long-dead offer never fills the store. Round 12 only; never raises."""
+    minepoa reads: the list rows were already built. A thin warmed copy is REFRESHED on every list store (fresh row and
+    timestamp) so it stays useful as long as the offer is in the fresh list; a rich real detail body (with events) is
+    never clobbered. Only open/delisted/held and recently filled offers are warmed. Round 12 only; never raises."""
     try:
         rows = json.loads(body)
     except Exception:
@@ -1211,20 +1229,42 @@ def _swap_detail_warm_from_list(body):
             oid = r.get("offer_id")
             if not isinstance(oid, str) or not HEX64.match(oid):
                 continue
-            st = r.get("status")
-            if st not in ("open", "delisted", "held", "filled"):
+            if not _swap_warm_eligible(r, now):
                 continue
-            if st == "filled":
-                ft = r.get("fill_ts")
-                if not (isinstance(ft, (int, float)) and not isinstance(ft, bool) and now - ft <= _SWAP_DETAIL_WARM_FILLED_S):
-                    continue
-            key = oid.lower()
-            if key in _SWAP_DETAIL_LG:
-                continue   # keep an existing (possibly richer) copy
-            _SWAP_DETAIL_LG[key] = (json.dumps({"offer": r, "events": []}, default=str), now)
+            _swap_detail_warm_put(oid.lower(), r, now)
         while len(_SWAP_DETAIL_LG) > _SWAP_DETAIL_LG_MAX:
             old = min(_SWAP_DETAIL_LG.items(), key=lambda kv: kv[1][1])[0]
             _SWAP_DETAIL_LG.pop(old, None)
+def _warm_detail_lastgood_from_db(limit=_SWAP_DETAIL_LG_MAX):
+    """WS33 item 1 (post-boot warmup): populate the detail last-good store from LOCAL stored swap rows, with NO minepoa
+    reads, so a busy /api/swaps/<id> or /tx/<id> right after a restart has a last-good copy before the first /api/swaps
+    response is stored. Same selection as the list warmer (open/delisted/held and recently filled), newest first, capped
+    at limit. Round 12 only (returns 0 when the flag is off, so boot is byte-identical); never raises."""
+    if not _round12_srv():
+        return 0
+    try:
+        from .swap import store as _S
+        rows = _S.swaps_all()
+    except Exception:
+        return 0
+    now = time.time(); n = 0
+    with _SWAP_DETAIL_LG_LOCK:
+        for r in rows:
+            if n >= int(limit):
+                break
+            if not isinstance(r, dict):
+                continue
+            oid = r.get("offer_id")
+            if not isinstance(oid, str) or not HEX64.match(oid):
+                continue
+            if not _swap_warm_eligible(r, now):
+                continue
+            _swap_detail_warm_put(oid.lower(), r, now)
+            n += 1
+        while len(_SWAP_DETAIL_LG) > _SWAP_DETAIL_LG_MAX:
+            old = min(_SWAP_DETAIL_LG.items(), key=lambda kv: kv[1][1])[0]
+            _SWAP_DETAIL_LG.pop(old, None)
+    return n
 def _swap_lastgood_put(path, body):
     with _SWAP_LASTGOOD_LOCK:
         _SWAP_LASTGOOD[path] = (body, time.time())
@@ -2412,14 +2452,15 @@ class H(BaseHTTPRequestHandler):
                 if not isinstance(rows, list):
                     return False
                 if _round12_srv():
-                    # WS33 item 3: a filtered open list served from last-good must not list an offer a detail has seen
-                    # filled/cancelled. Refuse a copy older than CACHE_TTL when a detail moved an offer forward since it
-                    # was stored, then apply the detail overlay BEFORE filtering so a now-filled offer drops out of
-                    # status=open. The overlay is the same rank-aware merge the fresh list uses (never moves a row back).
+                    # WS33 item 3: a filtered open list served from last-good must not list an offer that a detail OR the
+                    # indexer has since moved to filled/cancelled. Refuse a copy older than CACHE_TTL when a detail moved
+                    # an offer forward since it was stored, then apply the overlay AND the current stored-row status
+                    # (settle=True) BEFORE filtering, so both a detail-overlay move and an indexer stored-row fill drop
+                    # out of status=open. Rank-aware, never moves a row backward.
                     if hit[1] > SW.CACHE_TTL and _swap_list_overlay_moved_since(p):
                         return False
                     try:
-                        rows = SW.apply_list_overlay(rows)
+                        rows = SW.apply_list_overlay(rows, settle=True)
                     except Exception:
                         pass
                 try:
@@ -3133,6 +3174,8 @@ def main():
         from . import domains as DM
         DM.start()   # 1.26.445: one PoA Domains activity poller, off the request path
         timed("chart_start", lambda: CP.start())   # 1.26.277: pin every chart and range off the request; a miss still builds on the first hit
+        if _round12_srv():   # WS33 item 1: seed the detail last-good store from local rows (no minepoa reads) so a busy detail/tx right after a restart has a copy; flag off adds no boot phase (byte-identical)
+            timed("swap_detail_warm", lambda: _warm_detail_lastgood_from_db())
     BOOT["done_ts"] = time.time()
     log.info("POASCAN boot work done in %.1fs: %s", BOOT["done_ts"] - STARTED, ph)
     while st.is_alive(): st.join(3600)
