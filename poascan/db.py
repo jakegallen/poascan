@@ -477,6 +477,28 @@ def q1(sql, args=()):
     r = conn().execute(sql, args).fetchone()
     return dict(r) if r else None
 
+def q1_fast(sql, args=(), default=None, busy_ms=2000):
+    """WS34 Addendum 1 C6: a request-path read that waits at most busy_ms for the SQLite lock (not the 30 s default) and
+    returns `default` when the database is locked by a long writer or the read errors, so the request releases its heavy
+    slot and falls back to a stored / last-good value instead of blocking. A dedicated short-timeout read connection,
+    closed after use. Only called on the request path with the hardening flag on; off, callers use q1()."""
+    try:
+        c = sqlite3.connect(DB_PATH, timeout=busy_ms / 1000.0, check_same_thread=False)
+    except Exception:
+        return default
+    try:
+        c.row_factory = sqlite3.Row
+        c.execute("PRAGMA busy_timeout=%d" % int(busy_ms))
+        r = c.execute(sql, args).fetchone()
+        return dict(r) if r else default
+    except sqlite3.OperationalError:
+        return default   # database is locked past the short busy timeout: fall back, never hold the slot 30 s
+    except Exception:
+        return default
+    finally:
+        try: c.close()
+        except Exception: pass
+
 # 1.26.180: blobs.ts is whole seconds, and _regroup_closes keeps a segment blob's old ts, so ts alone cannot tell two copies
 # apart. Every blob write in this process bumps its kind's generation; readers that cache a parsed blob key on (ts, gen).
 _blob_gen = {}

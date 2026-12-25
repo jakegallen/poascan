@@ -443,12 +443,21 @@ def tx_unavailable(tid, paused):
 def tx(tid):
     err = None; busy = False; fallback = False
     skip = re.fullmatch(r"[0-9a-f]{64}", tid or "") is not None and not I.route_open("tx_lookup") and bool(db.q1("SELECT 1 AS x FROM txs WHERE id=?", (tid,)))   # 1.26.219
-    try: d = I.get_tx_detail(tid, node=not skip)
+    # WS34 Addendum 1 C1 (hardening on): cap the request-path tx read at ONDEMAND_TIMEOUT so a slow or hung minepoa socket
+    # read never holds this heavy slot longer; on the cap, serve the stored/archived copy (the busy path). Flag off:
+    # the direct read, byte-identical to 405cd558.
+    _read = (lambda: I.cap_upstream(lambda: I.get_tx_detail(tid, node=not skip))) if _hardening() else (lambda: I.get_tx_detail(tid, node=not skip))
+    try:
+        d = _read()
+        if d is I.CAP_TIMEOUT:
+            d = I.get_tx_detail(tid, allow_fetch=False); busy = True
     except I.Missing as e: d = I.get_tx_detail(tid, allow_fetch=False); err = str(e)
     except Exception as e: d = I.get_tx_detail(tid, allow_fetch=False); err = str(e); busy = True
     paused = I.halted(I.TX_TPL) is not None
     if (not d or not d.get("id")) and re.fullmatch(r"[0-9a-f]{64}", tid or ""):
-        row = db.q1("SELECT * FROM txs WHERE id=?", (tid,))   # node busy: the archived row still says what happened
+        # WS34 Addendum 1 C6 (hardening on): the archived-row read uses a short SQLite busy timeout and falls back to no
+        # row (then tx_unavailable 503) instead of holding the heavy slot up to 30 s behind a long writer. Flag off: q1().
+        row = db.q1_fast("SELECT * FROM txs WHERE id=?", (tid,)) if _hardening() else db.q1("SELECT * FROM txs WHERE id=?", (tid,))   # node busy: the archived row still says what happened
         if row: d = dict(row, body={}, served_from="archive", served_as_of=row["last_seen"] or row["first_seen"]); fallback = True
     if not d or not d.get("id"):
         if busy or paused: return tx_unavailable(tid, paused)

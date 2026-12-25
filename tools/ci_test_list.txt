@@ -334,3 +334,5 @@ pre_mainnet_market_test.py
 pre_mainnet_reservation_test.py
 pre_mainnet_gate_test.py
 pre_mainnet_cache_test.py
+pre_mainnet_503_test.py
+pre_mainnet_capreads_test.py

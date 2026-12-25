@@ -407,6 +407,13 @@ def _apply_explorer(rows, bodies, refunds, now=None, r8=False, r10=False, detail
     now = time.time() if now is None else now
     sev = S.settlement_events([r.get("offer_id") for r in rows]) if hasattr(S, "settlement_events") else {}
     budget = [EXPLORER_MAX]
+    _harden = _hardening()   # WS34 Addendum 1 C1: cap each NEW request-path explorer/node read at ONDEMAND_TIMEOUT
+    def _capped(fn):
+        """Run one upstream read with a wall-clock cap under the hardening flag, so a hung socket read during a swap list
+        build cannot hold the heavy slot; CAP_TIMEOUT means serve stored rows for this offer. Flag off: the direct read."""
+        if not _harden:
+            return fn()
+        return IX.cap_upstream(fn)
 
     def read_explorer(key):
         if explorer is None or not key:
@@ -414,9 +421,11 @@ def _apply_explorer(rows, bodies, refunds, now=None, r8=False, r10=False, detail
         fresh = not (xpeek and xpeek(key))
         if fresh and budget[0] <= 0:
             return None            # over budget: do not start a NEW fetch (a cached copy would have been free)
-        tx = explorer(key)
+        tx = _capped(lambda: explorer(key))
         if fresh:
             budget[0] -= 1
+        if tx is IX.CAP_TIMEOUT:   # WS34 C1: the read overran the cap; leave the row to the stored copy / a later build
+            return None
         return tx
 
     def read_node(key):
@@ -427,9 +436,11 @@ def _apply_explorer(rows, bodies, refunds, now=None, r8=False, r10=False, detail
         fresh = not (npeek and npeek(key))
         if fresh and budget[0] <= 0:
             return (False, None)
-        nb = node(key)
+        nb = _capped(lambda: node(key))
         if fresh:
             budget[0] -= 1
+        if nb is IX.CAP_TIMEOUT:   # WS34 C1: overran the cap; treat as a budget skip so the row keeps its stored status
+            return (False, None)
         return (True, nb)
 
     def work(r):
