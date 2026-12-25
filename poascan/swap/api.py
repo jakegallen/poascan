@@ -408,12 +408,17 @@ def _apply_explorer(rows, bodies, refunds, now=None, r8=False, r10=False, detail
     sev = S.settlement_events([r.get("offer_id") for r in rows]) if hasattr(S, "settlement_events") else {}
     budget = [EXPLORER_MAX]
     _harden = _hardening()   # WS34 Addendum 1 C1: cap each NEW request-path explorer/node read at ONDEMAND_TIMEOUT
+    try:
+        from .. import indexer as _TI   # the top-level indexer (api.IX is the swap-package indexer; cap_upstream lives upstream)
+        _CAP = _TI.CAP_TIMEOUT
+    except Exception:
+        _TI = None; _CAP = object()     # a host without it: never cap (flag-off and standalone hosts stay byte-identical)
     def _capped(fn):
         """Run one upstream read with a wall-clock cap under the hardening flag, so a hung socket read during a swap list
         build cannot hold the heavy slot; CAP_TIMEOUT means serve stored rows for this offer. Flag off: the direct read."""
-        if not _harden:
+        if not _harden or _TI is None:
             return fn()
-        return IX.cap_upstream(fn)
+        return _TI.cap_upstream(fn)
 
     def read_explorer(key):
         if explorer is None or not key:
@@ -424,7 +429,7 @@ def _apply_explorer(rows, bodies, refunds, now=None, r8=False, r10=False, detail
         tx = _capped(lambda: explorer(key))
         if fresh:
             budget[0] -= 1
-        if tx is IX.CAP_TIMEOUT:   # WS34 C1: the read overran the cap; leave the row to the stored copy / a later build
+        if tx is _CAP:   # WS34 C1: the read overran the cap; leave the row to the stored copy / a later build
             return None
         return tx
 
@@ -439,7 +444,7 @@ def _apply_explorer(rows, bodies, refunds, now=None, r8=False, r10=False, detail
         nb = _capped(lambda: node(key))
         if fresh:
             budget[0] -= 1
-        if nb is IX.CAP_TIMEOUT:   # WS34 C1: overran the cap; treat as a budget skip so the row keeps its stored status
+        if nb is _CAP:   # WS34 C1: overran the cap; treat as a budget skip so the row keeps its stored status
             return (False, None)
         return (True, nb)
 
