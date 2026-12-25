@@ -84,6 +84,8 @@ def enrich(rows, detail=False):
         r.update(settle(r, r["offer_id"] in rs, r["offer_id"] in fs, fee_bp_fallback=r9_fee_bp, fee_bp_basis=r9_fee_basis, r10=r10))
         nf = node_fields(r)
         r.update(nf)
+        if r.pop("_r12_node_stale", None):   # WS33 item 5: an on-demand node read failed and only a past-TTL copy exists; mark the detail stale
+            r["node_state_stale"] = True
         tk = r.pop("takes_json", None); tp = r.pop("take_path", None)
         if tk:
             try: r["takes"] = json.loads(tk)
@@ -414,7 +416,13 @@ def _apply_explorer(rows, bodies, refunds, now=None, r8=False, r10=False, detail
         performed, nb = read_node(oid)
         if not performed:
             continue                      # over budget: leave for a later build (cache warms)
-        if nb is not None:
+        if isinstance(nb, dict) and nb.get("_r12_node_stale"):
+            # WS33 item 5: a past-TTL node copy the host kept as a stale-marked fallback (Round 12, a failed fresh read).
+            # Never apply it as the current settlement (an old "open" could overwrite a fresh fill); only flag the row so
+            # a DETAIL build shows node_state_stale true. A list build keeps the stored status unchanged.
+            if detail:
+                r["_r12_node_stale"] = True
+        elif nb is not None:
             _settle_from_node(r, node_settle(nb), read_explorer, refunds, r8=r8)
             if r8 and node_fill_count is not None:
                 r["_node_fill_n"] = node_fill_count(nb)   # WS27 item 3: read-time only; popped before output; gates the 1/1 takes derivation
@@ -923,6 +931,19 @@ def _apply_overlay(rows):
                     r[k] = snap[k]
         _overlay_fee_basis(r)
     return rows
+
+def apply_list_overlay(rows):
+    """WS33 item 3: apply the in-memory detail overlay to stored /api/swaps rows so a last-good list served under load
+    does not show an offer as open that a detail has already seen filled or cancelled. Reuses _apply_overlay (the same
+    rank-aware merge the fresh list build uses), so it never moves a row backward. Pure over the rows and the bounded
+    overlay map; the overlay map is only populated when Round 10 is on (as in prod), so with it off this is a no-op."""
+    return _apply_overlay(rows)
+
+def overlay_signature():
+    """WS33 item 3: a cheap in-memory signature of the detail overlay (no DB, no upstream read), so the server can tell
+    whether a detail moved an offer forward since a list last-good copy was stored. Empty tuple when nothing is
+    remembered."""
+    return _overlay_sig()
 
 def _ingest_offer(oid):
     """WS25 (POASCAN_SWAP_V2) item 3: a read-only offer row synthesized from the minepoa explorer tx for an offer id

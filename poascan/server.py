@@ -1150,16 +1150,138 @@ def _round8_or_9_swap_api(p):
 _SWAP_LASTGOOD = {}
 _SWAP_LASTGOOD_LOCK = threading.Lock()
 _SWAP_LASTGOOD_MAX = 300
+# WS33 item 1: a bounded detail last-good store keyed by offer id, SEPARATE from _SWAP_LASTGOOD (which is keyed by full
+# request path and shared with the list and status reads, so detail copies there are evicted by list/path churn at the
+# 300 cap). Keying detail copies by offer id in their own 300-entry LRU lets a detail copy for an offer still in the
+# current list survive that eviction, so a busy /api/swaps/<id> and /tx/<id> that HAS a copy is served from last-good
+# instead of a 503. An authoritative body (the real detail, with events, via _swap_lastgood_put) overwrites a thin
+# warm copy; the warm copies (from the local /api/swaps list, no minepoa reads) are stored setdefault only. Populated
+# and served only under the Round 12 flag, so flag off is byte-identical to 639fd3e6 (the store stays empty and unread).
+_SWAP_DETAIL_RX = re.compile(r"^/api/swaps/([0-9a-fA-F]{64})$")
+_SWAP_DETAIL_LG = {}
+_SWAP_DETAIL_LG_LOCK = threading.Lock()
+_SWAP_DETAIL_LG_MAX = 300
+_SWAP_DETAIL_WARM_FILLED_S = 3600   # a filled offer is "recently filled" (worth warming a detail copy for) within this
+_SWAP_LIST_OVSIG = {}               # WS33 item 3: /api/swaps path -> (overlay signature, ts) at last-good store time
+_SWAP_LIST_OVSIG_LOCK = threading.Lock()
+def _swap_list_overlay_moved_since(path):
+    """WS33 item 3: True when a detail has moved an offer forward (fill/cancel) since the /api/swaps last-good copy for
+    path was stored, i.e. the detail-overlay signature changed. Used to refuse a filtered open list served from a copy
+    older than CACHE_TTL, so a now-filled offer cannot show as open. In-memory only, no DB or upstream read."""
+    try:
+        with _SWAP_LIST_OVSIG_LOCK:
+            rec = _SWAP_LIST_OVSIG.get(path)
+        return rec is not None and SW.overlay_signature() != rec[0]
+    except Exception:
+        return False
+def _swap_detail_oid(path):
+    m = _SWAP_DETAIL_RX.match(path or "")
+    return m.group(1).lower() if m else None
+def _swap_detail_lg_put(oid, body):
+    if not oid:
+        return
+    with _SWAP_DETAIL_LG_LOCK:
+        _SWAP_DETAIL_LG[oid] = (body, time.time())
+        if len(_SWAP_DETAIL_LG) > _SWAP_DETAIL_LG_MAX:
+            old = min(_SWAP_DETAIL_LG.items(), key=lambda kv: kv[1][1])[0]
+            _SWAP_DETAIL_LG.pop(old, None)
+def _swap_detail_lg_hit(oid):
+    """(body, age_seconds) of the surviving detail last-good copy for offer id oid, or None."""
+    if not oid:
+        return None
+    with _SWAP_DETAIL_LG_LOCK:
+        hit = _SWAP_DETAIL_LG.get(oid)
+    return (hit[0], time.time() - hit[1]) if hit else None
+def _swap_detail_warm_from_list(body):
+    """WS33 item 1: warm thin detail last-good copies from a freshly stored /api/swaps list body. Local data only, no
+    minepoa reads: the list rows were already built. setdefault semantics, so a richer real detail body (with events)
+    is never clobbered by a thin {offer, events: []} copy. Only open/delisted/held and recently filled offers are
+    warmed, so a long-dead offer never fills the store. Round 12 only; never raises."""
+    try:
+        rows = json.loads(body)
+    except Exception:
+        return
+    if not isinstance(rows, list):
+        return
+    now = time.time()
+    with _SWAP_DETAIL_LG_LOCK:
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            oid = r.get("offer_id")
+            if not isinstance(oid, str) or not HEX64.match(oid):
+                continue
+            st = r.get("status")
+            if st not in ("open", "delisted", "held", "filled"):
+                continue
+            if st == "filled":
+                ft = r.get("fill_ts")
+                if not (isinstance(ft, (int, float)) and not isinstance(ft, bool) and now - ft <= _SWAP_DETAIL_WARM_FILLED_S):
+                    continue
+            key = oid.lower()
+            if key in _SWAP_DETAIL_LG:
+                continue   # keep an existing (possibly richer) copy
+            _SWAP_DETAIL_LG[key] = (json.dumps({"offer": r, "events": []}, default=str), now)
+        while len(_SWAP_DETAIL_LG) > _SWAP_DETAIL_LG_MAX:
+            old = min(_SWAP_DETAIL_LG.items(), key=lambda kv: kv[1][1])[0]
+            _SWAP_DETAIL_LG.pop(old, None)
 def _swap_lastgood_put(path, body):
     with _SWAP_LASTGOOD_LOCK:
         _SWAP_LASTGOOD[path] = (body, time.time())
         if len(_SWAP_LASTGOOD) > _SWAP_LASTGOOD_MAX:
             old = min(_SWAP_LASTGOOD.items(), key=lambda kv: kv[1][1])[0]
             _SWAP_LASTGOOD.pop(old, None)
+    if _round12_srv():   # WS33 item 1: mirror detail bodies into the id-keyed store so they survive path eviction
+        oid = _swap_detail_oid(path)
+        if oid:
+            _swap_detail_lg_put(oid, body)   # the authoritative detail body (with events)
+        elif path == "/api/swaps":
+            _swap_detail_warm_from_list(body)   # warm thin copies for the offers in the current list
+            try:   # WS33 item 3: remember the detail-overlay signature at store time, so a filtered open list served
+                with _SWAP_LIST_OVSIG_LOCK:   # from this copy later can tell whether a detail moved an offer forward since
+                    _SWAP_LIST_OVSIG[path] = (SW.overlay_signature(), time.time())
+            except Exception:
+                pass
 def _swap_lastgood_get(path):
     with _SWAP_LASTGOOD_LOCK:
         hit = _SWAP_LASTGOOD.get(path)
     return hit[0] if hit else None
+def _swap_offer_lastgood_page(oid, body):
+    """WS33 item 1: a small, on-brand last-good HTML page for a swap-offer /tx/<id>, built from the id-keyed detail
+    last-good JSON (no DB, no slot, no upstream read), so a busy offer page serves a cached copy instead of a 503. The
+    live page is linked for a reload. Returns an HTML string, or None when the body does not carry an offer. Dash-free."""
+    try:
+        d = json.loads(body)
+    except Exception:
+        return None
+    offer = d.get("offer") if isinstance(d, dict) else None
+    if not isinstance(offer, dict):
+        return None
+    import html as _h
+    esc = lambda x: _h.escape(str(x)) if x is not None else ""
+    short = esc(oid[:10] + "…" + oid[-6:])
+    st = esc(offer.get("state_label") or offer.get("status") or "")
+    give = offer.get("poa") if offer.get("poa") is not None else offer.get("amount")
+    want = offer.get("want") if isinstance(offer.get("want"), dict) else {}
+    kv = [('Offer', f'<span class="mono">{short}</span>')]
+    if st: kv.append(('Status', st))
+    if give is not None: kv.append(('Give', esc(give) + ' POA'))
+    if want.get("amount") is not None and want.get("asset"):
+        w = esc(str(want.get("amount")) + ' ' + str(want.get("asset")))
+        if want.get("chain"): w += ' on ' + esc(want.get("chain"))
+        kv.append(('Want', w))
+    rows = "".join(f'<div class="kv"><span>{k}</span><div>{v}</div></div>' for k, v in kv)
+    return ('<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+            '<meta http-equiv="refresh" content="10"><meta name="robots" content="noindex"><title>Swap offer · POAScan</title>'
+            '<link rel="icon" href="/static/favicon.svg"><style>html{background:#0B0A08;color:#EFE7D6;font:15px/1.5 system-ui,sans-serif}'
+            'body{min-height:100vh;display:grid;place-items:center;margin:0;background:radial-gradient(900px 420px at 50% -120px,rgba(255,176,0,.12),transparent 70%),#0B0A08}'
+            '.c{padding:34px 28px;border:1px solid #272219;border-radius:16px;background:linear-gradient(180deg,#15130E,#100E0A);'
+            'box-shadow:0 24px 48px -24px rgba(0,0,0,.9);max-width:380px;margin:16px;width:100%}.l{font:600 13px system-ui;letter-spacing:.16em;text-align:center}.l b{color:#FFB000}'
+            'h1{font:400 32px/1.1 Georgia,serif;color:#F6F0E2;margin:14px 0 2px;text-align:center}.note{color:#B9AF99;font-size:13px;text-align:center;margin:0 0 18px}'
+            '.kv{display:flex;justify-content:space-between;gap:16px;padding:9px 0;border-top:1px solid #1d1a13}.kv span{color:#B9AF99;font-size:13px}.kv .mono,.mono{font-family:ui-monospace,Menlo,monospace}'
+            'a{color:#FFB000;text-decoration:none;font:600 11px system-ui;letter-spacing:.1em}p.api{margin:18px 0 0;text-align:center}</style></head>'
+            '<body><div class="c"><div class="l">POA<b>SCAN</b></div><h1>Swap offer</h1><p class="note">Cached copy while the live page is busy.</p>'
+            + rows + f'<p class="api"><a href="/api/v1/swaps/{esc(oid)}">View JSON</a></p></div></body></html>')
 _SWAP_LASTGOOD_MAX_AGE = 120   # WS28 item C1: a last-good copy older than this is not served; today's 503 is kept instead
 _SWAP_LASTGOOD_MAX_AGE_R10 = 600   # WS29 item 2: Round 10 serves a stale copy up to this old (stale-while-revalidate), 503 only on a true cold boot
 _SWAP_BG = set()
@@ -2164,6 +2286,31 @@ class H(BaseHTTPRequestHandler):
     def _kind(self):
         try: return VS.kind(self._path_only(), self.headers.get("User-Agent") or "")
         except Exception: return None
+    def _tx_swap_lastgood(self):
+        """WS33 item 1: send a swap-offer /tx/<id> page from the surviving detail last-good store when the heavy pool is
+        full and no rendered HTML copy exists, so the offer page serves a cached copy (200, X-Stale) instead of a 503.
+        Returns True when it answered, else False (a true cold miss, so the caller 503s with Retry-After). Round 12 only;
+        the same freshness check as the detail API, so a copy that says open for an offer now filled/cancelled is not
+        served."""
+        if getattr(self, "command", "GET") != "GET":
+            return False
+        m = re.match(r"^/tx/([0-9a-fA-F]{64})$", self._path_only())
+        if not m:
+            return False
+        oid = m.group(1).lower()
+        hit = _swap_detail_lg_hit(oid)
+        if hit is None or hit[1] > _SWAP_LASTGOOD_MAX_AGE_R10:
+            return False
+        if self._detail_lastgood_stale_r12("/api/swaps/" + oid, hit[0]):
+            return False
+        try:
+            page = _swap_offer_lastgood_page(oid, hit[0])
+        except Exception:
+            page = None
+        if not page:
+            return False
+        self.send(200, page, extra={"Cache-Control": "no-store", "X-POAScan-Copy": "last-good", "X-Stale": "true"})
+        return True
     def _shed(self):
         """1.26.288 (P0): no slot. A human page gets its last good copy (any key, up to PIN_MAX_AGE_S old, no slot, never
         cached at the edge) or the small branded busy page; the API, MCP and data files keep the plain text 503.
@@ -2186,6 +2333,8 @@ class H(BaseHTTPRequestHandler):
                             if h: break
                 except Exception: h = None
             if h: return self.send(200, h, extra={"Cache-Control": "no-store", "X-POAScan-Copy": "last-good"})
+            if _round12_srv() and self._tx_swap_lastgood():   # WS33 item 1: a swap-offer /tx page falls back to the detail last-good before the Busy card
+                return
             retry = "60" if self._is_search_crawler() else "15"   # 1.26.342 (A): 15 (was 3) so a shed client backs off instead of hammer-retrying into the jam
             GD.note_shed(bkt, self._kind())
             if warming(): return self.send(503, WARM_HTML, extra={"Retry-After": "10", "Cache-Control": "no-store", "X-POAScan-Warming": "1"})
@@ -2241,7 +2390,14 @@ class H(BaseHTTPRequestHandler):
             # rebuild so the served copy is refreshed; a true cold boot (no copy at all) still 503s.
             maxage = _SWAP_LASTGOOD_MAX_AGE_R10 if r10 else _SWAP_LASTGOOD_MAX_AGE
             hit = _swap_lastgood_hit(p)
+            if hit is None and _round12_srv() and p != "/api/swaps":
+                hit = _swap_detail_lg_hit(_swap_detail_oid(p))   # WS33 item 1: id-keyed detail copy survives path eviction
             if hit is None or hit[1] > maxage:
+                return False
+            if _round12_srv() and p != "/api/swaps" and self._detail_lastgood_stale_r12(p, hit[0]):
+                # WS33 item 2: the shed path must apply the same freshness check as the cache fast path, so a detail copy
+                # that says open for an offer the store now has filled/cancelled is NOT served stale. It falls through to
+                # the 503 (a fresh build will show the final state).
                 return False
             if r10:
                 _swap_bg_rebuild(p)
@@ -2255,6 +2411,17 @@ class H(BaseHTTPRequestHandler):
                     return False
                 if not isinstance(rows, list):
                     return False
+                if _round12_srv():
+                    # WS33 item 3: a filtered open list served from last-good must not list an offer a detail has seen
+                    # filled/cancelled. Refuse a copy older than CACHE_TTL when a detail moved an offer forward since it
+                    # was stored, then apply the detail overlay BEFORE filtering so a now-filled offer drops out of
+                    # status=open. The overlay is the same rank-aware merge the fresh list uses (never moves a row back).
+                    if hit[1] > SW.CACHE_TTL and _swap_list_overlay_moved_since(p):
+                        return False
+                    try:
+                        rows = SW.apply_list_overlay(rows)
+                    except Exception:
+                        pass
                 try:
                     rows = swap_page(swap_filter(rows, qs), qs)
                 except BadRequest as e:
@@ -2309,6 +2476,11 @@ class H(BaseHTTPRequestHandler):
             # (cf_origin / key_guard / ?segment=) already made a request they would refuse fall through.
             if _round11_srv() and p != "/api/swaps":
                 hit = _swap_lastgood_hit(p)
+                if hit is None and _round12_srv():
+                    # WS33 item 1: the per-path copy was evicted from _SWAP_LASTGOOD (300 cap) but the id-keyed detail
+                    # store still has it (it survives path churn for an offer in the current list). Serve it instead of
+                    # falling through to a 503.
+                    hit = _swap_detail_lg_hit(_swap_detail_oid(p))
                 if hit is not None and hit[1] <= _SWAP_LASTGOOD_MAX_AGE_R10 and not self._detail_lastgood_stale_r12(p, hit[0]):
                     _swap_bg_rebuild(p)
                     self.send(200, hit[0], "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*",

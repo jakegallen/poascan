@@ -329,3 +329,4 @@ swap_v2_round11_flag_gate_test.py
 swap_v2_round12_last_trade_test.py
 swap_v2_round12_cli_test.py
 swap_v2_round12_detail_test.py
+swap_v2_round12_serve_test.py

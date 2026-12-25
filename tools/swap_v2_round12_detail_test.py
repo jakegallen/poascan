@@ -52,7 +52,15 @@ check("flag off: a 120 s old copy after a failed read is still returned (byte-id
 HP._node_offer_store(OID, time.time() - 120, OLD)   # re-seed (the failed read did not overwrite)
 _set_r12(True)
 on = HP.swap_node_offer(OID)
-check("flag on: a 120 s old copy after a failed read is NOT presented as current (None)", on is None)
+# WS33 item 5: the past-TTL copy is kept as a STALE-MARKED fallback (not dropped), so a detail build can show
+# node_state_stale rather than silently losing the last known node state.
+check("flag on item 5: a 120 s old copy after a failed read is kept as a stale-marked fallback (not None)",
+      isinstance(on, dict) and on.get("_r12_node_stale") is True and on.get("state") == "open")
+check("flag on item 5: the stale-marked copy is a SHALLOW copy (the LRU cache dict is not mutated)",
+      "_r12_node_stale" not in OLD)
+# a negative (404) cache entry has nothing to keep: still None, both flags
+HP._node_offer_store(OID, time.time() - 120, None)
+check("flag on item 5: a past-TTL negative (404) cache entry reads None (nothing to keep)", HP.swap_node_offer(OID) is None)
 
 # a FRESH copy is still returned on a failed read (the fresh check short-circuits before the fetch), both flags
 HP._node_offer_store(OID, time.time(), OLD)   # fresh
@@ -82,6 +90,55 @@ check("detail_lastgood_stale: copy says open, row now filled -> stale (not serve
 check("detail_lastgood_stale: copy already filled, row filled -> not stale (served)", API.detail_lastgood_stale(OID, filled_body) is False)
 API.S.offer = lambda oid: None
 check("detail_lastgood_stale: no stored row -> not stale (serve as before)", API.detail_lastgood_stale(OID, open_body) is False)
+
+# ===================== test item 5: a stale-marked node body flags the detail, never applied as current =============
+# _apply_explorer must NOT call node settlement for a stale-marked body (an old "open" could overwrite a fresh fill);
+# on a DETAIL build it flags the row _r12_node_stale so enrich promotes node_state_stale true.
+_r12["on"] = True
+_settle_calls = {"n": 0}
+API.H.swap_node_offer = lambda oid: {"state": "open", "_r12_node_stale": True}
+API.H.swap_v2_node_settlement = lambda nb: (_settle_calls.__setitem__("n", _settle_calls["n"] + 1) or {})
+API.H.swap_v2_is_thin = lambda b: False
+API.H.swap_explorer_tx = lambda k: None
+API.H.swap_explorer_tx_cached = lambda k: False
+API.H.swap_node_offer_cached = lambda k: False
+API.H.swap_v2_node_fill_count = lambda nb: 0
+row = {"offer_id": OID, "status": "open", "version": 2}
+rows = [row]
+API._apply_explorer(rows, {OID: {}}, {}, now=NOW, r8=True, r10=True, detail=True)
+check("item 5: a stale-marked node body sets _r12_node_stale on a DETAIL row", row.get("_r12_node_stale") is True)
+check("item 5: a stale-marked node body is NEVER applied as the current settlement", _settle_calls["n"] == 0)
+# a LIST build never flags the row (and still does not apply the stale body)
+_settle_calls["n"] = 0
+lrow = {"offer_id": OID, "status": "open", "version": 2}
+API._apply_explorer([lrow], {OID: {}}, {}, now=NOW, r8=True, r10=True, detail=False)
+check("item 5: a LIST build does not flag _r12_node_stale and does not apply the stale body",
+      "_r12_node_stale" not in lrow and _settle_calls["n"] == 0)
+
+# ===================== test item 4: node_candidates widens to open/delisted v2 offers that left the book ============
+# Model H.q so the main v2 candidate query returns nothing and the left-book query returns one open v2 offer whose body
+# is v2. With the flag on it is appended; with the flag off node_candidates is byte-identical (no left-book query).
+from poascan.swap import indexer as SIDX   # the swap indexer that owns node_candidates (poascan.indexer is the chain one)
+LEFT = "d" * 64
+def _fake_q(sql, params=()):
+    s = " ".join(sql.split())
+    if "last_open_seen IS NOT NULL" in s:   # the WS33 item 4 left-book query
+        return [{"offer_id": LEFT}]
+    return []   # the main in-flight v2 candidate query: nothing due
+SIDX.H.q = _fake_q
+SIDX.H.params = lambda: {}
+SIDX.H.swap_v2_settle_attest_window_s = lambda p: 3600
+SIDX.H.swap_v2_near_quorum_threshold = lambda p: None
+SIDX.H.swap_v2_version = lambda b: (2, "attested") if b else (1, None)
+import poascan.swap.store as _ST
+_ST.offer_bodies = lambda ids: {LEFT: {"v": 2}}
+SIDX.H.swap_v2_round12_on = lambda: True
+SIDX.H.swap_v2_on = lambda: True
+cand_on = SIDX.node_candidates(NOW)
+check("item 4: flag on, node_candidates includes the left-book v2 offer", LEFT in cand_on)
+SIDX.H.swap_v2_round12_on = lambda: False
+cand_off = SIDX.node_candidates(NOW)
+check("item 4: flag off, node_candidates does NOT include the left-book offer (byte-identical)", LEFT not in cand_off)
 
 print("\nall ok" if not fails else f"\n{len(fails)} FAILED")
 sys.exit(1 if fails else 0)

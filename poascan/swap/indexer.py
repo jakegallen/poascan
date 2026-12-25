@@ -87,6 +87,9 @@ NODE_PER_RUN, NODE_RECHECK_S, NODE_RECHECK_NEAR_QUORUM_S = 3, 600, 60
 NODE_NEAR_QUORUM = 4
 NODE_STALE_S = 1800
 NODE_V2_SCAN_MAX = 300   # POASCAN_SWAP_V2 only: cap on in-flight rows pulled into the per-row v2 cadence pass (flag off: unused)
+NODE_V2_LEFTBOOK_PER_RUN = 3     # WS33 item 4 (Round 12): extra open/delisted v2 offers that left the book, per run
+NODE_V2_LEFTBOOK_MIN_S = 180     # "left the book" = last seen open at least this long ago (matches the delisted heuristic)
+NODE_V2_LEFTBOOK_WINDOW_DEFAULT_S = 3600   # lookback when settle_grace + attest_window are not published
 LANDED_KEYS = ("payment_landed",)
 # New names first. attestation_count and attestations_count are earlier aliases. qualified_attestations is the dropped name, used only when payment_attestations is absent.
 ATTS_KEYS = ("payment_attestations", "attestation_count", "attestations_count")
@@ -298,6 +301,42 @@ def _node_due(now, is_v2, count, params, node_checked):
     return node_checked <= now - (NODE_RECHECK_NEAR_QUORUM_S if fast else NODE_RECHECK_S)
 
 
+def _leftbook_v2_candidates(now, exclude):
+    """WS33 item 4 (Round 12 only): up to NODE_V2_LEFTBOOK_PER_RUN open/delisted v2 offers that LEFT the book (last seen
+    open at least NODE_V2_LEFTBOOK_MIN_S ago) within the settle grace + attest window, so a fill or cancel that promptly
+    removed an offer from the book is picked up by the node job too, not only on a detail read. The node has not said
+    filled yet and the last attempt is older than NODE_RECHECK_S. Bounded and v2-only (version detected from the
+    archived swap-offer body, read only and local, no upstream read). Returns [] when the Round 12 flag is off
+    (byte-identical to 639fd3e6), there is no host hook, or nothing qualifies."""
+    r12 = getattr(H, "swap_v2_round12_on", None)
+    if not (r12 and r12()):
+        return []
+    params = H.params() or {}
+    win = getattr(H, "swap_v2_settle_attest_window_s", None)
+    window = win(params) if win else NODE_V2_LEFTBOOK_WINDOW_DEFAULT_S
+    rows = H.q(
+        "SELECT offer_id FROM swaps WHERE status IN ('open','delisted') AND COALESCE(node_state,'') <> 'filled' "
+        "AND last_open_seen IS NOT NULL AND last_open_seen <= ? AND last_open_seen >= ? "
+        "AND (node_checked IS NULL OR node_checked <= ?) "
+        "ORDER BY COALESCE(node_checked, 0), offer_id LIMIT ?",
+        (now - NODE_V2_LEFTBOOK_MIN_S, now - window, now - NODE_RECHECK_S, NODE_V2_LEFTBOOK_PER_RUN * 4))
+    if not rows:
+        return []
+    from . import store as S
+    bodies = S.offer_bodies([r["offer_id"] for r in rows])
+    out = []
+    for r in rows:
+        oid = r["offer_id"]
+        if oid in exclude:
+            continue
+        if H.swap_v2_version(bodies.get(oid))[0] != 2:
+            continue
+        out.append(oid)
+        if len(out) >= NODE_V2_LEFTBOOK_PER_RUN:
+            break
+    return out
+
+
 def node_candidates(now, limit=NODE_PER_RUN):
     """Offers to read: a fill was submitted, or POAScan has them filled or held, the node has not said filled yet, and
     the last attempt is older than NODE_RECHECK_S (NODE_RECHECK_NEAR_QUORUM_S when payment_attestations or
@@ -332,19 +371,19 @@ def node_candidates(now, limit=NODE_PER_RUN):
             "OR (? IS NOT NULL AND COALESCE(qualified_atts, 0) >= ?) THEN 0 ELSE 1 END), "
             "COALESCE(node_checked, 0), offer_id LIMIT ?",
             (now - NODE_RECHECK_NEAR_QUORUM_S, NODE_NEAR_QUORUM, k, k, NODE_V2_SCAN_MAX))
-        if not rows:
-            return []
-        from . import store as S
-        bodies = S.offer_bodies([r["offer_id"] for r in rows])
         out = []
-        for r in rows:
-            v2 = H.swap_v2_version(bodies.get(r["offer_id"]))[0] == 2
-            nat, qat = r["node_atts"], r["qualified_atts"]
-            count = qat if v2 else (nat if nat is not None else qat)   # v2: external-final count; v1: COALESCE(node_atts, qualified_atts)
-            if _node_due(now, v2, count, params, r["node_checked"]):
-                out.append(r["offer_id"])
-                if len(out) >= int(limit):
-                    break
+        if rows:
+            from . import store as S
+            bodies = S.offer_bodies([r["offer_id"] for r in rows])
+            for r in rows:
+                v2 = H.swap_v2_version(bodies.get(r["offer_id"]))[0] == 2
+                nat, qat = r["node_atts"], r["qualified_atts"]
+                count = qat if v2 else (nat if nat is not None else qat)   # v2: external-final count; v1: COALESCE(node_atts, qualified_atts)
+                if _node_due(now, v2, count, params, r["node_checked"]):
+                    out.append(r["offer_id"])
+                    if len(out) >= int(limit):
+                        break
+        out += _leftbook_v2_candidates(now, set(out))   # WS33 item 4: also recheck a few open/delisted v2 offers that left the book (flag off: [])
         return out
     return [r["offer_id"] for r in H.q(
         "SELECT offer_id FROM swaps WHERE COALESCE(node_state,'') <> 'filled' AND (status IN ('filled','held') OR node_state='held' "
