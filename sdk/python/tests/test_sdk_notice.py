@@ -66,6 +66,28 @@ class SdkNoticeTests(unittest.TestCase):
         self.assertIn(f"poascan-sdk/{VERSION}", ScanClient(base_url="https://poascan.io").user_agent)
         self.assertEqual(ScanClient(base_url="https://poascan.io", user_agent="myapp/1.0").user_agent, f"myapp/1.0 poascan-sdk/{VERSION}")
 
+    def _captured_ua(self, headers):
+        # Send a request through a stub opener that records the outgoing urllib Request, and return the list of
+        # user-agent header values it carries (one per key whose name is user-agent, case-insensitive).
+        seen = {}
+
+        class _Opener:
+            def open(self, req, timeout=None):
+                seen["req"] = req
+                return _Resp({})
+        c = ScanClient(base_url="https://poascan.io", update_check=False)
+        c._opener = _Opener()
+        c.request("GET", "/api/v1/swaps", headers=headers)
+        return [v for k, v in seen["req"].header_items() if k.lower() == "user-agent"]
+
+    def test_12_lowercase_user_agent_sent_once(self):
+        uas = self._captured_ua({"user-agent": "curl/8.0"})   # a lowercase override, as in core.js
+        self.assertEqual(uas, [f"curl/8.0 poascan-sdk/{VERSION}"])   # exactly one, the capitalized key, token appended
+
+    def test_12_explicit_user_agent_wins_over_lowercase(self):
+        uas = self._captured_ua({"User-Agent": "cap/1.0", "user-agent": "low/1.0"})
+        self.assertEqual(uas, [f"cap/1.0 poascan-sdk/{VERSION}"])   # the explicit User-Agent wins, lowercase dropped
+
     # ---- test 13: version check reads sdk_latest from /api/v1/swaps/status ----
     @staticmethod
     def _status_urlopen(body, counter=None):

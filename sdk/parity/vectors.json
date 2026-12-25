@@ -2145,6 +2145,14 @@
     "x poascan-sdk/0.9.0",
     "0.10.0"
    ]
+  },
+  {
+   "id": "sdk_ua_lowercase_override_value",
+   "fn": "sdk_user_agent",
+   "args": [
+    "curl/8.0",
+    "0.10.0"
+   ]
   }
  ]
 }

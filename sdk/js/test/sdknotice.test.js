@@ -22,6 +22,22 @@ test("12: the client's default UA carries the sdk token; a custom UA keeps it ap
   assert.ok(new ScanClient({ baseUrl: "https://poascan.io" }).userAgent.includes(`poascan-sdk/${VERSION}`));
   assert.equal(new ScanClient({ baseUrl: "https://poascan.io", userAgent: "myapp/1.0" }).userAgent, `myapp/1.0 poascan-sdk/${VERSION}`);
 });
+test("12: a lowercase user-agent override is sent once as the capitalized User-Agent (not twice)", async () => {
+  let seen = null;
+  const fetch = async (_url, opts) => { seen = opts.headers; return { ok: true, status: 200, type: "basic", headers: { get: () => null }, text: async () => "{}" }; };
+  const c = new ScanClient({ baseUrl: "https://poascan.io", fetch, updateCheck: false });
+  await c.request("GET", "/api/v1/swaps", { headers: { "user-agent": "curl/8.0" } });
+  assert.equal(seen["User-Agent"], `curl/8.0 poascan-sdk/${VERSION}`);
+  assert.ok(!("user-agent" in seen), "the lowercase user-agent key is dropped, so it is not sent twice");
+});
+test("12: an explicit User-Agent wins over a lowercase user-agent when both are given", async () => {
+  let seen = null;
+  const fetch = async (_url, opts) => { seen = opts.headers; return { ok: true, status: 200, type: "basic", headers: { get: () => null }, text: async () => "{}" }; };
+  const c = new ScanClient({ baseUrl: "https://poascan.io", fetch, updateCheck: false });
+  await c.request("GET", "/api/v1/swaps", { headers: { "User-Agent": "cap/1.0", "user-agent": "low/1.0" } });
+  assert.equal(seen["User-Agent"], `cap/1.0 poascan-sdk/${VERSION}`);
+  assert.ok(!("user-agent" in seen), "the lowercase key is dropped");
+});
 
 // ---- test 13: version check reads sdk_latest from /api/v1/swaps/status ----
 function memCache() {

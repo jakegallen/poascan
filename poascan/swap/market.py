@@ -138,13 +138,17 @@ def _price_round11(now=None):
             test_x += 1
         elif f.get("poa") is not None and f.get("poa") < minp:
             small += 1
-    # newest fill that passes the floor (and is not test): the cap and the last-fill price agree on the same fill
+    # newest fill that passes the floor (and is not test): the cap and the last-fill price agree on the same fill.
+    # WS31 nice-to-have B: NO 7 day window here, so price.last_fill_ts matches swap_market()'s market.last_fill_ts (which
+    # takes the newest floor-passing non-test fill with no window) and the original price()'s last_fill_ts (fl[0], also
+    # unwindowed). Windowing it made the two disagree when the newest floor fill was older than 7 days. The window still
+    # governs the shown price, fills_7d, volume_7d_usd and small_excluded_fills above; only this last-fill ts is unbounded.
     last_ts = None
     for f in fills:
         if f.get("test") or f.get("poa") is None or f.get("poa") < minp:
             continue
         ts = f.get("ts")
-        if ts is None or int(ts) < now - PRICE_WINDOW_S:
+        if ts is None:
             continue
         last_ts = int(ts) if last_ts is None else max(last_ts, int(ts))
     def fl(v):   # local_price returns money as Decimal strings; price()'s shape is float

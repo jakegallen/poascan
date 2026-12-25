@@ -170,11 +170,16 @@ class _Base:
         if body is not None or method == "POST":
             hd["Content-Type"] = "application/json"
         hd.update({k: v for k, v in (headers or {}).items() if v is not None})
-        # a per-request User-Agent header override gets the same append rule (idempotent for the default, which already
-        # carries a poascan-sdk/ token)
-        for k in list(hd):
-            if k.lower() == "user-agent":
-                hd[k] = sdk_user_agent(hd[k], VERSION)
+        # A per-request User-Agent header override gets the same append rule (idempotent for the default, which already
+        # carries a poascan-sdk/ token). Collapse any lowercase "user-agent" override onto the canonical "User-Agent"
+        # key and drop the lowercase one, so the header is never sent twice (JS/Python parity with core.js). An explicit
+        # "User-Agent" wins over a lowercase "user-agent", matching the JS "User-Agent" ?? "user-agent" order.
+        _h = headers or {}
+        per_req = _h.get("User-Agent")
+        if per_req is None:
+            per_req = _h.get("user-agent")
+        hd.pop("user-agent", None)
+        hd["User-Agent"] = sdk_user_agent(per_req, VERSION) if per_req is not None else self.user_agent
         may_retry = method in SAFE_METHODS or self.retry_writes
         attempt = 0
         while True:

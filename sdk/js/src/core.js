@@ -151,6 +151,7 @@ class BaseClient {
     const hd = { Accept: "application/json", ...headers };
     if (typeof window === "undefined") {   // a per-request User-Agent override gets the same append rule; browsers cannot set it
       const perReq = headers["User-Agent"] ?? headers["user-agent"];
+      delete hd["user-agent"];   // a lowercase override rides along in the spread; drop it so it is not sent twice beside the capitalized User-Agent we set
       hd["User-Agent"] = perReq != null ? sdkUserAgent(perReq, VERSION) : this.userAgent;
     }
     if (body !== undefined || method === "POST") hd["Content-Type"] = "application/json";

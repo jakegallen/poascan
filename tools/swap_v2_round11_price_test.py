@@ -102,5 +102,20 @@ _rows([dict(status="filled", offer_id="e", fill_ts=NOW - 10, poa=1000.0, want=0.
 pe = M.price()
 check("a fill of exactly 1000 POA counts (shown True)", pe["shown"] is True and pe["small_excluded_fills"] == 0)
 
+# ---- nice-to-have B: price.last_fill_ts and market.last_fill_ts agree even when the newest floor fill is older than 7 days ----
+# The only floor-passing fill is 10 days old (outside the 7 day price window). The window still governs the shown price
+# (shown False), but the last-fill ts must follow that fill in BOTH price() and swap_market(): before this fix price
+# windowed its last_fill_ts and returned None while market kept the old ts, so the two disagreed.
+OLD = NOW - 10 * 86400
+_rows([dict(status="filled", offer_id="old", fill_ts=OLD, poa=200000.0, want=0.06, asset="USDC",
+            fill_usd=None, fill_txid=HEX("9"), node_state="filled")] + SMALL)
+pb = M.price()
+A._cache.clear()
+mb = M.swap_market()
+check("B: shown is False (no floor fill inside the 7 day window)", pb["shown"] is False)
+check("B: price.last_fill_ts still points at the old floor fill (not windowed to None)", pb["last_fill_ts"] == OLD)
+check("B: market.last_fill_ts points at the same old floor fill", mb["last_fill_ts"] == OLD)
+check("B: price.last_fill_ts and market.last_fill_ts agree", pb["last_fill_ts"] == mb["last_fill_ts"])
+
 print(("\nFAILED: " + ", ".join(fails)) if fails else "\nall ok")
 sys.exit(1 if fails else 0)

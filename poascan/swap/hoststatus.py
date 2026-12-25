@@ -392,7 +392,13 @@ def _facts(now):
             flag_status, flag_basis = flg.get("status"), flg.get("basis")
             # WS29 item 1: the inputs the pure v2 status gate reads (swapflag.current carries code / v2_write_ok /
             # v2_take_ok / take_paused only when the Round 10 flag is on). Stored for render; internal only.
-            flag_gate = {k: flg.get(k) for k in ("basis", "status", "code", "swaps_live", "v2_write_ok", "v2_take_ok", "take_paused")}
+            _gate_keys = ("basis", "status", "code", "swaps_live", "v2_write_ok", "v2_take_ok", "take_paused")
+            if _round11():
+                # WS31 nice-to-have A: carry POASwap's own sdk_latest / sdk_min_supported through too, so the passthrough
+                # in swapv2.sdk_version_fields() can use them when POASwap publishes valid semver. Gated under round11 so
+                # with the flag off flag_gate is byte-identical (the two keys are absent) and _apply_v2_gate is unaffected.
+                _gate_keys = _gate_keys + ("sdk_latest", "sdk_min_supported")
+            flag_gate = {k: flg.get(k) for k in _gate_keys}
     except Exception:
         pass
     halted_routes = []
