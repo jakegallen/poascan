@@ -90,6 +90,14 @@ NODE_V2_SCAN_MAX = 300   # POASCAN_SWAP_V2 only: cap on in-flight rows pulled in
 NODE_V2_LEFTBOOK_PER_RUN = 3     # WS33 item 4 (Round 12): extra open/delisted v2 offers that left the book, per run
 NODE_V2_LEFTBOOK_MIN_S = 180     # "left the book" = last seen open at least this long ago (matches the delisted heuristic)
 NODE_V2_LEFTBOOK_WINDOW_DEFAULT_S = 3600   # lookback when settle_grace + attest_window are not published
+R15_INFLIGHT_RECHECK_S = 30   # WS35 item 1: in-flight v2 fills recheck against GET /api/swaps/<id> every 30 s, not 600 s
+R15_INFLIGHT_PER_RUN = 6      # WS35 item 1: bounded per-run cap for the fast in-flight recheck (flag off: 0, unused)
+
+def _r15_ix():
+    """WS35: whether the Round 15 fill-indexing fixes are on, via the host hook (a host without it reads off, so the
+    indexer stays byte-identical to 87447980)."""
+    f = getattr(H, "swap_r15_mm_on", None)
+    return bool(f()) if f else False
 LANDED_KEYS = ("payment_landed",)
 # New names first. attestation_count and attestations_count are earlier aliases. qualified_attestations is the dropped name, used only when payment_attestations is absent.
 ATTS_KEYS = ("payment_attestations", "attestation_count", "attestations_count")
@@ -285,6 +293,15 @@ def apply_node(offer, d, now):
     _write_takes(offer, d, now)
     if not st:
         H.write("UPDATE swaps SET node_checked=?, node_err=? WHERE offer_id=?", (now, "no state", offer)); return None
+    if _r15_ix() and st != "filled":
+        # WS35 item 1 monotonic (flag off: unchanged): never overwrite a stored node_state 'filled' with a non-filled
+        # state. A lagging node or replica answering 'held' after 'filled' must not regress the row. Only the attempt
+        # markers are refreshed; the node_state and the fill fields stand. A linked cancel or published refund still
+        # moves the row through its own paths.
+        cur = H.q1("SELECT node_state FROM swaps WHERE offer_id=?", (offer,))
+        if cur and cur.get("node_state") == "filled":
+            H.write("UPDATE swaps SET node_checked=?, node_err=NULL, updated=? WHERE offer_id=?", (now, now, offer))
+            return "filled"
     H.write("UPDATE swaps SET node_state=?, node_state_ts=?, node_checked=?, node_err=NULL, payment_landed=?, payment_landed_at=?, node_atts=?, node_fill_atts=?, node_phase=?, qualified_atts=?, updated=? WHERE offer_id=?",
             (st, now, now, None if landed is None else (1 if landed else 0), landed_at, atts, _fill_store(fatts), phase, qatts, now, offer))
     return st
@@ -337,6 +354,45 @@ def _leftbook_v2_candidates(now, exclude):
     return out
 
 
+def _r15_inflight_candidates(now, exclude):
+    """WS35 item 1 (flag off: []): up to R15_INFLIGHT_PER_RUN in-flight v2 fills rechecked against GET /api/swaps/<id> on
+    the fast 30 s cadence (not the 600 s slow one), oldest attempt first, so a ledger-final fill and a node release show
+    within 60 s instead of 11 to 12 min. An offer qualifies when the node has not said filled yet and it is in flight: a
+    held node_state, a stored filled/held row, or a stored not-dropped swap-fill event, inside the settle grace + attest
+    window (so only genuinely in-flight offers keep minepoa load light). A row stops as soon as the node says filled
+    (the COALESCE guard). v2-only (version from the archived swap-offer body, read only and local, no upstream read).
+    Returns [] with the flag off, no host hook, or nothing qualifying, so node_candidates is byte-identical to 87447980."""
+    r15 = getattr(H, "swap_r15_mm_on", None)
+    if not (r15 and r15()):
+        return []
+    params = H.params() or {}
+    win = getattr(H, "swap_v2_settle_attest_window_s", None)
+    window = win(params) if win else NODE_V2_LEFTBOOK_WINDOW_DEFAULT_S
+    rows = H.q(
+        "SELECT offer_id FROM swaps WHERE COALESCE(node_state,'') <> 'filled' "
+        "AND (node_state='held' OR status IN ('held','filled') "
+        "OR offer_id IN (SELECT offer_id FROM swap_events WHERE kind='swap-fill' AND dropped=0)) "
+        "AND (node_checked IS NULL OR node_checked <= ?) "
+        "AND COALESCE(fill_ts, last_open_seen, created_ts, 0) >= ? "
+        "ORDER BY COALESCE(node_checked, 0), offer_id LIMIT ?",
+        (now - R15_INFLIGHT_RECHECK_S, now - window, R15_INFLIGHT_PER_RUN * 4))
+    if not rows:
+        return []
+    from . import store as S
+    bodies = S.offer_bodies([r["offer_id"] for r in rows])
+    out = []
+    for r in rows:
+        oid = r["offer_id"]
+        if oid in exclude:
+            continue
+        if H.swap_v2_version(bodies.get(oid))[0] != 2:
+            continue
+        out.append(oid)
+        if len(out) >= R15_INFLIGHT_PER_RUN:
+            break
+    return out
+
+
 def node_candidates(now, limit=NODE_PER_RUN):
     """Offers to read: a fill was submitted, or POAScan has them filled or held, the node has not said filled yet, and
     the last attempt is older than NODE_RECHECK_S (NODE_RECHECK_NEAR_QUORUM_S when payment_attestations or
@@ -384,6 +440,7 @@ def node_candidates(now, limit=NODE_PER_RUN):
                     if len(out) >= int(limit):
                         break
         out += _leftbook_v2_candidates(now, set(out))   # WS33 item 4: also recheck a few open/delisted v2 offers that left the book (flag off: [])
+        out += _r15_inflight_candidates(now, set(out))   # WS35 item 1: fast 30 s recheck of in-flight v2 fills (flag off: [])
         return out
     return [r["offer_id"] for r in H.q(
         "SELECT offer_id FROM swaps WHERE COALESCE(node_state,'') <> 'filled' AND (status IN ('filled','held') OR node_state='held' "
@@ -643,6 +700,8 @@ def resolve(offer, now=None):
         H.write("UPDATE swaps SET status='cancelled', cancel_txid=?, cancel_ts=?, taker=NULL, fill_txid=NULL, fill_ts=NULL, ext_ref=NULL, fill_usd=NULL, "
                 "updated=? WHERE offer_id=?", (w["txid"], w["ts"], now, offer))
     elif r.get("status") in ("filled", "cancelled"):   # no final settlement (dropped or never final): back to the book state
+        if _r15_ix() and r.get("status") == "filled":
+            return   # WS35 item 1 monotonic (flag off: unchanged): do not reset a filled row to the book state while its fill event is merely unchecked or temporarily dropped; a linked cancel (the branch above) or a published refund still moves it
         exp = r.get("expires_ts"); st = "expired" if exp is not None and exp <= now else ("open" if (r.get("last_open_seen") or 0) >= now - 180 else "delisted")
         H.write("UPDATE swaps SET status=?, taker=NULL, fill_txid=NULL, fill_ts=NULL, ext_ref=NULL, fill_usd=NULL, cancel_txid=NULL, cancel_ts=NULL, "
                 "updated=? WHERE offer_id=?", (st, now, offer))

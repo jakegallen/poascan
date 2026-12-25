@@ -2,6 +2,12 @@
 import json, time
 from . import host as H
 
+def _r15():
+    """WS35: whether the Round 15 fill-indexing fixes are on, via the host hook (a host without it reads off, so
+    effective() stays byte-identical to 87447980). Mirrors how the swap package reaches the other round flags."""
+    f = getattr(H, "swap_r15_mm_on", None)
+    return bool(f()) if f else False
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS swaps(offer_id TEXT PRIMARY KEY, maker TEXT, poa REAL, chain TEXT, asset TEXT, want REAL, pay_to TEXT,
   expires_ts INTEGER, created_ts INTEGER, status TEXT, taker TEXT, fill_txid TEXT, fill_ts INTEGER, ext_ref TEXT,
@@ -41,6 +47,12 @@ def effective(r, now=None):
     ns, st = r.get("node_state"), r.get("status")
     if st != "cancelled":
         if ns == "held":
+            # WS35 item 1 (flag off: unchanged): a ledger-final fill shows promptly. When resolve() has already stored
+            # status 'filled' from a final swap-fill event (and there is no cancel, guarded above), read 'filled' even
+            # while the stored node_state is still 'held', instead of waiting for the slow node recheck. The node stays
+            # the authority for release (node_state 'filled') and refunds; the caller adds the Settling label.
+            if _r15() and st == "filled":
+                return dict(r, status="filled")
             return dict(r, status="held")
         if st == "held":   # stored held from the book; the node has since moved it
             if ns == "filled": return dict(r, status="filled")

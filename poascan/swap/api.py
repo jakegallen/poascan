@@ -344,6 +344,13 @@ def _round12_api():
     return bool(f()) if f else False
 
 
+def _r15_api():
+    """WS35: whether the Round 15 fill-indexing fixes are on, via the host hook (a host without it reads off, so the
+    overlay stays byte-identical to 87447980)."""
+    f = getattr(H, "swap_r15_mm_on", None)
+    return bool(f()) if f else False
+
+
 def _settle_prio(r, has_event, now, r8=False, r10=False, detail=False):
     """The settlement-read priority of a row, or None when it should get no settlement read. An INGESTED row (the
     synthesized detail of an unarchived offer, _ingested set) ALWAYS gets its one settlement read (prio 0), whatever its
@@ -910,13 +917,20 @@ def _overlay_remember(offer):
     snap["_rank"] = _rank(offer.get("status"))
     with _OVERLAY_LOCK:
         prev = _OVERLAY.get(oid)
+        # WS35 item 1 monotonic (flag off: unchanged): merge forward only. A later lower-rank detail (for example a
+        # read-time 'held' after a 'filled') must not erase a remembered higher-rank snapshot and drop the offer from
+        # status=filled; keep the higher-rank snapshot. A linked cancel / refund is rank 2 and still overwrites.
+        keep_prev = bool(_r15_api() and prev is not None and prev[1].get("_rank", 0) > snap["_rank"])
+        store = prev[1] if keep_prev else snap
         if oid in _OVERLAY:
             del _OVERLAY[oid]
-        _OVERLAY[oid] = (time.time(), snap)
+        _OVERLAY[oid] = (time.time(), store)
         while len(_OVERLAY) > _OVERLAY_MAX:
             _OVERLAY.popitem(last=False)
     if prev is None:
         return True
+    if keep_prev:
+        return False
     p = prev[1]
     if _r11():
         # WS31 item 2c: report a change (so the caller drops the /swaps pins) when ANY remembered field changed, not only

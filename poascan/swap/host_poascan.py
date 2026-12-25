@@ -168,6 +168,13 @@ def swap_pre_mainnet_hardening_on():
     guard, the $5 USD notional and the volume-weighted median) stays byte-identical to 405cd558. From the shared helper."""
     from .. import swapv2 as _V2
     return _V2.hardening_on()
+def swap_r15_mm_on():
+    """WS35: whether the Round 15 market-maker / fill-indexing fixes are on (POASCAN_R15_MM_AND_INDEXING, exact "1").
+    Like the hardening hook it is NOT gated under POASCAN_SWAP_V2. A host without this hook reads off, so the swap
+    indexer cadence, read-time fill rule, monotonic status and book() last alignment stay byte-identical to 87447980.
+    From the shared helper."""
+    from .. import swapv2 as _V2
+    return _V2.r15_mm_on()
 # WS34 Addendum 1 C1: the request-path upstream read cap, exposed through the host door so poascan/swap/api.py does not
 # import the host app directly (the swap boundary check forbids a `..` import outside host*.py). CAP_TIMEOUT is this
 # host's sentinel; cap_upstream wraps the top-level indexer's cap and translates its sentinel to this one so api.py
