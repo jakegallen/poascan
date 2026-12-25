@@ -14,6 +14,7 @@ from . import errors as E
 from . import evm as _evm
 from .errors import SwapValidationError, SwapV2UnsupportedError
 from .swapguard import validate_swap_offer, is_swap_v2_offer
+from .swappayv1 import receipt_pay_gate as _receipt_pay_gate
 from .intents import (read_offer_intents, multi_intent_view, other_taker_intent_check, offer_state_of_row, checkin_outcome)
 from .swapintent import (V2_INTENT, V2_RESERVE_CODES, validate_v2_fill, build_v2_intent_reserve, read_v2_intent,
                          v2_intent_status_path, is_v2_paused)
@@ -992,7 +993,8 @@ def verify_offer_receipt(offer=None, offer_id=None, ref=None, taker=None, receip
     return {**out, "verified": ok, "reason": None if ok else "recv_sig does not verify against the want.to key for this offer, ref and terms"}
 
 
-def self_custody_broadcast_gate(minepoa, offer, ref, taker=None, receipt=None, recv_sig=None, offer_row=None, chain_id=None):
+def self_custody_broadcast_gate(minepoa, offer, ref, taker=None, receipt=None, recv_sig=None, offer_row=None, chain_id=None,
+                                receipt_reply=None, now_ts=None, now=time.time):
     """Taker side, self-custody payment gate (0.6.8 other_taker_intent guard, plus receipt verification).
     EXPERIMENTAL self-custody take (team #120): a self-custody taker cannot use /api/hosted/swap-intent (hosted credential required). It pays on
     the other chain itself, then submits a swap-fill through POST /api/submit with proof.recv_sig (required on mainnet).
@@ -1009,14 +1011,23 @@ def self_custody_broadcast_gate(minepoa, offer, ref, taker=None, receipt=None, r
     otc = other_taker_intent_check(ir["intents"], ref=ref, taker=taker, read=ir["read"], warming=ir["warming"], offer_state=offer_state)
     mine = next((x for x in ir["intents"] if x.get("ref") == ref), None)
     rv = verify_offer_receipt(row, offer_id=offer, ref=ref, taker=taker, receipt=receipt, recv_sig=recv_sig, chain_id=chain_id or POA_CHAIN_ID)
+    # WS32: the pure pay gate reads the receipt reply (or the receipt object) for do_not_pay and applies the v1 900 s cutoff from the
+    # offer row expires_ts. go is False on any do-not-pay signal or the cutoff. v2 keeps its own cutoff (not applied here).
+    row_body = row["body"] if isinstance(row, dict) and isinstance(row.get("body"), dict) else row
+    expires_ts = row_body.get("expires_ts") if isinstance(row_body, dict) and isinstance(row_body.get("expires_ts"), int) and not isinstance(row_body.get("expires_ts"), bool) else None
+    now_s = now_ts if isinstance(now_ts, int) and not isinstance(now_ts, bool) else int(now())
+    gate_reply = receipt_reply if receipt_reply is not None else (receipt if isinstance(receipt, dict) else {})
+    pay_gate = _receipt_pay_gate(gate_reply, expires_ts=expires_ts, now_ts=now_s, offer_version=2 if is_swap_v2_offer(row) else None)
     reasons = []
     if rv["verified"] is not True:
         reasons.append(f"{RECEIPT_NOT_VERIFIED}: {rv['reason'] or 'receipt not verified'}; do not pay before holding a verifying receipt")
+    if pay_gate["pay_ok"] is False:
+        reasons.append(f"pay_gate {pay_gate['reason']}: {pay_gate['next']}")
     if not otc["ok"]:
         reasons.append(otc["detail"])
     if mine and mine.get("broadcast") is True:
         reasons.append("your payment is already broadcast: go to the fill, do not broadcast again")
-    return {"go": not reasons, "offer": offer, "ref": ref, "taker": taker, "receipt_verified": rv["verified"] is True, "receipt_check": rv,
+    return {"go": not reasons, "offer": offer, "ref": ref, "taker": taker, "receipt_verified": rv["verified"] is True, "receipt_check": rv, "pay_gate": pay_gate,
             "intent": mine, "other_taker_intent": otc, "offer_state": offer_state,
             "intents_read": {"read": ir["read"], "warming": ir["warming"]}, "experimental": True,
             "fill": {"method": "POST", "path": "/api/submit",

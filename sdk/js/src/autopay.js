@@ -8,6 +8,8 @@ import { parseWarming, cleanText } from "./errors.js";
 import { normalizeIntent, offerStateOfRow, offerOpenOf, otherTakerIntentCheck, fillBeatsBook } from "./intents.js";
 import { POA_CHAIN_ID, verifyOfferReceipt } from "./selfcustody.js";
 import { offerTermsOf, compareOfferTerms } from "./autosign.js";
+import { isSwapV2Offer } from "./swapguard.js";
+import { V1_RECEIPT_CUTOFF_S } from "./swappayv1.js";
 import { riskLimits } from "./risk.js";
 
 const HEX64 = /^[0-9a-f]{64}$/i;
@@ -20,8 +22,8 @@ export const AUTO_PAY_MAX_BACKOFF_MS = 60000;
 export const AUTO_PAY_READ_TIMEOUT_MS = 60000;
 
 export const AUTO_PAY_SKIP_REASONS = Object.freeze(["opted_out", "no_payer", "no_intent", "ref_not_on_offer", "not_ready", "receipt_missing",
-  "receipt_not_verified", "terms_mismatch", "memo_mismatch", "other_taker_intent", "already_broadcast", "offer_not_open", "expired", "warming",
-  "intents_unreadable", "offer_unreadable", "duplicate_ref", "risk_limit", "kill_switch", "payer_declined", "pay_failed", "pay_unknown"]);
+  "receipt_not_verified", "terms_mismatch", "memo_mismatch", "other_taker_intent", "already_broadcast", "offer_not_open", "expired", "offer_expiring",
+  "do_not_pay", "warming", "intents_unreadable", "offer_unreadable", "duplicate_ref", "risk_limit", "kill_switch", "payer_declined", "pay_failed", "pay_unknown"]);
 
 // Process-wide: one payment per (offer, ref). attempted is set BEFORE the payer is called, so a crash mid-pay never pays twice.
 const PAID_REFS = new Map();   // `${offer}:${ref}` -> { at, state: "attempted" | "paid" | "unknown" | "failed" }
@@ -165,15 +167,16 @@ export function autoPayReceipts(minepoa, options = {}) {
     return { ir, or };
   }
 
-  async function receiptSig(mine, row) {
-    const held = sigIn(receipt);
-    if (held) return held;
-    const onIntent = sigIn(mine?.raw);
-    if (onIntent) return onIntent;
-    const onOffer = sigIn(row);
-    if (onOffer) return onOffer;
-    if (typeof readReceipt === "function") { try { return sigIn(await readReceipt({ offer: id, ref })); } catch { return null; } }
-    return null;
+  // WS32: a node do_not_pay signal (JSON boolean true) on any source blocks the payer. Checked on the receipt option, the taker intent
+  // row, the offer row and the readReceipt result (read only when no sig was found elsewhere, to keep the poll's read count unchanged).
+  const dnpOf = (o) => { const b = bodyOf(o); return !!(o && typeof o === "object" && o.do_not_pay === true) || !!(b && typeof b === "object" && b.do_not_pay === true); };
+  async function receiptInfo(mine, row) {
+    let doNotPay = dnpOf(receipt) || dnpOf(mine?.raw) || dnpOf(row);
+    let sig = sigIn(receipt) || sigIn(mine?.raw) || sigIn(row);
+    if (!sig && typeof readReceipt === "function") {
+      try { const rr = await readReceipt({ offer: id, ref }); sig = sigIn(rr); if (dnpOf(rr)) doNotPay = true; } catch { sig = null; }
+    }
+    return { sig, doNotPay };
   }
 
   /** Decide from one poll. */
@@ -186,6 +189,8 @@ export function autoPayReceipts(minepoa, options = {}) {
     const liveTerms = offerTermsOf(row, id, row?.cid ?? row?.chain_id ?? chainId ?? POA_CHAIN_ID);
     const state = offerStateOfRow(or.body, id);
     if (liveTerms.expiresTs != null && liveTerms.expiresTs <= now() / 1000) return { action: "skip", reason: "expired", detail: "the offer has expired", stop: true };
+    // WS32: a v1 offer inside the 900 s receipt cutoff can no longer have its payment broadcast; stop before paying. v2 keeps its own cutoff.
+    if (liveTerms.expiresTs != null && !isSwapV2Offer(row) && (liveTerms.expiresTs - now() / 1000) <= V1_RECEIPT_CUTOFF_S) return { action: "skip", reason: "offer_expiring", detail: `the offer is inside the ${V1_RECEIPT_CUTOFF_S} s receipt cutoff: do not pay`, stop: true };
     if (offerOpenOf(state) === false) return { action: "skip", reason: "offer_not_open", detail: `offer state ${state}`, stop: true };
     const rawList = listOf(ir.body).filter((x) => x && typeof x === "object");
     const intents = rawList.map((x, i) => ({ ...normalizeIntent(x, i), raw: x })).filter((x) => x.ref);
@@ -206,7 +211,9 @@ export function autoPayReceipts(minepoa, options = {}) {
     if (prev) return { action: "skip", reason: "duplicate_ref", detail: `this process already attempted a payment for this ref (${prev.state}); never pays twice`, stop: stopWhenPaid };
     if (!ignoreOwnLock && lock && typeof lock.has === "function" && (await lock.has(`autopay:${id}:${ref}`))) return { action: "skip", reason: "duplicate_ref", detail: "the lock store already holds a payment attempt for this ref", stop: stopWhenPaid };
     if (!ignoreOwnLock && await journalHasPay()) return { action: "skip", reason: "duplicate_ref", detail: "the journal already records a payment attempt for this ref", stop: stopWhenPaid };
-    const sig = await receiptSig(mine, row);
+    const info = await receiptInfo(mine, row);
+    if (info.doNotPay) return { action: "skip", reason: "do_not_pay", detail: "the node says do not pay (do_not_pay): do not broadcast this payment", stop: stopWhenPaid };
+    const sig = info.sig;
     if (!sig) return { action: "skip", reason: "receipt_missing", detail: "receipt_ready is true but the taker does not hold the receipt (recv_sig): pass receipt or readReceipt; never pay without a verifying receipt" };
     const tk = taker ?? mine.taker;
     const v = verifyOfferReceipt({ offer: row, offerId: id, ref, taker: tk, recvSig: sig, chainId: chainId ?? expected?.chainId ?? POA_CHAIN_ID });

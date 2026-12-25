@@ -154,7 +154,7 @@ class SelfCustodyTests(unittest.TestCase):
                           f"/api/swaps/{OFFER}": {"offer_id": OFFER, "state": "open"}})
         # #120: the taker must HOLD a receipt that verifies against the want.to key; without it, blocked.
         self.assertFalse(SC.self_custody_broadcast_gate(ok, OFFER, r["ref"], taker=r["taker"], offer_row=r["offer"])["go"])
-        g = SC.self_custody_broadcast_gate(ok, OFFER, r["ref"], taker=r["taker"], offer_row=r["offer"], recv_sig=r["recvSig"])
+        g = SC.self_custody_broadcast_gate(ok, OFFER, r["ref"], taker=r["taker"], offer_row=r["offer"], recv_sig=r["recvSig"], now_ts=V["offer"]["body"]["ts"])
         self.assertTrue(g["go"], g["reasons"])
         self.assertTrue(g["receipt_verified"])
         nr = MockMinepoa({f"/api/swap-intents/{OFFER}": {"intents": [{"ref": r["ref"], "taker": r["taker"], "created": 100, "receipt_ready": False}]}})
@@ -219,7 +219,7 @@ class SelfCustodyTests(unittest.TestCase):
     def test_120_gate_no_intent_needed(self):
         r = V["receipt"]
         mp = MockMinepoa({f"/api/swap-intents/{OFFER}": {"intents": []}, f"/api/swaps/{OFFER}": {"offer_id": OFFER, "state": "open"}})
-        g = SC.self_custody_broadcast_gate(mp, OFFER, r["ref"], taker=r["taker"], offer_row=r["offer"], receipt={"recv_sig": r["recvSig"]})
+        g = SC.self_custody_broadcast_gate(mp, OFFER, r["ref"], taker=r["taker"], offer_row=r["offer"], receipt={"recv_sig": r["recvSig"]}, now_ts=V["offer"]["body"]["ts"])
         self.assertTrue(g["go"], g["reasons"])
         bad = SC.self_custody_broadcast_gate(mp, OFFER, "anotherRef", taker=r["taker"], offer_row=r["offer"], recv_sig=r["recvSig"])
         self.assertFalse(bad["go"]); self.assertTrue(any(x.startswith("receipt_not_verified") for x in bad["reasons"]))

@@ -132,7 +132,7 @@ test("selfCustodyBroadcastGate: other taker's signed intent blocks; own ready in
     [`/api/swaps/${OFFER}`]: { offer_id: OFFER, state: "open" } });
   // #120: the taker must HOLD a receipt that verifies against the want.to key; without it, blocked.
   assert.equal((await SC.selfCustodyBroadcastGate(okMp, { offer: OFFER, ref: r.ref, taker: r.taker, offerRow: r.offer })).go, false);
-  const g = await SC.selfCustodyBroadcastGate(okMp, { offer: OFFER, ref: r.ref, taker: r.taker, offerRow: r.offer, recvSig: r.recvSig });
+  const g = await SC.selfCustodyBroadcastGate(okMp, { offer: OFFER, ref: r.ref, taker: r.taker, offerRow: r.offer, recvSig: r.recvSig, nowTs: V.offer.body.ts });
   assert.equal(g.go, true, JSON.stringify(g.reasons));
   assert.equal(g.receiptVerified, true);
   const notReady = mockMinepoa({ [`/api/swap-intents/${OFFER}`]: { intents: [{ ref: r.ref, taker: r.taker, created: 100, receipt_ready: false, broadcast: false }] } });
@@ -206,7 +206,7 @@ test("#120 verifyOfferReceipt: verifies against want.to for the exact offer, ref
 test("#120 gate: no held receipt, bad receipt or other taker blocks; no intent needed for a self-custody taker", async () => {
   const r = V.receipt;
   const mp = mockMinepoa({ [`/api/swap-intents/${OFFER}`]: { intents: [] }, [`/api/swaps/${OFFER}`]: { offer_id: OFFER, state: "open" } });
-  const g = await SC.selfCustodyBroadcastGate(mp, { offer: OFFER, ref: r.ref, taker: r.taker, offerRow: r.offer, receipt: { recv_sig: r.recvSig } });
+  const g = await SC.selfCustodyBroadcastGate(mp, { offer: OFFER, ref: r.ref, taker: r.taker, offerRow: r.offer, receipt: { recv_sig: r.recvSig }, nowTs: V.offer.body.ts });
   assert.equal(g.go, true, JSON.stringify(g.reasons));
   const bad = await SC.selfCustodyBroadcastGate(mp, { offer: OFFER, ref: "anotherRef", taker: r.taker, offerRow: r.offer, recvSig: r.recvSig });
   assert.equal(bad.go, false); assert.ok(bad.reasons.some((x) => x.startsWith("receipt_not_verified")));

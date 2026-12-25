@@ -6,6 +6,7 @@
 import { PoascanError, Unauthorized, FlowStopped, WaitTimeout, ReauthRequired, SlotLatched, OutcomeUnknown, classifyError, parseWarming, normalizeFee, cleanText, isMissing } from "./errors.js";
 import { newIdempotencyKey, quoteToTake, preflight, fillConfirmed, fillIdOf, stuckClock, attestationsOf, isIdempotencyKey, awaitingAttestationOf, askPricePer1M, bestSameSideAskPx, offMarketCheck, makerAddr, bookReadState, swapOf } from "./plan.js";
 import { validateSwapAsk } from "./swapguard.js";
+import { receiptPayGate } from "./swappayv1.js";
 import { v2MinWant, v2CancelGuard } from "./swapintent.js";
 import { v2StatusGate } from "./swapgate.js";
 import { resolveOfferVersion } from "./selfcustody.js";
@@ -1310,15 +1311,21 @@ export async function readReceiptState(minepoa, offer, ref, signal, opts = {}) {
   const timeoutMs = Number.isFinite(Number(opts.timeoutMs)) && Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : RECEIPT_READ_TIMEOUT_MS;
   const role = typeof opts.role === "string" ? opts.role.toLowerCase() : null;
   const makerRead = { method: "GET", path: `/api/swap-intents/${offer}`, note: "maker-side read: public, no bearer; swap-receipt is taker-only (403 for makers, W21)" };
+  // WS32: the pure pay gate reads the swap-receipt body for do_not_pay and (when expiresTs is supplied) the v1 900 s cutoff. The
+  // swap-intents fallback (maker role, 403 or timeout) carries no do_not_pay, so doNotPay is null there and the gate uses the cutoff only.
+  const gateOpts = { expiresTs: Number.isInteger(opts.expiresTs) ? opts.expiresTs : undefined, nowTs: Number.isInteger(opts.nowTs) ? opts.nowTs : undefined, offerVersion: opts.offerVersion };
+  const gateOf = (body) => receiptPayGate(body && typeof body === "object" ? body : {}, gateOpts);
   if (role === "maker") {
     const ir = await readOfferIntents(minepoa, offer, signal);
-    return { ...fromIntents(ir, ref), status: null, timedOut: false, role: "maker", makerRead, swapReceipt: "skipped: swap-receipt is taker-only (403 for makers)" };
+    return { ...fromIntents(ir, ref), status: null, timedOut: false, role: "maker", makerRead, swapReceipt: "skipped: swap-receipt is taker-only (403 for makers)", doNotPay: null, doNotPayReason: null, payGate: gateOf({}) };
   }
   try {
     const r = await minepoa.read(`/api/hosted/swap-receipt?${new URLSearchParams({ offer, ref }).toString()}`, { signal, timeoutMs, maxRetries: 0, failover: false });
     const w = explicitWarming(r, null);
-    if (w.warming) return { read: false, status: 200, source: "swap_receipt", warming: true, retryAfterSeconds: w.retryAfterSeconds, receiptReady: null, broadcast: null, state: r && typeof r === "object" ? r : null, reason: "swap-receipt answered with a warming body; retry later" };
-    return { read: true, status: 200, source: "swap_receipt", warming: false, retryAfterSeconds: null, receiptReady: receiptSignedOf(r) === true, broadcast: broadcastOf(r), state: r && typeof r === "object" ? r : null };
+    const dnp = !!(r && typeof r === "object" && r.do_not_pay === true);
+    const gate = gateOf(r);
+    if (w.warming) return { read: false, status: 200, source: "swap_receipt", warming: true, retryAfterSeconds: w.retryAfterSeconds, receiptReady: null, broadcast: null, state: r && typeof r === "object" ? r : null, reason: "swap-receipt answered with a warming body; retry later", doNotPay: dnp, doNotPayReason: dnp ? gate.reason : null, payGate: gate };
+    return { read: true, status: 200, source: "swap_receipt", warming: false, retryAfterSeconds: null, receiptReady: receiptSignedOf(r) === true, broadcast: broadcastOf(r), state: r && typeof r === "object" ? r : null, doNotPay: dnp, doNotPayReason: dnp ? gate.reason : null, payGate: gate };
   } catch (e) {
     const w = explicitWarming(e?.body, e);
     const status = e?.status ?? null;
@@ -1330,10 +1337,10 @@ export async function readReceiptState(minepoa, offer, ref, signal, opts = {}) {
       const ir = await readOfferIntents(minepoa, offer, signal);
       const fb = fromIntents(ir, ref);
       return { ...base, ...fb, status, swapReceiptStatus: status, timedOut, reread: timedOut ? "idempotent re-read of swap-intents after the swap-receipt timeout; nothing resent" : null,
-        makerRead: forbidden ? makerRead : null, resend: false,
+        makerRead: forbidden ? makerRead : null, resend: false, doNotPay: null, doNotPayReason: null, payGate: gateOf({}),
         reason: fb.read ? (forbidden ? base.reason : `${base.reason}; read from swap-intents instead`) : `${base.reason}; swap-intents: ${fb.reason}` };
     }
-    return base;
+    return { ...base, doNotPay: null, doNotPayReason: null, payGate: gateOf(e?.body) };
   }
 }
 

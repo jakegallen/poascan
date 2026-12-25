@@ -5,6 +5,7 @@
 // The hosted bearer path (flow.js) is untouched. Browser safe: WebCrypto only, no node: imports.
 import { cleanText, SwapValidationError, SwapV2UnsupportedError } from "./errors.js";
 import { validateSwapOffer, isSwapV2Offer } from "./swapguard.js";
+import { receiptPayGate } from "./swappayv1.js";
 import { verifyEip191, isEvmChain } from "./evm.js";
 import { readOfferIntents, multiIntentView, otherTakerIntentCheck, offerStateOfRow, checkinOutcome } from "./intents.js";
 import { V2_INTENT, V2_RESERVE_CODES, validateV2Fill, buildV2IntentReserve, readV2Intent, v2IntentStatusPath, isV2Paused } from "./swapintent.js";
@@ -911,7 +912,7 @@ export function verifyOfferReceipt({ offer, offerId, ref, taker, receipt, recvSi
  * no other taker's intent is signed or broadcast, and the offer is open. A verifying receipt blocks the maker's cancel and the auto-refund.
  * Nobody should pay before holding a verifying receipt. Read only; nothing is sent.
  */
-export async function selfCustodyBroadcastGate(minepoa, { offer, ref, taker, receipt, recvSig, offerRow, chainId, signal } = {}) {
+export async function selfCustodyBroadcastGate(minepoa, { offer, ref, taker, receipt, recvSig, receiptReply, offerRow, chainId, nowTs, now = Date.now, signal } = {}) {
   if (!HEX64.test(String(offer || ""))) throw new TypeError("offer must be a 64-hex offer id");
   if (typeof ref !== "string" || !ref) throw new TypeError("ref is required");
   const ir = await readOfferIntents(minepoa, offer, signal);
@@ -921,12 +922,20 @@ export async function selfCustodyBroadcastGate(minepoa, { offer, ref, taker, rec
   const otc = otherTakerIntentCheck(ir.intents, { ref, taker, read: ir.read, warming: ir.warming, offerState });
   const mine = ir.intents.find((x) => x.ref === ref) || null;
   const rv = verifyOfferReceipt({ offer: row, offerId: offer, ref, taker, receipt, recvSig, chainId: chainId ?? POA_CHAIN_ID });
+  // WS32: the pure pay gate reads the receipt reply (or the receipt object) for do_not_pay and applies the v1 900 s cutoff from the
+  // offer row expires_ts. go is false on any do-not-pay signal or the cutoff. v2 keeps its own cutoff (not applied here).
+  const rowBody = row && typeof row === "object" && row.body && typeof row.body === "object" ? row.body : row;
+  const expiresTs = rowBody && Number.isInteger(rowBody.expires_ts) ? rowBody.expires_ts : null;
+  const nowS = Number.isInteger(nowTs) ? nowTs : Math.floor(now() / 1000);
+  const gateReply = receiptReply ?? (receipt && typeof receipt === "object" ? receipt : {});
+  const payGate = receiptPayGate(gateReply, { expiresTs: expiresTs ?? undefined, nowTs: nowS, offerVersion: isSwapV2Offer(row) ? 2 : undefined });
   const reasons = [];
   if (rv.verified !== true) reasons.push(`${RECEIPT_NOT_VERIFIED}: ${rv.reason || "receipt not verified"}; do not pay before holding a verifying receipt`);
+  if (payGate.payOk === false) reasons.push(`pay_gate ${payGate.reason}: ${payGate.next}`);
   if (!otc.ok) reasons.push(otc.detail);
   if (mine && mine.broadcast === true) reasons.push("your payment is already broadcast: go to the fill, do not broadcast again");
   const go = reasons.length === 0;
-  return { go, offer, ref, taker: taker ?? null, receiptVerified: rv.verified === true, receiptCheck: rv, intent: mine, otherTakerIntent: otc, offerState,
+  return { go, offer, ref, taker: taker ?? null, receiptVerified: rv.verified === true, receiptCheck: rv, payGate, intent: mine, otherTakerIntent: otc, offerState,
     intentsRead: { read: ir.read, warming: ir.warming }, experimental: true,
     fill: { method: "POST", path: "/api/submit", note: "after your external payment lands: build the swap-fill with buildSelfCustodyFill (proof.recv_sig required on mainnet), sign with your hook, submit once" },
     broadcastRequest: { method: "GET", path: "/api/hosted/swap-broadcast", query: { offer, ref }, note: "hosted route only; a self-custody taker broadcasts its own signed external payment on its chain, only when go is true" },
