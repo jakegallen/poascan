@@ -228,6 +228,7 @@ def render(facts, extra, built_at, now):
     else:
         body["last_incident"] = _last_incident_from(facts, now)
     _legacy(body)
+    _apply_status_consistency(body, flag)   # WS34 item 8 (off by default): never state "available" while available is false
     return body
 
 
@@ -361,7 +362,6 @@ def _legacy(body):
         maint_unknown = body["stale"] or body["join"]["maintenance"]["state"] != "OK"
         body["maintenance_active"] = bool(maint_unknown or body["join"]["maintenance"]["state"] == "DOWN")
     if "status" not in body: body["status"] = "unknown"
-    _apply_status_consistency(body, flag)   # WS34 item 8 (off by default): never state "available" while available is false
     return body
 
 
