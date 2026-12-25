@@ -126,9 +126,23 @@ class TestSwapGuard(unittest.TestCase):
         args = dict(from_=V["maker"], nonce=1, cid="poa-mainnet-1", chains_check=False, want=o["want"], expires_ts=o["expires_ts"], memo="", ts=o["ts"])
         good = build_unsigned_tx(NoNet(), "swap-offer", amount=o["amount"], **args)
         self.assertTrue(good["ok"])
-        for extra in [{"v": 2}, {"release": "attested"}, {"raw": "AA=="}, {"proof": {"chain": "solana", "ref": "x"}}]:
-            with self.assertRaises(SwapV2UnsupportedError):
+        # 0.10.1 (WS33 item 2): a v2 offer (v: 2, native want) now BUILDS, nested and attested
+        v2 = build_unsigned_tx(NoNet(), "swap-offer", amount=o["amount"], **dict(args, v=2))
+        self.assertTrue(v2["ok"]); self.assertEqual(v2["version"], 2); self.assertEqual(v2["release"], "attested")
+        self.assertEqual(v2["unsigned"]["v"], 2); self.assertEqual(v2["unsigned"]["release"], "attested")
+        # release without v: 2 is v2_release_without_v
+        try:
+            build_unsigned_tx(NoNet(), "swap-offer", amount=o["amount"], **dict(args, release="attested"))
+            self.fail("release without v should raise")
+        except SwapV2UnsupportedError as e:
+            self.assertEqual(getattr(e, "reason", None), "v2_release_without_v")
+        # raw/proof are not valid on a swap-offer: v2_bad_request
+        for extra in [{"raw": "AA=="}, {"proof": {"chain": "solana", "ref": "x"}}]:
+            try:
                 build_unsigned_tx(NoNet(), "swap-offer", amount=o["amount"], **dict(args, **extra))
+                self.fail("raw/proof on offer should raise")
+            except SwapV2UnsupportedError as e:
+                self.assertEqual(getattr(e, "reason", None), "v2_bad_request")
         try:
             build_unsigned_tx(NoNet(), "swap-offer", amount=o["amount"], **dict(args, v=3))
             self.fail("v=3 should raise")
@@ -140,15 +154,24 @@ class TestSwapGuard(unittest.TestCase):
                 build_unsigned_tx(NoNet(), "swap-offer", amount=o["amount"], **dict(args, want=w))
 
     def test_build_self_custody_fill_guards(self):
-        base = dict(from_=V["maker"], offer=V.get("receipt", {}).get("offerId", "a" * 64), chain="solana", ref="r" * 40,
-                    recv_sig=V.get("fillWithReceipt", {}).get("body", {}).get("proof", {}).get("recv_sig", "11111111"))
-        v2 = build_self_custody_fill(NoNet(), offer_row={"v": 2, "release": "attested"}, **base)
-        self.assertFalse(v2["ok"])
-        self.assertEqual(v2["reason"], "swap_v2_unsupported")
-        with self.assertRaises(SwapV2UnsupportedError):
-            build_self_custody_fill(NoNet(), raw="AA==", **base)
-        with self.assertRaises(SwapV2UnsupportedError):
-            build_self_custody_fill(NoNet(), v=2, **base)
+        offer = V.get("receipt", {}).get("offerId", "a" * 64)
+        net = dict(from_=V["maker"], offer=offer, nonce=1, cid="poa-mainnet-1", chain="solana", ref="5" * 80, raw="QUJD")
+        # 0.10.1 (WS33 item 2): a v2 fill (v: 2, raw, no recv_sig) now BUILDS, pointed at the intent path
+        built = build_self_custody_fill(NoNet(), v=2, **net)
+        self.assertTrue(built["ok"]); self.assertEqual(built["version"], 2); self.assertEqual(built["submit"]["path"], "/api/swap-v2-intent")
+        self.assertEqual(built["unsigned"]["proof"]["chain"], "solana")
+        # recv_sig is not used on a v2 fill: refused, never dropped
+        try:
+            build_self_custody_fill(NoNet(), v=2, recv_sig="11111111", **net)
+            self.fail("recv_sig on v2 should raise")
+        except SwapV2UnsupportedError as e:
+            self.assertEqual(getattr(e, "reason", None), "v2_bad_request")
+        # a v2 offer_row with a v1-style recv_sig call is refused (funds guard)
+        try:
+            build_self_custody_fill(NoNet(), recv_sig="11111111", offer_row={"v": 2, "release": "attested"}, **net)
+            self.fail("recv_sig on a v2 offer_row should raise")
+        except SwapV2UnsupportedError as e:
+            self.assertEqual(getattr(e, "reason", None), "v2_bad_request")
 
     def test_error_class_compat(self):
         self.assertIsInstance(SwapValidationError("x"), ValueError)

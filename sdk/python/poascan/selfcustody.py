@@ -16,7 +16,7 @@ from .errors import SwapValidationError, SwapV2UnsupportedError
 from .swapguard import validate_swap_offer, is_swap_v2_offer
 from .swappayv1 import receipt_pay_gate as _receipt_pay_gate, read_swap_refusal as _read_swap_refusal, V1_RECEIPT_CUTOFF_S
 from .intents import (read_offer_intents, multi_intent_view, other_taker_intent_check, offer_state_of_row, checkin_outcome)
-from .swapintent import (V2_INTENT, V2_RESERVE_CODES, validate_v2_fill, build_v2_intent_reserve, read_v2_intent,
+from .swapintent import (V2_INTENT, V2_RESERVE_CODES, validate_v2_fill, validate_v2_offer, build_v2_intent_reserve, read_v2_intent,
                          v2_intent_status_path, is_v2_paused)
 
 POA_CHAIN_ID = "poa-mainnet-1"
@@ -368,6 +368,102 @@ def self_custody_maker_preflight(minepoa, maker=None, want=None, chain=None, wan
             "mapped": mapped, "verified": verified, "registry_read": reg is not None, "next_step": None if ok else CHAINS_UPDATE_NEXT_STEP}
 
 
+# ---------- swap v2 (attested release) builders (0.10.1, WS33 item 2) ----------
+# Pure, offline, keyless: these only SHAPE the unsigned body a caller then signs with their own hook. The SDK signs
+# nothing and broadcasts nothing; the signed payment bytes (proof.raw) are never logged or echoed. JS and Python are in
+# unison, so the canonical signing text is identical.
+_V2_FILL_CHAINS = ("solana", "ethereum", "base")
+_V2_EVM_REF = re.compile(r"^0x[0-9a-f]{64}$")        # a lowercase 0x EVM tx hash; an uppercase hash is refused
+_V2_BASE64 = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")   # standard base64 (padding optional)
+_V2_RAW_MAX_CHARS = 8192                             # go.md: proof.raw is at most 8192 characters
+
+
+def _v2_ref_valid_for_chain(chain, ref):
+    if not isinstance(ref, str) or ref == "":
+        return False
+    if chain == "solana":
+        try:
+            return len(base58_decode(ref)) > 0
+        except Exception:
+            return False
+    return bool(_V2_EVM_REF.match(ref))   # ethereum / base: lowercase 0x + 64 hex, so an uppercase hash is refused
+
+
+def _v2_raw_valid(raw):
+    return isinstance(raw, str) and 0 < len(raw) <= _V2_RAW_MAX_CHARS and bool(_V2_BASE64.match(raw))
+
+
+def _classify_v2_build(type_, fields):
+    """Decide whether a swap-offer / swap-fill build is v2, refusing the malformed v2 shapes with a typed error exactly
+    as the node would (v2_unknown_version, v2_release_without_v, v2_bad_request). Returns "offer", "fill" or None (a v1
+    build; then _fields_for runs unchanged and the body is byte-identical to 0.10.0). Presence is key-in-fields, matching
+    the JS undefined check."""
+    has_v = "v" in fields
+    v_is_two = fields.get("v") in (2, "2")
+    if type_ == "swap-offer":
+        has_release = "release" in fields
+        if not (has_v or has_release or "raw" in fields or "proof" in fields):
+            return None
+        if "raw" in fields or "proof" in fields:
+            raise SwapV2UnsupportedError("raw and proof are not valid on a swap-offer; the node answers v2_bad_request", reason="v2_bad_request")
+        if has_v and not v_is_two:
+            raise SwapV2UnsupportedError("unknown swap version on a self-custody builder; the node answers v2_unknown_version", reason="v2_unknown_version")
+        if not has_v and has_release:
+            raise SwapV2UnsupportedError("release without v: 2 is refused; the node answers v2_release_without_v", reason="v2_release_without_v")
+        release = "attested" if "release" not in fields else fields.get("release")
+        if release != "attested":
+            raise SwapV2UnsupportedError('a v2 swap-offer release must be "attested"; the node answers v2_bad_request', reason="v2_bad_request")
+        return "offer"
+    # swap-fill
+    proof = fields.get("proof")
+    has_raw = "raw" in fields or (isinstance(proof, dict) and "raw" in proof)
+    if not (has_v or has_raw):
+        return None
+    if has_v and not v_is_two:
+        raise SwapV2UnsupportedError("unknown swap version on a self-custody builder; the node answers v2_unknown_version", reason="v2_unknown_version")
+    if not has_v and has_raw:
+        raise SwapV2UnsupportedError("a v2 swap-fill must carry v: 2; the node answers v2_unknown_version", reason="v2_unknown_version")
+    return "fill"
+
+
+def _v2_offer_fields(f):
+    """Nested v2 swap-offer fields from either a nested want or a flat plan body (chain, asset, want_amount, to)."""
+    if not _AMOUNT.match(str(f.get("amount", ""))):
+        raise ValueError("amount must be a decimal POA string")
+    w = f.get("want") if isinstance(f.get("want"), dict) else {"chain": f.get("chain"), "asset": f.get("asset"), "amount": f.get("want_amount"), "to": f.get("to")}
+    if not (w.get("chain") and w.get("asset") and w.get("amount") is not None and w.get("to")):
+        raise ValueError("want {chain, asset, amount, to} is required")
+    if not isinstance(f.get("expires_ts"), int) or isinstance(f.get("expires_ts"), bool):
+        raise ValueError("expires_ts (unix seconds) is required")
+    return {"type": "swap-offer", "amount": str(f["amount"]),
+            "want": {"chain": w["chain"], "asset": w["asset"], "amount": str(w["amount"]), "to": w["to"]},
+            "expires_ts": f["expires_ts"], "memo": f.get("memo", ""), "v": 2, "release": "attested"}
+
+
+def _v2_fill_fields(f):
+    """Nested v2 swap-fill fields {type, offer, v: 2, proof: {chain, ref, raw}} from a nested proof or flat chain/ref/raw.
+    recv_sig on a v2 fill is refused (never silently dropped). proof.raw is never logged."""
+    proof_in = f.get("proof") if isinstance(f.get("proof"), dict) else {}
+    if "recv_sig" in f or "recvSig" in f or "recv_sig" in proof_in or "recvSig" in proof_in:
+        raise SwapV2UnsupportedError("recv_sig is not used on a v2 fill; the node answers v2_bad_request", reason="v2_bad_request")
+    offer = f.get("offer")
+    chain = str(proof_in.get("chain") if proof_in.get("chain") is not None else (f.get("chain") or "")).lower()
+    ref = proof_in.get("ref") if proof_in.get("ref") is not None else f.get("ref")
+    raw = proof_in.get("raw") if proof_in.get("raw") is not None else f.get("raw")
+    issues = []
+    if not _HEX64.match(str(offer or "")):
+        issues.append({"code": "v2_bad_request", "msg": "offer must be a 64-hex offer id"})
+    if chain not in _V2_FILL_CHAINS:
+        issues.append({"code": "chain_unsupported", "msg": "proof.chain must be solana, ethereum or base"})
+    elif not _v2_ref_valid_for_chain(chain, ref):
+        issues.append({"code": "v2_bad_request", "msg": "proof.ref must match the chain (base58 Solana signature, or a lowercase 0x EVM tx hash)"})
+    if not _v2_raw_valid(raw):
+        issues.append({"code": "v2_bad_request", "msg": "proof.raw must be non-empty base64 of at most 8192 characters"})
+    if issues:
+        raise SwapValidationError("swap-fill (v2) failed validation", issues=issues)
+    return {"type": "swap-fill", "offer": str(offer), "v": 2, "proof": {"chain": chain, "ref": ref, "raw": raw}}
+
+
 # ---------- unsigned PoA txs ----------
 def _fields_for(type_, f):
     if type_ == "transfer":
@@ -409,23 +505,33 @@ def build_unsigned_tx(minepoa, type, from_=None, signer=None, nonce=None, cid=No
     addr = from_ or (_hook_parts(signer)[0] if signer is not None else None)
     if not _POA_ADDR.match(str(addr or "")):
         raise ValueError("from_ (or signer.address) must be a poa1 address")
-    # S9 part 1: refuse swap v2 (attested release) at the builder. No silent drop of v, release, raw or proof; a v other than 2
-    # answers v2_unknown_version at the node. Part 2 adds the real v2 builders; until then take a v2 offer through the node intent path (POST /api/swap-v2-intent).
-    if type in ("swap-offer", "swap-fill"):
-        present = [k for k in ("v", "release", "raw", "proof") if fields.get(k) is not None]
-        if present:
-            bad_v = fields.get("v") is not None and fields.get("v") != 2 and fields.get("v") != "2"
-            raise SwapV2UnsupportedError("unknown swap version on a self-custody builder; the node answers v2_unknown_version" if bad_v else
-                                         "swap v2 take goes through the node intent path (POST /api/swap-v2-intent); this SDK version does not build the v2 fill yet",
-                                         reason="v2_unknown_version" if bad_v else "swap_v2_builder_unavailable")
     eff_ts = ts if isinstance(ts, int) and not isinstance(ts, bool) else int(now())
-    f = _fields_for(type, fields)
-    # S9 part 1: validate the ask, the POA amount and the TTL before signing (runs even when chains_check is False).
-    if type == "swap-offer":
-        off = validate_swap_offer(amount=f["amount"], want=f["want"], expires_ts=f["expires_ts"], ts=eff_ts)
-        if not off["ok"]:
-            raise SwapValidationError("swap-offer failed validation", issues=off["issues"])
-    # F50: a self-custody swap-offer is refused by the node unless want.to is the maker's verified chains-map address.
+    # 0.10.1 (WS33 item 2): build the swap v2 (attested release) body instead of refusing it. _classify_v2_build returns
+    # the v2 kind (or None for a v1 build; then _fields_for runs unchanged and the body is byte-identical to 0.10.0). A v
+    # other than 2 is v2_unknown_version; a release without v: 2 is v2_release_without_v; raw/proof on an offer or recv_sig
+    # on a fill is v2_bad_request. The SDK still signs nothing and broadcasts nothing; proof.raw is never logged.
+    v2_kind = _classify_v2_build(type, fields) if type in ("swap-offer", "swap-fill") else None
+    v2_result = None
+    if v2_kind == "offer":
+        f = _v2_offer_fields(fields)
+        chk = validate_v2_offer(amount=f["amount"], want=f["want"], expires_ts=f["expires_ts"], ts=eff_ts)
+        if not chk["ok"]:
+            raise SwapValidationError("swap-offer (v2) failed validation", issues=chk["issues"])
+        v2_result = {"version": 2, "release": "attested"}
+    elif v2_kind == "fill":
+        f = _v2_fill_fields(fields)
+        chk = validate_v2_fill(f)   # the shared envelope check, run on the built body before returning
+        if not chk["ok"]:
+            raise SwapValidationError("swap-fill (v2) failed validation", issues=chk["issues"])
+        v2_result = {"version": 2, "submit": {"method": "POST", "path": V2_INTENT["self_custody_path"], "body_key": "fill"}}
+    else:
+        f = _fields_for(type, fields)
+        # S9 part 1: validate the ask, the POA amount and the TTL before signing (runs even when chains_check is False).
+        if type == "swap-offer":
+            off = validate_swap_offer(amount=f["amount"], want=f["want"], expires_ts=f["expires_ts"], ts=eff_ts)
+            if not off["ok"]:
+                raise SwapValidationError("swap-offer failed validation", issues=off["issues"])
+    # F50: a self-custody swap-offer (v1 or v2) is refused by the node unless want.to is the maker's verified chains-map address.
     if type == "swap-offer" and chains_check is not False:
         pre = self_custody_maker_preflight(minepoa, maker=addr, want=f["want"])
         if not pre["ok"]:
@@ -446,8 +552,15 @@ def build_unsigned_tx(minepoa, type, from_=None, signer=None, nonce=None, cid=No
         chain_id = c["chain_id"]
     unsigned = {**f, "from": addr, "nonce": next_nonce, "parents": [], "ts": eff_ts, "cid": chain_id}
     text = poa_canonical(unsigned)
-    return {"ok": True, "unsigned": unsigned, "signing_text": text, "signing_bytes": text.encode("utf-8"), "from": addr, "nonce": next_nonce,
-            "cid": chain_id, "note": "unsigned: pass to sign_tx(built, signer). One tx at a time per key; wait for its receipt before the next."}
+    note = ("unsigned v2 fill: sign with sign_tx(built, signer), then reserve via build_v2_intent_reserve (POST /api/swap-v2-intent, body key fill). "
+            "The external payment is signed but NOT broadcast; a v2 fill is never submitted to POST /api/submit."
+            if v2_kind == "fill" else
+            "unsigned: pass to sign_tx(built, signer). One tx at a time per key; wait for its receipt before the next.")
+    out = {"ok": True, "unsigned": unsigned, "signing_text": text, "signing_bytes": text.encode("utf-8"), "from": addr, "nonce": next_nonce,
+           "cid": chain_id, "note": note}
+    if v2_result:
+        out.update(v2_result)
+    return out
 
 
 def sign_tx(built, signer):
@@ -1070,13 +1183,16 @@ def build_self_custody_fill(minepoa, signer=None, from_=None, offer=None, chain=
                             offer_version_cache=None):
     """Build the unsigned self-custody swap-fill tx for POST /api/submit. proof.recv_sig is REQUIRED (mainnet: without it the fill never releases).
     When offer_row is passed, recv_sig must verify against the want.to key for this offer, ref and taker, else blocked. Nothing is signed or sent."""
-    # S9 part 1: a v2 fill (v, raw or proof.raw) is not built by this SDK version; refuse rather than build a v1-shaped fill that loses funds.
-    if v is not None or raw is not None or (isinstance(proof, dict) and proof.get("raw") is not None):
-        raise SwapV2UnsupportedError(reason="swap_v2_builder_unavailable")
-    # A v1 pay on a v2 offer is refused by the node after the external payment lands, so this is a funds guard: refuse before paying.
-    if is_swap_v2_offer(offer_row):
-        return {"ok": False, "reason": "swap_v2_unsupported", "offer_row": offer_row, "unsigned": None,
-                "detail": "this offer is swap v2 (attested release); this SDK version does not build the v2 fill yet. Take it through the node intent path (POST /api/swap-v2-intent)."}
+    # 0.10.1 (WS33 item 2): build the v2 fill instead of refusing it when the call is v2 (v: 2, raw/proof.raw, or a v2
+    # offer_row). recv_sig is not used on a v2 fill (refused, never dropped). The built fill goes to the intent path
+    # (POST /api/swap-v2-intent) via build_v2_intent_reserve, never to POST /api/submit; the payment is signed, not broadcast.
+    wants_v2 = v in (2, "2") or raw is not None or (isinstance(proof, dict) and proof.get("raw") is not None) or is_swap_v2_offer(offer_row)
+    if wants_v2:
+        if recv_sig is not None:
+            raise SwapV2UnsupportedError("recv_sig is not used on a v2 fill; the node answers v2_bad_request", reason="v2_bad_request")
+        built = build_unsigned_tx(minepoa, "swap-fill", from_=from_, signer=signer, nonce=nonce, cid=cid, ts=ts, now=now, offer=offer, v=2,
+                                  proof=proof if isinstance(proof, dict) else {"chain": chain, "ref": ref, "raw": raw})
+        return {**built, "offer_row": offer_row, "experimental": True}
     # S11.4(a): the offer_row above may be a /api/swaps row that carries no v/release, so the pure check cannot confirm v1. For a live
     # take (a usable minepoa client), resolve the version from the signed offer body at /api/explorer/tx/<offer> and never assume v1 when it is unknown.
     if offer and minepoa is not None and hasattr(minepoa, "read"):
