@@ -106,6 +106,7 @@ def enrich(rows, detail=False):
         _apply_v2_reservation(rows)        # S11.3: reservation state and takeable for open v2 offers (on-demand node read)
     return rows
 
+_NO_CAP = object()    # WS34 Addendum 1 C1: stands in for H.CAP_TIMEOUT on a host without the cap hook (never matches a real result)
 V2_INTENTS_MAX = 25   # cap the on-demand intent reads per build: open v2 offers are few, so this is never a full-book poll
 _V2_RESV_DUST_POA = 1000.0   # WS34 item 3: an open v2 offer below this POA is dust; non-dust offers are read first
 _V2_RESV_ROT = [0]           # WS34 item 3: a per-process cursor so cache misses are read round-robin across builds
@@ -408,17 +409,16 @@ def _apply_explorer(rows, bodies, refunds, now=None, r8=False, r10=False, detail
     sev = S.settlement_events([r.get("offer_id") for r in rows]) if hasattr(S, "settlement_events") else {}
     budget = [EXPLORER_MAX]
     _harden = _hardening()   # WS34 Addendum 1 C1: cap each NEW request-path explorer/node read at ONDEMAND_TIMEOUT
-    try:
-        from .. import indexer as _TI   # the top-level indexer (api.IX is the swap-package indexer; cap_upstream lives upstream)
-        _CAP = _TI.CAP_TIMEOUT
-    except Exception:
-        _TI = None; _CAP = object()     # a host without it: never cap (flag-off and standalone hosts stay byte-identical)
+    # The cap goes through the host door (H.cap_upstream / H.CAP_TIMEOUT), not a `..` import here, so the swap boundary
+    # check stays clean. A host without the hook keeps the direct read (flag-off and standalone hosts byte-identical).
+    _cap_fn = getattr(H, "cap_upstream", None)
+    _CAP = getattr(H, "CAP_TIMEOUT", _NO_CAP)   # a unique sentinel when the host has none, so `is _CAP` never matches a real result
     def _capped(fn):
         """Run one upstream read with a wall-clock cap under the hardening flag, so a hung socket read during a swap list
         build cannot hold the heavy slot; CAP_TIMEOUT means serve stored rows for this offer. Flag off: the direct read."""
-        if not _harden or _TI is None:
+        if not _harden or _cap_fn is None:
             return fn()
-        return _TI.cap_upstream(fn)
+        return _cap_fn(fn)
 
     def read_explorer(key):
         if explorer is None or not key:

@@ -168,6 +168,15 @@ def swap_pre_mainnet_hardening_on():
     guard, the $5 USD notional and the volume-weighted median) stays byte-identical to 405cd558. From the shared helper."""
     from .. import swapv2 as _V2
     return _V2.hardening_on()
+# WS34 Addendum 1 C1: the request-path upstream read cap, exposed through the host door so poascan/swap/api.py does not
+# import the host app directly (the swap boundary check forbids a `..` import outside host*.py). CAP_TIMEOUT is this
+# host's sentinel; cap_upstream wraps the top-level indexer's cap and translates its sentinel to this one so api.py
+# compares against H.CAP_TIMEOUT. A host without these keeps the direct (uncapped) read, byte-identical.
+CAP_TIMEOUT = ("poascan_cap_timeout",)
+def cap_upstream(fn, cap=None):
+    from .. import indexer as _I
+    r = _I.cap_upstream(fn, cap)
+    return CAP_TIMEOUT if r is _I.CAP_TIMEOUT else r
 _V2_LEFTBOOK_DEFAULT_WINDOW_S = 3600   # WS33 item 4: conservative lookback when params are absent (settle+attest unknown)
 def swap_v2_settle_attest_window_s(params):
     """WS33 item 4: settle_grace_s + attest_window_s from /api/params, the window within which a v2 offer that just left
