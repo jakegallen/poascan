@@ -33,7 +33,7 @@ check("client.swap: every route is in the public spec, GET only plus POST /compo
 r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests"], cwd=SDKPY, env=envs, capture_output=True, text=True)
 check("python SDK tests pass", r.returncode == 0)
 if shutil.which("node"):
-    r = subprocess.run(["node", "--test", "test/client.test.js", "test/hardening.test.js"], cwd=SDKJS, env=env0, capture_output=True, text=True)
+    r = subprocess.run(["node", "--test", "test/client.test.js", "test/hardening.test.js", "test/sdknotice.test.js"], cwd=SDKJS, env=env0, capture_output=True, text=True)
     check("js SDK tests pass", r.returncode == 0)
 else: print("skip   js: no node on this runner")
 

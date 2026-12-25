@@ -120,6 +120,8 @@ FNS = {
     "receipt_pay_gate": lambda c: _ws32_gate(c.get("kwargs", {})),
     "read_swap_refusal": lambda c: _ws32_refusal(c.get("kwargs", {})),
     "read_self_custody_intent_reply": lambda c: _ws32_intent(c.get("kwargs", {})),
+    # WS31 item 3b: the poascan-sdk/<version> User-Agent rule (pure, identical across languages for a caller-supplied UA).
+    "sdk_user_agent": lambda c: poascan.sdk_user_agent(*c["args"]),
 }
 
 

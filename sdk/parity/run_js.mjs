@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, makerOfferPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, validateSwapAsk, validateSwapTtl, validateSwapOffer, isSwapV2Offer, v2RefSpentGuard, v2PreSignGuard, v2Outcome, deltaStreamEvent, pendingSwaps, v2ErrorOf, checkSwapV2MinWant, checkSwapV2MinGive, checkSwapV2CancelGrace, hostedV2Decision, classifyHostedV2Reply, buildHostedV2SwapTake, readHostedV2SwapTake, paymentLandedMark, v2StatusGate, parseStartAgent, v2FeeUnlock, readV2Fee, readV2Take, v2SwapRowFields, readSwapTx, v2HungTakeRecovery, receiptPayGate, readSwapRefusal, readSelfCustodyIntentReply } from "../js/src/index.js";
+import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, makerOfferPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, validateSwapAsk, validateSwapTtl, validateSwapOffer, isSwapV2Offer, v2RefSpentGuard, v2PreSignGuard, v2Outcome, deltaStreamEvent, pendingSwaps, v2ErrorOf, checkSwapV2MinWant, checkSwapV2MinGive, checkSwapV2CancelGrace, hostedV2Decision, classifyHostedV2Reply, buildHostedV2SwapTake, readHostedV2SwapTake, paymentLandedMark, v2StatusGate, parseStartAgent, v2FeeUnlock, readV2Fee, readV2Take, v2SwapRowFields, readSwapTx, v2HungTakeRecovery, receiptPayGate, readSwapRefusal, readSelfCustodyIntentReply, sdkUserAgent } from "../js/src/index.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const vectors = JSON.parse(readFileSync(join(HERE, "vectors.json"), "utf8"));
@@ -120,6 +120,8 @@ const FNS = {
   receipt_pay_gate: (c) => { const k = c.kwargs || {}; const r = receiptPayGate(k.reply, { expiresTs: k.expires_ts, nowTs: k.now_ts, offerVersion: k.offer_version }); return { pay_ok: r.payOk, do_not_pay: r.doNotPay, reason: r.reason, receipt_ready: r.receiptReady, hold_until: r.holdUntil, cutoff_ts: r.cutoffTs, remaining_s: r.remainingS, already_paid_hint: r.alreadyPaidHint }; },
   read_swap_refusal: (c) => { const k = c.kwargs || {}; const r = readSwapRefusal(k.reply, { status: k.status }); return { known: r.known, reason: r.reason, status: r.status }; },
   read_self_custody_intent_reply: (c) => { const k = c.kwargs || {}; const r = readSelfCustodyIntentReply(k.reply, { status: k.status }); return { registered: r.registered, pay_ok: r.payOk, reason: r.reason, do_not_pay: r.doNotPay, status: r.status }; },
+  // WS31 item 3b: the poascan-sdk/<version> User-Agent rule (pure, identical across languages for a caller-supplied UA).
+  sdk_user_agent: (c) => sdkUserAgent(...c.args),
 };
 
 const out = { version: pkgVersion, cases: [] };

@@ -45,6 +45,7 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `deltaStreamEvent` | function | `(frame: unknown): BookDeltaStreamEvent` | Normalize one book-deltas SSE frame ({ event, id, data } from the stream reader) into the S3 delta shapes. |
 | `expectedV2FeeLamports` | function | `(wantLamports: string \| number \| bigint): string \| null` | The POASwap 1% fee in lamports for a want of wantLamports: ceil(wantLamports * 100 / 10000), with a floor of 1. |
 | `fastIndex` | function | `(reply: unknown): FastIndex \| null` | GET /api/v1/health fast_index block normalized. |
+| `fetchStatusVersions` | function | `(options?: Record<string, unknown>): Promise<{ latest: string; minSupported: string \| null } \| null>` | WS31 item 3b: GET {base}/api/v1/swaps/status and read sdk_latest + sdk_min_supported (valid semver only). |
 | `FillTimeout` | class | `class extends PoascanError { result: FillResult }` | watchFill ran out of time before the fill was confirmed. |
 | `freshHealth` | function | `(reply: unknown): FreshHealth` | GET /api/v1/health normalized to a compact freshness view. |
 | `fxRate` | function | `(fx: unknown): FxRate` | GET /fx normalized. |
@@ -111,6 +112,7 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `SCAN_OPS` | const | `Record<string, [string, string, string[]]>` | The table of client.scan operations: id to method, path and declared auth headers. |
 | `SCAN_SPEC_VERSION` | const | `string` | Version of the pinned POAScan OpenAPI spec the client was generated from. |
 | `scheduleUpdateCheck` | function | `(options?: Record<string, unknown>): Promise<string \| null> \| null` | Fire and forget. |
+| `sdkUserAgent` | function | `(userAgent?: string, version?: string): string` | WS31 item 3b: the SDK User-Agent. |
 | `SignatureError` | class | `class extends Error {}` | A webhook signature was missing, stale or wrong. |
 | `signWebhook` | function | `(secret: string, timestamp: string \| number, body: string \| Uint8Array): Promise<string>` | Sign a webhook body with a secret, as the server does: HMAC-SHA256 over timestamp + '.' + body. |
 | `STREAMS` | const | `{ book: string; fills: string; track: string; agent: string }` | The public POASwap streams the SDK follows. |
@@ -122,12 +124,16 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `SWAP_SPEC_VERSION` | const | `string` | Version of the pinned POASwap spec the client was generated from. |
 | `swapFlowShape` | function | `(info: unknown, opts?: { prefer?: "auto" \| "v1"; now?: number \| null }): SwapFlowShape` | swapFlowShape(info, { prefer }): the buy flow shape, feature-detected from a server-info object the caller fetched. |
 | `SWAPS_PATH` | const | `string` | The POAScan path of the swap offer rows. |
+| `swapsStatusUrl` | function | `(base: string): string` | The /api/v1/swaps/status URL on a given base host, where the version check reads sdk_latest and sdk_min_supported. |
 | `swapTakes` | function | `(row: SwapRow \| null \| undefined): SwapTakes` | The take history of one swap row, normalized. |
 | `swapTxPlaceholder` | function | `(body: unknown): boolean` | True when a swap-fill / swap-cancel tx body is a placeholder with no real content: not an object, or an { epoch: null } (or epoch-absent) body with no offer id, state, kind or cancelled/filled signal. |
 | `SYSTEM_PROGRAM_ID` | const | `string` | The Solana System Program id (base58). |
 | `TAKE_PATHS` | const | `readonly TakePath[]` | The take paths a held or filled swap row can carry: hosted, node or self_custody. |
 | `unsupportedBuyPrepare` | function | `(): BuyPrepareReply` | The normalized reply for a prepare on a POASwap where POASWAP_QUICK_BUY_PREP is off (no /buy/prepare in the live spec): the same shape with unsupported true, so callers branch on reply.unsupported without a thrown NotFou... |
 | `updateNotice` | function | `(latest: string, current: string, kind?: "js" \| "python"): string` | Build the one-line newer-version notice. |
+| `UPGRADE_NPM` | const | `string` | WS31 item 3b: the exact upgrade commands and the upgrade_available line read from /api/v1/swaps/status on the client's base host. |
+| `UPGRADE_PIP` | const | `string` | The exact pip command the upgrade_available notice names: pip install -U poascan. |
+| `upgradeAvailableNotice` | function | `(latest: string, current: string, kind?: "js" \| "python"): string` | The one-line upgrade_available notice when the installed SDK is below sdk_latest, with the exact command (npm install @poascan/sdk@latest, or pip install -U poascan for Python). |
 | `V1_RECEIPT_CUTOFF_S` | const | `900` | The v1 receipt cutoff in seconds (900): inside this window before expiry the node has stopped broadcasting payments, so a taker must not pay. |
 | `V2_ERROR_CODES` | const | `Readonly<Record<string, { kind: V2ErrorKind; retry: boolean; fields: readonly string[]; guidance: string }>>` | code -> { kind, retry, fields, guidance }. |
 | `V2_ERROR_KINDS` | const | `readonly V2ErrorKind[]` | The SDK's own routing vocabulary for a v2 error, independent of the HTTP status: hard the request is wrong as sent; fix it, do not resend as is. |
@@ -520,6 +526,7 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `RedirectRefused` | class | `class extends PoascanError {}` | The server answered with a redirect and redirects are refused (the default). |
 | `ResponseTooLarge` | class | `class extends PoascanError {}` | The answer was bigger than maxResponseBytes. |
 | `RetryAfterTooLong` | class | `class extends PoascanError {}` | The server asked to wait longer than maxWaitS. |
+| `SdkUpgradeRequired` | class | `class extends PoascanError { latest: string \| null; minSupported: string \| null; upgr` | HTTP 426: the server refuses this SDK version because it is below sdk_min_supported. |
 | `SlotLatched` | class | `class extends PoascanError {}` | A "slot latched" or duplicate-slot answer. |
 | `SwapV2UnsupportedError` | class | `class extends PoascanError { reason?: string; }` | A swap v2 (attested release) flow this SDK version does not build. |
 | `SwapValidationError` | class | `class extends TypeError { code: "swap_validation"; issues: { code: string; msg: strin` | A swap ask, TTL or offer the builders refuse to sign. |

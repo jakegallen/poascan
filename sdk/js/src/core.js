@@ -6,7 +6,7 @@ import * as SCAN from "./scan.generated.js";
 import * as SWAP from "./swap.generated.js";
 import { sseStream, watchFill, judgeFill, parseSse, STREAMS, FillTimeout, DEFAULT_MAX_MESSAGE_BYTES } from "./stream.js";
 import { BY_STATUS, PoascanError, BadRequest, Forbidden, Unauthorized, NotFound, RateLimited, Unavailable, HostNotAllowed, ResponseTooLarge, RetryAfterTooLong,
-  RedirectRefused, Conflict, SlotLatched, ReauthRequired, OutcomeUnknown, WaitTimeout, FlowStopped, isLatched, parseWarming, classifyError, normalizeFee,
+  RedirectRefused, Conflict, SlotLatched, ReauthRequired, OutcomeUnknown, WaitTimeout, FlowStopped, SdkUpgradeRequired, isLatched, parseWarming, classifyError, normalizeFee,
   cleanText, isMissing, isWarming, warmingInfo, orNull } from "./errors.js";
 import { scheduleUpdateCheck } from "./update.js";
 import * as PLAN from "./plan.js";
@@ -27,9 +27,10 @@ export { OFFER_STAGES, END_STAGES, FLOW_STAGES, offerStageOf, paymentRefFrom, pa
   receiptAge, spokenForOf, dedupePendingReceipts, nextTakeReady, takePath, DURABLE_SLOT_TTL_S, DURABLE_SLOT_OBSERVED_MAX_S, SELF_CUSTODY_TAKE_UNSUPPORTED, HOSTED_V2_POLL_UNAVAILABLE, SWAP_V2_UNVERIFIED, tradeTiming, TRADE_STEPS, TRADE_STEP_MEDIANS_S, TRADE_RELEASE_MODES, SWAP_RELEASE_ON_QUORUM_AT, releaseModeOf, quorumViaOf, LOOSE_ATTESTATION_OFF_FROM_EPOCH,
   RECEIPT_READ_TIMEOUT_MS, SIGN_CALL_TIMEOUT_MS, SIGN_CALL_MIN_TIMEOUT_MS } from "./flow.js";
 export { ALERT_TYPES, parseAlert, canonicalJson, alertSubscriptionBody, subscribeAlerts, alertsReplay, alertsPending, alertsGet, alertsTest, alertsRemove, verifyAlertSignature, alertEvents, onEvent } from "./alerts.js";
-export { parseSemver, isNewerRelease, updateNotice, checkForUpdate, scheduleUpdateCheck, resetUpdateCheck, isUpdateCheckDisabled } from "./update.js";
+export { parseSemver, isNewerRelease, updateNotice, checkForUpdate, scheduleUpdateCheck, resetUpdateCheck, isUpdateCheckDisabled,
+  upgradeAvailableNotice, fetchStatusVersions, swapsStatusUrl, UPGRADE_NPM, UPGRADE_PIP } from "./update.js";
 export { PoascanError, BadRequest, Forbidden, Unauthorized, NotFound, RateLimited, Unavailable, HostNotAllowed, ResponseTooLarge, RetryAfterTooLong, RedirectRefused,
-  Conflict, SlotLatched, ReauthRequired, OutcomeUnknown, WaitTimeout, FlowStopped, isLatched, parseWarming, classifyError, normalizeFee,
+  Conflict, SlotLatched, ReauthRequired, OutcomeUnknown, WaitTimeout, FlowStopped, SdkUpgradeRequired, isLatched, parseWarming, classifyError, normalizeFee,
   cleanText, isMissing, isWarming, warmingInfo, orNull };
 export { parseSse, judgeFill, FillTimeout, STREAMS, DEFAULT_MAX_MESSAGE_BYTES };
 export { swapTakes, rateLabel, parseMakerRecord, MakerRecords, MAKER_ADDR_RE, MAKER_PATH, SWAPS_PATH, MAKER_FRESH_S, MAKER_RETRY_S, MAKER_KEEP_S, NO_RESOLVED_TAKES, TAKE_PATHS } from "./takes.js";
@@ -49,6 +50,15 @@ export const DEFAULT_BASE = "https://poascan.io";
 export const SWAP_BASE = "https://poaswap.io/api/v1";
 const NO_QUERY = new Set(["token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"]);
 export const VERSION = "0.10.0";
+
+/** WS31 item 3b: the SDK User-Agent. The default prepends poascan-sdk/<version> before the poascan-js/<version> token,
+ * so server logs that key off either keep working. When a caller supplies a User-Agent, keep it and append
+ * " poascan-sdk/<version>" only when it carries no poascan-sdk/ token already (so it is never duplicated). Pure. */
+export function sdkUserAgent(userAgent, version = VERSION) {
+  const tok = `poascan-sdk/${version}`;
+  if (!userAgent) return `${tok} poascan-js/${version} (+https://github.com/jakegallen/poascan/tree/main/sdk)`;
+  return /poascan-sdk\//.test(userAgent) ? userAgent : `${userAgent} ${tok}`;
+}
 export const MINEPOA_BASE = "https://minepoa.com";
 export const MINEPOA_ALT_BASE = "https://minepoa.org";
 /** The payout.state values POASwap reports on a /book ask and after a fill. Anything else a future server sends reads as "unknown". */
@@ -110,13 +120,15 @@ class BaseClient {
     this.pinHost = pinHost;
     this.redirect = redirect;
     this.retryWrites = retryWrites;
-    this.userAgent = userAgent || `poascan-js/${VERSION} (+https://github.com/jakegallen/poascan/tree/main/sdk)`;
+    this.userAgent = sdkUserAgent(userAgent, VERSION);
     this._origin = u.origin;
     this._opts = { timeoutMs, maxRetries, maxWaitS, maxResponseBytes, pinHost, redirect, userAgent: this.userAgent, fetch: f, sleep, updateCheck: false };
     this._fetch = f || globalThis.fetch.bind(globalThis);
     this._sleep = sleep || ((s) => sleepMs(s * 1000));
     this._customSleep = !!sleep;
-    scheduleUpdateCheck({ updateCheck, current: VERSION, kind: "js", userAgent: this.userAgent });
+    this.upgradeNotice = null;   // WS31 item 3b: one-line upgrade_available notice (set by the quiet check), as data for agents
+    scheduleUpdateCheck({ updateCheck, current: VERSION, kind: "js", userAgent: this.userAgent, base: this.baseUrl,
+      onNotice: (n) => { this.upgradeNotice = n && n.notice ? n.notice : null; } });
   }
 
   _pin(url) {
@@ -137,7 +149,16 @@ class BaseClient {
     const url = this.baseUrl + path + (q.toString() ? "?" + q : "");
     this._pin(url);
     const hd = { Accept: "application/json", ...headers };
-    if (typeof window === "undefined") hd["User-Agent"] = this.userAgent;
+    if (typeof window === "undefined") {   // a per-request User-Agent override (any capitalization) gets the same append rule; browsers cannot set it
+      let perReq = headers["User-Agent"];   // an exact User-Agent wins over another casing
+      for (const k of Object.keys(headers)) {   // collapse every case variant onto the canonical User-Agent so it is not sent twice beside the one we set
+        if (k.toLowerCase() === "user-agent") {
+          if (perReq == null && headers[k] != null) perReq = headers[k];
+          delete hd[k];
+        }
+      }
+      hd["User-Agent"] = perReq != null ? sdkUserAgent(perReq, VERSION) : this.userAgent;
+    }
     if (body !== undefined || method === "POST") hd["Content-Type"] = "application/json";
     const mayRetry = SAFE_METHODS.has(method) || this.retryWrites;
     for (let attempt = 0; ; attempt++) {

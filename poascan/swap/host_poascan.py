@@ -114,6 +114,11 @@ def swap_flag():
 def swap_flag_version():
     from .. import swapflag as _F
     return _F.version()
+def swap_flag_content_version():
+    """WS31 item 2a: the stable flag-content signature (moves only when status/swaps_live/v2_write_ok/v2_take_ok change),
+    for the Round 11 swap cache version so a per-read poll no longer evicts a fresh /api/swaps or detail copy."""
+    from .. import swapflag as _F
+    return _F.content_version()
 def swap_v2_on():
     """WS9 (POASCAN_SWAP_V2, off by default): whether the attested swap v2 version/release_mode fields are exposed on
     the swap rows. A host without this hook reads off (no v2 fields)."""
@@ -147,6 +152,11 @@ def swap_v2_round10_on():
     A host without this hook reads off, so the module stays byte-identical to 5950071d. From the shared helper."""
     from .. import swapv2 as _V2
     return _V2.round10_on()
+def swap_v2_round11_on():
+    """WS31: whether the swap v2 Round 11 fixes are on (POASCAN_SWAP_V2_ROUND11_FIXES and POASCAN_SWAP_V2).
+    A host without this hook reads off, so the module stays byte-identical to 8864e027. From the shared helper."""
+    from .. import swapv2 as _V2
+    return _V2.round11_on()
 def swap_v2_near_quorum_fast(is_v2, count, params, v1_threshold):
     """WS9 S11.2: whether a held fill qualifies for the fast node-recheck cadence at its current attestation count,
     from the shared helper. v1 rows compare count against v1_threshold; v2 rows use external_final_k from /api/params

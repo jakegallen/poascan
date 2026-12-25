@@ -2,6 +2,15 @@
 uses a JSDoc or docstring first and falls back to this table; tools/sdk_docs_test.py fails when a public name has neither, so a new
 export cannot ship undocumented. Keys are the JavaScript name or the Python name. No em dashes."""
 DESC = {
+    # WS31 item 3b (SDK 0.10.0): the version notice (poascan-sdk User-Agent, the sdk_latest / sdk_min_supported check, the 426 error)
+    "sdkUserAgent": "The SDK User-Agent: the default prepends poascan-sdk/<version> before the poascan-js/<version> token; a caller's User-Agent is kept with poascan-sdk/<version> appended only when it carries no poascan-sdk/ token.",
+    "sdk_user_agent": "The SDK User-Agent: the default prepends poascan-sdk/<version> before the poascan-python/<version> token; a caller's User-Agent is kept with poascan-sdk/<version> appended only when it carries no poascan-sdk/ token.",
+    "upgradeAvailableNotice": "The one-line upgrade_available notice when the installed SDK is below sdk_latest, with the exact command (npm install @poascan/sdk@latest, or pip install -U poascan for Python).",
+    "UPGRADE_NPM": "The exact npm command the upgrade_available notice names: npm install @poascan/sdk@latest.",
+    "UPGRADE_PIP": "The exact pip command the upgrade_available notice names: pip install -U poascan.",
+    "swapsStatusUrl": "The /api/v1/swaps/status URL on a given base host, where the version check reads sdk_latest and sdk_min_supported.",
+    "fetchStatusVersions": "Read sdk_latest and sdk_min_supported (valid semver only) from {base}/api/v1/swaps/status; returns {latest, minSupported} or null, never throws.",
+    "SdkUpgradeRequired": "HTTP 426: the server refuses this SDK version because it is below sdk_min_supported. Never retried. Carries latest, minSupported and the upgrade commands.",
     "V2_MAX_TX_AGE_S": "The documented default seconds a held v2 fill stays valid before the node reports it permanent and it must be re-signed (1800).",
     "V2_MAX_TX_AGE_PARAM": "The GET /api/params key for the operator-tunable held-fill max age that supersedes the 1800 s default: max_tx_age_s.",
     "V2_PAUSED_PARAM": "The GET /api/params flag that reports an operator pause of swaps v2 before an error reply comes back: swap_v2_paused.",

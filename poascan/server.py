@@ -172,6 +172,15 @@ def _round10_srv():
     except Exception:
         return False
 
+def _round11_srv():
+    """WS31: POASCAN_SWAP_V2_ROUND11_FIXES on AND POASCAN_SWAP_V2 on. Off by default, so the Round 11 load-resilience
+    serving (stale-on-version-move for a detail) is dormant and every response is byte-identical to 8864e027."""
+    try:
+        from . import swapv2 as _SV2
+        return _SV2.round11_on()
+    except Exception:
+        return False
+
 def _chains_body():
     """WS29 item 5: the /api/chains (and /api/v1/chains) body with an in-memory last-good copy, so a shed or DB-locked
     blob read never blanks the map, plus the additive chains_as_of (ISO UTC of the last good chains read) and chains_age_s
@@ -1334,6 +1343,14 @@ class H(BaseHTTPRequestHandler):
             hdr["X-API-Commit"] = COMMIT
             if "Access-Control-Expose-Headers" in hdr and "X-API-Commit" not in hdr["Access-Control-Expose-Headers"]:
                 hdr["Access-Control-Expose-Headers"] += ", X-API-Commit"
+        if _round11_srv():   # WS31 item 3a (flag off: no-op): X-POA-SDK-Latest on the three status routes and on /api/swaps and /api/swaps/<id>, exposed to CORS
+            _nrm = self._norm()
+            if _nrm in ("/api/swaps/status", "/api/trading/status") or _ROUND8_SWAP_RX.match(_nrm):
+                from . import swapv2 as _SV2R11
+                hdr.setdefault("X-POA-SDK-Latest", _SV2R11.SDK_LATEST)
+                _exp = hdr.get("Access-Control-Expose-Headers")
+                if "X-POA-SDK-Latest" not in (_exp or ""):
+                    hdr["Access-Control-Expose-Headers"] = (_exp + ", X-POA-SDK-Latest") if _exp else "X-POA-SDK-Latest"
         if code == 200 and ctype.startswith("text/html") and "Cache-Control" not in hdr and not (self.path or "").startswith("/ops"):
             tag = page_etag(b)
             hdr.update({"ETag": tag, "Cache-Control": PAGE_CACHE, "Vary": "Accept-Encoding"})
@@ -1702,6 +1719,52 @@ class H(BaseHTTPRequestHandler):
         """1.26.278: /api/v1/swaps/status is a pinned local copy. No heavy slot and no upstream wait.
         1.26.320: /api/v1/trading/status is an alias of the same body."""
         return self._norm() in ("/api/swaps/status", "/api/trading/status")
+    def _sdk_latest_hdr(self):
+        """WS31 item 3a: {X-POA-SDK-Latest: <sdk_latest>} with the flag on, else {} (byte-identical off). Added on the
+        three status routes and on /api/swaps and /api/swaps/<id>."""
+        if not _round11_srv():
+            return {}
+        from . import swapv2 as _SV2
+        return {"X-POA-SDK-Latest": _SV2.SDK_LATEST}
+    def _sdk_426(self):
+        """WS31 item 3a: HTTP 426 when the flag is on, the request is a GET or HEAD on /api/ or /api/v1/, and the
+        User-Agent carries a poascan-sdk/<ver> token with valid semver STRICTLY below sdk_min_supported. Never fires
+        without the flag, for any other UA (no poascan-sdk/ token, unparsable, a browser, or the SDK's poascan-js/ or
+        poascan-python/ agents), on /api/health or /healthz, or off the /api surface (static files and pages). Equal to
+        the minimum is allowed; a pre-release of the minimum is below it. Returns True when it answered. The request's
+        User-Agent is never echoed in the body."""
+        if getattr(self, "command", "GET") not in ("GET", "HEAD"):
+            return False
+        p = self._norm()
+        if not (p == "/api" or p.startswith("/api/")):
+            return False
+        if p in self.HEALTH_PATHS:   # /api/health (and /healthz, though that never starts with /api)
+            return False
+        if not _round11_srv():
+            return False
+        from . import swapv2 as _SV2
+        if not _SV2.sdk_below_min(self.headers.get("User-Agent")):
+            return False
+        body = json.dumps(_SV2.sdk_426_body())
+        self.send(426, body, "application/json", {"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store",
+                  "X-API-Version": AG.VERSION, "X-POA-SDK-Latest": _SV2.SDK_LATEST,
+                  "Access-Control-Expose-Headers": "X-API-Version, X-POA-SDK-Latest"})
+        return True
+    def _swap_426_after_security(self):
+        """WS31 Round 11 must-fix: send the HTTP 426 (a poascan-sdk below sdk_min_supported) on a no-slot swap read path
+        that has NOT already run the Round 9 security checks itself, the slot-shed stale path (_swap_stale). Returns True
+        after sending. The cf_origin / key_guard / ?segment= refusals are consulted FIRST and WIN: a request any of them
+        would refuse falls through (False) to the normal gated path, where the 403/400 is sent, never a 426. The caller
+        gates this under _round11_srv(), so with the flag off it is never reached and there is no 426 anywhere (the stale
+        path stays byte-identical). _sdk_426() still returns False for any non below-min UA, so a healthy UA serves stale
+        as before."""
+        try:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        except Exception:
+            qs = {}
+        if self._cf_origin_reject() or self._key_guard_reject() or "segment" in qs:
+            return False
+        return self._sdk_426()
     def _is_params(self):
         """The params mirror (/api/params and its /api/v1 alias) is the hourly params blob POAScan already holds, read with
         a last-good in-memory fallback (_params_mirror). It never reads upstream on the request path, so it takes no heavy
@@ -2070,6 +2133,13 @@ class H(BaseHTTPRequestHandler):
         p = p if p is not None else self._norm()
         if not _round8_or_9_swap_api(p):
             return False
+        if _round11_srv() and self._swap_426_after_security():
+            # WS31 Round 11 must-fix: the slot-shed stale path also returns 426 for a stale poascan-sdk (below
+            # sdk_min_supported), matching _get and the cache fast path, so a cache-busted / shed read cannot bypass the
+            # upgrade gate. _swap_426_after_security runs the Round 9 security fall-through FIRST, so a direct-origin,
+            # key-shaped or ?segment= request still wins (no 426 for it, served stale as today). Flag off, _round11_srv()
+            # is False so this short-circuits and the stale serving below is byte-identical (no 426 anywhere).
+            return True
         try:
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         except Exception:
@@ -2138,6 +2208,12 @@ class H(BaseHTTPRequestHandler):
             # checks, so a request those would refuse (a direct-origin hit, a key-shaped/credential value, or an
             # archived-segment read) must fall through to the normal gated path where the 403/400/segment handling runs.
             return False
+        if _round11_srv() and self._sdk_426():
+            # WS31 Round 11 must-fix: a stale poascan-sdk (below sdk_min_supported) gets 426 on this no-slot cache path
+            # too (fresh-cache and the last-good detail below), identical to what _get already returns. Placed AFTER the
+            # cf_origin / key_guard / ?segment= fall-through above so those security refusals still win over the 426.
+            # Flag off, _round11_srv() is False so this short-circuits before _sdk_426 runs (byte-identical, no 426).
+            return True
         if "format" in qs:   # csv is served through the normal slot path (rare); the fast path is JSON only
             return False
         try:
@@ -2145,6 +2221,19 @@ class H(BaseHTTPRequestHandler):
         except Exception:
             return False
         if cached is None:
+            # WS31 item 2b: a detail (/api/swaps/<id>) whose cache version moved but has a recent completed copy is
+            # served from last-good with no heavy slot and one background rebuild, so a busy detail that HAS a stored
+            # copy never sheds to 503 while the pool is full. Bounded by _SWAP_LASTGOOD_MAX_AGE_R10 (600 s); a true cold
+            # miss (no copy) falls through to the normal gated build, which 503s only when the pool is also full. The
+            # list path keeps fresh-only here (its stale path is _swap_stale). The Round 9 security checks above
+            # (cf_origin / key_guard / ?segment=) already made a request they would refuse fall through.
+            if _round11_srv() and p != "/api/swaps":
+                hit = _swap_lastgood_hit(p)
+                if hit is not None and hit[1] <= _SWAP_LASTGOOD_MAX_AGE_R10:
+                    _swap_bg_rebuild(p)
+                    self.send(200, hit[0], "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*",
+                              "X-Stale": "true", "Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "X-POAScan-Copy": "last-good"})
+                    return True
             return False
         return self._serve_swap_cached(p, qs, cached)
     def _serve_swap_cached(self, p, qs, cached):
@@ -2224,6 +2313,7 @@ class H(BaseHTTPRequestHandler):
         I.CLIENT.ip = self.client_ip()   # for the on-demand upstream budget (memory only, this request)
         I.CLIENT.crawler = False
         if self.key_guard(): return
+        if self._sdk_426(): return   # WS31 item 3a (flag off: no-op): a poascan-sdk below sdk_min_supported gets 426 before routing
         if self.www(): return
         u = urllib.parse.urlparse(self.path); path = u.path.rstrip("/") or "/"; qs = urllib.parse.parse_qs(u.query)
         if (path == "/api" or path.startswith("/api/")) and len(u.query) > API_QS_MAX and not API_FROZEN.match(path):
