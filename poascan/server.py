@@ -852,6 +852,13 @@ CACHEABLE_404 = re.compile(r"^/(?:tx/[0-9a-fA-F]{64}|address/poa1[1-9A-HJ-NP-Za-
 # 404 is sent). With the hardening flag on a NotFound on one of these sends no-store + CDN-Cache-Control: no-store, so the
 # edge never keeps a 404 for a tx or address indexed seconds later. A malformed API path keeps today's max-age=60.
 API_TXADDR_404 = re.compile(r"^/api/(?:tx/[0-9a-fA-F]{64}|address/poa1[1-9A-HJ-NP-Za-km-z]{20,60})$")
+def _r15_txaddr_neg_body(p, data):
+    """WS35 item 2 (pure): True when p is a tx or address API route (the /api/v1 alias is rewritten to /api/... before
+    here) and data is a negative 200 answer, i.e. a dict carrying found false or available false (the paused-lookup
+    tx_api body is the live F-12 case). Used to send no-store + CDN-Cache-Control no-store and skip the micro cache so a
+    tx or address indexed seconds later is never masked by a cached miss. Only consulted when the WS35 flag is on."""
+    return bool(API_TXADDR_404.match(p or "") and isinstance(data, dict)
+                and (data.get("found") is False or data.get("available") is False))
 _fci_seen = [False]
 # 1.26.441: Agent pages for search crawlers (Googlebot may crawl /address/ again). A small LRU of rendered copies, its own
 # byte budget so it never evicts visitor pages, one crawler render at a time, and a long Retry-After when that one is busy.
@@ -3037,7 +3044,7 @@ class H(BaseHTTPRequestHandler):
                 try: data, is_list = api(p, qs)
                 except NotFound as e:
                     h404 = {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=60"}
-                    if _hardening_srv() and API_TXADDR_404.match(p):   # WS34 item 1: a tx/address 404 indexed seconds later must not stick at the edge; malformed paths keep max-age=60
+                    if (_hardening_srv() or _r15_srv()) and API_TXADDR_404.match(p):   # WS34 item 1 / WS35 item 2: a tx/address 404 indexed seconds later must not stick at the edge; malformed paths keep max-age=60
                         h404 = dict(h404, **{"Cache-Control": "no-store", "CDN-Cache-Control": "no-store"})
                     return self.send(404, json.dumps(dict({"error": str(e)}, **getattr(e, "extra", {}))), "application/json", h404)
                 except SW.MissingOffer as e:
@@ -3050,7 +3057,10 @@ class H(BaseHTTPRequestHandler):
                 except (SW.Busy, A.Busy) as e:
                     if self._swap_stale(p): return   # WS27 item 2: a cold swap Busy serves the last-good copy, not the 503
                     return self.send(503, json.dumps({"error": str(e)}), "application/json", {"X-API-Version": AG.VERSION, "Retry-After": "10", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
-                except Unavailable as e: return self.send(503, json.dumps({"error": str(e)}), "application/json", {"X-API-Version": AG.VERSION, "Retry-After": "60", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
+                except Unavailable as e:
+                    h503 = {"X-API-Version": AG.VERSION, "Retry-After": "60", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"}
+                    if _r15_srv() and API_TXADDR_404.match(p): h503["CDN-Cache-Control"] = "no-store"   # WS35 item 2: an unavailable tx/address answer is never kept by the edge either
+                    return self.send(503, json.dumps({"error": str(e)}), "application/json", h503)
                 m = AG.meta(); mh = AG.meta_headers(m)
                 try: tag = SW.etag(p) if fmt != "csv" else None   # swap list routes: weak ETag of the data (SC-010)
                 except (SW.Busy, A.Busy) as e:
@@ -3083,12 +3093,20 @@ class H(BaseHTTPRequestHandler):
                     return self.send(200, to_csv(rows), "text/csv; charset=utf-8", dict(mh, **{"Content-Disposition": f'attachment; filename="{name}"', "Access-Control-Allow-Origin": "*"}))
                 _cc = self.TXS_CDN if p == "/api/txs" else (ROUND8_SWAP_CC if _round8_or_9_swap_api(p) else "max-age=15")   # WS27 item 1: swap reads get s-maxage=15 + stale-if-error=0 so the edge never serves a copy older than 30 s (Round 8 or Round 9)
                 hd = dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc})
+                # WS35 item 2 (flag off: no-op): a negative, not-found or unavailable 200 answer on /api/tx/<hex> or
+                # /api/address/<poa1> (and the /api/v1 aliases, rewritten to /api/... here) never sticks at the browser or
+                # the edge and is never micro-cached, so a tx or address indexed seconds later is not masked by a cached
+                # miss. The live F-12 bug: tx_api returns 200 found:false, available:false, node:paused while the lookup is
+                # paused, and Cloudflare kept it (cf-cache-status: HIT). Positive answers keep today's headers and cache.
+                _r15_neg = bool(_r15_srv() and _r15_txaddr_neg_body(p, data))
+                if _r15_neg:
+                    hd = dict(hd, **{"Cache-Control": "no-store", "CDN-Cache-Control": "no-store"})
                 if p in AG.DEPRECATED: hd.update(AG.deprecation_headers(p))   # 1.26.455: still served, successor named
                 _raw = json.dumps(data, default=str)
                 if _round8_or_9_swap_api(p) and not (p == "/api/swaps" and any(k in qs for k in ("offset", "limit", "status", "include_expired"))):
                     _swap_lastgood_put(p, _raw)   # WS27 item 2: remember the default swap body to serve on a later shed/Busy
                 b = self.prep(_raw, "application/json")
-                if not tag and p not in MICRO_SKIP: _micro_put(ck, b, hd)
+                if not tag and p not in MICRO_SKIP and not _r15_neg: _micro_put(ck, b, hd)
                 return self.send(200, b, "application/json", hd)
             qs = HC.canon_qs(path, qs); V.REQ.qs = qs   # 1.26.280: every cached page drops keys it does not vary on so a buster reuses the canonical render (a no-op for unlisted paths); the key in _bits drops the same keys
             caller = __import__("threading").current_thread(); segment, crawler = SG.selected(), bool(I.crawler())
