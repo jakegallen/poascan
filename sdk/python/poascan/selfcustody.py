@@ -14,7 +14,7 @@ from . import errors as E
 from . import evm as _evm
 from .errors import SwapValidationError, SwapV2UnsupportedError
 from .swapguard import validate_swap_offer, is_swap_v2_offer
-from .swappayv1 import receipt_pay_gate as _receipt_pay_gate
+from .swappayv1 import receipt_pay_gate as _receipt_pay_gate, read_swap_refusal as _read_swap_refusal, V1_RECEIPT_CUTOFF_S
 from .intents import (read_offer_intents, multi_intent_view, other_taker_intent_check, offer_state_of_row, checkin_outcome)
 from .swapintent import (V2_INTENT, V2_RESERVE_CODES, validate_v2_fill, build_v2_intent_reserve, read_v2_intent,
                          v2_intent_status_path, is_v2_paused)
@@ -854,7 +854,8 @@ def _pick_offer(body, oid):
     return body
 
 
-def sign_offer_receipt(minepoa, offer, offer_id=None, ref=None, taker=None, receipt_signer=None, chain_id=None, allow_later=False, intents_read=None):
+def sign_offer_receipt(minepoa, offer, offer_id=None, ref=None, taker=None, receipt_signer=None, chain_id=None, allow_later=False, intents_read=None,
+                       now_ts=None, now=time.time):
     """Maker side, self-custody: sign the release receipt for exactly ONE intent (offer, ref) through the caller's receipt signer hook.
     Guards (0.6.8): reads minepoa /api/swap-intents/<offer> once; candidates ordered by first taker; when the named ref is not the first taker's, or
     the intents read failed, status "blocked" and the hook is NOT called (allow_later=True only as the maker's explicit choice).
@@ -891,6 +892,17 @@ def sign_offer_receipt(minepoa, offer, offer_id=None, ref=None, taker=None, rece
         if not offer_row:
             return {**view, "status": "blocked", "signed": False, "receipt": None, "request": None,
                     "reasons": ["offer_unreadable: could not read the offer row to build the receipt message"]}
+    # WS32: a v1 offer inside the 900 s receipt cutoff cannot have its receipt broadcast; block before calling the signer hook. v2 keeps its
+    # own cutoff. When the offer row carries no expires_ts the cutoff cannot be checked, so sign as before but carry a warning.
+    ob = offer_row["body"] if isinstance(offer_row, dict) and isinstance(offer_row.get("body"), dict) else offer_row
+    expires_ts = ob.get("expires_ts") if isinstance(ob, dict) and isinstance(ob.get("expires_ts"), int) and not isinstance(ob.get("expires_ts"), bool) else None
+    now_s = now_ts if isinstance(now_ts, int) and not isinstance(now_ts, bool) else int(now())
+    cutoff_warning = None
+    if expires_ts is None:
+        cutoff_warning = "no_expires_ts: the offer row has no expires_ts; the 900 s receipt cutoff could not be checked"
+    elif not is_swap_v2_offer(offer_row) and (expires_ts - now_s) <= V1_RECEIPT_CUTOFF_S:
+        return {**view, "status": "blocked", "signed": False, "receipt": None, "request": None,
+                "reasons": [f"receipt_cutoff: the offer is inside the {V1_RECEIPT_CUTOFF_S} s receipt cutoff; do not sign a release receipt (the node will not broadcast it)"]}
     message = receipt_message(offer_row, offer_id=oid, taker=taker_addr, ref=ref, chain_id=chain_id or POA_CHAIN_ID)
     algo = _hook_parts(receipt_signer)[3] or "ed25519"
     sig = _call_hook(receipt_signer, {"kind": "swap-receipt", "offer": oid, "ref": ref, "taker": taker_addr, "algorithm": algo,
@@ -898,7 +910,7 @@ def sign_offer_receipt(minepoa, offer, offer_id=None, ref=None, taker=None, rece
     if not sig:
         return {**view, "status": "declined", "signed": False, "receipt": None, "request": None, "reasons": ["the receipt signer declined"]}
     receipt = {"offer": oid, "ref": ref, "recv_sig": sig}
-    return {**view, "status": "signed", "signed": True, "receipt": receipt, "message": message,
+    return {**view, "status": "signed", "signed": True, "receipt": receipt, "message": message, "warning": cutoff_warning,
             "request": {"method": "POST", "path": "/api/swap-receipt", "body": {"offer": oid, "ref": ref, "recv_sig": sig},
                         "note": "documented in go.md for self-custody makers. Unauthenticated probe Dec 4 08:16 PT: the route exists (400 unknown or closed offer for an empty body, no 401). Body fields are not in openapi.yaml (unconfirmed)."},
             "reasons": []}
@@ -923,6 +935,14 @@ def post_signed_receipt(minepoa, receipt, approve=None, dry_run=True, send=None)
         reply = send(request) if send else minepoa.request("POST", "/api/swap-receipt", None, request["body"], max_retries=0)
     except Exception as e:
         error, reply = e, getattr(e, "body", None)
+    # WS32: a known swap refusal (a 4xx, or the named 503 warming) is a "refused" verdict with the table entry and resend False, instead of
+    # the old "unknown, poll". Timeouts and other 5xx stay "unknown, poll" (checkin_outcome).
+    st = getattr(error, "status", None)
+    _eb = getattr(error, "body", None)
+    sr = _read_swap_refusal((_eb if _eb is not None else reply) if error is not None else reply, status=st)
+    if error is not None and sr["known"] and (st == 503 or (isinstance(st, int) and 400 <= st < 500)):
+        return {"status": "refused", "request": request, "sent": True, "reply": reply, "refusal": sr, "resend": False,
+                "next": sr["action"] or "do not pay; read the public swap state, do not resend"}
     outcome = checkin_outcome(offer=receipt["offer"], reply=reply, error=error)
     return {"status": outcome["outcome"], "request": request, "sent": True, "reply": reply, "outcome": outcome, "resend": False,
             "next": "poll receipt state: read minepoa GET /api/swap-intents/<offer> (receipt_ready) for this ref; never resend blind"}

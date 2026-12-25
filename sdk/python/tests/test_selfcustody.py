@@ -114,7 +114,7 @@ class SelfCustodyTests(unittest.TestCase):
         r = V["receipt"]
         rs = DummySigner(None, {r["message"]: r["recvSig"]})
         single = {"read": True, "intents": [{"ref": r["ref"], "taker": r["taker"], "created": 100, "receipt_ready": False, "broadcast": False}]}
-        out = SC.sign_offer_receipt(None, r["offer"], offer_id=r["offerId"], ref=r["ref"], receipt_signer=rs, intents_read=single)
+        out = SC.sign_offer_receipt(None, r["offer"], offer_id=r["offerId"], ref=r["ref"], receipt_signer=rs, intents_read=single, now_ts=V["offer"]["body"]["ts"])
         self.assertEqual(out["status"], "signed")
         self.assertEqual(out["receipt"]["recv_sig"], r["recvSig"])
         self.assertEqual(out["message"], r["message"])

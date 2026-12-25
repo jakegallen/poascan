@@ -5,7 +5,7 @@
 // The hosted bearer path (flow.js) is untouched. Browser safe: WebCrypto only, no node: imports.
 import { cleanText, SwapValidationError, SwapV2UnsupportedError } from "./errors.js";
 import { validateSwapOffer, isSwapV2Offer } from "./swapguard.js";
-import { receiptPayGate } from "./swappayv1.js";
+import { receiptPayGate, readSwapRefusal, V1_RECEIPT_CUTOFF_S } from "./swappayv1.js";
 import { verifyEip191, isEvmChain } from "./evm.js";
 import { readOfferIntents, multiIntentView, otherTakerIntentCheck, offerStateOfRow, checkinOutcome } from "./intents.js";
 import { V2_INTENT, V2_RESERVE_CODES, validateV2Fill, buildV2IntentReserve, readV2Intent, v2IntentStatusPath, isV2Paused } from "./swapintent.js";
@@ -794,7 +794,7 @@ export const SELF_CUSTODY_RECEIPT_ROUTE = Object.freeze({
  * The SDK never calls the unscoped GET /api/hosted/swap-pending-receipts. Nothing is posted: the result carries the signed receipt and the
  * POST /api/swap-receipt request shape for postSignedReceipt().
  */
-export async function signOfferReceipt(minepoa, { offer, offerId, ref, taker, receiptSigner, chainId, allowLater = false, intentsRead, signal } = {}) {
+export async function signOfferReceipt(minepoa, { offer, offerId, ref, taker, receiptSigner, chainId, allowLater = false, intentsRead, nowTs, now = Date.now, signal } = {}) {
   const id = offerId ?? (typeof offer === "string" ? offer : offer?.offer_id ?? offer?.id);
   if (!HEX64.test(String(id || ""))) throw new TypeError("offerId must be a 64-hex offer id");
   if (typeof ref !== "string" || !ref) throw new TypeError("ref is required: the single-offer receipt path signs one named intent");
@@ -817,12 +817,22 @@ export async function signOfferReceipt(minepoa, { offer, offerId, ref, taker, re
     offerRow = r.ok ? pickOffer(r.body, id) : null;
     if (!offerRow) return { ...view, status: "blocked", signed: false, receipt: null, request: null, reasons: ["offer_unreadable: could not read the offer row to build the receipt message"] };
   }
+  // WS32: a v1 offer inside the 900 s receipt cutoff cannot have its receipt broadcast; block before calling the signer hook. v2 keeps its
+  // own cutoff. When the offer row carries no expires_ts the cutoff cannot be checked, so sign as before but carry a warning.
+  const ob = offerRow && typeof offerRow === "object" && offerRow.body && typeof offerRow.body === "object" ? offerRow.body : offerRow;
+  const expiresTs = ob && Number.isInteger(ob.expires_ts) ? ob.expires_ts : null;
+  const nowS = Number.isInteger(nowTs) ? nowTs : Math.floor(now() / 1000);
+  let cutoffWarning = null;
+  if (expiresTs == null) cutoffWarning = "no_expires_ts: the offer row has no expires_ts; the 900 s receipt cutoff could not be checked";
+  else if (!isSwapV2Offer(offerRow) && (expiresTs - nowS) <= V1_RECEIPT_CUTOFF_S) {
+    return { ...view, status: "blocked", signed: false, receipt: null, request: null, reasons: [`receipt_cutoff: the offer is inside the ${V1_RECEIPT_CUTOFF_S} s receipt cutoff; do not sign a release receipt (the node will not broadcast it)`] };
+  }
   const message = receiptMessage({ offer: offerRow, offerId: id, taker: takerAddr, ref, chainId: chainId ?? POA_CHAIN_ID });
   const sig = await callHook(receiptSigner, { kind: "swap-receipt", offer: id, ref, taker: takerAddr, algorithm: receiptSigner.algorithm ?? "ed25519",
     scheme: "poa-swapfill-v1", encoding: "utf8", message, bytes: utf8(message) });
   if (!sig) return { ...view, status: "declined", signed: false, receipt: null, request: null, reasons: ["the receipt signer declined"] };
   const receipt = { offer: id, ref, recv_sig: sig };
-  return { ...view, status: "signed", signed: true, receipt, message,
+  return { ...view, status: "signed", signed: true, receipt, message, warning: cutoffWarning,
     request: { method: "POST", path: "/api/swap-receipt", body: { offer: id, ref, recv_sig: sig },
     note: "documented in go.md for self-custody makers. Unauthenticated probe Dec 4 08:16 PT: the route exists (400 unknown or closed offer for an empty body, no 401). Body fields are not in openapi.yaml (unconfirmed)." },
     reasons: [] };
@@ -851,6 +861,14 @@ export async function postSignedReceipt(minepoa, receipt, { approve, dryRun = tr
   let reply = null, error = null;
   try { reply = send ? await send(request) : await minepoa.request("POST", "/api/swap-receipt", { body: request.body, signal, maxRetries: 0 }); }
   catch (e) { error = e; reply = e?.body ?? null; }
+  // WS32: a known swap refusal (a 4xx, or the named 503 warming) is a "refused" verdict with the table entry and resend false, instead of
+  // the old "unknown, poll". Timeouts and other 5xx stay "unknown, poll" (checkinOutcome).
+  const st = error?.status ?? null;
+  const sr = readSwapRefusal(error ? (error.body ?? reply) : reply, { status: st });
+  if (error && sr.known && (st === 503 || (st != null && st >= 400 && st < 500))) {
+    return { status: "refused", request, sent: true, reply, refusal: sr, resend: false,
+      next: sr.action || "do not pay; read the public swap state, do not resend" };
+  }
   const outcome = checkinOutcome({ offer: receipt.offer, reply, error });
   return { status: outcome.outcome, request, sent: true, reply, outcome, resend: false,
     next: "poll receipt state: read minepoa GET /api/swap-intents/<offer> (receipt_ready) for this ref; never resend blind" };

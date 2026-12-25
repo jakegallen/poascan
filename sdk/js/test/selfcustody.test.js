@@ -88,7 +88,7 @@ test("signOfferReceipt: single-offer receipt via hook; multi-intent later taker 
   const r = V.receipt;
   const rs = dummySigner(null, [[r.message, r.recvSig]]);
   const single = { read: true, intents: [{ ref: r.ref, taker: r.taker, created: 100, receipt_ready: false, broadcast: false }] };
-  const out = await SC.signOfferReceipt(null, { offer: r.offer, offerId: r.offerId, ref: r.ref, receiptSigner: rs, intentsRead: single });
+  const out = await SC.signOfferReceipt(null, { offer: r.offer, offerId: r.offerId, ref: r.ref, receiptSigner: rs, intentsRead: single, nowTs: V.offer.body.ts });
   assert.equal(out.status, "signed");
   assert.equal(out.receipt.recv_sig, r.recvSig);
   assert.equal(out.message, r.message);
