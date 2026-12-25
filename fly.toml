@@ -10,6 +10,7 @@ kill_timeout = 10
 [env]
   PORT = "8080"
   POASCAN_DB = "/data/poascan.db"
+  POASCAN_FAST_BOOT_ATP = "1"   # fast boot (WS1 1a): incremental, watermark-limited ATP-20/ATP-721 replay in a background thread instead of a synchronous full backfill on the start thread; cuts boot time on every deploy
   POASCAN_SWAP_RECOVERY = "1"   # swap body recovery (#390): newest-first ingest scan + stored swap body fallback on /api/v1/tx
   POASCAN_WARM_MAX_AGE_S = "3600"   # warm pin max age (PR 392): a warmed page older than 1 h renders fresh instead of serving a stale pin
   POASCAN_SWAP_V2 = "1"   # swap v2 scan and API fields (#335): v2 version, release_mode, reservation and outcome fields on /api/v1/swaps
@@ -18,6 +19,7 @@ kill_timeout = 10
   POASCAN_SWAP_V2_ROUND10_FIXES = "1"   # swap v2 Round 10 fixes (#408, WS29 on #323): v2_write_ok/v2_take_ok status contract, coherent snapshot, fee_bp_basis on filled rows, cancelled vs expired, /api/chains freshness; needs POASCAN_SWAP_V2 on
   POASCAN_SWAP_V2_ROUND11_FIXES = "1"   # swap v2 Round 11 fixes (#412, WS31 on #323): min-fill price and cap, load resilience and list/detail parity, SDK version notice; needs POASCAN_SWAP_V2 on
   POASCAN_SWAP_V2_ROUND12_FIXES = "1"   # swap v2 Round 12 fixes (#415, WS33 on #323): SDK spendable and v2 builder, detail last-good and list overlay, last_trade min fill, CLI version passthrough and 426 gate; needs POASCAN_SWAP_V2 on
+  POASCAN_V2_RESERVE_BUDGET_S = "3.0"   # swap v2 reservation reads: 3 s wall-clock budget per /api/swaps build so up to 25 slow on-demand intent reads cannot stall the build; first open v2 row always read; needs POASCAN_SWAP_V2 on
   MALLOC_ARENA_MAX = "2"   # fewer glibc arenas: request threads stop fragmenting memory into per-thread pools
   MALLOC_MMAP_THRESHOLD_ = "131072"   # 1.26.234: a fixed threshold; glibc raised it after each big free, so 128 KB to 32 MB blocks (page text, JSON reads) landed in the heap and fragmented it
   MALLOC_TRIM_THRESHOLD_ = "131072"   # 1.26.234: hand free heap tops back sooner (the guard also trims every 60 s)
