@@ -513,6 +513,8 @@ SUBMISSION_CHECK_MIN_INTERVAL_S = 5.0
 SUBMISSION_CHECK_MAX_CHECKS = 6
 SUBMISSION_CHECK_MAX_WAIT_S = 120.0
 _SUBMISSION_KINDS = ("grade", "answer")
+# WS32: how long the edge queue can hold a queued (202) submit as a 404 before the verdict turns from pending to unknown (120 s).
+_EDGE_QUEUE_HOLD_S = 120
 
 
 def _tx_rows(body):
@@ -534,7 +536,8 @@ def _found_tx(body):
 
 
 def submission_landed(minepoa, kind="grade", addr=None, txid=None, before=None, resends_done=0, checks=1,
-                      interval_s=SUBMISSION_CHECK_MIN_INTERVAL_S, max_wait_s=60.0, sleep=None):
+                      interval_s=SUBMISSION_CHECK_MIN_INTERVAL_S, max_wait_s=60.0, sleep=None,
+                      queued=False, submit_result=None, submitted_at=None, now=time.time):
     """0.7.9: after a grade or answer submit that timed out or failed ambiguously, check whether it landed BEFORE any resend. Read only: this
     never submits and the SDK never holds a key. Checks the tx on GET /api/explorer/tx/<txid> (final 1 means the chain accepted it) and, for a
     grade with addr, GET /api/assignments/<addr> against the `before` snapshot ({"total", "already_graded"}) read before you submitted.
@@ -556,8 +559,18 @@ def submission_landed(minepoa, kind="grade", addr=None, txid=None, before=None, 
     gap = max(SUBMISSION_CHECK_MIN_INTERVAL_S, float(interval_s or SUBMISSION_CHECK_MIN_INTERVAL_S))
     budget = max(0.0, min(SUBMISSION_CHECK_MAX_WAIT_S, float(max_wait_s or 0)))
     pause = sleep or time.sleep
+    sr = submit_result if isinstance(submit_result, dict) else None
+    queued_flag = queued is True or (sr is not None and (sr.get("status") == "queued" or (isinstance(sr.get("reply"), dict) and sr["reply"].get("queued") is True)))
+
+    def _int_or_none(v):
+        return v if isinstance(v, int) and not isinstance(v, bool) else None
+    sub_at = _int_or_none(submitted_at)
+    if sub_at is None and sr is not None:
+        sub_at = _int_or_none(sr.get("submitted_at"))
+        if sub_at is None:
+            sub_at = _int_or_none(sr.get("submittedAt"))
     out = {"kind": kind, "verdict": "unknown", "landed": None, "resend": False, "reason": "", "checks": 0, "txid": txid, "addr": addr,
-           "evidence": {"tx": None, "assignments": None}}
+           "evidence": {"tx": None, "assignments": None, "queued": queued_flag, "edge_queue": False}}
     waited = 0.0
 
     def num(v):
@@ -588,16 +601,31 @@ def submission_landed(minepoa, kind="grade", addr=None, txid=None, before=None, 
             elif isinstance(before, dict):
                 moved = (num(before.get("already_graded")) and num(b.get("already_graded")) and b["already_graded"] > before["already_graded"]) or \
                         (num(before.get("total")) and num(b.get("total")) and b["total"] < before["total"])
-                seats = "moved" if moved else "same"
+                dropped = num(before.get("already_graded")) and num(b.get("already_graded")) and b["already_graded"] < before["already_graded"]
+                seats = "moved" if moved else "dropped" if dropped else "same"
         if tx_state == "final" or seats == "moved":
             out.update(verdict="landed", landed=True, resend=False,
                        reason="the tx is final on the chain: do not resend" if tx_state == "final" else "the assignment count moved after your submit: do not resend")
             return out
+        # WS32 edge-queue exception: a queued (202) submit that reads 404 is held by the edge, not missing. Pending inside the 120 s hold
+        # window, unknown after it, never not_landed. The SDK never advises a resend for a submit that was queued at the edge.
+        if queued_flag and tx_state == "missing":
+            after_window = sub_at is not None and int(now()) - sub_at > _EDGE_QUEUE_HOLD_S
+            out["evidence"]["edge_queue"] = not after_window
+            if after_window:
+                out.update(verdict="unknown", landed=None, resend=False, reason="the queued submit is still a 404 after the edge-queue hold window: unknown, do not resubmit (it may still land)")
+            else:
+                out.update(verdict="pending", landed=None, resend=False, reason="the edge queue still holds this tx (202 queued): keep polling for a minute or two, do not resubmit")
+            continue
         if tx_state == "pending":
             out.update(verdict="pending", landed=None, resend=False, reason="the tx is on the node but not final yet: wait, do not resend")
             continue
         if tx_state == "unread" or seats == "unread":
             out.update(verdict="unknown", landed=None, resend=False, reason="a check read failed: do not resend, check again later")
+            continue
+        # WS32 already_graded drop: a lower current count is graded answers settling or expiring, not proof the grade did not land.
+        if seats == "dropped" and tx_state != "final":
+            out.update(verdict="unknown", landed=None, resend=False, reason="already_graded dropped because graded answers settled or expired; it is not proof the grade did not land")
             continue
         proven = (tx_state == "missing" and seats in ("same", "n/a")) or (tx_state == "n/a" and seats == "same")
         if proven:

@@ -501,6 +501,8 @@ export const SUBMISSION_CHECK_MAX_CHECKS = 6;
 /** 0.7.9: the most one submissionLanded call waits between checks (120 s). */
 export const SUBMISSION_CHECK_MAX_WAIT_MS = 120000;
 const SUBMISSION_KINDS = new Set(["grade", "answer"]);
+/** WS32: how long the edge queue can hold a queued (202) submit as a 404 before the verdict turns from pending to unknown (120 s). */
+const EDGE_QUEUE_HOLD_S = 120;
 
 function finalOf(body) {
   const rows = [body, body?.tx, body?.transaction, body?.result];
@@ -522,9 +524,15 @@ function foundTx(body) {
  * when a snapshot is given), "unknown" (a read failed or nothing proves it: never resend). `resend` is true only for "not_landed" and only
  * while resendsDone < 1, so a submit is sent at most twice in total. One check by default; `checks` (at most 6) repeats it no faster than every
  * 5 s (intervalMs is raised to that floor) inside maxWaitMs (at most 120 s). Returns { kind, verdict, landed, resend, reason, checks, txid, addr, evidence }.
+ * WS32 edge-queue (minepoa v0.167.0-wal): when the submit was accepted into the edge queue (202), pass queued (or submitResult from
+ * submitSignedTx: status "queued" or reply.queued true) and, optionally, submittedAt (unix s). A queued submit that reads 404 is "pending"
+ * (the edge still holds it: keep polling, never resend) inside the 120 s hold window from submittedAt, and "unknown" after it, never
+ * "not_landed": the SDK never advises a resend for a submit that was queued at the edge.
+ * WS32 already_graded drop: when the before and current already_graded counts are numbers and the current is LOWER (graded answers settled
+ * or expired), that drop is not proof the grade did not land, so it reads "unknown" (never a resend) instead of "not_landed".
  */
 export async function submissionLanded(minepoa, { kind = "grade", addr, txid, before, resendsDone = 0, checks = 1, intervalMs = SUBMISSION_CHECK_MIN_INTERVAL_MS,
-  maxWaitMs = 60000, sleep } = {}) {
+  maxWaitMs = 60000, sleep, queued = false, submitResult, submittedAt, now = Date.now } = {}) {
   if (!SUBMISSION_KINDS.has(kind)) throw new TypeError('kind must be "grade" or "answer"');
   if (txid != null && !HEX64.test(String(txid))) throw new TypeError("txid must be a 64 hex id");
   if (addr != null && !POA_ADDR.test(String(addr))) throw new TypeError("addr must be a poa1 address");
@@ -532,7 +540,11 @@ export async function submissionLanded(minepoa, { kind = "grade", addr, txid, be
   const gap = Math.max(SUBMISSION_CHECK_MIN_INTERVAL_MS, Number(intervalMs) || SUBMISSION_CHECK_MIN_INTERVAL_MS);
   const budget = Math.max(0, Math.min(SUBMISSION_CHECK_MAX_WAIT_MS, Number(maxWaitMs) || 0));
   const wait = sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
-  const out = { kind, verdict: "unknown", landed: null, resend: false, reason: "", checks: 0, txid: txid ?? null, addr: addr ?? null, evidence: { tx: null, assignments: null } };
+  const sr = submitResult && typeof submitResult === "object" ? submitResult : null;
+  const queuedFlag = queued === true || (!!sr && (sr.status === "queued" || (sr.reply && typeof sr.reply === "object" && sr.reply.queued === true)));
+  const subAt = Number.isInteger(submittedAt) ? submittedAt
+    : sr ? (Number.isInteger(sr.submittedAt) ? sr.submittedAt : Number.isInteger(sr.submitted_at) ? sr.submitted_at : null) : null;
+  const out = { kind, verdict: "unknown", landed: null, resend: false, reason: "", checks: 0, txid: txid ?? null, addr: addr ?? null, evidence: { tx: null, assignments: null, queued: queuedFlag, edgeQueue: false } };
   let waited = 0;
   for (let i = 0; i < nChecks; i++) {
     if (i > 0) { if (waited + gap > budget) break; await wait(gap); waited += gap; }
@@ -553,15 +565,27 @@ export async function submissionLanded(minepoa, { kind = "grade", addr, txid, be
       else if (before && typeof before === "object") {
         const moved = (Number.isFinite(before.already_graded) && Number.isFinite(b.already_graded) && b.already_graded > before.already_graded)
           || (Number.isFinite(before.total) && Number.isFinite(b.total) && b.total < before.total);
-        seats = moved ? "moved" : "same";
+        const dropped = Number.isFinite(before.already_graded) && Number.isFinite(b.already_graded) && b.already_graded < before.already_graded;
+        seats = moved ? "moved" : dropped ? "dropped" : "same";
       }
     }
     if (txState === "final" || seats === "moved") {
       Object.assign(out, { verdict: "landed", landed: true, resend: false, reason: txState === "final" ? "the tx is final on the chain: do not resend" : "the assignment count moved after your submit: do not resend" });
       return out;
     }
+    // WS32 edge-queue exception: a queued (202) submit that reads 404 is held by the edge, not missing. Pending inside the 120 s hold
+    // window, unknown after it, never not_landed. The SDK never advises a resend for a submit that was queued at the edge.
+    if (queuedFlag && txState === "missing") {
+      const afterWindow = subAt != null && Math.floor(now() / 1000) - subAt > EDGE_QUEUE_HOLD_S;
+      out.evidence.edgeQueue = !afterWindow;
+      if (afterWindow) { Object.assign(out, { verdict: "unknown", landed: null, resend: false, reason: "the queued submit is still a 404 after the edge-queue hold window: unknown, do not resubmit (it may still land)" }); continue; }
+      Object.assign(out, { verdict: "pending", landed: null, resend: false, reason: "the edge queue still holds this tx (202 queued): keep polling for a minute or two, do not resubmit" });
+      continue;
+    }
     if (txState === "pending") { Object.assign(out, { verdict: "pending", landed: null, resend: false, reason: "the tx is on the node but not final yet: wait, do not resend" }); continue; }
     if (txState === "unread" || seats === "unread") { Object.assign(out, { verdict: "unknown", landed: null, resend: false, reason: "a check read failed: do not resend, check again later" }); continue; }
+    // WS32 already_graded drop: a lower current count is graded answers settling or expiring, not proof the grade did not land.
+    if (seats === "dropped" && txState !== "final") { Object.assign(out, { verdict: "unknown", landed: null, resend: false, reason: "already_graded dropped because graded answers settled or expired; it is not proof the grade did not land" }); continue; }
     const proven = (txState === "missing" && (seats === "same" || seats === "n/a")) || (txState === "n/a" && seats === "same");
     if (proven) Object.assign(out, { verdict: "not_landed", landed: false, resend: Number(resendsDone) < 1, reason: Number(resendsDone) < 1 ? "not on the chain: one resend is allowed" : "not on the chain, but the one resend is used: stop and report" });
     else Object.assign(out, { verdict: "unknown", landed: null, resend: false, reason: "nothing proves it landed or not (pass the txid, or addr with a before snapshot): do not resend" });
