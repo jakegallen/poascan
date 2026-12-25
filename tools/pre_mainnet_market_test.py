@@ -168,6 +168,40 @@ check("F-05 cold start: both ambiguous pairs are outlier-excluded (2 fills)",
 _, blc = M.book()
 check("F-05 cold start: book() shows no SOL|solana last (both pairs excluded)", "SOL|solana" not in blc)
 
+# ---------- round3 fix 1: last_trade / last_fill report the HEADLINE, not the newest accepted fill ----------
+# per_1m = want * 5 under SOLFX (want/200000*1e6); so want 0.1 -> 0.5 per 1M, want 0.4 -> 2.0 (4x), want 10 -> 50 (100x).
+# 3 honest pairs at 0.5 + a NEWER 4th pair at 2.0 (4x, same cluster): headline ~0.5, last_trade must be 0.5 not 2.0.
+NEWER = [hfill("n1", "poa1a1", "poa1a2", want=0.1, ts=NOW - 300), hfill("n2", "poa1b1", "poa1b2", want=0.1, ts=NOW - 290),
+         hfill("n3", "poa1c1", "poa1c2", want=0.1, ts=NOW - 280), hfill("n4", "poa1d1", "poa1d2", want=0.4, ts=NOW - 5)]
+_rows(NEWER, SOLFX)
+pn = M.price(); mn = M.swap_market()
+check("fix1: 3 honest (0.5) + 1 newer 4x (2.0) -> headline follows the 0.5 consensus",
+      pn.get("shown") is True and abs(pn["usd_per_poa"] - 0.0001) < 0.00003)
+check("fix1: last_trade is the headline 0.5 per 1M, NOT the newest 2.0 fill",
+      mn.get("last_trade") and abs(mn["last_trade"]["per_1m_poa"] - 0.5) < 0.05)
+check("fix1: last_fill_usd_per_poa is the headline (~0.0001), not the newest fill's 0.0004",
+      mn.get("last_fill_usd_per_poa") and abs(mn["last_fill_usd_per_poa"] - 0.0001) < 0.00003)
+
+# 2 honest pairs (0.5) + 2 wash pairs (50, 100x) with balanced POA: headline ~0.5, last_trade must be 0.5 not 50.
+MIX = [hfill("m1", "poa1e1", "poa1e2", want=0.1, ts=NOW - 300), hfill("m2", "poa1f1", "poa1f2", want=0.1, ts=NOW - 290),
+       hfill("m3", "poa1g1", "poa1g2", want=10.0, ts=NOW - 10), hfill("m4", "poa1h1", "poa1h2", want=10.0, ts=NOW - 5)]
+_rows(MIX, SOLFX)
+pm = M.price(); mm = M.swap_market()
+check("fix1: 2 honest (0.5) + 2 wash (50) -> headline follows the 0.5 consensus",
+      pm.get("shown") is True and abs(pm["usd_per_poa"] - 0.0001) < 0.00003)
+check("fix1: last_trade is the headline 0.5 per 1M, NOT the newest 50 wash fill",
+      mm.get("last_trade") and abs(mm["last_trade"]["per_1m_poa"] - 0.5) < 0.05)
+
+# ---------- round3 fix 2: a single uncorroborated pair -> NO headline AND null last_trade / book last ----------
+UNCORR = [hfill(f"u{i}", "poa1z1", "poa1z2", want=10.0, ts=NOW - 50 - i) for i in range(5)]   # 1 pair, 5 fills at 50
+_rows(UNCORR, SOLFX)
+pu = M.price(); mu = M.swap_market(); su = M.swap_stats(); _, blu = M.book()
+check("fix2: 1 uncorroborated pair (5 fills at 50) -> headline not shown", pu.get("shown") is False)
+check("fix2: last_trade is null (never the uncorroborated 50)", mu.get("last_trade") is None)
+check("fix2: last_fill_usd_per_poa is null", mu.get("last_fill_usd_per_poa") is None)
+check("fix2: swap_stats()['last'] is null", su.get("last") is None)
+check("fix2: book() SOL|solana last is null (not the uncorroborated 50)", "SOL|solana" not in blu)
+
 # ---------- no-taker fill is not a self-fill ----------
 NOTAKER = dict(REAL, offer_id="notaker", taker=None, fill_ts=NOW - 5, want=0.002)   # 0.01 SOL per 1M, distinct
 _h["on"] = True

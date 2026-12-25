@@ -92,6 +92,8 @@ def _wash_analysis(now, fx=None):
     rows = S.swaps_all(); ref = v2_refunded_ids(rows)
     by_pair = {}        # pair key -> list of (price, poa)
     n_qualifying = 0
+    priced = False      # at least one window fill (>= 1000 POA, not self/test/refund) had a USD rate, so the USD
+                        # wash analysis governs last_trade (headline or, uncorroborated, null); else native fallback
     for r in rows:
         if r.get("status") != "filled" or not r.get("fill_ts") or not r.get("poa") or not r.get("want"):
             continue
@@ -105,6 +107,7 @@ def _wash_analysis(now, fx=None):
         rate = usd(r.get("asset") or "")
         if not rate:
             continue                       # no USD rate: cannot price this fill in USD (the headline is USD per POA)
+        priced = True
         usd_value = r["want"] * rate
         if usd_value < MIN_FILL_USD_F:
             continue
@@ -117,7 +120,7 @@ def _wash_analysis(now, fx=None):
     pair_total = {pk: sum(p for _, p in pts) for pk, pts in by_pair.items()}
     n_pairs = len(pair_price)
     collapsed = n_qualifying - n_pairs if n_qualifying > n_pairs else 0
-    out = dict(headline=None, accepted_pairs=set(), excluded_pairs=set(), collapsed=collapsed, outlier_excluded=0)
+    out = dict(headline=None, accepted_pairs=set(), excluded_pairs=set(), collapsed=collapsed, outlier_excluded=0, priced=priced)
     if n_pairs == 0:
         return out
     # Clustering, not an average: a skew-prone statistics.median over two far-apart pair prices (one honest at 0.5, one
@@ -168,10 +171,15 @@ def _last_qualifies(r, wa, usd_fn):
         return False
     if (r.get("poa") or 0) < MIN_FILL_POA_F:
         return False
-    pk = _pair_key(r)
-    if pk is not None and pk in wa["excluded_pairs"]:
+    if not wa.get("priced"):
+        return True            # no USD rate anywhere: native fallback (1000 POA floor, not self/test), pre-F-05 behavior
+    # USD rates are available, so the wash analysis governs. No corroborated consensus (headline None) means there is no
+    # trustworthy price: no last_trade / last_fill (an uncorroborated or wash price is never reported). With a headline,
+    # only ACCEPTED pairs qualify (the reported price is then the headline itself, set by the caller).
+    if wa["headline"] is None:
         return False
-    if wa["headline"] is not None and not (pk is not None and pk in wa["accepted_pairs"]):
+    pk = _pair_key(r)
+    if pk is None or pk in wa["excluded_pairs"] or pk not in wa["accepted_pairs"]:
         return False
     rate = usd_fn(r.get("asset") or "")
     if rate and (r.get("want") or 0) * rate < MIN_FILL_USD_F:
@@ -451,6 +459,14 @@ def swap_stats():
         last_src = fills
     last = max(last_src, key=lambda r: r["fill_ts"] or 0) if last_src else None
     lp = per_1m(last) if last else (None, None)
+    if _hardening() and last is not None and _wa["headline"] is not None:
+        # WS34 Addendum 1 round3 fix 1: when a corroborated consensus (headline) exists, last_trade reports the HEADLINE
+        # pair-median price, not the newest accepted fill's raw price (a 4x-newer fill or a wash pair within the cluster
+        # must not become the headline trade). The asset and ts stay the newest accepted fill's; only the price is the
+        # consensus, converted to native per 1M POA via that asset's USD rate.
+        _rate = _usd(last.get("asset") or "")
+        if _rate:
+            lp = (_wa["headline"] / _rate * 1e6, _wa["headline"] * 1e6)
     asks = [(per_1m(r), r) for r in op] if fills else []
     best = min(((p[1] if p[1] is not None else None, p[0], r) for p, r in asks if p[0] is not None), key=lambda x: (x[0] is None, x[0] or x[1]), default=None)
     poa_sum = sum(r["poa"] or 0 for r in op)
@@ -481,6 +497,8 @@ def swap_market():
         last_src = fl
     last = last_src[0] if last_src else None
     px = (last["want"] / last["poa"] * usd(last["asset"])) if last and usd(last["asset"]) else None   # USD per POA, last fill (raw)
+    if harden and last is not None and _wa["headline"] is not None:
+        px = _wa["headline"]   # WS34 Addendum 1 round3 fix 1: last_fill_usd_per_poa is the consensus headline, not the newest fill's raw price
     pr = price(); gp = pr["usd_per_poa"]   # guarded reference for Market Cap and FDV: hidden after 7 days without a fill
     circ = H.circulating(); mined = H.supply()
     day = [r for r in fl if r["fill_ts"] >= now - 86400]
@@ -556,7 +574,13 @@ def book(asset=None):
     last = {}
     harden = _hardening()
     _wa = _wash_analysis(time.time()) if harden else None   # WS34 Addendum 1 (F-05): outlier-excluded counterparty pairs
+    # WS34 Addendum 1 round3 fix 2: with USD rates available but no corroborated consensus (headline None), the book has
+    # no trustworthy last price per pair, so last stays empty (never an uncorroborated / wash price). When the analysis is
+    # not priced (no USD rate) the native last stands as before.
+    _book_null = bool(harden and _wa.get("priced") and _wa["headline"] is None)
     for r in fl:
+        if _book_null:
+            break
         # WS34 item 2: apply the 1000 POA floor (as swap_market does) and drop self-fills, so a dust or wash-trade
         # self-fill cannot set a pair's last price. WS34 Addendum 1 (F-05): also drop an outlier-excluded wash pair.
         # Off by default: byte-identical (no floor, no self-fill or pair check).
