@@ -436,7 +436,17 @@ def _big_conn():
     c.execute("PRAGMA journal_size_limit=%d" % WAL_LIMIT)   # 1.26.464: this connection runs the biggest transactions (pend_ix rebuild), so it must also cut the WAL back when it restarts it
     return c
 
+def _req_nowait():
+    """True on a visitor or crawler request thread. Those threads must not wait on the SQLite write lock."""
+    try:
+        from . import indexer as _I
+        ip = getattr(_I.CLIENT, "ip", None)
+        return ip not in (None, "warm", "refresh")
+    except Exception:
+        return False
+
 def write(sql, args=(), many=False):
+    if _req_nowait(): return try_write(sql, args, many)
     args = [_clean(r) for r in args] if many else _clean(args)
     big = _has_big(args, many)
     with _wlock:
@@ -447,12 +457,32 @@ def write(sql, args=(), many=False):
             c.commit()
         finally:
             if big: c.close()
+    return True
+
+def try_write(sql, args=(), many=False):
+    """Like write, but returns False at once when the write lock is held. Read paths use this for telemetry and cache fills."""
+    if not _wlock.acquire(blocking=False): return False
+    try:
+        args = [_clean(r) for r in args] if many else _clean(args)
+        big = _has_big(args, many)
+        GEN[0] += 1; c = _big_conn() if big else conn()
+        try:
+            if many: c.executemany(sql, args)
+            else: c.execute(sql, args)
+            c.commit()
+        finally:
+            if big: c.close()
+        return True
+    finally:
+        _wlock.release()
 
 def write_tx(stmts):
     """Several statements in one transaction under the write lock: [(sql, args, many), ...]."""
     stmts = [(sql, [_clean(r) for r in args] if many else _clean(args), many) for sql, args, many in stmts]
     big = any(_has_big(args, many) for _, args, many in stmts)
-    with _wlock:
+    nowait = _req_nowait()
+    if not _wlock.acquire(blocking=not nowait): return False
+    try:
         GEN[0] += 1; c = _big_conn() if big else conn()
         try:
             for sql, args, many in stmts:
@@ -464,6 +494,9 @@ def write_tx(stmts):
             c.rollback(); raise
         finally:
             if big: c.close()
+        return True
+    finally:
+        _wlock.release()
 
 def q(sql, args=()):
     return [dict(r) for r in conn().execute(sql, args).fetchall()]
@@ -506,8 +539,11 @@ def blob_gen(kind): return _blob_gen.get(kind, 0)
 def _bump(kind): _blob_gen[kind] = _blob_gen.get(kind, 0) + 1
 
 def put_blob(kind, obj):
-    if isinstance(obj, list) and len(obj) > 1 and _put_list(kind, obj): _bump(kind); return
-    write("INSERT OR REPLACE INTO blobs(kind, ts, json) VALUES(?,?,?)", (kind, int(time.time()), json.dumps(obj))); _bump(kind)
+    if isinstance(obj, list) and len(obj) > 1:
+        stored = _put_list(kind, obj)
+        if stored is True: _bump(kind); return
+        if stored is None: return
+    if write("INSERT OR REPLACE INTO blobs(kind, ts, json) VALUES(?,?,?)", (kind, int(time.time()), json.dumps(obj))): _bump(kind)
 
 def _list_parts(obj):
     """json.dumps(obj) of a list, one redacted element at a time (same text: default separators, ASCII only)."""
@@ -522,7 +558,9 @@ def _put_list(kind, obj):
     (stored as a BLOB; every reader parses it with json.loads or reads it by blobopen). False when it is small."""
     n = sum(len(t) for t in _list_parts(obj))
     if n <= BIG_ARG: return False
-    with _wlock:
+    nowait = _req_nowait()
+    if not _wlock.acquire(blocking=not nowait): return None   # request thread: skip rather than wait
+    try:
         GEN[0] += 1; c = _big_conn()
         try:
             rid = c.execute("INSERT OR REPLACE INTO blobs(kind, ts, json) VALUES(?,?,zeroblob(?))", (kind, int(time.time()), n)).lastrowid
@@ -539,7 +577,9 @@ def _put_list(kind, obj):
             c.rollback(); raise
         finally:
             c.close()
-    return True
+        return True
+    finally:
+        _wlock.release()
 
 def touch_blob(kind):
     """Move a blob's stored time without rewriting it (1.26.229: a close list re-read that brought nothing new)."""

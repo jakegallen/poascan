@@ -118,6 +118,7 @@ closestore_test.py
 singleflight_test.py
 slimreuse_test.py
 gxappend_test.py
+writelock_hot_test.py
 stuckdump_test.py
 shedcount_test.py
 bootpeak_test.py
