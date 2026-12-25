@@ -209,7 +209,7 @@ def _fetch_one(path, timeout, endpoint, cond, soft, gate, epoch_sink, expect_sha
         with (_NOREDIR.open(req, timeout=timeout) if soft or base != primary else urllib.request.urlopen(req, timeout=timeout)) as r:
             if gate is not None and gate(r.headers):
                 count_bytes(ep, GATE_WIRE_BYTES); _probe(ep, True, t0, "304"); count(ep, 304)
-                db.write("INSERT INTO fetch_log(endpoint,last_ok,fails,next_at,err) VALUES(?,?,0,0,NULL) "
+                _side_write("INSERT INTO fetch_log(endpoint,last_ok,fails,next_at,err) VALUES(?,?,0,0,NULL) "
                          "ON CONFLICT(endpoint) DO UPDATE SET last_ok=excluded.last_ok, fails=0, next_at=0, run401=0", (ep, now))
                 _NW.clear(path)
                 return NOT_MODIFIED   # leaving the with block closes the connection before the body is read
@@ -246,7 +246,7 @@ def _fetch_one(path, timeout, endpoint, cond, soft, gate, epoch_sink, expect_sha
             if lm: _lastmod[path] = lm
             else: _lastmod.pop(path, None)
             _valid_host[path] = base
-        db.write("INSERT INTO fetch_log(endpoint,last_ok,fails,next_at,bytes,err) VALUES(?,?,0,0,?,NULL) "
+        _side_write("INSERT INTO fetch_log(endpoint,last_ok,fails,next_at,bytes,err) VALUES(?,?,0,0,?,NULL) "
                  "ON CONFLICT(endpoint) DO UPDATE SET last_ok=excluded.last_ok, fails=0, next_at=0, bytes=excluded.bytes, run401=0",
                  (ep, now, nraw))
         return data
@@ -254,7 +254,7 @@ def _fetch_one(path, timeout, endpoint, cond, soft, gate, epoch_sink, expect_sha
         count(ep, e.code)
         if e.code == 304 and cond:
             _probe(ep, True, t0, "304")
-            db.write("INSERT INTO fetch_log(endpoint,last_ok,fails,next_at,err) VALUES(?,?,0,0,NULL) "
+            _side_write("INSERT INTO fetch_log(endpoint,last_ok,fails,next_at,err) VALUES(?,?,0,0,NULL) "
                      "ON CONFLICT(endpoint) DO UPDATE SET last_ok=excluded.last_ok, fails=0, next_at=0, run401=0", (ep, now))
             _NW.clear(path)
             return NOT_MODIFIED
@@ -299,8 +299,16 @@ def _fetch_one(path, timeout, endpoint, cond, soft, gate, epoch_sink, expect_sha
         count(ep, "err"); _probe(ep, False, t0, type(e).__name__); _fail(ep, type(e).__name__ + ": " + str(e)[:120], None)
         raise _net_busy(str(e))
 
+def _side_write(sql, args=(), many=False):
+    """Visitor request threads never wait on the SQLite write lock for telemetry or cache fills."""
+    if getattr(CLIENT, "ip", None):
+        try: db.try_write(sql, args, many)
+        except Exception: pass
+        return
+    db.write(sql, args, many)
+
 def _probe(ep, ok, t0, code):
-    try: db.write("INSERT INTO probes VALUES(?,?,?,?,?)", (int(time.time()), uptime_name(ep), 1 if ok else 0, int((time.time() - t0) * 1000), code))
+    try: db.try_write("INSERT INTO probes VALUES(?,?,?,?,?)", (int(time.time()), uptime_name(ep), 1 if ok else 0, int((time.time() - t0) * 1000), code))
     except Exception: pass
 
 # Status probes: only the two public pages, every 10 min, first 1 KB. The JSON endpoints we already
@@ -414,7 +422,7 @@ def _fail(ep, err, retry):
     run = ((row["run401"] or 0) if row else 0) + 1 if is401 else 0
     now = int(time.time())
     hard = now if (not is401 or run >= RUN401) else ((row["hard_err"] if row else None))
-    db.write("INSERT INTO fetch_log(endpoint,last_err,err,fails,next_at,run401,hard_err) VALUES(?,?,?,?,?,?,?) "
+    _side_write("INSERT INTO fetch_log(endpoint,last_err,err,fails,next_at,run401,hard_err) VALUES(?,?,?,?,?,?,?) "
              "ON CONFLICT(endpoint) DO UPDATE SET last_err=excluded.last_err, err=excluded.err, fails=excluded.fails, next_at=excluded.next_at, "
              "run401=excluded.run401, hard_err=excluded.hard_err",
              (ep, now, err, fails, now + int(backoff_s(fails, retry)), run, hard))
@@ -577,7 +585,7 @@ def can_fetch(ep):
     return not row or not row["next_at"] or row["next_at"] <= time.time()
 
 # ---------------- ingest helpers ----------------
-def upsert_txs(rows, source):
+def upsert_txs(rows, source, nowait=False):
     now = int(time.time()); out = []
     for t in rows:
         tid = t.get("id")
@@ -590,7 +598,8 @@ def upsert_txs(rows, source):
         out.append((tid, t.get("type"), fr, to, amt, t.get("memo") or None, t.get("invited_by"), t.get("epoch"),
                     ts, int(t.get("atts") or 0), t.get("K"), fin, now, now, source, _SG.of_ts(ts)))
     # segment is set once, from the tx time (segments.py); a later copy of the same id never moves it
-    db.write("""INSERT INTO txs(id,type,from_addr,to_addr,amount,memo,invited_by,epoch,ts,atts,k,final,first_seen,last_seen,source,segment)
+    _txw = db.try_write if nowait else db.write
+    _txw("""INSERT INTO txs(id,type,from_addr,to_addr,amount,memo,invited_by,epoch,ts,atts,k,final,first_seen,last_seen,source,segment)
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(id) DO UPDATE SET atts=MAX(txs.atts, excluded.atts), final=MAX(txs.final, excluded.final),
         last_seen=excluded.last_seen, memo=COALESCE(txs.memo, excluded.memo), invited_by=COALESCE(txs.invited_by, excluded.invited_by),
@@ -604,12 +613,13 @@ def upsert_txs(rows, source):
             labs.append((fr, re.sub(r"^hosted join:?\s*", "", memo).strip(), "hosted" if hosted else "non-hosted join (likely self-custody)", "join memo", int(t.get("ts") or 0)))
     if labs:
         # A later copy of the same join without its memo (some reads omit it) must not blank a known name or custody.
-        db.write("""INSERT INTO labels(addr,label,custody,source,ts) VALUES(?,?,?,?,?)
+        _txw("""INSERT INTO labels(addr,label,custody,source,ts) VALUES(?,?,?,?,?)
           ON CONFLICT(addr) DO UPDATE SET
             custody=CASE WHEN excluded.label != '' OR COALESCE(labels.label, '') = '' THEN excluded.custody ELSE labels.custody END,
             source=CASE WHEN excluded.label != '' OR COALESCE(labels.label, '') = '' THEN excluded.source ELSE labels.source END,
             ts=CASE WHEN excluded.label != '' OR COALESCE(labels.label, '') = '' THEN excluded.ts ELSE labels.ts END,
             label=CASE WHEN excluded.label != '' OR COALESCE(labels.label, '') = '' THEN excluded.label ELSE labels.label END""", labs, many=True)
+    if nowait: return len(out)
     try:
         from . import atp20 as _ATP
         _ATP.ingest(rows, source)
@@ -1323,8 +1333,13 @@ def get_tx_detail(tid, allow_fetch=True, bg=None, node=True):
     finally:
         with _tx_lock: _tx_inflight.pop(tid, None)
         ev.set()
-    db.write("INSERT OR REPLACE INTO tx_detail VALUES(?,?,?,?)", (tid, json.dumps(d), int(time.time()), 1 if d.get("final") else 0))
-    upsert_txs([d], "explorer/tx" if d is not fx else _FX.SOURCE)
+    visitor = bool(getattr(CLIENT, "ip", None)) and not bg
+    if visitor:
+        db.try_write("INSERT OR REPLACE INTO tx_detail VALUES(?,?,?,?)", (tid, json.dumps(d), int(time.time()), 1 if d.get("final") else 0))
+        upsert_txs([d], "explorer/tx" if d is not fx else _FX.SOURCE, nowait=True)
+    else:
+        db.write("INSERT OR REPLACE INTO tx_detail VALUES(?,?,?,?)", (tid, json.dumps(d), int(time.time()), 1 if d.get("final") else 0))
+        upsert_txs([d], "explorer/tx" if d is not fx else _FX.SOURCE)
     if d.get("type") == "grade-sealed": _FX.link_seal(d)
     return _served(d, "index" if d is fx else "node", time.time())
 

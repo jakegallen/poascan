@@ -540,7 +540,7 @@ def _addr_load(a, crawler=None):
             _addr_sweep(now)
             if len(_addr_cache) > ADDR_MAX:
                 for k, _ in sorted(_addr_cache.items(), key=lambda kv: kv[1][0])[:len(_addr_cache) - ADDR_MAX]: _addr_cache.pop(k, None)
-        if isinstance(d, dict): I.upsert_txs(d.get("txs", []), "explorer/address")
+        if isinstance(d, dict): I.upsert_txs(d.get("txs", []), "explorer/address", nowait=True)
         return d, None
     except Exception as e:
         return None, str(e)
