@@ -611,10 +611,18 @@ def submission_landed(minepoa, kind="grade", addr=None, txid=None, before=None, 
         # WS32 edge-queue exception: a queued (202) submit that reads 404 is held by the edge, not missing. Pending inside the 120 s hold
         # window, unknown after it, never not_landed. The SDK never advises a resend for a submit that was queued at the edge.
         if queued_flag and tx_state == "missing":
-            after_window = sub_at is not None and int(now()) - sub_at > _EDGE_QUEUE_HOLD_S
+            # The edge-queue hold window ends 120 s after submitted_at when it is given, else after this call's own bounded checks (the last of
+            # more than one check). After the window a continued 404 turns from pending to unknown, never not_landed: the SDK never advises a
+            # resend for a queued-at-edge submit. A single check with no submitted_at stays pending (keep polling in a later call).
+            if sub_at is not None:
+                after_window = int(now()) - sub_at > _EDGE_QUEUE_HOLD_S
+            else:
+                after_window = n_checks > 1 and i == n_checks - 1
             out["evidence"]["edge_queue"] = not after_window
             if after_window:
-                out.update(verdict="unknown", landed=None, resend=False, reason="the queued submit is still a 404 after the edge-queue hold window: unknown, do not resubmit (it may still land)")
+                reason = ("the queued submit is still a 404 after the edge-queue hold window: unknown, do not resubmit (it may still land)" if sub_at is not None
+                          else "the queued submit is still a 404 after this call's edge-queue checks (no submitted_at): unknown, do not resubmit (it may still land)")
+                out.update(verdict="unknown", landed=None, resend=False, reason=reason)
             else:
                 out.update(verdict="pending", landed=None, resend=False, reason="the edge queue still holds this tx (202 queued): keep polling for a minute or two, do not resubmit")
             continue

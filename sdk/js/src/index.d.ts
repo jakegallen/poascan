@@ -855,6 +855,10 @@ export interface PayerPayment { kind: "taker-auto-pay"; chain: string; asset: st
 /** A function pay(payment) or { pay(payment) }. Key material is refused. */
 export type PayerHook = ((payment: PayerPayment) => unknown) | { address?: string; pay(payment: PayerPayment): unknown };
 export interface Journal { append(entry: Record<string, unknown>): unknown; entries?(): Record<string, any>[] | Promise<Record<string, any>[]> }
+export type AutoPaySkipReason = "opted_out" | "no_payer" | "no_intent" | "ref_not_on_offer" | "not_ready" | "receipt_missing" | "receipt_not_verified"
+  | "terms_mismatch" | "memo_mismatch" | "other_taker_intent" | "already_broadcast" | "offer_not_open" | "expired" | "offer_expiring" | "do_not_pay"
+  | "hold_passed" | "warming" | "intents_unreadable" | "offer_unreadable" | "duplicate_ref" | "risk_limit" | "kill_switch" | "payer_declined" | "pay_failed" | "pay_unknown";
+export interface AutoPayEvent { kind: "paid" | "skip" | "dry_run" | "poll" | "push"; at: string; offer: string; ref: string; dryRun: boolean; reason?: AutoPaySkipReason | null; detail?: string; [k: string]: unknown }
 export interface AutoPayOptions {
   offer?: string | Record<string, unknown>; offerId?: string; terms?: Record<string, unknown> | null; ref: string; taker?: string | null;
   receipt?: string | { recv_sig?: string } | null; readReceipt?: (q: { offer: string; ref: string }) => unknown;
@@ -863,7 +867,7 @@ export interface AutoPayOptions {
   /** Default riskLimits(); false drops the caps (kill switch stays armed). */
   risk?: RiskGate | false | null; usd?: number | null; usdOf?: (payment: Record<string, unknown>) => number | null | Promise<number | null>;
   lock?: LockStoreLike | null; journal?: Journal | null; pollMs?: number; fastPollMs?: number | null; fastPollWindowMs?: number; maxBackoffMs?: number; maxPolls?: number | null; stopWhenPaid?: boolean;
-  onPaid?: (e: Record<string, any>) => void; onSkip?: (e: Record<string, any>) => void; onDryRun?: (e: Record<string, any>) => void; onPoll?: (e: Record<string, any>) => void; onStop?: (s: Record<string, any>) => void;
+  onPaid?: (e: AutoPayEvent) => void; onSkip?: (e: AutoPayEvent) => void; onDryRun?: (e: AutoPayEvent) => void; onPoll?: (e: AutoPayEvent) => void; onStop?: (s: Record<string, any>) => void;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<unknown>; now?: () => number; chainId?: string | null; signal?: AbortSignal | null;
   /** 0.7.6: a POASwap /book body (or a function returning one), read only when the payer returns fillResponse; fillBeatsBook then sets fill on the paid event and summary. */
   book?: unknown | ((q: { offer: string }) => unknown);
@@ -878,7 +882,7 @@ export declare const AUTO_PAY_POLL_MS: 5000;
 export declare const AUTO_PAY_MIN_POLL_MS: 3000;
 export declare const AUTO_PAY_MAX_BACKOFF_MS: 60000;
 export declare const AUTO_PAY_READ_TIMEOUT_MS: 60000;
-export declare const AUTO_PAY_SKIP_REASONS: readonly string[];
+export declare const AUTO_PAY_SKIP_REASONS: readonly AutoPaySkipReason[];
 export declare const AUTO_SIGN_FAST_WINDOW_MS: 30000;
 export declare const AUTO_SIGN_FAST_MIN_POLL_MS: 1000;
 export declare const INTENT_SETTLE_MS: 30000;

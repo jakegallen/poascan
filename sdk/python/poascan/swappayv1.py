@@ -95,7 +95,7 @@ def receipt_pay_gate(reply, expires_ts=None, now_ts=None, offer_version=None):
             pay_ok = True
             nxt = ("the receipt is ready and nothing blocks payment: pay once (one payment per ref)." if receipt_ready
                    else "nothing blocks payment yet: wait for the receipt to be ready, then pay once.")
-        nxt += clamp_note
+    nxt += clamp_note   # the clamp note belongs on every verdict, including do_not_pay, whenever hold_until sits past the cutoff
     return {"pay_ok": pay_ok, "do_not_pay": do_not_pay, "reason": reason, "receipt_ready": receipt_ready, "hold_until": hold_until,
             "cutoff_ts": cutoff_ts, "remaining_s": remaining_s, "already_paid_hint": already_paid_hint, "next": nxt}
 
@@ -143,6 +143,12 @@ def read_self_custody_intent_reply(reply, status=None):
         return {"registered": _INTENT_REFUSALS[reason], "pay_ok": False, "reason": reason, "do_not_pay": False, "status": status,
                 "refusal": SWAP_REFUSAL_REASONS.get(reason),
                 "next": "the re-register was refused: nothing was paid; read the public intent state, do not pay."}
+    # Fail closed on any error status that is not a clean recognized reply: a 409 with an unknown or missing reason, or a 5xx, must not read
+    # as registered and pay_ok. A 5xx is unknown (registered None); a 4xx is a refusal (registered False). Never invent a clean registration.
+    if isinstance(status, int) and status >= 400:
+        return {"registered": None if status >= 500 else False, "pay_ok": False, "reason": reason, "do_not_pay": False, "status": status,
+                "refusal": SWAP_REFUSAL_REASONS.get(reason),
+                "next": "the re-register returned an error status (>= 400) with no clean reply: treat it as not registered and not paid; read the public intent state, do not pay."}
     if do_not_pay:
         rr = _reason_of(reply)
         return {"registered": True, "pay_ok": False, "reason": rr if rr in ("offer_expired", "offer_closed") else "do_not_pay",

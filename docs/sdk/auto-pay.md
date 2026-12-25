@@ -50,9 +50,10 @@ All of these must hold, on each poll:
 
 Right before calling the payer it re-reads minepoa and re-checks all of the above. **One payment per ref.** The attempt is recorded before the payer is called, so a crash mid-pay never pays twice. A payer that throws is `pay_unknown` and that ref is never paid again automatically: check your wallet. A payer that returns `false` or `{ ok: false }` is `payer_declined`.
 
-It also fails closed on two WS32 signals, checked before the payer and on the re-read right before paying:
+It also fails closed on three WS32 signals, checked before the payer and on the re-read right before paying:
 
-- A node `do_not_pay` (the JSON boolean `true`) on the receipt option, the taker intent row, the offer row or the `readReceipt` result skips with `do_not_pay`: the payment is never broadcast. If you already paid in time, go to the fill, do not pay again.
+- A node `do_not_pay` (the JSON boolean `true`) on the receipt option, the taker intent row, the offer row or the `readReceipt` result skips with `do_not_pay`: the payment is never broadcast. If you already paid in time, go to the fill, do not pay again. The `readReceipt` result is consulted whenever the hook is supplied, even when a receipt sig was already found on another source, so a known sig can never hide a `do_not_pay` from the node.
+- A passed `hold_until` (the receipt pay gate's `hold_passed`: `now` is past the `hold_until` on any receipt source) skips with `hold_passed` and stops: the pay window closed, so the payment is never broadcast. `hold_until` can pass while more than 900 s still remain before expiry.
 - A v1 offer inside the 900 s receipt cutoff (`expiresTs - now` at or below 900) skips with `offer_expiring` and stops: the node will not broadcast a payment that late. A swap v2 offer keeps its own cutoff and this rule is not applied.
 
 ## Options and defaults

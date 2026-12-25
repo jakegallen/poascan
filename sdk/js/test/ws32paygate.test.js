@@ -52,13 +52,18 @@ test("receiptPayGate: 900 refused, 901 allowed, v2 exempt", () => {
   assert.equal(g({}, {}).cutoffTs, null);
 });
 
-// 3. hold_until passed; hold_until later than the cutoff clamps
-test("receiptPayGate: hold_until passed and clamped", () => {
+// 3. hold_until passed; hold_until later than the cutoff clamps; the clamp note is kept even when do_not_pay is true (WS32 nice-to-have)
+test("receiptPayGate: hold_until passed and clamped, clamp note kept under do_not_pay", () => {
   const g = SDK.receiptPayGate;
   assert.equal(g({ hold_until: 50 }, { nowTs: 100 }).reason, "hold_passed");
   const r = g({ hold_until: 9999, receipt_ready: true }, { expiresTs: 1000, nowTs: 50 });
   assert.equal(r.payOk, true);
   assert.match(r.next, /effective deadline/);
+  // do_not_pay must not drop the clamp note from next
+  const dnp = g({ do_not_pay: true, hold_until: 9999 }, { expiresTs: 1000, nowTs: 50 });
+  assert.equal(dnp.payOk, false);
+  assert.equal(dnp.doNotPay, true);
+  assert.match(dnp.next, /effective deadline/);
 });
 
 // 8. refusal table
@@ -79,6 +84,27 @@ test("readSelfCustodyIntentReply: 409 expired, 200 do_not_pay, other refusals, c
   assert.equal(c.registered, false); assert.equal(c.payOk, false);
   const d = SDK.readSelfCustodyIntentReply({ receipt_ready: true }, { status: 200 });
   assert.equal(d.registered, true); assert.equal(d.payOk, true);
+  // item 3: fail closed on an error status that is not a clean recognized reply
+  const e = SDK.readSelfCustodyIntentReply({ reason: "weird_other" }, { status: 409 });
+  assert.equal(e.registered, false); assert.equal(e.payOk, false);
+  const f = SDK.readSelfCustodyIntentReply({}, { status: 409 });
+  assert.equal(f.registered, false); assert.equal(f.payOk, false);
+  const g5 = SDK.readSelfCustodyIntentReply({}, { status: 500 });
+  assert.equal(g5.registered, null); assert.equal(g5.payOk, false);
+});
+
+// 4. readReceiptState surfaces doNotPay, doNotPayReason and payGate; the swap-intents fallback reads doNotPay null (WS32 test 4)
+test("readReceiptState: doNotPay and payGate from swap-receipt; maker fallback is doNotPay null", async () => {
+  const taker = await SDK.readReceiptState(fake({ "/api/hosted/swap-receipt": { do_not_pay: true, receipt_ready: true } }), OFFER, "r1");
+  assert.equal(taker.doNotPay, true);
+  assert.equal(taker.payGate.doNotPay, true);
+  assert.equal(taker.doNotPayReason, taker.payGate.reason);
+  const clean = await SDK.readReceiptState(fake({ "/api/hosted/swap-receipt": { receipt_ready: true } }), OFFER, "r1");
+  assert.equal(clean.doNotPay, false);
+  assert.ok(clean.payGate);
+  const maker = await SDK.readReceiptState(fake({ [`/api/swap-intents/${OFFER}`]: { intents: [] } }), OFFER, "r1", { role: "maker" });
+  assert.equal(maker.doNotPay, null);
+  assert.ok(maker.payGate);
 });
 
 const TX = "ab".repeat(32);
@@ -97,6 +123,10 @@ test("submissionLanded: queued 404 pending, after window unknown, not-queued unc
   assert.equal(f.verdict, "landed");
   const viaReply = await SDK.submissionLanded(miss(), { kind: "answer", txid: TX, submitResult: { reply: { queued: true } } });
   assert.equal(viaReply.verdict, "pending");
+  // item 4: no submittedAt, a continued 404 after this call's own bounded checks turns pending into unknown, resend still false
+  const sixNoSubmit = await SDK.submissionLanded(miss(), { kind: "answer", txid: TX, queued: true, checks: 6, sleep: async () => {} });
+  assert.equal(sixNoSubmit.verdict, "unknown"); assert.equal(sixNoSubmit.resend, false);
+  assert.equal(sixNoSubmit.checks, 6); assert.equal(sixNoSubmit.evidence.edgeQueue, false);
 });
 
 // 12. already_graded drop

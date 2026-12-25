@@ -321,6 +321,13 @@ export function autoSignReceipts(minepoa, options = {}) {
       skip(reason, "changed before posting: the signed receipt was not posted", { ref: d.ref });
       return { done: false };
     }
+    // WS32: re-check the v1 900 s receipt cutoff on the pre-post re-read too. A receipt signed just outside the window must not be posted
+    // inside it. The offer's expires_ts is immutable, so the pinned expected terms carry it; a v2 offer keeps its own cutoff.
+    const preExp = expected?.expiresTs;
+    if (preExp != null && !isSwapV2Offer(d.row) && (preExp - now() / 1000) <= V1_RECEIPT_CUTOFF_S) {
+      skip("receipt_cutoff", `the offer entered the ${V1_RECEIPT_CUTOFF_S} s receipt cutoff before posting: the signed receipt was not posted`, { ref: d.ref });
+      return { done: true, reason: "receipt_cutoff" };
+    }
     const p = await postOnce(receipt);
     const entry = SIGNED_REFS.get(keyOf(id, d.ref));
     entry.posted = true;   // one post per ref, whatever the outcome: never re-post blind

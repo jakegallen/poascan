@@ -94,8 +94,8 @@ export function receiptPayGate(reply, { expiresTs, nowTs, offerVersion } = {}) {
         ? "the receipt is ready and nothing blocks payment: pay once (one payment per ref)."
         : "nothing blocks payment yet: wait for the receipt to be ready, then pay once.";
     }
-    next += clampNote;
   }
+  next += clampNote;   // the clamp note belongs on every verdict, including do_not_pay, whenever hold_until sits past the cutoff
   return { payOk, doNotPay, reason, receiptReady, holdUntil, cutoffTs, remainingS, alreadyPaidHint, next };
 }
 
@@ -145,6 +145,12 @@ export function readSelfCustodyIntentReply(reply, { status } = {}) {
   if (reason && Object.prototype.hasOwnProperty.call(INTENT_REFUSALS, reason)) {
     return { registered: INTENT_REFUSALS[reason], payOk: false, reason, doNotPay: false, status: status ?? null, refusal: refusalOf(reason),
       next: "the re-register was refused: nothing was paid; read the public intent state, do not pay." };
+  }
+  // Fail closed on any error status that is not a clean recognized reply: a 409 with an unknown or missing reason, or a 5xx, must not read
+  // as registered and payOk. A 5xx is unknown (registered null); a 4xx is a refusal (registered false). Never invent a clean registration.
+  if (typeof status === "number" && status >= 400) {
+    return { registered: status >= 500 ? null : false, payOk: false, reason: reason ?? null, doNotPay: false, status, refusal: refusalOf(reason),
+      next: "the re-register returned an error status (>= 400) with no clean reply: treat it as not registered and not paid; read the public intent state, do not pay." };
   }
   if (doNotPay) {
     const rr = reasonOf(reply);

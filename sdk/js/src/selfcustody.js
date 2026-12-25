@@ -577,9 +577,14 @@ export async function submissionLanded(minepoa, { kind = "grade", addr, txid, be
     // WS32 edge-queue exception: a queued (202) submit that reads 404 is held by the edge, not missing. Pending inside the 120 s hold
     // window, unknown after it, never not_landed. The SDK never advises a resend for a submit that was queued at the edge.
     if (queuedFlag && txState === "missing") {
-      const afterWindow = subAt != null && Math.floor(now() / 1000) - subAt > EDGE_QUEUE_HOLD_S;
+      // The edge-queue hold window ends 120 s after submittedAt when it is given, else after this call's own bounded checks (the last of
+      // more than one check). After the window a continued 404 turns from pending to unknown, never not_landed: the SDK never advises a resend
+      // for a queued-at-edge submit. A single check with no submittedAt stays pending (keep polling in a later call).
+      const afterWindow = subAt != null
+        ? Math.floor(now() / 1000) - subAt > EDGE_QUEUE_HOLD_S
+        : nChecks > 1 && i === nChecks - 1;
       out.evidence.edgeQueue = !afterWindow;
-      if (afterWindow) { Object.assign(out, { verdict: "unknown", landed: null, resend: false, reason: "the queued submit is still a 404 after the edge-queue hold window: unknown, do not resubmit (it may still land)" }); continue; }
+      if (afterWindow) { Object.assign(out, { verdict: "unknown", landed: null, resend: false, reason: subAt != null ? "the queued submit is still a 404 after the edge-queue hold window: unknown, do not resubmit (it may still land)" : "the queued submit is still a 404 after this call's edge-queue checks (no submittedAt): unknown, do not resubmit (it may still land)" }); continue; }
       Object.assign(out, { verdict: "pending", landed: null, resend: false, reason: "the edge queue still holds this tx (202 queued): keep polling for a minute or two, do not resubmit" });
       continue;
     }

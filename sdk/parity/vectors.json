@@ -2119,6 +2119,26 @@
    "id": "ws32_intent_clean",
    "fn": "read_self_custody_intent_reply",
    "kwargs": {"reply": {"receipt_ready": true}, "status": 200}
+  },
+  {
+   "id": "ws32_gate_do_not_pay_clamped",
+   "fn": "receipt_pay_gate",
+   "kwargs": {"reply": {"do_not_pay": true, "hold_until": 9999}, "expires_ts": 1000, "now_ts": 50}
+  },
+  {
+   "id": "ws32_intent_409_unknown_reason",
+   "fn": "read_self_custody_intent_reply",
+   "kwargs": {"reply": {"reason": "weird_other"}, "status": 409}
+  },
+  {
+   "id": "ws32_intent_409_no_reason",
+   "fn": "read_self_custody_intent_reply",
+   "kwargs": {"reply": {}, "status": 409}
+  },
+  {
+   "id": "ws32_intent_5xx_unknown",
+   "fn": "read_self_custody_intent_reply",
+   "kwargs": {"reply": {}, "status": 500}
   }
  ]
 }

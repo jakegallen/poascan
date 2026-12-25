@@ -65,6 +65,11 @@ class WS32GateTests(unittest.TestCase):
         r = g({"hold_until": 9999, "receipt_ready": True}, expires_ts=1000, now_ts=50)
         self.assertTrue(r["pay_ok"])
         self.assertIn("effective deadline", r["next"])
+        # do_not_pay must not drop the clamp note from next (WS32 nice-to-have)
+        dnp = g({"do_not_pay": True, "hold_until": 9999}, expires_ts=1000, now_ts=50)
+        self.assertFalse(dnp["pay_ok"])
+        self.assertTrue(dnp["do_not_pay"])
+        self.assertIn("effective deadline", dnp["next"])
 
     def test_refusal_table(self):
         self.assertTrue(poascan.read_swap_refusal({"reason": "take_in_progress"})["known"])
@@ -80,6 +85,26 @@ class WS32GateTests(unittest.TestCase):
         self.assertFalse(c["registered"]); self.assertFalse(c["pay_ok"])
         d = poascan.read_self_custody_intent_reply({"receipt_ready": True}, status=200)
         self.assertTrue(d["registered"]); self.assertTrue(d["pay_ok"])
+        # item 3: fail closed on an error status that is not a clean recognized reply
+        e = poascan.read_self_custody_intent_reply({"reason": "weird_other"}, status=409)
+        self.assertFalse(e["registered"]); self.assertFalse(e["pay_ok"])
+        f = poascan.read_self_custody_intent_reply({}, status=409)
+        self.assertFalse(f["registered"]); self.assertFalse(f["pay_ok"])
+        g5 = poascan.read_self_custody_intent_reply({}, status=500)
+        self.assertIsNone(g5["registered"]); self.assertFalse(g5["pay_ok"])
+
+    def test_read_receipt_state_gate_fields(self):
+        # WS32 test 4: read_receipt_state surfaces do_not_pay, do_not_pay_reason and pay_gate; the swap-intents fallback reads do_not_pay None
+        taker = poascan.read_receipt_state(Fake({"/api/hosted/swap-receipt": {"do_not_pay": True, "receipt_ready": True}}), OFFER, "r1")
+        self.assertTrue(taker["do_not_pay"])
+        self.assertTrue(taker["pay_gate"]["do_not_pay"])
+        self.assertEqual(taker["do_not_pay_reason"], taker["pay_gate"]["reason"])
+        clean = poascan.read_receipt_state(Fake({"/api/hosted/swap-receipt": {"receipt_ready": True}}), OFFER, "r1")
+        self.assertFalse(clean["do_not_pay"])
+        self.assertIsNotNone(clean["pay_gate"])
+        maker = poascan.read_receipt_state(Fake({f"/api/swap-intents/{OFFER}": {"intents": []}}), OFFER, "r1", role="maker")
+        self.assertIsNone(maker["do_not_pay"])
+        self.assertIsNotNone(maker["pay_gate"])
 
     def test_submission_landed_edge_queue(self):
         def miss():
@@ -95,6 +120,10 @@ class WS32GateTests(unittest.TestCase):
         self.assertEqual(f["verdict"], "landed")
         via = submission_landed(miss(), kind="answer", txid=TX, submit_result={"reply": {"queued": True}})
         self.assertEqual(via["verdict"], "pending")
+        # item 4: no submitted_at, a continued 404 after this call's own bounded checks turns pending into unknown, resend still False
+        six = submission_landed(miss(), kind="answer", txid=TX, queued=True, checks=6, sleep=lambda s: None)
+        self.assertEqual(six["verdict"], "unknown"); self.assertFalse(six["resend"])
+        self.assertEqual(six["checks"], 6); self.assertFalse(six["evidence"]["edge_queue"])
 
     def test_submission_landed_already_graded_drop(self):
         m = Fake({f"/api/explorer/tx/{TX}": Err(404), f"/api/assignments/{ADDR}": {"total": 5, "already_graded": 1}})

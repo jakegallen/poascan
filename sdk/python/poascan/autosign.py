@@ -467,6 +467,12 @@ def auto_sign_receipts(minepoa, offer=None, offer_id=None, terms=None, signer=No
                 else "multiple_intents" if len(pre_list) > 1 else "terms_mismatch" if pre_list[0]["ref"] != d["ref"] else "already_ready"
             skip(reason, "changed before posting: the signed receipt was not posted", ref=d["ref"])
             return {"done": False}
+        # WS32: re-check the v1 900 s receipt cutoff on the pre-post re-read too. A receipt signed just outside the window must not be posted
+        # inside it. The offer's expires_ts is immutable, so the pinned expected terms carry it; a v2 offer keeps its own cutoff.
+        pre_exp = (expected or {}).get("expires_ts")
+        if pre_exp is not None and not is_swap_v2_offer(d["row"]) and (pre_exp - now() / 1000) <= V1_RECEIPT_CUTOFF_S:
+            skip("receipt_cutoff", f"the offer entered the {V1_RECEIPT_CUTOFF_S} s receipt cutoff before posting: the signed receipt was not posted", ref=d["ref"])
+            return {"done": True, "reason": "receipt_cutoff"}
         request, reply, error = post_once(receipt)
         with _SIGNED_LOCK:
             _SIGNED_REFS[key]["posted"] = True   # one post per ref, whatever the outcome: never re-post blind

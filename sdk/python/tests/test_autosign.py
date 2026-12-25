@@ -245,6 +245,40 @@ class AutoSignTests(unittest.TestCase):
         self.assertFalse(no_signer["auto_sign_started"])
         self.assertIn("auto_sign_receipts", no_signer["auto_sign_hint"])
 
+    # WS32 test 9: the v1 900 s receipt cutoff on auto-sign. Inside the window the watcher skips receipt_cutoff and never signs; outside it signs
+    # and posts as before. The receipt signature is independent of the clock, so only now() moves between the two cases (item 5 cutoff logic).
+    def test_ws32_receipt_cutoff_inside_and_outside(self):
+        exp = R["offer"]["expires_ts"]
+        inside = (exp - 800) * 1000
+        outside = (exp - 901) * 1000
+        mp_in = MockMinepoa([intent()], offer_row())
+        sg_in = DummySigner()
+        skips = []
+        h_in = A.auto_sign_receipts(mp_in, offer=OFFER, terms=R["offer"], signer=sg_in, sleep=lambda s: None, now=lambda: inside, max_polls=1, background=False, on_skip=lambda e: skips.append(e["reason"]))
+        self.assertEqual(len(sg_in.calls), 0)
+        self.assertEqual(h_in.done["reason"], "receipt_cutoff")
+        self.assertIn("receipt_cutoff", skips)
+        mp_out = MockMinepoa([intent()], offer_row())
+        sg_out = DummySigner()
+        h_out = A.auto_sign_receipts(mp_out, offer=OFFER, terms=R["offer"], signer=sg_out, sleep=lambda s: None, now=lambda: outside, max_polls=5, background=False)
+        self.assertEqual(h_out.done["reason"], "signed")
+        self.assertEqual(len(sg_out.calls), 1)
+        self.assertEqual(len(posts(mp_out)), 1)
+
+    # WS32 test 9: a post rejected with 409 offer_expired is a terminal refusal: the watcher stops and never re-posts.
+    def test_ws32_post_409_offer_expired_terminal(self):
+        err = HttpErr(409, {"reason": "offer_expired"}, "gone")
+        mp = MockMinepoa([intent()], offer_row(), post=err)
+        sg = DummySigner()
+        skips = []
+        h = A.auto_sign_receipts(mp, offer=OFFER, terms=R["offer"], signer=sg, sleep=lambda s: None, now=lambda: NOW, max_polls=5, background=False, on_skip=skips.append)
+        self.assertEqual(len(sg.calls), 1)
+        self.assertEqual(len(posts(mp)), 1)
+        self.assertEqual(h.done["reason"], "post_rejected")
+        pr = next((e for e in skips if e["reason"] == "post_rejected"), None)
+        self.assertIsNotNone(pr)
+        self.assertTrue(pr["refusal"] and pr["refusal"]["reason"] == "offer_expired")
+
 
 if __name__ == "__main__":
     unittest.main()
