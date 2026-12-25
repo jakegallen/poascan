@@ -63,6 +63,15 @@ These return plans as data. They never sign, hold keys or send payment.
 
 Python: same names in snake_case (`maker_offer_plan`, `quote_to_take`, `preflight`, ...), as methods on `client.swap` or as functions.
 
+`spendablePoa` / `spendable_poa` (and the nested `asPoaAmount` / `_as_poa_amount`, since SDK `0.10.1`) pick the spendable value in a fixed precedence, so a populated field is never hidden by a `0` or `null` in an earlier one:
+
+1. top-level `spendable`
+2. `account.spendable`, only when `account` is an object that is not `stale` and not `warming`
+3. `spendable_est`
+4. `spendable_poa` / `spendablePoa`
+
+A value is usable only when it is a finite number or a numeric string; `null`, missing, empty string, boolean and non-numeric read as absent. A light or stale copy (`served: "light"`, `stale` or `balance_stale`) carrying a `0` with no live `spendable` / `account.spendable` behind it returns that `0` flagged `stale: true`, never a confirmed real `0`; when no usable value exists it returns `spendable: null`, `poa: null` (unless `balance` is a usable number, which stays the `poa` fallback) with the existing warning, and never fabricates `0`. The result keeps the shape `{ address, poa, spendable, source, asOf, stale, found, warning, raw }` (`as_of` in Python) plus an additive `spendableSource` / `spendable_source` naming which field was used. `preflight` compares this corrected spendable against `size`.
+
 ### Stuck and contested offers (SDK 0.8.1)
 
 `quoteToTake` and `preflight` read POASwap `GET /status/{offer_id}` once, the same source the `/status` page uses for its label, and apply its verdict:
@@ -217,6 +226,8 @@ Two ways to reserve, one taker per offer:
 | Hosted (bring your own signed bytes) | `buildHostedV2IntentReserve({ offer, signedTx })` | `build_hosted_v2_intent_reserve(offer=, signed_tx=)` | `POST /api/hosted/swap-v2-intent` `{ offer, signed_tx }` |
 
 Both return `{ method, path, body }` for your client layer to send. The self-custody fill is the `{ type: "swap-fill", offer, v: 2, proof: { chain, ref, raw } }` envelope; `validateV2Fill` / `validate_v2_fill` checks it and the builder throws `SwapValidationError` before anything is sent on a misshaped fill. The hosted `signed_tx` is capped at `V2_INTENT.maxSignedTxChars` (12000).
+
+Building the v2 offer and fill (SDK `0.10.1`): `buildUnsignedTx` / `build_unsigned_tx` and `buildSelfCustodyFill` / `build_self_custody_fill` now build the v2 bodies as well as v1. A v2 `swap-offer` (`v: 2`) builds the nested `{ type: "swap-offer", amount, want: { chain, asset, amount, to }, expires_ts, memo, v: 2, release: "attested", ... }`; `release` defaults to `"attested"`, any other release is `v2_bad_request`, a `release` without `v: 2` is `v2_release_without_v`, and the flat plan body (`chain`, `asset`, `want_amount`, `to`) is accepted and normalised into `want`. A v2 `swap-fill` (`v: 2`) builds `{ type: "swap-fill", offer, v: 2, proof: { chain, ref, raw } }` with `raw` the base64 signed payment bytes (at most 8192 characters) and `ref` matched to the chain (base58 Solana signature, lowercase `0x` EVM hash); `recv_sig` on a v2 fill is refused (`v2_bad_request`), never dropped, and any `v` other than 2 is `v2_unknown_version`. The fill result adds `submit: { method: "POST", path: "/api/swap-v2-intent", bodyKey: "fill" }` (`body_key` in Python): the signed fill goes to the intent path (wrap it with `buildV2IntentReserve`), never to `POST /api/submit`, and the external payment is signed but not broadcast. The SDK signs nothing, holds no keys, broadcasts nothing and never logs `proof.raw`.
 
 Status (read only):
 
