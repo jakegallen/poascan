@@ -263,6 +263,15 @@ def api(path, qs):
                     txs_indexed=tc["n"], jobs=h["jobs"], loops=_IX.loop_state(), census=G.census_clock(), endpoints=h["endpoints"], fast_index=FX.public_state(), page_cache=HC.state(), crawler_address=crawl_addr_stats(), crawl_limit=CC.state(), boot=boot_state())
         if fd.get("warming"):   # WS17 boot grace (POASCAN_BOOT_GRACE); absent when off, so the flag-off body is unchanged
             hd["warming"] = True; hd["warming_ends_at"] = fd.get("warming_ends_at")
+        if _hardening_srv():
+            # WS34 Addendum 1 C4 (flag on): a 503 here is the chain/route health verdict, NOT an unavailable server, so a
+            # monitor can tell a stale chain from a down process. process_ok is always true (this code is running);
+            # reason names why ok is false. Additive; the 503-when-not-ok status is unchanged.
+            hd["process_ok"] = True
+            if not fd["ok"]:
+                hd["reason"] = "chain_stale" if fd.get("chain") != "Live" else ("core_route" if fd.get("core_not_ok") else "degraded")
+            else:
+                hd["reason"] = None
         return HE.stamp(_SV.apply_health(hd, tc.get("by_type"))), False   # WS4 health edge (POASCAN_HEALTH_EDGE) + WS9 swap v2 unknown types (POASCAN_SWAP_V2); both pass through when off, so the flag-off body is unchanged
     if path == "/api/routes":   # 1.26.188: route halts from POAScan's existing probes (routewatch.py)
         from . import routewatch as _RW
@@ -1342,6 +1351,8 @@ def _swap_offer_lastgood_page(oid, body):
             + rows + f'<p class="api"><a href="/api/v1/swaps/{esc(oid)}">View JSON</a></p></div></body></html>')
 _SWAP_LASTGOOD_MAX_AGE = 120   # WS28 item C1: a last-good copy older than this is not served; today's 503 is kept instead
 _SWAP_LASTGOOD_MAX_AGE_R10 = 600   # WS29 item 2: Round 10 serves a stale copy up to this old (stale-while-revalidate), 503 only on a true cold boot
+_HEALTH_LAST = {"body": None}      # WS34 Addendum 1 C4: the last fully-built /api/health body, served stale under the budget
+_HEALTH_BUDGET_S = float(os.environ.get("POASCAN_HEALTH_BUDGET_S", "1.0"))   # the /api/health build budget on the request path (flag on)
 _SWAP_BG = set()
 _SWAP_BG_LOCK = threading.Lock()
 def _swap_bg_rebuild(p):
@@ -1589,8 +1600,14 @@ class H(BaseHTTPRequestHandler):
     def _health_reserve_guard(self):
         if not getattr(_HEALTH_ONLY, "on", False): return False
         self.close_connection = True
-        if getattr(self, "command", "GET") in ("GET", "HEAD") and self._path_only() == "/healthz":
+        cmd = getattr(self, "command", "GET")
+        if cmd in ("GET", "HEAD") and self._path_only() == "/healthz":
             db.q1("SELECT 1 AS x"); self.send(200, "ok\n", TXT, {"Cache-Control": "no-store"}); return True
+        # WS34 Addendum 1 C5 (flag on): let /api/health and /api/v1/health through to their normal (slot-exempt) handler,
+        # like /healthz, instead of shedding them with 503 server busy, so an uptime monitor still gets the health verdict
+        # when the connection was accepted on the health reserve. Flag off: unchanged (they 503 here, byte-identical).
+        if _hardening_srv() and cmd in ("GET", "HEAD") and self._norm() in self.HEALTH_PATHS:
+            return False
         self.send(503, "server busy, retry shortly\n", TXT, {"Retry-After": "15", "Cache-Control": "no-store"}); return True
     def do_HEAD(self): self.do_GET()
     def cond(self, body, sha, cache, extra):
@@ -2467,7 +2484,11 @@ class H(BaseHTTPRequestHandler):
             # WS28 item C1 / WS29 item 2: bound the staleness of a served copy; older than the bound keeps today's 503.
             # Round 10 widens the bound to _SWAP_LASTGOOD_MAX_AGE_R10 (stale-while-revalidate) and triggers one background
             # rebuild so the served copy is refreshed; a true cold boot (no copy at all) still 503s.
-            maxage = _SWAP_LASTGOOD_MAX_AGE_R10 if r10 else _SWAP_LASTGOOD_MAX_AGE
+            # WS34 Addendum 1 C2 (flag on): under a long heavy-pool saturation (seen held 641 s on Dec 25), a swap read
+            # with no copy younger than 600 s was 503ing site-wide. Serve ANY-age copy as last-good (still X-Stale,
+            # no-store) rather than 503, keeping the Round 12 freshness/overlay checks below so a filled or cancelled
+            # offer is never shown open. A true cold miss (no copy at all) still 503s. Flag off: the 600 s bound stands.
+            maxage = float("inf") if _hardening_srv() else (_SWAP_LASTGOOD_MAX_AGE_R10 if r10 else _SWAP_LASTGOOD_MAX_AGE)
             hit = _swap_lastgood_hit(p)
             if hit is None and _round12_srv() and p != "/api/swaps":
                 hit = _swap_detail_lg_hit(_swap_detail_oid(p))   # WS33 item 1: id-keyed detail copy survives path eviction
@@ -2496,8 +2517,8 @@ class H(BaseHTTPRequestHandler):
                     # an offer forward since it was stored, then apply the overlay AND the current stored-row status
                     # (settle=True) BEFORE filtering, so both a detail-overlay move and an indexer stored-row fill drop
                     # out of status=open. Rank-aware, never moves a row backward.
-                    if hit[1] > SW.CACHE_TTL and _swap_list_overlay_moved_since(p):
-                        return False
+                    if hit[1] > SW.CACHE_TTL and _swap_list_overlay_moved_since(p) and not _hardening_srv():
+                        return False   # WS34 Addendum 1 C2: under the flag, apply the overlay below and serve instead of 503
                     try:
                         rows = SW.apply_list_overlay(rows, settle=True)
                     except Exception:
@@ -2604,6 +2625,42 @@ class H(BaseHTTPRequestHandler):
             _swap_lastgood_put(p, _raw)
         self.send(200, self.prep(_raw, "application/json"), "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc}))
         return True
+    def _health_budgeted(self, path, qs):
+        """WS34 Addendum 1 C4 (flag on): build /api/health within a short budget. The body build (feeds, status and
+        AG.meta, which can wait on the close-memo gate for tens of seconds) runs on a worker; if it does not finish within
+        _HEALTH_BUDGET_S, serve the last computed health body with X-Stale: true instead of waiting. process_ok is always
+        true and the 503-when-not-ok status is kept, so a monitor still sees chain staleness. A fresh build is cached as
+        the last-good. With no last-good yet (cold), answer a minimal process_ok body. Flag off this path is never taken
+        (the inline /api/health build runs as on 405cd558)."""
+        res = {}
+        def work():
+            try:
+                data, _ = api(path, qs)
+                m = AG.meta()
+                if isinstance(data, dict):
+                    data = dict(data); data.setdefault("meta", m)
+                res["data"] = data
+            except Exception as e:
+                res["err"] = e
+        t = threading.Thread(target=work, daemon=True, name="health"); t.start(); t.join(_HEALTH_BUDGET_S)
+        stale = "data" not in res
+        data = res.get("data")
+        if data is None:
+            data = _HEALTH_LAST.get("body")
+        else:
+            data["process_ok"] = True
+            _HEALTH_LAST["body"] = data
+        if data is None:   # cold: never built yet
+            body = {"ok": False, "process_ok": True, "reason": "health_building", "state": "Unknown"}
+            return self.send(503, json.dumps(body), "application/json",
+                             {"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store", "CDN-Cache-Control": "no-store",
+                              "X-API-Version": AG.VERSION, "X-Stale": "true"})
+        m = data.get("meta") if isinstance(data.get("meta"), dict) else AG._META[1]
+        hd = dict(AG.meta_headers(m or {}), **{"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store", "CDN-Cache-Control": "no-store"})
+        if stale:
+            hd["X-Stale"] = "true"
+            data = dict(data, process_ok=True)
+        return self.send(200 if data.get("ok") else 503, json.dumps(data, default=str), "application/json", hd)
     def _swap_status_fast(self):
         """Pinned swaps/status. No SQLite and no meta rebuild on this path (both can wait out a 30 s lock)."""
         from .swap import hoststatus as SS
@@ -2681,6 +2738,8 @@ class H(BaseHTTPRequestHandler):
             if path == "/ws":
                 return HUB.accept(self)
             if path in ("/api/swaps/status", "/api/trading/status"): return self._swap_status_fast()
+            if _hardening_srv() and self._norm() == "/api/health" and (qs.get("format") or [""])[0] != "csv":
+                return self._health_budgeted(path, qs)   # WS34 Addendum 1 C4: budgeted build, last-good under the budget
             if path in ("/api/swaps/events", "/api/swaps/events/stream"):
                 # 0.7.4 swap event feed: built from POAScan's own swap rows (no minepoa read), never micro-cached (it is a speed feed).
                 from .swap import events as _SWE
