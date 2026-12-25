@@ -112,23 +112,36 @@ data_off, _ = SRV.api("/api/health", {})
 check("22 flag off: /api/health body has no process_ok / reason (byte-identical)",
       "process_ok" not in data_off and "reason" not in data_off)
 
-# budget fallback: prime a last-good body, then make the build block past a tiny budget -> last-good + X-Stale
+# budget fallback: prime a last-good body with a generous budget so the build completes and caches, then make the build
+# block past a tiny budget -> last-good + X-Stale. Single-flight: one build at a time across concurrent polls.
 _harden(True)
-SRV._HEALTH_BUDGET_S = 0.2
+SRV._HEALTH_LAST["body"] = None; SRV._HEALTH_INFLIGHT["ev"] = None
+SRV._HEALTH_BUDGET_S = 5.0
 h = TH("/api/v1/health")
 h._health_budgeted("/api/health", {})
 check("19 flag on: a fresh budgeted build answers (200 or 503) and caches last-good",
       h.sent and h.sent[0][0] in (200, 503) and SRV._HEALTH_LAST.get("body") is not None)
 _orig_meta = AG.meta
 try:
+    SRV._HEALTH_BUDGET_S = 0.2
     AG.meta = lambda *a, **k: (time.sleep(1.0) or {})   # block past the 0.2 s budget
     h = TH("/api/v1/health")
     h._health_budgeted("/api/health", {})
     sent = h.sent[0] if h.sent else (None, None, {})
     check("19 flag on: build over budget -> last-good body served with X-Stale true", sent[2].get("X-Stale") == "true")
     check("19 flag on: the stale served body still carries process_ok true", json.loads(sent[1]).get("process_ok") is True)
+    # single-flight: a second concurrent poll while the first build is still in flight does NOT spawn a second build
+    check("19 flag on: a build is in flight (single-flight owner holds the event)", SRV._HEALTH_INFLIGHT["ev"] is not None)
+    before_ev = SRV._HEALTH_INFLIGHT["ev"]
+    h2 = TH("/api/v1/health")
+    h2._health_budgeted("/api/health", {})
+    check("19 flag on: a concurrent poll shares the in-flight build (same event, no new owner)",
+          SRV._HEALTH_INFLIGHT["ev"] is before_ev and h2.sent and h2.sent[0][2].get("X-Stale") == "true")
 finally:
     AG.meta = _orig_meta
+# let the in-flight build finish so it does not leave the event set for later tests
+time.sleep(1.2)
+SRV._HEALTH_INFLIGHT["ev"] = None
 
 print("\nall ok" if not fails else f"\n{len(fails)} FAILED: {fails}")
 sys.exit(1 if fails else 0)

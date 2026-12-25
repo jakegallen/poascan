@@ -212,10 +212,10 @@ def cli_versions_for(flag=None, hardening=False):
     cli_latest = flag.get("cli_latest") if isinstance(flag, dict) and _valid_semver(flag.get("cli_latest")) else None
     cli_min = flag.get("cli_min_supported") if isinstance(flag, dict) and _valid_semver(flag.get("cli_min_supported")) else None
     if hardening:
-        env_latest = os.environ.get("POASCAN_CLI_LATEST", "")
+        env_latest = os.environ.get("POASCAN_CLI_LATEST", "").strip()
         if _valid_semver(env_latest) and (cli_latest is None or (semver_cmp(env_latest, cli_latest) or 0) >= 0):
             cli_latest = env_latest
-        env_min = os.environ.get("POASCAN_CLI_MIN_SUPPORTED", "")
+        env_min = os.environ.get("POASCAN_CLI_MIN_SUPPORTED", "").strip()
         if _valid_semver(env_min) and (cli_latest is None or (semver_cmp(env_min, cli_latest) or 0) <= 0):
             cli_min = env_min
     return (cli_latest, cli_min)

@@ -442,7 +442,8 @@ def tx_unavailable(tid, paused):
 
 def tx(tid):
     err = None; busy = False; fallback = False
-    skip = re.fullmatch(r"[0-9a-f]{64}", tid or "") is not None and not I.route_open("tx_lookup") and bool(db.q1("SELECT 1 AS x FROM txs WHERE id=?", (tid,)))   # 1.26.219
+    _q1 = db.q1_fast if _hardening() else db.q1   # WS34 Addendum 1: the skip lookup uses the short-busy-timeout read under the flag
+    skip = re.fullmatch(r"[0-9a-f]{64}", tid or "") is not None and not I.route_open("tx_lookup") and bool(_q1("SELECT 1 AS x FROM txs WHERE id=?", (tid,)))   # 1.26.219
     # WS34 Addendum 1 C1 (hardening on): cap the request-path tx read at ONDEMAND_TIMEOUT so a slow or hung minepoa socket
     # read never holds this heavy slot longer; on the cap, serve the stored/archived copy (the busy path). Flag off:
     # the direct read, byte-identical to 405cd558.

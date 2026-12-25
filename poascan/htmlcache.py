@@ -631,7 +631,10 @@ def warm_once(render_path, seg=lambda: None, force=False):
                 h = render_path(p, qs)   # do not return the old copy and call it done
                 if isinstance(h, str):
                     put(k, h); stats["warm"] += 1; n += 1; _warm_ok(u, time.time() - t0)   # a real render was stored
-                else: _warm_fail(u)
+                else:
+                    _warm_fail(u)
+                    if swaps_force and p == "/swaps":   # WS34 Addendum 1: the priority /swaps rebuild failed; re-mark dirty so a later pass retries
+                        _swaps_dirty[0] = True
             else:
                 before = _stored_ts(k)
                 h = render(k, max(1, t - 5), lambda p=p, qs=qs: render_path(p, qs))

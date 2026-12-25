@@ -1352,6 +1352,7 @@ def _swap_offer_lastgood_page(oid, body):
 _SWAP_LASTGOOD_MAX_AGE = 120   # WS28 item C1: a last-good copy older than this is not served; today's 503 is kept instead
 _SWAP_LASTGOOD_MAX_AGE_R10 = 600   # WS29 item 2: Round 10 serves a stale copy up to this old (stale-while-revalidate), 503 only on a true cold boot
 _HEALTH_LAST = {"body": None}      # WS34 Addendum 1 C4: the last fully-built /api/health body, served stale under the budget
+_HEALTH_INFLIGHT = {"ev": None, "lock": threading.Lock()}   # single-flight: one /api/health build at a time, shared by concurrent polls
 _HEALTH_BUDGET_S = float(os.environ.get("POASCAN_HEALTH_BUDGET_S", "1.0"))   # the /api/health build budget on the request path (flag on)
 _SWAP_BG = set()
 _SWAP_BG_LOCK = threading.Lock()
@@ -2632,25 +2633,35 @@ class H(BaseHTTPRequestHandler):
         true and the 503-when-not-ok status is kept, so a monitor still sees chain staleness. A fresh build is cached as
         the last-good. With no last-good yet (cold), answer a minimal process_ok body. Flag off this path is never taken
         (the inline /api/health build runs as on 405cd558)."""
-        res = {}
+        # Single-flight: concurrent /api/health polls share ONE in-flight build instead of each spawning a thread (the
+        # Dec 25 pile-up). The owner spawns the worker; sharers only wait on the same event. The worker writes
+        # _HEALTH_LAST["body"] on completion even when it overran this request's budget, so a later poll serves fresh data
+        # instead of keeping "health_building".
+        with _HEALTH_INFLIGHT["lock"]:
+            ev = _HEALTH_INFLIGHT["ev"]
+            mine = ev is None
+            if mine:
+                ev = _HEALTH_INFLIGHT["ev"] = threading.Event()
         def work():
             try:
                 data, _ = api(path, qs)
                 m = AG.meta()
                 if isinstance(data, dict):
                     data = dict(data); data.setdefault("meta", m)
-                res["data"] = data
-            except Exception as e:
-                res["err"] = e
-        t = threading.Thread(target=work, daemon=True, name="health"); t.start(); t.join(_HEALTH_BUDGET_S)
-        stale = "data" not in res
-        data = res.get("data")
-        if data is None:
-            data = _HEALTH_LAST.get("body")
-        else:
-            data["process_ok"] = True
-            _HEALTH_LAST["body"] = data
-        if data is None:   # cold: never built yet
+                    data["process_ok"] = True
+                    _HEALTH_LAST["body"] = data   # cache on completion (in time OR late), so the next poll is fresh
+            except Exception:
+                pass
+            finally:
+                with _HEALTH_INFLIGHT["lock"]:
+                    _HEALTH_INFLIGHT["ev"] = None
+                ev.set()
+        if mine:
+            threading.Thread(target=work, daemon=True, name="health").start()
+        done = ev.wait(_HEALTH_BUDGET_S)
+        data = _HEALTH_LAST.get("body")
+        stale = not done                    # the in-flight build did not finish within the budget
+        if data is None:                    # cold: never built yet
             body = {"ok": False, "process_ok": True, "reason": "health_building", "state": "Unknown"}
             return self.send(503, json.dumps(body), "application/json",
                              {"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store", "CDN-Cache-Control": "no-store",
