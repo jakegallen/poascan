@@ -1343,6 +1343,14 @@ class H(BaseHTTPRequestHandler):
             hdr["X-API-Commit"] = COMMIT
             if "Access-Control-Expose-Headers" in hdr and "X-API-Commit" not in hdr["Access-Control-Expose-Headers"]:
                 hdr["Access-Control-Expose-Headers"] += ", X-API-Commit"
+        if _round11_srv():   # WS31 item 3a (flag off: no-op): X-POA-SDK-Latest on the three status routes and on /api/swaps and /api/swaps/<id>, exposed to CORS
+            _nrm = self._norm()
+            if _nrm in ("/api/swaps/status", "/api/trading/status") or _ROUND8_SWAP_RX.match(_nrm):
+                from . import swapv2 as _SV2R11
+                hdr.setdefault("X-POA-SDK-Latest", _SV2R11.SDK_LATEST)
+                _exp = hdr.get("Access-Control-Expose-Headers")
+                if "X-POA-SDK-Latest" not in (_exp or ""):
+                    hdr["Access-Control-Expose-Headers"] = (_exp + ", X-POA-SDK-Latest") if _exp else "X-POA-SDK-Latest"
         if code == 200 and ctype.startswith("text/html") and "Cache-Control" not in hdr and not (self.path or "").startswith("/ops"):
             tag = page_etag(b)
             hdr.update({"ETag": tag, "Cache-Control": PAGE_CACHE, "Vary": "Accept-Encoding"})
@@ -1711,6 +1719,37 @@ class H(BaseHTTPRequestHandler):
         """1.26.278: /api/v1/swaps/status is a pinned local copy. No heavy slot and no upstream wait.
         1.26.320: /api/v1/trading/status is an alias of the same body."""
         return self._norm() in ("/api/swaps/status", "/api/trading/status")
+    def _sdk_latest_hdr(self):
+        """WS31 item 3a: {X-POA-SDK-Latest: <sdk_latest>} with the flag on, else {} (byte-identical off). Added on the
+        three status routes and on /api/swaps and /api/swaps/<id>."""
+        if not _round11_srv():
+            return {}
+        from . import swapv2 as _SV2
+        return {"X-POA-SDK-Latest": _SV2.SDK_LATEST}
+    def _sdk_426(self):
+        """WS31 item 3a: HTTP 426 when the flag is on, the request is a GET or HEAD on /api/ or /api/v1/, and the
+        User-Agent carries a poascan-sdk/<ver> token with valid semver STRICTLY below sdk_min_supported. Never fires
+        without the flag, for any other UA (no poascan-sdk/ token, unparsable, a browser, or the SDK's poascan-js/ or
+        poascan-python/ agents), on /api/health or /healthz, or off the /api surface (static files and pages). Equal to
+        the minimum is allowed; a pre-release of the minimum is below it. Returns True when it answered. The request's
+        User-Agent is never echoed in the body."""
+        if getattr(self, "command", "GET") not in ("GET", "HEAD"):
+            return False
+        p = self._norm()
+        if not (p == "/api" or p.startswith("/api/")):
+            return False
+        if p in self.HEALTH_PATHS:   # /api/health (and /healthz, though that never starts with /api)
+            return False
+        if not _round11_srv():
+            return False
+        from . import swapv2 as _SV2
+        if not _SV2.sdk_below_min(self.headers.get("User-Agent")):
+            return False
+        body = json.dumps(_SV2.sdk_426_body())
+        self.send(426, body, "application/json", {"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store",
+                  "X-API-Version": AG.VERSION, "X-POA-SDK-Latest": _SV2.SDK_LATEST,
+                  "Access-Control-Expose-Headers": "X-API-Version, X-POA-SDK-Latest"})
+        return True
     def _is_params(self):
         """The params mirror (/api/params and its /api/v1 alias) is the hourly params blob POAScan already holds, read with
         a last-good in-memory fallback (_params_mirror). It never reads upstream on the request path, so it takes no heavy
@@ -2246,6 +2285,7 @@ class H(BaseHTTPRequestHandler):
         I.CLIENT.ip = self.client_ip()   # for the on-demand upstream budget (memory only, this request)
         I.CLIENT.crawler = False
         if self.key_guard(): return
+        if self._sdk_426(): return   # WS31 item 3a (flag off: no-op): a poascan-sdk below sdk_min_supported gets 426 before routing
         if self.www(): return
         u = urllib.parse.urlparse(self.path); path = u.path.rstrip("/") or "/"; qs = urllib.parse.parse_qs(u.query)
         if (path == "/api" or path.startswith("/api/")) and len(u.query) > API_QS_MAX and not API_FROZEN.match(path):

@@ -207,6 +207,7 @@ def render(facts, extra, built_at, now):
     else:
         body["state"] = "unknown"
     _apply_v2_gate(body, facts, write_ok, flag, writes)   # WS29 item 1 (off by default): additive v2_write_ok / v2_take_ok / v2_basis / v2_gate and the v1_off state polish
+    _apply_sdk_notice(body, facts)   # WS31 item 3a (off by default): additive sdk_latest / sdk_min_supported / cli_latest / cli_min_supported
     body["message"] = message if message is not None else body.get("message")
     # Keys the book and the upstream read own. Absent until that build runs, never omitted.
     if "open_offers" not in body: body["open_offers"] = None
@@ -236,6 +237,25 @@ def _round10():
         return _V2.round10_on()
     except Exception:
         return False
+
+
+def _round11():
+    try:
+        from .. import swapv2 as _V2
+        return _V2.round11_on()
+    except Exception:
+        return False
+
+
+def _apply_sdk_notice(body, facts):
+    """WS31 (POASCAN_SWAP_V2_ROUND11_FIXES) item 3a: add the four additive top-level SDK/CLI version-notice fields
+    (sdk_latest, sdk_min_supported, cli_latest, cli_min_supported) to the status body. Off by default this adds nothing,
+    so the body is byte-identical to 8864e027. The constants live in swapv2 (the one place); POASwap's own fields pass
+    through only when valid semver (the flag copy POAScan already holds, no new POASwap read). Pure otherwise."""
+    if not _round11():
+        return
+    from .. import swapv2 as _V2
+    body.update(_V2.sdk_version_fields((facts or {}).get("flag_gate") or {}))
 
 
 def _apply_v2_gate(body, facts, write_ok, flag, writes):
