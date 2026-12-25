@@ -59,16 +59,39 @@ def round11_on():
     return swap_v2_on() and os.environ.get("POASCAN_SWAP_V2_ROUND11_FIXES", "0") in ("1", "true")
 
 
+def round12_on():
+    """WS33 (swap v2 Round 12 fixes and SDK 0.10.1): POASCAN_SWAP_V2_ROUND12_FIXES on AND POASCAN_SWAP_V2 on. Off by
+    default keeps every server response byte-identical to 639fd3e6 (status fields, headers, the SDK 426 behavior, detail
+    bodies and last_trade). Same exact-string rule as swap_v2_on, gated under swap_v2_on. Independent of round8_on
+    through round11_on, but items touch their code, so Rounds 8, 9, 10 and 11 behavior stays intact when all are on
+    (they are on in prod). Covers every server and API change in Round 12 items 3 and 4; the SDK items 1 and 2 are
+    client-side and ship in 0.10.1 regardless of this flag."""
+    return swap_v2_on() and os.environ.get("POASCAN_SWAP_V2_ROUND12_FIXES", "0") in ("1", "true")
+
+
 # ---------------- WS31 item 3a: SDK/CLI version notice (the ONE place the version constants live) ----------------
 # POASwap does not publish these live, so POAScan owns them. sdk_min_supported is the currently published SDK (0.9.4)
 # so today's installs are never refused; sdk_latest is the version this PR ships (0.10.0). POAScan ships no separate CLI,
 # so cli_latest / cli_min_supported equal the SDK values. Both the status-body fields and the HTTP 426 gate read these.
 SDK_LATEST = "0.10.0"
 SDK_MIN_SUPPORTED = "0.9.4"
+# WS33 (Round 12): the SDK version this PR ships. The server advertises it (status sdk_latest and X-POA-SDK-Latest) ONLY
+# with the Round 12 flag on; off, the advertised latest stays SDK_LATEST so the status body is byte-identical to
+# 639fd3e6. The poascan-sdk 426 body is unchanged either way (it still names SDK_LATEST / SDK_MIN_SUPPORTED).
+SDK_LATEST_R12 = "0.10.1"
+
+
+def sdk_latest_for(round12=False):
+    """The SDK latest version the SERVER advertises: SDK_LATEST_R12 with the Round 12 flag on, else SDK_LATEST. Pure."""
+    return SDK_LATEST_R12 if round12 else SDK_LATEST
+
 
 _SEMVER_RX = _re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.\-]+))?(?:\+[0-9A-Za-z.\-]+)?$")
 # A poascan-sdk/<ver> token in a User-Agent. Several tokens: the first VALID one wins. The raw UA is never echoed.
 _SDK_UA_RX = _re.compile(r"poascan-sdk/([0-9A-Za-z.\-+]+)")
+# WS33 (Round 12) item 4b: a join-with-anything/<ver> token in a User-Agent. First VALID one wins. The raw UA is never
+# echoed; only the matched version is read (and never returned in a 426 body).
+_CLI_UA_RX = _re.compile(r"join-with-anything/([0-9A-Za-z.\-+]+)")
 
 
 def parse_semver(v):
@@ -127,18 +150,28 @@ def _valid_semver(v):
     return parse_semver(v) is not None
 
 
-def sdk_version_fields(flag=None):
-    """WS31 item 3a: the four top-level SDK/CLI version-notice fields for the status routes: sdk_latest,
-    sdk_min_supported, cli_latest, cli_min_supported. cli_* equal the SDK values (POAScan ships no separate CLI). POASwap
-    does not publish these live; if a future POASwap flag dict carries sdk_latest / sdk_min_supported as VALID semver
-    strings they pass through, else the POAScan constants are used. Pure, read-only."""
-    latest, minsup = SDK_LATEST, SDK_MIN_SUPPORTED
+def sdk_version_fields(flag=None, round12=False):
+    """WS31 item 3a / WS33 item 4a: the four top-level SDK/CLI version-notice fields for the status routes: sdk_latest,
+    sdk_min_supported, cli_latest, cli_min_supported.
+
+    sdk_latest / sdk_min_supported: the POAScan constants (POASwap does not publish these live; a future POASwap flag
+    dict carrying them as VALID semver passes through). With the Round 12 flag on sdk_latest defaults to SDK_LATEST_R12
+    (0.10.1); off it stays SDK_LATEST (0.10.0), byte-identical to 639fd3e6. sdk_min_supported stays 0.9.4.
+
+    cli_latest / cli_min_supported: with Round 12 OFF they MIRROR the SDK values (WS31: POAScan ships no separate CLI),
+    unchanged. With Round 12 ON they come from POASwap's passthrough (the flag dict) when each is VALID semver, else
+    null; they NEVER mirror sdk_latest / sdk_min_supported. Pure, read-only."""
+    latest, minsup = sdk_latest_for(round12), SDK_MIN_SUPPORTED
     if isinstance(flag, dict):
         if _valid_semver(flag.get("sdk_latest")):
             latest = flag.get("sdk_latest")
         if _valid_semver(flag.get("sdk_min_supported")):
             minsup = flag.get("sdk_min_supported")
-    return dict(sdk_latest=latest, sdk_min_supported=minsup, cli_latest=latest, cli_min_supported=minsup)
+    if not round12:
+        return dict(sdk_latest=latest, sdk_min_supported=minsup, cli_latest=latest, cli_min_supported=minsup)
+    cli_latest = flag.get("cli_latest") if isinstance(flag, dict) and _valid_semver(flag.get("cli_latest")) else None
+    cli_min = flag.get("cli_min_supported") if isinstance(flag, dict) and _valid_semver(flag.get("cli_min_supported")) else None
+    return dict(sdk_latest=latest, sdk_min_supported=minsup, cli_latest=cli_latest, cli_min_supported=cli_min)
 
 
 def sdk_ua_version(user_agent):
@@ -171,6 +204,43 @@ def sdk_426_body():
     Pure, read-only."""
     return dict(error="upgrade required", code="sdk_upgrade_required", min_supported=SDK_MIN_SUPPORTED,
                 latest=SDK_LATEST, upgrade=dict(npm="npm install @poascan/sdk@latest", pip="pip install -U poascan"))
+
+
+# ---------------- WS33 (Round 12) item 4b: join-with-anything CLI upgrade gate ----------------
+def cli_ua_version(user_agent):
+    """The first VALID semver carried by a join-with-anything/<ver> token in the User-Agent, else None. Several tokens:
+    the first valid one wins. A non-string UA, no join-with-anything/ token, or an unparsable version reads None (so the
+    caller never 426s it). A bare join-with-anything with no version reads None. Pure; the raw User-Agent is never
+    returned or echoed, only the matched version."""
+    if not isinstance(user_agent, str):
+        return None
+    for m in _CLI_UA_RX.finditer(user_agent):
+        if parse_semver(m.group(1)) is not None:
+            return m.group(1)
+    return None
+
+
+def cli_below_min(user_agent, min_supported):
+    """True when the User-Agent carries a join-with-anything/<ver> token whose valid semver is STRICTLY below
+    min_supported, the only case a CLI HTTP 426 is sent. When min_supported is unknown (not valid semver) this is always
+    False: an unknown minimum NEVER 426s a CLI. Equal to the minimum is allowed (False); a pre-release of the minimum is
+    below it (True). No join-with-anything/ token, an unparsable version, or a bare agent with no version read False.
+    Pure, read-only."""
+    if not _valid_semver(min_supported):
+        return False
+    v = cli_ua_version(user_agent)
+    if v is None:
+        return False
+    c = semver_cmp(v, min_supported)
+    return c is not None and c < 0
+
+
+def cli_426_body(min_supported, latest):
+    """The HTTP 426 JSON body (dict) for a join-with-anything below cli_min_supported. latest is null when unknown. No
+    User-Agent or query value is echoed. The documented install is a global npm install. Pure, read-only."""
+    return dict(error="upgrade required", code="cli_upgrade_required", min_supported=min_supported,
+                latest=latest if _valid_semver(latest) else None,
+                upgrade=dict(npm="npm install -g join-with-anything@latest"))
 
 
 # Native pay assets a v2 attested offer is allowed on: (asset, chain).

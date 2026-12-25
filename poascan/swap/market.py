@@ -21,6 +21,12 @@ def _round11():
     f = getattr(H, "swap_v2_round11_on", None)
     return bool(f()) if f else False
 
+def _round12():
+    """WS33 (POASCAN_SWAP_V2_ROUND12_FIXES) on (with POASCAN_SWAP_V2). Off by default, so last_trade is byte-identical
+    to 639fd3e6. Read through the host hook (a host without it reads off), mirroring _round11()."""
+    f = getattr(H, "swap_v2_round12_on", None)
+    return bool(f()) if f else False
+
 def _flag():
     """The host's swap flag (POAScan: POASwap's status, read only), or None when the host has none."""
     f = getattr(H, "swap_flag", None)
@@ -233,7 +239,15 @@ def swap_stats():
     rows = S.swaps_all(); op = live_open(rows)
     _ref_out = v2_refunded_ids(rows)   # S11.1: a dead-fill refund is not the last trade or a fill count
     fills = [r for r in rows if r["status"] == "filled" and r.get("offer_id") not in _ref_out]
-    last = max(fills, key=lambda r: r["fill_ts"] or 0) if fills else None
+    # WS33 item 3: with the Round 12 flag on, last_trade follows the newest fill that passes the 1000 POA floor and is
+    # not marked test, the SAME rule as the Round 11 last_src in swap_market(), so the headline last trade stops showing
+    # a small test fill (the 100 SOL per 1M that Round 11 left on last_trade). No qualifying fill gives last_trade null.
+    # fills count, volume and best_ask are unchanged (only the last-trade selection moves). Off by default: byte-identical.
+    if _round12():
+        last_src = [r for r in fills if (r.get("poa") or 0) >= MIN_FILL_POA_F and not (r.get("test") in (True, 1, "1", "true"))]
+    else:
+        last_src = fills
+    last = max(last_src, key=lambda r: r["fill_ts"] or 0) if last_src else None
     lp = per_1m(last) if last else (None, None)
     asks = [(per_1m(r), r) for r in op] if fills else []
     best = min(((p[1] if p[1] is not None else None, p[0], r) for p, r in asks if p[0] is not None), key=lambda x: (x[0] is None, x[0] or x[1]), default=None)
