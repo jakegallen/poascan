@@ -192,7 +192,7 @@ def link_seal(d):
     b = d.get("body") or {}; a = b.get("assignment"); sid = d.get("id")
     if not (isinstance(a, str) and TXID.match(a) and isinstance(sid, str) and TXID.match(sid)): return False
     init(); ts = int(d.get("ts") or b.get("ts") or 0)
-    db.write("INSERT OR IGNORE INTO seal_links(seal, answer, ts, segment) VALUES(?,?,?,?)", (sid, a, ts, _SG.of_ts(ts)))
+    db.try_write("INSERT OR IGNORE INTO seal_links(seal, answer, ts, segment) VALUES(?,?,?,?)", (sid, a, ts, _SG.of_ts(ts)))
     return True
 
 def backfill_links_from_details():

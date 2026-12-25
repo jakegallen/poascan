@@ -99,6 +99,63 @@ CREATE TABLE IF NOT EXISTS gx_meta(seg TEXT PRIMARY KEY, fp TEXT NOT NULL);
 # in memory only, so before this every boot and every new close re-read every close's pending list (about 37 s of CPU
 # and +250 to 330 MB RSS at 80 closes on a box copy) while address requests queued on _blk holding heavy slots. Now a
 # boot whose rows match reuses them, and a new close (old rows unchanged, one appended) folds in only that close.
+# A request thread never runs _refresh/_build: a full rebuild holds the SQLite write lock for minutes, and every
+# /address waiter then holds a heavy slot. Cheap reuse (gx_meta matches) still runs on the request. Anything else
+# serves the stored rows and rebuilds on a background thread.
+GX_COLD_WAIT = 3.0   # first boot with no stored rows: wait this long for the background build so a tiny fixture is ready
+_gx_schema = [False]
+_gx_bg = {"on": False}
+
+def _on_request():
+    from . import indexer as _I
+    return getattr(_I.CLIENT, "ip", None) is not None
+
+def _ensure_gx():
+    if _gx_schema[0]: return True
+    try:
+        db.q1("SELECT 1 AS x FROM gx_rec LIMIT 1")
+        _gx_schema[0] = True; return True
+    except Exception:
+        pass
+    if not db._wlock.acquire(blocking=False): return False
+    try:
+        db.conn().executescript(GX_SCHEMA); db.conn().commit(); _gx_schema[0] = True; return True
+    except Exception:
+        return False
+    finally:
+        db._wlock.release()
+
+def _have_rows(seg):
+    try:
+        sg = str(seg)
+        return (db.q1("SELECT 1 AS x FROM gx_meta WHERE seg=?", (sg,)) is not None
+                or db.q1("SELECT 1 AS x FROM gx_rec WHERE seg=? LIMIT 1", (sg,)) is not None)
+    except Exception:
+        return False
+
+def _reuse_ok(raw, seg):
+    fp = _fp(raw, seg)
+    if fp is None: return False
+    try: r = db.q1("SELECT fp FROM gx_meta WHERE seg=?", (str(seg),))
+    except Exception: return False
+    if not r: return False
+    try: return json.loads(r["fp"]) == fp
+    except Exception: return False
+
+def _kick_refresh(raw, seg, key):
+    with _lock:
+        if _gx_bg["on"]: return
+        _gx_bg["on"] = True
+    def run():
+        try:
+            with _blk:
+                v = _refresh(raw, seg, key)
+                with _lock: _gx["keys"][seg] = v; _gx.update(key=key, v=v)
+        except Exception:
+            pass
+        finally:
+            with _lock: _gx_bg["on"] = False
+    threading.Thread(target=run, daemon=True, name="gxrefresh").start()
 
 def grading_index():
     """{last, last_ts, merge, seg} of the selected segment's grading index, built into gx_rec and gx_by when the closes change.
@@ -109,6 +166,24 @@ def grading_index():
     with _lock:
         v = _gx["keys"].get(seg)
         if v and v["key"] == key: _gx.update(key=key, v=v); return v
+        stale = _gx["keys"].get(seg)
+    if _on_request():
+        _ensure_gx()
+        if _reuse_ok(raw, seg):
+            STATS["reuse"] += 1; v = _meta(raw, seg, key)
+            with _lock: _gx["keys"][seg] = v; _gx.update(key=key, v=v)
+            return v
+        _kick_refresh(raw, seg, key)
+        if stale: return stale
+        if not _have_rows(seg):
+            deadline = time.time() + GX_COLD_WAIT
+            while time.time() < deadline:
+                with _lock:
+                    v = _gx["keys"].get(seg)
+                    if v and v["key"] == key: _gx.update(key=key, v=v); return v
+                if _have_rows(seg): break
+                time.sleep(0.02)
+        return _meta(raw, seg, key)
     with _blk:
         with _lock:
             v = _gx["keys"].get(seg)
@@ -163,14 +238,22 @@ def _rows_of(e, n):
         if t not in ss: ss[t] = json.dumps([n, bool(x.get("passed")), jy, O.of(x)])
     return ps, ss, by
 
+GX_CHUNK = 400   # rows per write so a rebuild releases the SQLite write lock between chunks
+
+def _chunks(rows, n=GX_CHUNK):
+    for i in range(0, len(rows), n): yield rows[i:i + n]
+
 def _append(new, sg, fp):
     """Fold appended closes into the stored rows, oldest first, so a newer close's row replaces an older one (the full
     build keeps the newest row per answer). Pairs only ever add."""
     for e in sorted(new, key=lambda e: int(e.get("epoch", 0))):
         n = int(e.get("epoch", 0)); ps, ss, by = _rows_of(e, n)
-        db.write_tx([("INSERT INTO gx_rec(seg, answer, p, s) VALUES(?,?,?,NULL) ON CONFLICT(seg, answer) DO UPDATE SET p=excluded.p", [(sg, t, v) for t, v in ps.items()], True),
-                     ("INSERT INTO gx_rec(seg, answer, p, s) VALUES(?,?,NULL,?) ON CONFLICT(seg, answer) DO UPDATE SET s=excluded.s", [(sg, t, v) for t, v in ss.items()], True),
-                     ("INSERT OR IGNORE INTO gx_by(seg, grader, answer) VALUES(?,?,?)", [(sg, g, t) for g, t in by if g is not None], True)])
+        for ch in _chunks([(sg, t, v) for t, v in ps.items()]):
+            db.write("INSERT INTO gx_rec(seg, answer, p, s) VALUES(?,?,?,NULL) ON CONFLICT(seg, answer) DO UPDATE SET p=excluded.p", ch, True)
+        for ch in _chunks([(sg, t, v) for t, v in ss.items()]):
+            db.write("INSERT INTO gx_rec(seg, answer, p, s) VALUES(?,?,NULL,?) ON CONFLICT(seg, answer) DO UPDATE SET s=excluded.s", ch, True)
+        for ch in _chunks([(sg, g, t) for g, t in by if g is not None]):
+            db.write("INSERT OR IGNORE INTO gx_by(seg, grader, answer) VALUES(?,?,?)", ch, True)
     db.write("INSERT OR REPLACE INTO gx_meta(seg, fp) VALUES(?,?)", (sg, json.dumps(fp)))
 
 def _build(raw, seg, key, fp=None):
@@ -192,9 +275,19 @@ def _build(raw, seg, key, fp=None):
             seen_s.add(t); recs.setdefault(t, [None, None])[1] = json.dumps([n, bool(x.get("passed")), jy, O.of(x)])
     rows = [(sg, t, v[0], v[1]) for t, v in recs.items()]; recs = None
     bys = [(sg, g, t) for g, t in by if g is not None]; by = None
+    # Fill scratch tables in chunks so live gx_rec/gx_by stay readable and the write lock is not held for the whole rebuild.
+    db.write("DROP TABLE IF EXISTS gx_rec_build"); db.write("DROP TABLE IF EXISTS gx_by_build")
+    db.write("CREATE TABLE gx_rec_build(seg TEXT NOT NULL, answer TEXT NOT NULL, p TEXT, s TEXT, PRIMARY KEY(seg, answer)) WITHOUT ROWID")
+    db.write("CREATE TABLE gx_by_build(seg TEXT NOT NULL, grader TEXT NOT NULL, answer TEXT NOT NULL, PRIMARY KEY(seg, grader, answer)) WITHOUT ROWID")
+    for ch in _chunks(rows):
+        db.write("INSERT INTO gx_rec_build(seg, answer, p, s) VALUES(?,?,?,?)", ch, True)
+    for ch in _chunks(bys):
+        db.write("INSERT OR IGNORE INTO gx_by_build(seg, grader, answer) VALUES(?,?,?)", ch, True)
     meta = [("INSERT OR REPLACE INTO gx_meta(seg, fp) VALUES(?,?)", (sg, json.dumps(fp)), False)] if fp is not None else [("DELETE FROM gx_meta WHERE seg=?", (sg,), False)]
     db.write_tx([("DELETE FROM gx_rec WHERE seg=?", (sg,), False), ("DELETE FROM gx_by WHERE seg=?", (sg,), False),
-                 ("INSERT INTO gx_rec(seg, answer, p, s) VALUES(?,?,?,?)", rows, True), ("INSERT OR IGNORE INTO gx_by(seg, grader, answer) VALUES(?,?,?)", bys, True)] + meta)
+                 ("INSERT INTO gx_rec(seg, answer, p, s) SELECT seg, answer, p, s FROM gx_rec_build WHERE seg=?", (sg,), False),
+                 ("INSERT OR IGNORE INTO gx_by(seg, grader, answer) SELECT seg, grader, answer FROM gx_by_build WHERE seg=?", (sg,), False),
+                 ("DROP TABLE IF EXISTS gx_rec_build", (), False), ("DROP TABLE IF EXISTS gx_by_build", (), False)] + meta)
     return _meta(raw, seg, key)
 
 def gx_by_grader(ix, g):
