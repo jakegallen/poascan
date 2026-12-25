@@ -247,15 +247,24 @@ def _round11():
         return False
 
 
+def _round12():
+    try:
+        from .. import swapv2 as _V2
+        return _V2.round12_on()
+    except Exception:
+        return False
+
+
 def _apply_sdk_notice(body, facts):
-    """WS31 (POASCAN_SWAP_V2_ROUND11_FIXES) item 3a: add the four additive top-level SDK/CLI version-notice fields
-    (sdk_latest, sdk_min_supported, cli_latest, cli_min_supported) to the status body. Off by default this adds nothing,
-    so the body is byte-identical to 8864e027. The constants live in swapv2 (the one place); POASwap's own fields pass
-    through only when valid semver (the flag copy POAScan already holds, no new POASwap read). Pure otherwise."""
+    """WS31 (POASCAN_SWAP_V2_ROUND11_FIXES) item 3a / WS33 (POASCAN_SWAP_V2_ROUND12_FIXES) item 4a: add the four additive
+    top-level SDK/CLI version-notice fields (sdk_latest, sdk_min_supported, cli_latest, cli_min_supported) to the status
+    body. Off (round11 off) this adds nothing, so the body is byte-identical to 8864e027. With round11 on and round12 off
+    cli_* MIRROR the SDK values (unchanged). With round12 on sdk_latest advertises 0.10.1 and cli_* pass through from
+    POASwap (null when absent), never mirrored. The constants live in swapv2 (the one place); no new POASwap read."""
     if not _round11():
         return
     from .. import swapv2 as _V2
-    body.update(_V2.sdk_version_fields((facts or {}).get("flag_gate") or {}))
+    body.update(_V2.sdk_version_fields((facts or {}).get("flag_gate") or {}, round12=_round12()))
 
 
 def _apply_v2_gate(body, facts, write_ok, flag, writes):
@@ -398,6 +407,11 @@ def _facts(now):
                 # in swapv2.sdk_version_fields() can use them when POASwap publishes valid semver. Gated under round11 so
                 # with the flag off flag_gate is byte-identical (the two keys are absent) and _apply_v2_gate is unaffected.
                 _gate_keys = _gate_keys + ("sdk_latest", "sdk_min_supported")
+            if _round12():
+                # WS33 item 4a: carry POASwap's cli_latest / cli_min_supported (swapflag.current copies them only under
+                # the Round 12 flag), so sdk_version_fields passes them through. Gated under round12 so with the flag off
+                # flag_gate is byte-identical (the two keys are absent).
+                _gate_keys = _gate_keys + ("cli_latest", "cli_min_supported")
             flag_gate = {k: flg.get(k) for k in _gate_keys}
     except Exception:
         pass

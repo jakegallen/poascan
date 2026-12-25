@@ -116,15 +116,22 @@ test("isSwapV2Offer detects v, release and nested offers; a v1 row is false", ()
   assert.equal(isSwapV2Offer(null), false);
 });
 
-test("buildUnsignedTx refuses swap v2 fields and a bad ask, offline", async () => {
+test("buildUnsignedTx builds a swap v2 offer, refuses malformed v2 and a bad ask, offline", async () => {
   const o = V.offer.body, args = { from: V.maker, nonce: 1, cid: "poa-mainnet-1", chainsCheck: false, want: o.want, expiresTs: o.expires_ts, memo: "", ts: o.ts };
-  // a v1 offer still builds
+  // a v1 offer still builds, byte-identical
   const good = await buildUnsignedTx(noNet, { type: "swap-offer", amount: o.amount, ...args });
   assert.equal(good.ok, true);
-  // v2 fields throw, no silent drop
-  for (const extra of [{ v: 2 }, { release: "attested" }, { raw: "AA==" }, { proof: { chain: "solana", ref: "x" } }]) {
+  // 0.10.1 (WS33 item 2): a v2 offer (v: 2, native want) now BUILDS, nested and attested
+  const v2 = await buildUnsignedTx(noNet, { type: "swap-offer", amount: o.amount, ...args, v: 2 });
+  assert.equal(v2.ok, true); assert.equal(v2.version, 2); assert.equal(v2.release, "attested");
+  assert.equal(v2.unsigned.v, 2); assert.equal(v2.unsigned.release, "attested");
+  // release without v: 2 is the node's v2_release_without_v
+  await assert.rejects(() => buildUnsignedTx(noNet, { type: "swap-offer", amount: o.amount, ...args, release: "attested" }),
+    (e) => isSwapV2Unsupported(e) && e instanceof SwapV2UnsupportedError && e.reason === "v2_release_without_v");
+  // raw/proof are not valid on a swap-offer: v2_bad_request, no silent drop
+  for (const extra of [{ raw: "AA==" }, { proof: { chain: "solana", ref: "x" } }]) {
     await assert.rejects(() => buildUnsignedTx(noNet, { type: "swap-offer", amount: o.amount, ...args, ...extra }),
-      (e) => isSwapV2Unsupported(e) && e instanceof SwapV2UnsupportedError);
+      (e) => isSwapV2Unsupported(e) && e instanceof SwapV2UnsupportedError && e.reason === "v2_bad_request");
   }
   // an explicit non-2 version is the node's v2_unknown_version
   await assert.rejects(() => buildUnsignedTx(noNet, { type: "swap-offer", amount: o.amount, ...args, v: 3 }), (e) => e.reason === "v2_unknown_version");
@@ -136,13 +143,19 @@ test("buildUnsignedTx refuses swap v2 fields and a bad ask, offline", async () =
     (e) => e instanceof SwapValidationError);
 });
 
-test("buildSelfCustodyFill refuses a v2 offer row and explicit v2 args, offline", async () => {
-  const base = { from: V.maker, offer: V.receipt.offerId ?? "a".repeat(64), chain: "solana", ref: "r".repeat(40), recvSig: V.fillWithReceipt?.body?.proof?.recv_sig || "11111111" };
-  const v2 = await buildSelfCustodyFill(noNet, { ...base, offerRow: { v: 2, release: "attested" } });
-  assert.equal(v2.ok, false);
-  assert.equal(v2.reason, "swap_v2_unsupported");
-  await assert.rejects(() => buildSelfCustodyFill(noNet, { ...base, raw: "AA==" }), (e) => e instanceof SwapV2UnsupportedError);
-  await assert.rejects(() => buildSelfCustodyFill(noNet, { ...base, v: 2 }), (e) => e instanceof SwapV2UnsupportedError);
+test("buildSelfCustodyFill builds a v2 fill from raw and refuses recv_sig on v2, offline", async () => {
+  const offer = V.receipt.offerId ?? "a".repeat(64);
+  const net = { from: V.maker, offer, nonce: 1, cid: "poa-mainnet-1", chain: "solana", ref: "5".repeat(80), raw: "QUJD" };
+  // 0.10.1 (WS33 item 2): a v2 fill (v: 2, raw, no recv_sig) now BUILDS, pointed at the intent path
+  const built = await buildSelfCustodyFill(noNet, { ...net, v: 2 });
+  assert.equal(built.ok, true); assert.equal(built.version, 2); assert.equal(built.submit.path, "/api/swap-v2-intent");
+  assert.equal(built.unsigned.proof.chain, "solana");
+  // recv_sig is not used on a v2 fill: refused, never silently dropped
+  await assert.rejects(() => buildSelfCustodyFill(noNet, { ...net, v: 2, recvSig: "11111111" }),
+    (e) => e instanceof SwapV2UnsupportedError && e.reason === "v2_bad_request");
+  // a v2 offerRow with a v1-style recv_sig call is refused (funds guard)
+  await assert.rejects(() => buildSelfCustodyFill(noNet, { ...net, recvSig: "11111111", offerRow: { v: 2, release: "attested" } }),
+    (e) => e instanceof SwapV2UnsupportedError && e.reason === "v2_bad_request");
 });
 
 test("SwapValidationError is a TypeError and SwapV2UnsupportedError is a PoascanError, so old catch blocks still catch", () => {

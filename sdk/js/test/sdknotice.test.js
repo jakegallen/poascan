@@ -10,7 +10,7 @@ import { ScanClient, VERSION, sdkUserAgent, checkForUpdate, upgradeAvailableNoti
 test("12: default UA prepends poascan-sdk/<version> before poascan-js/<version>", () => {
   const ua = sdkUserAgent(undefined, VERSION);
   assert.ok(ua.startsWith(`poascan-sdk/${VERSION} poascan-js/${VERSION}`), ua);
-  assert.equal(VERSION, "0.10.0");
+  assert.equal(VERSION, "0.10.1");
 });
 test("12: a custom UA is kept and the token is appended once", () => {
   assert.equal(sdkUserAgent("myapp/1.0", "0.10.0"), "myapp/1.0 poascan-sdk/0.10.0");

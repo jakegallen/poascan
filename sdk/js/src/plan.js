@@ -549,6 +549,39 @@ export function scanOf(client) {
   return null;
 }
 
+// 0.10.1 (WS33 item 1): a usable POA scalar is a finite number or a numeric string (commas allowed). A boolean, null,
+// undefined, empty string or non-numeric string reads absent (null). 0 is a usable value here; whether it is a REAL 0
+// or a stale 0 is decided by the caller from the row's stale markers, never fabricated.
+function usablePoaNum(v) {
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  if (typeof v === "string" && v.trim() !== "") {
+    const n = Number(v.replace(/,/g, ""));
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+// 0.10.1 (WS33 item 1): the spendable precedence, the ONE order both spendablePoa and asPoaAmount apply:
+//   1 top-level spendable, 2 account.spendable (only when account is an object and neither account.stale nor
+//   account.warming is true), 3 spendable_est, 4 spendable_poa / spendablePoa. The first USABLE value wins (usablePoaNum),
+//   so a spendable_est of 0 no longer hides a populated spendable, and a null spendable_est no longer hides spendable.
+// Returns { value, source } with source naming which field was used, or { value: null, source: null } when none is usable.
+function pickSpendable(o) {
+  if (!o || typeof o !== "object") return { value: null, source: null };
+  let n = usablePoaNum(o.spendable);
+  if (n != null) return { value: n, source: "spendable" };
+  const acct = o.account;
+  if (acct && typeof acct === "object" && !Array.isArray(acct) && acct.stale !== true && acct.warming !== true) {
+    n = usablePoaNum(acct.spendable);
+    if (n != null) return { value: n, source: "account.spendable" };
+  }
+  n = usablePoaNum(o.spendable_est);
+  if (n != null) return { value: n, source: "spendable_est" };
+  n = usablePoaNum(o.spendable_poa != null ? o.spendable_poa : o.spendablePoa);
+  if (n != null) return { value: n, source: o.spendable_poa != null ? "spendable_poa" : "spendablePoa" };
+  return { value: null, source: null };
+}
+
 function asPoaAmount(v) {
   if (v == null || v === "") return null;
   if (typeof v === "number" && Number.isFinite(v)) return v;
@@ -557,7 +590,10 @@ function asPoaAmount(v) {
     return Number.isFinite(n) ? n : null;
   }
   if (typeof v === "object") {
-    for (const k of ["spendable_est", "spendable", "spendablePoa", "poa", "balance"]) {
+    // 0.10.1 (WS33 item 1): apply the spendable precedence for nested objects, then fall back to poa / balance.
+    const pick = pickSpendable(v);
+    if (pick.value != null) return pick.value;
+    for (const k of ["poa", "balance"]) {
       const n = asPoaAmount(v[k]);
       if (n != null) return n;
     }
@@ -587,14 +623,30 @@ export async function spendablePoa(client, address, { signal, scan } = {}) {
   if (!row || typeof row !== "object") {
     return { address: addr, poa: null, spendable: null, source: null, asOf: null, stale: null, found: false, warning: "address response was empty" };
   }
-  const spendable = asPoaAmount(row.spendable_est ?? row.spendable ?? row.spendablePoa);
-  const poa = spendable ?? asPoaAmount(row.balance);
-  const stale = row.stale === true || row.balance_stale === true;
+  return spendableFromRow(addr, row);
+}
+
+/**
+ * 0.10.1 (WS33 item 1): the pure row -> result projection spendablePoa uses once it has the /api/v1/address row. No
+ * network. Applies the spendable precedence (top-level spendable, then a live account.spendable, then spendable_est,
+ * then spendable_poa / spendablePoa), so a spendable_est of 0 or null no longer wins over a populated spendable.
+ * spendableSource names which field was used (additive). A light copy (served: "light") reports its 0 as stale, never a
+ * confirmed real 0. Returns { address, poa, spendable, source, spendableSource, asOf, stale, found, warning, raw }.
+ */
+export function spendableFromRow(address, row) {
+  const addr = (String(address || "").trim()) || null;
+  if (!row || typeof row !== "object") {
+    return { address: addr, poa: null, spendable: null, source: null, spendableSource: null, asOf: null, stale: null, found: false, warning: "address response was empty" };
+  }
+  const pick = pickSpendable(row);
+  const spendable = pick.value;
+  const poa = spendable != null ? spendable : asPoaAmount(row.balance);
+  const stale = row.stale === true || row.balance_stale === true || row.served === "light";
   const source = row.source ?? row.balance_source ?? (row.served === "light" ? "light" : null);
   const asOf = row.as_of ?? row.asOf ?? row.balance_as_of ?? row.read_at ?? null;
   const found = row.found !== false && (poa != null || spendable != null || row.address != null);
   // Never coerce a missing read to 0. A present 0 is returned as 0, with stale so a stale 0 is distinguishable.
-  return { address: addr, poa, spendable, source: source ?? null, asOf, stale, found: !!found, warning: poa == null && spendable == null ? "address response had no spendable or balance field" : null, raw: row };
+  return { address: addr, poa, spendable, source: source ?? null, spendableSource: pick.source, asOf, stale, found: !!found, warning: poa == null && spendable == null ? "address response had no spendable or balance field" : null, raw: row };
 }
 
 export async function preflight(client, { offerId, pair, side = "buy", amount, signal, allowOffMarket = false, address, size, lastTakeError, nonceAccountKnown = null, taker = null, paymentRef = null, minepoa = null, lastTakeAt = null, now = Date.now, v2 = false } = {}) {

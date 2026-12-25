@@ -157,6 +157,26 @@ def swap_v2_round11_on():
     A host without this hook reads off, so the module stays byte-identical to 8864e027. From the shared helper."""
     from .. import swapv2 as _V2
     return _V2.round11_on()
+def swap_v2_round12_on():
+    """WS33: whether the swap v2 Round 12 fixes are on (POASCAN_SWAP_V2_ROUND12_FIXES and POASCAN_SWAP_V2).
+    A host without this hook reads off, so the module stays byte-identical to 639fd3e6. From the shared helper."""
+    from .. import swapv2 as _V2
+    return _V2.round12_on()
+_V2_LEFTBOOK_DEFAULT_WINDOW_S = 3600   # WS33 item 4: conservative lookback when params are absent (settle+attest unknown)
+def swap_v2_settle_attest_window_s(params):
+    """WS33 item 4: settle_grace_s + attest_window_s from /api/params, the window within which a v2 offer that just left
+    the book may still settle or attest. deadlines(0, params) yields attest_deadline_ts = grace + window when both params
+    are published; a conservative default is used when either is absent. Bounds the extra Round 12 node recheck of
+    open/delisted v2 offers so minepoa load stays light. Pure, no DB, no upstream read; never raises."""
+    from .. import swapv2 as _V2
+    try:
+        d = _V2.deadlines(0, params or {}) or {}
+        ad = d.get("attest_deadline_ts")
+        if isinstance(ad, int) and not isinstance(ad, bool) and ad > 0:
+            return ad
+    except Exception:
+        pass
+    return _V2_LEFTBOOK_DEFAULT_WINDOW_S
 def swap_v2_near_quorum_fast(is_v2, count, params, v1_threshold):
     """WS9 S11.2: whether a held fill qualifies for the fast node-recheck cadence at its current attestation count,
     from the shared helper. v1 rows compare count against v1_threshold; v2 rows use external_final_k from /api/params
@@ -393,6 +413,19 @@ def swap_node_offer(oid):
         _node_offer_store(oid, now, None)
         return None
     except Exception:
+        # WS33 item 3 / item 5: with the Round 12 flag on, a failed fresh read must NOT hand back a last good copy older
+        # than NODE_OFFER_TTL_S as if it were current (an old "open" copy could otherwise be reused for 20 minutes while
+        # minepoa reads fail). We only reach here when the cached copy is already past the TTL (the fresh check above
+        # returned). Item 5: keep that copy as a STALE-MARKED fallback instead of dropping it, so a detail build can show
+        # node_state_stale true rather than silently losing the last known node state. The marker is a private key on a
+        # SHALLOW COPY (the LRU cache dict is never mutated); _apply_explorer never applies a stale-marked body as the
+        # current settlement, it only flags the row. A negative (404) cache entry (hit[1] None) has nothing to keep, so
+        # it still reads None. Off by default this is byte-identical to 639fd3e6 (the stale copy is returned as current).
+        from .. import swapv2 as _V2R12
+        if _V2R12.round12_on():
+            if hit and isinstance(hit[1], dict):
+                return dict(hit[1], _r12_node_stale=True)
+            return None
         return hit[1] if hit else None
     if d is _I.NOT_MODIFIED:
         return hit[1] if hit else None

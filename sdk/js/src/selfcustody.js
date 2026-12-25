@@ -8,7 +8,7 @@ import { validateSwapOffer, isSwapV2Offer } from "./swapguard.js";
 import { receiptPayGate, readSwapRefusal, V1_RECEIPT_CUTOFF_S } from "./swappayv1.js";
 import { verifyEip191, isEvmChain } from "./evm.js";
 import { readOfferIntents, multiIntentView, otherTakerIntentCheck, offerStateOfRow, checkinOutcome } from "./intents.js";
-import { V2_INTENT, V2_RESERVE_CODES, validateV2Fill, buildV2IntentReserve, readV2Intent, v2IntentStatusPath, isV2Paused } from "./swapintent.js";
+import { V2_INTENT, V2_RESERVE_CODES, validateV2Fill, validateV2Offer, buildV2IntentReserve, readV2Intent, v2IntentStatusPath, isV2Paused } from "./swapintent.js";
 
 export const POA_CHAIN_ID = "poa-mainnet-1";
 const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -349,6 +349,85 @@ export async function selfCustodyMakerPreflight(minepoa, { maker, from, want, ch
 // ---------- unsigned PoA txs ----------
 const AMOUNT_RE = /^\d+(\.\d{1,6})?$/;
 
+// 0.10.1 (WS33 item 2): swap v2 (attested release) building constants and helpers. Pure, offline, keyless: these only
+// SHAPE the unsigned body a caller then signs with their own hook. The SDK signs nothing and broadcasts nothing; the
+// signed payment bytes (proof.raw) are never logged or echoed.
+const V2_FILL_CHAINS = new Set(["solana", "ethereum", "base"]);
+const V2_EVM_REF_RE = /^0x[0-9a-f]{64}$/;          // a lowercase 0x EVM tx hash; an uppercase hash is refused
+const V2_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;     // standard base64 (padding optional)
+const V2_RAW_MAX_CHARS = 8192;                     // go.md: proof.raw is at most 8192 characters
+
+function v2RefValidForChain(chain, ref) {
+  if (typeof ref !== "string" || ref.length === 0) return false;
+  if (chain === "solana") { try { return base58Decode(ref).length > 0; } catch { return false; } }
+  return V2_EVM_REF_RE.test(ref);   // ethereum / base: lowercase 0x + 64 hex, so an uppercase hash is refused
+}
+
+function v2RawValid(raw) {
+  return typeof raw === "string" && raw.length > 0 && raw.length <= V2_RAW_MAX_CHARS && V2_BASE64_RE.test(raw);
+}
+
+// Decide whether a swap-offer / swap-fill build is v2, and refuse the malformed v2 shapes with a typed error, exactly as
+// the node would (v2_unknown_version, v2_release_without_v, v2_bad_request). Returns { kind: "offer" | "fill" } for a v2
+// build, or null for a v1 build (then fieldsFor runs unchanged and the body is byte-identical to 0.10.0).
+function classifyV2Build(type, fields) {
+  const hasV = fields.v !== undefined;
+  const vIsTwo = fields.v === 2 || fields.v === "2";
+  if (type === "swap-offer") {
+    const hasRelease = fields.release !== undefined;
+    if (!(hasV || hasRelease || fields.raw !== undefined || fields.proof !== undefined)) return null;
+    if (fields.raw !== undefined || fields.proof !== undefined)
+      throw new SwapV2UnsupportedError("raw and proof are not valid on a swap-offer; the node answers v2_bad_request", { reason: "v2_bad_request" });
+    if (hasV && !vIsTwo)
+      throw new SwapV2UnsupportedError("unknown swap version on a self-custody builder; the node answers v2_unknown_version", { reason: "v2_unknown_version" });
+    if (!hasV && hasRelease)
+      throw new SwapV2UnsupportedError("release without v: 2 is refused; the node answers v2_release_without_v", { reason: "v2_release_without_v" });
+    const release = fields.release === undefined ? "attested" : fields.release;
+    if (release !== "attested")
+      throw new SwapV2UnsupportedError('a v2 swap-offer release must be "attested"; the node answers v2_bad_request', { reason: "v2_bad_request" });
+    return { kind: "offer" };
+  }
+  // swap-fill
+  const hasRaw = fields.raw !== undefined || (fields.proof && typeof fields.proof === "object" && fields.proof.raw !== undefined);
+  if (!(hasV || hasRaw)) return null;
+  if (hasV && !vIsTwo)
+    throw new SwapV2UnsupportedError("unknown swap version on a self-custody builder; the node answers v2_unknown_version", { reason: "v2_unknown_version" });
+  if (!hasV && hasRaw)
+    throw new SwapV2UnsupportedError("a v2 swap-fill must carry v: 2; the node answers v2_unknown_version", { reason: "v2_unknown_version" });
+  return { kind: "fill" };
+}
+
+// Build the nested v2 swap-offer fields from either a nested want or a flat plan body (chain, asset, want_amount, to).
+function v2OfferFields(f) {
+  if (!AMOUNT_RE.test(String(f.amount ?? ""))) throw new TypeError("amount must be a decimal POA string");
+  const w = f.want && typeof f.want === "object" ? f.want
+    : { chain: f.chain, asset: f.asset, amount: f.want_amount, to: f.to };
+  if (!w.chain || !w.asset || w.amount == null || !w.to) throw new TypeError("want { chain, asset, amount, to } is required");
+  if (!Number.isInteger(f.expiresTs)) throw new TypeError("expiresTs (unix seconds) is required");
+  return { type: "swap-offer", amount: String(f.amount), want: { chain: w.chain, asset: w.asset, amount: String(w.amount), to: w.to },
+    expires_ts: f.expiresTs, memo: f.memo ?? "", v: 2, release: "attested" };
+}
+
+// Build the nested v2 swap-fill fields { type, offer, v: 2, proof: { chain, ref, raw } } from a nested proof or flat
+// chain/ref/raw. recv_sig on a v2 fill is refused (never silently dropped). proof.raw is never logged.
+function v2FillFields(f) {
+  if (f.recvSig !== undefined || f.recv_sig !== undefined
+      || (f.proof && typeof f.proof === "object" && (f.proof.recv_sig !== undefined || f.proof.recvSig !== undefined)))
+    throw new SwapV2UnsupportedError("recv_sig is not used on a v2 fill; the node answers v2_bad_request", { reason: "v2_bad_request" });
+  const p = f.proof && typeof f.proof === "object" ? f.proof : {};
+  const offer = f.offer;
+  const chain = String(p.chain ?? f.chain ?? "").toLowerCase();
+  const ref = p.ref ?? f.ref;
+  const raw = p.raw ?? f.raw;
+  const issues = [];
+  if (!HEX64.test(String(offer || ""))) issues.push({ code: "v2_bad_request", msg: "offer must be a 64-hex offer id" });
+  if (!V2_FILL_CHAINS.has(chain)) issues.push({ code: "chain_unsupported", msg: "proof.chain must be solana, ethereum or base" });
+  else if (!v2RefValidForChain(chain, ref)) issues.push({ code: "v2_bad_request", msg: "proof.ref must match the chain (base58 Solana signature, or a lowercase 0x EVM tx hash)" });
+  if (!v2RawValid(raw)) issues.push({ code: "v2_bad_request", msg: "proof.raw must be non-empty base64 of at most 8192 characters" });
+  if (issues.length) throw new SwapValidationError("swap-fill (v2) failed validation", { issues });
+  return { type: "swap-fill", offer: String(offer), v: 2, proof: { chain, ref, raw } };
+}
+
 function fieldsFor(type, f) {
   switch (type) {
     case "transfer": {
@@ -386,24 +465,32 @@ function fieldsFor(type, f) {
 export async function buildUnsignedTx(minepoa, { type, from, signer, nonce, cid, ts, now = Date.now, chainsCheck = true, ...fields } = {}) {
   const addr = from ?? signer?.address;
   if (!POA_ADDR.test(String(addr || ""))) throw new TypeError("from (or signer.address) must be a poa1 address");
-  // S9 part 1: refuse swap v2 (attested release) at the builder. No silent drop of v, release, raw or proof; a v other than 2
-  // answers v2_unknown_version at the node. Part 2 adds the real v2 builders; until then take a v2 offer through the node intent path (POST /api/swap-v2-intent).
-  if (type === "swap-offer" || type === "swap-fill") {
-    const present = ["v", "release", "raw", "proof"].filter((k) => fields[k] !== undefined);
-    if (present.length) {
-      const badV = fields.v !== undefined && fields.v !== 2 && fields.v !== "2";
-      throw new SwapV2UnsupportedError(badV ? "unknown swap version on a self-custody builder; the node answers v2_unknown_version" : undefined,
-        { reason: badV ? "v2_unknown_version" : "swap_v2_builder_unavailable" });
+  const effTs = Number.isInteger(ts) ? ts : Math.floor(now() / 1000);
+  // 0.10.1 (WS33 item 2): build the swap v2 (attested release) body instead of refusing it. classifyV2Build returns the
+  // v2 kind (or null for a v1 build; then fieldsFor runs unchanged and the body is byte-identical to 0.10.0). A v other
+  // than 2 is v2_unknown_version; a release without v: 2 is v2_release_without_v; raw/proof on an offer or recv_sig on a
+  // fill is v2_bad_request. The SDK still signs nothing and broadcasts nothing; proof.raw is never logged.
+  const v2 = (type === "swap-offer" || type === "swap-fill") ? classifyV2Build(type, fields) : null;
+  let f, v2result = null;
+  if (v2 && v2.kind === "offer") {
+    f = v2OfferFields(fields);
+    const chk = validateV2Offer({ amount: f.amount, want: f.want, expiresTs: f.expires_ts, ts: effTs });
+    if (!chk.ok) throw new SwapValidationError("swap-offer (v2) failed validation", { issues: chk.issues });
+    v2result = { version: 2, release: "attested" };
+  } else if (v2 && v2.kind === "fill") {
+    f = v2FillFields(fields);
+    const chk = validateV2Fill(f);   // the shared envelope check, run on the built body before returning
+    if (!chk.ok) throw new SwapValidationError("swap-fill (v2) failed validation", { issues: chk.issues });
+    v2result = { version: 2, submit: { method: "POST", path: V2_INTENT.selfCustodyPath, bodyKey: "fill" } };
+  } else {
+    f = fieldsFor(type, fields);
+    // S9 part 1: validate the ask, the POA amount and the TTL before signing (runs even when chainsCheck is false).
+    if (type === "swap-offer") {
+      const off = validateSwapOffer({ amount: f.amount, want: f.want, expiresTs: f.expires_ts, ts: effTs });
+      if (!off.ok) throw new SwapValidationError("swap-offer failed validation", { issues: off.issues });
     }
   }
-  const effTs = Number.isInteger(ts) ? ts : Math.floor(now() / 1000);
-  const f = fieldsFor(type, fields);
-  // S9 part 1: validate the ask, the POA amount and the TTL before signing (runs even when chainsCheck is false).
-  if (type === "swap-offer") {
-    const off = validateSwapOffer({ amount: f.amount, want: f.want, expiresTs: f.expires_ts, ts: effTs });
-    if (!off.ok) throw new SwapValidationError("swap-offer failed validation", { issues: off.issues });
-  }
-  // F50: a self-custody swap-offer is refused by the node unless want.to is the maker's verified chains-map address.
+  // F50: a self-custody swap-offer (v1 or v2) is refused by the node unless want.to is the maker's verified chains-map address.
   if (type === "swap-offer" && chainsCheck !== false) {
     const pre = await selfCustodyMakerPreflight(minepoa, { maker: addr, want: f.want });
     if (!pre.ok) return { ok: false, reason: pre.reason, preflight: pre, unsigned: null, nextStep: pre.nextStep };
@@ -422,8 +509,11 @@ export async function buildUnsignedTx(minepoa, { type, from, signer, nonce, cid,
   }
   const unsigned = { ...f, from: addr, nonce: nextNonce, parents: [], ts: effTs, cid: chainId };
   const signingText = poaCanonical(unsigned);
-  return { ok: true, unsigned, signingText, signingBytes: utf8(signingText), from: addr, nonce: nextNonce, cid: chainId,
-    note: "unsigned: pass to signTx(built, signer). One tx at a time per key; wait for its receipt before the next." };
+  const out = { ok: true, unsigned, signingText, signingBytes: utf8(signingText), from: addr, nonce: nextNonce, cid: chainId,
+    note: v2 && v2.kind === "fill"
+      ? "unsigned v2 fill: sign with signTx(built, signer), then reserve via buildV2IntentReserve (POST /api/swap-v2-intent, body key fill). The external payment is signed but NOT broadcast; a v2 fill is never submitted to POST /api/submit."
+      : "unsigned: pass to signTx(built, signer). One tx at a time per key; wait for its receipt before the next." };
+  return v2result ? { ...out, ...v2result } : out;
 }
 
 /**
@@ -971,14 +1061,21 @@ export async function selfCustodyBroadcastGate(minepoa, { offer, ref, taker, rec
  * Returns { ok: false, reason: "recv_sig_required" | "receipt_not_verified" } when blocked. Nothing is signed or sent.
  */
 export async function buildSelfCustodyFill(minepoa, { signer, from, offer, chain, ref, recvSig, receipt, taker, offerRow, nonce, cid, ts, now = Date.now, chainId, v, raw, proof, offerVersionCache } = {}) {
-  // S9 part 1: a v2 fill (v, raw or proof.raw) is not built by this SDK version; refuse rather than build a v1-shaped fill that loses funds.
-  if (v !== undefined || raw !== undefined || (proof && typeof proof === "object" && proof.raw !== undefined)) {
-    throw new SwapV2UnsupportedError(undefined, { reason: "swap_v2_builder_unavailable" });
-  }
-  // A v1 pay on a v2 offer is refused by the node after the external payment lands, so this is a funds guard: refuse before paying.
-  if (isSwapV2Offer(offerRow)) {
-    return { ok: false, reason: "swap_v2_unsupported", offerRow, unsigned: null,
-      detail: "this offer is swap v2 (attested release); this SDK version does not build the v2 fill yet. Take it through the node intent path (POST /api/swap-v2-intent)." };
+  // 0.10.1 (WS33 item 2): build the v2 fill instead of refusing it when the call is v2 (v: 2, raw/proof.raw, or a v2
+  // offerRow). recv_sig is not used on a v2 fill (refused, never dropped). The built fill goes to the intent path
+  // (POST /api/swap-v2-intent) via buildV2IntentReserve, never to POST /api/submit; the payment is signed, not broadcast.
+  // WS33 item 6: any v other than 2 is refused with v2_unknown_version, matching buildUnsignedTx/classifyV2Build. Before
+  // this guard, v: 3 with no raw fell through to a v1 recv_sig fill, and v: 3 with raw was silently rebuilt as v2.
+  if (v !== undefined && v !== 2 && v !== "2")
+    throw new SwapV2UnsupportedError("unknown swap version on a self-custody builder; the node answers v2_unknown_version", { reason: "v2_unknown_version" });
+  const wantsV2 = v === 2 || v === "2" || raw !== undefined
+    || (proof && typeof proof === "object" && proof.raw !== undefined) || isSwapV2Offer(offerRow);
+  if (wantsV2) {
+    if (recvSig !== undefined)
+      throw new SwapV2UnsupportedError("recv_sig is not used on a v2 fill; the node answers v2_bad_request", { reason: "v2_bad_request" });
+    const built = await buildUnsignedTx(minepoa, { type: "swap-fill", signer, from, offer, v: 2,
+      proof: proof && typeof proof === "object" ? proof : { chain, ref, raw }, nonce, cid, ts, now });
+    return { ...built, offerRow: offerRow ?? null, experimental: true };
   }
   // S11.4(a): the offerRow above may be a /api/swaps row that carries no v/release, so the pure check cannot confirm v1. For a live
   // take (a usable minepoa client), resolve the version from the signed offer body at /api/explorer/tx/<offer> and never assume v1 when it is unknown.

@@ -91,6 +91,8 @@ FNS = {
     "swap_ttl": lambda c: _swap_ttl(poascan.validate_swap_ttl(c["args"][0])),
     "swap_offer": lambda c: _swap_offer(c.get("kwargs", {})),
     "is_swap_v2": lambda c: poascan.is_swap_v2_offer(c["args"][0]),
+    # WS33 item 1: the spendable precedence projected to the fields both runners agree on (numbers compare with tolerance).
+    "spendable_pick": lambda c: _spendable_pick(c.get("kwargs", {})),
     # S11.5 item 5 v2 want minimum and cancel grace.
     "swap_v2_min_want": lambda c: _swap_v2_min_want(c.get("kwargs", {})),
     "swap_v2_min_give": lambda c: _swap_v2_min_give(c.get("kwargs", {})),
@@ -122,7 +124,20 @@ FNS = {
     "read_self_custody_intent_reply": lambda c: _ws32_intent(c.get("kwargs", {})),
     # WS31 item 3b: the poascan-sdk/<version> User-Agent rule (pure, identical across languages for a caller-supplied UA).
     "sdk_user_agent": lambda c: poascan.sdk_user_agent(*c["args"]),
+    # WS33 item 6: build_self_custody_fill refuses any v other than 2 with v2_unknown_version, in lockstep with JS.
+    "self_custody_fill_guard": lambda c: _self_custody_fill_guard(c.get("kwargs", {})),
 }
+
+
+def _self_custody_fill_guard(k):
+    # The builder is refused before any network read (minepoa None), so this stays offline; project to {refused, reason}.
+    try:
+        poascan.build_self_custody_fill(None, from_="poa1" + "1" * 30, offer="a" * 64, nonce=1, cid="poa-mainnet-1",
+                                        v=k.get("v"), chain=k.get("chain"), ref=k.get("ref"),
+                                        recv_sig=k.get("recv_sig"), raw=k.get("raw"))
+        return {"refused": False, "reason": None}
+    except Exception as e:
+        return {"refused": True, "reason": getattr(e, "reason", None)}
 
 
 def _ws32_gate(k):
@@ -250,6 +265,12 @@ def _v2_outcome(k):
                            balances=k.get("balances"), params=k.get("params"), now_ts=k.get("now_ts"))
     return {"outcome": r["outcome"], "released": r["released"], "refunded": r["refunded"], "settling": r["settling"],
             "deadline_ts": r["deadline_ts"], "source": r["source"]}
+
+
+def _spendable_pick(k):
+    # WS33 item 1: spendable_from_row is pure (no scan), so the runner stays offline. Project to the stable fields.
+    r = poascan.spendable_from_row("poa1" + "1" * 30, k.get("row"))
+    return {"spendable": r["spendable"], "poa": r["poa"], "spendable_source": r["spendable_source"], "stale": r["stale"]}
 
 
 def _version():

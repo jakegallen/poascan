@@ -855,18 +855,65 @@ def _as_poa_amount(v):
     if isinstance(v, bool):
         return None
     if isinstance(v, (int, float)) and not isinstance(v, bool):
-        return float(v)
+        return float(v) if math.isfinite(v) else None
     if isinstance(v, str) and v.strip():
         try:
-            return float(v.replace(",", ""))
+            n = float(v.replace(",", ""))
         except ValueError:
             return None
+        return n if math.isfinite(n) else None
     if isinstance(v, dict):
-        for k in ("spendable_est", "spendable", "spendable_poa", "poa", "balance"):
+        # 0.10.1 (WS33 item 1): apply the spendable precedence for nested objects, then fall back to poa / balance.
+        pick = _pick_spendable(v)
+        if pick[0] is not None:
+            return pick[0]
+        for k in ("poa", "balance"):
             n = _as_poa_amount(v.get(k))
             if n is not None:
                 return n
     return None
+
+
+def _usable_poa_num(v):
+    """0.10.1 (WS33 item 1): a usable POA scalar is a finite number or a numeric string (commas allowed). A bool, None,
+    empty string or non-numeric string reads absent (None). 0 is usable here; whether it is a REAL 0 or a stale 0 is
+    decided by the caller from the row's stale markers, never fabricated."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v) if math.isfinite(v) else None
+    if isinstance(v, str) and v.strip():
+        try:
+            n = float(v.replace(",", ""))
+        except ValueError:
+            return None
+        return n if math.isfinite(n) else None
+    return None
+
+
+def _pick_spendable(o):
+    """0.10.1 (WS33 item 1): (value, source) applying the ONE spendable precedence both spendable_poa and
+    _as_poa_amount use: 1 top-level spendable, 2 account.spendable (only when account is a dict and neither
+    account.stale nor account.warming is true), 3 spendable_est, 4 spendable_poa. The first USABLE value wins, so a
+    spendable_est of 0 no longer hides a populated spendable (and in Python a null spendable_est no longer hides it via
+    dict.get). (None, None) when nothing is usable. Pure."""
+    if not isinstance(o, dict):
+        return (None, None)
+    n = _usable_poa_num(o.get("spendable"))
+    if n is not None:
+        return (n, "spendable")
+    acct = o.get("account")
+    if isinstance(acct, dict) and acct.get("stale") is not True and acct.get("warming") is not True:
+        n = _usable_poa_num(acct.get("spendable"))
+        if n is not None:
+            return (n, "account.spendable")
+    n = _usable_poa_num(o.get("spendable_est"))
+    if n is not None:
+        return (n, "spendable_est")
+    n = _usable_poa_num(o.get("spendable_poa"))
+    if n is not None:
+        return (n, "spendable_poa")
+    return (None, None)
 
 
 def spendable_poa(client, address, scan=None):
@@ -891,15 +938,29 @@ def spendable_poa(client, address, scan=None):
     if not isinstance(row, dict):
         return {"address": addr, "poa": None, "spendable": None, "source": None, "as_of": None, "stale": None,
                 "found": False, "warning": "address response was empty"}
-    spendable = _as_poa_amount(row.get("spendable_est", row.get("spendable", row.get("spendable_poa"))))
+    return spendable_from_row(addr, row)
+
+
+def spendable_from_row(address, row):
+    """0.10.1 (WS33 item 1): the pure row -> result projection spendable_poa uses once it has the /api/v1/address row. No
+    network. Applies the spendable precedence (top-level spendable, then a live account.spendable, then spendable_est,
+    then spendable_poa), so a spendable_est of 0 no longer wins over a populated spendable and a null spendable_est no
+    longer hides it (the old dict.get fell through only on a MISSING key). spendable_source names the field used
+    (additive). A light copy (served == "light") reports its 0 as stale, never a confirmed real 0. JS and Python agree."""
+    addr = str(address or "").strip() or None
+    if not isinstance(row, dict):
+        return {"address": addr, "poa": None, "spendable": None, "source": None, "spendable_source": None, "as_of": None,
+                "stale": None, "found": False, "warning": "address response was empty"}
+    value, spendable_source = _pick_spendable(row)
+    spendable = value
     poa = spendable if spendable is not None else _as_poa_amount(row.get("balance"))
-    stale = row.get("stale") is True or row.get("balance_stale") is True
+    stale = row.get("stale") is True or row.get("balance_stale") is True or row.get("served") == "light"
     source = row.get("source") or row.get("balance_source") or ("light" if row.get("served") == "light" else None)
     as_of = row.get("as_of") or row.get("balance_as_of") or row.get("read_at")
     found = row.get("found") is not False and (poa is not None or spendable is not None or row.get("address") is not None)
     warning = "address response had no spendable or balance field" if poa is None and spendable is None else None
-    return {"address": addr, "poa": poa, "spendable": spendable, "source": source, "as_of": as_of, "stale": stale,
-            "found": bool(found), "warning": warning, "raw": row}
+    return {"address": addr, "poa": poa, "spendable": spendable, "source": source, "spendable_source": spendable_source,
+            "as_of": as_of, "stale": stale, "found": bool(found), "warning": warning, "raw": row}
 
 
 def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_off_market=False, address=None, size=None, last_take_error=None, nonce_account_known=None, taker=None, payment_ref=None, minepoa=None,

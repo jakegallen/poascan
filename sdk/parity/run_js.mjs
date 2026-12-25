@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, makerOfferPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, validateSwapAsk, validateSwapTtl, validateSwapOffer, isSwapV2Offer, v2RefSpentGuard, v2PreSignGuard, v2Outcome, deltaStreamEvent, pendingSwaps, v2ErrorOf, checkSwapV2MinWant, checkSwapV2MinGive, checkSwapV2CancelGrace, hostedV2Decision, classifyHostedV2Reply, buildHostedV2SwapTake, readHostedV2SwapTake, paymentLandedMark, v2StatusGate, parseStartAgent, v2FeeUnlock, readV2Fee, readV2Take, v2SwapRowFields, readSwapTx, v2HungTakeRecovery, receiptPayGate, readSwapRefusal, readSelfCustodyIntentReply, sdkUserAgent } from "../js/src/index.js";
+import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, makerOfferPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, validateSwapAsk, validateSwapTtl, validateSwapOffer, isSwapV2Offer, v2RefSpentGuard, v2PreSignGuard, v2Outcome, deltaStreamEvent, pendingSwaps, v2ErrorOf, checkSwapV2MinWant, checkSwapV2MinGive, checkSwapV2CancelGrace, hostedV2Decision, classifyHostedV2Reply, buildHostedV2SwapTake, readHostedV2SwapTake, paymentLandedMark, v2StatusGate, parseStartAgent, v2FeeUnlock, readV2Fee, readV2Take, v2SwapRowFields, readSwapTx, v2HungTakeRecovery, receiptPayGate, readSwapRefusal, readSelfCustodyIntentReply, sdkUserAgent, spendableFromRow, buildSelfCustodyFill } from "../js/src/index.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const vectors = JSON.parse(readFileSync(join(HERE, "vectors.json"), "utf8"));
@@ -89,6 +89,8 @@ const FNS = {
   is_swap_v2: (c) => isSwapV2Offer(c.args[0]),
   // S11.5 item 5 v2 want minimum and cancel grace.
   swap_v2_min_want: (c) => { const k = c.kwargs || {}; const r = checkSwapV2MinWant({ asset: k.asset, chain: k.chain, want: k.want, minWant: k.min_want }); return { ok: r.ok, issue_codes: r.issues.map((i) => i.code), min_want: r.minWant }; },
+  // WS33 item 1: the spendable precedence projected to the fields both runners agree on (numbers compare with tolerance).
+  spendable_pick: (c) => { const r = spendableFromRow("poa1" + "1".repeat(30), (c.kwargs || {}).row); return { spendable: r.spendable, poa: r.poa, spendable_source: r.spendableSource, stale: r.stale }; },
   swap_v2_min_give: (c) => { const k = c.kwargs || {}; const r = checkSwapV2MinGive({ give: k.give, minGive: k.min_give, existing: k.existing }); return { ok: r.ok, issue_codes: r.issues.map((i) => i.code), min_give: r.minGive }; },
   swap_v2_cancel_grace: (c) => { const k = c.kwargs || {}; const r = checkSwapV2CancelGrace({ expiresTs: k.expires_ts, settleGraceS: k.settle_grace_s, now: k.now }); return { ok: r.ok, issue_codes: r.issues.map((i) => i.code), cancel_after_ts: r.cancelAfterTs }; },
   v2_error_of: (c) => v2ErrorOf(c.args[0]),
@@ -122,12 +124,24 @@ const FNS = {
   read_self_custody_intent_reply: (c) => { const k = c.kwargs || {}; const r = readSelfCustodyIntentReply(k.reply, { status: k.status }); return { registered: r.registered, pay_ok: r.payOk, reason: r.reason, do_not_pay: r.doNotPay, status: r.status }; },
   // WS31 item 3b: the poascan-sdk/<version> User-Agent rule (pure, identical across languages for a caller-supplied UA).
   sdk_user_agent: (c) => sdkUserAgent(...c.args),
+  // WS33 item 6: buildSelfCustodyFill refuses any v other than 2 with v2_unknown_version, in lockstep with Python. The
+  // builder is refused before any network read (minepoa null), so this stays offline; project to { refused, reason }.
+  self_custody_fill_guard: async (c) => {
+    const k = c.kwargs || {};
+    try {
+      await buildSelfCustodyFill(null, { from: "poa1" + "1".repeat(30), offer: "a".repeat(64), nonce: 1, cid: "poa-mainnet-1",
+        v: k.v, chain: k.chain, ref: k.ref, recvSig: k.recv_sig, raw: k.raw });
+      return { refused: false, reason: null };
+    } catch (e) {
+      return { refused: true, reason: e && e.reason ? e.reason : null };
+    }
+  },
 };
 
 const out = { version: pkgVersion, cases: [] };
 for (const c of vectors.cases) {
   const fn = FNS[c.fn];
   if (!fn) throw new Error(`unknown fn in vectors.json: ${c.fn}`);
-  out.cases.push({ id: c.id, fn: c.fn, out: fn(c) });
+  out.cases.push({ id: c.id, fn: c.fn, out: await fn(c) });
 }
 process.stdout.write(JSON.stringify(out));

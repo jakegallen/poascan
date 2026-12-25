@@ -181,6 +181,26 @@ def _round11_srv():
     except Exception:
         return False
 
+def _round12_srv():
+    """WS33: POASCAN_SWAP_V2_ROUND12_FIXES on AND POASCAN_SWAP_V2 on. Off by default, so the Round 12 server changes
+    (item 3 detail freshness / last_trade, item 4 CLI version pass-through and the join-with-anything 426) are dormant
+    and every response is byte-identical to 639fd3e6."""
+    try:
+        from . import swapv2 as _SV2
+        return _SV2.round12_on()
+    except Exception:
+        return False
+
+def _cli_versions():
+    """WS33 item 4a: (cli_latest, cli_min_supported) from the POASwap flag copy POAScan already holds (swapflag.current
+    copies them only under the Round 12 flag, each as valid semver), or (None, None). No new POASwap read. Read-only."""
+    try:
+        from . import swapflag as _F
+        cur = _F.current()
+        return cur.get("cli_latest"), cur.get("cli_min_supported")
+    except Exception:
+        return (None, None)
+
 def _chains_body():
     """WS29 item 5: the /api/chains (and /api/v1/chains) body with an in-memory last-good copy, so a shed or DB-locked
     blob read never blanks the map, plus the additive chains_as_of (ISO UTC of the last good chains read) and chains_age_s
@@ -1130,16 +1150,178 @@ def _round8_or_9_swap_api(p):
 _SWAP_LASTGOOD = {}
 _SWAP_LASTGOOD_LOCK = threading.Lock()
 _SWAP_LASTGOOD_MAX = 300
+# WS33 item 1: a bounded detail last-good store keyed by offer id, SEPARATE from _SWAP_LASTGOOD (which is keyed by full
+# request path and shared with the list and status reads, so detail copies there are evicted by list/path churn at the
+# 300 cap). Keying detail copies by offer id in their own 300-entry LRU lets a detail copy for an offer still in the
+# current list survive that eviction, so a busy /api/swaps/<id> and /tx/<id> that HAS a copy is served from last-good
+# instead of a 503. An authoritative body (the real detail, with events, via _swap_lastgood_put) overwrites a thin
+# warm copy; the warm copies (from the local /api/swaps list, no minepoa reads) are stored setdefault only. Populated
+# and served only under the Round 12 flag, so flag off is byte-identical to 639fd3e6 (the store stays empty and unread).
+_SWAP_DETAIL_RX = re.compile(r"^/api/swaps/([0-9a-fA-F]{64})$")
+_SWAP_DETAIL_LG = {}
+_SWAP_DETAIL_LG_LOCK = threading.Lock()
+_SWAP_DETAIL_LG_MAX = 300
+_SWAP_DETAIL_WARM_FILLED_S = 3600   # a filled offer is "recently filled" (worth warming a detail copy for) within this
+_SWAP_LIST_OVSIG = {}               # WS33 item 3: /api/swaps path -> (overlay signature, ts) at last-good store time
+_SWAP_LIST_OVSIG_LOCK = threading.Lock()
+def _swap_list_overlay_moved_since(path):
+    """WS33 item 3: True when a detail has moved an offer forward (fill/cancel) since the /api/swaps last-good copy for
+    path was stored, i.e. the detail-overlay signature changed. Used to refuse a filtered open list served from a copy
+    older than CACHE_TTL, so a now-filled offer cannot show as open. In-memory only, no DB or upstream read."""
+    try:
+        with _SWAP_LIST_OVSIG_LOCK:
+            rec = _SWAP_LIST_OVSIG.get(path)
+        return rec is not None and SW.overlay_signature() != rec[0]
+    except Exception:
+        return False
+def _swap_detail_oid(path):
+    m = _SWAP_DETAIL_RX.match(path or "")
+    return m.group(1).lower() if m else None
+def _swap_detail_lg_put(oid, body):
+    if not oid:
+        return
+    with _SWAP_DETAIL_LG_LOCK:
+        _SWAP_DETAIL_LG[oid] = (body, time.time(), False)   # thin=False: an authoritative detail body (with events)
+        if len(_SWAP_DETAIL_LG) > _SWAP_DETAIL_LG_MAX:
+            old = min(_SWAP_DETAIL_LG.items(), key=lambda kv: kv[1][1])[0]
+            _SWAP_DETAIL_LG.pop(old, None)
+def _swap_detail_lg_hit(oid):
+    """(body, age_seconds) of the surviving detail last-good copy for offer id oid, or None. The stored tuple is
+    (body, ts, thin); thin is read only by the warmers, so readers keep using index 0 (body) and 1 (ts)."""
+    if not oid:
+        return None
+    with _SWAP_DETAIL_LG_LOCK:
+        hit = _SWAP_DETAIL_LG.get(oid)
+    return (hit[0], time.time() - hit[1]) if hit else None
+def _swap_warm_eligible(r, now):
+    """A list/stored row worth a warm detail copy: open/delisted/held, or filled within _SWAP_DETAIL_WARM_FILLED_S."""
+    st = r.get("status")
+    if st in ("open", "delisted", "held"):
+        return True
+    if st == "filled":
+        ft = r.get("fill_ts")
+        return isinstance(ft, (int, float)) and not isinstance(ft, bool) and now - ft <= _SWAP_DETAIL_WARM_FILLED_S
+    return False
+def _swap_detail_warm_put(key, r, now):
+    """Store a THIN warm detail copy (caller holds _SWAP_DETAIL_LG_LOCK). A THIN copy is REFRESHED from the fresh row +
+    a fresh timestamp (so it does not age past the 600 s bound while the offer is still in fresh /api/swaps responses);
+    a RICH authoritative copy (thin False, from _swap_detail_lg_put, carrying real events) is never clobbered."""
+    existing = _SWAP_DETAIL_LG.get(key)
+    if existing is not None and not existing[2]:
+        return   # keep the rich copy
+    _SWAP_DETAIL_LG[key] = (json.dumps({"offer": r, "events": []}, default=str), now, True)
+def _swap_detail_warm_from_list(body):
+    """WS33 item 1: warm thin detail last-good copies from a freshly stored /api/swaps list body. Local data only, no
+    minepoa reads: the list rows were already built. A thin warmed copy is REFRESHED on every list store (fresh row and
+    timestamp) so it stays useful as long as the offer is in the fresh list; a rich real detail body (with events) is
+    never clobbered. Only open/delisted/held and recently filled offers are warmed. Round 12 only; never raises."""
+    try:
+        rows = json.loads(body)
+    except Exception:
+        return
+    if not isinstance(rows, list):
+        return
+    now = time.time()
+    with _SWAP_DETAIL_LG_LOCK:
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            oid = r.get("offer_id")
+            if not isinstance(oid, str) or not HEX64.match(oid):
+                continue
+            if not _swap_warm_eligible(r, now):
+                continue
+            _swap_detail_warm_put(oid.lower(), r, now)
+        while len(_SWAP_DETAIL_LG) > _SWAP_DETAIL_LG_MAX:
+            old = min(_SWAP_DETAIL_LG.items(), key=lambda kv: kv[1][1])[0]
+            _SWAP_DETAIL_LG.pop(old, None)
+def _warm_detail_lastgood_from_db(limit=_SWAP_DETAIL_LG_MAX):
+    """WS33 item 1 (post-boot warmup): populate the detail last-good store from LOCAL stored swap rows, with NO minepoa
+    reads, so a busy /api/swaps/<id> or /tx/<id> right after a restart has a last-good copy before the first /api/swaps
+    response is stored. Same selection as the list warmer (open/delisted/held and recently filled), newest first, capped
+    at limit. Round 12 only (returns 0 when the flag is off, so boot is byte-identical); never raises."""
+    if not _round12_srv():
+        return 0
+    try:
+        from .swap import store as _S
+        rows = _S.swaps_all()
+    except Exception:
+        return 0
+    now = time.time(); n = 0
+    with _SWAP_DETAIL_LG_LOCK:
+        for r in rows:
+            if n >= int(limit):
+                break
+            if not isinstance(r, dict):
+                continue
+            oid = r.get("offer_id")
+            if not isinstance(oid, str) or not HEX64.match(oid):
+                continue
+            if not _swap_warm_eligible(r, now):
+                continue
+            _swap_detail_warm_put(oid.lower(), r, now)
+            n += 1
+        while len(_SWAP_DETAIL_LG) > _SWAP_DETAIL_LG_MAX:
+            old = min(_SWAP_DETAIL_LG.items(), key=lambda kv: kv[1][1])[0]
+            _SWAP_DETAIL_LG.pop(old, None)
+    return n
 def _swap_lastgood_put(path, body):
     with _SWAP_LASTGOOD_LOCK:
         _SWAP_LASTGOOD[path] = (body, time.time())
         if len(_SWAP_LASTGOOD) > _SWAP_LASTGOOD_MAX:
             old = min(_SWAP_LASTGOOD.items(), key=lambda kv: kv[1][1])[0]
             _SWAP_LASTGOOD.pop(old, None)
+    if _round12_srv():   # WS33 item 1: mirror detail bodies into the id-keyed store so they survive path eviction
+        oid = _swap_detail_oid(path)
+        if oid:
+            _swap_detail_lg_put(oid, body)   # the authoritative detail body (with events)
+        elif path == "/api/swaps":
+            _swap_detail_warm_from_list(body)   # warm thin copies for the offers in the current list
+            try:   # WS33 item 3: remember the detail-overlay signature at store time, so a filtered open list served
+                with _SWAP_LIST_OVSIG_LOCK:   # from this copy later can tell whether a detail moved an offer forward since
+                    _SWAP_LIST_OVSIG[path] = (SW.overlay_signature(), time.time())
+            except Exception:
+                pass
 def _swap_lastgood_get(path):
     with _SWAP_LASTGOOD_LOCK:
         hit = _SWAP_LASTGOOD.get(path)
     return hit[0] if hit else None
+def _swap_offer_lastgood_page(oid, body):
+    """WS33 item 1: a small, on-brand last-good HTML page for a swap-offer /tx/<id>, built from the id-keyed detail
+    last-good JSON (no DB, no slot, no upstream read), so a busy offer page serves a cached copy instead of a 503. The
+    live page is linked for a reload. Returns an HTML string, or None when the body does not carry an offer. Dash-free."""
+    try:
+        d = json.loads(body)
+    except Exception:
+        return None
+    offer = d.get("offer") if isinstance(d, dict) else None
+    if not isinstance(offer, dict):
+        return None
+    import html as _h
+    esc = lambda x: _h.escape(str(x)) if x is not None else ""
+    short = esc(oid[:10] + "…" + oid[-6:])
+    st = esc(offer.get("state_label") or offer.get("status") or "")
+    give = offer.get("poa") if offer.get("poa") is not None else offer.get("amount")
+    want = offer.get("want") if isinstance(offer.get("want"), dict) else {}
+    kv = [('Offer', f'<span class="mono">{short}</span>')]
+    if st: kv.append(('Status', st))
+    if give is not None: kv.append(('Give', esc(give) + ' POA'))
+    if want.get("amount") is not None and want.get("asset"):
+        w = esc(str(want.get("amount")) + ' ' + str(want.get("asset")))
+        if want.get("chain"): w += ' on ' + esc(want.get("chain"))
+        kv.append(('Want', w))
+    rows = "".join(f'<div class="kv"><span>{k}</span><div>{v}</div></div>' for k, v in kv)
+    return ('<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+            '<meta http-equiv="refresh" content="10"><meta name="robots" content="noindex"><title>Swap offer · POAScan</title>'
+            '<link rel="icon" href="/static/favicon.svg"><style>html{background:#0B0A08;color:#EFE7D6;font:15px/1.5 system-ui,sans-serif}'
+            'body{min-height:100vh;display:grid;place-items:center;margin:0;background:radial-gradient(900px 420px at 50% -120px,rgba(255,176,0,.12),transparent 70%),#0B0A08}'
+            '.c{padding:34px 28px;border:1px solid #272219;border-radius:16px;background:linear-gradient(180deg,#15130E,#100E0A);'
+            'box-shadow:0 24px 48px -24px rgba(0,0,0,.9);max-width:380px;margin:16px;width:100%}.l{font:600 13px system-ui;letter-spacing:.16em;text-align:center}.l b{color:#FFB000}'
+            'h1{font:400 32px/1.1 Georgia,serif;color:#F6F0E2;margin:14px 0 2px;text-align:center}.note{color:#B9AF99;font-size:13px;text-align:center;margin:0 0 18px}'
+            '.kv{display:flex;justify-content:space-between;gap:16px;padding:9px 0;border-top:1px solid #272219}.kv span{color:#B9AF99;font-size:13px}.kv .mono,.mono{font-family:ui-monospace,Menlo,monospace}'
+            'a{color:#FFB000;text-decoration:none;font:600 11px system-ui;letter-spacing:.1em}p.api{margin:18px 0 0;text-align:center}</style></head>'
+            '<body><div class="c"><div class="l">POA<b>SCAN</b></div><h1>Swap offer</h1><p class="note">Cached copy while the live page is busy.</p>'
+            + rows + f'<p class="api"><a href="/api/v1/swaps/{esc(oid)}">View JSON</a></p></div></body></html>')
 _SWAP_LASTGOOD_MAX_AGE = 120   # WS28 item C1: a last-good copy older than this is not served; today's 503 is kept instead
 _SWAP_LASTGOOD_MAX_AGE_R10 = 600   # WS29 item 2: Round 10 serves a stale copy up to this old (stale-while-revalidate), 503 only on a true cold boot
 _SWAP_BG = set()
@@ -1347,10 +1529,19 @@ class H(BaseHTTPRequestHandler):
             _nrm = self._norm()
             if _nrm in ("/api/swaps/status", "/api/trading/status") or _ROUND8_SWAP_RX.match(_nrm):
                 from . import swapv2 as _SV2R11
-                hdr.setdefault("X-POA-SDK-Latest", _SV2R11.SDK_LATEST)
+                _r12 = _round12_srv()
+                # WS33 item 4a: with the Round 12 flag on the advertised latest is 0.10.1; off it stays SDK_LATEST (0.10.0), byte-identical.
+                hdr.setdefault("X-POA-SDK-Latest", _SV2R11.sdk_latest_for(_r12))
                 _exp = hdr.get("Access-Control-Expose-Headers")
                 if "X-POA-SDK-Latest" not in (_exp or ""):
                     hdr["Access-Control-Expose-Headers"] = (_exp + ", X-POA-SDK-Latest") if _exp else "X-POA-SDK-Latest"
+                if _r12:   # WS33 item 4a: X-POA-CLI-Latest on the same routes when cli_latest is known, exposed to CORS
+                    _cli_latest, _ = _cli_versions()
+                    if _SV2R11._valid_semver(_cli_latest):
+                        hdr.setdefault("X-POA-CLI-Latest", _cli_latest)
+                        _exp2 = hdr.get("Access-Control-Expose-Headers")
+                        if "X-POA-CLI-Latest" not in (_exp2 or ""):
+                            hdr["Access-Control-Expose-Headers"] = (_exp2 + ", X-POA-CLI-Latest") if _exp2 else "X-POA-CLI-Latest"
         if code == 200 and ctype.startswith("text/html") and "Cache-Control" not in hdr and not (self.path or "").startswith("/ops"):
             tag = page_etag(b)
             hdr.update({"ETag": tag, "Cache-Control": PAGE_CACHE, "Vary": "Accept-Encoding"})
@@ -1721,11 +1912,45 @@ class H(BaseHTTPRequestHandler):
         return self._norm() in ("/api/swaps/status", "/api/trading/status")
     def _sdk_latest_hdr(self):
         """WS31 item 3a: {X-POA-SDK-Latest: <sdk_latest>} with the flag on, else {} (byte-identical off). Added on the
-        three status routes and on /api/swaps and /api/swaps/<id>."""
+        three status routes and on /api/swaps and /api/swaps/<id>. WS33 item 4a: the value is 0.10.1 with the Round 12
+        flag on."""
         if not _round11_srv():
             return {}
         from . import swapv2 as _SV2
-        return {"X-POA-SDK-Latest": _SV2.SDK_LATEST}
+        return {"X-POA-SDK-Latest": _SV2.sdk_latest_for(_round12_srv())}
+    def _cli_426(self):
+        """WS33 item 4b: HTTP 426 when the Round 12 flag is on, the request is a GET or HEAD on /api/ or /api/v1/ (never
+        /api/health, pages or static files), and the User-Agent carries a join-with-anything/<ver> token with valid
+        semver STRICTLY below the passed-through cli_min_supported. When cli_min_supported is unknown (null) this never
+        fires. Equal to the minimum is allowed; a pre-release of the minimum is below it. X-POA-CLI-Latest is added when
+        cli_latest is known, exposed to CORS. The User-Agent and query values are never echoed in the body. Returns True
+        when it answered. The SDK 426 is checked first by the caller, so a UA carrying both tokens is handled as an SDK
+        upgrade."""
+        if getattr(self, "command", "GET") not in ("GET", "HEAD"):
+            return False
+        p = self._norm()
+        if not (p == "/api" or p.startswith("/api/")):
+            return False
+        if p in self.HEALTH_PATHS:
+            return False
+        if not _round12_srv():
+            return False
+        from . import swapv2 as _SV2
+        cli_latest, cli_min = _cli_versions()
+        if not _SV2.cli_below_min(self.headers.get("User-Agent"), cli_min):
+            return False
+        body = json.dumps(_SV2.cli_426_body(cli_min, cli_latest))
+        hdr = {"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store", "X-API-Version": AG.VERSION,
+               "Access-Control-Expose-Headers": "X-API-Version"}
+        if _SV2._valid_semver(cli_latest):
+            hdr["X-POA-CLI-Latest"] = cli_latest
+            hdr["Access-Control-Expose-Headers"] = "X-API-Version, X-POA-CLI-Latest"
+        self.send(426, body, "application/json", hdr)
+        return True
+    def _version_426(self):
+        """WS33 item 4b: the SDK 426 FIRST (a UA carrying both poascan-sdk and join-with-anything tokens is handled as an
+        SDK upgrade), then the CLI 426. Returns True when either answered."""
+        return self._sdk_426() or self._cli_426()
     def _sdk_426(self):
         """WS31 item 3a: HTTP 426 when the flag is on, the request is a GET or HEAD on /api/ or /api/v1/, and the
         User-Agent carries a poascan-sdk/<ver> token with valid semver STRICTLY below sdk_min_supported. Never fires
@@ -1764,7 +1989,22 @@ class H(BaseHTTPRequestHandler):
             qs = {}
         if self._cf_origin_reject() or self._key_guard_reject() or "segment" in qs:
             return False
-        return self._sdk_426()
+        return self._version_426()
+    def _detail_lastgood_stale_r12(self, p, body):
+        """WS33 item 3: with the Round 12 flag on, True when the stored detail last-good copy for path p (a
+        /api/swaps/<id> body) must NOT be served because the stored offer row has moved on since the copy was built (the
+        copy says open for an offer the store now has filled or cancelled). A cheap single-row status read. Off by
+        default (flag off) this returns False so the detail last-good is served exactly as on 639fd3e6."""
+        if not _round12_srv():
+            return False
+        tail = (p or "").rsplit("/", 1)[-1]
+        oid = tail if re.fullmatch(r"[0-9a-fA-F]{64}", tail or "") else None
+        if not oid:
+            return False
+        try:
+            return bool(SW.detail_lastgood_stale(oid, body))
+        except Exception:
+            return False
     def _is_params(self):
         """The params mirror (/api/params and its /api/v1 alias) is the hourly params blob POAScan already holds, read with
         a last-good in-memory fallback (_params_mirror). It never reads upstream on the request path, so it takes no heavy
@@ -2086,6 +2326,31 @@ class H(BaseHTTPRequestHandler):
     def _kind(self):
         try: return VS.kind(self._path_only(), self.headers.get("User-Agent") or "")
         except Exception: return None
+    def _tx_swap_lastgood(self):
+        """WS33 item 1: send a swap-offer /tx/<id> page from the surviving detail last-good store when the heavy pool is
+        full and no rendered HTML copy exists, so the offer page serves a cached copy (200, X-Stale) instead of a 503.
+        Returns True when it answered, else False (a true cold miss, so the caller 503s with Retry-After). Round 12 only;
+        the same freshness check as the detail API, so a copy that says open for an offer now filled/cancelled is not
+        served."""
+        if getattr(self, "command", "GET") != "GET":
+            return False
+        m = re.match(r"^/tx/([0-9a-fA-F]{64})$", self._path_only())
+        if not m:
+            return False
+        oid = m.group(1).lower()
+        hit = _swap_detail_lg_hit(oid)
+        if hit is None or hit[1] > _SWAP_LASTGOOD_MAX_AGE_R10:
+            return False
+        if self._detail_lastgood_stale_r12("/api/swaps/" + oid, hit[0]):
+            return False
+        try:
+            page = _swap_offer_lastgood_page(oid, hit[0])
+        except Exception:
+            page = None
+        if not page:
+            return False
+        self.send(200, page, extra={"Cache-Control": "no-store", "X-POAScan-Copy": "last-good", "X-Stale": "true"})
+        return True
     def _shed(self):
         """1.26.288 (P0): no slot. A human page gets its last good copy (any key, up to PIN_MAX_AGE_S old, no slot, never
         cached at the edge) or the small branded busy page; the API, MCP and data files keep the plain text 503.
@@ -2108,6 +2373,8 @@ class H(BaseHTTPRequestHandler):
                             if h: break
                 except Exception: h = None
             if h: return self.send(200, h, extra={"Cache-Control": "no-store", "X-POAScan-Copy": "last-good"})
+            if _round12_srv() and self._tx_swap_lastgood():   # WS33 item 1: a swap-offer /tx page falls back to the detail last-good before the Busy card
+                return
             retry = "60" if self._is_search_crawler() else "15"   # 1.26.342 (A): 15 (was 3) so a shed client backs off instead of hammer-retrying into the jam
             GD.note_shed(bkt, self._kind())
             if warming(): return self.send(503, WARM_HTML, extra={"Retry-After": "10", "Cache-Control": "no-store", "X-POAScan-Warming": "1"})
@@ -2133,12 +2400,13 @@ class H(BaseHTTPRequestHandler):
         p = p if p is not None else self._norm()
         if not _round8_or_9_swap_api(p):
             return False
-        if _round11_srv() and self._swap_426_after_security():
-            # WS31 Round 11 must-fix: the slot-shed stale path also returns 426 for a stale poascan-sdk (below
-            # sdk_min_supported), matching _get and the cache fast path, so a cache-busted / shed read cannot bypass the
-            # upgrade gate. _swap_426_after_security runs the Round 9 security fall-through FIRST, so a direct-origin,
-            # key-shaped or ?segment= request still wins (no 426 for it, served stale as today). Flag off, _round11_srv()
-            # is False so this short-circuits and the stale serving below is byte-identical (no 426 anywhere).
+        if (_round11_srv() or _round12_srv()) and self._swap_426_after_security():
+            # WS31 Round 11 must-fix / WS33 item 4b: the slot-shed stale path also returns 426 for a stale poascan-sdk
+            # (below sdk_min_supported) and, under Round 12, a join-with-anything below cli_min_supported, matching _get
+            # and the cache fast path, so a cache-busted / shed read cannot bypass the upgrade gate.
+            # _swap_426_after_security runs the Round 9 security fall-through FIRST (SDK checked before CLI), so a
+            # direct-origin, key-shaped or ?segment= request still wins (no 426 for it, served stale as today). Both flags
+            # off, this short-circuits and the stale serving below is byte-identical (no 426 anywhere).
             return True
         try:
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
@@ -2162,7 +2430,14 @@ class H(BaseHTTPRequestHandler):
             # rebuild so the served copy is refreshed; a true cold boot (no copy at all) still 503s.
             maxage = _SWAP_LASTGOOD_MAX_AGE_R10 if r10 else _SWAP_LASTGOOD_MAX_AGE
             hit = _swap_lastgood_hit(p)
+            if hit is None and _round12_srv() and p != "/api/swaps":
+                hit = _swap_detail_lg_hit(_swap_detail_oid(p))   # WS33 item 1: id-keyed detail copy survives path eviction
             if hit is None or hit[1] > maxage:
+                return False
+            if _round12_srv() and p != "/api/swaps" and self._detail_lastgood_stale_r12(p, hit[0]):
+                # WS33 item 2: the shed path must apply the same freshness check as the cache fast path, so a detail copy
+                # that says open for an offer the store now has filled/cancelled is NOT served stale. It falls through to
+                # the 503 (a fresh build will show the final state).
                 return False
             if r10:
                 _swap_bg_rebuild(p)
@@ -2176,6 +2451,18 @@ class H(BaseHTTPRequestHandler):
                     return False
                 if not isinstance(rows, list):
                     return False
+                if _round12_srv():
+                    # WS33 item 3: a filtered open list served from last-good must not list an offer that a detail OR the
+                    # indexer has since moved to filled/cancelled. Refuse a copy older than CACHE_TTL when a detail moved
+                    # an offer forward since it was stored, then apply the overlay AND the current stored-row status
+                    # (settle=True) BEFORE filtering, so both a detail-overlay move and an indexer stored-row fill drop
+                    # out of status=open. Rank-aware, never moves a row backward.
+                    if hit[1] > SW.CACHE_TTL and _swap_list_overlay_moved_since(p):
+                        return False
+                    try:
+                        rows = SW.apply_list_overlay(rows, settle=True)
+                    except Exception:
+                        pass
                 try:
                     rows = swap_page(swap_filter(rows, qs), qs)
                 except BadRequest as e:
@@ -2208,11 +2495,12 @@ class H(BaseHTTPRequestHandler):
             # checks, so a request those would refuse (a direct-origin hit, a key-shaped/credential value, or an
             # archived-segment read) must fall through to the normal gated path where the 403/400/segment handling runs.
             return False
-        if _round11_srv() and self._sdk_426():
-            # WS31 Round 11 must-fix: a stale poascan-sdk (below sdk_min_supported) gets 426 on this no-slot cache path
-            # too (fresh-cache and the last-good detail below), identical to what _get already returns. Placed AFTER the
-            # cf_origin / key_guard / ?segment= fall-through above so those security refusals still win over the 426.
-            # Flag off, _round11_srv() is False so this short-circuits before _sdk_426 runs (byte-identical, no 426).
+        if (_round11_srv() or _round12_srv()) and self._version_426():
+            # WS31 Round 11 must-fix / WS33 item 4b: a stale poascan-sdk (below sdk_min_supported) and, under Round 12, a
+            # join-with-anything below cli_min_supported, get 426 on this no-slot cache path too (fresh-cache and the
+            # last-good detail below), identical to what _get already returns. Placed AFTER the cf_origin / key_guard /
+            # ?segment= fall-through above so those security refusals still win over the 426 (SDK checked before CLI).
+            # Both flags off, this short-circuits before the 426 checks run (byte-identical, no 426).
             return True
         if "format" in qs:   # csv is served through the normal slot path (rare); the fast path is JSON only
             return False
@@ -2229,7 +2517,12 @@ class H(BaseHTTPRequestHandler):
             # (cf_origin / key_guard / ?segment=) already made a request they would refuse fall through.
             if _round11_srv() and p != "/api/swaps":
                 hit = _swap_lastgood_hit(p)
-                if hit is not None and hit[1] <= _SWAP_LASTGOOD_MAX_AGE_R10:
+                if hit is None and _round12_srv():
+                    # WS33 item 1: the per-path copy was evicted from _SWAP_LASTGOOD (300 cap) but the id-keyed detail
+                    # store still has it (it survives path churn for an offer in the current list). Serve it instead of
+                    # falling through to a 503.
+                    hit = _swap_detail_lg_hit(_swap_detail_oid(p))
+                if hit is not None and hit[1] <= _SWAP_LASTGOOD_MAX_AGE_R10 and not self._detail_lastgood_stale_r12(p, hit[0]):
                     _swap_bg_rebuild(p)
                     self.send(200, hit[0], "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*",
                               "X-Stale": "true", "Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "X-POAScan-Copy": "last-good"})
@@ -2313,7 +2606,7 @@ class H(BaseHTTPRequestHandler):
         I.CLIENT.ip = self.client_ip()   # for the on-demand upstream budget (memory only, this request)
         I.CLIENT.crawler = False
         if self.key_guard(): return
-        if self._sdk_426(): return   # WS31 item 3a (flag off: no-op): a poascan-sdk below sdk_min_supported gets 426 before routing
+        if self._version_426(): return   # WS31 item 3a / WS33 item 4b (flag off: no-op): a poascan-sdk below sdk_min_supported, or (Round 12) a join-with-anything below cli_min_supported, gets 426 before routing (SDK checked first)
         if self.www(): return
         u = urllib.parse.urlparse(self.path); path = u.path.rstrip("/") or "/"; qs = urllib.parse.parse_qs(u.query)
         if (path == "/api" or path.startswith("/api/")) and len(u.query) > API_QS_MAX and not API_FROZEN.match(path):
@@ -2881,6 +3174,8 @@ def main():
         from . import domains as DM
         DM.start()   # 1.26.445: one PoA Domains activity poller, off the request path
         timed("chart_start", lambda: CP.start())   # 1.26.277: pin every chart and range off the request; a miss still builds on the first hit
+        if _round12_srv():   # WS33 item 1: seed the detail last-good store from local rows (no minepoa reads) so a busy detail/tx right after a restart has a copy; flag off adds no boot phase (byte-identical)
+            timed("swap_detail_warm", lambda: _warm_detail_lastgood_from_db())
     BOOT["done_ts"] = time.time()
     log.info("POASCAN boot work done in %.1fs: %s", BOOT["done_ts"] - STARTED, ph)
     while st.is_alive(): st.join(3600)

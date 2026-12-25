@@ -102,7 +102,26 @@ def current(now=None, live=True):
                open_offer_count=n if isinstance(n, int) and not isinstance(n, bool) else None, updated_at=d.get("updated_at"),
                url=url, version=d.get("version"), basis="poaswap")
     _r10_fields(out, d)   # WS29 item 1 (POASCAN_SWAP_V2_ROUND10_FIXES, off by default): additive code / v2_write_ok / v2_take_ok / take_paused
+    _r12_cli_fields(out, d)   # WS33 item 4a (POASCAN_SWAP_V2_ROUND12_FIXES, off by default): additive cli_latest / cli_min_supported passthrough
     return out
+
+
+def _r12_cli_fields(out, d):
+    """WS33 (POASCAN_SWAP_V2_ROUND12_FIXES) item 4a: copy POASwap's cli_latest and cli_min_supported from the validated
+    flag body onto POAScan's read, ONLY when the Round 12 flag is on and each is a VALID semver string (POASwap ships a
+    real CLI, join-with-anything, and publishes its versions; POAScan does not mirror its SDK versions onto the CLI). Off
+    by default this adds nothing, so a flag-off copy is byte-identical to 639fd3e6. An absent or non-semver value is
+    omitted here, so sdk_version_fields emits the key as null. No new POASwap read: this runs on the existing 60 s poll."""
+    try:
+        from . import swapv2 as _V2
+        if not _V2.round12_on():
+            return
+        if _V2._valid_semver(d.get("cli_latest")):
+            out["cli_latest"] = d.get("cli_latest")
+        if _V2._valid_semver(d.get("cli_min_supported")):
+            out["cli_min_supported"] = d.get("cli_min_supported")
+    except Exception:
+        return
 
 def _r10_fields(out, d):
     """WS29 (POASCAN_SWAP_V2_ROUND10_FIXES) item 1: keep POASwap's code, v2_write_ok, v2_take_ok and take_paused.paused

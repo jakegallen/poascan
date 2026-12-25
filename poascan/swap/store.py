@@ -64,6 +64,19 @@ def addr_rows(a, limit=20, offset=0):
 def offer(oid):
     r = H.q1("SELECT * FROM swaps WHERE offer_id=?", (oid,)) if oid else None
     return effective(r) if r else None
+def statuses(ids):
+    """WS33 item 3: current read-time status for a batch of offer ids, as {offer_id: status}, in one local query. For
+    the server's status=open last-good serving, so an offer the indexer has since marked filled/cancelled (no detail
+    overlay) is not listed as open. Read only, no upstream read; empty for no ids; never raises on a bad id."""
+    ids = [i for i in (ids or []) if isinstance(i, str)]
+    if not ids:
+        return {}
+    now = time.time(); out = {}
+    qs = ",".join("?" * len(ids))
+    for r in H.q("SELECT * FROM swaps WHERE offer_id IN (%s)" % qs, tuple(ids)):
+        er = effective(r, now)
+        out[er["offer_id"]] = er.get("status")
+    return out
 def events(oid):
     """Every stored swap tx of the offer, oldest first, with final (bool) and dropped; pending ones are not applied."""
     return [dict(e, final=bool(e.get("final")), dropped=bool(e.get("dropped"))) for e in H.q("SELECT * FROM swap_events WHERE offer_id=? ORDER BY ts, txid", (oid,))]

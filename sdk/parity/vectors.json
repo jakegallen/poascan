@@ -2242,6 +2242,51 @@
     "curl/8.0",
     "0.10.0"
    ]
+  },
+  {
+   "id": "spendable_est_zero_hidden_by_spendable",
+   "fn": "spendable_pick",
+   "kwargs": {"row": {"spendable_est": 0, "spendable": 8155.47}}
+  },
+  {
+   "id": "spendable_est_null_hidden_by_spendable",
+   "fn": "spendable_pick",
+   "kwargs": {"row": {"spendable_est": null, "spendable": 5}}
+  },
+  {
+   "id": "spendable_only_account",
+   "fn": "spendable_pick",
+   "kwargs": {"row": {"account": {"spendable": 7}}}
+  },
+  {
+   "id": "spendable_account_stale_skipped",
+   "fn": "spendable_pick",
+   "kwargs": {"row": {"account": {"spendable": 7, "stale": true}, "spendable_est": 9}}
+  },
+  {
+   "id": "spendable_light_null_is_null",
+   "fn": "spendable_pick",
+   "kwargs": {"row": {"served": "light", "spendable_est": null, "stale": true}}
+  },
+  {
+   "id": "spendable_light_zero_is_stale_zero",
+   "fn": "spendable_pick",
+   "kwargs": {"row": {"served": "light", "spendable_est": 0, "stale": true}}
+  },
+  {
+   "id": "spendable_string_with_commas",
+   "fn": "spendable_pick",
+   "kwargs": {"row": {"spendable": "8,155.47"}}
+  },
+  {
+   "id": "self_custody_fill_v3_recvsig_refused",
+   "fn": "self_custody_fill_guard",
+   "kwargs": {"v": 3, "chain": "solana", "ref": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr", "recv_sig": "11111111"}
+  },
+  {
+   "id": "self_custody_fill_v3_raw_refused",
+   "fn": "self_custody_fill_guard",
+   "kwargs": {"v": 3, "chain": "ethereum", "ref": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "raw": "QUJDRA=="}
   }
  ]
 }
