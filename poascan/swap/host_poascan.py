@@ -162,6 +162,12 @@ def swap_v2_round12_on():
     A host without this hook reads off, so the module stays byte-identical to 639fd3e6. From the shared helper."""
     from .. import swapv2 as _V2
     return _V2.round12_on()
+def swap_pre_mainnet_hardening_on():
+    """WS34: whether the pre-mainnet hardening (POASCAN_PRE_MAINNET_HARDENING) is on. UNLIKE the Round hooks it is NOT
+    gated under POASCAN_SWAP_V2. A host without this hook reads off, so the swap market math (self-fill / wash-trade
+    guard, the $5 USD notional and the volume-weighted median) stays byte-identical to 405cd558. From the shared helper."""
+    from .. import swapv2 as _V2
+    return _V2.hardening_on()
 _V2_LEFTBOOK_DEFAULT_WINDOW_S = 3600   # WS33 item 4: conservative lookback when params are absent (settle+attest unknown)
 def swap_v2_settle_attest_window_s(params):
     """WS33 item 4: settle_grace_s + attest_window_s from /api/params, the window within which a v2 offer that just left

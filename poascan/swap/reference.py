@@ -149,13 +149,36 @@ def _sig(d, n):
     return d.quantize(Decimal(1).scaleb(q - (n - 1))).normalize()
 
 
-def local_price(fills, now=None, window_s=PRICE_WINDOW_S, min_fill_poa=MIN_FILL_POA):
+WEIGHTED_MIN = 3   # WS34 item 2: with at least this many qualifying fills in the window, the volume-weighted median wins
+
+def _weighted_median(win):
+    """The POA-weighted median price over win rows (ts, price, usd, poa), Decimal only. Sort by price ascending, then
+    pick the price at which the cumulative POA weight first reaches half the total (the lower weighted median). Pure."""
+    rows = sorted(win, key=lambda r: r[1])
+    total = sum((r[3] for r in rows), Decimal(0))
+    if total <= 0:
+        return rows[len(rows) // 2][1]
+    acc = Decimal(0)
+    for _ts, px, _usd, poa in rows:
+        acc += poa
+        if acc * 2 >= total:
+            return px
+    return rows[-1][1]
+
+
+def local_price(fills, now=None, window_s=PRICE_WINDOW_S, min_fill_poa=MIN_FILL_POA, min_usd=None, weighted_median=False):
     """POA/USD from fills with POASwap's exclusions, Decimal only. A fill is a dict with ts, poa, usd (the fill's value
     in USD) and an optional test marker. Drops fills POASwap marks test and fills under min_fill_poa, then takes the
     median of the last MEDIAN_N in the window (or the last fill when fewer). thin means 2 significant figures, not 3.
-    Returns a dict shaped like /api/v1/price's own fields (strings for money), with reference_source 'local'."""
+    Returns a dict shaped like /api/v1/price's own fields (strings for money), with reference_source 'local'.
+
+    WS34 item 2 (hardening headline-price path): min_usd, when set, additionally drops any fill whose USD value is below
+    it (the $5 notional guard, so a sub-cent wash-trade self-fill cannot set the price). weighted_median, when set and at
+    least WEIGHTED_MIN fills qualify in the window, replaces the last-fill/5-count median with the POA-weighted median
+    (basis volume_weighted_median). Both default off, so the parity and flag-off round11 callers are byte-identical."""
     now = time.time() if now is None else now
     minp = min_fill_poa if isinstance(min_fill_poa, Decimal) else (_dec(min_fill_poa) or MIN_FILL_POA)
+    mu = min_usd if (min_usd is None or isinstance(min_usd, Decimal)) else _dec(min_usd)
     rows = []
     for f in fills:
         if f.get("test") in (True, 1, "1", "true"):
@@ -163,7 +186,9 @@ def local_price(fills, now=None, window_s=PRICE_WINDOW_S, min_fill_poa=MIN_FILL_
         poa, usd, ts = _dec(f.get("poa")), _dec(f.get("usd")), f.get("ts")
         if poa is None or poa < minp or usd is None or usd <= 0 or ts is None:
             continue
-        rows.append((int(ts), usd / poa, usd))
+        if mu is not None and usd < mu:   # WS34 item 2: the $5 USD notional guard
+            continue
+        rows.append((int(ts), usd / poa, usd, poa))
     rows.sort(key=lambda r: -r[0])
     win = [r for r in rows if r[0] >= now - window_s]
     vol = sum((r[2] for r in win), Decimal(0))
@@ -173,7 +198,9 @@ def local_price(fills, now=None, window_s=PRICE_WINDOW_S, min_fill_poa=MIN_FILL_
     if not win:
         return out
     thin = len(win) < THIN_FILLS or vol < THIN_USD
-    if len(win) >= MEDIAN_N:
+    if weighted_median and len(win) >= WEIGHTED_MIN:
+        px = _weighted_median(win); basis = "volume_weighted_median"
+    elif len(win) >= MEDIAN_N:
         pxs = sorted(r[1] for r in win[:MEDIAN_N]); px = pxs[len(pxs) // 2]; basis = "median_last_5_fills"
     else:
         px = win[0][1]; basis = "last_fill"

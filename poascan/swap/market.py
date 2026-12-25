@@ -27,6 +27,24 @@ def _round12():
     f = getattr(H, "swap_v2_round12_on", None)
     return bool(f()) if f else False
 
+def _hardening():
+    """WS34 (POASCAN_PRE_MAINNET_HARDENING) on. Off by default, so the self-fill / wash-trade guard, the $5 USD notional
+    and the volume-weighted median are dormant and price(), last_trade, the cap, volume, book() and price_history() are
+    byte-identical to 405cd558. Read through the host hook (a host without it reads off), mirroring _round11()."""
+    f = getattr(H, "swap_pre_mainnet_hardening_on", None)
+    return bool(f()) if f else False
+
+MIN_FILL_USD_F = 5.0   # WS34 item 2: a fill counts toward headline price / last_trade / cap / FDV only at or above this
+                       # USD notional (when a USD rate for its asset is known); below it, a wash-trade self-fill cannot move the number.
+SELF_MEDIAN_MIN = 3    # WS34 item 2: with at least this many qualifying fills in the window, the volume-weighted median replaces the last fill
+
+def _self_fill(r):
+    """WS34 item 2: a fill whose maker and taker are the same non-empty address (trimmed, case-insensitive). A fill with
+    no taker (an unfilled or maker-only row) is NOT a self-fill. Pure."""
+    mk = (r.get("maker") or "").strip().lower()
+    tk = (r.get("taker") or "").strip().lower()
+    return bool(mk) and bool(tk) and mk == tk
+
 def _flag():
     """The host's swap flag (POAScan: POASwap's status, read only), or None when the host has none."""
     f = getattr(H, "swap_flag", None)
@@ -132,10 +150,26 @@ def _price_round11(now=None):
     output shape and adds min_fill_poa, small_excluded_fills, test_excluded_fills and test_excluded. No POASwap read and
     POASCAN_PRICE_PARITY is not turned on. A guarded price (the cap reads usd_per_poa) now agrees with POASwap's floor."""
     now = time.time() if now is None else now
-    fills = _local_fills()
-    lp = R.local_price(fills, now)
+    from decimal import Decimal
+    harden = _hardening()
+    if harden:
+        # WS34 item 2: exclude self-fills from the headline price, apply the $5 USD notional guard and the volume-weighted
+        # median, and count the self-fills left out (self_fill_excluded_fills, next to small_excluded_fills).
+        tagged = _local_fills(tag_self=True)
+        fills = [f for f in tagged if not f.get("self")]
+        lp = R.local_price(fills, now, min_usd=Decimal(str(MIN_FILL_USD_F)), weighted_median=True)
+    else:
+        fills = _local_fills()
+        lp = R.local_price(fills, now)
     minp = R.MIN_FILL_POA
-    small = test_x = 0
+    small = test_x = self_x = 0
+    if harden:
+        for f in tagged:
+            ts = f.get("ts")
+            if ts is None or int(ts) < now - PRICE_WINDOW_S:
+                continue
+            if f.get("self"):
+                self_x += 1
     for f in fills:
         ts = f.get("ts")
         if ts is None or int(ts) < now - PRICE_WINDOW_S:
@@ -159,19 +193,28 @@ def _price_round11(now=None):
         last_ts = int(ts) if last_ts is None else max(last_ts, int(ts))
     def fl(v):   # local_price returns money as Decimal strings; price()'s shape is float
         return float(v) if v is not None else None
-    return dict(usd_per_poa=fl(lp.get("usd_per_poa")), usd_per_1m_poa=fl(lp.get("usd_per_1m_poa")),
-                shown=lp.get("shown"), thin=lp.get("thin"), basis=lp.get("basis"), sig_figs=lp.get("sig_figs"),
-                fills_7d=lp.get("fills_7d"), volume_7d_usd=fl(lp.get("volume_7d_usd")),
-                last_fill_ts=last_ts, last_fill_age_s=int(now - last_ts) if last_ts else None,
-                window_s=PRICE_WINDOW_S, thin_below=dict(fills=THIN_FILLS, volume_usd=THIN_USD), median_of=MEDIAN_N,
-                asks_used=False, usd_ref=S.fx().get("src") or "CoinGecko", method=C.METHOD_URL,
-                min_fill_poa=MIN_FILL_POA_F, small_excluded_fills=small, test_excluded_fills=test_x, test_excluded=True)
+    out = dict(usd_per_poa=fl(lp.get("usd_per_poa")), usd_per_1m_poa=fl(lp.get("usd_per_1m_poa")),
+               shown=lp.get("shown"), thin=lp.get("thin"), basis=lp.get("basis"), sig_figs=lp.get("sig_figs"),
+               fills_7d=lp.get("fills_7d"), volume_7d_usd=fl(lp.get("volume_7d_usd")),
+               last_fill_ts=last_ts, last_fill_age_s=int(now - last_ts) if last_ts else None,
+               window_s=PRICE_WINDOW_S, thin_below=dict(fills=THIN_FILLS, volume_usd=THIN_USD), median_of=MEDIAN_N,
+               asks_used=False, usd_ref=S.fx().get("src") or "CoinGecko", method=C.METHOD_URL,
+               min_fill_poa=MIN_FILL_POA_F, small_excluded_fills=small, test_excluded_fills=test_x, test_excluded=True)
+    if harden:   # WS34 item 2: additive count of self-fills excluded from the headline price, next to small_excluded_fills
+        out["self_fill_excluded_fills"] = self_x
+        out["min_fill_usd"] = MIN_FILL_USD_F
+    return out
 
 # ---------------- price parity: POASwap is the one reference (flag POASCAN_PRICE_PARITY) ----------------
-def _local_fills():
+def _local_fills(tag_self=False):
     """POAScan's own filled swaps as reference.local_price expects them: ts, poa, the fill's USD value, and a test
     marker when POAScan ever learns one (it does not from its own data, so these pass the test exclusion). The USD value
-    uses the same reference price() already uses (USDC at 1, else the rate recorded at fill time or the current one)."""
+    uses the same reference price() already uses (USDC at 1, else the rate recorded at fill time or the current one).
+
+    WS34 item 2: with tag_self (the hardening headline-price path) each row also carries a 'self' bool (maker == taker,
+    trimmed, case-insensitive) and self-fills are NOT dropped here, so the caller can both exclude and count them. Without
+    tag_self (the default, so the parity path and the flag-off round11 path) there is no 'self' key and the row set is
+    byte-identical to 405cd558."""
     from decimal import Decimal
     out = []
     _all = S.swaps_all(); _ref_out = v2_refunded_ids(_all)   # S11.1: exclude v2 dead-fill refunds from the parity reference too
@@ -187,7 +230,10 @@ def _local_fills():
         # POAScan does not mark test fills in its own data, so this is False for every real row (parity path unchanged);
         # a row that does carry an explicit test marker (a fixture, or a future upstream field) is honored.
         test = r.get("test") in (True, 1, "1", "true")
-        out.append(dict(ts=int(r["fill_ts"]), poa=Decimal(str(r["poa"])), usd=usd, test=test))
+        row = dict(ts=int(r["fill_ts"]), poa=Decimal(str(r["poa"])), usd=usd, test=test)
+        if tag_self:
+            row["self"] = _self_fill(r)
+        out.append(row)
     return out
 
 def _price_parity(now=None):
@@ -243,7 +289,19 @@ def swap_stats():
     # not marked test, the SAME rule as the Round 11 last_src in swap_market(), so the headline last trade stops showing
     # a small test fill (the 100 SOL per 1M that Round 11 left on last_trade). No qualifying fill gives last_trade null.
     # fills count, volume and best_ask are unchanged (only the last-trade selection moves). Off by default: byte-identical.
-    if _round12():
+    if _hardening():
+        # WS34 item 2: last_trade excludes self-fills and, where a USD rate is known, requires at least the $5 notional
+        # (else the 1000 POA floor), so a sub-$5 wash-trade self-fill can never become the headline last trade.
+        f = S.fx(); _usd = lambda a: 1.0 if (a or "").upper() == "USDC" else (f.get((a or "").upper()) or None)
+        def _q(r):
+            if _self_fill(r) or (r.get("test") in (True, 1, "1", "true")):
+                return False
+            rate = _usd(r.get("asset") or "")
+            if rate:
+                return (r.get("want") or 0) * rate >= MIN_FILL_USD_F
+            return (r.get("poa") or 0) >= MIN_FILL_POA_F
+        last_src = [r for r in fills if _q(r)]
+    elif _round12():
         last_src = [r for r in fills if (r.get("poa") or 0) >= MIN_FILL_POA_F and not (r.get("test") in (True, 1, "1", "true"))]
     else:
         last_src = fills
@@ -265,17 +323,25 @@ def swap_market():
     fl = sorted([r for r in _all if r["status"] == "filled" and r["fill_ts"] and r["poa"] and r["want"] and r.get("offer_id") not in _ref_out], key=lambda r: -r["fill_ts"])
     # WS31 item 1: with the flag on the last-fill price and ts follow the newest fill that passes the 1000 POA floor (and
     # is not test), so the headline last fill and the guarded cap agree; off by default this is fl[0], byte-identical.
-    last_src = [r for r in fl if (r["poa"] or 0) >= MIN_FILL_POA_F and not (r.get("test") in (True, 1, "1", "true"))] if _round11() else fl
+    harden = _hardening()
+    # WS34 item 2: with the hardening flag on, the last fill, the 24h and all-time volume all drop self-fills (maker ==
+    # taker); the trade counts (trades_24h, trades_all_time) are left as today. Off by default: byte-identical.
+    if harden:
+        last_src = [r for r in fl if (r["poa"] or 0) >= MIN_FILL_POA_F and not (r.get("test") in (True, 1, "1", "true")) and not _self_fill(r)]
+    elif _round11():
+        last_src = [r for r in fl if (r["poa"] or 0) >= MIN_FILL_POA_F and not (r.get("test") in (True, 1, "1", "true"))]
+    else:
+        last_src = fl
     last = last_src[0] if last_src else None
     px = (last["want"] / last["poa"] * usd(last["asset"])) if last and usd(last["asset"]) else None   # USD per POA, last fill (raw)
     pr = price(); gp = pr["usd_per_poa"]   # guarded reference for Market Cap and FDV: hidden after 7 days without a fill
     circ = H.circulating(); mined = H.supply()
     day = [r for r in fl if r["fill_ts"] >= now - 86400]
-    vol = [r["want"] * usd(r["asset"]) for r in day if usd(r["asset"])]
+    vol = [r["want"] * usd(r["asset"]) for r in day if usd(r["asset"]) and not (harden and _self_fill(r))]
     fin = H.final_fill_ids()
     done = [r for r in fl if r["fill_txid"] in fin]
     at = lambda r: r.get("fill_usd") or usd(r["asset"])   # USD at fill time when recorded, else the current reference
-    vall = [r["want"] * at(r) for r in done if at(r)]
+    vall = [r["want"] * at(r) for r in done if at(r) and not (harden and _self_fill(r))]
     st = swap_stats()
     r8 = lambda v: float(f"{v:.8g}") if v is not None else None   # the page shows 6 significant figures
     lt = dict(per_1m_poa=r8(st["last"][0][0]), asset=st["last"][1]) if st["last"] else None
@@ -341,7 +407,12 @@ def book(asset=None):
     asks = [dict(id=r["offer_id"], poa=r["poa"], want=r["want"], asset=(r["asset"] or "").upper(), chain=r["chain"], exp=r["expires_ts"],
                  px=r["want"] / r["poa"] * 1e6, maker=r["maker"]) for r in op if r["poa"] and r["want"]]
     last = {}
+    harden = _hardening()
     for r in fl:
+        # WS34 item 2: apply the 1000 POA floor (as swap_market does) and drop self-fills, so a dust or wash-trade
+        # self-fill cannot set a pair's last price. Off by default: byte-identical (no floor, no self-fill check).
+        if harden and ((r["poa"] or 0) < MIN_FILL_POA_F or _self_fill(r)):
+            continue
         a = (r["asset"] or "").upper()
         k = a + "|" + (r["chain"] or "").lower()
         if k not in last and r["poa"] and r["want"]: last[k] = r["want"] / r["poa"] * 1e6
@@ -358,10 +429,14 @@ def pairs():
 def price_history():
     """One row per filled swap: POA price per 1M POA in the paying asset."""
     out = []
-    qr = [dict(r, status="filled") for r in H.q("SELECT offer_id, fill_txid, fill_ts, chain, asset, poa, want FROM swaps WHERE status='filled' AND fill_ts IS NOT NULL AND COALESCE(node_state,'') <> 'held' ORDER BY fill_ts")]
+    # WS34 item 2: maker and taker are selected too (only to detect self-fills under the hardening flag); the output row
+    # shape is unchanged. Off by default this filter is dormant, so price_history() is byte-identical to 405cd558.
+    qr = [dict(r, status="filled") for r in H.q("SELECT offer_id, fill_txid, fill_ts, chain, asset, poa, want, maker, taker FROM swaps WHERE status='filled' AND fill_ts IS NOT NULL AND COALESCE(node_state,'') <> 'held' ORDER BY fill_ts")]
     ref = v2_refunded_ids(qr)   # S11.1: v2 dead-fill refunds leave the price history
+    harden = _hardening()
     for r in qr:
         if r["offer_id"] in ref: continue
+        if harden and ((r["poa"] or 0) < MIN_FILL_POA_F or _self_fill(r)): continue   # WS34 item 2: 1000 POA floor + self-fill exclusion
         pm = (r["want"] / r["poa"] * 1e6) if r["poa"] and r["want"] else None
         out.append(dict(ts=r["fill_ts"], asset=(r["asset"] or "").upper() or None, chain=r["chain"], poa=r["poa"], paid=r["want"], price_per_1m_poa=pm, offer_id=r["offer_id"], fill_txid=r["fill_txid"]))
     return out
