@@ -938,15 +938,22 @@ def spendable_poa(client, address, scan=None):
     if not isinstance(row, dict):
         return {"address": addr, "poa": None, "spendable": None, "source": None, "as_of": None, "stale": None,
                 "found": False, "warning": "address response was empty"}
-    # 0.10.1 (WS33 item 1): the spendable precedence (top-level spendable, then a live account.spendable, then
-    # spendable_est, then spendable_poa), so a spendable_est of 0 no longer wins over a populated spendable and a null
-    # spendable_est no longer hides it (the old dict.get fell through only on a MISSING key). spendable_source names the
-    # field used (additive). JS and Python now agree on spendable_est null.
+    return spendable_from_row(addr, row)
+
+
+def spendable_from_row(address, row):
+    """0.10.1 (WS33 item 1): the pure row -> result projection spendable_poa uses once it has the /api/v1/address row. No
+    network. Applies the spendable precedence (top-level spendable, then a live account.spendable, then spendable_est,
+    then spendable_poa), so a spendable_est of 0 no longer wins over a populated spendable and a null spendable_est no
+    longer hides it (the old dict.get fell through only on a MISSING key). spendable_source names the field used
+    (additive). A light copy (served == "light") reports its 0 as stale, never a confirmed real 0. JS and Python agree."""
+    addr = str(address or "").strip() or None
+    if not isinstance(row, dict):
+        return {"address": addr, "poa": None, "spendable": None, "source": None, "spendable_source": None, "as_of": None,
+                "stale": None, "found": False, "warning": "address response was empty"}
     value, spendable_source = _pick_spendable(row)
     spendable = value
     poa = spendable if spendable is not None else _as_poa_amount(row.get("balance"))
-    # A light copy (served == "light") is treated as stale too, so its 0 is a stale 0 (the node has no live split
-    # behind it), never a confirmed real 0.
     stale = row.get("stale") is True or row.get("balance_stale") is True or row.get("served") == "light"
     source = row.get("source") or row.get("balance_source") or ("light" if row.get("served") == "light" else None)
     as_of = row.get("as_of") or row.get("balance_as_of") or row.get("read_at")

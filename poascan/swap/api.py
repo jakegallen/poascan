@@ -316,6 +316,12 @@ def _settle_prio(r, has_event, now, r8=False, r10=False, detail=False):
     if r.get("_ingested"):
         return 0
     st = r.get("status")
+    # WS33 item 3: on a single-offer DETAIL build with the Round 12 flag on, an open or delisted v2 row reads the node at
+    # priority 0 (ahead of the delisted/held priority 1 and the Round 8 open-v2 priority 3), so a detail reflects a fast
+    # fill or a fill that left the book promptly; still bounded and cached. A LIST build (detail False) is unchanged, and
+    # flag off is byte-identical (open v2 keeps priority 3 under Round 8, or no read).
+    if detail and r.get("version") == 2 and st in ("open", "delisted") and _round12_api():
+        return 0
     if st == "filled":
         return 0 if (not r.get("fill_txid") or not r.get("taker")) else None
     if st == "cancelled":
@@ -329,16 +335,7 @@ def _settle_prio(r, has_event, now, r8=False, r10=False, detail=False):
         if r10:
             return 5   # WS29 item 4: an expired row with no stored settlement, beyond EXPIRED_LOOKBACK_S, checked against the node (lowest priority, inside the same bounded budget, cache-first) so a late cancel reads Cancelled not Expired
     if r8 and st == "open" and r.get("version") == 2:
-        # WS33 item 3: on a single-offer DETAIL build with the Round 12 flag on, a stored open v2 row reads the node at
-        # priority 0 (not 3), so a detail reflects a fast fill promptly; still bounded and cached. On a list build it
-        # stays at priority 3 (the list keeps its tight budget). Off by default this is unchanged (priority 3).
-        if detail and _round12_api():
-            return 0
         return 3   # WS27 item 4: a stored open v2 row, lowest priority, so list and detail agree on a fast fill
-    if detail and _round12_api() and st in ("open", "delisted") and r.get("version") == 2:
-        # WS33 item 3: a detail of an open or delisted v2 offer gets its node read even when Round 8 is off, so a fast
-        # fill that left the book shows on the detail. Bounded and cached like the others.
-        return 0
     return None
 
 

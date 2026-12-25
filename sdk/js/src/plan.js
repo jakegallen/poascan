@@ -623,14 +623,24 @@ export async function spendablePoa(client, address, { signal, scan } = {}) {
   if (!row || typeof row !== "object") {
     return { address: addr, poa: null, spendable: null, source: null, asOf: null, stale: null, found: false, warning: "address response was empty" };
   }
-  // 0.10.1 (WS33 item 1): the spendable precedence (top-level spendable, then a live account.spendable, then
-  // spendable_est, then spendable_poa / spendablePoa), so a spendable_est of 0 or null no longer wins over a populated
-  // spendable. spendableSource names which field was used (additive).
+  return spendableFromRow(addr, row);
+}
+
+/**
+ * 0.10.1 (WS33 item 1): the pure row -> result projection spendablePoa uses once it has the /api/v1/address row. No
+ * network. Applies the spendable precedence (top-level spendable, then a live account.spendable, then spendable_est,
+ * then spendable_poa / spendablePoa), so a spendable_est of 0 or null no longer wins over a populated spendable.
+ * spendableSource names which field was used (additive). A light copy (served: "light") reports its 0 as stale, never a
+ * confirmed real 0. Returns { address, poa, spendable, source, spendableSource, asOf, stale, found, warning, raw }.
+ */
+export function spendableFromRow(address, row) {
+  const addr = (String(address || "").trim()) || null;
+  if (!row || typeof row !== "object") {
+    return { address: addr, poa: null, spendable: null, source: null, spendableSource: null, asOf: null, stale: null, found: false, warning: "address response was empty" };
+  }
   const pick = pickSpendable(row);
   const spendable = pick.value;
   const poa = spendable != null ? spendable : asPoaAmount(row.balance);
-  // A light copy (served: "light") is treated as stale too, so its 0 is a stale 0 (the node has no live split behind it),
-  // never a confirmed real 0.
   const stale = row.stale === true || row.balance_stale === true || row.served === "light";
   const source = row.source ?? row.balance_source ?? (row.served === "light" ? "light" : null);
   const asOf = row.as_of ?? row.asOf ?? row.balance_as_of ?? row.read_at ?? null;

@@ -91,6 +91,8 @@ FNS = {
     "swap_ttl": lambda c: _swap_ttl(poascan.validate_swap_ttl(c["args"][0])),
     "swap_offer": lambda c: _swap_offer(c.get("kwargs", {})),
     "is_swap_v2": lambda c: poascan.is_swap_v2_offer(c["args"][0]),
+    # WS33 item 1: the spendable precedence projected to the fields both runners agree on (numbers compare with tolerance).
+    "spendable_pick": lambda c: _spendable_pick(c.get("kwargs", {})),
     # S11.5 item 5 v2 want minimum and cancel grace.
     "swap_v2_min_want": lambda c: _swap_v2_min_want(c.get("kwargs", {})),
     "swap_v2_min_give": lambda c: _swap_v2_min_give(c.get("kwargs", {})),
@@ -250,6 +252,12 @@ def _v2_outcome(k):
                            balances=k.get("balances"), params=k.get("params"), now_ts=k.get("now_ts"))
     return {"outcome": r["outcome"], "released": r["released"], "refunded": r["refunded"], "settling": r["settling"],
             "deadline_ts": r["deadline_ts"], "source": r["source"]}
+
+
+def _spendable_pick(k):
+    # WS33 item 1: spendable_from_row is pure (no scan), so the runner stays offline. Project to the stable fields.
+    r = poascan.spendable_from_row("poa1" + "1" * 30, k.get("row"))
+    return {"spendable": r["spendable"], "poa": r["poa"], "spendable_source": r["spendable_source"], "stale": r["stale"]}
 
 
 def _version():
