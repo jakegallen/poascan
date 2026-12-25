@@ -118,7 +118,7 @@ export declare function parseSemver(v: unknown): { major: number; minor: number;
 export declare function isNewerRelease(latest: unknown, current: unknown): boolean;
 export declare function updateNotice(latest: string, current: string, kind?: "js" | "python"): string;
 /** WS31 item 3b: the one-line upgrade_available notice (exact npm / pip command). */
-export declare function upgradeAvailableNotice(latest: string, current: string, kind?: "js" | "python"): string;
+export declare function upgradeAvailableNotice(latest: string, current: string, kind?: "js" | "python"): string | null;
 export declare const UPGRADE_NPM: string;
 export declare const UPGRADE_PIP: string;
 export declare function swapsStatusUrl(base: string): string;

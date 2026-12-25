@@ -12,10 +12,10 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const ADDR = "poa1" + "1".repeat(30);
 
 // ---------- test 17: versions are 0.10.1 ----------
-test("WS33 17: VERSION and package.json are 0.10.1, default UA carries poascan-sdk/0.10.2", () => {
-  assert.equal(VERSION, "0.10.2");
-  assert.equal(JSON.parse(readFileSync(join(HERE, "..", "package.json"), "utf8")).version, "0.10.2");
-  assert.equal(sdkUserAgent("myapp/1.0"), "myapp/1.0 poascan-sdk/0.10.2");
+test("WS33 17: VERSION and package.json are 0.10.1, default UA carries poascan-sdk/0.10.3", () => {
+  assert.equal(VERSION, "0.10.3");
+  assert.equal(JSON.parse(readFileSync(join(HERE, "..", "package.json"), "utf8")).version, "0.10.3");
+  assert.equal(sdkUserAgent("myapp/1.0"), "myapp/1.0 poascan-sdk/0.10.3");
 });
 
 // ---------- test 12: spendable precedence ----------

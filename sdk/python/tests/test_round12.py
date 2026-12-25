@@ -16,11 +16,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 class TestRound12(unittest.TestCase):
     def test_17_versions(self):
-        self.assertEqual(poascan.__version__, "0.10.2")
+        self.assertEqual(poascan.__version__, "0.10.3")
         with open(os.path.join(HERE, "..", "pyproject.toml"), "r", encoding="utf-8") as f:
             pyproject = f.read()
-        self.assertEqual(re.search(r'(?m)^version\s*=\s*"([^"]+)"', pyproject).group(1), "0.10.2")
-        self.assertEqual(poascan.sdk_user_agent("myapp/1.0"), "myapp/1.0 poascan-sdk/0.10.2")
+        self.assertEqual(re.search(r'(?m)^version\s*=\s*"([^"]+)"', pyproject).group(1), "0.10.3")
+        self.assertEqual(poascan.sdk_user_agent("myapp/1.0"), "myapp/1.0 poascan-sdk/0.10.3")
 
     def test_12_spendable_precedence(self):
         self.assertEqual(plan.spendable_from_row(ADDR, {"spendable_est": 0, "spendable": 8155.47})["spendable"], 8155.47)

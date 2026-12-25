@@ -38,7 +38,12 @@ export function updateNotice(latest, current, kind = "js") {
 export const UPGRADE_NPM = "npm install @poascan/sdk@latest";
 export const UPGRADE_PIP = "pip install -U poascan";
 
+// WS35 item 4: return null whenever current === latest or latest is not a newer stable release than current (equal, an
+// older advertised latest, a pre-release latest, or unparsable input). Only a genuinely newer release yields the
+// upgrade line. The quiet check in checkForUpdate already gates on isNewerRelease, but this helper is public API (agents
+// call it directly), so it must not format a line when there is no upgrade.
 export function upgradeAvailableNotice(latest, current, kind = "js") {
+  if (current === latest || !isNewerRelease(latest, current)) return null;
   const how = kind === "python" ? UPGRADE_PIP : UPGRADE_NPM;
   return `poascan sdk: ${latest} available (you have ${current}). Update: ${how}`;
 }
