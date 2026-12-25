@@ -34,6 +34,13 @@ def _hardening():
     f = getattr(H, "swap_pre_mainnet_hardening_on", None)
     return bool(f()) if f else False
 
+def _r15():
+    """WS35 (POASCAN_R15_MM_AND_INDEXING) on. Off by default, so book() last is byte-identical to 87447980. Read through
+    the host hook (a host without it reads off), mirroring _hardening(). Item 5 aligns book() last with the F-05
+    headline, building on the hardening wash analysis."""
+    f = getattr(H, "swap_r15_mm_on", None)
+    return bool(f()) if f else False
+
 MIN_FILL_USD_F = 5.0   # WS34 item 2: a fill counts toward headline price / last_trade / cap / FDV only at or above this
                        # USD notional (when a USD rate for its asset is known); below it, a wash-trade self-fill cannot move the number.
 SELF_MEDIAN_MIN = 3    # WS34 item 2: with at least this many qualifying fills in the window, the volume-weighted median replaces the last fill
@@ -573,23 +580,49 @@ def book(asset=None):
                  px=r["want"] / r["poa"] * 1e6, maker=r["maker"]) for r in op if r["poa"] and r["want"]]
     last = {}
     harden = _hardening()
-    _wa = _wash_analysis(time.time()) if harden else None   # WS34 Addendum 1 (F-05): outlier-excluded counterparty pairs
+    _f = S.fx(); _usd = lambda a: 1.0 if (a or "").upper() == "USDC" else (_f.get((a or "").upper()) or None)
+    _wa = _wash_analysis(time.time(), _f) if harden else None   # WS34 Addendum 1 (F-05): outlier-excluded counterparty pairs
     # WS34 Addendum 1 round3 fix 2: with USD rates available but no corroborated consensus (headline None), the book has
     # no trustworthy last price per pair, so last stays empty (never an uncorroborated / wash price). When the analysis is
     # not priced (no USD rate) the native last stands as before.
     _book_null = bool(harden and _wa.get("priced") and _wa["headline"] is None)
+    # WS35 item 5 (flag off: unchanged): when the WS35 flag is on and a corroborated headline exists, every pair's last is
+    # the headline pair-median converted to that pair's native asset per 1M POA (headline / usd_rate * 1e6), the same
+    # conversion swap_stats() uses, so book() last matches last_trade (0.5 native, not a 50x wash fill's raw price). The
+    # fill that creates a pair's last entry must pass the accepted-pair rule from _last_qualifies; only pairs that already
+    # have a last entry get the headline (no new pair keys). A pair whose asset has no USD rate keeps its native value.
+    _r15_headline = bool(_r15() and harden and _wa is not None and _wa["headline"] is not None)
+    def _harden_skip(r):
+        # WS34 item 2 / Addendum 1 (F-05): 1000 POA floor, no self-fill, no outlier-excluded wash pair.
+        return ((r["poa"] or 0) < MIN_FILL_POA_F or _self_fill(r)
+                or (_pair_key(r) is not None and _pair_key(r) in _wa["excluded_pairs"]))
     for r in fl:
         if _book_null:
             break
-        # WS34 item 2: apply the 1000 POA floor (as swap_market does) and drop self-fills, so a dust or wash-trade
-        # self-fill cannot set a pair's last price. WS34 Addendum 1 (F-05): also drop an outlier-excluded wash pair.
-        # Off by default: byte-identical (no floor, no self-fill or pair check).
-        if harden and ((r["poa"] or 0) < MIN_FILL_POA_F or _self_fill(r)
-                       or (_pair_key(r) is not None and _pair_key(r) in _wa["excluded_pairs"])):
-            continue
         a = (r["asset"] or "").upper()
         k = a + "|" + (r["chain"] or "").lower()
-        if k not in last and r["poa"] and r["want"]: last[k] = r["want"] / r["poa"] * 1e6
+        if k in last or not (r["poa"] and r["want"]):
+            continue
+        if _r15_headline:
+            _rate = _usd(a)
+            if _rate:
+                # WS35 item 5: a priced pair follows the accepted-pair rule, and its last is the headline pair-median
+                # converted to that pair's native asset per 1M POA, matching last_trade.
+                if not _last_qualifies(r, _wa, _usd):
+                    continue
+                last[k] = _wa["headline"] / _rate * 1e6
+            else:
+                # a pair whose asset has no USD rate keeps its native value (the hardening floor / self-fill / excluded
+                # checks still guard it), since the USD headline cannot be converted into that asset.
+                if _harden_skip(r):
+                    continue
+                last[k] = r["want"] / r["poa"] * 1e6
+        elif harden:
+            if _harden_skip(r):
+                continue
+            last[k] = r["want"] / r["poa"] * 1e6
+        else:
+            last[k] = r["want"] / r["poa"] * 1e6
     asks.sort(key=lambda o: o["px"])
     return asks, last
 

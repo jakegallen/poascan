@@ -339,3 +339,4 @@ pre_mainnet_503_test.py
 pre_mainnet_capreads_test.py
 r15_negcache_test.py
 swap_v2_r15_fill_test.py
+swap_v2_r15_book_test.py
