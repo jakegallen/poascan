@@ -124,7 +124,20 @@ FNS = {
     "read_self_custody_intent_reply": lambda c: _ws32_intent(c.get("kwargs", {})),
     # WS31 item 3b: the poascan-sdk/<version> User-Agent rule (pure, identical across languages for a caller-supplied UA).
     "sdk_user_agent": lambda c: poascan.sdk_user_agent(*c["args"]),
+    # WS33 item 6: build_self_custody_fill refuses any v other than 2 with v2_unknown_version, in lockstep with JS.
+    "self_custody_fill_guard": lambda c: _self_custody_fill_guard(c.get("kwargs", {})),
 }
+
+
+def _self_custody_fill_guard(k):
+    # The builder is refused before any network read (minepoa None), so this stays offline; project to {refused, reason}.
+    try:
+        poascan.build_self_custody_fill(None, from_="poa1" + "1" * 30, offer="a" * 64, nonce=1, cid="poa-mainnet-1",
+                                        v=k.get("v"), chain=k.get("chain"), ref=k.get("ref"),
+                                        recv_sig=k.get("recv_sig"), raw=k.get("raw"))
+        return {"refused": False, "reason": None}
+    except Exception as e:
+        return {"refused": True, "reason": getattr(e, "reason", None)}
 
 
 def _ws32_gate(k):

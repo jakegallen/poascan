@@ -2277,6 +2277,16 @@
    "id": "spendable_string_with_commas",
    "fn": "spendable_pick",
    "kwargs": {"row": {"spendable": "8,155.47"}}
+  },
+  {
+   "id": "self_custody_fill_v3_recvsig_refused",
+   "fn": "self_custody_fill_guard",
+   "kwargs": {"v": 3, "chain": "solana", "ref": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr", "recv_sig": "11111111"}
+  },
+  {
+   "id": "self_custody_fill_v3_raw_refused",
+   "fn": "self_custody_fill_guard",
+   "kwargs": {"v": 3, "chain": "ethereum", "ref": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "raw": "QUJDRA=="}
   }
  ]
 }

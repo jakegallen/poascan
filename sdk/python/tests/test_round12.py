@@ -90,6 +90,16 @@ class TestRound12(unittest.TestCase):
         with self.assertRaises(SwapV2UnsupportedError):
             sc.build_unsigned_tx(None, "swap-offer", amount="5", want={"chain": "solana", "asset": "SOL", "amount": "0.01", "to": "So11111111111111111111111111111111111111112"}, v=3, **self._offer_args())
 
+    def test_item6_self_custody_fill_refuses_v3(self):
+        # v: 3 with recv_sig and no raw: before the fix this fell through to a v1 recv_sig fill
+        with self.assertRaises(SwapV2UnsupportedError) as c1:
+            sc.build_self_custody_fill(None, from_=ADDR, offer="a" * 64, nonce=1, cid="poa-mainnet-1", v=3, chain="solana", ref="r" * 40, recv_sig="11111111")
+        self.assertEqual(getattr(c1.exception, "reason", None), "v2_unknown_version")
+        # v: 3 with raw: before the fix this was silently rebuilt as a v2 fill
+        with self.assertRaises(SwapV2UnsupportedError) as c2:
+            sc.build_self_custody_fill(None, from_=ADDR, offer="a" * 64, nonce=1, cid="poa-mainnet-1", v=3, chain="ethereum", ref="0x" + "b" * 64, raw="QUJDRA==")
+        self.assertEqual(getattr(c2.exception, "reason", None), "v2_unknown_version")
+
 
 if __name__ == "__main__":
     unittest.main()

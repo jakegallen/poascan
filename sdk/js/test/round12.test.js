@@ -105,3 +105,13 @@ test("WS33 16: v1 builds carry no v2 fields; v: 3 is v2_unknown_version", async 
   await assert.rejects(() => buildUnsignedTx(null, { type: "swap-offer", amount: "5", want: { chain: "solana", asset: "SOL", amount: "0.01", to: "So11111111111111111111111111111111111111112" }, v: 3, ...OFFER_ARGS }),
     (e) => e instanceof SwapV2UnsupportedError && e.reason === "v2_unknown_version");
 });
+
+// ---------- WS33 item 6: buildSelfCustodyFill refuses any v other than 2 ----------
+test("WS33 item 6: buildSelfCustodyFill with v: 3 is v2_unknown_version (recvSig and raw)", async () => {
+  // v: 3 with recvSig and no raw: before the fix this fell through to a v1 recv_sig fill
+  await assert.rejects(() => buildSelfCustodyFill(null, { from: ADDR, offer: "a".repeat(64), nonce: 1, cid: "poa-mainnet-1", v: 3, chain: "solana", ref: "r".repeat(40), recvSig: "11111111" }),
+    (e) => e instanceof SwapV2UnsupportedError && e.reason === "v2_unknown_version");
+  // v: 3 with raw: before the fix this was silently rebuilt as a v2 fill
+  await assert.rejects(() => buildSelfCustodyFill(null, { from: ADDR, offer: "a".repeat(64), nonce: 1, cid: "poa-mainnet-1", v: 3, chain: "ethereum", ref: "0x" + "b".repeat(64), raw: "QUJDRA==" }),
+    (e) => e instanceof SwapV2UnsupportedError && e.reason === "v2_unknown_version");
+});

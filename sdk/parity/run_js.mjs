@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, makerOfferPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, validateSwapAsk, validateSwapTtl, validateSwapOffer, isSwapV2Offer, v2RefSpentGuard, v2PreSignGuard, v2Outcome, deltaStreamEvent, pendingSwaps, v2ErrorOf, checkSwapV2MinWant, checkSwapV2MinGive, checkSwapV2CancelGrace, hostedV2Decision, classifyHostedV2Reply, buildHostedV2SwapTake, readHostedV2SwapTake, paymentLandedMark, v2StatusGate, parseStartAgent, v2FeeUnlock, readV2Fee, readV2Take, v2SwapRowFields, readSwapTx, v2HungTakeRecovery, receiptPayGate, readSwapRefusal, readSelfCustodyIntentReply, sdkUserAgent, spendableFromRow } from "../js/src/index.js";
+import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, makerOfferPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, validateSwapAsk, validateSwapTtl, validateSwapOffer, isSwapV2Offer, v2RefSpentGuard, v2PreSignGuard, v2Outcome, deltaStreamEvent, pendingSwaps, v2ErrorOf, checkSwapV2MinWant, checkSwapV2MinGive, checkSwapV2CancelGrace, hostedV2Decision, classifyHostedV2Reply, buildHostedV2SwapTake, readHostedV2SwapTake, paymentLandedMark, v2StatusGate, parseStartAgent, v2FeeUnlock, readV2Fee, readV2Take, v2SwapRowFields, readSwapTx, v2HungTakeRecovery, receiptPayGate, readSwapRefusal, readSelfCustodyIntentReply, sdkUserAgent, spendableFromRow, buildSelfCustodyFill } from "../js/src/index.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const vectors = JSON.parse(readFileSync(join(HERE, "vectors.json"), "utf8"));
@@ -124,12 +124,24 @@ const FNS = {
   read_self_custody_intent_reply: (c) => { const k = c.kwargs || {}; const r = readSelfCustodyIntentReply(k.reply, { status: k.status }); return { registered: r.registered, pay_ok: r.payOk, reason: r.reason, do_not_pay: r.doNotPay, status: r.status }; },
   // WS31 item 3b: the poascan-sdk/<version> User-Agent rule (pure, identical across languages for a caller-supplied UA).
   sdk_user_agent: (c) => sdkUserAgent(...c.args),
+  // WS33 item 6: buildSelfCustodyFill refuses any v other than 2 with v2_unknown_version, in lockstep with Python. The
+  // builder is refused before any network read (minepoa null), so this stays offline; project to { refused, reason }.
+  self_custody_fill_guard: async (c) => {
+    const k = c.kwargs || {};
+    try {
+      await buildSelfCustodyFill(null, { from: "poa1" + "1".repeat(30), offer: "a".repeat(64), nonce: 1, cid: "poa-mainnet-1",
+        v: k.v, chain: k.chain, ref: k.ref, recvSig: k.recv_sig, raw: k.raw });
+      return { refused: false, reason: null };
+    } catch (e) {
+      return { refused: true, reason: e && e.reason ? e.reason : null };
+    }
+  },
 };
 
 const out = { version: pkgVersion, cases: [] };
 for (const c of vectors.cases) {
   const fn = FNS[c.fn];
   if (!fn) throw new Error(`unknown fn in vectors.json: ${c.fn}`);
-  out.cases.push({ id: c.id, fn: c.fn, out: fn(c) });
+  out.cases.push({ id: c.id, fn: c.fn, out: await fn(c) });
 }
 process.stdout.write(JSON.stringify(out));

@@ -1064,6 +1064,10 @@ export async function buildSelfCustodyFill(minepoa, { signer, from, offer, chain
   // 0.10.1 (WS33 item 2): build the v2 fill instead of refusing it when the call is v2 (v: 2, raw/proof.raw, or a v2
   // offerRow). recv_sig is not used on a v2 fill (refused, never dropped). The built fill goes to the intent path
   // (POST /api/swap-v2-intent) via buildV2IntentReserve, never to POST /api/submit; the payment is signed, not broadcast.
+  // WS33 item 6: any v other than 2 is refused with v2_unknown_version, matching buildUnsignedTx/classifyV2Build. Before
+  // this guard, v: 3 with no raw fell through to a v1 recv_sig fill, and v: 3 with raw was silently rebuilt as v2.
+  if (v !== undefined && v !== 2 && v !== "2")
+    throw new SwapV2UnsupportedError("unknown swap version on a self-custody builder; the node answers v2_unknown_version", { reason: "v2_unknown_version" });
   const wantsV2 = v === 2 || v === "2" || raw !== undefined
     || (proof && typeof proof === "object" && proof.raw !== undefined) || isSwapV2Offer(offerRow);
   if (wantsV2) {

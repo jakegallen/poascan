@@ -1186,6 +1186,10 @@ def build_self_custody_fill(minepoa, signer=None, from_=None, offer=None, chain=
     # 0.10.1 (WS33 item 2): build the v2 fill instead of refusing it when the call is v2 (v: 2, raw/proof.raw, or a v2
     # offer_row). recv_sig is not used on a v2 fill (refused, never dropped). The built fill goes to the intent path
     # (POST /api/swap-v2-intent) via build_v2_intent_reserve, never to POST /api/submit; the payment is signed, not broadcast.
+    # WS33 item 6: any v other than 2 is refused with v2_unknown_version, matching build_unsigned_tx/_classify_v2_build.
+    # Before this guard, v: 3 with no raw fell through to a v1 recv_sig fill, and v: 3 with raw was silently rebuilt as v2.
+    if v is not None and v not in (2, "2"):
+        raise SwapV2UnsupportedError("unknown swap version on a self-custody builder; the node answers v2_unknown_version", reason="v2_unknown_version")
     wants_v2 = v in (2, "2") or raw is not None or (isinstance(proof, dict) and proof.get("raw") is not None) or is_swap_v2_offer(offer_row)
     if wants_v2:
         if recv_sig is not None:
