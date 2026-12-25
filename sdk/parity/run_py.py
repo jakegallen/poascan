@@ -116,6 +116,8 @@ FNS = {
     "v2_swap_row_fields": lambda c: _ws30_row(c.get("kwargs", {})),
     "read_swap_tx": lambda c: _ws30_read_tx(c.get("kwargs", {})),
     "v2_hung_take_recovery": lambda c: _ws30_hung(c.get("kwargs", {})),
+    # WS31 item 3b: the poascan-sdk/<version> User-Agent rule (pure, identical across languages for a caller-supplied UA).
+    "sdk_user_agent": lambda c: poascan.sdk_user_agent(*c["args"]),
 }
 
 

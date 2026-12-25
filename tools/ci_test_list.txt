@@ -323,3 +323,4 @@ swap_v2_round11_cache_test.py
 swap_v2_round11_serve_test.py
 swap_v2_round11_stale_tag_test.py
 swap_v2_round11_sdk_notice_test.py
+swap_v2_round11_sdk_test.py

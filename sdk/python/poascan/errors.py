@@ -131,7 +131,20 @@ def is_swap_v2_unsupported(e):
     return isinstance(e, SwapV2UnsupportedError) or getattr(e, "code", None) == "swap_v2_unsupported"
 
 
-BY_STATUS = {400: BadRequest, 401: Unauthorized, 403: Forbidden, 404: NotFound, 409: Conflict, 413: BadRequest, 414: BadRequest, 429: RateLimited, 503: Unavailable}
+class SdkUpgradeRequired(PoascanError):
+    """HTTP 426: the server refuses this SDK version because it is below sdk_min_supported. Never retried. Read `latest`,
+    `min_supported` and `upgrade` (the npm and pip commands) and install the update. Extends PoascanError so existing
+    catch blocks still catch it."""
+
+    def __init__(self, message, status=426, code=None, retry_after=None, body=None, warming=False):
+        super().__init__(message, status=status, code=code, retry_after=retry_after, body=body, warming=warming)
+        b = body if isinstance(body, dict) else {}
+        self.latest = b.get("latest") if isinstance(b.get("latest"), str) else None
+        self.min_supported = b.get("min_supported") if isinstance(b.get("min_supported"), str) else None
+        self.upgrade = b.get("upgrade") if isinstance(b.get("upgrade"), dict) else None
+
+
+BY_STATUS = {400: BadRequest, 401: Unauthorized, 403: Forbidden, 404: NotFound, 409: Conflict, 413: BadRequest, 414: BadRequest, 426: SdkUpgradeRequired, 429: RateLimited, 503: Unavailable}
 
 _LATCH = re.compile(r"slot[\s_-]*latched|latched[\s_-]*slot|nonce[_ -]?slot[_ -]?used|duplicate[\s_-]*slot", re.I)
 

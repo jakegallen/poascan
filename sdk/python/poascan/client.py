@@ -28,6 +28,16 @@ DEFAULT_BASE = "https://poascan.io"
 SWAP_BASE = "https://poaswap.io/api/v1"
 NO_QUERY = {"token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"}
 VERSION = "0.10.0"
+
+
+def sdk_user_agent(user_agent, version=VERSION):
+    """WS31 item 3b: the SDK User-Agent. The default prepends poascan-sdk/<version> before the poascan-python/<version>
+    token, so server logs that key off either keep working. When a caller supplies a User-Agent, keep it and append
+    " poascan-sdk/<version>" only when it carries no poascan-sdk/ token already (never duplicated). Pure."""
+    tok = f"poascan-sdk/{version}"
+    if not user_agent:
+        return f"{tok} poascan-python/{version} (+https://github.com/jakegallen/poascan/tree/main/sdk)"
+    return user_agent if "poascan-sdk/" in user_agent else f"{user_agent} {tok}"
 MINEPOA_BASE = "https://minepoa.com"
 MINEPOA_ALT_BASE = "https://minepoa.org"
 DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -112,7 +122,7 @@ class _Base:
         self.pin_host = pin_host
         self.follow_redirects = follow_redirects
         self.retry_writes = retry_writes
-        self.user_agent = user_agent or f"poascan-python/{VERSION} (+https://github.com/jakegallen/poascan/tree/main/sdk)"
+        self.user_agent = sdk_user_agent(user_agent, VERSION)
         self._sleep = sleep
         self._custom_sleep = sleep is not time.sleep
         self._opts = dict(timeout=timeout, max_retries=max_retries, max_wait=max_wait, user_agent=self.user_agent, sleep=sleep, max_response_bytes=max_response_bytes,
@@ -120,7 +130,11 @@ class _Base:
         self._origin = _origin(self.base_url)
         handler = _SameHostRedirect(self._pin) if follow_redirects else _NoRedirect()
         self._opener = urllib.request.build_opener(handler)
-        _update.schedule_update_check(VERSION, update_check=update_check, user_agent=self.user_agent)
+        self.upgrade_notice = None   # WS31 item 3b: one-line upgrade_available notice (set by the quiet check), as data for agents
+        def _on_notice(n):
+            self.upgrade_notice = n.get("notice") if isinstance(n, dict) else None
+        _update.schedule_update_check(VERSION, update_check=update_check, user_agent=self.user_agent,
+                                      base=self.base_url, on_notice=_on_notice)
 
     def _pin(self, url):
         if self.pin_host and _origin(url) != self._origin:
@@ -156,6 +170,11 @@ class _Base:
         if body is not None or method == "POST":
             hd["Content-Type"] = "application/json"
         hd.update({k: v for k, v in (headers or {}).items() if v is not None})
+        # a per-request User-Agent header override gets the same append rule (idempotent for the default, which already
+        # carries a poascan-sdk/ token)
+        for k in list(hd):
+            if k.lower() == "user-agent":
+                hd[k] = sdk_user_agent(hd[k], VERSION)
         may_retry = method in SAFE_METHODS or self.retry_writes
         attempt = 0
         while True:

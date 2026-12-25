@@ -349,5 +349,5 @@ test("a stream asks with Accept (plus Last-Event-ID) only: no header a browser p
   const h = f.calls[0].init.headers;
   const names = Object.keys(h).map((k) => k.toLowerCase()).filter((k) => k !== "user-agent");
   assert.deepEqual(names.sort(), ["accept", "last-event-id"]);
-  assert.match(new SwapClient().userAgent, /^poascan-js\/\d+\.\d+\.\d+ \(\+https:\/\/github\.com\/jakegallen\/poascan/);
+  assert.match(new SwapClient().userAgent, /^poascan-sdk\/\d+\.\d+\.\d+ poascan-js\/\d+\.\d+\.\d+ \(\+https:\/\/github\.com\/jakegallen\/poascan/);
 });

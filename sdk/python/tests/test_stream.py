@@ -98,7 +98,7 @@ class StreamTests(unittest.TestCase):
         take(c.stream("book", max_reconnects=0, last_event_id="3"), 1)
         names = sorted(k.lower() for k, _ in c._opener.calls[0].header_items() if k.lower() != "user-agent")
         self.assertEqual(names, ["accept", "last-event-id"])
-        self.assertRegex(c.user_agent, r"^poascan-python/\d+\.\d+\.\d+ \(\+https://github\.com/jakegallen/poascan")
+        self.assertRegex(c.user_agent, r"^poascan-sdk/\d+\.\d+\.\d+ poascan-python/\d+\.\d+\.\d+ \(\+https://github\.com/jakegallen/poascan")
         import poascan as P
         self.assertEqual(P.PAYOUT_STATES, ("verified", "unverified", "unknown"))
         for x, want in [({"state": "verified"}, "verified"), ({"state": "unverified"}, "unverified"), ({"state": "VERIFIED"}, "unknown"), ({"state": "new"}, "unknown"),

@@ -86,6 +86,16 @@ check("no floor-passing fill: market_cap_usd null", m2["market_cap_usd"] is None
 check("no floor-passing fill: fdv_usd null", m2["fdv_usd"] is None)
 check("no floor-passing fill: no ask fallback (last_fill_ts null)", m2["last_fill_ts"] is None)
 
+# ---- test 11 (price part): flag off is byte-identical (naive all-fills price, no additive fields) ----
+os.environ.pop("POASCAN_SWAP_V2_ROUND11_FIXES", None)
+_rows([BIG] + SMALL)
+poff = M.price()
+check("11: flag off, price() carries no min_fill_poa field", "min_fill_poa" not in poff)
+check("11: flag off, price() carries no small_excluded_fills/test_excluded fields",
+      "small_excluded_fills" not in poff and "test_excluded" not in poff and "test_excluded_fills" not in poff)
+check("11: flag off, the small test trades drive the naive price (not the 1000-POA floor)", float(poff["usd_per_1m_poa"]) > 1000)
+os.environ["POASCAN_SWAP_V2_ROUND11_FIXES"] = "1"
+
 # ---- edge: a fill of exactly 1000 POA counts ----
 _rows([dict(status="filled", offer_id="e", fill_ts=NOW - 10, poa=1000.0, want=0.0003, asset="USDC",
             fill_usd=None, fill_txid=HEX("f"), node_state="filled")])
