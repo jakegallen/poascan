@@ -924,9 +924,31 @@ Local, no network. It rebuilds the `poa-swapfill-v1` message from the offer term
 
 This receipt-then-broadcast flow is v1. A swap v2 (attested release) offer is taken through the node intent path instead: you sign the `swap-fill` (or the payment) yourself and never broadcast it, and the SDK only shapes the reservation request (`buildV2IntentReserve`, `buildHostedV2IntentReserve`) and reads the intent status. It signs nothing and broadcasts nothing. See [Taking a v2 offer](#swaps).
 
+## The receipt pay gate (v1)
+
+`receiptPayGate(reply, { expiresTs, nowTs, offerVersion })` (Python `receipt_pay_gate(reply, expires_ts=, now_ts=, offer_version=)`) is pure and read only: no network, no key, no money. Give it a receipt reply body (the hosted `GET /api/hosted/swap-receipt`, the self-custody receipt read, or a self-custody re-register reply) and it tells you whether a taker may still broadcast the payment. It returns `{ payOk, doNotPay, reason, receiptReady, holdUntil, cutoffTs, remainingS, alreadyPaidHint, next }`.
+
+- `do_not_pay` counts only when it is the JSON boolean `true`. A string `"true"` or the number `1` is ignored. On a true `do_not_pay`, `payOk` is false and `reason` is the reply's reason when it is `offer_expired` or `offer_closed`, else `do_not_pay`. If you already paid in time, `alreadyPaidHint` is true and `next` steers you to the fill, not another payment.
+- The v1 cutoff is 900 s (`V1_RECEIPT_CUTOFF_S`): when `expiresTs` is known and `expiresTs - nowTs` is at or below 900, `payOk` is false with `reason` `offer_expired`, even without `do_not_pay`. The boundary is strict: exactly 900 s left is inside the window (refused); 901 s is allowed.
+- A `hold_until` in the past gives `payOk` false with `reason` `hold_passed`. When `hold_until` is later than `expiresTs - 900`, the effective deadline is clamped to the cutoff and `next` says so.
+- A swap v2 (attested release) offer keeps its own cutoff and the v1 900 s rule is not applied. A true `do_not_pay` still blocks any version.
+- An unknown `expiresTs` with no `do_not_pay` invents no cutoff: `cutoffTs` is null and `payOk` follows the other fields.
+
+Taker auto-pay and `selfCustodyBroadcastGate` both run this gate, so a do-not-pay signal or the cutoff fails closed (the payment is never broadcast). `readReceiptState` surfaces `doNotPay`, `doNotPayReason` and `payGate` from the swap-receipt body; the swap-intents fallback carries no `do_not_pay`, so `doNotPay` is null there. A maker who holds its own receipt read can pass `expiresTs` to have the gate check the cutoff too.
+
+## Swap refusals
+
+`SWAP_REFUSAL_REASONS` is the refusal table (from go.md): a known refusal reason to its plain meaning and the taker's next action. `readSwapRefusal(reply, { status })` (Python `read_swap_refusal(reply, status=)`) classifies a reply, mapping a 503 with no code to `offer_index_warming`, and returns `{ known, reason, status, meaning, action, refusal }`. An unknown reason passes through with `known` false.
+
+- `offer_expired`: the offer expired before the intent registered, so the node did not broadcast the payment and the intent is not registered. Do not pay.
+- `offer_already_filled`, `take_in_progress`, `receipt_held_by_other`, `receipt_expired`, `offer_closed`: the offer or receipt is not yours to pay; do not pay.
+- `offer_index_warming` (503): the node swap index is warming, so the refusal is temporary. Back off and retry the read.
+
+`postSignedReceipt` maps a known refusal (a 4xx, or the named 503 warming) to `status` `refused` with the table entry and `resend` false, instead of the old "unknown, poll". Timeouts and other 5xx stay "unknown, poll". A self-custody re-register reply is read with `readSelfCustodyIntentReply(reply, { status })` (Python `read_self_custody_intent_reply(reply, status=)`): a 409 `offer_expired` means nothing registered (`registered` false, `payOk` false); a 200 re-register with `do_not_pay` true is `registered` true, `payOk` false; other refusals report `payOk` false. The SDK never sends this route and never signs the coordination request.
+
 ## Maker receipts, by hand or by watcher
 
-`signOfferReceipt` builds and signs the receipt for exactly one `(offer, ref)`. It is blocked before the hook when the ref is not the first taker's or the intents read failed. For the hands-off version, see [Maker auto-sign](#maker-auto-sign).
+`signOfferReceipt` builds and signs the receipt for exactly one `(offer, ref)`. It is blocked before the hook when the ref is not the first taker's or the intents read failed. A v1 offer inside the 900 s receipt cutoff is blocked with `receipt_cutoff` and the signer hook is not called (the node will not broadcast a receipt that late); when the offer row has no `expires_ts` the cutoff cannot be checked, so it signs as before and carries a `warning`. Pass `nowTs` to check the cutoff against a known clock. For the hands-off version, see [Maker auto-sign](#maker-auto-sign).
 
 ## Check first, then resend
 
@@ -937,6 +959,12 @@ From the minepoa E176 close (opens about 9 PM PT on Dec 7), close lists include 
 - `resend` is true only for `not_landed` and only while `resendsDone` is 0. A submit is sent at most twice in total. Pass `resendsDone: 1` on the second check.
 - Light on minepoa: one check per timeout by default. `checks` (at most 6) repeats it no faster than every 5 s, inside `maxWaitMs` (at most 120 s). No polling loop.
 - A hosted answer has no txid on the client: read `answered` on your own challenge or `/api/hosted/me` with your key (outside the SDK) first; resend once only if it is false and no job is pending.
+- When the submit was accepted into the edge queue (a 202), pass `queued` (or `submitResult` from `submitSignedTx`: a `queued` status or `reply.queued` true) and, optionally, `submittedAt` (unix seconds). A queued submit that reads 404 is `pending` (the edge still holds it: keep polling, never resend) inside the 120 s hold window from `submittedAt`, and `unknown` after it, never `not_landed`. The SDK never advises a resend for a submit that was queued at the edge. The result carries `queued` and `edgeQueue` in `evidence`.
+- For a grade, a lower `already_graded` count than your `before` snapshot is a drop: graded answers settled or expired. That drop is not proof the grade did not land, so (unless the tx is final) it reads `unknown`, not `not_landed`, and never resends.
+
+### Grading counts
+
+`grading_seats_done` (on `/api/hosted/me`) and `already_graded` (on `/api/hosted/assignments` and `/api/assignments/<addr>`) count grades on answers that are still pending in the current index. They are neither per-epoch nor lifetime totals: when a graded answer settles or expires it leaves the index and the count can fall. Read a fall as settlement, not as a lost grade.
 
 ---
 
@@ -975,6 +1003,8 @@ Or let the offer post start it: pass `receiptSigner` (Python `receipt_signer`) t
 ## When it signs
 
 It signs only when all of these hold: the `swap-intents` read succeeded (not warming), exactly ONE intent is on the offer, that intent is not already `receipt_ready`, the offer is open and unexpired, and the live offer terms equal the expected terms. Otherwise it skips and reports why.
+
+A v1 offer inside the 900 s receipt cutoff (`expiresTs - now` at or below 900) skips with `receipt_cutoff` and stops, on the poll and on the re-read right before signing: the node will not broadcast a receipt that late. A swap v2 offer keeps its own cutoff and this rule is not applied. If a post is rejected with a terminal refusal (`offer_expired`, `offer_closed` or `offer_already_filled`) the watcher stops and never re-posts.
 
 - **Expected terms.** Pass `terms` (`maker`, `amount` or `poa_locked`, `want: { chain, asset, amount, to }`, `expires_ts`, `chain_id`). With no `terms` and an offer row, that row is the expectation. With no `terms` and an offer id, the terms of the first successful read are pinned. `offerTermsOf(row)` normalizes terms; `compareOfferTerms(live, expected)` returns `{ match, mismatches, missing }` and fails closed on a missing field.
 - **Once per ref.** One ref on one offer is signed and posted at most once per process. An unknown post outcome re-reads `swap-intents` for `receipt_ready` and never re-posts.
@@ -1087,6 +1117,11 @@ All of these must hold, on each poll:
 7. No earlier attempt for this `(offer, ref)` exists in this process, the lock store or the journal.
 
 Right before calling the payer it re-reads minepoa and re-checks all of the above. **One payment per ref.** The attempt is recorded before the payer is called, so a crash mid-pay never pays twice. A payer that throws is `pay_unknown` and that ref is never paid again automatically: check your wallet. A payer that returns `false` or `{ ok: false }` is `payer_declined`.
+
+It also fails closed on two WS32 signals, checked before the payer and on the re-read right before paying:
+
+- A node `do_not_pay` (the JSON boolean `true`) on the receipt option, the taker intent row, the offer row or the `readReceipt` result skips with `do_not_pay`: the payment is never broadcast. If you already paid in time, go to the fill, do not pay again.
+- A v1 offer inside the 900 s receipt cutoff (`expiresTs - now` at or below 900) skips with `offer_expiring` and stops: the node will not broadcast a payment that late. A swap v2 offer keeps its own cutoff and this rule is not applied.
 
 ## Options and defaults
 
@@ -2383,7 +2418,9 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `priceFields` | function | `(reply: unknown): PriceFields` | GET /api/v1/price normalized. |
 | `rateLabel` | function | `(rate: number \| null \| undefined): string` | "83%" from a release rate (0 to 1; a value above 1 is already a percent), "No resolved takes" for null. |
 | `readHostedV2SwapTake` | function | `(reply: unknown, opts?: { status?: number }): HostedV2SwapTakeReply` | S11.5 extension item 8: read a hosted vault v2 swap-take reply (POST /api/hosted/swap-take answer), the gap readV2Intent leaves. |
+| `readSelfCustodyIntentReply` | function | `(reply: unknown, opts?: { status?: number }): SelfCustodyIntentReply` | Read a self-custody intent (re-)register reply (pure). |
 | `readStartAgent` | function | `(fetchLike?: unknown, opts?: { signal?: AbortSignal }): Promise<StartAgent>` | Fetch and parse https://poaswap.io/start/agent.json with a caller-supplied fetch. |
+| `readSwapRefusal` | function | `(reply: unknown, opts?: { status?: number }): SwapRefusal` | Classify a swap refusal reply (pure). |
 | `readSwapTx` | function | `(body: unknown): { kind: string \| null; state: string \| null; offer: string \| null; epoch: number \| null; placeholder: boolean; final: boolean }` | Normalize a swap-fill / swap-cancel tx body. |
 | `readV2Fee` | function | `(reply: unknown, opts?: { status?: number; retryAfterHeader?: number }): Record<string, unknown>` | Read a POST /api/wallet/v2/fee reply. |
 | `readV2FeeCheck` | function | `(reply: unknown, opts?: { status?: number }): Record<string, unknown>` | Read a POST /api/wallet/v2/fee-check reply. |
@@ -2394,6 +2431,7 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `readV2StatusGate` | function | `(client: unknown, opts?: { signal?: AbortSignal }): Promise<V2StatusGate & { status: unknown; healthRead: boolean }>` | Optional client helper around v2StatusGate. |
 | `readV2Take` | function | `(reply: unknown, opts?: { status?: number }): { ok: boolean; ref: string \| null; state: string \| null; idempotentReplay: boolean; paid: boolean;...` | Read a POST /api/v1/v2/take reply. |
 | `readV2WalletCheck` | function | `(reply: unknown, opts?: { status?: number }): { ok: boolean; gated: boolean; offer: unknown; chain: string \| null; fee: unknown; method: string \|...` | Read a POST /api/wallet/v2/check reply. |
+| `receiptPayGate` | function | `(reply: unknown, opts?: { expiresTs?: number; nowTs?: number; offerVersion?: number \| string }): ReceiptPayGate` | The pure v1 receipt pay gate. |
 | `recentTrades` | function | `(reply: unknown): RecentTrades` | GET /trades/recent normalized. |
 | `resetUpdateCheck` | function | `(): void` | Clear the cached update check (tests). |
 | `resolveSwapTx` | function | `(minepoa: unknown, id: string, body: unknown, opts?: { cache?: Record<string, unknown>; signal?: AbortSignal }): Promise<{ kind: string \| null; st...` | WS26 item 2: resolve a placeholder swap-fill / swap-cancel body. |
@@ -2407,6 +2445,7 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `SWAP_FEE_BP` | const | `100` | The 1% swap fee. |
 | `SWAP_FLOW_VERSIONS` | const | `readonly ["v1", "v2"]` | The flow shape versions this module reports. |
 | `SWAP_OPS` | const | `Record<string, [string, string, string[]]>` | The table of client.swap operations. |
+| `SWAP_REFUSAL_REASONS` | const | `Readonly<Record<string, SwapRefusalEntry>>` | The swap refusal table (go.md): a known refusal reason to its plain meaning and the taker's next action. |
 | `SWAP_SPEC_VERSION` | const | `string` | Version of the pinned POASwap spec the client was generated from. |
 | `swapFlowShape` | function | `(info: unknown, opts?: { prefer?: "auto" \| "v1"; now?: number \| null }): SwapFlowShape` | swapFlowShape(info, { prefer }): the buy flow shape, feature-detected from a server-info object the caller fetched. |
 | `SWAPS_PATH` | const | `string` | The POAScan path of the swap offer rows. |
@@ -2416,6 +2455,7 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `TAKE_PATHS` | const | `readonly TakePath[]` | The take paths a held or filled swap row can carry: hosted, node or self_custody. |
 | `unsupportedBuyPrepare` | function | `(): BuyPrepareReply` | The normalized reply for a prepare on a POASwap where POASWAP_QUICK_BUY_PREP is off (no /buy/prepare in the live spec): the same shape with unsupported true, so callers branch on reply.unsupported without a thrown NotFou... |
 | `updateNotice` | function | `(latest: string, current: string, kind?: "js" \| "python"): string` | Build the one-line newer-version notice. |
+| `V1_RECEIPT_CUTOFF_S` | const | `900` | The v1 receipt cutoff in seconds (900): inside this window before expiry the node has stopped broadcasting payments, so a taker must not pay. |
 | `V2_ERROR_CODES` | const | `Readonly<Record<string, { kind: V2ErrorKind; retry: boolean; fields: readonly string[]; guidance: string }>>` | code -> { kind, retry, fields, guidance }. |
 | `V2_ERROR_KINDS` | const | `readonly V2ErrorKind[]` | The SDK's own routing vocabulary for a v2 error, independent of the HTTP status: hard the request is wrong as sent; fix it, do not resend as is. |
 | `V2_INTENT` | const | `{` | Constants for the v2 intent path. |
@@ -2559,7 +2599,7 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `quoteToTake` | function | `(client: SwapClient, offerId: string, options?: { signal?: AbortSignal; allowOffMarket?: boolean }): Promise<TakePlan>` | Plan for taking one open offer, as data. |
 | `readMinepoaFill` | function | `(minepoa: unknown, offerId: string, signalOrOpts?: AbortSignal \| { signal?: AbortSignal; cache?: any; timeoutMs?: number; failover?: boolean }, op...` | Read minepoa fill evidence for one offer. |
 | `readOfferState` | function | `(minepoa: unknown, offer: string, signal?: AbortSignal): Promise<string \| null>` | Read minepoa GET /api/swaps/<offer> once and return its state string (open, held, filled, ...) or null. |
-| `readReceiptState` | function | `(minepoa: unknown, offer: string, ref: string, signal?: AbortSignal): Promise<{ read: boolean; receiptReady?: boolean; broadcast?: boolean \| null;...` | Read the receipt state of one intent. |
+| `readReceiptState` | function | `(minepoa: unknown, offer: string, ref: string, signal?: AbortSignal \| ReadReceiptStateOptions, opts?: ReadReceiptStateOptions): Promise<{ read: bo...` | Read the receipt state of one intent. |
 | `RECEIPT_READ_TIMEOUT_MS` | const | `number` | (W14): sign calls took up to 99 s (aa17a7a4, 07:20:26 to 07:22:05 PT Dec 4). |
 | `receiptAge` | function | `(intents: unknown[], options?: { ref?: string \| null; taker?: string \| null; signedAt?: TimeInput; now?: number \| (() => number); offer?: string...` | W19: a receipt that was signed but never broadcast keeps the offer spoken for, and minepoa publishes no receipt expires_at on the intent row. |
 | `receiptGuard` | function | `(client: SwapClient, options: { offer: string; intent: string \| { ref?: string; payment_ref?: string; paymentRef?: string }; offers?: string[]; ag...` | Guard a maker receipt check-in. |
@@ -2819,7 +2859,7 @@ These names are exported at runtime but have no type declaration: `installMakerS
 
 Declared in `index.d.ts`. They have no runtime value.
 
-`AccountView`, `AlertType`, `AlertsApi`, `AutoPayHandle`, `AutoPayOptions`, `AutoSignEvent`, `AutoSignHandle`, `AutoSignOptions`, `AutoSignSkipReason`, `AutoSignSummary`, `BestOffer`, `BestOffers`, `BestQuote`, `BestQuoteLevel`, `BookCost`, `BookCostAsk`, `BookDeltaAsk`, `BookDeltaEvent`, `BookDeltaSnapshot`, `BookDeltaStreamEvent`, `BookDeltas`, `BookPayoutState`, `BookReadState`, `BuyFlowStep`, `BuyPrepareArgs`, `BuyPrepareFee`, `BuyPrepareRefusal`, `BuyPrepareReply`, `BuyPrepareSlot`, `BuyPrepareTx`, `CheckinOutcome`, `ClientOptions`, `CompleteCall`, `ComposeCheckedResult`, `DurableBuild`, `EndStage`, `ErrorClass`, `FastIndex`, `FastIndexBackfill`, `Fee`, `FillEvidence`, `FillResult`, `FreshHealth`, `FreshHealthFeed`, `FxRate`, `HostedCall`, `HostedV2Decision`, `HostedV2ReplyClass`, `HostedV2SwapTakeReply`, `HostedV2SwapTakeRequest`, `IntentCandidate`, `Journal`, `KeyStore`, `LadderPlan`, `LadderRung`, `ListSwapsOptions`, `LockStore`, `LockStoreLike`, `LoopHandle`, `MakerOfferPlan`, `MakerOriginCounts`, `MakerOverview`, `MakerRecord`, `MakerRecordOptions`, `MakerTools`, `NotifiableLoopHandle`, `OfferCandidate`, `OfferStage`, `OfferState`, `OfferStatusVerdict`, `OnceLock`, `OrdersRevokeReply`, `OrdersRevokeSubmitReply`, `OtherTakerIntentCheck`, `PayerHook`, `PayerPayment`, `PendingSwapRow`, `PendingSwaps`, `PendingTakeInput`, `PlanReason`, `PlanStep`, `PnlRow`, `PnlSummary`, `PreflightResult`, `PriceFields`, `QuorumVia`, `QuoteCheckedResult`, `QuoteFee`, `QuoteResult`, `ReceiptGuard`, `RecentTradeRow`, `RecentTrades`, `RefundRow`, `RefundsResult`, `ReleaseReport`, `ReleaseRule`, `ReleaseView`, `RiskAction`, `RiskCaps`, `RiskCheck`, `RiskGate`, `RoutedOfferGuard`, `RoutedOfferLeg`, `ScanClient`, `ScopedReceiptRoute`, `SelfCustodySignPayload`, `SelfCustodySignerHook`, `Settlement`, `SignedReconcile`, `SignedReconcileRow`, `Signer`, `SolanaPaymentDecode`, `SpendablePoa`, `StageEvent`, `StartAgent`, `StateStore`, `StreamEvent`, `StreamOptions`, `SubmissionLanded`, `SubmissionLandedOptions`, `SwapAlert`, `SwapAlertBase`, `SwapAskResult`, `SwapClient`, `SwapDaemonHandle`, `SwapFlowShape`, `SwapFlowSource`, `SwapIssue`, `SwapOfferResult`, `SwapRow`, `SwapStage`, `SwapTakes`, `SwapTtlResult`, `TakeConflict`, `TakeConflictHint`, `TakeErrorSnap`, `TakeFlowOptions`, `TakeFlowResult`, `TakePath`, `TakePlan`, `TakeStashArgs`, `TakeStashReply`, `TakeStashState`, `TimeInput`, `TradeReleaseMode`, `TradeStep`, `TradeTiming`, `TradeWindow`, `UnsignedWrite`, `Unsupported`, `V2Attestations`, `V2CancelGuardResult`, `V2CutoffGuardResult`, `V2ErrorDescriptor`, `V2ErrorKind`, `V2FillCheck`, `V2FillErrorClass`, `V2Intent`, `V2IntentList`, `V2IntentRow`, `V2MinGive`, `V2MinWant`, `V2OfferGuardResult`, `V2OfferRequest`, `V2OutcomeResult`, `V2PauseHeldDecisionResult`, `V2PaymentFeeLeg`, `V2PaymentLeg`, `V2PaymentTransfer`, `V2PaymentVerdict`, `V2PaymentWant`, `V2PreSignGuardResult`, `V2RefSpentGuardResult`, `V2Request`, `V2ReservationLife`, `V2ReservationTtl`, `V2ReservePauseGuardResult`, `V2StatusGate`, `WaitForOfferResult`, `WaitForOptions`, `WaitForResult`, `WaitReadyOptions`, `Warming`, `Warning`, `WatchFillOptions`, `WindowOptions`, `WriteOptions`
+`AccountView`, `AlertType`, `AlertsApi`, `AutoPayHandle`, `AutoPayOptions`, `AutoSignEvent`, `AutoSignHandle`, `AutoSignOptions`, `AutoSignSkipReason`, `AutoSignSummary`, `BestOffer`, `BestOffers`, `BestQuote`, `BestQuoteLevel`, `BookCost`, `BookCostAsk`, `BookDeltaAsk`, `BookDeltaEvent`, `BookDeltaSnapshot`, `BookDeltaStreamEvent`, `BookDeltas`, `BookPayoutState`, `BookReadState`, `BuyFlowStep`, `BuyPrepareArgs`, `BuyPrepareFee`, `BuyPrepareRefusal`, `BuyPrepareReply`, `BuyPrepareSlot`, `BuyPrepareTx`, `CheckinOutcome`, `ClientOptions`, `CompleteCall`, `ComposeCheckedResult`, `DurableBuild`, `EndStage`, `ErrorClass`, `FastIndex`, `FastIndexBackfill`, `Fee`, `FillEvidence`, `FillResult`, `FreshHealth`, `FreshHealthFeed`, `FxRate`, `HostedCall`, `HostedV2Decision`, `HostedV2ReplyClass`, `HostedV2SwapTakeReply`, `HostedV2SwapTakeRequest`, `IntentCandidate`, `Journal`, `KeyStore`, `LadderPlan`, `LadderRung`, `ListSwapsOptions`, `LockStore`, `LockStoreLike`, `LoopHandle`, `MakerOfferPlan`, `MakerOriginCounts`, `MakerOverview`, `MakerRecord`, `MakerRecordOptions`, `MakerTools`, `NotifiableLoopHandle`, `OfferCandidate`, `OfferStage`, `OfferState`, `OfferStatusVerdict`, `OnceLock`, `OrdersRevokeReply`, `OrdersRevokeSubmitReply`, `OtherTakerIntentCheck`, `PayerHook`, `PayerPayment`, `PendingSwapRow`, `PendingSwaps`, `PendingTakeInput`, `PlanReason`, `PlanStep`, `PnlRow`, `PnlSummary`, `PreflightResult`, `PriceFields`, `QuorumVia`, `QuoteCheckedResult`, `QuoteFee`, `QuoteResult`, `ReadReceiptStateOptions`, `ReceiptGuard`, `ReceiptPayGate`, `RecentTradeRow`, `RecentTrades`, `RefundRow`, `RefundsResult`, `ReleaseReport`, `ReleaseRule`, `ReleaseView`, `RiskAction`, `RiskCaps`, `RiskCheck`, `RiskGate`, `RoutedOfferGuard`, `RoutedOfferLeg`, `ScanClient`, `ScopedReceiptRoute`, `SelfCustodyIntentReply`, `SelfCustodySignPayload`, `SelfCustodySignerHook`, `Settlement`, `SignedReconcile`, `SignedReconcileRow`, `Signer`, `SolanaPaymentDecode`, `SpendablePoa`, `StageEvent`, `StartAgent`, `StateStore`, `StreamEvent`, `StreamOptions`, `SubmissionLanded`, `SubmissionLandedOptions`, `SwapAlert`, `SwapAlertBase`, `SwapAskResult`, `SwapClient`, `SwapDaemonHandle`, `SwapFlowShape`, `SwapFlowSource`, `SwapIssue`, `SwapOfferResult`, `SwapRefusal`, `SwapRefusalEntry`, `SwapRow`, `SwapStage`, `SwapTakes`, `SwapTtlResult`, `TakeConflict`, `TakeConflictHint`, `TakeErrorSnap`, `TakeFlowOptions`, `TakeFlowResult`, `TakePath`, `TakePlan`, `TakeStashArgs`, `TakeStashReply`, `TakeStashState`, `TimeInput`, `TradeReleaseMode`, `TradeStep`, `TradeTiming`, `TradeWindow`, `UnsignedWrite`, `Unsupported`, `V2Attestations`, `V2CancelGuardResult`, `V2CutoffGuardResult`, `V2ErrorDescriptor`, `V2ErrorKind`, `V2FillCheck`, `V2FillErrorClass`, `V2Intent`, `V2IntentList`, `V2IntentRow`, `V2MinGive`, `V2MinWant`, `V2OfferGuardResult`, `V2OfferRequest`, `V2OutcomeResult`, `V2PauseHeldDecisionResult`, `V2PaymentFeeLeg`, `V2PaymentLeg`, `V2PaymentTransfer`, `V2PaymentVerdict`, `V2PaymentWant`, `V2PreSignGuardResult`, `V2RefSpentGuardResult`, `V2Request`, `V2ReservationLife`, `V2ReservationTtl`, `V2ReservePauseGuardResult`, `V2StatusGate`, `WaitForOfferResult`, `WaitForOptions`, `WaitForResult`, `WaitReadyOptions`, `Warming`, `Warning`, `WatchFillOptions`, `WindowOptions`, `WriteOptions`
 
 ## `@poascan/sdk/keys-file` (Node only)
 
@@ -2955,7 +2995,9 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `price_fields` | function | `(reply)` | GET /api/v1/price normalized. |
 | `rate_label` | function | `(rate)` | "83%" from a release rate (0 to 1; a value above 1 is already a percent), "No resolved takes" for None. |
 | `read_hosted_v2_swap_take` | function | `(reply, status=None)` | S11.5 extension item 8: read a hosted vault v2 swap-take reply (POST /api/hosted/swap-take answer), the gap read_v2_intent leaves. |
+| `read_self_custody_intent_reply` | function | `(reply, status=None)` | Read a self-custody intent (re-)register reply (pure). |
 | `read_start_agent` | function | `(fetch_like=None, signal=None)` | Fetch and parse https://poaswap.io/start/agent.json with a caller-supplied fetch callable (url -> body dict, or an object with a .json() method). |
+| `read_swap_refusal` | function | `(reply, status=None)` | Classify a swap refusal reply (pure). |
 | `read_swap_tx` | function | `(body)` | Normalize a swap-fill / swap-cancel tx body. |
 | `read_v2_fee` | function | `(reply, status=None, retry_after_header=None)` | Read a POST /api/wallet/v2/fee reply. |
 | `read_v2_fee_check` | function | `(reply, status=None)` | Read a POST /api/wallet/v2/fee-check reply. |
@@ -2966,6 +3008,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `read_v2_status_gate` | function | `(client, signal=None)` | Optional client helper around v2_status_gate. |
 | `read_v2_take` | function | `(reply, status=None)` | Read a POST /api/v1/v2/take reply. |
 | `read_v2_wallet_check` | function | `(reply, status=None)` | Read a POST /api/wallet/v2/check reply. |
+| `receipt_pay_gate` | function | `(reply, expires_ts=None, now_ts=None, offer_version=None)` | The pure v1 receipt pay gate. |
 | `recent_trades` | function | `(reply)` | GET /trades/recent normalized. |
 | `RELEASE_SOURCE` | constant | `dict` | Where a release is read: minepoa /api/swaps/<id> (state filled with its fill txids), never close records (they carry only escrow_refunds). |
 | `resolve_swap_tx` | function | `(minepoa, tx_id, body, cache=None, signal=None)` | WS26 item 2: resolve a placeholder swap-fill / swap-cancel body. |
@@ -2983,6 +3026,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `swap_flow_shape` | function | `(info, prefer='auto', now=None)` | swap_flow_shape(info, prefer="auto", now=None): the buy flow shape, feature-detected from a server-info object the caller fetched. |
 | `SWAP_FLOW_VERSIONS` | constant | `('v1', 'v2')` | The buy flow shape versions swap_flow_shape reports: v1 (the current flow) and v2 (fewer buy approvals). |
 | `SWAP_LIMITS` | constant | `dict` | Frozen shared swap limits the ask and TTL validators enforce: ttl_min 61, ttl_max 2592000, per asset decimals and SDK max ask, and the 2^64 lamport ceiling. |
+| `SWAP_REFUSAL_REASONS` | constant | `dict` | The swap refusal table (go.md): a known refusal reason to its plain meaning and the taker's next action. offer_expired means the node did not broadcast the payment and the intent is not registered. |
 | `SWAP_RELEASE_ON_QUORUM_AT` | constant | `1796500800` | Unix time (12:00 PM PT, Sat Dec 5 2026) when release moves from the next walk to the fifth attestation. |
 | `SWAP_STAGES` | constant | `tuple` | The swap stages from offered to filled. |
 | `swap_takes` | function | `(row)` | The take history of one swap row, normalized. |
@@ -3004,6 +3048,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `TRADE_STEP_MEDIANS_S` | constant | `dict` | Median seconds each trade step took. |
 | `TRADE_STEPS` | constant | `tuple` | The steps of a trade, from take to released. |
 | `unsupported_buy_prepare` | function | `()` | The normalized reply for a prepare on a POASwap where POASWAP_QUICK_BUY_PREP is off (no /buy/prepare in the live spec): the same shape with "unsupported" True, so callers branch on reply["unsupported"] without a raised N... |
+| `V1_RECEIPT_CUTOFF_S` | constant | `900` | The v1 receipt cutoff in seconds (900): inside this window before expiry the node has stopped broadcasting payments, so a taker must not pay. |
 | `v2_cancel_guard` | function | `(expires_ts=None, now_ts=None, params=None)` | Guard a maker cancel of an unfilled v2 offer (the "cancel" guard). |
 | `v2_cutoff_guard` | function | `(expires_ts=None, now_ts=None, chain=None)` | BLOCKER guard for taking a v2 offer: an offer whose remaining life is at or below the per-chain intent cutoff can never be reserved, so a taker must refuse BEFORE signing any payment (nothing is paid). |
 | `V2_ERROR_CODES` | constant | `dict` | Frozen map of a known swap v2 node refusal code to its kind, retry flag, carried fields (min_want and chain, min_give, cancel_after_ts, next_nonce) and a fixed guidance line. |
@@ -3117,7 +3162,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `quote_to_take` | function | `(client, offer_id, allow_off_market=False, v2=False)` | Plan for taking one open offer, as data. |
 | `read_minepoa_fill` | function | `(minepoa, offer_id, cache=None, timeout=8.0)` | Read minepoa fill evidence for one offer. |
 | `read_offer_state` | function | `(minepoa, offer)` | Read minepoa GET /api/swaps/<offer> once and return its state string (open, held, filled, ...) or None. |
-| `read_receipt_state` | function | `(minepoa, offer, ref, timeout=None, role=None, reread_on_timeout=True)` | Read the receipt state of one intent. |
+| `read_receipt_state` | function | `(minepoa, offer, ref, timeout=None, role=None, reread_on_timeout=True, expires_ts=None, now_ts=None, offer_version=None)` | Read the receipt state of one intent. |
 | `receipt_age` | function | `(intents, ref=None, taker=None, signed_at=None, now=None, offer=None)` | W19: a receipt that was signed but never broadcast keeps the offer spoken for, and minepoa publishes no receipt expires_at on the intent row. |
 | `receipt_guard` | function | `(swap, offer, intent, offers=None, agent=None, minepoa=None, check_window=True, intents_read=None, checkin=None, intents_read_at=None, checkin_read...` | Run the release_one check and return go only when exactly one pending intent exists and it matches the expected offer and intent. |
 | `receipt_signed_of` | function | `(status, intent=None)` | True when status or an intent shows the receipt is signed. |
@@ -3186,8 +3231,8 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `read_next_nonce` | function | `(minepoa, address)` | Read minepoa GET /api/nonce/<addr> (read only). |
 | `receipt_message` | function | `(offer, offer_id=None, taker=None, ref=None, chain_id='poa-mainnet-1', amount_micros=None)` | The maker release receipt message, exactly as the engine verifies it (poa-cli externalReceiptMsg): "poa-swapfill-v1:" + canonical({chain_id, offer, maker, taker, poa_amount, want_chain, want_asset, want_amount, want_to,... |
 | `resolve_offer_version` | function | `(minepoa, offer, cache=None)` | Resolve a swap offer's version from the signed offer body at /api/explorer/tx/<offer> (read-only, cached). |
-| `self_custody_broadcast_gate` | function | `(minepoa, offer, ref, taker=None, receipt=None, recv_sig=None, offer_row=None, chain_id=None)` | Taker side, self-custody payment gate (0.6.8 other_taker_intent guard, plus receipt verification). |
-| `sign_offer_receipt` | function | `(minepoa, offer, offer_id=None, ref=None, taker=None, receipt_signer=None, chain_id=None, allow_later=False, intents_read=None)` | Maker side, self-custody: sign the release receipt for exactly ONE intent (offer, ref) through the caller's receipt signer hook. |
+| `self_custody_broadcast_gate` | function | `(minepoa, offer, ref, taker=None, receipt=None, recv_sig=None, offer_row=None, chain_id=None, receipt_reply=None, now_ts=None, now=<built-in functi...` | Taker side, self-custody payment gate (0.6.8 other_taker_intent guard, plus receipt verification). |
+| `sign_offer_receipt` | function | `(minepoa, offer, offer_id=None, ref=None, taker=None, receipt_signer=None, chain_id=None, allow_later=False, intents_read=None, now_ts=None, now=<b...` | Maker side, self-custody: sign the release receipt for exactly ONE intent (offer, ref) through the caller's receipt signer hook. |
 | `sign_tx` | function | `(built, signer)` | Hand the signing bytes of an unsigned tx to the caller's signer hook and attach the returned signature. |
 | `submit_signed_tx` | function | `(minepoa, signed, approve=None, dry_run=True, send=None, timeout=180.0, receipt_signer=None, auto_sign=None, auto_sign_options=None)` | Submit a signed PoA tx: POST /api/submit {kind: "tx", body}. |
 | `submit_v2_intent` | function | `(minepoa, signed_fill, approve=None, dry_run=True, send=None, timeout=180.0, fill_ts=None, node_now_ts=None, now=<built-in function time>, max_fill...` | S11.5 item 2: the self-custody v2 intake client. |

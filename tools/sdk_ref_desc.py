@@ -50,6 +50,8 @@ DESC = {
     "SWAP_V2_FIELDS": "The self-custody tx fields that mean swap v2 when present on a swap-offer or swap-fill builder input: v, release, raw, proof.",
     "SWAP_V2_MIN_WANT": "Per (asset, chain) minimum v2 want as whole-asset decimal strings (SOL 0.001 on solana, ETH 0.0001 on ethereum and 0.00001 on base); operator-tunable, the node min_want wins when it refuses.",
     "SWAP_V2_MIN_GIVE": "The SDK default minimum give (POA lock) for a NEW v2 offer as a whole-POA decimal string (1); the node min_give wins when it refuses, and existing offers are not re-checked.",
+    "V1_RECEIPT_CUTOFF_S": "The v1 receipt cutoff in seconds (900): inside this window before expiry the node has stopped broadcasting payments, so a taker must not pay.",
+    "SWAP_REFUSAL_REASONS": "The swap refusal table (go.md): a known refusal reason to its plain meaning and the taker's next action. offer_expired means the node did not broadcast the payment and the intent is not registered.",
     "V2_ERROR_CODES": "Frozen map of a known swap v2 node refusal code to its kind, retry flag, carried fields (min_want and chain, min_give, cancel_after_ts, next_nonce) and a fixed guidance line.",
     "V2_ERROR_KINDS": "The routing kinds a swap v2 error sorts into: hard, resign, conflict, reserved, mine, paused, retryable, reauth.",
     "isV2ErrorCode": "True when a code is a recognized swap v2 error code.",

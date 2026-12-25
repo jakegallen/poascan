@@ -50,6 +50,11 @@ All of these must hold, on each poll:
 
 Right before calling the payer it re-reads minepoa and re-checks all of the above. **One payment per ref.** The attempt is recorded before the payer is called, so a crash mid-pay never pays twice. A payer that throws is `pay_unknown` and that ref is never paid again automatically: check your wallet. A payer that returns `false` or `{ ok: false }` is `payer_declined`.
 
+It also fails closed on two WS32 signals, checked before the payer and on the re-read right before paying:
+
+- A node `do_not_pay` (the JSON boolean `true`) on the receipt option, the taker intent row, the offer row or the `readReceipt` result skips with `do_not_pay`: the payment is never broadcast. If you already paid in time, go to the fill, do not pay again.
+- A v1 offer inside the 900 s receipt cutoff (`expiresTs - now` at or below 900) skips with `offer_expiring` and stops: the node will not broadcast a payment that late. A swap v2 offer keeps its own cutoff and this rule is not applied.
+
 ## Options and defaults
 
 | JavaScript | Python | Default | Meaning |

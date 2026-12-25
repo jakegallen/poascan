@@ -2039,6 +2039,86 @@
    "id": "ws30_hung_take_adopt",
    "fn": "v2_hung_take_recovery",
    "kwargs": {"intent_list": {"intents": [{"ref": "r1", "taker": "ME", "state": "broadcast"}]}, "taker": "ME"}
+  },
+  {
+   "id": "ws32_gate_cutoff_900_refused",
+   "fn": "receipt_pay_gate",
+   "kwargs": {"reply": {"receipt_ready": true}, "expires_ts": 1000, "now_ts": 100}
+  },
+  {
+   "id": "ws32_gate_cutoff_901_allowed",
+   "fn": "receipt_pay_gate",
+   "kwargs": {"reply": {"receipt_ready": true}, "expires_ts": 1001, "now_ts": 100}
+  },
+  {
+   "id": "ws32_gate_do_not_pay_bool",
+   "fn": "receipt_pay_gate",
+   "kwargs": {"reply": {"do_not_pay": true, "broadcast": true}}
+  },
+  {
+   "id": "ws32_gate_do_not_pay_string_ignored",
+   "fn": "receipt_pay_gate",
+   "kwargs": {"reply": {"do_not_pay": "true"}, "expires_ts": 5000, "now_ts": 100}
+  },
+  {
+   "id": "ws32_gate_do_not_pay_reason_map",
+   "fn": "receipt_pay_gate",
+   "kwargs": {"reply": {"do_not_pay": true, "reason": "offer_closed"}}
+  },
+  {
+   "id": "ws32_gate_v2_not_refused",
+   "fn": "receipt_pay_gate",
+   "kwargs": {"reply": {"v": 2}, "expires_ts": 1000, "now_ts": 100}
+  },
+  {
+   "id": "ws32_gate_hold_passed",
+   "fn": "receipt_pay_gate",
+   "kwargs": {"reply": {"hold_until": 50}, "now_ts": 100}
+  },
+  {
+   "id": "ws32_gate_hold_clamped",
+   "fn": "receipt_pay_gate",
+   "kwargs": {"reply": {"hold_until": 9999, "receipt_ready": true}, "expires_ts": 1000, "now_ts": 50}
+  },
+  {
+   "id": "ws32_gate_unknown_expiry",
+   "fn": "receipt_pay_gate",
+   "kwargs": {"reply": {"receipt_ready": true}}
+  },
+  {
+   "id": "ws32_refusal_known",
+   "fn": "read_swap_refusal",
+   "kwargs": {"reply": {"reason": "take_in_progress"}}
+  },
+  {
+   "id": "ws32_refusal_warming_503",
+   "fn": "read_swap_refusal",
+   "kwargs": {"reply": {}, "status": 503}
+  },
+  {
+   "id": "ws32_refusal_unknown",
+   "fn": "read_swap_refusal",
+   "kwargs": {"reply": {"reason": "some_new_code"}}
+  },
+  {
+   "id": "ws32_intent_409_expired",
+   "fn": "read_self_custody_intent_reply",
+   "kwargs": {"reply": {"reason": "offer_expired"}, "status": 409}
+  },
+  {
+   "id": "ws32_intent_200_do_not_pay",
+   "fn": "read_self_custody_intent_reply",
+   "kwargs": {"reply": {"do_not_pay": true}, "status": 200}
+  },
+  {
+   "id": "ws32_intent_other_refusal",
+   "fn": "read_self_custody_intent_reply",
+   "kwargs": {"reply": {"reason": "take_in_progress"}, "status": 409}
+  },
+  {
+   "id": "ws32_intent_clean",
+   "fn": "read_self_custody_intent_reply",
+   "kwargs": {"reply": {"receipt_ready": true}, "status": 200}
   }
  ]
 }

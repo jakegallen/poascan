@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, makerOfferPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, validateSwapAsk, validateSwapTtl, validateSwapOffer, isSwapV2Offer, v2RefSpentGuard, v2PreSignGuard, v2Outcome, deltaStreamEvent, pendingSwaps, v2ErrorOf, checkSwapV2MinWant, checkSwapV2MinGive, checkSwapV2CancelGrace, hostedV2Decision, classifyHostedV2Reply, buildHostedV2SwapTake, readHostedV2SwapTake, paymentLandedMark, v2StatusGate, parseStartAgent, v2FeeUnlock, readV2Fee, readV2Take, v2SwapRowFields, readSwapTx, v2HungTakeRecovery } from "../js/src/index.js";
+import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, makerOfferPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, validateSwapAsk, validateSwapTtl, validateSwapOffer, isSwapV2Offer, v2RefSpentGuard, v2PreSignGuard, v2Outcome, deltaStreamEvent, pendingSwaps, v2ErrorOf, checkSwapV2MinWant, checkSwapV2MinGive, checkSwapV2CancelGrace, hostedV2Decision, classifyHostedV2Reply, buildHostedV2SwapTake, readHostedV2SwapTake, paymentLandedMark, v2StatusGate, parseStartAgent, v2FeeUnlock, readV2Fee, readV2Take, v2SwapRowFields, readSwapTx, v2HungTakeRecovery, receiptPayGate, readSwapRefusal, readSelfCustodyIntentReply } from "../js/src/index.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const vectors = JSON.parse(readFileSync(join(HERE, "vectors.json"), "utf8"));
@@ -115,6 +115,11 @@ const FNS = {
   v2_swap_row_fields: (c) => { const r = v2SwapRowFields((c.kwargs || {}).row); return { fee_bp_basis: r.feeBpBasis, fee_bp_basis_known: r.feeBpBasisKnown, state_label: r.stateLabel, cancelled: r.cancelled, expired: r.expired }; },
   read_swap_tx: (c) => { const r = readSwapTx((c.kwargs || {}).body); return { kind: r.kind, state: r.state, offer: r.offer, placeholder: r.placeholder, final: r.final }; },
   v2_hung_take_recovery: (c) => { const k = c.kwargs || {}; const r = v2HungTakeRecovery({ intentList: k.intent_list, stored: k.stored, taker: k.taker }); return { adopt: r.adopt, resign: r.resign, by_you: r.byYou, state: r.state }; },
+  // WS32 (SDK alignment to minepoa v0.167.0-wal): the pure v1 pay gate, swap refusal table and self-custody intent reply reader. Free-text
+  // next/meaning/action strings are left out of the comparison (identical across languages, not load-bearing for parity).
+  receipt_pay_gate: (c) => { const k = c.kwargs || {}; const r = receiptPayGate(k.reply, { expiresTs: k.expires_ts, nowTs: k.now_ts, offerVersion: k.offer_version }); return { pay_ok: r.payOk, do_not_pay: r.doNotPay, reason: r.reason, receipt_ready: r.receiptReady, hold_until: r.holdUntil, cutoff_ts: r.cutoffTs, remaining_s: r.remainingS, already_paid_hint: r.alreadyPaidHint }; },
+  read_swap_refusal: (c) => { const k = c.kwargs || {}; const r = readSwapRefusal(k.reply, { status: k.status }); return { known: r.known, reason: r.reason, status: r.status }; },
+  read_self_custody_intent_reply: (c) => { const k = c.kwargs || {}; const r = readSelfCustodyIntentReply(k.reply, { status: k.status }); return { registered: r.registered, pay_ok: r.payOk, reason: r.reason, do_not_pay: r.doNotPay, status: r.status }; },
 };
 
 const out = { version: pkgVersion, cases: [] };
