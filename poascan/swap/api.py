@@ -777,6 +777,12 @@ def _r10():
     fn = getattr(H, "swap_v2_round10_on", None)
     return bool(fn and fn())
 
+def _r11():
+    """WS31: Round 11 on (host hook, gated under POASCAN_SWAP_V2). A host without the hook, or the flag off, reads False,
+    so the cache version keeps folding swap_flag_version and _overlay_sig stays the Round 10 shape (byte-identical)."""
+    fn = getattr(H, "swap_v2_round11_on", None)
+    return bool(fn and fn())
+
 def _v2_seen_add(oid):
     with _V2_SEEN_LOCK:
         if oid in _V2_SEEN:
@@ -824,13 +830,24 @@ def _overlay_remember(offer):
     if prev is None:
         return True
     p = prev[1]
+    if _r11():
+        # WS31 item 2c: report a change (so the caller drops the /swaps pins) when ANY remembered field changed, not only
+        # a higher-rank status or a v2 upgrade, so a same-status detail update (state_label, taker_credit, node_state,
+        # fill_txid, outcome, ...) refreshes the list and the warmed /swaps page within the warm cadence (target 15 s).
+        return any(snap.get(k) != p.get(k) for k in _OVERLAY_KEYS)
     return snap["_rank"] > p.get("_rank", 0) or (snap.get("version") == 2 and p.get("version") != 2)
 
 def _overlay_sig():
-    """A stable signature of the overlay (offer id, status, version per entry), folded into _version() so a cached list
-    rebuilds when a detail moves an offer forward. Empty tuple when nothing is remembered."""
+    """A stable signature of the overlay, folded into _version() so a cached list rebuilds when a detail changes.
+    Round 10: (offer id, status, version) per entry, so the list follows a rank/version move. Round 11 (item 2c): every
+    _OVERLAY_KEYS value per entry (which includes outcome), so a detail that changes state_label, taker_credit,
+    node_state, fill_txid or outcome WITHOUT changing status or version still invalidates the cached list, and the list
+    and /swaps follow a detail change within CACHE_TTL. Empty tuple when nothing is remembered."""
     with _OVERLAY_LOCK:
-        return tuple((k, v[1].get("status"), v[1].get("version")) for k, v in _OVERLAY.items())
+        items = list(_OVERLAY.items())
+    if _r11():
+        return tuple((k, tuple(v[1].get(x) for x in _OVERLAY_KEYS)) for k, v in items)
+    return tuple((k, v[1].get("status"), v[1].get("version")) for k, v in items)
 
 def _is_refunded(d):
     """WS29 item 2 (round3): a refunded offer or a refunded dead fill. A refunded dead fill keeps status "filled" with
@@ -969,9 +986,18 @@ def _version():
     v = H.q1("SELECT (SELECT MAX(updated) FROM swaps) AS u, (SELECT COUNT(*) FROM swaps) AS n, (SELECT COUNT(*) FROM swap_events) AS e, "
              "(SELECT COALESCE(SUM(final), 0) FROM swap_events) AS f, (SELECT COALESCE(SUM(dropped), 0) FROM swap_events) AS d") or {}
     fl = H.fetch_log(C.SWAPS_EP)
+    # WS31 item 2a: with Round 11 on, the swap cache version no longer folds the per-read swap_flag_version() (which
+    # moves on every POASwap status poll, so each /api/swaps and /api/swaps/<id> copy went stale within seconds and a
+    # busy detail could not be served from cache). Instead fold a flag CONTENT version that moves only when the
+    # row-affecting flag fields change (status, swaps_live, v2_write_ok, v2_take_ok), with CACHE_TTL still the 30 s time
+    # bound. Off by default this is the original swap_flag_version(), so the version is byte-identical to 8864e027.
+    if _r11() and hasattr(H, "swap_flag_content_version"):
+        flagv = H.swap_flag_content_version()
+    else:
+        flagv = H.swap_flag_version() if hasattr(H, "swap_flag_version") else None
     ver = (v.get("u"), v.get("n"), v.get("e"), v.get("f"), v.get("d"), fl.get("last_ok"), fl.get("last_err"), fl.get("fails"),
            tuple(H.blob_ts(k) for k in ("fx", "chains", "status", "epochs")) if hasattr(H, "blob_ts") else None,
-           H.swap_flag_version() if hasattr(H, "swap_flag_version") else None)   # the host's swap flag (POAScan: each POASwap read)
+           flagv)   # the host's swap flag (POAScan: each POASwap read, or the stable flag content under Round 11)
     if _r8_or_r9():                              # WS27 item 6 / WS28 item A: fold the remembered-ingested set into the
         ver = ver + (_ingested_sig(),)           # version (Round 8 or Round 9) so a just-remembered offer cannot be omitted
     if _r10():                                   # WS29 item 2: fold the detail overlay so a cached list rebuilds when a

@@ -114,6 +114,11 @@ def swap_flag():
 def swap_flag_version():
     from .. import swapflag as _F
     return _F.version()
+def swap_flag_content_version():
+    """WS31 item 2a: the stable flag-content signature (moves only when status/swaps_live/v2_write_ok/v2_take_ok change),
+    for the Round 11 swap cache version so a per-read poll no longer evicts a fresh /api/swaps or detail copy."""
+    from .. import swapflag as _F
+    return _F.content_version()
 def swap_v2_on():
     """WS9 (POASCAN_SWAP_V2, off by default): whether the attested swap v2 version/release_mode fields are exposed on
     the swap rows. A host without this hook reads off (no v2 fields)."""

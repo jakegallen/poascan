@@ -319,3 +319,6 @@ swap_v2_round10_cancel_test.py
 swap_v2_round10_chains_test.py
 swap_v2_round10_headers_test.py
 swap_v2_round11_price_test.py
+swap_v2_round11_cache_test.py
+swap_v2_round11_serve_test.py
+swap_v2_round11_stale_tag_test.py

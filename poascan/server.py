@@ -172,6 +172,15 @@ def _round10_srv():
     except Exception:
         return False
 
+def _round11_srv():
+    """WS31: POASCAN_SWAP_V2_ROUND11_FIXES on AND POASCAN_SWAP_V2 on. Off by default, so the Round 11 load-resilience
+    serving (stale-on-version-move for a detail) is dormant and every response is byte-identical to 8864e027."""
+    try:
+        from . import swapv2 as _SV2
+        return _SV2.round11_on()
+    except Exception:
+        return False
+
 def _chains_body():
     """WS29 item 5: the /api/chains (and /api/v1/chains) body with an in-memory last-good copy, so a shed or DB-locked
     blob read never blanks the map, plus the additive chains_as_of (ISO UTC of the last good chains read) and chains_age_s
@@ -2145,6 +2154,19 @@ class H(BaseHTTPRequestHandler):
         except Exception:
             return False
         if cached is None:
+            # WS31 item 2b: a detail (/api/swaps/<id>) whose cache version moved but has a recent completed copy is
+            # served from last-good with no heavy slot and one background rebuild, so a busy detail that HAS a stored
+            # copy never sheds to 503 while the pool is full. Bounded by _SWAP_LASTGOOD_MAX_AGE_R10 (600 s); a true cold
+            # miss (no copy) falls through to the normal gated build, which 503s only when the pool is also full. The
+            # list path keeps fresh-only here (its stale path is _swap_stale). The Round 9 security checks above
+            # (cf_origin / key_guard / ?segment=) already made a request they would refuse fall through.
+            if _round11_srv() and p != "/api/swaps":
+                hit = _swap_lastgood_hit(p)
+                if hit is not None and hit[1] <= _SWAP_LASTGOOD_MAX_AGE_R10:
+                    _swap_bg_rebuild(p)
+                    self.send(200, hit[0], "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*",
+                              "X-Stale": "true", "Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "X-POAScan-Copy": "last-good"})
+                    return True
             return False
         return self._serve_swap_cached(p, qs, cached)
     def _serve_swap_cached(self, p, qs, cached):

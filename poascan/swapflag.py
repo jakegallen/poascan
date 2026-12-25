@@ -68,6 +68,17 @@ def version():
     """Moves on every read of POASwap's status (a new copy, a 304 or an error), so cached swap responses rebuild."""
     with _lock: return (_state["ok_ts"], _state["err"], id(_state["body"]))
 
+def content_version():
+    """WS31 item 2a: a stable signature of the flag that moves ONLY when the fields that affect swap rows change (status,
+    swaps_live, v2_write_ok, v2_take_ok), not on every poll like version(). Round 11 folds this into the swap cache
+    version so a /api/swaps or /api/swaps/<id> copy is not evicted on every 60 s POASwap poll (CACHE_TTL is still the
+    time bound). Read-only, no network: it reads the last good copy in memory. None when nothing has been read yet."""
+    with _lock:
+        d = _state["body"]
+    if not isinstance(d, dict):
+        return None
+    return (d.get("status"), d.get("swaps_live"), d.get("v2_write_ok"), d.get("v2_take_ok"))
+
 def _iso(t): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t)) if t else None
 
 def current(now=None, live=True):
