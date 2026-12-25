@@ -126,6 +126,10 @@ FNS = {
     "sdk_user_agent": lambda c: poascan.sdk_user_agent(*c["args"]),
     # WS33 item 6: build_self_custody_fill refuses any v other than 2 with v2_unknown_version, in lockstep with JS.
     "self_custody_fill_guard": lambda c: _self_custody_fill_guard(c.get("kwargs", {})),
+    # WS34 item 12: canonical number/undefined parity (the number comes from vectors.json, so both runners format one value).
+    "poa_canonical": lambda c: poascan.poa_canonical(c["args"][0]),
+    # WS34 item 11: the pure v2 fill offer-row safety classifier. now is seconds in the vector (Python uses seconds directly).
+    "v2_fill_offer_row_reason": lambda c: poascan.v2_fill_offer_row_reason((c.get("kwargs") or {}).get("offer_row"), proof_chain=(c.get("kwargs") or {}).get("proof_chain"), now=(c.get("kwargs") or {}).get("now")),
 }
 
 

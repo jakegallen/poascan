@@ -963,8 +963,11 @@ def spendable_from_row(address, row):
             "as_of": as_of, "stale": stale, "found": bool(found), "warning": warning, "raw": row}
 
 
+_V2_TIME_CUTOFF_S = {"solana": 900, "ethereum": 3600, "base": 3600}   # WS34 item 7: v2 time_left uses the chain cutoff, not the v1 300 s
+
+
 def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_off_market=False, address=None, size=None, last_take_error=None, nonce_account_known=None, taker=None, payment_ref=None, minepoa=None,
-              last_take_at=None, now=None, v2=False):
+              last_take_at=None, now=None, v2=False, allow_stale_balance=False):
     """One pre-flight: swaps available, the pinned offer still on the book and unheld with a verified payout, time left, and the funding need and
     nonce rent from a read-only compose. Accepts a SwapClient or a Client (uses client.swap). When address is set, checks spendable POA
     against size when a public read is available, otherwise warns. Never invents a balance. Fails closed: anything unreadable is a failed check.
@@ -1013,7 +1016,13 @@ def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_o
                     warnings.append({"code": "off_market", "msg": om["reason"]})
                 exp = a.get("exp") or a.get("expires_ts")
                 left = exp - time.time() if isinstance(exp, (int, float)) else None
-                add("time_left", left is None or left >= 300, f"{round(left / 60)} min left" if left is not None else "expiry not reported")
+                # WS34 item 7: a missing expiry fails closed (expiry_unknown), not passes; for v2 the floor is the chain
+                # cutoff (900 s solana, 3600 s ethereum and base), v1 keeps 300 s.
+                tl_cutoff = (_V2_TIME_CUTOFF_S.get(str(a.get("chain") or "").lower(), 300) if v2 else 300)
+                if left is None:
+                    add("time_left", False, "expiry_unknown: the offer row has no expires_ts")
+                else:
+                    add("time_left", left >= tl_cutoff, f"{round(left / 60)} min left")
         except Exception as e:
             br = book_read_state(getattr(e, "body", None), e)
             if br["unconfirmed"] or getattr(e, "status", None) == 503:
@@ -1058,7 +1067,9 @@ def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_o
     elif isinstance(st, dict):
         warnings.append({"code": "no_trade_window", "msg": "the status did not report a trade_window: timing is unchecked"})
     poa_size = size if size is not None else (amount if side == "sell" else ((ask or {}).get("poa") if ask else None))
-    if address:
+    # WS34 item 7: only the maker (side "sell") locks POA, so only a sell preflight checks poa_balance; a taker (side
+    # "buy") pays SOL/ETH and never fails on its POA balance. A stale non-zero balance fails closed unless allow_stale_balance.
+    if address and side == "sell":
         try:
             bal = spendable_poa(client, address, scan=scan_of(client) or scan_of(swap))
             if bal.get("poa") is None and bal.get("spendable") is None:
@@ -1071,10 +1082,15 @@ def preflight(client, offer_id=None, pair=None, side="buy", amount=None, allow_o
                 except (TypeError, ValueError):
                     need = None
                 have = bal.get("spendable") if bal.get("spendable") is not None else bal.get("poa")
-                if need is not None and have is not None:
+                if need is not None and have is not None and bal.get("stale") and not allow_stale_balance:
+                    add("poa_balance", False, f"poa_balance_stale: spendable POA read is stale (as_of {bal.get('as_of') or 'unknown'}); not trusted to cover size {need}. Pass allow_stale_balance to accept it with a warning.")
+                    warnings.append({"code": "poa_balance_stale", "msg": f"spendable POA read is stale (as_of {bal.get('as_of') or 'unknown'})"})
+                elif need is not None and have is not None:
                     enough = have >= need
                     add("poa_balance", enough, f"spendable {have} POA covers size {need}" if enough else f"spendable {have} POA is below size {need}")
-                if bal.get("stale"):
+                    if bal.get("stale"):
+                        warnings.append({"code": "poa_balance_stale", "msg": f"spendable POA read is stale (as_of {bal.get('as_of') or 'unknown'})"})
+                elif bal.get("stale"):
                     warnings.append({"code": "poa_balance_stale", "msg": f"spendable POA read is stale (as_of {bal.get('as_of') or 'unknown'})"})
             elif bal.get("stale"):
                 warnings.append({"code": "poa_balance_stale", "msg": f"spendable POA read is stale (as_of {bal.get('as_of') or 'unknown'})"})

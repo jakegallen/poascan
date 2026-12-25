@@ -36,6 +36,38 @@ def _js_string(s):
     return out
 
 
+def _ecma_number(v):
+    """WS34 item 7: format a finite float exactly as ECMAScript Number::toString (and JSON.stringify), so JS poaCanonical
+    and Python poa_canonical produce the same signing text and the same v2 txid for small amounts. Decimal form for an
+    exponent (n) in (-6, 21], exponent form otherwise, with no zero padding in the exponent, -0 as "0", and the shortest
+    round-tripping digits (from Python repr). The integral and NaN/inf cases are handled by the caller."""
+    if v == 0:
+        return "0"                       # 0.0 and -0.0 both render as "0", as JSON.stringify does
+    neg = v < 0
+    r = repr(-v if neg else v)
+    mant, _e, exps = r.partition("e")    # Python repr uses a lowercase 'e'; no match leaves exps empty
+    exp = int(exps) if exps else 0
+    intp, _dot, frac = mant.partition(".")
+    raw = int(intp + frac)
+    e10 = exp - len(frac)                # value = raw * 10 ** e10
+    while raw and raw % 10 == 0:         # drop trailing zeros so raw is the significant-digit integer
+        raw //= 10
+        e10 += 1
+    s = str(raw)
+    k = len(s)
+    n = e10 + k                          # value = s * 10 ** (n - k); n is the ECMAScript exponent
+    if k <= n <= 21:
+        out = s + "0" * (n - k)
+    elif 0 < n <= 21:
+        out = s[:n] + "." + s[n:]
+    elif -6 < n <= 0:
+        out = "0." + "0" * (-n) + s
+    else:
+        e = n - 1
+        out = (s if k == 1 else s[0] + "." + s[1:]) + "e" + ("+" if e >= 0 else "-") + str(abs(e))
+    return "-" + out if neg else out
+
+
 def poa_canonical(v):
     """Canonical JSON: keys sorted at every level, no spaces. Identical to poa-cli.mjs canonical()."""
     if isinstance(v, (list, tuple)):
@@ -55,7 +87,7 @@ def poa_canonical(v):
             return "null"
         if v.is_integer() and abs(v) < 1e21:
             return str(int(v))
-        return repr(v)
+        return _ecma_number(v)           # WS34 item 7: ECMAScript Number::toString, not repr (which wrote 1e-05 / 1e-07)
     return json.dumps(v)
 
 
@@ -1178,6 +1210,44 @@ def self_custody_broadcast_gate(minepoa, offer, ref, taker=None, receipt=None, r
             "reasons": reasons, "sent": False}
 
 
+_V2_FILL_CUTOFF_S = {"solana": 900, "ethereum": 3600, "base": 3600}   # WS34 item 4: matches poascan/swapv2.py V2_CUTOFF_S
+_V2_HOLD_STATES = frozenset(("reserved", "broadcast", "landed"))
+
+
+def v2_fill_offer_row_reason(offer_row, proof_chain=None, now=None):
+    """WS34 item 4 (0.10.2): fail-closed safety check for a v2 self-custody fill when the caller supplies an offer_row.
+    Returns a SwapV2UnsupportedError reason string, or None when the row is safe to build. Pure: reads only the offer row
+    fields; never signs, holds a key, broadcasts or logs proof.raw. Reasons (in order): offer_not_open (status present and
+    not "open"); offer_not_takeable (takeable is False); offer_reserved (reservation_state reserved/broadcast/landed, or
+    reservation_stale is True); offer_inside_cutoff (expires_ts within the chain cutoff of now, or past); offer_expiry_unknown
+    (expires_ts missing on a v2 row); chain_mismatch (proof.chain present and different from the offer row's chain,
+    case-insensitive). now is seconds (default time.time()). With no offer_row the caller skips this (unchanged from 0.10.1)."""
+    if not isinstance(offer_row, dict):
+        return None
+    body = offer_row["body"] if isinstance(offer_row.get("body"), dict) else offer_row
+    status = offer_row.get("status")
+    if status is not None and status != "open":
+        return "offer_not_open"
+    if offer_row.get("takeable") is False:
+        return "offer_not_takeable"
+    if offer_row.get("reservation_state") in _V2_HOLD_STATES or offer_row.get("reservation_stale") is True:
+        return "offer_reserved"
+    chain = str(offer_row.get("chain") if offer_row.get("chain") is not None else body.get("chain") or "").lower()
+    cutoff = _V2_FILL_CUTOFF_S.get(chain)
+    expires_ts = offer_row.get("expires_ts")
+    if expires_ts is None:
+        expires_ts = body.get("expires_ts")
+    now_s = int(now if now is not None else time.time())
+    if expires_ts is not None:
+        if cutoff is not None and (int(expires_ts) - now_s) <= cutoff:
+            return "offer_inside_cutoff"
+    else:
+        return "offer_expiry_unknown"
+    if proof_chain is not None and str(proof_chain) != "" and chain and str(proof_chain).lower() != chain:
+        return "chain_mismatch"
+    return None
+
+
 def build_self_custody_fill(minepoa, signer=None, from_=None, offer=None, chain=None, ref=None, recv_sig=None, receipt=None, taker=None,
                             offer_row=None, nonce=None, cid=None, ts=None, now=time.time, chain_id=None, v=None, raw=None, proof=None,
                             offer_version_cache=None):
@@ -1194,6 +1264,14 @@ def build_self_custody_fill(minepoa, signer=None, from_=None, offer=None, chain=
     if wants_v2:
         if recv_sig is not None:
             raise SwapV2UnsupportedError("recv_sig is not used on a v2 fill; the node answers v2_bad_request", reason="v2_bad_request")
+        # WS34 item 4 (0.10.2): when offer terms are supplied, fail closed BEFORE building if the offer is not open/takeable,
+        # is reserved or reservation-stale, is inside its chain cutoff or has an unknown expiry, or the proof chain differs.
+        # No offer_row: behavior unchanged from 0.10.1. Nothing is signed; proof.raw is never read or logged here.
+        if offer_row is not None:
+            _pchain = proof.get("chain") if isinstance(proof, dict) and proof.get("chain") is not None else chain
+            _reason = v2_fill_offer_row_reason(offer_row, proof_chain=_pchain, now=now() if callable(now) else now)
+            if _reason:
+                raise SwapV2UnsupportedError("v2 fill refused by the offer-row safety check (%s); do not pay" % _reason, reason=_reason)
         built = build_unsigned_tx(minepoa, "swap-fill", from_=from_, signer=signer, nonce=nonce, cid=cid, ts=ts, now=now, offer=offer, v=2,
                                   proof=proof if isinstance(proof, dict) else {"chain": chain, "ref": ref, "raw": raw})
         return {**built, "offer_row": offer_row, "experimental": True}
