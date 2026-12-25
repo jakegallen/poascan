@@ -107,6 +107,33 @@ def enrich(rows, detail=False):
     return rows
 
 V2_INTENTS_MAX = 25   # cap the on-demand intent reads per build: open v2 offers are few, so this is never a full-book poll
+_V2_RESV_DUST_POA = 1000.0   # WS34 item 3: an open v2 offer below this POA is dust; non-dust offers are read first
+_V2_RESV_ROT = [0]           # WS34 item 3: a per-process cursor so cache misses are read round-robin across builds
+
+def _hardening():
+    """WS34: the pre-mainnet hardening flag, read through the host hook (a host without it reads off). Off by default so
+    _apply_v2_reservation reads open v2 rows in list order with no stale marker, byte-identical to 405cd558."""
+    f = getattr(H, "swap_pre_mainnet_hardening_on", None)
+    return bool(f()) if f else False
+
+def _rotate(lst, r):
+    """lst rotated left by r positions (r is reduced modulo len), so a later build starts where the last left off. Pure."""
+    if not lst:
+        return lst
+    r %= len(lst)
+    return lst[r:] + lst[:r]
+
+def _v2_reservation_order(open_v2):
+    """WS34 item 3: order the open v2 rows for the bounded reservation reads: non-dust (>= 1000 POA) newest first, then
+    dust newest first, each tier rotated by the per-process cursor so an offer skipped in one build (past the cap) is read
+    in a later one. Advances the cursor by V2_INTENTS_MAX. Pure except the cursor bump."""
+    def ts(r):
+        return r.get("created_ts") or r.get("first_seen") or 0
+    nondust = sorted([r for r in open_v2 if (r.get("poa") or 0) >= _V2_RESV_DUST_POA], key=ts, reverse=True)
+    dust = sorted([r for r in open_v2 if (r.get("poa") or 0) < _V2_RESV_DUST_POA], key=ts, reverse=True)
+    rot = _V2_RESV_ROT[0]
+    _V2_RESV_ROT[0] = rot + V2_INTENTS_MAX
+    return _rotate(nondust, rot) + _rotate(dust, rot)
 
 def _reserve_budget_s():
     """Optional wall-clock budget for the on-demand reservation reads in one /api/swaps build
@@ -135,13 +162,25 @@ def _apply_v2_reservation(rows, now=None):
     now = time.time() if now is None else now
     budget = _reserve_budget_s()
     start = time.monotonic()
+    harden = _hardening()
+    stale = getattr(H, "V2_INTENTS_STALE", None)
+    if harden:
+        # WS34 item 3: read non-dust offers first and rotate cache misses round-robin, so 25 dust offers cannot starve a
+        # real offer's reservation check. Same V2_INTENTS_MAX cap and POASCAN_V2_RESERVE_BUDGET_S budget as before.
+        order = _v2_reservation_order([r for r in rows if r.get("version") == 2 and r.get("status") == "open"])
+    else:
+        order = [r for r in rows if r.get("version") == 2 and r.get("status") == "open"]
     read = 0
-    for r in rows:
-        if r.get("version") != 2 or r.get("status") != "open": continue
+    for r in order:
         if read >= V2_INTENTS_MAX: break
         if budget and read and time.monotonic() - start >= budget: break   # wall-clock budget (default off): stop starting new soft reads, first row always read
         read += 1
         intents = get(r.get("offer_id"))
+        if harden and stale is not None and intents is stale:
+            # WS34 item 3: a past-TTL or failed intents read fails closed, so a reserved offer is never shown takeable.
+            r["reservation_stale"] = True
+            r["takeable"] = False
+            continue
         if intents is None: continue   # no host hook result or a failed read: leave the row as-is
         r.update(fields(intents, r.get("chain"), r.get("expires_ts"), now))
 
