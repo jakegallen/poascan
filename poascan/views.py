@@ -419,12 +419,26 @@ def _sig_badge(d):
     from . import signed as _SIG
     return _SIG.badge(_SIG.for_detail(d))
 
+def _hardening():
+    """WS34: the pre-mainnet hardening flag (POASCAN_PRE_MAINNET_HARDENING, off by default). Used only to return the
+    tx negative pages as (status, html) tuples so HC.render never stores them; off, the string is returned as today."""
+    try:
+        from . import swapv2 as _V2
+        return _V2.hardening_on()
+    except Exception:
+        return False
+
 def tx_unavailable(tid, paused):
-    """No archived copy and no node read: a clean state with the txid and a retry link, never an error page."""
+    """No archived copy and no node read: a clean state with the txid and a retry link, never an error page.
+
+    WS34 item 1 (hardening flag on): returned as a (503, html) tuple so HC.render never stores it (it stores only str),
+    so a tx requested seconds before it is indexed is never cached as missing for everyone; the dispatcher sends it 503
+    with Retry-After and no-store (browser and edge). Flag off: the plain string (HTTP 200), byte-identical to 405cd558."""
     why = ST.HALT_NONE if paused else "Not available right now: minepoa.com is busy. POAScan has not indexed this transaction yet."
     body = (f'<p>{E(why)}</p><p class="mono" style="word-break:break-all">{E(tid)}</p>'
             f'<p><a class="more" href="/tx/{E(tid)}" rel="nofollow">Try again later</a></p>')
-    return page("Tx not available", card("Transaction", na(body), id="txna"), "/txs")
+    html = page("Tx not available", card("Transaction", na(body), id="txna"), "/txs")
+    return (503, html) if _hardening() else html
 
 def tx(tid):
     err = None; busy = False; fallback = False
@@ -438,7 +452,10 @@ def tx(tid):
         if row: d = dict(row, body={}, served_from="archive", served_as_of=row["last_seen"] or row["first_seen"]); fallback = True
     if not d or not d.get("id"):
         if busy or paused: return tx_unavailable(tid, paused)
-        return page("Tx not found", card("Transaction", na(f"No transaction <code>{E(tid)}</code> on poa-mainnet-1.")), "/txs")
+        nf_html = page("Tx not found", card("Transaction", na(f"No transaction <code>{E(tid)}</code> on poa-mainnet-1.")), "/txs")
+        # WS34 item 1 (hardening on): a (404, html) tuple so HC.render never stores it and the edge keeps no negative copy
+        # for a not-yet-indexed tx; the dispatcher sends 404 no-store. Flag off: the plain string (HTTP 200), byte-identical.
+        return (404, nf_html) if _hardening() else nf_html
     d = I.public_tx(d)   # drop the sealed grade (body.blob) before rendering the public tx page
     nm = names(); b = d.get("body") or {}; sl = SL.for_detail(d)   # 1.26.263: slot latch pin (Pinned or Superseded)
     parents = "".join(f'<div>{tx_link(p, (12, 10))}</div>' for p in b.get("parents", [])) or "···"

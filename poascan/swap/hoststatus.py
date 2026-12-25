@@ -255,6 +255,27 @@ def _round12():
         return False
 
 
+def _hardening():
+    try:
+        from .. import swapv2 as _V2
+        return _V2.hardening_on()
+    except Exception:
+        return False
+
+
+def _apply_status_consistency(body, flag):
+    """WS34 item 8 (hardening flag, off by default): the status body never emits state "available" when available is
+    false (the live contradiction on 405cd558: available false, state "available", status "paused", from the Round 10
+    v1_off state polish). In that case state is "paused" when the flag is paused or body status is "paused", else
+    "upgrading". available, v2_write_ok, v2_take_ok and status are untouched; v2 availability stays on v2_write_ok /
+    v2_take_ok. Off, the body is byte-identical to 405cd558 (the Round 10 polish stands)."""
+    if not _hardening():
+        return
+    if body.get("state") == "available" and not body.get("available"):
+        paused = (flag == "paused") or (body.get("status") == "paused")
+        body["state"] = "paused" if paused else "upgrading"
+
+
 def _apply_sdk_notice(body, facts):
     """WS31 (POASCAN_SWAP_V2_ROUND11_FIXES) item 3a / WS33 (POASCAN_SWAP_V2_ROUND12_FIXES) item 4a: add the four additive
     top-level SDK/CLI version-notice fields (sdk_latest, sdk_min_supported, cli_latest, cli_min_supported) to the status
@@ -264,7 +285,7 @@ def _apply_sdk_notice(body, facts):
     if not _round11():
         return
     from .. import swapv2 as _V2
-    body.update(_V2.sdk_version_fields((facts or {}).get("flag_gate") or {}, round12=_round12()))
+    body.update(_V2.sdk_version_fields((facts or {}).get("flag_gate") or {}, round12=_round12(), hardening=_hardening()))
 
 
 def _apply_v2_gate(body, facts, write_ok, flag, writes):
@@ -340,6 +361,7 @@ def _legacy(body):
         maint_unknown = body["stale"] or body["join"]["maintenance"]["state"] != "OK"
         body["maintenance_active"] = bool(maint_unknown or body["join"]["maintenance"]["state"] == "DOWN")
     if "status" not in body: body["status"] = "unknown"
+    _apply_status_consistency(body, flag)   # WS34 item 8 (off by default): never state "available" while available is false
     return body
 
 

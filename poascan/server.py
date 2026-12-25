@@ -191,6 +191,16 @@ def _round12_srv():
     except Exception:
         return False
 
+def _hardening_srv():
+    """WS34: POASCAN_PRE_MAINNET_HARDENING on (exact "1"). Unlike the Round helpers it is NOT gated under POASCAN_SWAP_V2
+    (items 1, 5 and 9 cover site-wide pages, the HTML cache and boot). Off by default, so every server response, header,
+    status code, cache entry and boot order is byte-identical to 405cd558."""
+    try:
+        from . import swapv2 as _SV2
+        return _SV2.hardening_on()
+    except Exception:
+        return False
+
 def _cli_versions():
     """WS33 item 4a: (cli_latest, cli_min_supported) from the POASwap flag copy POAScan already holds (swapflag.current
     copies them only under the Round 12 flag, each as valid semver), or (None, None). No new POASwap read. Read-only."""
@@ -815,6 +825,10 @@ PAGE_LIMITED = re.compile(r"^/(address|tx)/[^/]+$")
 # 1.26.252: a syntactically valid but unknown /tx/<hash> or /address/<poa1> 404 is cacheable at the edge (bots probe random
 # ones); the strict patterns keep malformed addresses, swap offers, /ops and every other 404 on no-store.
 CACHEABLE_404 = re.compile(r"^/(?:tx/[0-9a-fA-F]{64}|address/poa1[1-9A-HJ-NP-Za-km-z]{20,60})$")
+# WS34 item 1: the API counterparts, /api/v1/tx/<id> and /api/v1/address/<addr> (rewritten to /api/... by the time the
+# 404 is sent). With the hardening flag on a NotFound on one of these sends no-store + CDN-Cache-Control: no-store, so the
+# edge never keeps a 404 for a tx or address indexed seconds later. A malformed API path keeps today's max-age=60.
+API_TXADDR_404 = re.compile(r"^/api/(?:tx/[0-9a-fA-F]{64}|address/poa1[1-9A-HJ-NP-Za-km-z]{20,60})$")
 _fci_seen = [False]
 # 1.26.441: Agent pages for search crawlers (Googlebot may crawl /address/ again). A small LRU of rendered copies, its own
 # byte budget so it never evicts visitor pages, one crawler render at a time, and a long Retry-After when that one is busy.
@@ -1531,7 +1545,8 @@ class H(BaseHTTPRequestHandler):
                 from . import swapv2 as _SV2R11
                 _r12 = _round12_srv()
                 # WS33 item 4a: with the Round 12 flag on the advertised latest is 0.10.1; off it stays SDK_LATEST (0.10.0), byte-identical.
-                hdr.setdefault("X-POA-SDK-Latest", _SV2R11.sdk_latest_for(_r12))
+                # WS34 item 6: with the hardening flag on the advertised latest is 0.10.2.
+                hdr.setdefault("X-POA-SDK-Latest", _SV2R11.sdk_latest_for(_r12, _hardening_srv()))
                 _exp = hdr.get("Access-Control-Expose-Headers")
                 if "X-POA-SDK-Latest" not in (_exp or ""):
                     hdr["Access-Control-Expose-Headers"] = (_exp + ", X-POA-SDK-Latest") if _exp else "X-POA-SDK-Latest"
@@ -1583,7 +1598,11 @@ class H(BaseHTTPRequestHandler):
         return self.send(200, body, "application/json", hd)
     def records(self, p, qs, fmt):
         m = AG.meta(); mh = AG.meta_headers(m)
-        def nf(msg, **k): return self.send(404, json.dumps(dict(error=msg, **k)), "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=60"}))
+        def nf(msg, **k):
+            _h = {"Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=60"}
+            if _hardening_srv() and API_TXADDR_404.match(p):   # WS34 item 1: a valid tx/address shape 404 is never kept by the edge (records() serves epoch only, so this is a no-op here; flag off: unchanged)
+                _h = dict(_h, **{"Cache-Control": "no-store", "CDN-Cache-Control": "no-store"})
+            return self.send(404, json.dumps(dict(error=msg, **k)), "application/json", dict(mh, **_h))
         ix = RR.index(); last = ix[-1]["epoch"] if ix else None
         mm = re.match(r"^/api/epoch/(\d+)/record$", p)
         if mm:
@@ -1656,6 +1675,7 @@ class H(BaseHTTPRequestHandler):
             if KS.has_key(raw):   # MCP tools never take keys; refuse without echoing the request
                 log.warning("refused an MCP call with a key-shaped value (not logged)")
                 return self.send(400, json.dumps(AG._err(None, -32602, KS.WARN)), "application/json", dict(MCP_HDRS, **{"Cache-Control": "no-store"}))
+            if _hardening_srv() and self._version_426(): return   # WS34 item 6 (flag off: no-op): an outdated poascan-sdk (then join-with-anything CLI) gets 426 on POST /mcp, AFTER the direct-origin, rate-limit and key-shaped refusals above
             extra = AG.batch_size(raw) - 1   # SC-013: a batch spends one token per message, not one per POST
             if extra > 0:
                 ok, wait = AG.LIMIT.allow(self.limiter_key(), extra)
@@ -1917,7 +1937,7 @@ class H(BaseHTTPRequestHandler):
         if not _round11_srv():
             return {}
         from . import swapv2 as _SV2
-        return {"X-POA-SDK-Latest": _SV2.sdk_latest_for(_round12_srv())}
+        return {"X-POA-SDK-Latest": _SV2.sdk_latest_for(_round12_srv(), _hardening_srv())}
     def _cli_426(self):
         """WS33 item 4b: HTTP 426 when the Round 12 flag is on, the request is a GET or HEAD on /api/ or /api/v1/ (never
         /api/health, pages or static files), and the User-Agent carries a join-with-anything/<ver> token with valid
@@ -1925,11 +1945,15 @@ class H(BaseHTTPRequestHandler):
         fires. Equal to the minimum is allowed; a pre-release of the minimum is below it. X-POA-CLI-Latest is added when
         cli_latest is known, exposed to CORS. The User-Agent and query values are never echoed in the body. Returns True
         when it answered. The SDK 426 is checked first by the caller, so a UA carrying both tokens is handled as an SDK
-        upgrade."""
-        if getattr(self, "command", "GET") not in ("GET", "HEAD"):
-            return False
+        upgrade.
+
+        WS34 item 6: with the hardening flag on this also fires on POST /mcp (after the existing security checks), so an
+        outdated CLI calling the MCP endpoint is told to upgrade; off, POST /mcp is never gated (byte-identical)."""
         p = self._norm()
-        if not (p == "/api" or p.startswith("/api/")):
+        _mcp_post = _hardening_srv() and getattr(self, "command", "GET") == "POST" and p == "/mcp"
+        if getattr(self, "command", "GET") not in ("GET", "HEAD") and not _mcp_post:
+            return False
+        if not (p == "/api" or p.startswith("/api/") or _mcp_post):
             return False
         if p in self.HEALTH_PATHS:
             return False
@@ -1957,11 +1981,17 @@ class H(BaseHTTPRequestHandler):
         without the flag, for any other UA (no poascan-sdk/ token, unparsable, a browser, or the SDK's poascan-js/ or
         poascan-python/ agents), on /api/health or /healthz, or off the /api surface (static files and pages). Equal to
         the minimum is allowed; a pre-release of the minimum is below it. Returns True when it answered. The request's
-        User-Agent is never echoed in the body."""
-        if getattr(self, "command", "GET") not in ("GET", "HEAD"):
-            return False
+        User-Agent is never echoed in the body.
+
+        WS34 item 6: with the hardening flag on this also fires on POST /mcp (after the existing security checks), the 426
+        body latest and X-POA-SDK-Latest advertise 0.10.2 (sdk_latest_for(..., hardening=True)), and an upper-case
+        poascan-sdk token is caught (IGNORECASE in sdk_below_min). Off, POST /mcp is never gated and the advertised latest
+        stays SDK_LATEST (0.10.0), byte-identical."""
         p = self._norm()
-        if not (p == "/api" or p.startswith("/api/")):
+        _mcp_post = _hardening_srv() and getattr(self, "command", "GET") == "POST" and p == "/mcp"
+        if getattr(self, "command", "GET") not in ("GET", "HEAD") and not _mcp_post:
+            return False
+        if not (p == "/api" or p.startswith("/api/") or _mcp_post):
             return False
         if p in self.HEALTH_PATHS:   # /api/health (and /healthz, though that never starts with /api)
             return False
@@ -1970,9 +2000,11 @@ class H(BaseHTTPRequestHandler):
         from . import swapv2 as _SV2
         if not _SV2.sdk_below_min(self.headers.get("User-Agent")):
             return False
-        body = json.dumps(_SV2.sdk_426_body())
+        _h = _hardening_srv()
+        adv = _SV2.sdk_latest_for(_round12_srv(), _h) if _h else _SV2.SDK_LATEST
+        body = json.dumps(_SV2.sdk_426_body(adv))
         self.send(426, body, "application/json", {"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store",
-                  "X-API-Version": AG.VERSION, "X-POA-SDK-Latest": _SV2.SDK_LATEST,
+                  "X-API-Version": AG.VERSION, "X-POA-SDK-Latest": adv,
                   "Access-Control-Expose-Headers": "X-API-Version, X-POA-SDK-Latest"})
         return True
     def _swap_426_after_security(self):
@@ -2914,7 +2946,11 @@ class H(BaseHTTPRequestHandler):
                 hit = _micro_get(ck)
                 if hit: return self.send(200, hit[0], "application/json", hit[1], pre=hit)
                 try: data, is_list = api(p, qs)
-                except NotFound as e: return self.send(404, json.dumps(dict({"error": str(e)}, **getattr(e, "extra", {}))), "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=60"})
+                except NotFound as e:
+                    h404 = {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=60"}
+                    if _hardening_srv() and API_TXADDR_404.match(p):   # WS34 item 1: a tx/address 404 indexed seconds later must not stick at the edge; malformed paths keep max-age=60
+                        h404 = dict(h404, **{"Cache-Control": "no-store", "CDN-Cache-Control": "no-store"})
+                    return self.send(404, json.dumps(dict({"error": str(e)}, **getattr(e, "extra", {}))), "application/json", h404)
                 except SW.MissingOffer as e:
                     h404 = {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=60"}
                     if _round8_or_9_swap_api(p): h404 = dict(h404, **{"Cache-Control": "no-store", "CDN-Cache-Control": "no-store"})   # WS27 item 1: do not let the edge cache a 404 for a not-yet-indexed offer (Round 8 or Round 9)
@@ -2986,6 +3022,14 @@ class H(BaseHTTPRequestHandler):
             if isinstance(html, tuple):   # (status, html): a known route with an unknown subject
                 # 1.26.252: a syntactically valid but unknown /tx/<hash> or /address/<poa1> is a 404 Cloudflare can absorb on
                 # repeat probes; every other error (400, 429, generic 404, dynamic) stays no-store (send() sets it).
+                # WS34 item 1 (hardening on): a valid tx/address shape negative answer is NEVER cached by the browser or the
+                # edge, so a tx requested seconds before it is indexed does not poison the cache as missing. A 404 (Tx not
+                # found / unknown address) and the tx_unavailable 503 both carry no-store + CDN-Cache-Control: no-store; the
+                # 503 also gets a Retry-After. Flag off: byte-identical to 405cd558 (404 absorbed at the edge, 503 as today).
+                if _hardening_srv() and html[0] in (404, 503) and CACHEABLE_404.match(path):
+                    extra = {"Cache-Control": "no-store", "CDN-Cache-Control": "no-store"}
+                    if html[0] == 503: extra["Retry-After"] = "5"
+                    return self.send(html[0], html[1], extra=extra)
                 if html[0] == 404 and CACHEABLE_404.match(path):
                     return self.send(html[0], html[1], extra={"Cache-Control": "public, max-age=60, s-maxage=300"})
                 return self.send(*html)
