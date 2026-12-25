@@ -11,8 +11,8 @@ All notable changes to POAScan. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
-### SDK 0.9.4: public Swap v2 trading, WS30 Round 11 (status gate, agent.json, take, fee flow) (`@poascan/sdk` and `poascan`)
-The WS30 (Round 11) Swap v2 public-trading helpers, from the Emblem Build spec (poascan#323), folding in the Workstream 26 fee-recovery items and the Workstream 24 leftover. Additive, so it stays on the 0.9.4 line with the earlier Unreleased fixes. Read only and keyless: the SDK never signs, never holds a key and never sends payment; fee and payment transactions are returned unsigned for the caller's own wallet. JS and Python stay in unison with cross-language parity. v1 callers are unchanged.
+### SDK 0.10.0: public Swap v2 trading, WS30 Round 11 (status gate, agent.json, take, fee flow) (`@poascan/sdk` and `poascan`)
+Minor bump covering every SDK change merged since 0.9.4: the WS30 (Round 11) Swap v2 public-trading helpers, from the Emblem Build spec (poascan#323), folding in the Workstream 26 fee-recovery items and the Workstream 24 leftover. Read only and keyless: the SDK never signs, never holds a key and never sends payment; fee and payment transactions are returned unsigned for the caller's own wallet. JS and Python stay in unison with cross-language parity. v1 callers are unchanged.
 
 #### Added
 - Status gate: `v2StatusGate` / `v2_status_gate` and `readV2StatusGate` / `read_v2_status_gate`. The live status reads `paused` + `code: v1_off` + `available: false` while Swap v2 is live, so the gate decides from the real boolean `v2_write_ok` / `v2_take_ok` when present, else a `/api/health` fallback (`swaps.live` or `available`). It never stops on `v1_off`, `available: false`, `state: unknown` or `stale` alone; a real take pause, `v2_paused`, maintenance or an unreadable status with no usable health fails closed. `v2_basis` / `v2_gate` (WS29) pass through. `quoteToTake`, `preflight` and `window` take `v2: true` to use the gate for v2 offers.
