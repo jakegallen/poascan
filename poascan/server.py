@@ -1278,7 +1278,7 @@ def _swap_offer_lastgood_page(oid, body):
             '.c{padding:34px 28px;border:1px solid #272219;border-radius:16px;background:linear-gradient(180deg,#15130E,#100E0A);'
             'box-shadow:0 24px 48px -24px rgba(0,0,0,.9);max-width:380px;margin:16px;width:100%}.l{font:600 13px system-ui;letter-spacing:.16em;text-align:center}.l b{color:#FFB000}'
             'h1{font:400 32px/1.1 Georgia,serif;color:#F6F0E2;margin:14px 0 2px;text-align:center}.note{color:#B9AF99;font-size:13px;text-align:center;margin:0 0 18px}'
-            '.kv{display:flex;justify-content:space-between;gap:16px;padding:9px 0;border-top:1px solid #1d1a13}.kv span{color:#B9AF99;font-size:13px}.kv .mono,.mono{font-family:ui-monospace,Menlo,monospace}'
+            '.kv{display:flex;justify-content:space-between;gap:16px;padding:9px 0;border-top:1px solid #272219}.kv span{color:#B9AF99;font-size:13px}.kv .mono,.mono{font-family:ui-monospace,Menlo,monospace}'
             'a{color:#FFB000;text-decoration:none;font:600 11px system-ui;letter-spacing:.1em}p.api{margin:18px 0 0;text-align:center}</style></head>'
             '<body><div class="c"><div class="l">POA<b>SCAN</b></div><h1>Swap offer</h1><p class="note">Cached copy while the live page is busy.</p>'
             + rows + f'<p class="api"><a href="/api/v1/swaps/{esc(oid)}">View JSON</a></p></div></body></html>')
