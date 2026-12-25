@@ -285,3 +285,20 @@ test("WS32 test 5: the re-read right before paying fails closed on do_not_pay (i
   assert.equal(s.paidRefs.length, 0);
   assert.ok(skips.includes("do_not_pay"));
 });
+
+// WS32 r2 (item 1, fail closed): a readReceipt hook that THROWS while a recv_sig is already present on both the receipt option and the intent
+// row must never let the payer run. A thrown read hook means the receipt is unreadable, so auto-pay fails closed with receipt_unreadable.
+test("WS32 r2: readReceipt throws with a known sig -> payer never called, skip receipt_unreadable not paid", async () => {
+  P.resetAutoPayDedupe();
+  const mp = mockMinepoa({ intents: [intent({ recv_sig: R.recvSig })], offer: offerRow() });
+  const py = payer();
+  const skips = [];
+  const s = await P.autoPayReceipts(mp, base({ payer: py, receipt: R.recvSig,
+    readReceipt: async () => { throw new Error("receipt store down"); }, onSkip: (e) => skips.push(e.reason) })).done;
+  assert.equal(py.calls.length, 0);
+  assert.equal(s.paidRefs.length, 0);
+  assert.ok(skips.includes("receipt_unreadable"));
+  assert.ok(!skips.includes("paid"));
+  assert.notEqual(s.reason, "paid");
+  assert.ok(P.AUTO_PAY_SKIP_REASONS.includes("receipt_unreadable"));
+});

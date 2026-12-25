@@ -22,7 +22,7 @@ export const AUTO_PAY_MAX_BACKOFF_MS = 60000;
 export const AUTO_PAY_READ_TIMEOUT_MS = 60000;
 
 export const AUTO_PAY_SKIP_REASONS = Object.freeze(["opted_out", "no_payer", "no_intent", "ref_not_on_offer", "not_ready", "receipt_missing",
-  "receipt_not_verified", "terms_mismatch", "memo_mismatch", "other_taker_intent", "already_broadcast", "offer_not_open", "expired", "offer_expiring",
+  "receipt_not_verified", "receipt_unreadable", "terms_mismatch", "memo_mismatch", "other_taker_intent", "already_broadcast", "offer_not_open", "expired", "offer_expiring",
   "do_not_pay", "hold_passed", "warming", "intents_unreadable", "offer_unreadable", "duplicate_ref", "risk_limit", "kill_switch", "payer_declined", "pay_failed", "pay_unknown"]);
 
 // Process-wide: one payment per (offer, ref). attempted is set BEFORE the payer is called, so a crash mid-pay never pays twice.
@@ -170,6 +170,8 @@ export function autoPayReceipts(minepoa, options = {}) {
   // WS32: a node do_not_pay signal (JSON boolean true) on any source blocks the payer, and so does a passed hold_until (receiptPayGate).
   // Checked on the receipt option, the taker intent row, the offer row and the readReceipt result. The readReceipt result is read whenever
   // the hook is supplied (not only when no sig was found): a known receipt sig must never hide a do_not_pay or a passed hold_until from the node.
+  // WS32 r2: if readReceipt is supplied and THROWS, the receipt is treated as unreadable (unreadable: true) and the payer is never called,
+  // even when a sig was already found on another source: a thrown read hook must fail closed, not pay blind.
   const dnpOf = (o) => { const b = bodyOf(o); return !!(o && typeof o === "object" && o.do_not_pay === true) || !!(b && typeof b === "object" && b.do_not_pay === true); };
   // A passed hold_until on any source (gate reason hold_passed): nowTs > hold_until means the pay window closed; never pay. The 900 s cutoff is
   // handled separately above, so the gate runs with nowTs only (hold_until can pass while more than 900 s still remain before expiry).
@@ -184,11 +186,12 @@ export function autoPayReceipts(minepoa, options = {}) {
     let doNotPay = dnpOf(receipt) || dnpOf(mine?.raw) || dnpOf(row);
     let hold = holdPassedOf(receipt) || holdPassedOf(mine?.raw) || holdPassedOf(row);
     let sig = sigIn(receipt) || sigIn(mine?.raw) || sigIn(row);
+    let unreadable = false;
     if (typeof readReceipt === "function") {
       try { const rr = await readReceipt({ offer: id, ref }); if (!sig) sig = sigIn(rr); if (dnpOf(rr)) doNotPay = true; if (!hold) hold = holdPassedOf(rr); }
-      catch { /* keep sig, doNotPay and hold as found on the other sources */ }
+      catch { unreadable = true; }   // WS32 r2: readReceipt threw -> the receipt is unreadable; fail closed and never pay, even when a sig is already known
     }
-    return { sig, doNotPay, hold };
+    return { sig, doNotPay, hold, unreadable };
   }
 
   /** Decide from one poll. */
@@ -224,6 +227,7 @@ export function autoPayReceipts(minepoa, options = {}) {
     if (!ignoreOwnLock && lock && typeof lock.has === "function" && (await lock.has(`autopay:${id}:${ref}`))) return { action: "skip", reason: "duplicate_ref", detail: "the lock store already holds a payment attempt for this ref", stop: stopWhenPaid };
     if (!ignoreOwnLock && await journalHasPay()) return { action: "skip", reason: "duplicate_ref", detail: "the journal already records a payment attempt for this ref", stop: stopWhenPaid };
     const info = await receiptInfo(mine, row);
+    if (info.unreadable) return { action: "skip", reason: "receipt_unreadable", detail: "readReceipt threw: the receipt could not be read; fail closed and do not pay (retry next cycle)" };
     if (info.doNotPay) return { action: "skip", reason: "do_not_pay", detail: "the node says do not pay (do_not_pay): do not broadcast this payment", stop: stopWhenPaid };
     if (info.hold) return { action: "skip", reason: "hold_passed", detail: `the hold_until deadline has passed: do not pay. ${info.hold.next}`, stop: true };
     const sig = info.sig;

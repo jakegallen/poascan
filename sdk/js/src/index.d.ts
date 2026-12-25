@@ -856,7 +856,7 @@ export interface PayerPayment { kind: "taker-auto-pay"; chain: string; asset: st
 export type PayerHook = ((payment: PayerPayment) => unknown) | { address?: string; pay(payment: PayerPayment): unknown };
 export interface Journal { append(entry: Record<string, unknown>): unknown; entries?(): Record<string, any>[] | Promise<Record<string, any>[]> }
 export type AutoPaySkipReason = "opted_out" | "no_payer" | "no_intent" | "ref_not_on_offer" | "not_ready" | "receipt_missing" | "receipt_not_verified"
-  | "terms_mismatch" | "memo_mismatch" | "other_taker_intent" | "already_broadcast" | "offer_not_open" | "expired" | "offer_expiring" | "do_not_pay"
+  | "receipt_unreadable" | "terms_mismatch" | "memo_mismatch" | "other_taker_intent" | "already_broadcast" | "offer_not_open" | "expired" | "offer_expiring" | "do_not_pay"
   | "hold_passed" | "warming" | "intents_unreadable" | "offer_unreadable" | "duplicate_ref" | "risk_limit" | "kill_switch" | "payer_declined" | "pay_failed" | "pay_unknown";
 export interface AutoPayEvent { kind: "paid" | "skip" | "dry_run" | "poll" | "push"; at: string; offer: string; ref: string; dryRun: boolean; reason?: AutoPaySkipReason | null; detail?: string; [k: string]: unknown }
 export interface AutoPayOptions {

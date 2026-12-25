@@ -25,7 +25,7 @@ AUTO_PAY_MAX_BACKOFF_S = 60.0
 AUTO_PAY_READ_TIMEOUT_S = 60.0
 
 AUTO_PAY_SKIP_REASONS = ("opted_out", "no_payer", "no_intent", "ref_not_on_offer", "not_ready", "receipt_missing",
-                         "receipt_not_verified", "terms_mismatch", "memo_mismatch", "other_taker_intent", "already_broadcast", "offer_not_open",
+                         "receipt_not_verified", "receipt_unreadable", "terms_mismatch", "memo_mismatch", "other_taker_intent", "already_broadcast", "offer_not_open",
                          "expired", "offer_expiring", "do_not_pay", "hold_passed", "warming", "intents_unreadable", "offer_unreadable",
                          "duplicate_ref", "risk_limit", "kill_switch", "payer_declined", "pay_unknown")
 
@@ -229,6 +229,8 @@ def auto_pay_receipts(minepoa, offer=None, offer_id=None, terms=None, ref=None, 
     # WS32: a node do_not_pay signal (JSON boolean True) on any source blocks the payer, and so does a passed hold_until (receipt_pay_gate).
     # Checked on the receipt option, the taker intent row, the offer row and the read_receipt result. The read_receipt result is read whenever
     # the hook is supplied (not only when no sig was found): a known receipt sig must never hide a do_not_pay or a passed hold_until from the node.
+    # WS32 r2: if read_receipt is supplied and RAISES, the receipt is treated as unreadable (unreadable=True) and the payer is never called,
+    # even when a sig was already found on another source: a raised read hook must fail closed, not pay blind.
     def _dnp_of(o):
         b = _body_of(o)
         return (isinstance(o, dict) and o.get("do_not_pay") is True) or (isinstance(b, dict) and b.get("do_not_pay") is True)
@@ -248,6 +250,7 @@ def auto_pay_receipts(minepoa, offer=None, offer_id=None, terms=None, ref=None, 
         do_not_pay = bool(_dnp_of(receipt) or _dnp_of(mine.get("raw") if mine else None) or _dnp_of(row))
         hold = _hold_passed_of(receipt) or _hold_passed_of(mine.get("raw") if mine else None) or _hold_passed_of(row)
         sig = _sig_in(receipt) or _sig_in(mine.get("raw") if mine else None) or _sig_in(row)
+        unreadable = False
         if callable(read_receipt):
             try:
                 rr = read_receipt({"offer": oid, "ref": ref})
@@ -258,8 +261,8 @@ def auto_pay_receipts(minepoa, offer=None, offer_id=None, terms=None, ref=None, 
                 if not hold:
                     hold = _hold_passed_of(rr)
             except Exception:
-                pass   # keep sig, do_not_pay and hold as found on the other sources
-        return {"sig": sig, "do_not_pay": do_not_pay, "hold": hold}
+                unreadable = True   # WS32 r2: read_receipt raised -> the receipt is unreadable; fail closed and never pay, even when a sig is already known
+        return {"sig": sig, "do_not_pay": do_not_pay, "hold": hold, "unreadable": unreadable}
 
     def decide(ir, orr, ignore_own_lock=False):
         retry = max(ir.get("retry_after_seconds") or 0, orr.get("retry_after_seconds") or 0) or None
@@ -316,6 +319,8 @@ def auto_pay_receipts(minepoa, offer=None, offer_id=None, terms=None, ref=None, 
         if not ignore_own_lock and journal_has_pay():
             return {"action": "skip", "reason": "duplicate_ref", "detail": "the journal already records a payment attempt for this ref", "stop": stop_when_paid}
         info = receipt_info(mine, row)
+        if info["unreadable"]:
+            return {"action": "skip", "reason": "receipt_unreadable", "detail": "read_receipt raised: the receipt could not be read; fail closed and do not pay (retry next cycle)"}
         if info["do_not_pay"]:
             return {"action": "skip", "reason": "do_not_pay", "detail": "the node says do not pay (do_not_pay): do not broadcast this payment", "stop": stop_when_paid}
         if info["hold"]:

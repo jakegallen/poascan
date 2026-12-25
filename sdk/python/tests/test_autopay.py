@@ -252,6 +252,24 @@ class FastPoll(unittest.TestCase):
         self.assertEqual(len(s["paid_refs"]), 0)
         self.assertIn("do_not_pay", skips)
 
+    # WS32 r2 (item 1, fail closed): a read_receipt hook that RAISES while a recv_sig is already present on both the receipt option and the
+    # intent row must never let the payer run. A raised read hook means the receipt is unreadable, so auto-pay fails closed with receipt_unreadable.
+    def test_ws32_read_receipt_throws_with_known_sig_fails_closed(self):
+        P.reset_auto_pay_dedupe()
+        py = Payer()
+        skips = []
+        mp = MockMinepoa([intent(recv_sig=R["recvSig"])], offer_row())
+
+        def rr(q):
+            raise RuntimeError("receipt store down")
+        s = run(mp, payer=py, receipt=R["recvSig"], read_receipt=rr, on_skip=lambda e: skips.append(e["reason"]))
+        self.assertEqual(len(py.calls), 0)
+        self.assertEqual(len(s["paid_refs"]), 0)
+        self.assertIn("receipt_unreadable", skips)
+        self.assertNotIn("paid", skips)
+        self.assertNotEqual(s["reason"], "paid")
+        self.assertIn("receipt_unreadable", P.AUTO_PAY_SKIP_REASONS)
+
 
 if __name__ == "__main__":
     unittest.main()

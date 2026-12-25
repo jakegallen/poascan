@@ -53,6 +53,7 @@ Right before calling the payer it re-reads minepoa and re-checks all of the abov
 It also fails closed on three WS32 signals, checked before the payer and on the re-read right before paying:
 
 - A node `do_not_pay` (the JSON boolean `true`) on the receipt option, the taker intent row, the offer row or the `readReceipt` result skips with `do_not_pay`: the payment is never broadcast. If you already paid in time, go to the fill, do not pay again. The `readReceipt` result is consulted whenever the hook is supplied, even when a receipt sig was already found on another source, so a known sig can never hide a `do_not_pay` from the node.
+- A `readReceipt` (`read_receipt`) hook that **throws** skips with `receipt_unreadable`: the receipt could not be read, so auto-pay fails closed and never calls the payer, even when a receipt sig was already found on another source. It does not stop; the next cycle retries. A known sig must never let a thrown read hook pay blind.
 - A passed `hold_until` (the receipt pay gate's `hold_passed`: `now` is past the `hold_until` on any receipt source) skips with `hold_passed` and stops: the pay window closed, so the payment is never broadcast. `hold_until` can pass while more than 900 s still remain before expiry.
 - A v1 offer inside the 900 s receipt cutoff (`expiresTs - now` at or below 900) skips with `offer_expiring` and stops: the node will not broadcast a payment that late. A swap v2 offer keeps its own cutoff and this rule is not applied.
 
@@ -87,6 +88,6 @@ Reads time out at 60 s. Constants: `AUTO_PAY_POLL_MS` 5000, `AUTO_PAY_MIN_POLL_M
 
 ## Skip reasons
 
-`AUTO_PAY_SKIP_REASONS`: `opted_out`, `no_payer`, `no_intent`, `ref_not_on_offer`, `not_ready`, `receipt_missing`, `receipt_not_verified`, `terms_mismatch`, `memo_mismatch`, `other_taker_intent`, `already_broadcast`, `offer_not_open`, `expired`, `warming`, `intents_unreadable`, `offer_unreadable`, `duplicate_ref`, `risk_limit`, `kill_switch`, `payer_declined`, `pay_unknown` (JavaScript also lists `pay_failed`).
+`AUTO_PAY_SKIP_REASONS`: `opted_out`, `no_payer`, `no_intent`, `ref_not_on_offer`, `not_ready`, `receipt_missing`, `receipt_not_verified`, `receipt_unreadable`, `terms_mismatch`, `memo_mismatch`, `other_taker_intent`, `already_broadcast`, `offer_not_open`, `expired`, `offer_expiring`, `do_not_pay`, `hold_passed`, `warming`, `intents_unreadable`, `offer_unreadable`, `duplicate_ref`, `risk_limit`, `kill_switch`, `payer_declined`, `pay_unknown` (JavaScript also lists `pay_failed`).
 
-`receipt_missing` means the intent is `receipt_ready` but you do not hold the receipt: pass `receipt` or `readReceipt`. The SDK never pays without a verifying receipt.
+`receipt_missing` means the intent is `receipt_ready` but you do not hold the receipt: pass `receipt` or `readReceipt`. The SDK never pays without a verifying receipt. `receipt_unreadable` means the `readReceipt` hook threw: the receipt could not be read, so auto-pay fails closed and does not pay (even when a sig was already known), retrying on the next cycle.
