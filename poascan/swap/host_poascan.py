@@ -398,6 +398,14 @@ def swap_node_offer(oid):
         _node_offer_store(oid, now, None)
         return None
     except Exception:
+        # WS33 item 3: with the Round 12 flag on, a failed fresh read must NOT hand back a last good copy older than
+        # NODE_OFFER_TTL_S as if it were current (an old "open" copy could otherwise be reused for 20 minutes while
+        # minepoa reads fail). We only reach here when the cached copy is already past the TTL (the fresh check above
+        # returned), so under Round 12 return None (the detail then keeps its stored status rather than a stale node
+        # state). Off by default this is byte-identical to 639fd3e6 (the stale copy is returned).
+        from .. import swapv2 as _V2R12
+        if _V2R12.round12_on():
+            return None
         return hit[1] if hit else None
     if d is _I.NOT_MODIFIED:
         return hit[1] if hit else None

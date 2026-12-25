@@ -181,6 +181,26 @@ def _round11_srv():
     except Exception:
         return False
 
+def _round12_srv():
+    """WS33: POASCAN_SWAP_V2_ROUND12_FIXES on AND POASCAN_SWAP_V2 on. Off by default, so the Round 12 server changes
+    (item 3 detail freshness / last_trade, item 4 CLI version pass-through and the join-with-anything 426) are dormant
+    and every response is byte-identical to 639fd3e6."""
+    try:
+        from . import swapv2 as _SV2
+        return _SV2.round12_on()
+    except Exception:
+        return False
+
+def _cli_versions():
+    """WS33 item 4a: (cli_latest, cli_min_supported) from the POASwap flag copy POAScan already holds (swapflag.current
+    copies them only under the Round 12 flag, each as valid semver), or (None, None). No new POASwap read. Read-only."""
+    try:
+        from . import swapflag as _F
+        cur = _F.current()
+        return cur.get("cli_latest"), cur.get("cli_min_supported")
+    except Exception:
+        return (None, None)
+
 def _chains_body():
     """WS29 item 5: the /api/chains (and /api/v1/chains) body with an in-memory last-good copy, so a shed or DB-locked
     blob read never blanks the map, plus the additive chains_as_of (ISO UTC of the last good chains read) and chains_age_s
@@ -1347,10 +1367,19 @@ class H(BaseHTTPRequestHandler):
             _nrm = self._norm()
             if _nrm in ("/api/swaps/status", "/api/trading/status") or _ROUND8_SWAP_RX.match(_nrm):
                 from . import swapv2 as _SV2R11
-                hdr.setdefault("X-POA-SDK-Latest", _SV2R11.SDK_LATEST)
+                _r12 = _round12_srv()
+                # WS33 item 4a: with the Round 12 flag on the advertised latest is 0.10.1; off it stays SDK_LATEST (0.10.0), byte-identical.
+                hdr.setdefault("X-POA-SDK-Latest", _SV2R11.sdk_latest_for(_r12))
                 _exp = hdr.get("Access-Control-Expose-Headers")
                 if "X-POA-SDK-Latest" not in (_exp or ""):
                     hdr["Access-Control-Expose-Headers"] = (_exp + ", X-POA-SDK-Latest") if _exp else "X-POA-SDK-Latest"
+                if _r12:   # WS33 item 4a: X-POA-CLI-Latest on the same routes when cli_latest is known, exposed to CORS
+                    _cli_latest, _ = _cli_versions()
+                    if _SV2R11._valid_semver(_cli_latest):
+                        hdr.setdefault("X-POA-CLI-Latest", _cli_latest)
+                        _exp2 = hdr.get("Access-Control-Expose-Headers")
+                        if "X-POA-CLI-Latest" not in (_exp2 or ""):
+                            hdr["Access-Control-Expose-Headers"] = (_exp2 + ", X-POA-CLI-Latest") if _exp2 else "X-POA-CLI-Latest"
         if code == 200 and ctype.startswith("text/html") and "Cache-Control" not in hdr and not (self.path or "").startswith("/ops"):
             tag = page_etag(b)
             hdr.update({"ETag": tag, "Cache-Control": PAGE_CACHE, "Vary": "Accept-Encoding"})
@@ -1721,11 +1750,45 @@ class H(BaseHTTPRequestHandler):
         return self._norm() in ("/api/swaps/status", "/api/trading/status")
     def _sdk_latest_hdr(self):
         """WS31 item 3a: {X-POA-SDK-Latest: <sdk_latest>} with the flag on, else {} (byte-identical off). Added on the
-        three status routes and on /api/swaps and /api/swaps/<id>."""
+        three status routes and on /api/swaps and /api/swaps/<id>. WS33 item 4a: the value is 0.10.1 with the Round 12
+        flag on."""
         if not _round11_srv():
             return {}
         from . import swapv2 as _SV2
-        return {"X-POA-SDK-Latest": _SV2.SDK_LATEST}
+        return {"X-POA-SDK-Latest": _SV2.sdk_latest_for(_round12_srv())}
+    def _cli_426(self):
+        """WS33 item 4b: HTTP 426 when the Round 12 flag is on, the request is a GET or HEAD on /api/ or /api/v1/ (never
+        /api/health, pages or static files), and the User-Agent carries a join-with-anything/<ver> token with valid
+        semver STRICTLY below the passed-through cli_min_supported. When cli_min_supported is unknown (null) this never
+        fires. Equal to the minimum is allowed; a pre-release of the minimum is below it. X-POA-CLI-Latest is added when
+        cli_latest is known, exposed to CORS. The User-Agent and query values are never echoed in the body. Returns True
+        when it answered. The SDK 426 is checked first by the caller, so a UA carrying both tokens is handled as an SDK
+        upgrade."""
+        if getattr(self, "command", "GET") not in ("GET", "HEAD"):
+            return False
+        p = self._norm()
+        if not (p == "/api" or p.startswith("/api/")):
+            return False
+        if p in self.HEALTH_PATHS:
+            return False
+        if not _round12_srv():
+            return False
+        from . import swapv2 as _SV2
+        cli_latest, cli_min = _cli_versions()
+        if not _SV2.cli_below_min(self.headers.get("User-Agent"), cli_min):
+            return False
+        body = json.dumps(_SV2.cli_426_body(cli_min, cli_latest))
+        hdr = {"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store", "X-API-Version": AG.VERSION,
+               "Access-Control-Expose-Headers": "X-API-Version"}
+        if _SV2._valid_semver(cli_latest):
+            hdr["X-POA-CLI-Latest"] = cli_latest
+            hdr["Access-Control-Expose-Headers"] = "X-API-Version, X-POA-CLI-Latest"
+        self.send(426, body, "application/json", hdr)
+        return True
+    def _version_426(self):
+        """WS33 item 4b: the SDK 426 FIRST (a UA carrying both poascan-sdk and join-with-anything tokens is handled as an
+        SDK upgrade), then the CLI 426. Returns True when either answered."""
+        return self._sdk_426() or self._cli_426()
     def _sdk_426(self):
         """WS31 item 3a: HTTP 426 when the flag is on, the request is a GET or HEAD on /api/ or /api/v1/, and the
         User-Agent carries a poascan-sdk/<ver> token with valid semver STRICTLY below sdk_min_supported. Never fires
@@ -1764,7 +1827,22 @@ class H(BaseHTTPRequestHandler):
             qs = {}
         if self._cf_origin_reject() or self._key_guard_reject() or "segment" in qs:
             return False
-        return self._sdk_426()
+        return self._version_426()
+    def _detail_lastgood_stale_r12(self, p, body):
+        """WS33 item 3: with the Round 12 flag on, True when the stored detail last-good copy for path p (a
+        /api/swaps/<id> body) must NOT be served because the stored offer row has moved on since the copy was built (the
+        copy says open for an offer the store now has filled or cancelled). A cheap single-row status read. Off by
+        default (flag off) this returns False so the detail last-good is served exactly as on 639fd3e6."""
+        if not _round12_srv():
+            return False
+        tail = (p or "").rsplit("/", 1)[-1]
+        oid = tail if re.fullmatch(r"[0-9a-fA-F]{64}", tail or "") else None
+        if not oid:
+            return False
+        try:
+            return bool(SW.detail_lastgood_stale(oid, body))
+        except Exception:
+            return False
     def _is_params(self):
         """The params mirror (/api/params and its /api/v1 alias) is the hourly params blob POAScan already holds, read with
         a last-good in-memory fallback (_params_mirror). It never reads upstream on the request path, so it takes no heavy
@@ -2133,12 +2211,13 @@ class H(BaseHTTPRequestHandler):
         p = p if p is not None else self._norm()
         if not _round8_or_9_swap_api(p):
             return False
-        if _round11_srv() and self._swap_426_after_security():
-            # WS31 Round 11 must-fix: the slot-shed stale path also returns 426 for a stale poascan-sdk (below
-            # sdk_min_supported), matching _get and the cache fast path, so a cache-busted / shed read cannot bypass the
-            # upgrade gate. _swap_426_after_security runs the Round 9 security fall-through FIRST, so a direct-origin,
-            # key-shaped or ?segment= request still wins (no 426 for it, served stale as today). Flag off, _round11_srv()
-            # is False so this short-circuits and the stale serving below is byte-identical (no 426 anywhere).
+        if (_round11_srv() or _round12_srv()) and self._swap_426_after_security():
+            # WS31 Round 11 must-fix / WS33 item 4b: the slot-shed stale path also returns 426 for a stale poascan-sdk
+            # (below sdk_min_supported) and, under Round 12, a join-with-anything below cli_min_supported, matching _get
+            # and the cache fast path, so a cache-busted / shed read cannot bypass the upgrade gate.
+            # _swap_426_after_security runs the Round 9 security fall-through FIRST (SDK checked before CLI), so a
+            # direct-origin, key-shaped or ?segment= request still wins (no 426 for it, served stale as today). Both flags
+            # off, this short-circuits and the stale serving below is byte-identical (no 426 anywhere).
             return True
         try:
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
@@ -2208,11 +2287,12 @@ class H(BaseHTTPRequestHandler):
             # checks, so a request those would refuse (a direct-origin hit, a key-shaped/credential value, or an
             # archived-segment read) must fall through to the normal gated path where the 403/400/segment handling runs.
             return False
-        if _round11_srv() and self._sdk_426():
-            # WS31 Round 11 must-fix: a stale poascan-sdk (below sdk_min_supported) gets 426 on this no-slot cache path
-            # too (fresh-cache and the last-good detail below), identical to what _get already returns. Placed AFTER the
-            # cf_origin / key_guard / ?segment= fall-through above so those security refusals still win over the 426.
-            # Flag off, _round11_srv() is False so this short-circuits before _sdk_426 runs (byte-identical, no 426).
+        if (_round11_srv() or _round12_srv()) and self._version_426():
+            # WS31 Round 11 must-fix / WS33 item 4b: a stale poascan-sdk (below sdk_min_supported) and, under Round 12, a
+            # join-with-anything below cli_min_supported, get 426 on this no-slot cache path too (fresh-cache and the
+            # last-good detail below), identical to what _get already returns. Placed AFTER the cf_origin / key_guard /
+            # ?segment= fall-through above so those security refusals still win over the 426 (SDK checked before CLI).
+            # Both flags off, this short-circuits before the 426 checks run (byte-identical, no 426).
             return True
         if "format" in qs:   # csv is served through the normal slot path (rare); the fast path is JSON only
             return False
@@ -2229,7 +2309,7 @@ class H(BaseHTTPRequestHandler):
             # (cf_origin / key_guard / ?segment=) already made a request they would refuse fall through.
             if _round11_srv() and p != "/api/swaps":
                 hit = _swap_lastgood_hit(p)
-                if hit is not None and hit[1] <= _SWAP_LASTGOOD_MAX_AGE_R10:
+                if hit is not None and hit[1] <= _SWAP_LASTGOOD_MAX_AGE_R10 and not self._detail_lastgood_stale_r12(p, hit[0]):
                     _swap_bg_rebuild(p)
                     self.send(200, hit[0], "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*",
                               "X-Stale": "true", "Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "X-POAScan-Copy": "last-good"})
@@ -2313,7 +2393,7 @@ class H(BaseHTTPRequestHandler):
         I.CLIENT.ip = self.client_ip()   # for the on-demand upstream budget (memory only, this request)
         I.CLIENT.crawler = False
         if self.key_guard(): return
-        if self._sdk_426(): return   # WS31 item 3a (flag off: no-op): a poascan-sdk below sdk_min_supported gets 426 before routing
+        if self._version_426(): return   # WS31 item 3a / WS33 item 4b (flag off: no-op): a poascan-sdk below sdk_min_supported, or (Round 12) a join-with-anything below cli_min_supported, gets 426 before routing (SDK checked first)
         if self.www(): return
         u = urllib.parse.urlparse(self.path); path = u.path.rstrip("/") or "/"; qs = urllib.parse.parse_qs(u.query)
         if (path == "/api" or path.startswith("/api/")) and len(u.query) > API_QS_MAX and not API_FROZEN.match(path):

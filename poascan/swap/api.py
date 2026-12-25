@@ -16,7 +16,7 @@ def _verified(chains, addr):
     out = {k: v["addr"] for k, v in (c or {}).items() if isinstance(v, dict) and v.get("verified") and v.get("addr")}
     return out or None
 
-def enrich(rows):
+def enrich(rows, detail=False):
     """Additive fields on offer rows, each only where POAScan already holds the data (no extra upstream reads):
     timeline (ledger swap txs, then expiry), maker_chains and taker_chains (verified links), and on fills
     fee_poa, fill_atts and fill_final. A field with no data is left out, never sent as null, except fill_epoch:
@@ -50,7 +50,7 @@ def enrich(rows):
         bodies = S.offer_bodies([r.get("offer_id") for r in rows])
         fbs = S.fill_bodies([r.get("offer_id") for r in rows]) if hasattr(S, "fill_bodies") else {}
         _apply_versions(rows, bodies, fbs)
-        _apply_explorer(rows, bodies, refunds, r8=r8, r10=r10)
+        _apply_explorer(rows, bodies, refunds, r8=r8, r10=r10, detail=detail)
         _apply_node_filled(rows, refunds)
         if r8:
             _apply_round8_fill_link(rows, fev, refunds)   # WS27 item 3: taker/fill_ts from the stored (non-final) swap-fill event, plus the 1/1 takes derivation
@@ -295,7 +295,14 @@ def _settle_from_stored_event(r, ev, read_explorer, refunds):
             r["taker"] = None; r["fill_txid"] = None; r["fill_ts"] = None
 
 
-def _settle_prio(r, has_event, now, r8=False, r10=False):
+def _round12_api():
+    """WS33: whether the swap v2 Round 12 fixes are on, via the host hook (a host without it reads off). Mirrors how the
+    other rounds reach the flag so the swap package stays host-agnostic."""
+    f = getattr(H, "swap_v2_round12_on", None)
+    return bool(f()) if f else False
+
+
+def _settle_prio(r, has_event, now, r8=False, r10=False, detail=False):
     """The settlement-read priority of a row, or None when it should get no settlement read. An INGESTED row (the
     synthesized detail of an unarchived offer, _ingested set) ALWAYS gets its one settlement read (prio 0), whatever its
     status or age: it is not in the DB, so the node-recheck job never ran on it, and a brand-new fast-filled open offer
@@ -322,11 +329,20 @@ def _settle_prio(r, has_event, now, r8=False, r10=False):
         if r10:
             return 5   # WS29 item 4: an expired row with no stored settlement, beyond EXPIRED_LOOKBACK_S, checked against the node (lowest priority, inside the same bounded budget, cache-first) so a late cancel reads Cancelled not Expired
     if r8 and st == "open" and r.get("version") == 2:
+        # WS33 item 3: on a single-offer DETAIL build with the Round 12 flag on, a stored open v2 row reads the node at
+        # priority 0 (not 3), so a detail reflects a fast fill promptly; still bounded and cached. On a list build it
+        # stays at priority 3 (the list keeps its tight budget). Off by default this is unchanged (priority 3).
+        if detail and _round12_api():
+            return 0
         return 3   # WS27 item 4: a stored open v2 row, lowest priority, so list and detail agree on a fast fill
+    if detail and _round12_api() and st in ("open", "delisted") and r.get("version") == 2:
+        # WS33 item 3: a detail of an open or delisted v2 offer gets its node read even when Round 8 is off, so a fast
+        # fill that left the book shows on the detail. Bounded and cached like the others.
+        return 0
     return None
 
 
-def _apply_explorer(rows, bodies, refunds, now=None, r8=False, r10=False):
+def _apply_explorer(rows, bodies, refunds, now=None, r8=False, r10=False, detail=False):
     """WS25 (POASCAN_SWAP_V2) items 1 and 2, bounded and cached. Two minepoa sources, both single-id, LRU-cached and
     rate-limited through the host:
       * GET /api/explorer/tx/<offer_id> for the version fallback (item 1): when a row is still v1 and its archived
@@ -380,7 +396,7 @@ def _apply_explorer(rows, bodies, refunds, now=None, r8=False, r10=False):
 
     def work(r):
         oid = r.get("offer_id")
-        sp = _settle_prio(r, bool(sev.get(oid)), now, r8, r10)
+        sp = _settle_prio(r, bool(sev.get(oid)), now, r8, r10, detail)
         thin_v1 = r.get("version") != 2 and is_thin(bodies.get(oid))
         if sp is not None:
             return sp
@@ -396,7 +412,7 @@ def _apply_explorer(rows, bodies, refunds, now=None, r8=False, r10=False):
                 r["version"], r["release_mode"] = 2, "attested"
         if node_settle is None or node is None:
             continue
-        if _settle_prio(r, bool(sev.get(oid)), now, r8, r10) is None:
+        if _settle_prio(r, bool(sev.get(oid)), now, r8, r10, detail) is None:
             continue
         performed, nb = read_node(oid)
         if not performed:
@@ -953,7 +969,7 @@ def offer_json(oid):
         r = _ingest_offer(oid)
         if not r: return None
         ingested = True
-    offer = enrich([r])[0]
+    offer = enrich([r], detail=True)[0]   # WS33 item 3: a single-offer detail build (priority-0 node read for an open/delisted v2 row under Round 12)
     if ingested:   # WS27 item 4 / WS28 item A: remember the ingested+enriched offer (Round 8 or Round 9) so the /api/swaps list is not missing it
         if _r8_or_r9():
             _ingested_remember(offer)
@@ -1085,6 +1101,29 @@ def cached_fresh(path):
     if path == "/api/swaps" and is_list:
         data = [S.effective(dict(r), now) for r in data]   # mirror api(): honour expiry on this copy
     return data, is_list, tag
+
+def detail_lastgood_stale(oid, body_json):
+    """WS33 item 3: True when a stored detail last-good copy must NOT be served because the stored offer row has moved on
+    since the copy was built (the copy says one status, e.g. open, but the row is now filled or cancelled). A cheap
+    single-row DB read of the current status, no enrich and no node read, compared with the copy's offer.status. On a
+    parse error, a missing row, or when the statuses agree, returns False (serve as before). The caller gates this on the
+    Round 12 flag, so off by default a detail last-good copy is served exactly as on 639fd3e6. Pure read."""
+    try:
+        data = json.loads(body_json)
+        copy_status = (data.get("offer") or {}).get("status") if isinstance(data, dict) else None
+    except Exception:
+        return False
+    if not isinstance(oid, str):
+        return False
+    try:
+        row = S.offer(oid)
+    except Exception:
+        return False
+    cur = row.get("status") if isinstance(row, dict) else None
+    if cur is None or copy_status is None:
+        return False
+    return cur != copy_status
+
 
 def _fresh_age(d):
     """The status copy may be up to CACHE_TTL s old: its age field is recomputed per request."""
