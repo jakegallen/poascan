@@ -1307,8 +1307,8 @@ CAP_TIMEOUT = object()   # WS34 Addendum 1 C1: sentinel returned by cap_upstream
 
 def cap_upstream(fn, cap=None):
     """WS34 Addendum 1 C1: run an on-demand upstream read on a worker and wait at most `cap` seconds (ONDEMAND_TIMEOUT by
-    default, 3 s) on the request thread, so one request never holds a heavy slot on a slow or hung socket read past the
-    cap (the Dec 25 dumps showed request renders blocked in ssl.py read inside the tx lookup and the swap list build).
+    default, 3 s) on the request thread, so one request never holds a heavy slot on a slow or hung upstream read past the
+    cap (the Dec 25 dumps showed request renders blocked reading inside the tx lookup and the swap list build).
     Returns fn()'s value, re-raises an exception fn raised within the cap, or returns CAP_TIMEOUT when it did not finish:
     the caller then serves a stored / archived / last-good copy and releases its slot. The orphan worker finishes in the
     background (it may still populate a cache or write a detail row). Only used on the request path with the flag on."""

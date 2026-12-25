@@ -1,5 +1,5 @@
 """WS34 Addendum 1 C2, C4 and C5 (Round 13 intermittent 503s) at the HTTP layer of poascan/server.py, behind
-POASCAN_PRE_MAINNET_HARDENING. No network; a temp database and a socket-free TH handler (models
+POASCAN_PRE_MAINNET_HARDENING. No network; a temp database and a network-free TH handler (models
 tools/swap_v2_round10_headers_test.py).
 
 Tests (spec jakegallen/poascan#323 addendum 1):

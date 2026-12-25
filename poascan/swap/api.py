@@ -414,8 +414,8 @@ def _apply_explorer(rows, bodies, refunds, now=None, r8=False, r10=False, detail
     _cap_fn = getattr(H, "cap_upstream", None)
     _CAP = getattr(H, "CAP_TIMEOUT", _NO_CAP)   # a unique sentinel when the host has none, so `is _CAP` never matches a real result
     def _capped(fn):
-        """Run one upstream read with a wall-clock cap under the hardening flag, so a hung socket read during a swap list
-        build cannot hold the heavy slot; CAP_TIMEOUT means serve stored rows for this offer. Flag off: the direct read."""
+        """Run one upstream read with a wall-clock cap under the hardening flag, so a hung upstream read during a swap
+        list build cannot hold the heavy slot; CAP_TIMEOUT means serve stored rows for this offer. Flag off: direct read."""
         if not _harden or _cap_fn is None:
             return fn()
         return _cap_fn(fn)
