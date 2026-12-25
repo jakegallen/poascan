@@ -14,6 +14,13 @@ def _up(name):
     f = getattr(H, "upstream_" + name, None)
     return f() if f else None
 
+def _round11():
+    """WS31 (POASCAN_SWAP_V2_ROUND11_FIXES) on (with POASCAN_SWAP_V2). Off by default, so price(), the cap and the last
+    fill are byte-identical to 8864e027. Read through the host hook (a host without it reads off), mirroring how
+    v2_refunded_ids reaches swap_v2_on, so the swap package stays host-agnostic."""
+    f = getattr(H, "swap_v2_round11_on", None)
+    return bool(f()) if f else False
+
 def _flag():
     """The host's swap flag (POAScan: POASwap's status, read only), or None when the host has none."""
     f = getattr(H, "swap_flag", None)
@@ -91,6 +98,7 @@ def price():
     u = _up("price")
     if u is not None: return u
     if C.PRICE_PARITY: return _price_parity()
+    if _round11(): return _price_round11()
     now = time.time(); fx = S.fx()
     _all = S.swaps_all(); _ref_out = v2_refunded_ids(_all)   # S11.1: v2 dead-fill refunds are not a price point
     fl = sorted((r for r in _all if r["status"] == "filled" and r["fill_ts"] and r["poa"] and r["want"] and r.get("offer_id") not in _ref_out), key=lambda r: -r["fill_ts"])
@@ -107,6 +115,51 @@ def price():
     else: px, basis = win[0][1], "last_fill"
     n = 2 if thin else 3
     return dict(out, usd_per_poa=sig(px, n), usd_per_1m_poa=sig(px * 1e6, n), shown=True, thin=thin, basis=basis, sig_figs=n)
+
+# ---------------- WS31 item 1: min-fill price and cap (flag POASCAN_SWAP_V2_ROUND11_FIXES) ----------------
+MIN_FILL_POA_F = 1000.0   # reference.MIN_FILL_POA as a float, the floor the round11 last-fill selection reads
+
+def _price_round11(now=None):
+    """WS31 item 1 (POASCAN_SWAP_V2_ROUND11_FIXES): POA/USD from fills at or above reference.MIN_FILL_POA (1000 POA),
+    dropping fills marked test, computed by reference.local_price() (the one implementation) over POAScan's own fills
+    (_local_fills), so a run of small Round 11 test trades no longer sets the price or the cap. Keeps price()'s own
+    output shape and adds min_fill_poa, small_excluded_fills, test_excluded_fills and test_excluded. No POASwap read and
+    POASCAN_PRICE_PARITY is not turned on. A guarded price (the cap reads usd_per_poa) now agrees with POASwap's floor."""
+    now = time.time() if now is None else now
+    fills = _local_fills()
+    lp = R.local_price(fills, now)
+    minp = R.MIN_FILL_POA
+    small = test_x = 0
+    for f in fills:
+        ts = f.get("ts")
+        if ts is None or int(ts) < now - PRICE_WINDOW_S:
+            continue
+        if f.get("test"):
+            test_x += 1
+        elif f.get("poa") is not None and f.get("poa") < minp:
+            small += 1
+    # newest fill that passes the floor (and is not test): the cap and the last-fill price agree on the same fill.
+    # WS31 nice-to-have B: NO 7 day window here, so price.last_fill_ts matches swap_market()'s market.last_fill_ts (which
+    # takes the newest floor-passing non-test fill with no window) and the original price()'s last_fill_ts (fl[0], also
+    # unwindowed). Windowing it made the two disagree when the newest floor fill was older than 7 days. The window still
+    # governs the shown price, fills_7d, volume_7d_usd and small_excluded_fills above; only this last-fill ts is unbounded.
+    last_ts = None
+    for f in fills:
+        if f.get("test") or f.get("poa") is None or f.get("poa") < minp:
+            continue
+        ts = f.get("ts")
+        if ts is None:
+            continue
+        last_ts = int(ts) if last_ts is None else max(last_ts, int(ts))
+    def fl(v):   # local_price returns money as Decimal strings; price()'s shape is float
+        return float(v) if v is not None else None
+    return dict(usd_per_poa=fl(lp.get("usd_per_poa")), usd_per_1m_poa=fl(lp.get("usd_per_1m_poa")),
+                shown=lp.get("shown"), thin=lp.get("thin"), basis=lp.get("basis"), sig_figs=lp.get("sig_figs"),
+                fills_7d=lp.get("fills_7d"), volume_7d_usd=fl(lp.get("volume_7d_usd")),
+                last_fill_ts=last_ts, last_fill_age_s=int(now - last_ts) if last_ts else None,
+                window_s=PRICE_WINDOW_S, thin_below=dict(fills=THIN_FILLS, volume_usd=THIN_USD), median_of=MEDIAN_N,
+                asks_used=False, usd_ref=S.fx().get("src") or "CoinGecko", method=C.METHOD_URL,
+                min_fill_poa=MIN_FILL_POA_F, small_excluded_fills=small, test_excluded_fills=test_x, test_excluded=True)
 
 # ---------------- price parity: POASwap is the one reference (flag POASCAN_PRICE_PARITY) ----------------
 def _local_fills():
@@ -125,7 +178,10 @@ def _local_fills():
         # Decimal-only: convert each operand from its string form before multiplying, so the fill's USD value is the
         # exact Decimal product, not a binary-float product that reference.local_price would then quantize off by a bit.
         usd = Decimal(str(r["want"])) * Decimal(str(u))
-        out.append(dict(ts=int(r["fill_ts"]), poa=Decimal(str(r["poa"])), usd=usd, test=False))
+        # POAScan does not mark test fills in its own data, so this is False for every real row (parity path unchanged);
+        # a row that does carry an explicit test marker (a fixture, or a future upstream field) is honored.
+        test = r.get("test") in (True, 1, "1", "true")
+        out.append(dict(ts=int(r["fill_ts"]), poa=Decimal(str(r["poa"])), usd=usd, test=test))
     return out
 
 def _price_parity(now=None):
@@ -193,7 +249,10 @@ def swap_market():
     now = time.time(); f = S.fx(); usd = lambda a: 1.0 if (a or "").upper() == "USDC" else (f.get((a or "").upper()) or None)
     _all = S.swaps_all(); _ref_out = v2_refunded_ids(_all)   # S11.1: dead-fill refunds leave trades_24h/all_time, volume and fill_usd
     fl = sorted([r for r in _all if r["status"] == "filled" and r["fill_ts"] and r["poa"] and r["want"] and r.get("offer_id") not in _ref_out], key=lambda r: -r["fill_ts"])
-    last = fl[0] if fl else None
+    # WS31 item 1: with the flag on the last-fill price and ts follow the newest fill that passes the 1000 POA floor (and
+    # is not test), so the headline last fill and the guarded cap agree; off by default this is fl[0], byte-identical.
+    last_src = [r for r in fl if (r["poa"] or 0) >= MIN_FILL_POA_F and not (r.get("test") in (True, 1, "1", "true"))] if _round11() else fl
+    last = last_src[0] if last_src else None
     px = (last["want"] / last["poa"] * usd(last["asset"])) if last and usd(last["asset"]) else None   # USD per POA, last fill (raw)
     pr = price(); gp = pr["usd_per_poa"]   # guarded reference for Market Cap and FDV: hidden after 7 days without a fill
     circ = H.circulating(); mined = H.supply()

@@ -58,7 +58,19 @@ export class OutcomeUnknown extends PoascanError {}
 export class WaitTimeout extends PoascanError {}
 /** A helper refused to go on (a safety check failed, a step would repeat, a check-only helper was asked to send). Nothing was sent. */
 export class FlowStopped extends PoascanError {}
-export const BY_STATUS = { 400: BadRequest, 401: Unauthorized, 403: Forbidden, 404: NotFound, 409: Conflict, 413: BadRequest, 414: BadRequest, 429: RateLimited, 503: Unavailable };
+/** HTTP 426: the server refuses this SDK version because it is below sdk_min_supported. Never retried. Read `latest`,
+ * `minSupported` and `upgrade` (the npm and pip commands) and install the update. Extends PoascanError so existing catch
+ * blocks still catch it. */
+export class SdkUpgradeRequired extends PoascanError {
+  constructor(message, opts = {}) {
+    super(message, opts);
+    const b = opts.body && typeof opts.body === "object" ? opts.body : {};
+    this.latest = typeof b.latest === "string" ? b.latest : null;
+    this.minSupported = typeof b.min_supported === "string" ? b.min_supported : null;
+    this.upgrade = b.upgrade && typeof b.upgrade === "object" ? b.upgrade : null;
+  }
+}
+export const BY_STATUS = { 400: BadRequest, 401: Unauthorized, 403: Forbidden, 404: NotFound, 409: Conflict, 413: BadRequest, 414: BadRequest, 426: SdkUpgradeRequired, 429: RateLimited, 503: Unavailable };
 
 /**
  * A swap ask, TTL or offer the builders refuse to sign. Extends TypeError so existing catch blocks that expect a thrown

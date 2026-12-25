@@ -18,7 +18,8 @@ export async function nodeReadCache(env) {
     const j = JSON.parse(raw);
     const checkedAt = Number(j.checked_at);
     if (!Number.isFinite(checkedAt)) return null;
-    return { checkedAt: checkedAt * 1000, latest: typeof j.latest === "string" ? j.latest : null };
+    return { checkedAt: checkedAt * 1000, latest: typeof j.latest === "string" ? j.latest : null,
+      minSupported: typeof j.min_supported === "string" ? j.min_supported : null };   // WS31 item 3b
   } catch {
     return null;
   }
@@ -27,7 +28,7 @@ export async function nodeReadCache(env) {
 export async function nodeWriteCache(entry, env) {
   const file = updateCachePath(env);
   await mkdir(dirname(file), { recursive: true, mode: 0o700 });
-  const body = JSON.stringify({ checked_at: Math.floor(entry.checkedAt / 1000), latest: entry.latest ?? null });
+  const body = JSON.stringify({ checked_at: Math.floor(entry.checkedAt / 1000), latest: entry.latest ?? null, min_supported: entry.minSupported ?? null });
   const tmp = file + ".tmp";
   await writeFile(tmp, body, { encoding: "utf8", mode: 0o600 });
   await rename(tmp, file);

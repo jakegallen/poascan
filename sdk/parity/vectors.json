@@ -1960,85 +1960,199 @@
   {
    "id": "ws30_payment_landed_false_string",
    "fn": "payment_landed_mark",
-   "args": ["false"]
+   "args": [
+    "false"
+   ]
   },
   {
    "id": "ws30_payment_landed_one",
    "fn": "payment_landed_mark",
-   "args": ["1"]
+   "args": [
+    "1"
+   ]
   },
   {
    "id": "ws30_status_gate_health_fallback",
    "fn": "v2_status_gate",
    "kwargs": {
-    "status": {"status": "paused", "code": "v1_off", "available": false, "take_paused": {"paused": false}},
-    "health": {"swaps": {"live": true}}
+    "status": {
+     "status": "paused",
+     "code": "v1_off",
+     "available": false,
+     "take_paused": {
+      "paused": false
+     }
+    },
+    "health": {
+     "swaps": {
+      "live": true
+     }
+    }
    }
   },
   {
    "id": "ws30_status_gate_fields_take_off",
    "fn": "v2_status_gate",
    "kwargs": {
-    "status": {"v2_write_ok": true, "v2_take_ok": false}
+    "status": {
+     "v2_write_ok": true,
+     "v2_take_ok": false
+    }
    }
   },
   {
    "id": "ws30_status_gate_closed",
    "fn": "v2_status_gate",
-   "kwargs": {"status": null, "health": null}
+   "kwargs": {
+    "status": null,
+    "health": null
+   }
   },
   {
    "id": "ws30_parse_start_agent",
    "fn": "parse_start_agent",
    "kwargs": {
-    "json": {"version": 1, "lot_min_poa": 1, "fee": {"rate_bps": 100, "currency": "SOL", "separate_tx": true, "memo_prefix": "poaswap-fee:v2:"},
-             "endpoints": {"fee": "/api/wallet/v2/fee", "link_auto": "https://minepoa.com/api/link-auto", "evil": "https://evil.example/x"}}
+    "json": {
+     "version": 1,
+     "lot_min_poa": 1,
+     "fee": {
+      "rate_bps": 100,
+      "currency": "SOL",
+      "separate_tx": true,
+      "memo_prefix": "poaswap-fee:v2:"
+     },
+     "endpoints": {
+      "fee": "/api/wallet/v2/fee",
+      "link_auto": "https://minepoa.com/api/link-auto",
+      "evil": "https://evil.example/x"
+     }
+    }
    }
   },
   {
    "id": "ws30_fee_unlock_open",
    "fn": "v2_fee_unlock",
-   "kwargs": {"evidence": {"offer_state": "open"}}
+   "kwargs": {
+    "evidence": {
+     "offer_state": "open"
+    }
+   }
   },
   {
    "id": "ws30_fee_unlock_landed",
    "fn": "v2_fee_unlock",
-   "kwargs": {"evidence": {"payment_landed": true}}
+   "kwargs": {
+    "evidence": {
+     "payment_landed": true
+    }
+   }
   },
   {
    "id": "ws30_read_fee_paid",
    "fn": "read_v2_fee",
-   "kwargs": {"reply": {"code": "fee_paid"}, "status": 409}
+   "kwargs": {
+    "reply": {
+     "code": "fee_paid"
+    },
+    "status": 409
+   }
   },
   {
    "id": "ws30_read_fee_solana",
    "fn": "read_v2_fee",
-   "kwargs": {"reply": {"chain": "solana", "offer": "a9d6", "fee": "0.0001", "lamports": 10000, "tx": "b64", "send": "solana:signAndSendTransaction"}}
+   "kwargs": {
+    "reply": {
+     "chain": "solana",
+     "offer": "a9d6",
+     "fee": "0.0001",
+     "lamports": 10000,
+     "tx": "b64",
+     "send": "solana:signAndSendTransaction"
+    }
+   }
   },
   {
    "id": "ws30_read_take_landed",
    "fn": "read_v2_take",
-   "kwargs": {"reply": {"ok": true, "ref": "r1", "state": "landed", "idempotent_replay": true}}
+   "kwargs": {
+    "reply": {
+     "ok": true,
+     "ref": "r1",
+     "state": "landed",
+     "idempotent_replay": true
+    }
+   }
   },
   {
    "id": "ws30_row_settling_unknown_basis",
    "fn": "v2_swap_row_fields",
-   "kwargs": {"row": {"state_label": "Settling"}}
+   "kwargs": {
+    "row": {
+     "state_label": "Settling"
+    }
+   }
   },
   {
    "id": "ws30_row_cancelled",
    "fn": "v2_swap_row_fields",
-   "kwargs": {"row": {"offer_state": "cancelled", "fee_bp_basis": "offer"}}
+   "kwargs": {
+    "row": {
+     "offer_state": "cancelled",
+     "fee_bp_basis": "offer"
+    }
+   }
   },
   {
    "id": "ws30_read_swap_tx_cancel",
    "fn": "read_swap_tx",
-   "kwargs": {"body": {"kind": "swap-cancel", "cancelled": true, "offer": "a9d6", "final": true}}
+   "kwargs": {
+    "body": {
+     "kind": "swap-cancel",
+     "cancelled": true,
+     "offer": "a9d6",
+     "final": true
+    }
+   }
   },
   {
    "id": "ws30_hung_take_adopt",
    "fn": "v2_hung_take_recovery",
-   "kwargs": {"intent_list": {"intents": [{"ref": "r1", "taker": "ME", "state": "broadcast"}]}, "taker": "ME"}
+   "kwargs": {
+    "intent_list": {
+     "intents": [
+      {
+       "ref": "r1",
+       "taker": "ME",
+       "state": "broadcast"
+      }
+     ]
+    },
+    "taker": "ME"
+   }
+  },
+  {
+   "id": "sdk_ua_custom",
+   "fn": "sdk_user_agent",
+   "args": [
+    "myapp/1.0",
+    "0.10.0"
+   ]
+  },
+  {
+   "id": "sdk_ua_existing_token",
+   "fn": "sdk_user_agent",
+   "args": [
+    "x poascan-sdk/0.9.0",
+    "0.10.0"
+   ]
+  },
+  {
+   "id": "sdk_ua_lowercase_override_value",
+   "fn": "sdk_user_agent",
+   "args": [
+    "curl/8.0",
+    "0.10.0"
+   ]
   }
  ]
 }

@@ -13,6 +13,14 @@ def _round10():
     except Exception:
         return False
 
+def _round11():
+    """WS31: POASCAN_SWAP_V2_ROUND11_FIXES on (with POASCAN_SWAP_V2). Off by default, so the per-row Stale tag is
+    byte-identical to 8864e027."""
+    try:
+        return _SV2.round11_on()
+    except Exception:
+        return False
+
 # Named field on a public close (basis.escrow_refunds, or the same key at the top of the record).
 CLOSE_FIELD = "escrow_refunds"
 PAGE = 20
@@ -275,7 +283,12 @@ def state_html(o, counts=True, stale=True):
                 qa = fa if isinstance(fa, int) and not isinstance(fa, bool) and fa >= 0 else None
             if isinstance(qa, int) and not isinstance(qa, bool) and qa >= 0:
                 out += f' <span class="tag">{E("1 attestation" if qa == 1 else str(qa) + " attestations")}</span>'
-    if stale and o.get("node_state_stale"):
+    # WS31 item 2d: with the flag on, a settled row (the node says filled, or a final fill is linked) is not a saved copy
+    # of an unknown state, so the per-row "Stale" tag is suppressed here too (covering the History card via takes_card,
+    # the Open v2 card and the /tx offer detail, all of which render through state_html with the default stale=True). The
+    # tag still prints for a genuinely-unknown-and-old row. The JSON node_state_stale field is untouched. Flag off this
+    # is any(node_state_stale), byte-identical to 8864e027.
+    if stale and o.get("node_state_stale") and not (_round11() and (o.get("node_state") == "filled" or o.get("fill_txid"))):
         out += " " + flag("Stale", "Last node read " + (o.get("node_state_at") or "unknown") + ". Showing a saved copy.")
     return out
 

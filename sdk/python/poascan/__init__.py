@@ -7,9 +7,9 @@
 
 It never signs, never holds keys and never sends payment. Never send payment outside the network."""
 from . import _swap_models as models
-from .client import Client, ScanClient, SwapClient, DEFAULT_BASE, SWAP_BASE, VERSION as __version__
+from .client import Client, ScanClient, SwapClient, DEFAULT_BASE, SWAP_BASE, VERSION as __version__, sdk_user_agent
 from .errors import (PoascanError, BadRequest, Forbidden, Unauthorized, NotFound, RateLimited, Unavailable, HostNotAllowed, ResponseTooLarge, RetryAfterTooLong,
-                     RedirectRefused, Conflict, SlotLatched, ReauthRequired, OutcomeUnknown, WaitTimeout, FlowStopped, is_latched, parse_warming, classify_error, normalize_fee, clean_text, is_missing, is_warming, warming_info, or_none,
+                     RedirectRefused, Conflict, SlotLatched, ReauthRequired, OutcomeUnknown, WaitTimeout, FlowStopped, SdkUpgradeRequired, is_latched, parse_warming, classify_error, normalize_fee, clean_text, is_missing, is_warming, warming_info, or_none,
                      SwapValidationError, SwapV2UnsupportedError, is_swap_v2_unsupported)
 from .swapguard import (SWAP_LIMITS, SWAP_V2_FIELDS, validate_swap_ask, validate_swap_ttl, validate_swap_offer, is_swap_v2_offer,
                         SWAP_V2_MIN_WANT, swap_v2_min_want, check_swap_v2_min_want, SWAP_V2_MIN_GIVE, swap_v2_min_give, check_swap_v2_min_give, swap_v2_cancel_after, check_swap_v2_cancel_grace)
@@ -88,4 +88,4 @@ __all__ = ["offer_status_verdict", "swap_takes", "parse_maker_record", "rate_lab
            "swap_tx_placeholder", "read_swap_tx", "resolve_swap_tx", "v2_hung_take_recovery",
            "V2_INTENT", "V2_RESERVE_CODES", "is_v2_paused", "v2_min_want", "v2_min_give", "validate_v2_offer", "v2_cancel_guard", "validate_v2_fill", "build_v2_intent_reserve", "build_hosted_v2_intent_reserve", "v2_intent_status_path", "hosted_v2_intent_status_path", "read_v2_intent", "read_v2_intent_list", "classify_v2_fill_error", "V2_LATE_PAYMENT_WINDOW_S", "v2_reservation_ttl", "v2_cutoff_guard", "v2_reservation_life", "v2_pre_sign_guard", "v2_ref_spent_guard", "HOSTED_V2", "HOSTED_V2_ROUTES", "HOSTED_V2_CODES", "hosted_v2_decision", "classify_hosted_v2_reply", "build_hosted_v2_swap_take", "read_hosted_v2_swap_take", "v2_outcome",
            "V2_MAX_TX_AGE_S", "V2_MAX_TX_AGE_PARAM", "V2_PAUSED_PARAM", "v2_max_tx_age_s", "v2_reserve_pause_guard", "v2_pause_held_decision",
-           "SwapValidationError", "SwapV2UnsupportedError", "is_swap_v2_unsupported"]
+           "SwapValidationError", "SwapV2UnsupportedError", "is_swap_v2_unsupported", "SdkUpgradeRequired", "sdk_user_agent"]

@@ -33,6 +33,20 @@ export function updateNotice(latest, current, kind = "js") {
   return `poascan sdk: new version ${latest} available (you have ${current}). Update: ${how}`;
 }
 
+// WS31 item 3b: the exact upgrade commands and the upgrade_available line read from /api/v1/swaps/status on the client's
+// base host. The command is the full "npm install" / "pip install -U poascan" the spec pins (not the shorter "npm i").
+export const UPGRADE_NPM = "npm install @poascan/sdk@latest";
+export const UPGRADE_PIP = "pip install -U poascan";
+
+export function upgradeAvailableNotice(latest, current, kind = "js") {
+  const how = kind === "python" ? UPGRADE_PIP : UPGRADE_NPM;
+  return `poascan sdk: ${latest} available (you have ${current}). Update: ${how}`;
+}
+
+export function swapsStatusUrl(base) {
+  return String(base || "").replace(/\/+$/, "") + "/api/v1/swaps/status";
+}
+
 function proc() {
   return typeof globalThis !== "undefined" ? globalThis["process"] : undefined;
 }
@@ -91,6 +105,28 @@ async function readCapped(res, maxBytes) {
   return parts.join("");
 }
 
+/** WS31 item 3b: GET {base}/api/v1/swaps/status and read sdk_latest + sdk_min_supported (valid semver only). Returns
+ * {latest, minSupported} or null when the route fails, redirects, is too large, or the fields are missing or invalid.
+ * Never throws (the caller stays silent on a miss). */
+export async function fetchStatusVersions({ fetch: f, base, timeoutMs = UPDATE_CHECK_TIMEOUT_MS, maxBytes = UPDATE_CHECK_MAX_BYTES, userAgent } = {}) {
+  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const t = setTimeout(() => { try { ctrl?.abort(); } catch {} }, timeoutMs);
+  try {
+    const hd = { Accept: "application/json" };
+    if (!isBrowser && userAgent) hd["User-Agent"] = userAgent;
+    const res = await (f || globalThis.fetch)(swapsStatusUrl(base), { method: "GET", headers: hd, redirect: "error", signal: ctrl?.signal });
+    if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400) || !res.ok) return null;
+    const data = JSON.parse(await readCapped(res, maxBytes));
+    const latest = data?.sdk_latest, minSupported = data?.sdk_min_supported;
+    if (typeof latest !== "string" || !parseSemver(latest)) return null;
+    return { latest, minSupported: (typeof minSupported === "string" && parseSemver(minSupported)) ? minSupported : null };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
 /** One GET of /api/v1. Throws on anything unexpected; the caller swallows. */
 export async function fetchLatestVersion({ fetch: f, timeoutMs = UPDATE_CHECK_TIMEOUT_MS, maxBytes = UPDATE_CHECK_MAX_BYTES, userAgent } = {}) {
   const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
@@ -134,25 +170,37 @@ export async function checkForUpdate({
   writeCache,
   timeoutMs = UPDATE_CHECK_TIMEOUT_MS,
   userAgent,
+  base,
+  onNotice,
 } = {}) {
   try {
     const t = typeof now === "function" ? now() : now;
     const read = readCache || defaultReadCache;
     const write = writeCache || defaultWriteCache;
-    let latest = null, fromCache = false;
+    let latest = null, minSupported = null, fromCache = false;
     try {
       const cached = await read(env);
       if (cached && Number.isFinite(cached.checkedAt) && (t - cached.checkedAt) < UPDATE_CHECK_TTL_MS) {
         latest = cached.latest;
+        minSupported = typeof cached.minSupported === "string" ? cached.minSupported : null;
         fromCache = true;
       }
     } catch {}
     if (!fromCache) {
-      latest = await fetchLatestVersion({ fetch: f, timeoutMs, userAgent });
-      try { await write({ checkedAt: t, latest }, env); } catch {}
+      // WS31 item 3b: with a base host, prefer sdk_latest / sdk_min_supported from /api/v1/swaps/status; fall back to
+      // today's /api/v1 sdk.version read (or stay silent) when that route or those fields are absent.
+      let fields = null;
+      if (base) fields = await fetchStatusVersions({ fetch: f, base, timeoutMs, userAgent });
+      if (fields) { latest = fields.latest; minSupported = fields.minSupported; }
+      else { latest = await fetchLatestVersion({ fetch: f, timeoutMs, userAgent }); minSupported = null; }
+      try { await write({ checkedAt: t, latest, minSupported }, env); } catch {}
     }
     if (latest && isNewerRelease(latest, current)) {
-      print(updateNotice(latest, current, kind));
+      // The status-based path (a base host) uses the upgrade_available wording and exact command; the legacy /api/v1
+      // path keeps updateNotice so existing callers are unchanged.
+      const notice = base ? upgradeAvailableNotice(latest, current, kind) : updateNotice(latest, current, kind);
+      print(notice);
+      if (typeof onNotice === "function") { try { onNotice({ latest, minSupported, current, kind, notice }); } catch {} }
       return latest;
     }
     return null;

@@ -117,10 +117,19 @@ export declare function parseSemver(v: unknown): { major: number; minor: number;
 /** True only when latest is a stable release newer than current. Pre-release and older advertised versions are never newer. */
 export declare function isNewerRelease(latest: unknown, current: unknown): boolean;
 export declare function updateNotice(latest: string, current: string, kind?: "js" | "python"): string;
+/** WS31 item 3b: the one-line upgrade_available notice (exact npm / pip command). */
+export declare function upgradeAvailableNotice(latest: string, current: string, kind?: "js" | "python"): string;
+export declare const UPGRADE_NPM: string;
+export declare const UPGRADE_PIP: string;
+export declare function swapsStatusUrl(base: string): string;
+/** WS31 item 3b: read sdk_latest + sdk_min_supported from {base}/api/v1/swaps/status, or null. Never throws. */
+export declare function fetchStatusVersions(options?: Record<string, unknown>): Promise<{ latest: string; minSupported: string | null } | null>;
 export declare function isUpdateCheckDisabled(env?: Record<string, string | undefined>, updateCheck?: boolean): boolean;
 export declare function checkForUpdate(options?: Record<string, unknown>): Promise<string | null>;
 export declare function scheduleUpdateCheck(options?: Record<string, unknown>): Promise<string | null> | null;
 export declare function resetUpdateCheck(): void;
+/** WS31 item 3b: the SDK User-Agent, prepending poascan-sdk/<version> (no duplicate token). */
+export declare function sdkUserAgent(userAgent?: string, version?: string): string;
 
 export type BookPayoutState = "verified" | "unverified" | "unknown";
 export declare const PAYOUT_STATES: readonly BookPayoutState[];
@@ -384,6 +393,8 @@ export declare class ReauthRequired extends Unauthorized {}
 export declare class OutcomeUnknown extends PoascanError {}
 export declare class WaitTimeout extends PoascanError {}
 export declare class FlowStopped extends PoascanError {}
+/** HTTP 426: this SDK version is below sdk_min_supported. Never retried. Read latest, minSupported and upgrade. */
+export declare class SdkUpgradeRequired extends PoascanError { latest: string | null; minSupported: string | null; upgrade: { npm?: string; pip?: string } | null; }
 export declare class SwapValidationError extends TypeError { code: "swap_validation"; issues: { code: string; msg: string }[]; }
 export declare class SwapV2UnsupportedError extends PoascanError { reason?: string; }
 /** True for a SwapV2UnsupportedError or any error whose code is "swap_v2_unsupported". */

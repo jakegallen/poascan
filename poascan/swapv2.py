@@ -50,6 +50,129 @@ def round10_on():
     return swap_v2_on() and os.environ.get("POASCAN_SWAP_V2_ROUND10_FIXES", "0") in ("1", "true")
 
 
+def round11_on():
+    """WS31 (swap v2 Round 11 fixes and SDK version notice): POASCAN_SWAP_V2_ROUND11_FIXES on AND POASCAN_SWAP_V2 on. Off
+    by default keeps every response byte-identical to 8864e027 (price and cap, headers, 503s, the /swaps HTML and the
+    status fields). Same exact-string rule as swap_v2_on, gated under swap_v2_on. Independent of round8_on, round9_on and
+    round10_on, but items touch their code, so Round 8, Round 9 and Round 10 behavior stays intact when all are on (they
+    are on in prod)."""
+    return swap_v2_on() and os.environ.get("POASCAN_SWAP_V2_ROUND11_FIXES", "0") in ("1", "true")
+
+
+# ---------------- WS31 item 3a: SDK/CLI version notice (the ONE place the version constants live) ----------------
+# POASwap does not publish these live, so POAScan owns them. sdk_min_supported is the currently published SDK (0.9.4)
+# so today's installs are never refused; sdk_latest is the version this PR ships (0.10.0). POAScan ships no separate CLI,
+# so cli_latest / cli_min_supported equal the SDK values. Both the status-body fields and the HTTP 426 gate read these.
+SDK_LATEST = "0.10.0"
+SDK_MIN_SUPPORTED = "0.9.4"
+
+_SEMVER_RX = _re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.\-]+))?(?:\+[0-9A-Za-z.\-]+)?$")
+# A poascan-sdk/<ver> token in a User-Agent. Several tokens: the first VALID one wins. The raw UA is never echoed.
+_SDK_UA_RX = _re.compile(r"poascan-sdk/([0-9A-Za-z.\-+]+)")
+
+
+def parse_semver(v):
+    """(major, minor, patch, prerelease) for a valid semver string, else None. prerelease is None for a release, else a
+    tuple of its dot identifiers (an all-digit identifier as an int for numeric ordering, else the string). Build
+    metadata (+...) is ignored. A non-string, or anything not major.minor.patch[-pre][+build], reads None. Pure."""
+    if not isinstance(v, str):
+        return None
+    m = _SEMVER_RX.match(v.strip())
+    if not m:
+        return None
+    major, minor, patch, pre = int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4)
+    if pre is None:
+        return (major, minor, patch, None)
+    ids = tuple(int(p) if p.isdigit() else p for p in pre.split("."))
+    return (major, minor, patch, ids)
+
+
+def _pre_cmp(a, b):
+    """Compare two prerelease identifier tuples per semver (None means a release, which outranks any prerelease).
+    Returns -1, 0 or 1. Numeric identifiers compare as ints and are lower than alphanumeric; a longer identifier list
+    outranks a shorter one when all earlier fields are equal."""
+    if a is None and b is None:
+        return 0
+    if a is None:
+        return 1          # a release is greater than a prerelease of the same core
+    if b is None:
+        return -1
+    for x, y in zip(a, b):
+        xn, yn = isinstance(x, int), isinstance(y, int)
+        if xn and yn:
+            if x != y:
+                return -1 if x < y else 1
+        elif xn != yn:
+            return -1 if xn else 1   # numeric identifiers have lower precedence than alphanumeric
+        else:
+            if x != y:
+                return -1 if x < y else 1
+    if len(a) != len(b):
+        return -1 if len(a) < len(b) else 1
+    return 0
+
+
+def semver_cmp(a, b):
+    """Compare two semver strings: -1 (a < b), 0 (equal), 1 (a > b), or None when either is not valid semver. A
+    pre-release of a version is below the same version with no pre-release (1.0.0-rc.1 < 1.0.0). Pure."""
+    pa, pb = parse_semver(a), parse_semver(b)
+    if pa is None or pb is None:
+        return None
+    if pa[:3] != pb[:3]:
+        return -1 if pa[:3] < pb[:3] else 1
+    return _pre_cmp(pa[3], pb[3])
+
+
+def _valid_semver(v):
+    return parse_semver(v) is not None
+
+
+def sdk_version_fields(flag=None):
+    """WS31 item 3a: the four top-level SDK/CLI version-notice fields for the status routes: sdk_latest,
+    sdk_min_supported, cli_latest, cli_min_supported. cli_* equal the SDK values (POAScan ships no separate CLI). POASwap
+    does not publish these live; if a future POASwap flag dict carries sdk_latest / sdk_min_supported as VALID semver
+    strings they pass through, else the POAScan constants are used. Pure, read-only."""
+    latest, minsup = SDK_LATEST, SDK_MIN_SUPPORTED
+    if isinstance(flag, dict):
+        if _valid_semver(flag.get("sdk_latest")):
+            latest = flag.get("sdk_latest")
+        if _valid_semver(flag.get("sdk_min_supported")):
+            minsup = flag.get("sdk_min_supported")
+    return dict(sdk_latest=latest, sdk_min_supported=minsup, cli_latest=latest, cli_min_supported=minsup)
+
+
+def sdk_ua_version(user_agent):
+    """The first VALID semver carried by a poascan-sdk/<ver> token in the User-Agent, else None. Several tokens: the
+    first valid one wins. A non-string UA, no poascan-sdk/ token, or an unparsable version reads None (so the caller
+    never 426s it). Pure; the raw User-Agent is never returned or echoed, only the matched version."""
+    if not isinstance(user_agent, str):
+        return None
+    for m in _SDK_UA_RX.finditer(user_agent):
+        if parse_semver(m.group(1)) is not None:
+            return m.group(1)
+    return None
+
+
+def sdk_below_min(user_agent, min_supported=None):
+    """True when the User-Agent carries a poascan-sdk/<ver> token whose valid semver is STRICTLY below min_supported
+    (default SDK_MIN_SUPPORTED), the only case an HTTP 426 is sent. Equal to the minimum is allowed (False); a
+    pre-release of the minimum is below it (True). No poascan-sdk/ token, an unparsable version, a browser UA, or the
+    SDK's poascan-js/ or poascan-python/ agents (no poascan-sdk/ token) all read False. Pure, read-only."""
+    v = sdk_ua_version(user_agent)
+    if v is None:
+        return False
+    mn = min_supported if _valid_semver(min_supported) else SDK_MIN_SUPPORTED
+    c = semver_cmp(v, mn)
+    return c is not None and c < 0
+
+
+def sdk_426_body():
+    """The HTTP 426 JSON body (dict) for a poascan-sdk below sdk_min_supported. No User-Agent or query value is echoed.
+    Pure, read-only."""
+    return dict(error="upgrade required", code="sdk_upgrade_required", min_supported=SDK_MIN_SUPPORTED,
+                latest=SDK_LATEST, upgrade=dict(npm="npm install @poascan/sdk@latest", pip="pip install -U poascan"))
+
+
 # Native pay assets a v2 attested offer is allowed on: (asset, chain).
 V2_PAIRS = frozenset({("SOL", "solana"), ("ETH", "ethereum"), ("ETH", "base")})
 
