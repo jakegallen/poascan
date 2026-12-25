@@ -69,5 +69,38 @@ b3 = {"state": "available", "available": True, "status": "live"}
 HS._apply_status_consistency(b3, None)
 check("flag on: available true -> state unchanged", b3["state"] == "available")
 
+# ---------- Addendum 1 D: POASCAN_CLI_LATEST / POASCAN_CLI_MIN_SUPPORTED env overrides ----------
+for k in ("POASCAN_CLI_LATEST", "POASCAN_CLI_MIN_SUPPORTED"):
+    os.environ.pop(k, None)
+PASS = {"cli_latest": "1.4.1", "cli_min_supported": "1.0.0"}
+
+# flag off: envs ignored, passthrough stands
+os.environ["POASCAN_PRE_MAINNET_HARDENING"] = "0"
+os.environ["POASCAN_CLI_LATEST"] = "1.4.2"
+check("D flag off: env ignored, passthrough 1.4.1 stands", V2.cli_versions_for(PASS, False) == ("1.4.1", "1.0.0"))
+
+os.environ["POASCAN_PRE_MAINNET_HARDENING"] = "1"
+check("D: override 1.4.2 above passthrough 1.4.1 -> 1.4.2", V2.cli_versions_for(PASS, True)[0] == "1.4.2")
+os.environ["POASCAN_CLI_LATEST"] = "1.4.1"
+check("D: override 1.4.1 below passthrough 1.4.2 -> keeps 1.4.2 (never below passthrough)",
+      V2.cli_versions_for({"cli_latest": "1.4.2", "cli_min_supported": "1.0.0"}, True)[0] == "1.4.2")
+os.environ["POASCAN_CLI_LATEST"] = "not-a-semver"
+check("D: an invalid override is ignored, passthrough stands", V2.cli_versions_for(PASS, True)[0] == "1.4.1")
+os.environ.pop("POASCAN_CLI_LATEST", None)
+check("D: no env, passthrough unchanged", V2.cli_versions_for(PASS, True) == ("1.4.1", "1.0.0"))
+# min override capped at the effective latest
+os.environ["POASCAN_CLI_LATEST"] = "1.4.2"
+os.environ["POASCAN_CLI_MIN_SUPPORTED"] = "1.4.0"
+check("D: min override 1.4.0 (<= latest 1.4.2) applied", V2.cli_versions_for(PASS, True) == ("1.4.2", "1.4.0"))
+os.environ["POASCAN_CLI_MIN_SUPPORTED"] = "2.0.0"
+check("D: min override above the effective latest is ignored", V2.cli_versions_for(PASS, True)[1] == "1.0.0")
+# the status body cli field follows the override under the flag
+os.environ["POASCAN_CLI_MIN_SUPPORTED"] = "1.4.0"
+vfd = V2.sdk_version_fields(PASS, round12=True, hardening=True)
+check("D: sdk_version_fields cli_latest follows the override (1.4.2)", vfd["cli_latest"] == "1.4.2")
+check("D: sdk_version_fields cli_min_supported follows the override (1.4.0)", vfd["cli_min_supported"] == "1.4.0")
+for k in ("POASCAN_CLI_LATEST", "POASCAN_CLI_MIN_SUPPORTED"):
+    os.environ.pop(k, None)
+
 print("\nall ok" if not fails else f"\n{len(fails)} FAILED: {fails}")
 sys.exit(1 if fails else 0)

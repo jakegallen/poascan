@@ -194,9 +194,31 @@ def sdk_version_fields(flag=None, round12=False, hardening=False):
             minsup = flag.get("sdk_min_supported")
     if not round12:
         return dict(sdk_latest=latest, sdk_min_supported=minsup, cli_latest=latest, cli_min_supported=minsup)
+    # WS34 Addendum 1 D: the cli fields follow POASwap's passthrough, with the optional POASCAN_CLI_* env overrides when
+    # the hardening flag is on (never below the passthrough for latest, never above the latest for min).
+    cli_latest, cli_min = cli_versions_for(flag, hardening)
+    return dict(sdk_latest=latest, sdk_min_supported=minsup, cli_latest=cli_latest, cli_min_supported=cli_min)
+
+
+def cli_versions_for(flag=None, hardening=False):
+    """WS34 Addendum 1 D: the advertised (cli_latest, cli_min_supported). The base is POASwap's passthrough from the flag
+    dict (valid semver else None). With the hardening flag on, the optional env overrides apply:
+      POASCAN_CLI_LATEST overrides cli_latest when it is valid semver AND not below the passthrough (POAScan never
+        advertises a cli_latest below POASwap's own; a lower override is ignored and the passthrough stands).
+      POASCAN_CLI_MIN_SUPPORTED overrides cli_min_supported when it is valid semver AND does not exceed the effective
+        cli_latest (a min above the latest is ignored).
+    Off, or an absent/invalid env, keeps the passthrough exactly (byte-identical to 405cd558). Reads only the two env
+    vars; a future CLI bump needs an env change or POASwap's own bump, not a code PR."""
     cli_latest = flag.get("cli_latest") if isinstance(flag, dict) and _valid_semver(flag.get("cli_latest")) else None
     cli_min = flag.get("cli_min_supported") if isinstance(flag, dict) and _valid_semver(flag.get("cli_min_supported")) else None
-    return dict(sdk_latest=latest, sdk_min_supported=minsup, cli_latest=cli_latest, cli_min_supported=cli_min)
+    if hardening:
+        env_latest = os.environ.get("POASCAN_CLI_LATEST", "")
+        if _valid_semver(env_latest) and (cli_latest is None or (semver_cmp(env_latest, cli_latest) or 0) >= 0):
+            cli_latest = env_latest
+        env_min = os.environ.get("POASCAN_CLI_MIN_SUPPORTED", "")
+        if _valid_semver(env_min) and (cli_latest is None or (semver_cmp(env_min, cli_latest) or 0) <= 0):
+            cli_min = env_min
+    return (cli_latest, cli_min)
 
 
 def sdk_ua_version(user_agent):

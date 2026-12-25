@@ -203,11 +203,15 @@ def _hardening_srv():
 
 def _cli_versions():
     """WS33 item 4a: (cli_latest, cli_min_supported) from the POASwap flag copy POAScan already holds (swapflag.current
-    copies them only under the Round 12 flag, each as valid semver), or (None, None). No new POASwap read. Read-only."""
+    copies them only under the Round 12 flag, each as valid semver), or (None, None). No new POASwap read. Read-only.
+
+    WS34 Addendum 1 D: with the hardening flag on, the optional POASCAN_CLI_LATEST / POASCAN_CLI_MIN_SUPPORTED env
+    overrides apply (via swapv2.cli_versions_for: never below the passthrough for latest, never above the latest for
+    min). Off, or no env, the passthrough stands, byte-identical."""
     try:
-        from . import swapflag as _F
+        from . import swapflag as _F, swapv2 as _SV2
         cur = _F.current()
-        return cur.get("cli_latest"), cur.get("cli_min_supported")
+        return _SV2.cli_versions_for({"cli_latest": cur.get("cli_latest"), "cli_min_supported": cur.get("cli_min_supported")}, _hardening_srv())
     except Exception:
         return (None, None)
 
