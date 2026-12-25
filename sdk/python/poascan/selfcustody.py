@@ -14,6 +14,7 @@ from . import errors as E
 from . import evm as _evm
 from .errors import SwapValidationError, SwapV2UnsupportedError
 from .swapguard import validate_swap_offer, is_swap_v2_offer
+from .swappayv1 import receipt_pay_gate as _receipt_pay_gate, read_swap_refusal as _read_swap_refusal, V1_RECEIPT_CUTOFF_S
 from .intents import (read_offer_intents, multi_intent_view, other_taker_intent_check, offer_state_of_row, checkin_outcome)
 from .swapintent import (V2_INTENT, V2_RESERVE_CODES, validate_v2_fill, build_v2_intent_reserve, read_v2_intent,
                          v2_intent_status_path, is_v2_paused)
@@ -513,6 +514,8 @@ SUBMISSION_CHECK_MIN_INTERVAL_S = 5.0
 SUBMISSION_CHECK_MAX_CHECKS = 6
 SUBMISSION_CHECK_MAX_WAIT_S = 120.0
 _SUBMISSION_KINDS = ("grade", "answer")
+# WS32: how long the edge queue can hold a queued (202) submit as a 404 before the verdict turns from pending to unknown (120 s).
+_EDGE_QUEUE_HOLD_S = 120
 
 
 def _tx_rows(body):
@@ -534,7 +537,8 @@ def _found_tx(body):
 
 
 def submission_landed(minepoa, kind="grade", addr=None, txid=None, before=None, resends_done=0, checks=1,
-                      interval_s=SUBMISSION_CHECK_MIN_INTERVAL_S, max_wait_s=60.0, sleep=None):
+                      interval_s=SUBMISSION_CHECK_MIN_INTERVAL_S, max_wait_s=60.0, sleep=None,
+                      queued=False, submit_result=None, submitted_at=None, now=time.time):
     """0.7.9: after a grade or answer submit that timed out or failed ambiguously, check whether it landed BEFORE any resend. Read only: this
     never submits and the SDK never holds a key. Checks the tx on GET /api/explorer/tx/<txid> (final 1 means the chain accepted it) and, for a
     grade with addr, GET /api/assignments/<addr> against the `before` snapshot ({"total", "already_graded"}) read before you submitted.
@@ -556,8 +560,18 @@ def submission_landed(minepoa, kind="grade", addr=None, txid=None, before=None, 
     gap = max(SUBMISSION_CHECK_MIN_INTERVAL_S, float(interval_s or SUBMISSION_CHECK_MIN_INTERVAL_S))
     budget = max(0.0, min(SUBMISSION_CHECK_MAX_WAIT_S, float(max_wait_s or 0)))
     pause = sleep or time.sleep
+    sr = submit_result if isinstance(submit_result, dict) else None
+    queued_flag = queued is True or (sr is not None and (sr.get("status") == "queued" or (isinstance(sr.get("reply"), dict) and sr["reply"].get("queued") is True)))
+
+    def _int_or_none(v):
+        return v if isinstance(v, int) and not isinstance(v, bool) else None
+    sub_at = _int_or_none(submitted_at)
+    if sub_at is None and sr is not None:
+        sub_at = _int_or_none(sr.get("submitted_at"))
+        if sub_at is None:
+            sub_at = _int_or_none(sr.get("submittedAt"))
     out = {"kind": kind, "verdict": "unknown", "landed": None, "resend": False, "reason": "", "checks": 0, "txid": txid, "addr": addr,
-           "evidence": {"tx": None, "assignments": None}}
+           "evidence": {"tx": None, "assignments": None, "queued": queued_flag, "edge_queue": False}}
     waited = 0.0
 
     def num(v):
@@ -588,16 +602,39 @@ def submission_landed(minepoa, kind="grade", addr=None, txid=None, before=None, 
             elif isinstance(before, dict):
                 moved = (num(before.get("already_graded")) and num(b.get("already_graded")) and b["already_graded"] > before["already_graded"]) or \
                         (num(before.get("total")) and num(b.get("total")) and b["total"] < before["total"])
-                seats = "moved" if moved else "same"
+                dropped = num(before.get("already_graded")) and num(b.get("already_graded")) and b["already_graded"] < before["already_graded"]
+                seats = "moved" if moved else "dropped" if dropped else "same"
         if tx_state == "final" or seats == "moved":
             out.update(verdict="landed", landed=True, resend=False,
                        reason="the tx is final on the chain: do not resend" if tx_state == "final" else "the assignment count moved after your submit: do not resend")
             return out
+        # WS32 edge-queue exception: a queued (202) submit that reads 404 is held by the edge, not missing. Pending inside the 120 s hold
+        # window, unknown after it, never not_landed. The SDK never advises a resend for a submit that was queued at the edge.
+        if queued_flag and tx_state == "missing":
+            # The edge-queue hold window ends 120 s after submitted_at when it is given, else after this call's own bounded checks (the last of
+            # more than one check). After the window a continued 404 turns from pending to unknown, never not_landed: the SDK never advises a
+            # resend for a queued-at-edge submit. A single check with no submitted_at stays pending (keep polling in a later call).
+            if sub_at is not None:
+                after_window = int(now()) - sub_at > _EDGE_QUEUE_HOLD_S
+            else:
+                after_window = n_checks > 1 and i == n_checks - 1
+            out["evidence"]["edge_queue"] = not after_window
+            if after_window:
+                reason = ("the queued submit is still a 404 after the edge-queue hold window: unknown, do not resubmit (it may still land)" if sub_at is not None
+                          else "the queued submit is still a 404 after this call's edge-queue checks (no submitted_at): unknown, do not resubmit (it may still land)")
+                out.update(verdict="unknown", landed=None, resend=False, reason=reason)
+            else:
+                out.update(verdict="pending", landed=None, resend=False, reason="the edge queue still holds this tx (202 queued): keep polling for a minute or two, do not resubmit")
+            continue
         if tx_state == "pending":
             out.update(verdict="pending", landed=None, resend=False, reason="the tx is on the node but not final yet: wait, do not resend")
             continue
         if tx_state == "unread" or seats == "unread":
             out.update(verdict="unknown", landed=None, resend=False, reason="a check read failed: do not resend, check again later")
+            continue
+        # WS32 already_graded drop: a lower current count is graded answers settling or expiring, not proof the grade did not land.
+        if seats == "dropped" and tx_state != "final":
+            out.update(verdict="unknown", landed=None, resend=False, reason="already_graded dropped because graded answers settled or expired; it is not proof the grade did not land")
             continue
         proven = (tx_state == "missing" and seats in ("same", "n/a")) or (tx_state == "n/a" and seats == "same")
         if proven:
@@ -825,7 +862,8 @@ def _pick_offer(body, oid):
     return body
 
 
-def sign_offer_receipt(minepoa, offer, offer_id=None, ref=None, taker=None, receipt_signer=None, chain_id=None, allow_later=False, intents_read=None):
+def sign_offer_receipt(minepoa, offer, offer_id=None, ref=None, taker=None, receipt_signer=None, chain_id=None, allow_later=False, intents_read=None,
+                       now_ts=None, now=time.time):
     """Maker side, self-custody: sign the release receipt for exactly ONE intent (offer, ref) through the caller's receipt signer hook.
     Guards (0.6.8): reads minepoa /api/swap-intents/<offer> once; candidates ordered by first taker; when the named ref is not the first taker's, or
     the intents read failed, status "blocked" and the hook is NOT called (allow_later=True only as the maker's explicit choice).
@@ -862,6 +900,17 @@ def sign_offer_receipt(minepoa, offer, offer_id=None, ref=None, taker=None, rece
         if not offer_row:
             return {**view, "status": "blocked", "signed": False, "receipt": None, "request": None,
                     "reasons": ["offer_unreadable: could not read the offer row to build the receipt message"]}
+    # WS32: a v1 offer inside the 900 s receipt cutoff cannot have its receipt broadcast; block before calling the signer hook. v2 keeps its
+    # own cutoff. When the offer row carries no expires_ts the cutoff cannot be checked, so sign as before but carry a warning.
+    ob = offer_row["body"] if isinstance(offer_row, dict) and isinstance(offer_row.get("body"), dict) else offer_row
+    expires_ts = ob.get("expires_ts") if isinstance(ob, dict) and isinstance(ob.get("expires_ts"), int) and not isinstance(ob.get("expires_ts"), bool) else None
+    now_s = now_ts if isinstance(now_ts, int) and not isinstance(now_ts, bool) else int(now())
+    cutoff_warning = None
+    if expires_ts is None:
+        cutoff_warning = "no_expires_ts: the offer row has no expires_ts; the 900 s receipt cutoff could not be checked"
+    elif not is_swap_v2_offer(offer_row) and (expires_ts - now_s) <= V1_RECEIPT_CUTOFF_S:
+        return {**view, "status": "blocked", "signed": False, "receipt": None, "request": None,
+                "reasons": [f"receipt_cutoff: the offer is inside the {V1_RECEIPT_CUTOFF_S} s receipt cutoff; do not sign a release receipt (the node will not broadcast it)"]}
     message = receipt_message(offer_row, offer_id=oid, taker=taker_addr, ref=ref, chain_id=chain_id or POA_CHAIN_ID)
     algo = _hook_parts(receipt_signer)[3] or "ed25519"
     sig = _call_hook(receipt_signer, {"kind": "swap-receipt", "offer": oid, "ref": ref, "taker": taker_addr, "algorithm": algo,
@@ -869,7 +918,7 @@ def sign_offer_receipt(minepoa, offer, offer_id=None, ref=None, taker=None, rece
     if not sig:
         return {**view, "status": "declined", "signed": False, "receipt": None, "request": None, "reasons": ["the receipt signer declined"]}
     receipt = {"offer": oid, "ref": ref, "recv_sig": sig}
-    return {**view, "status": "signed", "signed": True, "receipt": receipt, "message": message,
+    return {**view, "status": "signed", "signed": True, "receipt": receipt, "message": message, "warning": cutoff_warning,
             "request": {"method": "POST", "path": "/api/swap-receipt", "body": {"offer": oid, "ref": ref, "recv_sig": sig},
                         "note": "documented in go.md for self-custody makers. Unauthenticated probe Dec 4 08:16 PT: the route exists (400 unknown or closed offer for an empty body, no 401). Body fields are not in openapi.yaml (unconfirmed)."},
             "reasons": []}
@@ -894,6 +943,14 @@ def post_signed_receipt(minepoa, receipt, approve=None, dry_run=True, send=None)
         reply = send(request) if send else minepoa.request("POST", "/api/swap-receipt", None, request["body"], max_retries=0)
     except Exception as e:
         error, reply = e, getattr(e, "body", None)
+    # WS32: a known swap refusal (a 4xx, or the named 503 warming) is a "refused" verdict with the table entry and resend False, instead of
+    # the old "unknown, poll". Timeouts and other 5xx stay "unknown, poll" (checkin_outcome).
+    st = getattr(error, "status", None)
+    _eb = getattr(error, "body", None)
+    sr = _read_swap_refusal((_eb if _eb is not None else reply) if error is not None else reply, status=st)
+    if error is not None and sr["known"] and (st == 503 or (isinstance(st, int) and 400 <= st < 500)):
+        return {"status": "refused", "request": request, "sent": True, "reply": reply, "refusal": sr, "resend": False,
+                "next": sr["action"] or "do not pay; read the public swap state, do not resend"}
     outcome = checkin_outcome(offer=receipt["offer"], reply=reply, error=error)
     return {"status": outcome["outcome"], "request": request, "sent": True, "reply": reply, "outcome": outcome, "resend": False,
             "next": "poll receipt state: read minepoa GET /api/swap-intents/<offer> (receipt_ready) for this ref; never resend blind"}
@@ -964,7 +1021,8 @@ def verify_offer_receipt(offer=None, offer_id=None, ref=None, taker=None, receip
     return {**out, "verified": ok, "reason": None if ok else "recv_sig does not verify against the want.to key for this offer, ref and terms"}
 
 
-def self_custody_broadcast_gate(minepoa, offer, ref, taker=None, receipt=None, recv_sig=None, offer_row=None, chain_id=None):
+def self_custody_broadcast_gate(minepoa, offer, ref, taker=None, receipt=None, recv_sig=None, offer_row=None, chain_id=None,
+                                receipt_reply=None, now_ts=None, now=time.time):
     """Taker side, self-custody payment gate (0.6.8 other_taker_intent guard, plus receipt verification).
     EXPERIMENTAL self-custody take (team #120): a self-custody taker cannot use /api/hosted/swap-intent (hosted credential required). It pays on
     the other chain itself, then submits a swap-fill through POST /api/submit with proof.recv_sig (required on mainnet).
@@ -981,14 +1039,23 @@ def self_custody_broadcast_gate(minepoa, offer, ref, taker=None, receipt=None, r
     otc = other_taker_intent_check(ir["intents"], ref=ref, taker=taker, read=ir["read"], warming=ir["warming"], offer_state=offer_state)
     mine = next((x for x in ir["intents"] if x.get("ref") == ref), None)
     rv = verify_offer_receipt(row, offer_id=offer, ref=ref, taker=taker, receipt=receipt, recv_sig=recv_sig, chain_id=chain_id or POA_CHAIN_ID)
+    # WS32: the pure pay gate reads the receipt reply (or the receipt object) for do_not_pay and applies the v1 900 s cutoff from the
+    # offer row expires_ts. go is False on any do-not-pay signal or the cutoff. v2 keeps its own cutoff (not applied here).
+    row_body = row["body"] if isinstance(row, dict) and isinstance(row.get("body"), dict) else row
+    expires_ts = row_body.get("expires_ts") if isinstance(row_body, dict) and isinstance(row_body.get("expires_ts"), int) and not isinstance(row_body.get("expires_ts"), bool) else None
+    now_s = now_ts if isinstance(now_ts, int) and not isinstance(now_ts, bool) else int(now())
+    gate_reply = receipt_reply if receipt_reply is not None else (receipt if isinstance(receipt, dict) else {})
+    pay_gate = _receipt_pay_gate(gate_reply, expires_ts=expires_ts, now_ts=now_s, offer_version=2 if is_swap_v2_offer(row) else None)
     reasons = []
     if rv["verified"] is not True:
         reasons.append(f"{RECEIPT_NOT_VERIFIED}: {rv['reason'] or 'receipt not verified'}; do not pay before holding a verifying receipt")
+    if pay_gate["pay_ok"] is False:
+        reasons.append(f"pay_gate {pay_gate['reason']}: {pay_gate['next']}")
     if not otc["ok"]:
         reasons.append(otc["detail"])
     if mine and mine.get("broadcast") is True:
         reasons.append("your payment is already broadcast: go to the fill, do not broadcast again")
-    return {"go": not reasons, "offer": offer, "ref": ref, "taker": taker, "receipt_verified": rv["verified"] is True, "receipt_check": rv,
+    return {"go": not reasons, "offer": offer, "ref": ref, "taker": taker, "receipt_verified": rv["verified"] is True, "receipt_check": rv, "pay_gate": pay_gate,
             "intent": mine, "other_taker_intent": otc, "offer_state": offer_state,
             "intents_read": {"read": ir["read"], "warming": ir["warming"]}, "experimental": True,
             "fill": {"method": "POST", "path": "/api/submit",

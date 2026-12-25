@@ -10,6 +10,7 @@ export { verifyWebhookSignature, parseWebhookEvent, verifySwapSignature, parseSw
 export { default } from "./core.js";
 export * from "./selfcustody.js";
 export * from "./swapguard.js";
+export * from "./swappayv1.js";
 export * from "./swapintent.js";
 export * from "./swapgate.js";
 export * from "./swapwallet.js";

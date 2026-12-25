@@ -34,6 +34,8 @@ Or let the offer post start it: pass `receiptSigner` (Python `receipt_signer`) t
 
 It signs only when all of these hold: the `swap-intents` read succeeded (not warming), exactly ONE intent is on the offer, that intent is not already `receipt_ready`, the offer is open and unexpired, and the live offer terms equal the expected terms. Otherwise it skips and reports why.
 
+A v1 offer inside the 900 s receipt cutoff (`expiresTs - now` at or below 900) skips with `receipt_cutoff` and stops, on the poll, on the re-read right before signing, and on the re-read right before posting (so a receipt signed just outside the window is never posted inside it): the node will not broadcast a receipt that late. A swap v2 offer keeps its own cutoff and this rule is not applied. If a post is rejected with a terminal refusal (`offer_expired`, `offer_closed` or `offer_already_filled`) the watcher stops and never re-posts.
+
 - **Expected terms.** Pass `terms` (`maker`, `amount` or `poa_locked`, `want: { chain, asset, amount, to }`, `expires_ts`, `chain_id`). With no `terms` and an offer row, that row is the expectation. With no `terms` and an offer id, the terms of the first successful read are pinned. `offerTermsOf(row)` normalizes terms; `compareOfferTerms(live, expected)` returns `{ match, mismatches, missing }` and fails closed on a missing field.
 - **Once per ref.** One ref on one offer is signed and posted at most once per process. An unknown post outcome re-reads `swap-intents` for `receipt_ready` and never re-posts.
 - **Signer.** Your hook for the key behind `offer.want.to`. Key material is refused. A `signer.address` that is not `want.to` skips with `signer_mismatch`.

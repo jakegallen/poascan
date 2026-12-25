@@ -222,3 +222,39 @@ test("0.7.2 submitSignedTx auto-starts the watcher after an accepted swap-offer 
   assert.equal(noSigner.autoSignStarted, false);
   assert.match(noSigner.autoSignHint, /autoSignReceipts/);
 });
+
+// WS32 test 9: the v1 900 s receipt cutoff on auto-sign. Inside the window the watcher skips receipt_cutoff and never signs; outside it signs
+// and posts as before. The receipt signature is independent of the clock, so only now() moves between the two cases (item 5 cutoff logic).
+test("WS32 test 9: auto-sign skips receipt_cutoff inside the window and never signs; outside it signs", async () => {
+  A.resetAutoSignDedupe();
+  const EXP = R.offer.expires_ts;
+  const inside = (EXP - 800) * 1000, outside = (EXP - 901) * 1000;
+  const mpIn = mockMinepoa({ intents: [intent()], offer: offerRow() });
+  const sgIn = signer();
+  const skips = [];
+  const sIn = await A.autoSignReceipts(mpIn, { offer: OFFER, terms: R.offer, signer: sgIn, sleep: instantSleep, now: () => inside, maxPolls: 1, onSkip: (e) => skips.push(e.reason) }).done;
+  assert.equal(sgIn.calls.length, 0);
+  assert.equal(sIn.reason, "receipt_cutoff");
+  assert.ok(skips.includes("receipt_cutoff"));
+  const mpOut = mockMinepoa({ intents: [intent()], offer: offerRow() });
+  const sgOut = signer();
+  const sOut = await A.autoSignReceipts(mpOut, { offer: OFFER, terms: R.offer, signer: sgOut, sleep: instantSleep, now: () => outside, maxPolls: 5 }).done;
+  assert.equal(sOut.reason, "signed");
+  assert.equal(sgOut.calls.length, 1);
+  assert.equal(posts(mpOut).length, 1);
+});
+
+// WS32 test 9: a post rejected with 409 offer_expired is a terminal refusal: the watcher stops and never re-posts.
+test("WS32 test 9: a post 409 offer_expired is a terminal refusal, never re-posted", async () => {
+  A.resetAutoSignDedupe();
+  const err = Object.assign(new Error("gone"), { status: 409, body: { reason: "offer_expired" } });
+  const mp = mockMinepoa({ intents: [intent()], offer: offerRow(), post: err });
+  const sg = signer();
+  const skips = [];
+  const s = await A.autoSignReceipts(mp, { offer: OFFER, terms: R.offer, signer: sg, sleep: instantSleep, now: () => NOW, maxPolls: 5, onSkip: (e) => skips.push(e) }).done;
+  assert.equal(sg.calls.length, 1);
+  assert.equal(posts(mp).length, 1);
+  assert.equal(s.reason, "post_rejected");
+  const pr = skips.find((e) => e.reason === "post_rejected");
+  assert.ok(pr && pr.refusal && pr.refusal.reason === "offer_expired");
+});

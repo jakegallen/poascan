@@ -231,3 +231,74 @@ test("0.7.4 auto-pay notify() before the sleep is not lost", async () => {
   assert.equal(s.reason, "max_polls");
   assert.equal(reads, 2);
 });
+
+// WS32 test 5 (item 1): a do_not_pay on the readReceipt result blocks the payer even when a receipt sig is already known on the receipt
+// option and the intent row (the documented probe: receipt is the recv_sig string, the intent row carries recv_sig, readReceipt reports do_not_pay).
+test("WS32 test 5: auto-pay reads do_not_pay from readReceipt even when a sig is already known (item 1)", async () => {
+  P.resetAutoPayDedupe();
+  const mp = mockMinepoa({ intents: [intent({ recv_sig: R.recvSig })], offer: offerRow() });
+  const py = payer();
+  const skips = [];
+  const s = await P.autoPayReceipts(mp, base({ payer: py, receipt: R.recvSig,
+    readReceipt: async () => ({ recv_sig: R.recvSig, do_not_pay: true }), onSkip: (e) => skips.push(e.reason) })).done;
+  assert.equal(py.calls.length, 0);
+  assert.equal(s.paidRefs.length, 0);
+  assert.ok(skips.includes("do_not_pay"));
+});
+
+// WS32 test 5 (item 2): a passed hold_until on the receipt source blocks the payer, offer far from expiry (hold_until can pass while more than 900 s remain).
+test("WS32 test 5: auto-pay fails closed on a passed hold_until (item 2)", async () => {
+  P.resetAutoPayDedupe();
+  const mp = mockMinepoa({ intents: [intent()], offer: offerRow() });
+  const py = payer();
+  const skips = [];
+  const nowS = Math.floor(NOW / 1000);   // NOW is 1796500000 s, offer expires_ts 1796600000: ~100000 s to expiry, far from the 900 s cutoff
+  const s = await P.autoPayReceipts(mp, base({ payer: py, receipt: { recv_sig: R.recvSig, hold_until: nowS - 100 }, onSkip: (e) => skips.push(e.reason) })).done;
+  assert.equal(py.calls.length, 0);
+  assert.equal(s.paidRefs.length, 0);
+  assert.ok(skips.includes("hold_passed"));
+});
+
+// WS32 test 5: inside the v1 900 s cutoff auto-pay skips offer_expiring and stops.
+test("WS32 test 5: auto-pay skips offer_expiring inside the v1 900 s cutoff and stops", async () => {
+  P.resetAutoPayDedupe();
+  const lateNow = (1796600000 - 800) * 1000;   // 800 s left before the offer's expires_ts
+  const mp = mockMinepoa({ intents: [intent()], offer: offerRow() });
+  const py = payer();
+  const skips = [];
+  const s = await P.autoPayReceipts(mp, base({ payer: py, now: () => lateNow, onSkip: (e) => skips.push(e.reason) })).done;
+  assert.equal(py.calls.length, 0);
+  assert.equal(s.reason, "offer_expiring");
+  assert.ok(skips.includes("offer_expiring"));
+});
+
+// WS32 test 5: the re-read right before paying also fails closed when do_not_pay appears only on the second readReceipt.
+test("WS32 test 5: the re-read right before paying fails closed on do_not_pay (item 1, re-read path)", async () => {
+  P.resetAutoPayDedupe();
+  const mp = mockMinepoa({ intents: [intent({ recv_sig: R.recvSig })], offer: offerRow() });
+  const py = payer();
+  let n = 0;
+  const readReceipt = async () => { n += 1; return n <= 1 ? { recv_sig: R.recvSig } : { recv_sig: R.recvSig, do_not_pay: true }; };
+  const skips = [];
+  const s = await P.autoPayReceipts(mp, base({ payer: py, receipt: null, readReceipt, onSkip: (e) => skips.push(e.reason) })).done;
+  assert.equal(py.calls.length, 0);
+  assert.equal(s.paidRefs.length, 0);
+  assert.ok(skips.includes("do_not_pay"));
+});
+
+// WS32 r2 (item 1, fail closed): a readReceipt hook that THROWS while a recv_sig is already present on both the receipt option and the intent
+// row must never let the payer run. A thrown read hook means the receipt is unreadable, so auto-pay fails closed with receipt_unreadable.
+test("WS32 r2: readReceipt throws with a known sig -> payer never called, skip receipt_unreadable not paid", async () => {
+  P.resetAutoPayDedupe();
+  const mp = mockMinepoa({ intents: [intent({ recv_sig: R.recvSig })], offer: offerRow() });
+  const py = payer();
+  const skips = [];
+  const s = await P.autoPayReceipts(mp, base({ payer: py, receipt: R.recvSig,
+    readReceipt: async () => { throw new Error("receipt store down"); }, onSkip: (e) => skips.push(e.reason) })).done;
+  assert.equal(py.calls.length, 0);
+  assert.equal(s.paidRefs.length, 0);
+  assert.ok(skips.includes("receipt_unreadable"));
+  assert.ok(!skips.includes("paid"));
+  assert.notEqual(s.reason, "paid");
+  assert.ok(P.AUTO_PAY_SKIP_REASONS.includes("receipt_unreadable"));
+});

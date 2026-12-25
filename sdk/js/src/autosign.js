@@ -7,6 +7,11 @@
 import { parseWarming, cleanText } from "./errors.js";
 import { normalizeIntent, orderIntents, offerStateOfRow, offerOpenOf, tsSeconds, scopePendingReceipts } from "./intents.js";
 import { POA_CHAIN_ID, receiptMessage, verifyOfferReceipt, checkSignerHook, base58Encode, base58Decode } from "./selfcustody.js";
+import { readSwapRefusal, V1_RECEIPT_CUTOFF_S } from "./swappayv1.js";
+import { isSwapV2Offer } from "./swapguard.js";
+
+// WS32: a receipt post rejected with one of these refusals is terminal for the offer: stop the watcher and never re-post.
+const TERMINAL_POST_REFUSALS = new Set(["offer_expired", "offer_closed", "offer_already_filled"]);
 
 const HEX64 = /^[0-9a-f]{64}$/i;
 const POA_ADDR = /^poa1[1-9A-HJ-NP-Za-km-z]{20,60}$/;
@@ -25,7 +30,7 @@ export const AUTO_SIGN_READ_TIMEOUT_MS = 60000;
 
 /** Skip reason codes reported to onSkip. */
 export const AUTO_SIGN_SKIP_REASONS = Object.freeze(["no_intent", "multiple_intents", "terms_mismatch", "already_ready", "offer_not_open", "expired",
-  "warming", "intents_unreadable", "offer_unreadable", "no_taker", "duplicate_ref", "signer_mismatch", "signer_declined", "bad_signature", "post_declined",
+  "receipt_cutoff", "warming", "intents_unreadable", "offer_unreadable", "no_taker", "duplicate_ref", "signer_mismatch", "signer_declined", "bad_signature", "post_declined",
   "post_rejected", "post_unknown", "opt_in_required", "opted_out", "no_signer"]);
 
 // Process-wide dedupe: one ref on one offer is signed and posted at most once per process, across watcher instances.
@@ -220,6 +225,8 @@ export function autoSignReceipts(minepoa, options = {}) {
     const state = offerStateOfRow(or.body, id);
     const nowS = now() / 1000;
     if (live.expiresTs != null && live.expiresTs <= nowS) return { action: "skip", reason: "expired", detail: "the offer has expired", state, stop: true };
+    // WS32: a v1 offer inside the 900 s receipt cutoff cannot have its receipt broadcast anymore; stop before signing. v2 keeps its own cutoff.
+    if (live.expiresTs != null && !isSwapV2Offer(row) && (live.expiresTs - nowS) <= V1_RECEIPT_CUTOFF_S) return { action: "skip", reason: "receipt_cutoff", detail: `the offer is inside the ${V1_RECEIPT_CUTOFF_S} s receipt cutoff: do not sign a release receipt`, state, stop: true };
     if (offerOpenOf(state) === false) return { action: "skip", reason: "offer_not_open", detail: `offer state ${state}`, state, stop: /filled|settled|cancelled|canceled|refunded|closed/i.test(String(state)) };
     if (state == null) return { action: "skip", reason: "offer_unreadable", detail: "the offer row has no state" };
     const intents = listOf(ir.body).filter((x) => x && typeof x === "object").map((x, i) => normalizeIntent(x, i)).filter((x) => x.ref);
@@ -314,6 +321,13 @@ export function autoSignReceipts(minepoa, options = {}) {
       skip(reason, "changed before posting: the signed receipt was not posted", { ref: d.ref });
       return { done: false };
     }
+    // WS32: re-check the v1 900 s receipt cutoff on the pre-post re-read too. A receipt signed just outside the window must not be posted
+    // inside it. The offer's expires_ts is immutable, so the pinned expected terms carry it; a v2 offer keeps its own cutoff.
+    const preExp = expected?.expiresTs;
+    if (preExp != null && !isSwapV2Offer(d.row) && (preExp - now() / 1000) <= V1_RECEIPT_CUTOFF_S) {
+      skip("receipt_cutoff", `the offer entered the ${V1_RECEIPT_CUTOFF_S} s receipt cutoff before posting: the signed receipt was not posted`, { ref: d.ref });
+      return { done: true, reason: "receipt_cutoff" };
+    }
     const p = await postOnce(receipt);
     const entry = SIGNED_REFS.get(keyOf(id, d.ref));
     entry.posted = true;   // one post per ref, whatever the outcome: never re-post blind
@@ -334,7 +348,14 @@ export function autoSignReceipts(minepoa, options = {}) {
         confirmedBy: reread ? "swap-intents reread" : "post reply" });
       return { done: stopWhenSigned, reason: "signed" };
     }
-    if (outcome === "rejected") { skip("post_rejected", `POST /api/swap-receipt answered HTTP ${st}: ${cleanText(String(p.reply?.error ?? p.error?.message ?? ""), 120)}`, { ...base, httpStatus: st, reread }); return { done: false }; }
+    if (outcome === "rejected") {
+      // WS32: a 409 offer_expired (or offer_closed / offer_already_filled) is terminal: stop this watcher, never re-post.
+      const sr = readSwapRefusal(p.reply ?? p.error?.body, { status: st });
+      const terminal = sr.known && TERMINAL_POST_REFUSALS.has(sr.reason);
+      skip("post_rejected", `POST /api/swap-receipt answered HTTP ${st}: ${sr.known ? "refused (" + sr.reason + ")" : cleanText(String(p.reply?.error ?? p.error?.message ?? ""), 120)}`,
+        { ...base, httpStatus: st, reread, refusal: sr.known ? sr : null });
+      return terminal ? { done: true, reason: "post_rejected" } : { done: false };
+    }
     skip("post_unknown", "the receipt post outcome is unknown; re-read swap-intents for receipt_ready; never re-post", { ...base, httpStatus: st, reread });
     return { done: false };
   }

@@ -13,6 +13,11 @@ from datetime import datetime, timezone
 from . import errors as E
 from .intents import normalize_intent, order_intents, offer_state_of_row, offer_open_of, ts_seconds, scope_pending_receipts
 from .selfcustody import POA_CHAIN_ID, receipt_message, verify_offer_receipt, check_signer_hook, base58_encode, base58_decode, _hook_parts
+from .swapguard import is_swap_v2_offer
+from .swappayv1 import read_swap_refusal as _read_swap_refusal, V1_RECEIPT_CUTOFF_S
+
+# WS32: a receipt post rejected with one of these refusals is terminal for the offer: stop the watcher and never re-post.
+_TERMINAL_POST_REFUSALS = ("offer_expired", "offer_closed", "offer_already_filled")
 
 _HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
 _POA_ADDR = re.compile(r"^poa1[1-9A-HJ-NP-Za-km-z]{20,60}$")
@@ -29,7 +34,7 @@ AUTO_SIGN_READ_TIMEOUT_S = 60.0
 AUTO_SIGN_FAST_MIN_POLL_S = 1.0
 AUTO_SIGN_FAST_WINDOW_S = 30.0
 
-AUTO_SIGN_SKIP_REASONS = ("no_intent", "multiple_intents", "terms_mismatch", "already_ready", "offer_not_open", "expired",
+AUTO_SIGN_SKIP_REASONS = ("no_intent", "multiple_intents", "terms_mismatch", "already_ready", "offer_not_open", "expired", "receipt_cutoff",
                           "warming", "intents_unreadable", "offer_unreadable", "no_taker", "duplicate_ref", "signer_mismatch", "signer_declined",
                           "bad_signature", "post_declined", "post_rejected", "post_unknown", "opt_in_required", "opted_out", "no_signer")
 
@@ -336,6 +341,9 @@ def auto_sign_receipts(minepoa, offer=None, offer_id=None, terms=None, signer=No
         state = offer_state_of_row(orr.get("body"), oid)
         if live_terms["expires_ts"] is not None and live_terms["expires_ts"] <= now() / 1000:
             return {"action": "skip", "reason": "expired", "detail": "the offer has expired", "state": state, "stop": True}
+        # WS32: a v1 offer inside the 900 s receipt cutoff cannot have its receipt broadcast anymore; stop before signing. v2 keeps its own cutoff.
+        if live_terms["expires_ts"] is not None and not is_swap_v2_offer(row) and (live_terms["expires_ts"] - now() / 1000) <= V1_RECEIPT_CUTOFF_S:
+            return {"action": "skip", "reason": "receipt_cutoff", "detail": f"the offer is inside the {V1_RECEIPT_CUTOFF_S} s receipt cutoff: do not sign a release receipt", "state": state, "stop": True}
         if offer_open_of(state) is False:
             return {"action": "skip", "reason": "offer_not_open", "detail": f"offer state {state}", "state": state,
                     "stop": re.search(r"filled|settled|cancelled|canceled|refunded|closed", str(state), re.I) is not None}
@@ -459,6 +467,12 @@ def auto_sign_receipts(minepoa, offer=None, offer_id=None, terms=None, signer=No
                 else "multiple_intents" if len(pre_list) > 1 else "terms_mismatch" if pre_list[0]["ref"] != d["ref"] else "already_ready"
             skip(reason, "changed before posting: the signed receipt was not posted", ref=d["ref"])
             return {"done": False}
+        # WS32: re-check the v1 900 s receipt cutoff on the pre-post re-read too. A receipt signed just outside the window must not be posted
+        # inside it. The offer's expires_ts is immutable, so the pinned expected terms carry it; a v2 offer keeps its own cutoff.
+        pre_exp = (expected or {}).get("expires_ts")
+        if pre_exp is not None and not is_swap_v2_offer(d["row"]) and (pre_exp - now() / 1000) <= V1_RECEIPT_CUTOFF_S:
+            skip("receipt_cutoff", f"the offer entered the {V1_RECEIPT_CUTOFF_S} s receipt cutoff before posting: the signed receipt was not posted", ref=d["ref"])
+            return {"done": True, "reason": "receipt_cutoff"}
         request, reply, error = post_once(receipt)
         with _SIGNED_LOCK:
             _SIGNED_REFS[key]["posted"] = True   # one post per ref, whatever the outcome: never re-post blind
@@ -484,9 +498,12 @@ def auto_sign_receipts(minepoa, offer=None, offer_id=None, terms=None, signer=No
                             "http_status": status, "confirmed_by": "swap-intents reread" if reread else "post reply"})
             return {"done": stop_when_signed, "reason": "signed"}
         if outcome == "rejected":
-            err_text = (reply.get("error") if isinstance(reply, dict) else None) or str(error or "")
-            skip("post_rejected", f"POST /api/swap-receipt answered HTTP {status}: {E.clean_text(str(err_text), 120)}", http_status=status, reread=reread, **base)
-            return {"done": False}
+            # WS32: a 409 offer_expired (or offer_closed / offer_already_filled) is terminal: stop this watcher, never re-post.
+            sr = _read_swap_refusal(reply if reply is not None else getattr(error, "body", None), status=status)
+            terminal = sr["known"] and sr["reason"] in _TERMINAL_POST_REFUSALS
+            detail = ("refused (" + sr["reason"] + ")") if sr["known"] else E.clean_text(str((reply.get("error") if isinstance(reply, dict) else None) or (error or "")), 120)
+            skip("post_rejected", f"POST /api/swap-receipt answered HTTP {status}: {detail}", http_status=status, reread=reread, refusal=sr if sr["known"] else None, **base)
+            return {"done": True, "reason": "post_rejected"} if terminal else {"done": False}
         skip("post_unknown", "the receipt post outcome is unknown; re-read swap-intents for receipt_ready; never re-post", http_status=status, reread=reread, **base)
         return {"done": False}
 

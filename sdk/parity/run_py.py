@@ -116,9 +116,29 @@ FNS = {
     "v2_swap_row_fields": lambda c: _ws30_row(c.get("kwargs", {})),
     "read_swap_tx": lambda c: _ws30_read_tx(c.get("kwargs", {})),
     "v2_hung_take_recovery": lambda c: _ws30_hung(c.get("kwargs", {})),
+    # WS32 (SDK alignment to minepoa v0.167.0-wal): the pure v1 pay gate, swap refusal table and self-custody intent reply reader.
+    "receipt_pay_gate": lambda c: _ws32_gate(c.get("kwargs", {})),
+    "read_swap_refusal": lambda c: _ws32_refusal(c.get("kwargs", {})),
+    "read_self_custody_intent_reply": lambda c: _ws32_intent(c.get("kwargs", {})),
     # WS31 item 3b: the poascan-sdk/<version> User-Agent rule (pure, identical across languages for a caller-supplied UA).
     "sdk_user_agent": lambda c: poascan.sdk_user_agent(*c["args"]),
 }
+
+
+def _ws32_gate(k):
+    r = poascan.receipt_pay_gate(k.get("reply"), expires_ts=k.get("expires_ts"), now_ts=k.get("now_ts"), offer_version=k.get("offer_version"))
+    return {"pay_ok": r["pay_ok"], "do_not_pay": r["do_not_pay"], "reason": r["reason"], "receipt_ready": r["receipt_ready"],
+            "hold_until": r["hold_until"], "cutoff_ts": r["cutoff_ts"], "remaining_s": r["remaining_s"], "already_paid_hint": r["already_paid_hint"]}
+
+
+def _ws32_refusal(k):
+    r = poascan.read_swap_refusal(k.get("reply"), status=k.get("status"))
+    return {"known": r["known"], "reason": r["reason"], "status": r["status"]}
+
+
+def _ws32_intent(k):
+    r = poascan.read_self_custody_intent_reply(k.get("reply"), status=k.get("status"))
+    return {"registered": r["registered"], "pay_ok": r["pay_ok"], "reason": r["reason"], "do_not_pay": r["do_not_pay"], "status": r["status"]}
 
 
 def _ws30_gate(k):

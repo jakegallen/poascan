@@ -200,6 +200,76 @@ class FastPoll(unittest.TestCase):
         self.assertIsNotNone(s)
         self.assertEqual(s["reason"], "max_polls")
 
+    # WS32 test 5 (item 1): a do_not_pay on the read_receipt result blocks the payer even when a receipt sig is already known on the receipt
+    # option and the intent row (the documented probe: receipt is the recv_sig string, the intent row carries recv_sig, read_receipt reports do_not_pay).
+    def test_ws32_do_not_pay_from_read_receipt(self):
+        P.reset_auto_pay_dedupe()
+        py = Payer()
+        skips = []
+        mp = MockMinepoa([intent(recv_sig=R["recvSig"])], offer_row())
+        s = run(mp, payer=py, receipt=R["recvSig"], read_receipt=lambda q: {"recv_sig": R["recvSig"], "do_not_pay": True}, on_skip=lambda e: skips.append(e["reason"]))
+        self.assertEqual(len(py.calls), 0)
+        self.assertEqual(len(s["paid_refs"]), 0)
+        self.assertIn("do_not_pay", skips)
+
+    # WS32 test 5 (item 2): a passed hold_until on the receipt source blocks the payer, offer far from expiry (hold_until can pass while more than 900 s remain).
+    def test_ws32_hold_until_passed(self):
+        P.reset_auto_pay_dedupe()
+        py = Payer()
+        skips = []
+        mp = MockMinepoa([intent()], offer_row())
+        now_s = NOW // 1000   # NOW is 1796500000 s, offer expires_ts 1796600000: far from the 900 s cutoff
+        s = run(mp, payer=py, receipt={"recv_sig": R["recvSig"], "hold_until": now_s - 100}, on_skip=lambda e: skips.append(e["reason"]))
+        self.assertEqual(len(py.calls), 0)
+        self.assertEqual(len(s["paid_refs"]), 0)
+        self.assertIn("hold_passed", skips)
+
+    # WS32 test 5: inside the v1 900 s cutoff auto-pay skips offer_expiring and stops.
+    def test_ws32_offer_expiring_cutoff(self):
+        P.reset_auto_pay_dedupe()
+        py = Payer()
+        skips = []
+        late = (1796600000 - 800) * 1000
+        mp = MockMinepoa([intent()], offer_row())
+        s = run(mp, payer=py, now=lambda: late, on_skip=lambda e: skips.append(e["reason"]))
+        self.assertEqual(len(py.calls), 0)
+        self.assertEqual(s["reason"], "offer_expiring")
+        self.assertIn("offer_expiring", skips)
+
+    # WS32 test 5: the re-read right before paying also fails closed when do_not_pay appears only on the second read_receipt.
+    def test_ws32_reread_do_not_pay(self):
+        P.reset_auto_pay_dedupe()
+        py = Payer()
+        skips = []
+        mp = MockMinepoa([intent(recv_sig=R["recvSig"])], offer_row())
+        state = {"n": 0}
+
+        def rr(q):
+            state["n"] += 1
+            return {"recv_sig": R["recvSig"]} if state["n"] <= 1 else {"recv_sig": R["recvSig"], "do_not_pay": True}
+        s = run(mp, payer=py, receipt=None, read_receipt=rr, on_skip=lambda e: skips.append(e["reason"]))
+        self.assertEqual(len(py.calls), 0)
+        self.assertEqual(len(s["paid_refs"]), 0)
+        self.assertIn("do_not_pay", skips)
+
+    # WS32 r2 (item 1, fail closed): a read_receipt hook that RAISES while a recv_sig is already present on both the receipt option and the
+    # intent row must never let the payer run. A raised read hook means the receipt is unreadable, so auto-pay fails closed with receipt_unreadable.
+    def test_ws32_read_receipt_throws_with_known_sig_fails_closed(self):
+        P.reset_auto_pay_dedupe()
+        py = Payer()
+        skips = []
+        mp = MockMinepoa([intent(recv_sig=R["recvSig"])], offer_row())
+
+        def rr(q):
+            raise RuntimeError("receipt store down")
+        s = run(mp, payer=py, receipt=R["recvSig"], read_receipt=rr, on_skip=lambda e: skips.append(e["reason"]))
+        self.assertEqual(len(py.calls), 0)
+        self.assertEqual(len(s["paid_refs"]), 0)
+        self.assertIn("receipt_unreadable", skips)
+        self.assertNotIn("paid", skips)
+        self.assertNotEqual(s["reason"], "paid")
+        self.assertIn("receipt_unreadable", P.AUTO_PAY_SKIP_REASONS)
+
 
 if __name__ == "__main__":
     unittest.main()

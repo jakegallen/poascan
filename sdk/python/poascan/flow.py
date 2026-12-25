@@ -25,6 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from .plan import new_idempotency_key, quote_to_take, preflight, fill_confirmed, fill_id_of, stuck_clock, attestations_of, is_idempotency_key, awaiting_attestation_of, ask_price_per_1m, best_same_side_ask_px, off_market_check, maker_addr, book_read_state, swap_of
 from .swapguard import validate_swap_ask as _validate_swap_ask
 from .swapintent import v2_min_want as _v2_min_want, v2_cancel_guard as _v2_cancel_guard
+from .swappayv1 import receipt_pay_gate as _receipt_pay_gate
 from .swapgate import v2_status_gate as _v2_status_gate
 from .selfcustody import resolve_offer_version as _resolve_offer_version
 
@@ -1921,7 +1922,7 @@ def _from_intents(ir, ref):
             else ("swap-intents lists no intent with this ref" if it is None else None)}
 
 
-def read_receipt_state(minepoa, offer, ref, timeout=None, role=None, reread_on_timeout=True):
+def read_receipt_state(minepoa, offer, ref, timeout=None, role=None, reread_on_timeout=True, expires_ts=None, now_ts=None, offer_version=None):
     """Read the receipt state of one intent. Default: the scoped GET /api/hosted/swap-receipt?offer&ref (a read; a re-call reads the same state; never signs).
     0.6.8 (round 2 a): warming is reported only on an explicit warming body, a 503 or a retry_after. A 401 or a slow answer is not warming.
     0.6.9 (W21): swap-receipt is taker-only and answers 403 "not your intent" to the maker. With role="maker" the read goes straight to public
@@ -1929,21 +1930,28 @@ def read_receipt_state(minepoa, offer, ref, timeout=None, role=None, reread_on_t
     0.6.9 (W14): default timeout 120 s. When swap-receipt times out, one idempotent re-read of swap-intents is done ("reread"); nothing is resent."""
     t = timeout if isinstance(timeout, (int, float)) and timeout > 0 else RECEIPT_READ_TIMEOUT
     maker_read = {"method": "GET", "path": f"/api/swap-intents/{offer}", "note": "maker-side read: public, no bearer; swap-receipt is taker-only (403 for makers, W21)"}
+    # WS32: the pure pay gate reads the swap-receipt body for do_not_pay and (when expires_ts is supplied) the v1 900 s cutoff. The
+    # swap-intents fallback (maker role, 403 or timeout) carries no do_not_pay, so do_not_pay is None there and the gate uses the cutoff only.
+    def gate_of(body):
+        return _receipt_pay_gate(body if isinstance(body, dict) else {}, expires_ts=expires_ts, now_ts=now_ts, offer_version=offer_version)
     if isinstance(role, str) and role.lower() == "maker":
         ir = _intents.read_offer_intents(minepoa, offer)
         return dict(_from_intents(ir, ref), status=None, timed_out=False, role="maker", maker_read=maker_read,
-                    swap_receipt="skipped: swap-receipt is taker-only (403 for makers)")
+                    swap_receipt="skipped: swap-receipt is taker-only (403 for makers)", do_not_pay=None, do_not_pay_reason=None, pay_gate=gate_of({}))
     try:
         try:
             r = minepoa.read("/api/hosted/swap-receipt?" + urllib.parse.urlencode({"offer": offer, "ref": ref}), max_retries=0, timeout=t, failover=False)
         except TypeError:
             r = minepoa.read("/api/hosted/swap-receipt?" + urllib.parse.urlencode({"offer": offer, "ref": ref}))
         w = explicit_warming(r)
+        dnp = bool(isinstance(r, dict) and r.get("do_not_pay") is True)
+        gate = gate_of(r)
         if w["warming"]:
             return {"read": False, "status": 200, "source": "swap_receipt", "warming": True, "retry_after_seconds": w["retry_after_seconds"], "receipt_ready": None, "broadcast": None,
-                    "state": r if isinstance(r, dict) else None, "reason": "swap-receipt answered with a warming body; retry later"}
+                    "state": r if isinstance(r, dict) else None, "reason": "swap-receipt answered with a warming body; retry later",
+                    "do_not_pay": dnp, "do_not_pay_reason": gate["reason"] if dnp else None, "pay_gate": gate}
         return {"read": True, "status": 200, "source": "swap_receipt", "warming": False, "retry_after_seconds": None, "receipt_ready": receipt_signed_of(r) is True, "broadcast": broadcast_of(r),
-                "state": r if isinstance(r, dict) else None}
+                "state": r if isinstance(r, dict) else None, "do_not_pay": dnp, "do_not_pay_reason": gate["reason"] if dnp else None, "pay_gate": gate}
     except Exception as e:
         w = explicit_warming(getattr(e, "body", None), e)
         status = getattr(e, "status", None)
@@ -1960,9 +1968,9 @@ def read_receipt_state(minepoa, offer, ref, timeout=None, role=None, reread_on_t
             fb_reason = fb.pop("reason", None)
             return dict(base, **fb, status=status, swap_receipt_status=status, timed_out=timed_out,
                         reread="idempotent re-read of swap-intents after the swap-receipt timeout; nothing resent" if timed_out else None,
-                        maker_read=maker_read if forbidden else None, resend=False,
+                        maker_read=maker_read if forbidden else None, resend=False, do_not_pay=None, do_not_pay_reason=None, pay_gate=gate_of({}),
                         reason=((reason if forbidden else f"{reason}; read from swap-intents instead") if fb["read"] else f"{reason}; swap-intents: {fb_reason}"))
-        return base
+        return dict(base, do_not_pay=None, do_not_pay_reason=None, pay_gate=gate_of(getattr(e, "body", None)))
 
 
 # ---------- 0.6.7: taker broadcast watchdog ----------

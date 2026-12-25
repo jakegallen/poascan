@@ -90,9 +90,31 @@ Local, no network. It rebuilds the `poa-swapfill-v1` message from the offer term
 
 This receipt-then-broadcast flow is v1. A swap v2 (attested release) offer is taken through the node intent path instead: you sign the `swap-fill` (or the payment) yourself and never broadcast it, and the SDK only shapes the reservation request (`buildV2IntentReserve`, `buildHostedV2IntentReserve`) and reads the intent status. It signs nothing and broadcasts nothing. See [Taking a v2 offer](swaps.md).
 
+## The receipt pay gate (v1)
+
+`receiptPayGate(reply, { expiresTs, nowTs, offerVersion })` (Python `receipt_pay_gate(reply, expires_ts=, now_ts=, offer_version=)`) is pure and read only: no network, no key, no money. Give it a receipt reply body (the hosted `GET /api/hosted/swap-receipt`, the self-custody receipt read, or a self-custody re-register reply) and it tells you whether a taker may still broadcast the payment. It returns `{ payOk, doNotPay, reason, receiptReady, holdUntil, cutoffTs, remainingS, alreadyPaidHint, next }`.
+
+- `do_not_pay` counts only when it is the JSON boolean `true`. A string `"true"` or the number `1` is ignored. On a true `do_not_pay`, `payOk` is false and `reason` is the reply's reason when it is `offer_expired` or `offer_closed`, else `do_not_pay`. If you already paid in time, `alreadyPaidHint` is true and `next` steers you to the fill, not another payment.
+- The v1 cutoff is 900 s (`V1_RECEIPT_CUTOFF_S`): when `expiresTs` is known and `expiresTs - nowTs` is at or below 900, `payOk` is false with `reason` `offer_expired`, even without `do_not_pay`. The boundary is strict: exactly 900 s left is inside the window (refused); 901 s is allowed.
+- A `hold_until` in the past gives `payOk` false with `reason` `hold_passed`. When `hold_until` is later than `expiresTs - 900`, the effective deadline is clamped to the cutoff and `next` says so.
+- A swap v2 (attested release) offer keeps its own cutoff and the v1 900 s rule is not applied. A true `do_not_pay` still blocks any version.
+- An unknown `expiresTs` with no `do_not_pay` invents no cutoff: `cutoffTs` is null and `payOk` follows the other fields.
+
+Taker auto-pay and `selfCustodyBroadcastGate` both run this gate, so a do-not-pay signal or the cutoff fails closed (the payment is never broadcast). `readReceiptState` surfaces `doNotPay`, `doNotPayReason` and `payGate` from the swap-receipt body; the swap-intents fallback carries no `do_not_pay`, so `doNotPay` is null there. A maker who holds its own receipt read can pass `expiresTs` to have the gate check the cutoff too.
+
+## Swap refusals
+
+`SWAP_REFUSAL_REASONS` is the refusal table (from go.md): a known refusal reason to its plain meaning and the taker's next action. `readSwapRefusal(reply, { status })` (Python `read_swap_refusal(reply, status=)`) classifies a reply, mapping a 503 with no code to `offer_index_warming`, and returns `{ known, reason, status, meaning, action, refusal }`. An unknown reason passes through with `known` false.
+
+- `offer_expired`: the offer expired before the intent registered, so the node did not broadcast the payment and the intent is not registered. Do not pay.
+- `offer_already_filled`, `take_in_progress`, `receipt_held_by_other`, `receipt_expired`, `offer_closed`: the offer or receipt is not yours to pay; do not pay.
+- `offer_index_warming` (503): the node swap index is warming, so the refusal is temporary. Back off and retry the read.
+
+`postSignedReceipt` maps a known refusal (a 4xx, or the named 503 warming) to `status` `refused` with the table entry and `resend` false, instead of the old "unknown, poll". Timeouts and other 5xx stay "unknown, poll". A self-custody re-register reply is read with `readSelfCustodyIntentReply(reply, { status })` (Python `read_self_custody_intent_reply(reply, status=)`): a 409 `offer_expired` means nothing registered (`registered` false, `payOk` false); a 200 re-register with `do_not_pay` true is `registered` true, `payOk` false; other named refusals report `payOk` false. Any other error status fails closed: a 409 with an unknown or missing reason, or a 5xx, is `payOk` false with `registered` false for a 4xx and `registered` null for a 5xx, never a clean registration. The SDK never sends this route and never signs the coordination request.
+
 ## Maker receipts, by hand or by watcher
 
-`signOfferReceipt` builds and signs the receipt for exactly one `(offer, ref)`. It is blocked before the hook when the ref is not the first taker's or the intents read failed. For the hands-off version, see [Maker auto-sign](auto-sign.md).
+`signOfferReceipt` builds and signs the receipt for exactly one `(offer, ref)`. It is blocked before the hook when the ref is not the first taker's or the intents read failed. A v1 offer inside the 900 s receipt cutoff is blocked with `receipt_cutoff` and the signer hook is not called (the node will not broadcast a receipt that late); when the offer row has no `expires_ts` the cutoff cannot be checked, so it signs as before and carries a `warning`. Pass `nowTs` to check the cutoff against a known clock. For the hands-off version, see [Maker auto-sign](auto-sign.md).
 
 ## Check first, then resend
 
@@ -103,3 +125,9 @@ From the minepoa E176 close (opens about 9 PM PT on Dec 7), close lists include 
 - `resend` is true only for `not_landed` and only while `resendsDone` is 0. A submit is sent at most twice in total. Pass `resendsDone: 1` on the second check.
 - Light on minepoa: one check per timeout by default. `checks` (at most 6) repeats it no faster than every 5 s, inside `maxWaitMs` (at most 120 s). No polling loop.
 - A hosted answer has no txid on the client: read `answered` on your own challenge or `/api/hosted/me` with your key (outside the SDK) first; resend once only if it is false and no job is pending.
+- When the submit was accepted into the edge queue (a 202), pass `queued` (or `submitResult` from `submitSignedTx`: a `queued` status or `reply.queued` true) and, optionally, `submittedAt` (unix seconds). A queued submit that reads 404 is `pending` (the edge still holds it: keep polling, never resend) inside the 120 s hold window from `submittedAt`, and `unknown` after it, never `not_landed`. The SDK never advises a resend for a submit that was queued at the edge. The result carries `queued` and `edgeQueue` in `evidence`.
+- For a grade, a lower `already_graded` count than your `before` snapshot is a drop: graded answers settled or expired. That drop is not proof the grade did not land, so (unless the tx is final) it reads `unknown`, not `not_landed`, and never resends.
+
+### Grading counts
+
+`grading_seats_done` (on `/api/hosted/me`) and `already_graded` (on `/api/hosted/assignments` and `/api/assignments/<addr>`) count grades on answers that are still pending in the current index. They are neither per-epoch nor lifetime totals: when a graded answer settles or expires it leaves the index and the count can fall. Read a fall as settlement, not as a lost grade.

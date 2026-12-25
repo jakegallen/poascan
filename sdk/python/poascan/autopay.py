@@ -12,6 +12,8 @@ from . import errors as E
 from .intents import normalize_intent, offer_state_of_row, offer_open_of, other_taker_intent_check, fill_beats_book
 from .selfcustody import POA_CHAIN_ID, verify_offer_receipt
 from .autosign import offer_terms_of, compare_offer_terms, _read_json, _list_of, _pick_offer
+from .swapguard import is_swap_v2_offer
+from .swappayv1 import V1_RECEIPT_CUTOFF_S, receipt_pay_gate
 from .risk import risk_limits, _num as _num_or_none
 
 _HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -23,9 +25,9 @@ AUTO_PAY_MAX_BACKOFF_S = 60.0
 AUTO_PAY_READ_TIMEOUT_S = 60.0
 
 AUTO_PAY_SKIP_REASONS = ("opted_out", "no_payer", "no_intent", "ref_not_on_offer", "not_ready", "receipt_missing",
-                         "receipt_not_verified", "terms_mismatch", "memo_mismatch", "other_taker_intent", "already_broadcast", "offer_not_open",
-                         "expired", "warming", "intents_unreadable", "offer_unreadable", "duplicate_ref", "risk_limit", "kill_switch",
-                         "payer_declined", "pay_unknown")
+                         "receipt_not_verified", "receipt_unreadable", "terms_mismatch", "memo_mismatch", "other_taker_intent", "already_broadcast", "offer_not_open",
+                         "expired", "offer_expiring", "do_not_pay", "hold_passed", "warming", "intents_unreadable", "offer_unreadable",
+                         "duplicate_ref", "risk_limit", "kill_switch", "payer_declined", "pay_unknown")
 
 _PAID_REFS = {}   # (offer, ref) -> {"at", "state"}
 _PAID_LOCK = threading.Lock()
@@ -224,22 +226,43 @@ def auto_pay_receipts(minepoa, offer=None, offer_id=None, terms=None, ref=None, 
     def read_both():
         return _read_json(minepoa, f"/api/swap-intents/{oid}"), _read_json(minepoa, f"/api/swaps/{oid}")
 
-    def receipt_sig(mine, row):
-        held = _sig_in(receipt)
-        if held:
-            return held
-        on_intent = _sig_in(mine.get("raw")) if mine else None
-        if on_intent:
-            return on_intent
-        on_offer = _sig_in(row)
-        if on_offer:
-            return on_offer
+    # WS32: a node do_not_pay signal (JSON boolean True) on any source blocks the payer, and so does a passed hold_until (receipt_pay_gate).
+    # Checked on the receipt option, the taker intent row, the offer row and the read_receipt result. The read_receipt result is read whenever
+    # the hook is supplied (not only when no sig was found): a known receipt sig must never hide a do_not_pay or a passed hold_until from the node.
+    # WS32 r2: if read_receipt is supplied and RAISES, the receipt is treated as unreadable (unreadable=True) and the payer is never called,
+    # even when a sig was already found on another source: a raised read hook must fail closed, not pay blind.
+    def _dnp_of(o):
+        b = _body_of(o)
+        return (isinstance(o, dict) and o.get("do_not_pay") is True) or (isinstance(b, dict) and b.get("do_not_pay") is True)
+
+    # A passed hold_until on any source (gate reason hold_passed): now_ts > hold_until means the pay window closed; never pay. The 900 s cutoff
+    # is handled separately above, so the gate runs with now_ts only (hold_until can pass while more than 900 s still remain before expiry).
+    def _hold_passed_of(o):
+        now_s = int(now() // 1000)
+        for src in (o, _body_of(o)):
+            if isinstance(src, dict):
+                g = receipt_pay_gate(src, now_ts=now_s)
+                if not g["pay_ok"] and g["reason"] == "hold_passed":
+                    return g
+        return None
+
+    def receipt_info(mine, row):
+        do_not_pay = bool(_dnp_of(receipt) or _dnp_of(mine.get("raw") if mine else None) or _dnp_of(row))
+        hold = _hold_passed_of(receipt) or _hold_passed_of(mine.get("raw") if mine else None) or _hold_passed_of(row)
+        sig = _sig_in(receipt) or _sig_in(mine.get("raw") if mine else None) or _sig_in(row)
+        unreadable = False
         if callable(read_receipt):
             try:
-                return _sig_in(read_receipt({"offer": oid, "ref": ref}))
+                rr = read_receipt({"offer": oid, "ref": ref})
+                if not sig:
+                    sig = _sig_in(rr)
+                if _dnp_of(rr):
+                    do_not_pay = True
+                if not hold:
+                    hold = _hold_passed_of(rr)
             except Exception:
-                return None
-        return None
+                unreadable = True   # WS32 r2: read_receipt raised -> the receipt is unreadable; fail closed and never pay, even when a sig is already known
+        return {"sig": sig, "do_not_pay": do_not_pay, "hold": hold, "unreadable": unreadable}
 
     def decide(ir, orr, ignore_own_lock=False):
         retry = max(ir.get("retry_after_seconds") or 0, orr.get("retry_after_seconds") or 0) or None
@@ -255,6 +278,9 @@ def auto_pay_receipts(minepoa, offer=None, offer_id=None, terms=None, ref=None, 
         state = offer_state_of_row(orr.get("body"), oid)
         if live_terms["expires_ts"] is not None and live_terms["expires_ts"] <= now() / 1000:
             return {"action": "skip", "reason": "expired", "detail": "the offer has expired", "stop": True}
+        # WS32: a v1 offer inside the 900 s receipt cutoff can no longer have its payment broadcast; stop before paying. v2 keeps its own cutoff.
+        if live_terms["expires_ts"] is not None and not is_swap_v2_offer(row) and (live_terms["expires_ts"] - now() / 1000) <= V1_RECEIPT_CUTOFF_S:
+            return {"action": "skip", "reason": "offer_expiring", "detail": f"the offer is inside the {V1_RECEIPT_CUTOFF_S} s receipt cutoff: do not pay", "stop": True}
         if offer_open_of(state) is False:
             return {"action": "skip", "reason": "offer_not_open", "detail": f"offer state {state}", "stop": True}
         raw = [x for x in _list_of(ir.get("body")) if isinstance(x, dict)]
@@ -292,7 +318,14 @@ def auto_pay_receipts(minepoa, offer=None, offer_id=None, terms=None, ref=None, 
             return {"action": "skip", "reason": "duplicate_ref", "detail": "the lock store already holds a payment attempt for this ref", "stop": stop_when_paid}
         if not ignore_own_lock and journal_has_pay():
             return {"action": "skip", "reason": "duplicate_ref", "detail": "the journal already records a payment attempt for this ref", "stop": stop_when_paid}
-        sig = receipt_sig(mine, row)
+        info = receipt_info(mine, row)
+        if info["unreadable"]:
+            return {"action": "skip", "reason": "receipt_unreadable", "detail": "read_receipt raised: the receipt could not be read; fail closed and do not pay (retry next cycle)"}
+        if info["do_not_pay"]:
+            return {"action": "skip", "reason": "do_not_pay", "detail": "the node says do not pay (do_not_pay): do not broadcast this payment", "stop": stop_when_paid}
+        if info["hold"]:
+            return {"action": "skip", "reason": "hold_passed", "detail": f"the hold_until deadline has passed: do not pay. {info['hold']['next']}", "stop": True}
+        sig = info["sig"]
         if not sig:
             return {"action": "skip", "reason": "receipt_missing",
                     "detail": "receipt_ready is true but the taker does not hold the receipt (recv_sig): pass receipt or read_receipt; never pay without a verifying receipt"}

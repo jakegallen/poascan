@@ -5,6 +5,7 @@
 // The hosted bearer path (flow.js) is untouched. Browser safe: WebCrypto only, no node: imports.
 import { cleanText, SwapValidationError, SwapV2UnsupportedError } from "./errors.js";
 import { validateSwapOffer, isSwapV2Offer } from "./swapguard.js";
+import { receiptPayGate, readSwapRefusal, V1_RECEIPT_CUTOFF_S } from "./swappayv1.js";
 import { verifyEip191, isEvmChain } from "./evm.js";
 import { readOfferIntents, multiIntentView, otherTakerIntentCheck, offerStateOfRow, checkinOutcome } from "./intents.js";
 import { V2_INTENT, V2_RESERVE_CODES, validateV2Fill, buildV2IntentReserve, readV2Intent, v2IntentStatusPath, isV2Paused } from "./swapintent.js";
@@ -501,6 +502,8 @@ export const SUBMISSION_CHECK_MAX_CHECKS = 6;
 /** 0.7.9: the most one submissionLanded call waits between checks (120 s). */
 export const SUBMISSION_CHECK_MAX_WAIT_MS = 120000;
 const SUBMISSION_KINDS = new Set(["grade", "answer"]);
+/** WS32: how long the edge queue can hold a queued (202) submit as a 404 before the verdict turns from pending to unknown (120 s). */
+const EDGE_QUEUE_HOLD_S = 120;
 
 function finalOf(body) {
   const rows = [body, body?.tx, body?.transaction, body?.result];
@@ -522,9 +525,15 @@ function foundTx(body) {
  * when a snapshot is given), "unknown" (a read failed or nothing proves it: never resend). `resend` is true only for "not_landed" and only
  * while resendsDone < 1, so a submit is sent at most twice in total. One check by default; `checks` (at most 6) repeats it no faster than every
  * 5 s (intervalMs is raised to that floor) inside maxWaitMs (at most 120 s). Returns { kind, verdict, landed, resend, reason, checks, txid, addr, evidence }.
+ * WS32 edge-queue (minepoa v0.167.0-wal): when the submit was accepted into the edge queue (202), pass queued (or submitResult from
+ * submitSignedTx: status "queued" or reply.queued true) and, optionally, submittedAt (unix s). A queued submit that reads 404 is "pending"
+ * (the edge still holds it: keep polling, never resend) inside the 120 s hold window from submittedAt, and "unknown" after it, never
+ * "not_landed": the SDK never advises a resend for a submit that was queued at the edge.
+ * WS32 already_graded drop: when the before and current already_graded counts are numbers and the current is LOWER (graded answers settled
+ * or expired), that drop is not proof the grade did not land, so it reads "unknown" (never a resend) instead of "not_landed".
  */
 export async function submissionLanded(minepoa, { kind = "grade", addr, txid, before, resendsDone = 0, checks = 1, intervalMs = SUBMISSION_CHECK_MIN_INTERVAL_MS,
-  maxWaitMs = 60000, sleep } = {}) {
+  maxWaitMs = 60000, sleep, queued = false, submitResult, submittedAt, now = Date.now } = {}) {
   if (!SUBMISSION_KINDS.has(kind)) throw new TypeError('kind must be "grade" or "answer"');
   if (txid != null && !HEX64.test(String(txid))) throw new TypeError("txid must be a 64 hex id");
   if (addr != null && !POA_ADDR.test(String(addr))) throw new TypeError("addr must be a poa1 address");
@@ -532,7 +541,11 @@ export async function submissionLanded(minepoa, { kind = "grade", addr, txid, be
   const gap = Math.max(SUBMISSION_CHECK_MIN_INTERVAL_MS, Number(intervalMs) || SUBMISSION_CHECK_MIN_INTERVAL_MS);
   const budget = Math.max(0, Math.min(SUBMISSION_CHECK_MAX_WAIT_MS, Number(maxWaitMs) || 0));
   const wait = sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
-  const out = { kind, verdict: "unknown", landed: null, resend: false, reason: "", checks: 0, txid: txid ?? null, addr: addr ?? null, evidence: { tx: null, assignments: null } };
+  const sr = submitResult && typeof submitResult === "object" ? submitResult : null;
+  const queuedFlag = queued === true || (!!sr && (sr.status === "queued" || (sr.reply && typeof sr.reply === "object" && sr.reply.queued === true)));
+  const subAt = Number.isInteger(submittedAt) ? submittedAt
+    : sr ? (Number.isInteger(sr.submittedAt) ? sr.submittedAt : Number.isInteger(sr.submitted_at) ? sr.submitted_at : null) : null;
+  const out = { kind, verdict: "unknown", landed: null, resend: false, reason: "", checks: 0, txid: txid ?? null, addr: addr ?? null, evidence: { tx: null, assignments: null, queued: queuedFlag, edgeQueue: false } };
   let waited = 0;
   for (let i = 0; i < nChecks; i++) {
     if (i > 0) { if (waited + gap > budget) break; await wait(gap); waited += gap; }
@@ -553,15 +566,32 @@ export async function submissionLanded(minepoa, { kind = "grade", addr, txid, be
       else if (before && typeof before === "object") {
         const moved = (Number.isFinite(before.already_graded) && Number.isFinite(b.already_graded) && b.already_graded > before.already_graded)
           || (Number.isFinite(before.total) && Number.isFinite(b.total) && b.total < before.total);
-        seats = moved ? "moved" : "same";
+        const dropped = Number.isFinite(before.already_graded) && Number.isFinite(b.already_graded) && b.already_graded < before.already_graded;
+        seats = moved ? "moved" : dropped ? "dropped" : "same";
       }
     }
     if (txState === "final" || seats === "moved") {
       Object.assign(out, { verdict: "landed", landed: true, resend: false, reason: txState === "final" ? "the tx is final on the chain: do not resend" : "the assignment count moved after your submit: do not resend" });
       return out;
     }
+    // WS32 edge-queue exception: a queued (202) submit that reads 404 is held by the edge, not missing. Pending inside the 120 s hold
+    // window, unknown after it, never not_landed. The SDK never advises a resend for a submit that was queued at the edge.
+    if (queuedFlag && txState === "missing") {
+      // The edge-queue hold window ends 120 s after submittedAt when it is given, else after this call's own bounded checks (the last of
+      // more than one check). After the window a continued 404 turns from pending to unknown, never not_landed: the SDK never advises a resend
+      // for a queued-at-edge submit. A single check with no submittedAt stays pending (keep polling in a later call).
+      const afterWindow = subAt != null
+        ? Math.floor(now() / 1000) - subAt > EDGE_QUEUE_HOLD_S
+        : nChecks > 1 && i === nChecks - 1;
+      out.evidence.edgeQueue = !afterWindow;
+      if (afterWindow) { Object.assign(out, { verdict: "unknown", landed: null, resend: false, reason: subAt != null ? "the queued submit is still a 404 after the edge-queue hold window: unknown, do not resubmit (it may still land)" : "the queued submit is still a 404 after this call's edge-queue checks (no submittedAt): unknown, do not resubmit (it may still land)" }); continue; }
+      Object.assign(out, { verdict: "pending", landed: null, resend: false, reason: "the edge queue still holds this tx (202 queued): keep polling for a minute or two, do not resubmit" });
+      continue;
+    }
     if (txState === "pending") { Object.assign(out, { verdict: "pending", landed: null, resend: false, reason: "the tx is on the node but not final yet: wait, do not resend" }); continue; }
     if (txState === "unread" || seats === "unread") { Object.assign(out, { verdict: "unknown", landed: null, resend: false, reason: "a check read failed: do not resend, check again later" }); continue; }
+    // WS32 already_graded drop: a lower current count is graded answers settling or expiring, not proof the grade did not land.
+    if (seats === "dropped" && txState !== "final") { Object.assign(out, { verdict: "unknown", landed: null, resend: false, reason: "already_graded dropped because graded answers settled or expired; it is not proof the grade did not land" }); continue; }
     const proven = (txState === "missing" && (seats === "same" || seats === "n/a")) || (txState === "n/a" && seats === "same");
     if (proven) Object.assign(out, { verdict: "not_landed", landed: false, resend: Number(resendsDone) < 1, reason: Number(resendsDone) < 1 ? "not on the chain: one resend is allowed" : "not on the chain, but the one resend is used: stop and report" });
     else Object.assign(out, { verdict: "unknown", landed: null, resend: false, reason: "nothing proves it landed or not (pass the txid, or addr with a before snapshot): do not resend" });
@@ -769,7 +799,7 @@ export const SELF_CUSTODY_RECEIPT_ROUTE = Object.freeze({
  * The SDK never calls the unscoped GET /api/hosted/swap-pending-receipts. Nothing is posted: the result carries the signed receipt and the
  * POST /api/swap-receipt request shape for postSignedReceipt().
  */
-export async function signOfferReceipt(minepoa, { offer, offerId, ref, taker, receiptSigner, chainId, allowLater = false, intentsRead, signal } = {}) {
+export async function signOfferReceipt(minepoa, { offer, offerId, ref, taker, receiptSigner, chainId, allowLater = false, intentsRead, nowTs, now = Date.now, signal } = {}) {
   const id = offerId ?? (typeof offer === "string" ? offer : offer?.offer_id ?? offer?.id);
   if (!HEX64.test(String(id || ""))) throw new TypeError("offerId must be a 64-hex offer id");
   if (typeof ref !== "string" || !ref) throw new TypeError("ref is required: the single-offer receipt path signs one named intent");
@@ -792,12 +822,22 @@ export async function signOfferReceipt(minepoa, { offer, offerId, ref, taker, re
     offerRow = r.ok ? pickOffer(r.body, id) : null;
     if (!offerRow) return { ...view, status: "blocked", signed: false, receipt: null, request: null, reasons: ["offer_unreadable: could not read the offer row to build the receipt message"] };
   }
+  // WS32: a v1 offer inside the 900 s receipt cutoff cannot have its receipt broadcast; block before calling the signer hook. v2 keeps its
+  // own cutoff. When the offer row carries no expires_ts the cutoff cannot be checked, so sign as before but carry a warning.
+  const ob = offerRow && typeof offerRow === "object" && offerRow.body && typeof offerRow.body === "object" ? offerRow.body : offerRow;
+  const expiresTs = ob && Number.isInteger(ob.expires_ts) ? ob.expires_ts : null;
+  const nowS = Number.isInteger(nowTs) ? nowTs : Math.floor(now() / 1000);
+  let cutoffWarning = null;
+  if (expiresTs == null) cutoffWarning = "no_expires_ts: the offer row has no expires_ts; the 900 s receipt cutoff could not be checked";
+  else if (!isSwapV2Offer(offerRow) && (expiresTs - nowS) <= V1_RECEIPT_CUTOFF_S) {
+    return { ...view, status: "blocked", signed: false, receipt: null, request: null, reasons: [`receipt_cutoff: the offer is inside the ${V1_RECEIPT_CUTOFF_S} s receipt cutoff; do not sign a release receipt (the node will not broadcast it)`] };
+  }
   const message = receiptMessage({ offer: offerRow, offerId: id, taker: takerAddr, ref, chainId: chainId ?? POA_CHAIN_ID });
   const sig = await callHook(receiptSigner, { kind: "swap-receipt", offer: id, ref, taker: takerAddr, algorithm: receiptSigner.algorithm ?? "ed25519",
     scheme: "poa-swapfill-v1", encoding: "utf8", message, bytes: utf8(message) });
   if (!sig) return { ...view, status: "declined", signed: false, receipt: null, request: null, reasons: ["the receipt signer declined"] };
   const receipt = { offer: id, ref, recv_sig: sig };
-  return { ...view, status: "signed", signed: true, receipt, message,
+  return { ...view, status: "signed", signed: true, receipt, message, warning: cutoffWarning,
     request: { method: "POST", path: "/api/swap-receipt", body: { offer: id, ref, recv_sig: sig },
     note: "documented in go.md for self-custody makers. Unauthenticated probe Dec 4 08:16 PT: the route exists (400 unknown or closed offer for an empty body, no 401). Body fields are not in openapi.yaml (unconfirmed)." },
     reasons: [] };
@@ -826,6 +866,14 @@ export async function postSignedReceipt(minepoa, receipt, { approve, dryRun = tr
   let reply = null, error = null;
   try { reply = send ? await send(request) : await minepoa.request("POST", "/api/swap-receipt", { body: request.body, signal, maxRetries: 0 }); }
   catch (e) { error = e; reply = e?.body ?? null; }
+  // WS32: a known swap refusal (a 4xx, or the named 503 warming) is a "refused" verdict with the table entry and resend false, instead of
+  // the old "unknown, poll". Timeouts and other 5xx stay "unknown, poll" (checkinOutcome).
+  const st = error?.status ?? null;
+  const sr = readSwapRefusal(error ? (error.body ?? reply) : reply, { status: st });
+  if (error && sr.known && (st === 503 || (st != null && st >= 400 && st < 500))) {
+    return { status: "refused", request, sent: true, reply, refusal: sr, resend: false,
+      next: sr.action || "do not pay; read the public swap state, do not resend" };
+  }
   const outcome = checkinOutcome({ offer: receipt.offer, reply, error });
   return { status: outcome.outcome, request, sent: true, reply, outcome, resend: false,
     next: "poll receipt state: read minepoa GET /api/swap-intents/<offer> (receipt_ready) for this ref; never resend blind" };
@@ -887,7 +935,7 @@ export function verifyOfferReceipt({ offer, offerId, ref, taker, receipt, recvSi
  * no other taker's intent is signed or broadcast, and the offer is open. A verifying receipt blocks the maker's cancel and the auto-refund.
  * Nobody should pay before holding a verifying receipt. Read only; nothing is sent.
  */
-export async function selfCustodyBroadcastGate(minepoa, { offer, ref, taker, receipt, recvSig, offerRow, chainId, signal } = {}) {
+export async function selfCustodyBroadcastGate(minepoa, { offer, ref, taker, receipt, recvSig, receiptReply, offerRow, chainId, nowTs, now = Date.now, signal } = {}) {
   if (!HEX64.test(String(offer || ""))) throw new TypeError("offer must be a 64-hex offer id");
   if (typeof ref !== "string" || !ref) throw new TypeError("ref is required");
   const ir = await readOfferIntents(minepoa, offer, signal);
@@ -897,12 +945,20 @@ export async function selfCustodyBroadcastGate(minepoa, { offer, ref, taker, rec
   const otc = otherTakerIntentCheck(ir.intents, { ref, taker, read: ir.read, warming: ir.warming, offerState });
   const mine = ir.intents.find((x) => x.ref === ref) || null;
   const rv = verifyOfferReceipt({ offer: row, offerId: offer, ref, taker, receipt, recvSig, chainId: chainId ?? POA_CHAIN_ID });
+  // WS32: the pure pay gate reads the receipt reply (or the receipt object) for do_not_pay and applies the v1 900 s cutoff from the
+  // offer row expires_ts. go is false on any do-not-pay signal or the cutoff. v2 keeps its own cutoff (not applied here).
+  const rowBody = row && typeof row === "object" && row.body && typeof row.body === "object" ? row.body : row;
+  const expiresTs = rowBody && Number.isInteger(rowBody.expires_ts) ? rowBody.expires_ts : null;
+  const nowS = Number.isInteger(nowTs) ? nowTs : Math.floor(now() / 1000);
+  const gateReply = receiptReply ?? (receipt && typeof receipt === "object" ? receipt : {});
+  const payGate = receiptPayGate(gateReply, { expiresTs: expiresTs ?? undefined, nowTs: nowS, offerVersion: isSwapV2Offer(row) ? 2 : undefined });
   const reasons = [];
   if (rv.verified !== true) reasons.push(`${RECEIPT_NOT_VERIFIED}: ${rv.reason || "receipt not verified"}; do not pay before holding a verifying receipt`);
+  if (payGate.payOk === false) reasons.push(`pay_gate ${payGate.reason}: ${payGate.next}`);
   if (!otc.ok) reasons.push(otc.detail);
   if (mine && mine.broadcast === true) reasons.push("your payment is already broadcast: go to the fill, do not broadcast again");
   const go = reasons.length === 0;
-  return { go, offer, ref, taker: taker ?? null, receiptVerified: rv.verified === true, receiptCheck: rv, intent: mine, otherTakerIntent: otc, offerState,
+  return { go, offer, ref, taker: taker ?? null, receiptVerified: rv.verified === true, receiptCheck: rv, payGate, intent: mine, otherTakerIntent: otc, offerState,
     intentsRead: { read: ir.read, warming: ir.warming }, experimental: true,
     fill: { method: "POST", path: "/api/submit", note: "after your external payment lands: build the swap-fill with buildSelfCustodyFill (proof.recv_sig required on mainnet), sign with your hook, submit once" },
     broadcastRequest: { method: "GET", path: "/api/hosted/swap-broadcast", query: { offer, ref }, note: "hosted route only; a self-custody taker broadcasts its own signed external payment on its chain, only when go is true" },
