@@ -170,15 +170,19 @@ class _Base:
         if body is not None or method == "POST":
             hd["Content-Type"] = "application/json"
         hd.update({k: v for k, v in (headers or {}).items() if v is not None})
-        # A per-request User-Agent header override gets the same append rule (idempotent for the default, which already
-        # carries a poascan-sdk/ token). Collapse any lowercase "user-agent" override onto the canonical "User-Agent"
-        # key and drop the lowercase one, so the header is never sent twice (JS/Python parity with core.js). An explicit
-        # "User-Agent" wins over a lowercase "user-agent", matching the JS "User-Agent" ?? "user-agent" order.
+        # A per-request User-Agent override (in any capitalization) gets the same append rule (idempotent for the default,
+        # which already carries a poascan-sdk/ token). Collapse every case variant of "user-agent" onto the canonical
+        # "User-Agent" key and drop the others, so urllib's title-casing cannot send the header twice or let an override
+        # ride in without the token (JS/Python parity with core.js). An explicit "User-Agent" wins over another casing.
         _h = headers or {}
         per_req = _h.get("User-Agent")
         if per_req is None:
-            per_req = _h.get("user-agent")
-        hd.pop("user-agent", None)
+            for _k, _v in _h.items():
+                if isinstance(_k, str) and _k.lower() == "user-agent" and _v is not None:
+                    per_req = _v
+                    break
+        for _k in [k for k in hd if isinstance(k, str) and k.lower() == "user-agent"]:
+            hd.pop(_k, None)
         hd["User-Agent"] = sdk_user_agent(per_req, VERSION) if per_req is not None else self.user_agent
         may_retry = method in SAFE_METHODS or self.retry_writes
         attempt = 0

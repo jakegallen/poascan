@@ -88,6 +88,14 @@ class SdkNoticeTests(unittest.TestCase):
         uas = self._captured_ua({"User-Agent": "cap/1.0", "user-agent": "low/1.0"})
         self.assertEqual(uas, [f"cap/1.0 poascan-sdk/{VERSION}"])   # the explicit User-Agent wins, lowercase dropped
 
+    def test_12_mixed_case_user_agent_override_keeps_token(self):
+        # urllib title-cases header names, so an override in ANY casing must still collapse to one User-Agent that
+        # carries the poascan-sdk token (regression guard: an uppercase key must not ride in without the token).
+        self.assertEqual(self._captured_ua({"USER-AGENT": "curl/8.0"}), [f"curl/8.0 poascan-sdk/{VERSION}"])
+        self.assertEqual(self._captured_ua({"User-agent": "curl/8.0"}), [f"curl/8.0 poascan-sdk/{VERSION}"])
+        self.assertEqual(self._captured_ua({"User-Agent": "cap/1.0", "USER-AGENT": "low/1.0"}),
+                         [f"cap/1.0 poascan-sdk/{VERSION}"])
+
     # ---- test 13: version check reads sdk_latest from /api/v1/swaps/status ----
     @staticmethod
     def _status_urlopen(body, counter=None):

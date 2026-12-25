@@ -149,9 +149,14 @@ class BaseClient {
     const url = this.baseUrl + path + (q.toString() ? "?" + q : "");
     this._pin(url);
     const hd = { Accept: "application/json", ...headers };
-    if (typeof window === "undefined") {   // a per-request User-Agent override gets the same append rule; browsers cannot set it
-      const perReq = headers["User-Agent"] ?? headers["user-agent"];
-      delete hd["user-agent"];   // a lowercase override rides along in the spread; drop it so it is not sent twice beside the capitalized User-Agent we set
+    if (typeof window === "undefined") {   // a per-request User-Agent override (any capitalization) gets the same append rule; browsers cannot set it
+      let perReq = headers["User-Agent"];   // an exact User-Agent wins over another casing
+      for (const k of Object.keys(headers)) {   // collapse every case variant onto the canonical User-Agent so it is not sent twice beside the one we set
+        if (k.toLowerCase() === "user-agent") {
+          if (perReq == null && headers[k] != null) perReq = headers[k];
+          delete hd[k];
+        }
+      }
       hd["User-Agent"] = perReq != null ? sdkUserAgent(perReq, VERSION) : this.userAgent;
     }
     if (body !== undefined || method === "POST") hd["Content-Type"] = "application/json";

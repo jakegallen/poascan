@@ -38,6 +38,14 @@ test("12: an explicit User-Agent wins over a lowercase user-agent when both are 
   assert.equal(seen["User-Agent"], `cap/1.0 poascan-sdk/${VERSION}`);
   assert.ok(!("user-agent" in seen), "the lowercase key is dropped");
 });
+test("12: a mixed-case USER-AGENT override still collapses to one User-Agent with the token", async () => {
+  let seen = null;
+  const fetch = async (_url, opts) => { seen = opts.headers; return { ok: true, status: 200, type: "basic", headers: { get: () => null }, text: async () => "{}" }; };
+  const c = new ScanClient({ baseUrl: "https://poascan.io", fetch, updateCheck: false });
+  await c.request("GET", "/api/v1/swaps", { headers: { "USER-AGENT": "curl/8.0" } });
+  assert.equal(seen["User-Agent"], `curl/8.0 poascan-sdk/${VERSION}`);
+  assert.ok(!("USER-AGENT" in seen), "the uppercase key is dropped, so it is not sent twice");
+});
 
 // ---- test 13: version check reads sdk_latest from /api/v1/swaps/status ----
 function memCache() {
