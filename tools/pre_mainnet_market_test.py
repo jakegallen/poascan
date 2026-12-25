@@ -151,6 +151,23 @@ pc = M.price()
 check("F-05: 2 distinct pairs at the same 100x price confirm each other -> headline shown (~0.01)",
       pc.get("shown") is True and abs(pc["usd_per_poa"] - 0.01) < 0.005)
 
+# edge (round 3 cold start): 1 honest pair at 0.0001 + 1 wash pair at 0.01 (100x), no prior reference. The averaging bug
+# would invert the reference and keep the wash; the fix must NOT accept the wash as the headline. With 2 pairs disagreeing
+# ~100x and no corroboration, reject both -> no headline, and the wash never becomes last_trade or book last.
+COLD = [hfill("h1", "poa1aa", "poa1bb", want=0.1), hfill("w1", "poa1cc", "poa1dd", want=10.0)]   # honest 0.0001, wash 0.01
+_rows(COLD, SOLFX)
+pcold = M.price()
+check("F-05 cold start: 1 honest + 1 wash (100x) -> NO headline (never the wash ~0.01)",
+      pcold.get("shown") is False and pcold.get("usd_per_poa") is None)
+mcold = M.swap_market()
+check("F-05 cold start: last_trade is not set from the wash pair", mcold.get("last_trade") is None)
+check("F-05 cold start: market cap/FDV are null (no accepted headline)",
+      mcold.get("market_cap_usd") is None and mcold.get("fdv_usd") is None)
+check("F-05 cold start: both ambiguous pairs are outlier-excluded (2 fills)",
+      pcold.get("outlier_excluded_fills") == 2)
+_, blc = M.book()
+check("F-05 cold start: book() shows no SOL|solana last (both pairs excluded)", "SOL|solana" not in blc)
+
 # ---------- no-taker fill is not a self-fill ----------
 NOTAKER = dict(REAL, offer_id="notaker", taker=None, fill_ts=NOW - 5, want=0.002)   # 0.01 SOL per 1M, distinct
 _h["on"] = True
