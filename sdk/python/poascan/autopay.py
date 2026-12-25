@@ -13,7 +13,7 @@ from .intents import normalize_intent, offer_state_of_row, offer_open_of, other_
 from .selfcustody import POA_CHAIN_ID, verify_offer_receipt
 from .autosign import offer_terms_of, compare_offer_terms, _read_json, _list_of, _pick_offer
 from .swapguard import is_swap_v2_offer
-from .swappayv1 import V1_RECEIPT_CUTOFF_S
+from .swappayv1 import V1_RECEIPT_CUTOFF_S, receipt_pay_gate
 from .risk import risk_limits, _num as _num_or_none
 
 _HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -26,8 +26,8 @@ AUTO_PAY_READ_TIMEOUT_S = 60.0
 
 AUTO_PAY_SKIP_REASONS = ("opted_out", "no_payer", "no_intent", "ref_not_on_offer", "not_ready", "receipt_missing",
                          "receipt_not_verified", "terms_mismatch", "memo_mismatch", "other_taker_intent", "already_broadcast", "offer_not_open",
-                         "expired", "offer_expiring", "do_not_pay", "warming", "intents_unreadable", "offer_unreadable", "duplicate_ref",
-                         "risk_limit", "kill_switch", "payer_declined", "pay_unknown")
+                         "expired", "offer_expiring", "do_not_pay", "hold_passed", "warming", "intents_unreadable", "offer_unreadable",
+                         "duplicate_ref", "risk_limit", "kill_switch", "payer_declined", "pay_unknown")
 
 _PAID_REFS = {}   # (offer, ref) -> {"at", "state"}
 _PAID_LOCK = threading.Lock()
@@ -226,24 +226,40 @@ def auto_pay_receipts(minepoa, offer=None, offer_id=None, terms=None, ref=None, 
     def read_both():
         return _read_json(minepoa, f"/api/swap-intents/{oid}"), _read_json(minepoa, f"/api/swaps/{oid}")
 
-    # WS32: a node do_not_pay signal (JSON boolean True) on any source blocks the payer. Checked on the receipt option, the taker intent
-    # row, the offer row and the read_receipt result (read only when no sig was found elsewhere, to keep the poll's read count unchanged).
+    # WS32: a node do_not_pay signal (JSON boolean True) on any source blocks the payer, and so does a passed hold_until (receipt_pay_gate).
+    # Checked on the receipt option, the taker intent row, the offer row and the read_receipt result. The read_receipt result is read whenever
+    # the hook is supplied (not only when no sig was found): a known receipt sig must never hide a do_not_pay or a passed hold_until from the node.
     def _dnp_of(o):
         b = _body_of(o)
         return (isinstance(o, dict) and o.get("do_not_pay") is True) or (isinstance(b, dict) and b.get("do_not_pay") is True)
 
+    # A passed hold_until on any source (gate reason hold_passed): now_ts > hold_until means the pay window closed; never pay. The 900 s cutoff
+    # is handled separately above, so the gate runs with now_ts only (hold_until can pass while more than 900 s still remain before expiry).
+    def _hold_passed_of(o):
+        now_s = int(now() // 1000)
+        for src in (o, _body_of(o)):
+            if isinstance(src, dict):
+                g = receipt_pay_gate(src, now_ts=now_s)
+                if not g["pay_ok"] and g["reason"] == "hold_passed":
+                    return g
+        return None
+
     def receipt_info(mine, row):
         do_not_pay = bool(_dnp_of(receipt) or _dnp_of(mine.get("raw") if mine else None) or _dnp_of(row))
+        hold = _hold_passed_of(receipt) or _hold_passed_of(mine.get("raw") if mine else None) or _hold_passed_of(row)
         sig = _sig_in(receipt) or _sig_in(mine.get("raw") if mine else None) or _sig_in(row)
-        if not sig and callable(read_receipt):
+        if callable(read_receipt):
             try:
                 rr = read_receipt({"offer": oid, "ref": ref})
-                sig = _sig_in(rr)
+                if not sig:
+                    sig = _sig_in(rr)
                 if _dnp_of(rr):
                     do_not_pay = True
+                if not hold:
+                    hold = _hold_passed_of(rr)
             except Exception:
-                sig = None
-        return {"sig": sig, "do_not_pay": do_not_pay}
+                pass   # keep sig, do_not_pay and hold as found on the other sources
+        return {"sig": sig, "do_not_pay": do_not_pay, "hold": hold}
 
     def decide(ir, orr, ignore_own_lock=False):
         retry = max(ir.get("retry_after_seconds") or 0, orr.get("retry_after_seconds") or 0) or None
@@ -302,6 +318,8 @@ def auto_pay_receipts(minepoa, offer=None, offer_id=None, terms=None, ref=None, 
         info = receipt_info(mine, row)
         if info["do_not_pay"]:
             return {"action": "skip", "reason": "do_not_pay", "detail": "the node says do not pay (do_not_pay): do not broadcast this payment", "stop": stop_when_paid}
+        if info["hold"]:
+            return {"action": "skip", "reason": "hold_passed", "detail": f"the hold_until deadline has passed: do not pay. {info['hold']['next']}", "stop": True}
         sig = info["sig"]
         if not sig:
             return {"action": "skip", "reason": "receipt_missing",

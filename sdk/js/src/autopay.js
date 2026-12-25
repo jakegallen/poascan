@@ -9,7 +9,7 @@ import { normalizeIntent, offerStateOfRow, offerOpenOf, otherTakerIntentCheck, f
 import { POA_CHAIN_ID, verifyOfferReceipt } from "./selfcustody.js";
 import { offerTermsOf, compareOfferTerms } from "./autosign.js";
 import { isSwapV2Offer } from "./swapguard.js";
-import { V1_RECEIPT_CUTOFF_S } from "./swappayv1.js";
+import { V1_RECEIPT_CUTOFF_S, receiptPayGate } from "./swappayv1.js";
 import { riskLimits } from "./risk.js";
 
 const HEX64 = /^[0-9a-f]{64}$/i;
@@ -23,7 +23,7 @@ export const AUTO_PAY_READ_TIMEOUT_MS = 60000;
 
 export const AUTO_PAY_SKIP_REASONS = Object.freeze(["opted_out", "no_payer", "no_intent", "ref_not_on_offer", "not_ready", "receipt_missing",
   "receipt_not_verified", "terms_mismatch", "memo_mismatch", "other_taker_intent", "already_broadcast", "offer_not_open", "expired", "offer_expiring",
-  "do_not_pay", "warming", "intents_unreadable", "offer_unreadable", "duplicate_ref", "risk_limit", "kill_switch", "payer_declined", "pay_failed", "pay_unknown"]);
+  "do_not_pay", "hold_passed", "warming", "intents_unreadable", "offer_unreadable", "duplicate_ref", "risk_limit", "kill_switch", "payer_declined", "pay_failed", "pay_unknown"]);
 
 // Process-wide: one payment per (offer, ref). attempted is set BEFORE the payer is called, so a crash mid-pay never pays twice.
 const PAID_REFS = new Map();   // `${offer}:${ref}` -> { at, state: "attempted" | "paid" | "unknown" | "failed" }
@@ -167,16 +167,28 @@ export function autoPayReceipts(minepoa, options = {}) {
     return { ir, or };
   }
 
-  // WS32: a node do_not_pay signal (JSON boolean true) on any source blocks the payer. Checked on the receipt option, the taker intent
-  // row, the offer row and the readReceipt result (read only when no sig was found elsewhere, to keep the poll's read count unchanged).
+  // WS32: a node do_not_pay signal (JSON boolean true) on any source blocks the payer, and so does a passed hold_until (receiptPayGate).
+  // Checked on the receipt option, the taker intent row, the offer row and the readReceipt result. The readReceipt result is read whenever
+  // the hook is supplied (not only when no sig was found): a known receipt sig must never hide a do_not_pay or a passed hold_until from the node.
   const dnpOf = (o) => { const b = bodyOf(o); return !!(o && typeof o === "object" && o.do_not_pay === true) || !!(b && typeof b === "object" && b.do_not_pay === true); };
+  // A passed hold_until on any source (gate reason hold_passed): nowTs > hold_until means the pay window closed; never pay. The 900 s cutoff is
+  // handled separately above, so the gate runs with nowTs only (hold_until can pass while more than 900 s still remain before expiry).
+  const holdPassedOf = (o) => {
+    const nowS = Math.floor(now() / 1000);
+    for (const src of [o, bodyOf(o)]) {
+      if (src && typeof src === "object") { const g = receiptPayGate(src, { nowTs: nowS }); if (!g.payOk && g.reason === "hold_passed") return g; }
+    }
+    return null;
+  };
   async function receiptInfo(mine, row) {
     let doNotPay = dnpOf(receipt) || dnpOf(mine?.raw) || dnpOf(row);
+    let hold = holdPassedOf(receipt) || holdPassedOf(mine?.raw) || holdPassedOf(row);
     let sig = sigIn(receipt) || sigIn(mine?.raw) || sigIn(row);
-    if (!sig && typeof readReceipt === "function") {
-      try { const rr = await readReceipt({ offer: id, ref }); sig = sigIn(rr); if (dnpOf(rr)) doNotPay = true; } catch { sig = null; }
+    if (typeof readReceipt === "function") {
+      try { const rr = await readReceipt({ offer: id, ref }); if (!sig) sig = sigIn(rr); if (dnpOf(rr)) doNotPay = true; if (!hold) hold = holdPassedOf(rr); }
+      catch { /* keep sig, doNotPay and hold as found on the other sources */ }
     }
-    return { sig, doNotPay };
+    return { sig, doNotPay, hold };
   }
 
   /** Decide from one poll. */
@@ -213,6 +225,7 @@ export function autoPayReceipts(minepoa, options = {}) {
     if (!ignoreOwnLock && await journalHasPay()) return { action: "skip", reason: "duplicate_ref", detail: "the journal already records a payment attempt for this ref", stop: stopWhenPaid };
     const info = await receiptInfo(mine, row);
     if (info.doNotPay) return { action: "skip", reason: "do_not_pay", detail: "the node says do not pay (do_not_pay): do not broadcast this payment", stop: stopWhenPaid };
+    if (info.hold) return { action: "skip", reason: "hold_passed", detail: `the hold_until deadline has passed: do not pay. ${info.hold.next}`, stop: true };
     const sig = info.sig;
     if (!sig) return { action: "skip", reason: "receipt_missing", detail: "receipt_ready is true but the taker does not hold the receipt (recv_sig): pass receipt or readReceipt; never pay without a verifying receipt" };
     const tk = taker ?? mine.taker;
