@@ -45,6 +45,114 @@ def _self_fill(r):
     tk = (r.get("taker") or "").strip().lower()
     return bool(mk) and bool(tk) and mk == tk
 
+# WS34 Addendum 1 (Round 14 F-05): wash-trade refinement. Beyond a single self-fill, two distinct wallets controlled by
+# one operator trading back and forth are one counterparty pair; collapsing qualifying fills to one price per pair (and
+# gating extreme-outlier prices on corroboration from a second pair) stops a colluding pair from supplying most of the
+# fills in the window and setting the median.
+OUTLIER_HI, OUTLIER_LO = 5.0, 0.2   # a pair price above 5x or below 0.2x the rolling pair-median is an outlier
+PAIR_MEDIAN_MIN = 3                 # distinct pairs needed to take the pair median outright
+PAIR_TWO_MAX_RATIO = 2.0            # with only 2 distinct pairs, accept the median only if they are within 2x of each other
+
+def _pair_key(r):
+    """WS34 Addendum 1: the counterparty pair key, frozenset of the trimmed, lower-cased maker and taker, or None when
+    either side is empty (such a fill is left out of the pair median but can still appear in row data). Pure."""
+    mk = (r.get("maker") or "").strip().lower()
+    tk = (r.get("taker") or "").strip().lower()
+    return frozenset((mk, tk)) if mk and tk else None
+
+def _wmedian(points):
+    """The POA-weighted (lower) median value over points, a list of (value, weight). Sort by value, pick the value at
+    which the cumulative weight first reaches half the total. None for an empty list. Pure, float."""
+    if not points:
+        return None
+    s = sorted(points, key=lambda x: x[0])
+    total = sum(w for _, w in s)
+    if total <= 0:
+        return s[len(s) // 2][0]
+    acc = 0.0
+    for v, w in s:
+        acc += w
+        if acc * 2 >= total:
+            return v
+    return s[-1][0]
+
+def _wash_analysis(now, fx=None):
+    """WS34 Addendum 1 (F-05): group the qualifying window fills (filled, in the 7 day window, not self, not test, not a
+    v2 refund, at or above the 1000 POA floor and the $5 USD notional, both sides present) by counterparty pair, collapse
+    each pair to one price (its POA-weighted median) and total POA, then apply the extreme-outlier corroboration gate and
+    the distinct-pair count rules. Returns dict(headline, accepted_pairs, excluded_pairs, collapsed, outlier_excluded):
+      headline            the accepted USD-per-POA headline price, or None (no accepted price -> no-price behavior)
+      accepted_pairs      the pair keys whose fills may drive last_trade, book() last and price_history()
+      excluded_pairs      the outlier pair keys excluded from the headline, last_trade, cap, FDV, book() and price_history()
+      collapsed           wash_pair_collapsed_fills: qualifying fills minus distinct pairs (fills merged by the collapse)
+      outlier_excluded    outlier_excluded_fills: fills belonging to the excluded outlier pairs
+    Pure float math over S.swaps_all(); the Decimal /price headline is overridden with this result when the flag is on."""
+    f = fx if fx is not None else S.fx()
+    usd = lambda a: 1.0 if (a or "").upper() == "USDC" else (f.get((a or "").upper()) or None)
+    rows = S.swaps_all(); ref = v2_refunded_ids(rows)
+    by_pair = {}        # pair key -> list of (price, poa)
+    n_qualifying = 0
+    for r in rows:
+        if r.get("status") != "filled" or not r.get("fill_ts") or not r.get("poa") or not r.get("want"):
+            continue
+        if r.get("offer_id") in ref or _self_fill(r) or (r.get("test") in (True, 1, "1", "true")):
+            continue
+        if int(r["fill_ts"]) < now - PRICE_WINDOW_S:
+            continue
+        poa = r["poa"] or 0
+        if poa < MIN_FILL_POA_F:
+            continue
+        rate = usd(r.get("asset") or "")
+        if not rate:
+            continue                       # no USD rate: cannot price this fill in USD (the headline is USD per POA)
+        usd_value = r["want"] * rate
+        if usd_value < MIN_FILL_USD_F:
+            continue
+        pk = _pair_key(r)
+        if pk is None:
+            continue                       # missing maker or taker: left out of the pair median
+        by_pair.setdefault(pk, []).append((usd_value / poa, poa))
+        n_qualifying += 1
+    pair_price = {pk: _wmedian(pts) for pk, pts in by_pair.items()}
+    pair_total = {pk: sum(p for _, p in pts) for pk, pts in by_pair.items()}
+    n_pairs = len(pair_price)
+    collapsed = n_qualifying - n_pairs if n_qualifying > n_pairs else 0
+    out = dict(headline=None, accepted_pairs=set(), excluded_pairs=set(), collapsed=collapsed, outlier_excluded=0)
+    if n_pairs == 0:
+        return out
+    # The rolling reference for the outlier gate is the UNWEIGHTED median across distinct pair prices (one vote per pair),
+    # so a single colluding pair cannot drag the reference toward its price by trading a large volume; the final headline
+    # among accepted pairs is then POA-weighted by pair totals (below).
+    prov = statistics.median(sorted(pair_price.values()))
+    # the extreme-outlier gate: a pair more than 5x above or below the rolling pair-median is an outlier, accepted only
+    # when at least 2 distinct pairs sit within the same band (within 5x of each other), which a real repricing shows too.
+    excluded = set()
+    for pk, p in pair_price.items():
+        if prov and (p > OUTLIER_HI * prov or p < OUTLIER_LO * prov):
+            corroborators = sum(1 for q in pair_price.values()
+                                if max(p, q) / min(p, q) <= OUTLIER_HI) if p > 0 else 0
+            if corroborators < 2:          # itself plus at least one other pair within the band
+                excluded.add(pk)
+    accepted = {pk for pk in pair_price if pk not in excluded}
+    out["excluded_pairs"] = excluded
+    out["accepted_pairs"] = accepted
+    out["outlier_excluded"] = sum(len(by_pair[pk]) for pk in excluded)
+    acc_points = [(pair_price[pk], pair_total[pk]) for pk in accepted]
+    n_acc = len(acc_points)
+    if n_acc >= PAIR_MEDIAN_MIN:
+        out["headline"] = _wmedian(acc_points)
+    elif n_acc == 2:
+        prices = sorted(p for p, _ in acc_points)
+        if prices[0] > 0 and prices[1] / prices[0] <= PAIR_TWO_MAX_RATIO:
+            out["headline"] = _wmedian(acc_points)
+    # n_acc <= 1: no accepted headline (a single pair cannot corroborate itself), keep the no-price behavior
+    return out
+
+def _wash_on():
+    """WS34 Addendum 1: the F-05 pair-collapse / outlier gate is active only under the hardening flag AND the Round 11
+    headline-price path (the gate refines that path's price and cap). Off by default: byte-identical to 405cd558."""
+    return _hardening()
+
 def _flag():
     """The host's swap flag (POAScan: POASwap's status, read only), or None when the host has none."""
     f = getattr(H, "swap_flag", None)
@@ -203,6 +311,17 @@ def _price_round11(now=None):
     if harden:   # WS34 item 2: additive count of self-fills excluded from the headline price, next to small_excluded_fills
         out["self_fill_excluded_fills"] = self_x
         out["min_fill_usd"] = MIN_FILL_USD_F
+        # WS34 Addendum 1 (F-05): collapse colluding counterparty pairs and gate extreme outliers, then take the median
+        # ACROSS distinct pairs, not across fills, so one pair trading back and forth cannot set the headline. This
+        # overrides the per-fill median above; the cap and FDV read out["usd_per_poa"], so they follow the pair median too.
+        wa = _wash_analysis(now)
+        hp = wa["headline"]
+        out["usd_per_poa"] = sig(hp, out.get("sig_figs") or 3) if hp else None
+        out["usd_per_1m_poa"] = sig(hp * 1e6, out.get("sig_figs") or 3) if hp else None
+        out["shown"] = hp is not None
+        out["basis"] = "wash_pair_median" if hp is not None else None
+        out["wash_pair_collapsed_fills"] = wa["collapsed"]
+        out["outlier_excluded_fills"] = wa["outlier_excluded"]
     return out
 
 # ---------------- price parity: POASwap is the one reference (flag POASCAN_PRICE_PARITY) ----------------
@@ -290,12 +409,17 @@ def swap_stats():
     # a small test fill (the 100 SOL per 1M that Round 11 left on last_trade). No qualifying fill gives last_trade null.
     # fills count, volume and best_ask are unchanged (only the last-trade selection moves). Off by default: byte-identical.
     if _hardening():
-        # WS34 item 2: last_trade excludes self-fills and, where a USD rate is known, requires at least the $5 notional
-        # (else the 1000 POA floor), so a sub-$5 wash-trade self-fill can never become the headline last trade.
+        # WS34 item 2 + Addendum 1 (F-05): last_trade excludes self-fills and, where a USD rate is known, requires at
+        # least the $5 notional (else the 1000 POA floor); AND a fill whose counterparty pair was outlier-excluded by the
+        # wash analysis can never become last_trade (so 5 fills between two colluding wallets at 100x are not the trade).
         f = S.fx(); _usd = lambda a: 1.0 if (a or "").upper() == "USDC" else (f.get((a or "").upper()) or None)
+        _wa = _wash_analysis(time.time(), f)
         def _q(r):
             if _self_fill(r) or (r.get("test") in (True, 1, "1", "true")):
                 return False
+            pk = _pair_key(r)
+            if pk is not None and pk in _wa["excluded_pairs"]:
+                return False               # an outlier-excluded wash pair
             rate = _usd(r.get("asset") or "")
             if rate:
                 return (r.get("want") or 0) * rate >= MIN_FILL_USD_F
@@ -326,8 +450,10 @@ def swap_market():
     harden = _hardening()
     # WS34 item 2: with the hardening flag on, the last fill, the 24h and all-time volume all drop self-fills (maker ==
     # taker); the trade counts (trades_24h, trades_all_time) are left as today. Off by default: byte-identical.
+    _wa = _wash_analysis(now, f) if harden else None   # WS34 Addendum 1 (F-05): outlier-excluded counterparty pairs
     if harden:
-        last_src = [r for r in fl if (r["poa"] or 0) >= MIN_FILL_POA_F and not (r.get("test") in (True, 1, "1", "true")) and not _self_fill(r)]
+        last_src = [r for r in fl if (r["poa"] or 0) >= MIN_FILL_POA_F and not (r.get("test") in (True, 1, "1", "true"))
+                    and not _self_fill(r) and not (_pair_key(r) is not None and _pair_key(r) in _wa["excluded_pairs"])]
     elif _round11():
         last_src = [r for r in fl if (r["poa"] or 0) >= MIN_FILL_POA_F and not (r.get("test") in (True, 1, "1", "true"))]
     else:
@@ -408,10 +534,13 @@ def book(asset=None):
                  px=r["want"] / r["poa"] * 1e6, maker=r["maker"]) for r in op if r["poa"] and r["want"]]
     last = {}
     harden = _hardening()
+    _wa = _wash_analysis(time.time()) if harden else None   # WS34 Addendum 1 (F-05): outlier-excluded counterparty pairs
     for r in fl:
         # WS34 item 2: apply the 1000 POA floor (as swap_market does) and drop self-fills, so a dust or wash-trade
-        # self-fill cannot set a pair's last price. Off by default: byte-identical (no floor, no self-fill check).
-        if harden and ((r["poa"] or 0) < MIN_FILL_POA_F or _self_fill(r)):
+        # self-fill cannot set a pair's last price. WS34 Addendum 1 (F-05): also drop an outlier-excluded wash pair.
+        # Off by default: byte-identical (no floor, no self-fill or pair check).
+        if harden and ((r["poa"] or 0) < MIN_FILL_POA_F or _self_fill(r)
+                       or (_pair_key(r) is not None and _pair_key(r) in _wa["excluded_pairs"])):
             continue
         a = (r["asset"] or "").upper()
         k = a + "|" + (r["chain"] or "").lower()
@@ -434,9 +563,12 @@ def price_history():
     qr = [dict(r, status="filled") for r in H.q("SELECT offer_id, fill_txid, fill_ts, chain, asset, poa, want, maker, taker FROM swaps WHERE status='filled' AND fill_ts IS NOT NULL AND COALESCE(node_state,'') <> 'held' ORDER BY fill_ts")]
     ref = v2_refunded_ids(qr)   # S11.1: v2 dead-fill refunds leave the price history
     harden = _hardening()
+    _wa = _wash_analysis(time.time()) if harden else None   # WS34 Addendum 1 (F-05): outlier-excluded counterparty pairs
     for r in qr:
         if r["offer_id"] in ref: continue
-        if harden and ((r["poa"] or 0) < MIN_FILL_POA_F or _self_fill(r)): continue   # WS34 item 2: 1000 POA floor + self-fill exclusion
+        # WS34 item 2: 1000 POA floor + self-fill exclusion; Addendum 1 (F-05): also drop an outlier-excluded wash pair.
+        if harden and ((r["poa"] or 0) < MIN_FILL_POA_F or _self_fill(r)
+                       or (_pair_key(r) is not None and _pair_key(r) in _wa["excluded_pairs"])): continue
         pm = (r["want"] / r["poa"] * 1e6) if r["poa"] and r["want"] else None
         out.append(dict(ts=r["fill_ts"], asset=(r["asset"] or "").upper() or None, chain=r["chain"], poa=r["poa"], paid=r["want"], price_per_1m_poa=pm, offer_id=r["offer_id"], fill_txid=r["fill_txid"]))
     return out

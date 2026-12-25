@@ -110,13 +110,46 @@ check("flag on: no qualifying fill (REAL is sub-$5, self-fills excluded) -> head
 check("flag on: market cap and FDV are null when no fill qualifies",
       on_v["market_cap_usd"] is None and on_v["fdv_usd"] is None)
 
-# a real fill with a >= $5 notional and a distinct taker drives the headline price again.
-BIGREAL = dict(REAL, offer_id="bigreal", poa=200000.0, want=0.1, fill_txid=HEX("z"))   # 0.1 SOL = 20 USD, 0.5 SOL per 1M
-_rows([BIGREAL] + SELF, SOLFX)
-pr2 = M.price()
-check("flag on: a >= $5 real fill drives the headline price (shown true)", pr2.get("shown") is True)
-m2 = M.swap_market()
-check("flag on: market cap follows the qualifying real fill", m2["market_cap_usd"] is not None)
+# ---------- WS34 Addendum 1 (F-05): counterparty-pair collapse + outlier gate ----------
+# a honest fill factory: poa 200000, want 0.1 SOL (20 USD, above $5), price 0.0001 USD/POA = 0.5 SOL per 1M.
+def hfill(oid, mk, tk, want=0.1, ts=None):
+    return dict(status="filled", offer_id=oid, fill_ts=ts or (NOW - 100), poa=200000.0, want=want, asset="SOL",
+                chain="solana", maker=mk, taker=tk, fill_usd=None, fill_txid=HEX(oid[0]), node_state="filled")
+
+# three distinct honest pairs near the same price: >= 3 pairs, headline shown, cap/FDV not null.
+THREE = [hfill("pA", "poa1a", "poa1b"), hfill("pB", "poa1c", "poa1d"), hfill("pC", "poa1e", "poa1f")]
+_rows(THREE, SOLFX)
+pr3 = M.price()
+check("F-05: three distinct honest pairs -> headline shown, basis wash_pair_median",
+      pr3.get("shown") is True and pr3.get("basis") == "wash_pair_median")
+check("F-05: market cap and FDV follow the pair median", M.swap_market()["market_cap_usd"] is not None)
+check("F-05: wash_pair_collapsed_fills and outlier_excluded_fills are present (0 here)",
+      pr3.get("wash_pair_collapsed_fills") == 0 and pr3.get("outlier_excluded_fills") == 0)
+
+# a single pair cannot set the headline (needs >= 3 pairs, or 2 within 2x): one honest pair only -> no headline.
+_rows([hfill("p1", "poa1a", "poa1b")], SOLFX)
+check("F-05: one distinct pair alone -> headline not shown (cannot corroborate itself)", M.price().get("shown") is False)
+
+# edge: wallets A and B trade 5 fills at 100x the market -> one pair, outlier, headline follows the honest pairs.
+WASH = [hfill(f"w{i}", "poa1w", "poa1x", want=10.0, ts=NOW - 5 - i) for i in range(5)]   # 10 SOL = 2000 USD, 0.01 USD/POA = 100x
+_rows(THREE + WASH, SOLFX)
+pw = M.price()
+check("F-05: 3 honest pairs + 1 outlier wash pair -> headline follows the honest pairs (~0.0001)",
+      pw.get("shown") is True and abs(pw["usd_per_poa"] - 0.0001) < 0.00005)
+check("F-05: outlier_excluded_fills counts the 5 wash fills", pw.get("outlier_excluded_fills") == 5)
+check("F-05: wash_pair_collapsed_fills counts the collapsed wash fills (5 fills, 1 pair -> 4 collapsed within that pair plus honest)",
+      pw.get("wash_pair_collapsed_fills") >= 4)
+# last_trade and book never show the outlier wash pair
+_, bl = M.book()
+check("F-05: book() last price is the honest ~0.5 SOL per 1M, not the 100x wash",
+      abs(bl.get("SOL|solana", 0) - 0.5) < 0.1)
+
+# edge: A-B plus C-D both print the SAME 100x price -> 2 distinct pairs confirm it, accepted.
+CONFIRM = [hfill("c1", "poa1w", "poa1x", want=10.0), hfill("c2", "poa1y", "poa1z", want=10.0)]   # two pairs at 0.01 USD/POA
+_rows(CONFIRM, SOLFX)
+pc = M.price()
+check("F-05: 2 distinct pairs at the same 100x price confirm each other -> headline shown (~0.01)",
+      pc.get("shown") is True and abs(pc["usd_per_poa"] - 0.01) < 0.005)
 
 # ---------- no-taker fill is not a self-fill ----------
 NOTAKER = dict(REAL, offer_id="notaker", taker=None, fill_ts=NOW - 5, want=0.002)   # 0.01 SOL per 1M, distinct
