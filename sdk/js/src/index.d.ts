@@ -518,6 +518,9 @@ export interface StartAgent { supported: boolean; version: number | null; baseUr
 export declare function parseStartAgent(json: unknown): StartAgent;
 export declare function readStartAgent(fetchLike?: unknown, opts?: { signal?: AbortSignal }): Promise<StartAgent>;
 export declare function lotMinPoaOf(agent: unknown): number;
+// WS35 item 3: the POAScan-hosted combined market-maker quote. Pure request builder (no network, no keys).
+export interface SwapsQuoteRequest { method: string; path: string; headers: Record<string, string>; query: Record<string, string> }
+export declare function buildSwapsQuote(input?: { maker?: string; addr?: string; limit?: number; asset?: "SOL" | "ETH" }): SwapsQuoteRequest;
 // WS30 items 3 and 4: POASwap Swap v2 take routes and the 1% SOL fee flow. Pure builders and readers; the SDK signs and sends nothing.
 export interface V2Request { method: string; path: string; headers: Record<string, string>; body: Record<string, unknown> }
 export declare function buildV2WalletCheck(input: { offer: string; taker: string; walletLive?: boolean }): V2Request;

@@ -14,6 +14,7 @@ import * as FLOW from "./flow.js";
 import * as ALERTS from "./alerts.js";
 import { account as accountRead } from "./account.js";
 import { MakerRecords, listSwaps as listSwapsRead } from "./takes.js";
+import { buildSwapsQuote } from "./swapwallet.js";
 import { buildTakeStash, parseTakeStash, unsupportedStash, TAKE_STASH_PATH, ORDERS_PATH, parseOrdersRevoke, parseOrdersRevokeSubmit, unsupportedRevoke, unsupportedRevokeSubmit } from "./taker.js";
 import { buildBuyPrepare, parseBuyPrepare, unsupportedBuyPrepare, BUY_PREPARE_PATH } from "./takeprep.js";
 import { installMarket, SWAP_FEE_BP, noFeeOverride, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, bookDeltas, BOOK_DELTA_TYPES, BOOK_DELTAS_STREAM_PATH, deltaStreamEvent, pendingSwaps, cleanPendingTakes, MY_SWAPS_PENDING_PATH, MY_SWAPS_PENDING_MAX } from "./market.js";
@@ -299,6 +300,14 @@ export class ScanClient extends BaseClient {
   constructor({ baseUrl = DEFAULT_BASE, ...o } = {}) { super({ baseUrl, ...o }); this._makers = new MakerRecords(); }
   /** 0.8.0: the swap offer rows from GET /api/v1/swaps, each with takes (and take_path on held and filled rows). Read only. */
   listSwaps(opts = {}) { return listSwapsRead(this, opts); }
+  /** WS35 item 3 (SDK 0.10.3): one combined market-maker read, GET /api/v1/swaps/quote. Resolves to
+   *  { as_of, commit, status, market, open_offers, maker_offers?, address_balance? } so a maker polling loop drops from
+   *  six reads to two. Read only. maker/addr are poa1 addresses, limit is 1..50 (default 20 server-side), asset is SOL or
+   *  ETH; a bad value throws before any request. See buildSwapsQuote for the pure request builder. */
+  swapsQuote({ maker, addr, limit, asset, ...opts } = {}) {
+    const req = buildSwapsQuote({ maker, addr, limit, asset });
+    return this.request("GET", "/api/v1/swaps/quote", { ...opts, query: req.query });
+  }
   /** 0.8.0: one maker's release record over the last 10 closes (GET /api/v1/swaps/maker/<poa1>), cached. Honors Retry-After and resolves
    *  to the last good copy with stale: true when the read keeps failing. See takes.js. */
   getMakerRecord(addr, opts = {}) { return this._makers.get(this, addr, opts); }

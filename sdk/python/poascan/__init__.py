@@ -19,7 +19,7 @@ from .swappayv1 import (V1_RECEIPT_CUTOFF_S, receipt_pay_gate, SWAP_REFUSAL_REAS
 from .swapgate import (v2_status_gate, read_v2_status_gate, parse_start_agent, read_start_agent, lot_min_poa_of)
 from .swapwallet import (build_v2_wallet_check, read_v2_wallet_check, build_v2_payment, read_v2_payment, build_v2_take, read_v2_take,
                          build_v2_self_custody_take, read_v2_self_custody_take, build_v2_fee, read_v2_fee, verify_v2_fee_memo,
-                         build_v2_fee_check, read_v2_fee_check, v2_fee_unlock, v2_swap_row_fields)
+                         build_v2_fee_check, read_v2_fee_check, v2_fee_unlock, v2_swap_row_fields, build_swaps_quote)
 from .swaprecover import (swap_tx_placeholder, read_swap_tx, resolve_swap_tx, v2_hung_take_recovery)
 from .swapintent import (V2_INTENT, V2_RESERVE_CODES, is_v2_paused, v2_min_want, v2_min_give, validate_v2_offer, v2_cancel_guard, validate_v2_fill, build_v2_intent_reserve, build_hosted_v2_intent_reserve, v2_intent_status_path, hosted_v2_intent_status_path, read_v2_intent, read_v2_intent_list, classify_v2_fill_error, V2_LATE_PAYMENT_WINDOW_S, v2_reservation_ttl, v2_cutoff_guard, v2_reservation_life, v2_pre_sign_guard, v2_ref_spent_guard, HOSTED_V2, HOSTED_V2_ROUTES, HOSTED_V2_CODES, hosted_v2_decision, classify_hosted_v2_reply, build_hosted_v2_swap_take, read_hosted_v2_swap_take, v2_outcome, V2_MAX_TX_AGE_S, V2_MAX_TX_AGE_PARAM, V2_PAUSED_PARAM, v2_max_tx_age_s, v2_reserve_pause_guard, v2_pause_held_decision)
 from .stream import FillResult, FillTimeout, judge_fill, parse_sse, sse_stream, STREAMS, PAYOUT_STATES, BookPayoutState, payout_state_of
@@ -86,7 +86,7 @@ __all__ = ["offer_status_verdict", "swap_takes", "parse_maker_record", "rate_lab
            "v2_status_gate", "read_v2_status_gate", "parse_start_agent", "read_start_agent", "lot_min_poa_of",
            "build_v2_wallet_check", "read_v2_wallet_check", "build_v2_payment", "read_v2_payment", "build_v2_take", "read_v2_take",
            "build_v2_self_custody_take", "read_v2_self_custody_take", "build_v2_fee", "read_v2_fee", "verify_v2_fee_memo",
-           "build_v2_fee_check", "read_v2_fee_check", "v2_fee_unlock", "v2_swap_row_fields",
+           "build_v2_fee_check", "read_v2_fee_check", "v2_fee_unlock", "v2_swap_row_fields", "build_swaps_quote",
            "swap_tx_placeholder", "read_swap_tx", "resolve_swap_tx", "v2_hung_take_recovery",
            "V2_INTENT", "V2_RESERVE_CODES", "is_v2_paused", "v2_min_want", "v2_min_give", "validate_v2_offer", "v2_cancel_guard", "validate_v2_fill", "build_v2_intent_reserve", "build_hosted_v2_intent_reserve", "v2_intent_status_path", "hosted_v2_intent_status_path", "read_v2_intent", "read_v2_intent_list", "classify_v2_fill_error", "V2_LATE_PAYMENT_WINDOW_S", "v2_reservation_ttl", "v2_cutoff_guard", "v2_reservation_life", "v2_pre_sign_guard", "v2_ref_spent_guard", "HOSTED_V2", "HOSTED_V2_ROUTES", "HOSTED_V2_CODES", "hosted_v2_decision", "classify_hosted_v2_reply", "build_hosted_v2_swap_take", "read_hosted_v2_swap_take", "v2_outcome",
            "V2_MAX_TX_AGE_S", "V2_MAX_TX_AGE_PARAM", "V2_PAUSED_PARAM", "v2_max_tx_age_s", "v2_reserve_pause_guard", "v2_pause_held_decision",

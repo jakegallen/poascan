@@ -844,6 +844,10 @@ CHECKIN_LIMIT = AG.Limiter(0.05, 12)  # GET /j/...: signup check-ins, per IP, in
 # A person reading pages stays far inside it; a crawler walking every address gets 429 with Retry-After. /api, /healthz,
 # /static, /fragment and everything else are not limited here, so API mirrors (POASwap polls every 60 s and 120 s) never see it.
 PAGE_LIMIT = AG.Limiter(float(os.environ.get("POASCAN_PAGE_RATE", "0.5")), int(os.environ.get("POASCAN_PAGE_BURST", "60")))
+# WS35 item 3 (flag off: unused): the combined market-maker quote route has its own per-client read bucket, sized so a
+# fast JS or Python market-maker loop polling every 1 to 2 s never gets 429 (2 requests per second sustained, burst 60).
+# Keyed by limiter_key() like the other per-IP buckets. The route spends no heavy slot, so this bucket is its only limit.
+SWAP_QUOTE_LIMIT = AG.Limiter(float(os.environ.get("POASCAN_SWAP_QUOTE_RATE", "2")), int(os.environ.get("POASCAN_SWAP_QUOTE_BURST", "60")))
 PAGE_LIMITED = re.compile(r"^/(address|tx)/[^/]+$")
 # 1.26.252: a syntactically valid but unknown /tx/<hash> or /address/<poa1> 404 is cacheable at the edge (bots probe random
 # ones); the strict patterns keep malformed addresses, swap offers, /ops and every other 404 on no-store.
@@ -1970,6 +1974,12 @@ class H(BaseHTTPRequestHandler):
         """1.26.278: /api/v1/swaps/status is a pinned local copy. No heavy slot and no upstream wait.
         1.26.320: /api/v1/trading/status is an alias of the same body."""
         return self._norm() in ("/api/swaps/status", "/api/trading/status")
+    def _is_swap_quote(self):
+        """WS35 item 3 (flag off: False, so the route is an unknown endpoint, byte-identical to 87447980): the combined
+        market-maker quote is a local-only read (the pinned status copy, the cached swap list and local balance rows). It
+        takes no heavy slot and makes no upstream read on the request path, so it is served out of _gated like the status
+        copy."""
+        return self._norm() in ("/api/swaps/quote", "/api/trading/quote") and _r15_srv()
     def _sdk_latest_hdr(self):
         """WS31 item 3a: {X-POA-SDK-Latest: <sdk_latest>} with the flag on, else {} (byte-identical off). Added on the
         three status routes and on /api/swaps and /api/swaps/<id>. WS33 item 4a: the value is 0.10.1 with the Round 12
@@ -2333,7 +2343,7 @@ class H(BaseHTTPRequestHandler):
         finally: AL.exit_light()
     def _gated(self, fn):
         if self._ua_throttled(): return   # 1.26.287: before any slot or render
-        if self._is_health() or self._is_free() or self._mcp_light() or self._is_snapshot() or self._is_moved() or self._chart_ready() or self._is_swap_status() or self._is_params() or self._is_chains() or self._is_doc_ready() or self._txs_micro_hit(): return fn()
+        if self._is_health() or self._is_free() or self._mcp_light() or self._is_snapshot() or self._is_moved() or self._chart_ready() or self._is_swap_status() or self._is_swap_quote() or self._is_params() or self._is_chains() or self._is_doc_ready() or self._txs_micro_hit(): return fn()
         if self._swap_cache_serve(): return   # WS28 item C1: a fresh /api/swaps or /api/swaps/<id> copy answers with no heavy slot (flag off: no-op)
         if self._is_address_light_path(): return self._address_gated(fn)   # 1.26.319: get_address / /api/address light copy when no heavy slot
         path = self._path_only()
@@ -2708,6 +2718,77 @@ class H(BaseHTTPRequestHandler):
         d = dict(d, meta=meta, writes=d.get("writes"))
         hd = {"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store", "X-API-Version": AG.VERSION}
         return self.send(200, json.dumps(d, default=str), "application/json", hd)
+    def _swap_quote(self, qs):
+        """WS35 item 3: GET /api/v1/swaps/quote (and /api/swaps/quote), read only, built from local data only (no upstream
+        read on the request path): the pinned /api/v1/swaps/status body, the cached /api/swaps list and local balance
+        rows. One call replaces the six a market maker makes (status, price, open book, offer detail, address balance,
+        maker offers), so a fast poll goes from six reads to two. Own per-client read bucket (SWAP_QUOTE_LIMIT), sized so
+        a 1 to 2 s loop never 429s. Query: optional maker (poa1), addr (poa1), limit (1..50, default 20), asset (SOL|ETH).
+        Unknown params, a malformed address, a bad limit or an unsupported asset are a 400 no-store. Flag off: this method
+        is never reached (the route is an unknown endpoint, byte-identical to 87447980)."""
+        err = lambda m: self.send(400, json.dumps({"error": m}), "application/json",
+                                  {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
+        ok, wait = SWAP_QUOTE_LIMIT.allow(self.limiter_key())
+        if not ok:
+            return self.send(429, json.dumps({"error": "rate limited"}), "application/json",
+                             {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Retry-After": str(wait), "Cache-Control": "no-store"})
+        allowed = {"maker", "addr", "limit", "asset"}
+        bad = sorted(set(qs) - allowed)
+        if bad: return err("unknown parameter: " + ", ".join(bad))
+        maker = (qs.get("maker") or [""])[0].strip()
+        addr = (qs.get("addr") or [""])[0].strip()
+        if maker and not V.ADDR_RX.match(maker): return err("maker must be a poa1 address")
+        if addr and not V.ADDR_RX.match(addr): return err("addr must be a poa1 address")
+        lim_raw = (qs.get("limit") or ["20"])[0].strip()
+        if not lim_raw.isdigit() or not (1 <= int(lim_raw) <= 50): return err("limit must be an integer 1..50")
+        limit = int(lim_raw)
+        asset = (qs.get("asset") or [""])[0].strip().upper()
+        if asset and asset not in ("SOL", "ETH"): return err("asset must be SOL or ETH")
+        from .swap import hoststatus as SS, store as _S
+        status = SS.serve()
+        try:
+            rows, _ = SW.api("/api/swaps", {})
+        except (SW.Busy, A.Busy):
+            rows = _S.swaps_all()   # cold cache: fall back to the local store rows, still no upstream read
+        rows = rows or []
+        def _price(r):
+            try: return (r.get("want") or 0) / (r.get("poa") or 0) if r.get("poa") else None
+            except (TypeError, ZeroDivisionError): return None
+        opens = [r for r in rows if r.get("status") == "open" and (not asset or (r.get("asset") or "").upper() == asset)]
+        opens = [r for r in opens if _price(r) is not None]
+        opens.sort(key=lambda r: _price(r))   # best price first (cheapest native per POA)
+        open_offers = opens[:limit]
+        body = dict(as_of=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), commit=COMMIT,
+                    status=status, market=(status or {}).get("market"), open_offers=open_offers)
+        if maker:
+            mk = [r for r in rows if (r.get("maker") or "") == maker]
+            mk.sort(key=lambda r: (r.get("created_ts") or r.get("last_open_seen") or 0), reverse=True)   # newest first, all statuses
+            body["maker_offers"] = mk[:limit]
+        _addr_nostore = False
+        if addr:
+            ab = self._swap_quote_balance(addr)
+            body["address_balance"] = ab
+            _addr_nostore = True   # WS35 Addendum 1 B: a quote with addr is never micro-cached and sends no-store
+        hd = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+              "X-API-Version": AG.VERSION, "Cache-Control": "no-store" if _addr_nostore else ROUND8_SWAP_CC}
+        if _addr_nostore: hd["CDN-Cache-Control"] = "no-store"
+        hd.update(self._sdk_latest_hdr())
+        _exp = "X-API-Version" + (", X-POA-SDK-Latest" if "X-POA-SDK-Latest" in hd else "")
+        hd["Access-Control-Expose-Headers"] = _exp
+        return self.send(200, json.dumps(body, default=str), "application/json", hd)
+    def _swap_quote_balance(self, addr):
+        """WS35 item 3 / Addendum 1 B: the quote's address_balance from local data and the in-memory address cache only
+        (no upstream read on the quote request). Same fields as /api/v1/address/<addr>'s balance, with balance_stale and
+        the swap-aware refresh hint when the local copy lags a stored swap change."""
+        bb = V.address_balance(addr)
+        out = dict(address=addr, balance=bb.get("balance"), balance_as_of=bb.get("as_of"),
+                   balance_source=bb.get("source"), balance_stale=bool(bb.get("stale")))
+        try:
+            from . import swapbalance as _SB
+            _SB.apply_swap_aware(out, addr, bb)   # WS35 Addendum 1 B (flag gated inside): swap-active staleness + bounded refresh
+        except Exception:
+            pass
+        return out
     def _track(self):
         """1.26.362: note this request for the spike dump (path without query, client kind, per-boot net hash)."""
         try:
@@ -2768,6 +2849,7 @@ class H(BaseHTTPRequestHandler):
             if path == "/ws":
                 return HUB.accept(self)
             if path in ("/api/swaps/status", "/api/trading/status"): return self._swap_status_fast()
+            if path in ("/api/swaps/quote", "/api/trading/quote") and _r15_srv(): return self._swap_quote(qs)   # WS35 item 3 (flag off: falls through to the unknown-endpoint 404)
             if _hardening_srv() and self._norm() == "/api/health" and (qs.get("format") or [""])[0] != "csv":
                 return self._health_budgeted(path, qs)   # WS34 Addendum 1 C4: budgeted build, last-good under the budget
             if path in ("/api/swaps/events", "/api/swaps/events/stream"):

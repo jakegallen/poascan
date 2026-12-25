@@ -17,6 +17,7 @@ import { paymentLandedMark } from "./flow.js";
 // An Idempotency-Key: 1 to 128 of letters, digits and . _ : - (same rule as MCP and the other take builders).
 const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const OFFER_RE = /^[0-9a-f]{64}$/i;
+const POA1_RE = /^poa1[1-9A-HJ-NP-Za-km-z]{20,60}$/;
 // A key/seed/secret/signed-payment field name is never accepted on a request (defence in depth; these builders carry no key anyway).
 const KEYLIKE_RE = /(priv|secret|seed|mnemonic|passphrase|phrase|wif|keypair|signing_?key|private)/i;
 // The public fee memo prefix. A v2 fee tx memo must start with this and then name the offer.
@@ -36,6 +37,45 @@ function noKeylike(rest, where) {
   for (const k of Object.keys(rest || {})) {
     if (KEYLIKE_RE.test(k)) throw new TypeError(`${k} is not allowed on a ${where} request: it is keyless and the SDK never carries a key, seed or secret`);
   }
+}
+
+// ----- WS35 item 3: the combined market-maker quote read -----
+
+/**
+ * WS35 item 3: build GET /api/v1/swaps/quote, the POAScan-hosted combined market-maker read. PURE: no network, no keys.
+ * Returns { method, path, headers, query }. query carries only the parameters supplied, in a stable order
+ * (maker, addr, limit, asset), so the URL both SDKs build is identical. Validation mirrors the server: maker and addr
+ * must be poa1 addresses, limit an integer 1..50, asset one of SOL or ETH; a bad value throws with the server's message.
+ * An omitted parameter is left off. The reply is { as_of, commit, status, market, open_offers, maker_offers?,
+ * address_balance? }; this helper only shapes the request.
+ */
+export function buildSwapsQuote({ maker, addr, limit, asset } = {}) {
+  const q = {};
+  if (maker !== undefined && maker !== null) {
+    const m = str(maker);
+    if (!POA1_RE.test(m)) throw new TypeError("maker must be a poa1 address");
+    q.maker = m;
+  }
+  if (addr !== undefined && addr !== null) {
+    const a = str(addr);
+    if (!POA1_RE.test(a)) throw new TypeError("addr must be a poa1 address");
+    q.addr = a;
+  }
+  if (limit !== undefined && limit !== null) {
+    if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 50) throw new TypeError("limit must be an integer 1..50");
+    q.limit = String(limit);
+  }
+  if (asset !== undefined && asset !== null) {
+    const s = (typeof asset === "string" ? asset.trim().toUpperCase() : "");
+    if (s !== "SOL" && s !== "ETH") throw new TypeError("asset must be SOL or ETH");
+    q.asset = s;
+  }
+  const order = ["maker", "addr", "limit", "asset"].filter((k) => k in q);
+  let path = "/api/v1/swaps/quote";
+  if (order.length) path += "?" + order.map((k) => `${k}=${q[k]}`).join("&");
+  const query = {};
+  for (const k of order) query[k] = q[k];
+  return { method: "GET", path, headers: {}, query };
 }
 
 // ----- item 3: take builders and readers -----

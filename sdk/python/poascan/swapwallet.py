@@ -17,6 +17,7 @@ from .flow import payment_landed_mark
 
 _IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _OFFER_RE = re.compile(r"^[0-9a-f]{64}$", re.I)
+_POA1_RE = re.compile(r"^poa1[1-9A-HJ-NP-Za-km-z]{20,60}$")
 _KEYLIKE_RE = re.compile(r"(priv|secret|seed|mnemonic|passphrase|phrase|wif|keypair|signing_?key|private)", re.I)
 _V2_FEE_MEMO_PREFIX = "poaswap-fee:v2:"
 _WALLET_V2 = {"check": "/api/wallet/v2/check", "payment": "/api/wallet/v2/payment", "fee": "/api/wallet/v2/fee", "fee_check": "/api/wallet/v2/fee-check"}
@@ -46,6 +47,42 @@ def _http_status(r, status):
     if isinstance(status, int):
         return status
     return r.get("status") if isinstance(r.get("status"), int) else None
+
+
+# ----- WS35 item 3: the combined market-maker quote read -----
+
+def build_swaps_quote(maker=None, addr=None, limit=None, asset=None):
+    """WS35 item 3: build GET /api/v1/swaps/quote, the POAScan-hosted combined market-maker read. PURE: no network, no
+    keys. Returns {method, path, headers, query}. query carries only the parameters supplied, in a stable order (maker,
+    addr, limit, asset), so the URL both SDKs build is identical. Validation mirrors the server: maker and addr must be
+    poa1 addresses, limit an integer 1..50, asset one of SOL or ETH; a bad value raises ValueError with the server's
+    message. An omitted parameter is left off entirely. The quote body is {as_of, commit, status, market, open_offers,
+    maker_offers?, address_balance?}; this helper only shapes the request, the caller reads the reply as data."""
+    q = {}
+    if maker is not None:
+        m = maker.strip() if isinstance(maker, str) else ""
+        if not _POA1_RE.match(m):
+            raise ValueError("maker must be a poa1 address")
+        q["maker"] = m
+    if addr is not None:
+        a = addr.strip() if isinstance(addr, str) else ""
+        if not _POA1_RE.match(a):
+            raise ValueError("addr must be a poa1 address")
+        q["addr"] = a
+    if limit is not None:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 50):
+            raise ValueError("limit must be an integer 1..50")
+        q["limit"] = str(limit)
+    if asset is not None:
+        s = asset.strip().upper() if isinstance(asset, str) else ""
+        if s not in ("SOL", "ETH"):
+            raise ValueError("asset must be SOL or ETH")
+        q["asset"] = s
+    order = [k for k in ("maker", "addr", "limit", "asset") if k in q]
+    path = "/api/v1/swaps/quote"
+    if order:
+        path = path + "?" + "&".join(k + "=" + q[k] for k in order)
+    return {"method": "GET", "path": path, "headers": {}, "query": {k: q[k] for k in order}}
 
 
 # ----- item 3: take builders and readers -----
