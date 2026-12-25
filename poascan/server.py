@@ -201,6 +201,16 @@ def _hardening_srv():
     except Exception:
         return False
 
+def _r15_srv():
+    """WS35: POASCAN_R15_MM_AND_INDEXING on (exact "1"). Like the hardening helper it is NOT gated under POASCAN_SWAP_V2
+    (item 2 covers the site-wide /tx and /address negative cache). Off by default, so every server response, header,
+    status code, cache entry and boot order is byte-identical to 87447980."""
+    try:
+        from . import swapv2 as _SV2
+        return _SV2.r15_mm_on()
+    except Exception:
+        return False
+
 def _cli_versions():
     """WS33 item 4a: (cli_latest, cli_min_supported) from the POASwap flag copy POAScan already holds (swapflag.current
     copies them only under the Round 12 flag, each as valid semver), or (None, None). No new POASwap read. Read-only.
@@ -1562,7 +1572,8 @@ class H(BaseHTTPRequestHandler):
                 _r12 = _round12_srv()
                 # WS33 item 4a: with the Round 12 flag on the advertised latest is 0.10.1; off it stays SDK_LATEST (0.10.0), byte-identical.
                 # WS34 item 6: with the hardening flag on the advertised latest is 0.10.2.
-                hdr.setdefault("X-POA-SDK-Latest", _SV2R11.sdk_latest_for(_r12, _hardening_srv()))
+                # WS35: with the WS35 flag on the advertised latest is 0.10.3.
+                hdr.setdefault("X-POA-SDK-Latest", _SV2R11.sdk_latest_for(_r12, _hardening_srv(), _r15_srv()))
                 _exp = hdr.get("Access-Control-Expose-Headers")
                 if "X-POA-SDK-Latest" not in (_exp or ""):
                     hdr["Access-Control-Expose-Headers"] = (_exp + ", X-POA-SDK-Latest") if _exp else "X-POA-SDK-Latest"
@@ -1959,7 +1970,7 @@ class H(BaseHTTPRequestHandler):
         if not _round11_srv():
             return {}
         from . import swapv2 as _SV2
-        return {"X-POA-SDK-Latest": _SV2.sdk_latest_for(_round12_srv(), _hardening_srv())}
+        return {"X-POA-SDK-Latest": _SV2.sdk_latest_for(_round12_srv(), _hardening_srv(), _r15_srv())}
     def _cli_426(self):
         """WS33 item 4b: HTTP 426 when the Round 12 flag is on, the request is a GET or HEAD on /api/ or /api/v1/ (never
         /api/health, pages or static files), and the User-Agent carries a join-with-anything/<ver> token with valid
@@ -2023,7 +2034,8 @@ class H(BaseHTTPRequestHandler):
         if not _SV2.sdk_below_min(self.headers.get("User-Agent")):
             return False
         _h = _hardening_srv()
-        adv = _SV2.sdk_latest_for(_round12_srv(), _h) if _h else _SV2.SDK_LATEST
+        _r15 = _r15_srv()   # WS35: advertise 0.10.3 in the 426 body and header when the WS35 flag is on
+        adv = _SV2.sdk_latest_for(_round12_srv(), _h, _r15) if (_h or _r15) else _SV2.SDK_LATEST
         body = json.dumps(_SV2.sdk_426_body(adv))
         self.send(426, body, "application/json", {"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store",
                   "X-API-Version": AG.VERSION, "X-POA-SDK-Latest": adv,

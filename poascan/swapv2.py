@@ -79,6 +79,17 @@ def hardening_on():
     return os.environ.get("POASCAN_PRE_MAINNET_HARDENING", "0") == "1"
 
 
+def r15_mm_on():
+    """WS35 (Round 15 autonomous-market-maker and fill-indexing follow-ups, SDK 0.10.3): POASCAN_R15_MM_AND_INDEXING on.
+    Like the hardening flag it is NOT gated under POASCAN_SWAP_V2 (item 2 covers the site-wide /tx and /address negative
+    cache). On ONLY for the exact string "1" (no strip, no case fold, and NOT "true"): "true", "0", "2", "on" and unset
+    all read off. Off by default, so every server response, header, status code, cache entry and boot order is
+    byte-identical to 87447980. Covers every server and API change (items 1, 2, 3 server side and 5, plus Addendum 1 A,
+    B and C); the SDK changes (item 3 helper, item 4 and all of Addendum 2) are client-side and ship in 0.10.3
+    regardless of this flag."""
+    return os.environ.get("POASCAN_R15_MM_AND_INDEXING", "0") == "1"
+
+
 # ---------------- WS31 item 3a: SDK/CLI version notice (the ONE place the version constants live) ----------------
 # POASwap does not publish these live, so POAScan owns them. sdk_min_supported is the currently published SDK (0.9.4)
 # so today's installs are never refused; sdk_latest is the version this PR ships (0.10.0). POAScan ships no separate CLI,
@@ -93,11 +104,17 @@ SDK_LATEST_R12 = "0.10.1"
 # latest and X-POA-SDK-Latest) ONLY with the hardening flag on; off, the advertised latest stays SDK_LATEST_R12 (0.10.1)
 # with Round 12 on or SDK_LATEST (0.10.0) otherwise, byte-identical to 405cd558.
 SDK_LATEST_R34 = "0.10.2"
+# WS35 (Round 15 market-maker and fill indexing): the SDK version this PR ships. The server advertises it (status
+# sdk_latest and X-POA-SDK-Latest) ONLY with the WS35 flag on; off, the advertised latest stays SDK_LATEST_R34 (0.10.2),
+# byte-identical to 87447980.
+SDK_LATEST_R35 = "0.10.3"
 
 
-def sdk_latest_for(round12=False, hardening=False):
-    """The SDK latest version the SERVER advertises: SDK_LATEST_R34 with the hardening flag on (WS34), else SDK_LATEST_R12
-    with the Round 12 flag on, else SDK_LATEST. Pure."""
+def sdk_latest_for(round12=False, hardening=False, r15=False):
+    """The SDK latest version the SERVER advertises: SDK_LATEST_R35 with the WS35 flag on (WS35), else SDK_LATEST_R34
+    with the hardening flag on (WS34), else SDK_LATEST_R12 with the Round 12 flag on, else SDK_LATEST. Pure."""
+    if r15:
+        return SDK_LATEST_R35
     if hardening:
         return SDK_LATEST_R34
     return SDK_LATEST_R12 if round12 else SDK_LATEST
@@ -172,7 +189,7 @@ def _valid_semver(v):
     return parse_semver(v) is not None
 
 
-def sdk_version_fields(flag=None, round12=False, hardening=False):
+def sdk_version_fields(flag=None, round12=False, hardening=False, r15=False):
     """WS31 item 3a / WS33 item 4a: the four top-level SDK/CLI version-notice fields for the status routes: sdk_latest,
     sdk_min_supported, cli_latest, cli_min_supported.
 
@@ -185,8 +202,11 @@ def sdk_version_fields(flag=None, round12=False, hardening=False):
     null; they NEVER mirror sdk_latest / sdk_min_supported. Pure, read-only.
 
     WS34 item 6: with the hardening flag on sdk_latest advertises SDK_LATEST_R34 (0.10.2); off it is unchanged from WS33.
-    sdk_min_supported stays 0.9.4; the cli fields are unchanged by the hardening flag."""
-    latest, minsup = sdk_latest_for(round12, hardening), SDK_MIN_SUPPORTED
+    sdk_min_supported stays 0.9.4; the cli fields are unchanged by the hardening flag.
+
+    WS35: with the WS35 flag on sdk_latest advertises SDK_LATEST_R35 (0.10.3); off it is unchanged from WS34. The cli
+    fields are unchanged by the WS35 flag."""
+    latest, minsup = sdk_latest_for(round12, hardening, r15), SDK_MIN_SUPPORTED
     if isinstance(flag, dict):
         if _valid_semver(flag.get("sdk_latest")):
             latest = flag.get("sdk_latest")

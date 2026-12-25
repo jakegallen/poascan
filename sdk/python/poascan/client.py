@@ -27,7 +27,7 @@ from . import scan_sync as _scan_sync
 DEFAULT_BASE = "https://poascan.io"
 SWAP_BASE = "https://poaswap.io/api/v1"
 NO_QUERY = {"token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"}
-VERSION = "0.10.2"
+VERSION = "0.10.3"
 
 
 def sdk_user_agent(user_agent, version=VERSION):

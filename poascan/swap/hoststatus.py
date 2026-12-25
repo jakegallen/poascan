@@ -264,6 +264,14 @@ def _hardening():
         return False
 
 
+def _r15():
+    try:
+        from .. import swapv2 as _V2
+        return _V2.r15_mm_on()
+    except Exception:
+        return False
+
+
 def _apply_status_consistency(body, flag):
     """WS34 item 8 (hardening flag, off by default): the status body never emits state "available" when available is
     false (the live contradiction on 405cd558: available false, state "available", status "paused", from the Round 10
@@ -286,7 +294,7 @@ def _apply_sdk_notice(body, facts):
     if not _round11():
         return
     from .. import swapv2 as _V2
-    body.update(_V2.sdk_version_fields((facts or {}).get("flag_gate") or {}, round12=_round12(), hardening=_hardening()))
+    body.update(_V2.sdk_version_fields((facts or {}).get("flag_gate") or {}, round12=_round12(), hardening=_hardening(), r15=_r15()))
 
 
 def _apply_v2_gate(body, facts, write_ok, flag, writes):
