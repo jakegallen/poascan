@@ -815,7 +815,9 @@ def disk_fetch(k, now=None):
                 _rconn[0] = sqlite3.connect(_disk_path(), timeout=2, check_same_thread=False)
             row = _rconn[0].execute("SELECT ts, z FROM pages WHERE k = ? AND schema = ?", (kj, DISK_SCHEMA)).fetchone()
         if not row or now - row[0] > DISK_MAX_AGE_S: return None
-        return float(row[0]), zlib.decompress(row[1]).decode("utf-8")
+        html = zlib.decompress(row[1]).decode("utf-8")
+        if _hardening() and _is_negative_tx_disk(k, html): return None   # WS34 item 4: never serve a stale negative tx page from disk under the flag
+        return float(row[0]), html
     except Exception as ex:
         log.warning("htmlcache: disk read failed (%s)", type(ex).__name__); return None
 
@@ -833,6 +835,20 @@ def _restore(k, now=None):
             if k0 == k: break
             _bytes[0] -= _c.pop(k0)[2]; stats["evict"] += 1; _restored.discard(k0); _dirty.discard(k0)
     return True
+
+def _is_negative_tx_disk(k, html):
+    """WS34 Addendum 1 (item 4): True when a disk-stored page for a /tx/ key is a negative "Tx not found" / "Tx not
+    available" card. Under the hardening flag these must never be served from the disk page store (the flip-deploy gap:
+    such pages were HTTP 200 and disk-eligible before the flag, but after the flip a tx indexed since must not be shown
+    as missing from a stale disk copy). Detected by stable markers already in the page; no page change, so flag off is
+    byte-identical. Pure."""
+    try:
+        path = k[0]
+    except Exception:
+        return False
+    if not (isinstance(path, str) and path.startswith("/tx/") and isinstance(html, str)):
+        return False
+    return ('id="txna"' in html) or ("Tx not found" in html) or ("Tx not available" in html)
 
 def last_on_disk(k):
     """The checkpointed page for k at any age up to DISK_MAX_AGE_S, or None. The shed path uses it as a last-good copy
@@ -919,6 +935,7 @@ def load_disk(now=None):
             if k is None or not disk_ok(k): continue
             try: html = zlib.decompress(z).decode("utf-8")
             except Exception: continue
+            if _hardening() and _is_negative_tx_disk(k, html): continue   # WS34 item 4: do not reload a stale negative tx page under the flag
             n = size(html)
             if n > MAX_BYTES // 8: continue
             if total + n > cap: break

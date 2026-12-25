@@ -80,5 +80,25 @@ check("flag on: drop_swaps_pins keeps the /swaps pin (not popped)", k in HC._pin
 check("flag on: drop_swaps_pins marks /swaps dirty and returns 0", HC._swaps_dirty[0] is True and n_on == 0)
 check("flag on: _all_warm puts /swaps first", ("/swaps" not in HC.WARM) or HC._all_warm()[0] == "/swaps")
 
+# ---------- item 4: a stale negative tx page on disk is never served under the flag ----------
+# write a negative and a real /tx/ page to the disk page store (as flag-off would, HTTP 200 and disk-eligible).
+os.environ["POASCAN_PRE_MAINNET_HARDENING"] = "0"
+NEG = "a" * 64
+POS = "b" * 64
+kneg = ("/tx/" + NEG, (), None, False)
+kpos = ("/tx/" + POS, (), None, False)
+HC.put(kneg, '<html><div id="txna">Tx not available</div></html>')
+HC.put(kpos, "<html><div>real tx 0xdeadbeef details</div></html>")
+HC.persist_disk(force=True)
+# flag off: both served from disk (byte-identical)
+check("item 4 flag off: a negative tx page IS served from disk (byte-identical)", HC.last_on_disk(kneg) is not None)
+check("item 4 flag off: a real tx page is served from disk", HC.last_on_disk(kpos) is not None)
+# flag on: the negative page is skipped, the real page still served
+os.environ["POASCAN_PRE_MAINNET_HARDENING"] = "1"
+check("item 4 flag on: a stale negative tx page is NOT served from disk (flip-deploy gap closed)", HC.last_on_disk(kneg) is None)
+check("item 4 flag on: a real tx page is still served from disk", HC.last_on_disk(kpos) is not None)
+check("item 4: _is_negative_tx_disk detects the markers", HC._is_negative_tx_disk(kneg, '<p>Tx not found</p>') is True
+      and HC._is_negative_tx_disk(kpos, "<p>real</p>") is False)
+
 print("\nall ok" if not fails else f"\n{len(fails)} FAILED: {fails}")
 sys.exit(1 if fails else 0)
