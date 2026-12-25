@@ -191,13 +191,27 @@ def _round12_srv():
     except Exception:
         return False
 
+def _hardening_srv():
+    """WS34: POASCAN_PRE_MAINNET_HARDENING on (exact "1"). Unlike the Round helpers it is NOT gated under POASCAN_SWAP_V2
+    (items 1, 5 and 9 cover site-wide pages, the HTML cache and boot). Off by default, so every server response, header,
+    status code, cache entry and boot order is byte-identical to 405cd558."""
+    try:
+        from . import swapv2 as _SV2
+        return _SV2.hardening_on()
+    except Exception:
+        return False
+
 def _cli_versions():
     """WS33 item 4a: (cli_latest, cli_min_supported) from the POASwap flag copy POAScan already holds (swapflag.current
-    copies them only under the Round 12 flag, each as valid semver), or (None, None). No new POASwap read. Read-only."""
+    copies them only under the Round 12 flag, each as valid semver), or (None, None). No new POASwap read. Read-only.
+
+    WS34 Addendum 1 D: with the hardening flag on, the optional POASCAN_CLI_LATEST / POASCAN_CLI_MIN_SUPPORTED env
+    overrides apply (via swapv2.cli_versions_for: never below the passthrough for latest, never above the latest for
+    min). Off, or no env, the passthrough stands, byte-identical."""
     try:
-        from . import swapflag as _F
+        from . import swapflag as _F, swapv2 as _SV2
         cur = _F.current()
-        return cur.get("cli_latest"), cur.get("cli_min_supported")
+        return _SV2.cli_versions_for({"cli_latest": cur.get("cli_latest"), "cli_min_supported": cur.get("cli_min_supported")}, _hardening_srv())
     except Exception:
         return (None, None)
 
@@ -249,6 +263,15 @@ def api(path, qs):
                     txs_indexed=tc["n"], jobs=h["jobs"], loops=_IX.loop_state(), census=G.census_clock(), endpoints=h["endpoints"], fast_index=FX.public_state(), page_cache=HC.state(), crawler_address=crawl_addr_stats(), crawl_limit=CC.state(), boot=boot_state())
         if fd.get("warming"):   # WS17 boot grace (POASCAN_BOOT_GRACE); absent when off, so the flag-off body is unchanged
             hd["warming"] = True; hd["warming_ends_at"] = fd.get("warming_ends_at")
+        if _hardening_srv():
+            # WS34 Addendum 1 C4 (flag on): a 503 here is the chain/route health verdict, NOT an unavailable server, so a
+            # monitor can tell a stale chain from a down process. process_ok is always true (this code is running);
+            # reason names why ok is false. Additive; the 503-when-not-ok status is unchanged.
+            hd["process_ok"] = True
+            if not fd["ok"]:
+                hd["reason"] = "chain_stale" if fd.get("chain") != "Live" else ("core_route" if fd.get("core_not_ok") else "degraded")
+            else:
+                hd["reason"] = None
         return HE.stamp(_SV.apply_health(hd, tc.get("by_type"))), False   # WS4 health edge (POASCAN_HEALTH_EDGE) + WS9 swap v2 unknown types (POASCAN_SWAP_V2); both pass through when off, so the flag-off body is unchanged
     if path == "/api/routes":   # 1.26.188: route halts from POAScan's existing probes (routewatch.py)
         from . import routewatch as _RW
@@ -815,6 +838,10 @@ PAGE_LIMITED = re.compile(r"^/(address|tx)/[^/]+$")
 # 1.26.252: a syntactically valid but unknown /tx/<hash> or /address/<poa1> 404 is cacheable at the edge (bots probe random
 # ones); the strict patterns keep malformed addresses, swap offers, /ops and every other 404 on no-store.
 CACHEABLE_404 = re.compile(r"^/(?:tx/[0-9a-fA-F]{64}|address/poa1[1-9A-HJ-NP-Za-km-z]{20,60})$")
+# WS34 item 1: the API counterparts, /api/v1/tx/<id> and /api/v1/address/<addr> (rewritten to /api/... by the time the
+# 404 is sent). With the hardening flag on a NotFound on one of these sends no-store + CDN-Cache-Control: no-store, so the
+# edge never keeps a 404 for a tx or address indexed seconds later. A malformed API path keeps today's max-age=60.
+API_TXADDR_404 = re.compile(r"^/api/(?:tx/[0-9a-fA-F]{64}|address/poa1[1-9A-HJ-NP-Za-km-z]{20,60})$")
 _fci_seen = [False]
 # 1.26.441: Agent pages for search crawlers (Googlebot may crawl /address/ again). A small LRU of rendered copies, its own
 # byte budget so it never evicts visitor pages, one crawler render at a time, and a long Retry-After when that one is busy.
@@ -1324,6 +1351,9 @@ def _swap_offer_lastgood_page(oid, body):
             + rows + f'<p class="api"><a href="/api/v1/swaps/{esc(oid)}">View JSON</a></p></div></body></html>')
 _SWAP_LASTGOOD_MAX_AGE = 120   # WS28 item C1: a last-good copy older than this is not served; today's 503 is kept instead
 _SWAP_LASTGOOD_MAX_AGE_R10 = 600   # WS29 item 2: Round 10 serves a stale copy up to this old (stale-while-revalidate), 503 only on a true cold boot
+_HEALTH_LAST = {"body": None}      # WS34 Addendum 1 C4: the last fully-built /api/health body, served stale under the budget
+_HEALTH_INFLIGHT = {"ev": None, "lock": threading.Lock()}   # single-flight: one /api/health build at a time, shared by concurrent polls
+_HEALTH_BUDGET_S = float(os.environ.get("POASCAN_HEALTH_BUDGET_S", "1.0"))   # the /api/health build budget on the request path (flag on)
 _SWAP_BG = set()
 _SWAP_BG_LOCK = threading.Lock()
 def _swap_bg_rebuild(p):
@@ -1531,7 +1561,8 @@ class H(BaseHTTPRequestHandler):
                 from . import swapv2 as _SV2R11
                 _r12 = _round12_srv()
                 # WS33 item 4a: with the Round 12 flag on the advertised latest is 0.10.1; off it stays SDK_LATEST (0.10.0), byte-identical.
-                hdr.setdefault("X-POA-SDK-Latest", _SV2R11.sdk_latest_for(_r12))
+                # WS34 item 6: with the hardening flag on the advertised latest is 0.10.2.
+                hdr.setdefault("X-POA-SDK-Latest", _SV2R11.sdk_latest_for(_r12, _hardening_srv()))
                 _exp = hdr.get("Access-Control-Expose-Headers")
                 if "X-POA-SDK-Latest" not in (_exp or ""):
                     hdr["Access-Control-Expose-Headers"] = (_exp + ", X-POA-SDK-Latest") if _exp else "X-POA-SDK-Latest"
@@ -1570,8 +1601,14 @@ class H(BaseHTTPRequestHandler):
     def _health_reserve_guard(self):
         if not getattr(_HEALTH_ONLY, "on", False): return False
         self.close_connection = True
-        if getattr(self, "command", "GET") in ("GET", "HEAD") and self._path_only() == "/healthz":
+        cmd = getattr(self, "command", "GET")
+        if cmd in ("GET", "HEAD") and self._path_only() == "/healthz":
             db.q1("SELECT 1 AS x"); self.send(200, "ok\n", TXT, {"Cache-Control": "no-store"}); return True
+        # WS34 Addendum 1 C5 (flag on): let /api/health and /api/v1/health through to their normal (slot-exempt) handler,
+        # like /healthz, instead of shedding them with 503 server busy, so an uptime monitor still gets the health verdict
+        # when the connection was accepted on the health reserve. Flag off: unchanged (they 503 here, byte-identical).
+        if _hardening_srv() and cmd in ("GET", "HEAD") and self._norm() in self.HEALTH_PATHS:
+            return False
         self.send(503, "server busy, retry shortly\n", TXT, {"Retry-After": "15", "Cache-Control": "no-store"}); return True
     def do_HEAD(self): self.do_GET()
     def cond(self, body, sha, cache, extra):
@@ -1583,7 +1620,11 @@ class H(BaseHTTPRequestHandler):
         return self.send(200, body, "application/json", hd)
     def records(self, p, qs, fmt):
         m = AG.meta(); mh = AG.meta_headers(m)
-        def nf(msg, **k): return self.send(404, json.dumps(dict(error=msg, **k)), "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=60"}))
+        def nf(msg, **k):
+            _h = {"Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=60"}
+            if _hardening_srv() and API_TXADDR_404.match(p):   # WS34 item 1: a valid tx/address shape 404 is never kept by the edge (records() serves epoch only, so this is a no-op here; flag off: unchanged)
+                _h = dict(_h, **{"Cache-Control": "no-store", "CDN-Cache-Control": "no-store"})
+            return self.send(404, json.dumps(dict(error=msg, **k)), "application/json", dict(mh, **_h))
         ix = RR.index(); last = ix[-1]["epoch"] if ix else None
         mm = re.match(r"^/api/epoch/(\d+)/record$", p)
         if mm:
@@ -1656,6 +1697,7 @@ class H(BaseHTTPRequestHandler):
             if KS.has_key(raw):   # MCP tools never take keys; refuse without echoing the request
                 log.warning("refused an MCP call with a key-shaped value (not logged)")
                 return self.send(400, json.dumps(AG._err(None, -32602, KS.WARN)), "application/json", dict(MCP_HDRS, **{"Cache-Control": "no-store"}))
+            if _hardening_srv() and self._version_426(): return   # WS34 item 6 (flag off: no-op): an outdated poascan-sdk (then join-with-anything CLI) gets 426 on POST /mcp, AFTER the direct-origin, rate-limit and key-shaped refusals above
             extra = AG.batch_size(raw) - 1   # SC-013: a batch spends one token per message, not one per POST
             if extra > 0:
                 ok, wait = AG.LIMIT.allow(self.limiter_key(), extra)
@@ -1917,7 +1959,7 @@ class H(BaseHTTPRequestHandler):
         if not _round11_srv():
             return {}
         from . import swapv2 as _SV2
-        return {"X-POA-SDK-Latest": _SV2.sdk_latest_for(_round12_srv())}
+        return {"X-POA-SDK-Latest": _SV2.sdk_latest_for(_round12_srv(), _hardening_srv())}
     def _cli_426(self):
         """WS33 item 4b: HTTP 426 when the Round 12 flag is on, the request is a GET or HEAD on /api/ or /api/v1/ (never
         /api/health, pages or static files), and the User-Agent carries a join-with-anything/<ver> token with valid
@@ -1925,11 +1967,15 @@ class H(BaseHTTPRequestHandler):
         fires. Equal to the minimum is allowed; a pre-release of the minimum is below it. X-POA-CLI-Latest is added when
         cli_latest is known, exposed to CORS. The User-Agent and query values are never echoed in the body. Returns True
         when it answered. The SDK 426 is checked first by the caller, so a UA carrying both tokens is handled as an SDK
-        upgrade."""
-        if getattr(self, "command", "GET") not in ("GET", "HEAD"):
-            return False
+        upgrade.
+
+        WS34 item 6: with the hardening flag on this also fires on POST /mcp (after the existing security checks), so an
+        outdated CLI calling the MCP endpoint is told to upgrade; off, POST /mcp is never gated (byte-identical)."""
         p = self._norm()
-        if not (p == "/api" or p.startswith("/api/")):
+        _mcp_post = _hardening_srv() and getattr(self, "command", "GET") == "POST" and p == "/mcp"
+        if getattr(self, "command", "GET") not in ("GET", "HEAD") and not _mcp_post:
+            return False
+        if not (p == "/api" or p.startswith("/api/") or _mcp_post):
             return False
         if p in self.HEALTH_PATHS:
             return False
@@ -1957,11 +2003,17 @@ class H(BaseHTTPRequestHandler):
         without the flag, for any other UA (no poascan-sdk/ token, unparsable, a browser, or the SDK's poascan-js/ or
         poascan-python/ agents), on /api/health or /healthz, or off the /api surface (static files and pages). Equal to
         the minimum is allowed; a pre-release of the minimum is below it. Returns True when it answered. The request's
-        User-Agent is never echoed in the body."""
-        if getattr(self, "command", "GET") not in ("GET", "HEAD"):
-            return False
+        User-Agent is never echoed in the body.
+
+        WS34 item 6: with the hardening flag on this also fires on POST /mcp (after the existing security checks), the 426
+        body latest and X-POA-SDK-Latest advertise 0.10.2 (sdk_latest_for(..., hardening=True)), and an upper-case
+        poascan-sdk token is caught (IGNORECASE in sdk_below_min). Off, POST /mcp is never gated and the advertised latest
+        stays SDK_LATEST (0.10.0), byte-identical."""
         p = self._norm()
-        if not (p == "/api" or p.startswith("/api/")):
+        _mcp_post = _hardening_srv() and getattr(self, "command", "GET") == "POST" and p == "/mcp"
+        if getattr(self, "command", "GET") not in ("GET", "HEAD") and not _mcp_post:
+            return False
+        if not (p == "/api" or p.startswith("/api/") or _mcp_post):
             return False
         if p in self.HEALTH_PATHS:   # /api/health (and /healthz, though that never starts with /api)
             return False
@@ -1970,9 +2022,11 @@ class H(BaseHTTPRequestHandler):
         from . import swapv2 as _SV2
         if not _SV2.sdk_below_min(self.headers.get("User-Agent")):
             return False
-        body = json.dumps(_SV2.sdk_426_body())
+        _h = _hardening_srv()
+        adv = _SV2.sdk_latest_for(_round12_srv(), _h) if _h else _SV2.SDK_LATEST
+        body = json.dumps(_SV2.sdk_426_body(adv))
         self.send(426, body, "application/json", {"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store",
-                  "X-API-Version": AG.VERSION, "X-POA-SDK-Latest": _SV2.SDK_LATEST,
+                  "X-API-Version": AG.VERSION, "X-POA-SDK-Latest": adv,
                   "Access-Control-Expose-Headers": "X-API-Version, X-POA-SDK-Latest"})
         return True
     def _swap_426_after_security(self):
@@ -2372,7 +2426,10 @@ class H(BaseHTTPRequestHandler):
                             h = HC.last_on_disk(k)
                             if h: break
                 except Exception: h = None
-            if h: return self.send(200, h, extra={"Cache-Control": "no-store", "X-POAScan-Copy": "last-good"})
+            if h:
+                _ex = {"Cache-Control": "no-store", "X-POAScan-Copy": "last-good"}
+                if _hardening_srv() and path == "/swaps": _ex["X-Stale"] = "true"   # WS34 item 5: a /swaps last-good under shed is served stale (never 503), dirty pin until the rebuild lands
+                return self.send(200, h, extra=_ex)
             if _round12_srv() and self._tx_swap_lastgood():   # WS33 item 1: a swap-offer /tx page falls back to the detail last-good before the Busy card
                 return
             retry = "60" if self._is_search_crawler() else "15"   # 1.26.342 (A): 15 (was 3) so a shed client backs off instead of hammer-retrying into the jam
@@ -2428,7 +2485,11 @@ class H(BaseHTTPRequestHandler):
             # WS28 item C1 / WS29 item 2: bound the staleness of a served copy; older than the bound keeps today's 503.
             # Round 10 widens the bound to _SWAP_LASTGOOD_MAX_AGE_R10 (stale-while-revalidate) and triggers one background
             # rebuild so the served copy is refreshed; a true cold boot (no copy at all) still 503s.
-            maxage = _SWAP_LASTGOOD_MAX_AGE_R10 if r10 else _SWAP_LASTGOOD_MAX_AGE
+            # WS34 Addendum 1 C2 (flag on): under a long heavy-pool saturation (seen held 641 s on Dec 25), a swap read
+            # with no copy younger than 600 s was 503ing site-wide. Serve ANY-age copy as last-good (still X-Stale,
+            # no-store) rather than 503, keeping the Round 12 freshness/overlay checks below so a filled or cancelled
+            # offer is never shown open. A true cold miss (no copy at all) still 503s. Flag off: the 600 s bound stands.
+            maxage = float("inf") if _hardening_srv() else (_SWAP_LASTGOOD_MAX_AGE_R10 if r10 else _SWAP_LASTGOOD_MAX_AGE)
             hit = _swap_lastgood_hit(p)
             if hit is None and _round12_srv() and p != "/api/swaps":
                 hit = _swap_detail_lg_hit(_swap_detail_oid(p))   # WS33 item 1: id-keyed detail copy survives path eviction
@@ -2457,8 +2518,8 @@ class H(BaseHTTPRequestHandler):
                     # an offer forward since it was stored, then apply the overlay AND the current stored-row status
                     # (settle=True) BEFORE filtering, so both a detail-overlay move and an indexer stored-row fill drop
                     # out of status=open. Rank-aware, never moves a row backward.
-                    if hit[1] > SW.CACHE_TTL and _swap_list_overlay_moved_since(p):
-                        return False
+                    if hit[1] > SW.CACHE_TTL and _swap_list_overlay_moved_since(p) and not _hardening_srv():
+                        return False   # WS34 Addendum 1 C2: under the flag, apply the overlay below and serve instead of 503
                     try:
                         rows = SW.apply_list_overlay(rows, settle=True)
                     except Exception:
@@ -2565,6 +2626,52 @@ class H(BaseHTTPRequestHandler):
             _swap_lastgood_put(p, _raw)
         self.send(200, self.prep(_raw, "application/json"), "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc}))
         return True
+    def _health_budgeted(self, path, qs):
+        """WS34 Addendum 1 C4 (flag on): build /api/health within a short budget. The body build (feeds, status and
+        AG.meta, which can wait on the close-memo gate for tens of seconds) runs on a worker; if it does not finish within
+        _HEALTH_BUDGET_S, serve the last computed health body with X-Stale: true instead of waiting. process_ok is always
+        true and the 503-when-not-ok status is kept, so a monitor still sees chain staleness. A fresh build is cached as
+        the last-good. With no last-good yet (cold), answer a minimal process_ok body. Flag off this path is never taken
+        (the inline /api/health build runs as on 405cd558)."""
+        # Single-flight: concurrent /api/health polls share ONE in-flight build instead of each spawning a thread (the
+        # Dec 25 pile-up). The owner spawns the worker; sharers only wait on the same event. The worker writes
+        # _HEALTH_LAST["body"] on completion even when it overran this request's budget, so a later poll serves fresh data
+        # instead of keeping "health_building".
+        with _HEALTH_INFLIGHT["lock"]:
+            ev = _HEALTH_INFLIGHT["ev"]
+            mine = ev is None
+            if mine:
+                ev = _HEALTH_INFLIGHT["ev"] = threading.Event()
+        def work():
+            try:
+                data, _ = api(path, qs)
+                m = AG.meta()
+                if isinstance(data, dict):
+                    data = dict(data); data.setdefault("meta", m)
+                    data["process_ok"] = True
+                    _HEALTH_LAST["body"] = data   # cache on completion (in time OR late), so the next poll is fresh
+            except Exception:
+                pass
+            finally:
+                with _HEALTH_INFLIGHT["lock"]:
+                    _HEALTH_INFLIGHT["ev"] = None
+                ev.set()
+        if mine:
+            threading.Thread(target=work, daemon=True, name="health").start()
+        done = ev.wait(_HEALTH_BUDGET_S)
+        data = _HEALTH_LAST.get("body")
+        stale = not done                    # the in-flight build did not finish within the budget
+        if data is None:                    # cold: never built yet
+            body = {"ok": False, "process_ok": True, "reason": "health_building", "state": "Unknown"}
+            return self.send(503, json.dumps(body), "application/json",
+                             {"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store", "CDN-Cache-Control": "no-store",
+                              "X-API-Version": AG.VERSION, "X-Stale": "true"})
+        m = data.get("meta") if isinstance(data.get("meta"), dict) else AG._META[1]
+        hd = dict(AG.meta_headers(m or {}), **{"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store", "CDN-Cache-Control": "no-store"})
+        if stale:
+            hd["X-Stale"] = "true"
+            data = dict(data, process_ok=True)
+        return self.send(200 if data.get("ok") else 503, json.dumps(data, default=str), "application/json", hd)
     def _swap_status_fast(self):
         """Pinned swaps/status. No SQLite and no meta rebuild on this path (both can wait out a 30 s lock)."""
         from .swap import hoststatus as SS
@@ -2642,6 +2749,8 @@ class H(BaseHTTPRequestHandler):
             if path == "/ws":
                 return HUB.accept(self)
             if path in ("/api/swaps/status", "/api/trading/status"): return self._swap_status_fast()
+            if _hardening_srv() and self._norm() == "/api/health" and (qs.get("format") or [""])[0] != "csv":
+                return self._health_budgeted(path, qs)   # WS34 Addendum 1 C4: budgeted build, last-good under the budget
             if path in ("/api/swaps/events", "/api/swaps/events/stream"):
                 # 0.7.4 swap event feed: built from POAScan's own swap rows (no minepoa read), never micro-cached (it is a speed feed).
                 from .swap import events as _SWE
@@ -2914,7 +3023,11 @@ class H(BaseHTTPRequestHandler):
                 hit = _micro_get(ck)
                 if hit: return self.send(200, hit[0], "application/json", hit[1], pre=hit)
                 try: data, is_list = api(p, qs)
-                except NotFound as e: return self.send(404, json.dumps(dict({"error": str(e)}, **getattr(e, "extra", {}))), "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=60"})
+                except NotFound as e:
+                    h404 = {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=60"}
+                    if _hardening_srv() and API_TXADDR_404.match(p):   # WS34 item 1: a tx/address 404 indexed seconds later must not stick at the edge; malformed paths keep max-age=60
+                        h404 = dict(h404, **{"Cache-Control": "no-store", "CDN-Cache-Control": "no-store"})
+                    return self.send(404, json.dumps(dict({"error": str(e)}, **getattr(e, "extra", {}))), "application/json", h404)
                 except SW.MissingOffer as e:
                     h404 = {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=60"}
                     if _round8_or_9_swap_api(p): h404 = dict(h404, **{"Cache-Control": "no-store", "CDN-Cache-Control": "no-store"})   # WS27 item 1: do not let the edge cache a 404 for a not-yet-indexed offer (Round 8 or Round 9)
@@ -2986,6 +3099,14 @@ class H(BaseHTTPRequestHandler):
             if isinstance(html, tuple):   # (status, html): a known route with an unknown subject
                 # 1.26.252: a syntactically valid but unknown /tx/<hash> or /address/<poa1> is a 404 Cloudflare can absorb on
                 # repeat probes; every other error (400, 429, generic 404, dynamic) stays no-store (send() sets it).
+                # WS34 item 1 (hardening on): a valid tx/address shape negative answer is NEVER cached by the browser or the
+                # edge, so a tx requested seconds before it is indexed does not poison the cache as missing. A 404 (Tx not
+                # found / unknown address) and the tx_unavailable 503 both carry no-store + CDN-Cache-Control: no-store; the
+                # 503 also gets a Retry-After. Flag off: byte-identical to 405cd558 (404 absorbed at the edge, 503 as today).
+                if _hardening_srv() and html[0] in (404, 503) and CACHEABLE_404.match(path):
+                    extra = {"Cache-Control": "no-store", "CDN-Cache-Control": "no-store"}
+                    if html[0] == 503: extra["Retry-After"] = "5"
+                    return self.send(html[0], html[1], extra=extra)
                 if html[0] == 404 and CACHEABLE_404.match(path):
                     return self.send(html[0], html[1], extra={"Cache-Control": "public, max-age=60, s-maxage=300"})
                 return self.send(*html)
@@ -3164,12 +3285,27 @@ def main():
     try: WH.start()   # 1.26.457: webhook watcher and two delivery workers, never on a request slot
     except Exception as e: log.warning("webhooks start: %s", type(e).__name__)
     if indexer: I.start_writes()   # 1.26.451: the swap write check thread starts with the listener, not after the boot backfills
-    timed("txs_micro", warm_txs_micro)
+    _harden_boot = _hardening_srv()
+    if _harden_boot:
+        # WS34 item 9: run the txs micro warm in a background daemon thread instead of on the blocking boot chain, so it no
+        # longer delays indexer_start and the warm loop. It records its own phase (txs_micro_bg) when it finishes; boot
+        # never fails because of it. Flag off: the blocking timed(...) below, byte-identical to 405cd558.
+        def _bg_txs_micro():
+            t0 = time.time()
+            try: warm_txs_micro()
+            except Exception as e: log.warning("boot txs_micro_bg: %s", type(e).__name__)
+            ph["txs_micro_bg"] = round(time.time() - t0, 2)
+        __import__("threading").Thread(target=_bg_txs_micro, daemon=True, name="txsmicro").start()
+    else:
+        timed("txs_micro", warm_txs_micro)
     if indexer:
         timed("indexer_start", lambda: I.start(os.environ.get("POASCAN_SEED_DIR")))
         if os.environ.get("POASCAN_STATS_TOKEN"): OD.start(AG.VERSION)   # /ops/dashboard prebuilt on a timer, never built on a request once warm
         if HC.ENABLED:   # 1.26.202: heavy pages re-rendered in the background before their cached copy expires
-            __import__("threading").Thread(target=lambda: (time.sleep(60), HC.warm_loop(_warm_render, SG.selected)), daemon=True, name="htmlwarm").start()
+            if _harden_boot:   # WS34 item 9: start the warm loop immediately (no 60 s sleep), so the warm pins are up sooner after a deploy
+                __import__("threading").Thread(target=lambda: HC.warm_loop(_warm_render, SG.selected), daemon=True, name="htmlwarm").start()
+            else:
+                __import__("threading").Thread(target=lambda: (time.sleep(60), HC.warm_loop(_warm_render, SG.selected)), daemon=True, name="htmlwarm").start()
             __import__("threading").Thread(target=_doc_warm, daemon=True, name="docwarm").start()   # 1.26.306: /api pages rendered off the request
         from . import domains as DM
         DM.start()   # 1.26.445: one PoA Domains activity poller, off the request path

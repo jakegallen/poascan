@@ -32,7 +32,11 @@ LATEST_EPOCH = None   # callable -> the newest closed epoch number, or None
 APP_EXTRA = []
 APPS_WARM = None   # callable -> extra /apps subpage URLs (collections, ticks, first pager pages)
 
-def _all_warm(): return WARM + EXTRA + APP_EXTRA
+def _all_warm():
+    base = WARM + EXTRA + APP_EXTRA
+    if _hardening() and "/swaps" in WARM:   # WS34 item 5: rebuild /swaps first in each warm pass so it catches up quickly
+        base = ["/swaps"] + [u for u in base if u != "/swaps"]
+    return base
 
 def _refresh_extra():
     want = list(EXTRA)
@@ -106,7 +110,17 @@ _warm_url_by = {}   # (path, qst) -> the WARM url string, so a stored render for
 _c, _bytes, _inflight, _lock = {}, [0], {}, threading.Lock()
 _pin = {}   # 1.26.275: warmed visitor pages, outside the 24 MB FIFO, replaced only by a finished render
 _close_due = [False]
+_swaps_dirty = [False]   # WS34 item 5: a /swaps pin is stale (a detail moved an offer) and needs a priority warm rebuild
 _wake = threading.Event()
+
+def _hardening():
+    """WS34 (POASCAN_PRE_MAINNET_HARDENING) on. Off by default, so drop_swaps_pins still pops the /swaps pins, WARM order
+    is unchanged and no /swaps X-Stale header is added: byte-identical to 405cd558. Lazy import to avoid any cycle."""
+    try:
+        from . import swapv2 as _V2
+        return _V2.hardening_on()
+    except Exception:
+        return False
 stats = dict(hit=0, miss=0, wait=0, warm=0, evict=0, warm_direct=0, restored_hit=0)
 # 1.26.x: per-warm-path reliability (poascan's OWN render, not an upstream probe). ok/fail counts, the last successful
 # render time (for last_warm_age_s) and its duration in ms. _warm_ms is a bounded recent sample for self-render p50/p95.
@@ -275,7 +289,19 @@ def drop_swaps_pins():
     any offset) so the next render or warm pass follows the current swap snapshot. Called when a per-offer detail moved
     an offer forward (a fill, a cancel or a v2 upgrade the stored list was behind on), so the /swaps page catches up to
     the list and detail within the warm cadence instead of sitting on an older pin. No upstream read. Only reached behind
-    the Round 10 flag (the caller is gated), so with the flag off no /swaps pin is ever dropped."""
+    the Round 10 flag (the caller is gated), so with the flag off no /swaps pin is ever dropped.
+
+    WS34 item 5 (hardening flag on): do NOT pop the /swaps pin (popping left the page with no last-good copy and 503ed it
+    under shed during an epoch-close window). Mark the /swaps pins dirty and wake the warmer for a priority background
+    rebuild; the rebuilt page replaces the pin atomically (put, line 466) and the old pin stays readable (served stale
+    with X-Stale under shed) until then. The Round 10 catch-up is kept by that rebuild."""
+    if _hardening():
+        with _lock:
+            has = any(_is_swaps_key(k) for k in list(_pin) + list(_c))
+        if has:
+            _swaps_dirty[0] = True
+            _wake.set()
+        return 0
     n = 0
     with _lock:
         keys = [k for k in list(_pin) + list(_c) if _is_swaps_key(k)]
@@ -590,18 +616,25 @@ def warm_once(render_path, seg=lambda: None, force=False):
     import urllib.parse
     n = 0
     _refresh_extra()
+    swaps_force = False
+    if _hardening() and _swaps_dirty[0]:   # WS34 item 5: a detail moved an offer; force-rebuild /swaps this pass (priority), atomically replacing the pin
+        _swaps_dirty[0] = False; swaps_force = True
     for u in _all_warm():
         p, _, q = u.partition("?"); qs = urllib.parse.parse_qs(q)
         k = key(p, qs, seg(), False); t = ttl(p, qs)
+        this_force = force or (swaps_force and p == "/swaps")   # WS34 item 5: a dirty /swaps page rebuilds even when its pin is still fresh
         with _lock: e = _entry(k)
-        if not force and e and time.time() - e[0] < t - 5: continue
+        if not this_force and e and time.time() - e[0] < t - 5: continue
         try:
             t0 = time.time()
-            if force:
+            if this_force:
                 h = render_path(p, qs)   # do not return the old copy and call it done
                 if isinstance(h, str):
                     put(k, h); stats["warm"] += 1; n += 1; _warm_ok(u, time.time() - t0)   # a real render was stored
-                else: _warm_fail(u)
+                else:
+                    _warm_fail(u)
+                    if swaps_force and p == "/swaps":   # WS34 Addendum 1: the priority /swaps rebuild failed; re-mark dirty so a later pass retries
+                        _swaps_dirty[0] = True
             else:
                 before = _stored_ts(k)
                 h = render(k, max(1, t - 5), lambda p=p, qs=qs: render_path(p, qs))
@@ -785,7 +818,9 @@ def disk_fetch(k, now=None):
                 _rconn[0] = sqlite3.connect(_disk_path(), timeout=2, check_same_thread=False)
             row = _rconn[0].execute("SELECT ts, z FROM pages WHERE k = ? AND schema = ?", (kj, DISK_SCHEMA)).fetchone()
         if not row or now - row[0] > DISK_MAX_AGE_S: return None
-        return float(row[0]), zlib.decompress(row[1]).decode("utf-8")
+        html = zlib.decompress(row[1]).decode("utf-8")
+        if _hardening() and _is_negative_tx_disk(k, html): return None   # WS34 item 4: never serve a stale negative tx page from disk under the flag
+        return float(row[0]), html
     except Exception as ex:
         log.warning("htmlcache: disk read failed (%s)", type(ex).__name__); return None
 
@@ -803,6 +838,20 @@ def _restore(k, now=None):
             if k0 == k: break
             _bytes[0] -= _c.pop(k0)[2]; stats["evict"] += 1; _restored.discard(k0); _dirty.discard(k0)
     return True
+
+def _is_negative_tx_disk(k, html):
+    """WS34 Addendum 1 (item 4): True when a disk-stored page for a /tx/ key is a negative "Tx not found" / "Tx not
+    available" card. Under the hardening flag these must never be served from the disk page store (the flip-deploy gap:
+    such pages were HTTP 200 and disk-eligible before the flag, but after the flip a tx indexed since must not be shown
+    as missing from a stale disk copy). Detected by stable markers already in the page; no page change, so flag off is
+    byte-identical. Pure."""
+    try:
+        path = k[0]
+    except Exception:
+        return False
+    if not (isinstance(path, str) and path.startswith("/tx/") and isinstance(html, str)):
+        return False
+    return ('id="txna"' in html) or ("Tx not found" in html) or ("Tx not available" in html)
 
 def last_on_disk(k):
     """The checkpointed page for k at any age up to DISK_MAX_AGE_S, or None. The shed path uses it as a last-good copy
@@ -889,6 +938,7 @@ def load_disk(now=None):
             if k is None or not disk_ok(k): continue
             try: html = zlib.decompress(z).decode("utf-8")
             except Exception: continue
+            if _hardening() and _is_negative_tx_disk(k, html): continue   # WS34 item 4: do not reload a stale negative tx page under the flag
             n = size(html)
             if n > MAX_BYTES // 8: continue
             if total + n > cap: break

@@ -649,7 +649,9 @@ export function spendableFromRow(address, row) {
   return { address: addr, poa, spendable, source: source ?? null, spendableSource: pick.source, asOf, stale, found: !!found, warning: poa == null && spendable == null ? "address response had no spendable or balance field" : null, raw: row };
 }
 
-export async function preflight(client, { offerId, pair, side = "buy", amount, signal, allowOffMarket = false, address, size, lastTakeError, nonceAccountKnown = null, taker = null, paymentRef = null, minepoa = null, lastTakeAt = null, now = Date.now, v2 = false } = {}) {
+const V2_TIME_CUTOFF_S = { solana: 900, ethereum: 3600, base: 3600 };   // WS34 item 7: v2 time_left uses the chain cutoff, not the v1 300 s
+
+export async function preflight(client, { offerId, pair, side = "buy", amount, signal, allowOffMarket = false, address, size, lastTakeError, nonceAccountKnown = null, taker = null, paymentRef = null, minepoa = null, lastTakeAt = null, now = Date.now, v2 = false, allowStaleBalance = false } = {}) {
   const swap = swapOf(client);
   const checks = []; const warnings = [];
   const add = (name, ok, detail) => checks.push({ name, ok: !!ok, detail });
@@ -681,8 +683,14 @@ export async function preflight(client, { offerId, pair, side = "buy", amount, s
         const om = offMarketCheck(askPricePer1M(hit.ask), bestSameSideAskPx(book, hit.pair.key, { excludeId: offerId }), { allowOffMarket });
         if (om.block) add("on_market", false, om.reason);
         else if (om.warn) warnings.push({ code: "off_market", msg: om.reason });
-        const left = Number(hit.ask.exp ?? hit.ask.expires_ts) - Math.floor(Date.now() / 1000);
-        add("time_left", !Number.isFinite(left) || left >= 300, Number.isFinite(left) ? `${Math.round(left / 60)} min left` : "expiry not reported");
+        // WS34 item 7: a missing expiry fails closed (expiry_unknown), not passes; for v2 the floor is the chain cutoff
+        // (900 s solana, 3600 s ethereum and base), v1 keeps 300 s.
+        const expVal = hit.ask.exp ?? hit.ask.expires_ts;
+        const left = Number(expVal) - Math.floor(Date.now() / 1000);
+        const tlChain = String(hit.ask.chain ?? "").toLowerCase();
+        const tlCutoff = v2 ? (V2_TIME_CUTOFF_S[tlChain] ?? 300) : 300;
+        if (expVal == null || !Number.isFinite(left)) add("time_left", false, "expiry_unknown: the offer row has no expires_ts");
+        else add("time_left", left >= tlCutoff, `${Math.round(left / 60)} min left`);
       }
       }
     } catch (e) {
@@ -723,7 +731,10 @@ export async function preflight(client, { offerId, pair, side = "buy", amount, s
   } else if (st) warnings.push({ code: "no_trade_window", msg: "the status did not report a trade_window: timing is unchecked" });
   const poaSize = size ?? (side === "sell" ? amount : (ask?.poa ?? null));
   const poaAddr = address || null;
-  if (poaAddr) {
+  // WS34 item 7: only the maker (side "sell") locks POA, so only a sell preflight checks poa_balance; a taker (side
+  // "buy") pays SOL/ETH and never fails on its POA balance (the old default side "buy" checked a taker's POA against the
+  // offer size, which was wrong). A stale non-zero balance fails closed unless the caller opts in with allowStaleBalance.
+  if (poaAddr && side === "sell") {
     try {
       const bal = await spendablePoa(client, poaAddr, { signal, scan: scanOf(client) || scanOf(swap) });
       if (bal.poa == null && bal.spendable == null) {
@@ -732,9 +743,14 @@ export async function preflight(client, { offerId, pair, side = "buy", amount, s
         warnings.push({ code: "poa_balance_stale", msg: "spendable POA read is a stale 0; not treated as a real 0" });
       } else if (poaSize != null && Number.isFinite(Number(poaSize))) {
         const have = bal.spendable ?? bal.poa;
-        const enough = have >= Number(poaSize);
-        add("poa_balance", enough, enough ? `spendable ${have} POA covers size ${poaSize}` : `spendable ${have} POA is below size ${poaSize}`);
-        if (bal.stale) warnings.push({ code: "poa_balance_stale", msg: `spendable POA read is stale (as_of ${bal.asOf ?? "unknown"})` });
+        if (bal.stale && !allowStaleBalance) {
+          add("poa_balance", false, `poa_balance_stale: spendable POA read is stale (as_of ${bal.asOf ?? "unknown"}); not trusted to cover size ${poaSize}. Pass allowStaleBalance to accept it with a warning.`);
+          warnings.push({ code: "poa_balance_stale", msg: `spendable POA read is stale (as_of ${bal.asOf ?? "unknown"})` });
+        } else {
+          const enough = have >= Number(poaSize);
+          add("poa_balance", enough, enough ? `spendable ${have} POA covers size ${poaSize}` : `spendable ${have} POA is below size ${poaSize}`);
+          if (bal.stale) warnings.push({ code: "poa_balance_stale", msg: `spendable POA read is stale (as_of ${bal.asOf ?? "unknown"})` });
+        }
       } else {
         if (bal.stale) warnings.push({ code: "poa_balance_stale", msg: `spendable POA read is stale (as_of ${bal.asOf ?? "unknown"})` });
       }

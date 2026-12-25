@@ -14,7 +14,7 @@ function fake(routes) {
 }
 
 test("exports in Node and browser, version stays 0.10.0", () => {
-  assert.equal(SDK.VERSION, "0.10.1");
+  assert.equal(SDK.VERSION, "0.10.2");
   assert.equal(SDK.V1_RECEIPT_CUTOFF_S, 900);
   for (const m of [SDK, BROWSER]) {
     for (const n of ["receiptPayGate", "readSwapRefusal", "readSelfCustodyIntentReply"]) assert.equal(typeof m[n], "function", n);

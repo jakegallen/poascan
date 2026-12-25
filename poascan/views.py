@@ -419,26 +419,53 @@ def _sig_badge(d):
     from . import signed as _SIG
     return _SIG.badge(_SIG.for_detail(d))
 
+def _hardening():
+    """WS34: the pre-mainnet hardening flag (POASCAN_PRE_MAINNET_HARDENING, off by default). Used only to return the
+    tx negative pages as (status, html) tuples so HC.render never stores them; off, the string is returned as today."""
+    try:
+        from . import swapv2 as _V2
+        return _V2.hardening_on()
+    except Exception:
+        return False
+
 def tx_unavailable(tid, paused):
-    """No archived copy and no node read: a clean state with the txid and a retry link, never an error page."""
+    """No archived copy and no node read: a clean state with the txid and a retry link, never an error page.
+
+    WS34 item 1 (hardening flag on): returned as a (503, html) tuple so HC.render never stores it (it stores only str),
+    so a tx requested seconds before it is indexed is never cached as missing for everyone; the dispatcher sends it 503
+    with Retry-After and no-store (browser and edge). Flag off: the plain string (HTTP 200), byte-identical to 405cd558."""
     why = ST.HALT_NONE if paused else "Not available right now: minepoa.com is busy. POAScan has not indexed this transaction yet."
     body = (f'<p>{E(why)}</p><p class="mono" style="word-break:break-all">{E(tid)}</p>'
             f'<p><a class="more" href="/tx/{E(tid)}" rel="nofollow">Try again later</a></p>')
-    return page("Tx not available", card("Transaction", na(body), id="txna"), "/txs")
+    html = page("Tx not available", card("Transaction", na(body), id="txna"), "/txs")
+    return (503, html) if _hardening() else html
 
 def tx(tid):
     err = None; busy = False; fallback = False
-    skip = re.fullmatch(r"[0-9a-f]{64}", tid or "") is not None and not I.route_open("tx_lookup") and bool(db.q1("SELECT 1 AS x FROM txs WHERE id=?", (tid,)))   # 1.26.219
-    try: d = I.get_tx_detail(tid, node=not skip)
+    _q1 = db.q1_fast if _hardening() else db.q1   # WS34 Addendum 1: the skip lookup uses the short-busy-timeout read under the flag
+    skip = re.fullmatch(r"[0-9a-f]{64}", tid or "") is not None and not I.route_open("tx_lookup") and bool(_q1("SELECT 1 AS x FROM txs WHERE id=?", (tid,)))   # 1.26.219
+    # WS34 Addendum 1 C1 (hardening on): cap the request-path tx read at ONDEMAND_TIMEOUT so a slow or hung minepoa
+    # upstream read never holds this heavy slot longer; on the cap, serve the stored/archived copy (the busy path). Flag off:
+    # the direct read, byte-identical to 405cd558.
+    _read = (lambda: I.cap_upstream(lambda: I.get_tx_detail(tid, node=not skip))) if _hardening() else (lambda: I.get_tx_detail(tid, node=not skip))
+    try:
+        d = _read()
+        if d is I.CAP_TIMEOUT:
+            d = I.get_tx_detail(tid, allow_fetch=False); busy = True
     except I.Missing as e: d = I.get_tx_detail(tid, allow_fetch=False); err = str(e)
     except Exception as e: d = I.get_tx_detail(tid, allow_fetch=False); err = str(e); busy = True
     paused = I.halted(I.TX_TPL) is not None
     if (not d or not d.get("id")) and re.fullmatch(r"[0-9a-f]{64}", tid or ""):
-        row = db.q1("SELECT * FROM txs WHERE id=?", (tid,))   # node busy: the archived row still says what happened
+        # WS34 Addendum 1 C6 (hardening on): the archived-row read uses a short SQLite busy timeout and falls back to no
+        # row (then tx_unavailable 503) instead of holding the heavy slot up to 30 s behind a long writer. Flag off: q1().
+        row = db.q1_fast("SELECT * FROM txs WHERE id=?", (tid,)) if _hardening() else db.q1("SELECT * FROM txs WHERE id=?", (tid,))   # node busy: the archived row still says what happened
         if row: d = dict(row, body={}, served_from="archive", served_as_of=row["last_seen"] or row["first_seen"]); fallback = True
     if not d or not d.get("id"):
         if busy or paused: return tx_unavailable(tid, paused)
-        return page("Tx not found", card("Transaction", na(f"No transaction <code>{E(tid)}</code> on poa-mainnet-1.")), "/txs")
+        nf_html = page("Tx not found", card("Transaction", na(f"No transaction <code>{E(tid)}</code> on poa-mainnet-1.")), "/txs")
+        # WS34 item 1 (hardening on): a (404, html) tuple so HC.render never stores it and the edge keeps no negative copy
+        # for a not-yet-indexed tx; the dispatcher sends 404 no-store. Flag off: the plain string (HTTP 200), byte-identical.
+        return (404, nf_html) if _hardening() else nf_html
     d = I.public_tx(d)   # drop the sealed grade (body.blob) before rendering the public tx page
     nm = names(); b = d.get("body") or {}; sl = SL.for_detail(d)   # 1.26.263: slot latch pin (Pinned or Superseded)
     parents = "".join(f'<div>{tx_link(p, (12, 10))}</div>' for p in b.get("parents", [])) or "···"

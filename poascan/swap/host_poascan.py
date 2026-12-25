@@ -162,6 +162,21 @@ def swap_v2_round12_on():
     A host without this hook reads off, so the module stays byte-identical to 639fd3e6. From the shared helper."""
     from .. import swapv2 as _V2
     return _V2.round12_on()
+def swap_pre_mainnet_hardening_on():
+    """WS34: whether the pre-mainnet hardening (POASCAN_PRE_MAINNET_HARDENING) is on. UNLIKE the Round hooks it is NOT
+    gated under POASCAN_SWAP_V2. A host without this hook reads off, so the swap market math (self-fill / wash-trade
+    guard, the $5 USD notional and the volume-weighted median) stays byte-identical to 405cd558. From the shared helper."""
+    from .. import swapv2 as _V2
+    return _V2.hardening_on()
+# WS34 Addendum 1 C1: the request-path upstream read cap, exposed through the host door so poascan/swap/api.py does not
+# import the host app directly (the swap boundary check forbids a `..` import outside host*.py). CAP_TIMEOUT is this
+# host's sentinel; cap_upstream wraps the top-level indexer's cap and translates its sentinel to this one so api.py
+# compares against H.CAP_TIMEOUT. A host without these keeps the direct (uncapped) read, byte-identical.
+CAP_TIMEOUT = ("poascan_cap_timeout",)
+def cap_upstream(fn, cap=None):
+    from .. import indexer as _I
+    r = _I.cap_upstream(fn, cap)
+    return CAP_TIMEOUT if r is _I.CAP_TIMEOUT else r
 _V2_LEFTBOOK_DEFAULT_WINDOW_S = 3600   # WS33 item 4: conservative lookback when params are absent (settle+attest unknown)
 def swap_v2_settle_attest_window_s(params):
     """WS33 item 4: settle_grace_s + attest_window_s from /api/params, the window within which a v2 offer that just left
@@ -248,6 +263,10 @@ _V2_INTENTS_MAX = 256                  # bound: evict the oldest offer, never fl
 _V2_INTENTS_LOCK = _threading.Lock()
 V2_INTENTS_TTL_S = 20                   # a good read is reused this long: at most one upstream read per offer per window
 V2_INTENTS_EP = "/api/swap-v2-intents/:id"   # the fetch_log endpoint key (its own backoff, separate from the book read)
+# WS34 item 3: a sentinel the reader returns when the hardening flag is on and a refresh failed with no copy within the
+# TTL. It is neither None (no host result) nor a rows list: _apply_v2_reservation reads it as "stale, fail closed"
+# (reservation_stale: true, takeable: false), so a past-TTL empty copy can never report an offer as free/takeable.
+V2_INTENTS_STALE = ("v2_intents_stale",)
 
 def _v2_intents_store(offer_id, now, rows):
     """Store a good intents read and bound the cache. Re-inserts the offer at the most-recent end, then evicts the
@@ -275,6 +294,7 @@ def swap_v2_intents(offer_id):
     if not isinstance(offer_id, str) or not _re.fullmatch(r"[0-9a-f]{64}", offer_id):
         return None   # same shape the indexer allowlist accepts for /api/swap-v2-intents/<id> (swaps/<id> style)
     from .. import indexer as _I
+    harden = _V2.hardening_on()   # WS34 item 3: fail closed on a past-TTL or failed read, instead of serving a stale empty copy as free
     now = _time.time()
     with _V2_INTENTS_LOCK:
         hit = _V2_INTENTS.get(offer_id)
@@ -284,8 +304,17 @@ def swap_v2_intents(offer_id):
     try:
         d = _I.fetch("/api/swap-v2-intents/" + offer_id, timeout=8, endpoint=V2_INTENTS_EP, soft=True)
     except Exception:
-        return hit[1] if hit else None    # Busy, Shed, Missing, Notice: keep the last good copy, never hammer
+        # Busy, Shed, Missing, Notice. A copy here is past the TTL (a fresh one returned above). WS34 item 3: with the
+        # hardening flag on do not serve a past-TTL copy as current; signal stale so the row fails closed. Off: last good.
+        if harden:
+            return V2_INTENTS_STALE
+        return hit[1] if hit else None
     if d is _I.NOT_MODIFIED:
+        if harden and hit:
+            _v2_intents_store(offer_id, now, hit[1])   # WS34 item 3: 304 confirms the copy is current; refresh its fetched_at so it is not read as stale
+            return hit[1]
+        if harden:
+            return V2_INTENTS_STALE
         return hit[1] if hit else None
     rows = _V2.intent_rows(d)
     _v2_intents_store(offer_id, now, rows)

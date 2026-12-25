@@ -387,6 +387,14 @@ The live status reads `status: "paused"`, `code: "v1_off"`, `available: false` w
 - `readV2StatusGate(client)` / `read_v2_status_gate(client)` does at most one status GET and, only when the booleans are absent, one `/api/health` GET.
 - `quoteToTake(client, offer, { v2: true })`, `preflight(client, { offerId, v2: true })` and `window(swap, { v2: true })` use the gate for v2 offers instead of the v1 `available` flag; v1 behaviour is unchanged.
 
+### preflight rules (0.10.2)
+
+`preflight` tightened three checks in 0.10.2 (JavaScript and Python in step):
+
+- `poa_balance` runs only for the maker (`side: "sell"`), who locks POA. A taker (`side: "buy"`, the default) pays SOL or ETH and never fails on its POA balance; passing an `address` on a buy no longer checks a taker's POA against the offer size.
+- `time_left` fails closed when the offer row has no `expires_ts` (check `time_left` not ok, detail `expiry_unknown`), rather than passing. For a v2 offer (`v2: true`) the floor is the chain cutoff (900 s on solana, 3600 s on ethereum and base); v1 keeps 300 s.
+- A stale non-zero POA balance fails the `poa_balance` check (with a `poa_balance_stale` warning) instead of passing as if fresh. Pass `allowStaleBalance: true` (Python `allow_stale_balance=True`) to accept a stale balance with a warning, the earlier behaviour. The WS33 spendable precedence (`spendable` over a `0` or `null` `spendable_est`) is unchanged.
+
 ### `/start/agent.json` discovery
 
 - `readStartAgent(fetchLike)` / `read_start_agent(fetch_like)` reads `https://poaswap.io/start/agent.json`; `parseStartAgent(json)` / `parse_start_agent(json)` is the pure parse. It validates `version === 1` (any other version returns `supported: false` and the built-in defaults), and returns `{ endpoints, lotMinPoa, fee, statusGate }`. Every path is treated as data: only a relative path, a path on `https://poaswap.io`, or a link-auto path on `https://minepoa.com` / `https://minepoa.org` is kept; a URL to any other host is dropped and never followed. A 404 or bad JSON returns `supported: false`, never a throw.

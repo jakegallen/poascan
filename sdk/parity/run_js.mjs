@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, makerOfferPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, validateSwapAsk, validateSwapTtl, validateSwapOffer, isSwapV2Offer, v2RefSpentGuard, v2PreSignGuard, v2Outcome, deltaStreamEvent, pendingSwaps, v2ErrorOf, checkSwapV2MinWant, checkSwapV2MinGive, checkSwapV2CancelGrace, hostedV2Decision, classifyHostedV2Reply, buildHostedV2SwapTake, readHostedV2SwapTake, paymentLandedMark, v2StatusGate, parseStartAgent, v2FeeUnlock, readV2Fee, readV2Take, v2SwapRowFields, readSwapTx, v2HungTakeRecovery, receiptPayGate, readSwapRefusal, readSelfCustodyIntentReply, sdkUserAgent, spendableFromRow, buildSelfCustodyFill } from "../js/src/index.js";
+import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, makerOfferPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, validateSwapAsk, validateSwapTtl, validateSwapOffer, isSwapV2Offer, v2RefSpentGuard, v2PreSignGuard, v2Outcome, deltaStreamEvent, pendingSwaps, v2ErrorOf, checkSwapV2MinWant, checkSwapV2MinGive, checkSwapV2CancelGrace, hostedV2Decision, classifyHostedV2Reply, buildHostedV2SwapTake, readHostedV2SwapTake, paymentLandedMark, v2StatusGate, parseStartAgent, v2FeeUnlock, readV2Fee, readV2Take, v2SwapRowFields, readSwapTx, v2HungTakeRecovery, receiptPayGate, readSwapRefusal, readSelfCustodyIntentReply, sdkUserAgent, spendableFromRow, buildSelfCustodyFill, poaCanonical, v2FillOfferRowReason } from "../js/src/index.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const vectors = JSON.parse(readFileSync(join(HERE, "vectors.json"), "utf8"));
@@ -136,6 +136,11 @@ const FNS = {
       return { refused: true, reason: e && e.reason ? e.reason : null };
     }
   },
+  // WS34 item 12: canonical number/undefined parity. The number comes straight from vectors.json (JSON.parse), so both
+  // runners format the same value; the string result compares directly.
+  poa_canonical: (c) => poaCanonical(c.args[0]),
+  // WS34 item 11: the pure v2 fill offer-row safety classifier. now is seconds in the vector; JS takes ms, so * 1000.
+  v2_fill_offer_row_reason: (c) => { const k = c.kwargs || {}; const r = v2FillOfferRowReason(k.offer_row, { proofChain: k.proof_chain, now: (k.now ?? 0) * 1000 }); return r === undefined ? null : r; },
 };
 
 const out = { version: pkgVersion, cases: [] };

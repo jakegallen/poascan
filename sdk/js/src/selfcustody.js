@@ -19,8 +19,10 @@ const SECRET_KEYS = ["privkey", "private_key", "privateKey", "secret", "secretKe
 // ---------- canonical JSON, base58, sha256 (same bytes as the minepoa self-custody CLI) ----------
 /** Canonical JSON: keys sorted at every level, no spaces, JSON string escaping. Identical to poa-cli.mjs canonical(). */
 export function poaCanonical(v) {
-  if (Array.isArray(v)) return "[" + v.map(poaCanonical).join(",") + "]";
-  if (v && typeof v === "object") return "{" + Object.keys(v).sort().map((k) => JSON.stringify(k) + ":" + poaCanonical(v[k])).join(",") + "}";
+  // WS34 item 7: match JSON.stringify exactly: an array hole or undefined item is "null"; an object key whose value is
+  // undefined is omitted (JSON.stringify never emits "k":undefined). Numbers still go through JSON.stringify.
+  if (Array.isArray(v)) return "[" + v.map((x) => { const s = poaCanonical(x); return s === undefined ? "null" : s; }).join(",") + "]";
+  if (v && typeof v === "object") return "{" + Object.keys(v).sort().filter((k) => v[k] !== undefined).map((k) => JSON.stringify(k) + ":" + poaCanonical(v[k])).join(",") + "}";
   return JSON.stringify(v);
 }
 
@@ -1055,6 +1057,41 @@ export async function selfCustodyBroadcastGate(minepoa, { offer, ref, taker, rec
     reasons, sent: false };
 }
 
+// WS34 item 4 (0.10.2): the per-chain v2 fill cutoff (seconds), matching poascan/swapv2.py V2_CUTOFF_S. An offer expiring
+// within this window (or already past) is inside the cutoff and must not be filled. An unknown chain has no cutoff.
+const V2_FILL_CUTOFF_S = { solana: 900, ethereum: 3600, base: 3600 };
+const V2_HOLD_STATES = new Set(["reserved", "broadcast", "landed"]);
+
+/**
+ * WS34 item 4 (0.10.2): fail-closed safety check for a v2 self-custody fill when the caller supplies an offerRow. Returns
+ * a SwapV2UnsupportedError reason string, or null when the row is safe to build. Pure: reads only the offer row fields;
+ * never signs, holds a key, broadcasts or logs proof.raw. Reasons (in order): offer_not_open (status present and not
+ * "open"); offer_not_takeable (takeable === false); offer_reserved (reservation_state reserved/broadcast/landed, or
+ * reservation_stale === true); offer_inside_cutoff (expires_ts within the chain cutoff of now, or past); offer_expiry_unknown
+ * (expires_ts missing on a v2 row); chain_mismatch (proof.chain present and different from the offer row's chain,
+ * case-insensitive). With no offerRow the caller skips this (behavior unchanged from 0.10.1).
+ */
+export function v2FillOfferRowReason(offerRow, { proofChain, now } = {}) {
+  if (!offerRow || typeof offerRow !== "object") return null;
+  const body = offerRow.body && typeof offerRow.body === "object" ? offerRow.body : offerRow;
+  const status = offerRow.status;
+  if (status !== undefined && status !== null && status !== "open") return "offer_not_open";
+  if (offerRow.takeable === false) return "offer_not_takeable";
+  if (V2_HOLD_STATES.has(offerRow.reservation_state) || offerRow.reservation_stale === true) return "offer_reserved";
+  const chain = String(offerRow.chain ?? body.chain ?? "").toLowerCase();
+  const cutoff = V2_FILL_CUTOFF_S[chain];
+  const expiresTs = offerRow.expires_ts ?? body.expires_ts;
+  const nowS = Math.floor((typeof now === "number" ? now : Date.now()) / 1000);
+  if (expiresTs !== undefined && expiresTs !== null) {
+    if (cutoff !== undefined && (Number(expiresTs) - nowS) <= cutoff) return "offer_inside_cutoff";
+  } else {
+    return "offer_expiry_unknown";
+  }
+  if (proofChain !== undefined && proofChain !== null && String(proofChain) !== "" && chain
+      && String(proofChain).toLowerCase() !== chain) return "chain_mismatch";
+  return null;
+}
+
 /**
  * Build the unsigned self-custody swap-fill tx for POST /api/submit. proof.recv_sig is REQUIRED (mainnet: without it the fill never releases).
  * When offer terms are passed (offerRow), recv_sig must verify against the want.to key for this offer, ref and taker, else blocked.
@@ -1073,6 +1110,14 @@ export async function buildSelfCustodyFill(minepoa, { signer, from, offer, chain
   if (wantsV2) {
     if (recvSig !== undefined)
       throw new SwapV2UnsupportedError("recv_sig is not used on a v2 fill; the node answers v2_bad_request", { reason: "v2_bad_request" });
+    // WS34 item 4 (0.10.2): when offer terms are supplied, fail closed BEFORE building if the offer is not open/takeable,
+    // is reserved or reservation-stale, is inside its chain cutoff or has an unknown expiry, or the proof chain differs.
+    // No offerRow: behavior unchanged from 0.10.1. Nothing is signed; proof.raw is never read or logged here.
+    if (offerRow) {
+      const pchain = (proof && typeof proof === "object" && proof.chain !== undefined) ? proof.chain : chain;
+      const reason = v2FillOfferRowReason(offerRow, { proofChain: pchain, now: typeof now === "function" ? now() : now });
+      if (reason) throw new SwapV2UnsupportedError(`v2 fill refused by the offer-row safety check (${reason}); do not pay`, { reason });
+    }
     const built = await buildUnsignedTx(minepoa, { type: "swap-fill", signer, from, offer, v: 2,
       proof: proof && typeof proof === "object" ? proof : { chain, ref, raw }, nonce, cid, ts, now });
     return { ...built, offerRow: offerRow ?? null, experimental: true };

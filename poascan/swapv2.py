@@ -69,6 +69,16 @@ def round12_on():
     return swap_v2_on() and os.environ.get("POASCAN_SWAP_V2_ROUND12_FIXES", "0") in ("1", "true")
 
 
+def hardening_on():
+    """WS34 (pre-mainnet hardening and SDK 0.10.2): POASCAN_PRE_MAINNET_HARDENING on. UNLIKE the Round flags it is NOT
+    gated under POASCAN_SWAP_V2, because items 1, 5 and 9 cover site-wide pages (the /tx and /address negative cache),
+    the /swaps HTML pin and boot warm-up, not just the swap v2 surface. On ONLY for the exact string "1" (no strip, no
+    case fold, and NOT "true"): "true", "0", "2", "on" and unset all read off. Off by default, so every server response,
+    header, status code, cache entry and boot order is byte-identical to 405cd558. Covers every server and API change
+    (items 1, 2, 3, 5, 6, 8 and 9); the SDK changes (items 4 and 7) are client-side and ship in 0.10.2 regardless."""
+    return os.environ.get("POASCAN_PRE_MAINNET_HARDENING", "0") == "1"
+
+
 # ---------------- WS31 item 3a: SDK/CLI version notice (the ONE place the version constants live) ----------------
 # POASwap does not publish these live, so POAScan owns them. sdk_min_supported is the currently published SDK (0.9.4)
 # so today's installs are never refused; sdk_latest is the version this PR ships (0.10.0). POAScan ships no separate CLI,
@@ -79,10 +89,17 @@ SDK_MIN_SUPPORTED = "0.9.4"
 # with the Round 12 flag on; off, the advertised latest stays SDK_LATEST so the status body is byte-identical to
 # 639fd3e6. The poascan-sdk 426 body is unchanged either way (it still names SDK_LATEST / SDK_MIN_SUPPORTED).
 SDK_LATEST_R12 = "0.10.1"
+# WS34 (pre-mainnet hardening): the SDK version this PR ships. The server advertises it (status sdk_latest, the 426 body
+# latest and X-POA-SDK-Latest) ONLY with the hardening flag on; off, the advertised latest stays SDK_LATEST_R12 (0.10.1)
+# with Round 12 on or SDK_LATEST (0.10.0) otherwise, byte-identical to 405cd558.
+SDK_LATEST_R34 = "0.10.2"
 
 
-def sdk_latest_for(round12=False):
-    """The SDK latest version the SERVER advertises: SDK_LATEST_R12 with the Round 12 flag on, else SDK_LATEST. Pure."""
+def sdk_latest_for(round12=False, hardening=False):
+    """The SDK latest version the SERVER advertises: SDK_LATEST_R34 with the hardening flag on (WS34), else SDK_LATEST_R12
+    with the Round 12 flag on, else SDK_LATEST. Pure."""
+    if hardening:
+        return SDK_LATEST_R34
     return SDK_LATEST_R12 if round12 else SDK_LATEST
 
 
@@ -92,6 +109,11 @@ _SDK_UA_RX = _re.compile(r"poascan-sdk/([0-9A-Za-z.\-+]+)")
 # WS33 (Round 12) item 4b: a join-with-anything/<ver> token in a User-Agent. First VALID one wins. The raw UA is never
 # echoed; only the matched version is read (and never returned in a 426 body).
 _CLI_UA_RX = _re.compile(r"join-with-anything/([0-9A-Za-z.\-+]+)")
+# WS34 item 6: case-insensitive variants. With the hardening flag on the UA product token is matched IGNORECASE, so an
+# upper-case product token (JOIN-WITH-ANYTHING/0.9.0, POASCAN-SDK/0.9.3) no longer skips the 426 gate. The version group
+# is unchanged; the raw UA is still never echoed.
+_SDK_UA_RX_CI = _re.compile(r"poascan-sdk/([0-9A-Za-z.\-+]+)", _re.IGNORECASE)
+_CLI_UA_RX_CI = _re.compile(r"join-with-anything/([0-9A-Za-z.\-+]+)", _re.IGNORECASE)
 
 
 def parse_semver(v):
@@ -150,7 +172,7 @@ def _valid_semver(v):
     return parse_semver(v) is not None
 
 
-def sdk_version_fields(flag=None, round12=False):
+def sdk_version_fields(flag=None, round12=False, hardening=False):
     """WS31 item 3a / WS33 item 4a: the four top-level SDK/CLI version-notice fields for the status routes: sdk_latest,
     sdk_min_supported, cli_latest, cli_min_supported.
 
@@ -160,8 +182,11 @@ def sdk_version_fields(flag=None, round12=False):
 
     cli_latest / cli_min_supported: with Round 12 OFF they MIRROR the SDK values (WS31: POAScan ships no separate CLI),
     unchanged. With Round 12 ON they come from POASwap's passthrough (the flag dict) when each is VALID semver, else
-    null; they NEVER mirror sdk_latest / sdk_min_supported. Pure, read-only."""
-    latest, minsup = sdk_latest_for(round12), SDK_MIN_SUPPORTED
+    null; they NEVER mirror sdk_latest / sdk_min_supported. Pure, read-only.
+
+    WS34 item 6: with the hardening flag on sdk_latest advertises SDK_LATEST_R34 (0.10.2); off it is unchanged from WS33.
+    sdk_min_supported stays 0.9.4; the cli fields are unchanged by the hardening flag."""
+    latest, minsup = sdk_latest_for(round12, hardening), SDK_MIN_SUPPORTED
     if isinstance(flag, dict):
         if _valid_semver(flag.get("sdk_latest")):
             latest = flag.get("sdk_latest")
@@ -169,9 +194,31 @@ def sdk_version_fields(flag=None, round12=False):
             minsup = flag.get("sdk_min_supported")
     if not round12:
         return dict(sdk_latest=latest, sdk_min_supported=minsup, cli_latest=latest, cli_min_supported=minsup)
+    # WS34 Addendum 1 D: the cli fields follow POASwap's passthrough, with the optional POASCAN_CLI_* env overrides when
+    # the hardening flag is on (never below the passthrough for latest, never above the latest for min).
+    cli_latest, cli_min = cli_versions_for(flag, hardening)
+    return dict(sdk_latest=latest, sdk_min_supported=minsup, cli_latest=cli_latest, cli_min_supported=cli_min)
+
+
+def cli_versions_for(flag=None, hardening=False):
+    """WS34 Addendum 1 D: the advertised (cli_latest, cli_min_supported). The base is POASwap's passthrough from the flag
+    dict (valid semver else None). With the hardening flag on, the optional env overrides apply:
+      POASCAN_CLI_LATEST overrides cli_latest when it is valid semver AND not below the passthrough (POAScan never
+        advertises a cli_latest below POASwap's own; a lower override is ignored and the passthrough stands).
+      POASCAN_CLI_MIN_SUPPORTED overrides cli_min_supported when it is valid semver AND does not exceed the effective
+        cli_latest (a min above the latest is ignored).
+    Off, or an absent/invalid env, keeps the passthrough exactly (byte-identical to 405cd558). Reads only the two env
+    vars; a future CLI bump needs an env change or POASwap's own bump, not a code PR."""
     cli_latest = flag.get("cli_latest") if isinstance(flag, dict) and _valid_semver(flag.get("cli_latest")) else None
     cli_min = flag.get("cli_min_supported") if isinstance(flag, dict) and _valid_semver(flag.get("cli_min_supported")) else None
-    return dict(sdk_latest=latest, sdk_min_supported=minsup, cli_latest=cli_latest, cli_min_supported=cli_min)
+    if hardening:
+        env_latest = os.environ.get("POASCAN_CLI_LATEST", "").strip()
+        if _valid_semver(env_latest) and (cli_latest is None or (semver_cmp(env_latest, cli_latest) or 0) >= 0):
+            cli_latest = env_latest
+        env_min = os.environ.get("POASCAN_CLI_MIN_SUPPORTED", "").strip()
+        if _valid_semver(env_min) and (cli_latest is None or (semver_cmp(env_min, cli_latest) or 0) <= 0):
+            cli_min = env_min
+    return (cli_latest, cli_min)
 
 
 def sdk_ua_version(user_agent):
@@ -180,7 +227,8 @@ def sdk_ua_version(user_agent):
     never 426s it). Pure; the raw User-Agent is never returned or echoed, only the matched version."""
     if not isinstance(user_agent, str):
         return None
-    for m in _SDK_UA_RX.finditer(user_agent):
+    rx = _SDK_UA_RX_CI if hardening_on() else _SDK_UA_RX   # WS34 item 6: IGNORECASE under the hardening flag
+    for m in rx.finditer(user_agent):
         if parse_semver(m.group(1)) is not None:
             return m.group(1)
     return None
@@ -190,7 +238,10 @@ def sdk_below_min(user_agent, min_supported=None):
     """True when the User-Agent carries a poascan-sdk/<ver> token whose valid semver is STRICTLY below min_supported
     (default SDK_MIN_SUPPORTED), the only case an HTTP 426 is sent. Equal to the minimum is allowed (False); a
     pre-release of the minimum is below it (True). No poascan-sdk/ token, an unparsable version, a browser UA, or the
-    SDK's poascan-js/ or poascan-python/ agents (no poascan-sdk/ token) all read False. Pure, read-only."""
+    SDK's poascan-js/ or poascan-python/ agents (no poascan-sdk/ token) all read False. Pure, read-only.
+
+    WS34 item 6: with the hardening flag on the poascan-sdk/<ver> token is matched case-insensitively, so an upper-case
+    product token (POASCAN-SDK/0.9.3) is read and can 426 like its lower-case form. Flag off: case sensitive, unchanged."""
     v = sdk_ua_version(user_agent)
     if v is None:
         return False
@@ -199,11 +250,14 @@ def sdk_below_min(user_agent, min_supported=None):
     return c is not None and c < 0
 
 
-def sdk_426_body():
+def sdk_426_body(latest=None):
     """The HTTP 426 JSON body (dict) for a poascan-sdk below sdk_min_supported. No User-Agent or query value is echoed.
-    Pure, read-only."""
+    latest is the advertised newest version: SDK_LATEST when not supplied (unchanged default), or the caller's value
+    (WS34 item 6: the server passes sdk_latest_for(..., hardening=True) = 0.10.2 with the hardening flag on, so the 426
+    body latest and the X-POA-SDK-Latest header match). An invalid value falls back to SDK_LATEST. Pure, read-only."""
+    adv = latest if _valid_semver(latest) else SDK_LATEST
     return dict(error="upgrade required", code="sdk_upgrade_required", min_supported=SDK_MIN_SUPPORTED,
-                latest=SDK_LATEST, upgrade=dict(npm="npm install @poascan/sdk@latest", pip="pip install -U poascan"))
+                latest=adv, upgrade=dict(npm="npm install @poascan/sdk@latest", pip="pip install -U poascan"))
 
 
 # ---------------- WS33 (Round 12) item 4b: join-with-anything CLI upgrade gate ----------------
@@ -214,7 +268,8 @@ def cli_ua_version(user_agent):
     returned or echoed, only the matched version."""
     if not isinstance(user_agent, str):
         return None
-    for m in _CLI_UA_RX.finditer(user_agent):
+    rx = _CLI_UA_RX_CI if hardening_on() else _CLI_UA_RX   # WS34 item 6: IGNORECASE under the hardening flag
+    for m in rx.finditer(user_agent):
         if parse_semver(m.group(1)) is not None:
             return m.group(1)
     return None

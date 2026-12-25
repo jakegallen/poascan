@@ -106,7 +106,35 @@ def enrich(rows, detail=False):
         _apply_v2_reservation(rows)        # S11.3: reservation state and takeable for open v2 offers (on-demand node read)
     return rows
 
+_NO_CAP = object()    # WS34 Addendum 1 C1: stands in for H.CAP_TIMEOUT on a host without the cap hook (never matches a real result)
 V2_INTENTS_MAX = 25   # cap the on-demand intent reads per build: open v2 offers are few, so this is never a full-book poll
+_V2_RESV_DUST_POA = 1000.0   # WS34 item 3: an open v2 offer below this POA is dust; non-dust offers are read first
+_V2_RESV_ROT = [0]           # WS34 item 3: a per-process cursor so cache misses are read round-robin across builds
+
+def _hardening():
+    """WS34: the pre-mainnet hardening flag, read through the host hook (a host without it reads off). Off by default so
+    _apply_v2_reservation reads open v2 rows in list order with no stale marker, byte-identical to 405cd558."""
+    f = getattr(H, "swap_pre_mainnet_hardening_on", None)
+    return bool(f()) if f else False
+
+def _rotate(lst, r):
+    """lst rotated left by r positions (r is reduced modulo len), so a later build starts where the last left off. Pure."""
+    if not lst:
+        return lst
+    r %= len(lst)
+    return lst[r:] + lst[:r]
+
+def _v2_reservation_order(open_v2):
+    """WS34 item 3: order the open v2 rows for the bounded reservation reads: non-dust (>= 1000 POA) newest first, then
+    dust newest first, each tier rotated by the per-process cursor so an offer skipped in one build (past the cap) is read
+    in a later one. Advances the cursor by V2_INTENTS_MAX. Pure except the cursor bump."""
+    def ts(r):
+        return r.get("created_ts") or r.get("first_seen") or 0
+    nondust = sorted([r for r in open_v2 if (r.get("poa") or 0) >= _V2_RESV_DUST_POA], key=ts, reverse=True)
+    dust = sorted([r for r in open_v2 if (r.get("poa") or 0) < _V2_RESV_DUST_POA], key=ts, reverse=True)
+    rot = _V2_RESV_ROT[0]
+    _V2_RESV_ROT[0] = rot + V2_INTENTS_MAX
+    return _rotate(nondust, rot) + _rotate(dust, rot)
 
 def _reserve_budget_s():
     """Optional wall-clock budget for the on-demand reservation reads in one /api/swaps build
@@ -135,13 +163,25 @@ def _apply_v2_reservation(rows, now=None):
     now = time.time() if now is None else now
     budget = _reserve_budget_s()
     start = time.monotonic()
+    harden = _hardening()
+    stale = getattr(H, "V2_INTENTS_STALE", None)
+    if harden:
+        # WS34 item 3: read non-dust offers first and rotate cache misses round-robin, so 25 dust offers cannot starve a
+        # real offer's reservation check. Same V2_INTENTS_MAX cap and POASCAN_V2_RESERVE_BUDGET_S budget as before.
+        order = _v2_reservation_order([r for r in rows if r.get("version") == 2 and r.get("status") == "open"])
+    else:
+        order = [r for r in rows if r.get("version") == 2 and r.get("status") == "open"]
     read = 0
-    for r in rows:
-        if r.get("version") != 2 or r.get("status") != "open": continue
+    for r in order:
         if read >= V2_INTENTS_MAX: break
         if budget and read and time.monotonic() - start >= budget: break   # wall-clock budget (default off): stop starting new soft reads, first row always read
         read += 1
         intents = get(r.get("offer_id"))
+        if harden and stale is not None and intents is stale:
+            # WS34 item 3: a past-TTL or failed intents read fails closed, so a reserved offer is never shown takeable.
+            r["reservation_stale"] = True
+            r["takeable"] = False
+            continue
         if intents is None: continue   # no host hook result or a failed read: leave the row as-is
         r.update(fields(intents, r.get("chain"), r.get("expires_ts"), now))
 
@@ -368,6 +408,17 @@ def _apply_explorer(rows, bodies, refunds, now=None, r8=False, r10=False, detail
     now = time.time() if now is None else now
     sev = S.settlement_events([r.get("offer_id") for r in rows]) if hasattr(S, "settlement_events") else {}
     budget = [EXPLORER_MAX]
+    _harden = _hardening()   # WS34 Addendum 1 C1: cap each NEW request-path explorer/node read at ONDEMAND_TIMEOUT
+    # The cap goes through the host door (H.cap_upstream / H.CAP_TIMEOUT), not a `..` import here, so the swap boundary
+    # check stays clean. A host without the hook keeps the direct read (flag-off and standalone hosts byte-identical).
+    _cap_fn = getattr(H, "cap_upstream", None)
+    _CAP = getattr(H, "CAP_TIMEOUT", _NO_CAP)   # a unique sentinel when the host has none, so `is _CAP` never matches a real result
+    def _capped(fn):
+        """Run one upstream read with a wall-clock cap under the hardening flag, so a hung upstream read during a swap
+        list build cannot hold the heavy slot; CAP_TIMEOUT means serve stored rows for this offer. Flag off: direct read."""
+        if not _harden or _cap_fn is None:
+            return fn()
+        return _cap_fn(fn)
 
     def read_explorer(key):
         if explorer is None or not key:
@@ -375,9 +426,11 @@ def _apply_explorer(rows, bodies, refunds, now=None, r8=False, r10=False, detail
         fresh = not (xpeek and xpeek(key))
         if fresh and budget[0] <= 0:
             return None            # over budget: do not start a NEW fetch (a cached copy would have been free)
-        tx = explorer(key)
+        tx = _capped(lambda: explorer(key))
         if fresh:
             budget[0] -= 1
+        if tx is _CAP:   # WS34 C1: the read overran the cap; leave the row to the stored copy / a later build
+            return None
         return tx
 
     def read_node(key):
@@ -388,9 +441,11 @@ def _apply_explorer(rows, bodies, refunds, now=None, r8=False, r10=False, detail
         fresh = not (npeek and npeek(key))
         if fresh and budget[0] <= 0:
             return (False, None)
-        nb = node(key)
+        nb = _capped(lambda: node(key))
         if fresh:
             budget[0] -= 1
+        if nb is _CAP:   # WS34 C1: overran the cap; treat as a budget skip so the row keeps its stored status
+            return (False, None)
         return (True, nb)
 
     def work(r):
@@ -402,7 +457,19 @@ def _apply_explorer(rows, bodies, refunds, now=None, r8=False, r10=False, detail
         return 4 if thin_v1 else None   # version-fallback-only rows last; everything else is skipped
 
     todo = [i for i in range(len(rows)) if work(rows[i]) is not None]
-    for i in sorted(todo, key=lambda j: work(rows[j])):
+    if _hardening():
+        # WS34 item 8: within each settlement-priority level, order the EXPLORER_MAX candidates non-dust (>= 1000 POA)
+        # first and then by newest activity, so dust and old delisted rows cannot spend the budget ahead of recent real
+        # offers. The priority levels themselves (work(r)) are unchanged. Off by default: original stable list order.
+        def _erec(r):
+            return r.get("fill_ts") or r.get("cancel_ts") or r.get("created_ts") or r.get("last_open_seen") or 0
+        def _ekey(j):
+            r = rows[j]
+            return (work(r), 0 if (r.get("poa") or 0) >= _V2_RESV_DUST_POA else 1, -(_erec(r)))
+        order_idx = sorted(todo, key=_ekey)
+    else:
+        order_idx = sorted(todo, key=lambda j: work(rows[j]))
+    for i in order_idx:
         r = rows[i]
         oid = r.get("offer_id")
         if r.get("version") != 2 and is_thin(bodies.get(oid)):   # item 1: version fallback via the offer's explorer tx

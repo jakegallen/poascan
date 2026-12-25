@@ -49,7 +49,7 @@ export const SCAN_OPS = SCAN.OPS, SWAP_OPS = SWAP.OPS, SCAN_SPEC_VERSION = SCAN.
 export const DEFAULT_BASE = "https://poascan.io";
 export const SWAP_BASE = "https://poaswap.io/api/v1";
 const NO_QUERY = new Set(["token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"]);
-export const VERSION = "0.10.1";
+export const VERSION = "0.10.2";
 
 /** WS31 item 3b: the SDK User-Agent. The default prepends poascan-sdk/<version> before the poascan-js/<version> token,
  * so server logs that key off either keep working. When a caller supplies a User-Agent, keep it and append

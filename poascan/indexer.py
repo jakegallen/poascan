@@ -1303,6 +1303,25 @@ def _served(d, src, at, origin=None):
 def _stored(r):
     return _served(json.loads(r["json"]), "cache", r["fetched"])
 
+CAP_TIMEOUT = object()   # WS34 Addendum 1 C1: sentinel returned by cap_upstream when a request-path read overran its cap
+
+def cap_upstream(fn, cap=None):
+    """WS34 Addendum 1 C1: run an on-demand upstream read on a worker and wait at most `cap` seconds (ONDEMAND_TIMEOUT by
+    default, 3 s) on the request thread, so one request never holds a heavy slot on a slow or hung upstream read past the
+    cap (the Dec 25 dumps showed request renders blocked reading inside the tx lookup and the swap list build).
+    Returns fn()'s value, re-raises an exception fn raised within the cap, or returns CAP_TIMEOUT when it did not finish:
+    the caller then serves a stored / archived / last-good copy and releases its slot. The orphan worker finishes in the
+    background (it may still populate a cache or write a detail row). Only used on the request path with the flag on."""
+    cap = ONDEMAND_TIMEOUT if cap is None else cap
+    box = {}
+    def run():
+        try: box["v"] = fn()
+        except BaseException as e: box["e"] = e
+    t = threading.Thread(target=run, daemon=True, name="capfetch"); t.start(); t.join(cap)
+    if "v" in box: return box["v"]
+    if "e" in box: raise box["e"]
+    return CAP_TIMEOUT
+
 def get_tx_detail(tid, allow_fetch=True, bg=None, node=True):
     """Stored detail when final (or read in the last 120 s), else one read. bg=None is a visitor read (fetch_ondemand);
     bg=<endpoint key> is a scheduled job's read (BG_TX_EP or SWAP_TX_EP). Raises Missing, Limited or Busy when nothing is stored.
