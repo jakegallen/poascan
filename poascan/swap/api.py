@@ -441,7 +441,19 @@ def _apply_explorer(rows, bodies, refunds, now=None, r8=False, r10=False, detail
         return 4 if thin_v1 else None   # version-fallback-only rows last; everything else is skipped
 
     todo = [i for i in range(len(rows)) if work(rows[i]) is not None]
-    for i in sorted(todo, key=lambda j: work(rows[j])):
+    if _hardening():
+        # WS34 item 8: within each settlement-priority level, order the EXPLORER_MAX candidates non-dust (>= 1000 POA)
+        # first and then by newest activity, so dust and old delisted rows cannot spend the budget ahead of recent real
+        # offers. The priority levels themselves (work(r)) are unchanged. Off by default: original stable list order.
+        def _erec(r):
+            return r.get("fill_ts") or r.get("cancel_ts") or r.get("created_ts") or r.get("last_open_seen") or 0
+        def _ekey(j):
+            r = rows[j]
+            return (work(r), 0 if (r.get("poa") or 0) >= _V2_RESV_DUST_POA else 1, -(_erec(r)))
+        order_idx = sorted(todo, key=_ekey)
+    else:
+        order_idx = sorted(todo, key=lambda j: work(rows[j]))
+    for i in order_idx:
         r = rows[i]
         oid = r.get("offer_id")
         if r.get("version") != 2 and is_thin(bodies.get(oid)):   # item 1: version fallback via the offer's explorer tx

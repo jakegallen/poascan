@@ -2404,7 +2404,10 @@ class H(BaseHTTPRequestHandler):
                             h = HC.last_on_disk(k)
                             if h: break
                 except Exception: h = None
-            if h: return self.send(200, h, extra={"Cache-Control": "no-store", "X-POAScan-Copy": "last-good"})
+            if h:
+                _ex = {"Cache-Control": "no-store", "X-POAScan-Copy": "last-good"}
+                if _hardening_srv() and path == "/swaps": _ex["X-Stale"] = "true"   # WS34 item 5: a /swaps last-good under shed is served stale (never 503), dirty pin until the rebuild lands
+                return self.send(200, h, extra=_ex)
             if _round12_srv() and self._tx_swap_lastgood():   # WS33 item 1: a swap-offer /tx page falls back to the detail last-good before the Busy card
                 return
             retry = "60" if self._is_search_crawler() else "15"   # 1.26.342 (A): 15 (was 3) so a shed client backs off instead of hammer-retrying into the jam
@@ -3208,12 +3211,27 @@ def main():
     try: WH.start()   # 1.26.457: webhook watcher and two delivery workers, never on a request slot
     except Exception as e: log.warning("webhooks start: %s", type(e).__name__)
     if indexer: I.start_writes()   # 1.26.451: the swap write check thread starts with the listener, not after the boot backfills
-    timed("txs_micro", warm_txs_micro)
+    _harden_boot = _hardening_srv()
+    if _harden_boot:
+        # WS34 item 9: run the txs micro warm in a background daemon thread instead of on the blocking boot chain, so it no
+        # longer delays indexer_start and the warm loop. It records its own phase (txs_micro_bg) when it finishes; boot
+        # never fails because of it. Flag off: the blocking timed(...) below, byte-identical to 405cd558.
+        def _bg_txs_micro():
+            t0 = time.time()
+            try: warm_txs_micro()
+            except Exception as e: log.warning("boot txs_micro_bg: %s", type(e).__name__)
+            ph["txs_micro_bg"] = round(time.time() - t0, 2)
+        __import__("threading").Thread(target=_bg_txs_micro, daemon=True, name="txsmicro").start()
+    else:
+        timed("txs_micro", warm_txs_micro)
     if indexer:
         timed("indexer_start", lambda: I.start(os.environ.get("POASCAN_SEED_DIR")))
         if os.environ.get("POASCAN_STATS_TOKEN"): OD.start(AG.VERSION)   # /ops/dashboard prebuilt on a timer, never built on a request once warm
         if HC.ENABLED:   # 1.26.202: heavy pages re-rendered in the background before their cached copy expires
-            __import__("threading").Thread(target=lambda: (time.sleep(60), HC.warm_loop(_warm_render, SG.selected)), daemon=True, name="htmlwarm").start()
+            if _harden_boot:   # WS34 item 9: start the warm loop immediately (no 60 s sleep), so the warm pins are up sooner after a deploy
+                __import__("threading").Thread(target=lambda: HC.warm_loop(_warm_render, SG.selected), daemon=True, name="htmlwarm").start()
+            else:
+                __import__("threading").Thread(target=lambda: (time.sleep(60), HC.warm_loop(_warm_render, SG.selected)), daemon=True, name="htmlwarm").start()
             __import__("threading").Thread(target=_doc_warm, daemon=True, name="docwarm").start()   # 1.26.306: /api pages rendered off the request
         from . import domains as DM
         DM.start()   # 1.26.445: one PoA Domains activity poller, off the request path
