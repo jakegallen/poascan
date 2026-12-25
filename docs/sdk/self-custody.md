@@ -132,3 +132,23 @@ From the minepoa E176 close (opens about 9 PM PT on Dec 7), close lists include 
 ### Grading counts
 
 `grading_seats_done` (on `/api/hosted/me`) and `already_graded` (on `/api/hosted/assignments` and `/api/assignments/<addr>`) count grades on answers that are still pending in the current index. They are neither per-epoch nor lifetime totals: when a graded answer settles or expires it leaves the index and the count can fall. Read a fall as settlement, not as a lost grade.
+
+## v2 fill offer-row safety (0.10.2)
+
+`buildSelfCustodyFill` (Python `build_self_custody_fill`) takes the v2 path when the call is v2 (`v: 2`, `raw`/`proof.raw`, or a v2 `offerRow`). From 0.10.2, when you pass the offer terms (`offerRow` / `offer_row`) on that path the builder fails closed BEFORE building, raising a typed `SwapV2UnsupportedError` whose `reason` is one of:
+
+- `offer_not_open`: the row carries a `status` that is not `open`.
+- `offer_not_takeable`: the row has `takeable` false (another taker holds it, or it is inside the cutoff per the server).
+- `offer_reserved`: the row's `reservation_state` is `reserved`, `broadcast` or `landed`, or `reservation_stale` is true (the reservation read was past its TTL, so it is read as held).
+- `offer_inside_cutoff`: `expires_ts` is within the chain cutoff of now, or already past (900 s on solana, 3600 s on ethereum and base).
+- `offer_expiry_unknown`: a v2 row with no `expires_ts`, so the cutoff cannot be checked.
+- `chain_mismatch`: `proof.chain` is present and differs from the offer row's chain (compared case-insensitively).
+
+With no `offerRow` the v2 path is unchanged from 0.10.1. The pure check is exposed as `v2FillOfferRowReason(offerRow, { proofChain, now })` (Python `v2_fill_offer_row_reason(offer_row, proof_chain=, now=)`), which returns the reason string or null. The builder still signs nothing, holds no key, broadcasts nothing and never logs `proof.raw`. The WS33 guards stay: a `v` other than 2 is `v2_unknown_version`, and `recv_sig` on a v2 fill is `v2_bad_request`.
+
+## Canonical number formatting (0.10.2)
+
+`poaCanonical` (Python `poa_canonical`) is the signing text: keys sorted at every level, no spaces, JSON string escaping. From 0.10.2 the two SDKs format numbers identically, so the canonical text and the v2 txid match byte for byte across JavaScript and Python:
+
+- Python formats floats exactly as ECMAScript `Number::toString` (and `JSON.stringify`): decimal form for a magnitude from `1e-6` up to below `1e21`, exponent form outside that, no zero padding in the exponent, `-0` as `0`, and integral floats as integers. So `0.00001` stays `0.00001` and `1e-7` is `1e-7` in both SDKs (before 0.10.2 Python wrote `1e-05` and `1e-07`).
+- JavaScript omits an object key whose value is `undefined` (so `{ a: undefined, b: 1 }` canonicalizes to `{"b":1}`), and an array hole or `undefined` array item stays `null`, matching `JSON.stringify`.
