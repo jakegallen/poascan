@@ -50,6 +50,15 @@ def round10_on():
     return swap_v2_on() and os.environ.get("POASCAN_SWAP_V2_ROUND10_FIXES", "0") in ("1", "true")
 
 
+def round11_on():
+    """WS31 (swap v2 Round 11 fixes and SDK version notice): POASCAN_SWAP_V2_ROUND11_FIXES on AND POASCAN_SWAP_V2 on. Off
+    by default keeps every response byte-identical to 8864e027 (price and cap, headers, 503s, the /swaps HTML and the
+    status fields). Same exact-string rule as swap_v2_on, gated under swap_v2_on. Independent of round8_on, round9_on and
+    round10_on, but items touch their code, so Round 8, Round 9 and Round 10 behavior stays intact when all are on (they
+    are on in prod)."""
+    return swap_v2_on() and os.environ.get("POASCAN_SWAP_V2_ROUND11_FIXES", "0") in ("1", "true")
+
+
 # Native pay assets a v2 attested offer is allowed on: (asset, chain).
 V2_PAIRS = frozenset({("SOL", "solana"), ("ETH", "ethereum"), ("ETH", "base")})
 
