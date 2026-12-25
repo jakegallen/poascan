@@ -1750,6 +1750,21 @@ class H(BaseHTTPRequestHandler):
                   "X-API-Version": AG.VERSION, "X-POA-SDK-Latest": _SV2.SDK_LATEST,
                   "Access-Control-Expose-Headers": "X-API-Version, X-POA-SDK-Latest"})
         return True
+    def _swap_426_after_security(self):
+        """WS31 Round 11 must-fix: send the HTTP 426 (a poascan-sdk below sdk_min_supported) on a no-slot swap read path
+        that has NOT already run the Round 9 security checks itself, the slot-shed stale path (_swap_stale). Returns True
+        after sending. The cf_origin / key_guard / ?segment= refusals are consulted FIRST and WIN: a request any of them
+        would refuse falls through (False) to the normal gated path, where the 403/400 is sent, never a 426. The caller
+        gates this under _round11_srv(), so with the flag off it is never reached and there is no 426 anywhere (the stale
+        path stays byte-identical). _sdk_426() still returns False for any non below-min UA, so a healthy UA serves stale
+        as before."""
+        try:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        except Exception:
+            qs = {}
+        if self._cf_origin_reject() or self._key_guard_reject() or "segment" in qs:
+            return False
+        return self._sdk_426()
     def _is_params(self):
         """The params mirror (/api/params and its /api/v1 alias) is the hourly params blob POAScan already holds, read with
         a last-good in-memory fallback (_params_mirror). It never reads upstream on the request path, so it takes no heavy
@@ -2118,6 +2133,13 @@ class H(BaseHTTPRequestHandler):
         p = p if p is not None else self._norm()
         if not _round8_or_9_swap_api(p):
             return False
+        if _round11_srv() and self._swap_426_after_security():
+            # WS31 Round 11 must-fix: the slot-shed stale path also returns 426 for a stale poascan-sdk (below
+            # sdk_min_supported), matching _get and the cache fast path, so a cache-busted / shed read cannot bypass the
+            # upgrade gate. _swap_426_after_security runs the Round 9 security fall-through FIRST, so a direct-origin,
+            # key-shaped or ?segment= request still wins (no 426 for it, served stale as today). Flag off, _round11_srv()
+            # is False so this short-circuits and the stale serving below is byte-identical (no 426 anywhere).
+            return True
         try:
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         except Exception:
@@ -2186,6 +2208,12 @@ class H(BaseHTTPRequestHandler):
             # checks, so a request those would refuse (a direct-origin hit, a key-shaped/credential value, or an
             # archived-segment read) must fall through to the normal gated path where the 403/400/segment handling runs.
             return False
+        if _round11_srv() and self._sdk_426():
+            # WS31 Round 11 must-fix: a stale poascan-sdk (below sdk_min_supported) gets 426 on this no-slot cache path
+            # too (fresh-cache and the last-good detail below), identical to what _get already returns. Placed AFTER the
+            # cf_origin / key_guard / ?segment= fall-through above so those security refusals still win over the 426.
+            # Flag off, _round11_srv() is False so this short-circuits before _sdk_426 runs (byte-identical, no 426).
+            return True
         if "format" in qs:   # csv is served through the normal slot path (rare); the fast path is JSON only
             return False
         try:
