@@ -55,6 +55,7 @@
   "identity_links",
   "inbox_address",
   "integer_sortition",
+  "join_ticket_key",
   "liveness_carveout",
   "objective_first",
   "onchain_vote_from_epoch",

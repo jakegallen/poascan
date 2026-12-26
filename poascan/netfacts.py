@@ -217,6 +217,23 @@ def params_extra(p=None):
     cf = p.get("cp_fallback_from_height")
     if isinstance(cf, int) and not isinstance(cf, bool):
         out.append(dict(key="cp_fallback_from_height", label="CP fallback", value=cf, text=f"H{cf:,}"))
+    # minepoa E248 join-gate. join_ticket_key stays in tools/params_baseline.json (not shown on Protocol pages).
+    jg = p.get("join_gate_from_epoch")
+    if isinstance(jg, int) and not isinstance(jg, bool):
+        out.append(dict(key="join_gate_from_epoch", label="Join gate", value=jg, text=f"E{jg}"))
+    gx = p.get("join_grandfather_extra")
+    if isinstance(gx, list):
+        gn = sum(1 for x in gx if isinstance(x, str))
+        out.append(dict(key="join_grandfather_extra", label="Grandfather extra", value=gn, text=f"{gn:,}"))
+    jm = p.get("join_max_attempts")
+    if isinstance(jm, int) and not isinstance(jm, bool):
+        out.append(dict(key="join_max_attempts", label="Max attempts", value=jm, text=f"{jm:,}"))
+    js = p.get("join_ticket_skew_s")
+    if isinstance(js, int) and not isinstance(js, bool):
+        out.append(dict(key="join_ticket_skew_s", label="Ticket skew", value=js, text=_dur(js)))
+    jv = p.get("join_void_after_s")
+    if isinstance(jv, int) and not isinstance(jv, bool):
+        out.append(dict(key="join_void_after_s", label="Void after", value=jv, text=_dur(jv)))
     return out
 
 
