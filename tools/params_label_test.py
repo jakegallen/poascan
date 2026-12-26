@@ -35,6 +35,17 @@ check("v0.158.3 keys ignore a non-number", not NF.params_extra({"swap_v2_from_ts
 _cw = {x["key"]: x for x in NF.params_extra({"ceiling_settled_work_from_epoch": 204})}
 check("v0.159.0 ceiling key is labeled (E204)", set(_cw) == {"ceiling_settled_work_from_epoch"} and _cw["ceiling_settled_work_from_epoch"]["text"] == "E204" and _cw["ceiling_settled_work_from_epoch"]["label"] == "Ceiling counts late work from")
 check("v0.159.0 ceiling key ignores a non-number", not NF.params_extra({"ceiling_settled_work_from_epoch": True}))
+_jg = {x["key"]: x for x in NF.params_extra({"join_gate_from_epoch": 248, "join_grandfather_extra": [], "join_max_attempts": 3,
+    "join_ticket_skew_s": 120, "join_void_after_s": 3600, "join_ticket_key": "poa1fixture"})}
+check("E248 join-gate keys are labeled", set(_jg) == {"join_gate_from_epoch", "join_grandfather_extra", "join_max_attempts", "join_ticket_skew_s", "join_void_after_s"}
+      and _jg["join_gate_from_epoch"]["label"] == "Join gate" and _jg["join_gate_from_epoch"]["text"] == "E248"
+      and _jg["join_grandfather_extra"]["label"] == "Grandfather extra" and _jg["join_grandfather_extra"]["text"] == "0"
+      and _jg["join_max_attempts"]["label"] == "Max attempts" and _jg["join_max_attempts"]["text"] == "3"
+      and _jg["join_ticket_skew_s"]["label"] == "Ticket skew" and _jg["join_ticket_skew_s"]["text"] == "2m"
+      and _jg["join_void_after_s"]["label"] == "Void after" and _jg["join_void_after_s"]["text"] == "1h")
+check("join_ticket_key is baselined, not labeled", "join_ticket_key" in BASE and "join_ticket_key" not in _jg)
+check("E248 join-gate keys ignore a non-number", not NF.params_extra({"join_gate_from_epoch": True, "join_grandfather_extra": 1,
+    "join_max_attempts": "x", "join_ticket_skew_s": True, "join_void_after_s": 1.5, "join_ticket_key": "poa1fixture"}))
 check("FOLDED keys point at a labeled key", all(v in {x["key"] for x in NF.params_extra({v: 1})} for v in NF.FOLDED.values()))
 check("baseline holds no labeled key", not (BASE & {x["key"] for x in NF.params_extra({k: 1 for k in BASE})}))
 
@@ -52,4 +63,6 @@ if isinstance(live, dict) and live:
     rows = NF.params_extra(live)
     check(f"each label shows on the Protocol facts card ({len(rows)} rows)", all(x["label"] in h for x in rows))
     check("no em or en dash in the rows", not any(d in json.dumps(rows, ensure_ascii=False) for d in ("\u2014", "\u2013")))
+    tk = live.get("join_ticket_key")
+    check("join ticket key is not rendered on the Protocol facts card", not (isinstance(tk, str) and tk and tk in h))
 print("\n" + (f"{len(fails)} failed" if fails else "all passed")); sys.exit(1 if fails else 0)
