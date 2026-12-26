@@ -68,6 +68,17 @@ def addr_count(a):
     """1.26.451: offers this address made or took (the address page Swaps tab)."""
     r = H.q1("SELECT COUNT(*) AS n FROM swaps WHERE maker=? OR taker=?", (a, a))
     return int(r["n"]) if r else 0
+def addr_change_ts(a):
+    """WS35 Addendum 1 B: the unix second of this address's newest stored swap change as maker or taker (its offers'
+    updated, fill_ts or cancel_ts), or 0 when it is in no swap. One cheap local read; no upstream read, no DB write. The
+    swap-table access stays inside the swap package (poascan.swapbalance consumes this through the host boundary)."""
+    if not isinstance(a, str) or not a:
+        return 0
+    r = H.q1("SELECT MAX(COALESCE(updated,0)) AS u, MAX(COALESCE(fill_ts,0)) AS f, MAX(COALESCE(cancel_ts,0)) AS c "
+             "FROM swaps WHERE maker=? OR taker=?", (a, a))
+    if not r:
+        return 0
+    return max(int(r.get("u") or 0), int(r.get("f") or 0), int(r.get("c") or 0))
 def addr_rows(a, limit=20, offset=0):
     """1.26.451: those offers, newest first, with the read-time status (effective)."""
     now = time.time()

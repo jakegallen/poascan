@@ -460,6 +460,12 @@ def api(path, qs):
                           locked_est=out.get("locked_est"), as_of=out.get("as_of") or out.get("read_at"), read_at=out.get("read_at"),
                           stale=out.get("stale"), balance_as_of=out.get("balance_as_of"),
                           balance_source=out.get("balance_source"), rewards_total=out.get("rewards_total")))
+        try:
+            from . import swapbalance as _SB   # WS35 Addendum 1 B (flag off: no-op): swap-aware staleness + bounded off-thread refresh
+            _SB.apply_swap_aware(out, a, dict(as_of=out.get("balance_as_of")), SW.addr_change_ts(a),
+                                 refresh=lambda ad: V._addr_load_bg(ad))
+        except Exception:
+            pass
         return out, False
     m = re.match(r"^/api/agents/([^/]{1,80})/addresses$", path)
     if m:
@@ -2476,6 +2482,53 @@ class H(BaseHTTPRequestHandler):
         return self.send(200, got[0], "application/json", {"Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "Access-Control-Allow-Origin": "*",
                          "X-API-Version": AG.VERSION, "X-Stale": "true", "X-POAScan-Copy": "last-good"})
     def _swap_stale(self, p=None):
+        """WS35 Addendum 1 C wrapper: a GET /api/swaps/<id> that would otherwise 503 (slot shed, SW.Busy, A.Busy,
+        Unavailable, or a last-good copy refused by the freshness check) is answered from the stored row instead of a
+        503, whenever a local row exists. Order of preference: the inner last-good logic first (fresh response-cache and
+        a freshness-passing last-good copy), then the stored-row body, then today's 503 only when no stored row exists.
+        Flag off: the inner result stands, byte-identical to 87447980."""
+        p = p if p is not None else self._norm()
+        if self._swap_stale_inner(p):
+            return True
+        if _r15_srv() and self._swap_stored_row_detail(p):   # WS35 Addendum 1 C (flag off: no-op)
+            return True
+        return False
+    def _swap_stored_row_detail(self, p):
+        """WS35 Addendum 1 C: build and send a GET /api/swaps/<id> detail from the stored row and events only (no upstream
+        read, no heavy slot, no DB write), with the WS35 item 1 read-time fill rule (store.effective) and the version
+        fields from Addendum 1 A. Returns True when it served. Only for a detail path with a stored row and no format
+        param; a list path, a format request, or an unknown / not-yet-indexed id falls through to today's 503 or 404."""
+        if getattr(self, "command", "GET") not in ("GET", "HEAD"):
+            return False
+        if not _ROUND8_SWAP_RX.match(p) or p == "/api/swaps":
+            return False
+        try:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        except Exception:
+            return False
+        if "format" in qs:
+            return False
+        oid = _swap_detail_oid(p)
+        if not oid:
+            return False
+        try:
+            from .swap import store as _S
+            r = _S.offer(oid)   # store.effective applied: honours expiry and the WS35 item 1 read-time fill rule
+            if not r:
+                return False
+            ev = [{k: e[k] for k in ("txid", "kind", "addr", "ts", "final")} for e in _S.events(oid) if not e.get("dropped")]
+            offer = dict(r)
+            offer["node_state_stale"] = True
+            body = SW.apply_detail_version({"offer": offer, "events": ev})
+            body.setdefault("meta", AG.meta())
+        except Exception:
+            return False
+        _swap_bg_rebuild(p)   # single-flight background rebuild of the fresh detail
+        self.send(200, json.dumps(body, default=str), "application/json",
+                  {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "X-Stale": "true",
+                   "Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "X-POAScan-Copy": "stored-row"})
+        return True
+    def _swap_stale_inner(self, p=None):
         """WS27 item 2: send the last good swap body for path p (200, X-Stale true, never kept at the edge) and return
         True, or return False when the Round 8 flag is off, p is not a swap read path, or there is no last-good copy.
         p defaults to the normalized request path (so it works from the slot shed too). Round 8 fix: the last-good copy
@@ -2560,6 +2613,13 @@ class H(BaseHTTPRequestHandler):
                               {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*"})
                     return True
                 lg = json.dumps(rows, default=str)
+        if _r15_srv() and p != "/api/swaps":   # WS35 Addendum 1 A (flag off: unchanged): a served detail copy carries offer.v == offer.version, derived locally for a thin copy
+            try:
+                _b = json.loads(lg)
+                if isinstance(_b, dict) and isinstance(_b.get("offer"), dict):
+                    lg = json.dumps(SW.apply_detail_version(_b), default=str)
+            except Exception:
+                pass
         self.send(200, lg, "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*",
                   "X-Stale": "true", "Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "X-POAScan-Copy": "last-good"})
         return True
@@ -2784,8 +2844,8 @@ class H(BaseHTTPRequestHandler):
         out = dict(address=addr, balance=bb.get("balance"), balance_as_of=bb.get("as_of"),
                    balance_source=bb.get("source"), balance_stale=bool(bb.get("stale")))
         try:
-            from . import swapbalance as _SB
-            _SB.apply_swap_aware(out, addr, bb)   # WS35 Addendum 1 B (flag gated inside): swap-active staleness + bounded refresh
+            from . import swapbalance as _SB   # WS35 Addendum 1 B (flag gated inside): swap-active staleness, no upstream read on the quote request
+            _SB.apply_swap_aware(out, addr, bb, SW.addr_change_ts(addr))
         except Exception:
             pass
         return out
@@ -3140,6 +3200,7 @@ class H(BaseHTTPRequestHandler):
                     if self._swap_stale(p): return   # WS27 item 2: a cold swap Busy serves the last-good copy, not the 503
                     return self.send(503, json.dumps({"error": str(e)}), "application/json", {"X-API-Version": AG.VERSION, "Retry-After": "10", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
                 except Unavailable as e:
+                    if _r15_srv() and self._swap_stored_row_detail(p): return   # WS35 Addendum 1 C: a detail with a stored row answers from it, never 503
                     h503 = {"X-API-Version": AG.VERSION, "Retry-After": "60", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"}
                     if _r15_srv() and API_TXADDR_404.match(p): h503["CDN-Cache-Control"] = "no-store"   # WS35 item 2: an unavailable tx/address answer is never kept by the edge either
                     return self.send(503, json.dumps({"error": str(e)}), "application/json", h503)
@@ -3181,8 +3242,20 @@ class H(BaseHTTPRequestHandler):
                 # miss. The live F-12 bug: tx_api returns 200 found:false, available:false, node:paused while the lookup is
                 # paused, and Cloudflare kept it (cf-cache-status: HIT). Positive answers keep today's headers and cache.
                 _r15_neg = bool(_r15_srv() and _r15_txaddr_neg_body(p, data))
-                if _r15_neg:
+                # WS35 Addendum 1 B (flag off: no-op): a swap-active address never gets a 30 s edge or micro copy, so a
+                # balance about to move is not masked by a cached one. A non swap-active address keeps today's headers.
+                _r15_addr_live = False
+                if _r15_srv() and not _r15_neg:
+                    _am = re.match(r"^/api/address/(poa1[1-9A-HJ-NP-Za-km-z]{20,60})$", p)
+                    if _am:
+                        try:
+                            from . import swapbalance as _SB
+                            _r15_addr_live = bool(_SB.swap_active(_am.group(1), SW.addr_change_ts(_am.group(1))))
+                        except Exception:
+                            _r15_addr_live = False
+                if _r15_neg or _r15_addr_live:
                     hd = dict(hd, **{"Cache-Control": "no-store", "CDN-Cache-Control": "no-store"})
+                _r15_neg = _r15_neg or _r15_addr_live   # both skip the micro cache below
                 if p in AG.DEPRECATED: hd.update(AG.deprecation_headers(p))   # 1.26.455: still served, successor named
                 _raw = json.dumps(data, default=str)
                 if _round8_or_9_swap_api(p) and not (p == "/api/swaps" and any(k in qs for k in ("offset", "limit", "status", "include_expired"))):

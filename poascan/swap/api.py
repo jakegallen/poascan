@@ -1072,6 +1072,50 @@ def _r8_or_r9():
     return bool((r8 and r8()) or (r9 and r9()))
 
 
+def _derive_version_local(oid):
+    """WS35 Addendum 1 A: derive a thin copy's version (1 or 2) from local data only, the same order _apply_versions
+    uses: the archived swap-offer body, then the swap-fill body fallback, then the v2-seen memory. Returns (version,
+    confirmed). A real v1 body is never guessed up to v2. No upstream read, no DB write. When there is no local signal at
+    all the version the normal build would send (1) is returned with confirmed False."""
+    if not oid:
+        return 1, False
+    body = S.offer_bodies([oid]).get(oid)
+    version, _ = H.swap_v2_version(body)
+    fb = getattr(H, "swap_v2_detect_fallback", None)
+    if version != 2 and fb:
+        version, _ = fb(body, S.fill_bodies([oid]).get(oid))
+    if version == 2:
+        return 2, True
+    if _v2_seen_has(oid):
+        return 2, True
+    return (version if version in (1, 2) else 1), body is not None
+
+
+def apply_detail_version(body):
+    """WS35 Addendum 1 A (the caller gates on the WS35 flag): return a SHALLOW copy of a GET /api/swaps/<id> detail body
+    whose offer carries both version and v, with v == version as ints 1 or 2. When the copy has no version (a thin
+    DB-warmed last-good or a stored-row fallback), derive it locally (_derive_version_local); if it still cannot be
+    confirmed, send the derived value and add version_confirmed: false. Never omit version or v, never send null. Does
+    not mutate the stored copy or the response cache (a fresh dict for the body and the offer)."""
+    if not isinstance(body, dict):
+        return body
+    offer = body.get("offer")
+    if not isinstance(offer, dict):
+        return body
+    ver = offer.get("version")
+    confirmed = ver in (1, 2)
+    if not confirmed:
+        ver, confirmed = _derive_version_local(offer.get("offer_id"))
+    out_offer = dict(offer)
+    out_offer["version"] = ver
+    out_offer["v"] = ver
+    if not confirmed:
+        out_offer["version_confirmed"] = False
+    out = dict(body)
+    out["offer"] = out_offer
+    return out
+
+
 def offer_json(oid):
     """One offer with its fill and cancel events, or None. WS25 item 3: when the offer is not archived yet, ingest it
     from the minepoa explorer tx (bounded, cached) so a brand-new offer reads instead of 404ing; an ingested offer has
@@ -1100,7 +1144,10 @@ def offer_json(oid):
         qc = getattr(H, "swap_v2_offer_qualifying_count", None)
         qualifying = qc(offer, body) if qc else None   # node qualified_attestations, else ingested from the offer's attest-batch entries (external-final only, maker/taker excluded)
         _apply_release(offer, _safe_params(), qualifying)
-    return dict(offer=offer, events=ev)
+    out = dict(offer=offer, events=ev)
+    if _r15_api():   # WS35 Addendum 1 A (flag off: no v field, byte-identical): the detail carries offer.v == offer.version
+        out = apply_detail_version(out)
+    return out
 
 # Response cache (SC-004): each swap route's data is built once per data version and reused for at most CACHE_TTL s.
 # The version moves when the swap job writes (every 60 s), a swap tx is stored or finalizes, the USD reference, the
