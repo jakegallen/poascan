@@ -166,7 +166,9 @@ function fail(detail, reason) { return { ok: false, reason: reason || "payment_m
  *  Inputs:
  *    paymentB64 - the caller's OWN signed Solana payment, base64.
  *    want       - { chain:"solana", asset:"SOL", to:<base58>, lamports:<u64> } (lamports may be given as want.lamports or want.amount,
- *                 an integer count of lamports; never a float).
+ *                 an integer count of lamports; never a float). NOTE (WS36 R16): here want.amount is LAMPORTS, which differs from
+ *                 the bundled-fee reader readV2BundledFee where offer.want.amount is a SOL amount. A caller that holds a SOL want
+ *                 must convert it to lamports first and pass that as want.lamports to this low-level checker.
  *    feeLeg     - the server's fee leg { to:<base58>, lamports:<u64 minimum> } or null/undefined when the server sent no fee leg. The
  *                 fee address is NEVER hardcoded; it is read from feeLeg.to, and feeLeg.lamports is the minimum accepted fee.
  *    taker      - the verified taker's paying Solana pubkey (base58). Every transfer must come from it.

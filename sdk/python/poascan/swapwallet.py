@@ -10,6 +10,7 @@ Live contract (POASwap main f2deeb3, read Dec 24):
   POST /api/wallet/v2/fee      {offer, payer, chain?, ref?} -> solana {fee, lamports, tx, send, never} | evm {fee, tx, send}
   POST /api/wallet/v2/fee-check{offer, payer, txid, chain?} -> {state, chain, offer}
 All /api/wallet/v2/* routes answer 404 not_found unless ?wallet=live is on the request while POASWAP_WALLET_LIVE is off."""
+import math
 import re
 
 from .swapintent import V2_INTENT
@@ -398,6 +399,20 @@ def v2_fee_unlock(evidence=None):
 
 # ----- WS35 Addendum 2: the atomic Solana bundled-fee alignment (POASwap #56 contract) -----
 
+# WS36 Round 16 item 1 (spec jakegallen/poascan#323): offer.want.amount is ALWAYS a SOL amount, while the explicit
+# lamport fields (offer.want.lamports, bundled_fee.instructions[].lamports and fee.lamports) are integer lamports.
+# _u64_of parses those integer lamport fields; _sol_to_lamports converts the SOL want.amount exactly to integer lamports
+# with no float drift. The low-level check_v2_payment_shape / check_v2_bundled_fee_shape keep their own documented
+# contract where want.amount is lamports; a caller that has a SOL want must pass the parsed lamports as want.lamports.
+_MAX_U64 = (1 << 64) - 1
+_LAMPORTS_PER_SOL = 1000000000
+# A caller-supplied SOL amount string: ASCII digits with an optional single fractional part, no sign, no exponent, no
+# whitespace, bounded length. Exponent notation is accepted ONLY when produced by a JSON number's own str().
+_SOL_DECIMAL_RE = re.compile(r"[0-9]+(?:\.[0-9]+)?")
+_U64_RE = re.compile(r"[0-9]+")
+_NUM_EXP_RE = re.compile(r"([0-9]+)(?:\.([0-9]+))?[eE]([+-]?[0-9]+)")
+
+
 def _lamports_eq(a, b):
     """True when two lamports values (int or decimal string) are the same non-negative u64. Fail closed on junk."""
     sa, sb = _u64_of(a), _u64_of(b)
@@ -405,12 +420,104 @@ def _lamports_eq(a, b):
 
 
 def _u64_of(v):
+    """Generic integer u64 parser for the explicit lamport fields. Non-negative integers only, bounded by 2**64 - 1.
+    A float, a decimal string, a boolean or junk is None."""
     if isinstance(v, bool):
         return None
     if isinstance(v, int):
-        return v if v >= 0 else None
-    if isinstance(v, str) and v.strip().isdigit():
-        return int(v.strip())
+        n = v
+    elif isinstance(v, str) and _U64_RE.fullmatch(v.strip()):
+        n = int(v.strip())
+    else:
+        return None
+    return n if 0 <= n <= _MAX_U64 else None
+
+
+def _number_to_decimal_string(n):
+    """A finite non-negative int or float to its shortest plain decimal string, expanding any exponent form str()
+    produced (for example '1e-07' from 0.0000001). Returns None for anything not a finite non-negative number."""
+    if isinstance(n, bool):
+        return None
+    if isinstance(n, int):
+        return str(n) if n >= 0 else None
+    if isinstance(n, float):
+        if not math.isfinite(n) or n < 0:
+            return None
+        s = str(n)
+        if _SOL_DECIMAL_RE.fullmatch(s):
+            return s
+        m = _NUM_EXP_RE.fullmatch(s)
+        if not m:
+            return None
+        int_part, frac_part, exp = m.group(1), m.group(2) or "", int(m.group(3))
+        digits = int_part + frac_part
+        point = len(int_part) + exp
+        if point <= 0:
+            return "0." + "0" * (-point) + digits
+        if point >= len(digits):
+            return digits + "0" * (point - len(digits))
+        return digits[:point] + "." + digits[point:]
+    return None
+
+
+def _sol_to_lamports(v):
+    """Convert a SOL amount (offer.want.amount) to an exact integer lamports value, or None (fail closed, never raises).
+    SOL is always x 1,000,000,000 lamports, whole numbers included: '1' and 1 are 1000000000. Accepts a decimal string
+    matching _SOL_DECIMAL_RE, and any finite non-negative number through its shortest decimal string. No rounding: any
+    nonzero digit past the ninth fractional place is rejected, while extra trailing zeros are exact ('0.0120000000' is
+    12000000). Rejects zero, negatives, signs, whitespace, exponent strings, empty, '.5', '1.', booleans, objects,
+    arrays, NaN, Infinity, and any result above 2**64 - 1."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        s = _number_to_decimal_string(v)
+        if s is None:
+            return None
+    elif isinstance(v, str):
+        if not _SOL_DECIMAL_RE.fullmatch(v):
+            return None
+        s = v
+    else:
+        return None
+    if len(s) > 64:
+        return None
+    if "." in s:
+        whole, frac = s.split(".", 1)
+    else:
+        whole, frac = s, ""
+    if len(frac) > 9:
+        if any(ch != "0" for ch in frac[9:]):
+            return None
+        frac = frac[:9]
+    frac = frac.ljust(9, "0")
+    lamports = int(whole) * _LAMPORTS_PER_SOL + int(frac)
+    if lamports <= 0 or lamports > _MAX_U64:
+        return None
+    return lamports
+
+
+def _want_lamports_of(want):
+    """Resolve offer.want to integer lamports. want.amount is SOL (_sol_to_lamports); want.lamports is explicit integer
+    lamports (_u64_of). Use want.lamports only when want.amount is absent or None; an invalid present want.amount is NOT
+    allowed to fall back to want.lamports. If both are present they must be valid and equal. Returns an int or None."""
+    w = want if isinstance(want, dict) else {}
+    has_amount = w.get("amount") is not None
+    has_lamports = w.get("lamports") is not None
+    from_amount = from_lamports = None
+    if has_amount:
+        from_amount = _sol_to_lamports(w.get("amount"))
+        if from_amount is None:
+            return None
+    if has_lamports:
+        from_lamports = _u64_of(w.get("lamports"))
+        if from_lamports is None:
+            return None
+    if has_amount and has_lamports:
+        return from_amount if from_amount == from_lamports else None
+    if has_amount:
+        return from_amount
+    if has_lamports:
+        return from_lamports
     return None
 
 
@@ -448,7 +555,10 @@ def read_v2_bundled_fee(prepare_reply):
     memo, fee_check_route, reason}. Fail closed: any mismatch gives supported False with a reason, and the caller stays
     on the 2-tx flow. The want amount and the fee vault are read from the SAME reply (offer.want and fee), never
     hardcoded; the fee must also equal expected_v2_fee_lamports(want). default is surfaced as sent and is NEVER treated
-    as an opt-in."""
+    as an opt-in. WS36 Round 16 item 1: offer.want.amount is a SOL amount converted exactly to integer lamports (no
+    float drift); offer.want.lamports is explicit integer lamports, used only when amount is absent, and if both are
+    present they must convert to the same value. If offer.want.chain or offer.want.asset is present it must be solana
+    and SOL."""
     r = prepare_reply if isinstance(prepare_reply, dict) else {}
     bf = r.get("bundled_fee")
     out = {"supported": False, "default": None, "chain": None, "tx_version": None, "signer": None, "want_to": None,
@@ -468,7 +578,7 @@ def read_v2_bundled_fee(prepare_reply):
     fee = r.get("fee") if isinstance(r.get("fee"), dict) else {}
     offer_id = _str(offer.get("offer_id"))
     want_to = _str(want.get("to")) or None
-    want_lamports = _u64_of(want.get("amount") if want.get("amount") is not None else want.get("lamports"))
+    want_lamports = _want_lamports_of(want)
     fee_to = _str(fee.get("to")) or None
     fee_lamports = _u64_of(fee.get("lamports"))
     out["want_to"] = want_to
@@ -497,6 +607,10 @@ def read_v2_bundled_fee(prepare_reply):
         return fail("bundled_fee signer must be payer")
     if out["fee_check_route"] != _FEE_CHECK_ROUTE:
         return fail("bundled_fee fee_check.route must be " + _FEE_CHECK_ROUTE)
+    if want.get("chain") is not None and _str(want.get("chain")).lower() != "solana":
+        return fail("offer.want.chain must be solana")
+    if want.get("asset") is not None and (not isinstance(want.get("asset"), str) or want.get("asset").strip().upper() != "SOL"):
+        return fail("offer.want.asset must be SOL")
     if not (isinstance(ins, list) and len(ins) == 3):
         return fail("bundled_fee must carry exactly 3 instructions")
     i0, i1, i2 = ins

@@ -2642,7 +2642,7 @@
       "offer_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "want": {
        "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
-       "amount": 1000000
+       "amount": "0.001"
       }
      },
      "chain": "solana",
@@ -2722,7 +2722,7 @@
       "offer_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "want": {
        "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
-       "amount": 1000000
+       "amount": "0.001"
       }
      },
      "chain": "solana",
@@ -2753,7 +2753,7 @@
       "offer_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "want": {
        "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
-       "amount": 1000000
+       "amount": "0.001"
       }
      },
      "chain": "solana",
@@ -2815,7 +2815,7 @@
       "offer_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "want": {
        "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
-       "amount": 1000000
+       "amount": "0.001"
       }
      },
      "chain": "solana",
@@ -2877,7 +2877,7 @@
       "offer_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "want": {
        "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
-       "amount": 1000000
+       "amount": "0.001"
       }
      },
      "chain": "solana",
@@ -2908,7 +2908,7 @@
       "offer_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "want": {
        "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
-       "amount": 1000000
+       "amount": "0.001"
       }
      },
      "chain": "solana",
@@ -2971,7 +2971,7 @@
       "offer_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "want": {
        "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
-       "amount": 1000000
+       "amount": "0.001"
       }
      },
      "chain": "solana",
@@ -3034,7 +3034,7 @@
       "offer_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "want": {
        "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
-       "amount": 1000000
+       "amount": "0.001"
       }
      },
      "chain": "solana",
@@ -3149,6 +3149,504 @@
     "maker": "poa1mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm",
     "limit": 5,
     "asset": "sol"
+   }
+  },
+  {
+   "id": "ws36_sol_012",
+   "fn": "r15_bundled_fee",
+   "kwargs": {
+    "reply": {
+     "offer": {
+      "offer_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "want": {
+       "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+       "amount": "0.012"
+      }
+     },
+     "chain": "solana",
+     "fee": {
+      "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+      "lamports": 120000
+     },
+     "method": "bundled",
+     "fee_after_take": true,
+     "take_plan": {
+      "x": 1
+     },
+     "funds": {
+      "payer": "Payer1"
+     },
+     "intent": null,
+     "never": null,
+     "bundled_fee": {
+      "supported": true,
+      "default": false,
+      "chain": "solana",
+      "tx_version": "legacy",
+      "signer": "payer",
+      "instructions": [
+       {
+        "program": "system",
+        "type": "transfer",
+        "from": "payer",
+        "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+        "lamports": 12000000
+       },
+       {
+        "program": "system",
+        "type": "transfer",
+        "from": "payer",
+        "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+        "lamports": 120000
+       },
+       {
+        "program": "spl-memo",
+        "program_id": "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+        "memo": "poaswap-fee:v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+       }
+      ],
+      "fee_check": {
+       "route": "POST /api/wallet/v2/fee-check",
+       "txid": "bundled payment signature"
+      }
+     }
+    }
+   }
+  },
+  {
+   "id": "ws36_sol_one",
+   "fn": "r15_bundled_fee",
+   "kwargs": {
+    "reply": {
+     "offer": {
+      "offer_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "want": {
+       "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+       "amount": "1"
+      }
+     },
+     "chain": "solana",
+     "fee": {
+      "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+      "lamports": 10000000
+     },
+     "method": "bundled",
+     "fee_after_take": true,
+     "take_plan": {
+      "x": 1
+     },
+     "funds": {
+      "payer": "Payer1"
+     },
+     "intent": null,
+     "never": null,
+     "bundled_fee": {
+      "supported": true,
+      "default": false,
+      "chain": "solana",
+      "tx_version": "legacy",
+      "signer": "payer",
+      "instructions": [
+       {
+        "program": "system",
+        "type": "transfer",
+        "from": "payer",
+        "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+        "lamports": 1000000000
+       },
+       {
+        "program": "system",
+        "type": "transfer",
+        "from": "payer",
+        "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+        "lamports": 10000000
+       },
+       {
+        "program": "spl-memo",
+        "program_id": "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+        "memo": "poaswap-fee:v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+       }
+      ],
+      "fee_check": {
+       "route": "POST /api/wallet/v2/fee-check",
+       "txid": "bundled payment signature"
+      }
+     }
+    }
+   }
+  },
+  {
+   "id": "ws36_sol_min",
+   "fn": "r15_bundled_fee",
+   "kwargs": {
+    "reply": {
+     "offer": {
+      "offer_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "want": {
+       "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+       "amount": "0.000000001"
+      }
+     },
+     "chain": "solana",
+     "fee": {
+      "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+      "lamports": 1
+     },
+     "method": "bundled",
+     "fee_after_take": true,
+     "take_plan": {
+      "x": 1
+     },
+     "funds": {
+      "payer": "Payer1"
+     },
+     "intent": null,
+     "never": null,
+     "bundled_fee": {
+      "supported": true,
+      "default": false,
+      "chain": "solana",
+      "tx_version": "legacy",
+      "signer": "payer",
+      "instructions": [
+       {
+        "program": "system",
+        "type": "transfer",
+        "from": "payer",
+        "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+        "lamports": 1
+       },
+       {
+        "program": "system",
+        "type": "transfer",
+        "from": "payer",
+        "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+        "lamports": 1
+       },
+       {
+        "program": "spl-memo",
+        "program_id": "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+        "memo": "poaswap-fee:v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+       }
+      ],
+      "fee_check": {
+       "route": "POST /api/wallet/v2/fee-check",
+       "txid": "bundled payment signature"
+      }
+     }
+    }
+   }
+  },
+  {
+   "id": "ws36_sol_num",
+   "fn": "r15_bundled_fee",
+   "kwargs": {
+    "reply": {
+     "offer": {
+      "offer_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "want": {
+       "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+       "amount": 0.012
+      }
+     },
+     "chain": "solana",
+     "fee": {
+      "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+      "lamports": 120000
+     },
+     "method": "bundled",
+     "fee_after_take": true,
+     "take_plan": {
+      "x": 1
+     },
+     "funds": {
+      "payer": "Payer1"
+     },
+     "intent": null,
+     "never": null,
+     "bundled_fee": {
+      "supported": true,
+      "default": false,
+      "chain": "solana",
+      "tx_version": "legacy",
+      "signer": "payer",
+      "instructions": [
+       {
+        "program": "system",
+        "type": "transfer",
+        "from": "payer",
+        "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+        "lamports": 12000000
+       },
+       {
+        "program": "system",
+        "type": "transfer",
+        "from": "payer",
+        "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+        "lamports": 120000
+       },
+       {
+        "program": "spl-memo",
+        "program_id": "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+        "memo": "poaswap-fee:v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+       }
+      ],
+      "fee_check": {
+       "route": "POST /api/wallet/v2/fee-check",
+       "txid": "bundled payment signature"
+      }
+     }
+    }
+   }
+  },
+  {
+   "id": "ws36_sol_num_small",
+   "fn": "r15_bundled_fee",
+   "kwargs": {
+    "reply": {
+     "offer": {
+      "offer_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "want": {
+       "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+       "amount": 1e-07
+      }
+     },
+     "chain": "solana",
+     "fee": {
+      "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+      "lamports": 1
+     },
+     "method": "bundled",
+     "fee_after_take": true,
+     "take_plan": {
+      "x": 1
+     },
+     "funds": {
+      "payer": "Payer1"
+     },
+     "intent": null,
+     "never": null,
+     "bundled_fee": {
+      "supported": true,
+      "default": false,
+      "chain": "solana",
+      "tx_version": "legacy",
+      "signer": "payer",
+      "instructions": [
+       {
+        "program": "system",
+        "type": "transfer",
+        "from": "payer",
+        "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+        "lamports": 100
+       },
+       {
+        "program": "system",
+        "type": "transfer",
+        "from": "payer",
+        "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+        "lamports": 1
+       },
+       {
+        "program": "spl-memo",
+        "program_id": "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+        "memo": "poaswap-fee:v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+       }
+      ],
+      "fee_check": {
+       "route": "POST /api/wallet/v2/fee-check",
+       "txid": "bundled payment signature"
+      }
+     }
+    }
+   }
+  },
+  {
+   "id": "ws36_sol_conflict",
+   "fn": "r15_bundled_fee",
+   "kwargs": {
+    "reply": {
+     "offer": {
+      "offer_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "want": {
+       "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+       "amount": "0.001",
+       "lamports": 2000000
+      }
+     },
+     "chain": "solana",
+     "fee": {
+      "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+      "lamports": 10000
+     },
+     "method": "bundled",
+     "fee_after_take": true,
+     "take_plan": {
+      "x": 1
+     },
+     "funds": {
+      "payer": "Payer1"
+     },
+     "intent": null,
+     "never": null,
+     "bundled_fee": {
+      "supported": true,
+      "default": false,
+      "chain": "solana",
+      "tx_version": "legacy",
+      "signer": "payer",
+      "instructions": [
+       {
+        "program": "system",
+        "type": "transfer",
+        "from": "payer",
+        "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+        "lamports": 1000000
+       },
+       {
+        "program": "system",
+        "type": "transfer",
+        "from": "payer",
+        "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+        "lamports": 10000
+       },
+       {
+        "program": "spl-memo",
+        "program_id": "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+        "memo": "poaswap-fee:v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+       }
+      ],
+      "fee_check": {
+       "route": "POST /api/wallet/v2/fee-check",
+       "txid": "bundled payment signature"
+      }
+     }
+    }
+   }
+  },
+  {
+   "id": "ws36_sol_subunit",
+   "fn": "r15_bundled_fee",
+   "kwargs": {
+    "reply": {
+     "offer": {
+      "offer_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "want": {
+       "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+       "amount": "1.2345678915"
+      }
+     },
+     "chain": "solana",
+     "fee": {
+      "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+      "lamports": 12345679
+     },
+     "method": "bundled",
+     "fee_after_take": true,
+     "take_plan": {
+      "x": 1
+     },
+     "funds": {
+      "payer": "Payer1"
+     },
+     "intent": null,
+     "never": null,
+     "bundled_fee": {
+      "supported": true,
+      "default": false,
+      "chain": "solana",
+      "tx_version": "legacy",
+      "signer": "payer",
+      "instructions": [
+       {
+        "program": "system",
+        "type": "transfer",
+        "from": "payer",
+        "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+        "lamports": 1234567891
+       },
+       {
+        "program": "system",
+        "type": "transfer",
+        "from": "payer",
+        "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+        "lamports": 12345679
+       },
+       {
+        "program": "spl-memo",
+        "program_id": "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+        "memo": "poaswap-fee:v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+       }
+      ],
+      "fee_check": {
+       "route": "POST /api/wallet/v2/fee-check",
+       "txid": "bundled payment signature"
+      }
+     }
+    }
+   }
+  },
+  {
+   "id": "ws36_sol_badchain",
+   "fn": "r15_bundled_fee",
+   "kwargs": {
+    "reply": {
+     "offer": {
+      "offer_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "want": {
+       "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+       "amount": "0.001",
+       "chain": "ethereum"
+      }
+     },
+     "chain": "solana",
+     "fee": {
+      "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+      "lamports": 10000
+     },
+     "method": "bundled",
+     "fee_after_take": true,
+     "take_plan": {
+      "x": 1
+     },
+     "funds": {
+      "payer": "Payer1"
+     },
+     "intent": null,
+     "never": null,
+     "bundled_fee": {
+      "supported": true,
+      "default": false,
+      "chain": "solana",
+      "tx_version": "legacy",
+      "signer": "payer",
+      "instructions": [
+       {
+        "program": "system",
+        "type": "transfer",
+        "from": "payer",
+        "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+        "lamports": 1000000
+       },
+       {
+        "program": "system",
+        "type": "transfer",
+        "from": "payer",
+        "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+        "lamports": 10000
+       },
+       {
+        "program": "spl-memo",
+        "program_id": "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+        "memo": "poaswap-fee:v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+       }
+      ],
+      "fee_check": {
+       "route": "POST /api/wallet/v2/fee-check",
+       "txid": "bundled payment signature"
+      }
+     }
+    }
    }
   }
  ]

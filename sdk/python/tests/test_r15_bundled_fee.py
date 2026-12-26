@@ -75,7 +75,7 @@ def good_ixs(memo=None):
 
 
 def reply(**over):
-    r = {"offer": {"offer_id": OID, "want": {"to": WANT_TO, "amount": WANT_LAMPORTS}}, "chain": "solana",
+    r = {"offer": {"offer_id": OID, "want": {"to": WANT_TO, "lamports": WANT_LAMPORTS}}, "chain": "solana",
          "fee": {"to": FEE_TO, "lamports": FEE_LAMPORTS}, "method": "bundled", "fee_after_take": True,
          "take_plan": {"x": 1}, "funds": {"payer": "Payer1"}, "intent": None, "never": None,
          "bundled_fee": {"supported": True, "default": False, "chain": "solana", "tx_version": "legacy", "signer": "payer",
@@ -147,6 +147,60 @@ class Descriptor(unittest.TestCase):
         r = reply(); r["bundled_fee"]["default"] = True
         d = P.read_v2_bundled_fee(r)
         self.assertEqual(d["default"], True)   # surfaced, but the planner still needs an explicit opt-in
+
+
+def reply_amount(amount, want_lamports, fee_lamports=None):
+    """WS36 Round 16 item 1: a reply whose offer.want.amount is `amount` (SOL) and whose instruction/fee lamports match
+    `want_lamports`, so a correct SOL to lamports conversion keeps the descriptor supported."""
+    fee = fee_lamports if fee_lamports is not None else int(P.expected_v2_fee_lamports(want_lamports))
+    return {"offer": {"offer_id": OID, "want": {"to": WANT_TO, "amount": amount}}, "chain": "solana",
+            "fee": {"to": FEE_TO, "lamports": fee}, "method": "bundled", "fee_after_take": True,
+            "bundled_fee": {"supported": True, "default": False, "chain": "solana", "tx_version": "legacy", "signer": "payer",
+                            "instructions": [
+                                {"program": "system", "type": "transfer", "from": "payer", "to": WANT_TO, "lamports": want_lamports},
+                                {"program": "system", "type": "transfer", "from": "payer", "to": FEE_TO, "lamports": fee},
+                                {"program": "spl-memo", "program_id": MEMO, "memo": "poaswap-fee:v2:" + OID}],
+                            "fee_check": {"route": "POST /api/wallet/v2/fee-check", "txid": "bundled payment signature"}}}
+
+
+class SolToLamports(unittest.TestCase):
+    def test_want_amount_is_sol_converted_exactly(self):
+        cases = [("0.012", 12000000), ("0.001", 1000000), ("1.23456789", 1234567890),
+                 ("1.234567891", 1234567891), ("0.000000001", 1), ("1", 1000000000), ("0.0120000000", 12000000)]
+        for amount, lam in cases:
+            d = P.read_v2_bundled_fee(reply_amount(amount, lam))
+            self.assertTrue(d["supported"], f"{amount}: {d['reason']}")
+            self.assertEqual(d["want_lamports"], str(lam))
+            self.assertEqual(P.plan_v2_take_payment(reply_amount(amount, lam), bundled_fee=True)["mode"], "bundled_fee")
+        # numeric (JSON number) amounts, including an exponent-form small number
+        self.assertEqual(P.read_v2_bundled_fee(reply_amount(1, 1000000000))["want_lamports"], "1000000000")
+        self.assertEqual(P.read_v2_bundled_fee(reply_amount(0.012, 12000000))["want_lamports"], "12000000")
+        self.assertEqual(P.read_v2_bundled_fee(reply_amount(0.0000001, 100))["want_lamports"], "100")
+
+    def test_explicit_lamports_conflicts_and_fail_closed(self):
+        # explicit want.lamports (amount absent) works
+        wl = reply_amount("0.001", 1000000); wl["offer"]["want"] = {"to": WANT_TO, "lamports": 1000000}
+        self.assertTrue(P.read_v2_bundled_fee(wl)["supported"])
+        # both present and equal is fine
+        both = reply_amount("0.001", 1000000); both["offer"]["want"]["lamports"] = 1000000
+        self.assertTrue(P.read_v2_bundled_fee(both)["supported"])
+        # conflicting amount and lamports fail
+        conflict = reply_amount("0.001", 1000000); conflict["offer"]["want"]["lamports"] = 2000000
+        self.assertFalse(P.read_v2_bundled_fee(conflict)["supported"])
+        # a lamport-valued amount ("12000000" means 12000000 SOL) against a SOL-sized instruction fails
+        self.assertFalse(P.read_v2_bundled_fee(reply_amount("12000000", 12000000))["supported"])
+        # sub-lamport precision, zero, malformed strings, booleans, non-finite, overflow -> False, no raise
+        for bad in ["1.2345678915", "0", ".5", "1.", "", " 12", "1e3", "0x10", "12,0", True, None, {}, [],
+                    float("nan"), float("inf"), -1, "99999999999999999999"]:
+            r = reply_amount("0.001", 1000000); r["offer"]["want"] = {"to": WANT_TO, "amount": bad}
+            self.assertFalse(P.read_v2_bundled_fee(r)["supported"], f"bad amount {bad!r} should fail")
+        # non-Solana want.chain / want.asset fail even when the lamports match
+        bad_chain = reply_amount("0.001", 1000000); bad_chain["offer"]["want"]["chain"] = "ethereum"
+        self.assertFalse(P.read_v2_bundled_fee(bad_chain)["supported"])
+        bad_asset = reply_amount("0.001", 1000000); bad_asset["offer"]["want"]["asset"] = "USDC"
+        self.assertFalse(P.read_v2_bundled_fee(bad_asset)["supported"])
+        # the default planner without opt-in stays separate_fee
+        self.assertEqual(P.plan_v2_take_payment(reply_amount("0.012", 12000000))["mode"], "separate_fee")
 
 
 class Planner(unittest.TestCase):

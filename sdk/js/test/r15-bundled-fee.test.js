@@ -48,7 +48,7 @@ function goodIxs(memo) {
 
 function reply(over = {}) {
   const r = {
-    offer: { offer_id: OID, want: { to: WANT_TO, amount: WANT_LAMPORTS } }, chain: "solana",
+    offer: { offer_id: OID, want: { to: WANT_TO, lamports: WANT_LAMPORTS } }, chain: "solana",
     fee: { to: FEE_TO, lamports: FEE_LAMPORTS }, method: "bundled", fee_after_take: true, take_plan: { x: 1 },
     funds: { payer: "Payer1" }, intent: null, never: null,
     bundled_fee: {
@@ -100,6 +100,68 @@ test("descriptor: supported and fail-closed mismatches", () => {
   assert.equal(readV2BundledFee(wrongProg).supported, false);
   const def = reply(); def.bundled_fee.default = true;
   assert.equal(readV2BundledFee(def).default, true);
+});
+
+// WS36 Round 16 item 1: offer.want.amount is a SOL amount. Build a reply whose want.amount is `amount` (SOL) and whose
+// instruction/fee lamports match `wantLamports` so a correct conversion keeps the descriptor supported.
+function replyAmount(amount, wantLamports, feeLamports) {
+  const fee = feeLamports !== undefined ? feeLamports : Number(expectedV2FeeLamports(wantLamports));
+  return {
+    offer: { offer_id: OID, want: { to: WANT_TO, amount } }, chain: "solana",
+    fee: { to: FEE_TO, lamports: fee }, method: "bundled", fee_after_take: true,
+    bundled_fee: {
+      supported: true, default: false, chain: "solana", tx_version: "legacy", signer: "payer",
+      instructions: [
+        { program: "system", type: "transfer", from: "payer", to: WANT_TO, lamports: wantLamports },
+        { program: "system", type: "transfer", from: "payer", to: FEE_TO, lamports: fee },
+        { program: "spl-memo", program_id: MEMO_PROGRAM_ID, memo: "poaswap-fee:v2:" + OID },
+      ],
+      fee_check: { route: "POST /api/wallet/v2/fee-check", txid: "bundled payment signature" },
+    },
+  };
+}
+
+test("WS36 R16: want.amount is SOL, converted exactly to integer lamports", () => {
+  const cases = [
+    ["0.012", 12000000], ["0.001", 1000000], ["1.23456789", 1234567890],
+    ["1.234567891", 1234567891], ["0.000000001", 1], ["1", 1000000000], ["0.0120000000", 12000000],
+  ];
+  for (const [amount, lam] of cases) {
+    const d = readV2BundledFee(replyAmount(amount, lam));
+    assert.ok(d.supported, `${amount}: ${d.reason}`);
+    assert.equal(d.wantLamports, String(lam));
+    assert.equal(planV2TakePayment(replyAmount(amount, lam), { bundledFee: true }).mode, "bundled_fee");
+  }
+  // numeric (JSON number) amounts, including an exponent-form small number
+  assert.equal(readV2BundledFee(replyAmount(1, 1000000000)).wantLamports, "1000000000");
+  assert.equal(readV2BundledFee(replyAmount(0.012, 12000000)).wantLamports, "12000000");
+  assert.equal(readV2BundledFee(replyAmount(0.0000001, 100)).wantLamports, "100");
+});
+
+test("WS36 R16: explicit want.lamports, conflicts, and fail-closed rejects (never throws)", () => {
+  // explicit want.lamports (amount absent) works
+  const wl = replyAmount("0.001", 1000000); wl.offer.want = { to: WANT_TO, lamports: 1000000 };
+  assert.ok(readV2BundledFee(wl).supported);
+  // both present and equal is fine
+  const both = replyAmount("0.001", 1000000); both.offer.want.lamports = 1000000;
+  assert.ok(readV2BundledFee(both).supported);
+  // conflicting amount and lamports fail
+  const conflict = replyAmount("0.001", 1000000); conflict.offer.want.lamports = 2000000;
+  assert.equal(readV2BundledFee(conflict).supported, false);
+  // a lamport-valued amount ("12000000" means 12000000 SOL) against a SOL-sized instruction fails
+  assert.equal(readV2BundledFee(replyAmount("12000000", 12000000)).supported, false);
+  // sub-lamport precision, zero, malformed strings, booleans, non-finite, overflow -> false, no throw
+  for (const bad of ["1.2345678915", "0", ".5", "1.", "", " 12", "1e3", "0x10", "12,0", true, null, {}, [], NaN, Infinity, -1, "99999999999999999999"]) {
+    const r = replyAmount("0.001", 1000000); r.offer.want = { to: WANT_TO, amount: bad };
+    assert.equal(readV2BundledFee(r).supported, false, `bad amount ${String(bad)} should fail`);
+  }
+  // non-Solana want.chain / want.asset fail even when the lamports match
+  const badChain = replyAmount("0.001", 1000000); badChain.offer.want.chain = "ethereum";
+  assert.equal(readV2BundledFee(badChain).supported, false);
+  const badAsset = replyAmount("0.001", 1000000); badAsset.offer.want.asset = "USDC";
+  assert.equal(readV2BundledFee(badAsset).supported, false);
+  // the default planner without opt-in stays separate_fee
+  assert.equal(planV2TakePayment(replyAmount("0.012", 12000000)).mode, "separate_fee");
 });
 
 test("planner: default separate, opt-in bundled, opt-in unsupported falls back", () => {
