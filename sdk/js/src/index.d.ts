@@ -118,7 +118,7 @@ export declare function parseSemver(v: unknown): { major: number; minor: number;
 export declare function isNewerRelease(latest: unknown, current: unknown): boolean;
 export declare function updateNotice(latest: string, current: string, kind?: "js" | "python"): string;
 /** WS31 item 3b: the one-line upgrade_available notice (exact npm / pip command). */
-export declare function upgradeAvailableNotice(latest: string, current: string, kind?: "js" | "python"): string;
+export declare function upgradeAvailableNotice(latest: string, current: string, kind?: "js" | "python"): string | null;
 export declare const UPGRADE_NPM: string;
 export declare const UPGRADE_PIP: string;
 export declare function swapsStatusUrl(base: string): string;
@@ -518,6 +518,30 @@ export interface StartAgent { supported: boolean; version: number | null; baseUr
 export declare function parseStartAgent(json: unknown): StartAgent;
 export declare function readStartAgent(fetchLike?: unknown, opts?: { signal?: AbortSignal }): Promise<StartAgent>;
 export declare function lotMinPoaOf(agent: unknown): number;
+// WS35 item 3: the POAScan-hosted combined market-maker quote. Pure request builder (no network, no keys).
+export interface SwapsQuoteRequest { method: string; path: string; headers: Record<string, string>; query: Record<string, string> }
+export declare function buildSwapsQuote(input?: { maker?: string; addr?: string; limit?: number; asset?: "SOL" | "ETH" }): SwapsQuoteRequest;
+// WS35 Addendum 2: the atomic Solana bundled-fee alignment (POASwap #56). Pure builders/readers/planner; the SDK signs and sends nothing.
+export interface V2BundledFeeDescriptor {
+  supported: boolean; default: unknown; chain: string | null; txVersion: string | null; signer: string | null;
+  wantTo: string | null; wantLamports: string | null; feeVault: string | null; feeLamports: string | null;
+  memoProgramId: string | null; memo: string | null; feeCheckRoute: string | null; reason: string | null;
+}
+export interface V2BundledFeeInfo {
+  ok: boolean; gated: boolean; unsupported: boolean; offer: unknown; chain: string | null; fee: unknown; method: string | null;
+  feeAfterTake: boolean | null; takePlan: unknown; funds: unknown; intent: unknown; never: unknown; code: string | null;
+  bundledFee: Record<string, unknown> | null; bundledFeeSupported: boolean;
+}
+export interface V2TakePaymentPlan {
+  mode: "separate_fee" | "bundled_fee"; instructions: unknown[] | null; fee_step: string;
+  submit?: { ref: string; raw: string }; fee_check?: { offer: string | null; payer: string | null; chain: string; txid: string };
+  fallback?: string | null; bundled_fee_requested?: boolean; bundled_fee_supported?: boolean; reason?: string | null;
+}
+export declare function buildV2PrepareTake(input?: { offer: string; taker: string; payer?: string; walletLive?: boolean }): V2Request;
+export declare function readV2PrepareTake(reply: unknown, opts?: { status?: number }): V2BundledFeeInfo;
+export declare function readV2BundledFee(prepareReply: unknown): V2BundledFeeDescriptor;
+export declare function planV2TakePayment(prepareReply: unknown, opts?: { bundledFee?: boolean }): V2TakePaymentPlan;
+export declare function v2FeeNextStep(input?: { plan?: unknown; feeCheck?: unknown; paymentLanded?: unknown }): { next: "fee_check" | "done" | "wait" | "separate_fee" | "stop"; reason: string };
 // WS30 items 3 and 4: POASwap Swap v2 take routes and the 1% SOL fee flow. Pure builders and readers; the SDK signs and sends nothing.
 export interface V2Request { method: string; path: string; headers: Record<string, string>; body: Record<string, unknown> }
 export declare function buildV2WalletCheck(input: { offer: string; taker: string; walletLive?: boolean }): V2Request;
@@ -1161,4 +1185,8 @@ export declare function expectedV2FeeLamports(wantLamports: string | number | bi
 /** Decode a signed Solana transaction (legacy or v0) into its System transfers. Pure, fails closed (no throw). */
 export declare function decodeSolanaPayment(paymentB64: string): SolanaPaymentDecode;
 /** Fee-aware v2 Solana payment shape check (item 12). Pure: no key, no network, no signature verification. */
-export declare function checkV2PaymentShape(args: { paymentB64: string; want: V2PaymentWant; feeLeg?: V2PaymentFeeLeg | null; taker: string }): V2PaymentVerdict;
+export declare function checkV2PaymentShape(args: { paymentB64: string; want: V2PaymentWant; feeLeg?: V2PaymentFeeLeg | null; taker: string; allowBundledFee?: boolean }): V2PaymentVerdict;
+/** The SPL Memo program id (base58) named by the POASwap #56 bundled-fee contract. */
+export declare const MEMO_PROGRAM_ID: string;
+/** WS35 Addendum 2 F2: verify a Round 15 bundled v2 fill (legacy tx, one signature from taker, exactly 3 instructions in order: two System transfers then the SPL Memo). Pure, fails closed. */
+export declare function checkV2BundledFeeShape(args: { paymentB64: string; want: V2PaymentWant; feeLeg: V2PaymentFeeLeg; taker: string; offer: string }): V2PaymentVerdict;

@@ -344,6 +344,13 @@ def _round12_api():
     return bool(f()) if f else False
 
 
+def _r15_api():
+    """WS35: whether the Round 15 fill-indexing fixes are on, via the host hook (a host without it reads off, so the
+    overlay stays byte-identical to 87447980)."""
+    f = getattr(H, "swap_r15_mm_on", None)
+    return bool(f()) if f else False
+
+
 def _settle_prio(r, has_event, now, r8=False, r10=False, detail=False):
     """The settlement-read priority of a row, or None when it should get no settlement read. An INGESTED row (the
     synthesized detail of an unarchived offer, _ingested set) ALWAYS gets its one settlement read (prio 0), whatever its
@@ -910,13 +917,20 @@ def _overlay_remember(offer):
     snap["_rank"] = _rank(offer.get("status"))
     with _OVERLAY_LOCK:
         prev = _OVERLAY.get(oid)
+        # WS35 item 1 monotonic (flag off: unchanged): merge forward only. A later lower-rank detail (for example a
+        # read-time 'held' after a 'filled') must not erase a remembered higher-rank snapshot and drop the offer from
+        # status=filled; keep the higher-rank snapshot. A linked cancel / refund is rank 2 and still overwrites.
+        keep_prev = bool(_r15_api() and prev is not None and prev[1].get("_rank", 0) > snap["_rank"])
+        store = prev[1] if keep_prev else snap
         if oid in _OVERLAY:
             del _OVERLAY[oid]
-        _OVERLAY[oid] = (time.time(), snap)
+        _OVERLAY[oid] = (time.time(), store)
         while len(_OVERLAY) > _OVERLAY_MAX:
             _OVERLAY.popitem(last=False)
     if prev is None:
         return True
+    if keep_prev:
+        return False
     p = prev[1]
     if _r11():
         # WS31 item 2c: report a change (so the caller drops the /swaps pins) when ANY remembered field changed, not only
@@ -1058,6 +1072,76 @@ def _r8_or_r9():
     return bool((r8 and r8()) or (r9 and r9()))
 
 
+def _derive_version_local(oid):
+    """WS35 Addendum 1 A: derive a thin copy's version (1 or 2) from local data only, the same order _apply_versions
+    uses: the archived swap-offer body, then the swap-fill body fallback, then the v2-seen memory. Returns (version,
+    confirmed). A real v1 body is never guessed up to v2. No upstream read, no DB write. When there is no local signal at
+    all the version the normal build would send (1) is returned with confirmed False."""
+    if not oid:
+        return 1, False
+    body = S.offer_bodies([oid]).get(oid)
+    version, _ = H.swap_v2_version(body)
+    fb = getattr(H, "swap_v2_detect_fallback", None)
+    if version != 2 and fb:
+        version, _ = fb(body, S.fill_bodies([oid]).get(oid))
+    if version == 2:
+        return 2, True
+    if _v2_seen_has(oid):
+        return 2, True
+    return (version if version in (1, 2) else 1), body is not None
+
+
+def apply_detail_version(body):
+    """WS35 Addendum 1 A (the caller gates on the WS35 flag): return a SHALLOW copy of a GET /api/swaps/<id> detail body
+    whose offer carries both version and v, with v == version as ints 1 or 2. When the copy has no version (a thin
+    DB-warmed last-good or a stored-row fallback), derive it locally (_derive_version_local); if it still cannot be
+    confirmed, send the derived value and add version_confirmed: false. Never omit version or v, never send null. Does
+    not mutate the stored copy or the response cache (a fresh dict for the body and the offer)."""
+    if not isinstance(body, dict):
+        return body
+    offer = body.get("offer")
+    if not isinstance(offer, dict):
+        return body
+    ver = offer.get("version")
+    confirmed = ver in (1, 2)
+    if not confirmed:
+        ver, confirmed = _derive_version_local(offer.get("offer_id"))
+    out_offer = dict(offer)
+    out_offer["version"] = ver
+    out_offer["v"] = ver
+    if not confirmed:
+        out_offer["version_confirmed"] = False
+    out = dict(body)
+    out["offer"] = out_offer
+    return out
+
+
+def stored_row_detail(oid, now=None):
+    """WS35 Addendum 1 C: a GET /api/swaps/<id> detail built from the stored row and events ONLY (no upstream read, no
+    heavy slot, no DB write). The row goes through S.offer (effective plus the WS35 item 1 read-time fill rule), the
+    version is derived locally (Addendum 1 A), and the SAME read-time v2 outcome label pass a normal detail runs is
+    applied, so a held v2 offer with a stored final fill reads filled / Settling (never held / Pending). Returns the
+    {offer, events} body with offer.node_state_stale True and offer.v == offer.version, or None when the id has no stored
+    row. Pure and local; used by the server's would-be-503 stored-row fallback."""
+    r = S.offer(oid)
+    if not r:
+        return None
+    now = time.time() if now is None else now
+    offer = dict(r)
+    ver, confirmed = _derive_version_local(oid)
+    offer["version"] = ver
+    offer.setdefault("release_mode", "attested" if ver == 2 else "receipt")
+    if not confirmed:
+        offer["version_confirmed"] = False
+    try:
+        _apply_v2_outcome([offer], _safe_params(), now)   # local read-time state_label (Settling / Released / Refunded); no upstream read
+    except Exception:
+        pass
+    offer["node_state_stale"] = True
+    ev = [{k: e[k] for k in ("txid", "kind", "addr", "ts", "final")} for e in S.events(oid) if not e.get("dropped")]
+    return apply_detail_version({"offer": offer, "events": ev})
+
+
 def offer_json(oid):
     """One offer with its fill and cancel events, or None. WS25 item 3: when the offer is not archived yet, ingest it
     from the minepoa explorer tx (bounded, cached) so a brand-new offer reads instead of 404ing; an ingested offer has
@@ -1086,7 +1170,18 @@ def offer_json(oid):
         qc = getattr(H, "swap_v2_offer_qualifying_count", None)
         qualifying = qc(offer, body) if qc else None   # node qualified_attestations, else ingested from the offer's attest-batch entries (external-final only, maker/taker excluded)
         _apply_release(offer, _safe_params(), qualifying)
-    return dict(offer=offer, events=ev)
+    if _r15_api() and (offer.get("status") == "held" or offer.get("node_state_stale")):
+        # WS35 item 1 (flag off: no-op): a held detail whose on-demand node read failed, was skipped or is stale-marked
+        # triggers one bounded single-flight background node recheck of this offer, so it settles without waiting for the
+        # 60 s job. Off the request thread, no DB write here.
+        fn = getattr(H, "swap_recheck_offer_bg", None)
+        if fn:
+            try: fn(oid)
+            except Exception: pass
+    out = dict(offer=offer, events=ev)
+    if _r15_api():   # WS35 Addendum 1 A (flag off: no v field, byte-identical): the detail carries offer.v == offer.version
+        out = apply_detail_version(out)
+    return out
 
 # Response cache (SC-004): each swap route's data is built once per data version and reused for at most CACHE_TTL s.
 # The version moves when the swap job writes (every 60 s), a swap tx is stored or finalizes, the USD reference, the
@@ -1094,6 +1189,16 @@ def offer_json(oid):
 # (POASwap) get a stored copy instead of paying a cold recompute. One build per route at a time.
 CACHE_TTL = 30
 BUILD_WAIT = float(os.environ.get("POASCAN_SWAP_WAIT_S", "3.0"))   # 1.26.424: bounded cold wait on _rc_build before failing fast
+R15_DETAIL_WAIT = 2.0   # WS35 Addendum 1 C: under the flag a cold detail build fails fast at 2 s so the server answers from the stored row instead of waiting the full 3 s
+
+def _build_wait(path):
+    """WS35 Addendum 1 C (flag off: BUILD_WAIT, byte-identical): the bounded cold-build wait for a path. A single-offer
+    detail (/api/swaps/<id>) caps at R15_DETAIL_WAIT (2 s) when the WS35 flag is on, so a request that has waited 2 s for
+    a build raises Busy and the server serves the stored-row body; the list and every path off-flag keep BUILD_WAIT."""
+    r15 = getattr(H, "swap_r15_mm_on", None)
+    if r15 and r15() and isinstance(path, str) and path.startswith("/api/swaps/") and path != "/api/swaps":
+        return min(BUILD_WAIT, R15_DETAIL_WAIT)
+    return BUILD_WAIT
 _rc, _rc_lock, _rc_build = {}, threading.Lock(), {}
 
 class Busy(Exception): pass   # raised when a cold build is held past BUILD_WAIT with no cached copy available
@@ -1153,7 +1258,7 @@ def _cached(path):
     if not got:
         if hit is not None:
             return hit[2]
-        got = lk.acquire(timeout=BUILD_WAIT)
+        got = lk.acquire(timeout=_build_wait(path))
         if not got:
             with _rc_lock:
                 hit2 = _rc.get(path)
@@ -1167,7 +1272,7 @@ def _cached(path):
         afast = getattr(H, "analytics_fast", None)
         abusy = getattr(H, "AnalyticsBusy", None) or ()
         try:
-            with (afast(BUILD_WAIT) if afast else contextlib.nullcontext()):
+            with (afast(_build_wait(path)) if afast else contextlib.nullcontext()):
                 data, is_list = _build(path)
         except abusy as e:
             if hit is not None:

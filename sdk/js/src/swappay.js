@@ -236,3 +236,117 @@ export function checkV2PaymentShape({ paymentB64, want, feeLeg, taker, allowBund
   }
   return { ok: true, reason: null, detail: null, want: { to: wantTo, lamports: wantLamports }, fee: feeFound };
 }
+
+// ----- WS35 Addendum 2 F2: the bundled v2 fill shape check (Round 15 atomic Solana fee) -----
+/** The SPL Memo program id (base58), from the POASwap #56 contract. */
+export const MEMO_PROGRAM_ID = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
+export const V2_FEE_MEMO_PREFIX = "poaswap-fee:v2:";
+
+/** Decode a signed Solana tx into its ORDERED instructions with program ids, account indexes and raw data, plus a
+ *  trailing-bytes flag. PURE, fails closed to { ok:false, error }. Unlike decodeSolanaPayment this keeps every
+ *  instruction (including the SPL Memo) so the bundled 3-instruction layout can be verified in order. */
+export function decodeFullMessage(paymentB64) {
+  const bytes = b64ToBytes(paymentB64);
+  if (!bytes || bytes.length < SIG_LEN + 3) return { ok: false, error: "payment is not valid base64 or is too short" };
+  try {
+    const c = new Cursor(bytes);
+    const numSignatures = c.shortU16();
+    if (numSignatures < 1) return { ok: false, error: "no signature on the payment" };
+    c.take(numSignatures * SIG_LEN);
+    let version = "legacy";
+    const first = c.u8();
+    if (first & 0x80) {
+      const v = first & 0x7f;
+      if (v !== 0) return { ok: false, error: `unsupported message version ${v}` };
+      version = 0;
+      c.u8();
+    }
+    c.u8(); c.u8();
+    const keyCount = c.shortU16();
+    if (keyCount < 1 || keyCount > 256) return { ok: false, error: "account key count out of range" };
+    const staticKeys = [];
+    for (let i = 0; i < keyCount; i++) staticKeys.push(base58Encode(c.take(PUBKEY_LEN)));
+    c.take(PUBKEY_LEN);
+    const ixCount = c.shortU16();
+    const ixs = [];
+    for (let i = 0; i < ixCount; i++) {
+      const pidx = c.u8();
+      const accLen = c.shortU16();
+      const accounts = [];
+      for (let a = 0; a < accLen; a++) accounts.push(c.u8());
+      const dataLen = c.shortU16();
+      const data = c.take(dataLen);
+      ixs.push({ programId: pidx < staticKeys.length ? staticKeys[pidx] : null, accounts, data });
+    }
+    let lookups = 0;
+    if (version === 0) {
+      lookups = c.shortU16();
+      if (lookups > 0) return { ok: false, error: "address table lookups are not allowed (static keys only)" };
+    }
+    const trailing = c.i !== bytes.length;
+    return { ok: true, version, numSignatures, staticKeys, lookups, instructions: ixs, trailing };
+  } catch (e) {
+    return { ok: false, error: e instanceof RangeError ? "payment bytes truncated or malformed" : "payment could not be parsed" };
+  }
+}
+
+function systemTransferOf(ix, staticKeys) {
+  if (!ix || ix.programId !== SYSTEM_PROGRAM_ID) return null;
+  const d = ix.data || new Uint8Array(0);
+  if (d.length !== SYSTEM_TRANSFER_DATA_LEN || (d[0] | (d[1] << 8) | (d[2] << 16) | (d[3] << 24)) !== SYSTEM_TRANSFER_IX) return null;
+  const acc = ix.accounts || [];
+  if (acc.length < 2 || acc[0] >= staticKeys.length || acc[1] >= staticKeys.length) return null;
+  return { from: staticKeys[acc[0]], to: staticKeys[acc[1]], lamports: leU64Str(d.subarray(4, 12)) };
+}
+
+function utf8Decode(bytes) {
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { return null; }
+}
+
+/** WS35 Addendum 2 F2: verify the bytes of a Round 15 bundled v2 fill BEFORE handing them to the node. PURE: no key, no
+ *  network, no signature verification. Accepts ONLY the exact layout: a legacy tx, exactly one signature from taker,
+ *  static keys only (no address-table lookups), no trailing bytes, and exactly 3 instructions in order: (1) a System
+ *  transfer taker -> want.to of exactly the want lamports; (2) a System transfer taker -> feeLeg.to of exactly
+ *  feeLeg.lamports; (3) an SPL Memo with the exact text poaswap-fee:v2:<offer>. A fee-only tx (memo plus the vault
+ *  transfer, no valid want transfer) fails. Anything else fails closed. Returns the same verdict shape as
+ *  checkV2PaymentShape ({ ok, reason, detail, want, fee }). */
+export function checkV2BundledFeeShape({ paymentB64, want, feeLeg, taker, offer } = {}) {
+  const w = want && typeof want === "object" ? want : null;
+  if (!w) return fail("want { to, lamports } is required");
+  const wantTo = typeof w.to === "string" && w.to.trim() ? w.to.trim() : null;
+  const wantLamports = u64Str(w.lamports !== undefined && w.lamports !== null ? w.lamports : w.amount);
+  if (!wantTo) return fail("want.to (the maker's Solana address) is required");
+  if (wantLamports === null) return fail("want.lamports (an integer lamports count) is required");
+  const fl = feeLeg && typeof feeLeg === "object" ? feeLeg : null;
+  const feeTo = fl && typeof fl.to === "string" && fl.to.trim() ? fl.to.trim() : null;
+  const feeLamports = fl ? u64Str(fl.lamports) : null;
+  if (!feeTo || feeLamports === null) return fail("feeLeg must be { to, lamports } with an integer lamports count");
+  const takerAddr = typeof taker === "string" && taker.trim() ? taker.trim() : null;
+  if (!takerAddr) return fail("taker (the paying Solana pubkey) is required");
+  const off = typeof offer === "string" && offer.trim() ? offer.trim() : null;
+  if (!off) return fail("offer (the 64 hex offer id) is required");
+  for (const [label, v] of [["want.to", wantTo], ["feeLeg.to", feeTo], ["taker", takerAddr]]) {
+    try { if (base58Decode(v).length !== PUBKEY_LEN) return fail(`${label} is not a 32-byte Solana pubkey`); }
+    catch { return fail(`${label} is not valid base58`); }
+  }
+  const dec = decodeFullMessage(paymentB64);
+  if (!dec.ok) return fail(dec.error);
+  if (dec.version !== "legacy") return fail("a bundled fill must be a legacy transaction");
+  if (dec.numSignatures !== 1) return fail("a bundled fill must carry exactly one signature");
+  if (dec.trailing) return fail("the payment has trailing bytes after the message");
+  const keys = dec.staticKeys;
+  if (!keys.length || keys[0] !== takerAddr) return fail("the single signer is not the verified taker");
+  const ixs = dec.instructions;
+  if (ixs.length !== 3) return fail("a bundled fill must have exactly 3 instructions");
+  const t0 = systemTransferOf(ixs[0], keys);
+  if (!t0 || t0.from !== takerAddr || t0.to !== wantTo) return fail("instruction 1 must be a System transfer from the taker to want.to");
+  if (BigInt(t0.lamports) !== BigInt(wantLamports)) return fail(`instruction 1 pays ${t0.lamports} lamports, not the want ${wantLamports}`);
+  const t1 = systemTransferOf(ixs[1], keys);
+  if (!t1 || t1.from !== takerAddr || t1.to !== feeTo) return fail("instruction 2 must be a System transfer from the taker to feeLeg.to");
+  if (BigInt(t1.lamports) !== BigInt(feeLamports)) return fail(`instruction 2 pays ${t1.lamports} lamports, not the fee ${feeLamports}`);
+  if (ixs[2].programId !== MEMO_PROGRAM_ID) return fail("instruction 3 must be the SPL Memo program");
+  const memo = utf8Decode(ixs[2].data || new Uint8Array(0));
+  if (memo === null) return fail("the memo is not valid UTF-8");
+  if (memo !== V2_FEE_MEMO_PREFIX + off) return fail(`the memo must be exactly ${V2_FEE_MEMO_PREFIX}${off}`);
+  return { ok: true, reason: null, detail: null, want: { to: wantTo, lamports: wantLamports }, fee: { to: feeTo, lamports: feeLamports } };
+}

@@ -54,6 +54,12 @@ UPGRADE_PIP = "pip install -U poascan"
 
 
 def upgrade_available_notice(latest, current, kind="python"):
+    """WS35 item 4: return None whenever current == latest or latest is not a newer stable release than current (equal,
+    an older advertised latest, a pre-release latest, or unparsable input). Only a genuinely newer release yields the
+    upgrade line. The quiet check in check_for_update already gates on is_newer_release, but this helper is public API
+    (agents call it directly), so it must not format a line when there is no upgrade."""
+    if current == latest or not is_newer_release(latest, current):
+        return None
     how = UPGRADE_PIP if kind == "python" else UPGRADE_NPM
     return f"poascan sdk: {latest} available (you have {current}). Update: {how}"
 

@@ -14,6 +14,7 @@ import * as FLOW from "./flow.js";
 import * as ALERTS from "./alerts.js";
 import { account as accountRead } from "./account.js";
 import { MakerRecords, listSwaps as listSwapsRead } from "./takes.js";
+import { buildSwapsQuote } from "./swapwallet.js";
 import { buildTakeStash, parseTakeStash, unsupportedStash, TAKE_STASH_PATH, ORDERS_PATH, parseOrdersRevoke, parseOrdersRevokeSubmit, unsupportedRevoke, unsupportedRevokeSubmit } from "./taker.js";
 import { buildBuyPrepare, parseBuyPrepare, unsupportedBuyPrepare, BUY_PREPARE_PATH } from "./takeprep.js";
 import { installMarket, SWAP_FEE_BP, noFeeOverride, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, bookDeltas, BOOK_DELTA_TYPES, BOOK_DELTAS_STREAM_PATH, deltaStreamEvent, pendingSwaps, cleanPendingTakes, MY_SWAPS_PENDING_PATH, MY_SWAPS_PENDING_MAX } from "./market.js";
@@ -37,7 +38,7 @@ export { swapTakes, rateLabel, parseMakerRecord, MakerRecords, MAKER_ADDR_RE, MA
 export { listSwapsRead as listSwaps };
 export { buildTakeStash, parseTakeStash, unsupportedStash, isStashTerminal, TAKE_STASH_PATH, TAKE_STASH_STATES, TAKE_STASH_TERMINAL, ORDERS_PATH, ORDERS_REVOKABLE_STATES, parseOrdersRevoke, parseOrdersRevokeSubmit, unsupportedRevoke, unsupportedRevokeSubmit } from "./taker.js";
 export { buildBuyPrepare, parseBuyPrepare, unsupportedBuyPrepare, prepareRefused, BUY_PREPARE_PATH, PREPARE_TX_KINDS, PREPARE_REFUSAL_CODES } from "./takeprep.js";
-export { checkV2PaymentShape, decodeSolanaPayment, expectedV2FeeLamports, SYSTEM_PROGRAM_ID, V2_PAYMENT_REASONS } from "./swappay.js";
+export { checkV2PaymentShape, decodeSolanaPayment, expectedV2FeeLamports, SYSTEM_PROGRAM_ID, V2_PAYMENT_REASONS, checkV2BundledFeeShape, MEMO_PROGRAM_ID } from "./swappay.js";
 export { account, parseAccount, ACCOUNT_PATH, ADDR_RE as ACCOUNT_ADDR_RE } from "./account.js";
 // 0.7.6: exported at runtime (declared in index.d.ts since 0.7.4; Python already exported them), plus JS parity for multiIntentView and otherTakerIntentCheck.
 export { scopePendingReceipts, fillBeatsBook, releaseOf, multiIntentView, otherTakerIntentCheck, OFFER_OPEN_STATES, W18_OBSERVED_LAG_S, SCOPED_RECEIPT_ROUTE, ORPHAN_REFUND_PATH } from "./intents.js";
@@ -49,7 +50,7 @@ export const SCAN_OPS = SCAN.OPS, SWAP_OPS = SWAP.OPS, SCAN_SPEC_VERSION = SCAN.
 export const DEFAULT_BASE = "https://poascan.io";
 export const SWAP_BASE = "https://poaswap.io/api/v1";
 const NO_QUERY = new Set(["token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"]);
-export const VERSION = "0.10.2";
+export const VERSION = "0.10.3";
 
 /** WS31 item 3b: the SDK User-Agent. The default prepends poascan-sdk/<version> before the poascan-js/<version> token,
  * so server logs that key off either keep working. When a caller supplies a User-Agent, keep it and append
@@ -299,6 +300,14 @@ export class ScanClient extends BaseClient {
   constructor({ baseUrl = DEFAULT_BASE, ...o } = {}) { super({ baseUrl, ...o }); this._makers = new MakerRecords(); }
   /** 0.8.0: the swap offer rows from GET /api/v1/swaps, each with takes (and take_path on held and filled rows). Read only. */
   listSwaps(opts = {}) { return listSwapsRead(this, opts); }
+  /** WS35 item 3 (SDK 0.10.3): one combined market-maker read, GET /api/v1/swaps/quote. Resolves to
+   *  { as_of, commit, status, market, open_offers, maker_offers?, address_balance? } so a maker polling loop drops from
+   *  six reads to two. Read only. maker/addr are poa1 addresses, limit is 1..50 (default 20 server-side), asset is SOL or
+   *  ETH; a bad value throws before any request. See buildSwapsQuote for the pure request builder. */
+  swapsQuote({ maker, addr, limit, asset, ...opts } = {}) {
+    const req = buildSwapsQuote({ maker, addr, limit, asset });
+    return this.request("GET", "/api/v1/swaps/quote", { ...opts, query: req.query });
+  }
   /** 0.8.0: one maker's release record over the last 10 closes (GET /api/v1/swaps/maker/<poa1>), cached. Honors Retry-After and resolves
    *  to the last good copy with stale: true when the read keeps failing. See takes.js. */
   getMakerRecord(addr, opts = {}) { return this._makers.get(this, addr, opts); }

@@ -27,7 +27,7 @@ from . import scan_sync as _scan_sync
 DEFAULT_BASE = "https://poascan.io"
 SWAP_BASE = "https://poaswap.io/api/v1"
 NO_QUERY = {"token", "secret", "key", "api_key", "apikey", "password", "private_key", "privkey", "mnemonic", "seed", "authorization"}
-VERSION = "0.10.2"
+VERSION = "0.10.3"
 
 
 def sdk_user_agent(user_agent, version=VERSION):
@@ -276,6 +276,15 @@ class ScanClient(_Base, _scan.ScanOps):
         """0.8.0: the swap offer rows from GET /api/v1/swaps, each with takes (and take_path on held and filled rows). Read only.
         See poascan.takes.list_swaps and poascan.swap_takes."""
         return _takes.list_swaps(self, status, offset, limit, **opts)
+
+    def swaps_quote(self, maker=None, addr=None, limit=None, asset=None, **opts):
+        """WS35 item 3 (SDK 0.10.3): one combined market-maker read, GET /api/v1/swaps/quote. Returns {as_of, commit,
+        status, market, open_offers, maker_offers?, address_balance?} so a maker polling loop drops from six reads to
+        two. Read only. maker/addr are poa1 addresses, limit is 1..50 (default 20 server-side), asset is SOL or ETH; a
+        bad value raises ValueError before any request. See poascan.build_swaps_quote for the pure request builder."""
+        from . import swapwallet as _SW
+        req = _SW.build_swaps_quote(maker=maker, addr=addr, limit=limit, asset=asset)
+        return self.request("GET", "/api/v1/swaps/quote", query=req["query"], **opts)
 
     def get_maker_record(self, addr, max_age_s=None, force=False, **opts):
         """0.8.0: one maker's release record over the last 10 closes (GET /api/v1/swaps/maker/<poa1>), cached. Honors Retry-After and

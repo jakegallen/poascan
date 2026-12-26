@@ -2117,107 +2117,217 @@
   {
    "id": "ws30_hung_take_adopt",
    "fn": "v2_hung_take_recovery",
-   "kwargs": {"intent_list": {"intents": [{"ref": "r1", "taker": "ME", "state": "broadcast"}]}, "taker": "ME"}
+   "kwargs": {
+    "intent_list": {
+     "intents": [
+      {
+       "ref": "r1",
+       "taker": "ME",
+       "state": "broadcast"
+      }
+     ]
+    },
+    "taker": "ME"
+   }
   },
   {
    "id": "ws32_gate_cutoff_900_refused",
    "fn": "receipt_pay_gate",
-   "kwargs": {"reply": {"receipt_ready": true}, "expires_ts": 1000, "now_ts": 100}
+   "kwargs": {
+    "reply": {
+     "receipt_ready": true
+    },
+    "expires_ts": 1000,
+    "now_ts": 100
+   }
   },
   {
    "id": "ws32_gate_cutoff_901_allowed",
    "fn": "receipt_pay_gate",
-   "kwargs": {"reply": {"receipt_ready": true}, "expires_ts": 1001, "now_ts": 100}
+   "kwargs": {
+    "reply": {
+     "receipt_ready": true
+    },
+    "expires_ts": 1001,
+    "now_ts": 100
+   }
   },
   {
    "id": "ws32_gate_do_not_pay_bool",
    "fn": "receipt_pay_gate",
-   "kwargs": {"reply": {"do_not_pay": true, "broadcast": true}}
+   "kwargs": {
+    "reply": {
+     "do_not_pay": true,
+     "broadcast": true
+    }
+   }
   },
   {
    "id": "ws32_gate_do_not_pay_string_ignored",
    "fn": "receipt_pay_gate",
-   "kwargs": {"reply": {"do_not_pay": "true"}, "expires_ts": 5000, "now_ts": 100}
+   "kwargs": {
+    "reply": {
+     "do_not_pay": "true"
+    },
+    "expires_ts": 5000,
+    "now_ts": 100
+   }
   },
   {
    "id": "ws32_gate_do_not_pay_reason_map",
    "fn": "receipt_pay_gate",
-   "kwargs": {"reply": {"do_not_pay": true, "reason": "offer_closed"}}
+   "kwargs": {
+    "reply": {
+     "do_not_pay": true,
+     "reason": "offer_closed"
+    }
+   }
   },
   {
    "id": "ws32_gate_v2_not_refused",
    "fn": "receipt_pay_gate",
-   "kwargs": {"reply": {"v": 2}, "expires_ts": 1000, "now_ts": 100}
+   "kwargs": {
+    "reply": {
+     "v": 2
+    },
+    "expires_ts": 1000,
+    "now_ts": 100
+   }
   },
   {
    "id": "ws32_gate_hold_passed",
    "fn": "receipt_pay_gate",
-   "kwargs": {"reply": {"hold_until": 50}, "now_ts": 100}
+   "kwargs": {
+    "reply": {
+     "hold_until": 50
+    },
+    "now_ts": 100
+   }
   },
   {
    "id": "ws32_gate_hold_clamped",
    "fn": "receipt_pay_gate",
-   "kwargs": {"reply": {"hold_until": 9999, "receipt_ready": true}, "expires_ts": 1000, "now_ts": 50}
+   "kwargs": {
+    "reply": {
+     "hold_until": 9999,
+     "receipt_ready": true
+    },
+    "expires_ts": 1000,
+    "now_ts": 50
+   }
   },
   {
    "id": "ws32_gate_unknown_expiry",
    "fn": "receipt_pay_gate",
-   "kwargs": {"reply": {"receipt_ready": true}}
+   "kwargs": {
+    "reply": {
+     "receipt_ready": true
+    }
+   }
   },
   {
    "id": "ws32_refusal_known",
    "fn": "read_swap_refusal",
-   "kwargs": {"reply": {"reason": "take_in_progress"}}
+   "kwargs": {
+    "reply": {
+     "reason": "take_in_progress"
+    }
+   }
   },
   {
    "id": "ws32_refusal_warming_503",
    "fn": "read_swap_refusal",
-   "kwargs": {"reply": {}, "status": 503}
+   "kwargs": {
+    "reply": {},
+    "status": 503
+   }
   },
   {
    "id": "ws32_refusal_unknown",
    "fn": "read_swap_refusal",
-   "kwargs": {"reply": {"reason": "some_new_code"}}
+   "kwargs": {
+    "reply": {
+     "reason": "some_new_code"
+    }
+   }
   },
   {
    "id": "ws32_intent_409_expired",
    "fn": "read_self_custody_intent_reply",
-   "kwargs": {"reply": {"reason": "offer_expired"}, "status": 409}
+   "kwargs": {
+    "reply": {
+     "reason": "offer_expired"
+    },
+    "status": 409
+   }
   },
   {
    "id": "ws32_intent_200_do_not_pay",
    "fn": "read_self_custody_intent_reply",
-   "kwargs": {"reply": {"do_not_pay": true}, "status": 200}
+   "kwargs": {
+    "reply": {
+     "do_not_pay": true
+    },
+    "status": 200
+   }
   },
   {
    "id": "ws32_intent_other_refusal",
    "fn": "read_self_custody_intent_reply",
-   "kwargs": {"reply": {"reason": "take_in_progress"}, "status": 409}
+   "kwargs": {
+    "reply": {
+     "reason": "take_in_progress"
+    },
+    "status": 409
+   }
   },
   {
    "id": "ws32_intent_clean",
    "fn": "read_self_custody_intent_reply",
-   "kwargs": {"reply": {"receipt_ready": true}, "status": 200}
+   "kwargs": {
+    "reply": {
+     "receipt_ready": true
+    },
+    "status": 200
+   }
   },
   {
    "id": "ws32_gate_do_not_pay_clamped",
    "fn": "receipt_pay_gate",
-   "kwargs": {"reply": {"do_not_pay": true, "hold_until": 9999}, "expires_ts": 1000, "now_ts": 50}
+   "kwargs": {
+    "reply": {
+     "do_not_pay": true,
+     "hold_until": 9999
+    },
+    "expires_ts": 1000,
+    "now_ts": 50
+   }
   },
   {
    "id": "ws32_intent_409_unknown_reason",
    "fn": "read_self_custody_intent_reply",
-   "kwargs": {"reply": {"reason": "weird_other"}, "status": 409}
+   "kwargs": {
+    "reply": {
+     "reason": "weird_other"
+    },
+    "status": 409
+   }
   },
   {
    "id": "ws32_intent_409_no_reason",
    "fn": "read_self_custody_intent_reply",
-   "kwargs": {"reply": {}, "status": 409}
+   "kwargs": {
+    "reply": {},
+    "status": 409
+   }
   },
   {
    "id": "ws32_intent_5xx_unknown",
    "fn": "read_self_custody_intent_reply",
-   "kwargs": {"reply": {}, "status": 500}
+   "kwargs": {
+    "reply": {},
+    "status": 500
+   }
   },
   {
    "id": "sdk_ua_custom",
@@ -2246,64 +2356,800 @@
   {
    "id": "spendable_est_zero_hidden_by_spendable",
    "fn": "spendable_pick",
-   "kwargs": {"row": {"spendable_est": 0, "spendable": 8155.47}}
+   "kwargs": {
+    "row": {
+     "spendable_est": 0,
+     "spendable": 8155.47
+    }
+   }
   },
   {
    "id": "spendable_est_null_hidden_by_spendable",
    "fn": "spendable_pick",
-   "kwargs": {"row": {"spendable_est": null, "spendable": 5}}
+   "kwargs": {
+    "row": {
+     "spendable_est": null,
+     "spendable": 5
+    }
+   }
   },
   {
    "id": "spendable_only_account",
    "fn": "spendable_pick",
-   "kwargs": {"row": {"account": {"spendable": 7}}}
+   "kwargs": {
+    "row": {
+     "account": {
+      "spendable": 7
+     }
+    }
+   }
   },
   {
    "id": "spendable_account_stale_skipped",
    "fn": "spendable_pick",
-   "kwargs": {"row": {"account": {"spendable": 7, "stale": true}, "spendable_est": 9}}
+   "kwargs": {
+    "row": {
+     "account": {
+      "spendable": 7,
+      "stale": true
+     },
+     "spendable_est": 9
+    }
+   }
   },
   {
    "id": "spendable_light_null_is_null",
    "fn": "spendable_pick",
-   "kwargs": {"row": {"served": "light", "spendable_est": null, "stale": true}}
+   "kwargs": {
+    "row": {
+     "served": "light",
+     "spendable_est": null,
+     "stale": true
+    }
+   }
   },
   {
    "id": "spendable_light_zero_is_stale_zero",
    "fn": "spendable_pick",
-   "kwargs": {"row": {"served": "light", "spendable_est": 0, "stale": true}}
+   "kwargs": {
+    "row": {
+     "served": "light",
+     "spendable_est": 0,
+     "stale": true
+    }
+   }
   },
   {
    "id": "spendable_string_with_commas",
    "fn": "spendable_pick",
-   "kwargs": {"row": {"spendable": "8,155.47"}}
+   "kwargs": {
+    "row": {
+     "spendable": "8,155.47"
+    }
+   }
   },
   {
    "id": "self_custody_fill_v3_recvsig_refused",
    "fn": "self_custody_fill_guard",
-   "kwargs": {"v": 3, "chain": "solana", "ref": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr", "recv_sig": "11111111"}
+   "kwargs": {
+    "v": 3,
+    "chain": "solana",
+    "ref": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+    "recv_sig": "11111111"
+   }
   },
   {
    "id": "self_custody_fill_v3_raw_refused",
    "fn": "self_custody_fill_guard",
-   "kwargs": {"v": 3, "chain": "ethereum", "ref": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "raw": "QUJDRA=="}
+   "kwargs": {
+    "v": 3,
+    "chain": "ethereum",
+    "ref": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "raw": "QUJDRA=="
+   }
   },
-  {"id": "canon_1e_minus5", "fn": "poa_canonical", "args": [0.00001]},
-  {"id": "canon_1e_minus6", "fn": "poa_canonical", "args": [0.000001]},
-  {"id": "canon_1e_minus7", "fn": "poa_canonical", "args": [1e-7]},
-  {"id": "canon_1_5e_minus7", "fn": "poa_canonical", "args": [1.5e-7]},
-  {"id": "canon_1e21", "fn": "poa_canonical", "args": [1e21]},
-  {"id": "canon_neg0", "fn": "poa_canonical", "args": [-0.0]},
-  {"id": "canon_hundred", "fn": "poa_canonical", "args": [100.0]},
-  {"id": "canon_point1_plus_point2", "fn": "poa_canonical", "args": [0.30000000000000004]},
-  {"id": "v2fill_not_open", "fn": "v2_fill_offer_row_reason", "kwargs": {"offer_row": {"status": "filled", "chain": "solana", "expires_ts": 2000005000}, "now": 2000000000}},
-  {"id": "v2fill_not_takeable", "fn": "v2_fill_offer_row_reason", "kwargs": {"offer_row": {"status": "open", "takeable": false, "chain": "solana", "expires_ts": 2000005000}, "now": 2000000000}},
-  {"id": "v2fill_reserved", "fn": "v2_fill_offer_row_reason", "kwargs": {"offer_row": {"status": "open", "reservation_state": "reserved", "chain": "solana", "expires_ts": 2000005000}, "now": 2000000000}},
-  {"id": "v2fill_reserved_stale", "fn": "v2_fill_offer_row_reason", "kwargs": {"offer_row": {"status": "open", "reservation_stale": true, "chain": "ethereum", "expires_ts": 2000010000}, "now": 2000000000}},
-  {"id": "v2fill_inside_cutoff_sol", "fn": "v2_fill_offer_row_reason", "kwargs": {"offer_row": {"status": "open", "chain": "solana", "expires_ts": 2000000600}, "now": 2000000000}},
-  {"id": "v2fill_inside_cutoff_eth", "fn": "v2_fill_offer_row_reason", "kwargs": {"offer_row": {"status": "open", "chain": "ethereum", "expires_ts": 2000003000}, "now": 2000000000}},
-  {"id": "v2fill_expiry_unknown", "fn": "v2_fill_offer_row_reason", "kwargs": {"offer_row": {"status": "open", "chain": "solana"}, "now": 2000000000}},
-  {"id": "v2fill_chain_mismatch", "fn": "v2_fill_offer_row_reason", "kwargs": {"offer_row": {"status": "open", "chain": "solana", "expires_ts": 2000005000}, "now": 2000000000, "proof_chain": "base"}},
-  {"id": "v2fill_safe", "fn": "v2_fill_offer_row_reason", "kwargs": {"offer_row": {"status": "open", "chain": "base", "expires_ts": 2000010000}, "now": 2000000000, "proof_chain": "base"}}
+  {
+   "id": "canon_1e_minus5",
+   "fn": "poa_canonical",
+   "args": [
+    1e-05
+   ]
+  },
+  {
+   "id": "canon_1e_minus6",
+   "fn": "poa_canonical",
+   "args": [
+    1e-06
+   ]
+  },
+  {
+   "id": "canon_1e_minus7",
+   "fn": "poa_canonical",
+   "args": [
+    1e-07
+   ]
+  },
+  {
+   "id": "canon_1_5e_minus7",
+   "fn": "poa_canonical",
+   "args": [
+    1.5e-07
+   ]
+  },
+  {
+   "id": "canon_1e21",
+   "fn": "poa_canonical",
+   "args": [
+    1e+21
+   ]
+  },
+  {
+   "id": "canon_neg0",
+   "fn": "poa_canonical",
+   "args": [
+    -0.0
+   ]
+  },
+  {
+   "id": "canon_hundred",
+   "fn": "poa_canonical",
+   "args": [
+    100.0
+   ]
+  },
+  {
+   "id": "canon_point1_plus_point2",
+   "fn": "poa_canonical",
+   "args": [
+    0.30000000000000004
+   ]
+  },
+  {
+   "id": "v2fill_not_open",
+   "fn": "v2_fill_offer_row_reason",
+   "kwargs": {
+    "offer_row": {
+     "status": "filled",
+     "chain": "solana",
+     "expires_ts": 2000005000
+    },
+    "now": 2000000000
+   }
+  },
+  {
+   "id": "v2fill_not_takeable",
+   "fn": "v2_fill_offer_row_reason",
+   "kwargs": {
+    "offer_row": {
+     "status": "open",
+     "takeable": false,
+     "chain": "solana",
+     "expires_ts": 2000005000
+    },
+    "now": 2000000000
+   }
+  },
+  {
+   "id": "v2fill_reserved",
+   "fn": "v2_fill_offer_row_reason",
+   "kwargs": {
+    "offer_row": {
+     "status": "open",
+     "reservation_state": "reserved",
+     "chain": "solana",
+     "expires_ts": 2000005000
+    },
+    "now": 2000000000
+   }
+  },
+  {
+   "id": "v2fill_reserved_stale",
+   "fn": "v2_fill_offer_row_reason",
+   "kwargs": {
+    "offer_row": {
+     "status": "open",
+     "reservation_stale": true,
+     "chain": "ethereum",
+     "expires_ts": 2000010000
+    },
+    "now": 2000000000
+   }
+  },
+  {
+   "id": "v2fill_inside_cutoff_sol",
+   "fn": "v2_fill_offer_row_reason",
+   "kwargs": {
+    "offer_row": {
+     "status": "open",
+     "chain": "solana",
+     "expires_ts": 2000000600
+    },
+    "now": 2000000000
+   }
+  },
+  {
+   "id": "v2fill_inside_cutoff_eth",
+   "fn": "v2_fill_offer_row_reason",
+   "kwargs": {
+    "offer_row": {
+     "status": "open",
+     "chain": "ethereum",
+     "expires_ts": 2000003000
+    },
+    "now": 2000000000
+   }
+  },
+  {
+   "id": "v2fill_expiry_unknown",
+   "fn": "v2_fill_offer_row_reason",
+   "kwargs": {
+    "offer_row": {
+     "status": "open",
+     "chain": "solana"
+    },
+    "now": 2000000000
+   }
+  },
+  {
+   "id": "v2fill_chain_mismatch",
+   "fn": "v2_fill_offer_row_reason",
+   "kwargs": {
+    "offer_row": {
+     "status": "open",
+     "chain": "solana",
+     "expires_ts": 2000005000
+    },
+    "now": 2000000000,
+    "proof_chain": "base"
+   }
+  },
+  {
+   "id": "v2fill_safe",
+   "fn": "v2_fill_offer_row_reason",
+   "kwargs": {
+    "offer_row": {
+     "status": "open",
+     "chain": "base",
+     "expires_ts": 2000010000
+    },
+    "now": 2000000000,
+    "proof_chain": "base"
+   }
+  },
+  {
+   "id": "r15_prepare_build_basic",
+   "fn": "r15_prepare_take_build",
+   "kwargs": {
+    "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "taker": "poa1tttttttttttttttttttttttttttttttttttttt"
+   }
+  },
+  {
+   "id": "r15_prepare_build_payer",
+   "fn": "r15_prepare_take_build",
+   "kwargs": {
+    "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "taker": "poa1tttttttttttttttttttttttttttttttttttttt",
+    "payer": "Payer1"
+   }
+  },
+  {
+   "id": "r15_prepare_read_good",
+   "fn": "r15_prepare_take_read",
+   "kwargs": {
+    "reply": {
+     "offer": {
+      "offer_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "want": {
+       "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+       "amount": 1000000
+      }
+     },
+     "chain": "solana",
+     "fee": {
+      "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+      "lamports": 10000
+     },
+     "method": "bundled",
+     "fee_after_take": true,
+     "take_plan": {
+      "x": 1
+     },
+     "funds": {
+      "payer": "Payer1"
+     },
+     "intent": null,
+     "never": null,
+     "bundled_fee": {
+      "supported": true,
+      "default": false,
+      "chain": "solana",
+      "tx_version": "legacy",
+      "signer": "payer",
+      "instructions": [
+       {
+        "program": "system",
+        "type": "transfer",
+        "from": "payer",
+        "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+        "lamports": 1000000
+       },
+       {
+        "program": "system",
+        "type": "transfer",
+        "from": "payer",
+        "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+        "lamports": 10000
+       },
+       {
+        "program": "spl-memo",
+        "program_id": "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+        "memo": "poaswap-fee:v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+       }
+      ],
+      "fee_check": {
+       "route": "POST /api/wallet/v2/fee-check",
+       "txid": "bundled payment signature"
+      }
+     }
+    }
+   }
+  },
+  {
+   "id": "r15_prepare_read_gated",
+   "fn": "r15_prepare_take_read",
+   "kwargs": {
+    "reply": {
+     "code": "not_found"
+    }
+   }
+  },
+  {
+   "id": "r15_prepare_read_cancelled",
+   "fn": "r15_prepare_take_read",
+   "kwargs": {
+    "reply": {
+     "code": "offer_cancelled"
+    }
+   }
+  },
+  {
+   "id": "r15_prepare_read_nobf",
+   "fn": "r15_prepare_take_read",
+   "kwargs": {
+    "reply": {
+     "offer": {
+      "offer_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "want": {
+       "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+       "amount": 1000000
+      }
+     },
+     "chain": "solana",
+     "fee": {
+      "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+      "lamports": 10000
+     },
+     "method": "bundled",
+     "fee_after_take": true,
+     "take_plan": {
+      "x": 1
+     },
+     "funds": {
+      "payer": "Payer1"
+     },
+     "intent": null,
+     "never": null,
+     "bundled_fee": null
+    }
+   }
+  },
+  {
+   "id": "r15_bundled_fee_ok",
+   "fn": "r15_bundled_fee",
+   "kwargs": {
+    "reply": {
+     "offer": {
+      "offer_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "want": {
+       "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+       "amount": 1000000
+      }
+     },
+     "chain": "solana",
+     "fee": {
+      "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+      "lamports": 10000
+     },
+     "method": "bundled",
+     "fee_after_take": true,
+     "take_plan": {
+      "x": 1
+     },
+     "funds": {
+      "payer": "Payer1"
+     },
+     "intent": null,
+     "never": null,
+     "bundled_fee": {
+      "supported": true,
+      "default": false,
+      "chain": "solana",
+      "tx_version": "legacy",
+      "signer": "payer",
+      "instructions": [
+       {
+        "program": "system",
+        "type": "transfer",
+        "from": "payer",
+        "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+        "lamports": 1000000
+       },
+       {
+        "program": "system",
+        "type": "transfer",
+        "from": "payer",
+        "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+        "lamports": 10000
+       },
+       {
+        "program": "spl-memo",
+        "program_id": "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+        "memo": "poaswap-fee:v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+       }
+      ],
+      "fee_check": {
+       "route": "POST /api/wallet/v2/fee-check",
+       "txid": "bundled payment signature"
+      }
+     }
+    }
+   }
+  },
+  {
+   "id": "r15_bundled_fee_wrongfee",
+   "fn": "r15_bundled_fee",
+   "kwargs": {
+    "reply": {
+     "offer": {
+      "offer_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "want": {
+       "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+       "amount": 1000000
+      }
+     },
+     "chain": "solana",
+     "fee": {
+      "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+      "lamports": 10000
+     },
+     "method": "bundled",
+     "fee_after_take": true,
+     "take_plan": {
+      "x": 1
+     },
+     "funds": {
+      "payer": "Payer1"
+     },
+     "intent": null,
+     "never": null,
+     "bundled_fee": {
+      "supported": true,
+      "default": false,
+      "chain": "solana",
+      "tx_version": "legacy",
+      "signer": "payer",
+      "instructions": [
+       {
+        "program": "system",
+        "type": "transfer",
+        "from": "payer",
+        "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+        "lamports": 1000000
+       },
+       {
+        "program": "system",
+        "type": "transfer",
+        "from": "payer",
+        "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+        "lamports": 999999
+       },
+       {
+        "program": "spl-memo",
+        "program_id": "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+        "memo": "poaswap-fee:v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+       }
+      ],
+      "fee_check": {
+       "route": "POST /api/wallet/v2/fee-check",
+       "txid": "bundled payment signature"
+      }
+     }
+    }
+   }
+  },
+  {
+   "id": "r15_bundled_fee_nobf",
+   "fn": "r15_bundled_fee",
+   "kwargs": {
+    "reply": {
+     "offer": {
+      "offer_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "want": {
+       "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+       "amount": 1000000
+      }
+     },
+     "chain": "solana",
+     "fee": {
+      "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+      "lamports": 10000
+     },
+     "method": "bundled",
+     "fee_after_take": true,
+     "take_plan": {
+      "x": 1
+     },
+     "funds": {
+      "payer": "Payer1"
+     },
+     "intent": null,
+     "never": null,
+     "bundled_fee": null
+    }
+   }
+  },
+  {
+   "id": "r15_plan_default",
+   "fn": "r15_plan",
+   "kwargs": {
+    "reply": {
+     "offer": {
+      "offer_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "want": {
+       "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+       "amount": 1000000
+      }
+     },
+     "chain": "solana",
+     "fee": {
+      "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+      "lamports": 10000
+     },
+     "method": "bundled",
+     "fee_after_take": true,
+     "take_plan": {
+      "x": 1
+     },
+     "funds": {
+      "payer": "Payer1"
+     },
+     "intent": null,
+     "never": null,
+     "bundled_fee": {
+      "supported": true,
+      "default": false,
+      "chain": "solana",
+      "tx_version": "legacy",
+      "signer": "payer",
+      "instructions": [
+       {
+        "program": "system",
+        "type": "transfer",
+        "from": "payer",
+        "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+        "lamports": 1000000
+       },
+       {
+        "program": "system",
+        "type": "transfer",
+        "from": "payer",
+        "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+        "lamports": 10000
+       },
+       {
+        "program": "spl-memo",
+        "program_id": "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+        "memo": "poaswap-fee:v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+       }
+      ],
+      "fee_check": {
+       "route": "POST /api/wallet/v2/fee-check",
+       "txid": "bundled payment signature"
+      }
+     }
+    },
+    "bundled_fee": false
+   }
+  },
+  {
+   "id": "r15_plan_bundled",
+   "fn": "r15_plan",
+   "kwargs": {
+    "reply": {
+     "offer": {
+      "offer_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "want": {
+       "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+       "amount": 1000000
+      }
+     },
+     "chain": "solana",
+     "fee": {
+      "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+      "lamports": 10000
+     },
+     "method": "bundled",
+     "fee_after_take": true,
+     "take_plan": {
+      "x": 1
+     },
+     "funds": {
+      "payer": "Payer1"
+     },
+     "intent": null,
+     "never": null,
+     "bundled_fee": {
+      "supported": true,
+      "default": false,
+      "chain": "solana",
+      "tx_version": "legacy",
+      "signer": "payer",
+      "instructions": [
+       {
+        "program": "system",
+        "type": "transfer",
+        "from": "payer",
+        "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+        "lamports": 1000000
+       },
+       {
+        "program": "system",
+        "type": "transfer",
+        "from": "payer",
+        "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+        "lamports": 10000
+       },
+       {
+        "program": "spl-memo",
+        "program_id": "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+        "memo": "poaswap-fee:v2:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+       }
+      ],
+      "fee_check": {
+       "route": "POST /api/wallet/v2/fee-check",
+       "txid": "bundled payment signature"
+      }
+     }
+    },
+    "bundled_fee": true
+   }
+  },
+  {
+   "id": "r15_plan_unsupported",
+   "fn": "r15_plan",
+   "kwargs": {
+    "reply": {
+     "offer": {
+      "offer_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "want": {
+       "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+       "amount": 1000000
+      }
+     },
+     "chain": "solana",
+     "fee": {
+      "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+      "lamports": 10000
+     },
+     "method": "bundled",
+     "fee_after_take": true,
+     "take_plan": {
+      "x": 1
+     },
+     "funds": {
+      "payer": "Payer1"
+     },
+     "intent": null,
+     "never": null,
+     "bundled_fee": null
+    },
+    "bundled_fee": true
+   }
+  },
+  {
+   "id": "r15_shape_good",
+   "fn": "r15_bundled_shape",
+   "kwargs": {
+    "payment": "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAEFCgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAoUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFB4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAeAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFSlNamSkhBk0k6HFg2jh8fDW13bySu4HkH6hAQQVEjQcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHAwMCAAEMAgAAAEBCDwAAAAAAAwIAAgwCAAAAECcAAAAAAAAEAE9wb2Fzd2FwLWZlZTp2MjphYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh",
+    "want": {
+     "chain": "solana",
+     "asset": "SOL",
+     "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+     "lamports": "1000000"
+    },
+    "fee_leg": {
+     "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+     "lamports": "10000"
+    },
+    "taker": "g35TxFqwMx95vCk63fTxGTHb6ei4W24qg5t2x6xD3cd",
+    "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   }
+  },
+  {
+   "id": "r15_shape_feeonly",
+   "fn": "r15_bundled_shape",
+   "kwargs": {
+    "payment": "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAEFCgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAoUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFB4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAeAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFSlNamSkhBk0k6HFg2jh8fDW13bySu4HkH6hAQQVEjQcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHAgMCAAIMAgAAABAnAAAAAAAABABPcG9hc3dhcC1mZWU6djI6YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQ==",
+    "want": {
+     "chain": "solana",
+     "asset": "SOL",
+     "to": "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF",
+     "lamports": "1000000"
+    },
+    "fee_leg": {
+     "to": "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs",
+     "lamports": "10000"
+    },
+    "taker": "g35TxFqwMx95vCk63fTxGTHb6ei4W24qg5t2x6xD3cd",
+    "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   }
+  },
+  {
+   "id": "r15_next_wait",
+   "fn": "r15_fee_next_step",
+   "kwargs": {
+    "plan": {
+     "mode": "bundled_fee"
+    },
+    "payment_landed": null
+   }
+  },
+  {
+   "id": "r15_next_feecheck",
+   "fn": "r15_fee_next_step",
+   "kwargs": {
+    "plan": {
+     "mode": "bundled_fee"
+    },
+    "payment_landed": true
+   }
+  },
+  {
+   "id": "r15_next_done",
+   "fn": "r15_fee_next_step",
+   "kwargs": {
+    "plan": {
+     "mode": "bundled_fee"
+    },
+    "payment_landed": true,
+    "fee_check": {
+     "paid": true
+    }
+   }
+  },
+  {
+   "id": "r15_next_separate",
+   "fn": "r15_fee_next_step",
+   "kwargs": {
+    "plan": {
+     "mode": "separate_fee"
+    }
+   }
+  },
+  {
+   "id": "r15_quote_empty",
+   "fn": "r15_swaps_quote",
+   "kwargs": {}
+  },
+  {
+   "id": "r15_quote_full",
+   "fn": "r15_swaps_quote",
+   "kwargs": {
+    "maker": "poa1mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm",
+    "limit": 5,
+    "asset": "sol"
+   }
+  }
  ]
 }

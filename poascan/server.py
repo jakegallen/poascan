@@ -201,6 +201,16 @@ def _hardening_srv():
     except Exception:
         return False
 
+def _r15_srv():
+    """WS35: POASCAN_R15_MM_AND_INDEXING on (exact "1"). Like the hardening helper it is NOT gated under POASCAN_SWAP_V2
+    (item 2 covers the site-wide /tx and /address negative cache). Off by default, so every server response, header,
+    status code, cache entry and boot order is byte-identical to 87447980."""
+    try:
+        from . import swapv2 as _SV2
+        return _SV2.r15_mm_on()
+    except Exception:
+        return False
+
 def _cli_versions():
     """WS33 item 4a: (cli_latest, cli_min_supported) from the POASwap flag copy POAScan already holds (swapflag.current
     copies them only under the Round 12 flag, each as valid semver), or (None, None). No new POASwap read. Read-only.
@@ -404,6 +414,20 @@ def api(path, qs):
         if AL.want_light():
             row = AL.payload(a, reason="busy")
             if not row: raise NotFound("address not found")
+            if _r15_srv():
+                # WS35 Addendum 1 B (flag off: unchanged): even under load, prefer a newer in-memory address copy over the
+                # agent list row and mark a swap-active address stale, all from local data (no upstream read on the request).
+                try:
+                    _d, _at = V.addr_cached_copy(a)
+                    if _d is not None:
+                        _bb = V.address_balance(a, _d, _at)
+                        row["balance"], row["balance_as_of"], row["balance_source"] = _bb.get("balance"), _bb.get("as_of"), _bb.get("source")
+                    from . import swapbalance as _SB
+                    _ip = getattr(I.CLIENT, "ip", None)
+                    _SB.apply_swap_aware(row, a, dict(as_of=row.get("balance_as_of")), SW.addr_change_ts(a),
+                                         refresh=lambda ad: V.addr_refresh_r15(ad, ip=_ip))
+                except Exception:
+                    pass
             return row, False
         p = G.profile(a); d, err, at = V.address_read(a)
         bb = V.address_balance(a, d, at)   # the newer of the address read and the agent list row (15 min old at most)
@@ -450,6 +474,13 @@ def api(path, qs):
                           locked_est=out.get("locked_est"), as_of=out.get("as_of") or out.get("read_at"), read_at=out.get("read_at"),
                           stale=out.get("stale"), balance_as_of=out.get("balance_as_of"),
                           balance_source=out.get("balance_source"), rewards_total=out.get("rewards_total")))
+        try:
+            from . import swapbalance as _SB   # WS35 Addendum 1 B (flag off: no-op): swap-aware staleness + bounded off-thread refresh
+            _ip = getattr(I.CLIENT, "ip", None)
+            _SB.apply_swap_aware(out, a, dict(as_of=out.get("balance_as_of")), SW.addr_change_ts(a),
+                                 refresh=lambda ad: V.addr_refresh_r15(ad, ip=_ip))
+        except Exception:
+            pass
         return out, False
     m = re.match(r"^/api/agents/([^/]{1,80})/addresses$", path)
     if m:
@@ -834,6 +865,10 @@ CHECKIN_LIMIT = AG.Limiter(0.05, 12)  # GET /j/...: signup check-ins, per IP, in
 # A person reading pages stays far inside it; a crawler walking every address gets 429 with Retry-After. /api, /healthz,
 # /static, /fragment and everything else are not limited here, so API mirrors (POASwap polls every 60 s and 120 s) never see it.
 PAGE_LIMIT = AG.Limiter(float(os.environ.get("POASCAN_PAGE_RATE", "0.5")), int(os.environ.get("POASCAN_PAGE_BURST", "60")))
+# WS35 item 3 (flag off: unused): the combined market-maker quote route has its own per-client read bucket, sized so a
+# fast JS or Python market-maker loop polling every 1 to 2 s never gets 429 (2 requests per second sustained, burst 60).
+# Keyed by limiter_key() like the other per-IP buckets. The route spends no heavy slot, so this bucket is its only limit.
+SWAP_QUOTE_LIMIT = AG.Limiter(float(os.environ.get("POASCAN_SWAP_QUOTE_RATE", "2")), int(os.environ.get("POASCAN_SWAP_QUOTE_BURST", "60")))
 PAGE_LIMITED = re.compile(r"^/(address|tx)/[^/]+$")
 # 1.26.252: a syntactically valid but unknown /tx/<hash> or /address/<poa1> 404 is cacheable at the edge (bots probe random
 # ones); the strict patterns keep malformed addresses, swap offers, /ops and every other 404 on no-store.
@@ -842,6 +877,13 @@ CACHEABLE_404 = re.compile(r"^/(?:tx/[0-9a-fA-F]{64}|address/poa1[1-9A-HJ-NP-Za-
 # 404 is sent). With the hardening flag on a NotFound on one of these sends no-store + CDN-Cache-Control: no-store, so the
 # edge never keeps a 404 for a tx or address indexed seconds later. A malformed API path keeps today's max-age=60.
 API_TXADDR_404 = re.compile(r"^/api/(?:tx/[0-9a-fA-F]{64}|address/poa1[1-9A-HJ-NP-Za-km-z]{20,60})$")
+def _r15_txaddr_neg_body(p, data):
+    """WS35 item 2 (pure): True when p is a tx or address API route (the /api/v1 alias is rewritten to /api/... before
+    here) and data is a negative 200 answer, i.e. a dict carrying found false or available false (the paused-lookup
+    tx_api body is the live F-12 case). Used to send no-store + CDN-Cache-Control no-store and skip the micro cache so a
+    tx or address indexed seconds later is never masked by a cached miss. Only consulted when the WS35 flag is on."""
+    return bool(API_TXADDR_404.match(p or "") and isinstance(data, dict)
+                and (data.get("found") is False or data.get("available") is False))
 _fci_seen = [False]
 # 1.26.441: Agent pages for search crawlers (Googlebot may crawl /address/ again). A small LRU of rendered copies, its own
 # byte budget so it never evicts visitor pages, one crawler render at a time, and a long Retry-After when that one is busy.
@@ -1562,7 +1604,8 @@ class H(BaseHTTPRequestHandler):
                 _r12 = _round12_srv()
                 # WS33 item 4a: with the Round 12 flag on the advertised latest is 0.10.1; off it stays SDK_LATEST (0.10.0), byte-identical.
                 # WS34 item 6: with the hardening flag on the advertised latest is 0.10.2.
-                hdr.setdefault("X-POA-SDK-Latest", _SV2R11.sdk_latest_for(_r12, _hardening_srv()))
+                # WS35: with the WS35 flag on the advertised latest is 0.10.3.
+                hdr.setdefault("X-POA-SDK-Latest", _SV2R11.sdk_latest_for(_r12, _hardening_srv(), _r15_srv()))
                 _exp = hdr.get("Access-Control-Expose-Headers")
                 if "X-POA-SDK-Latest" not in (_exp or ""):
                     hdr["Access-Control-Expose-Headers"] = (_exp + ", X-POA-SDK-Latest") if _exp else "X-POA-SDK-Latest"
@@ -1952,6 +1995,12 @@ class H(BaseHTTPRequestHandler):
         """1.26.278: /api/v1/swaps/status is a pinned local copy. No heavy slot and no upstream wait.
         1.26.320: /api/v1/trading/status is an alias of the same body."""
         return self._norm() in ("/api/swaps/status", "/api/trading/status")
+    def _is_swap_quote(self):
+        """WS35 item 3 (flag off: False, so the route is an unknown endpoint, byte-identical to 87447980): the combined
+        market-maker quote is a local-only read (the pinned status copy, the cached swap list and local balance rows). It
+        takes no heavy slot and makes no upstream read on the request path, so it is served out of _gated like the status
+        copy."""
+        return self._norm() in ("/api/swaps/quote", "/api/trading/quote") and _r15_srv()
     def _sdk_latest_hdr(self):
         """WS31 item 3a: {X-POA-SDK-Latest: <sdk_latest>} with the flag on, else {} (byte-identical off). Added on the
         three status routes and on /api/swaps and /api/swaps/<id>. WS33 item 4a: the value is 0.10.1 with the Round 12
@@ -1959,7 +2008,7 @@ class H(BaseHTTPRequestHandler):
         if not _round11_srv():
             return {}
         from . import swapv2 as _SV2
-        return {"X-POA-SDK-Latest": _SV2.sdk_latest_for(_round12_srv(), _hardening_srv())}
+        return {"X-POA-SDK-Latest": _SV2.sdk_latest_for(_round12_srv(), _hardening_srv(), _r15_srv())}
     def _cli_426(self):
         """WS33 item 4b: HTTP 426 when the Round 12 flag is on, the request is a GET or HEAD on /api/ or /api/v1/ (never
         /api/health, pages or static files), and the User-Agent carries a join-with-anything/<ver> token with valid
@@ -2023,7 +2072,8 @@ class H(BaseHTTPRequestHandler):
         if not _SV2.sdk_below_min(self.headers.get("User-Agent")):
             return False
         _h = _hardening_srv()
-        adv = _SV2.sdk_latest_for(_round12_srv(), _h) if _h else _SV2.SDK_LATEST
+        _r15 = _r15_srv()   # WS35: advertise 0.10.3 in the 426 body and header when the WS35 flag is on
+        adv = _SV2.sdk_latest_for(_round12_srv(), _h, _r15) if (_h or _r15) else _SV2.SDK_LATEST
         body = json.dumps(_SV2.sdk_426_body(adv))
         self.send(426, body, "application/json", {"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store",
                   "X-API-Version": AG.VERSION, "X-POA-SDK-Latest": adv,
@@ -2314,7 +2364,7 @@ class H(BaseHTTPRequestHandler):
         finally: AL.exit_light()
     def _gated(self, fn):
         if self._ua_throttled(): return   # 1.26.287: before any slot or render
-        if self._is_health() or self._is_free() or self._mcp_light() or self._is_snapshot() or self._is_moved() or self._chart_ready() or self._is_swap_status() or self._is_params() or self._is_chains() or self._is_doc_ready() or self._txs_micro_hit(): return fn()
+        if self._is_health() or self._is_free() or self._mcp_light() or self._is_snapshot() or self._is_moved() or self._chart_ready() or self._is_swap_status() or self._is_swap_quote() or self._is_params() or self._is_chains() or self._is_doc_ready() or self._txs_micro_hit(): return fn()
         if self._swap_cache_serve(): return   # WS28 item C1: a fresh /api/swaps or /api/swaps/<id> copy answers with no heavy slot (flag off: no-op)
         if self._is_address_light_path(): return self._address_gated(fn)   # 1.26.319: get_address / /api/address light copy when no heavy slot
         path = self._path_only()
@@ -2447,6 +2497,48 @@ class H(BaseHTTPRequestHandler):
         return self.send(200, got[0], "application/json", {"Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "Access-Control-Allow-Origin": "*",
                          "X-API-Version": AG.VERSION, "X-Stale": "true", "X-POAScan-Copy": "last-good"})
     def _swap_stale(self, p=None):
+        """WS35 Addendum 1 C wrapper: a GET /api/swaps/<id> that would otherwise 503 (slot shed, SW.Busy, A.Busy,
+        Unavailable, or a last-good copy refused by the freshness check) is answered from the stored row instead of a
+        503, whenever a local row exists. Order of preference: the inner last-good logic first (fresh response-cache and
+        a freshness-passing last-good copy), then the stored-row body, then today's 503 only when no stored row exists.
+        Flag off: the inner result stands, byte-identical to 87447980."""
+        p = p if p is not None else self._norm()
+        if self._swap_stale_inner(p):
+            return True
+        if _r15_srv() and self._swap_stored_row_detail(p):   # WS35 Addendum 1 C (flag off: no-op)
+            return True
+        return False
+    def _swap_stored_row_detail(self, p):
+        """WS35 Addendum 1 C: build and send a GET /api/swaps/<id> detail from the stored row and events only (no upstream
+        read, no heavy slot, no DB write), with the WS35 item 1 read-time fill rule (store.effective) and the version
+        fields from Addendum 1 A. Returns True when it served. Only for a detail path with a stored row and no format
+        param; a list path, a format request, or an unknown / not-yet-indexed id falls through to today's 503 or 404."""
+        if getattr(self, "command", "GET") not in ("GET", "HEAD"):
+            return False
+        if not _ROUND8_SWAP_RX.match(p) or p == "/api/swaps":
+            return False
+        try:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        except Exception:
+            return False
+        if "format" in qs:
+            return False
+        oid = _swap_detail_oid(p)
+        if not oid:
+            return False
+        try:
+            body = SW.stored_row_detail(oid)   # effective + WS35 item 1 fill rule + read-time state_label + version fields, all local
+            if not body:
+                return False
+            body.setdefault("meta", AG.meta())
+        except Exception:
+            return False
+        _swap_bg_rebuild(p)   # single-flight background rebuild of the fresh detail
+        self.send(200, json.dumps(body, default=str), "application/json",
+                  {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "X-Stale": "true",
+                   "Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "X-POAScan-Copy": "stored-row"})
+        return True
+    def _swap_stale_inner(self, p=None):
         """WS27 item 2: send the last good swap body for path p (200, X-Stale true, never kept at the edge) and return
         True, or return False when the Round 8 flag is off, p is not a swap read path, or there is no last-good copy.
         p defaults to the normalized request path (so it works from the slot shed too). Round 8 fix: the last-good copy
@@ -2531,9 +2623,24 @@ class H(BaseHTTPRequestHandler):
                               {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*"})
                     return True
                 lg = json.dumps(rows, default=str)
+        lg = self._r15_apply_v(p, lg)   # WS35 Addendum 1 A (flag off: unchanged): a served detail copy carries offer.v == offer.version, derived locally for a thin copy
         self.send(200, lg, "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*",
                   "X-Stale": "true", "Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "X-POAScan-Copy": "last-good"})
         return True
+    def _r15_apply_v(self, p, raw):
+        """WS35 Addendum 1 A (flag off: returns raw unchanged): the detail JSON string with offer.v == offer.version
+        applied on a shallow copy at serve time, derived locally for a thin copy. raw is the stored JSON string; a list
+        path (/api/swaps) or a parse failure returns raw unchanged. Used by every detail last-good and cached serve path
+        so each one carries both fields."""
+        if not (_r15_srv() and p != "/api/swaps"):
+            return raw
+        try:
+            b = json.loads(raw)
+            if isinstance(b, dict) and isinstance(b.get("offer"), dict):
+                return json.dumps(SW.apply_detail_version(b), default=str)
+        except Exception:
+            pass
+        return raw
     def _swap_cache_serve(self):
         """WS28 item C1: serve GET /api/swaps or /api/swaps/<id> from the SW response cache with no heavy slot when a
         fresh copy exists (never a cold build). Returns True when it answered, False to fall through to normal gating
@@ -2585,7 +2692,7 @@ class H(BaseHTTPRequestHandler):
                     hit = _swap_detail_lg_hit(_swap_detail_oid(p))
                 if hit is not None and hit[1] <= _SWAP_LASTGOOD_MAX_AGE_R10 and not self._detail_lastgood_stale_r12(p, hit[0]):
                     _swap_bg_rebuild(p)
-                    self.send(200, hit[0], "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*",
+                    self.send(200, self._r15_apply_v(p, hit[0]), "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*",   # WS35 Addendum 1 A: the id-keyed/per-path last-good detail carries offer.v
                               "X-Stale": "true", "Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "X-POAScan-Copy": "last-good"})
                     return True
             return False
@@ -2624,6 +2731,7 @@ class H(BaseHTTPRequestHandler):
         _raw = json.dumps(d, default=str)
         if _round8_or_9_swap_api(p):
             _swap_lastgood_put(p, _raw)
+        _raw = self._r15_apply_v(p, _raw)   # WS35 Addendum 1 A: the response-cache detail copy carries offer.v == offer.version (last-good is stored before this, unchanged off-flag)
         self.send(200, self.prep(_raw, "application/json"), "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc}))
         return True
     def _health_budgeted(self, path, qs):
@@ -2689,6 +2797,79 @@ class H(BaseHTTPRequestHandler):
         d = dict(d, meta=meta, writes=d.get("writes"))
         hd = {"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store", "X-API-Version": AG.VERSION}
         return self.send(200, json.dumps(d, default=str), "application/json", hd)
+    def _swap_quote(self, qs):
+        """WS35 item 3: GET /api/v1/swaps/quote (and /api/swaps/quote), read only, built from local data only (no upstream
+        read on the request path): the pinned /api/v1/swaps/status body, the cached /api/swaps list and local balance
+        rows. One call replaces the six a market maker makes (status, price, open book, offer detail, address balance,
+        maker offers), so a fast poll goes from six reads to two. Own per-client read bucket (SWAP_QUOTE_LIMIT), sized so
+        a 1 to 2 s loop never 429s. Query: optional maker (poa1), addr (poa1), limit (1..50, default 20), asset (SOL|ETH).
+        Unknown params, a malformed address, a bad limit or an unsupported asset are a 400 no-store. Flag off: this method
+        is never reached (the route is an unknown endpoint, byte-identical to 87447980)."""
+        err = lambda m: self.send(400, json.dumps({"error": m}), "application/json",
+                                  {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
+        ok, wait = SWAP_QUOTE_LIMIT.allow(self.limiter_key())
+        if not ok:
+            return self.send(429, json.dumps({"error": "rate limited"}), "application/json",
+                             {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Retry-After": str(wait), "Cache-Control": "no-store"})
+        allowed = {"maker", "addr", "limit", "asset"}
+        bad = sorted(set(qs) - allowed)
+        if bad: return err("unknown parameter: " + ", ".join(bad))
+        maker = (qs.get("maker") or [""])[0].strip()
+        addr = (qs.get("addr") or [""])[0].strip()
+        if maker and not V.ADDR_RX.match(maker): return err("maker must be a poa1 address")
+        if addr and not V.ADDR_RX.match(addr): return err("addr must be a poa1 address")
+        lim_raw = (qs.get("limit") or ["20"])[0].strip()
+        if not lim_raw.isdigit() or not (1 <= int(lim_raw) <= 50): return err("limit must be an integer 1..50")
+        limit = int(lim_raw)
+        asset = (qs.get("asset") or [""])[0].strip().upper()
+        if asset and asset not in ("SOL", "ETH"): return err("asset must be SOL or ETH")
+        from .swap import hoststatus as SS, store as _S
+        status = SS.serve()
+        try:
+            rows, _ = SW.api("/api/swaps", {})
+        except (SW.Busy, A.Busy):
+            rows = _S.swaps_all()   # cold cache: fall back to the local store rows, still no upstream read
+        rows = rows or []
+        def _price(r):
+            try: return (r.get("want") or 0) / (r.get("poa") or 0) if r.get("poa") else None
+            except (TypeError, ZeroDivisionError): return None
+        opens = [r for r in rows if r.get("status") == "open" and (not asset or (r.get("asset") or "").upper() == asset)]
+        opens = [r for r in opens if _price(r) is not None]
+        opens.sort(key=lambda r: _price(r))   # best price first (cheapest native per POA)
+        open_offers = opens[:limit]
+        body = dict(as_of=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), commit=COMMIT,
+                    status=status, market=(status or {}).get("market"), open_offers=open_offers)
+        if maker:
+            mk = [r for r in rows if (r.get("maker") or "") == maker]
+            mk.sort(key=lambda r: (r.get("created_ts") or r.get("last_open_seen") or 0), reverse=True)   # newest first, all statuses
+            body["maker_offers"] = mk[:limit]
+        _addr_nostore = False
+        if addr:
+            ab = self._swap_quote_balance(addr)
+            body["address_balance"] = ab
+            _addr_nostore = True   # WS35 Addendum 1 B: a quote with addr is never micro-cached and sends no-store
+        hd = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+              "X-API-Version": AG.VERSION, "Cache-Control": "no-store" if _addr_nostore else ROUND8_SWAP_CC}
+        if _addr_nostore: hd["CDN-Cache-Control"] = "no-store"
+        hd.update(self._sdk_latest_hdr())
+        _exp = "X-API-Version" + (", X-POA-SDK-Latest" if "X-POA-SDK-Latest" in hd else "")
+        hd["Access-Control-Expose-Headers"] = _exp
+        return self.send(200, json.dumps(body, default=str), "application/json", hd)
+    def _swap_quote_balance(self, addr):
+        """WS35 item 3 / Addendum 1 B: the quote's address_balance from local data and the in-memory address cache only
+        (no upstream read on the quote request). Same fields as /api/v1/address/<addr>'s balance, with balance_stale and
+        the swap-aware refresh hint when the local copy lags a stored swap change."""
+        d, at = V.addr_cached_copy(addr)   # WS35 Addendum 1 B: prefer the newer in-memory copy over the agent list row; no upstream read on the quote request
+        bb = V.address_balance(addr, d, at)
+        out = dict(address=addr, balance=bb.get("balance"), balance_as_of=bb.get("as_of"),
+                   balance_source=bb.get("source"), balance_stale=bool(bb.get("stale")))
+        try:
+            from . import swapbalance as _SB   # WS35 Addendum 1 B (flag gated inside): swap-active staleness, no upstream read on the quote request
+            _ip = self.client_ip()
+            _SB.apply_swap_aware(out, addr, bb, SW.addr_change_ts(addr), refresh=lambda ad: V.addr_refresh_r15(ad, ip=_ip))
+        except Exception:
+            pass
+        return out
     def _track(self):
         """1.26.362: note this request for the spike dump (path without query, client kind, per-boot net hash)."""
         try:
@@ -2749,6 +2930,7 @@ class H(BaseHTTPRequestHandler):
             if path == "/ws":
                 return HUB.accept(self)
             if path in ("/api/swaps/status", "/api/trading/status"): return self._swap_status_fast()
+            if path in ("/api/swaps/quote", "/api/trading/quote") and _r15_srv(): return self._swap_quote(qs)   # WS35 item 3 (flag off: falls through to the unknown-endpoint 404)
             if _hardening_srv() and self._norm() == "/api/health" and (qs.get("format") or [""])[0] != "csv":
                 return self._health_budgeted(path, qs)   # WS34 Addendum 1 C4: budgeted build, last-good under the budget
             if path in ("/api/swaps/events", "/api/swaps/events/stream"):
@@ -3025,7 +3207,7 @@ class H(BaseHTTPRequestHandler):
                 try: data, is_list = api(p, qs)
                 except NotFound as e:
                     h404 = {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=60"}
-                    if _hardening_srv() and API_TXADDR_404.match(p):   # WS34 item 1: a tx/address 404 indexed seconds later must not stick at the edge; malformed paths keep max-age=60
+                    if (_hardening_srv() or _r15_srv()) and API_TXADDR_404.match(p):   # WS34 item 1 / WS35 item 2: a tx/address 404 indexed seconds later must not stick at the edge; malformed paths keep max-age=60
                         h404 = dict(h404, **{"Cache-Control": "no-store", "CDN-Cache-Control": "no-store"})
                     return self.send(404, json.dumps(dict({"error": str(e)}, **getattr(e, "extra", {}))), "application/json", h404)
                 except SW.MissingOffer as e:
@@ -3038,7 +3220,11 @@ class H(BaseHTTPRequestHandler):
                 except (SW.Busy, A.Busy) as e:
                     if self._swap_stale(p): return   # WS27 item 2: a cold swap Busy serves the last-good copy, not the 503
                     return self.send(503, json.dumps({"error": str(e)}), "application/json", {"X-API-Version": AG.VERSION, "Retry-After": "10", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
-                except Unavailable as e: return self.send(503, json.dumps({"error": str(e)}), "application/json", {"X-API-Version": AG.VERSION, "Retry-After": "60", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
+                except Unavailable as e:
+                    if _r15_srv() and self._swap_stored_row_detail(p): return   # WS35 Addendum 1 C: a detail with a stored row answers from it, never 503
+                    h503 = {"X-API-Version": AG.VERSION, "Retry-After": "60", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"}
+                    if _r15_srv() and API_TXADDR_404.match(p): h503["CDN-Cache-Control"] = "no-store"   # WS35 item 2: an unavailable tx/address answer is never kept by the edge either
+                    return self.send(503, json.dumps({"error": str(e)}), "application/json", h503)
                 m = AG.meta(); mh = AG.meta_headers(m)
                 try: tag = SW.etag(p) if fmt != "csv" else None   # swap list routes: weak ETag of the data (SC-010)
                 except (SW.Busy, A.Busy) as e:
@@ -3071,12 +3257,32 @@ class H(BaseHTTPRequestHandler):
                     return self.send(200, to_csv(rows), "text/csv; charset=utf-8", dict(mh, **{"Content-Disposition": f'attachment; filename="{name}"', "Access-Control-Allow-Origin": "*"}))
                 _cc = self.TXS_CDN if p == "/api/txs" else (ROUND8_SWAP_CC if _round8_or_9_swap_api(p) else "max-age=15")   # WS27 item 1: swap reads get s-maxage=15 + stale-if-error=0 so the edge never serves a copy older than 30 s (Round 8 or Round 9)
                 hd = dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc})
+                # WS35 item 2 (flag off: no-op): a negative, not-found or unavailable 200 answer on /api/tx/<hex> or
+                # /api/address/<poa1> (and the /api/v1 aliases, rewritten to /api/... here) never sticks at the browser or
+                # the edge and is never micro-cached, so a tx or address indexed seconds later is not masked by a cached
+                # miss. The live F-12 bug: tx_api returns 200 found:false, available:false, node:paused while the lookup is
+                # paused, and Cloudflare kept it (cf-cache-status: HIT). Positive answers keep today's headers and cache.
+                _r15_neg = bool(_r15_srv() and _r15_txaddr_neg_body(p, data))
+                # WS35 Addendum 1 B (flag off: no-op): a swap-active address never gets a 30 s edge or micro copy, so a
+                # balance about to move is not masked by a cached one. A non swap-active address keeps today's headers.
+                _r15_addr_live = False
+                if _r15_srv() and not _r15_neg:
+                    _am = re.match(r"^/api/address/(poa1[1-9A-HJ-NP-Za-km-z]{20,60})$", p)
+                    if _am:
+                        try:
+                            from . import swapbalance as _SB
+                            _r15_addr_live = bool(_SB.swap_active(_am.group(1), SW.addr_change_ts(_am.group(1))))
+                        except Exception:
+                            _r15_addr_live = False
+                if _r15_neg or _r15_addr_live:
+                    hd = dict(hd, **{"Cache-Control": "no-store", "CDN-Cache-Control": "no-store"})
+                _r15_neg = _r15_neg or _r15_addr_live   # both skip the micro cache below
                 if p in AG.DEPRECATED: hd.update(AG.deprecation_headers(p))   # 1.26.455: still served, successor named
                 _raw = json.dumps(data, default=str)
                 if _round8_or_9_swap_api(p) and not (p == "/api/swaps" and any(k in qs for k in ("offset", "limit", "status", "include_expired"))):
                     _swap_lastgood_put(p, _raw)   # WS27 item 2: remember the default swap body to serve on a later shed/Busy
                 b = self.prep(_raw, "application/json")
-                if not tag and p not in MICRO_SKIP: _micro_put(ck, b, hd)
+                if not tag and p not in MICRO_SKIP and not _r15_neg: _micro_put(ck, b, hd)
                 return self.send(200, b, "application/json", hd)
             qs = HC.canon_qs(path, qs); V.REQ.qs = qs   # 1.26.280: every cached page drops keys it does not vary on so a buster reuses the canonical render (a no-op for unlisted paths); the key in _bits drops the same keys
             caller = __import__("threading").current_thread(); segment, crawler = SG.selected(), bool(I.crawler())

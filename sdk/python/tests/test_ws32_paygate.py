@@ -34,7 +34,7 @@ class Fake:
 
 class WS32GateTests(unittest.TestCase):
     def test_exports_and_version(self):
-        self.assertEqual(poascan.__version__, "0.10.2")
+        self.assertEqual(poascan.__version__, "0.10.3")
         self.assertEqual(poascan.V1_RECEIPT_CUTOFF_S, 900)
         for n in ("receipt_pay_gate", "read_swap_refusal", "read_self_custody_intent_reply"):
             self.assertTrue(callable(getattr(poascan, n)), n)

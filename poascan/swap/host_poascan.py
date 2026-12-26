@@ -168,6 +168,13 @@ def swap_pre_mainnet_hardening_on():
     guard, the $5 USD notional and the volume-weighted median) stays byte-identical to 405cd558. From the shared helper."""
     from .. import swapv2 as _V2
     return _V2.hardening_on()
+def swap_r15_mm_on():
+    """WS35: whether the Round 15 market-maker / fill-indexing fixes are on (POASCAN_R15_MM_AND_INDEXING, exact "1").
+    Like the hardening hook it is NOT gated under POASCAN_SWAP_V2. A host without this hook reads off, so the swap
+    indexer cadence, read-time fill rule, monotonic status and book() last alignment stay byte-identical to 87447980.
+    From the shared helper."""
+    from .. import swapv2 as _V2
+    return _V2.r15_mm_on()
 # WS34 Addendum 1 C1: the request-path upstream read cap, exposed through the host door so poascan/swap/api.py does not
 # import the host app directly (the swap boundary check forbids a `..` import outside host*.py). CAP_TIMEOUT is this
 # host's sentinel; cap_upstream wraps the top-level indexer's cap and translates its sentinel to this one so api.py
@@ -461,6 +468,47 @@ def swap_node_offer(oid):
     val = d if isinstance(d, dict) else None
     _node_offer_store(oid, now, val)
     return val
+
+_RECHECK_INFLIGHT = set(); _RECHECK_LOCK = _threading.Lock(); _RECHECK_RECENT = []
+R15_RECHECK_PER_MIN = 10
+
+def swap_recheck_offer_bg(oid):
+    """WS35 item 1: one bounded, single-flight background node recheck of an offer (GET /api/swaps/<id> then apply_node),
+    OFF the request thread. Triggered when a held detail's on-demand node read failed, was skipped or came back
+    stale-marked, so a held offer that could not settle live gets a prompt recheck without waiting for the 60 s job. At
+    most one in flight per offer and R15_RECHECK_PER_MIN across all offers per minute, so minepoa load stays light. The
+    write happens in the spawned thread, never on the request path. A no-op with the WS35 flag off."""
+    from .. import swapv2 as _V2
+    if not _V2.r15_mm_on():
+        return
+    if not (isinstance(oid, str) and _re.fullmatch(r"[0-9a-f]{64}", oid or "")):
+        return
+    now = _time.time()
+    with _RECHECK_LOCK:
+        if oid in _RECHECK_INFLIGHT:
+            return
+        while _RECHECK_RECENT and now - _RECHECK_RECENT[0] > 60:
+            _RECHECK_RECENT.pop(0)
+        if len(_RECHECK_RECENT) >= R15_RECHECK_PER_MIN:
+            return
+        _RECHECK_INFLIGHT.add(oid); _RECHECK_RECENT.append(now)
+    from .. import indexer as _I
+    from . import indexer as _SIX
+    def work():
+        try:
+            d = _I.fetch("/api/swaps/" + oid, timeout=8, endpoint=NODE_OFFER_EP, soft=True)
+            if isinstance(d, dict):
+                _SIX.apply_node(oid, d, int(_time.time()))
+        except Exception:
+            pass
+        finally:
+            with _RECHECK_LOCK:
+                _RECHECK_INFLIGHT.discard(oid)
+            try:
+                _db.release()
+            except Exception:
+                pass
+    _threading.Thread(target=work, name="r15-offer-recheck", daemon=True).start()
 
 def swap_node_offer_cached(oid):
     """WS25 Round 2: True when oid is already in the node-offer cache and still fresh (a peek, no fetch), so a cache hit

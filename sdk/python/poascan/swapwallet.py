@@ -14,12 +14,17 @@ import re
 
 from .swapintent import V2_INTENT
 from .flow import payment_landed_mark
+from .swappay import expected_v2_fee_lamports
 
 _IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _OFFER_RE = re.compile(r"^[0-9a-f]{64}$", re.I)
+_POA1_RE = re.compile(r"^poa1[1-9A-HJ-NP-Za-km-z]{20,60}$")
 _KEYLIKE_RE = re.compile(r"(priv|secret|seed|mnemonic|passphrase|phrase|wif|keypair|signing_?key|private)", re.I)
 _V2_FEE_MEMO_PREFIX = "poaswap-fee:v2:"
 _WALLET_V2 = {"check": "/api/wallet/v2/check", "payment": "/api/wallet/v2/payment", "fee": "/api/wallet/v2/fee", "fee_check": "/api/wallet/v2/fee-check"}
+_PREPARE_TAKE_PATH = "/api/wallet/v2/prepare-take"   # WS35 Addendum 2: POASwap prepare-take (POASwap walletv2.prepare_take)
+_MEMO_PROGRAM_ID = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"   # the SPL Memo program id named by the POASwap #56 bundled-fee contract
+_FEE_CHECK_ROUTE = "POST /api/wallet/v2/fee-check"
 _TAKE_V2 = {"hosted_take": "/api/v1/v2/take", "self_custody": "/api/v1/v2/self-custody"}
 _EVM_CHAINS = {"ethereum", "base"}
 
@@ -46,6 +51,42 @@ def _http_status(r, status):
     if isinstance(status, int):
         return status
     return r.get("status") if isinstance(r.get("status"), int) else None
+
+
+# ----- WS35 item 3: the combined market-maker quote read -----
+
+def build_swaps_quote(maker=None, addr=None, limit=None, asset=None):
+    """WS35 item 3: build GET /api/v1/swaps/quote, the POAScan-hosted combined market-maker read. PURE: no network, no
+    keys. Returns {method, path, headers, query}. query carries only the parameters supplied, in a stable order (maker,
+    addr, limit, asset), so the URL both SDKs build is identical. Validation mirrors the server: maker and addr must be
+    poa1 addresses, limit an integer 1..50, asset one of SOL or ETH; a bad value raises ValueError with the server's
+    message. An omitted parameter is left off entirely. The quote body is {as_of, commit, status, market, open_offers,
+    maker_offers?, address_balance?}; this helper only shapes the request, the caller reads the reply as data."""
+    q = {}
+    if maker is not None:
+        m = maker.strip() if isinstance(maker, str) else ""
+        if not _POA1_RE.match(m):
+            raise ValueError("maker must be a poa1 address")
+        q["maker"] = m
+    if addr is not None:
+        a = addr.strip() if isinstance(addr, str) else ""
+        if not _POA1_RE.match(a):
+            raise ValueError("addr must be a poa1 address")
+        q["addr"] = a
+    if limit is not None:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 50):
+            raise ValueError("limit must be an integer 1..50")
+        q["limit"] = str(limit)
+    if asset is not None:
+        s = asset.strip().upper() if isinstance(asset, str) else ""
+        if s not in ("SOL", "ETH"):
+            raise ValueError("asset must be SOL or ETH")
+        q["asset"] = s
+    order = [k for k in ("maker", "addr", "limit", "asset") if k in q]
+    path = "/api/v1/swaps/quote"
+    if order:
+        path = path + "?" + "&".join(k + "=" + q[k] for k in order)
+    return {"method": "GET", "path": path, "headers": {}, "query": {k: q[k] for k in order}}
 
 
 # ----- item 3: take builders and readers -----
@@ -321,7 +362,9 @@ def v2_fee_unlock(evidence=None):
             take_ref_reason = "take ref is not a readable record"
         elif tr.get("readable") is False:
             take_ref_reason = "the take-ref tx cannot be read: fail closed, treat as not paid"
-        elif tr.get("is_fee_tx") is True:
+        elif tr.get("is_fee_tx") is True and tr.get("bundled_fee") is not True:
+            # WS35 Addendum 2 G3: a bundled take's signature IS the main payment even though it also carries the fee memo.
+            # With take_ref.bundled_fee True it unlocks on the want evidence below; without it, the fee-tx refusal stands.
             take_ref_reason = "the referenced signature is the fee tx itself, not the payment"
         elif tr.get("successful") is not True:
             take_ref_reason = "the take-ref tx is not a successful payment"
@@ -351,3 +394,205 @@ def v2_fee_unlock(evidence=None):
                                  else "the intent is only reserved: no payment has been sent" if intent_state == "reserved"
                                  else "no payment-sent signal: refuse until the main payment lands")
     return {"unlock": False, "basis": "no_payment_sent", "reason": reason}
+
+
+# ----- WS35 Addendum 2: the atomic Solana bundled-fee alignment (POASwap #56 contract) -----
+
+def _lamports_eq(a, b):
+    """True when two lamports values (int or decimal string) are the same non-negative u64. Fail closed on junk."""
+    sa, sb = _u64_of(a), _u64_of(b)
+    return sa is not None and sa == sb
+
+
+def _u64_of(v):
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v if v >= 0 else None
+    if isinstance(v, str) and v.strip().isdigit():
+        return int(v.strip())
+    return None
+
+
+def _payer_from_reply(r):
+    funds = r.get("funds") if isinstance(r.get("funds"), dict) else {}
+    for k in ("payer", "from", "signer"):
+        v = funds.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return None
+
+
+def build_v2_prepare_take(offer=None, taker=None, payer=None, wallet_live=True):
+    """WS35 Addendum 2 D1: build POST /api/wallet/v2/prepare-take {offer, taker, payer?} (adds ?wallet=live by default).
+    PURE: no network, no keys. Returns {method, path, headers, body}. body is {offer, taker} plus payer only when given.
+    The contract defines NO bundled_fee request field, so one is never sent (older servers and POASwap flag off stay
+    byte-identical on the wire); opt-in is the planner argument in plan_v2_take_payment. Raises TypeError on a bad offer
+    id or a missing taker, with the same messages as build_v2_wallet_check."""
+    o = _str(offer)
+    if not _OFFER_RE.match(o):
+        raise TypeError("offer must be a 64 hex offer id")
+    t = _str(taker)
+    if not t:
+        raise TypeError("taker is required")
+    body = {"offer": o, "taker": t}
+    p = _str(payer)
+    if payer is not None and p:
+        body["payer"] = p
+    return {"method": "POST", "path": _with_wallet_live(_PREPARE_TAKE_PATH, wallet_live), "headers": {}, "body": body}
+
+
+def read_v2_bundled_fee(prepare_reply):
+    """WS35 Addendum 2 E: parse the additive bundled_fee descriptor on a prepare-take reply. PURE, never raises. Returns
+    {supported, default, chain, tx_version, signer, want_to, want_lamports, fee_vault, fee_lamports, memo_program_id,
+    memo, fee_check_route, reason}. Fail closed: any mismatch gives supported False with a reason, and the caller stays
+    on the 2-tx flow. The want amount and the fee vault are read from the SAME reply (offer.want and fee), never
+    hardcoded; the fee must also equal expected_v2_fee_lamports(want). default is surfaced as sent and is NEVER treated
+    as an opt-in."""
+    r = prepare_reply if isinstance(prepare_reply, dict) else {}
+    bf = r.get("bundled_fee")
+    out = {"supported": False, "default": None, "chain": None, "tx_version": None, "signer": None, "want_to": None,
+           "want_lamports": None, "fee_vault": None, "fee_lamports": None, "memo_program_id": None, "memo": None,
+           "fee_check_route": None, "reason": None}
+    if not isinstance(bf, dict):
+        out["reason"] = "no bundled_fee descriptor"
+        return out
+    out["default"] = bf.get("default")
+    out["chain"] = _str(bf.get("chain")) or None
+    out["tx_version"] = _str(bf.get("tx_version")) or None
+    out["signer"] = _str(bf.get("signer")) or None
+    fc = bf.get("fee_check") if isinstance(bf.get("fee_check"), dict) else {}
+    out["fee_check_route"] = _str(fc.get("route")) or None
+    offer = r.get("offer") if isinstance(r.get("offer"), dict) else {}
+    want = offer.get("want") if isinstance(offer.get("want"), dict) else {}
+    fee = r.get("fee") if isinstance(r.get("fee"), dict) else {}
+    offer_id = _str(offer.get("offer_id"))
+    want_to = _str(want.get("to")) or None
+    want_lamports = _u64_of(want.get("amount") if want.get("amount") is not None else want.get("lamports"))
+    fee_to = _str(fee.get("to")) or None
+    fee_lamports = _u64_of(fee.get("lamports"))
+    out["want_to"] = want_to
+    out["want_lamports"] = str(want_lamports) if want_lamports is not None else None
+    out["fee_vault"] = fee_to
+    out["fee_lamports"] = str(fee_lamports) if fee_lamports is not None else None
+    ins = bf.get("instructions")
+    memo_text = None
+    if isinstance(ins, list) and len(ins) == 3 and isinstance(ins[2], dict):
+        memo_text = ins[2].get("memo")
+    out["memo"] = memo_text if isinstance(memo_text, str) else None
+    out["memo_program_id"] = _str(ins[2].get("program_id")) if isinstance(ins, list) and len(ins) == 3 and isinstance(ins[2], dict) else None
+
+    def fail(reason):
+        out["supported"] = False
+        out["reason"] = reason
+        return out
+
+    if bf.get("supported") is not True:
+        return fail("bundled_fee.supported is not true")
+    if out["chain"] != "solana" or _str(r.get("chain")).lower() != "solana":
+        return fail("bundled_fee is not for Solana")
+    if out["tx_version"] != "legacy":
+        return fail("bundled_fee tx_version must be legacy")
+    if out["signer"] != "payer":
+        return fail("bundled_fee signer must be payer")
+    if out["fee_check_route"] != _FEE_CHECK_ROUTE:
+        return fail("bundled_fee fee_check.route must be " + _FEE_CHECK_ROUTE)
+    if not (isinstance(ins, list) and len(ins) == 3):
+        return fail("bundled_fee must carry exactly 3 instructions")
+    i0, i1, i2 = ins
+    if not (isinstance(i0, dict) and _str(i0.get("program")) == "system" and _str(i0.get("type")) == "transfer"):
+        return fail("instruction 1 must be a system transfer")
+    if not (want_to and _str(i0.get("to")) == want_to and want_lamports is not None and _lamports_eq(i0.get("lamports"), want_lamports)):
+        return fail("instruction 1 must pay offer.want.to the want amount")
+    if not (isinstance(i1, dict) and _str(i1.get("program")) == "system" and _str(i1.get("type")) == "transfer"):
+        return fail("instruction 2 must be a system transfer")
+    exp_fee = expected_v2_fee_lamports(want_lamports) if want_lamports is not None else None
+    if not (fee_to and _str(i1.get("to")) == fee_to and fee_lamports is not None and _lamports_eq(i1.get("lamports"), fee_lamports) and exp_fee is not None and _lamports_eq(fee_lamports, exp_fee)):
+        return fail("instruction 2 must pay fee.to the expected 1% fee")
+    if not (isinstance(i2, dict) and _str(i2.get("program")) == "spl-memo" and _str(i2.get("program_id")) == _MEMO_PROGRAM_ID):
+        return fail("instruction 3 must be the SPL Memo program")
+    memo_ok = verify_v2_fee_memo(out["memo"], offer_id)
+    if not memo_ok["ok"]:
+        return fail(memo_ok["reason"] or "bundled_fee memo does not name this offer")
+    out["supported"] = True
+    out["reason"] = None
+    return out
+
+
+def read_v2_prepare_take(reply, status=None):
+    """WS35 Addendum 2 D3: read a POST /api/wallet/v2/prepare-take reply. PURE, never raises. Returns {ok, gated,
+    unsupported, offer, chain, fee, method, fee_after_take, take_plan, funds, intent, never, code, bundled_fee,
+    bundled_fee_supported}. A 404 not_found / unknown API route is the gated or absent route (gated True). A 409
+    offer_cancelled / offer_filled / paused and a 503 are ok False with the code preserved and no bundling. bundled_fee
+    is the raw additive object when present, else None; bundled_fee_supported is True only when the descriptor passes
+    read_v2_bundled_fee and the reply chain is solana. A missing key (older server, POASwap flag off, ETH, Base) is
+    False, never an error. Every existing key is passed through unchanged."""
+    r = reply if isinstance(reply, dict) else {}
+    http = _http_status(r, status)
+    code = _str(r.get("code")) or None
+    bf_raw = r.get("bundled_fee") if isinstance(r.get("bundled_fee"), dict) else None
+    out = {"ok": False, "gated": False, "unsupported": False, "offer": r.get("offer"), "chain": _str(r.get("chain")).lower() or None,
+           "fee": r.get("fee"), "method": _str(r.get("method")) or None, "fee_after_take": _as_bool(r.get("fee_after_take")),
+           "take_plan": r.get("take_plan"), "funds": r.get("funds"), "intent": r.get("intent"), "never": r.get("never"),
+           "code": code, "bundled_fee": bf_raw, "bundled_fee_supported": False}
+    if code in ("not_found", "unknown API route") or http == 404:
+        return {**out, "gated": True}
+    if code in ("offer_cancelled", "offer_filled", "paused") or http == 503:
+        return out
+    out["bundled_fee_supported"] = bool(read_v2_bundled_fee(r)["supported"])
+    out["ok"] = r.get("offer") is not None or bool(r.get("take_plan"))
+    return out
+
+
+def plan_v2_take_payment(prepare_reply, bundled_fee=False):
+    """WS35 Addendum 2 F1: plan how to pay a v2 take. PURE: builds no bytes, signs nothing, sends nothing; it returns a
+    description the caller's own wallet builds and signs.
+      bundled_fee False (default): {mode: "separate_fee", instructions: None, fee_step: "v2/fee after the payment", ...},
+        the 2-tx flow exactly as today.
+      bundled_fee True and supported: {mode: "bundled_fee", tx_version, signer, instructions (the 3 validated), submit
+        {ref, raw}, fee_check {offer, payer, chain, txid}, fee_step "none: do not call v2/fee", fallback "separate_fee"}.
+      bundled_fee True but not supported: mode separate_fee, bundled_fee_requested True, bundled_fee_supported False,
+        reason. Never guess a bundled layout the server did not describe."""
+    r = prepare_reply if isinstance(prepare_reply, dict) else {}
+    offer = r.get("offer") if isinstance(r.get("offer"), dict) else {}
+    offer_id = _str(offer.get("offer_id")) or None
+    separate = {"mode": "separate_fee", "instructions": None, "fee_step": "v2/fee after the payment",
+                "submit": {"ref": "the main payment signature", "raw": "base64(signedTx)"}, "fallback": None}
+    if not bundled_fee:
+        return separate
+    desc = read_v2_bundled_fee(r)
+    if not desc["supported"]:
+        return {**separate, "bundled_fee_requested": True, "bundled_fee_supported": False, "reason": desc["reason"]}
+    ins = (r.get("bundled_fee") or {}).get("instructions")
+    return {"mode": "bundled_fee", "tx_version": "legacy", "signer": "payer", "instructions": ins,
+            "submit": {"ref": "bundled payment signature", "raw": "base64(signedTx)"},
+            "fee_check": {"offer": offer_id, "payer": _payer_from_reply(r), "chain": "solana", "txid": "bundled payment signature"},
+            "fee_step": "none: do not call v2/fee", "fallback": "separate_fee",
+            "bundled_fee_requested": True, "bundled_fee_supported": True, "reason": None}
+
+
+def v2_fee_next_step(plan=None, fee_check=None, payment_landed=None):
+    """WS35 Addendum 2 G1: the next step after a take. PURE. Returns {next, reason} where next is one of "fee_check",
+    "done", "wait", "separate_fee", "stop". For a separate-fee plan it returns separate_fee (today's v2/fee flow,
+    unchanged). For a bundled plan: wait until the bundled payment has landed; then fee_check (call build_v2_fee_check
+    with txid = the bundled signature and chain solana); paid -> done (never call v2/fee); pending -> wait (poll gently);
+    failed/short/missing after the payment landed -> stop (re-read status, the vault may already be credited, the caller
+    decides, never auto-send a separate fee); a 409 tx_reused / bad_chain -> stop."""
+    p = plan if isinstance(plan, dict) else {}
+    if p.get("mode") != "bundled_fee":
+        return {"next": "separate_fee", "reason": "not a bundled plan: use the separate v2/fee flow (v2_fee_unlock, build_v2_fee, fee-check)"}
+    landed = payment_landed_mark(payment_landed) is True
+    if not landed:
+        return {"next": "wait", "reason": "the bundled payment has not landed yet: never send a separate fee while it may still land"}
+    fc = fee_check if isinstance(fee_check, dict) else None
+    if fc is None:
+        return {"next": "fee_check", "reason": "the bundled payment landed: verify it with fee-check (txid = the bundled signature, chain solana)"}
+    if fc.get("stop") is True or fc.get("reused") is True or fc.get("bad_chain") is True:
+        return {"next": "stop", "reason": "fee-check returned tx_reused / bad_chain: stop and re-read status"}
+    if fc.get("paid") is True:
+        return {"next": "done", "reason": "fee-check reports paid: done, do not call v2/fee"}
+    if fc.get("pending") is True:
+        return {"next": "wait", "reason": "fee-check reports pending: poll gently, bounded"}
+    if fc.get("unpaid") is True or fc.get("paid") is False:
+        return {"next": "stop", "reason": "fee-check is failed/short/missing after the bundled payment landed: re-read status, the vault may already be credited; the caller decides, never auto-send a separate fee"}
+    return {"next": "wait", "reason": "fee-check state is not yet conclusive: wait and re-check"}

@@ -557,10 +557,49 @@ def _addr_load_bg(a, crawler=None):
     try: _addr_load(a, crawler)
     finally: db.release()
 
-def _addr_load(a, crawler=None):
+R15_REFRESH_MIN_S = 60   # WS35 Addendum 1 B: the per-address floor for a swap-active background refresh (vs ADDR_MIN_S 300)
+
+def _r15_mm_on():
+    try:
+        from . import swapv2 as _V2
+        return _V2.r15_mm_on()
+    except Exception:
+        return False
+
+def addr_cached_copy(a):
+    """WS35 Addendum 1 B: (copy, read_at) from the in-memory _addr_cache for this address if present and not past
+    ADDR_STALE, else (None, None). NO upstream read and NO DB write: used by the quote, which must build address_balance
+    from local data and _addr_cache only."""
+    now = time.time()
+    with _addr_lock:
+        hit = _addr_cache.get(a)
+    if hit and now - hit[2] < ADDR_STALE:
+        return hit[1], hit[2]
+    return None, None
+
+def addr_refresh_r15(a, ip=None):
+    """WS35 Addendum 1 B: one bounded background address read for a swap-active address whose balance lags. Single flight
+    via _addr_inflight (shared with the request-path read), a 60 s per-address floor instead of 300 s for this case only,
+    and the existing per-client (when ip is passed), endpoint and global on-demand budgets. Off the request thread; no DB
+    write here beyond what _addr_load already does (upsert_txs nowait). A no-op with the flag off."""
+    if not _r15_mm_on():
+        return
+    with _addr_lock:
+        if a in _addr_inflight:
+            return   # a request-path read or another refresh is already in flight for this address
+        _addr_inflight[a] = threading.Event()   # _addr_load pops it and sets the event in its finally
+    try:
+        if ip:
+            I.CLIENT.ip = ip   # keep the per-client on-demand budget for the triggering client
+        I.CLIENT.crawler = False
+        _addr_load(a, addr_min_s=R15_REFRESH_MIN_S)
+    finally:
+        db.release()
+
+def _addr_load(a, crawler=None, addr_min_s=None):
     if crawler is not None: I.CLIENT.crawler = crawler   # a background refresh keeps the request's crawler flag
     try:
-        d = I.fetch_ondemand(f"/api/explorer/address/{a}", I.ADDR_EP, a)
+        d = I.fetch_ondemand(f"/api/explorer/address/{a}", I.ADDR_EP, a, **({"addr_min_s": addr_min_s} if addr_min_s is not None else {}))
         empty = isinstance(d, dict) and not d.get("txs") and float(d.get("balance") or 0) == 0
         with _addr_lock:
             now = time.time(); _addr_cache[a] = (now + (ADDR_EMPTY_TTL - ADDR_TTL if empty else 0), d, now)   # (freshness stamp, copy, read at)
@@ -592,6 +631,27 @@ def roster_covers(a, now=None):
     last_close = max((int(e.get("ts") or 0) for e in A.segment_closes(SG.CURRENT)), default=0)
     return last_close < sat - 60
 
+def _r15_prefer_cache(a, hit0, now):
+    """WS35 Addendum 1 B: True when the in-memory address copy (hit0) should be preferred over the agent list row even
+    though roster_covers would skip the read, i.e. the flag is on and the cached copy reflects a later checkpoint than
+    the roster row (_explorer_wins). Returning True lets address_read fall through so the normal cache path serves the
+    newer copy (stale-while-revalidate). Local only; no upstream read."""
+    if not (_r15_mm_on() and hit0 and now - hit0[2] < ADDR_STALE):
+        return False
+    try:
+        acc = db.q1("SELECT balance_s, balance, last_seen FROM accounts WHERE addr=?", (a,))
+        if not acc or not acc["last_seen"]:
+            return False
+        sat = int(acc["last_seen"])
+        stored = acc["balance_s"] if acc["balance_s"] is not None else (None if acc["balance"] is None else f'{float(acc["balance"]):.6f}')
+        d = hit0[1]
+        live = d.get("balance") if isinstance(d, dict) else None
+        if live is None or stored is None:
+            return False
+        return bool(_explorer_wins(live, stored, sat, hit0[2], _explorer_cp(d), now=now, addr=a))
+    except Exception:
+        return False
+
 def address_read(a):
     """(copy, error, read_at): the minepoa.com address copy and when it was read. A cached copy read more than
     ADDR_STALE s ago is dropped and never returned, so a failed or refused live read cannot surface an old balance.
@@ -603,8 +663,10 @@ def address_read(a):
     if not (hit0 and now - hit0[0] < ADDR_TTL):
         try: cov = roster_covers(a, now)
         except Exception: cov = False
-        if cov: _roster_skips[0] += 1; return None, None, None
-        _roster_skips[1] += 1
+        if cov and not _r15_prefer_cache(a, hit0, now):
+            _roster_skips[0] += 1; return None, None, None
+        if not cov:
+            _roster_skips[1] += 1
     with _addr_lock:
         hit = _addr_cache.get(a)
         if hit and now - hit[2] >= ADDR_STALE: _addr_cache.pop(a, None); hit = None   # too old to show: drop it

@@ -26,10 +26,10 @@ def v2row(**o):
 
 class Premainnet(unittest.TestCase):
     def test_14_versions(self):
-        self.assertEqual(poascan.__version__, "0.10.2")
+        self.assertEqual(poascan.__version__, "0.10.3")
         with open(os.path.join(HERE, "..", "pyproject.toml")) as f:
-            self.assertEqual(re.search(r'(?m)^version\s*=\s*"([^"]+)"', f.read()).group(1), "0.10.2")
-        self.assertEqual(poascan.sdk_user_agent("myapp/1.0"), "myapp/1.0 poascan-sdk/0.10.2")
+            self.assertEqual(re.search(r'(?m)^version\s*=\s*"([^"]+)"', f.read()).group(1), "0.10.3")
+        self.assertEqual(poascan.sdk_user_agent("myapp/1.0"), "myapp/1.0 poascan-sdk/0.10.3")
 
     def test_12_canonical(self):
         c = poascan.poa_canonical
