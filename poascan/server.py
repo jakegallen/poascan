@@ -441,6 +441,7 @@ def api(path, qs):
             return row, False
         p = G.profile(a); d, err, at = V.address_read(a)
         bb = V.address_balance(a, d, at)   # the newer of the address read and the agent list row (15 min old at most)
+        bb = V.balance_with_account(a, bb)   # WS36 item 4 (flag off: no-op): fold the cached /api/account balance into the top-level balance (and so spendable_est below); no upstream read on this path
         from . import strain as _ST   # a notice in place of the address read: the balance shown is the last real copy
         stale = bool(bb.get("stale") or _ST.for_endpoint("/api/explorer/address/:addr") or (bb["source"] == "agents" and _ST.for_endpoint("/api/agents")))
         from . import rewardbasis as RB
@@ -2897,12 +2898,14 @@ class H(BaseHTTPRequestHandler):
         the swap-aware refresh hint when the local copy lags a stored swap change."""
         d, at = V.addr_cached_copy(addr)   # WS35 Addendum 1 B: prefer the newer in-memory copy over the agent list row; no upstream read on the quote request
         bb = V.address_balance(addr, d, at)
+        bb = V.balance_with_account(addr, bb)   # WS36 item 4 (flag off: no-op): fold the cached /api/account balance, which the quote never consulted; no upstream read
         out = dict(address=addr, balance=bb.get("balance"), balance_as_of=bb.get("as_of"),
                    balance_source=bb.get("source"), balance_stale=bool(bb.get("stale")))
         try:
             from . import swapbalance as _SB   # WS35 Addendum 1 B (flag gated inside): swap-active staleness, no upstream read on the quote request
             _ip = self.client_ip()
             _SB.apply_swap_aware(out, addr, bb, SW.addr_change_ts(addr), refresh=lambda ad: V.addr_refresh_r15(ad, ip=_ip))
+            _SB.refresh_if_stale(out, addr, refresh=lambda ad: V.addr_refresh_r15(ad, ip=_ip))   # WS36 item 4 (flag off: no-op): a stale balance outside the swap window still schedules one bounded refresh
         except Exception:
             pass
         return out
