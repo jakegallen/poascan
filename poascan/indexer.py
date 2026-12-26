@@ -1248,15 +1248,18 @@ def fetch_tx(tid, endpoint, timeout):
         except Busy as e: last = e
     raise missing or last or Missing("not found")
 
-def fetch_ondemand(path, endpoint, key):
-    """One visitor-triggered read (see the block comment above). key is the tx id or address."""
+def fetch_ondemand(path, endpoint, key, addr_min_s=None):
+    """One visitor-triggered read (see the block comment above). key is the tx id or address. WS35 Addendum 1 B:
+    addr_min_s lets a swap-active address background refresh use a 60 s per-address floor for the ADDR_EP recent-hit
+    check instead of the default ADDR_MIN_S (300 s); every other caller passes None and keeps 300 s. The per-client,
+    endpoint and global budgets still apply."""
     if not (TX_ID.match(key) if endpoint == TX_EP else ADDR_ID.match(key)): raise Missing("not a valid id")
     k = neg_get(endpoint + key)
     if k: raise k("not found (cached)" if k is Missing else "upstream failed recently (cached)")
     if crawler(): deny(endpoint, "visitor_cap:crawler"); raise Limited("crawler page view: served from the archive", 300)
     if not can_fetch(endpoint): deny(endpoint, "backoff"); raise Busy("upstream backing off")
     if endpoint == ADDR_EP:
-        w = _recent_hit(endpoint + key, ADDR_MIN_S)
+        w = _recent_hit(endpoint + key, addr_min_s if (isinstance(addr_min_s, (int, float)) and not isinstance(addr_min_s, bool) and addr_min_s > 0) else ADDR_MIN_S)
         if w: deny(endpoint, "visitor_cap:recent"); raise Limited("read recently; the cached copy is current enough", w)
     if endpoint == ACCOUNT_EP:
         w = _recent_hit(endpoint + key, ACCOUNT_MIN_S)

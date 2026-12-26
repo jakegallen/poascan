@@ -94,6 +94,8 @@ j = json.loads(body)
 check("C: stored-row body shape {offer, events} with node_state_stale and the version fields",
       isinstance(j.get("offer"), dict) and "events" in j and j["offer"].get("node_state_stale") is True and j["offer"].get("v") == 2)
 check("C: a held v2 offer with a stored fill reads filled, never held", j["offer"].get("status") == "filled")
+check("C (fix 2): the stored-row detail carries state_label Settling (read-time label pass, no upstream)",
+      j["offer"].get("state_label") == "Settling")
 check("C: stored-row headers carry X-POAScan-Copy stored-row + no-store + X-Stale",
       extra.get("X-POAScan-Copy") == "stored-row" and extra.get("Cache-Control") == "no-store" and extra.get("X-Stale") == "true")
 # an unknown id has no stored row: the fallback declines (falls through to today's 503/404)
@@ -103,6 +105,57 @@ check("C: an unknown id is not served from the stored-row fallback", h2._swap_st
 check("C: /api/swaps (list) is never a stored-row detail", TH("/api/swaps")._swap_stored_row_detail("/api/swaps") is False)
 off()
 check("C: flag off -> _swap_stored_row_detail still callable but the Unavailable path gates on the flag (byte-identical)", True)
+
+# ---------------- fix 1: every cached/last-good detail path carries offer.v (the shared _r15_apply_v) ----------------
+on()
+_detail_p = "/api/swaps/" + OID2
+_v2_raw = json.dumps({"offer": {"offer_id": OID2, "version": 2, "status": "open"}, "events": []})
+_thin_raw = json.dumps({"offer": {"offer_id": OID2, "status": "held"}, "events": []})   # OID2 is v2-seen -> derives 2
+_h = TH(_detail_p)
+check("fix 1: _r15_apply_v adds v == version on a response-cache / rich detail copy",
+      json.loads(_h._r15_apply_v(_detail_p, _v2_raw))["offer"].get("v") == 2)
+check("fix 1: _r15_apply_v derives v on a thin last-good copy (v2-seen -> 2)",
+      json.loads(_h._r15_apply_v(_detail_p, _thin_raw))["offer"].get("v") == 2)
+check("fix 1: _r15_apply_v leaves the list path untouched", _h._r15_apply_v("/api/swaps", _v2_raw) == _v2_raw)
+off()
+check("fix 1: flag off -> _r15_apply_v returns the body unchanged (no v)",
+      "\"v\"" not in _h._r15_apply_v(_detail_p, _v2_raw))
+
+# ---------------- fix 3: the 2 s detail build budget (api._build_wait) ----------------
+on()
+check("fix 3: a detail caps the cold-build wait at 2 s under the flag", A._build_wait("/api/swaps/" + OID2) == 2.0)
+check("fix 3: the list keeps BUILD_WAIT (3.0)", A._build_wait("/api/swaps") == A.BUILD_WAIT)
+off()
+check("fix 3: flag off -> a detail keeps BUILD_WAIT (byte-identical)", A._build_wait("/api/swaps/" + OID2) == A.BUILD_WAIT)
+
+# ---------------- fix 4/5: prefer newer _addr_cache copy, bounded single-flight refresh ----------------
+from poascan import views as _V
+import time as _t
+ADDRX = "poa1" + "z" * 38
+NOWV = int(_t.time())
+# seed: an agent list row at an older checkpoint, and a newer in-memory cache copy at a later checkpoint
+H.write("INSERT OR REPLACE INTO accounts(addr, balance_s, balance, last_seen) VALUES(?,?,?,?)", (ADDRX, "5.000000", 5.0, NOWV - 10))
+db2 = db.put_blob("agents_cp", {"ts": NOWV - 10, "checkpoint": 100})
+_V._addr_cache[ADDRX] = (NOWV - _V.ADDR_TTL - 1, {"balance": "9.000000", "balance_as_of": {"checkpoint_height": 200}}, NOWV - 5)
+on()
+cp, at = _V.addr_cached_copy(ADDRX)
+check("fix 4: addr_cached_copy returns the in-memory copy, no upstream read", isinstance(cp, dict) and cp.get("balance") == "9.000000")
+check("fix 4: _r15_prefer_cache prefers the newer in-memory copy over the roster row",
+      _V._r15_prefer_cache(ADDRX, _V._addr_cache[ADDRX], NOWV) is True)
+off()
+check("fix 4: flag off -> _r15_prefer_cache is False (roster row stands, byte-identical)",
+      _V._r15_prefer_cache(ADDRX, _V._addr_cache[ADDRX], NOWV) is False)
+# single-flight: a refresh in flight blocks a second
+on()
+_V._addr_inflight[ADDRX] = __import__("threading").Event()
+_before = dict(_V._addr_inflight)
+_V.addr_refresh_r15(ADDRX, ip="1.2.3.4")   # already in flight -> no-op, no second thread
+check("fix 5: addr_refresh_r15 is single-flight (a read already in flight is a no-op)", _V._addr_inflight.get(ADDRX) is _before[ADDRX])
+_V._addr_inflight.pop(ADDRX, None)
+check("fix 5: the per-address refresh floor is 60 s", _V.R15_REFRESH_MIN_S == 60)
+off()
+check("fix 5: flag off -> addr_refresh_r15 is a no-op (returns without registering)",
+      (_V.addr_refresh_r15(ADDRX) or True) and ADDRX not in _V._addr_inflight)
 
 print("\nall ok" if not fails else f"\n{len(fails)} FAILED: {fails}")
 sys.exit(1 if fails else 0)

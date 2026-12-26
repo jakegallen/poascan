@@ -414,6 +414,20 @@ def api(path, qs):
         if AL.want_light():
             row = AL.payload(a, reason="busy")
             if not row: raise NotFound("address not found")
+            if _r15_srv():
+                # WS35 Addendum 1 B (flag off: unchanged): even under load, prefer a newer in-memory address copy over the
+                # agent list row and mark a swap-active address stale, all from local data (no upstream read on the request).
+                try:
+                    _d, _at = V.addr_cached_copy(a)
+                    if _d is not None:
+                        _bb = V.address_balance(a, _d, _at)
+                        row["balance"], row["balance_as_of"], row["balance_source"] = _bb.get("balance"), _bb.get("as_of"), _bb.get("source")
+                    from . import swapbalance as _SB
+                    _ip = getattr(I.CLIENT, "ip", None)
+                    _SB.apply_swap_aware(row, a, dict(as_of=row.get("balance_as_of")), SW.addr_change_ts(a),
+                                         refresh=lambda ad: V.addr_refresh_r15(ad, ip=_ip))
+                except Exception:
+                    pass
             return row, False
         p = G.profile(a); d, err, at = V.address_read(a)
         bb = V.address_balance(a, d, at)   # the newer of the address read and the agent list row (15 min old at most)
@@ -462,8 +476,9 @@ def api(path, qs):
                           balance_source=out.get("balance_source"), rewards_total=out.get("rewards_total")))
         try:
             from . import swapbalance as _SB   # WS35 Addendum 1 B (flag off: no-op): swap-aware staleness + bounded off-thread refresh
+            _ip = getattr(I.CLIENT, "ip", None)
             _SB.apply_swap_aware(out, a, dict(as_of=out.get("balance_as_of")), SW.addr_change_ts(a),
-                                 refresh=lambda ad: V._addr_load_bg(ad))
+                                 refresh=lambda ad: V.addr_refresh_r15(ad, ip=_ip))
         except Exception:
             pass
         return out, False
@@ -2512,14 +2527,9 @@ class H(BaseHTTPRequestHandler):
         if not oid:
             return False
         try:
-            from .swap import store as _S
-            r = _S.offer(oid)   # store.effective applied: honours expiry and the WS35 item 1 read-time fill rule
-            if not r:
+            body = SW.stored_row_detail(oid)   # effective + WS35 item 1 fill rule + read-time state_label + version fields, all local
+            if not body:
                 return False
-            ev = [{k: e[k] for k in ("txid", "kind", "addr", "ts", "final")} for e in _S.events(oid) if not e.get("dropped")]
-            offer = dict(r)
-            offer["node_state_stale"] = True
-            body = SW.apply_detail_version({"offer": offer, "events": ev})
             body.setdefault("meta", AG.meta())
         except Exception:
             return False
@@ -2613,16 +2623,24 @@ class H(BaseHTTPRequestHandler):
                               {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*"})
                     return True
                 lg = json.dumps(rows, default=str)
-        if _r15_srv() and p != "/api/swaps":   # WS35 Addendum 1 A (flag off: unchanged): a served detail copy carries offer.v == offer.version, derived locally for a thin copy
-            try:
-                _b = json.loads(lg)
-                if isinstance(_b, dict) and isinstance(_b.get("offer"), dict):
-                    lg = json.dumps(SW.apply_detail_version(_b), default=str)
-            except Exception:
-                pass
+        lg = self._r15_apply_v(p, lg)   # WS35 Addendum 1 A (flag off: unchanged): a served detail copy carries offer.v == offer.version, derived locally for a thin copy
         self.send(200, lg, "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*",
                   "X-Stale": "true", "Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "X-POAScan-Copy": "last-good"})
         return True
+    def _r15_apply_v(self, p, raw):
+        """WS35 Addendum 1 A (flag off: returns raw unchanged): the detail JSON string with offer.v == offer.version
+        applied on a shallow copy at serve time, derived locally for a thin copy. raw is the stored JSON string; a list
+        path (/api/swaps) or a parse failure returns raw unchanged. Used by every detail last-good and cached serve path
+        so each one carries both fields."""
+        if not (_r15_srv() and p != "/api/swaps"):
+            return raw
+        try:
+            b = json.loads(raw)
+            if isinstance(b, dict) and isinstance(b.get("offer"), dict):
+                return json.dumps(SW.apply_detail_version(b), default=str)
+        except Exception:
+            pass
+        return raw
     def _swap_cache_serve(self):
         """WS28 item C1: serve GET /api/swaps or /api/swaps/<id> from the SW response cache with no heavy slot when a
         fresh copy exists (never a cold build). Returns True when it answered, False to fall through to normal gating
@@ -2674,7 +2692,7 @@ class H(BaseHTTPRequestHandler):
                     hit = _swap_detail_lg_hit(_swap_detail_oid(p))
                 if hit is not None and hit[1] <= _SWAP_LASTGOOD_MAX_AGE_R10 and not self._detail_lastgood_stale_r12(p, hit[0]):
                     _swap_bg_rebuild(p)
-                    self.send(200, hit[0], "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*",
+                    self.send(200, self._r15_apply_v(p, hit[0]), "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*",   # WS35 Addendum 1 A: the id-keyed/per-path last-good detail carries offer.v
                               "X-Stale": "true", "Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "X-POAScan-Copy": "last-good"})
                     return True
             return False
@@ -2713,6 +2731,7 @@ class H(BaseHTTPRequestHandler):
         _raw = json.dumps(d, default=str)
         if _round8_or_9_swap_api(p):
             _swap_lastgood_put(p, _raw)
+        _raw = self._r15_apply_v(p, _raw)   # WS35 Addendum 1 A: the response-cache detail copy carries offer.v == offer.version (last-good is stored before this, unchanged off-flag)
         self.send(200, self.prep(_raw, "application/json"), "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc}))
         return True
     def _health_budgeted(self, path, qs):
@@ -2840,12 +2859,14 @@ class H(BaseHTTPRequestHandler):
         """WS35 item 3 / Addendum 1 B: the quote's address_balance from local data and the in-memory address cache only
         (no upstream read on the quote request). Same fields as /api/v1/address/<addr>'s balance, with balance_stale and
         the swap-aware refresh hint when the local copy lags a stored swap change."""
-        bb = V.address_balance(addr)
+        d, at = V.addr_cached_copy(addr)   # WS35 Addendum 1 B: prefer the newer in-memory copy over the agent list row; no upstream read on the quote request
+        bb = V.address_balance(addr, d, at)
         out = dict(address=addr, balance=bb.get("balance"), balance_as_of=bb.get("as_of"),
                    balance_source=bb.get("source"), balance_stale=bool(bb.get("stale")))
         try:
             from . import swapbalance as _SB   # WS35 Addendum 1 B (flag gated inside): swap-active staleness, no upstream read on the quote request
-            _SB.apply_swap_aware(out, addr, bb, SW.addr_change_ts(addr))
+            _ip = self.client_ip()
+            _SB.apply_swap_aware(out, addr, bb, SW.addr_change_ts(addr), refresh=lambda ad: V.addr_refresh_r15(ad, ip=_ip))
         except Exception:
             pass
         return out
