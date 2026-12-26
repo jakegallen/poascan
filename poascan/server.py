@@ -211,6 +211,16 @@ def _r15_srv():
     except Exception:
         return False
 
+def _r16_srv():
+    """WS36: POASCAN_WS36_R16_FIXES on (exact "1"). Like the WS35 helper it is NOT gated under POASCAN_SWAP_V2 (items 3
+    and 4 cover the site-wide /tx and /address negative cache and the address balance). Off by default, so every server
+    response, header, status code, cache entry and boot order is byte-identical to 708afa43."""
+    try:
+        from . import swapv2 as _SV2
+        return _SV2.r16_fixes_on()
+    except Exception:
+        return False
+
 def _cli_versions():
     """WS33 item 4a: (cli_latest, cli_min_supported) from the POASwap flag copy POAScan already holds (swapflag.current
     copies them only under the Round 12 flag, each as valid semver), or (None, None). No new POASwap read. Read-only.
@@ -884,6 +894,23 @@ def _r15_txaddr_neg_body(p, data):
     tx or address indexed seconds later is never masked by a cached miss. Only consulted when the WS35 flag is on."""
     return bool(API_TXADDR_404.match(p or "") and isinstance(data, dict)
                 and (data.get("found") is False or data.get("available") is False))
+# WS36 item 3 (F-12 negative caching): the tx API route only (the /api/v1 alias is folded by _norm before here). Item 3
+# is tx-scoped; the address routes are left to the Cloudflare edge proposal documented in the PR.
+TX_API_RX = re.compile(r"^/api/tx/[0-9a-fA-F]{64}$")
+def _r16_tx_negative(code, body, ctype):
+    """WS36 item 3 (pure): True when a tx API response is negative or unavailable and must never be edge- or
+    browser-cached: an HTTP 404, 429 or 503, or an HTTP 200 whose JSON body carries found false or available false (the
+    live F-12 case: tx_api returns 200 found:false, available:false, node:paused while the lookup is paused). A positive
+    found transaction is not matched and keeps its current caching. Never raises."""
+    if code in (404, 429, 503):
+        return True
+    if code == 200 and "json" in (ctype or ""):
+        try:
+            d = json.loads(body) if isinstance(body, (str, bytes, bytearray)) else body
+        except Exception:
+            return False
+        return bool(isinstance(d, dict) and (d.get("found") is False or d.get("available") is False))
+    return False
 _fci_seen = [False]
 # 1.26.441: Agent pages for search crawlers (Googlebot may crawl /address/ again). A small LRU of rendered copies, its own
 # byte budget so it never evicts visitor pages, one crawler render at a time, and a long Retry-After when that one is busy.
@@ -1605,7 +1632,8 @@ class H(BaseHTTPRequestHandler):
                 # WS33 item 4a: with the Round 12 flag on the advertised latest is 0.10.1; off it stays SDK_LATEST (0.10.0), byte-identical.
                 # WS34 item 6: with the hardening flag on the advertised latest is 0.10.2.
                 # WS35: with the WS35 flag on the advertised latest is 0.10.3.
-                hdr.setdefault("X-POA-SDK-Latest", _SV2R11.sdk_latest_for(_r12, _hardening_srv(), _r15_srv()))
+                # WS36: with the WS36 flag on the advertised latest is 0.10.4.
+                hdr.setdefault("X-POA-SDK-Latest", _SV2R11.sdk_latest_for(_r12, _hardening_srv(), _r15_srv(), _r16_srv()))
                 _exp = hdr.get("Access-Control-Expose-Headers")
                 if "X-POA-SDK-Latest" not in (_exp or ""):
                     hdr["Access-Control-Expose-Headers"] = (_exp + ", X-POA-SDK-Latest") if _exp else "X-POA-SDK-Latest"
@@ -1626,6 +1654,13 @@ class H(BaseHTTPRequestHandler):
         # 1.26.241: a response that names no cache policy is never cached, by a browser or a CDN edge (errors, 429s,
         # the WebSocket refusals, CSV exports): only routes that send Cache-Control themselves are cacheable
         if "Cache-Control" not in hdr: hdr["Cache-Control"] = "no-store"
+        if _r16_srv():   # WS36 item 3 (flag off: no-op): the ONE guarantee that every negative or unavailable tx response
+            # (200 found/available false, 404, 429, 503), GET or HEAD, gzipped or not, never sticks at the browser or the
+            # edge, so a tx indexed seconds later is not masked by a cached miss. The origin set two of these under WS35;
+            # WS36 adds Cloudflare-CDN-Cache-Control and makes H.send the single chokepoint. Positive found transactions
+            # keep their current caching. The edge cache rule itself is Jake's change, documented in the PR, not here.
+            if TX_API_RX.match(self._norm()) and _r16_tx_negative(code, body, ctype):
+                hdr["Cache-Control"] = "no-store"; hdr["CDN-Cache-Control"] = "no-store"; hdr["Cloudflare-CDN-Cache-Control"] = "no-store"
         if gz:
             if pre is not None and len(pre) > 2 and pre[2] is not None: b = pre[2]
             else:
@@ -2008,7 +2043,7 @@ class H(BaseHTTPRequestHandler):
         if not _round11_srv():
             return {}
         from . import swapv2 as _SV2
-        return {"X-POA-SDK-Latest": _SV2.sdk_latest_for(_round12_srv(), _hardening_srv(), _r15_srv())}
+        return {"X-POA-SDK-Latest": _SV2.sdk_latest_for(_round12_srv(), _hardening_srv(), _r15_srv(), _r16_srv())}
     def _cli_426(self):
         """WS33 item 4b: HTTP 426 when the Round 12 flag is on, the request is a GET or HEAD on /api/ or /api/v1/ (never
         /api/health, pages or static files), and the User-Agent carries a join-with-anything/<ver> token with valid
@@ -2073,7 +2108,8 @@ class H(BaseHTTPRequestHandler):
             return False
         _h = _hardening_srv()
         _r15 = _r15_srv()   # WS35: advertise 0.10.3 in the 426 body and header when the WS35 flag is on
-        adv = _SV2.sdk_latest_for(_round12_srv(), _h, _r15) if (_h or _r15) else _SV2.SDK_LATEST
+        _r16 = _r16_srv()   # WS36: advertise 0.10.4 in the 426 body and header when the WS36 flag is on
+        adv = _SV2.sdk_latest_for(_round12_srv(), _h, _r15, _r16) if (_h or _r15 or _r16) else _SV2.SDK_LATEST
         body = json.dumps(_SV2.sdk_426_body(adv))
         self.send(426, body, "application/json", {"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store",
                   "X-API-Version": AG.VERSION, "X-POA-SDK-Latest": adv,
@@ -3203,6 +3239,8 @@ class H(BaseHTTPRequestHandler):
                     return self.send(200, json.dumps(dict(body, meta=m), default=str), "application/json", hd)
                 ck = (p, _micro_ck(p, qs), fmt, SG.selected(), SG.explicit())   # 1.26.280: a canonical key, not the raw query, so ?x=random is not a fresh miss; SG.selected() keeps archived segments (?segment=) apart (it is popped from qs before here)
                 hit = _micro_get(ck)
+                if hit and _r16_srv() and TX_API_RX.match(p) and _r16_tx_negative(200, hit[0], "application/json"):
+                    hit = None   # WS36 item 3 (flag off: no-op): never serve a pre-existing micro-cached negative tx answer; discard it and rebuild so the no-store guarantee applies
                 if hit: return self.send(200, hit[0], "application/json", hit[1], pre=hit)
                 try: data, is_list = api(p, qs)
                 except NotFound as e:
