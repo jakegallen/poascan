@@ -17,6 +17,13 @@ _lock = threading.Lock()
 LAST_MAX = 4096
 STALE_AFTER_S = 20 * 60   # agent list is read every 15 min; older than 20 min is stale (same window as the address page)
 
+def _r16_fixes_on():
+    try:
+        from . import swapv2 as _V2
+        return _V2.r16_fixes_on()
+    except Exception:
+        return False
+
 def want_light():
     return bool(getattr(_flag, "on", False))
 
@@ -88,6 +95,16 @@ def payload(addr, reason="cache"):
         bal = prior["balance"]
         as_of = prior.get("balance_as_of") or prior.get("as_of")
         source = "last_known"
+    if _r16_fixes_on():   # WS36 item 4 (flag off: no-op): fold the cached /api/account balance here too, before spendable_est is derived from bal; no upstream read
+        try:
+            from . import accountlive as _ALV
+            _acc, _acc_at = _ALV.cached_copy(a)
+            _exp_ts = as_of if isinstance(as_of, int) else None
+            _ch = _ALV.choose_balance(a, _acc, _acc_at, bal, None, _exp_ts, None, SG.CURRENT)
+            if _ch["use"]:
+                bal = _ch["balance"]; source = _ch["source"]; as_of = _ch["as_of"]
+        except Exception:
+            pass
     sp = lk = rsum = None
     vest_src = None
     if rb is not None:

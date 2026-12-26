@@ -566,6 +566,32 @@ def _r15_mm_on():
     except Exception:
         return False
 
+def _r16_fixes_on():
+    try:
+        from . import swapv2 as _V2
+        return _V2.r16_fixes_on()
+    except Exception:
+        return False
+
+def balance_with_account(a, bb, now=None, acc=None, acc_at=None):
+    """WS36 item 4 (flag off: returns bb unchanged, byte-identical to 708afa43): fold the cached /api/account document
+    into the explorer-derived balance bb (from address_balance), choosing the newest valid same-current-segment value.
+    The account endpoint had the correct live balance in Round 16 while the explorer copy was stale, and the quote never
+    consulted it. No upstream read and no DB write: the account copy comes from accountlive.cached_copy unless the caller
+    passes a doc it already read (the full address route). stale stays consistent with the chosen source."""
+    if not _r16_fixes_on() or not isinstance(bb, dict):
+        return bb
+    from . import accountlive as _AL
+    if acc is None:
+        try: acc, acc_at = _AL.cached_copy(a)
+        except Exception: acc, acc_at = None, None
+    ch = _AL.choose_balance(a, acc, acc_at, bb.get("balance"), bb.get("as_of_checkpoint"), bb.get("as_of"),
+                            bb.get("segment"), SG.CURRENT, now=now)
+    if not ch["use"]:
+        return bb
+    return dict(bb, balance=ch["balance"], as_of=ch["as_of"], source=ch["source"], stale=ch["stale"],
+                as_of_checkpoint=ch["checkpoint"], segment=SG.CURRENT)
+
 def addr_cached_copy(a):
     """WS35 Addendum 1 B: (copy, read_at) from the in-memory _addr_cache for this address if present and not past
     ADDR_STALE, else (None, None). NO upstream read and NO DB write: used by the quote, which must build address_balance

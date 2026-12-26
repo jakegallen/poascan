@@ -26,6 +26,37 @@ def _r15_on():
         return False
 
 
+def _r16_on():
+    try:
+        from . import swapv2 as _V2
+        return _V2.r16_fixes_on()
+    except Exception:
+        return False
+
+
+def refresh_if_stale(out, addr, now=None, refresh=None):
+    """WS36 item 4 (flag off: no-op): schedule ONE bounded background balance read when the served balance is stale or
+    missing, EVEN for an address outside the 30 min swap-active window (apply_swap_aware only refreshes swap-active
+    addresses). Same bounded single-flight gate as the swap-aware refresh (at most one per address per 60 s and
+    REFRESH_GLOBAL_PER_MIN across all addresses), off the request thread, through the existing on-demand budgets. Does
+    not change the response body; it only marks balance_refresh 'pending' when it claims a refresh. Never raises, never
+    writes the database. Returns True when it claimed a refresh."""
+    if not _r16_on() or not isinstance(out, dict):
+        return False
+    stale_or_missing = out.get("balance") is None or bool(out.get("balance_stale"))
+    if not stale_or_missing:
+        return False
+    now = time.time() if now is None else now
+    if callable(refresh) and _claim_refresh(addr, now):
+        out.setdefault("balance_refresh", "pending")
+        try:
+            threading.Thread(target=lambda: refresh(addr), name="r16-addr-refresh", daemon=True).start()
+        except Exception:
+            pass
+        return True
+    return False
+
+
 def swap_active(addr, newest_change, now=None):
     """True when the address's newest stored swap change (newest_change, unix seconds, from swap.store.addr_change_ts) is
     inside the last 30 min. The address API uses this (under the flag) to send no-store and skip the micro cache, so a

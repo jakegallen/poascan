@@ -141,6 +141,56 @@ def account_read(a, force=False):
     return doc, err, at if at else now
 
 
+def cached_copy(a):
+    """WS36 item 4: (doc, read_at) from the in-memory account cache for this address if present and not past
+    ACCOUNT_STALE_S, else (None, None). NO upstream read and NO DB write: the balance selector reads the cached account
+    document on the request path (quote, light and full address) without triggering an /api/account read."""
+    a = (a or "").strip()
+    now = time.time()
+    with _lock:
+        hit = _cache.get(a)
+    if hit and hit[1] is not None and now - hit[2] < ACCOUNT_STALE_S:
+        return hit[1], hit[2]
+    return None, None
+
+
+def choose_balance(a, acc, acc_at, exp_balance, exp_cp, exp_ts, exp_segment, seg_current, now=None):
+    """WS36 item 4 (pure, flag-independent): choose the newest valid balance between the explorer-derived copy (exp_*,
+    from views.address_balance) and a cached /api/account document (acc, parsed by parse(); read at acc_at). The account
+    endpoint serves the CURRENT segment's live state and already excludes open-offer escrow. Returns
+    dict(use, balance, as_of, checkpoint, stale, source); use is True only when the account copy should replace the
+    explorer one. Rules:
+      - Ignore the account when it is missing, warming, or for a different address (mismatched doc).
+      - Preserve a real zero: an account balance of "0.000000" is a valid value, not missing.
+      - When the explorer copy is for an earlier segment (exp_segment set and not the current one) the current-segment
+        account wins whenever it carries a balance.
+      - When both are current, prefer the higher checkpoint height when both have one, else the newer source timestamp.
+        A tie keeps the explorer copy (use False).
+    Never raises."""
+    out = dict(use=False, balance=None, as_of=None, checkpoint=None, stale=False, source=None)
+    if not isinstance(acc, dict) or acc.get("warming"):
+        return out
+    acc_addr = acc.get("addr")
+    if a and acc_addr and acc_addr != a:   # a document for a different address never stands in
+        return out
+    acc_bal = acc.get("balance")
+    if acc_bal is None:   # a real "0.000000" is kept; only a truly absent balance is ignored
+        return out
+    as_of = acc.get("as_of") if isinstance(acc.get("as_of"), dict) else None
+    acc_cp = as_of.get("height") if as_of else None
+    acc_cp = acc_cp if isinstance(acc_cp, int) and not isinstance(acc_cp, bool) else None
+    acc_ts = acc.get("as_of_ts")
+    acc_as_of = acc_ts if isinstance(acc_ts, int) and not isinstance(acc_ts, bool) else (int(acc_at) if acc_at else None)
+    chosen = dict(use=True, balance=acc_bal, as_of=acc_as_of, checkpoint=acc_cp, stale=bool(acc.get("stale")), source="account")
+    if exp_segment not in (None, seg_current):
+        return chosen   # the explorer copy is an earlier segment's final checkpoint; the current-segment account is newer
+    if exp_balance is None:
+        return chosen
+    if acc_cp is not None and isinstance(exp_cp, int) and not isinstance(exp_cp, bool):
+        return chosen if acc_cp > exp_cp else out
+    return chosen if (acc_as_of or 0) > (exp_ts or 0) else out
+
+
 def merge_display(balance, spendable, locked, account):
     """Pick display balance/spendable/locked from a live account view plus vest-derived spendable/locked.
 

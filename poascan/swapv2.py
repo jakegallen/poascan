@@ -90,6 +90,17 @@ def r15_mm_on():
     return os.environ.get("POASCAN_R15_MM_AND_INDEXING", "0") == "1"
 
 
+def r16_fixes_on():
+    """WS36 (Round 16 fill-indexing, negative-cache and balance fixes, SDK 0.10.4): POASCAN_WS36_R16_FIXES on. Like the
+    hardening and WS35 flags it is NOT gated under POASCAN_SWAP_V2 (items 3 and 4 cover the site-wide /tx and /address
+    negative cache and the address balance). On ONLY for the exact string "1" (no strip, no case fold, and NOT "true"):
+    "true", "0", "2", "on" and unset all read off. Off by default, so every server response, header, status code, cache
+    entry and boot order is byte-identical to 708afa43. It assumes the WS35 flag POASCAN_R15_MM_AND_INDEXING is on, as it
+    is live. Covers every server and API change (items 2, 3 and 4 server side, plus the SDK 0.10.4 advertisement); the
+    SDK code itself ships in 0.10.4 under item 1 regardless of this flag."""
+    return os.environ.get("POASCAN_WS36_R16_FIXES", "0") == "1"
+
+
 # ---------------- WS31 item 3a: SDK/CLI version notice (the ONE place the version constants live) ----------------
 # POASwap does not publish these live, so POAScan owns them. sdk_min_supported is the currently published SDK (0.9.4)
 # so today's installs are never refused; sdk_latest is the version this PR ships (0.10.0). POAScan ships no separate CLI,
@@ -108,11 +119,19 @@ SDK_LATEST_R34 = "0.10.2"
 # sdk_latest and X-POA-SDK-Latest) ONLY with the WS35 flag on; off, the advertised latest stays SDK_LATEST_R34 (0.10.2),
 # byte-identical to 87447980.
 SDK_LATEST_R35 = "0.10.3"
+# WS36 (Round 16 fill-indexing, negative-cache and balance fixes): the SDK version this PR advertises. The server
+# advertises it (status sdk_latest and X-POA-SDK-Latest) ONLY with the WS36 flag on; off, the advertised latest stays
+# SDK_LATEST_R35 (0.10.3) with WS35 on, byte-identical to 708afa43. The SDK 0.10.4 code itself shipped under item 1 PR 424
+# regardless of this flag; this constant only controls what the server advertises as latest.
+SDK_LATEST_R36 = "0.10.4"
 
 
-def sdk_latest_for(round12=False, hardening=False, r15=False):
-    """The SDK latest version the SERVER advertises: SDK_LATEST_R35 with the WS35 flag on (WS35), else SDK_LATEST_R34
-    with the hardening flag on (WS34), else SDK_LATEST_R12 with the Round 12 flag on, else SDK_LATEST. Pure."""
+def sdk_latest_for(round12=False, hardening=False, r15=False, r16=False):
+    """The SDK latest version the SERVER advertises: SDK_LATEST_R36 with the WS36 flag on (WS36), else SDK_LATEST_R35
+    with the WS35 flag on (WS35), else SDK_LATEST_R34 with the hardening flag on (WS34), else SDK_LATEST_R12 with the
+    Round 12 flag on, else SDK_LATEST. Pure."""
+    if r16:
+        return SDK_LATEST_R36
     if r15:
         return SDK_LATEST_R35
     if hardening:
@@ -189,7 +208,7 @@ def _valid_semver(v):
     return parse_semver(v) is not None
 
 
-def sdk_version_fields(flag=None, round12=False, hardening=False, r15=False):
+def sdk_version_fields(flag=None, round12=False, hardening=False, r15=False, r16=False):
     """WS31 item 3a / WS33 item 4a: the four top-level SDK/CLI version-notice fields for the status routes: sdk_latest,
     sdk_min_supported, cli_latest, cli_min_supported.
 
@@ -205,8 +224,11 @@ def sdk_version_fields(flag=None, round12=False, hardening=False, r15=False):
     sdk_min_supported stays 0.9.4; the cli fields are unchanged by the hardening flag.
 
     WS35: with the WS35 flag on sdk_latest advertises SDK_LATEST_R35 (0.10.3); off it is unchanged from WS34. The cli
-    fields are unchanged by the WS35 flag."""
-    latest, minsup = sdk_latest_for(round12, hardening, r15), SDK_MIN_SUPPORTED
+    fields are unchanged by the WS35 flag.
+
+    WS36: with the WS36 flag on sdk_latest advertises SDK_LATEST_R36 (0.10.4); off it is unchanged from WS35. The cli
+    fields are unchanged by the WS36 flag."""
+    latest, minsup = sdk_latest_for(round12, hardening, r15, r16), SDK_MIN_SUPPORTED
     if isinstance(flag, dict):
         if _valid_semver(flag.get("sdk_latest")):
             latest = flag.get("sdk_latest")

@@ -11,6 +11,9 @@ API_PATH = _env("SWAP_API_PATH", "/api/v1")              # versioned API prefix 
 METHOD_URL = _env("SWAP_METHOD_URL", "https://poascan.io/about#market")   # how the USD reference is built
 START_URL = _env("SWAP_START_URL", "https://poascan.io/start")       # where a new agent starts (the host's onboarding)
 UPSTREAM = "https://minepoa.com"                          # the network's own swap flow; never a third party
+# WS36 item 1: the SPL fee-memo marker prefix the fill indexer must never return as a swap's external payment ref. Held
+# in this settings module (not an outbound module) so the indexer can reference it as a constant and carry no literal.
+FEE_MEMO_PREFIX = _env("SWAP_FEE_MEMO_PREFIX", "poaswap-fee:")
 
 SWAPS_LIVE = True       # True: swaps on minepoa.com are live (since 2026-10-23); False: pre-launch preview with a "Coming soon" button
 # WS3 price parity (POASCAN_PRICE_PARITY, default off): POAScan's USD figures follow POASwap, the venue that settles the

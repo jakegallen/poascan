@@ -98,6 +98,119 @@ def _r15_ix():
     indexer stays byte-identical to 87447980)."""
     f = getattr(H, "swap_r15_mm_on", None)
     return bool(f()) if f else False
+
+def _r16_ix():
+    """WS36: whether the Round 16 fill-indexing / ext_ref fixes are on, via the host hook (a host without it reads off,
+    so the indexer stays byte-identical to 708afa43)."""
+    f = getattr(H, "swap_r16_fixes_on", None)
+    return bool(f()) if f else False
+
+_B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+_B58_INDEX = {c: i for i, c in enumerate(_B58_ALPHABET)}
+
+def _b58_byte_len(s):
+    """The decoded byte length of a base58 string, or None when it is not valid base58. Leading '1's are leading zero
+    bytes (Solana signatures are 64 bytes; a valid signature base58-encodes with no leading zero padding in practice).
+    Pure; no decode of the payload is kept, only its length is measured."""
+    if not isinstance(s, str) or not s:
+        return None
+    n = 0
+    for ch in s:
+        v = _B58_INDEX.get(ch)
+        if v is None:
+            return None
+        n = n * 58 + v
+    nbytes = (n.bit_length() + 7) // 8
+    pad = len(s) - len(s.lstrip("1"))
+    return pad + nbytes
+
+def _unwrap_fill_body(raw):
+    """A swap-fill body as a dict, unwrapping a JSON-encoded string, a `body` wrapper (dict or JSON string) and a
+    JSON-encoded proof string. None when it is not a usable object. Never raises."""
+    d = raw
+    if isinstance(d, (str, bytes, bytearray)):
+        try: d = json.loads(d)
+        except Exception: return None
+    if not isinstance(d, dict):
+        return None
+    b = d.get("body")
+    if isinstance(b, (str, bytes, bytearray)):
+        try: b = json.loads(b)
+        except Exception: b = None
+    if isinstance(b, dict):
+        d = b
+    if isinstance(d.get("proof"), (str, bytes, bytearray)):
+        try:
+            p = json.loads(d["proof"])
+            if isinstance(p, dict): d = dict(d, proof=p)
+        except Exception:
+            pass
+    return d
+
+def _ext_ref_candidates(d):
+    """The REF_KEYS values at the top level and then under proof, in order. proof.ref therefore wins when both a top
+    level ref and a proof.ref exist only if the top level one is itself valid; otherwise the proof one is tried next.
+    Never pulls proof.raw (not a REF_KEY) or the memo field."""
+    out = []
+    for src in (d, d.get("proof") if isinstance(d.get("proof"), dict) else None):
+        if not isinstance(src, dict):
+            continue
+        for k in REF_KEYS:
+            v = src.get(k)
+            if isinstance(v, str) and v:
+                out.append(v)
+    return out
+
+def ext_ref_v2(body, offer_chain, txid=None, on_conflict=None):
+    """WS36 item 2 (pure): the external payment ref for a v2 swap-fill, used by resolve(), the backfill and (via the host)
+    the read projection. Prefers proof.ref, also accepts the REF_KEYS at the top level and under proof, unwraps a `body`
+    wrapper and JSON-encoded body or proof objects. If proof.chain is present and differs from the offer chain the ref is
+    rejected and on_conflict (a callable) is invoked (no raw payment data). For Solana the ref must be a base58 signature
+    that decodes to 64 bytes, case preserved. Never returns the POA fill txid, the fee-memo marker, or proof.raw. None
+    when no valid ref is present. Never raises."""
+    d = _unwrap_fill_body(body)
+    if not isinstance(d, dict):
+        return None
+    p = d.get("proof") if isinstance(d.get("proof"), dict) else None
+    pc = p.get("chain").strip().lower() if p and isinstance(p.get("chain"), str) else None
+    oc = (offer_chain or "").strip().lower()
+    if pc and oc and pc != oc:
+        if callable(on_conflict):
+            try: on_conflict(oc, pc)
+            except Exception: pass
+        return None
+    want_sol = (oc == "solana") or (pc == "solana")
+    txid_l = (txid or "").lower()
+    for cand in _ext_ref_candidates(d):
+        c = cand.strip()
+        if not c or (txid_l and c.lower() == txid_l) or c.startswith(C.FEE_MEMO_PREFIX):
+            continue   # never the POA fill txid or the fee memo marker
+        if want_sol:
+            if _b58_byte_len(c) == 64:
+                return c   # a 64-byte base58 signature, case preserved
+            continue
+        return c
+    return None
+
+def ext_ref_v2_stored(txid, event_body, offer_chain, on_conflict=None):
+    """WS36 item 2 (local only, no upstream read): ext_ref_v2 of the swap-fill event body first, then of the stored
+    tx_detail for the same fill txid. Mirrors _ref_from_stored but with the WS36 validation and chain check."""
+    r = ext_ref_v2(event_body, offer_chain, txid=txid, on_conflict=on_conflict)
+    if r:
+        return r
+    if not txid:
+        return None
+    try:
+        row = H.q1("SELECT json FROM tx_detail WHERE id=?", (txid,))
+    except Exception:
+        return None
+    if not row or not row["json"]:
+        return None
+    return ext_ref_v2(row["json"], offer_chain, txid=txid, on_conflict=on_conflict)
+
+def _log_ref_conflict(offer_chain, proof_chain):
+    """Record an ext_ref chain conflict without any raw payment data (chain labels only)."""
+    log.warning("swap ext_ref chain conflict: offer=%s proof=%s", offer_chain, proof_chain)
 LANDED_KEYS = ("payment_landed",)
 # New names first. attestation_count and attestations_count are earlier aliases. qualified_attestations is the dropped name, used only when payment_attestations is absent.
 ATTS_KEYS = ("payment_attestations", "attestation_count", "attestations_count")
@@ -487,8 +600,11 @@ def job_swaps():
     if getattr(H, "swap_v2_round10_on", None) and H.swap_v2_round10_on():   # WS29 item 4: recover thin-body cancels (off by default)
         try: link_orphan_cancels(now)
         except Exception as e: log.warning("cancel link: %s", type(e).__name__)
-    for r in H.q("SELECT s.offer_id, s.fill_txid, e.json AS body FROM swaps s JOIN swap_events e ON e.txid=s.fill_txid WHERE s.status='filled' AND (s.ext_ref IS NULL OR s.ext_ref='')"):
-        ref = _ref_from_stored(r["fill_txid"], r["body"])   # local swap_events and tx_detail only, no upstream call
+    for r in H.q("SELECT s.offer_id, s.fill_txid, s.chain, e.json AS body FROM swaps s JOIN swap_events e ON e.txid=s.fill_txid WHERE s.status='filled' AND (s.ext_ref IS NULL OR s.ext_ref='')"):
+        if _r16_ix():   # WS36 item 2 (flag off: _ref_from_stored, byte-identical): local-first ext_ref with the chain check and Solana validation; idempotent and resumable
+            ref = ext_ref_v2_stored(r["fill_txid"], r["body"], r["chain"], on_conflict=_log_ref_conflict)
+        else:
+            ref = _ref_from_stored(r["fill_txid"], r["body"])   # local swap_events and tx_detail only, no upstream call
         if ref: H.write("UPDATE swaps SET ext_ref=? WHERE offer_id=?", (ref, r["offer_id"]))
 
 def backfill_offer_fields(now=None):
@@ -687,8 +803,12 @@ def resolve(offer, now=None):
              "ORDER BY ts, txid LIMIT 1", (offer,))
     w = ev[0] if ev else None
     if w and w["kind"] == "swap-fill":
-        try: ref = _ref(json.loads(w["json"] or "{}"))
-        except Exception: ref = None
+        if _r16_ix():   # WS36 item 2 (flag off: the _ref path below, byte-identical): validate the ref and the chain
+            try: ref = ext_ref_v2_stored(w["txid"], w["json"], r.get("chain"), on_conflict=_log_ref_conflict)
+            except Exception: ref = None
+        else:
+            try: ref = _ref(json.loads(w["json"] or "{}"))
+            except Exception: ref = None
         same = r.get("fill_txid") == w["txid"]
         H.write("UPDATE swaps SET status='filled', taker=?, fill_txid=?, fill_ts=?, ext_ref=COALESCE(?, CASE WHEN ? THEN ext_ref END), "
                 "fill_usd=CASE WHEN ? THEN fill_usd END, cancel_txid=NULL, cancel_ts=NULL, updated=? WHERE offer_id=?",
