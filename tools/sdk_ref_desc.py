@@ -6,6 +6,7 @@ DESC = {
     "sdkUserAgent": "The SDK User-Agent: the default prepends poascan-sdk/<version> before the poascan-js/<version> token; a caller's User-Agent is kept with poascan-sdk/<version> appended only when it carries no poascan-sdk/ token.",
     "sdk_user_agent": "The SDK User-Agent: the default prepends poascan-sdk/<version> before the poascan-python/<version> token; a caller's User-Agent is kept with poascan-sdk/<version> appended only when it carries no poascan-sdk/ token.",
     "upgradeAvailableNotice": "The one-line upgrade_available notice when the installed SDK is below sdk_latest, with the exact command (npm install @poascan/sdk@latest, or pip install -U poascan for Python), or null when the installed SDK is already at or past sdk_latest.",
+    "MEMO_PROGRAM_ID": "The SPL Memo program id (base58) named by the Round 15 atomic Solana bundled-fee contract; the bundled fill's third instruction must be this program with the poaswap-fee:v2:<offer> memo.",
     "UPGRADE_NPM": "The exact npm command the upgrade_available notice names: npm install @poascan/sdk@latest.",
     "UPGRADE_PIP": "The exact pip command the upgrade_available notice names: pip install -U poascan.",
     "swapsStatusUrl": "The /api/v1/swaps/status URL on a given base host, where the version check reads sdk_latest and sdk_min_supported.",

@@ -38,7 +38,7 @@ export { swapTakes, rateLabel, parseMakerRecord, MakerRecords, MAKER_ADDR_RE, MA
 export { listSwapsRead as listSwaps };
 export { buildTakeStash, parseTakeStash, unsupportedStash, isStashTerminal, TAKE_STASH_PATH, TAKE_STASH_STATES, TAKE_STASH_TERMINAL, ORDERS_PATH, ORDERS_REVOKABLE_STATES, parseOrdersRevoke, parseOrdersRevokeSubmit, unsupportedRevoke, unsupportedRevokeSubmit } from "./taker.js";
 export { buildBuyPrepare, parseBuyPrepare, unsupportedBuyPrepare, prepareRefused, BUY_PREPARE_PATH, PREPARE_TX_KINDS, PREPARE_REFUSAL_CODES } from "./takeprep.js";
-export { checkV2PaymentShape, decodeSolanaPayment, expectedV2FeeLamports, SYSTEM_PROGRAM_ID, V2_PAYMENT_REASONS } from "./swappay.js";
+export { checkV2PaymentShape, decodeSolanaPayment, expectedV2FeeLamports, SYSTEM_PROGRAM_ID, V2_PAYMENT_REASONS, checkV2BundledFeeShape, MEMO_PROGRAM_ID } from "./swappay.js";
 export { account, parseAccount, ACCOUNT_PATH, ADDR_RE as ACCOUNT_ADDR_RE } from "./account.js";
 // 0.7.6: exported at runtime (declared in index.d.ts since 0.7.4; Python already exported them), plus JS parity for multiIntentView and otherTakerIntentCheck.
 export { scopePendingReceipts, fillBeatsBook, releaseOf, multiIntentView, otherTakerIntentCheck, OFFER_OPEN_STATES, W18_OBSERVED_LAG_S, SCOPED_RECEIPT_ROUTE, ORPHAN_REFUND_PATH } from "./intents.js";

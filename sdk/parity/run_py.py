@@ -130,7 +130,45 @@ FNS = {
     "poa_canonical": lambda c: poascan.poa_canonical(c["args"][0]),
     # WS34 item 11: the pure v2 fill offer-row safety classifier. now is seconds in the vector (Python uses seconds directly).
     "v2_fill_offer_row_reason": lambda c: poascan.v2_fill_offer_row_reason((c.get("kwargs") or {}).get("offer_row"), proof_chain=(c.get("kwargs") or {}).get("proof_chain"), now=(c.get("kwargs") or {}).get("now")),
+    # WS35 item 3 + Addendum 2: the bundled-fee and quote helpers, projected to the stable fields both runners agree on.
+    "r15_prepare_take_build": lambda c: _r15_prepare_build(c.get("kwargs") or {}),
+    "r15_prepare_take_read": lambda c: _r15_prepare_read(c.get("kwargs") or {}),
+    "r15_bundled_fee": lambda c: _r15_bundled_fee((c.get("kwargs") or {}).get("reply")),
+    "r15_plan": lambda c: _r15_plan(c.get("kwargs") or {}),
+    "r15_bundled_shape": lambda c: _r15_bundled_shape(c.get("kwargs") or {}),
+    "r15_fee_next_step": lambda c: {"next": poascan.v2_fee_next_step(plan=(c.get("kwargs") or {}).get("plan"), fee_check=(c.get("kwargs") or {}).get("fee_check"), payment_landed=(c.get("kwargs") or {}).get("payment_landed"))["next"]},
+    "r15_swaps_quote": lambda c: _r15_swaps_quote(c.get("kwargs") or {}),
 }
+
+
+def _r15_prepare_build(k):
+    b = poascan.build_v2_prepare_take(offer=k.get("offer"), taker=k.get("taker"), payer=k.get("payer"))
+    return {"method": b["method"], "path": b["path"], "body": b["body"]}
+
+
+def _r15_prepare_read(k):
+    r = poascan.read_v2_prepare_take(k.get("reply"), status=k.get("status"))
+    return {"ok": r["ok"], "gated": r["gated"], "bundled_fee_supported": r["bundled_fee_supported"], "method": r["method"], "chain": r["chain"], "code": r["code"]}
+
+
+def _r15_bundled_fee(reply):
+    d = poascan.read_v2_bundled_fee(reply)
+    return {"supported": d["supported"], "want_to": d["want_to"], "fee_vault": d["fee_vault"], "fee_lamports": d["fee_lamports"], "memo": d["memo"], "reason": d["reason"]}
+
+
+def _r15_plan(k):
+    p = poascan.plan_v2_take_payment(k.get("reply"), bundled_fee=k.get("bundled_fee", False))
+    return {"mode": p["mode"], "fee_step": p["fee_step"], "bundled_fee_supported": p.get("bundled_fee_supported"), "reason": p.get("reason")}
+
+
+def _r15_bundled_shape(k):
+    v = poascan.check_v2_bundled_fee_shape(payment_b64=k.get("payment"), want=k.get("want"), fee_leg=k.get("fee_leg"), taker=k.get("taker"), offer=k.get("offer"))
+    return {"ok": v["ok"], "reason": v["reason"], "want_lamports": v["want"]["lamports"] if v["want"] else None, "fee_lamports": v["fee"]["lamports"] if v["fee"] else None}
+
+
+def _r15_swaps_quote(k):
+    b = poascan.build_swaps_quote(maker=k.get("maker"), addr=k.get("addr"), limit=k.get("limit"), asset=k.get("asset"))
+    return {"method": b["method"], "path": b["path"], "query": b["query"]}
 
 
 def _self_custody_fill_guard(k):

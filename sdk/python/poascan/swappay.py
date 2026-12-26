@@ -286,3 +286,145 @@ def check_v2_payment_shape(payment_b64=None, want=None, fee_leg=None, taker=None
 
     return {"ok": True, "reason": None, "detail": None,
             "want": {"to": want_to, "lamports": want_lamports}, "fee": fee_found}
+
+
+# ----- WS35 Addendum 2 F2: the bundled v2 fill shape check (Round 15 atomic Solana fee) -----
+MEMO_PROGRAM_ID = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"   # the SPL Memo program id (base58), from the POASwap #56 contract
+V2_FEE_MEMO_PREFIX = "poaswap-fee:v2:"
+
+
+def _decode_full_message(payment_b64):
+    """Decode a signed Solana tx into its ORDERED instructions with program ids, account indexes and raw data, plus a
+    trailing-bytes flag. PURE, fails closed to {"ok": False, "error"}. Unlike decode_solana_payment this keeps every
+    instruction (including the SPL Memo) so the bundled 3-instruction layout can be verified in order."""
+    data = _b64_to_bytes(payment_b64)
+    if data is None or len(data) < _SIG_LEN + 3:
+        return {"ok": False, "error": "payment is not valid base64 or is too short"}
+    try:
+        c = _Cursor(data)
+        num_signatures = c.short_u16()
+        if num_signatures < 1:
+            return {"ok": False, "error": "no signature on the payment"}
+        c.take(num_signatures * _SIG_LEN)
+        version = "legacy"
+        first = c.u8()
+        if first & 0x80:
+            v = first & 0x7F
+            if v != 0:
+                return {"ok": False, "error": "unsupported message version %d" % v}
+            version = 0
+            c.u8()
+        c.u8()
+        c.u8()
+        key_count = c.short_u16()
+        if key_count < 1 or key_count > 256:
+            return {"ok": False, "error": "account key count out of range"}
+        static_keys = [base58_encode(c.take(_PUBKEY_LEN)) for _ in range(key_count)]
+        c.take(_PUBKEY_LEN)
+        ix_count = c.short_u16()
+        ixs = []
+        for _ in range(ix_count):
+            pidx = c.u8()
+            acc_len = c.short_u16()
+            accounts = [c.u8() for _ in range(acc_len)]
+            data_len = c.short_u16()
+            ix_data = c.take(data_len)
+            program_id = static_keys[pidx] if pidx < len(static_keys) else None
+            ixs.append({"program_id": program_id, "accounts": accounts, "data": ix_data})
+        lookups = 0
+        if version == 0:
+            lookups = c.short_u16()
+            if lookups > 0:
+                return {"ok": False, "error": "address table lookups are not allowed (static keys only)"}
+        trailing = c.i != len(data)
+        return {"ok": True, "version": version, "num_signatures": num_signatures, "static_keys": static_keys,
+                "lookups": lookups, "instructions": ixs, "trailing": trailing}
+    except ValueError:
+        return {"ok": False, "error": "payment bytes truncated or malformed"}
+    except Exception:
+        return {"ok": False, "error": "payment could not be parsed"}
+
+
+def _system_transfer_of(ix, static_keys):
+    """(from, to, lamports_str) when ix is a System transfer with two static-key accounts, else None."""
+    if ix.get("program_id") != SYSTEM_PROGRAM_ID:
+        return None
+    d = ix.get("data") or b""
+    if len(d) != _SYSTEM_TRANSFER_DATA_LEN or int.from_bytes(d[0:4], "little") != _SYSTEM_TRANSFER_IX:
+        return None
+    acc = ix.get("accounts") or []
+    if len(acc) < 2 or acc[0] >= len(static_keys) or acc[1] >= len(static_keys):
+        return None
+    return static_keys[acc[0]], static_keys[acc[1]], str(int.from_bytes(d[4:12], "little"))
+
+
+def check_v2_bundled_fee_shape(payment_b64=None, want=None, fee_leg=None, taker=None, offer=None):
+    """WS35 Addendum 2 F2: verify the bytes of a Round 15 bundled v2 fill BEFORE handing them to the node. PURE: no key,
+    no network, no signature verification. Accepts ONLY the exact layout: a legacy tx, exactly one signature from taker,
+    static keys only (no address-table lookups), no trailing bytes, and exactly 3 instructions in order: (1) a System
+    transfer taker -> want.to of exactly the want lamports; (2) a System transfer taker -> fee_leg.to of exactly
+    fee_leg.lamports; (3) an SPL Memo with the exact text poaswap-fee:v2:<offer>. A fee-only tx (memo plus the vault
+    transfer, no valid want transfer) fails. Anything else fails closed. Returns the same verdict shape as
+    check_v2_payment_shape ({ok, reason, detail, want, fee})."""
+    if not isinstance(want, dict):
+        return _fail("want {to, lamports} is required")
+    want_to = want["to"].strip() if isinstance(want.get("to"), str) and want["to"].strip() else None
+    want_lamports = _u64_str(want.get("lamports") if want.get("lamports") is not None else want.get("amount"))
+    if not want_to:
+        return _fail("want.to (the maker's Solana address) is required")
+    if want_lamports is None:
+        return _fail("want.lamports (an integer lamports count) is required")
+    if not isinstance(fee_leg, dict):
+        return _fail("fee_leg {to, lamports} is required for a bundled fill")
+    fee_to = fee_leg["to"].strip() if isinstance(fee_leg.get("to"), str) and fee_leg["to"].strip() else None
+    fee_lamports = _u64_str(fee_leg.get("lamports"))
+    if not fee_to or fee_lamports is None:
+        return _fail("fee_leg must be {to, lamports} with an integer lamports count")
+    taker_addr = taker.strip() if isinstance(taker, str) and taker.strip() else None
+    if not taker_addr:
+        return _fail("taker (the paying Solana pubkey) is required")
+    off = offer.strip() if isinstance(offer, str) and offer.strip() else None
+    if not off:
+        return _fail("offer (the 64 hex offer id) is required")
+    for label, v in (("want.to", want_to), ("fee_leg.to", fee_to), ("taker", taker_addr)):
+        try:
+            if len(base58_decode(v)) != _PUBKEY_LEN:
+                return _fail("%s is not a 32-byte Solana pubkey" % label)
+        except ValueError:
+            return _fail("%s is not valid base58" % label)
+
+    dec = _decode_full_message(payment_b64)
+    if not dec["ok"]:
+        return _fail(dec["error"])
+    if dec["version"] != "legacy":
+        return _fail("a bundled fill must be a legacy transaction")
+    if dec["num_signatures"] != 1:
+        return _fail("a bundled fill must carry exactly one signature")
+    if dec["trailing"]:
+        return _fail("the payment has trailing bytes after the message")
+    keys = dec["static_keys"]
+    if not keys or keys[0] != taker_addr:
+        return _fail("the single signer is not the verified taker")
+    ixs = dec["instructions"]
+    if len(ixs) != 3:
+        return _fail("a bundled fill must have exactly 3 instructions")
+    t0 = _system_transfer_of(ixs[0], keys)
+    if not t0 or t0[0] != taker_addr or t0[1] != want_to:
+        return _fail("instruction 1 must be a System transfer from the taker to want.to")
+    if int(t0[2]) != int(want_lamports):
+        return _fail("instruction 1 pays %s lamports, not the want %s" % (t0[2], want_lamports))
+    t1 = _system_transfer_of(ixs[1], keys)
+    if not t1 or t1[0] != taker_addr or t1[1] != fee_to:
+        return _fail("instruction 2 must be a System transfer from the taker to fee_leg.to")
+    if int(t1[2]) != int(fee_lamports):
+        return _fail("instruction 2 pays %s lamports, not the fee %s" % (t1[2], fee_lamports))
+    if ixs[2].get("program_id") != MEMO_PROGRAM_ID:
+        return _fail("instruction 3 must be the SPL Memo program")
+    try:
+        memo = bytes(ixs[2].get("data") or b"").decode("utf-8")
+    except Exception:
+        return _fail("the memo is not valid UTF-8")
+    if memo != V2_FEE_MEMO_PREFIX + off:
+        return _fail("the memo must be exactly %s%s" % (V2_FEE_MEMO_PREFIX, off))
+    return {"ok": True, "reason": None, "detail": None,
+            "want": {"to": want_to, "lamports": want_lamports}, "fee": {"to": fee_to, "lamports": fee_lamports}}

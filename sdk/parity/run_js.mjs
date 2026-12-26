@@ -5,7 +5,8 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, makerOfferPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, validateSwapAsk, validateSwapTtl, validateSwapOffer, isSwapV2Offer, v2RefSpentGuard, v2PreSignGuard, v2Outcome, deltaStreamEvent, pendingSwaps, v2ErrorOf, checkSwapV2MinWant, checkSwapV2MinGive, checkSwapV2CancelGrace, hostedV2Decision, classifyHostedV2Reply, buildHostedV2SwapTake, readHostedV2SwapTake, paymentLandedMark, v2StatusGate, parseStartAgent, v2FeeUnlock, readV2Fee, readV2Take, v2SwapRowFields, readSwapTx, v2HungTakeRecovery, receiptPayGate, readSwapRefusal, readSelfCustodyIntentReply, sdkUserAgent, spendableFromRow, buildSelfCustodyFill, poaCanonical, v2FillOfferRowReason } from "../js/src/index.js";
+import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, makerOfferPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, validateSwapAsk, validateSwapTtl, validateSwapOffer, isSwapV2Offer, v2RefSpentGuard, v2PreSignGuard, v2Outcome, deltaStreamEvent, pendingSwaps, v2ErrorOf, checkSwapV2MinWant, checkSwapV2MinGive, checkSwapV2CancelGrace, hostedV2Decision, classifyHostedV2Reply, buildHostedV2SwapTake, readHostedV2SwapTake, paymentLandedMark, v2StatusGate, parseStartAgent, v2FeeUnlock, readV2Fee, readV2Take, v2SwapRowFields, readSwapTx, v2HungTakeRecovery, receiptPayGate, readSwapRefusal, readSelfCustodyIntentReply, sdkUserAgent, spendableFromRow, buildSelfCustodyFill, poaCanonical, v2FillOfferRowReason,
+  buildV2PrepareTake, readV2PrepareTake, readV2BundledFee, planV2TakePayment, v2FeeNextStep, checkV2BundledFeeShape, buildSwapsQuote } from "../js/src/index.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const vectors = JSON.parse(readFileSync(join(HERE, "vectors.json"), "utf8"));
@@ -141,6 +142,14 @@ const FNS = {
   poa_canonical: (c) => poaCanonical(c.args[0]),
   // WS34 item 11: the pure v2 fill offer-row safety classifier. now is seconds in the vector; JS takes ms, so * 1000.
   v2_fill_offer_row_reason: (c) => { const k = c.kwargs || {}; const r = v2FillOfferRowReason(k.offer_row, { proofChain: k.proof_chain, now: (k.now ?? 0) * 1000 }); return r === undefined ? null : r; },
+  // WS35 item 3 + Addendum 2: the bundled-fee and quote helpers, projected to the stable fields both runners agree on.
+  r15_prepare_take_build: (c) => { const k = c.kwargs || {}; const b = buildV2PrepareTake(k); return { method: b.method, path: b.path, body: b.body }; },
+  r15_prepare_take_read: (c) => { const k = c.kwargs || {}; const r = readV2PrepareTake(k.reply, { status: k.status }); return { ok: r.ok, gated: r.gated, bundled_fee_supported: r.bundledFeeSupported, method: r.method, chain: r.chain, code: r.code }; },
+  r15_bundled_fee: (c) => { const d = readV2BundledFee((c.kwargs || {}).reply); return { supported: d.supported, want_to: d.wantTo, fee_vault: d.feeVault, fee_lamports: d.feeLamports, memo: d.memo, reason: d.reason }; },
+  r15_plan: (c) => { const k = c.kwargs || {}; const p = planV2TakePayment(k.reply, { bundledFee: k.bundled_fee }); return { mode: p.mode, fee_step: p.fee_step, bundled_fee_supported: p.bundled_fee_supported ?? null, reason: p.reason ?? null }; },
+  r15_bundled_shape: (c) => { const k = c.kwargs || {}; const v = checkV2BundledFeeShape({ paymentB64: k.payment, want: k.want, feeLeg: k.fee_leg, taker: k.taker, offer: k.offer }); return { ok: v.ok, reason: v.reason, want_lamports: v.want ? v.want.lamports : null, fee_lamports: v.fee ? v.fee.lamports : null }; },
+  r15_fee_next_step: (c) => { const k = c.kwargs || {}; return { next: v2FeeNextStep({ plan: k.plan, feeCheck: k.fee_check, paymentLanded: k.payment_landed }).next }; },
+  r15_swaps_quote: (c) => { const b = buildSwapsQuote(c.kwargs || {}); return { method: b.method, path: b.path, query: b.query }; },
 };
 
 const out = { version: pkgVersion, cases: [] };

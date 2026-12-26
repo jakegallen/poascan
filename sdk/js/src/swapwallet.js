@@ -13,6 +13,7 @@
 
 import { V2_INTENT } from "./swapintent.js";
 import { paymentLandedMark } from "./flow.js";
+import { expectedV2FeeLamports } from "./swappay.js";
 
 // An Idempotency-Key: 1 to 128 of letters, digits and . _ : - (same rule as MCP and the other take builders).
 const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -23,6 +24,9 @@ const KEYLIKE_RE = /(priv|secret|seed|mnemonic|passphrase|phrase|wif|keypair|sig
 // The public fee memo prefix. A v2 fee tx memo must start with this and then name the offer.
 const V2_FEE_MEMO_PREFIX = "poaswap-fee:v2:";
 const WALLET_V2 = Object.freeze({ check: "/api/wallet/v2/check", payment: "/api/wallet/v2/payment", fee: "/api/wallet/v2/fee", feeCheck: "/api/wallet/v2/fee-check" });
+const PREPARE_TAKE_PATH = "/api/wallet/v2/prepare-take";   // WS35 Addendum 2: POASwap prepare-take
+const MEMO_PROGRAM_ID = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";   // the SPL Memo program id named by the POASwap #56 bundled-fee contract
+const FEE_CHECK_ROUTE = "POST /api/wallet/v2/fee-check";
 const TAKE_V2 = Object.freeze({ hostedTake: "/api/v1/v2/take", selfCustody: "/api/v1/v2/self-custody" });
 const EVM_CHAINS = new Set(["ethereum", "base"]);
 
@@ -361,7 +365,9 @@ export function v2FeeUnlock(evidence = {}) {
     const tr = ev.takeRef;
     if (!isObj(tr)) takeRefReason = "take ref is not a readable record";
     else if (tr.readable === false) takeRefReason = "the take-ref tx cannot be read: fail closed, treat as not paid";
-    else if (tr.isFeeTx === true) takeRefReason = "the referenced signature is the fee tx itself, not the payment";
+    // WS35 Addendum 2 G3: a bundled take's signature IS the main payment even though it carries the fee memo. With
+    // takeRef.bundledFee true it unlocks on the want evidence below; without it, the fee-tx refusal stands.
+    else if (tr.isFeeTx === true && tr.bundledFee !== true) takeRefReason = "the referenced signature is the fee tx itself, not the payment";
     else if (tr.successful !== true) takeRefReason = "the take-ref tx is not a successful payment";
     else {
       const want = isObj(ev.want) ? ev.want : null;
@@ -380,4 +386,162 @@ export function v2FeeUnlock(evidence = {}) {
 
   const reason = takeRefReason || (offerState === "open" ? "the offer is open: no payment has been sent" : intentState === "reserved" ? "the intent is only reserved: no payment has been sent" : "no payment-sent signal: refuse until the main payment lands");
   return { unlock: false, basis: "no_payment_sent", reason };
+}
+
+// ----- WS35 Addendum 2: the atomic Solana bundled-fee alignment (POASwap #56 contract) -----
+
+function u64Of(v) {
+  if (typeof v === "bigint") return v >= 0n ? v : null;
+  if (typeof v === "number") return Number.isSafeInteger(v) && v >= 0 ? BigInt(v) : null;
+  if (typeof v === "string" && /^[0-9]+$/.test(v.trim())) return BigInt(v.trim());
+  return null;
+}
+function lamportsEq(a, b) {
+  const sa = u64Of(a), sb = u64Of(b);
+  return sa !== null && sb !== null && sa === sb;
+}
+function payerFromReply(r) {
+  const funds = isObj(r.funds) ? r.funds : {};
+  for (const k of ["payer", "from", "signer"]) { const v = funds[k]; if (typeof v === "string" && v.trim()) return v.trim(); }
+  return null;
+}
+
+/**
+ * WS35 Addendum 2 D1: build POST /api/wallet/v2/prepare-take { offer, taker, payer? } (adds ?wallet=live by default).
+ * PURE: no network, no keys. Returns { method, path, headers, body }. body is { offer, taker } plus payer only when
+ * given. The contract defines NO bundled_fee request field, so one is never sent; opt-in is the planner argument in
+ * planV2TakePayment. Throws TypeError on a bad offer id or a missing taker (same messages as buildV2WalletCheck).
+ */
+export function buildV2PrepareTake({ offer, taker, payer, walletLive = true } = {}) {
+  const o = str(offer);
+  if (!OFFER_RE.test(o)) throw new TypeError("offer must be a 64 hex offer id");
+  const t = str(taker);
+  if (!t) throw new TypeError("taker is required");
+  const body = { offer: o, taker: t };
+  const p = str(payer);
+  if (payer !== undefined && payer !== null && p) body.payer = p;
+  return { method: "POST", path: withWalletLive(PREPARE_TAKE_PATH, walletLive), headers: {}, body };
+}
+
+/**
+ * WS35 Addendum 2 E: parse the additive bundled_fee descriptor on a prepare-take reply. PURE, never throws. Returns
+ * { supported, default, chain, txVersion, signer, wantTo, wantLamports, feeVault, feeLamports, memoProgramId, memo,
+ * feeCheckRoute, reason }. Fail closed: any mismatch gives supported false with a reason. The want amount and the fee
+ * vault are read from the SAME reply (offer.want and fee), never hardcoded; the fee must also equal
+ * expectedV2FeeLamports(want). default is surfaced as sent and is NEVER treated as an opt-in.
+ */
+export function readV2BundledFee(prepareReply) {
+  const r = isObj(prepareReply) ? prepareReply : {};
+  const bf = isObj(r.bundled_fee) ? r.bundled_fee : null;
+  const out = { supported: false, default: null, chain: null, txVersion: null, signer: null, wantTo: null, wantLamports: null,
+    feeVault: null, feeLamports: null, memoProgramId: null, memo: null, feeCheckRoute: null, reason: null };
+  if (!bf) { out.reason = "no bundled_fee descriptor"; return out; }
+  out.default = bf.default ?? null;
+  out.chain = str(bf.chain) || null;
+  out.txVersion = str(bf.tx_version) || null;
+  out.signer = str(bf.signer) || null;
+  const fc = isObj(bf.fee_check) ? bf.fee_check : {};
+  out.feeCheckRoute = str(fc.route) || null;
+  const offer = isObj(r.offer) ? r.offer : {};
+  const want = isObj(offer.want) ? offer.want : {};
+  const fee = isObj(r.fee) ? r.fee : {};
+  const offerId = str(offer.offer_id);
+  const wantTo = str(want.to) || null;
+  const wantLamports = u64Of(want.amount !== undefined && want.amount !== null ? want.amount : want.lamports);
+  const feeTo = str(fee.to) || null;
+  const feeLamports = u64Of(fee.lamports);
+  out.wantTo = wantTo;
+  out.wantLamports = wantLamports !== null ? wantLamports.toString() : null;
+  out.feeVault = feeTo;
+  out.feeLamports = feeLamports !== null ? feeLamports.toString() : null;
+  const ins = bf.instructions;
+  const i2 = Array.isArray(ins) && ins.length === 3 && isObj(ins[2]) ? ins[2] : null;
+  out.memo = i2 && typeof i2.memo === "string" ? i2.memo : null;
+  out.memoProgramId = i2 ? (str(i2.program_id) || null) : null;
+  const bad = (reason) => { out.supported = false; out.reason = reason; return out; };
+  if (bf.supported !== true) return bad("bundled_fee.supported is not true");
+  if (out.chain !== "solana" || str(r.chain).toLowerCase() !== "solana") return bad("bundled_fee is not for Solana");
+  if (out.txVersion !== "legacy") return bad("bundled_fee tx_version must be legacy");
+  if (out.signer !== "payer") return bad("bundled_fee signer must be payer");
+  if (out.feeCheckRoute !== FEE_CHECK_ROUTE) return bad("bundled_fee fee_check.route must be " + FEE_CHECK_ROUTE);
+  if (!(Array.isArray(ins) && ins.length === 3)) return bad("bundled_fee must carry exactly 3 instructions");
+  const [a0, a1, a2] = ins;
+  if (!(isObj(a0) && str(a0.program) === "system" && str(a0.type) === "transfer")) return bad("instruction 1 must be a system transfer");
+  if (!(wantTo && str(a0.to) === wantTo && wantLamports !== null && lamportsEq(a0.lamports, wantLamports))) return bad("instruction 1 must pay offer.want.to the want amount");
+  if (!(isObj(a1) && str(a1.program) === "system" && str(a1.type) === "transfer")) return bad("instruction 2 must be a system transfer");
+  const expFee = wantLamports !== null ? expectedV2FeeLamports(wantLamports.toString()) : null;
+  if (!(feeTo && str(a1.to) === feeTo && feeLamports !== null && lamportsEq(a1.lamports, feeLamports) && expFee !== null && lamportsEq(feeLamports, expFee))) return bad("instruction 2 must pay fee.to the expected 1% fee");
+  if (!(isObj(a2) && str(a2.program) === "spl-memo" && str(a2.program_id) === MEMO_PROGRAM_ID)) return bad("instruction 3 must be the SPL Memo program");
+  const memoOk = verifyV2FeeMemo(out.memo, offerId);
+  if (!memoOk.ok) return bad(memoOk.reason || "bundled_fee memo does not name this offer");
+  out.supported = true; out.reason = null;
+  return out;
+}
+
+/**
+ * WS35 Addendum 2 D3: read a POST /api/wallet/v2/prepare-take reply. PURE, never throws. Returns { ok, gated,
+ * unsupported, offer, chain, fee, method, feeAfterTake, takePlan, funds, intent, never, code, bundledFee,
+ * bundledFeeSupported }. A 404 not_found / unknown API route is gated. A 409 offer_cancelled / offer_filled / paused
+ * and a 503 are ok false with the code preserved and no bundling. bundledFee is the raw additive object when present,
+ * else null; bundledFeeSupported is true only when the descriptor passes readV2BundledFee and the reply chain is solana.
+ * A missing key is false, never an error. Every existing key is passed through.
+ */
+export function readV2PrepareTake(reply, { status } = {}) {
+  const r = isObj(reply) ? reply : {};
+  const httpStatus = Number.isInteger(status) ? status : (Number.isInteger(r.status) ? r.status : null);
+  const code = str(r.code) || null;
+  const bfRaw = isObj(r.bundled_fee) ? r.bundled_fee : null;
+  const out = { ok: false, gated: false, unsupported: false, offer: r.offer ?? null, chain: str(r.chain).toLowerCase() || null,
+    fee: r.fee ?? null, method: str(r.method) || null, feeAfterTake: asBool(r.fee_after_take), takePlan: r.take_plan ?? null,
+    funds: r.funds ?? null, intent: r.intent ?? null, never: r.never ?? null, code, bundledFee: bfRaw, bundledFeeSupported: false };
+  if (code === "not_found" || code === "unknown API route" || httpStatus === 404) return { ...out, gated: true };
+  if (code === "offer_cancelled" || code === "offer_filled" || code === "paused" || httpStatus === 503) return out;
+  out.bundledFeeSupported = !!readV2BundledFee(r).supported;
+  out.ok = r.offer != null || !!r.take_plan;
+  return out;
+}
+
+/**
+ * WS35 Addendum 2 F1: plan how to pay a v2 take. PURE: builds no bytes, signs nothing, sends nothing; it returns a
+ * description the caller's own wallet builds and signs. bundledFee false (default) is the 2-tx separate_fee flow;
+ * bundledFee true and supported returns mode bundled_fee with the 3 validated instructions, submit { ref, raw },
+ * fee_check and fee_step "none: do not call v2/fee"; bundledFee true but not supported falls back to separate_fee with
+ * bundledFeeRequested true and a reason. Never guesses a bundled layout the server did not describe.
+ */
+export function planV2TakePayment(prepareReply, { bundledFee = false } = {}) {
+  const r = isObj(prepareReply) ? prepareReply : {};
+  const offer = isObj(r.offer) ? r.offer : {};
+  const offerId = str(offer.offer_id) || null;
+  const separate = { mode: "separate_fee", instructions: null, fee_step: "v2/fee after the payment",
+    submit: { ref: "the main payment signature", raw: "base64(signedTx)" }, fallback: null };
+  if (!bundledFee) return separate;
+  const desc = readV2BundledFee(r);
+  if (!desc.supported) return { ...separate, bundled_fee_requested: true, bundled_fee_supported: false, reason: desc.reason };
+  const ins = (isObj(r.bundled_fee) ? r.bundled_fee.instructions : null);
+  return { mode: "bundled_fee", tx_version: "legacy", signer: "payer", instructions: ins,
+    submit: { ref: "bundled payment signature", raw: "base64(signedTx)" },
+    fee_check: { offer: offerId, payer: payerFromReply(r), chain: "solana", txid: "bundled payment signature" },
+    fee_step: "none: do not call v2/fee", fallback: "separate_fee",
+    bundled_fee_requested: true, bundled_fee_supported: true, reason: null };
+}
+
+/**
+ * WS35 Addendum 2 G1: the next step after a take. PURE. Returns { next, reason } where next is one of "fee_check",
+ * "done", "wait", "separate_fee", "stop". Separate-fee plan -> separate_fee (today's v2/fee flow). Bundled plan: wait
+ * until the bundled payment landed; then fee_check; paid -> done (never call v2/fee); pending -> wait; failed/short/
+ * missing after landed -> stop (re-read status, the caller decides, never auto-send a separate fee); 409 tx_reused /
+ * bad_chain -> stop.
+ */
+export function v2FeeNextStep({ plan, feeCheck, paymentLanded } = {}) {
+  const p = isObj(plan) ? plan : {};
+  if (p.mode !== "bundled_fee") return { next: "separate_fee", reason: "not a bundled plan: use the separate v2/fee flow (v2FeeUnlock, buildV2Fee, fee-check)" };
+  const landed = paymentLandedMark(paymentLanded) === true;
+  if (!landed) return { next: "wait", reason: "the bundled payment has not landed yet: never send a separate fee while it may still land" };
+  const fc = isObj(feeCheck) ? feeCheck : null;
+  if (fc === null) return { next: "fee_check", reason: "the bundled payment landed: verify it with fee-check (txid = the bundled signature, chain solana)" };
+  if (fc.stop === true || fc.reused === true || fc.badChain === true || fc.bad_chain === true) return { next: "stop", reason: "fee-check returned tx_reused / bad_chain: stop and re-read status" };
+  if (fc.paid === true) return { next: "done", reason: "fee-check reports paid: done, do not call v2/fee" };
+  if (fc.pending === true) return { next: "wait", reason: "fee-check reports pending: poll gently, bounded" };
+  if (fc.unpaid === true || fc.paid === false) return { next: "stop", reason: "fee-check is failed/short/missing after the bundled payment landed: re-read status, the vault may already be credited; the caller decides, never auto-send a separate fee" };
+  return { next: "wait", reason: "fee-check state is not yet conclusive: wait and re-check" };
 }
