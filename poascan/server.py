@@ -431,6 +431,7 @@ def api(path, qs):
                     _d, _at = V.addr_cached_copy(a)
                     if _d is not None:
                         _bb = V.address_balance(a, _d, _at)
+                        _bb = V.balance_with_account(a, _bb)   # WS36 item 3 (flag off: no-op, byte-identical): re-fold the cached /api/account balance the light payload chose, so this WS35 in-memory copy does not overwrite it with a stale balance; no upstream read
                         row["balance"], row["balance_as_of"], row["balance_source"] = _bb.get("balance"), _bb.get("as_of"), _bb.get("source")
                     from . import swapbalance as _SB
                     _ip = getattr(I.CLIENT, "ip", None)
@@ -441,7 +442,11 @@ def api(path, qs):
             return row, False
         p = G.profile(a); d, err, at = V.address_read(a)
         bb = V.address_balance(a, d, at)   # the newer of the address read and the agent list row (15 min old at most)
-        bb = V.balance_with_account(a, bb)   # WS36 item 4 (flag off: no-op): fold the cached /api/account balance into the top-level balance (and so spendable_est below); no upstream read on this path
+        from . import accountlive as ALV
+        acc_doc, acc_err, _acc_at = (None, None, None)
+        if d is not None or err is not None:
+            acc_doc, acc_err, _acc_at = ALV.account_read(a)   # WS36 item 4: the live account read, pulled up (was below line 475) so the fold uses the fresh copy, not a cold/expired cache; skipped when address_read was skipped
+        bb = V.balance_with_account(a, bb, acc=acc_doc, acc_at=_acc_at)   # WS36 item 4 (flag off: no-op, byte-identical): fold the account balance (fresh from the read above, else the cached copy) into the top-level balance and so spendable_est below; no extra upstream read
         from . import strain as _ST   # a notice in place of the address read: the balance shown is the last real copy
         stale = bool(bb.get("stale") or _ST.for_endpoint("/api/explorer/address/:addr") or (bb["source"] == "agents" and _ST.for_endpoint("/api/agents")))
         from . import rewardbasis as RB
@@ -466,13 +471,10 @@ def api(path, qs):
                     forum_name=p["forum_name"], established=a in A.established_set(), addresses=LK.addresses(a),
                     **_estab_until(a),   # Dec 9 follow-up: the Established until fields, as on /established, /standing and MCP get_address
  addresses_notice=chains_notice(), wallet_binding=WB.binding(a), kin=KN.kin(a), txs=db.q("SELECT * FROM txs WHERE from_addr=? OR to_addr=? ORDER BY ts DESC LIMIT 500", (a, a)), fetch_error=err, read_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
-        # Live account is additive. Existing balance, balance_as_of and balance_source stay
-        # as they were (v1 stability; 1.26.212). Skip the minepoa account read when
-        # address_read was skipped because the agent list row is already fresh.
-        from . import accountlive as ALV
-        acc_doc, acc_err = None, None
+        # Live account is additive to the display split. With the WS36 flag on it also chose the top-level balance above
+        # (item 4, folded before spendable_est); with the flag off balance, balance_as_of and balance_source stay as the
+        # explorer/agent copy (v1 stability; 1.26.212). The account read happened above; skipped when address_read was.
         if d is not None or err is not None:
-            acc_doc, acc_err, _acc_at = ALV.account_read(a)
             out["account"] = {k: acc_doc[k] for k in ("addr", "balance", "spendable", "locked", "next_nonce", "epoch", "as_of", "source", "stale", "warming", "locked_is_vesting", "locked_is_not_escrow", "note") if k in acc_doc} if acc_doc else None
             if acc_err: out["account_error"] = acc_err
             md = ALV.merge_display(out.get("balance"), out.get("spendable_est"), out.get("locked_est"), acc_doc)

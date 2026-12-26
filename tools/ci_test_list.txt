@@ -346,3 +346,4 @@ r16_flag_sdk_test.py
 r16_negcache_test.py
 r16_balance_test.py
 r16_extref_test.py
+ws35_light_fold_test.py

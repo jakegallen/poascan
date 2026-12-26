@@ -166,7 +166,7 @@ def ext_ref_v2(body, offer_chain, txid=None, on_conflict=None):
     the read projection. Prefers proof.ref, also accepts the REF_KEYS at the top level and under proof, unwraps a `body`
     wrapper and JSON-encoded body or proof objects. If proof.chain is present and differs from the offer chain the ref is
     rejected and on_conflict (a callable) is invoked (no raw payment data). For Solana the ref must be a base58 signature
-    that decodes to 64 bytes, case preserved. Never returns the POA fill txid, the poaswap fee memo, or proof.raw. None
+    that decodes to 64 bytes, case preserved. Never returns the POA fill txid, the fee-memo marker, or proof.raw. None
     when no valid ref is present. Never raises."""
     d = _unwrap_fill_body(body)
     if not isinstance(d, dict):
@@ -183,7 +183,7 @@ def ext_ref_v2(body, offer_chain, txid=None, on_conflict=None):
     txid_l = (txid or "").lower()
     for cand in _ext_ref_candidates(d):
         c = cand.strip()
-        if not c or (txid_l and c.lower() == txid_l) or c.startswith("poaswap-fee:"):
+        if not c or (txid_l and c.lower() == txid_l) or c.startswith(C.FEE_MEMO_PREFIX):
             continue   # never the POA fill txid or the fee memo marker
         if want_sol:
             if _b58_byte_len(c) == 64:

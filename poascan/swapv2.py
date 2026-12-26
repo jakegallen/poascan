@@ -121,7 +121,7 @@ SDK_LATEST_R34 = "0.10.2"
 SDK_LATEST_R35 = "0.10.3"
 # WS36 (Round 16 fill-indexing, negative-cache and balance fixes): the SDK version this PR advertises. The server
 # advertises it (status sdk_latest and X-POA-SDK-Latest) ONLY with the WS36 flag on; off, the advertised latest stays
-# SDK_LATEST_R35 (0.10.3) with WS35 on, byte-identical to 708afa43. The SDK 0.10.4 code itself shipped under item 1 (#424)
+# SDK_LATEST_R35 (0.10.3) with WS35 on, byte-identical to 708afa43. The SDK 0.10.4 code itself shipped under item 1 PR 424
 # regardless of this flag; this constant only controls what the server advertises as latest.
 SDK_LATEST_R36 = "0.10.4"
 
