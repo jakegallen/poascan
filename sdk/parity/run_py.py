@@ -153,7 +153,7 @@ def _r15_prepare_read(k):
 
 def _r15_bundled_fee(reply):
     d = poascan.read_v2_bundled_fee(reply)
-    return {"supported": d["supported"], "want_to": d["want_to"], "fee_vault": d["fee_vault"], "fee_lamports": d["fee_lamports"], "memo": d["memo"], "reason": d["reason"]}
+    return {"supported": d["supported"], "want_to": d["want_to"], "want_lamports": d["want_lamports"], "fee_vault": d["fee_vault"], "fee_lamports": d["fee_lamports"], "memo": d["memo"], "reason": d["reason"]}
 
 
 def _r15_plan(k):

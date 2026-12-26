@@ -145,7 +145,7 @@ const FNS = {
   // WS35 item 3 + Addendum 2: the bundled-fee and quote helpers, projected to the stable fields both runners agree on.
   r15_prepare_take_build: (c) => { const k = c.kwargs || {}; const b = buildV2PrepareTake(k); return { method: b.method, path: b.path, body: b.body }; },
   r15_prepare_take_read: (c) => { const k = c.kwargs || {}; const r = readV2PrepareTake(k.reply, { status: k.status }); return { ok: r.ok, gated: r.gated, bundled_fee_supported: r.bundledFeeSupported, method: r.method, chain: r.chain, code: r.code }; },
-  r15_bundled_fee: (c) => { const d = readV2BundledFee((c.kwargs || {}).reply); return { supported: d.supported, want_to: d.wantTo, fee_vault: d.feeVault, fee_lamports: d.feeLamports, memo: d.memo, reason: d.reason }; },
+  r15_bundled_fee: (c) => { const d = readV2BundledFee((c.kwargs || {}).reply); return { supported: d.supported, want_to: d.wantTo, want_lamports: d.wantLamports, fee_vault: d.feeVault, fee_lamports: d.feeLamports, memo: d.memo, reason: d.reason }; },
   r15_plan: (c) => { const k = c.kwargs || {}; const p = planV2TakePayment(k.reply, { bundledFee: k.bundled_fee }); return { mode: p.mode, fee_step: p.fee_step, bundled_fee_supported: p.bundled_fee_supported ?? null, reason: p.reason ?? null }; },
   r15_bundled_shape: (c) => { const k = c.kwargs || {}; const v = checkV2BundledFeeShape({ paymentB64: k.payment, want: k.want, feeLeg: k.fee_leg, taker: k.taker, offer: k.offer }); return { ok: v.ok, reason: v.reason, want_lamports: v.want ? v.want.lamports : null, fee_lamports: v.fee ? v.fee.lamports : null }; },
   r15_fee_next_step: (c) => { const k = c.kwargs || {}; return { next: v2FeeNextStep({ plan: k.plan, feeCheck: k.fee_check, paymentLanded: k.payment_landed }).next }; },

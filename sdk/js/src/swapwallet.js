@@ -390,11 +390,83 @@ export function v2FeeUnlock(evidence = {}) {
 
 // ----- WS35 Addendum 2: the atomic Solana bundled-fee alignment (POASwap #56 contract) -----
 
-function u64Of(v) {
-  if (typeof v === "bigint") return v >= 0n ? v : null;
-  if (typeof v === "number") return Number.isSafeInteger(v) && v >= 0 ? BigInt(v) : null;
-  if (typeof v === "string" && /^[0-9]+$/.test(v.trim())) return BigInt(v.trim());
+// WS36 Round 16 item 1 (spec jakegallen/poascan#323): offer.want.amount is ALWAYS a SOL amount, while the explicit lamport
+// fields (offer.want.lamports, bundled_fee.instructions[].lamports and fee.lamports) are integer lamports. u64Of parses those
+// integer lamport fields; solToLamports converts the SOL want.amount exactly to integer lamports with no float drift. The
+// low-level checkV2PaymentShape / checkV2BundledFeeShape keep their own documented contract where want.amount is lamports; a
+// caller that has a SOL want must pass the parsed lamports as want.lamports to those checkers (see swappay.js).
+const MAX_U64 = (1n << 64n) - 1n;
+const LAMPORTS_PER_SOL = 1000000000n;
+// A caller-supplied SOL amount string: ASCII digits with an optional single fractional part, no sign, no exponent, no
+// whitespace, bounded length. Exponent notation is accepted ONLY when produced by a JSON number's own String().
+const SOL_DECIMAL_RE = /^[0-9]+(\.[0-9]+)?$/;
+
+// A finite non-negative JS number to its shortest plain decimal string, expanding any exponent form String() produced (for
+// example "1e-7" from 0.0000001, or "1e+21" for a large number). Returns null for anything not a finite non-negative number.
+function numberToDecimalString(n) {
+  if (typeof n !== "number" || !Number.isFinite(n) || n < 0) return null;
+  const s = String(n);
+  if (SOL_DECIMAL_RE.test(s)) return s;
+  const m = /^([0-9]+)(?:\.([0-9]+))?e([+-]?[0-9]+)$/i.exec(s);
+  if (!m) return null;
+  const intPart = m[1], fracPart = m[2] || "", exp = parseInt(m[3], 10);
+  const digits = intPart + fracPart;
+  const point = intPart.length + exp;
+  if (point <= 0) return "0." + "0".repeat(-point) + digits;
+  if (point >= digits.length) return digits + "0".repeat(point - digits.length);
+  return digits.slice(0, point) + "." + digits.slice(point);
+}
+
+// Convert a SOL amount (offer.want.amount) to an exact integer lamports BigInt, or null (fail closed, never throws). SOL is
+// always x 1,000,000,000 lamports, whole numbers included: "1" and 1 are 1000000000. Accepts a decimal string matching
+// SOL_DECIMAL_RE, and any finite non-negative number through its shortest decimal string. No rounding: any nonzero digit past
+// the ninth fractional place is rejected, while extra trailing zeros are exact ("0.0120000000" is 12000000). Rejects zero,
+// negatives, signs, whitespace, exponent strings, empty, ".5", "1.", booleans, objects, arrays, NaN, Infinity, and any result
+// above 2**64 - 1.
+function solToLamports(v) {
+  let s;
+  if (typeof v === "number") { s = numberToDecimalString(v); if (s === null) return null; }
+  else if (typeof v === "string") { if (!SOL_DECIMAL_RE.test(v)) return null; s = v; }
+  else return null;   // boolean, bigint, object, array, null, undefined
+  if (s.length > 64) return null;
+  const dot = s.indexOf(".");
+  const whole = dot === -1 ? s : s.slice(0, dot);
+  let frac = dot === -1 ? "" : s.slice(dot + 1);
+  if (frac.length > 9) {
+    if (/[1-9]/.test(frac.slice(9))) return null;   // a nonzero digit past the ninth place: no rounding
+    frac = frac.slice(0, 9);
+  }
+  frac = frac.padEnd(9, "0");
+  const lamports = BigInt(whole) * LAMPORTS_PER_SOL + BigInt(frac);
+  if (lamports <= 0n || lamports > MAX_U64) return null;
+  return lamports;
+}
+
+// Resolve offer.want to integer lamports. want.amount is SOL (solToLamports); want.lamports is explicit integer lamports
+// (u64Of). Use want.lamports only when want.amount is absent or null; an invalid present want.amount is NOT allowed to fall
+// back to want.lamports. If both are present they must be valid and equal. Returns a BigInt or null.
+function wantLamportsOf(want) {
+  const w = isObj(want) ? want : {};
+  const hasAmount = w.amount !== undefined && w.amount !== null;
+  const hasLamports = w.lamports !== undefined && w.lamports !== null;
+  let fromAmount = null, fromLamports = null;
+  if (hasAmount) { fromAmount = solToLamports(w.amount); if (fromAmount === null) return null; }
+  if (hasLamports) { fromLamports = u64Of(w.lamports); if (fromLamports === null) return null; }
+  if (hasAmount && hasLamports) return fromAmount === fromLamports ? fromAmount : null;
+  if (hasAmount) return fromAmount;
+  if (hasLamports) return fromLamports;
   return null;
+}
+
+// Generic integer u64 parser for the explicit lamport fields (instruction and fee lamports). Non-negative integers only,
+// bounded by 2**64 - 1. A float, a decimal string, a boolean or junk is null.
+function u64Of(v) {
+  let n = null;
+  if (typeof v === "bigint") n = v;
+  else if (typeof v === "number") { if (!Number.isSafeInteger(v)) return null; n = BigInt(v); }
+  else if (typeof v === "string" && /^[0-9]+$/.test(v.trim())) n = BigInt(v.trim());
+  else return null;
+  return n >= 0n && n <= MAX_U64 ? n : null;
 }
 function lamportsEq(a, b) {
   const sa = u64Of(a), sb = u64Of(b);
@@ -429,6 +501,9 @@ export function buildV2PrepareTake({ offer, taker, payer, walletLive = true } = 
  * feeCheckRoute, reason }. Fail closed: any mismatch gives supported false with a reason. The want amount and the fee
  * vault are read from the SAME reply (offer.want and fee), never hardcoded; the fee must also equal
  * expectedV2FeeLamports(want). default is surfaced as sent and is NEVER treated as an opt-in.
+ * WS36 Round 16 item 1: offer.want.amount is a SOL amount converted exactly to integer lamports (no float drift);
+ * offer.want.lamports is explicit integer lamports, used only when amount is absent, and if both are present they must
+ * convert to the same value. If offer.want.chain or offer.want.asset is present it must be solana and SOL.
  */
 export function readV2BundledFee(prepareReply) {
   const r = isObj(prepareReply) ? prepareReply : {};
@@ -447,7 +522,7 @@ export function readV2BundledFee(prepareReply) {
   const fee = isObj(r.fee) ? r.fee : {};
   const offerId = str(offer.offer_id);
   const wantTo = str(want.to) || null;
-  const wantLamports = u64Of(want.amount !== undefined && want.amount !== null ? want.amount : want.lamports);
+  const wantLamports = wantLamportsOf(want);
   const feeTo = str(fee.to) || null;
   const feeLamports = u64Of(fee.lamports);
   out.wantTo = wantTo;
@@ -464,6 +539,8 @@ export function readV2BundledFee(prepareReply) {
   if (out.txVersion !== "legacy") return bad("bundled_fee tx_version must be legacy");
   if (out.signer !== "payer") return bad("bundled_fee signer must be payer");
   if (out.feeCheckRoute !== FEE_CHECK_ROUTE) return bad("bundled_fee fee_check.route must be " + FEE_CHECK_ROUTE);
+  if (want.chain !== undefined && want.chain !== null && str(want.chain).toLowerCase() !== "solana") return bad("offer.want.chain must be solana");
+  if (want.asset !== undefined && want.asset !== null && (typeof want.asset !== "string" || want.asset.trim().toUpperCase() !== "SOL")) return bad("offer.want.asset must be SOL");
   if (!(Array.isArray(ins) && ins.length === 3)) return bad("bundled_fee must carry exactly 3 instructions");
   const [a0, a1, a2] = ins;
   if (!(isObj(a0) && str(a0.program) === "system" && str(a0.type) === "transfer")) return bad("instruction 1 must be a system transfer");

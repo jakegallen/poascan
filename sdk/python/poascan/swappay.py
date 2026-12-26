@@ -196,7 +196,9 @@ def check_v2_payment_shape(payment_b64=None, want=None, fee_leg=None, taker=None
     """Fee-aware v2 Solana payment shape check (spec section 12). PURE: no key, no network, no signature verification (the node does
     that).
     want    - {"chain": "solana", "asset": "SOL", "to": <base58>, "lamports": <u64>} (lamports may be given as want["lamports"] or
-              want["amount"], an integer count of lamports; never a float).
+              want["amount"], an integer count of lamports; never a float). NOTE (WS36 R16): here want["amount"] is LAMPORTS, which
+              differs from the bundled-fee reader read_v2_bundled_fee where offer.want.amount is a SOL amount. A caller that holds a
+              SOL want must convert it to lamports first and pass that as want["lamports"] to this low-level checker.
     fee_leg - the server's fee leg {"to": <base58>, "lamports": <u64 minimum>} or None when the server sent no fee leg. The fee
               address is NEVER hardcoded; it is read from fee_leg["to"], and fee_leg["lamports"] is the minimum accepted fee.
     taker   - the verified taker's paying Solana pubkey (base58). Every transfer must come from it.
