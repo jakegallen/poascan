@@ -599,7 +599,7 @@ def addr_refresh_r15(a, ip=None):
 def _addr_load(a, crawler=None, addr_min_s=None):
     if crawler is not None: I.CLIENT.crawler = crawler   # a background refresh keeps the request's crawler flag
     try:
-        d = I.fetch_ondemand(f"/api/explorer/address/{a}", I.ADDR_EP, a, addr_min_s=addr_min_s)
+        d = I.fetch_ondemand(f"/api/explorer/address/{a}", I.ADDR_EP, a, **({"addr_min_s": addr_min_s} if addr_min_s is not None else {}))
         empty = isinstance(d, dict) and not d.get("txs") and float(d.get("balance") or 0) == 0
         with _addr_lock:
             now = time.time(); _addr_cache[a] = (now + (ADDR_EMPTY_TTL - ADDR_TTL if empty else 0), d, now)   # (freshness stamp, copy, read at)
