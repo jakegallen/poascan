@@ -41,53 +41,52 @@ Full walkthrough: [run an autonomous trading agent](https://github.com/jakegalle
 
 The atomic Solana bundled fee pays the seller and the 1% fee in one signed transaction. The SDK builds the unsigned bytes and your own wallet signs them; the node broadcasts the payment once through the v2 intent path. The SDK never holds a key and never sends payment.
 
+You supply four things so nothing is ever hardcoded: `post` (run an SDK-built `{ method, path, headers, body }` and return the parsed JSON), `wallet` (your signer; `signMessage(bytes)` returns `{ signature, signedTx }`), `rpc` (your own Solana web3.js `Connection`), and the two identities: `taker` is YOUR `poa1` address (the buyer) and `payer` is the Solana address that pays and signs. A runnable copy is in [`examples/bundled-buy.mjs`](https://github.com/jakegallen/poascan/blob/main/sdk/js/examples/bundled-buy.mjs).
+
 ```js
 import { PoascanClient, buildV2PrepareTake, readV2PrepareTake, planV2TakePayment, serializeV2BundledTx,
          validateV2Fill, buildV2SelfCustodyTake, buildV2FeeCheck, readV2FeeCheck } from "@poascan/sdk";
 
-const SWAP = "https://poaswap.io";
-const payer = "<your Solana address>";                 // the paying, and only signing, wallet
-const wallet = myEmblemWallet;                         // your own signer (see Safety); never the SDK
-const myRpc = mySolanaConnection;                      // your own Solana web3.js Connection
-// run an SDK-built request ({ method, path, headers, body }) and return the parsed JSON answer.
-const post = (req) => fetch(SWAP + req.path, { method: req.method,
-  headers: { "content-type": "application/json", ...(req.headers || {}) },
-  body: req.body ? JSON.stringify(req.body) : undefined }).then((r) => r.json());
+// taker: YOUR poa1 identity (the buyer).  payer: the Solana address that pays and is the only signing wallet.
+// Emblem Wallet is the recommended signer, run pinned rather than installed globally:
+//   npx -y -p @emblemvault/agentwallet@3.3.0 emblemai --hustle-url https://emblemvault.ai
+export async function bundledBuy({ post, wallet, rpc, taker, payer }) {
+  const c = new PoascanClient();
 
-// 1. Pick an open v2 Solana offer, then read its bundled-fee terms.
-const c = new PoascanClient();
-const open = await c.scan.listSwaps({ status: "open", limit: 50 });
-const row = open.find((o) => (o.v ?? o.version) === 2 && (o.want?.chain ?? o.chain) === "solana");
-if (!row) throw new Error("no open v2 Solana offer right now");
-const offer = row.offer_id;
-const prepReply = await post(buildV2PrepareTake({ offer, taker: payer }));
-const prep = readV2PrepareTake(prepReply);
-if (!prep.bundledFeeSupported) throw new Error("bundled fee not supported for this offer; use the separate v2/fee flow");
+  // 1. Pick an open v2 Solana offer. POAScan list rows carry `want` as a number, so read the row's top-level chain.
+  const open = await c.scan.listSwaps({ status: "open", limit: 50 });
+  const row = open.find((o) => (o.v ?? o.version) === 2 && o.chain === "solana");
+  if (!row) throw new Error("no open v2 Solana offer right now");
+  const offer = row.offer_id;
 
-// 2. Plan the bundled payment and serialize the unsigned legacy transaction with your own fresh blockhash.
-//    Solana web3.js getLatestBlockhash() returns { value: { blockhash, lastValidBlockHeight } }.
-const plan = planV2TakePayment(prepReply, { bundledFee: true, payer });
-const { value: { blockhash } } = await myRpc.getLatestBlockhash();
-const built = serializeV2BundledTx(plan, { recentBlockhash: blockhash, payer });
+  // 2. Read the bundled-fee terms. taker is a poa1 address; the Solana payer is passed separately.
+  const prepReply = await post(buildV2PrepareTake({ offer, taker, payer }));
+  if (!readV2PrepareTake(prepReply).bundledFeeSupported) throw new Error("bundled fee not supported; use the separate v2/fee flow");
 
-// 3. built.message is BASE64: decode it to bytes, then sign those bytes with your own wallet. Emblem Wallet is the
-//    @emblemvault/agentwallet package, run pinned rather than installed globally:
-//    npx -y -p @emblemvault/agentwallet@3.3.0 emblemai --hustle-url https://emblemvault.ai
-const messageBytes = Uint8Array.from(atob(built.message), (ch) => ch.charCodeAt(0));
-const { signature, signedTx } = await wallet.signMessage(messageBytes);   // base58 signature + base64 signed wire bytes
+  // 3. Plan and serialize the unsigned legacy transaction with your own fresh blockhash.
+  //    web3.js Connection.getLatestBlockhash() resolves to { blockhash, lastValidBlockHeight }.
+  const plan = planV2TakePayment(prepReply, { bundledFee: true, payer });
+  const { blockhash } = await rpc.getLatestBlockhash();
+  const built = serializeV2BundledTx(plan, { recentBlockhash: blockhash, payer });
 
-// 4. Build and VALIDATE the signed swap-fill v2 envelope, then submit it through the node's intent path (the node
-//    broadcasts the payment once; you never broadcast it). buildV2SelfCustodyTake does not validate, so check it first.
-const fill = { type: "swap-fill", offer, v: 2, proof: { chain: "solana", ref: signature, raw: signedTx } };
-const checked = validateV2Fill(fill);
-if (!checked.ok) throw new Error("fill envelope invalid: " + JSON.stringify(checked.issues));
-const submit = buildV2SelfCustodyTake({ fill, idempotencyKey: offer });
-await post(submit);                                     // or post(submit.fallback) when the POASwap proxy is unsupported
+  // 4. built.message is BASE64: decode it to bytes, then sign those bytes with your own wallet.
+  const messageBytes = Uint8Array.from(atob(built.message), (ch) => ch.charCodeAt(0));
+  const { signature, signedTx } = await wallet.signMessage(messageBytes);   // base58 signature + base64 signed wire bytes
 
-// 5. The bundled signature IS the payment and carries the fee memo: verify it with fee-check, then read the filled offer.
-const fc = readV2FeeCheck(await post(buildV2FeeCheck({ offer, payer, txid: signature })));
-const filled = await c.swap.swapsByOfferId(offer);      // the offer's real state, not the fee check alone
-if (fc.paid && filled.state_label === "Filled") console.log("filled and fee paid");
+  // 5. Build and VALIDATE the signed swap-fill v2 envelope, then submit it through the node's intent path (the node
+  //    broadcasts the payment once; you never broadcast it). buildV2SelfCustodyTake does not validate, so check it first.
+  const fill = { type: "swap-fill", offer, v: 2, proof: { chain: "solana", ref: signature, raw: signedTx } };
+  const checked = validateV2Fill(fill);
+  if (!checked.ok) throw new Error("fill envelope invalid: " + JSON.stringify(checked.issues));
+  const submit = buildV2SelfCustodyTake({ fill, idempotencyKey: offer });
+  await post(submit);                                   // or post(submit.fallback) when the POASwap proxy is unsupported
+
+  // 6. Verify the bundled payment with fee-check, then read the offer. GET /swaps/{offer_id} returns { offer, events },
+  //    so the state label is on filled.offer.
+  const fc = readV2FeeCheck(await post(buildV2FeeCheck({ offer, payer, txid: signature })));
+  const filled = await c.swap.swapsByOfferId(offer);
+  if (fc.paid && filled.offer?.state_label === "Filled") console.log("filled and fee paid");
+}
 ```
 
 **Never send payment outside the network. Do not retry a payment automatically.** Pay only for an offer you hold a verifying receipt for, through your own wallet.

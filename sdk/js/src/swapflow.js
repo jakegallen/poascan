@@ -8,9 +8,10 @@
 // before this module existed. A server opts a client into v2 by advertising a swap v2 / flow-shape flag; only then does it read v2.
 //
 // The live take path is Swap v2 (the intent path and the bundled Solana serializer in swapintent.js / swapwallet.js); v1 is off on
-// mainnet (POASWAP_V1_OFF=1). What stays UNVERIFIED for this SHAPE report (POASwap #196, items 1 and 2) is only the concrete v2
-// buy-approval count and step list: until the server states them, v2 reports approvals null and keeps the v1 step names as the
-// baseline, each flagged where it may collapse. The legacy v1 steps below are retained only for that fallback report.
+// mainnet (POASWAP_V1_OFF=1). v2 has its own buy-flow shape: one wallet signature (your own wallet signs the unsigned payment the SDK
+// built; on Solana the bundled seller+fee transaction), then the node broadcasts it once and writes the fill, so there is no separate
+// sign_receipt or taker broadcast. The legacy v1 steps below (approve, sign_receipt, broadcast) are retained only for the v1 fallback
+// report, used when nothing advertises v2 or when prefer "v1" is passed.
 import { TRADE_STEPS } from "./timing.js";
 
 /** The flow shape versions this module reports. */
@@ -35,9 +36,25 @@ const signCount = (steps) => steps.reduce((n, s) => n + (s.signs ? 1 : 0), 0);
 /** The signing steps of the v1 buy flow (approve, sign_receipt, broadcast): 3. */
 export const BUY_APPROVALS_V1 = signCount(BUY_FLOW_V1_STEPS);
 
+/** The taker's (buyer's) steps in the live v2 (intent-path) flow, in order. One signature only: sign_payment, the single payment
+ *  your own wallet signs (on Solana the bundled seller+fee transaction). The node broadcasts it and writes the fill, so there is no
+ *  sign_receipt and no taker broadcast step. */
+export const BUY_FLOW_V2_STEPS = Object.freeze([
+  Object.freeze({ name: "quote", signs: false, read: true }),
+  Object.freeze({ name: "preflight", signs: false, read: true }),
+  Object.freeze({ name: "prepare_take", signs: false, read: true }),
+  Object.freeze({ name: "sign_payment", signs: true, read: false }),
+  Object.freeze({ name: "submit_intent", signs: false, read: false }),
+  Object.freeze({ name: "await_fill", signs: false, read: true }),
+  Object.freeze({ name: "settled", signs: false, read: true }),
+]);
+
+/** The signing steps of the live v2 buy flow: 1 (the single bundled / self-custody payment signature). */
+export const BUY_APPROVALS_V2 = signCount(BUY_FLOW_V2_STEPS);
+
 const UNVERIFIED_V2 = Object.freeze([
   "the swap v2 cancel rules (the offer, fill, payment and chains-update transaction shapes are now documented in the swapguard S9 contract)",
-  "whether the buy claim/receipt step disappears",
+  "the exact server-stated buy-approval count for v2 (the SDK reports one signature, the single payment, until the server states otherwise)",
   "batching of cancel plus relist",
 ]);
 
@@ -120,9 +137,10 @@ function lookup(info, keys) {
  *
  * version is "v2" when a swap_v2 or flow_shape flag reads true, or when swap_v2_from_ts is set and at or before now; a spec_version at or past
  * 1.1.25 alone is readiness, not v2, and is reported under detected.specReady. payer-bind is reported on its own under detected.payerBind (active
- * when swap_v2_payer_bind_from_ts is at or before now), separate from the version decision. In v2, buy.approvals and buy.claimStep are the
- * server-stated values when present, else null (UNVERIFIED), and buy.steps stay the v1 steps with mayCollapse marking the ones the "fewer
- * approvals" work may fold. Returns a plain object; never fetches.
+ * when swap_v2_payer_bind_from_ts is at or before now), separate from the version decision. In v2, buy.steps are the live v2 intent-path steps
+ * (one signature, sign_payment; no sign_receipt or taker broadcast), buy.approvals defaults to 1 and buy.claimStep to false, and a server-stated
+ * buy_approvals / claim_step overrides them. In v1 (the fallback) buy.steps are the legacy v1 steps with mayCollapse markers. Returns a plain
+ * object; never fetches.
  */
 export function swapFlowShape(info, { prefer = "auto", now = null } = {}) {
   const nowTs = now == null ? Date.now() / 1000 : now;
@@ -155,23 +173,23 @@ export function swapFlowShape(info, { prefer = "auto", now = null } = {}) {
   const wantV2 = (swapV2 || flowShape) && prefer !== "v1";
   const version = wantV2 ? "v2" : "v1";
 
-  const steps = BUY_FLOW_V1_STEPS.map((s) => ({ ...s }));
-  let approvals, claimStep, note;
+  let steps, approvals, claimStep, note;
   if (version === "v1") {
+    steps = BUY_FLOW_V1_STEPS.map((s) => ({ ...s }));
     approvals = BUY_APPROVALS_V1;
     claimStep = true;
     note = prefer === "v1" && (swapV2 || flowShape)
-      ? "v1 shape forced (prefer v1); the server advertises v2. The current buy flow: 3 signatures (approve, sign_receipt, broadcast), claim/receipt present."
-      : "v1 buy flow (no swap v2 or flow-shape flag advertised): 3 signatures (approve, sign_receipt, broadcast), claim/receipt present.";
+      ? "v1 shape forced (prefer v1); the server advertises v2. The legacy v1 buy flow: 3 signatures (approve, sign_receipt, broadcast), claim/receipt present."
+      : "legacy v1 buy flow (no swap v2 or flow-shape flag advertised): 3 signatures (approve, sign_receipt, broadcast), claim/receipt present.";
   } else {
-    // v2 advertised (the live take path): use server-stated specifics when present, else leave the approval count UNVERIFIED (null)
-    // and keep the legacy v1 step names as the baseline, each annotated where the v2 work may fold it.
-    approvals = approvalsHit ? intOrNull(approvalsHit.value) : null;
-    claimStep = claimHit ? truthyFlag(claimHit.value) : null;
-    if (claimStep === false) {
-      for (const s of steps) if (s.name === "sign_receipt") s.removed = true;
-    }
-    note = "v2 advertised: fewer buy approvals (POASwap #196 item 2). Approvals and claim-step are the server-stated values when present, else UNVERIFIED (null); steps keep the v1 order with mayCollapse marking the ones that may fold. Confirm against minepoa.";
+    // v2 is the live take path: the v2 intent-path step list, one signature only (sign_payment). The node broadcasts the
+    // payment and writes the fill, so there is no sign_receipt and no taker broadcast. A server-stated buy_approvals or
+    // claim_step still overrides the reported count / claim flag.
+    steps = BUY_FLOW_V2_STEPS.map((s) => ({ ...s }));
+    const statedApprovals = approvalsHit ? intOrNull(approvalsHit.value) : null;
+    approvals = statedApprovals != null ? statedApprovals : BUY_APPROVALS_V2;
+    claimStep = claimHit ? truthyFlag(claimHit.value) : false;
+    note = "v2 (the live take path): take a v2 offer through the node's intent path. One signature: your own wallet signs the unsigned payment the SDK built (on Solana the bundled seller + 1% fee transaction), then the node broadcasts it once and writes the fill, so there is no sign_receipt and no taker broadcast. Confirm against minepoa.";
   }
 
   return {
