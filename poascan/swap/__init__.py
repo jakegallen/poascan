@@ -12,7 +12,7 @@ Layout
 
 The host wires it in at three points: db.init -> store.init, indexer JOBS += indexer.JOBS, server -> api.api. The explorer
 reads swap data only through the API (poascan/swapclient.py)."""
-from .api import api, etag, Busy, MissingOffer, cached_fresh, detail_lastgood_stale, apply_list_overlay, overlay_signature, apply_detail_version, stored_row_detail, CACHE_TTL  # noqa: F401
-from .store import addr_change_ts  # noqa: F401
+from .api import api, etag, Busy, MissingOffer, cached_fresh, detail_lastgood_stale, apply_list_overlay, overlay_signature, apply_detail_version, stored_row_detail, project_detail, CACHE_TTL  # noqa: F401
+from .store import addr_change_ts, project_rows  # noqa: F401   # Round 2 fix 1: the server's serve-time fill projection calls SW.project_detail / SW.project_rows; both MUST be exported or every cached/last-good projection raises AttributeError and silently serves stale
 from .indexer import JOBS, RECOVERY, recovered_body, is_thin_archive, recover_archive_body  # noqa: F401
 from .store import init as init_db  # noqa: F401
