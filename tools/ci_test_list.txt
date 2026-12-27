@@ -352,3 +352,4 @@ swap_r16_item2_server_test.py
 swap_ws37_balance_test.py
 swap_ws37_fixes_test.py
 swap_ws37_item35_test.py
+swap_ws37_round2_test.py

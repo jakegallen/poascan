@@ -38,7 +38,10 @@ src = open(os.path.join(ROOT, "poascan", "server.py"), encoding="utf-8").read()
 check("the /api/swaps route composes swap_page over swap_filter (paging after the status filter)",
       "swap_page(swap_filter(rows, qs), qs)" in src)
 check("the swap list ETag folds the filter and paging params so a paged copy does not share the full list's tag",
-      'p == "/api/swaps" and any(k in qs for k in ("offset", "limit", "status", "include_expired"))' in src)
+      # WS37 item 14 moved the fold into _swap_etag_fold, which folds the pre-WS37 set (flag off, byte-identical) and
+      # the full filter set + v1 launch state under the flag. Verify the helper exists and still folds these params.
+      "_swap_etag_fold" in src and '_SWAP_FILTER_KEYS_R16 = ("status", "include_expired", "offset", "limit")' in src
+      and "tag = _swap_etag_fold(tag, p, qs)" in src)
 check("no em or en dash in the module or this test",
       not any(c in open(os.path.join(ROOT, f), encoding="utf-8").read() for f in ("tools/swappage_test.py",) for c in "\u2013\u2014"))
 
