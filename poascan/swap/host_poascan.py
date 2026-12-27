@@ -295,6 +295,47 @@ def note_swap_offer(maker, offer_id=None):
     except Exception: pass
     try: _V.invalidate_addr(m)
     except Exception: pass
+_change_seen_lock = _threading.Lock()
+_change_seen = {}   # (addr, change_id) -> last seen second, so the SAME cancel/refund/expiry does not re-invalidate (WS38)
+def note_swap_change(addrs, change_id=None):
+    """WS38 item 1 (flag off: no-op): a balance-changing swap transition OTHER than an offer-create or a fill was
+    recorded (a cancel or refund releases the maker's escrowed POA, an expiry refund returns it). None of these
+    invalidated the balance caches before, so a pre-change balance could still read fresh. Invalidate each address
+    (which records the per-address balance watermark and keeps the pre-change reading) so the next read refreshes and is
+    never served fresh until proven. Dedupe by (addr, change_id) so the same transition re-indexed does not re-invalidate;
+    with no change_id it always invalidates (it cannot prove a repeat). No upstream read. Never raises."""
+    if not swap_ws38_r18_fixes_on():
+        return
+    import time as _time
+    now = int(_time.time())
+    cid = change_id.strip() if isinstance(change_id, str) and change_id.strip() else None
+    uniq = []
+    for a in (addrs or []):
+        a = a.strip() if isinstance(a, str) else ""
+        if a.startswith(_ADDR_PREFIX) and a not in uniq:
+            uniq.append(a)
+    to_invalidate = []
+    with _change_seen_lock:
+        for a in uniq:
+            if cid is None:
+                to_invalidate.append(a); continue
+            key = (a, cid)
+            if key not in _change_seen:
+                _change_seen[key] = now; to_invalidate.append(a)
+        if len(_change_seen) > 8192:
+            for k in sorted(_change_seen, key=lambda k: _change_seen[k])[:len(_change_seen) - 8192]:
+                _change_seen.pop(k, None)
+    if not to_invalidate:
+        return
+    try:
+        from .. import accountlive as _AL, views as _V
+    except Exception:
+        return
+    for a in to_invalidate:
+        try: _AL.invalidate(a)
+        except Exception: pass
+        try: _V.invalidate_addr(a)
+        except Exception: pass
 def swap_fast_index_frozen():
     """WS36 Addendum 1 (Item 2 Part 2): True when the Fast index frozen guard reports the external index frozen (the
     overview still answers but ingestion has stalled). Only the bounded fill reconciliation consults it, and only under

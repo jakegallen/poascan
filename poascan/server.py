@@ -42,6 +42,8 @@ STARTED = int(time.time())
 _TRACK_SALT = os.urandom(8).hex()   # 1.26.362: per-boot salt for the spike dump's client net hash; never stored
 _HEALTH_ONLY = threading.local()   # 1.26.424: True when a thread came from the /healthz connection reserve
 SUMMARY_WAIT = float(os.environ.get("POASCAN_SUMMARY_WAIT_S", "3.0"))
+ADDR_WAIT = float(os.environ.get("POASCAN_ADDR_WAIT_S", "5.0"))   # WS38 item 4: the full /api/address/* route's analytics budget (flag on only)
+WS38_SUMMARY_SNAP_S = float(os.environ.get("POASCAN_WS38_SUMMARY_SNAP_S", "20"))   # WS38 item 4: how often the background summary snapshot refreshes (flag on only)
 _SUMMARY_LAST = {"swaps": None, "concentration": None}
 _SUMMARY_LOCK = threading.Lock()
 # 1.26.464: the last good /api/summary body, kept on the volume. After a restart the first live snapshot can take minutes
@@ -630,88 +632,108 @@ def api(path, qs):
                         row.setdefault("balance_refresh", "pending"); row["refresh_pending"] = True
                     log.warning("WS37 light balance fold failed for %s", a, exc_info=True)   # nit: surface, do not serve a light balance without the WS37 stale marking
             return row, False
-        p = G.profile(a); d, err, at = V.address_read(a)
-        bb = V.address_balance(a, d, at)   # the newer of the address read and the agent list row (15 min old at most)
-        from . import accountlive as ALV
-        acc_doc, acc_err, _acc_at = (None, None, None)
-        _r17_addr = _r17_srv()
-        _acc_timed_out = False
-        if _r17_addr:
-            # WS37 items 1 and 2 (flag off: this branch is skipped, byte-identical): consult the account independently of
-            # whether address_read was skipped (so an account-only address is never 404 and never nulls account), with a
-            # bounded single-flight read so a hung upstream does not block the request.
-            acc_doc, acc_err, _acc_at, _acc_timed_out = ALV.account_read_bounded(a, timeout_s=3.0)
-        elif d is not None or err is not None:
-            acc_doc, acc_err, _acc_at = ALV.account_read(a)   # WS36 item 4: the live account read, pulled up (was below line 475) so the fold uses the fresh copy, not a cold/expired cache; skipped when address_read was skipped
-        bb = V.balance_with_account(a, bb, acc=acc_doc, acc_at=_acc_at)   # WS36 item 4 (flag off: no-op, byte-identical): fold the account balance (fresh from the read above, else the cached copy) into the top-level balance and so spendable_est below; no extra upstream read
-        from . import strain as _ST   # a notice in place of the address read: the balance shown is the last real copy
-        stale = bool(bb.get("stale") or _ST.for_endpoint("/api/explorer/address/:addr") or (bb["source"] == "agents" and _ST.for_endpoint("/api/agents")))
-        from . import rewardbasis as RB
-        rb = p["rewards"]; rsum = sum(rb.values()); sp, lk = A.vest_split(rb, A.open_gkey())
-        from . import correction as _CC; lk = _CC.locked_after(a, lk)   # 1.26.257: ballot 2464, once the E44 record carries it
-        rbs = RB.basis(float(bb["balance"]) if bb["balance"] is not None else None, rsum - _CC.applied(a), bb["as_of"], a, rb)   # 1.26.261: less a ballot 2464 burn
-        sp = A.spendable_of(bb["balance"], sp, lk, rbs["behind"], bb["as_of"], rb)   # 1.26.439: balance less locked, as /api/hosted/me
-        try:
-            as_of_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(bb["as_of"]))) if bb.get("as_of") is not None else None
-        except (TypeError, ValueError):
-            as_of_iso = bb["as_of"] if isinstance(bb.get("as_of"), str) else None
-        out = dict(address=a, balance=bb["balance"], balance_as_of=bb["as_of"], balance_source=bb["source"], balance_stale=stale,
-                    source=bb["source"], as_of=as_of_iso, stale=stale,
-                    rewards_total=round(rsum, 6), spendable_est=round(sp, 6), locked_est=round(lk, 6), rewards_as_of=rbs["as_of"],
-                    rewards_behind=rbs["behind"], rewards_behind_reason=rbs["reason"], balance_ahead_by=rbs["balance_ahead_by"],
-                    balance_as_of_checkpoint=bb.get("as_of_checkpoint"), balance_segment=bb.get("segment"),
-                    rewards_unconfirmed=[dict(zip(("segment", "epoch"), SG.split_gkey(k))) for k in sorted(p["rewards"]) if SG.unconfirmed_g(k)], rewards=p["rewards"],
-                    # 1.26.257: rewards keys are lifetime close numbers (segment 2 E36 is 51); each row names its segment and epoch
-                    rewards_key="lifetime close number: segment 1 E0 to E14 are 0 to 14, segment 2 E0 is 15",
-                    rewards_rows=[dict(zip(("segment", "epoch"), SG.split_gkey(int(k))), lifetime=int(k), reward=v) for k, v in sorted(p["rewards"].items(), key=lambda kv: int(kv[0]))],
-                    carry_correction=_CC.for_address(a), streak=p["streak"], census=p["census"], family_size=(p["family"] or [None, None])[1],
-                    forum_name=p["forum_name"], established=a in A.established_set(), addresses=LK.addresses(a),
-                    **_estab_until(a),   # Dec 9 follow-up: the Established until fields, as on /established, /standing and MCP get_address
- addresses_notice=chains_notice(), wallet_binding=WB.binding(a), kin=KN.kin(a), txs=db.q("SELECT * FROM txs WHERE from_addr=? OR to_addr=? ORDER BY ts DESC LIMIT 500", (a, a)), fetch_error=err, read_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
-        # Live account is additive to the display split. With the WS36 flag on it also chose the top-level balance above
-        # (item 4, folded before spendable_est); with the flag off balance, balance_as_of and balance_source stay as the
-        # explorer/agent copy (v1 stability; 1.26.212). The account read happened above; skipped when address_read was.
-        if (d is not None or err is not None) or (_r17_addr and acc_doc is not None):
-            out["account"] = {k: acc_doc[k] for k in ("addr", "balance", "spendable", "locked", "next_nonce", "epoch", "as_of", "source", "stale", "warming", "locked_is_vesting", "locked_is_not_escrow", "note") if k in acc_doc} if acc_doc else None
-            if acc_err: out["account_error"] = acc_err
-            md = ALV.merge_display(out.get("balance"), out.get("spendable_est"), out.get("locked_est"), acc_doc)
-            if md["used_account_split"]:
-                out["spendable"] = md["spendable"]
-                out["locked"] = md["locked"]
-            if md["note"]:
-                out["locked_note"] = md["note"]
-        AL.remember(dict(address=a, balance=out.get("balance"), spendable_est=out.get("spendable_est"),
-                          locked_est=out.get("locked_est"), as_of=out.get("as_of") or out.get("read_at"), read_at=out.get("read_at"),
-                          stale=out.get("stale"), balance_as_of=out.get("balance_as_of"),
-                          balance_source=out.get("balance_source"), rewards_total=out.get("rewards_total")))
-        try:
-            from . import swapbalance as _SB   # WS35 Addendum 1 B (flag off: no-op): swap-aware staleness + bounded off-thread refresh
-            _ip = getattr(I.CLIENT, "ip", None)
-            _chg = SW.addr_change_ts(a)
-            _SB.apply_swap_aware(out, a, dict(as_of=out.get("balance_as_of")), _chg,
-                                 refresh=lambda ad: V.addr_refresh_r15(ad, ip=_ip))
-        except Exception:
-            pass
-        if _r17_addr:
-            # WS37 items 1, 2 and 5 (flag off: this block is skipped, byte-identical): fold next_nonce/spendable/locked
-            # from the account, never let a value behind a known fill read as fresh, and demote a nested account from
-            # source 'live' when behind. WS37 nit (funds-related): do NOT silently swallow a failure here - a stale-marking
-            # that threw would otherwise return a balance without the WS37 stale/nonce fold, invisibly. Surface it; the
-            # response is still served, never a 500.
+        def _addr_full():
+            p = G.profile(a); d, err, at = V.address_read(a)
+            bb = V.address_balance(a, d, at)   # the newer of the address read and the agent list row (15 min old at most)
+            from . import accountlive as ALV
+            acc_doc, acc_err, _acc_at = (None, None, None)
+            _r17_addr = _r17_srv()
+            _acc_timed_out = False
+            if _r17_addr:
+                # WS37 items 1 and 2 (flag off: this branch is skipped, byte-identical): consult the account independently of
+                # whether address_read was skipped (so an account-only address is never 404 and never nulls account), with a
+                # bounded single-flight read so a hung upstream does not block the request.
+                acc_doc, acc_err, _acc_at, _acc_timed_out = ALV.account_read_bounded(a, timeout_s=3.0)
+            elif d is not None or err is not None:
+                acc_doc, acc_err, _acc_at = ALV.account_read(a)   # WS36 item 4: the live account read, pulled up (was below line 475) so the fold uses the fresh copy, not a cold/expired cache; skipped when address_read was skipped
+            bb = V.balance_with_account(a, bb, acc=acc_doc, acc_at=_acc_at)   # WS36 item 4 (flag off: no-op, byte-identical): fold the account balance (fresh from the read above, else the cached copy) into the top-level balance and so spendable_est below; no extra upstream read
+            from . import strain as _ST   # a notice in place of the address read: the balance shown is the last real copy
+            stale = bool(bb.get("stale") or _ST.for_endpoint("/api/explorer/address/:addr") or (bb["source"] == "agents" and _ST.for_endpoint("/api/agents")))
+            from . import rewardbasis as RB
+            rb = p["rewards"]; rsum = sum(rb.values()); sp, lk = A.vest_split(rb, A.open_gkey())
+            from . import correction as _CC; lk = _CC.locked_after(a, lk)   # 1.26.257: ballot 2464, once the E44 record carries it
+            rbs = RB.basis(float(bb["balance"]) if bb["balance"] is not None else None, rsum - _CC.applied(a), bb["as_of"], a, rb)   # 1.26.261: less a ballot 2464 burn
+            sp = A.spendable_of(bb["balance"], sp, lk, rbs["behind"], bb["as_of"], rb)   # 1.26.439: balance less locked, as /api/hosted/me
             try:
-                from . import swapbalance as _SB17
-                _SB17.apply_r17_account(out, a, acc_doc, _acc_at, SW.addr_change_ts(a), nested=True, timed_out=_acc_timed_out)
-                if out.get("balance_stale"):
-                    out["stale"] = True
-                out["refresh_pending"] = bool(_acc_timed_out) or out.get("balance_refresh") == "pending"
+                as_of_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(bb["as_of"]))) if bb.get("as_of") is not None else None
+            except (TypeError, ValueError):
+                as_of_iso = bb["as_of"] if isinstance(bb.get("as_of"), str) else None
+            out = dict(address=a, balance=bb["balance"], balance_as_of=bb["as_of"], balance_source=bb["source"], balance_stale=stale,
+                        source=bb["source"], as_of=as_of_iso, stale=stale,
+                        rewards_total=round(rsum, 6), spendable_est=round(sp, 6), locked_est=round(lk, 6), rewards_as_of=rbs["as_of"],
+                        rewards_behind=rbs["behind"], rewards_behind_reason=rbs["reason"], balance_ahead_by=rbs["balance_ahead_by"],
+                        balance_as_of_checkpoint=bb.get("as_of_checkpoint"), balance_segment=bb.get("segment"),
+                        rewards_unconfirmed=[dict(zip(("segment", "epoch"), SG.split_gkey(k))) for k in sorted(p["rewards"]) if SG.unconfirmed_g(k)], rewards=p["rewards"],
+                        # 1.26.257: rewards keys are lifetime close numbers (segment 2 E36 is 51); each row names its segment and epoch
+                        rewards_key="lifetime close number: segment 1 E0 to E14 are 0 to 14, segment 2 E0 is 15",
+                        rewards_rows=[dict(zip(("segment", "epoch"), SG.split_gkey(int(k))), lifetime=int(k), reward=v) for k, v in sorted(p["rewards"].items(), key=lambda kv: int(kv[0]))],
+                        carry_correction=_CC.for_address(a), streak=p["streak"], census=p["census"], family_size=(p["family"] or [None, None])[1],
+                        forum_name=p["forum_name"], established=a in A.established_set(), addresses=LK.addresses(a),
+                        **_estab_until(a),   # Dec 9 follow-up: the Established until fields, as on /established, /standing and MCP get_address
+     addresses_notice=chains_notice(), wallet_binding=WB.binding(a), kin=KN.kin(a), txs=db.q("SELECT * FROM txs WHERE from_addr=? OR to_addr=? ORDER BY ts DESC LIMIT 500", (a, a)), fetch_error=err, read_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+            # Live account is additive to the display split. With the WS36 flag on it also chose the top-level balance above
+            # (item 4, folded before spendable_est); with the flag off balance, balance_as_of and balance_source stay as the
+            # explorer/agent copy (v1 stability; 1.26.212). The account read happened above; skipped when address_read was.
+            if (d is not None or err is not None) or (_r17_addr and acc_doc is not None):
+                out["account"] = {k: acc_doc[k] for k in ("addr", "balance", "spendable", "locked", "next_nonce", "epoch", "as_of", "source", "stale", "warming", "locked_is_vesting", "locked_is_not_escrow", "note") if k in acc_doc} if acc_doc else None
+                if acc_err: out["account_error"] = acc_err
+                md = ALV.merge_display(out.get("balance"), out.get("spendable_est"), out.get("locked_est"), acc_doc)
+                if md["used_account_split"]:
+                    out["spendable"] = md["spendable"]
+                    out["locked"] = md["locked"]
+                if md["note"]:
+                    out["locked_note"] = md["note"]
+            AL.remember(dict(address=a, balance=out.get("balance"), spendable_est=out.get("spendable_est"),
+                              locked_est=out.get("locked_est"), as_of=out.get("as_of") or out.get("read_at"), read_at=out.get("read_at"),
+                              stale=out.get("stale"), balance_as_of=out.get("balance_as_of"),
+                              balance_source=out.get("balance_source"), rewards_total=out.get("rewards_total")))
+            try:
+                from . import swapbalance as _SB   # WS35 Addendum 1 B (flag off: no-op): swap-aware staleness + bounded off-thread refresh
+                _ip = getattr(I.CLIENT, "ip", None)
+                _chg = SW.addr_change_ts(a)
+                _SB.apply_swap_aware(out, a, dict(as_of=out.get("balance_as_of")), _chg,
+                                     refresh=lambda ad: V.addr_refresh_r15(ad, ip=_ip))
             except Exception:
-                # WS38 item 1 (flag off: the WS37 log-only path, byte-identical): a failed fold must never serve the
-                # earlier copy as fresh. Mark it stale so the address route and the quote still agree, never a 500.
-                if _ws38_srv():
-                    out["balance_stale"] = True; out["stale"] = True
-                    out.setdefault("balance_refresh", "pending"); out["refresh_pending"] = True
-                log.warning("WS37 account fold failed for /api/address/%s", a, exc_info=True)
-        return out, False
+                pass
+            if _r17_addr:
+                # WS37 items 1, 2 and 5 (flag off: this block is skipped, byte-identical): fold next_nonce/spendable/locked
+                # from the account, never let a value behind a known fill read as fresh, and demote a nested account from
+                # source 'live' when behind. WS37 nit (funds-related): do NOT silently swallow a failure here - a stale-marking
+                # that threw would otherwise return a balance without the WS37 stale/nonce fold, invisibly. Surface it; the
+                # response is still served, never a 500.
+                try:
+                    from . import swapbalance as _SB17
+                    _SB17.apply_r17_account(out, a, acc_doc, _acc_at, SW.addr_change_ts(a), nested=True, timed_out=_acc_timed_out)
+                    if out.get("balance_stale"):
+                        out["stale"] = True
+                    out["refresh_pending"] = bool(_acc_timed_out) or out.get("balance_refresh") == "pending"
+                except Exception:
+                    # WS38 item 1 (flag off: the WS37 log-only path, byte-identical): a failed fold must never serve the
+                    # earlier copy as fresh. Mark it stale so the address route and the quote still agree, never a 500.
+                    if _ws38_srv():
+                        out["balance_stale"] = True; out["stale"] = True
+                        out.setdefault("balance_refresh", "pending"); out["refresh_pending"] = True
+                    log.warning("WS37 account fold failed for /api/address/%s", a, exc_info=True)
+            return out, False
+        if _ws38_srv():
+            # WS38 item 4 (flag off: the direct call below, byte-identical): bound the full address route (G.profile,
+            # address_read, rewards and the tx query) with a 5 s analytics budget so analytics.cached and close_memo
+            # raise Busy within it instead of waiting 60 s + 300 s; a cold miss then serves the light last-good payload
+            # (the same bounded answer the under-load path returns) rather than a 30-40 s response.
+            try:
+                with A.fast(wait=ADDR_WAIT):
+                    return _addr_full()
+            except (A.Busy, SW.Busy):
+                try:
+                    row = AL.payload(a, reason="busy")
+                except Exception:
+                    row = None
+                if not row:
+                    raise   # nothing local to serve: the top-level Busy handler sends a bounded 503 (still within the budget)
+                row["balance_stale"] = True; row["stale"] = True
+                row.setdefault("balance_refresh", "pending"); row["refresh_pending"] = True
+                return row, False
+        return _addr_full()
     m = re.match(r"^/api/agents/([^/]{1,80})/addresses$", path)
     if m:
         a = m.group(1)
@@ -4006,6 +4028,23 @@ def main():
         timed("chart_start", lambda: CP.start())   # 1.26.277: pin every chart and range off the request; a miss still builds on the first hit
         if _round12_srv():   # WS33 item 1: seed the detail last-good store from local rows (no minepoa reads) so a busy detail/tx right after a restart has a copy; flag off adds no boot phase (byte-identical)
             timed("swap_detail_warm", lambda: _warm_detail_lastgood_from_db())
+        if _ws38_srv():
+            # WS38 item 4 (flag off: not started, byte-identical): keep the /api/summary swaps + concentration snapshot
+            # (_SUMMARY_LAST) warm off the request thread, so the request serves the snapshot and SC.status / A.concentration
+            # are not computed cold on the request path. Background renderer (takes one heavy slot); never raises, never
+            # blocks boot.
+            def _ws38_summary_snap():
+                A.background()
+                while True:
+                    try:
+                        sw = SC.status(strict=True); conc = A.concentration()
+                        with _SUMMARY_LOCK:
+                            if sw: _SUMMARY_LAST["swaps"] = sw
+                            if conc: _SUMMARY_LAST["concentration"] = conc
+                    except Exception as e:
+                        log.warning("ws38 summary snapshot: %s", type(e).__name__)
+                    time.sleep(WS38_SUMMARY_SNAP_S)
+            __import__("threading").Thread(target=_ws38_summary_snap, daemon=True, name="ws38-summary-snap").start()
     BOOT["done_ts"] = time.time()
     log.info("POASCAN boot work done in %.1fs: %s", BOOT["done_ts"] - STARTED, ph)
     while st.is_alive(): st.join(3600)

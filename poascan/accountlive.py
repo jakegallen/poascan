@@ -61,12 +61,73 @@ _gen = {}
 # flag (invalidate is a no-op off), so off this set stays empty and _load is byte-identical.
 _force_refresh = set()
 
-# WS38 item 1 (P1): per-address balance watermark. (ts, pre_balance, pre_nonce): ts is the newest time a balance-changing
-# swap event (offer created, fill, cancel, refund, expiry refund) for the address was indexed or recorded, recorded from
-# the event, NOT from swaps.updated; pre_balance/pre_nonce are the last PROVEN account reading kept from just before the
-# change, so a later reading can be proven to have actually moved. Written only under POASCAN_WS38_R18_FIXES (invalidate
+# WS38 item 1 (P1): per-address balance watermark. (ts, pre_balance, pre_nonce, pending): ts is the newest time a
+# balance-changing swap event (offer created, fill, cancel, refund, expiry refund) for the address was indexed or
+# recorded, recorded from the event, NOT from swaps.updated; pre_balance/pre_nonce are the last PROVEN account reading
+# kept from just before the change, so a later reading can be proven to have actually moved; pending (WS38 item 3) is how
+# many balance changes have stacked on that baseline with no proven reading in between, so an intermediate reading that
+# reflects only the first of several changes is never served fresh. Written only under POASCAN_WS38_R18_FIXES (invalidate
 # records it), so with the flag off this map stays empty and the freshness rule is byte-identical to WS37.
 _wm = {}
+# WS38 item 2 (P1): the watermark is also persisted to a durable table so a restart or an eviction past ACCOUNT_MAX never
+# loses freshness protection (the Round 18 NO-GO: an in-memory-only watermark let a pre-change balance read fresh again
+# after a restart). The table is created lazily on the first persist, so with the flag off there is no schema change and
+# this module is byte-identical to origin/main 816b8dd6.
+_WM_TABLE = [False]
+
+def _wm_ensure():
+    """WS38 item 2 (flag on only): create the durable watermark table once. Additive and idempotent; never touched with
+    the flag off. Returns True when the table is ready."""
+    if _WM_TABLE[0]:
+        return True
+    try:
+        from . import db as _db
+        _db.write("CREATE TABLE IF NOT EXISTS swap_bal_wm(addr TEXT PRIMARY KEY, ts INTEGER NOT NULL, "
+                  "pre_balance TEXT, pre_nonce INTEGER, pending INTEGER, updated INTEGER)")
+        _WM_TABLE[0] = True
+        return True
+    except Exception:
+        return False
+
+def _wm_persist(a, ts, pre_bal, pre_nonce, pending, now):
+    """WS38 item 2 (flag on only): persist the watermark durably. Monotonic: ts only moves forward (MAX), so a late or
+    out-of-order write can never regress the recorded change time, and the pre-change baseline and pending count are kept
+    from the newest change only. Never raises; a failed write just leaves the in-memory watermark (still correct until a
+    restart)."""
+    if not _wm_ensure():
+        return
+    try:
+        from . import db as _db
+        _db.write("INSERT INTO swap_bal_wm(addr, ts, pre_balance, pre_nonce, pending, updated) VALUES(?,?,?,?,?,?) "
+                  "ON CONFLICT(addr) DO UPDATE SET "
+                  "pre_balance=CASE WHEN excluded.ts>=swap_bal_wm.ts THEN excluded.pre_balance ELSE swap_bal_wm.pre_balance END, "
+                  "pre_nonce=CASE WHEN excluded.ts>=swap_bal_wm.ts THEN excluded.pre_nonce ELSE swap_bal_wm.pre_nonce END, "
+                  "pending=CASE WHEN excluded.ts>=swap_bal_wm.ts THEN excluded.pending ELSE swap_bal_wm.pending END, "
+                  "ts=MAX(swap_bal_wm.ts, excluded.ts), updated=excluded.updated",
+                  (a, int(ts), pre_bal, pre_nonce, int(pending), int(now)))
+    except Exception:
+        pass
+
+def _wm_restore(a):
+    """WS38 item 2 (flag on only): load the durable watermark for an address into memory after a restart or an eviction,
+    so freshness protection survives both. Returns the (ts, pre_balance, pre_nonce, pending) tuple, or None when nothing
+    is persisted. Fail-safe: any error returns None (the selector then serves by the WS37 rule, never a crash)."""
+    try:
+        from . import db as _db
+        if not _WM_TABLE[0]:
+            try: _db.q1("SELECT 1 FROM swap_bal_wm LIMIT 1"); _WM_TABLE[0] = True   # the table may exist from a previous boot
+            except Exception: return None
+        r = _db.q1("SELECT ts, pre_balance, pre_nonce, pending FROM swap_bal_wm WHERE addr=?", (a,))
+    except Exception:
+        return None
+    if not r or r.get("ts") is None:
+        return None
+    hit = (int(r["ts"]), r.get("pre_balance"), r.get("pre_nonce"), int(r.get("pending") or 1))
+    with _lock:
+        cur = _wm.get(a)   # a concurrent invalidate may have written a fresher value between the miss and here: keep it
+        if cur is None:
+            _wm[a] = hit; cur = hit
+    return cur
 
 def _r17_on():
     try:
@@ -92,8 +153,10 @@ def watermark(a):
     with _lock:
         hit = _wm.get(a)
     if not hit:
+        hit = _wm_restore(a)   # WS38 item 2: an in-memory miss (restart or eviction) falls back to the durable table
+    if not hit:
         return None
-    return {"ts": hit[0], "pre_balance": hit[1], "pre_nonce": hit[2]}
+    return {"ts": hit[0], "pre_balance": hit[1], "pre_nonce": hit[2], "pending": (hit[3] if len(hit) > 3 else 1)}
 
 def generation(a):
     """WS37: the current invalidation generation for one address (0 when never invalidated). Cheap in-memory read."""
@@ -104,10 +167,12 @@ def invalidate(a, now=None):
     """WS37 item 1 (flag off: no-op): a fill touched this address, so the cached account document can no longer be served
     as fresh. Bump the generation and expire the cached entry (set fresh_until to now) while keeping the last-known
     document as a stale fallback, so the next read refreshes but a failed refresh still has a value to serve. Idempotent
-    bookkeeping; no upstream read and no DB write. Never raises."""
+    bookkeeping; no upstream read. WS38 (flag on only): also records the per-address balance watermark and persists it
+    durably (one small additive write, outside the lock); with the flag off there is no DB write. Never raises."""
     if not _r17_on() or not (isinstance(a, str) and a):
         return
     now = time.time() if now is None else now
+    _persist = None
     with _lock:
         _gen[a] = _gen.get(a, 0) + 1
         _force_refresh.add(a)   # WS37 item 3: the next read may bypass ACCOUNT_MIN_S once (post-fill refresh)
@@ -119,24 +184,32 @@ def invalidate(a, now=None):
             # Keep the last PROVEN pre-change reading: capture it from the cached document only while that document is a
             # non-stale, usable copy (a reading from BEFORE this change); otherwise keep the pre-change reading already
             # stored, so a chain of invalidations before any refresh never overwrites the pre-change value with a stale
-            # one. ts is this record time (NOT swaps.updated). In-memory only; no upstream read and no DB write.
+            # one. ts is this record time (NOT swaps.updated), and monotonic (never moves backward). WS38 item 3: pending
+            # counts how many changes have stacked on the baseline with no proven reading in between.
             prev = _wm.get(a)
             cdoc = hit[1] if hit is not None else None
             if isinstance(cdoc, dict) and not cdoc.get("warming") and not cdoc.get("stale") and cdoc.get("balance") is not None:
                 pre_bal, pre_nonce = cdoc.get("balance"), cdoc.get("next_nonce")
+                pending = 1   # WS38 item 3: a usable (proven) cached reading is this change's baseline, so exactly one change is pending on it
             elif prev is not None:
                 pre_bal, pre_nonce = prev[1], prev[2]
+                pending = (prev[3] if len(prev) > 3 else 1) + 1   # WS38 item 3: another change stacked on the same baseline before any proven reading
             else:
                 pre_bal, pre_nonce = None, None
-            _wm[a] = (int(now), pre_bal, pre_nonce)
+                pending = 1
+            ts = max(int(now), int(prev[0]) if prev else 0)   # WS38 item 3: monotonic record time
+            _wm[a] = (ts, pre_bal, pre_nonce, pending)
             if len(_wm) > ACCOUNT_MAX:
                 for k in sorted(_wm, key=lambda k: _wm[k][0])[:len(_wm) - ACCOUNT_MAX]:
                     _wm.pop(k, None)
+            _persist = (a, ts, pre_bal, pre_nonce, pending, int(now))   # WS38 item 2: persisted below, outside the lock
         if hit is not None:
             doc = hit[1]
             if isinstance(doc, dict) and not doc.get("stale"):
                 doc = dict(doc, stale=True)   # mark the retained document stale in the meantime (item 3)
             _cache[a] = (now, doc, hit[2], hit[3])   # expire freshness; keep the (now stale) doc/read_at as a fallback
+    if _persist is not None:
+        _wm_persist(*_persist)   # WS38 item 2 (flag on only): durable so a restart or an eviction keeps freshness protection
 
 
 def _num(v):

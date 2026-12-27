@@ -948,6 +948,20 @@ def backfill_offer_fields(now=None):
 
 def apply_book(d, now):
     """One upstream book read: upsert listed offers (open, or expired past expires_ts or with upstream state=expired), then handle the ones it lacks."""
+    _ws38 = _ws38_ix()
+    _known = set()
+    if _ws38:
+        # WS38 item 1 (flag off: skipped, byte-identical): the ids already in swaps BEFORE this book upserts, so an offer
+        # first seen through the book (no local swap-offer tx) is detected as new and the maker invalidated once. One
+        # cheap local read; dedupe in the hook stops an ordinary re-poll of the same offer from re-invalidating.
+        ids = [o["offer_id"] for o in d if isinstance(o, dict) and o.get("offer_id")]
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]; ph = ",".join("?" * len(chunk))
+            try:
+                for r in H.q("SELECT offer_id FROM swaps WHERE offer_id IN (%s)" % ph, tuple(chunk)):
+                    if r.get("offer_id"): _known.add(r["offer_id"])
+            except Exception:
+                _known = None; break   # on any read error, skip the new-offer detection (never block the book apply)
     for o in d:
         if not isinstance(o, dict) or not o.get("offer_id"): continue
         w = o.get("want") or {}; fee = o.get("fee") or {}
@@ -956,6 +970,13 @@ def apply_book(d, now):
           ELSE excluded.status END, last_open_seen=excluded.last_open_seen, updated=excluded.updated, fee_bp=excluded.fee_bp, expires_ts=excluded.expires_ts""",
                 (o["offer_id"], o.get("maker"), _f(o.get("poa_locked")), w.get("chain"), w.get("asset"), _f(w.get("amount")), w.get("to"),
                  o.get("expires_ts"), _book_status(o.get("expires_ts"), now, o.get("state")), fee.get("fee_bp"), now, now))
+        if _ws38 and _known is not None and o["offer_id"] not in _known and o.get("maker"):
+            # WS38 item 1: a NEW offer first seen through the book locked the maker's POA into escrow; invalidate the
+            # maker once (records the balance watermark) so a pre-offer balance never reads fresh. Deduped in the hook.
+            try:
+                hook = getattr(H, "note_swap_offer", None)
+                if hook: hook(o.get("maker"), offer_id=o["offer_id"])
+            except Exception: pass
     for o in d:   # 1.26.448: a book row that names held or filled is node state too (the book usually omits both)
         if isinstance(o, dict) and o.get("offer_id") and o.get("state") in ("held", "filled"):
             H.write("UPDATE swaps SET node_state=?, node_state_ts=?, updated=? WHERE offer_id=? AND COALESCE(node_state,'') <> 'filled'",
@@ -1126,6 +1147,26 @@ def ingest_swap_tx(d, final=None, now=None):
       ON CONFLICT(txid) DO UPDATE SET offer_id=excluded.offer_id, kind=excluded.kind, addr=excluded.addr, ts=excluded.ts, json=excluded.json,
       final=MAX(COALESCE(swap_events.final,0), excluded.final), checked=excluded.checked, dropped=0""",
             (d["id"], offer, typ, d.get("from_addr"), ts, json.dumps(b)[:20000], 1 if final else 0, now, now))
+    if _ws38_ix() and final and typ in ("swap-fill", "swap-cancel") and offer:
+        # WS38 item 1 (flag off: skipped, byte-identical): a final fill or cancel changes the maker's and (for a fill)
+        # the taker's balance the moment it is indexed, which is BEFORE resolve() runs. Until WS38, neither party had a
+        # watermark until resolve()/record_node_fill, so a pre-trade balance read as fresh in between. Invalidate both
+        # parties here (recording the balance watermark) so the next read refreshes and is never served fresh until
+        # proven. Deduped per tx by the host hooks. No upstream read; never raises.
+        try:
+            mk = (H.q1("SELECT maker FROM swaps WHERE offer_id=?", (offer,)) or {}).get("maker")
+        except Exception:
+            mk = None
+        if typ == "swap-fill":
+            try:
+                hook = getattr(H, "note_swap_fill", None)
+                if hook: hook([d.get("from_addr"), mk], fill_ts=ts, fill_id=d["id"])
+            except Exception: pass
+        else:
+            try:
+                hook = getattr(H, "note_swap_change", None)
+                if hook: hook([d.get("from_addr"), mk], change_id=d["id"])
+            except Exception: pass
     return offer
 
 def resolve(offer, now=None):
@@ -1160,12 +1201,28 @@ def resolve(offer, now=None):
     elif w:
         H.write("UPDATE swaps SET status='cancelled', cancel_txid=?, cancel_ts=?, taker=NULL, fill_txid=NULL, fill_ts=NULL, ext_ref=NULL, fill_usd=NULL, "
                 "updated=? WHERE offer_id=?", (w["txid"], w["ts"], now, offer))
+        if _ws38_ix():
+            # WS38 item 1 (flag off: skipped, byte-identical): a cancel releases the maker's escrowed POA, changing the
+            # maker's balance. Invalidate the maker (and the cancel signer) through the host hook (records the watermark)
+            # so a pre-cancel balance never reads fresh; deduped per cancel tx. No upstream read; never raises.
+            try:
+                hook = getattr(H, "note_swap_change", None)
+                if hook: hook([r.get("maker"), w.get("addr")], change_id=w.get("txid"))
+            except Exception: pass
     elif r.get("status") in ("filled", "cancelled"):   # no final settlement (dropped or never final): back to the book state
         if _r15_ix() and r.get("status") == "filled":
             return   # WS35 item 1 monotonic (flag off: unchanged): do not reset a filled row to the book state while its fill event is merely unchecked or temporarily dropped; a linked cancel (the branch above) or a published refund still moves it
         exp = r.get("expires_ts"); st = "expired" if exp is not None and exp <= now else ("open" if (r.get("last_open_seen") or 0) >= now - 180 else "delisted")
         H.write("UPDATE swaps SET status=?, taker=NULL, fill_txid=NULL, fill_ts=NULL, ext_ref=NULL, fill_usd=NULL, cancel_txid=NULL, cancel_ts=NULL, "
                 "updated=? WHERE offer_id=?", (st, now, offer))
+        if _ws38_ix():
+            # WS38 item 1 (flag off: skipped, byte-identical): a dropped/never-final fill reverting to the book state is a
+            # refund of the maker's POA, changing the maker's balance. Invalidate the maker (records the watermark) so a
+            # pre-refund balance never reads fresh; deduped per (offer, new status). No upstream read; never raises.
+            try:
+                hook = getattr(H, "note_swap_change", None)
+                if hook: hook([r.get("maker")], change_id="resolve:%s:%s" % (offer, st))
+            except Exception: pass
 
 # WS29 (POASCAN_SWAP_V2_ROUND10_FIXES) item 4: a swap-cancel whose archived body is the thin {"epoch": null} placeholder
 # (Tx lookup halted) carries no body.offer, so ingest_swap_tx stores it with offer_id NULL and resolve() never flips the

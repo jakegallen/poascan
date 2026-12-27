@@ -90,8 +90,9 @@ on(); seed_open_offer()
 # a final, non-dropped swap-fill event, NO swap_node_fills row
 H.write("INSERT INTO swap_events(txid, offer_id, kind, addr, ts, final, dropped) VALUES(?,?,?,?,?,1,0)",
         (TXID, OID, "swap-fill", MAKER, T0))
-row = S.effective(S.offer(OID))
-check("item 2e: open offer with no node-fill before projection reads open", row.get("status") == "open")
+raw = H.q1("SELECT status FROM swaps WHERE offer_id=?", (OID,))
+check("item 2e: the stored swaps row is still open (projection only overlays)", raw and raw["status"] == "open")
+check("item 2e (item 6): offer() itself now projects the event-fill to filled", S.offer(OID).get("status") == "filled")
 pr = S.project_rows([S.effective(S.offer(OID))])
 check("item 2e: a final swap-fill event projects the offer to filled", pr and pr[0].get("status") == "filled")
 check("item 2e: the projected label is Filled", pr[0].get("state_label") == "Filled" and pr[0].get("node_state") == "filled")

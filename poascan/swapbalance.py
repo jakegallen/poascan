@@ -65,14 +65,18 @@ def _balance_proven_fresh(acc_doc, acc_at, wm):
     if isinstance(t, int) and not isinstance(t, bool) and t >= int(wm["ts"]):
         return True   # (a) a checkpointed document at or after the change
     read_at = int(acc_at) if acc_at else 0
-    if read_at > int(wm["ts"]):
+    if read_at > int(wm["ts"]) and (wm.get("pending") or 1) <= 1:
+        # WS38 item 3 (P1): the value-moved proof is sound ONLY for a single pending change. When more than one change
+        # stacked on the baseline before any proven reading (e.g. create then fill), a reading that moved may reflect
+        # only the first change (an INTERMEDIATE reading), so it must not read fresh by (b); only a checkpointed document
+        # (a), whose as_of_ts is at or after the latest change, proves it covers every change.
         pre_bal, pre_nonce = wm.get("pre_balance"), wm.get("pre_nonce")
         cur_bal = acc_doc.get("balance") if isinstance(acc_doc, dict) else None
         cur_nonce = acc_doc.get("next_nonce") if isinstance(acc_doc, dict) else None
         if pre_bal is not None and cur_bal is not None and cur_bal != pre_bal:
-            return True   # (b) balance moved versus the pre-change reading
+            return True   # (b) balance moved versus the pre-change reading (only one change pending)
         if pre_nonce is not None and cur_nonce is not None and cur_nonce != pre_nonce:
-            return True   # (b) next_nonce advanced versus the pre-change reading
+            return True   # (b) next_nonce advanced versus the pre-change reading (only one change pending)
     return False
 
 

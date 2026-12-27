@@ -202,10 +202,13 @@ def project_fill(r, ev):
     return out if out is not None else r
 
 def _event_filled_ids(oids):
-    """WS38 item 2 (flag off: empty set, no read): offer_ids with a final, non-dropped swap-fill already in swap_events,
-    which is where a local swap-fill tx lands with its offer_id. This is the evidence that an offer filled before
-    resolve() or record_node_fill wrote the durable node-fill row, so the offer no longer reads open. Batched; one cheap
-    local read, no upstream call. Never raises."""
+    """WS38 item 2/6 (flag off: empty set, no read): offer_ids with a final, non-dropped swap-fill, from local evidence
+    only: a swap-fill in swap_events (where a local swap-fill tx lands with its offer_id) that is final either in
+    swap_events (COALESCE(final,0)=1) OR in the core txs archive (txs.final=1, which is marked first and is the
+    authority the swap_events final flag mirrors). This covers the case the matching swap_events row has not been marked
+    final yet but the tx is already final locally. It is the evidence that an offer filled before resolve() or
+    record_node_fill wrote the durable node-fill row, so the offer no longer reads open. Batched; one cheap local read,
+    no upstream call. Never raises."""
     if not _ws38() or not oids:
         return set()
     ids = [o for o in dict.fromkeys(oids) if isinstance(o, str) and o]
@@ -215,8 +218,9 @@ def _event_filled_ids(oids):
     try:
         for i in range(0, len(ids), 400):
             chunk = ids[i:i + 400]; ph = ",".join("?" * len(chunk))
-            for r in H.q("SELECT DISTINCT offer_id FROM swap_events WHERE offer_id IN (%s) AND kind='swap-fill' "
-                         "AND COALESCE(final,0)=1 AND COALESCE(dropped,0)=0" % ph, tuple(chunk)):
+            for r in H.q("SELECT DISTINCT se.offer_id AS offer_id FROM swap_events se LEFT JOIN txs t ON t.id=se.txid "
+                         "WHERE se.offer_id IN (%s) AND se.kind='swap-fill' AND COALESCE(se.dropped,0)=0 "
+                         "AND (COALESCE(se.final,0)=1 OR COALESCE(t.final,0)=1)" % ph, tuple(chunk)):
                 if r["offer_id"]:
                     out.add(r["offer_id"])
     except Exception:
@@ -318,6 +322,14 @@ def offer(oid):
     r = effective(r)
     if _r16_item2() or _r17():
         r = project_fill(r, node_fill(oid) if (_r16_item2() or _r17()) else None)   # WS36 Addendum 1 / WS37 item 3: the shared monotonic projection with durable node-fill evidence (ext_ref surfaced; flag off: no-op)
+    if _ws38():
+        # WS38 item 6 (flag off: skipped, byte-identical): also project this single offer to filled when its fill is
+        # known only from a final swap-fill event (or a final local tx) with no durable node-fill row yet, so offer() and
+        # every detail built on it (stored_row_detail) agree with the list projection. One cheap local read; preserves
+        # cancelled/refunded outcomes.
+        efids = _event_filled_ids([oid])
+        if efids:
+            r = _project_event_fill(r, efids)
     return r
 def statuses(ids):
     """WS33 item 3: current read-time status for a batch of offer ids, as {offer_id: status}, in one local query. For
@@ -328,11 +340,14 @@ def statuses(ids):
         return {}
     now = time.time(); out = {}
     ev = node_fills(ids) if _r16_item2() else {}   # WS36 Addendum 1: durable node-fill evidence (empty with the flag off, so no projection runs)
+    efids = _event_filled_ids(ids) if _ws38() else set()   # WS38 item 6 (flag off: empty, no read): final swap-fill event / local-tx evidence
     qs = ",".join("?" * len(ids))
     for r in H.q("SELECT * FROM swaps WHERE offer_id IN (%s)" % qs, tuple(ids)):
         er = effective(r, now)
         if ev or _r17():
             er = project_fill(er, ev.get(er["offer_id"]))
+        if efids:
+            er = _project_event_fill(er, efids)   # WS38 item 6: a final swap-fill known only from the event/local tx is not listed open
         out[er["offer_id"]] = er.get("status")
     return out
 def events(oid):
