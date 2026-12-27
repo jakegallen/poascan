@@ -182,6 +182,22 @@ def swap_r16_fixes_on():
     708afa43. From the shared helper."""
     from .. import swapv2 as _V2
     return _V2.r16_fixes_on()
+def swap_r16_item2_fills_on():
+    """WS36 Addendum 1 (Item 2 Part 2): whether the monotonic swap-fill projection and node-fill durability are on
+    (POASCAN_WS36_R16_ITEM2_FILLS, exact "1"). Like the WS36 hook it is NOT gated under POASCAN_SWAP_V2. A host without
+    this hook reads off, so the one shared read projection, the durable swap_node_fills evidence, the node fill_txid
+    discovery and the bounded frozen-index reconciliation stay byte-identical to origin/main. From the shared helper."""
+    from .. import swapv2 as _V2
+    return _V2.r16_item2_fills_on()
+def swap_fast_index_frozen():
+    """WS36 Addendum 1 (Item 2 Part 2): True when the Fast index frozen guard reports the external index frozen (the
+    overview still answers but ingestion has stalled). Only the bounded fill reconciliation consults it, and only under
+    the Addendum 1 flag, so a host without the hook reads off and the indexer stays byte-identical to origin/main."""
+    try:
+        from .. import fastindex as _FX
+        return bool(_FX._frozen()[0])
+    except Exception:
+        return False
 # WS34 Addendum 1 C1: the request-path upstream read cap, exposed through the host door so poascan/swap/api.py does not
 # import the host app directly (the swap boundary check forbids a `..` import outside host*.py). CAP_TIMEOUT is this
 # host's sentinel; cap_upstream wraps the top-level indexer's cap and translates its sentinel to this one so api.py

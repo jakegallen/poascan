@@ -1,5 +1,5 @@
 """The module's own tables. The host database creates them through init() (called from the host's db.init)."""
-import json, time
+import json, re, time
 from . import host as H
 
 def _r15():
@@ -8,11 +8,19 @@ def _r15():
     f = getattr(H, "swap_r15_mm_on", None)
     return bool(f()) if f else False
 
+def _r16_item2():
+    """WS36 Addendum 1 (Item 2 Part 2): whether the monotonic fill projection and node-fill durability are on, via the
+    host hook (a host without it reads off, so effective() and every read path stay byte-identical to origin/main)."""
+    f = getattr(H, "swap_r16_item2_fills_on", None)
+    return bool(f()) if f else False
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS swaps(offer_id TEXT PRIMARY KEY, maker TEXT, poa REAL, chain TEXT, asset TEXT, want REAL, pay_to TEXT,
   expires_ts INTEGER, created_ts INTEGER, status TEXT, taker TEXT, fill_txid TEXT, fill_ts INTEGER, ext_ref TEXT,
   cancel_txid TEXT, cancel_ts INTEGER, fee_bp INTEGER, memo TEXT, last_open_seen INTEGER, updated INTEGER);
 CREATE TABLE IF NOT EXISTS swap_events(txid TEXT PRIMARY KEY, offer_id TEXT, kind TEXT, addr TEXT, ts INTEGER, json TEXT);
+CREATE TABLE IF NOT EXISTS swap_node_fills(offer_id TEXT PRIMARY KEY, fill_txid TEXT, taker TEXT, fill_ts INTEGER, ext_ref TEXT,
+  source TEXT, created_ts INTEGER, updated INTEGER);
 """
 
 def init(conn):
@@ -61,9 +69,104 @@ def effective(r, now=None):
         r = dict(r, status="expired")
     return r
 
+# WS36 Addendum 1 (Item 2 Part 2): durable node-fill evidence and the ONE shared monotonic read projection. Once an
+# offer has verified fill evidence (status filled, fill_txid, taker, fill_ts and a validated ext_ref), no fallback or
+# stale copy may regress it to open or null those fields. The swap_node_fills table is additive and is read or written
+# ONLY under the WS36 Addendum 1 flag, so with the flag off it stays empty and every read path is byte-identical to
+# origin/main. Written from the node-fill discovery and resolve() in indexer; read here by the projection.
+_FILL_COLS = ("fill_txid", "taker", "fill_ts", "ext_ref")
+_TXID_RX = re.compile(r"[0-9a-fA-F]{64}")
+
+def _valid_fill_ev(fill_txid, taker, fill_ts, ext_ref):
+    """True only for a COMPLETE verified fill: a 64-hex txid, a non-empty taker, a positive fill_ts and a non-empty
+    ext_ref. Partial evidence is never stored, so a stored row is always a complete, projectable fill. Pure."""
+    return bool(isinstance(fill_txid, str) and _TXID_RX.fullmatch(fill_txid or "")
+                and isinstance(taker, str) and taker.strip()
+                and isinstance(fill_ts, int) and not isinstance(fill_ts, bool) and fill_ts > 0
+                and isinstance(ext_ref, str) and ext_ref.strip())
+
+def record_node_fill(offer_id, fill_txid, taker, fill_ts, ext_ref, source="node", now=None):
+    """Persist ONE verified node-fill durably (additive table), idempotent and monotonic. Stores only a complete fill
+    (all four fields valid); a later call never clobbers a stored non-null field with null (COALESCE keeps the first
+    good value), so a thinner read cannot erase a known fill. No-op returning False with the flag off, on a bad offer
+    id, or on incomplete evidence. Never raises."""
+    if not _r16_item2() or not (isinstance(offer_id, str) and offer_id):
+        return False
+    if not _valid_fill_ev(fill_txid, taker, fill_ts, ext_ref):
+        return False
+    now = int(time.time() if now is None else now)
+    try:
+        H.write("INSERT INTO swap_node_fills(offer_id, fill_txid, taker, fill_ts, ext_ref, source, created_ts, updated) "
+                "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(offer_id) DO UPDATE SET "
+                "fill_txid=COALESCE(swap_node_fills.fill_txid, excluded.fill_txid), "
+                "taker=COALESCE(swap_node_fills.taker, excluded.taker), "
+                "fill_ts=COALESCE(swap_node_fills.fill_ts, excluded.fill_ts), "
+                "ext_ref=COALESCE(swap_node_fills.ext_ref, excluded.ext_ref), "
+                "source=COALESCE(swap_node_fills.source, excluded.source), updated=excluded.updated",
+                (offer_id, fill_txid.lower(), taker, int(fill_ts), ext_ref, source, now, now))
+    except Exception:
+        return False
+    return True
+
+def node_fills(oids):
+    """{offer_id: {fill_txid, taker, fill_ts, ext_ref}} durable node-fill evidence for these ids, the ONE shared source
+    for the monotonic projection. Read only; empty with the flag off, no ids, or on error."""
+    if not _r16_item2():
+        return {}
+    ids = [o for o in dict.fromkeys(oids) if isinstance(o, str) and o]
+    if not ids:
+        return {}
+    out = {}
+    try:
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]
+            ph = ",".join("?" * len(chunk))
+            for r in H.q("SELECT offer_id, fill_txid, taker, fill_ts, ext_ref FROM swap_node_fills WHERE offer_id IN (%s)" % ph, tuple(chunk)):
+                out[r["offer_id"]] = {k: r[k] for k in _FILL_COLS}
+    except Exception:
+        return out
+    return out
+
+def node_fill(oid):
+    """The durable node-fill evidence for one offer, or None (flag off, unknown, or error)."""
+    if not (_r16_item2() and oid):
+        return None
+    return node_fills([oid]).get(oid)
+
+def project_fill(r, ev):
+    """The ONE shared monotonic fill projection. ev is the durable node-fill evidence for r's offer (or None). With
+    evidence and a row not already cancelled or refunded, the row reads 'filled' and its fill_txid, taker, fill_ts and
+    ext_ref are filled from the evidence wherever the row is null, never nulled and never moved backward. Returns r
+    unchanged (same object) when there is no evidence or nothing to add, else a NEW dict. Pure: no DB read, no flag
+    read, no mutation of the input."""
+    if not isinstance(r, dict) or not ev:
+        return r
+    if r.get("status") in ("cancelled", "refunded"):
+        return r   # a settled cancel or refund is terminal; a verified fill never forces it back to filled
+    out = None
+    if r.get("status") != "filled":
+        out = dict(r); out["status"] = "filled"
+    for k in _FILL_COLS:
+        if r.get(k) in (None, "") and ev.get(k) not in (None, ""):
+            if out is None:
+                out = dict(r)
+            out[k] = ev[k]
+    return out if out is not None else r
+
+def project_rows(rows):
+    """Apply the monotonic fill projection across a list of swap-row dicts in one batched evidence read. Flag-gated:
+    returns rows unchanged (and reads nothing) with the flag off, so every list read path is byte-identical."""
+    if not _r16_item2() or not rows:
+        return rows
+    ev = node_fills([r.get("offer_id") for r in rows if isinstance(r, dict)])
+    if not ev:
+        return rows
+    return [project_fill(r, ev.get(r.get("offer_id"))) if isinstance(r, dict) else r for r in rows]
+
 def swaps_all():
     now = time.time()
-    return [effective(r, now) for r in H.q("SELECT * FROM swaps ORDER BY COALESCE(fill_ts, cancel_ts, created_ts, last_open_seen) DESC")]
+    rows = [effective(r, now) for r in H.q("SELECT * FROM swaps ORDER BY COALESCE(fill_ts, cancel_ts, created_ts, last_open_seen) DESC")]
+    return project_rows(rows)
 def addr_count(a):
     """1.26.451: offers this address made or took (the address page Swaps tab)."""
     r = H.q1("SELECT COUNT(*) AS n FROM swaps WHERE maker=? OR taker=?", (a, a))
@@ -82,11 +185,17 @@ def addr_change_ts(a):
 def addr_rows(a, limit=20, offset=0):
     """1.26.451: those offers, newest first, with the read-time status (effective)."""
     now = time.time()
-    return [effective(r, now) for r in H.q("SELECT * FROM swaps WHERE maker=? OR taker=? ORDER BY COALESCE(fill_ts, cancel_ts, created_ts, last_open_seen) DESC, offer_id LIMIT ? OFFSET ?",
+    rows = [effective(r, now) for r in H.q("SELECT * FROM swaps WHERE maker=? OR taker=? ORDER BY COALESCE(fill_ts, cancel_ts, created_ts, last_open_seen) DESC, offer_id LIMIT ? OFFSET ?",
                                           (a, a, int(limit), int(offset)))]
+    return project_rows(rows)
 def offer(oid):
     r = H.q1("SELECT * FROM swaps WHERE offer_id=?", (oid,)) if oid else None
-    return effective(r) if r else None
+    if not r:
+        return None
+    r = effective(r)
+    if _r16_item2():
+        r = project_fill(r, node_fill(oid))   # WS36 Addendum 1: the shared monotonic projection (flag off: no-op)
+    return r
 def statuses(ids):
     """WS33 item 3: current read-time status for a batch of offer ids, as {offer_id: status}, in one local query. For
     the server's status=open last-good serving, so an offer the indexer has since marked filled/cancelled (no detail
@@ -95,9 +204,12 @@ def statuses(ids):
     if not ids:
         return {}
     now = time.time(); out = {}
+    ev = node_fills(ids)   # WS36 Addendum 1: durable node-fill evidence (empty with the flag off, so no projection runs)
     qs = ",".join("?" * len(ids))
     for r in H.q("SELECT * FROM swaps WHERE offer_id IN (%s)" % qs, tuple(ids)):
         er = effective(r, now)
+        if ev:
+            er = project_fill(er, ev.get(er["offer_id"]))
         out[er["offer_id"]] = er.get("status")
     return out
 def events(oid):

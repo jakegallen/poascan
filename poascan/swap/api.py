@@ -1033,6 +1033,7 @@ def apply_list_overlay(rows, settle=False):
                     r["status"] = st   # the open filter then drops it
         except Exception:
             pass
+    rows = S.project_rows(rows)   # WS36 Addendum 1 (Item 2 Part 2): fill forward durable node-fill evidence (flag off: returns rows unchanged)
     return rows
 
 def overlay_signature():
@@ -1115,6 +1116,22 @@ def apply_detail_version(body):
     out["offer"] = out_offer
     return out
 
+
+def project_detail(body):
+    """WS36 Addendum 1 (Item 2 Part 2): apply the ONE shared monotonic fill projection to a {offer, events} detail body
+    so a last-good or stored-row copy never regresses a verified fill (status filled, fill_txid, taker, fill_ts,
+    ext_ref). Flag off, a non-dict body, or no offer: the body is returned unchanged (and no evidence is read). Does not
+    mutate the input."""
+    if not isinstance(body, dict):
+        return body
+    offer = body.get("offer")
+    if not isinstance(offer, dict):
+        return body
+    projected = S.project_rows([offer])
+    if projected and projected[0] is not offer:
+        out = dict(body); out["offer"] = projected[0]
+        return out
+    return body
 
 def stored_row_detail(oid, now=None):
     """WS35 Addendum 1 C: a GET /api/swaps/<id> detail built from the stored row and events ONLY (no upstream read, no
