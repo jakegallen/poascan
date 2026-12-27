@@ -230,6 +230,17 @@ def _r16_item2_srv():
     except Exception:
         return False
 
+def _r17_srv():
+    """WS37: POASCAN_WS37_R17_FIXES on (exact "1"). Like the WS35 and WS36 helpers it is NOT gated under POASCAN_SWAP_V2
+    (the balance freshness, quote latency bound, non-blocking filled list, tx 404, open filters and status fields cover
+    every read path). Off by default, so every server response, header, status code, cache entry and boot order is
+    byte-identical to origin/main 8fe804c1."""
+    try:
+        from . import swapv2 as _SV2
+        return _SV2.r17_fixes_on()
+    except Exception:
+        return False
+
 def _cli_versions():
     """WS33 item 4a: (cli_latest, cli_min_supported) from the POASwap flag copy POAScan already holds (swapflag.current
     copies them only under the Round 12 flag, each as valid semver), or (None, None). No new POASwap read. Read-only.
@@ -432,6 +443,19 @@ def api(path, qs):
         if not V.ADDR_RX.match(a): raise BadRequest("address must be a poa1 address")
         if AL.want_light():
             row = AL.payload(a, reason="busy")
+            _r17_light = _r17_srv()
+            _lacc = _lacc_at = None; _lacc_to = False
+            if _r17_light:
+                # WS37 items 1 and 2 (flag off: this branch is skipped, byte-identical): consult the account (bounded,
+                # single-flight) so an address known only to /api/account returns 200 with an account-only row instead
+                # of 404, and so the light balance is marked stale and carries nonce/spendable/locked when behind a fill.
+                try:
+                    from . import accountlive as _ALV
+                    _lacc, _laerr, _lacc_at, _lacc_to = _ALV.account_read_bounded(a, timeout_s=3.0)
+                    if row is None and _lacc is not None:
+                        row = AL.account_only_payload(a, _lacc, _lacc_at, reason="busy")
+                except Exception:
+                    pass
             if not row: raise NotFound("address not found")
             if _r15_srv():
                 # WS35 Addendum 1 B (flag off: unchanged): even under load, prefer a newer in-memory address copy over the
@@ -448,12 +472,37 @@ def api(path, qs):
                                          refresh=lambda ad: V.addr_refresh_r15(ad, ip=_ip))
                 except Exception:
                     pass
+            if _r17_light:
+                try:
+                    _d2, _at2 = V.addr_cached_copy(a)
+                    _bb2 = V.address_balance(a, _d2, _at2) if _d2 is not None else dict(
+                        balance=row.get("balance"), as_of=row.get("balance_as_of"), source=row.get("balance_source"),
+                        stale=row.get("stale"), as_of_checkpoint=None, segment=None)
+                    _bb2 = V.balance_with_account(a, _bb2, acc=_lacc, acc_at=_lacc_at)   # fold the bounded account copy
+                    row["balance"], row["balance_as_of"], row["balance_source"] = _bb2.get("balance"), _bb2.get("as_of"), _bb2.get("source")
+                    if _lacc is not None:
+                        row["account"] = {k: _lacc[k] for k in ("addr", "balance", "spendable", "locked", "next_nonce", "epoch", "as_of", "source", "stale", "warming", "locked_is_vesting", "locked_is_not_escrow", "note") if k in _lacc}
+                    from . import swapbalance as _SB17
+                    _chg2 = SW.addr_change_ts(a)
+                    _SB17.apply_r17_account(row, a, _lacc, _lacc_at, _chg2, nested=True, timed_out=_lacc_to)
+                    if row.get("balance_stale"):
+                        row["stale"] = True
+                    row["refresh_pending"] = bool(_lacc_to) or row.get("balance_refresh") == "pending"
+                except Exception:
+                    pass
             return row, False
         p = G.profile(a); d, err, at = V.address_read(a)
         bb = V.address_balance(a, d, at)   # the newer of the address read and the agent list row (15 min old at most)
         from . import accountlive as ALV
         acc_doc, acc_err, _acc_at = (None, None, None)
-        if d is not None or err is not None:
+        _r17_addr = _r17_srv()
+        _acc_timed_out = False
+        if _r17_addr:
+            # WS37 items 1 and 2 (flag off: this branch is skipped, byte-identical): consult the account independently of
+            # whether address_read was skipped (so an account-only address is never 404 and never nulls account), with a
+            # bounded single-flight read so a hung upstream does not block the request.
+            acc_doc, acc_err, _acc_at, _acc_timed_out = ALV.account_read_bounded(a, timeout_s=3.0)
+        elif d is not None or err is not None:
             acc_doc, acc_err, _acc_at = ALV.account_read(a)   # WS36 item 4: the live account read, pulled up (was below line 475) so the fold uses the fresh copy, not a cold/expired cache; skipped when address_read was skipped
         bb = V.balance_with_account(a, bb, acc=acc_doc, acc_at=_acc_at)   # WS36 item 4 (flag off: no-op, byte-identical): fold the account balance (fresh from the read above, else the cached copy) into the top-level balance and so spendable_est below; no extra upstream read
         from . import strain as _ST   # a notice in place of the address read: the balance shown is the last real copy
@@ -483,7 +532,7 @@ def api(path, qs):
         # Live account is additive to the display split. With the WS36 flag on it also chose the top-level balance above
         # (item 4, folded before spendable_est); with the flag off balance, balance_as_of and balance_source stay as the
         # explorer/agent copy (v1 stability; 1.26.212). The account read happened above; skipped when address_read was.
-        if d is not None or err is not None:
+        if (d is not None or err is not None) or (_r17_addr and acc_doc is not None):
             out["account"] = {k: acc_doc[k] for k in ("addr", "balance", "spendable", "locked", "next_nonce", "epoch", "as_of", "source", "stale", "warming", "locked_is_vesting", "locked_is_not_escrow", "note") if k in acc_doc} if acc_doc else None
             if acc_err: out["account_error"] = acc_err
             md = ALV.merge_display(out.get("balance"), out.get("spendable_est"), out.get("locked_est"), acc_doc)
@@ -499,8 +548,16 @@ def api(path, qs):
         try:
             from . import swapbalance as _SB   # WS35 Addendum 1 B (flag off: no-op): swap-aware staleness + bounded off-thread refresh
             _ip = getattr(I.CLIENT, "ip", None)
-            _SB.apply_swap_aware(out, a, dict(as_of=out.get("balance_as_of")), SW.addr_change_ts(a),
+            _chg = SW.addr_change_ts(a)
+            _SB.apply_swap_aware(out, a, dict(as_of=out.get("balance_as_of")), _chg,
                                  refresh=lambda ad: V.addr_refresh_r15(ad, ip=_ip))
+            if _r17_addr:
+                # WS37 items 1, 2 and 5 (flag off: skipped): fold next_nonce/spendable/locked from the account, never let
+                # a value behind a known fill read as fresh, and demote a nested account from source 'live' when behind.
+                _SB.apply_r17_account(out, a, acc_doc, _acc_at, _chg, nested=True, timed_out=_acc_timed_out)
+                if out.get("balance_stale"):
+                    out["stale"] = True
+                out["refresh_pending"] = bool(_acc_timed_out) or out.get("balance_refresh") == "pending"
         except Exception:
             pass
         return out, False
@@ -2938,15 +2995,33 @@ class H(BaseHTTPRequestHandler):
         (no upstream read on the quote request). Same fields as /api/v1/address/<addr>'s balance, with balance_stale and
         the swap-aware refresh hint when the local copy lags a stored swap change."""
         d, at = V.addr_cached_copy(addr)   # WS35 Addendum 1 B: prefer the newer in-memory copy over the agent list row; no upstream read on the quote request
+        _acc_doc = _acc_at = None
+        _timed_out = False
+        if _r17_srv():
+            # WS37 item 2 (P1, flag off: this branch is skipped and the quote stays local-only, byte-identical): a
+            # bounded (3 s) single-flight /api/account read, so the quote serves the post-trade balance instead of a
+            # stale pre-trade copy. On timeout the last-known value is served with balance_stale and refresh_pending
+            # while the refresh keeps running off the request thread.
+            try:
+                from . import accountlive as _ALV
+                _acc_doc, _aerr, _acc_at, _timed_out = _ALV.account_read_bounded(addr, timeout_s=3.0)
+            except Exception:
+                _acc_doc = _acc_at = None
         bb = V.address_balance(addr, d, at)
-        bb = V.balance_with_account(addr, bb)   # WS36 item 4 (flag off: no-op): fold the cached /api/account balance, which the quote never consulted; no upstream read
+        bb = V.balance_with_account(addr, bb, acc=_acc_doc, acc_at=_acc_at)   # WS36 item 4 (flag off: no-op): fold the account balance (WS37 the bounded read above, else the cached copy); no extra upstream read
         out = dict(address=addr, balance=bb.get("balance"), balance_as_of=bb.get("as_of"),
                    balance_source=bb.get("source"), balance_stale=bool(bb.get("stale")))
         try:
             from . import swapbalance as _SB   # WS35 Addendum 1 B (flag gated inside): swap-active staleness, no upstream read on the quote request
             _ip = self.client_ip()
-            _SB.apply_swap_aware(out, addr, bb, SW.addr_change_ts(addr), refresh=lambda ad: V.addr_refresh_r15(ad, ip=_ip))
+            _chg = SW.addr_change_ts(addr)
+            _SB.apply_swap_aware(out, addr, bb, _chg, refresh=lambda ad: V.addr_refresh_r15(ad, ip=_ip))
             _SB.refresh_if_stale(out, addr, refresh=lambda ad: V.addr_refresh_r15(ad, ip=_ip))   # WS36 item 4 (flag off: no-op): a stale balance outside the swap window still schedules one bounded refresh
+            if _r17_srv():
+                # WS37 items 1 and 5: add next_nonce, spendable and locked from the selected account, and never let a
+                # value behind a known fill (swaps, swap_node_fills or swap_events) read as fresh.
+                _SB.apply_r17_account(out, addr, _acc_doc, _acc_at, _chg, nested=False, timed_out=_timed_out)
+                out["refresh_pending"] = bool(_timed_out) or out.get("balance_refresh") == "pending"
         except Exception:
             pass
         return out

@@ -189,6 +189,52 @@ def swap_r16_item2_fills_on():
     discovery and the bounded frozen-index reconciliation stay byte-identical to origin/main. From the shared helper."""
     from .. import swapv2 as _V2
     return _V2.r16_item2_fills_on()
+def swap_r17_fixes_on():
+    """WS37: whether the Round 17 balance-freshness / latency / fill-label / tx-404 / filter / status fixes are on
+    (POASCAN_WS37_R17_FIXES, exact "1"). Like the WS35 and WS36 hooks it is NOT gated under POASCAN_SWAP_V2. A host
+    without this hook reads off, so the fill-indexed cache invalidation, bounded quote refresh and non-blocking filled
+    list stay byte-identical to origin/main 8fe804c1. From the shared helper."""
+    from .. import swapv2 as _V2
+    return _V2.r17_fixes_on()
+import threading as _threading
+_fill_seen_lock = _threading.Lock()
+_fill_seen = {}   # addr -> newest fill_ts already invalidated on, so identical evidence does not re-invalidate (WS37)
+_ADDR_PREFIX = "poa1"
+def note_swap_fill(addrs, fill_ts=None):
+    """WS37 item 1 (flag off: no-op): a fill was indexed or recorded for these addresses (maker and taker). Invalidate
+    the cached explorer and account balance for each so the next read refreshes to the post-trade value, keeping the
+    last-known value as a stale fallback. Idempotent: an address is invalidated only when fill_ts is newer than the last
+    fill already seen for it, so repeated identical evidence does not trigger repeated refreshes. A taker learned later
+    is simply passed in on the later call and invalidated then. No upstream read and no DB write. Never raises."""
+    if not swap_r17_fixes_on():
+        return
+    import time as _time
+    ts = int(fill_ts) if isinstance(fill_ts, (int, float)) and not isinstance(fill_ts, bool) and fill_ts > 0 else int(_time.time())
+    uniq = []
+    for a in (addrs or []):
+        a = a.strip() if isinstance(a, str) else ""
+        if a.startswith(_ADDR_PREFIX) and a not in uniq:
+            uniq.append(a)
+    to_invalidate = []
+    with _fill_seen_lock:
+        for a in uniq:
+            if ts > _fill_seen.get(a, 0):
+                _fill_seen[a] = ts
+                to_invalidate.append(a)
+        if len(_fill_seen) > 8192:
+            for k in sorted(_fill_seen, key=lambda k: _fill_seen[k])[:len(_fill_seen) - 8192]:
+                _fill_seen.pop(k, None)
+    if not to_invalidate:
+        return
+    try:
+        from .. import accountlive as _AL, views as _V
+    except Exception:
+        return
+    for a in to_invalidate:
+        try: _AL.invalidate(a)
+        except Exception: pass
+        try: _V.invalidate_addr(a)
+        except Exception: pass
 def swap_fast_index_frozen():
     """WS36 Addendum 1 (Item 2 Part 2): True when the Fast index frozen guard reports the external index frozen (the
     overview still answers but ingestion has stalled). Only the bounded fill reconciliation consults it, and only under

@@ -21,6 +21,39 @@ _cache = {}   # addr -> (fresh_until, doc, read_at, err)
 _inflight = {}
 ACCOUNT_MAX = 4096
 
+# WS37 item 1: per-address generation counter. A fill bumps it (invalidate). A refresh captures the generation when it
+# STARTS; if the generation advanced by the time it stores, the result cannot be proven to reflect the fill and is
+# cached stale, so a refresh that began before a fill never stores its pre-fill document as fresh. Read and written only
+# under POASCAN_WS37_R17_FIXES (invalidate is a no-op with the flag off), so with the flag off this map stays empty and
+# _load is byte-identical to origin/main.
+_gen = {}
+
+def _r17_on():
+    try:
+        from . import swapv2 as _V2
+        return _V2.r17_fixes_on()
+    except Exception:
+        return False
+
+def generation(a):
+    """WS37: the current invalidation generation for one address (0 when never invalidated). Cheap in-memory read."""
+    with _lock:
+        return _gen.get(a, 0)
+
+def invalidate(a, now=None):
+    """WS37 item 1 (flag off: no-op): a fill touched this address, so the cached account document can no longer be served
+    as fresh. Bump the generation and expire the cached entry (set fresh_until to now) while keeping the last-known
+    document as a stale fallback, so the next read refreshes but a failed refresh still has a value to serve. Idempotent
+    bookkeeping; no upstream read and no DB write. Never raises."""
+    if not _r17_on() or not (isinstance(a, str) and a):
+        return
+    now = time.time() if now is None else now
+    with _lock:
+        _gen[a] = _gen.get(a, 0) + 1
+        hit = _cache.get(a)
+        if hit is not None:
+            _cache[a] = (now, hit[1], hit[2], hit[3])   # expire freshness; keep doc/read_at as a stale fallback
+
 
 def _num(v):
     if v is None or v == "" or isinstance(v, bool):
@@ -88,12 +121,17 @@ def _sweep(now):
 
 
 def _load(a):
+    gen0 = generation(a)   # WS37: the generation when this read starts; a fill during the read advances it (flag off: always 0)
     try:
         raw = I.fetch_ondemand(f"/api/account/{a}", ACCOUNT_EP, a)
         doc = parse(raw, a)
         err = None if doc else "empty account view"
         with _lock:
             now = time.time()
+            if doc is not None and _r17_on() and _gen.get(a, 0) != gen0:
+                # WS37 item 1: a fill landed while this read was in flight; it cannot be proven to reflect the fill, so
+                # cache it stale. The next read (generation now matching) serves the real post-fill value as fresh.
+                doc = dict(doc, stale=True)
             _cache[a] = (now + ACCOUNT_TTL, doc, now, err)
             _sweep(now)
         return doc, err, now
@@ -139,6 +177,50 @@ def account_read(a, force=False):
     if err and hit:
         return hit[1], err, hit[2]
     return doc, err, at if at else now
+
+
+def account_read_bounded(a, timeout_s=3.0, force=False):
+    """WS37 item 2 (P1): a bounded, single-flight account read for the quote and address routes. Returns
+    (doc, err, read_at, timed_out). Starts or joins ONE background /api/account refresh (so concurrent callers share it)
+    and waits at most timeout_s for it. On a fresh cached hit it returns at once (timed_out False). On timeout it returns
+    the last-known cached document (or None) with timed_out True while the refresh keeps running off the request thread,
+    so a hung upstream never blocks the caller past timeout_s. A crawler never triggers a read. Never raises. Only
+    reached under the WS37 flag; callers gate it, so with the flag off no bounded read runs and behaviour is unchanged."""
+    a = (a or "").strip()
+    if not ADDR_RX.match(a):
+        return None, "not a poa1 address", None, False
+    if I.crawler() and not force:
+        return None, None, None, False
+    now = time.time()
+    with _lock:
+        hit = _cache.get(a)
+        if hit and now - hit[2] >= ACCOUNT_STALE_S:
+            _cache.pop(a, None)
+            hit = None
+        if hit and now < hit[0] and not force:
+            return hit[1], hit[3], hit[2], False
+        ev = _inflight.get(a)
+        mine = ev is None
+        if mine:
+            ev = _inflight[a] = threading.Event()
+    if mine:
+        try:
+            threading.Thread(target=_load, args=(a,), name="r17-account-bounded", daemon=True).start()
+        except Exception:
+            with _lock:
+                ev2 = _inflight.pop(a, None)
+            if ev2:
+                ev2.set()
+            return (hit[1] if hit else None), "refresh start failed", (hit[2] if hit else None), True
+    try:
+        fired = ev.wait(max(0.0, float(timeout_s)))
+    except Exception:
+        fired = False
+    with _lock:
+        cur = _cache.get(a)
+    if fired and cur is not None and (hit is None or cur is not hit):
+        return cur[1], cur[3], cur[2], False
+    return (hit[1] if hit else (cur[1] if cur else None)), None, (hit[2] if hit else (cur[2] if cur else None)), True
 
 
 def cached_copy(a):

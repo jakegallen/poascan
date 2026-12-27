@@ -349,3 +349,4 @@ r16_extref_test.py
 ws35_light_fold_test.py
 swap_r16_item2_fills_test.py
 swap_r16_item2_server_test.py
+swap_ws37_balance_test.py

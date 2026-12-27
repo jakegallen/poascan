@@ -34,6 +34,64 @@ def _r16_on():
         return False
 
 
+def _r17_on():
+    try:
+        from . import swapv2 as _V2
+        return _V2.r17_fixes_on()
+    except Exception:
+        return False
+
+
+def _acc_effective_ts(acc_doc, acc_at):
+    """WS37: the account document's own freshness time: the tail_ts it is as-of when present, else the read time. A
+    'live' document carries no tail_ts, so the read time stands in. None when nothing is known. Pure."""
+    if not isinstance(acc_doc, dict):
+        return int(acc_at) if acc_at else None
+    t = acc_doc.get("as_of_ts")
+    if isinstance(t, int) and not isinstance(t, bool):
+        return t
+    return int(acc_at) if acc_at else None
+
+
+def apply_r17_account(out, addr, acc_doc, acc_at, newest_change, now=None, nested=True, timed_out=False):
+    """WS37 item 1 (P1, flag off: no-op, never called): fold the live account document's next_nonce, spendable and
+    locked into the balance dict `out` and, crucially, never let a value behind a known fill read as fresh. `newest_change`
+    is the address's newest stored swap change (store.addr_change_ts, now covering swap_node_fills and swap_events too).
+    The account document's own freshness time is compared with that change, NOT the time POAScan re-read an old explorer
+    copy, so a stale-but-recently-read copy is correctly marked. When the served value cannot be proven to reflect the
+    fill (no account, the account is behind the change, the account itself is stale, or a bounded read timed out) set
+    balance_stale True, hint balance_refresh 'pending', and demote any nested account from source 'live' to stale. Never
+    invents a higher nonce (it only copies the account's own) and never double-counts (it marks stale rather than folding
+    a fill amount). Returns True when it marked the value stale-for-fill. Never raises, never writes the database."""
+    if not _r17_on() or not isinstance(out, dict):
+        return False
+    now = time.time() if now is None else now
+    chg = int(newest_change or 0)
+    valid = isinstance(acc_doc, dict) and not acc_doc.get("warming") and acc_doc.get("addr") in (None, addr) and acc_doc.get("balance") is not None
+    if valid:
+        for k in ("next_nonce", "spendable", "locked"):
+            v = acc_doc.get(k)
+            if v is not None:
+                out[k] = v   # copy the account's own value; never invent a higher nonce
+    acc_eff = _acc_effective_ts(acc_doc, acc_at) if valid else None
+    behind = bool(timed_out)
+    if chg > 0 and (acc_eff is None or acc_eff < chg):
+        behind = True
+    if valid and acc_doc.get("stale"):
+        behind = True
+    if behind:
+        out["balance_stale"] = True
+        out.setdefault("balance_refresh", "pending")
+        acc = out.get("account")
+        if nested and isinstance(acc, dict):
+            acc = dict(acc)
+            acc["stale"] = True
+            if acc.get("source") == "live":
+                acc["source"] = "account"   # a value behind a known fill is never nested source 'live'
+            out["account"] = acc
+    return behind
+
+
 def refresh_if_stale(out, addr, now=None, refresh=None):
     """WS36 item 4 (flag off: no-op): schedule ONE bounded background balance read when the served balance is stale or
     missing, EVEN for an address outside the 30 min swap-active window (apply_swap_aware only refreshes swap-active

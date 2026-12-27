@@ -14,6 +14,12 @@ def _r16_item2():
     f = getattr(H, "swap_r16_item2_fills_on", None)
     return bool(f()) if f else False
 
+def _r17():
+    """WS37: whether the Round 17 balance-freshness fixes are on, via the host hook (a host without it reads off, so
+    addr_change_ts stays byte-identical to origin/main 8fe804c1). Mirrors how the swap package reaches the other flags."""
+    f = getattr(H, "swap_r17_fixes_on", None)
+    return bool(f()) if f else False
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS swaps(offer_id TEXT PRIMARY KEY, maker TEXT, poa REAL, chain TEXT, asset TEXT, want REAL, pay_to TEXT,
   expires_ts INTEGER, created_ts INTEGER, status TEXT, taker TEXT, fill_txid TEXT, fill_ts INTEGER, ext_ref TEXT,
@@ -117,6 +123,17 @@ def record_node_fill(offer_id, fill_txid, taker, fill_ts, ext_ref, source="node"
                 (offer_id, txid, taker, fill_ts, ext_ref, source, now, now))
     except Exception:
         return False
+    if ok is not False and _r17():
+        # WS37 item 1 (flag off: skipped, no hook call): a fill was just indexed for this offer, so the cached explorer
+        # and account balances for both maker and taker are stale. Invalidate them through the host hook so the next
+        # read refreshes to the post-trade value; a taker that arrives only on a later call is invalidated on that call.
+        try:
+            hook = getattr(H, "note_swap_fill", None)
+            if hook:
+                mr = H.q1("SELECT maker FROM swaps WHERE offer_id=?", (offer_id,))
+                hook([x for x in ((mr or {}).get("maker"), taker) if x], fill_ts)
+        except Exception:
+            pass
     return ok is not False   # Round 2 note: a request-path write refused by a held lock returns False, not success
 
 def node_fills(oids):
@@ -196,9 +213,19 @@ def addr_change_ts(a):
         return 0
     r = H.q1("SELECT MAX(COALESCE(updated,0)) AS u, MAX(COALESCE(fill_ts,0)) AS f, MAX(COALESCE(cancel_ts,0)) AS c "
              "FROM swaps WHERE maker=? OR taker=?", (a, a))
-    if not r:
-        return 0
-    return max(int(r.get("u") or 0), int(r.get("f") or 0), int(r.get("c") or 0))
+    base = max(int((r or {}).get("u") or 0), int((r or {}).get("f") or 0), int((r or {}).get("c") or 0)) if r else 0
+    if not _r17():
+        return base
+    # WS37 item 1 (flag off: byte-identical, returns base above): a fill the swaps row has not yet picked up can be
+    # durably recorded only in swap_node_fills (its fill_ts) or appear first as a local swap-fill in swap_events (ts).
+    # Fold both so a maker's or taker's newest swap change is never missed, which is what let a pre-trade balance read
+    # as fresh. Cheap local reads; no upstream read, no DB write.
+    nf = H.q1("SELECT MAX(COALESCE(fill_ts,0)) AS f FROM swap_node_fills WHERE taker=? "
+              "OR offer_id IN (SELECT offer_id FROM swaps WHERE maker=? OR taker=?)", (a, a, a))
+    ev = H.q1("SELECT MAX(COALESCE(ts,0)) AS t FROM swap_events e WHERE e.kind IN ('swap-fill','swap-cancel') "
+              "AND e.offer_id IN (SELECT offer_id FROM swaps WHERE maker=? OR taker=? "
+              "UNION SELECT offer_id FROM swap_node_fills WHERE taker=?)", (a, a, a))
+    return max(base, int((nf or {}).get("f") or 0), int((ev or {}).get("t") or 0))
 def addr_rows(a, limit=20, offset=0):
     """1.26.451: those offers, newest first, with the read-time status (effective). Round 2 fix 9: with the flag on also
     select offers this address took per durable node-fill evidence (swap_node_fills.taker) so a durable-only taker still

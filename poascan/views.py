@@ -573,6 +573,13 @@ def _r16_fixes_on():
     except Exception:
         return False
 
+def _r17_fixes_on():
+    try:
+        from . import swapv2 as _V2
+        return _V2.r17_fixes_on()
+    except Exception:
+        return False
+
 def balance_with_account(a, bb, now=None, acc=None, acc_at=None):
     """WS36 item 4 (flag off: returns bb unchanged, byte-identical to 708afa43): fold the cached /api/account document
     into the explorer-derived balance bb (from address_balance), choosing the newest valid same-current-segment value.
@@ -591,6 +598,22 @@ def balance_with_account(a, bb, now=None, acc=None, acc_at=None):
         return bb
     return dict(bb, balance=ch["balance"], as_of=ch["as_of"], source=ch["source"], stale=ch["stale"],
                 as_of_checkpoint=ch["checkpoint"], segment=SG.CURRENT)
+
+def invalidate_addr(a, now=None):
+    """WS37 item 1 (flag off: no-op, never called): a fill touched this address, so the in-memory explorer address copy
+    can no longer be served as fresh. Expire its freshness stamp (first tuple element) to now while keeping the copy and
+    its read time as a stale fallback, so the next request re-reads but a failed read still has a last-known value. No
+    upstream read and no DB write. Never raises."""
+    if not _r17_fixes_on() or not (isinstance(a, str) and a):
+        return
+    now = time.time() if now is None else now
+    try:
+        with _addr_lock:
+            hit = _addr_cache.get(a)
+            if hit is not None:
+                _addr_cache[a] = (now, hit[1], hit[2])   # freshness stamp -> now (expired); copy and read-at kept
+    except Exception:
+        pass
 
 def addr_cached_copy(a):
     """WS35 Addendum 1 B: (copy, read_at) from the in-memory _addr_cache for this address if present and not past
