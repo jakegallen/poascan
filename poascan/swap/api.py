@@ -1361,6 +1361,42 @@ def cached_fresh(path):
         data = [S.effective(dict(r), now) for r in data]   # mirror api(): honour expiry on this copy
     return data, is_list, tag
 
+_nb_rebuild = {}   # WS37 item 2: path -> last background rebuild kick time, so a non-blocking serve kicks at most one
+def _kick_rebuild(path, now=None):
+    """WS37 item 2 (only called with the flag on): start at most one background rebuild of a swap list path so a stale
+    snapshot refreshes without blocking the caller. _cached already single-flights the actual build. Never raises."""
+    now = time.time() if now is None else now
+    with _rc_lock:
+        if now - _nb_rebuild.get(path, 0) < CACHE_TTL:
+            return
+        _nb_rebuild[path] = now
+    try:
+        threading.Thread(target=lambda: _safe_cached(path), name="r17-swaps-rebuild", daemon=True).start()
+    except Exception:
+        pass
+def _safe_cached(path):
+    try: _cached(path)
+    except Exception: pass
+
+def swaps_nonblocking(now=None):
+    """WS37 item 2 (P1, only called with the flag on): the /api/swaps list body with NO blocking upstream call and NO
+    wait on a rebuild, for a status=filled request and the quote's offer list. Prefer a fresh cached copy; else serve the
+    previous cached snapshot and kick one background rebuild; else fall back to the local store rows (store.swaps_all,
+    already monotonically projected). Returns (rows, is_list). Local only; never raises."""
+    now = time.time() if now is None else now
+    try:
+        fr = cached_fresh("/api/swaps")
+        if fr is not None:
+            return fr[0], fr[1]
+        with _rc_lock:
+            hit = _rc.get("/api/swaps")
+        if hit is not None and hit[2] and hit[2][1]:
+            _kick_rebuild("/api/swaps", now)
+            return [S.effective(dict(r), now) for r in hit[2][0]], True
+    except Exception:
+        pass
+    return S.swaps_all(), True
+
 def detail_lastgood_stale(oid, body_json):
     """WS33 item 3: True when a stored detail last-good copy must NOT be served because the stored offer row has moved on
     since the copy was built (the copy says one status, e.g. open, but the row is now filled or cancelled). A cheap

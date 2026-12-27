@@ -127,5 +127,16 @@ res = SV.tx_api(TID)
 check("item4 flag off: same case is a 200 dict found:false node:paused (byte-identical)", isinstance(res, dict) and res.get("found") is False and res.get("node") == "paused")
 IDX.route_open, IDX.halt_notice = _orig_route_open, _orig_halt
 
+# ================= item 2b: non-blocking filled-list serve =================
+on()
+check("item2b: status_filled_only true only for exactly filled", SV._status_filled_only({"status": ["filled"]}) is True and SV._status_filled_only({"status": ["open,filled"]}) is False and SV._status_filled_only({"status": ["live"]}) is False)
+# with no cache snapshot, swaps_nonblocking falls back to the local store (projected), no upstream read
+H.write("DELETE FROM swaps")
+H.write("INSERT INTO swaps(offer_id, maker, status, created_ts, updated, last_open_seen) VALUES(?,?,?,?,?,?)", ("nb1", MAKER, "filled", 1, 2, 1))
+H.write("INSERT INTO swaps(offer_id, maker, status, created_ts, updated, last_open_seen) VALUES(?,?,?,?,?,?)", ("nb2", MAKER, "open", 1, 2, 1))
+rows, lst = A.swaps_nonblocking()
+check("item2b: swaps_nonblocking returns the local store rows (is_list)", lst is True and {r.get("offer_id") for r in rows} == {"nb1", "nb2"})
+check("item2b: the filled row is projected with the Filled label", any(r.get("offer_id") == "nb1" and r.get("state_label") == "Filled" for r in rows))
+
 print(("FAILED " + ", ".join(fails)) if fails else "all WS37 items 3-6 checks passed")
 sys.exit(1 if fails else 0)

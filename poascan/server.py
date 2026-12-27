@@ -135,6 +135,12 @@ def swap_filter(rows, qs):
         rows = _swap_filter_r17(rows, qs)
     return rows
 
+def _status_filled_only(qs):
+    """WS37 item 2: True when the request's status filter is exactly filled (status=filled, possibly repeated). 'live'
+    aliases open, so it never counts as filled. Pure."""
+    want = {x.strip().lower() for v in qs.get("status", []) for x in v.split(",") if x.strip()}
+    return want == {"filled"}
+
 def _swap_price(r):
     """native asset per POA (want / poa), the same price the quote uses, or None. Pure."""
     try:
@@ -677,7 +683,14 @@ def api(path, qs):
         from . import signed as _SIG
         return dict(_SIG.feed(), upstream_notice=notices_notice()), False
     if path == "/api/swaps":   # 1.26.201 opt-in filters (status, include_expired) + 1.26.347 paging (offset, limit); the default list is unchanged
-        rows, lst = SW.api(path, qs); return swap_page(swap_filter(rows, qs), qs), lst
+        if _r17_srv() and _status_filled_only(qs) and hasattr(SW, "swaps_nonblocking"):
+            # WS37 item 2 (P1, flag off: the normal SW.api path, byte-identical): a status=filled list is served strictly
+            # from the fresh cached snapshot, the previous snapshot (background rebuild), or the local store, with no
+            # blocking upstream call and no wait on a rebuild, so a hung upstream never times the filled list out.
+            rows, lst = SW.swaps_nonblocking()
+        else:
+            rows, lst = SW.api(path, qs)
+        return swap_page(swap_filter(rows, qs), qs), lst
     m = re.match(r"^/api/swaps/maker/(poa1[1-9A-HJ-NP-Za-km-z]{20,60})$", path)
     if m:   # 1.26.464: one maker's 10-close record (cache first, one budgeted minepoa read, last good copy kept on a 503)
         from . import makerrec as MR
@@ -3025,10 +3038,13 @@ class H(BaseHTTPRequestHandler):
         if asset and asset not in ("SOL", "ETH"): return err("asset must be SOL or ETH")
         from .swap import hoststatus as SS, store as _S
         status = SS.serve()
-        try:
-            rows, _ = SW.api("/api/swaps", {})
-        except (SW.Busy, A.Busy):
-            rows = _S.swaps_all()   # cold cache: fall back to the local store rows, still no upstream read
+        if _r17q and hasattr(SW, "swaps_nonblocking"):
+            rows, _ = SW.swaps_nonblocking()   # WS37 item 2 (flag off: the SW.api path below): the quote's offer list never blocks on a rebuild
+        else:
+            try:
+                rows, _ = SW.api("/api/swaps", {})
+            except (SW.Busy, A.Busy):
+                rows = _S.swaps_all()   # cold cache: fall back to the local store rows, still no upstream read
         rows = rows or []
         def _price(r):
             try: return (r.get("want") or 0) / (r.get("poa") or 0) if r.get("poa") else None
