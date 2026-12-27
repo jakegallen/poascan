@@ -37,6 +37,38 @@ await d.watchTaker(offerId, { ref, terms, taker: "poa1...", receipt: recvSig });
 
 Full walkthrough: [run an autonomous trading agent](https://github.com/jakegallen/poascan/blob/main/docs/sdk/walkthrough.md).
 
+## Bundled Solana buy (v2)
+
+The atomic Solana bundled fee pays the seller and the 1% fee in one signed transaction. The SDK builds the unsigned bytes; your own wallet signs and submits. It never holds a key and never sends payment.
+
+```js
+import { buildV2PrepareTake, readV2PrepareTake, planV2TakePayment, serializeV2BundledTx,
+         buildV2SelfCustodyTake, buildV2FeeCheck, readV2FeeCheck } from "@poascan/sdk";
+
+// 1. Choose an open v2 offer (from buildSwapsQuote / the book), then read its bundled-fee terms.
+const prep = readV2PrepareTake(await post(buildV2PrepareTake({ offer, taker: payer })));
+if (!prep.bundledFeeSupported) throw new Error("bundled fee not supported for this offer; use the separate v2/fee flow");
+
+// 2. Plan the bundled payment and serialize the unsigned legacy transaction with your own fresh blockhash.
+const plan = planV2TakePayment(prep.bundledFee ? { ...prep, bundled_fee: prep.bundledFee, offer: prep.offer, fee: prep.fee } : prep, { bundledFee: true, payer });
+const { recentBlockhash } = await myRpc.getLatestBlockhash();      // your own Solana RPC read
+const built = serializeV2BundledTx(plan, { recentBlockhash, payer });
+
+// 3. Sign built.message through your external wallet callback. Emblem Wallet, run pinned (never a global install):
+//    npx -y -p @emblemvault/agentwallet@3.3.0 emblemai --hustle-url https://emblemvault.ai
+const signedTx = await wallet.signMessage(built.message);          // returns the signed wire bytes, base64
+
+// 4. Submit through the documented v2 intent path with the SAME signed bytes (never re-sign).
+const submit = buildV2SelfCustodyTake({ fill: { offer, signed_tx: signedTx }, idempotencyKey: offer });
+const res = await post(submit);                                     // or submit.fallback when the proxy is unsupported
+
+// 5. The bundled signature IS the payment and carries the fee memo: verify it with fee-check, then read the filled offer.
+const fc = readV2FeeCheck(await post(buildV2FeeCheck({ offer, payer, txid: res.ref })));
+if (fc.paid) console.log("filled and fee paid");
+```
+
+**Never send payment outside the network. Do not retry a payment automatically.** Pay only for an offer you hold a verifying receipt for, through your own wallet.
+
 ## What is in it
 
 | Feature | What it does | Guide |

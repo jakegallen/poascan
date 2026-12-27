@@ -10,12 +10,14 @@ Live contract (POASwap main f2deeb3, read Dec 24):
   POST /api/wallet/v2/fee      {offer, payer, chain?, ref?} -> solana {fee, lamports, tx, send, never} | evm {fee, tx, send}
   POST /api/wallet/v2/fee-check{offer, payer, txid, chain?} -> {state, chain, offer}
 All /api/wallet/v2/* routes answer 404 not_found unless ?wallet=live is on the request while POASWAP_WALLET_LIVE is off."""
+import base64
 import math
 import re
 
 from .swapintent import V2_INTENT
 from .flow import payment_landed_mark
-from .swappay import expected_v2_fee_lamports
+from .swappay import expected_v2_fee_lamports, check_v2_bundled_fee_shape
+from .selfcustody import base58_decode
 
 _IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _OFFER_RE = re.compile(r"^[0-9a-f]{64}$", re.I)
@@ -25,6 +27,9 @@ _V2_FEE_MEMO_PREFIX = "poaswap-fee:v2:"
 _WALLET_V2 = {"check": "/api/wallet/v2/check", "payment": "/api/wallet/v2/payment", "fee": "/api/wallet/v2/fee", "fee_check": "/api/wallet/v2/fee-check"}
 _PREPARE_TAKE_PATH = "/api/wallet/v2/prepare-take"   # WS35 Addendum 2: POASwap prepare-take (POASwap walletv2.prepare_take)
 _MEMO_PROGRAM_ID = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"   # the SPL Memo program id named by the POASwap #56 bundled-fee contract
+_SYSTEM_PROGRAM_ID = "11111111111111111111111111111111"   # the Solana System Program id: the from/to transfer owner
+_PUBKEY_LEN = 32
+_SIG_LEN = 64   # one zeroed signature placeholder leads the wire tx; the wallet fills it after signing
 _FEE_CHECK_ROUTE = "POST /api/wallet/v2/fee-check"
 _TAKE_V2 = {"hosted_take": "/api/v1/v2/take", "self_custody": "/api/v1/v2/self-custody"}
 _EVM_CHAINS = {"ethereum", "base"}
@@ -658,7 +663,7 @@ def read_v2_prepare_take(reply, status=None):
     return out
 
 
-def plan_v2_take_payment(prepare_reply, bundled_fee=False):
+def plan_v2_take_payment(prepare_reply, bundled_fee=False, payer=None):
     """WS35 Addendum 2 F1: plan how to pay a v2 take. PURE: builds no bytes, signs nothing, sends nothing; it returns a
     description the caller's own wallet builds and signs.
       bundled_fee False (default): {mode: "separate_fee", instructions: None, fee_step: "v2/fee after the payment", ...},
@@ -666,7 +671,12 @@ def plan_v2_take_payment(prepare_reply, bundled_fee=False):
       bundled_fee True and supported: {mode: "bundled_fee", tx_version, signer, instructions (the 3 validated), submit
         {ref, raw}, fee_check {offer, payer, chain, txid}, fee_step "none: do not call v2/fee", fallback "separate_fee"}.
       bundled_fee True but not supported: mode separate_fee, bundled_fee_requested True, bundled_fee_supported False,
-        reason. Never guess a bundled layout the server did not describe."""
+        reason. Never guess a bundled layout the server did not describe.
+
+    WS37 Round 17 item 7 (spec jakegallen/poascan#323): accept an explicit payer keyword. The payer sets
+    fee_check.payer. If the reply names a payer in funds and the caller passes a different one, raise a clear TypeError
+    (a conflict is never guessed away). If no payer exists anywhere, fee_check.payer stays None and a plain payer_hint
+    tells the caller to pass payer, rather than an opaque None with no explanation."""
     r = prepare_reply if isinstance(prepare_reply, dict) else {}
     offer = r.get("offer") if isinstance(r.get("offer"), dict) else {}
     offer_id = _str(offer.get("offer_id")) or None
@@ -678,11 +688,19 @@ def plan_v2_take_payment(prepare_reply, bundled_fee=False):
     if not desc["supported"]:
         return {**separate, "bundled_fee_requested": True, "bundled_fee_supported": False, "reason": desc["reason"]}
     ins = (r.get("bundled_fee") or {}).get("instructions")
-    return {"mode": "bundled_fee", "tx_version": "legacy", "signer": "payer", "instructions": ins,
+    reply_payer = _payer_from_reply(r)
+    ask_payer = _str(payer) or None
+    if ask_payer and reply_payer and ask_payer != reply_payer:
+        raise TypeError(f"payer conflict: the reply names {reply_payer} but you passed {ask_payer}. Pass the matching payer or omit it to use the reply's")
+    resolved_payer = ask_payer or reply_payer
+    plan = {"mode": "bundled_fee", "tx_version": "legacy", "signer": "payer", "instructions": ins,
             "submit": {"ref": "bundled payment signature", "raw": "base64(signedTx)"},
-            "fee_check": {"offer": offer_id, "payer": _payer_from_reply(r), "chain": "solana", "txid": "bundled payment signature"},
+            "fee_check": {"offer": offer_id, "payer": resolved_payer, "chain": "solana", "txid": "bundled payment signature"},
             "fee_step": "none: do not call v2/fee", "fallback": "separate_fee",
             "bundled_fee_requested": True, "bundled_fee_supported": True, "reason": None}
+    if not resolved_payer:
+        plan["payer_hint"] = "no payer in the reply funds: pass payer to plan_v2_take_payment and serialize_v2_bundled_tx so fee_check can name the paying wallet"
+    return plan
 
 
 def v2_fee_next_step(plan=None, fee_check=None, payment_landed=None):
@@ -710,3 +728,188 @@ def v2_fee_next_step(plan=None, fee_check=None, payment_landed=None):
     if fc.get("unpaid") is True or fc.get("paid") is False:
         return {"next": "stop", "reason": "fee-check is failed/short/missing after the bundled payment landed: re-read status, the vault may already be credited; the caller decides, never auto-send a separate fee"}
     return {"next": "wait", "reason": "fee-check state is not yet conclusive: wait and re-check"}
+
+
+# ----- WS37 Round 17 item 7 (spec jakegallen/poascan#323): the unsigned bundled Solana serializer -----
+
+def _pubkey32(s):
+    """A base58 Solana pubkey to its 32 bytes, or None (fail closed). The serializer maps a None to a clear reject."""
+    v = _str(s)
+    if not v:
+        return None
+    try:
+        b = base58_decode(v)
+    except Exception:
+        return None
+    return b if len(b) == _PUBKEY_LEN else None
+
+
+def _encode_short_u16(n):
+    """A shortvec (compact-u16): 7 data bits per byte, little endian, high bit continues. Mirrors the JS decoder."""
+    out = []
+    v = n & 0xFFFFFFFF
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        if v:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+    return out
+
+
+def _u64le(n):
+    """A non-negative int to 8 little-endian lamport bytes."""
+    return [(n >> (8 * i)) & 0xFF for i in range(8)]
+
+
+def _system_transfer_data(lamports):
+    """A System Transfer instruction's 12 data bytes: u32 little-endian index 2, then u64 little-endian lamports."""
+    return [2, 0, 0, 0] + _u64le(lamports)
+
+
+def _normalize_bundled(input_):
+    """Normalize the serializer input to a dict {offer, chain, want_to, want_lamports, fee_to, fee_lamports, memo,
+    reply_payer}, or raise a clear TypeError. Two inputs are accepted: a prepare-take reply (validated by
+    read_v2_bundled_fee) or a plan from plan_v2_take_payment (mode bundled_fee). Both carry the same 3 instructions;
+    the reply is the richest source."""
+    r = input_ if isinstance(input_, dict) else {}
+    if isinstance(r.get("bundled_fee"), dict):
+        desc = read_v2_bundled_fee(r)
+        if not desc["supported"]:
+            raise TypeError(f"not a supported bundled_fee prepare-take reply: {desc['reason']}")
+        offer = r.get("offer") if isinstance(r.get("offer"), dict) else {}
+        return {"offer": _str(offer.get("offer_id")), "chain": desc["chain"], "want_to": desc["want_to"],
+                "want_lamports": desc["want_lamports"], "fee_to": desc["fee_vault"], "fee_lamports": desc["fee_lamports"],
+                "memo": desc["memo"], "reply_payer": _payer_from_reply(r)}
+    ins = r.get("instructions")
+    if _str(r.get("mode")) == "bundled_fee" and isinstance(ins, list) and len(ins) == 3:
+        a0, a1, a2 = ins
+        fc = r.get("fee_check") if isinstance(r.get("fee_check"), dict) else {}
+        offer = _str(fc.get("offer"))
+        want_lamports = _u64_of(a0.get("lamports") if isinstance(a0, dict) else None)
+        fee_lamports = _u64_of(a1.get("lamports") if isinstance(a1, dict) else None)
+        memo = a2.get("memo") if isinstance(a2, dict) and isinstance(a2.get("memo"), str) else None
+        memo_ok = verify_v2_fee_memo(memo, offer)
+        if not memo_ok["ok"]:
+            raise TypeError(f"bundled plan memo does not name this offer: {memo_ok['reason']}")
+        return {"offer": offer, "chain": "solana", "want_to": _str(a0.get("to")) if isinstance(a0, dict) else "",
+                "want_lamports": str(want_lamports) if want_lamports is not None else None,
+                "fee_to": _str(a1.get("to")) if isinstance(a1, dict) else "",
+                "fee_lamports": str(fee_lamports) if fee_lamports is not None else None,
+                "memo": memo, "reply_payer": _str(fc.get("payer")) or None}
+    raise TypeError("serialize_v2_bundled_tx needs a supported prepare-take reply (with bundled_fee) or a bundled_fee plan from plan_v2_take_payment")
+
+
+def serialize_v2_bundled_tx(input_, recent_blockhash=None, payer=None):
+    """WS37 Round 17 item 7 (spec jakegallen/poascan#323): serialize an UNSIGNED legacy Solana bundled take transaction
+    for the caller's own wallet to sign. PURE: no key, no network, no signing, no broadcast. The SDK never accepts,
+    reads, stores or requests a private key.
+
+    Input: a supported prepare-take reply (carrying bundled_fee, validated by read_v2_bundled_fee) or a bundled_fee plan
+    from plan_v2_take_payment, plus recent_blockhash and payer. recent_blockhash is the caller's own freshly read
+    32-byte base58 blockhash; payer is the paying (and sole signing) wallet. If the source names a payer and the caller
+    passes a different one it is rejected.
+
+    Output: {ok: True, chain: "solana", transaction, message, num_signatures: 1, payer, want: {to, lamports}, fee:
+    {to, lamports}, memo, offer}. transaction is base64 of the ready-to-sign legacy wire bytes with one zeroed signature
+    placeholder, and message is base64 of the message bytes the wallet signs. The three instructions stay in order: the
+    seller payment (payer -> want.to of the exact want lamports), the fee vault transfer (payer -> fee vault of the exact
+    1 percent fee) and the SPL Memo poaswap-fee:v2:<offer>. Lamports are exact integers (the 9-decimal SOL parsing from
+    0.10.4). The payer is the first account and the only signer. The result is verified with check_v2_bundled_fee_shape
+    before return.
+
+    Rejects (raises TypeError) an unsupported input, an invalid or missing payer, an invalid or missing recent_blockhash,
+    invalid want or fee public keys, a non-Solana chain, or any altered instruction."""
+    norm = _normalize_bundled(input_)
+    if norm["chain"] != "solana":
+        raise TypeError("serialize_v2_bundled_tx is Solana only")
+    ask_payer = _str(payer) or None
+    if ask_payer and norm["reply_payer"] and ask_payer != norm["reply_payer"]:
+        raise TypeError(f"payer conflict: the input names {norm['reply_payer']} but you passed {ask_payer}. Pass the matching payer or omit it to use the input's")
+    payer_addr = ask_payer or norm["reply_payer"]
+    if not payer_addr:
+        raise TypeError("payer is required: pass the paying wallet's Solana address")
+    payer_key = _pubkey32(payer_addr)
+    if payer_key is None:
+        raise TypeError("payer is not a 32-byte Solana pubkey")
+    blockhash = _pubkey32(recent_blockhash)
+    if blockhash is None:
+        raise TypeError("recent_blockhash is required and must be a 32-byte base58 blockhash")
+    want_key = _pubkey32(norm["want_to"])
+    if want_key is None:
+        raise TypeError("want.to is not a 32-byte Solana pubkey")
+    fee_key = _pubkey32(norm["fee_to"])
+    if fee_key is None:
+        raise TypeError("fee vault is not a 32-byte Solana pubkey")
+    want_lamports = _u64_of(norm["want_lamports"])
+    fee_lamports = _u64_of(norm["fee_lamports"])
+    if want_lamports is None:
+        raise TypeError("want lamports is not an integer u64")
+    if fee_lamports is None:
+        raise TypeError("fee lamports is not an integer u64")
+    memo_ok = verify_v2_fee_memo(norm["memo"], norm["offer"])
+    if not memo_ok["ok"]:
+        raise TypeError(f"memo does not name this offer: {memo_ok['reason']}")
+    memo_bytes = list(norm["memo"].encode("utf-8"))
+
+    # Canonical account ordering: writable signers, readonly signers, writable non-signers, readonly non-signers, with
+    # the program ids (system, memo) readonly non-signers. The payer signs and pays, so it leads the account list.
+    sys_key, memo_key = _SYSTEM_PROGRAM_ID, _MEMO_PROGRAM_ID
+    metas = [
+        {"key": payer_addr, "bytes": payer_key, "signer": True, "writable": True},
+        {"key": norm["want_to"], "bytes": want_key, "signer": False, "writable": True},
+        {"key": sys_key, "bytes": _pubkey32(sys_key), "signer": False, "writable": False},
+        {"key": norm["fee_to"], "bytes": fee_key, "signer": False, "writable": True},
+        {"key": memo_key, "bytes": _pubkey32(memo_key), "signer": False, "writable": False},
+    ]
+    seen, order = {}, []
+    for m in metas:
+        cur = seen.get(m["key"])
+        if cur:
+            cur["signer"] = cur["signer"] or m["signer"]
+            cur["writable"] = cur["writable"] or m["writable"]
+        else:
+            e = {"key": m["key"], "bytes": m["bytes"], "signer": m["signer"], "writable": m["writable"]}
+            seen[m["key"]] = e
+            order.append(e)
+
+    def grp(sg, wr):
+        return [e for e in order if e["signer"] is sg and e["writable"] is wr]
+
+    ordered = grp(True, True) + grp(True, False) + grp(False, True) + grp(False, False)
+    num_required_signatures = sum(1 for e in ordered if e["signer"])
+    num_readonly_signed = sum(1 for e in ordered if e["signer"] and not e["writable"])
+    num_readonly_unsigned = sum(1 for e in ordered if not e["signer"] and not e["writable"])
+    idx = {e["key"]: i for i, e in enumerate(ordered)}
+
+    def ix(program_key, account_keys, data):
+        return [idx[program_key]] + _encode_short_u16(len(account_keys)) + [idx[k] for k in account_keys] + _encode_short_u16(len(data)) + data
+
+    instructions = [
+        ix(sys_key, [payer_addr, norm["want_to"]], _system_transfer_data(want_lamports)),
+        ix(sys_key, [payer_addr, norm["fee_to"]], _system_transfer_data(fee_lamports)),
+        ix(memo_key, [], memo_bytes),
+    ]
+    message = [num_required_signatures, num_readonly_signed, num_readonly_unsigned]
+    message += _encode_short_u16(len(ordered))
+    for e in ordered:
+        message += list(e["bytes"])
+    message += list(blockhash)
+    message += _encode_short_u16(len(instructions))
+    for ins_bytes in instructions:
+        message += ins_bytes
+    tx = _encode_short_u16(1) + [0] * _SIG_LEN + message
+    transaction = base64.b64encode(bytes(tx)).decode("ascii")
+    message_b64 = base64.b64encode(bytes(message)).decode("ascii")
+
+    # Defense in depth: the bytes we just built must pass the independent shape check before we hand them back.
+    verdict = check_v2_bundled_fee_shape(payment_b64=transaction, want={"to": norm["want_to"], "lamports": norm["want_lamports"]},
+                                         fee_leg={"to": norm["fee_to"], "lamports": norm["fee_lamports"]}, taker=payer_addr, offer=norm["offer"])
+    if not verdict["ok"]:
+        raise TypeError(f"the serialized bundled tx failed its own shape check: {verdict['detail'] or verdict['reason']}")
+
+    return {"ok": True, "chain": "solana", "transaction": transaction, "message": message_b64, "num_signatures": 1,
+            "payer": payer_addr, "want": {"to": norm["want_to"], "lamports": norm["want_lamports"]},
+            "fee": {"to": norm["fee_to"], "lamports": norm["fee_lamports"]}, "memo": norm["memo"], "offer": norm["offer"]}

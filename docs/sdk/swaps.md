@@ -254,7 +254,7 @@ A v2 payment ref is single-use across every offer, not just the one you are taki
 
 `V2_INTENT` and `V2_RESERVE_CODES` carry the paths, minimums, cutoffs and the reservation refusal codes (`v2_offer_reserved`, `v2_intent_yours`, `v2_cutoff`, `v2_ref_spent`, `v2_paused` and the rest) for reference.
 
-UNVERIFIED (go.md text only, not pinned to a live node): the exact reply field names of the intent routes, the `/api/params` key for the v2 minimum want (`swap_v2_min_want`, `v2_min_want` or `min_want` are tried in order), whether `swap_v2_settle_grace_s` is exposed, and whether swaps v2 are paused right now.
+The Round 17 live buys confirmed the intent route reply fields on the happy path (both bundled buys credited the fee vault exactly and passed `fee-check: paid`). Still UNVERIFIED (go.md text only, not pinned to a live node): the `/api/params` key for the v2 minimum want (`swap_v2_min_want`, `v2_min_want` or `min_want` are tried in order), whether `swap_v2_settle_grace_s` is exposed, and whether swaps v2 are paused right now.
 
 ## Take history and maker record (POAScan 1.26.464, minepoa Dec 9 2026)
 

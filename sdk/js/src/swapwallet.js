@@ -13,7 +13,8 @@
 
 import { V2_INTENT } from "./swapintent.js";
 import { paymentLandedMark } from "./flow.js";
-import { expectedV2FeeLamports } from "./swappay.js";
+import { expectedV2FeeLamports, checkV2BundledFeeShape } from "./swappay.js";
+import { base58Decode } from "./selfcustody.js";
 
 // An Idempotency-Key: 1 to 128 of letters, digits and . _ : - (same rule as MCP and the other take builders).
 const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -26,6 +27,9 @@ const V2_FEE_MEMO_PREFIX = "poaswap-fee:v2:";
 const WALLET_V2 = Object.freeze({ check: "/api/wallet/v2/check", payment: "/api/wallet/v2/payment", fee: "/api/wallet/v2/fee", feeCheck: "/api/wallet/v2/fee-check" });
 const PREPARE_TAKE_PATH = "/api/wallet/v2/prepare-take";   // WS35 Addendum 2: POASwap prepare-take
 const MEMO_PROGRAM_ID = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";   // the SPL Memo program id named by the POASwap #56 bundled-fee contract
+const SYSTEM_PROGRAM_ID = "11111111111111111111111111111111";   // the Solana System Program id: the from/to transfer owner
+const PUBKEY_LEN = 32;
+const SIG_LEN = 64;   // one zeroed signature placeholder leads the wire tx; the wallet fills it after signing
 const FEE_CHECK_ROUTE = "POST /api/wallet/v2/fee-check";
 const TAKE_V2 = Object.freeze({ hostedTake: "/api/v1/v2/take", selfCustody: "/api/v1/v2/self-custody" });
 const EVM_CHAINS = new Set(["ethereum", "base"]);
@@ -584,8 +588,13 @@ export function readV2PrepareTake(reply, { status } = {}) {
  * bundledFee true and supported returns mode bundled_fee with the 3 validated instructions, submit { ref, raw },
  * fee_check and fee_step "none: do not call v2/fee"; bundledFee true but not supported falls back to separate_fee with
  * bundledFeeRequested true and a reason. Never guesses a bundled layout the server did not describe.
+ *
+ * WS37 Round 17 item 7 (spec jakegallen/poascan#323): accept an explicit payer option { bundledFee, payer }. The payer
+ * sets fee_check.payer. If the reply names a payer in funds and the caller passes a different one, fail with a clear
+ * error (a conflict is never guessed away). If no payer exists in the reply or the option, fee_check.payer stays null
+ * and a plain payer_hint tells the caller to pass payer, rather than an opaque null with no explanation.
  */
-export function planV2TakePayment(prepareReply, { bundledFee = false } = {}) {
+export function planV2TakePayment(prepareReply, { bundledFee = false, payer } = {}) {
   const r = isObj(prepareReply) ? prepareReply : {};
   const offer = isObj(r.offer) ? r.offer : {};
   const offerId = str(offer.offer_id) || null;
@@ -595,11 +604,19 @@ export function planV2TakePayment(prepareReply, { bundledFee = false } = {}) {
   const desc = readV2BundledFee(r);
   if (!desc.supported) return { ...separate, bundled_fee_requested: true, bundled_fee_supported: false, reason: desc.reason };
   const ins = (isObj(r.bundled_fee) ? r.bundled_fee.instructions : null);
-  return { mode: "bundled_fee", tx_version: "legacy", signer: "payer", instructions: ins,
+  const replyPayer = payerFromReply(r);
+  const askPayer = str(payer) || null;
+  if (askPayer && replyPayer && askPayer !== replyPayer) {
+    throw new TypeError(`payer conflict: the reply names ${replyPayer} but you passed ${askPayer}. Pass the matching payer or omit it to use the reply's`);
+  }
+  const resolvedPayer = askPayer || replyPayer;
+  const plan = { mode: "bundled_fee", tx_version: "legacy", signer: "payer", instructions: ins,
     submit: { ref: "bundled payment signature", raw: "base64(signedTx)" },
-    fee_check: { offer: offerId, payer: payerFromReply(r), chain: "solana", txid: "bundled payment signature" },
+    fee_check: { offer: offerId, payer: resolvedPayer, chain: "solana", txid: "bundled payment signature" },
     fee_step: "none: do not call v2/fee", fallback: "separate_fee",
     bundled_fee_requested: true, bundled_fee_supported: true, reason: null };
+  if (!resolvedPayer) plan.payer_hint = "no payer in the reply funds: pass payer to planV2TakePayment and serializeV2BundledTx so fee_check can name the paying wallet";
+  return plan;
 }
 
 /**
@@ -621,4 +638,164 @@ export function v2FeeNextStep({ plan, feeCheck, paymentLanded } = {}) {
   if (fc.pending === true) return { next: "wait", reason: "fee-check reports pending: poll gently, bounded" };
   if (fc.unpaid === true || fc.paid === false) return { next: "stop", reason: "fee-check is failed/short/missing after the bundled payment landed: re-read status, the vault may already be credited; the caller decides, never auto-send a separate fee" };
   return { next: "wait", reason: "fee-check state is not yet conclusive: wait and re-check" };
+}
+
+// ----- WS37 Round 17 item 7 (spec jakegallen/poascan#323): the unsigned bundled Solana serializer -----
+
+// A base58 Solana pubkey to its 32 bytes, or null (fail closed). The serializer maps a null to a clear reject.
+function pubkey32(s) {
+  const v = str(s);
+  if (!v) return null;
+  try { const b = base58Decode(v); return b.length === PUBKEY_LEN ? b : null; } catch { return null; }
+}
+// A shortvec (compact-u16): 7 data bits per byte, little endian, high bit continues. Mirrors the Cursor.shortU16 decoder.
+function encodeShortU16(n) {
+  const out = [];
+  let v = n >>> 0;
+  for (;;) { const b = v & 0x7f; v >>>= 7; if (v) out.push(b | 0x80); else { out.push(b); break; } }
+  return out;
+}
+// A non-negative BigInt to 8 little-endian lamport bytes.
+function u64le(n) {
+  const out = new Array(8);
+  let v = n;
+  for (let i = 0; i < 8; i++) { out[i] = Number(v & 0xffn); v >>= 8n; }
+  return out;
+}
+// A System Transfer instruction's 12 data bytes: u32 little-endian index 2, then u64 little-endian lamports.
+function systemTransferData(lamports) { return [2, 0, 0, 0, ...u64le(lamports)]; }
+// Pure byte -> base64 (no Buffer, no btoa: browser safe and identical to the Python serializer). Matches swappay b64ToBytes.
+const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+function bytesToBase64(bytes) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i], b1 = i + 1 < bytes.length ? bytes[i + 1] : 0, b2 = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    out += B64_CHARS[b0 >> 2] + B64_CHARS[((b0 & 3) << 4) | (b1 >> 4)];
+    out += i + 1 < bytes.length ? B64_CHARS[((b1 & 15) << 2) | (b2 >> 6)] : "=";
+    out += i + 2 < bytes.length ? B64_CHARS[b2 & 63] : "=";
+  }
+  return out;
+}
+
+// Normalize the serializer input to { offer, chain, wantTo, wantLamports, feeTo, feeLamports, memo, replyPayer } or
+// throw a clear TypeError. Two inputs are accepted: a prepare-take reply (validated by readV2BundledFee) or a plan
+// from planV2TakePayment (mode bundled_fee). Both carry the same 3 instructions; the reply is the richest source.
+function normalizeBundled(input) {
+  const r = isObj(input) ? input : {};
+  if (isObj(r.bundled_fee)) {
+    const desc = readV2BundledFee(r);
+    if (!desc.supported) throw new TypeError(`not a supported bundled_fee prepare-take reply: ${desc.reason}`);
+    const offer = isObj(r.offer) ? r.offer : {};
+    return { offer: str(offer.offer_id), chain: desc.chain, wantTo: desc.wantTo, wantLamports: desc.wantLamports,
+      feeTo: desc.feeVault, feeLamports: desc.feeLamports, memo: desc.memo, replyPayer: payerFromReply(r) };
+  }
+  if (str(r.mode) === "bundled_fee" && Array.isArray(r.instructions) && r.instructions.length === 3) {
+    const [a0, a1, a2] = r.instructions;
+    const fc = isObj(r.fee_check) ? r.fee_check : {};
+    const offer = str(fc.offer);
+    const wantLamports = u64Of(isObj(a0) ? a0.lamports : null);
+    const feeLamports = u64Of(isObj(a1) ? a1.lamports : null);
+    const memo = isObj(a2) && typeof a2.memo === "string" ? a2.memo : null;
+    const memoOk = verifyV2FeeMemo(memo, offer);
+    if (!memoOk.ok) throw new TypeError(`bundled plan memo does not name this offer: ${memoOk.reason}`);
+    return { offer, chain: "solana", wantTo: str(isObj(a0) ? a0.to : ""), wantLamports: wantLamports !== null ? wantLamports.toString() : null,
+      feeTo: str(isObj(a1) ? a1.to : ""), feeLamports: feeLamports !== null ? feeLamports.toString() : null, memo, replyPayer: str(fc.payer) || null };
+  }
+  throw new TypeError("serializeV2BundledTx needs a supported prepare-take reply (with bundled_fee) or a bundled_fee plan from planV2TakePayment");
+}
+
+/**
+ * WS37 Round 17 item 7 (spec jakegallen/poascan#323): serialize an UNSIGNED legacy Solana bundled take transaction for
+ * the caller's own wallet to sign. PURE: no key, no network, no signing, no broadcast. The SDK never accepts, reads,
+ * stores or requests a private key.
+ *
+ * Input: a supported prepare-take reply (carrying bundled_fee, validated by readV2BundledFee) or a bundled_fee plan from
+ * planV2TakePayment, plus { recentBlockhash, payer }. recentBlockhash is the caller's own freshly read 32-byte base58
+ * blockhash; payer is the paying (and sole signing) wallet. If the source names a payer and the caller passes a
+ * different one it is rejected.
+ *
+ * Output: { ok:true, chain:"solana", transaction, message, numSignatures:1, payer, want:{to,lamports}, fee:{to,lamports},
+ * memo, offer }. transaction is base64 of the ready-to-sign legacy wire bytes with one zeroed signature placeholder, and
+ * message is base64 of the message bytes the wallet signs. The three instructions stay in order: the seller payment
+ * (payer -> want.to of the exact want lamports), the fee vault transfer (payer -> fee vault of the exact 1 percent fee)
+ * and the SPL Memo poaswap-fee:v2:<offer>. Lamports are exact integers (the 9-decimal SOL parsing from 0.10.4). The
+ * payer is the first account and the only signer. The result is verified with checkV2BundledFeeShape before return.
+ *
+ * Rejects (throws TypeError) an unsupported input, an invalid or missing payer, an invalid or missing recentBlockhash,
+ * invalid want or fee public keys, a non-Solana chain, or any altered instruction.
+ */
+export function serializeV2BundledTx(input, { recentBlockhash, payer } = {}) {
+  const norm = normalizeBundled(input);
+  if (norm.chain !== "solana") throw new TypeError("serializeV2BundledTx is Solana only");
+  const askPayer = str(payer) || null;
+  if (askPayer && norm.replyPayer && askPayer !== norm.replyPayer) {
+    throw new TypeError(`payer conflict: the input names ${norm.replyPayer} but you passed ${askPayer}. Pass the matching payer or omit it to use the input's`);
+  }
+  const payerAddr = askPayer || norm.replyPayer;
+  if (!payerAddr) throw new TypeError("payer is required: pass the paying wallet's Solana address");
+  const payerKey = pubkey32(payerAddr);
+  if (!payerKey) throw new TypeError("payer is not a 32-byte Solana pubkey");
+  const blockhash = pubkey32(recentBlockhash);
+  if (!blockhash) throw new TypeError("recentBlockhash is required and must be a 32-byte base58 blockhash");
+  const wantKey = pubkey32(norm.wantTo);
+  if (!wantKey) throw new TypeError("want.to is not a 32-byte Solana pubkey");
+  const feeKey = pubkey32(norm.feeTo);
+  if (!feeKey) throw new TypeError("fee vault is not a 32-byte Solana pubkey");
+  const wantLamports = u64Of(norm.wantLamports);
+  const feeLamports = u64Of(norm.feeLamports);
+  if (wantLamports === null) throw new TypeError("want lamports is not an integer u64");
+  if (feeLamports === null) throw new TypeError("fee lamports is not an integer u64");
+  const memoOk = verifyV2FeeMemo(norm.memo, norm.offer);
+  if (!memoOk.ok) throw new TypeError(`memo does not name this offer: ${memoOk.reason}`);
+  const memoBytes = [...new TextEncoder().encode(norm.memo)];
+
+  // Canonical account ordering: writable signers, readonly signers, writable non-signers, readonly non-signers, with
+  // the program ids (system, memo) readonly non-signers. The payer signs and pays, so it leads the account list.
+  const SYS = SYSTEM_PROGRAM_ID, MEMO = MEMO_PROGRAM_ID;
+  const metas = [
+    { key: payerAddr, bytes: payerKey, signer: true, writable: true },
+    { key: norm.wantTo, bytes: wantKey, signer: false, writable: true },
+    { key: SYS, bytes: pubkey32(SYS), signer: false, writable: false },
+    { key: norm.feeTo, bytes: feeKey, signer: false, writable: true },
+    { key: MEMO, bytes: pubkey32(MEMO), signer: false, writable: false },
+  ];
+  const seen = new Map();
+  const order = [];
+  for (const m of metas) {
+    const cur = seen.get(m.key);
+    if (cur) { cur.signer = cur.signer || m.signer; cur.writable = cur.writable || m.writable; }
+    else { const e = { key: m.key, bytes: m.bytes, signer: m.signer, writable: m.writable, rank: order.length }; seen.set(m.key, e); order.push(e); }
+  }
+  const grp = (sg, wr) => order.filter((e) => e.signer === sg && e.writable === wr);
+  const ordered = [...grp(true, true), ...grp(true, false), ...grp(false, true), ...grp(false, false)];
+  const numRequiredSignatures = ordered.filter((e) => e.signer).length;
+  const numReadonlySigned = ordered.filter((e) => e.signer && !e.writable).length;
+  const numReadonlyUnsigned = ordered.filter((e) => !e.signer && !e.writable).length;
+  const idx = new Map(ordered.map((e, i) => [e.key, i]));
+
+  const ix = (programKey, accountKeys, data) => [idx.get(programKey), ...encodeShortU16(accountKeys.length),
+    ...accountKeys.map((k) => idx.get(k)), ...encodeShortU16(data.length), ...data];
+  const instructions = [
+    ix(SYS, [payerAddr, norm.wantTo], systemTransferData(wantLamports)),
+    ix(SYS, [payerAddr, norm.feeTo], systemTransferData(feeLamports)),
+    ix(MEMO, [], memoBytes),
+  ];
+  const message = [
+    numRequiredSignatures, numReadonlySigned, numReadonlyUnsigned,
+    ...encodeShortU16(ordered.length), ...ordered.flatMap((e) => [...e.bytes]),
+    ...blockhash, ...encodeShortU16(instructions.length), ...instructions.flat(),
+  ];
+  const tx = [...encodeShortU16(1), ...new Array(SIG_LEN).fill(0), ...message];
+  const messageBytes = Uint8Array.from(message);
+  const txBytes = Uint8Array.from(tx);
+  const transaction = bytesToBase64(txBytes);
+
+  // Defense in depth: the bytes we just built must pass the independent shape check before we hand them back.
+  const verdict = checkV2BundledFeeShape({ paymentB64: transaction, want: { to: norm.wantTo, lamports: norm.wantLamports },
+    feeLeg: { to: norm.feeTo, lamports: norm.feeLamports }, taker: payerAddr, offer: norm.offer });
+  if (!verdict.ok) throw new TypeError(`the serialized bundled tx failed its own shape check: ${verdict.detail || verdict.reason}`);
+
+  return { ok: true, chain: "solana", transaction, message: bytesToBase64(messageBytes), numSignatures: 1,
+    payer: payerAddr, want: { to: norm.wantTo, lamports: norm.wantLamports }, fee: { to: norm.feeTo, lamports: norm.feeLamports },
+    memo: norm.memo, offer: norm.offer };
 }

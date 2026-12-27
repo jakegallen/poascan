@@ -535,12 +535,18 @@ export interface V2BundledFeeInfo {
 export interface V2TakePaymentPlan {
   mode: "separate_fee" | "bundled_fee"; instructions: unknown[] | null; fee_step: string;
   submit?: { ref: string; raw: string }; fee_check?: { offer: string | null; payer: string | null; chain: string; txid: string };
-  fallback?: string | null; bundled_fee_requested?: boolean; bundled_fee_supported?: boolean; reason?: string | null;
+  fallback?: string | null; bundled_fee_requested?: boolean; bundled_fee_supported?: boolean; reason?: string | null; payer_hint?: string;
+}
+// WS37 Round 17 item 7: the unsigned bundled Solana serializer. Pure, keyless; the SDK signs and sends nothing.
+export interface V2BundledTx {
+  ok: boolean; chain: "solana"; transaction: string; message: string; numSignatures: number; payer: string;
+  want: { to: string; lamports: string }; fee: { to: string; lamports: string }; memo: string; offer: string;
 }
 export declare function buildV2PrepareTake(input?: { offer: string; taker: string; payer?: string; walletLive?: boolean }): V2Request;
 export declare function readV2PrepareTake(reply: unknown, opts?: { status?: number }): V2BundledFeeInfo;
 export declare function readV2BundledFee(prepareReply: unknown): V2BundledFeeDescriptor;
-export declare function planV2TakePayment(prepareReply: unknown, opts?: { bundledFee?: boolean }): V2TakePaymentPlan;
+export declare function planV2TakePayment(prepareReply: unknown, opts?: { bundledFee?: boolean; payer?: string }): V2TakePaymentPlan;
+export declare function serializeV2BundledTx(input: unknown, opts: { recentBlockhash: string; payer?: string }): V2BundledTx;
 export declare function v2FeeNextStep(input?: { plan?: unknown; feeCheck?: unknown; paymentLanded?: unknown }): { next: "fee_check" | "done" | "wait" | "separate_fee" | "stop"; reason: string };
 // WS30 items 3 and 4: POASwap Swap v2 take routes and the 1% SOL fee flow. Pure builders and readers; the SDK signs and sends nothing.
 export interface V2Request { method: string; path: string; headers: Record<string, string>; body: Record<string, unknown> }

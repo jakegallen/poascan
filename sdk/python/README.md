@@ -42,6 +42,41 @@ d.watch_taker(offer_id, ref=ref, terms=terms, taker="poa1...", receipt=recv_sig)
 
 Full walkthrough: [run an autonomous trading agent](https://github.com/jakegallen/poascan/blob/main/docs/sdk/walkthrough.md).
 
+## Bundled Solana buy (v2)
+
+The atomic Solana bundled fee pays the seller and the 1% fee in one signed transaction. The SDK builds the unsigned bytes; your own wallet signs and submits. It never holds a key and never sends payment.
+
+```python
+from poascan import (build_v2_prepare_take, read_v2_prepare_take, plan_v2_take_payment, serialize_v2_bundled_tx,
+                     build_v2_self_custody_take, build_v2_fee_check, read_v2_fee_check)
+
+# 1. Choose an open v2 offer (from build_swaps_quote / the book), then read its bundled-fee terms.
+prep_reply = post(build_v2_prepare_take(offer=offer, taker=payer))
+prep = read_v2_prepare_take(prep_reply)
+if not prep["bundled_fee_supported"]:
+    raise RuntimeError("bundled fee not supported for this offer; use the separate v2/fee flow")
+
+# 2. Plan the bundled payment and serialize the unsigned legacy transaction with your own fresh blockhash.
+plan = plan_v2_take_payment(prep_reply, bundled_fee=True, payer=payer)
+recent_blockhash = my_rpc.get_latest_blockhash()          # your own Solana RPC read
+built = serialize_v2_bundled_tx(plan, recent_blockhash=recent_blockhash, payer=payer)
+
+# 3. Sign built["message"] through your external wallet callback. Emblem Wallet, run pinned (never a global install):
+#    npx -y -p @emblemvault/agentwallet@3.3.0 emblemai --hustle-url https://emblemvault.ai
+signed_tx = wallet.sign_message(built["message"])         # returns the signed wire bytes, base64
+
+# 4. Submit through the documented v2 intent path with the SAME signed bytes (never re-sign).
+submit = build_v2_self_custody_take(fill={"offer": offer, "signed_tx": signed_tx}, idempotency_key=offer)
+res = post(submit)                                        # or submit["fallback"] when the proxy is unsupported
+
+# 5. The bundled signature IS the payment and carries the fee memo: verify it with fee-check, then read the filled offer.
+fc = read_v2_fee_check(post(build_v2_fee_check(offer=offer, payer=payer, txid=res["ref"])))
+if fc["paid"]:
+    print("filled and fee paid")
+```
+
+**Never send payment outside the network. Do not retry a payment automatically.** Pay only for an offer you hold a verifying receipt for, through your own wallet.
+
 ## What is in it
 
 | Feature | What it does | Guide |

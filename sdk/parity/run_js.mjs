@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { poa, stageOf, bookReadState, quotePlan, routedOfferIds, routedOfferGuard, ladderPlan, makerOfferPlan, fxRate, recentTrades, bestQuote, bookCost, bestOffer, bestOffers, rateLabel, quorumViaOf, isIdempotencyKey, isEvmChain, offerStatusVerdict, parseMakerOverview, parseMakerTools, freshHealth, fastIndex, priceFields, bookDeltas, validateSwapAsk, validateSwapTtl, validateSwapOffer, isSwapV2Offer, v2RefSpentGuard, v2PreSignGuard, v2Outcome, deltaStreamEvent, pendingSwaps, v2ErrorOf, checkSwapV2MinWant, checkSwapV2MinGive, checkSwapV2CancelGrace, hostedV2Decision, classifyHostedV2Reply, buildHostedV2SwapTake, readHostedV2SwapTake, paymentLandedMark, v2StatusGate, parseStartAgent, v2FeeUnlock, readV2Fee, readV2Take, v2SwapRowFields, readSwapTx, v2HungTakeRecovery, receiptPayGate, readSwapRefusal, readSelfCustodyIntentReply, sdkUserAgent, spendableFromRow, buildSelfCustodyFill, poaCanonical, v2FillOfferRowReason,
-  buildV2PrepareTake, readV2PrepareTake, readV2BundledFee, planV2TakePayment, v2FeeNextStep, checkV2BundledFeeShape, buildSwapsQuote } from "../js/src/index.js";
+  buildV2PrepareTake, readV2PrepareTake, readV2BundledFee, planV2TakePayment, v2FeeNextStep, checkV2BundledFeeShape, buildSwapsQuote, serializeV2BundledTx } from "../js/src/index.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const vectors = JSON.parse(readFileSync(join(HERE, "vectors.json"), "utf8"));
@@ -150,6 +150,11 @@ const FNS = {
   r15_bundled_shape: (c) => { const k = c.kwargs || {}; const v = checkV2BundledFeeShape({ paymentB64: k.payment, want: k.want, feeLeg: k.fee_leg, taker: k.taker, offer: k.offer }); return { ok: v.ok, reason: v.reason, want_lamports: v.want ? v.want.lamports : null, fee_lamports: v.fee ? v.fee.lamports : null }; },
   r15_fee_next_step: (c) => { const k = c.kwargs || {}; return { next: v2FeeNextStep({ plan: k.plan, feeCheck: k.fee_check, paymentLanded: k.payment_landed }).next }; },
   r15_swaps_quote: (c) => { const b = buildSwapsQuote(c.kwargs || {}); return { method: b.method, path: b.path, query: b.query }; },
+  // WS37 Round 17 item 7: the unsigned bundled Solana serializer. Project to the base64 bytes and money strings both SDKs must agree on
+  // byte for byte. via_plan routes the reply through planV2TakePayment first, so the plan input path is covered too.
+  r17_serialize_bundled: (c) => { const k = c.kwargs || {}; const input = k.via_plan ? planV2TakePayment(k.reply, { bundledFee: true, payer: k.payer }) : k.reply; const o = serializeV2BundledTx(input, { recentBlockhash: k.recent_blockhash, payer: k.payer }); return { ok: o.ok, transaction: o.transaction, message: o.message, want_lamports: o.want.lamports, fee_lamports: o.fee.lamports, offer: o.offer, payer: o.payer }; },
+  // WS37 Round 17 item 7: planV2TakePayment's explicit payer option sets fee_check.payer; a missing payer surfaces payer_hint.
+  r17_plan_payer: (c) => { const k = c.kwargs || {}; const p = planV2TakePayment(k.reply, { bundledFee: true, payer: k.payer }); return { payer: p.fee_check ? p.fee_check.payer : null, has_payer_hint: typeof p.payer_hint === "string" }; },
 };
 
 const out = { version: pkgVersion, cases: [] };
