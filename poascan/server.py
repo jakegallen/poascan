@@ -2652,6 +2652,7 @@ class H(BaseHTTPRequestHandler):
                     return False
                 if not isinstance(rows, list):
                     return False
+                rows = SW.project_rows(rows)   # Round 2 fix 3: project the FULL last-good list BEFORE swap_filter/swap_page, so status=filled never omits an offer whose stale copy still says open (flag off: unchanged)
                 if _round12_srv():
                     # WS33 item 3: a filtered open list served from last-good must not list an offer that a detail OR the
                     # indexer has since moved to filled/cancelled. Refuse a copy older than CACHE_TTL when a detail moved
@@ -2700,6 +2701,9 @@ class H(BaseHTTPRequestHandler):
             return raw
         try:
             b = json.loads(raw)
+        except Exception:
+            return raw   # a non-JSON body (never the swap paths) is served unchanged
+        try:
             if isinstance(b, list):
                 rows = SW.project_rows(b)
                 return raw if rows is b else json.dumps(rows, default=str)
@@ -2707,7 +2711,10 @@ class H(BaseHTTPRequestHandler):
                 nb = SW.project_detail(b)
                 return raw if nb is b else json.dumps(nb, default=str)
         except Exception:
-            return raw
+            # Round 2 fix 1: the projection itself must never 500 a served copy, but a real failure here (e.g. a missing
+            # SW export) was previously invisible and left every cached/last-good copy stale. Surface it so it is caught,
+            # then serve the parsed copy unchanged rather than silently returning the raw string.
+            log.warning("swap fill projection failed for %s", p, exc_info=True)
         return raw
     def _swap_cache_serve(self):
         """WS28 item C1: serve GET /api/swaps or /api/swaps/<id> from the SW response cache with no heavy slot when a
@@ -2773,6 +2780,7 @@ class H(BaseHTTPRequestHandler):
         m = AG.meta(); mh = AG.meta_headers(m)
         _cc = ROUND8_SWAP_CC if _round8_or_9_swap_api(p) else "max-age=15"   # same policy the slot-gated path uses for these paths (Round 8 or Round 9)
         if is_list:
+            data = SW.project_rows(data)   # Round 2 fix 3: project the FULL list BEFORE swap_filter/swap_page (and before the ETag 304 below, whose tag already folds the evidence via _version); flag off: unchanged
             try:
                 rows = swap_page(swap_filter(data, qs), qs)
             except BadRequest as e:
@@ -3277,6 +3285,8 @@ class H(BaseHTTPRequestHandler):
                 hit = _micro_get(ck)
                 if hit and _r16_srv() and TX_API_RX.match(p) and _r16_tx_negative(200, hit[0], "application/json"):
                     hit = None   # WS36 item 3 (flag off: no-op): never serve a pre-existing micro-cached negative tx answer; discard it and rebuild so the no-store guarantee applies
+                if hit and _r16_item2_srv() and _ROUND8_SWAP_RX.match(p):
+                    hit = None   # Round 2 fix 2 (flag off: no-op): a micro-cached swap read may predate the durable fill evidence; discard it so the api() rebuild below projects the current fill
                 if hit: return self.send(200, hit[0], "application/json", hit[1], pre=hit)
                 try: data, is_list = api(p, qs)
                 except NotFound as e:
@@ -3356,7 +3366,7 @@ class H(BaseHTTPRequestHandler):
                 if _round8_or_9_swap_api(p) and not (p == "/api/swaps" and any(k in qs for k in ("offset", "limit", "status", "include_expired"))):
                     _swap_lastgood_put(p, _raw)   # WS27 item 2: remember the default swap body to serve on a later shed/Busy
                 b = self.prep(_raw, "application/json")
-                if not tag and p not in MICRO_SKIP and not _r15_neg: _micro_put(ck, b, hd)
+                if not tag and p not in MICRO_SKIP and not _r15_neg and not (_r16_item2_srv() and _ROUND8_SWAP_RX.match(p)): _micro_put(ck, b, hd)   # Round 2 fix 2: a swap read is never micro-cached under the flag, so its fill projection is always current (flag off: cached as before)
                 return self.send(200, b, "application/json", hd)
             qs = HC.canon_qs(path, qs); V.REQ.qs = qs   # 1.26.280: every cached page drops keys it does not vary on so a buster reuses the canonical render (a no-op for unlisted paths); the key in _bits drops the same keys
             caller = __import__("threading").current_thread(); segment, crawler = SG.selected(), bool(I.crawler())

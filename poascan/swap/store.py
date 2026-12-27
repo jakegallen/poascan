@@ -77,36 +77,47 @@ def effective(r, now=None):
 _FILL_COLS = ("fill_txid", "taker", "fill_ts", "ext_ref")
 _TXID_RX = re.compile(r"[0-9a-fA-F]{64}")
 
-def _valid_fill_ev(fill_txid, taker, fill_ts, ext_ref):
-    """True only for a COMPLETE verified fill: a 64-hex txid, a non-empty taker, a positive fill_ts and a non-empty
-    ext_ref. Partial evidence is never stored, so a stored row is always a complete, projectable fill. Pure."""
-    return bool(isinstance(fill_txid, str) and _TXID_RX.fullmatch(fill_txid or "")
-                and isinstance(taker, str) and taker.strip()
-                and isinstance(fill_ts, int) and not isinstance(fill_ts, bool) and fill_ts > 0
-                and isinstance(ext_ref, str) and ext_ref.strip())
+def _valid_txid(fill_txid):
+    """True for a valid 64-hex fill txid anchor. Pure."""
+    return bool(isinstance(fill_txid, str) and _TXID_RX.fullmatch(fill_txid or ""))
+
+def _clean_fill_ev(fill_txid, taker, fill_ts, ext_ref):
+    """Round 2 fix 4: sanitize node-fill evidence to (txid_lower | None, taker | None, fill_ts | None, ext_ref | None).
+    The 64-hex fill txid is the required anchor (None when absent or malformed); taker, fill_ts and ext_ref are each kept
+    only when individually valid, so verified PARTIAL evidence is stored now and the missing fields are completed later,
+    each field monotonically. Pure."""
+    txid = fill_txid.lower() if _valid_txid(fill_txid) else None
+    taker = taker if (isinstance(taker, str) and taker.strip()) else None
+    fill_ts = int(fill_ts) if (isinstance(fill_ts, int) and not isinstance(fill_ts, bool) and fill_ts > 0) else None
+    ext_ref = ext_ref if (isinstance(ext_ref, str) and ext_ref.strip()) else None
+    return txid, taker, fill_ts, ext_ref
 
 def record_node_fill(offer_id, fill_txid, taker, fill_ts, ext_ref, source="node", now=None):
-    """Persist ONE verified node-fill durably (additive table), idempotent and monotonic. Stores only a complete fill
-    (all four fields valid); a later call never clobbers a stored non-null field with null (COALESCE keeps the first
-    good value), so a thinner read cannot erase a known fill. No-op returning False with the flag off, on a bad offer
-    id, or on incomplete evidence. Never raises."""
+    """Round 2 fix 4: persist node-fill evidence durably (additive table), idempotent and monotonic. A valid 64-hex
+    fill_txid is the required anchor (it alone proves the offer filled and protects status/fill_txid from a stale copy);
+    taker, fill_ts and ext_ref are each stored only when valid and may arrive on a LATER call (verified partial evidence),
+    so a node that reports a fill before its ext_ref is archived still anchors the fill now and completes it later. A
+    later call never clobbers a stored non-null field with null (COALESCE keeps the first good value). No-op returning
+    False with the flag off, a bad offer id, an absent/malformed txid, or when a request-path write was refused
+    (db.try_write returned False). Never raises."""
     if not _r16_item2() or not (isinstance(offer_id, str) and offer_id):
         return False
-    if not _valid_fill_ev(fill_txid, taker, fill_ts, ext_ref):
+    txid, taker, fill_ts, ext_ref = _clean_fill_ev(fill_txid, taker, fill_ts, ext_ref)
+    if not txid:
         return False
     now = int(time.time() if now is None else now)
     try:
-        H.write("INSERT INTO swap_node_fills(offer_id, fill_txid, taker, fill_ts, ext_ref, source, created_ts, updated) "
+        ok = H.write("INSERT INTO swap_node_fills(offer_id, fill_txid, taker, fill_ts, ext_ref, source, created_ts, updated) "
                 "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(offer_id) DO UPDATE SET "
                 "fill_txid=COALESCE(swap_node_fills.fill_txid, excluded.fill_txid), "
                 "taker=COALESCE(swap_node_fills.taker, excluded.taker), "
                 "fill_ts=COALESCE(swap_node_fills.fill_ts, excluded.fill_ts), "
                 "ext_ref=COALESCE(swap_node_fills.ext_ref, excluded.ext_ref), "
                 "source=COALESCE(swap_node_fills.source, excluded.source), updated=excluded.updated",
-                (offer_id, fill_txid.lower(), taker, int(fill_ts), ext_ref, source, now, now))
+                (offer_id, txid, taker, fill_ts, ext_ref, source, now, now))
     except Exception:
         return False
-    return True
+    return ok is not False   # Round 2 note: a request-path write refused by a held lock returns False, not success
 
 def node_fills(oids):
     """{offer_id: {fill_txid, taker, fill_ts, ext_ref}} durable node-fill evidence for these ids, the ONE shared source
@@ -168,8 +179,14 @@ def swaps_all():
     rows = [effective(r, now) for r in H.q("SELECT * FROM swaps ORDER BY COALESCE(fill_ts, cancel_ts, created_ts, last_open_seen) DESC")]
     return project_rows(rows)
 def addr_count(a):
-    """1.26.451: offers this address made or took (the address page Swaps tab)."""
-    r = H.q1("SELECT COUNT(*) AS n FROM swaps WHERE maker=? OR taker=?", (a, a))
+    """1.26.451: offers this address made or took (the address page Swaps tab). Round 2 fix 9: with the flag on also
+    count offers this address took per durable node-fill evidence (swap_node_fills.taker), so a fill whose taker is known
+    only durably (the swaps row taker still null) is not missing from the count. Flag off: byte-identical."""
+    if _r16_item2():
+        r = H.q1("SELECT COUNT(*) AS n FROM swaps WHERE maker=? OR taker=? OR offer_id IN "
+                 "(SELECT offer_id FROM swap_node_fills WHERE taker=?)", (a, a, a))
+    else:
+        r = H.q1("SELECT COUNT(*) AS n FROM swaps WHERE maker=? OR taker=?", (a, a))
     return int(r["n"]) if r else 0
 def addr_change_ts(a):
     """WS35 Addendum 1 B: the unix second of this address's newest stored swap change as maker or taker (its offers'
@@ -183,10 +200,18 @@ def addr_change_ts(a):
         return 0
     return max(int(r.get("u") or 0), int(r.get("f") or 0), int(r.get("c") or 0))
 def addr_rows(a, limit=20, offset=0):
-    """1.26.451: those offers, newest first, with the read-time status (effective)."""
+    """1.26.451: those offers, newest first, with the read-time status (effective). Round 2 fix 9: with the flag on also
+    select offers this address took per durable node-fill evidence (swap_node_fills.taker) so a durable-only taker still
+    appears on its address page, then project the rows so the fill fields read through. Flag off: byte-identical."""
     now = time.time()
-    rows = [effective(r, now) for r in H.q("SELECT * FROM swaps WHERE maker=? OR taker=? ORDER BY COALESCE(fill_ts, cancel_ts, created_ts, last_open_seen) DESC, offer_id LIMIT ? OFFSET ?",
-                                          (a, a, int(limit), int(offset)))]
+    if _r16_item2():
+        rows = [effective(r, now) for r in H.q(
+            "SELECT * FROM swaps WHERE maker=? OR taker=? OR offer_id IN (SELECT offer_id FROM swap_node_fills WHERE taker=?) "
+            "ORDER BY COALESCE(fill_ts, cancel_ts, created_ts, last_open_seen) DESC, offer_id LIMIT ? OFFSET ?",
+            (a, a, a, int(limit), int(offset)))]
+    else:
+        rows = [effective(r, now) for r in H.q("SELECT * FROM swaps WHERE maker=? OR taker=? ORDER BY COALESCE(fill_ts, cancel_ts, created_ts, last_open_seen) DESC, offer_id LIMIT ? OFFSET ?",
+                                              (a, a, int(limit), int(offset)))]
     return project_rows(rows)
 def offer(oid):
     r = H.q1("SELECT * FROM swaps WHERE offer_id=?", (oid,)) if oid else None

@@ -441,12 +441,29 @@ def apply_node(offer, d, now):
 # the stored row monotonically (only where null, never a regress), and record a durable node-fill once an ext_ref is
 # known, feeding the one shared read projection. Everything here is reached ONLY under the Addendum 1 flag; off it is
 # never called, so the indexer is byte-identical to origin/main.
-RECONCILE_PER_RUN = 3   # strict per-run cap on offers reconciled while the Fast index is frozen (cached reads, no tight polling)
+RECONCILE_PER_RUN = 3                     # strict per-run cap on offers completed/recovered per maintenance pass (local + already-cached reads only, no tight polling)
+RECONCILE_WINDOW = RECONCILE_PER_RUN * 4  # candidate window scanned per run, so the per-run cap rotates across unresolved rows instead of re-hitting the newest few
+RECONCILE_RETRY_S = 180                   # Round 2 fix 8: an unresolved row is not retried within this window, so the newest few never starve the rest
+_RECON_ATTEMPT = {}                       # offer_id -> last attempt second (in-memory, resets on restart): the rotating cursor / retry backoff
+_RECON_ATTEMPT_MAX = 4096
 
-def _local_fill_ts(txid, d=None):
-    """A real ledger second for a fill txid from LOCAL data: the core txs row, then the stored swap_events row, then the
-    passed body's own ts or its takes.last_take_ts. None when nothing local names one (the row's fill_ts then stays
-    null until a later read). No upstream read; never raises."""
+def _recon_prune(now):
+    """Bound the in-memory attempt map: drop entries past the retry window when it grows large. Caller is the job thread."""
+    if len(_RECON_ATTEMPT) > _RECON_ATTEMPT_MAX:
+        for k in [k for k, t in list(_RECON_ATTEMPT.items()) if now - t >= RECONCILE_RETRY_S]:
+            _RECON_ATTEMPT.pop(k, None)
+
+def _recon_due(oid, now):
+    """Round 2 fix 8: True when offer oid has not been attempted within RECONCILE_RETRY_S, so a row that could not be
+    resolved last run is skipped this run and an older unresolved row gets its turn (a rotating cursor)."""
+    t = _RECON_ATTEMPT.get(oid)
+    return t is None or (now - t) >= RECONCILE_RETRY_S
+
+def _local_fill_ts(txid):
+    """A real ledger second for a fill txid from LOCAL data: the core txs row, then the stored swap_events row (txid is a
+    PRIMARY KEY, so one unambiguous row). None when nothing local names one (the row's fill_ts then stays null until the
+    real fill time is known). Round 2 note: the node per-offer body ts and takes.last_take_ts are the OFFER's times, not
+    the fill transaction's, so they are deliberately NOT used as a fill_ts here. No upstream read; never raises."""
     for q in ("SELECT ts FROM txs WHERE id=?", "SELECT ts FROM swap_events WHERE txid=?"):
         try:
             row = H.q1(q, (txid,))
@@ -454,13 +471,20 @@ def _local_fill_ts(txid, d=None):
             row = None
         if row and row.get("ts"):
             return int(row["ts"])
-    if isinstance(d, dict):
-        ts = d.get("ts")
-        if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts > 0:
-            return int(ts)
-        takes, _ = _takes_doc(d)
-        if takes and takes.get("last_take_ts"):
-            return int(takes["last_take_ts"])
+    return None
+
+def _local_taker(txid):
+    """Round 2 fix 5: the taker is the fill transaction's from_addr; the node per-offer body carries none. Read it from
+    LOCAL data only: the archived swap-fill event's addr, then the core txs row's from_addr. None when nothing local
+    names one. No upstream read; never raises."""
+    for q in ("SELECT addr FROM swap_events WHERE txid=? AND kind='swap-fill' AND dropped=0 ORDER BY final DESC, ts DESC LIMIT 1",
+              "SELECT from_addr AS addr FROM txs WHERE id=?"):
+        try:
+            row = H.q1(q, (txid,))
+        except Exception:
+            row = None
+        if row and row.get("addr"):
+            return row["addr"]
     return None
 
 def _local_ext_ref(txid, chain):
@@ -478,10 +502,13 @@ def _local_ext_ref(txid, chain):
         return None
 
 def _discover_node_fill(offer, d, now):
-    """Deliverable 4: the node per-offer body d (already fetched by job_node_states) says filled and names a fill txid.
-    Populate the stored row's fill_txid, taker and fill_ts monotonically (COALESCE, only where null, never a regress) and
-    read status 'filled', and record a durable node-fill when a validated ext_ref is already known locally. No upstream
-    read here. Returns the discovered 64-hex fill txid, or None. Never raises."""
+    """Deliverable 4 (plus Round 2 fixes 5 and notes): the node per-offer body d (already fetched by job_node_states)
+    says filled and names a fill txid. Tie every durable field to ONE transaction (note: the stored fill txid if the row
+    already has one, else the discovered one), populate the stored row's fill_txid, taker and fill_ts monotonically
+    (COALESCE(NULLIF(...,''), ?), only where null/empty, never a regress) and read status 'filled', derive the taker from
+    the fill tx's from_addr in LOCAL data (fix 5: the node body has none), and anchor the durable node-fill now (a valid
+    txid alone), completed as the other fields become known. No upstream read here. Returns the effective 64-hex fill
+    txid, or None. Never raises."""
     fn = getattr(H, "swap_v2_node_settlement", None)
     if fn is None:
         return None
@@ -491,65 +518,128 @@ def _discover_node_fill(offer, d, now):
         ns = None
     if not isinstance(ns, dict) or ns.get("state") != "filled":
         return None
-    txid = ns.get("fill_txid")
-    if not (isinstance(txid, str) and re.fullmatch(r"[0-9a-f]{64}", txid.lower())):
+    disc = ns.get("fill_txid")
+    if not (isinstance(disc, str) and re.fullmatch(r"[0-9a-f]{64}", disc.lower())):
         return None
-    txid = txid.lower()
+    disc = disc.lower()
     from . import store as S
     row = H.q1("SELECT status, fill_txid, taker, fill_ts, ext_ref, chain FROM swaps WHERE offer_id=?", (offer,)) or {}
     if row.get("status") in ("cancelled", "refunded"):
         return None
-    taker = ns.get("taker") or row.get("taker")
-    fill_ts = row.get("fill_ts") or _local_fill_ts(txid, d)
-    H.write("UPDATE swaps SET status='filled', fill_txid=COALESCE(fill_txid, ?), taker=COALESCE(taker, ?), "
+    txid = (row.get("fill_txid") or disc).lower()   # note 4: all durable fields follow the txid that ends up on the row (the stored one wins, never a mix)
+    taker = row.get("taker") or ns.get("taker") or _local_taker(txid)   # fix 5: the node body carries no taker; derive it from the fill tx locally
+    fill_ts = row.get("fill_ts") or _local_fill_ts(txid)
+    H.write("UPDATE swaps SET status='filled', fill_txid=COALESCE(NULLIF(fill_txid,''), ?), taker=COALESCE(NULLIF(taker,''), ?), "
             "fill_ts=COALESCE(fill_ts, ?), updated=? WHERE offer_id=? AND COALESCE(status,'') NOT IN ('cancelled','refunded')",
             (txid, taker, fill_ts, now, offer))
     ext = row.get("ext_ref") or _local_ext_ref(txid, row.get("chain"))
-    if taker and fill_ts and ext:
-        S.record_node_fill(offer, txid, taker, int(fill_ts), ext, source="node", now=now)
+    S.record_node_fill(offer, txid, taker, fill_ts, ext, source="node", now=now)   # fix 4: anchor the fill now (partial ok); completed on a later pass
     return txid
 
-def _reconcile_frozen_fills(now):
-    """Deliverable 3: while the Fast index frozen guard is active, index a bounded number of node-verified fills whose
-    fill tx is not archived yet, so a newly filled offer gets its ext_ref and a COMPLETE durable node-fill without
-    hammering minepoa. Strict per-run budget (RECONCILE_PER_RUN), cached node reads only (the host's bounded, LRU,
-    rate-limited explorer read), non-blocking: never raises, breaks on the first upstream shed or busy, no tight polling.
-    No-op when not frozen, or when the cached read is unavailable (POASCAN_SWAP_V2 off). Returns the number reconciled."""
-    if not _fast_index_frozen():
-        return 0
-    get = getattr(H, "swap_explorer_tx", None)
-    if get is None:
-        return 0
+def _mirror_completed_fills(now):
+    """Round 2 fix 4: mirror swaps rows that already carry a COMPLETE fill (status filled, fill_txid, taker, fill_ts,
+    ext_ref) but have no durable node-fill row yet into swap_node_fills, so a row completed by the PR 425 backfill or
+    resolve() (which reconciliation now skips, its ext_ref being set) is still protected against a later stale/last-good
+    copy. Local only, bounded per run, whether or not the Fast index is frozen. Returns the number mirrored."""
     from . import store as S
-    rows = H.q("SELECT offer_id, fill_txid, taker, fill_ts, chain FROM swaps WHERE node_state='filled' "
-               "AND fill_txid IS NOT NULL AND (ext_ref IS NULL OR ext_ref='') "
-               "AND COALESCE(status,'') NOT IN ('cancelled','refunded') "
-               "ORDER BY COALESCE(fill_ts, updated, 0) DESC LIMIT ?", (RECONCILE_PER_RUN,))
+    rows = H.q("SELECT s.offer_id, s.fill_txid, s.taker, s.fill_ts, s.ext_ref FROM swaps s "
+               "LEFT JOIN swap_node_fills f ON f.offer_id=s.offer_id "
+               "WHERE f.offer_id IS NULL AND s.status='filled' AND s.fill_txid IS NOT NULL AND s.fill_txid<>'' "
+               "AND s.taker IS NOT NULL AND s.taker<>'' AND s.fill_ts IS NOT NULL AND s.ext_ref IS NOT NULL AND s.ext_ref<>'' "
+               "ORDER BY COALESCE(s.fill_ts, s.updated, 0) DESC LIMIT ?", (RECONCILE_WINDOW,))
     n = 0
     for r in rows:
+        if S.record_node_fill(r["offer_id"], r.get("fill_txid"), r.get("taker"), r.get("fill_ts"), r.get("ext_ref"), source="mirror", now=now):
+            n += 1
+    return n
+
+def _recover_node_fills(now):
+    """Round 2 fix 6: the bounded recovery pass for the Round 16 case: an offer the node already marked filled
+    (node_state='filled') whose fill fields are ALL null, so resolve() never ran and it is excluded from both
+    node_candidates and the reconcile pass (each needs a fill_txid). Find the fill txid and taker/ts/ext_ref from LOCAL
+    data (the archived swap-fill event) first, write them to the row monotonically and anchor the durable evidence. Local
+    only, bounded, rotating by the retry backoff (fix 8), whether or not the Fast index is frozen. Returns the number
+    recovered."""
+    from . import store as S
+    rows = H.q("SELECT offer_id, chain FROM swaps WHERE node_state='filled' AND (fill_txid IS NULL OR fill_txid='') "
+               "AND COALESCE(status,'') NOT IN ('cancelled','refunded') "
+               "ORDER BY COALESCE(node_state_ts, updated, 0) DESC LIMIT ?", (RECONCILE_WINDOW,))
+    n = 0
+    for r in rows:
+        if n >= RECONCILE_PER_RUN:
+            break
+        oid = r["offer_id"]
+        if not _recon_due(oid, now):
+            continue
+        _RECON_ATTEMPT[oid] = now
+        ev = H.q1("SELECT txid, addr, ts FROM swap_events WHERE offer_id=? AND kind='swap-fill' AND dropped=0 ORDER BY final DESC, ts DESC LIMIT 1", (oid,))
+        txid = (ev.get("txid") or "").lower() if ev else ""
+        if not re.fullmatch(r"[0-9a-f]{64}", txid):
+            continue
+        taker = (ev.get("addr") if ev else None) or _local_taker(txid)
+        fill_ts = _local_fill_ts(txid) or (int(ev["ts"]) if (ev and ev.get("ts")) else None)
+        ext = _local_ext_ref(txid, r.get("chain"))
+        H.write("UPDATE swaps SET status='filled', fill_txid=COALESCE(NULLIF(fill_txid,''), ?), taker=COALESCE(NULLIF(taker,''), ?), "
+                "fill_ts=COALESCE(fill_ts, ?), ext_ref=COALESCE(NULLIF(ext_ref,''), ?), updated=? "
+                "WHERE offer_id=? AND COALESCE(status,'') NOT IN ('cancelled','refunded')",
+                (txid, taker, fill_ts, ext, now, oid))
+        if S.record_node_fill(oid, txid, taker, fill_ts, ext, source="recover", now=now):
+            n += 1
+    _recon_prune(now)
+    return n
+
+def _reconcile_frozen_fills(now):
+    """Deliverable 3 (plus Round 2 fixes 5, 7, 8): while the Fast index frozen guard is active, complete the ext_ref (and
+    the durable node-fill) for a bounded number of node-verified fills whose fill tx is not archived yet. NON-BLOCKING
+    (fix 7): reads LOCAL data and ALREADY-cached explorer entries only (swap_explorer_tx_local, a pure cache peek, never a
+    synchronous minepoa fetch), stops at the first upstream shed/busy, and rotates across unresolved rows by the retry
+    backoff (fix 8) so the newest few never starve the rest. Strict per-run budget (RECONCILE_PER_RUN). No-op when not
+    frozen. Returns the number reconciled."""
+    if not _fast_index_frozen():
+        return 0
+    from . import store as S
+    rd = getattr(H, "swap_explorer_tx_local", None)   # cache-only peek; None on a host without the hook (then local-only)
+    rows = H.q("SELECT offer_id, fill_txid, taker, fill_ts, chain FROM swaps WHERE node_state='filled' "
+               "AND fill_txid IS NOT NULL AND fill_txid<>'' AND (ext_ref IS NULL OR ext_ref='') "
+               "AND COALESCE(status,'') NOT IN ('cancelled','refunded') "
+               "ORDER BY COALESCE(fill_ts, updated, 0) DESC LIMIT ?", (RECONCILE_WINDOW,))
+    n = 0
+    for r in rows:
+        if n >= RECONCILE_PER_RUN:
+            break
+        oid = r["offer_id"]
+        if not _recon_due(oid, now):
+            continue
         txid = (r.get("fill_txid") or "").lower()
         if not re.fullmatch(r"[0-9a-f]{64}", txid):
             continue
-        try:
-            tx = get(txid)   # bounded, cached, soft; None when unknown, over budget, or the flag is off
-        except Exception:
-            break   # upstream shed or busy: stop this run, never hammer
-        if not isinstance(tx, dict):
-            continue
-        body = tx.get("body") if isinstance(tx.get("body"), dict) else tx
-        try:
-            ref = ext_ref_v2(body, r.get("chain"), txid=txid, on_conflict=_log_ref_conflict) if _r16_ix() else _ref(body)
-        except Exception:
-            ref = None
+        _RECON_ATTEMPT[oid] = now
+        ref = _local_ext_ref(txid, r.get("chain"))   # the archived event first: no read at all
+        taker = r.get("taker") or _local_taker(txid)
+        fill_ts = r.get("fill_ts") or _local_fill_ts(txid)
+        if not ref and rd is not None:
+            try:
+                tx = rd(txid)   # already-cached explorer body only; None on a miss. Raises only on an upstream shed/busy signal.
+            except Exception:
+                break           # fix 7: stop this run at the first upstream shed, never hammer minepoa
+            if isinstance(tx, dict):
+                body = tx.get("body") if isinstance(tx.get("body"), dict) else tx
+                try:
+                    ref = ext_ref_v2(body, r.get("chain"), txid=txid, on_conflict=_log_ref_conflict) if _r16_ix() else _ref(body)
+                except Exception:
+                    ref = None
+                taker = taker or body.get("from_addr")   # fix 5: the cached fill tx's from_addr is the taker
+                bts = body.get("ts")
+                if fill_ts is None and isinstance(bts, (int, float)) and not isinstance(bts, bool) and bts > 0:
+                    fill_ts = int(bts)   # the explorer tx IS the fill tx, so its ts is the real fill time
         if not ref:
             continue
-        H.write("UPDATE swaps SET ext_ref=COALESCE(ext_ref, ?), updated=? WHERE offer_id=? AND (ext_ref IS NULL OR ext_ref='')",
-                (ref, now, r["offer_id"]))
-        taker = r.get("taker")
-        fill_ts = r.get("fill_ts") or _local_fill_ts(txid, tx)
-        if taker and fill_ts:
-            S.record_node_fill(r["offer_id"], txid, taker, int(fill_ts), ref, source="node", now=now)
+        H.write("UPDATE swaps SET ext_ref=COALESCE(NULLIF(ext_ref,''), ?), taker=COALESCE(NULLIF(taker,''), ?), fill_ts=COALESCE(fill_ts, ?), updated=? "
+                "WHERE offer_id=? AND (ext_ref IS NULL OR ext_ref='')",
+                (ref, taker, fill_ts, now, oid))
+        S.record_node_fill(oid, txid, taker, fill_ts, ref, source="node", now=now)
         n += 1
+    _recon_prune(now)
     return n
 
 def _node_due(now, is_v2, count, params, node_checked):
@@ -742,8 +832,12 @@ def job_swaps():
         else:
             ref = _ref_from_stored(r["fill_txid"], r["body"])   # local swap_events and tx_detail only, no upstream call
         if ref: H.write("UPDATE swaps SET ext_ref=? WHERE offer_id=?", (ref, r["offer_id"]))
-    if _r16_item2():   # WS36 Addendum 1 (Item 2 Part 2): bounded node-side fill reconciliation while the Fast index is frozen
-        try: _reconcile_frozen_fills(now)
+    if _r16_item2():   # WS36 Addendum 1 (Item 2 Part 2) Round 2: durable node-fill maintenance, all local/cached and bounded
+        try: _mirror_completed_fills(now)   # fix 4: mirror rows the backfill/resolve just completed into durable evidence (frozen or not)
+        except Exception as e: log.warning("fill mirror: %s", type(e).__name__)
+        try: _recover_node_fills(now)       # fix 6: recover node-filled offers with null fill fields (the Round 16 case) from local data
+        except Exception as e: log.warning("fill recover: %s", type(e).__name__)
+        try: _reconcile_frozen_fills(now)   # fix 3/7/8: complete ext_ref while the Fast index is frozen (local + already-cached only)
         except Exception as e: log.warning("fill reconcile: %s", type(e).__name__)
 
 def backfill_offer_fields(now=None):

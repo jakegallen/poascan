@@ -351,6 +351,14 @@ def _r15_api():
     return bool(f()) if f else False
 
 
+def _r16_item2():
+    """WS36 Addendum 1 (Item 2 Part 2): whether the monotonic fill projection and node-fill durability are on, via the
+    host hook (a host without it reads off, so the cache version, the ETag and every served copy stay byte-identical to
+    origin/main)."""
+    f = getattr(H, "swap_r16_item2_fills_on", None)
+    return bool(f()) if f else False
+
+
 def _settle_prio(r, has_event, now, r8=False, r10=False, detail=False):
     """The settlement-read priority of a row, or None when it should get no settlement read. An INGESTED row (the
     synthesized detail of an unarchived offer, _ingested set) ALWAYS gets its one settlement read (prio 0), whatever its
@@ -1240,6 +1248,9 @@ def _version():
         ver = ver + (_ingested_sig(),)           # version (Round 8 or Round 9) so a just-remembered offer cannot be omitted
     if _r10():                                   # WS29 item 2: fold the detail overlay so a cached list rebuilds when a
         ver = ver + (_overlay_sig(),)            # detail moves an offer forward (list and HTML catch up within CACHE_TTL)
+    if _r16_item2():                             # Round 2 fix 2: fold the durable node-fill evidence so a cached list or
+        nf = H.q1("SELECT COUNT(*) AS n, COALESCE(MAX(updated), 0) AS u FROM swap_node_fills") or {}
+        ver = ver + (nf.get("n"), nf.get("u"))   # detail (and its ETag) rebuilds the moment evidence is recorded, never serving a pre-evidence copy; off by default this fold is absent and the version is byte-identical
     return ver                                   # by a cached list for up to CACHE_TTL; off by default the version is byte-identical
 
 def _build(path):
@@ -1384,6 +1395,9 @@ def api(path, qs):
     if path == "/api/swaps" and is_list:
         now = time.time()
         data = [S.effective(dict(r), now) for r in data]  # 1.26.322: honour expiry even if this copy was built before expires_ts
+        data = S.project_rows(data)   # Round 2 fix 2: project the FULL list BEFORE the server filters/pages it, and cover the window where _cached hands a concurrent waiter an older copy built before the evidence (flag off: unchanged)
+    elif _r16_item2() and not is_list and isinstance(data, dict) and isinstance(data.get("offer"), dict):
+        data = project_detail(data)   # Round 2 fix 2: the detail normal path projects its offer too, so a stale cached detail never serves a null/open fill (flag off: unchanged)
     return data, is_list
 
 def etag(path):

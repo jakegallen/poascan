@@ -428,6 +428,24 @@ def swap_explorer_tx_cached(txid):
         hit = _EXPLORER_TX.get(t)
         return bool(hit and now - hit[0] < EXPLORER_TX_TTL_S)
 
+def swap_explorer_tx_local(txid):
+    """WS36 Addendum 1 (Item 2 Part 2) Round 2 fix 7: the ALREADY-cached minepoa explorer tx body for txid, as a dict, or
+    None. A pure cache PEEK: it NEVER fetches minepoa, never writes and never raises, so the bounded fill reconciliation
+    on the job thread can read a cached fill tx without a synchronous upstream read. A miss, an expired entry, a bad id,
+    or a negative-cached id (value None) all read None."""
+    if not isinstance(txid, str):
+        return None
+    t = txid.lower()
+    if not _re.fullmatch(r"[0-9a-f]{64}", t):
+        return None
+    now = _time.time()
+    with _EXPLORER_TX_LOCK:
+        hit = _EXPLORER_TX.get(t)
+        if hit and now - hit[0] < EXPLORER_TX_TTL_S:
+            _EXPLORER_TX.move_to_end(t)
+            return hit[1]
+    return None
+
 # ---- WS25 Round 2: the node per-offer read GET /api/swaps/<id>, bounded and cached (POASCAN_SWAP_V2, off) ----
 # The settlement second source. Same bounded, cached, soft, flag-gated contract as swap_explorer_tx, with its own LRU
 # cache and its own fetch_log backoff key (separate from the scheduled node-recheck job, so an on-demand read never
@@ -521,7 +539,14 @@ def swap_recheck_offer_bg(oid):
         try:
             d = _I.fetch("/api/swaps/" + oid, timeout=8, endpoint=NODE_OFFER_EP, soft=True)
             if isinstance(d, dict):
-                _SIX.apply_node(oid, d, int(_time.time()))
+                tnow = int(_time.time())
+                st = _SIX.apply_node(oid, d, tnow)
+                # Round 2 note: reuse the SAME discovery step the 60 s job runs, so a background recheck that marks an
+                # offer node-filled also captures its fill txid/taker/ts from this body (flag off: the hook reads off).
+                item2 = getattr(_SIX, "_r16_item2", None)
+                if st == "filled" and item2 and item2():
+                    try: _SIX._discover_node_fill(oid, d, tnow)
+                    except Exception: pass
         except Exception:
             pass
         finally:

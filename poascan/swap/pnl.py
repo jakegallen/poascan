@@ -35,7 +35,12 @@ def _poa_usd(rows):
 
 def rows_for(a):
     now = time.time()
-    raw = [S.effective(dict(r), now) for r in H.q("SELECT * FROM swaps WHERE (maker=? OR taker=?) ORDER BY COALESCE(fill_ts, created_ts) ASC, offer_id", (a, a))]
+    if S._r16_item2():   # Round 2 fix 9: also select offers this address took per durable node-fill evidence, and project the rows so the fill reads through (flag off: byte-identical)
+        raw = S.project_rows([S.effective(dict(r), now) for r in H.q(
+            "SELECT * FROM swaps WHERE (maker=? OR taker=? OR offer_id IN (SELECT offer_id FROM swap_node_fills WHERE taker=?)) "
+            "ORDER BY COALESCE(fill_ts, created_ts) ASC, offer_id", (a, a, a))])
+    else:
+        raw = [S.effective(dict(r), now) for r in H.q("SELECT * FROM swaps WHERE (maker=? OR taker=?) ORDER BY COALESCE(fill_ts, created_ts) ASC, offer_id", (a, a))]
     ref = M.v2_refunded_ids(raw)   # S11.1: a v2 dead-fill refund is not a trade this address made, exclude from pnl
     out = []
     for r in raw:
