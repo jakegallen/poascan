@@ -339,7 +339,9 @@ On first client construction the SDK may check poascan.io for a newer package ve
 
 POASwap is the swap book: a maker sells POA for SOL (or ETH) and a taker buys it. minepoa holds the POA in escrow and releases it once the payment is attested. The SDK reads all of it, plans each step, and can drive the write steps through hooks you supply. **Reread minepoa's [go.md](https://minepoa.com/go.md) and [skill.md](https://minepoa.com/skill.md) before each write.**
 
-## The life of a swap
+> **The live take path is Swap v2.** v1 is off on mainnet (`POASWAP_V1_OFF=1`), so a v2 (attested release) offer is taken only through the node's intent path (see [Taking a v2 offer](#taking-a-v2-offer-the-intent-path)) and, on Solana, the atomic bundled fee (see [The two 1% fees](#the-two-1-fees)). The v1 receipt / `takeFlow` material in the next few sections ("The life of a swap", "Plans and preflight", "Hands-off writes", "Intents, receipts and fills") is kept as legacy reference for any node that re-enables v1; do not expect a live v1 book. Everything below is read-only and keyless unless it names a client; the SDK never signs, holds a key or broadcasts.
+
+## The life of a swap (legacy v1 reference)
 
 The stages `/track` reports, in order (`SWAP_STAGES`). The middle ones are not exposed publicly until a fill.
 
@@ -759,6 +761,81 @@ Round 15 bundled-fee helpers (`GET` the descriptor, build and check client side;
 - `planV2TakePayment(reply, { bundledFee })` / `plan_v2_take_payment(reply, bundled_fee=)` keeps `separate_fee` as the default; with `bundledFee: true` on a supported descriptor it returns the bundled plan (the three validated instructions, `submit` with `ref` = the bundled signature and `raw` = base64 of the signed tx, and `fee_check`); an unsupported opt-in falls back to `separate_fee`.
 - `checkV2BundledFeeShape` / `check_v2_bundled_fee_shape` verifies the signed bundled bytes (legacy tx, one signature from the taker, static keys only, no trailing bytes, the exact three instructions). A fee-only tx fails.
 - `v2FeeNextStep` / `v2_fee_next_step` sequences a bundled take: `wait` until the payment lands, then `fee_check`; `paid` is `done` (never call `v2/fee`); `pending` waits; a failed / reused / bad-chain check stops for a status re-read. After a bundled take, a `409 fee_paid` from `v2/fee` is the expected idempotent answer.
+
+End to end (both bundle the seller payment and the 1% fee in one signed transaction your own wallet signs; the node broadcasts it once through the intent path). `serializeV2BundledTx` / `serialize_v2_bundled_tx` validates both input shapes before it builds any bytes: a prepare-take reply through `readV2BundledFee`, and a `planV2TakePayment` plan with the same rigor (instruction programs, order, `tx_version`, `signer`, `fee_check.chain`, a positive payment and the exact 1% fee), so an altered or non-Solana plan is rejected, never serialized. `built.message` is base64; decode it to bytes before signing.
+
+```js
+import { PoascanClient, buildV2PrepareTake, readV2PrepareTake, planV2TakePayment, serializeV2BundledTx,
+         validateV2Fill, buildV2SelfCustodyTake, buildV2FeeCheck, readV2FeeCheck } from "@poascan/sdk";
+
+const SWAP = "https://poaswap.io";
+const post = (req) => fetch(SWAP + req.path, { method: req.method,
+  headers: { "content-type": "application/json", ...(req.headers || {}) },
+  body: req.body ? JSON.stringify(req.body) : undefined }).then((r) => r.json());
+
+const c = new PoascanClient();
+const open = await c.scan.listSwaps({ status: "open", limit: 50 });
+const row = open.find((o) => (o.v ?? o.version) === 2 && (o.want?.chain ?? o.chain) === "solana");
+if (!row) throw new Error("no open v2 Solana offer right now");
+const offer = row.offer_id, payer = myAddress;            // the paying, and only signing, wallet
+
+const prepReply = await post(buildV2PrepareTake({ offer, taker: payer }));
+if (!readV2PrepareTake(prepReply).bundledFeeSupported) throw new Error("not bundled; use the separate v2/fee flow");
+const plan = planV2TakePayment(prepReply, { bundledFee: true, payer });
+const { value: { blockhash } } = await myRpc.getLatestBlockhash();   // { value: { blockhash, lastValidBlockHeight } }
+const built = serializeV2BundledTx(plan, { recentBlockhash: blockhash, payer });
+
+const messageBytes = Uint8Array.from(atob(built.message), (ch) => ch.charCodeAt(0));   // built.message is base64
+const { signature, signedTx } = await wallet.signMessage(messageBytes);                // base58 sig + base64 wire
+const fill = { type: "swap-fill", offer, v: 2, proof: { chain: "solana", ref: signature, raw: signedTx } };
+const checked = validateV2Fill(fill);
+if (!checked.ok) throw new Error("fill envelope invalid: " + JSON.stringify(checked.issues));
+await post(buildV2SelfCustodyTake({ fill, idempotencyKey: offer }));   // or post(.fallback) if the proxy is unsupported
+
+const fc = readV2FeeCheck(await post(buildV2FeeCheck({ offer, payer, txid: signature })));
+const filled = await c.swap.swapsByOfferId(offer);
+if (fc.paid && filled.state_label === "Filled") console.log("filled and fee paid");
+```
+
+```python
+import base64, requests
+from poascan import (Client, build_v2_prepare_take, read_v2_prepare_take, plan_v2_take_payment,
+                     serialize_v2_bundled_tx, validate_v2_fill, build_v2_self_custody_take,
+                     build_v2_fee_check, read_v2_fee_check)
+
+SWAP = "https://poaswap.io"
+def post(req):
+    return requests.request(req["method"], SWAP + req["path"],
+                            headers=req.get("headers") or {}, json=req.get("body")).json()
+
+c = Client()
+open_offers = c.scan.list_swaps(status="open", limit=50)
+row = next((o for o in open_offers if (o.get("v") or o.get("version")) == 2
+            and ((o.get("want") or {}).get("chain") or o.get("chain")) == "solana"), None)
+if not row:
+    raise RuntimeError("no open v2 Solana offer right now")
+offer, payer = row["offer_id"], my_address          # the paying, and only signing, wallet
+
+prep_reply = post(build_v2_prepare_take(offer=offer, taker=payer))
+if not read_v2_prepare_take(prep_reply)["bundled_fee_supported"]:
+    raise RuntimeError("not bundled; use the separate v2/fee flow")
+plan = plan_v2_take_payment(prep_reply, bundled_fee=True, payer=payer)
+blockhash = str(my_rpc.get_latest_blockhash().value.blockhash)   # .value.blockhash
+built = serialize_v2_bundled_tx(plan, recent_blockhash=blockhash, payer=payer)
+
+message_bytes = base64.b64decode(built["message"])   # built["message"] is base64
+signature, signed_tx = wallet.sign_message(message_bytes)        # base58 sig + base64 wire
+fill = {"type": "swap-fill", "offer": offer, "v": 2, "proof": {"chain": "solana", "ref": signature, "raw": signed_tx}}
+checked = validate_v2_fill(fill)
+if not checked["ok"]:
+    raise RuntimeError(f"fill envelope invalid: {checked['issues']}")
+post(build_v2_self_custody_take(fill=fill, idempotency_key=offer))   # or post(submit["fallback"]) if unsupported
+
+fc = read_v2_fee_check(post(build_v2_fee_check(offer=offer, payer=payer, txid=signature)))
+filled = c.swap.swaps_by_offer_id(offer)
+if fc["paid"] and filled.get("state_label") == "Filled":
+    print("filled and fee paid")
+```
 
 - `buildV2Fee({ offer, payer })` / `build_v2_fee(offer=, payer=)` builds `POST /api/wallet/v2/fee`; `buildV2FeeCheck({ offer, payer, txid })` builds `POST /api/wallet/v2/fee-check`. These `/api/wallet/v2/*` routes need `?wallet=live` while the wallet switch is off, so the builders add it by default (pass `walletLive: false` / `wallet_live=False` to drop it once the switch is on). A 404 `not_found` on these routes reads as **wallet route gated** (pass `?wallet=live`), not "offer missing".
 - `readV2Fee` returns the UNSIGNED `tx`, `send`, `lamports` and `fee`; the SDK signs and sends nothing. The fee vault is read from the reply, never hardcoded. `409 fee_paid` means the fee is already paid: `{ feeDue: false, paid: true, recovered: true }`, and you must never build another fee tx. `409 not_taken` means no fee is due yet; `409 bad_chain` stops; a `503 warming` retries after `retry_after_seconds` / `Retry-After`, bounded. `readV2FeeCheck` reads `paid` (done), `pending` (keep polling gently), `failed` / `short` / `missing` (unpaid) and `409 tx_reused` (stop).
@@ -2411,7 +2488,7 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `buildV2Take` | function | `(input: { offer: string; signedTx: string; payer?: string; chain?: string; idempotencyKey: string }): V2Request` | Build POST /api/v1/v2/take { offer, signed_tx, payer?, chain? |
 | `buildV2WalletCheck` | function | `(input: { offer: string; taker: string; walletLive?: boolean }): V2Request` | Build POST /api/wallet/v2/check { offer, taker } (adds ?wallet=live by default). |
 | `BUY_APPROVALS_V1` | const | `number` | The signing steps of the v1 buy flow (approve, sign_receipt, broadcast): 3. |
-| `BUY_FLOW_V1_STEPS` | const | `readonly BuyFlowStep[]` | The taker's (buyer's) steps in the current v1 flow, in order. |
+| `BUY_FLOW_V1_STEPS` | const | `readonly BuyFlowStep[]` | The taker's (buyer's) steps in the legacy v1 flow, in order. |
 | `BUY_PREPARE_PATH` | const | `string` | The POASwap path of the idempotent Quick Buy prepare, relative to the /api/v1 base: /buy/prepare (item 15 alias of /api/wallet/take/prep). |
 | `checkForUpdate` | function | `(options?: Record<string, unknown>): Promise<string \| null>` | Look up the advertised version (cache first, then the network) and print one line if it is newer. |
 | `checkV2BundledFeeShape` | function | `(args: { paymentB64: string; want: V2PaymentWant; feeLeg: V2PaymentFeeLeg; taker: string; offer: string }): V2PaymentVerdict` | WS35 Addendum 2 F2: verify the bytes of a Round 15 bundled v2 fill BEFORE handing them to the node. |

@@ -87,3 +87,37 @@ test("planV2TakePayment payer option", () => {
   const sepB = planV2TakePayment(reply("0.012", 12000000, 120000), { bundledFee: false, payer: PAYER });
   assert.deepEqual(sepA, sepB);
 });
+
+test("WS37 R17 round 2: an altered bundled PLAN is validated and rejected before serialize", () => {
+  // The plan input path used to only check the memo and hardcode the chain to Solana, so a tampered plan still serialized.
+  const basePlan = () => planV2TakePayment(reply("0.012", 12000000, 120000, { withPayer: false }), { bundledFee: true, payer: PAYER });
+  // the untampered plan still serializes to the golden
+  assert.equal(serializeV2BundledTx(basePlan(), { recentBlockhash: BH, payer: PAYER }).transaction, GOLD_012_TX);
+
+  let p = basePlan(); p.fee_check.chain = "ethereum";
+  assert.throws(() => serializeV2BundledTx(p, { recentBlockhash: BH, payer: PAYER }), /Solana only/);
+  p = basePlan(); p.tx_version = "v0";
+  assert.throws(() => serializeV2BundledTx(p, { recentBlockhash: BH, payer: PAYER }), /tx_version must be legacy/);
+  p = basePlan(); p.signer = "node";
+  assert.throws(() => serializeV2BundledTx(p, { recentBlockhash: BH, payer: PAYER }), /signer must be payer/);
+  p = basePlan(); p.instructions[1].lamports = 999999999;
+  assert.throws(() => serializeV2BundledTx(p, { recentBlockhash: BH, payer: PAYER }), /exact 1% fee/);
+  p = basePlan(); p.instructions[0].lamports = 0;
+  assert.throws(() => serializeV2BundledTx(p, { recentBlockhash: BH, payer: PAYER }), /positive u64/);
+  p = basePlan(); p.instructions[1].lamports = 0;
+  assert.throws(() => serializeV2BundledTx(p, { recentBlockhash: BH, payer: PAYER }), /exact 1% fee/);
+  p = basePlan(); const tmp = p.instructions[0]; p.instructions[0] = p.instructions[1]; p.instructions[1] = tmp;
+  assert.throws(() => serializeV2BundledTx(p, { recentBlockhash: BH, payer: PAYER }), /exact 1% fee/);
+  p = basePlan(); p.instructions[2].program_id = "11111111111111111111111111111111";
+  assert.throws(() => serializeV2BundledTx(p, { recentBlockhash: BH, payer: PAYER }), /SPL Memo program/);
+  p = basePlan(); p.instructions[0].program = "token";
+  assert.throws(() => serializeV2BundledTx(p, { recentBlockhash: BH, payer: PAYER }), /system transfer/);
+  p = basePlan(); p.instructions[2].memo = "poaswap-fee:v2:" + "b".repeat(64);
+  assert.throws(() => serializeV2BundledTx(p, { recentBlockhash: BH, payer: PAYER }), /memo does not name this offer/);
+});
+
+test("WS37 R17 round 2: a supplied but invalid explicit payer is rejected", () => {
+  assert.throws(() => planV2TakePayment(reply("0.012", 12000000, 120000, { withPayer: true }), { bundledFee: true, payer: "" }), /non-empty string/);
+  assert.throws(() => planV2TakePayment(reply("0.012", 12000000, 120000, { withPayer: true }), { bundledFee: true, payer: 123 }), /non-empty string/);
+  assert.throws(() => serializeV2BundledTx(reply("0.012", 12000000, 120000, { withPayer: true }), { recentBlockhash: BH, payer: "   " }), /non-empty string/);
+});

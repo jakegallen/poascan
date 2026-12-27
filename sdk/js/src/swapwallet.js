@@ -605,6 +605,7 @@ export function planV2TakePayment(prepareReply, { bundledFee = false, payer } = 
   if (!desc.supported) return { ...separate, bundled_fee_requested: true, bundled_fee_supported: false, reason: desc.reason };
   const ins = (isObj(r.bundled_fee) ? r.bundled_fee.instructions : null);
   const replyPayer = payerFromReply(r);
+  if (payer !== undefined && payer !== null && !str(payer)) throw new TypeError("payer must be a non-empty string when supplied");
   const askPayer = str(payer) || null;
   if (askPayer && replyPayer && askPayer !== replyPayer) {
     throw new TypeError(`payer conflict: the reply names ${replyPayer} but you passed ${askPayer}. Pass the matching payer or omit it to use the reply's`);
@@ -689,17 +690,37 @@ function normalizeBundled(input) {
     return { offer: str(offer.offer_id), chain: desc.chain, wantTo: desc.wantTo, wantLamports: desc.wantLamports,
       feeTo: desc.feeVault, feeLamports: desc.feeLamports, memo: desc.memo, replyPayer: payerFromReply(r) };
   }
-  if (str(r.mode) === "bundled_fee" && Array.isArray(r.instructions) && r.instructions.length === 3) {
-    const [a0, a1, a2] = r.instructions;
+  if (str(r.mode) === "bundled_fee") {
+    // WS37 R17 item 7 round 2 (spec jakegallen/poascan#323): the plan path must validate as rigorously as the reply
+    // path (readV2BundledFee); a condensed plan is still fully checked before any bytes are built. The earlier version
+    // only checked the memo and hardcoded the chain to Solana, so an altered plan (non-Solana fee_check.chain, a v0
+    // tx_version, a non-payer signer, reordered or non-system / non-memo instructions, a changed fee, a zero payment)
+    // still serialized because the final shape check compared the bytes against those same unvalidated values. Reject.
+    if (str(r.tx_version) !== "legacy") throw new TypeError("bundled plan tx_version must be legacy");
+    if (str(r.signer) !== "payer") throw new TypeError("bundled plan signer must be payer");
     const fc = isObj(r.fee_check) ? r.fee_check : {};
+    if (str(fc.chain).toLowerCase() !== "solana") throw new TypeError("bundled plan is Solana only: fee_check.chain must be solana");
+    const ins = r.instructions;
+    if (!(Array.isArray(ins) && ins.length === 3)) throw new TypeError("bundled plan must carry exactly 3 instructions");
+    const [a0, a1, a2] = ins;
+    if (!(isObj(a0) && str(a0.program) === "system" && str(a0.type) === "transfer")) throw new TypeError("bundled plan instruction 1 must be a system transfer");
+    const wantTo = str(a0.to);
+    const wantLamports = u64Of(a0.lamports);
+    if (!wantTo) throw new TypeError("bundled plan instruction 1 must name the seller address");
+    if (wantLamports === null || wantLamports <= 0n) throw new TypeError("bundled plan instruction 1 payment must be a positive u64 lamports");
+    if (!(isObj(a1) && str(a1.program) === "system" && str(a1.type) === "transfer")) throw new TypeError("bundled plan instruction 2 must be a system transfer");
+    const feeTo = str(a1.to);
+    const feeLamports = u64Of(a1.lamports);
+    const expFee = expectedV2FeeLamports(wantLamports.toString());
+    if (!feeTo) throw new TypeError("bundled plan instruction 2 must name the fee vault");
+    if (feeLamports === null || expFee === null || !lamportsEq(feeLamports, expFee)) throw new TypeError("bundled plan instruction 2 must pay the exact 1% fee");
+    if (!(isObj(a2) && str(a2.program) === "spl-memo" && str(a2.program_id) === MEMO_PROGRAM_ID)) throw new TypeError("bundled plan instruction 3 must be the SPL Memo program");
     const offer = str(fc.offer);
-    const wantLamports = u64Of(isObj(a0) ? a0.lamports : null);
-    const feeLamports = u64Of(isObj(a1) ? a1.lamports : null);
-    const memo = isObj(a2) && typeof a2.memo === "string" ? a2.memo : null;
+    const memo = typeof a2.memo === "string" ? a2.memo : null;
     const memoOk = verifyV2FeeMemo(memo, offer);
     if (!memoOk.ok) throw new TypeError(`bundled plan memo does not name this offer: ${memoOk.reason}`);
-    return { offer, chain: "solana", wantTo: str(isObj(a0) ? a0.to : ""), wantLamports: wantLamports !== null ? wantLamports.toString() : null,
-      feeTo: str(isObj(a1) ? a1.to : ""), feeLamports: feeLamports !== null ? feeLamports.toString() : null, memo, replyPayer: str(fc.payer) || null };
+    return { offer, chain: "solana", wantTo, wantLamports: wantLamports.toString(),
+      feeTo, feeLamports: feeLamports.toString(), memo, replyPayer: str(fc.payer) || null };
   }
   throw new TypeError("serializeV2BundledTx needs a supported prepare-take reply (with bundled_fee) or a bundled_fee plan from planV2TakePayment");
 }
@@ -727,6 +748,7 @@ function normalizeBundled(input) {
 export function serializeV2BundledTx(input, { recentBlockhash, payer } = {}) {
   const norm = normalizeBundled(input);
   if (norm.chain !== "solana") throw new TypeError("serializeV2BundledTx is Solana only");
+  if (payer !== undefined && payer !== null && !str(payer)) throw new TypeError("payer must be a non-empty string when supplied");
   const askPayer = str(payer) || null;
   if (askPayer && norm.replyPayer && askPayer !== norm.replyPayer) {
     throw new TypeError(`payer conflict: the input names ${norm.replyPayer} but you passed ${askPayer}. Pass the matching payer or omit it to use the input's`);

@@ -33,7 +33,7 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `buildV2Take` | function | `(input: { offer: string; signedTx: string; payer?: string; chain?: string; idempotencyKey: string }): V2Request` | Build POST /api/v1/v2/take { offer, signed_tx, payer?, chain? |
 | `buildV2WalletCheck` | function | `(input: { offer: string; taker: string; walletLive?: boolean }): V2Request` | Build POST /api/wallet/v2/check { offer, taker } (adds ?wallet=live by default). |
 | `BUY_APPROVALS_V1` | const | `number` | The signing steps of the v1 buy flow (approve, sign_receipt, broadcast): 3. |
-| `BUY_FLOW_V1_STEPS` | const | `readonly BuyFlowStep[]` | The taker's (buyer's) steps in the current v1 flow, in order. |
+| `BUY_FLOW_V1_STEPS` | const | `readonly BuyFlowStep[]` | The taker's (buyer's) steps in the legacy v1 flow, in order. |
 | `BUY_PREPARE_PATH` | const | `string` | The POASwap path of the idempotent Quick Buy prepare, relative to the /api/v1 base: /buy/prepare (item 15 alias of /api/wallet/take/prep). |
 | `checkForUpdate` | function | `(options?: Record<string, unknown>): Promise<string \| null>` | Look up the advertised version (cache first, then the network) and print one line if it is newer. |
 | `checkV2BundledFeeShape` | function | `(args: { paymentB64: string; want: V2PaymentWant; feeLeg: V2PaymentFeeLeg; taker: string; offer: string }): V2PaymentVerdict` | WS35 Addendum 2 F2: verify the bytes of a Round 15 bundled v2 fill BEFORE handing them to the node. |

@@ -126,6 +126,45 @@ sep_a = poascan.plan_v2_take_payment(reply("0.012", 12000000, 120000), bundled_f
 sep_b = poascan.plan_v2_take_payment(reply("0.012", 12000000, 120000), bundled_fee=False, payer=PAYER)
 check("separate_fee plan is unaffected by the payer option", sep_a == sep_b and sep_a["mode"] == "separate_fee")
 
+# ---- WS37 R17 round 2 (spec jakegallen/poascan#323): an altered bundled PLAN is validated and rejected ----
+# The plan input path used to only check the memo and hardcode the chain to Solana, so a tampered plan still serialized.
+# raises() invokes the lambda synchronously, so reassigning p on the next line after each raises is safe.
+def base_plan():
+    return poascan.plan_v2_take_payment(reply("0.012", 12000000, 120000, with_payer=False), bundled_fee=True, payer=PAYER)
+
+
+check("the untampered bundled plan still serializes to the golden",
+      poascan.serialize_v2_bundled_tx(base_plan(), recent_blockhash=BH, payer=PAYER)["transaction"] == GOLD_012_TX)
+
+p = base_plan(); p["fee_check"]["chain"] = "ethereum"
+raises("plan path rejects a non-Solana fee_check.chain", lambda: poascan.serialize_v2_bundled_tx(p, recent_blockhash=BH, payer=PAYER))
+p = base_plan(); p["tx_version"] = "v0"
+raises("plan path rejects a v0 tx_version", lambda: poascan.serialize_v2_bundled_tx(p, recent_blockhash=BH, payer=PAYER))
+p = base_plan(); p["signer"] = "node"
+raises("plan path rejects a non-payer signer", lambda: poascan.serialize_v2_bundled_tx(p, recent_blockhash=BH, payer=PAYER))
+p = base_plan(); p["instructions"][1]["lamports"] = 999999999
+raises("plan path rejects an inflated fee", lambda: poascan.serialize_v2_bundled_tx(p, recent_blockhash=BH, payer=PAYER))
+p = base_plan(); p["instructions"][0]["lamports"] = 0
+raises("plan path rejects a zero-lamport payment", lambda: poascan.serialize_v2_bundled_tx(p, recent_blockhash=BH, payer=PAYER))
+p = base_plan(); p["instructions"][1]["lamports"] = 0
+raises("plan path rejects a zero-lamport fee", lambda: poascan.serialize_v2_bundled_tx(p, recent_blockhash=BH, payer=PAYER))
+p = base_plan(); p["instructions"][0], p["instructions"][1] = p["instructions"][1], p["instructions"][0]
+raises("plan path rejects swapped seller and fee instructions", lambda: poascan.serialize_v2_bundled_tx(p, recent_blockhash=BH, payer=PAYER))
+p = base_plan(); p["instructions"][2]["program_id"] = "11111111111111111111111111111111"
+raises("plan path rejects a changed memo program id", lambda: poascan.serialize_v2_bundled_tx(p, recent_blockhash=BH, payer=PAYER))
+p = base_plan(); p["instructions"][0]["program"] = "token"
+raises("plan path rejects a non-system payment instruction", lambda: poascan.serialize_v2_bundled_tx(p, recent_blockhash=BH, payer=PAYER))
+p = base_plan(); p["instructions"][2]["memo"] = "poaswap-fee:v2:" + ("b" * 64)
+raises("plan path rejects a memo that names a different offer", lambda: poascan.serialize_v2_bundled_tx(p, recent_blockhash=BH, payer=PAYER))
+
+# a supplied but invalid explicit payer is rejected, not silently replaced by the reply payer.
+raises("plan rejects an empty explicit payer",
+       lambda: poascan.plan_v2_take_payment(reply("0.012", 12000000, 120000, with_payer=True), bundled_fee=True, payer=""))
+raises("plan rejects a non-string explicit payer",
+       lambda: poascan.plan_v2_take_payment(reply("0.012", 12000000, 120000, with_payer=True), bundled_fee=True, payer=123))
+raises("serialize rejects a whitespace-only explicit payer",
+       lambda: poascan.serialize_v2_bundled_tx(reply("0.012", 12000000, 120000, with_payer=True), recent_blockhash=BH, payer="   "))
+
 # ---- keyless: the serializer carries no private key, in or out ----
 check("serializer output carries no key-shaped field", not any(k for k in o012 if k in ("key", "secret", "seed", "private", "privkey", "keypair")))
 

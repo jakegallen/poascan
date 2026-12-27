@@ -689,6 +689,8 @@ def plan_v2_take_payment(prepare_reply, bundled_fee=False, payer=None):
         return {**separate, "bundled_fee_requested": True, "bundled_fee_supported": False, "reason": desc["reason"]}
     ins = (r.get("bundled_fee") or {}).get("instructions")
     reply_payer = _payer_from_reply(r)
+    if payer is not None and not _str(payer):
+        raise TypeError("payer must be a non-empty string when supplied")
     ask_payer = _str(payer) or None
     if ask_payer and reply_payer and ask_payer != reply_payer:
         raise TypeError(f"payer conflict: the reply names {reply_payer} but you passed {ask_payer}. Pass the matching payer or omit it to use the reply's")
@@ -784,21 +786,49 @@ def _normalize_bundled(input_):
                 "want_lamports": desc["want_lamports"], "fee_to": desc["fee_vault"], "fee_lamports": desc["fee_lamports"],
                 "memo": desc["memo"], "reply_payer": _payer_from_reply(r)}
     ins = r.get("instructions")
-    if _str(r.get("mode")) == "bundled_fee" and isinstance(ins, list) and len(ins) == 3:
-        a0, a1, a2 = ins
+    if _str(r.get("mode")) == "bundled_fee":
+        # WS37 R17 item 7 round 2 (spec jakegallen/poascan#323): validate the plan path as rigorously as
+        # read_v2_bundled_fee. The earlier version only checked the memo and hardcoded the chain to Solana, so an
+        # altered plan (non-Solana fee_check.chain, a v0 tx_version, a non-payer signer, reordered or non-system /
+        # non-memo instructions, a changed fee, a zero payment) still serialized because the final shape check compared
+        # the bytes against those same unvalidated values. Reject such a plan with a clear error before building bytes.
+        if _str(r.get("tx_version")) != "legacy":
+            raise TypeError("bundled plan tx_version must be legacy")
+        if _str(r.get("signer")) != "payer":
+            raise TypeError("bundled plan signer must be payer")
         fc = r.get("fee_check") if isinstance(r.get("fee_check"), dict) else {}
+        if _str(fc.get("chain")).lower() != "solana":
+            raise TypeError("bundled plan is Solana only: fee_check.chain must be solana")
+        if not (isinstance(ins, list) and len(ins) == 3):
+            raise TypeError("bundled plan must carry exactly 3 instructions")
+        a0, a1, a2 = ins
+        if not (isinstance(a0, dict) and _str(a0.get("program")) == "system" and _str(a0.get("type")) == "transfer"):
+            raise TypeError("bundled plan instruction 1 must be a system transfer")
+        want_to = _str(a0.get("to"))
+        want_lamports = _u64_of(a0.get("lamports"))
+        if not want_to:
+            raise TypeError("bundled plan instruction 1 must name the seller address")
+        if want_lamports is None or want_lamports <= 0:
+            raise TypeError("bundled plan instruction 1 payment must be a positive u64 lamports")
+        if not (isinstance(a1, dict) and _str(a1.get("program")) == "system" and _str(a1.get("type")) == "transfer"):
+            raise TypeError("bundled plan instruction 2 must be a system transfer")
+        fee_to = _str(a1.get("to"))
+        fee_lamports = _u64_of(a1.get("lamports"))
+        exp_fee = expected_v2_fee_lamports(want_lamports)
+        if not fee_to:
+            raise TypeError("bundled plan instruction 2 must name the fee vault")
+        if fee_lamports is None or exp_fee is None or not _lamports_eq(fee_lamports, exp_fee):
+            raise TypeError("bundled plan instruction 2 must pay the exact 1% fee")
+        if not (isinstance(a2, dict) and _str(a2.get("program")) == "spl-memo" and _str(a2.get("program_id")) == _MEMO_PROGRAM_ID):
+            raise TypeError("bundled plan instruction 3 must be the SPL Memo program")
         offer = _str(fc.get("offer"))
-        want_lamports = _u64_of(a0.get("lamports") if isinstance(a0, dict) else None)
-        fee_lamports = _u64_of(a1.get("lamports") if isinstance(a1, dict) else None)
-        memo = a2.get("memo") if isinstance(a2, dict) and isinstance(a2.get("memo"), str) else None
+        memo = a2.get("memo") if isinstance(a2.get("memo"), str) else None
         memo_ok = verify_v2_fee_memo(memo, offer)
         if not memo_ok["ok"]:
             raise TypeError(f"bundled plan memo does not name this offer: {memo_ok['reason']}")
-        return {"offer": offer, "chain": "solana", "want_to": _str(a0.get("to")) if isinstance(a0, dict) else "",
-                "want_lamports": str(want_lamports) if want_lamports is not None else None,
-                "fee_to": _str(a1.get("to")) if isinstance(a1, dict) else "",
-                "fee_lamports": str(fee_lamports) if fee_lamports is not None else None,
-                "memo": memo, "reply_payer": _str(fc.get("payer")) or None}
+        return {"offer": offer, "chain": "solana", "want_to": want_to,
+                "want_lamports": str(want_lamports), "fee_to": fee_to,
+                "fee_lamports": str(fee_lamports), "memo": memo, "reply_payer": _str(fc.get("payer")) or None}
     raise TypeError("serialize_v2_bundled_tx needs a supported prepare-take reply (with bundled_fee) or a bundled_fee plan from plan_v2_take_payment")
 
 
@@ -825,6 +855,8 @@ def serialize_v2_bundled_tx(input_, recent_blockhash=None, payer=None):
     norm = _normalize_bundled(input_)
     if norm["chain"] != "solana":
         raise TypeError("serialize_v2_bundled_tx is Solana only")
+    if payer is not None and not _str(payer):
+        raise TypeError("payer must be a non-empty string when supplied")
     ask_payer = _str(payer) or None
     if ask_payer and norm["reply_payer"] and ask_payer != norm["reply_payer"]:
         raise TypeError(f"payer conflict: the input names {norm['reply_payer']} but you passed {ask_payer}. Pass the matching payer or omit it to use the input's")

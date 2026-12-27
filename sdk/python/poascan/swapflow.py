@@ -3,12 +3,14 @@
 Read only and pure: it reads a server-info object the caller already fetched (/check, /netfacts, /status, /limits or a
 features/capabilities block) and reports the buy flow shape. No route is called. Nothing here signs, holds a key or sends payment.
 
-Feature detection is the gate. With nothing advertised the shape is v1 (the current flow), byte identical to before this module existed.
-A server opts a client into v2 by advertising a swap v2 / flow-shape flag; only then does the shape read v2.
+Feature detection is the gate. This helper only reports the historical buy-flow SHAPE (how many wallet approvals, whether a
+claim/receipt step is present); it never performs a take. With nothing advertised it reports the legacy v1 shape, byte identical to
+before this module existed. A server opts a client into v2 by advertising a swap v2 / flow-shape flag; only then does it read v2.
 
-UNVERIFIED (POASwap #196, items 1 and 2): the exact swap v2 transaction format and cancel rules, whether the buy claim/receipt step
-disappears, and the batching of cancel plus relist. Confirm against minepoa before relying on any v2 specific. Until the server states a
-concrete buy-approval count or step list, v2 reports approvals None and keeps the v1 steps, each flagged where it may collapse.
+The live take path is Swap v2 (the intent path and the bundled Solana serializer in swapintent.py / swapwallet.py); v1 is off on
+mainnet (POASWAP_V1_OFF=1). What stays UNVERIFIED for this SHAPE report (POASwap #196, items 1 and 2) is only the concrete v2
+buy-approval count and step list: until the server states them, v2 reports approvals None and keeps the v1 step names as the baseline,
+each flagged where it may collapse. The legacy v1 steps below are retained only for that fallback report.
 """
 import re
 import time
@@ -18,7 +20,7 @@ from .timing import TRADE_STEPS
 #: The flow shape versions this module reports.
 SWAP_FLOW_VERSIONS = ("v1", "v2")
 
-#: The taker's (buyer's) steps in the current v1 flow, in order. signs: the step needs a wallet signature from YOU (the SDK never signs).
+#: The taker's (buyer's) steps in the legacy v1 flow, in order. signs: the step needs a wallet signature from YOU (the SDK never signs).
 #: read: a poll, no signature. may_collapse: a step the v2 "fewer approvals" work may fold or remove (UNVERIFIED).
 BUY_FLOW_V1_STEPS = (
     {"name": "quote", "signs": False, "read": True},
@@ -182,6 +184,8 @@ def swap_flow_shape(info, prefer="auto", now=None):
                 if prefer == "v1" and (swap_v2 or flow_shape)
                 else "v1 buy flow (no swap v2 or flow-shape flag advertised): 3 signatures (approve, sign_receipt, broadcast), claim/receipt present.")
     else:
+        # v2 advertised (the live take path): use server-stated specifics when present, else leave the approval count
+        # UNVERIFIED (None) and keep the legacy v1 step names as the baseline, each annotated where the v2 work may fold it.
         approvals = _int_or_none(approvals_hit[0]) if approvals_hit else None
         claim_step = _truthy_flag(claim_hit[0]) if claim_hit else None
         if claim_step is False:
