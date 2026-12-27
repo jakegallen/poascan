@@ -128,9 +128,67 @@ def swap_filter(rows, qs):
     if bad: raise BadRequest("status must be one or more of live, " + ", ".join(SWAP_STATUSES) + f" (got {', '.join(bad)})")
     ie = (qs.get("include_expired") or [""])[0]
     if ie not in ("", "0", "1", "true", "false"): raise BadRequest("include_expired must be 1 or 0")
-    if not want: return rows
-    if ie in ("1", "true"): want.add("expired")
-    return [r for r in rows if r.get("status") in want]
+    if want:
+        if ie in ("1", "true"): want.add("expired")
+        rows = [r for r in rows if r.get("status") in want]
+    if _r17_srv():   # WS37 item 5 (flag off: skipped, byte-identical): version/chain/max_price/takeable/maker filters
+        rows = _swap_filter_r17(rows, qs)
+    return rows
+
+def _status_filled_only(qs):
+    """WS37 item 2: True when the request's status filter is exactly filled (status=filled, possibly repeated). 'live'
+    aliases open, so it never counts as filled. Pure."""
+    want = {x.strip().lower() for v in qs.get("status", []) for x in v.split(",") if x.strip()}
+    return want == {"filled"}
+
+def _swap_price(r):
+    """native asset per POA (want / poa), the same price the quote uses, or None. Pure."""
+    try:
+        return (r.get("want") or 0) / (r.get("poa") or 0) if r.get("poa") else None
+    except (TypeError, ZeroDivisionError):
+        return None
+
+def _swap_filter_r17(rows, qs):
+    """WS37 item 5 (only reached with the flag on): the version, chain, max_price, takeable and maker filters for
+    /api/swaps and /api/v1/swaps, combined with AND and applied after projection (so a projected-filled offer is already
+    excluded from status=open) and before swap_page. An invalid value raises BadRequest (400). Pure read; no upstream."""
+    def one(k):
+        v = qs.get(k) or []
+        return (v[0] or "").strip() if v else ""
+    out = rows
+    ver = one("version").lower()
+    if ver:
+        if ver in ("1", "v1"): vset = {1}
+        elif ver in ("2", "v2"): vset = {2}
+        else: raise BadRequest("version must be 1 or 2")
+        out = [r for r in out if (r.get("version") or 1) in vset]
+    chain = one("chain")
+    if chain:
+        c = chain.lower()
+        out = [r for r in out if (r.get("chain") or "").lower() == c]
+    mp = one("max_price")
+    if mp:
+        try: mpv = float(mp)
+        except ValueError: raise BadRequest("max_price must be a number")
+        import math as _math
+        if mpv < 0 or not _math.isfinite(mpv): raise BadRequest("max_price must be a non-negative number")   # reject NaN and +/-inf
+        out = [r for r in out if (_swap_price(r) is not None and _swap_price(r) <= mpv)]
+    tk = one("takeable").lower()
+    if tk:
+        if tk in ("1", "true"): tv = True
+        elif tk in ("0", "false"): tv = False
+        else: raise BadRequest("takeable must be 1 or 0")
+        out = [r for r in out if bool(r.get("takeable")) is tv]
+    mk = one("maker")
+    if mk:
+        if not V.ADDR_RX.match(mk): raise BadRequest("maker must be a poa1 address")
+        out = [r for r in out if (r.get("maker") or "") == mk]
+    if _v1_launch_off():
+        # WS37 item 5 (flag off: never reached): while POASwap has v1 off, hide OPEN v1 offers from every open list and
+        # from the quote's open_offers, including an explicit version=1 request (the default while v1 is off). Historical
+        # v1 fills and cancels stay listable, and a direct offer detail (store.offer, not this filter) stays readable.
+        out = [r for r in out if not (r.get("status") == "open" and (r.get("version") or 1) == 1)]
+    return out
 
 SWAP_PAGE_MAX = 1000
 def swap_page(rows, qs):
@@ -146,6 +204,35 @@ def swap_page(rows, qs):
     lim = _n("limit")
     if lim is not None: lim = min(lim, SWAP_PAGE_MAX)
     return rows[off:(off + lim) if lim is not None else None]
+
+# WS37 item 14: ALL the /api/swaps filter + paging params. ETag folding and the last-good "default body" gate must use
+# the full set (not just status/include_expired/offset/limit), or a copy filtered by a new filter (version, chain,
+# max_price, takeable, maker) shares an ETag with another body or is stored as the default last-good copy.
+_SWAP_FILTER_KEYS = ("status", "include_expired", "offset", "limit", "version", "chain", "max_price", "takeable", "maker")
+_SWAP_FILTER_KEYS_R16 = ("status", "include_expired", "offset", "limit")   # the pre-WS37 fold set (flag off: byte-identical)
+
+def _swap_filter_keys():
+    return _SWAP_FILTER_KEYS if _r17_srv() else _SWAP_FILTER_KEYS_R16
+
+def _swap_is_filtered(p, qs):
+    """True when an /api/swaps request carries ANY filter/paging param, so its body is NOT the default last-good copy.
+    WS37 folds the new filters in too; flag off it is the pre-WS37 set (byte-identical)."""
+    return p == "/api/swaps" and any(k in qs for k in _swap_filter_keys())
+
+def _swap_etag_fold(tag, p, qs):
+    """WS37 item 14 (flag off: the pre-WS37 fold, byte-identical): fold ALL the swap filter/paging params AND the v1
+    launch state into a /api/swaps ETag, so a filtered copy or one varied only by the v1-off hiding never shares a tag
+    with another body (which would 304 the wrong one). Non-/api/swaps tags and a None tag pass through unchanged."""
+    if not (tag and p == "/api/swaps"):
+        return tag
+    if _r17_srv():
+        parts = [k + "=" + ",".join(qs[k]) for k in _SWAP_FILTER_KEYS if k in qs]
+        parts.append("v1off=" + ("1" if _v1_launch_off() else "0"))   # the launch-state hiding is applied after _cached, so fold it here
+        return 'W/"' + hashlib.sha1((tag + "|" + "|".join(parts)).encode()).hexdigest()[:20] + '"'
+    if any(k in qs for k in _SWAP_FILTER_KEYS_R16):
+        _k = "|".join(k + "=" + ",".join(qs[k]) for k in _SWAP_FILTER_KEYS_R16 if k in qs)
+        return 'W/"' + hashlib.sha1((tag + "|" + _k).encode()).hexdigest()[:20] + '"'
+    return tag
 
 _PARAMS_LAST = {}   # last non-empty params mirror copy: served if a later blob read is empty, so the mirror never goes blank
 def _params_mirror():
@@ -227,6 +314,27 @@ def _r16_item2_srv():
     try:
         from . import swapv2 as _SV2
         return _SV2.r16_item2_fills_on()
+    except Exception:
+        return False
+
+def _r17_srv():
+    """WS37: POASCAN_WS37_R17_FIXES on (exact "1"). Like the WS35 and WS36 helpers it is NOT gated under POASCAN_SWAP_V2
+    (the balance freshness, quote latency bound, non-blocking filled list, tx 404, open filters and status fields cover
+    every read path). Off by default, so every server response, header, status code, cache entry and boot order is
+    byte-identical to origin/main 8fe804c1."""
+    try:
+        from . import swapv2 as _SV2
+        return _SV2.r17_fixes_on()
+    except Exception:
+        return False
+
+def _v1_launch_off():
+    """WS37 item 5: True when POASwap's cached launch flag says v1 is off (code "v1_off", the same copy
+    hoststatus._apply_v2_gate reads). Read-only from the swapflag copy POAScan already polls; no new upstream read. Only
+    consulted under the WS37 flag, so with the flag off it is never called and open lists are byte-identical. Never raises."""
+    try:
+        from . import swapflag as _F
+        return _F.current().get("code") == "v1_off"
     except Exception:
         return False
 
@@ -432,6 +540,19 @@ def api(path, qs):
         if not V.ADDR_RX.match(a): raise BadRequest("address must be a poa1 address")
         if AL.want_light():
             row = AL.payload(a, reason="busy")
+            _r17_light = _r17_srv()
+            _lacc = _lacc_at = None; _lacc_to = False
+            if _r17_light:
+                # WS37 items 1 and 2 (flag off: this branch is skipped, byte-identical): consult the account (bounded,
+                # single-flight) so an address known only to /api/account returns 200 with an account-only row instead
+                # of 404, and so the light balance is marked stale and carries nonce/spendable/locked when behind a fill.
+                try:
+                    from . import accountlive as _ALV
+                    _lacc, _laerr, _lacc_at, _lacc_to = _ALV.account_read_bounded(a, timeout_s=3.0)
+                    if row is None and _lacc is not None:
+                        row = AL.account_only_payload(a, _lacc, _lacc_at, reason="busy")
+                except Exception:
+                    log.warning("WS37 light account read failed for %s", a, exc_info=True)   # nit: surface, do not silently serve without the account
             if not row: raise NotFound("address not found")
             if _r15_srv():
                 # WS35 Addendum 1 B (flag off: unchanged): even under load, prefer a newer in-memory address copy over the
@@ -448,12 +569,37 @@ def api(path, qs):
                                          refresh=lambda ad: V.addr_refresh_r15(ad, ip=_ip))
                 except Exception:
                     pass
+            if _r17_light:
+                try:
+                    _d2, _at2 = V.addr_cached_copy(a)
+                    _bb2 = V.address_balance(a, _d2, _at2) if _d2 is not None else dict(
+                        balance=row.get("balance"), as_of=row.get("balance_as_of"), source=row.get("balance_source"),
+                        stale=row.get("stale"), as_of_checkpoint=None, segment=None)
+                    _bb2 = V.balance_with_account(a, _bb2, acc=_lacc, acc_at=_lacc_at)   # fold the bounded account copy
+                    row["balance"], row["balance_as_of"], row["balance_source"] = _bb2.get("balance"), _bb2.get("as_of"), _bb2.get("source")
+                    if _lacc is not None:
+                        row["account"] = {k: _lacc[k] for k in ("addr", "balance", "spendable", "locked", "next_nonce", "epoch", "as_of", "source", "stale", "warming", "locked_is_vesting", "locked_is_not_escrow", "note") if k in _lacc}
+                    from . import swapbalance as _SB17
+                    _chg2 = SW.addr_change_ts(a)
+                    _SB17.apply_r17_account(row, a, _lacc, _lacc_at, _chg2, nested=True, timed_out=_lacc_to)
+                    if row.get("balance_stale"):
+                        row["stale"] = True
+                    row["refresh_pending"] = bool(_lacc_to) or row.get("balance_refresh") == "pending"
+                except Exception:
+                    log.warning("WS37 light balance fold failed for %s", a, exc_info=True)   # nit: surface, do not serve a light balance without the WS37 stale marking
             return row, False
         p = G.profile(a); d, err, at = V.address_read(a)
         bb = V.address_balance(a, d, at)   # the newer of the address read and the agent list row (15 min old at most)
         from . import accountlive as ALV
         acc_doc, acc_err, _acc_at = (None, None, None)
-        if d is not None or err is not None:
+        _r17_addr = _r17_srv()
+        _acc_timed_out = False
+        if _r17_addr:
+            # WS37 items 1 and 2 (flag off: this branch is skipped, byte-identical): consult the account independently of
+            # whether address_read was skipped (so an account-only address is never 404 and never nulls account), with a
+            # bounded single-flight read so a hung upstream does not block the request.
+            acc_doc, acc_err, _acc_at, _acc_timed_out = ALV.account_read_bounded(a, timeout_s=3.0)
+        elif d is not None or err is not None:
             acc_doc, acc_err, _acc_at = ALV.account_read(a)   # WS36 item 4: the live account read, pulled up (was below line 475) so the fold uses the fresh copy, not a cold/expired cache; skipped when address_read was skipped
         bb = V.balance_with_account(a, bb, acc=acc_doc, acc_at=_acc_at)   # WS36 item 4 (flag off: no-op, byte-identical): fold the account balance (fresh from the read above, else the cached copy) into the top-level balance and so spendable_est below; no extra upstream read
         from . import strain as _ST   # a notice in place of the address read: the balance shown is the last real copy
@@ -483,7 +629,7 @@ def api(path, qs):
         # Live account is additive to the display split. With the WS36 flag on it also chose the top-level balance above
         # (item 4, folded before spendable_est); with the flag off balance, balance_as_of and balance_source stay as the
         # explorer/agent copy (v1 stability; 1.26.212). The account read happened above; skipped when address_read was.
-        if d is not None or err is not None:
+        if (d is not None or err is not None) or (_r17_addr and acc_doc is not None):
             out["account"] = {k: acc_doc[k] for k in ("addr", "balance", "spendable", "locked", "next_nonce", "epoch", "as_of", "source", "stale", "warming", "locked_is_vesting", "locked_is_not_escrow", "note") if k in acc_doc} if acc_doc else None
             if acc_err: out["account_error"] = acc_err
             md = ALV.merge_display(out.get("balance"), out.get("spendable_est"), out.get("locked_est"), acc_doc)
@@ -499,10 +645,25 @@ def api(path, qs):
         try:
             from . import swapbalance as _SB   # WS35 Addendum 1 B (flag off: no-op): swap-aware staleness + bounded off-thread refresh
             _ip = getattr(I.CLIENT, "ip", None)
-            _SB.apply_swap_aware(out, a, dict(as_of=out.get("balance_as_of")), SW.addr_change_ts(a),
+            _chg = SW.addr_change_ts(a)
+            _SB.apply_swap_aware(out, a, dict(as_of=out.get("balance_as_of")), _chg,
                                  refresh=lambda ad: V.addr_refresh_r15(ad, ip=_ip))
         except Exception:
             pass
+        if _r17_addr:
+            # WS37 items 1, 2 and 5 (flag off: this block is skipped, byte-identical): fold next_nonce/spendable/locked
+            # from the account, never let a value behind a known fill read as fresh, and demote a nested account from
+            # source 'live' when behind. WS37 nit (funds-related): do NOT silently swallow a failure here - a stale-marking
+            # that threw would otherwise return a balance without the WS37 stale/nonce fold, invisibly. Surface it; the
+            # response is still served, never a 500.
+            try:
+                from . import swapbalance as _SB17
+                _SB17.apply_r17_account(out, a, acc_doc, _acc_at, SW.addr_change_ts(a), nested=True, timed_out=_acc_timed_out)
+                if out.get("balance_stale"):
+                    out["stale"] = True
+                out["refresh_pending"] = bool(_acc_timed_out) or out.get("balance_refresh") == "pending"
+            except Exception:
+                log.warning("WS37 account fold failed for /api/address/%s", a, exc_info=True)
         return out, False
     m = re.match(r"^/api/agents/([^/]{1,80})/addresses$", path)
     if m:
@@ -574,7 +735,14 @@ def api(path, qs):
         from . import signed as _SIG
         return dict(_SIG.feed(), upstream_notice=notices_notice()), False
     if path == "/api/swaps":   # 1.26.201 opt-in filters (status, include_expired) + 1.26.347 paging (offset, limit); the default list is unchanged
-        rows, lst = SW.api(path, qs); return swap_page(swap_filter(rows, qs), qs), lst
+        if _r17_srv() and _status_filled_only(qs) and hasattr(SW, "swaps_nonblocking"):
+            # WS37 item 2 (P1, flag off: the normal SW.api path, byte-identical): a status=filled list is served strictly
+            # from the fresh cached snapshot, the previous snapshot (background rebuild), or the local store, with no
+            # blocking upstream call and no wait on a rebuild, so a hung upstream never times the filled list out.
+            rows, lst = SW.swaps_nonblocking()
+        else:
+            rows, lst = SW.api(path, qs)
+        return swap_page(swap_filter(rows, qs), qs), lst
     m = re.match(r"^/api/swaps/maker/(poa1[1-9A-HJ-NP-Za-km-z]{20,60})$", path)
     if m:   # 1.26.464: one maker's 10-close record (cache first, one budgeted minepoa read, last good copy kept on a 503)
         from . import makerrec as MR
@@ -1571,6 +1739,29 @@ def notices_notice():
 
 from . import slotlatch as _SL   # 1.26.263: slot_latch on /api/v1/tx (pinned winner or superseded twin, else null)
 
+def _tx_local_present(tid):
+    """WS37 item 4 (local only, no upstream read): True when POAScan already holds this tx in ANY local source: the core
+    txs archive or a stored tx_detail (a fast-index-sourced row persists there too). Used so a halted lookup does not hide
+    a locally stored tx and so the pre-gate negative serve only fires when there is genuinely no local copy. Never raises."""
+    try:
+        if db.q1("SELECT 1 AS x FROM txs WHERE id=?", (tid,)):
+            return True
+        return bool(db.q1("SELECT 1 AS x FROM tx_detail WHERE id=?", (tid,)))
+    except Exception:
+        return False
+
+def _tx_detail_serves_local(tid):
+    """WS37 item 13 (local only, no upstream read): True ONLY when a stored tx_detail row would be served by
+    get_tx_detail(node=True) with no minepoa call, i.e. the exact condition indexer.get_tx_detail checks before any
+    fetch: the row is final, or it was fetched within TX_REFRESH_S. A txs-only row (no tx_detail) and a stale non-final
+    tx_detail row both return False, because for either one get_tx_detail falls through to fetch_ondemand (one minepoa
+    read); those must take the heavy slot. Local point lookup only; never raises."""
+    try:
+        r = db.q1("SELECT fetched, final FROM tx_detail WHERE id=?", (tid,))
+        return bool(r and (r["final"] or time.time() - r["fetched"] < I.TX_REFRESH_S))
+    except Exception:
+        return False
+
 def tx_api(tid):
     """/api/v1/tx/<hash>: the node's detail when it answers, else POAScan's archive, else a JSON 404 with found false.
     A spent upstream budget or a busy node never turns an archived tx into an error. 1.26.89: while minepoa has the tx
@@ -1580,7 +1771,17 @@ def tx_api(tid):
     un = lambda: I.halt_notice(I.TX_TPL, data="indexed")
     # 1.26.219: indexed copies first (stored detail, then the fast index); minepoa.com only on a miss, and not at all while
     # its tx route is Halted or Down and the archive already has the tx. source names the copy, as_of when it was read.
-    skip = not I.route_open("tx_lookup") and bool(db.q1("SELECT 1 AS x FROM txs WHERE id=?", (tid,)))
+    _lookup_halted = not I.route_open("tx_lookup")
+    if _r17_srv():
+        # WS37 item 4 (flag off: the byte-identical txs-only short-circuit below): during a halt, serve a tx from ANY
+        # local source OR from the fast index. get_tx_detail(node=False) reads the stored detail and the fast index but
+        # never calls the halted minepoa route (and takes no heavy slot beyond item 13's pre-gate), so a tx POAScan holds
+        # only in tx_detail, or one known only to the fast index, is returned (200) as it is with the flag off, instead of
+        # 404ing on a txs-only check. Only when NEITHER a local copy nor the fast index has it does the Busy path below
+        # reach the 404 local-negative (available:false, node:"paused"). node stays False for the whole halt.
+        skip = _lookup_halted
+    else:
+        skip = _lookup_halted and bool(db.q1("SELECT 1 AS x FROM txs WHERE id=?", (tid,)))   # origin/main: byte-identical short-circuit
     try:
         d = I.public_tx(I.get_tx_detail(tid, node=not skip))
         if isinstance(d, dict) and d.get("id"): return dict(d, found=True, **tx_source(d), upstream_notice=None if d.get("final") else un(), slot_latch=_SL.for_detail(d))
@@ -1595,6 +1796,11 @@ def tx_api(tid):
     if a: return dict(a, upstream_notice=un(), slot_latch=_SL.of(tid))
     n = un()
     if n and node != "not_found":
+        if _r17_srv():
+            # WS37 item 4 (flag off: unchanged 200): the upstream lookup is paused and POAScan has no copy, so this is a
+            # 404 local negative result (not a 200), still carrying available:false and node:"paused".
+            raise NotFound("transaction not confirmed (upstream lookup paused)", found=False, available=False, tx=tid,
+                           node="paused", source=None, upstream_notice=n, hint=I._ST.HALT_NONE + " Try again after retry_after_ts.")
         return dict(found=False, available=False, tx=tid, node="paused", source=None, upstream_notice=n, hint=I._ST.HALT_NONE + " Try again after retry_after_ts.")
     raise NotFound("transaction not found", found=False, tx=tid, node=node, hint=TX_HINT)
 
@@ -2373,6 +2579,32 @@ class H(BaseHTTPRequestHandler):
         return True
 
     _ADDR_API_RX = re.compile(r"^/api/address/(poa1\w+)$")
+    def _tx_pregate_negative(self):
+        """WS37 item 13 (flag off: no-op): True when this GET/HEAD /api/tx/<hex> is answered LOCALLY with no minepoa
+        call, so _gated runs it with NO heavy slot and repeated probes while the heavy pool is saturated serve their
+        answer instead of shedding to 503. Three local-only cases, in order of cheapness:
+          (a) the upstream lookup is halted: item 4 serves the whole halt node=False, so no minepoa read happens whether
+              or not a local copy exists (the old 404 local-negative is one such case);
+          (b) POAScan holds a stored tx_detail that get_tx_detail would serve with NO upstream read (final, or fetched
+              within TX_REFRESH_S): served from that local copy. A txs-only row, or a stale non-final tx_detail row, is
+              NOT local-only here: get_tx_detail still makes one minepoa read for it, so it goes through the heavy slot;
+          (c) a recent negative-cache hit for this id (tx_api returns a cached 404).
+        The fast index, the local copy and the negative cache each carry their own budget; none takes a heavy slot. Local
+        reads only (route state, a point lookup, an in-memory cache peek); never raises."""
+        if not _r17_srv() or getattr(self, "command", "GET") not in ("GET", "HEAD"):
+            return False
+        try:
+            p = self._norm()
+            if not TX_API_RX.match(p):
+                return False
+            tid = p.rsplit("/", 1)[-1].lower()
+            if not I.route_open("tx_lookup"):
+                return True   # (a) halted: no minepoa call is made (item 4), with or without a local copy
+            if _tx_detail_serves_local(tid):
+                return True   # (b) a stored tx_detail get_tx_detail serves with no upstream read (final, or fetched within TX_REFRESH_S)
+            return I.neg_get(I.TX_EP + tid) is not None   # (c) a cached negative is served as a 404, no upstream
+        except Exception:
+            return False
     def _is_address_light_path(self):
         """GET /api/v1/address/<poa1> (not /txs, /standing or the HTML page) or a single MCP get_address tools/call."""
         if getattr(self, "command", "GET") == "GET" and self._ADDR_API_RX.match(self._norm()):
@@ -2414,6 +2646,8 @@ class H(BaseHTTPRequestHandler):
         if self._ua_throttled(): return   # 1.26.287: before any slot or render
         if self._is_health() or self._is_free() or self._mcp_light() or self._is_snapshot() or self._is_moved() or self._chart_ready() or self._is_swap_status() or self._is_swap_quote() or self._is_params() or self._is_chains() or self._is_doc_ready() or self._txs_micro_hit(): return fn()
         if self._swap_cache_serve(): return   # WS28 item C1: a fresh /api/swaps or /api/swaps/<id> copy answers with no heavy slot (flag off: no-op)
+        if self._swap_filled_pregate(): return   # WS37 item 8 (flag off: no-op): a status=filled list (cold or snapshot) answers from the non-blocking store with no heavy slot, so a full pool never 503s it
+        if self._tx_pregate_negative(): return fn()   # WS37 item 13 (flag off: no-op): a tx answered locally (halted, a no-fetch stored tx_detail, or a cached negative) serves with no heavy slot
         if self._is_address_light_path(): return self._address_gated(fn)   # 1.26.319: get_address / /api/address light copy when no heavy slot
         path = self._path_only()
         if getattr(self, "command", "GET") in ("GET", "HEAD") and not known_route(path):
@@ -2613,7 +2847,7 @@ class H(BaseHTTPRequestHandler):
             return False   # a format param (csv) has no stored copy; fall through to the 503
         r10 = _round10_srv()
         swr = _round9_on() or r10   # the filter-capable, age-bounded stale-while-revalidate branch (Round 9 or Round 10)
-        filtered = any(k in qs for k in ("status", "include_expired", "offset", "limit"))
+        filtered = any(k in qs for k in _swap_filter_keys())   # WS37 item 14 (flag off: the pre-WS37 set, byte-identical): a new filter counts as filtered, so a last-good response applies swap_filter (and 400s on a bad value) instead of ignoring it
         if filtered and not swr:
             # WS27: the stored copy is the DEFAULT body only, so a filter/paging request falls through to today's 503.
             return False
@@ -2697,7 +2931,7 @@ class H(BaseHTTPRequestHandler):
         fill (status filled, fill_txid, taker, fill_ts, ext_ref). A /api/swaps list body projects every row; a detail
         body projects its offer. A parse failure, or nothing to change, returns raw unchanged. Used by every swap body
         serve path so none can show a null or flickering fill once the durable node-fill evidence is known."""
-        if not _r16_item2_srv():
+        if not (_r16_item2_srv() or _r17_srv()):
             return raw
         try:
             b = json.loads(raw)
@@ -2706,9 +2940,21 @@ class H(BaseHTTPRequestHandler):
         try:
             if isinstance(b, list):
                 rows = SW.project_rows(b)
+                if _r17_srv():
+                    # WS37 items 5/6: a filled row from projection (or a last-good/cached copy) carries fill_value_usd,
+                    # and an open v2 row carries a fail-closed takeable, exactly as a fresh enrich() build would.
+                    try: rows = SW.r17_fill_fields(rows)
+                    except Exception: pass
+                    return json.dumps(rows, default=str)
                 return raw if rows is b else json.dumps(rows, default=str)
             if isinstance(b, dict) and isinstance(b.get("offer"), dict):
                 nb = SW.project_detail(b)
+                if _r17_srv():
+                    try:
+                        _off = nb.get("offer")
+                        if isinstance(_off, dict): SW.r17_fill_fields([_off])
+                    except Exception: pass
+                    return json.dumps(nb, default=str)
                 return raw if nb is b else json.dumps(nb, default=str)
         except Exception:
             # Round 2 fix 1: the projection itself must never 500 a served copy, but a real failure here (e.g. a missing
@@ -2716,6 +2962,61 @@ class H(BaseHTTPRequestHandler):
             # then serve the parsed copy unchanged rather than silently returning the raw string.
             log.warning("swap fill projection failed for %s", p, exc_info=True)
         return raw
+    def _swap_filled_pregate(self):
+        """WS37 item 8 (flag off: no-op): serve GET/HEAD /api/swaps?status=filled with NO heavy slot, from the
+        non-blocking snapshot / previous snapshot / local store (SW.swaps_nonblocking, never a cold synchronous rebuild
+        and never a blocking upstream call), so a COLD filled list under a full heavy pool serves its rows instead of
+        shedding to 503. Runs AFTER the same WS28 security checks as _swap_cache_serve (cf_origin / key_guard / ?segment=
+        / the version 426), so a request those would refuse still falls through to the normal gated path where the
+        403/400/segment/426 is produced. JSON only (a csv/format request keeps the slot path). The ETag hashes the
+        already-built rows (weak), never SW.etag -> _cached, which can rebuild synchronously on the request thread and
+        re-introduce the blocking this path exists to avoid. Returns True when it answered, False to fall through. Local
+        only; never raises."""
+        if not _r17_srv():
+            return False
+        if getattr(self, "command", "GET") not in ("GET", "HEAD"):
+            return False
+        if not hasattr(SW, "swaps_nonblocking"):
+            return False
+        try:
+            p = self._norm()
+        except Exception:
+            return False
+        if p != "/api/swaps":
+            return False
+        try:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        except Exception:
+            return False
+        if not _status_filled_only(qs):
+            return False
+        if "format" in qs:   # csv is served through the normal slot path (rare); this fast path is JSON only
+            return False
+        if self._cf_origin_reject() or self._key_guard_reject() or "segment" in qs:
+            return False   # same WS28 security fall-through as _swap_cache_serve: a refused request takes the gated path
+        if (_round11_srv() or _round12_srv()) and self._version_426():
+            return True   # a stale poascan-sdk / CLI gets the 426 here too, identical to the gated path (it sent the 426)
+        try:
+            rows, _is_list = SW.swaps_nonblocking()
+        except Exception:
+            return False
+        m = AG.meta(); mh = AG.meta_headers(m)
+        _cc = ROUND8_SWAP_CC if _round8_or_9_swap_api(p) else "max-age=15"
+        try:
+            data = swap_page(swap_filter(rows, qs), qs)
+        except BadRequest as e:
+            self.send(400, json.dumps(dict({"error": str(e)}, **getattr(e, "extra", {}))), "application/json",
+                      {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*"})
+            return True
+        tag = 'W/"' + hashlib.sha1(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()[:20] + '"'
+        tag = _swap_etag_fold(tag, p, qs)   # WS37 item 14: fold every filter param + the v1 launch state, as the gated path does
+        if tag:
+            mh = dict(mh, **{"ETag": tag, "Access-Control-Expose-Headers": mh["Access-Control-Expose-Headers"] + ", ETag"})
+            if tag in [t.strip() for t in (self.headers.get("If-None-Match") or "").split(",")]:
+                return self.send(304, b"", "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc})) or True
+        self.send(200, self.prep(json.dumps(data, default=str), "application/json"), "application/json",
+                  dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc}))
+        return True
     def _swap_cache_serve(self):
         """WS28 item C1: serve GET /api/swaps or /api/swaps/<id> from the SW response cache with no heavy slot when a
         fresh copy exists (never a cold build). Returns True when it answered, False to fall through to normal gating
@@ -2787,15 +3088,13 @@ class H(BaseHTTPRequestHandler):
                 self.send(400, json.dumps(dict({"error": str(e)}, **getattr(e, "extra", {}))), "application/json",
                           {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*"})
                 return True
-            if tag and p == "/api/swaps" and any(k in qs for k in ("offset", "limit", "status", "include_expired")):
-                _k = "|".join(k + "=" + ",".join(qs[k]) for k in ("status", "include_expired", "offset", "limit") if k in qs)
-                tag = 'W/"' + hashlib.sha1((tag + "|" + _k).encode()).hexdigest()[:20] + '"'
+            tag = _swap_etag_fold(tag, p, qs)   # WS37 item 14 (flag off: the pre-WS37 fold, byte-identical): fold every filter param + the v1 launch state
             if tag:
                 mh = dict(mh, **{"ETag": tag, "Access-Control-Expose-Headers": mh["Access-Control-Expose-Headers"] + ", ETag"})
                 if tag in [t.strip() for t in (self.headers.get("If-None-Match") or "").split(",")]:
                     return self.send(304, b"", "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc})) or True
             _raw = json.dumps(rows, default=str)
-            if _round8_or_9_swap_api(p) and not (p == "/api/swaps" and any(k in qs for k in ("offset", "limit", "status", "include_expired"))):
+            if _round8_or_9_swap_api(p) and not _swap_is_filtered(p, qs):
                 _swap_lastgood_put(p, _raw)   # remember the default body for a later shed (same gate as the slot path)
             elif _round10_srv() and p == "/api/swaps":
                 _swap_lastgood_put(p, json.dumps(data, default=str))   # WS29 item 2: a filtered/paged read still refreshes last-good from the FULL list
@@ -2890,8 +3189,13 @@ class H(BaseHTTPRequestHandler):
             return self.send(429, json.dumps({"error": "rate limited"}), "application/json",
                              {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Retry-After": str(wait), "Cache-Control": "no-store"})
         allowed = {"maker", "addr", "limit", "asset"}
+        _r17q = _r17_srv()
+        if _r17q: allowed = allowed | {"include_names"}   # WS37 item 5 (flag off: unknown param -> 400, byte-identical)
         bad = sorted(set(qs) - allowed)
         if bad: return err("unknown parameter: " + ", ".join(bad))
+        if _r17q:
+            _inc = (qs.get("include_names") or [""])[0].strip().lower()
+            if _inc not in ("", "0", "1", "true", "false"): return err("include_names must be 1 or 0")
         maker = (qs.get("maker") or [""])[0].strip()
         addr = (qs.get("addr") or [""])[0].strip()
         if maker and not V.ADDR_RX.match(maker): return err("maker must be a poa1 address")
@@ -2903,16 +3207,21 @@ class H(BaseHTTPRequestHandler):
         if asset and asset not in ("SOL", "ETH"): return err("asset must be SOL or ETH")
         from .swap import hoststatus as SS, store as _S
         status = SS.serve()
-        try:
-            rows, _ = SW.api("/api/swaps", {})
-        except (SW.Busy, A.Busy):
-            rows = _S.swaps_all()   # cold cache: fall back to the local store rows, still no upstream read
+        if _r17q and hasattr(SW, "swaps_nonblocking"):
+            rows, _ = SW.swaps_nonblocking()   # WS37 item 2 (flag off: the SW.api path below): the quote's offer list never blocks on a rebuild
+        else:
+            try:
+                rows, _ = SW.api("/api/swaps", {})
+            except (SW.Busy, A.Busy):
+                rows = _S.swaps_all()   # cold cache: fall back to the local store rows, still no upstream read
         rows = rows or []
         def _price(r):
             try: return (r.get("want") or 0) / (r.get("poa") or 0) if r.get("poa") else None
             except (TypeError, ZeroDivisionError): return None
         opens = [r for r in rows if r.get("status") == "open" and (not asset or (r.get("asset") or "").upper() == asset)]
         opens = [r for r in opens if _price(r) is not None]
+        if _r17q and _v1_launch_off():   # WS37 item 5 (flag off: skipped): hide open v1 offers from the quote while v1 is off
+            opens = [r for r in opens if (r.get("version") or 1) == 2]
         opens.sort(key=lambda r: _price(r))   # best price first (cheapest native per POA)
         open_offers = opens[:limit]
         body = dict(as_of=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), commit=COMMIT,
@@ -2926,6 +3235,19 @@ class H(BaseHTTPRequestHandler):
             ab = self._swap_quote_balance(addr)
             body["address_balance"] = ab
             _addr_nostore = True   # WS35 Addendum 1 B: a quote with addr is never micro-cached and sends no-store
+        if _r17q and isinstance(status, dict) and isinstance(status.get("names"), dict):
+            # WS37 item 5 (flag off: skipped, full map as today): trim the embedded status.names to only the agents the
+            # returned offers, maker and address reference, so the quote is not bloated by the whole book's names.
+            # include_names=1 keeps the full map. Copy before trimming so the shared status snapshot and
+            # /api/swaps/status are unchanged.
+            if (qs.get("include_names") or [""])[0].strip().lower() not in ("1", "true"):
+                refs = set()
+                for r in open_offers + body.get("maker_offers", []):
+                    for a in (r.get("maker"), r.get("taker")):
+                        if a: refs.add(a)
+                if maker: refs.add(maker)
+                if addr: refs.add(addr)
+                body["status"] = dict(status, names={k: v for k, v in status["names"].items() if k in refs})
         hd = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
               "X-API-Version": AG.VERSION, "Cache-Control": "no-store" if _addr_nostore else ROUND8_SWAP_CC}
         if _addr_nostore: hd["CDN-Cache-Control"] = "no-store"
@@ -2938,15 +3260,33 @@ class H(BaseHTTPRequestHandler):
         (no upstream read on the quote request). Same fields as /api/v1/address/<addr>'s balance, with balance_stale and
         the swap-aware refresh hint when the local copy lags a stored swap change."""
         d, at = V.addr_cached_copy(addr)   # WS35 Addendum 1 B: prefer the newer in-memory copy over the agent list row; no upstream read on the quote request
+        _acc_doc = _acc_at = None
+        _timed_out = False
+        if _r17_srv():
+            # WS37 item 2 (P1, flag off: this branch is skipped and the quote stays local-only, byte-identical): a
+            # bounded (3 s) single-flight /api/account read, so the quote serves the post-trade balance instead of a
+            # stale pre-trade copy. On timeout the last-known value is served with balance_stale and refresh_pending
+            # while the refresh keeps running off the request thread.
+            try:
+                from . import accountlive as _ALV
+                _acc_doc, _aerr, _acc_at, _timed_out = _ALV.account_read_bounded(addr, timeout_s=3.0)
+            except Exception:
+                _acc_doc = _acc_at = None
         bb = V.address_balance(addr, d, at)
-        bb = V.balance_with_account(addr, bb)   # WS36 item 4 (flag off: no-op): fold the cached /api/account balance, which the quote never consulted; no upstream read
+        bb = V.balance_with_account(addr, bb, acc=_acc_doc, acc_at=_acc_at)   # WS36 item 4 (flag off: no-op): fold the account balance (WS37 the bounded read above, else the cached copy); no extra upstream read
         out = dict(address=addr, balance=bb.get("balance"), balance_as_of=bb.get("as_of"),
                    balance_source=bb.get("source"), balance_stale=bool(bb.get("stale")))
         try:
             from . import swapbalance as _SB   # WS35 Addendum 1 B (flag gated inside): swap-active staleness, no upstream read on the quote request
             _ip = self.client_ip()
-            _SB.apply_swap_aware(out, addr, bb, SW.addr_change_ts(addr), refresh=lambda ad: V.addr_refresh_r15(ad, ip=_ip))
+            _chg = SW.addr_change_ts(addr)
+            _SB.apply_swap_aware(out, addr, bb, _chg, refresh=lambda ad: V.addr_refresh_r15(ad, ip=_ip))
             _SB.refresh_if_stale(out, addr, refresh=lambda ad: V.addr_refresh_r15(ad, ip=_ip))   # WS36 item 4 (flag off: no-op): a stale balance outside the swap window still schedules one bounded refresh
+            if _r17_srv():
+                # WS37 items 1 and 5: add next_nonce, spendable and locked from the selected account, and never let a
+                # value behind a known fill (swaps, swap_node_fills or swap_events) read as fresh.
+                _SB.apply_r17_account(out, addr, _acc_doc, _acc_at, _chg, nested=False, timed_out=_timed_out)
+                out["refresh_pending"] = bool(_timed_out) or out.get("balance_refresh") == "pending"
         except Exception:
             pass
         return out
@@ -3310,15 +3650,18 @@ class H(BaseHTTPRequestHandler):
                     if _r15_srv() and API_TXADDR_404.match(p): h503["CDN-Cache-Control"] = "no-store"   # WS35 item 2: an unavailable tx/address answer is never kept by the edge either
                     return self.send(503, json.dumps({"error": str(e)}), "application/json", h503)
                 m = AG.meta(); mh = AG.meta_headers(m)
-                try: tag = SW.etag(p) if fmt != "csv" else None   # swap list routes: weak ETag of the data (SC-010)
+                try:
+                    if _r17_srv() and p == "/api/swaps" and _status_filled_only(qs) and fmt != "csv":
+                        # WS37 item 8: the status=filled non-blocking list must NOT call SW.etag -> _cached, which can
+                        # rebuild synchronously on the request thread and re-introduce the blocking the non-blocking path
+                        # exists to avoid. Hash the already-built non-blocking rows (weak ETag), no build.
+                        tag = 'W/"' + hashlib.sha1(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()[:20] + '"'
+                    else:
+                        tag = SW.etag(p) if fmt != "csv" else None   # swap list routes: weak ETag of the data (SC-010)
                 except (SW.Busy, A.Busy) as e:
                     if self._swap_stale(p): return   # WS27 item 2
                     return self.send(503, json.dumps({"error": str(e)}), "application/json", {"X-API-Version": AG.VERSION, "Retry-After": "10", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
-                if tag and p == "/api/swaps" and any(k in qs for k in ("offset", "limit", "status", "include_expired")):
-                    # 1.26.347: fold the filter/paging params into the ETag so a filtered or paged copy never shares one
-                    # with the full list (which would 304 the wrong body); the default list keeps the base tag.
-                    _k = "|".join(k + "=" + ",".join(qs[k]) for k in ("status", "include_expired", "offset", "limit") if k in qs)
-                    tag = 'W/"' + hashlib.sha1((tag + "|" + _k).encode()).hexdigest()[:20] + '"'
+                tag = _swap_etag_fold(tag, p, qs)   # WS37 item 14 (flag off: the pre-WS37 fold, byte-identical): fold every filter param + the v1 launch state
                 if tag:
                     mh = dict(mh, **{"ETag": tag, "Access-Control-Expose-Headers": mh["Access-Control-Expose-Headers"] + ", ETag"})
                     if tag in [t.strip() for t in (self.headers.get("If-None-Match") or "").split(",")]:
@@ -3363,8 +3706,8 @@ class H(BaseHTTPRequestHandler):
                 _r15_neg = _r15_neg or _r15_addr_live   # both skip the micro cache below
                 if p in AG.DEPRECATED: hd.update(AG.deprecation_headers(p))   # 1.26.455: still served, successor named
                 _raw = json.dumps(data, default=str)
-                if _round8_or_9_swap_api(p) and not (p == "/api/swaps" and any(k in qs for k in ("offset", "limit", "status", "include_expired"))):
-                    _swap_lastgood_put(p, _raw)   # WS27 item 2: remember the default swap body to serve on a later shed/Busy
+                if _round8_or_9_swap_api(p) and not _swap_is_filtered(p, qs):
+                    _swap_lastgood_put(p, _raw)   # WS27 item 2 / WS37 item 14: remember the DEFAULT swap body only (a new-filter copy is not the default)
                 b = self.prep(_raw, "application/json")
                 if not tag and p not in MICRO_SKIP and not _r15_neg and not (_r16_item2_srv() and _ROUND8_SWAP_RX.match(p)): _micro_put(ck, b, hd)   # Round 2 fix 2: a swap read is never micro-cached under the flag, so its fill projection is always current (flag off: cached as before)
                 return self.send(200, b, "application/json", hd)

@@ -144,6 +144,26 @@ def payload(addr, reason="cache"):
     _remember(row)
     return row
 
+def account_only_payload(a, acc_doc, acc_at, reason="busy"):
+    """WS37 item 1 (flag off: never called): a light row built from the live /api/account document alone, for an address
+    the stored agent list and close records have never seen. Without this the light /api/address path 404s even though
+    /api/account knows the address. Preserves a real zero balance. Marks the row stale (it is account-only, not the full
+    page). No upstream read here (the caller already read the account); no DB write. Returns None when the account
+    document is unusable."""
+    a = (a or "").strip()
+    if not isinstance(acc_doc, dict) or acc_doc.get("balance") is None:
+        return None
+    now = int(time.time())
+    as_of_i = acc_doc.get("as_of_ts") if isinstance(acc_doc.get("as_of_ts"), int) else (int(acc_at) if acc_at else None)
+    row = dict(address=a, balance=acc_doc.get("balance"), spendable_est=acc_doc.get("spendable"),
+               locked_est=acc_doc.get("locked"), source="account", as_of=_iso(as_of_i) if as_of_i else None,
+               read_at=_iso(now), stale=True, balance_as_of=as_of_i, balance_source="account", rewards_total=None,
+               served="light", served_reason=reason, vest_source=None,
+               note="Account-only light copy from POAScan's live /api/account view. No stored agent list row yet.")
+    _remember({k: row.get(k) for k in ("address", "balance", "spendable_est", "locked_est", "as_of", "read_at",
+                                       "stale", "balance_as_of", "balance_source", "rewards_total")})
+    return row
+
 def json_load(raw):
     import json
     if isinstance(raw, (bytes, bytearray)): raw = raw.decode("utf-8", "replace")

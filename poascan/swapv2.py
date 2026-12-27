@@ -111,6 +111,16 @@ def r16_item2_fills_on():
     return os.environ.get("POASCAN_WS36_R16_ITEM2_FILLS", "0") == "1"
 
 
+def r17_fixes_on():
+    """WS37 (Round 17 balance-freshness, latency, fill-label, tx-404, filter and status fixes): POASCAN_WS37_R17_FIXES
+    on. Like the WS35 and WS36 flags it is NOT gated under POASCAN_SWAP_V2 (the balance freshness, negative tx cache and
+    status fields cover every read path). On ONLY for the exact string "1" (no strip, no case fold, and NOT "true"):
+    "true", "0", "2", "on" and unset all read off. Off by default, so every server response, header, status code, cache
+    entry and boot order is byte-identical to origin/main 8fe804c1 (any additive table is ensured on boot but stays empty
+    and is never read when off). It assumes the WS35, WS36 and WS36 Addendum 1 flags are on, as they are live."""
+    return os.environ.get("POASCAN_WS37_R17_FIXES", "0") == "1"
+
+
 # ---------------- WS31 item 3a: SDK/CLI version notice (the ONE place the version constants live) ----------------
 # POASwap does not publish these live, so POAScan owns them. sdk_min_supported is the currently published SDK (0.9.4)
 # so today's installs are never refused; sdk_latest is the version this PR ships (0.10.0). POAScan ships no separate CLI,

@@ -1262,7 +1262,10 @@ def fetch_ondemand(path, endpoint, key, addr_min_s=None):
         w = _recent_hit(endpoint + key, addr_min_s if (isinstance(addr_min_s, (int, float)) and not isinstance(addr_min_s, bool) and addr_min_s > 0) else ADDR_MIN_S)
         if w: deny(endpoint, "visitor_cap:recent"); raise Limited("read recently; the cached copy is current enough", w)
     if endpoint == ACCOUNT_EP:
-        w = _recent_hit(endpoint + key, ACCOUNT_MIN_S)
+        # WS37 item 3: a caller may lower the per-address floor (addr_min_s, 0 = bypass) for ONE post-fill refresh, so an
+        # ACCOUNT_MIN_S window does not block the refresh after a fill invalidated the cache. None keeps ACCOUNT_MIN_S.
+        floor = addr_min_s if (isinstance(addr_min_s, (int, float)) and not isinstance(addr_min_s, bool) and addr_min_s >= 0) else ACCOUNT_MIN_S
+        w = _recent_hit(endpoint + key, floor)
         if w: deny(endpoint, "visitor_cap:recent"); raise Limited("read recently; the cached copy is current enough", w)
     ip = getattr(CLIENT, "ip", None)
     if ip:

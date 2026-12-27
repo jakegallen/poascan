@@ -104,7 +104,82 @@ def enrich(rows, detail=False):
         _apply_v2_outcome(rows, pr)        # S11.1: a v2 "filled" is refunded/settling/released, not always Released
         _apply_v2_attestation(rows, pr)    # S11.2: v2 attestation progress and the held landing warning
         _apply_v2_reservation(rows)        # S11.3: reservation state and takeable for open v2 offers (on-demand node read)
+    if _r17():
+        # WS37 item 6 (flag off: skipped, no field, byte-identical): fill_value_usd on every filled row = the paid amount
+        # (want) multiplied by the USD price per unit of the paid asset, preferring the price recorded at fill time
+        # (fill_usd) and otherwise the cached current reference. Null when no price. fill_usd keeps its own meaning. The
+        # cached FX is read once for the whole response, with no upstream call.
+        _fx = S.fx() or {}
+        for r in rows:
+            if r.get("status") == "filled" or r.get("fill_final") is True:
+                r["fill_value_usd"] = _fill_value_usd(r, _fx)
+        _r17_fill_takeable(rows)
     return rows
+
+def _r17_fill_takeable(rows, now=None):
+    """WS37 item 5 (only called with the flag on): every OPEN v2 offer row carries a boolean takeable. _apply_v2_reservation
+    already sets it for the rows it read within the per-build budget; an open v2 row still missing a boolean takeable (one
+    beyond the read budget, or on a host that did not read it) is completed from the ALREADY-cached reservation intents (a
+    pure peek through swap_v2_intents_cached, never a new upstream read). If no cached intents exist, or the chain or expiry
+    is unknown so the field math cannot decide, fail closed with takeable False and reservation_stale True rather than
+    omitting the field or guessing the offer is free. Local only; never raises."""
+    peek = getattr(H, "swap_v2_intents_cached", None)
+    fields = getattr(H, "swap_v2_reservation_fields", None)
+    now = time.time() if now is None else now
+    for r in rows:
+        if r.get("version") != 2 or r.get("status") != "open":
+            continue
+        if isinstance(r.get("takeable"), bool):
+            continue
+        if peek is not None and fields is not None:
+            try:
+                intents = peek(r.get("offer_id"))
+            except Exception:
+                intents = None
+            if intents is not None:
+                try:
+                    r.update(fields(intents, r.get("chain"), r.get("expires_ts"), now))
+                    if isinstance(r.get("takeable"), bool) and "reservation_stale" not in r:
+                        r["reservation_stale"] = False   # the cached peek decided: say so explicitly (consistent shape)
+                except Exception:
+                    pass
+        if not isinstance(r.get("takeable"), bool):
+            r["takeable"] = False
+            r["reservation_stale"] = True
+
+def r17_fill_fields(rows):
+    """WS37 items 5 and 6 (only called with the flag on): the serve-time, read-only completeness pass for offer rows that
+    became filled through the monotonic projection, or arrived as a last-good / stored-row / cached copy, so they carry
+    the SAME fields enrich() adds: fill_value_usd on every filled row (the paid amount times the USD price per unit,
+    preferring fill_usd then the cached reference) and a fail-closed boolean takeable on every OPEN v2 row still missing
+    one. Reads the cached FX once; no upstream read, no DB write. Mutates and returns the same list; never raises."""
+    if not _r17() or not rows:
+        return rows
+    try:
+        _fx = S.fx() or {}
+    except Exception:
+        _fx = {}
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        if (r.get("status") == "filled" or r.get("fill_final") is True) and r.get("fill_value_usd") is None:
+            r["fill_value_usd"] = _fill_value_usd(r, _fx)
+    try:
+        _r17_fill_takeable(rows)
+    except Exception:
+        pass
+    return rows
+
+def _fill_value_usd(r, fx):
+    """WS37 item 6 (pure): the USD value of a filled swap = the paid amount (want) times the USD price per unit of the
+    paid asset. USDC is 1; otherwise prefer the price recorded at fill time (fill_usd) and fall back to the cached current
+    reference (fx[asset]). None when no price exists or want is not a real number. Never raises."""
+    a = (r.get("asset") or "").upper()
+    upu = 1.0 if a == "USDC" else (r.get("fill_usd") or (fx or {}).get(a) or None)
+    want = r.get("want")
+    if upu is None or not isinstance(want, (int, float)) or isinstance(want, bool):
+        return None
+    return want * upu
 
 _NO_CAP = object()    # WS34 Addendum 1 C1: stands in for H.CAP_TIMEOUT on a host without the cap hook (never matches a real result)
 V2_INTENTS_MAX = 25   # cap the on-demand intent reads per build: open v2 offers are few, so this is never a full-book poll
@@ -356,6 +431,12 @@ def _r16_item2():
     host hook (a host without it reads off, so the cache version, the ETag and every served copy stay byte-identical to
     origin/main)."""
     f = getattr(H, "swap_r16_item2_fills_on", None)
+    return bool(f()) if f else False
+
+def _r17():
+    """WS37: whether the Round 17 fixes are on, via the host hook (a host without it reads off, so enrich() and every
+    served copy stay byte-identical to origin/main 8fe804c1)."""
+    f = getattr(H, "swap_r17_fixes_on", None)
     return bool(f()) if f else False
 
 
@@ -1162,6 +1243,9 @@ def stored_row_detail(oid, now=None):
         _apply_v2_outcome([offer], _safe_params(), now)   # local read-time state_label (Settling / Released / Refunded); no upstream read
     except Exception:
         pass
+    if _r17():
+        try: r17_fill_fields([offer])   # WS37 items 5/6: fill_value_usd + fail-closed takeable on the stored-row detail too
+        except Exception: pass
     offer["node_state_stale"] = True
     ev = [{k: e[k] for k in ("txid", "kind", "addr", "ts", "final")} for e in S.events(oid) if not e.get("dropped")]
     return apply_detail_version({"offer": offer, "events": ev})
@@ -1335,6 +1419,97 @@ def cached_fresh(path):
         data = [S.effective(dict(r), now) for r in data]   # mirror api(): honour expiry on this copy
     return data, is_list, tag
 
+_nb_rebuild = {}   # WS37 item 2: path -> last background rebuild kick time, so a non-blocking serve kicks at most one
+def _kick_rebuild(path, now=None):
+    """WS37 item 2 (only called with the flag on): start at most one background rebuild of a swap list path so a stale
+    snapshot refreshes without blocking the caller. _cached already single-flights the actual build. Never raises."""
+    now = time.time() if now is None else now
+    with _rc_lock:
+        if now - _nb_rebuild.get(path, 0) < CACHE_TTL:
+            return
+        lk = _rc_build.get(path)
+        if lk is not None and lk.locked():
+            return   # Round 2 fix (item 8): a build is already running for this path; do not start a second
+        _nb_rebuild[path] = now
+    try:
+        threading.Thread(target=lambda: _safe_cached(path), name="r17-swaps-rebuild", daemon=True).start()
+    except Exception:
+        pass
+def _safe_cached(path):
+    try: _cached(path)
+    except Exception: pass
+    finally:
+        # Round 2 fix (item 9): a background rebuild worker releases its own SQLite connection when it ends, so these
+        # threads do not leak connections under load.
+        try:
+            rel = getattr(H, "release", None)
+            if rel: rel()
+        except Exception:
+            pass
+
+def _r17_serve_label(rows, now=None):
+    """WS37 items 3/6/10 (only called with the flag on): the serve-time, read-only label pass for offer rows that do NOT
+    go through enrich() - the non-blocking filled list, the previous-snapshot copy, the cold store fallback and the
+    quote's offer list built from them. Those paths previously served a refunded v2 dead fill as a plain 'Filled' and a
+    filled row with fill_value_usd null. This gives them the SAME money-facing shape enrich() produces: the v2 outcome
+    label (a refunded v2 dead fill reads 'Refunded', never 'Filled') plus fill_value_usd on every filled row and a
+    fail-closed takeable on every open v2 row. Reads only LOCAL data (archived swap-offer/fill bodies, the escrow-refund
+    join, the cached params and FX); no upstream read, no DB write. COPIES each row before mutating so a shared cache
+    snapshot is never corrupted, and returns the new list. Never raises."""
+    if not _r17() or not rows:
+        return rows
+    out = [dict(r) if isinstance(r, dict) else r for r in rows]
+    dicts = [r for r in out if isinstance(r, dict)]
+    on = getattr(H, "swap_v2_on", None)
+    if dicts and on and on():
+        # version/release_mode and the escrow_refund join are exactly what _apply_v2_outcome reads; both are LOCAL (the
+        # archived bodies and the close basis), so this never fans out an upstream read and matches the enrich() pass.
+        try:
+            bodies = S.offer_bodies([r.get("offer_id") for r in dicts])
+            fbs = S.fill_bodies([r.get("offer_id") for r in dicts]) if hasattr(S, "fill_bodies") else {}
+            _apply_versions(dicts, bodies, fbs)
+        except Exception:
+            pass
+        try:
+            refunds = H.escrow_refunds() if hasattr(H, "escrow_refunds") else {}
+            for r in dicts:
+                er = refunds.get(r.get("offer_id"))
+                if er and r.get("escrow_refund") is None:
+                    r["escrow_refund"] = er
+            _apply_v2_outcome(dicts, _safe_params(), now)
+        except Exception:
+            pass
+    r17_fill_fields(dicts)
+    return out
+
+def swaps_nonblocking(now=None):
+    """WS37 item 2 (P1, only called with the flag on): the /api/swaps list body with NO blocking upstream call and NO
+    wait on a rebuild, for a status=filled request and the quote's offer list. Prefer a fresh cached copy; else serve the
+    previous cached snapshot and kick one background rebuild; else fall back to the local store rows (store.swaps_all).
+    Round 2 fix (item 8): every returned list is run through S.project_rows, so a newly filled offer reads filled even
+    off a snapshot built before the durable fill evidence landed, and the cold-cache fallback also kicks ONE background
+    rebuild so the cache warms instead of only ever serving store rows. Round 3 items 3/6/10: the list is then run through
+    _r17_serve_label on every path (fresh, snapshot, cold), so a refunded v2 dead fill is never served as a plain Filled
+    and every filled row carries fill_value_usd. Returns (rows, is_list). Local only; never raises."""
+    now = time.time() if now is None else now
+    rows = None
+    try:
+        fr = cached_fresh("/api/swaps")
+        if fr is not None:
+            rows = S.project_rows(fr[0]) if fr[1] else fr[0]
+        else:
+            with _rc_lock:
+                hit = _rc.get("/api/swaps")
+            if hit is not None and hit[2] and hit[2][1]:
+                _kick_rebuild("/api/swaps", now)
+                rows = S.project_rows([S.effective(dict(r), now) for r in hit[2][0]])
+    except Exception:
+        rows = None
+    if rows is None:
+        _kick_rebuild("/api/swaps", now)   # cold cache: warm it in the background rather than only ever serving store rows
+        rows = S.swaps_all()
+    return _r17_serve_label(rows, now), True
+
 def detail_lastgood_stale(oid, body_json):
     """WS33 item 3: True when a stored detail last-good copy must NOT be served because the stored offer row has moved on
     since the copy was built (the copy says one status, e.g. open, but the row is now filled or cancelled). A cheap
@@ -1396,6 +1571,11 @@ def api(path, qs):
         now = time.time()
         data = [S.effective(dict(r), now) for r in data]  # 1.26.322: honour expiry even if this copy was built before expires_ts
         data = S.project_rows(data)   # Round 2 fix 2: project the FULL list BEFORE the server filters/pages it, and cover the window where _cached hands a concurrent waiter an older copy built before the evidence (flag off: unchanged)
+        if _r17():
+            # WS37 item 6 (flag off: skipped, byte-identical): a row this re-projection turned filled (evidence landed
+            # after the cached enrich build) still carries no fill_value_usd; complete it here so the slot path matches
+            # enrich(). project_rows returned NEW dicts for any projected row, so this never mutates the cached copy.
+            r17_fill_fields(data)
     elif _r16_item2() and not is_list and isinstance(data, dict) and isinstance(data.get("offer"), dict):
         data = project_detail(data)   # Round 2 fix 2: the detail normal path projects its offer too, so a stale cached detail never serves a null/open fill (flag off: unchanged)
     return data, is_list
