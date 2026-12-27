@@ -11,6 +11,10 @@ sys.path.insert(0, ROOT)
 os.environ.update(POASCAN_INDEXER="0", POASCAN_MAINTENANCE="0", POASCAN_MAX_WORKERS="1", POASCAN_HEAVY_WAIT="1.0",
                   POASCAN_DB=os.path.join(tempfile.mkdtemp(), "r15quote.db"), POA_BASE="http://127.0.0.1:9", POASCAN_SWAP_V2="1")
 os.environ.pop("POASCAN_R15_MM_AND_INDEXING", None)
+# This suite stubs SW.api to drive the R15 quote. Under WS37 the quote reads SW.swaps_nonblocking (item 2) instead, which
+# is not stubbable here; force WS37 off so the R15 quote behaviour is tested in isolation whether or not the outer runner
+# sets WS37=1. The WS37 non-blocking quote path is covered by the dedicated swap_ws37_* tests.
+os.environ["POASCAN_WS37_R17_FIXES"] = "0"
 
 from poascan import db
 db.init()

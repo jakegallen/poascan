@@ -5,6 +5,11 @@ from html import escape as E   # noqa: F401  (re-exported)
 # ---- storage: one SQLite database; the module owns the swaps and swap_events tables, and reads two host blobs (fx, chains) ----
 from .. import db as _db
 q, q1, write, get_blob, put_blob = _db.q, _db.q1, _db.write, _db.get_blob, _db.put_blob
+def release():
+    """Release this thread's SQLite connection (the host door for a background swap worker, so the swap package never
+    imports the top-level db directly). Never raises."""
+    try: _db.release()
+    except Exception: pass
 
 # ---- cache decorator (key, ttl seconds) ----
 from .. import analytics as _A
@@ -189,6 +194,66 @@ def swap_r16_item2_fills_on():
     discovery and the bounded frozen-index reconciliation stay byte-identical to origin/main. From the shared helper."""
     from .. import swapv2 as _V2
     return _V2.r16_item2_fills_on()
+def swap_r17_fixes_on():
+    """WS37: whether the Round 17 balance-freshness / latency / fill-label / tx-404 / filter / status fixes are on
+    (POASCAN_WS37_R17_FIXES, exact "1"). Like the WS35 and WS36 hooks it is NOT gated under POASCAN_SWAP_V2. A host
+    without this hook reads off, so the fill-indexed cache invalidation, bounded quote refresh and non-blocking filled
+    list stay byte-identical to origin/main 8fe804c1. From the shared helper."""
+    from .. import swapv2 as _V2
+    return _V2.r17_fixes_on()
+import threading as _threading
+_fill_seen_lock = _threading.Lock()
+_fill_seen = {}   # (addr, fill_id) -> last seen second, so the SAME fill does not re-invalidate the SAME address (WS37)
+_ADDR_PREFIX = "poa1"
+def note_swap_fill(addrs, fill_ts=None, fill_id=None):
+    """WS37 item 1 (flag off: no-op): a fill was indexed or recorded for these addresses (maker and taker). Invalidate
+    the cached explorer and account balance for each so the next read refreshes to the post-trade value, keeping the
+    last-known value as a stale fallback. Round 2 fix 4: dedupe by the fill TRANSACTION and the address (fill_id, the
+    fill txid), not by a per-second timestamp. The old ts dedupe missed two distinct fills in the same second and an
+    older fill discovered later, and a missing fill_ts defaulted to now and then suppressed later real fills; keying on
+    (addr, fill_id) fixes all three. A taker learned later is passed in on the later call and invalidated then, and the
+    same fill seen again (same txid) does not re-invalidate. When no fill_id is given it always invalidates (it cannot
+    prove the fill is a repeat). No upstream read and no DB write. Never raises."""
+    if not swap_r17_fixes_on():
+        return
+    import time as _time
+    now = int(_time.time())
+    fid = fill_id if (isinstance(fill_id, str) and fill_id.strip()) else None
+    ts = int(fill_ts) if isinstance(fill_ts, (int, float)) and not isinstance(fill_ts, bool) and fill_ts > 0 else None
+    # The dedupe identity is the fill txid when known (Round 2 fix 4: two fills in the same second get distinct keys, and
+    # an older fill discovered later still invalidates), else the real fill_ts (so identical repeated evidence does not
+    # re-invalidate), else None (no identity to dedupe on: always invalidate, never defaulting to now and suppressing a
+    # real later fill).
+    dkey = fid if fid is not None else (("ts:%d" % ts) if ts is not None else None)
+    uniq = []
+    for a in (addrs or []):
+        a = a.strip() if isinstance(a, str) else ""
+        if a.startswith(_ADDR_PREFIX) and a not in uniq:
+            uniq.append(a)
+    to_invalidate = []
+    with _fill_seen_lock:
+        for a in uniq:
+            if dkey is None:
+                to_invalidate.append(a)
+                continue
+            key = (a, dkey)
+            if key not in _fill_seen:
+                _fill_seen[key] = now
+                to_invalidate.append(a)
+        if len(_fill_seen) > 8192:
+            for k in sorted(_fill_seen, key=lambda k: _fill_seen[k])[:len(_fill_seen) - 8192]:
+                _fill_seen.pop(k, None)
+    if not to_invalidate:
+        return
+    try:
+        from .. import accountlive as _AL, views as _V
+    except Exception:
+        return
+    for a in to_invalidate:
+        try: _AL.invalidate(a)
+        except Exception: pass
+        try: _V.invalidate_addr(a)
+        except Exception: pass
 def swap_fast_index_frozen():
     """WS36 Addendum 1 (Item 2 Part 2): True when the Fast index frozen guard reports the external index frozen (the
     overview still answers but ingestion has stalled). Only the bounded fill reconciliation consults it, and only under
@@ -349,6 +414,21 @@ def swap_v2_intents(offer_id):
     rows = _V2.intent_rows(d)
     _v2_intents_store(offer_id, now, rows)
     return rows
+
+def swap_v2_intents_cached(offer_id):
+    """WS37 item 5: the ALREADY-cached reservation intents for offer_id as the stored list, or None when there is no
+    fresh cached copy. A pure PEEK: it NEVER fetches minepoa, never writes and never raises, so the read path can give
+    every open v2 offer a boolean takeable from cached data without a new upstream read (the on-demand fetch stays
+    swap_v2_intents, budgeted per build). A bad id, a miss or an expired entry all read None. Not flag gated (the caller
+    gates it under the WS37 flag); an empty list is a real cached value (no reservations), distinct from None (no copy)."""
+    if not isinstance(offer_id, str) or not _re.fullmatch(r"[0-9a-f]{64}", offer_id):
+        return None
+    now = _time.time()
+    with _V2_INTENTS_LOCK:
+        hit = _V2_INTENTS.get(offer_id)
+        if hit and now - hit[0] < V2_INTENTS_TTL_S:
+            return hit[1]
+    return None
 
 def swap_v2_reservation_fields(intents, chain, expires_ts, now):
     """WS9 S11.3: the read-only reservation fields (reservation_state, reserved_until, reservation_take_path, takeable)

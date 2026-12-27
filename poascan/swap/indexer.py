@@ -111,6 +111,12 @@ def _r16_item2():
     f = getattr(H, "swap_r16_item2_fills_on", None)
     return bool(f()) if f else False
 
+def _r17_ix():
+    """WS37: whether the Round 17 fixes are on, via the host hook (a host without it reads off, so the indexer stays
+    byte-identical to origin/main 8fe804c1)."""
+    f = getattr(H, "swap_r17_fixes_on", None)
+    return bool(f()) if f else False
+
 def _fast_index_frozen():
     """WS36 Addendum 1 (Item 2 Part 2): True when the Fast index frozen guard reports the external index frozen. Only the
     bounded fill reconciliation consults it, and only under the Addendum 1 flag, so a host without the hook reads off."""
@@ -549,10 +555,19 @@ def _discover_node_fill(offer, d, now):
     txid = (row.get("fill_txid") or disc).lower()   # note 4: all durable fields follow the txid that ends up on the row (the stored one wins, never a mix)
     taker = row.get("taker") or ns.get("taker") or _local_taker(txid)   # fix 5: the node body carries no taker; derive it from the fill tx locally
     fill_ts = row.get("fill_ts") or _local_fill_ts(txid)
-    H.write("UPDATE swaps SET status='filled', fill_txid=COALESCE(NULLIF(fill_txid,''), ?), taker=COALESCE(NULLIF(taker,''), ?), "
-            "fill_ts=COALESCE(fill_ts, ?), updated=? WHERE offer_id=? AND COALESCE(status,'') NOT IN ('cancelled','refunded')",
-            (txid, taker, fill_ts, now, offer))
     ext = row.get("ext_ref") or _local_ext_ref(txid, row.get("chain"))
+    if _r17_ix():
+        # WS37 item 3/11 (flag off: skipped, the swaps row ext_ref stays null here exactly as origin/main): persist ext_ref
+        # on the swaps row too (not only in durable evidence), so the write that FIRST marks this node-filled row filled
+        # never leaves a filled row served with ext_ref null when a local ext_ref is known. Monotonic (COALESCE, only where
+        # null/empty, never a regress); no upstream read.
+        H.write("UPDATE swaps SET status='filled', fill_txid=COALESCE(NULLIF(fill_txid,''), ?), taker=COALESCE(NULLIF(taker,''), ?), "
+                "fill_ts=COALESCE(fill_ts, ?), ext_ref=COALESCE(NULLIF(ext_ref,''), ?), updated=? WHERE offer_id=? AND COALESCE(status,'') NOT IN ('cancelled','refunded')",
+                (txid, taker, fill_ts, ext, now, offer))
+    else:
+        H.write("UPDATE swaps SET status='filled', fill_txid=COALESCE(NULLIF(fill_txid,''), ?), taker=COALESCE(NULLIF(taker,''), ?), "
+                "fill_ts=COALESCE(fill_ts, ?), updated=? WHERE offer_id=? AND COALESCE(status,'') NOT IN ('cancelled','refunded')",
+                (txid, taker, fill_ts, now, offer))
     S.record_node_fill(offer, txid, taker, fill_ts, ext, source="node", now=now)   # fix 4: anchor the fill now (partial ok); completed on a later pass
     return txid
 
@@ -841,7 +856,7 @@ def job_node_states(now=None):
             H.write("UPDATE swaps SET node_checked=?, node_err=? WHERE offer_id=?", (now, type(e).__name__, oid))
             break
         st = apply_node(oid, d, now); n += 1
-        if _r16_item2() and st == "filled":   # WS36 Addendum 1 (Item 2 Part 2): discover the fill txid from this same body (no extra read)
+        if (_r16_item2() or _r17_ix()) and st == "filled":   # WS36 Addendum 1 / WS37 item 3+11: discover the fill txid + ext_ref from this same body (no extra read) so a node-filled row carries ext_ref on the first filled response
             try: _discover_node_fill(oid, d, now)
             except Exception: pass
         time.sleep(0.5)
@@ -858,6 +873,9 @@ def job_swaps():
         log.warning("/api/swaps: %s", e)
     ingest_events(now)
     backfill_offer_fields(now)
+    if _r17_ix():   # WS37 item 3 (flag off: skipped, byte-identical): reconcile from local evidence NOW, before the slow node reads
+        try: _r17_early_local_reconcile(now)
+        except Exception as e: log.warning("r17 early reconcile: %s", type(e).__name__)
     try: job_node_states(now)
     except Exception as e: log.warning("node states: %s", type(e).__name__)
     if getattr(H, "swap_v2_round10_on", None) and H.swap_v2_round10_on():   # WS29 item 4: recover thin-body cancels (off by default)
@@ -875,6 +893,38 @@ def job_swaps():
         try: _recover_node_fills(now)       # fix 6: recover node-filled offers with null fill fields (the Round 16 case) from local data
         except Exception as e: log.warning("fill recover: %s", type(e).__name__)
         try: _reconcile_frozen_fills(now)   # fix 3/7/8: complete ext_ref while the Fast index is frozen (local + already-cached only)
+        except Exception as e: log.warning("fill reconcile: %s", type(e).__name__)
+
+def _r17_early_local_reconcile(now):
+    """WS37 item 3 (only called with the flag on): run the LOCAL-ONLY fill reconciliation early in the cycle, right after
+    ingest_events archived any new local swap txs and before the slow per-offer node reads, so local fill evidence (a
+    filled row's ext_ref, a node-filled row missing its fill fields, a filled row not yet in durable evidence) surfaces
+    within the same cycle instead of waiting a cadence for upstream work. Reuses the same bounded, rotating-cursor passes;
+    local and already-cached reads only, no upstream read, the per-run caps unchanged. The late maintenance block still
+    runs and is idempotent, so the only change is that local evidence is applied sooner. Never raises past each guard."""
+    # Round 3 nice-to-have: the early ext_ref pass is bounded (a rotating cursor + LIMIT, its own "r17early" cursor) and
+    # joins only the offer's actual swap-fill event (e.kind='swap-fill' AND not dropped), instead of the late pass's
+    # unbounded JOIN; successive cycles advance the cursor so the whole backlog is reached without a full-table scan each
+    # cycle. The late maintenance block in job_swaps is unchanged and idempotent, so this only applies local evidence sooner.
+    rows = H.q("SELECT s.offer_id, s.fill_txid, s.chain, e.json AS body FROM swaps s "
+               "JOIN swap_events e ON e.txid=s.fill_txid AND e.kind='swap-fill' AND COALESCE(e.dropped,0)=0 "
+               "WHERE s.status='filled' AND (s.ext_ref IS NULL OR s.ext_ref='') AND s.offer_id > ? "
+               "ORDER BY s.offer_id LIMIT ?", (_recon_cursor("r17early"), RECONCILE_WINDOW))
+    last = ""
+    for r in rows:
+        last = r["offer_id"]
+        if _r16_ix():
+            ref = ext_ref_v2_stored(r["fill_txid"], r["body"], r["chain"], on_conflict=_log_ref_conflict)
+        else:
+            ref = _ref_from_stored(r["fill_txid"], r["body"])   # local swap_events and tx_detail only, no upstream call
+        if ref: H.write("UPDATE swaps SET ext_ref=? WHERE offer_id=?", (ref, r["offer_id"]))
+    _recon_commit("r17early", last, False, len(rows), RECONCILE_WINDOW)
+    if _r16_item2():   # the durable node-fill passes are a WS36 feature; in prod the WS36 flag is on, so they run early too
+        try: _recover_node_fills(now)       # recover a node-filled row with null fill fields from local data
+        except Exception as e: log.warning("fill recover: %s", type(e).__name__)
+        try: _mirror_fills(now)             # mirror a filled row into durable evidence (partial ok)
+        except Exception as e: log.warning("fill mirror: %s", type(e).__name__)
+        try: _reconcile_frozen_fills(now)   # complete ext_ref from local + already-cached data
         except Exception as e: log.warning("fill reconcile: %s", type(e).__name__)
 
 def backfill_offer_fields(now=None):
@@ -1086,7 +1136,7 @@ def resolve(offer, now=None):
         a = (r.get("asset") or "").upper(); fx = H.get_blob("fx")[0] or {}; rate = 1.0 if a == "USDC" else fx.get(a)
         if rate and now - (w["ts"] or 0) < 3 * 3600:   # only near fill time; older fills fall back to the current reference
             H.write("UPDATE swaps SET fill_usd=? WHERE offer_id=? AND fill_usd IS NULL", (rate, offer))
-        if _r16_item2():   # WS36 Addendum 1 (Item 2 Part 2): mirror a complete resolve-set fill into the durable evidence (no-op when incomplete)
+        if _r16_item2() or _r17_ix():   # WS36 Addendum 1 / WS37 item 3+4: mirror a complete resolve-set fill into durable evidence (no-op when incomplete) and, under WS37, invalidate the maker/taker balance caches through record_node_fill -> note_swap_fill
             from . import store as S
             rr = H.q1("SELECT taker, fill_txid, fill_ts, ext_ref FROM swaps WHERE offer_id=?", (offer,)) or {}
             S.record_node_fill(offer, rr.get("fill_txid"), rr.get("taker"), rr.get("fill_ts"), rr.get("ext_ref"), source="resolve", now=now)

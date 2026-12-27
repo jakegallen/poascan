@@ -13,6 +13,10 @@ os.environ.update(POASCAN_INDEXER="0", POASCAN_MAINTENANCE="0", POASCAN_MAX_WORK
                   POASCAN_DB=os.path.join(tempfile.mkdtemp(), "r16item2srv.db"), POA_BASE="http://127.0.0.1:9",
                   POASCAN_SWAP_V2="1", POASCAN_SWAP_V2_ROUND9_FIXES="1", POASCAN_SWAP_V2_ROUND10_FIXES="1")
 os.environ.pop("POASCAN_WS36_R16_ITEM2_FILLS", None)
+# WS37 also projects swap bodies and adds fill fields at serve time (items 3/5/6), so this WS36 server suite's
+# byte-identical "off" cases only hold with BOTH flags off. Force WS37 off here; WS37 serve-time behaviour is covered by
+# the dedicated swap_ws37_* tests. (Round 2 fix 16: scope the off cases to both flags off.)
+os.environ["POASCAN_WS37_R17_FIXES"] = "0"
 
 from poascan import db
 db.init()
