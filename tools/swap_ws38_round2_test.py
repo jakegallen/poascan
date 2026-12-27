@@ -37,7 +37,7 @@ from poascan import accountlive as AL, swapbalance as SB, analytics as AN, serve
 fails = []
 def check(name, ok):
     print(("ok   " if ok else "FAIL ") + name); ok or fails.append(name)
-DASH = ("—", "–")
+DASH = ("\u2014", "\u2013")
 def nodash(s): return not any(c in (s or "") for c in DASH)
 
 def on():
