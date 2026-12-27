@@ -201,6 +201,13 @@ def swap_r17_fixes_on():
     list stay byte-identical to origin/main 8fe804c1. From the shared helper."""
     from .. import swapv2 as _V2
     return _V2.r17_fixes_on()
+def swap_ws38_r18_fixes_on():
+    """WS38: whether the Round 18 balance-watermark / latency / fill-projection / open-swap-filter fixes are on
+    (POASCAN_WS38_R18_FIXES, exact "1"). Like the WS35, WS36 and WS37 hooks it is NOT gated under POASCAN_SWAP_V2. A host
+    without this hook reads off, so the offer-create invalidation, the balance watermark and the extended projection stay
+    byte-identical to origin/main 816b8dd6. From the shared helper."""
+    from .. import swapv2 as _V2
+    return _V2.ws38_r18_fixes_on()
 import threading as _threading
 _fill_seen_lock = _threading.Lock()
 _fill_seen = {}   # (addr, fill_id) -> last seen second, so the SAME fill does not re-invalidate the SAME address (WS37)
@@ -254,6 +261,40 @@ def note_swap_fill(addrs, fill_ts=None, fill_id=None):
         except Exception: pass
         try: _V.invalidate_addr(a)
         except Exception: pass
+_offer_seen_lock = _threading.Lock()
+_offer_seen = {}   # (maker, offer_id) -> last seen second, so the SAME offer does not re-invalidate the SAME maker (WS38)
+def note_swap_offer(maker, offer_id=None):
+    """WS38 item 1 (flag off: no-op): an offer was created, which locks the maker's POA into escrow and so changes the
+    maker's balance (the account endpoint already excludes open-offer escrow). Offer creation never invalidated the
+    account or explorer caches before, so a maker's pre-offer balance could still read fresh. Invalidate the maker's
+    cached explorer and account balances (which records the per-address balance watermark and keeps the pre-change
+    reading) so the next read refreshes and is never served as fresh until proven. Dedupe by (maker, offer_id) so the
+    same offer re-indexed does not re-invalidate. No upstream read and no DB write. Never raises."""
+    if not swap_ws38_r18_fixes_on():
+        return
+    import time as _time
+    m = maker.strip() if isinstance(maker, str) else ""
+    if not m.startswith(_ADDR_PREFIX):
+        return
+    oid = offer_id.strip() if isinstance(offer_id, str) and offer_id.strip() else None
+    if oid is not None:
+        key = (m, oid)
+        now = int(_time.time())
+        with _offer_seen_lock:
+            if key in _offer_seen:
+                return
+            _offer_seen[key] = now
+            if len(_offer_seen) > 8192:
+                for k in sorted(_offer_seen, key=lambda k: _offer_seen[k])[:len(_offer_seen) - 8192]:
+                    _offer_seen.pop(k, None)
+    try:
+        from .. import accountlive as _AL, views as _V
+    except Exception:
+        return
+    try: _AL.invalidate(m)
+    except Exception: pass
+    try: _V.invalidate_addr(m)
+    except Exception: pass
 def swap_fast_index_frozen():
     """WS36 Addendum 1 (Item 2 Part 2): True when the Fast index frozen guard reports the external index frozen (the
     overview still answers but ingestion has stalled). Only the bounded fill reconciliation consults it, and only under

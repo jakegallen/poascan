@@ -37,6 +37,13 @@ def background():
     while every request slot waited behind them."""
     _bg.on = True
 
+def _ws38_an():
+    try:
+        from . import swapv2 as _V2
+        return _V2.ws38_r18_fixes_on()
+    except Exception:
+        return False
+
 def cached(key, ttl=30, light=False):
     """TTL cache with single-flight: one thread recomputes an expired entry while the others get the stale
     value (or wait for the first compute). Concurrent requests never run the same heavy function at once.
@@ -58,6 +65,18 @@ def cached(key, ttl=30, light=False):
                         ev = _inflight[k] = threading.Event(); break
                 if hit: return hit[1]          # someone is already refreshing it: serve the previous value
                 if getattr(_depth, "n", 0):    # nested inside our own compute: never wait on another thread (no lock cycle)
+                    if _ws38_an() and ev is not None and k not in getattr(_depth, "stack", ()):
+                        # WS38 item 2 (flag off: the parallel own-compute below, byte-identical): a nested cold compute of
+                        # a key ANOTHER thread is already computing joins that in-flight compute (bounded) instead of
+                        # running a second parallel copy (e.g. epochs_raw -> closestore.slim()). The no-lock-cycle rule is
+                        # kept: this thread never waits on a key it is itself computing (k not on its own compute stack),
+                        # and the wait is bounded, so a stuck peer falls back to the own-compute path, never deadlocks.
+                        rem = (deadline - time.time()) if deadline is not None else 2.0
+                        if rem > 0:
+                            ev.wait(min(rem, 2.0))
+                            with _lock:
+                                hit2 = _cache.get(k)
+                            if hit2 and time.time() - hit2[0] < ttl: return hit2[1]
                     own = False; ev = threading.Event(); break
                 if deadline is not None:
                     rem = deadline - time.time()
@@ -101,6 +120,9 @@ def cached(key, ttl=30, light=False):
                     else:
                         _heavy.acquire(); got = True        # nested cached calls run inside the outer slot (no self-deadlock)
                 _depth.n = getattr(_depth, "n", 0) + 1
+                _st = getattr(_depth, "stack", None)
+                if _st is None: _st = _depth.stack = set()   # WS38 item 2: the keys this thread is computing, for the no-lock-cycle join check (inert when the flag is off)
+                _st.add(k)
                 try:
                     v = fn(*a)
                     with _lock:
@@ -109,6 +131,7 @@ def cached(key, ttl=30, light=False):
                     return v
                 finally:
                     _depth.n -= 1
+                    _st.discard(k)
             finally:
                 if got: _heavy.release()
                 if got_bg: _bg_heavy.release()

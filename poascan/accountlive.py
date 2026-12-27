@@ -61,12 +61,39 @@ _gen = {}
 # flag (invalidate is a no-op off), so off this set stays empty and _load is byte-identical.
 _force_refresh = set()
 
+# WS38 item 1 (P1): per-address balance watermark. (ts, pre_balance, pre_nonce): ts is the newest time a balance-changing
+# swap event (offer created, fill, cancel, refund, expiry refund) for the address was indexed or recorded, recorded from
+# the event, NOT from swaps.updated; pre_balance/pre_nonce are the last PROVEN account reading kept from just before the
+# change, so a later reading can be proven to have actually moved. Written only under POASCAN_WS38_R18_FIXES (invalidate
+# records it), so with the flag off this map stays empty and the freshness rule is byte-identical to WS37.
+_wm = {}
+
 def _r17_on():
     try:
         from . import swapv2 as _V2
         return _V2.r17_fixes_on()
     except Exception:
         return False
+
+def _ws38_on():
+    try:
+        from . import swapv2 as _V2
+        return _V2.ws38_r18_fixes_on()
+    except Exception:
+        return False
+
+def watermark(a):
+    """WS38 item 1 (flag off: always None, the map stays empty): the per-address balance watermark, or None when no
+    balance-changing swap event has been recorded for the address. Returns dict(ts, pre_balance, pre_nonce). Used by the
+    shared balance selector to prove a live account reading reflects the latest change (never by read time alone). Cheap
+    in-memory read."""
+    if not _ws38_on() or not (isinstance(a, str) and a):
+        return None
+    with _lock:
+        hit = _wm.get(a)
+    if not hit:
+        return None
+    return {"ts": hit[0], "pre_balance": hit[1], "pre_nonce": hit[2]}
 
 def generation(a):
     """WS37: the current invalidation generation for one address (0 when never invalidated). Cheap in-memory read."""
@@ -87,6 +114,24 @@ def invalidate(a, now=None):
         if len(_force_refresh) > ACCOUNT_MAX:
             _force_refresh.clear()
         hit = _cache.get(a)
+        if _ws38_on():
+            # WS38 item 1 (flag off: skipped, _wm stays empty): record the per-address balance watermark from this event.
+            # Keep the last PROVEN pre-change reading: capture it from the cached document only while that document is a
+            # non-stale, usable copy (a reading from BEFORE this change); otherwise keep the pre-change reading already
+            # stored, so a chain of invalidations before any refresh never overwrites the pre-change value with a stale
+            # one. ts is this record time (NOT swaps.updated). In-memory only; no upstream read and no DB write.
+            prev = _wm.get(a)
+            cdoc = hit[1] if hit is not None else None
+            if isinstance(cdoc, dict) and not cdoc.get("warming") and not cdoc.get("stale") and cdoc.get("balance") is not None:
+                pre_bal, pre_nonce = cdoc.get("balance"), cdoc.get("next_nonce")
+            elif prev is not None:
+                pre_bal, pre_nonce = prev[1], prev[2]
+            else:
+                pre_bal, pre_nonce = None, None
+            _wm[a] = (int(now), pre_bal, pre_nonce)
+            if len(_wm) > ACCOUNT_MAX:
+                for k in sorted(_wm, key=lambda k: _wm[k][0])[:len(_wm) - ACCOUNT_MAX]:
+                    _wm.pop(k, None)
         if hit is not None:
             doc = hit[1]
             if isinstance(doc, dict) and not doc.get("stale"):

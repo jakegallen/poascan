@@ -20,6 +20,12 @@ def _r17():
     f = getattr(H, "swap_r17_fixes_on", None)
     return bool(f()) if f else False
 
+def _ws38():
+    """WS38: whether the Round 18 fixes are on, via the host hook (a host without it reads off, so this module stays
+    byte-identical to origin/main 816b8dd6)."""
+    f = getattr(H, "swap_ws38_r18_fixes_on", None)
+    return bool(f()) if f else False
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS swaps(offer_id TEXT PRIMARY KEY, maker TEXT, poa REAL, chain TEXT, asset TEXT, want REAL, pay_to TEXT,
   expires_ts INTEGER, created_ts INTEGER, status TEXT, taker TEXT, fill_txid TEXT, fill_ts INTEGER, ext_ref TEXT,
@@ -123,10 +129,13 @@ def record_node_fill(offer_id, fill_txid, taker, fill_ts, ext_ref, source="node"
                 (offer_id, txid, taker, fill_ts, ext_ref, source, now, now))
     except Exception:
         return False
-    if ok is not False and _r17():
-        # WS37 item 1 (flag off: skipped, no hook call): a fill was just indexed for this offer, so the cached explorer
-        # and account balances for both maker and taker are stale. Invalidate them through the host hook so the next
-        # read refreshes to the post-trade value; a taker that arrives only on a later call is invalidated on that call.
+    # WS37 item 1 (flag off: skipped, no hook call): a fill was just indexed for this offer, so the cached explorer and
+    # account balances for both maker and taker are stale. Invalidate them through the host hook so the next read
+    # refreshes to the post-trade value; a taker that arrives only on a later call is invalidated on that call.
+    # WS38 item 1: fire the invalidation (which records the in-memory balance watermark) EVEN when the durable write was
+    # refused by a held lock (ok is False), so a request-path write that could not persist still never lets a pre-trade
+    # balance read as fresh. The in-memory watermark is independent of the durable row.
+    if (ok is not False and _r17()) or (ok is False and _ws38()):
         try:
             hook = getattr(H, "note_swap_fill", None)
             if hook:
@@ -192,6 +201,42 @@ def project_fill(r, ev):
                 out["status"], out["state_label"], out["node_state"] = "filled", "Filled", "filled"
     return out if out is not None else r
 
+def _event_filled_ids(oids):
+    """WS38 item 2 (flag off: empty set, no read): offer_ids with a final, non-dropped swap-fill already in swap_events,
+    which is where a local swap-fill tx lands with its offer_id. This is the evidence that an offer filled before
+    resolve() or record_node_fill wrote the durable node-fill row, so the offer no longer reads open. Batched; one cheap
+    local read, no upstream call. Never raises."""
+    if not _ws38() or not oids:
+        return set()
+    ids = [o for o in dict.fromkeys(oids) if isinstance(o, str) and o]
+    if not ids:
+        return set()
+    out = set()
+    try:
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]; ph = ",".join("?" * len(chunk))
+            for r in H.q("SELECT DISTINCT offer_id FROM swap_events WHERE offer_id IN (%s) AND kind='swap-fill' "
+                         "AND COALESCE(final,0)=1 AND COALESCE(dropped,0)=0" % ph, tuple(chunk)):
+                if r["offer_id"]:
+                    out.add(r["offer_id"])
+    except Exception:
+        return out
+    return out
+
+def _project_event_fill(r, efids):
+    """WS38 item 2 (pure): project an offer with final swap-fill event evidence (its offer_id in efids) to filled with
+    state_label Filled, the same monotonic step project_fill applies for durable node-fill evidence, so a final
+    swap-fill in swap_events (without a swap_node_fills row yet) still removes the offer from status=open. A terminal
+    cancel, refund or refunded-dead-fill outcome is preserved. Returns r unchanged when nothing changes."""
+    if not isinstance(r, dict) or r.get("offer_id") not in efids:
+        return r
+    if r.get("status") in ("cancelled", "refunded") or r.get("outcome") == "refunded_dead_fill" or r.get("state_label") == "Refunded":
+        return r
+    if r.get("status") == "filled" and r.get("state_label") == "Filled" and r.get("node_state") == "filled":
+        return r
+    out = dict(r); out["status"], out["state_label"], out["node_state"] = "filled", "Filled", "filled"
+    return out
+
 def project_rows(rows):
     """Apply the monotonic fill projection across a list of swap-row dicts in one batched evidence read. Flag-gated:
     returns rows unchanged (and reads nothing) with the flag off, so every list read path is byte-identical."""
@@ -204,7 +249,15 @@ def project_rows(rows):
     ev = node_fills([r.get("offer_id") for r in rows if isinstance(r, dict)]) if (_r16_item2() or _r17()) else {}
     if not ev and not _r17():
         return rows
-    return [project_fill(r, ev.get(r.get("offer_id"))) if isinstance(r, dict) else r for r in rows]
+    out = [project_fill(r, ev.get(r.get("offer_id"))) if isinstance(r, dict) else r for r in rows]
+    if _ws38():
+        # WS38 item 2: also project offers whose fill is known only from a final swap-fill event (no durable node-fill
+        # row yet) to filled, before swap_filter, so a filled offer leaves status=open on the first read after its fill
+        # tx is indexed. One batched local read; preserves cancelled/refunded outcomes.
+        efids = _event_filled_ids([r.get("offer_id") for r in out if isinstance(r, dict)])
+        if efids:
+            out = [_project_event_fill(r, efids) for r in out]
+    return out
 
 def swaps_all():
     now = time.time()

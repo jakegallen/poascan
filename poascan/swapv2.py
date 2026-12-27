@@ -121,6 +121,16 @@ def r17_fixes_on():
     return os.environ.get("POASCAN_WS37_R17_FIXES", "0") == "1"
 
 
+def ws38_r18_fixes_on():
+    """WS38 (Round 18 balance-freshness, latency/timeout, fill-projection and open-swap-filter fixes): POASCAN_WS38_R18_FIXES
+    on. Like the WS35, WS36 and WS37 flags it is NOT gated under POASCAN_SWAP_V2 (the balance watermark, the non-blocking
+    lists and the asset/side filters cover every read path). On ONLY for the exact string "1" (no strip, no case fold, and
+    NOT "true"): "true", "0", "2", "on" and unset all read off. Off by default, so every server response, header, status
+    code, cache entry and boot order is byte-identical to origin/main 816b8dd6 (the per-address balance watermark map stays
+    empty and is never read when off). It assumes the WS35, WS36, WS36 Addendum 1 and WS37 flags are on, as they are live."""
+    return os.environ.get("POASCAN_WS38_R18_FIXES", "0") == "1"
+
+
 # ---------------- WS31 item 3a: SDK/CLI version notice (the ONE place the version constants live) ----------------
 # POASwap does not publish these live, so POAScan owns them. sdk_min_supported is the currently published SDK (0.9.4)
 # so today's installs are never refused; sdk_latest is the version this PR ships (0.10.0). POAScan ships no separate CLI,

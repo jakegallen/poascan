@@ -117,6 +117,12 @@ def _r17_ix():
     f = getattr(H, "swap_r17_fixes_on", None)
     return bool(f()) if f else False
 
+def _ws38_ix():
+    """WS38: whether the Round 18 fixes are on, via the host hook (a host without it reads off, so the indexer stays
+    byte-identical to origin/main 816b8dd6)."""
+    f = getattr(H, "swap_ws38_r18_fixes_on", None)
+    return bool(f()) if f else False
+
 def _fast_index_frozen():
     """WS36 Addendum 1 (Item 2 Part 2): True when the Fast index frozen guard reports the external index frozen. Only the
     bounded fill reconciliation consults it, and only under the Addendum 1 flag, so a host without the hook reads off."""
@@ -1105,6 +1111,17 @@ def ingest_swap_tx(d, final=None, now=None):
           asset=COALESCE(swaps.asset, excluded.asset), want=COALESCE(swaps.want, excluded.want), pay_to=COALESCE(swaps.pay_to, excluded.pay_to)""",
                 (offer, d.get("from_addr"), _f(b.get("amount") or d.get("amount")), w.get("chain"), w.get("asset"), _f(w.get("amount")), w.get("to"),
                  b.get("expires_ts"), ts, _book_status(b.get("expires_ts"), now), b.get("memo") or d.get("memo"), now))
+        if _ws38_ix():
+            # WS38 item 1 (flag off: skipped, byte-identical): offer creation locks the maker's POA into escrow and so
+            # changes the maker's balance, but it never invalidated the balance caches, which let a pre-offer balance
+            # read as fresh. Invalidate the maker through the host hook (which records the balance watermark). No upstream
+            # read and no DB write here; never raises.
+            try:
+                hook = getattr(H, "note_swap_offer", None)
+                if hook:
+                    hook(d.get("from_addr"), offer_id=offer)
+            except Exception:
+                pass
     H.write("""INSERT INTO swap_events(txid,offer_id,kind,addr,ts,json,final,checked,dropped,first_seen) VALUES(?,?,?,?,?,?,?,?,0,?)
       ON CONFLICT(txid) DO UPDATE SET offer_id=excluded.offer_id, kind=excluded.kind, addr=excluded.addr, ts=excluded.ts, json=excluded.json,
       final=MAX(COALESCE(swap_events.final,0), excluded.final), checked=excluded.checked, dropped=0""",

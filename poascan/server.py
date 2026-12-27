@@ -148,6 +148,12 @@ def _swap_price(r):
     except (TypeError, ZeroDivisionError):
         return None
 
+def _offer_side(r):
+    """WS38 item 3: the taker's side for a swap row. Every current offer locks POA for the maker (the taker buys POA),
+    and no stored row carries a reliable maker-wants-POA marker, so every current offer is side 'buy'. Documented so a
+    sell filter correctly matches none until such an offer exists. Pure."""
+    return "buy"
+
 def _swap_filter_r17(rows, qs):
     """WS37 item 5 (only reached with the flag on): the version, chain, max_price, takeable and maker filters for
     /api/swaps and /api/v1/swaps, combined with AND and applied after projection (so a projected-filled offer is already
@@ -183,6 +189,21 @@ def _swap_filter_r17(rows, qs):
     if mk:
         if not V.ADDR_RX.match(mk): raise BadRequest("maker must be a poa1 address")
         out = [r for r in out if (r.get("maker") or "") == mk]
+    if _ws38_srv():
+        # WS38 item 3 (flag off: asset and side are ignored as today, byte-identical): the open-swap asset and side
+        # filters, combined with AND with every filter above and applied after projection and before swap_page. Pure
+        # read; an invalid value is a 400 (as the quote does for asset).
+        asset = one("asset").upper()
+        if asset:
+            if asset not in ("SOL", "ETH", "USDC"): raise BadRequest("asset must be SOL or ETH")
+            out = [r for r in out if (r.get("asset") or "").upper() == asset]
+        side = one("side").lower()
+        if side:
+            if side not in ("buy", "sell"): raise BadRequest("side must be buy or sell")
+            # side is the taker's side (as in the SDK quote): buy means the taker buys POA, matching offers whose maker
+            # locks POA. Every current offer locks POA (there is no reliable per-row field for the other direction), so
+            # buy matches every offer and sell matches none until a maker-wants-POA offer exists.
+            out = [r for r in out if _offer_side(r) == side]
     if _v1_launch_off():
         # WS37 item 5 (flag off: never reached): while POASwap has v1 off, hide OPEN v1 offers from every open list and
         # from the quote's open_offers, including an explicit version=1 request (the default while v1 is off). Historical
@@ -210,8 +231,13 @@ def swap_page(rows, qs):
 # max_price, takeable, maker) shares an ETag with another body or is stored as the default last-good copy.
 _SWAP_FILTER_KEYS = ("status", "include_expired", "offset", "limit", "version", "chain", "max_price", "takeable", "maker")
 _SWAP_FILTER_KEYS_R16 = ("status", "include_expired", "offset", "limit")   # the pre-WS37 fold set (flag off: byte-identical)
+# WS38 item 3: asset and side join the fold set so a copy filtered by them gets a distinct ETag and is not stored as the
+# default last-good copy (flag off: the WS37 set, byte-identical).
+_SWAP_FILTER_KEYS_WS38 = _SWAP_FILTER_KEYS + ("asset", "side")
 
 def _swap_filter_keys():
+    if _ws38_srv():
+        return _SWAP_FILTER_KEYS_WS38
     return _SWAP_FILTER_KEYS if _r17_srv() else _SWAP_FILTER_KEYS_R16
 
 def _swap_is_filtered(p, qs):
@@ -226,7 +252,7 @@ def _swap_etag_fold(tag, p, qs):
     if not (tag and p == "/api/swaps"):
         return tag
     if _r17_srv():
-        parts = [k + "=" + ",".join(qs[k]) for k in _SWAP_FILTER_KEYS if k in qs]
+        parts = [k + "=" + ",".join(qs[k]) for k in _swap_filter_keys() if k in qs]   # WS38 item 3: _swap_filter_keys() adds asset/side when on; flag off it is _SWAP_FILTER_KEYS, byte-identical
         parts.append("v1off=" + ("1" if _v1_launch_off() else "0"))   # the launch-state hiding is applied after _cached, so fold it here
         return 'W/"' + hashlib.sha1((tag + "|" + "|".join(parts)).encode()).hexdigest()[:20] + '"'
     if any(k in qs for k in _SWAP_FILTER_KEYS_R16):
@@ -325,6 +351,17 @@ def _r17_srv():
     try:
         from . import swapv2 as _SV2
         return _SV2.r17_fixes_on()
+    except Exception:
+        return False
+
+def _ws38_srv():
+    """WS38: POASCAN_WS38_R18_FIXES on (exact "1"). Like the WS35, WS36 and WS37 helpers it is NOT gated under
+    POASCAN_SWAP_V2 (the balance watermark, non-blocking lists and asset/side filters cover every read path). Off by
+    default, so every server response, header, status code, cache entry and boot order is byte-identical to origin/main
+    816b8dd6."""
+    try:
+        from . import swapv2 as _SV2
+        return _SV2.ws38_r18_fixes_on()
     except Exception:
         return False
 
@@ -586,6 +623,11 @@ def api(path, qs):
                         row["stale"] = True
                     row["refresh_pending"] = bool(_lacc_to) or row.get("balance_refresh") == "pending"
                 except Exception:
+                    # WS38 item 1 (flag off: the WS37 log-only path, byte-identical): a failed fold must never serve the
+                    # earlier copy as fresh. Mark it stale so the light, full and quote routes still agree.
+                    if _ws38_srv():
+                        row["balance_stale"] = True; row["stale"] = True
+                        row.setdefault("balance_refresh", "pending"); row["refresh_pending"] = True
                     log.warning("WS37 light balance fold failed for %s", a, exc_info=True)   # nit: surface, do not serve a light balance without the WS37 stale marking
             return row, False
         p = G.profile(a); d, err, at = V.address_read(a)
@@ -663,6 +705,11 @@ def api(path, qs):
                     out["stale"] = True
                 out["refresh_pending"] = bool(_acc_timed_out) or out.get("balance_refresh") == "pending"
             except Exception:
+                # WS38 item 1 (flag off: the WS37 log-only path, byte-identical): a failed fold must never serve the
+                # earlier copy as fresh. Mark it stale so the address route and the quote still agree, never a 500.
+                if _ws38_srv():
+                    out["balance_stale"] = True; out["stale"] = True
+                    out.setdefault("balance_refresh", "pending"); out["refresh_pending"] = True
                 log.warning("WS37 account fold failed for /api/address/%s", a, exc_info=True)
         return out, False
     m = re.match(r"^/api/agents/([^/]{1,80})/addresses$", path)
@@ -735,7 +782,13 @@ def api(path, qs):
         from . import signed as _SIG
         return dict(_SIG.feed(), upstream_notice=notices_notice()), False
     if path == "/api/swaps":   # 1.26.201 opt-in filters (status, include_expired) + 1.26.347 paging (offset, limit); the default list is unchanged
-        if _r17_srv() and _status_filled_only(qs) and hasattr(SW, "swaps_nonblocking"):
+        if _ws38_srv() and hasattr(SW, "swaps_nonblocking"):
+            # WS38 item 2 (flag off: the WS37 status=filled gate below, byte-identical): serve EVERY /api/swaps and
+            # /api/v1/swaps list (open, default, filtered, paged) from the non-blocking snapshot / previous snapshot /
+            # local store, so a hung upstream or a version change on every fill never rebuilds on the request thread. The
+            # same projection, filters, paging and security checks as today still apply (swap_filter/swap_page below).
+            rows, lst = SW.swaps_nonblocking()
+        elif _r17_srv() and _status_filled_only(qs) and hasattr(SW, "swaps_nonblocking"):
             # WS37 item 2 (P1, flag off: the normal SW.api path, byte-identical): a status=filled list is served strictly
             # from the fresh cached snapshot, the previous snapshot (background rebuild), or the local store, with no
             # blocking upstream call and no wait on a rebuild, so a hung upstream never times the filled list out.
@@ -3288,7 +3341,15 @@ class H(BaseHTTPRequestHandler):
                 _SB.apply_r17_account(out, addr, _acc_doc, _acc_at, _chg, nested=False, timed_out=_timed_out)
                 out["refresh_pending"] = bool(_timed_out) or out.get("balance_refresh") == "pending"
         except Exception:
-            pass
+            # WS38 item 1 (flag off: the pre-WS38 silent swallow below, byte-identical): a failed WS35/36/37 fold must
+            # NOT return the earlier copy with its own balance_stale (the Round 18 root cause: the quote swallowed the
+            # fold and silently served the pre-trade copy as fresh). Surface it and serve the balance marked stale so the
+            # quote and the address routes still agree, never a 500.
+            if _ws38_srv():
+                out["balance_stale"] = True
+                out.setdefault("balance_refresh", "pending")
+                out["refresh_pending"] = True
+                log.warning("WS38 quote balance fold failed for %s", addr, exc_info=True)
         return out
     def _track(self):
         """1.26.362: note this request for the spike dump (path without query, client kind, per-boot net hash)."""
