@@ -720,7 +720,8 @@ _HOSTED_V2_NOTHING_PAID = frozenset((
     "stage_reserve_refused", "reserve_refused",
 ))
 # Blockhash-expiry codes: a signed Solana payment's recent blockhash lives about 1 to 2 minutes; if the reserve did not go out in time
-# the reservation is dead and nothing was paid, so re-sign with a fresh blockhash. Codes are UNVERIFIED against a live node.
+# the reservation is dead and nothing was paid, so re-sign with a fresh blockhash. The Round 17 live buys exercised the happy path,
+# not an expiry, so these blockhash-expiry codes stay UNVERIFIED against a live node.
 _HOSTED_V2_BLOCKHASH_EXPIRED = frozenset((
     "blockhash_expired", "tx_expired", "sol_blockhash_expired", "v2_blockhash_expired", "stale_blockhash",
 ))

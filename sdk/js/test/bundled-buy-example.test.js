@@ -1,0 +1,91 @@
+// WS37 Round 17 item 7 (spec jakegallen/poascan PR 323): run the documented bundled-buy example end to end against mocked
+// HTTP responses with the real response shapes. Hermetic, offline: no network, no keys, no money.
+//
+// Proves the example in sdk/js/examples/bundled-buy.mjs (mirrored in sdk/js/README.md and poascan/sdk_docs.md) runs start to
+// finish with: a list row whose `want` is a NUMBER filtered on the row's top-level chain; taker a poa1 identity and payer the
+// Solana paying wallet, passed separately to prepare-take; an RPC whose getLatestBlockhash() resolves to { blockhash, ... };
+// a fee-check reply read as paid; and a GET /swaps/{offer_id} body shaped { offer, events } whose filled offer carries status "filled" (no state_label).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { bundledBuy } from "../examples/bundled-buy.mjs";
+
+// Real Solana base58 values (shared with tools/ws37_sdk_serialize_test.py). OFFER is a 64-hex id; TAKER is a poa1 identity.
+const WANT = "2M59vuWgsiuHAqQVB6KvuXuaBCJR8138gMAm4uCuR6EF";
+const FEE = "327EPrmXp5rRFkcEG8zProMrmHx8BW4CX2Fe6rJrd8qs";
+const PAYER = "gCr8XkSUeFUxTpZE8HrZMGC98XdGGVyakeocBNTDibJ";
+const BH = "EWo1KkENqJgXTfLz6tGRqfu8XJVsELwmkHHUgPtHB1sc";
+const OFFER = "a".repeat(64);
+const TAKER = "poa1buyeridentityxxxxxxxxxxxxxxxxxxxxxxxxx";
+
+const prepareReply = () => ({
+  chain: "solana",
+  offer: { offer_id: OFFER, want: { to: WANT, amount: "0.012", chain: "solana", asset: "SOL" } },
+  fee: { to: FEE, lamports: 120000 },
+  funds: { payer: PAYER },
+  bundled_fee: { supported: true, chain: "solana", tx_version: "legacy", signer: "payer",
+    fee_check: { route: "POST /api/wallet/v2/fee-check" },
+    instructions: [
+      { program: "system", type: "transfer", to: WANT, lamports: 12000000 },
+      { program: "system", type: "transfer", to: FEE, lamports: 120000 },
+      { program: "spl-memo", program_id: "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr", memo: "poaswap-fee:v2:" + OFFER }] },
+});
+
+function makeHarness() {
+  const posts = [];
+  const post = async (req) => {
+    posts.push(req);
+    const path = req.path || "";
+    if (path.includes("prepare-take")) {
+      assert.equal(req.body.taker, TAKER, "prepare-take taker must be the poa1 identity");
+      assert.equal(req.body.payer, PAYER, "prepare-take must carry the Solana payer separately");
+      return prepareReply();
+    }
+    if (path.includes("fee-check")) return { state: "paid" };
+    return { ok: true, state: "reserved" };   // self-custody take and its fallback
+  };
+  let signCalls = 0;
+  const wallet = {
+    async signMessage(bytes) {
+      signCalls++;
+      assert.ok(bytes instanceof Uint8Array && bytes.length > 0, "wallet.signMessage must get the decoded message bytes");
+      const raw = Buffer.concat([Buffer.alloc(64), Buffer.from(bytes)]).toString("base64");
+      return { signature: "5" + "1".repeat(86), signedTx: raw };
+    },
+  };
+  const rpc = { async getLatestBlockhash() { return { blockhash: BH, lastValidBlockHeight: 1 }; } };
+  return { posts, post, wallet, signCalls: () => signCalls, rpc };
+}
+
+const client = (rows, filled) => ({
+  scan: { async listSwaps() { return rows; } },
+  swap: { async swapsByOfferId() { return filled; } },
+});
+
+test("bundled-buy example runs end to end against mocked responses", async () => {
+  const h = makeHarness();
+  // a real POASCAN open row: `want` is a NUMBER and the chain is top-level (want.chain would be undefined).
+  const rows = [{ offer_id: OFFER, v: 2, chain: "solana", want: 5000, maker: "poa1maker" }];
+  // A LIVE filled offer carries status "filled" (offer_state "filled", fill_final true) and NO state_label
+  // (state_label is a POAScan list-row field). The example reads offer.status, so a state_label read would fail here.
+  const filled = { offer: { offer_id: OFFER, status: "filled", offer_state: "filled", fill_final: true }, events: [{ type: "fill" }] };
+  const out = await bundledBuy({ post: h.post, wallet: h.wallet, rpc: h.rpc, taker: TAKER, payer: PAYER,
+    client: client(rows, filled) });
+
+  assert.equal(out.offer, OFFER);
+  assert.equal(h.signCalls(), 1, "exactly one bundled payment signature");
+  assert.equal(out.paid, true);
+  assert.equal(out.status, "filled");   // read off filled.offer.status, not state_label
+  assert.equal(out.done, true);
+  assert.ok(!("state_label" in filled.offer), "the live filled offer carries no state_label");
+  assert.equal(h.posts.length, 3, "prepare-take, self-custody take, fee-check");
+  assert.ok(typeof rows[0].want === "number", "the list row stores want as a number");
+});
+
+test("no open v2 Solana offer throws a clear error, not a want.chain crash", async () => {
+  const h = makeHarness();
+  const rows = [{ offer_id: "b".repeat(64), v: 1, chain: "solana", want: 5000 }];
+  await assert.rejects(
+    () => bundledBuy({ post: h.post, wallet: h.wallet, rpc: h.rpc, taker: TAKER, payer: PAYER,
+      client: client(rows, {}) }),
+    /no open v2 Solana offer/);
+});

@@ -3,12 +3,15 @@
 Read only and pure: it reads a server-info object the caller already fetched (/check, /netfacts, /status, /limits or a
 features/capabilities block) and reports the buy flow shape. No route is called. Nothing here signs, holds a key or sends payment.
 
-Feature detection is the gate. With nothing advertised the shape is v1 (the current flow), byte identical to before this module existed.
-A server opts a client into v2 by advertising a swap v2 / flow-shape flag; only then does the shape read v2.
+Feature detection is the gate. This helper only reports the historical buy-flow SHAPE (how many wallet approvals, whether a
+claim/receipt step is present); it never performs a take. With nothing advertised it reports the legacy v1 shape, byte identical to
+before this module existed. A server opts a client into v2 by advertising a swap v2 / flow-shape flag; only then does it read v2.
 
-UNVERIFIED (POASwap #196, items 1 and 2): the exact swap v2 transaction format and cancel rules, whether the buy claim/receipt step
-disappears, and the batching of cancel plus relist. Confirm against minepoa before relying on any v2 specific. Until the server states a
-concrete buy-approval count or step list, v2 reports approvals None and keeps the v1 steps, each flagged where it may collapse.
+The live take path is Swap v2 (the intent path and the bundled Solana serializer in swapintent.py / swapwallet.py); v1 is off on
+mainnet (POASWAP_V1_OFF=1). v2 has its own buy-flow shape: one wallet signature (your own wallet signs the unsigned payment the SDK
+built; on Solana the bundled seller+fee transaction), then the node broadcasts it once and writes the fill, so there is no separate
+sign_receipt or taker broadcast. The legacy v1 steps below (approve, sign_receipt, broadcast) are retained only for the v1 fallback
+report, used when nothing advertises v2 or when prefer "v1" is passed.
 """
 import re
 import time
@@ -18,7 +21,7 @@ from .timing import TRADE_STEPS
 #: The flow shape versions this module reports.
 SWAP_FLOW_VERSIONS = ("v1", "v2")
 
-#: The taker's (buyer's) steps in the current v1 flow, in order. signs: the step needs a wallet signature from YOU (the SDK never signs).
+#: The taker's (buyer's) steps in the legacy v1 flow, in order. signs: the step needs a wallet signature from YOU (the SDK never signs).
 #: read: a poll, no signature. may_collapse: a step the v2 "fewer approvals" work may fold or remove (UNVERIFIED).
 BUY_FLOW_V1_STEPS = (
     {"name": "quote", "signs": False, "read": True},
@@ -34,9 +37,25 @@ BUY_FLOW_V1_STEPS = (
 #: The signing steps of the v1 buy flow (approve, sign_receipt, broadcast): 3.
 BUY_APPROVALS_V1 = sum(1 for s in BUY_FLOW_V1_STEPS if s["signs"])
 
+#: The taker's (buyer's) steps in the live v2 (intent-path) flow, in order. One signature only: sign_payment, the single payment
+#: your own wallet signs (on Solana the bundled seller+fee transaction). The node broadcasts it and writes the fill, so there is no
+#: sign_receipt and no taker broadcast step.
+BUY_FLOW_V2_STEPS = (
+    {"name": "quote", "signs": False, "read": True},
+    {"name": "preflight", "signs": False, "read": True},
+    {"name": "prepare_take", "signs": False, "read": True},
+    {"name": "sign_payment", "signs": True, "read": False},
+    {"name": "submit_intent", "signs": False, "read": False},
+    {"name": "await_fill", "signs": False, "read": True},
+    {"name": "settled", "signs": False, "read": True},
+)
+
+#: The signing steps of the live v2 buy flow: 1 (the single bundled / self-custody payment signature).
+BUY_APPROVALS_V2 = sum(1 for s in BUY_FLOW_V2_STEPS if s["signs"])
+
 _UNVERIFIED_V2 = (
     "the swap v2 cancel rules (the offer, fill, payment and chains-update transaction shapes are now documented in the swapguard S9 contract)",
-    "whether the buy claim/receipt step disappears",
+    "the exact server-stated buy-approval count for v2 (the SDK reports one signature, the single payment, until the server states otherwise)",
     "batching of cancel plus relist",
 )
 
@@ -135,9 +154,10 @@ def swap_flow_shape(info, prefer="auto", now=None):
 
     version is "v2" when a swap_v2 or flow_shape flag reads true, or when swap_v2_from_ts is set and at or before now; a spec_version at or past
     1.1.25 alone is readiness, not v2, and is reported under detected["spec_ready"]. payer-bind is reported on its own under detected["payer_bind"]
-    (active when swap_v2_payer_bind_from_ts is at or before now), separate from the version decision. In v2, buy["approvals"] and buy["claim_step"]
-    are the server-stated values when present, else None (UNVERIFIED), and buy["steps"] stay the v1 steps with may_collapse marking the ones the
-    "fewer approvals" work may fold. Returns a plain dict; never fetches.
+    (active when swap_v2_payer_bind_from_ts is at or before now), separate from the version decision. In v2, buy["steps"] are the live v2 intent-path
+    steps (one signature, sign_payment; no sign_receipt or taker broadcast), buy["approvals"] defaults to 1 and buy["claim_step"] to False, and a
+    server-stated buy_approvals / claim_step overrides them. In v1 (the fallback) buy["steps"] are the legacy v1 steps with may_collapse markers.
+    Returns a plain dict; never fetches.
     """
     now_ts = time.time() if now is None else now
 
@@ -174,22 +194,24 @@ def swap_flow_shape(info, prefer="auto", now=None):
     want_v2 = (swap_v2 or flow_shape) and prefer != "v1"
     version = "v2" if want_v2 else "v1"
 
-    steps = [dict(s) for s in BUY_FLOW_V1_STEPS]
     if version == "v1":
+        steps = [dict(s) for s in BUY_FLOW_V1_STEPS]
         approvals = BUY_APPROVALS_V1
         claim_step = True
-        note = ("v1 shape forced (prefer v1); the server advertises v2. The current buy flow: 3 signatures (approve, sign_receipt, broadcast), claim/receipt present."
+        note = ("v1 shape forced (prefer v1); the server advertises v2. The legacy v1 buy flow: 3 signatures (approve, sign_receipt, broadcast), claim/receipt present."
                 if prefer == "v1" and (swap_v2 or flow_shape)
-                else "v1 buy flow (no swap v2 or flow-shape flag advertised): 3 signatures (approve, sign_receipt, broadcast), claim/receipt present.")
+                else "legacy v1 buy flow (no swap v2 or flow-shape flag advertised): 3 signatures (approve, sign_receipt, broadcast), claim/receipt present.")
     else:
-        approvals = _int_or_none(approvals_hit[0]) if approvals_hit else None
-        claim_step = _truthy_flag(claim_hit[0]) if claim_hit else None
-        if claim_step is False:
-            for s in steps:
-                if s["name"] == "sign_receipt":
-                    s["removed"] = True
-        note = ("v2 advertised: fewer buy approvals (POASwap #196 item 2). Approvals and claim-step are the server-stated values when present, "
-                "else UNVERIFIED (None); steps keep the v1 order with may_collapse marking the ones that may fold. Confirm against minepoa.")
+        # v2 is the live take path: the v2 intent-path step list, one signature only (sign_payment). The node broadcasts the
+        # payment and writes the fill, so there is no sign_receipt and no taker broadcast. A server-stated buy_approvals or
+        # claim_step still overrides the reported count / claim flag.
+        steps = [dict(s) for s in BUY_FLOW_V2_STEPS]
+        stated_approvals = _int_or_none(approvals_hit[0]) if approvals_hit else None
+        approvals = stated_approvals if stated_approvals is not None else BUY_APPROVALS_V2
+        claim_step = _truthy_flag(claim_hit[0]) if claim_hit else False
+        note = ("v2 (the live take path): take a v2 offer through the node's intent path. One signature: your own wallet signs the unsigned "
+                "payment the SDK built (on Solana the bundled seller + 1% fee transaction), then the node broadcasts it once and writes the fill, "
+                "so there is no sign_receipt and no taker broadcast. Confirm against minepoa.")
 
     return {
         "version": version,

@@ -1169,7 +1169,7 @@ def verify_offer_receipt(offer=None, offer_id=None, ref=None, taker=None, receip
 def self_custody_broadcast_gate(minepoa, offer, ref, taker=None, receipt=None, recv_sig=None, offer_row=None, chain_id=None,
                                 receipt_reply=None, now_ts=None, now=time.time):
     """Taker side, self-custody payment gate (0.6.8 other_taker_intent guard, plus receipt verification).
-    EXPERIMENTAL self-custody take (team #120): a self-custody taker cannot use /api/hosted/swap-intent (hosted credential required). It pays on
+    Self-custody take (team #120, confirmed by the Round 17 live buys): a self-custody taker cannot use /api/hosted/swap-intent (hosted credential required). It pays on
     the other chain itself, then submits a swap-fill through POST /api/submit with proof.recv_sig (required on mainnet).
     go is true only when the taker HOLDS a receipt whose recv_sig verifies against the want.to key and the exact offer, ref and terms,
     no other taker's intent is signed or broadcast, and the offer is open. Nobody should pay before holding a verifying receipt. Read only."""

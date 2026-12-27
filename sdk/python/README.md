@@ -42,6 +42,74 @@ d.watch_taker(offer_id, ref=ref, terms=terms, taker="poa1...", receipt=recv_sig)
 
 Full walkthrough: [run an autonomous trading agent](https://github.com/jakegallen/poascan/blob/main/docs/sdk/walkthrough.md).
 
+## Bundled Solana buy (v2)
+
+The atomic Solana bundled fee pays the seller and the 1% fee in one signed transaction. The SDK builds the unsigned bytes and your own wallet signs them; the node broadcasts the payment once through the v2 intent path. The SDK never holds a key and never sends payment.
+
+You supply four things so nothing is ever hardcoded: `post` (run an SDK-built request and return the parsed JSON), `wallet` (your signer; `sign_message(bytes)` returns `(signature, signed_tx)`), `rpc` (your own Solana client), and the two identities: `taker` is YOUR `poa1` address (the buyer) and `payer` is the Solana address that pays and signs. The default transport uses the standard library (the Python SDK has no third-party dependency, so `urllib`, not `requests`). A runnable copy is in [`examples/bundled_buy.py`](https://github.com/jakegallen/poascan/blob/main/sdk/python/examples/bundled_buy.py).
+
+```python
+import base64, json, urllib.request
+from poascan import (Client, build_v2_prepare_take, read_v2_prepare_take, plan_v2_take_payment,
+                     serialize_v2_bundled_tx, validate_v2_fill, build_v2_self_custody_take,
+                     build_v2_fee_check, read_v2_fee_check)
+
+SWAP = "https://poaswap.io"
+
+def post(req):                           # run an SDK-built request and return the parsed JSON answer (stdlib only)
+    data = json.dumps(req.get("body")).encode() if req.get("body") is not None else None
+    headers = {"content-type": "application/json", **(req.get("headers") or {})}
+    r = urllib.request.Request(SWAP + req["path"], data=data, headers=headers, method=req["method"])
+    with urllib.request.urlopen(r) as resp:
+        return json.loads(resp.read().decode())
+
+# taker: YOUR poa1 identity (the buyer).  payer: the Solana address that pays and is the only signing wallet.
+# Emblem Wallet is the recommended signer, run pinned, never installed globally:
+#   npx -y -p @emblemvault/agentwallet@3.3.0 emblemai --hustle-url https://emblemvault.ai
+def bundled_buy(post, wallet, rpc, taker, payer):
+    c = Client()
+
+    # 1. Pick an open v2 Solana offer. POAScan list rows carry `want` as a number, so read the row's top-level chain.
+    open_offers = c.scan.list_swaps(status="open", limit=50)
+    row = next((o for o in open_offers if (o.get("v") or o.get("version")) == 2 and o.get("chain") == "solana"), None)
+    if not row:
+        raise RuntimeError("no open v2 Solana offer right now")
+    offer = row["offer_id"]
+
+    # 2. Read the bundled-fee terms. taker is a poa1 address; the Solana payer is passed separately.
+    prep_reply = post(build_v2_prepare_take(offer=offer, taker=taker, payer=payer))
+    if not read_v2_prepare_take(prep_reply)["bundled_fee_supported"]:
+        raise RuntimeError("bundled fee not supported; use the separate v2/fee flow")
+
+    # 3. Plan and serialize the unsigned legacy transaction with your own fresh blockhash.
+    #    Solana get_latest_blockhash() returns a response whose .value.blockhash is the blockhash.
+    plan = plan_v2_take_payment(prep_reply, bundled_fee=True, payer=payer)
+    blockhash = str(rpc.get_latest_blockhash().value.blockhash)
+    built = serialize_v2_bundled_tx(plan, recent_blockhash=blockhash, payer=payer)
+
+    # 4. built["message"] is BASE64: decode it to bytes, then sign those bytes with your own wallet.
+    message_bytes = base64.b64decode(built["message"])
+    signature, signed_tx = wallet.sign_message(message_bytes)   # base58 signature + base64 signed wire bytes
+
+    # 5. Build and VALIDATE the signed swap-fill v2 envelope, then submit it through the node's intent path (the node
+    #    broadcasts the payment once; you never broadcast it). build_v2_self_custody_take does not validate, so check first.
+    fill = {"type": "swap-fill", "offer": offer, "v": 2, "proof": {"chain": "solana", "ref": signature, "raw": signed_tx}}
+    checked = validate_v2_fill(fill)
+    if not checked["ok"]:
+        raise RuntimeError(f"fill envelope invalid: {checked['issues']}")
+    submit = build_v2_self_custody_take(fill=fill, idempotency_key=offer)
+    post(submit)                                                # or post(submit["fallback"]) when the proxy is unsupported
+
+    # 6. Verify the bundled payment with fee-check, then read the offer. GET /swaps/{offer_id} returns {"offer","events"};
+    #    a filled offer carries status "filled" (no state_label, that is a list-row field), so read filled["offer"]["status"].
+    fc = read_v2_fee_check(post(build_v2_fee_check(offer=offer, payer=payer, txid=signature)))
+    filled = c.swap.swaps_by_offer_id(offer)
+    if fc["paid"] and (filled.get("offer") or {}).get("status") == "filled":
+        print("filled and fee paid")
+```
+
+**Never send payment outside the network. Do not retry a payment automatically.** Pay only for an offer you hold a verifying receipt for, through your own wallet.
+
 ## What is in it
 
 | Feature | What it does | Guide |

@@ -1,7 +1,7 @@
 // SDK S7 (POASwap #196 items 1, 2): swap v2 readiness and the buy flow shape, feature-detected. Pure, offline: no network.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { swapFlowShape, SWAP_FLOW_VERSIONS, BUY_FLOW_V1_STEPS, BUY_APPROVALS_V1, TRADE_STEPS } from "../src/index.js";
+import { swapFlowShape, SWAP_FLOW_VERSIONS, BUY_FLOW_V1_STEPS, BUY_APPROVALS_V1, BUY_FLOW_V2_STEPS, BUY_APPROVALS_V2, TRADE_STEPS } from "../src/index.js";
 
 test("constants: v1 steps and approval count", () => {
   assert.deepEqual([...SWAP_FLOW_VERSIONS], ["v1", "v2"]);
@@ -9,6 +9,15 @@ test("constants: v1 steps and approval count", () => {
   assert.equal(BUY_FLOW_V1_STEPS.filter((s) => s.signs).length, 3);
   assert.deepEqual(BUY_FLOW_V1_STEPS.map((s) => s.name),
     ["quote", "preflight", "approve", "take", "sign_receipt", "broadcast", "await_fill", "settled"]);
+});
+
+test("constants: v2 steps carry one signature and no receipt/broadcast", () => {
+  assert.equal(BUY_APPROVALS_V2, 1);
+  assert.equal(BUY_FLOW_V2_STEPS.filter((s) => s.signs).length, 1);
+  assert.deepEqual(BUY_FLOW_V2_STEPS.map((s) => s.name),
+    ["quote", "preflight", "prepare_take", "sign_payment", "submit_intent", "await_fill", "settled"]);
+  assert.equal(BUY_FLOW_V2_STEPS.find((s) => s.signs).name, "sign_payment");
+  assert.ok(!BUY_FLOW_V2_STEPS.some((s) => s.name === "sign_receipt" || s.name === "broadcast"));
 });
 
 test("default (nothing advertised) is v1, byte-stable shape", () => {
@@ -25,16 +34,17 @@ test("default (nothing advertised) is v1, byte-stable shape", () => {
   }
 });
 
-test("swap_v2 flag flips to v2; approvals/claimStep UNVERIFIED without server values", () => {
+test("swap_v2 flag flips to v2; v2 intent-path steps, one signature by default", () => {
   const r = swapFlowShape({ swap_v2: true });
   assert.equal(r.version, "v2");
   assert.equal(r.detected.swapV2, true);
-  assert.equal(r.buy.approvals, null);
-  assert.equal(r.buy.claimStep, null);
+  assert.equal(r.buy.approvals, 1);
+  assert.equal(r.buy.claimStep, false);
   assert.equal(r.unverified.length, 3);
-  // v1 step order kept, mayCollapse markers present
-  assert.deepEqual(r.buy.steps.map((s) => s.name), BUY_FLOW_V1_STEPS.map((s) => s.name));
-  assert.ok(r.buy.steps.find((s) => s.name === "approve").mayCollapse);
+  // the live v2 step list, not the legacy v1 steps
+  assert.deepEqual(r.buy.steps.map((s) => s.name), BUY_FLOW_V2_STEPS.map((s) => s.name));
+  assert.ok(!r.buy.steps.some((s) => s.name === "sign_receipt" || s.name === "broadcast"));
+  assert.equal(r.buy.steps.filter((s) => s.signs).length, 1);
 });
 
 test("flow_shape flag alone also flips to v2", () => {
@@ -50,17 +60,18 @@ test("nested scopes and camelCase keys detected", () => {
   assert.equal(swapFlowShape({ swap: { v2_ready: "ready" } }).version, "v2");
 });
 
-test("server-stated v2 approvals and claim_step removal", () => {
-  const r = swapFlowShape({ swap_v2: true, buy_approvals: 1, claim_step: false });
+test("server-stated v2 approvals and claim_step override the v2 defaults", () => {
+  const r = swapFlowShape({ swap_v2: true, buy_approvals: 2, claim_step: true });
   assert.equal(r.version, "v2");
-  assert.equal(r.buy.approvals, 1);
-  assert.equal(r.buy.claimStep, false);
-  assert.ok(r.buy.steps.find((s) => s.name === "sign_receipt").removed);
+  assert.equal(r.buy.approvals, 2);
+  assert.equal(r.buy.claimStep, true);
+  // the step list stays the live v2 intent-path steps, with no v1 receipt/broadcast
+  assert.deepEqual(r.buy.steps.map((s) => s.name), BUY_FLOW_V2_STEPS.map((s) => s.name));
 });
 
-test("buy_approvals rejects non-integer / negative (count stays null)", () => {
-  assert.equal(swapFlowShape({ swap_v2: true, buy_approvals: 1.5 }).buy.approvals, null);
-  assert.equal(swapFlowShape({ swap_v2: true, buy_approvals: -1 }).buy.approvals, null);
+test("buy_approvals rejects non-integer / negative (count falls back to the v2 default 1)", () => {
+  assert.equal(swapFlowShape({ swap_v2: true, buy_approvals: 1.5 }).buy.approvals, 1);
+  assert.equal(swapFlowShape({ swap_v2: true, buy_approvals: -1 }).buy.approvals, 1);
   assert.equal(swapFlowShape({ swap_v2: true, buy_approvals: "2" }).buy.approvals, 2);
 });
 
@@ -90,6 +101,7 @@ test("falsey flag values do not flip to v2", () => {
 test("returned steps are copies: mutation does not leak into constants", () => {
   const r = swapFlowShape({ swap_v2: true });
   r.buy.steps[0].name = "mutated";
+  assert.equal(BUY_FLOW_V2_STEPS[0].name, "quote");
   assert.equal(BUY_FLOW_V1_STEPS[0].name, "quote");
 });
 

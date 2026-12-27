@@ -6,7 +6,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 import poascan  # noqa: E402
-from poascan import swap_flow_shape, SWAP_FLOW_VERSIONS, BUY_FLOW_V1_STEPS, BUY_APPROVALS_V1, TRADE_STEPS  # noqa: E402
+from poascan import swap_flow_shape, SWAP_FLOW_VERSIONS, BUY_FLOW_V1_STEPS, BUY_APPROVALS_V1, BUY_FLOW_V2_STEPS, BUY_APPROVALS_V2, TRADE_STEPS  # noqa: E402
 
 
 class SwapFlowShape(unittest.TestCase):
@@ -16,6 +16,13 @@ class SwapFlowShape(unittest.TestCase):
         self.assertEqual(sum(1 for s in BUY_FLOW_V1_STEPS if s["signs"]), 3)
         self.assertEqual([s["name"] for s in BUY_FLOW_V1_STEPS],
                          ["quote", "preflight", "approve", "take", "sign_receipt", "broadcast", "await_fill", "settled"])
+
+    def test_v2_constants(self):
+        self.assertEqual(BUY_APPROVALS_V2, 1)
+        self.assertEqual(sum(1 for s in BUY_FLOW_V2_STEPS if s["signs"]), 1)
+        self.assertEqual([s["name"] for s in BUY_FLOW_V2_STEPS],
+                         ["quote", "preflight", "prepare_take", "sign_payment", "submit_intent", "await_fill", "settled"])
+        self.assertFalse(any(s["name"] in ("sign_receipt", "broadcast") for s in BUY_FLOW_V2_STEPS))
 
     def test_default_is_v1(self):
         for info in (None, {}, {"unrelated": True}, 42, "x"):
@@ -33,11 +40,11 @@ class SwapFlowShape(unittest.TestCase):
         r = swap_flow_shape({"swap_v2": True})
         self.assertEqual(r["version"], "v2")
         self.assertTrue(r["detected"]["swap_v2"])
-        self.assertIsNone(r["buy"]["approvals"])
-        self.assertIsNone(r["buy"]["claim_step"])
+        self.assertEqual(r["buy"]["approvals"], 1)
+        self.assertEqual(r["buy"]["claim_step"], False)
         self.assertEqual(len(r["unverified"]), 3)
-        self.assertEqual([s["name"] for s in r["buy"]["steps"]], [s["name"] for s in BUY_FLOW_V1_STEPS])
-        self.assertTrue(next(s for s in r["buy"]["steps"] if s["name"] == "approve")["may_collapse"])
+        self.assertEqual([s["name"] for s in r["buy"]["steps"]], [s["name"] for s in BUY_FLOW_V2_STEPS])
+        self.assertFalse(any(s["name"] in ("sign_receipt", "broadcast") for s in r["buy"]["steps"]))
 
     def test_flow_shape_flag_alone(self):
         r = swap_flow_shape({"features": {"flow_shape": "on"}})
@@ -52,14 +59,15 @@ class SwapFlowShape(unittest.TestCase):
         self.assertEqual(swap_flow_shape({"swap": {"v2_ready": "ready"}})["version"], "v2")
 
     def test_server_stated_v2(self):
-        r = swap_flow_shape({"swap_v2": True, "buy_approvals": 1, "claim_step": False})
-        self.assertEqual(r["buy"]["approvals"], 1)
-        self.assertEqual(r["buy"]["claim_step"], False)
-        self.assertTrue(next(s for s in r["buy"]["steps"] if s["name"] == "sign_receipt")["removed"])
+        r = swap_flow_shape({"swap_v2": True, "buy_approvals": 2, "claim_step": True})
+        self.assertEqual(r["buy"]["approvals"], 2)
+        self.assertEqual(r["buy"]["claim_step"], True)
+        self.assertEqual([s["name"] for s in r["buy"]["steps"]], [s["name"] for s in BUY_FLOW_V2_STEPS])
 
     def test_approvals_validation(self):
-        self.assertIsNone(swap_flow_shape({"swap_v2": True, "buy_approvals": 1.5})["buy"]["approvals"])
-        self.assertIsNone(swap_flow_shape({"swap_v2": True, "buy_approvals": -1})["buy"]["approvals"])
+        # an invalid server-stated count falls back to the v2 default of 1
+        self.assertEqual(swap_flow_shape({"swap_v2": True, "buy_approvals": 1.5})["buy"]["approvals"], 1)
+        self.assertEqual(swap_flow_shape({"swap_v2": True, "buy_approvals": -1})["buy"]["approvals"], 1)
         self.assertEqual(swap_flow_shape({"swap_v2": True, "buy_approvals": "2"})["buy"]["approvals"], 2)
 
     def test_spec_version_readiness_only(self):
@@ -83,6 +91,7 @@ class SwapFlowShape(unittest.TestCase):
     def test_steps_are_copies(self):
         r = swap_flow_shape({"swap_v2": True})
         r["buy"]["steps"][0]["name"] = "mutated"
+        self.assertEqual(BUY_FLOW_V2_STEPS[0]["name"], "quote")
         self.assertEqual(BUY_FLOW_V1_STEPS[0]["name"], "quote")
 
     def test_params_ts_activates_v2(self):

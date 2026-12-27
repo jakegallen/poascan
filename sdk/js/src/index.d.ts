@@ -535,12 +535,18 @@ export interface V2BundledFeeInfo {
 export interface V2TakePaymentPlan {
   mode: "separate_fee" | "bundled_fee"; instructions: unknown[] | null; fee_step: string;
   submit?: { ref: string; raw: string }; fee_check?: { offer: string | null; payer: string | null; chain: string; txid: string };
-  fallback?: string | null; bundled_fee_requested?: boolean; bundled_fee_supported?: boolean; reason?: string | null;
+  fallback?: string | null; bundled_fee_requested?: boolean; bundled_fee_supported?: boolean; reason?: string | null; payer_hint?: string;
+}
+// WS37 Round 17 item 7: the unsigned bundled Solana serializer. Pure, keyless; the SDK signs and sends nothing.
+export interface V2BundledTx {
+  ok: boolean; chain: "solana"; transaction: string; message: string; numSignatures: number; payer: string;
+  want: { to: string; lamports: string }; fee: { to: string; lamports: string }; memo: string; offer: string;
 }
 export declare function buildV2PrepareTake(input?: { offer: string; taker: string; payer?: string; walletLive?: boolean }): V2Request;
 export declare function readV2PrepareTake(reply: unknown, opts?: { status?: number }): V2BundledFeeInfo;
 export declare function readV2BundledFee(prepareReply: unknown): V2BundledFeeDescriptor;
-export declare function planV2TakePayment(prepareReply: unknown, opts?: { bundledFee?: boolean }): V2TakePaymentPlan;
+export declare function planV2TakePayment(prepareReply: unknown, opts?: { bundledFee?: boolean; payer?: string }): V2TakePaymentPlan;
+export declare function serializeV2BundledTx(input: unknown, opts: { recentBlockhash: string; payer?: string }): V2BundledTx;
 export declare function v2FeeNextStep(input?: { plan?: unknown; feeCheck?: unknown; paymentLanded?: unknown }): { next: "fee_check" | "done" | "wait" | "separate_fee" | "stop"; reason: string };
 // WS30 items 3 and 4: POASwap Swap v2 take routes and the 1% SOL fee flow. Pure builders and readers; the SDK signs and sends nothing.
 export interface V2Request { method: string; path: string; headers: Record<string, string>; body: Record<string, unknown> }
@@ -1088,10 +1094,14 @@ export declare function listSwaps(scan: { request: BaseClient["request"] }, opti
 export declare const SWAP_FLOW_VERSIONS: readonly ["v1", "v2"];
 /** One step of the taker's buy flow. signs: needs a wallet signature from you. read: a poll. mayCollapse / removed: v2 "fewer approvals" notes. */
 export interface BuyFlowStep { name: string; signs: boolean; read: boolean; mayCollapse?: boolean; removed?: boolean }
-/** The taker's steps in the current v1 buy flow, in order. */
+/** The taker's steps in the legacy v1 buy flow (the fallback), in order. */
 export declare const BUY_FLOW_V1_STEPS: readonly BuyFlowStep[];
 /** The signing steps of the v1 buy flow (approve, sign_receipt, broadcast): 3. */
 export declare const BUY_APPROVALS_V1: number;
+/** The taker's steps in the live v2 (intent-path) buy flow, in order. One signature only (sign_payment). */
+export declare const BUY_FLOW_V2_STEPS: readonly BuyFlowStep[];
+/** The signing steps of the live v2 buy flow (the single bundled / self-custody payment): 1. */
+export declare const BUY_APPROVALS_V2: number;
 export interface SwapFlowSource { flag: string; path: string; value: unknown; active?: boolean }
 export interface SwapFlowShape {
   version: "v1" | "v2";

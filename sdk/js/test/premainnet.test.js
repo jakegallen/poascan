@@ -15,10 +15,10 @@ const NOW_MS = 2_000_000_000_000;      // 2000000000 s
 const NOW_S = 2_000_000_000;
 
 // ---------- item 14: versions ----------
-test("WS34 14: VERSION and package.json are 0.10.2, default UA carries poascan-sdk/0.10.4", () => {
-  assert.equal(VERSION, "0.10.4");
-  assert.equal(JSON.parse(readFileSync(join(HERE, "..", "package.json"), "utf8")).version, "0.10.4");
-  assert.equal(sdkUserAgent("myapp/1.0"), "myapp/1.0 poascan-sdk/0.10.4");
+test("WS34 14: VERSION and package.json are 0.10.2, default UA carries poascan-sdk/0.10.5", () => {
+  assert.equal(VERSION, "0.10.5");
+  assert.equal(JSON.parse(readFileSync(join(HERE, "..", "package.json"), "utf8")).version, "0.10.5");
+  assert.equal(sdkUserAgent("myapp/1.0"), "myapp/1.0 poascan-sdk/0.10.5");
 });
 
 // ---------- item 12: canonical number and undefined parity ----------

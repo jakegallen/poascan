@@ -138,7 +138,24 @@ FNS = {
     "r15_bundled_shape": lambda c: _r15_bundled_shape(c.get("kwargs") or {}),
     "r15_fee_next_step": lambda c: {"next": poascan.v2_fee_next_step(plan=(c.get("kwargs") or {}).get("plan"), fee_check=(c.get("kwargs") or {}).get("fee_check"), payment_landed=(c.get("kwargs") or {}).get("payment_landed"))["next"]},
     "r15_swaps_quote": lambda c: _r15_swaps_quote(c.get("kwargs") or {}),
+    # WS37 Round 17 item 7: the unsigned bundled Solana serializer and the explicit payer option, projected to the fields both runners agree on.
+    "r17_serialize_bundled": lambda c: _r17_serialize(c.get("kwargs") or {}),
+    "r17_plan_payer": lambda c: _r17_plan_payer(c.get("kwargs") or {}),
 }
+
+
+def _r17_serialize(k):
+    # via_plan routes the reply through plan_v2_take_payment first, so the plan input path is covered too.
+    input_ = poascan.plan_v2_take_payment(k.get("reply"), bundled_fee=True, payer=k.get("payer")) if k.get("via_plan") else k.get("reply")
+    o = poascan.serialize_v2_bundled_tx(input_, recent_blockhash=k.get("recent_blockhash"), payer=k.get("payer"))
+    return {"ok": o["ok"], "transaction": o["transaction"], "message": o["message"], "want_lamports": o["want"]["lamports"],
+            "fee_lamports": o["fee"]["lamports"], "offer": o["offer"], "payer": o["payer"]}
+
+
+def _r17_plan_payer(k):
+    # payer_hint names the per-language function, so compare a boolean (identical across languages), not the free text.
+    p = poascan.plan_v2_take_payment(k.get("reply"), bundled_fee=True, payer=k.get("payer"))
+    return {"payer": p.get("fee_check", {}).get("payer"), "has_payer_hint": isinstance(p.get("payer_hint"), str)}
 
 
 def _r15_prepare_build(k):

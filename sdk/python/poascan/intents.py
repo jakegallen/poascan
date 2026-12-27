@@ -760,7 +760,7 @@ def take_path(custody=None, hosted_bearer=None, offer=None):
                 "reason": "no take path for a self-custody wallet: minepoa's take routes (POST /api/hosted/swap-take, and the coordinated POST /api/hosted/swap-intent) are hosted routes that need a hosted bearer, and no self-custody swap command is documented. Use a hosted Agent for takes until minepoa documents a self-custody take.",
                 "hosted_call": hosted, "would_send": False, "sent": False,
                 "experimental": True,
-                "experimental_path": "team #120 (minepoa operator, Dec 4 09:03 and 09:14 PT): a self-custody taker pays on the other chain itself, only after holding a maker receipt that verifies against the want.to key (self_custody_broadcast_gate), then submits a swap-fill through POST /api/submit with proof.recv_sig (build_self_custody_fill). Experimental until minepoa's self-custody take spec is live.",
+                "experimental_path": "team #120 (minepoa operator, Dec 4 09:03 and 09:14 PT): a self-custody taker pays on the other chain itself, only after holding a maker receipt that verifies against the want.to key (self_custody_broadcast_gate), then submits a swap-fill through POST /api/submit with proof.recv_sig (build_self_custody_fill). The Round 17 live buys confirmed this path; the returned experimental flag stays for compatibility.",
                 "note": "the SDK never signs, holds keys, builds a payment or sends payment"}
     if re.match(r"^(hosted|vault)$", c) or hosted_bearer is True:
         return {"status": "hosted", "supported": True, "custody": "hosted", "reason_code": None, "reason": None, "hosted_call": hosted, "would_send": False, "sent": False,

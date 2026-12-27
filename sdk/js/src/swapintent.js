@@ -637,7 +637,8 @@ const HOSTED_V2_NOTHING_PAID = Object.freeze(new Set([
   "stage_reserve_refused", "reserve_refused",
 ]));
 // Blockhash-expiry codes: a signed Solana payment's recent blockhash lives about 1 to 2 minutes; if the hosted reserve did not go out
-// in time the reservation is dead and nothing was paid, so re-sign with a fresh blockhash. Codes are UNVERIFIED against a live node.
+// in time the reservation is dead and nothing was paid, so re-sign with a fresh blockhash. The Round 17 live buys exercised the happy
+// path, not an expiry, so these blockhash-expiry codes stay UNVERIFIED against a live node.
 const HOSTED_V2_BLOCKHASH_EXPIRED = Object.freeze(new Set([
   "blockhash_expired", "tx_expired", "sol_blockhash_expired", "v2_blockhash_expired", "stale_blockhash",
 ]));
@@ -661,7 +662,7 @@ function hostedFlagOf(x, key) {
  *     payment: read the returned intent, do not resend.
  *   - nothingPaid: a reservation-stage refusal (a known reserve code, or stage "reserve" with ok:false): the payment never went out.
  *   - blockhashExpired / dead: a Solana blockhash expiry on a bring-your-own payment: the reservation is dead and nothing was paid;
- *     re-sign with a fresh blockhash (resign true). Codes UNVERIFIED.
+ *     re-sign with a fresh blockhash (resign true). The blockhash-expiry codes stay UNVERIFIED (Round 17 exercised only the happy path).
  * PURE, never throws.
  */
 export function classifyHostedV2Reply(x) {

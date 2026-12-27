@@ -350,6 +350,8 @@ ws35_light_fold_test.py
 swap_r16_item2_fills_test.py
 swap_r16_item2_round3_test.py
 swap_r16_item2_server_test.py
+ws37_sdk_serialize_test.py
+bundled_buy_example_test.py
 swap_ws37_balance_test.py
 swap_ws37_fixes_test.py
 swap_ws37_item35_test.py
