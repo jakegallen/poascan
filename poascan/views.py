@@ -544,6 +544,15 @@ ADDR_RX = re.compile(r"^poa1[1-9A-HJ-NP-Za-km-z]{20,60}$")
 ADDR_TTL, ADDR_STALE, ADDR_MAX, ADDR_EMPTY_TTL = 300, 1800, 1000, 600   # 1.26.202: 60 -> 300 s (API polling drove ~156 lookups an hour); 1.26.234: max 2000 -> 1000
 _addr_cache, _addr_inflight, _addr_lock = {}, {}, threading.Lock()
 _addr_swept = [0.0]
+# WS37 item 1/2: per-address invalidation generation for the in-memory explorer copy. A fill bumps it (invalidate_addr).
+# A read captures the generation when it STARTS; if it advanced by the time the read stores, the copy cannot be proven to
+# reflect the fill and is stored with an EXPIRED freshness stamp (a stale fallback), never fresh, so an in-flight pre-fill
+# read never overwrites the invalidation. Read and written only under POASCAN_WS37_R17_FIXES, so with the flag off this
+# map stays empty and _addr_load / address_read are byte-identical to origin/main.
+_addr_gen = {}
+def _addr_generation(a):
+    with _addr_lock:
+        return _addr_gen.get(a, 0)
 def _addr_sweep(now):
     """1.26.234: drop copies read ADDR_STALE s ago or more (address_read never returns them), at most once a minute. They
     used to stay until the cache passed ADDR_MAX, so a day of distinct lookups (prod: ~30 new addresses a minute) kept
@@ -592,6 +601,21 @@ def balance_with_account(a, bb, now=None, acc=None, acc_at=None):
     if acc is None:
         try: acc, acc_at = _AL.cached_copy(a)
         except Exception: acc, acc_at = None, None
+    if _r17_fixes_on():
+        # WS37 item 1 (flag off: the WS36 choose_balance below, byte-identical): prefer the live account balance for the
+        # served balance, so it and spendable_est are built from the SAME source (the account endpoint is current-segment
+        # and already excludes open-offer escrow). A warming, mismatched, missing-balance or already-stale account is not
+        # preferred: the explorer copy stands and apply_r17_account marks it stale when it is behind a known fill. No
+        # upstream read and no DB write here.
+        if isinstance(acc, dict) and not acc.get("warming") and acc.get("addr") in (None, a) and acc.get("balance") is not None and not acc.get("stale"):
+            ao = acc.get("as_of") if isinstance(acc.get("as_of"), dict) else None
+            acp = ao.get("height") if ao else None
+            acp = acp if isinstance(acp, int) and not isinstance(acp, bool) else None
+            ats = acc.get("as_of_ts")
+            aeff = ats if isinstance(ats, int) and not isinstance(ats, bool) else (int(acc_at) if acc_at else None)
+            return dict(bb, balance=acc.get("balance"), as_of=aeff, source=acc.get("source") or "account",
+                        stale=False, as_of_checkpoint=acp, segment=SG.CURRENT)
+        return bb
     ch = _AL.choose_balance(a, acc, acc_at, bb.get("balance"), bb.get("as_of_checkpoint"), bb.get("as_of"),
                             bb.get("segment"), SG.CURRENT, now=now)
     if not ch["use"]:
@@ -609,9 +633,13 @@ def invalidate_addr(a, now=None):
     now = time.time() if now is None else now
     try:
         with _addr_lock:
+            _addr_gen[a] = _addr_gen.get(a, 0) + 1   # bump the generation so an in-flight pre-fill read stores as stale
             hit = _addr_cache.get(a)
             if hit is not None:
-                _addr_cache[a] = (now, hit[1], hit[2])   # freshness stamp -> now (expired); copy and read-at kept
+                # expire the freshness stamp into the PAST (not to `now`, which address_read reads as fresh-for-ADDR_TTL):
+                # age becomes >= ADDR_TTL so the next read re-reads (stale-while-revalidate) while the copy and read-at
+                # stay as a stale fallback for a failed re-read.
+                _addr_cache[a] = (now - ADDR_TTL, hit[1], hit[2])
     except Exception:
         pass
 
@@ -647,11 +675,18 @@ def addr_refresh_r15(a, ip=None):
 
 def _addr_load(a, crawler=None, addr_min_s=None):
     if crawler is not None: I.CLIENT.crawler = crawler   # a background refresh keeps the request's crawler flag
+    gen0 = _addr_generation(a)   # WS37: the generation when this read starts; a fill during the read advances it (flag off: always 0)
     try:
         d = I.fetch_ondemand(f"/api/explorer/address/{a}", I.ADDR_EP, a, **({"addr_min_s": addr_min_s} if addr_min_s is not None else {}))
         empty = isinstance(d, dict) and not d.get("txs") and float(d.get("balance") or 0) == 0
         with _addr_lock:
-            now = time.time(); _addr_cache[a] = (now + (ADDR_EMPTY_TTL - ADDR_TTL if empty else 0), d, now)   # (freshness stamp, copy, read at)
+            now = time.time(); base = (ADDR_EMPTY_TTL - ADDR_TTL) if empty else 0
+            if _r17_fixes_on() and _addr_gen.get(a, 0) != gen0:
+                # WS37 item 2: a fill invalidated this address while the read was in flight, so this copy cannot be proven
+                # to reflect the fill. Store it with an EXPIRED freshness stamp (a stale fallback), never fresh; the next
+                # read refreshes and the balance selector marks it stale meanwhile.
+                base = -ADDR_TTL
+            _addr_cache[a] = (now + base, d, now)   # (freshness stamp, copy, read at)
             _addr_sweep(now)
             if len(_addr_cache) > ADDR_MAX:
                 for k, _ in sorted(_addr_cache.items(), key=lambda kv: kv[1][0])[:len(_addr_cache) - ADDR_MAX]: _addr_cache.pop(k, None)

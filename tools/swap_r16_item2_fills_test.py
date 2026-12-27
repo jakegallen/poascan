@@ -17,6 +17,11 @@ os.environ.update(POASCAN_DB=os.path.join(tmp, "r16item2.db"), POASCAN_INDEXER="
                   POA_BASE="http://127.0.0.1:9", POASCAN_SEGMENTS="1")
 os.environ.pop("POASCAN_WS36_R16_ITEM2_FILLS", None)
 os.environ.pop("POASCAN_WS36_R16_FIXES", None)
+# This suite exercises WS36 Addendum 1 (Item 2 Part 2) in isolation. WS37 (POASCAN_WS37_R17_FIXES) ALSO reads durable
+# evidence and projects independently of WS36, so its "flag off: byte-identical to origin/main" cases only hold with
+# BOTH flags off. Force WS37 off here so the suite passes whether or not the outer runner sets WS37=1; the WS37 behaviour
+# is covered by the dedicated swap_ws37_* tests. (Round 2 fix 16: scope the off cases to both flags off.)
+os.environ["POASCAN_WS37_R17_FIXES"] = "0"
 os.environ["POASCAN_SWAP_V2"] = "1"
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)

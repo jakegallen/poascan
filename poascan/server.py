@@ -170,7 +170,8 @@ def _swap_filter_r17(rows, qs):
     if mp:
         try: mpv = float(mp)
         except ValueError: raise BadRequest("max_price must be a number")
-        if mpv < 0 or mpv != mpv: raise BadRequest("max_price must be a non-negative number")
+        import math as _math
+        if mpv < 0 or not _math.isfinite(mpv): raise BadRequest("max_price must be a non-negative number")   # reject NaN and +/-inf
         out = [r for r in out if (_swap_price(r) is not None and _swap_price(r) <= mpv)]
     tk = one("takeable").lower()
     if tk:
@@ -203,6 +204,35 @@ def swap_page(rows, qs):
     lim = _n("limit")
     if lim is not None: lim = min(lim, SWAP_PAGE_MAX)
     return rows[off:(off + lim) if lim is not None else None]
+
+# WS37 item 14: ALL the /api/swaps filter + paging params. ETag folding and the last-good "default body" gate must use
+# the full set (not just status/include_expired/offset/limit), or a copy filtered by a new filter (version, chain,
+# max_price, takeable, maker) shares an ETag with another body or is stored as the default last-good copy.
+_SWAP_FILTER_KEYS = ("status", "include_expired", "offset", "limit", "version", "chain", "max_price", "takeable", "maker")
+_SWAP_FILTER_KEYS_R16 = ("status", "include_expired", "offset", "limit")   # the pre-WS37 fold set (flag off: byte-identical)
+
+def _swap_filter_keys():
+    return _SWAP_FILTER_KEYS if _r17_srv() else _SWAP_FILTER_KEYS_R16
+
+def _swap_is_filtered(p, qs):
+    """True when an /api/swaps request carries ANY filter/paging param, so its body is NOT the default last-good copy.
+    WS37 folds the new filters in too; flag off it is the pre-WS37 set (byte-identical)."""
+    return p == "/api/swaps" and any(k in qs for k in _swap_filter_keys())
+
+def _swap_etag_fold(tag, p, qs):
+    """WS37 item 14 (flag off: the pre-WS37 fold, byte-identical): fold ALL the swap filter/paging params AND the v1
+    launch state into a /api/swaps ETag, so a filtered copy or one varied only by the v1-off hiding never shares a tag
+    with another body (which would 304 the wrong one). Non-/api/swaps tags and a None tag pass through unchanged."""
+    if not (tag and p == "/api/swaps"):
+        return tag
+    if _r17_srv():
+        parts = [k + "=" + ",".join(qs[k]) for k in _SWAP_FILTER_KEYS if k in qs]
+        parts.append("v1off=" + ("1" if _v1_launch_off() else "0"))   # the launch-state hiding is applied after _cached, so fold it here
+        return 'W/"' + hashlib.sha1((tag + "|" + "|".join(parts)).encode()).hexdigest()[:20] + '"'
+    if any(k in qs for k in _SWAP_FILTER_KEYS_R16):
+        _k = "|".join(k + "=" + ",".join(qs[k]) for k in _SWAP_FILTER_KEYS_R16 if k in qs)
+        return 'W/"' + hashlib.sha1((tag + "|" + _k).encode()).hexdigest()[:20] + '"'
+    return tag
 
 _PARAMS_LAST = {}   # last non-empty params mirror copy: served if a later blob read is empty, so the mirror never goes blank
 def _params_mirror():
@@ -1702,6 +1732,17 @@ def notices_notice():
 
 from . import slotlatch as _SL   # 1.26.263: slot_latch on /api/v1/tx (pinned winner or superseded twin, else null)
 
+def _tx_local_present(tid):
+    """WS37 item 4 (local only, no upstream read): True when POAScan already holds this tx in ANY local source: the core
+    txs archive or a stored tx_detail (a fast-index-sourced row persists there too). Used so a halted lookup does not hide
+    a locally stored tx and so the pre-gate negative serve only fires when there is genuinely no local copy. Never raises."""
+    try:
+        if db.q1("SELECT 1 AS x FROM txs WHERE id=?", (tid,)):
+            return True
+        return bool(db.q1("SELECT 1 AS x FROM tx_detail WHERE id=?", (tid,)))
+    except Exception:
+        return False
+
 def tx_api(tid):
     """/api/v1/tx/<hash>: the node's detail when it answers, else POAScan's archive, else a JSON 404 with found false.
     A spent upstream budget or a busy node never turns an archived tx into an error. 1.26.89: while minepoa has the tx
@@ -1712,15 +1753,21 @@ def tx_api(tid):
     # 1.26.219: indexed copies first (stored detail, then the fast index); minepoa.com only on a miss, and not at all while
     # its tx route is Halted or Down and the archive already has the tx. source names the copy, as_of when it was read.
     _lookup_halted = not I.route_open("tx_lookup")
-    _has_arch = bool(db.q1("SELECT 1 AS x FROM txs WHERE id=?", (tid,)))
-    if _r17_srv() and _lookup_halted and not _has_arch:
-        # WS37 item 4 (flag off: this branch is skipped, byte-identical): the upstream tx lookup is halted and POAScan has
-        # no local copy. Answer immediately from local data with a 404 local negative result, retaining available:false
-        # and node:"paused" to show upstream could not confirm absence. No call to the halted route and no heavy slot, so
-        # repeated negative probes never trip 503 server busy. A tx that appears later is returned on the next request.
-        raise NotFound("transaction not confirmed (upstream lookup paused)", found=False, available=False, tx=tid,
-                       node="paused", source=None, upstream_notice=un(), hint=I._ST.HALT_NONE + " Try again after retry_after_ts.")
-    skip = _lookup_halted and _has_arch
+    if _r17_srv():
+        # WS37 item 4 (flag off: the byte-identical txs-only short-circuit below): when the lookup is halted, treat a copy
+        # in ANY local source (the txs archive OR a stored tx_detail) as present, so a tx stored only in tx_detail is
+        # served (200) instead of 404ing. Only query local sources when halted (the open-route short-circuit is kept, so
+        # flag-on behaviour adds no query on the normal open-route path either).
+        _has_arch = _lookup_halted and _tx_local_present(tid)
+        if _lookup_halted and not _has_arch:
+            # the upstream tx lookup is halted and POAScan has no local copy: answer immediately with a 404 local negative
+            # result (available:false, node:"paused"). No call to the halted route and no heavy slot (item 13 pre-gate),
+            # so repeated negative probes never trip 503. A tx that appears later is returned on the next request.
+            raise NotFound("transaction not confirmed (upstream lookup paused)", found=False, available=False, tx=tid,
+                           node="paused", source=None, upstream_notice=un(), hint=I._ST.HALT_NONE + " Try again after retry_after_ts.")
+        skip = _has_arch
+    else:
+        skip = _lookup_halted and bool(db.q1("SELECT 1 AS x FROM txs WHERE id=?", (tid,)))   # origin/main: byte-identical short-circuit
     try:
         d = I.public_tx(I.get_tx_detail(tid, node=not skip))
         if isinstance(d, dict) and d.get("id"): return dict(d, found=True, **tx_source(d), upstream_notice=None if d.get("final") else un(), slot_latch=_SL.for_detail(d))
@@ -2518,6 +2565,22 @@ class H(BaseHTTPRequestHandler):
         return True
 
     _ADDR_API_RX = re.compile(r"^/api/address/(poa1\w+)$")
+    def _tx_pregate_negative(self):
+        """WS37 item 13 (flag off: no-op): True when this is a GET/HEAD /api/tx/<hex> whose upstream lookup is halted and
+        for which POAScan has NO local copy. That is a deterministic local negative (tx_api returns a 404), so _gated runs
+        it with NO heavy slot: repeated negative probes while the heavy pool is saturated serve the 404 instead of shedding
+        to 503. Local reads only (route state + a point lookup); never raises."""
+        if not _r17_srv() or getattr(self, "command", "GET") not in ("GET", "HEAD"):
+            return False
+        try:
+            p = self._norm()
+            if not TX_API_RX.match(p):
+                return False
+            if I.route_open("tx_lookup"):
+                return False
+            return not _tx_local_present(p.rsplit("/", 1)[-1].lower())
+        except Exception:
+            return False
     def _is_address_light_path(self):
         """GET /api/v1/address/<poa1> (not /txs, /standing or the HTML page) or a single MCP get_address tools/call."""
         if getattr(self, "command", "GET") == "GET" and self._ADDR_API_RX.match(self._norm()):
@@ -2559,6 +2622,7 @@ class H(BaseHTTPRequestHandler):
         if self._ua_throttled(): return   # 1.26.287: before any slot or render
         if self._is_health() or self._is_free() or self._mcp_light() or self._is_snapshot() or self._is_moved() or self._chart_ready() or self._is_swap_status() or self._is_swap_quote() or self._is_params() or self._is_chains() or self._is_doc_ready() or self._txs_micro_hit(): return fn()
         if self._swap_cache_serve(): return   # WS28 item C1: a fresh /api/swaps or /api/swaps/<id> copy answers with no heavy slot (flag off: no-op)
+        if self._tx_pregate_negative(): return fn()   # WS37 item 13 (flag off: no-op): a halted tx lookup with no local copy serves its 404 with no heavy slot
         if self._is_address_light_path(): return self._address_gated(fn)   # 1.26.319: get_address / /api/address light copy when no heavy slot
         path = self._path_only()
         if getattr(self, "command", "GET") in ("GET", "HEAD") and not known_route(path):
@@ -2758,7 +2822,7 @@ class H(BaseHTTPRequestHandler):
             return False   # a format param (csv) has no stored copy; fall through to the 503
         r10 = _round10_srv()
         swr = _round9_on() or r10   # the filter-capable, age-bounded stale-while-revalidate branch (Round 9 or Round 10)
-        filtered = any(k in qs for k in ("status", "include_expired", "offset", "limit"))
+        filtered = any(k in qs for k in _swap_filter_keys())   # WS37 item 14 (flag off: the pre-WS37 set, byte-identical): a new filter counts as filtered, so a last-good response applies swap_filter (and 400s on a bad value) instead of ignoring it
         if filtered and not swr:
             # WS27: the stored copy is the DEFAULT body only, so a filter/paging request falls through to today's 503.
             return False
@@ -2842,7 +2906,7 @@ class H(BaseHTTPRequestHandler):
         fill (status filled, fill_txid, taker, fill_ts, ext_ref). A /api/swaps list body projects every row; a detail
         body projects its offer. A parse failure, or nothing to change, returns raw unchanged. Used by every swap body
         serve path so none can show a null or flickering fill once the durable node-fill evidence is known."""
-        if not _r16_item2_srv():
+        if not (_r16_item2_srv() or _r17_srv()):
             return raw
         try:
             b = json.loads(raw)
@@ -2851,9 +2915,21 @@ class H(BaseHTTPRequestHandler):
         try:
             if isinstance(b, list):
                 rows = SW.project_rows(b)
+                if _r17_srv():
+                    # WS37 items 5/6: a filled row from projection (or a last-good/cached copy) carries fill_value_usd,
+                    # and an open v2 row carries a fail-closed takeable, exactly as a fresh enrich() build would.
+                    try: rows = SW.r17_fill_fields(rows)
+                    except Exception: pass
+                    return json.dumps(rows, default=str)
                 return raw if rows is b else json.dumps(rows, default=str)
             if isinstance(b, dict) and isinstance(b.get("offer"), dict):
                 nb = SW.project_detail(b)
+                if _r17_srv():
+                    try:
+                        _off = nb.get("offer")
+                        if isinstance(_off, dict): SW.r17_fill_fields([_off])
+                    except Exception: pass
+                    return json.dumps(nb, default=str)
                 return raw if nb is b else json.dumps(nb, default=str)
         except Exception:
             # Round 2 fix 1: the projection itself must never 500 a served copy, but a real failure here (e.g. a missing
@@ -2932,15 +3008,13 @@ class H(BaseHTTPRequestHandler):
                 self.send(400, json.dumps(dict({"error": str(e)}, **getattr(e, "extra", {}))), "application/json",
                           {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*"})
                 return True
-            if tag and p == "/api/swaps" and any(k in qs for k in ("offset", "limit", "status", "include_expired")):
-                _k = "|".join(k + "=" + ",".join(qs[k]) for k in ("status", "include_expired", "offset", "limit") if k in qs)
-                tag = 'W/"' + hashlib.sha1((tag + "|" + _k).encode()).hexdigest()[:20] + '"'
+            tag = _swap_etag_fold(tag, p, qs)   # WS37 item 14 (flag off: the pre-WS37 fold, byte-identical): fold every filter param + the v1 launch state
             if tag:
                 mh = dict(mh, **{"ETag": tag, "Access-Control-Expose-Headers": mh["Access-Control-Expose-Headers"] + ", ETag"})
                 if tag in [t.strip() for t in (self.headers.get("If-None-Match") or "").split(",")]:
                     return self.send(304, b"", "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc})) or True
             _raw = json.dumps(rows, default=str)
-            if _round8_or_9_swap_api(p) and not (p == "/api/swaps" and any(k in qs for k in ("offset", "limit", "status", "include_expired"))):
+            if _round8_or_9_swap_api(p) and not _swap_is_filtered(p, qs):
                 _swap_lastgood_put(p, _raw)   # remember the default body for a later shed (same gate as the slot path)
             elif _round10_srv() and p == "/api/swaps":
                 _swap_lastgood_put(p, json.dumps(data, default=str))   # WS29 item 2: a filtered/paged read still refreshes last-good from the FULL list
@@ -3496,15 +3570,18 @@ class H(BaseHTTPRequestHandler):
                     if _r15_srv() and API_TXADDR_404.match(p): h503["CDN-Cache-Control"] = "no-store"   # WS35 item 2: an unavailable tx/address answer is never kept by the edge either
                     return self.send(503, json.dumps({"error": str(e)}), "application/json", h503)
                 m = AG.meta(); mh = AG.meta_headers(m)
-                try: tag = SW.etag(p) if fmt != "csv" else None   # swap list routes: weak ETag of the data (SC-010)
+                try:
+                    if _r17_srv() and p == "/api/swaps" and _status_filled_only(qs) and fmt != "csv":
+                        # WS37 item 8: the status=filled non-blocking list must NOT call SW.etag -> _cached, which can
+                        # rebuild synchronously on the request thread and re-introduce the blocking the non-blocking path
+                        # exists to avoid. Hash the already-built non-blocking rows (weak ETag), no build.
+                        tag = 'W/"' + hashlib.sha1(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()[:20] + '"'
+                    else:
+                        tag = SW.etag(p) if fmt != "csv" else None   # swap list routes: weak ETag of the data (SC-010)
                 except (SW.Busy, A.Busy) as e:
                     if self._swap_stale(p): return   # WS27 item 2
                     return self.send(503, json.dumps({"error": str(e)}), "application/json", {"X-API-Version": AG.VERSION, "Retry-After": "10", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
-                if tag and p == "/api/swaps" and any(k in qs for k in ("offset", "limit", "status", "include_expired")):
-                    # 1.26.347: fold the filter/paging params into the ETag so a filtered or paged copy never shares one
-                    # with the full list (which would 304 the wrong body); the default list keeps the base tag.
-                    _k = "|".join(k + "=" + ",".join(qs[k]) for k in ("status", "include_expired", "offset", "limit") if k in qs)
-                    tag = 'W/"' + hashlib.sha1((tag + "|" + _k).encode()).hexdigest()[:20] + '"'
+                tag = _swap_etag_fold(tag, p, qs)   # WS37 item 14 (flag off: the pre-WS37 fold, byte-identical): fold every filter param + the v1 launch state
                 if tag:
                     mh = dict(mh, **{"ETag": tag, "Access-Control-Expose-Headers": mh["Access-Control-Expose-Headers"] + ", ETag"})
                     if tag in [t.strip() for t in (self.headers.get("If-None-Match") or "").split(",")]:
@@ -3549,8 +3626,8 @@ class H(BaseHTTPRequestHandler):
                 _r15_neg = _r15_neg or _r15_addr_live   # both skip the micro cache below
                 if p in AG.DEPRECATED: hd.update(AG.deprecation_headers(p))   # 1.26.455: still served, successor named
                 _raw = json.dumps(data, default=str)
-                if _round8_or_9_swap_api(p) and not (p == "/api/swaps" and any(k in qs for k in ("offset", "limit", "status", "include_expired"))):
-                    _swap_lastgood_put(p, _raw)   # WS27 item 2: remember the default swap body to serve on a later shed/Busy
+                if _round8_or_9_swap_api(p) and not _swap_is_filtered(p, qs):
+                    _swap_lastgood_put(p, _raw)   # WS27 item 2 / WS37 item 14: remember the DEFAULT swap body only (a new-filter copy is not the default)
                 b = self.prep(_raw, "application/json")
                 if not tag and p not in MICRO_SKIP and not _r15_neg and not (_r16_item2_srv() and _ROUND8_SWAP_RX.match(p)): _micro_put(ck, b, hd)   # Round 2 fix 2: a swap read is never micro-cached under the flag, so its fill projection is always current (flag off: cached as before)
                 return self.send(200, b, "application/json", hd)

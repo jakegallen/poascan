@@ -16,6 +16,10 @@ os.environ.update(POASCAN_DB=os.path.join(tmp, "r16r3.db"), POASCAN_INDEXER="0",
                   POA_BASE="http://127.0.0.1:9", POASCAN_SEGMENTS="1")
 os.environ.pop("POASCAN_WS36_R16_ITEM2_FILLS", None)
 os.environ.pop("POASCAN_WS36_R16_FIXES", None)
+# WS37 also writes durable node-fill evidence (record_node_fill works under POASCAN_WS37_R17_FIXES too, for item 3), so
+# this WS36 suite's "off: record_node_fill is a no-op" cases only hold with BOTH flags off. Force WS37 off here; the WS37
+# durable-evidence behaviour is covered by the dedicated swap_ws37_* tests. (Round 2 fix 16: scope off cases both-off.)
+os.environ["POASCAN_WS37_R17_FIXES"] = "0"
 os.environ["POASCAN_SWAP_V2"] = "1"
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)

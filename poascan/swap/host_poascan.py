@@ -5,6 +5,11 @@ from html import escape as E   # noqa: F401  (re-exported)
 # ---- storage: one SQLite database; the module owns the swaps and swap_events tables, and reads two host blobs (fx, chains) ----
 from .. import db as _db
 q, q1, write, get_blob, put_blob = _db.q, _db.q1, _db.write, _db.get_blob, _db.put_blob
+def release():
+    """Release this thread's SQLite connection (the host door for a background swap worker, so the swap package never
+    imports the top-level db directly). Never raises."""
+    try: _db.release()
+    except Exception: pass
 
 # ---- cache decorator (key, ttl seconds) ----
 from .. import analytics as _A
@@ -198,18 +203,28 @@ def swap_r17_fixes_on():
     return _V2.r17_fixes_on()
 import threading as _threading
 _fill_seen_lock = _threading.Lock()
-_fill_seen = {}   # addr -> newest fill_ts already invalidated on, so identical evidence does not re-invalidate (WS37)
+_fill_seen = {}   # (addr, fill_id) -> last seen second, so the SAME fill does not re-invalidate the SAME address (WS37)
 _ADDR_PREFIX = "poa1"
-def note_swap_fill(addrs, fill_ts=None):
+def note_swap_fill(addrs, fill_ts=None, fill_id=None):
     """WS37 item 1 (flag off: no-op): a fill was indexed or recorded for these addresses (maker and taker). Invalidate
     the cached explorer and account balance for each so the next read refreshes to the post-trade value, keeping the
-    last-known value as a stale fallback. Idempotent: an address is invalidated only when fill_ts is newer than the last
-    fill already seen for it, so repeated identical evidence does not trigger repeated refreshes. A taker learned later
-    is simply passed in on the later call and invalidated then. No upstream read and no DB write. Never raises."""
+    last-known value as a stale fallback. Round 2 fix 4: dedupe by the fill TRANSACTION and the address (fill_id, the
+    fill txid), not by a per-second timestamp. The old ts dedupe missed two distinct fills in the same second and an
+    older fill discovered later, and a missing fill_ts defaulted to now and then suppressed later real fills; keying on
+    (addr, fill_id) fixes all three. A taker learned later is passed in on the later call and invalidated then, and the
+    same fill seen again (same txid) does not re-invalidate. When no fill_id is given it always invalidates (it cannot
+    prove the fill is a repeat). No upstream read and no DB write. Never raises."""
     if not swap_r17_fixes_on():
         return
     import time as _time
-    ts = int(fill_ts) if isinstance(fill_ts, (int, float)) and not isinstance(fill_ts, bool) and fill_ts > 0 else int(_time.time())
+    now = int(_time.time())
+    fid = fill_id if (isinstance(fill_id, str) and fill_id.strip()) else None
+    ts = int(fill_ts) if isinstance(fill_ts, (int, float)) and not isinstance(fill_ts, bool) and fill_ts > 0 else None
+    # The dedupe identity is the fill txid when known (Round 2 fix 4: two fills in the same second get distinct keys, and
+    # an older fill discovered later still invalidates), else the real fill_ts (so identical repeated evidence does not
+    # re-invalidate), else None (no identity to dedupe on: always invalidate, never defaulting to now and suppressing a
+    # real later fill).
+    dkey = fid if fid is not None else (("ts:%d" % ts) if ts is not None else None)
     uniq = []
     for a in (addrs or []):
         a = a.strip() if isinstance(a, str) else ""
@@ -218,8 +233,12 @@ def note_swap_fill(addrs, fill_ts=None):
     to_invalidate = []
     with _fill_seen_lock:
         for a in uniq:
-            if ts > _fill_seen.get(a, 0):
-                _fill_seen[a] = ts
+            if dkey is None:
+                to_invalidate.append(a)
+                continue
+            key = (a, dkey)
+            if key not in _fill_seen:
+                _fill_seen[key] = now
                 to_invalidate.append(a)
         if len(_fill_seen) > 8192:
             for k in sorted(_fill_seen, key=lambda k: _fill_seen[k])[:len(_fill_seen) - 8192]:

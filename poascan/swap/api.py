@@ -139,11 +139,36 @@ def _r17_fill_takeable(rows, now=None):
             if intents is not None:
                 try:
                     r.update(fields(intents, r.get("chain"), r.get("expires_ts"), now))
+                    if isinstance(r.get("takeable"), bool) and "reservation_stale" not in r:
+                        r["reservation_stale"] = False   # the cached peek decided: say so explicitly (consistent shape)
                 except Exception:
                     pass
         if not isinstance(r.get("takeable"), bool):
             r["takeable"] = False
             r["reservation_stale"] = True
+
+def r17_fill_fields(rows):
+    """WS37 items 5 and 6 (only called with the flag on): the serve-time, read-only completeness pass for offer rows that
+    became filled through the monotonic projection, or arrived as a last-good / stored-row / cached copy, so they carry
+    the SAME fields enrich() adds: fill_value_usd on every filled row (the paid amount times the USD price per unit,
+    preferring fill_usd then the cached reference) and a fail-closed boolean takeable on every OPEN v2 row still missing
+    one. Reads the cached FX once; no upstream read, no DB write. Mutates and returns the same list; never raises."""
+    if not _r17() or not rows:
+        return rows
+    try:
+        _fx = S.fx() or {}
+    except Exception:
+        _fx = {}
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        if (r.get("status") == "filled" or r.get("fill_final") is True) and r.get("fill_value_usd") is None:
+            r["fill_value_usd"] = _fill_value_usd(r, _fx)
+    try:
+        _r17_fill_takeable(rows)
+    except Exception:
+        pass
+    return rows
 
 def _fill_value_usd(r, fx):
     """WS37 item 6 (pure): the USD value of a filled swap = the paid amount (want) times the USD price per unit of the
@@ -1218,6 +1243,9 @@ def stored_row_detail(oid, now=None):
         _apply_v2_outcome([offer], _safe_params(), now)   # local read-time state_label (Settling / Released / Refunded); no upstream read
     except Exception:
         pass
+    if _r17():
+        try: r17_fill_fields([offer])   # WS37 items 5/6: fill_value_usd + fail-closed takeable on the stored-row detail too
+        except Exception: pass
     offer["node_state_stale"] = True
     ev = [{k: e[k] for k in ("txid", "kind", "addr", "ts", "final")} for e in S.events(oid) if not e.get("dropped")]
     return apply_detail_version({"offer": offer, "events": ev})
@@ -1399,6 +1427,9 @@ def _kick_rebuild(path, now=None):
     with _rc_lock:
         if now - _nb_rebuild.get(path, 0) < CACHE_TTL:
             return
+        lk = _rc_build.get(path)
+        if lk is not None and lk.locked():
+            return   # Round 2 fix (item 8): a build is already running for this path; do not start a second
         _nb_rebuild[path] = now
     try:
         threading.Thread(target=lambda: _safe_cached(path), name="r17-swaps-rebuild", daemon=True).start()
@@ -1407,24 +1438,35 @@ def _kick_rebuild(path, now=None):
 def _safe_cached(path):
     try: _cached(path)
     except Exception: pass
+    finally:
+        # Round 2 fix (item 9): a background rebuild worker releases its own SQLite connection when it ends, so these
+        # threads do not leak connections under load.
+        try:
+            rel = getattr(H, "release", None)
+            if rel: rel()
+        except Exception:
+            pass
 
 def swaps_nonblocking(now=None):
     """WS37 item 2 (P1, only called with the flag on): the /api/swaps list body with NO blocking upstream call and NO
     wait on a rebuild, for a status=filled request and the quote's offer list. Prefer a fresh cached copy; else serve the
-    previous cached snapshot and kick one background rebuild; else fall back to the local store rows (store.swaps_all,
-    already monotonically projected). Returns (rows, is_list). Local only; never raises."""
+    previous cached snapshot and kick one background rebuild; else fall back to the local store rows (store.swaps_all).
+    Round 2 fix (item 8): every returned list is run through S.project_rows, so a newly filled offer reads filled even
+    off a snapshot built before the durable fill evidence landed, and the cold-cache fallback also kicks ONE background
+    rebuild so the cache warms instead of only ever serving store rows. Returns (rows, is_list). Local only; never raises."""
     now = time.time() if now is None else now
     try:
         fr = cached_fresh("/api/swaps")
         if fr is not None:
-            return fr[0], fr[1]
+            return (S.project_rows(fr[0]) if fr[1] else fr[0]), fr[1]
         with _rc_lock:
             hit = _rc.get("/api/swaps")
         if hit is not None and hit[2] and hit[2][1]:
             _kick_rebuild("/api/swaps", now)
-            return [S.effective(dict(r), now) for r in hit[2][0]], True
+            return S.project_rows([S.effective(dict(r), now) for r in hit[2][0]]), True
     except Exception:
         pass
+    _kick_rebuild("/api/swaps", now)   # cold cache: warm it in the background rather than only ever serving store rows
     return S.swaps_all(), True
 
 def detail_lastgood_stale(oid, body_json):

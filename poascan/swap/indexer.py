@@ -555,10 +555,13 @@ def _discover_node_fill(offer, d, now):
     txid = (row.get("fill_txid") or disc).lower()   # note 4: all durable fields follow the txid that ends up on the row (the stored one wins, never a mix)
     taker = row.get("taker") or ns.get("taker") or _local_taker(txid)   # fix 5: the node body carries no taker; derive it from the fill tx locally
     fill_ts = row.get("fill_ts") or _local_fill_ts(txid)
-    H.write("UPDATE swaps SET status='filled', fill_txid=COALESCE(NULLIF(fill_txid,''), ?), taker=COALESCE(NULLIF(taker,''), ?), "
-            "fill_ts=COALESCE(fill_ts, ?), updated=? WHERE offer_id=? AND COALESCE(status,'') NOT IN ('cancelled','refunded')",
-            (txid, taker, fill_ts, now, offer))
     ext = row.get("ext_ref") or _local_ext_ref(txid, row.get("chain"))
+    # WS37 item 3/11: persist ext_ref on the swaps row too (not only in durable evidence), so the write that FIRST marks
+    # this node-filled row filled never leaves a filled row served with ext_ref null when a local ext_ref is known.
+    # Monotonic (COALESCE, only where null/empty, never a regress); no upstream read.
+    H.write("UPDATE swaps SET status='filled', fill_txid=COALESCE(NULLIF(fill_txid,''), ?), taker=COALESCE(NULLIF(taker,''), ?), "
+            "fill_ts=COALESCE(fill_ts, ?), ext_ref=COALESCE(NULLIF(ext_ref,''), ?), updated=? WHERE offer_id=? AND COALESCE(status,'') NOT IN ('cancelled','refunded')",
+            (txid, taker, fill_ts, ext, now, offer))
     S.record_node_fill(offer, txid, taker, fill_ts, ext, source="node", now=now)   # fix 4: anchor the fill now (partial ok); completed on a later pass
     return txid
 
@@ -847,7 +850,7 @@ def job_node_states(now=None):
             H.write("UPDATE swaps SET node_checked=?, node_err=? WHERE offer_id=?", (now, type(e).__name__, oid))
             break
         st = apply_node(oid, d, now); n += 1
-        if _r16_item2() and st == "filled":   # WS36 Addendum 1 (Item 2 Part 2): discover the fill txid from this same body (no extra read)
+        if (_r16_item2() or _r17_ix()) and st == "filled":   # WS36 Addendum 1 / WS37 item 3+11: discover the fill txid + ext_ref from this same body (no extra read) so a node-filled row carries ext_ref on the first filled response
             try: _discover_node_fill(oid, d, now)
             except Exception: pass
         time.sleep(0.5)
@@ -1116,7 +1119,7 @@ def resolve(offer, now=None):
         a = (r.get("asset") or "").upper(); fx = H.get_blob("fx")[0] or {}; rate = 1.0 if a == "USDC" else fx.get(a)
         if rate and now - (w["ts"] or 0) < 3 * 3600:   # only near fill time; older fills fall back to the current reference
             H.write("UPDATE swaps SET fill_usd=? WHERE offer_id=? AND fill_usd IS NULL", (rate, offer))
-        if _r16_item2():   # WS36 Addendum 1 (Item 2 Part 2): mirror a complete resolve-set fill into the durable evidence (no-op when incomplete)
+        if _r16_item2() or _r17_ix():   # WS36 Addendum 1 / WS37 item 3+4: mirror a complete resolve-set fill into durable evidence (no-op when incomplete) and, under WS37, invalidate the maker/taker balance caches through record_node_fill -> note_swap_fill
             from . import store as S
             rr = H.q1("SELECT taker, fill_txid, fill_ts, ext_ref FROM swaps WHERE offer_id=?", (offer,)) or {}
             S.record_node_fill(offer, rr.get("fill_txid"), rr.get("taker"), rr.get("fill_ts"), rr.get("ext_ref"), source="resolve", now=now)

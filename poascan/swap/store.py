@@ -106,7 +106,7 @@ def record_node_fill(offer_id, fill_txid, taker, fill_ts, ext_ref, source="node"
     later call never clobbers a stored non-null field with null (COALESCE keeps the first good value). No-op returning
     False with the flag off, a bad offer id, an absent/malformed txid, or when a request-path write was refused
     (db.try_write returned False). Never raises."""
-    if not _r16_item2() or not (isinstance(offer_id, str) and offer_id):
+    if not (_r16_item2() or _r17()) or not (isinstance(offer_id, str) and offer_id):   # WS37 item 3/11: write durable evidence under WS37 too, so ext_ref surfaces on the first filled response
         return False
     txid, taker, fill_ts, ext_ref = _clean_fill_ev(fill_txid, taker, fill_ts, ext_ref)
     if not txid:
@@ -131,7 +131,7 @@ def record_node_fill(offer_id, fill_txid, taker, fill_ts, ext_ref, source="node"
             hook = getattr(H, "note_swap_fill", None)
             if hook:
                 mr = H.q1("SELECT maker FROM swaps WHERE offer_id=?", (offer_id,))
-                hook([x for x in ((mr or {}).get("maker"), taker) if x], fill_ts)
+                hook([x for x in ((mr or {}).get("maker"), taker) if x], fill_ts, fill_id=txid)   # Round 2 fix 4: dedupe by fill txid + address
         except Exception:
             pass
     return ok is not False   # Round 2 note: a request-path write refused by a held lock returns False, not success
@@ -182,7 +182,11 @@ def project_fill(r, ev):
         # WS37 item 3 (flag off: skipped, byte-identical): the monotonic Filled label as the final read-time step, even
         # for a filled row with no separate durable evidence. A terminal cancel or refund is preserved.
         base = out if out is not None else r
-        if base.get("status") not in ("cancelled", "refunded") and (base.get("status") == "filled" or base.get("fill_final") is True):
+        # Round 2 fix 10 (funds-related): a refunded dead fill keeps status 'filled' but its money-facing label is
+        # 'Refunded' (outcome refunded_dead_fill, set by the v2 outcome pass). The monotonic Filled relabel must NOT
+        # clobber that, so a re-projected last-good/cached copy of a refunded dead fill is never shown as plain Filled.
+        _refunded = base.get("outcome") == "refunded_dead_fill" or base.get("state_label") == "Refunded"
+        if base.get("status") not in ("cancelled", "refunded") and not _refunded and (base.get("status") == "filled" or base.get("fill_final") is True):
             if base.get("status") != "filled" or base.get("state_label") != "Filled" or base.get("node_state") != "filled":
                 out = dict(base)
                 out["status"], out["state_label"], out["node_state"] = "filled", "Filled", "filled"
@@ -233,9 +237,12 @@ def addr_change_ts(a):
     # as fresh. Cheap local reads; no upstream read, no DB write.
     nf = H.q1("SELECT MAX(COALESCE(fill_ts,0)) AS f FROM swap_node_fills WHERE taker=? "
               "OR offer_id IN (SELECT offer_id FROM swaps WHERE maker=? OR taker=?)", (a, a, a))
+    # Round 2 fix 5: also count a local swap-fill or swap-cancel EVENT whose addr is this address directly (e.addr), so a
+    # taker (or maker) known only from a just-archived event, before the swaps row records it, is not missed; dropped
+    # events are ignored. This is what let a pre-trade balance read as fresh for a taker the row had not yet picked up.
     ev = H.q1("SELECT MAX(COALESCE(ts,0)) AS t FROM swap_events e WHERE e.kind IN ('swap-fill','swap-cancel') "
-              "AND e.offer_id IN (SELECT offer_id FROM swaps WHERE maker=? OR taker=? "
-              "UNION SELECT offer_id FROM swap_node_fills WHERE taker=?)", (a, a, a))
+              "AND COALESCE(e.dropped,0)=0 AND (e.addr=? OR e.offer_id IN (SELECT offer_id FROM swaps WHERE maker=? OR taker=? "
+              "UNION SELECT offer_id FROM swap_node_fills WHERE taker=?))", (a, a, a, a))
     return max(base, int((nf or {}).get("f") or 0), int((ev or {}).get("t") or 0))
 def addr_rows(a, limit=20, offset=0):
     """1.26.451: those offers, newest first, with the read-time status (effective). Round 2 fix 9: with the flag on also

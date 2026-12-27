@@ -21,12 +21,45 @@ _cache = {}   # addr -> (fresh_until, doc, read_at, err)
 _inflight = {}
 ACCOUNT_MAX = 4096
 
+# WS37 item 9: a bounded pool for the background account refreshes, so a burst of distinct addresses can never spawn an
+# unbounded number of threads. A refresh that cannot claim a worker is skipped (the caller serves the last-known value
+# with timed_out True and a refresh hint), never queued. Only used on the WS37 bounded-read path.
+REFRESH_MAX = 4
+_refresh_sem = threading.BoundedSemaphore(REFRESH_MAX)
+
+def _bg_load(a, ip, crawler):
+    """WS37 item 9: run _load on a bounded background worker carrying the triggering request's client context (so
+    indexer.fetch_ondemand keeps the per-client upstream budget instead of seeing ip=None), and release the thread's
+    SQLite connection and the pool slot when done. Never raises."""
+    try:
+        try:
+            if ip is not None:
+                I.CLIENT.ip = ip
+            I.CLIENT.crawler = bool(crawler)
+        except Exception:
+            pass
+        _load(a)
+    finally:
+        try:
+            from . import db as _db
+            _db.release()
+        except Exception:
+            pass
+        try:
+            _refresh_sem.release()
+        except ValueError:
+            pass
+
 # WS37 item 1: per-address generation counter. A fill bumps it (invalidate). A refresh captures the generation when it
 # STARTS; if the generation advanced by the time it stores, the result cannot be proven to reflect the fill and is
 # cached stale, so a refresh that began before a fill never stores its pre-fill document as fresh. Read and written only
 # under POASCAN_WS37_R17_FIXES (invalidate is a no-op with the flag off), so with the flag off this map stays empty and
 # _load is byte-identical to origin/main.
 _gen = {}
+# WS37 item 3: addresses that a fill just invalidated and that may take ONE post-fill account refresh bypassing the
+# per-address ACCOUNT_MIN_S floor (the other upstream caps still apply). One-shot: _load pops it. Written only under the
+# flag (invalidate is a no-op off), so off this set stays empty and _load is byte-identical.
+_force_refresh = set()
 
 def _r17_on():
     try:
@@ -50,9 +83,15 @@ def invalidate(a, now=None):
     now = time.time() if now is None else now
     with _lock:
         _gen[a] = _gen.get(a, 0) + 1
+        _force_refresh.add(a)   # WS37 item 3: the next read may bypass ACCOUNT_MIN_S once (post-fill refresh)
+        if len(_force_refresh) > ACCOUNT_MAX:
+            _force_refresh.clear()
         hit = _cache.get(a)
         if hit is not None:
-            _cache[a] = (now, hit[1], hit[2], hit[3])   # expire freshness; keep doc/read_at as a stale fallback
+            doc = hit[1]
+            if isinstance(doc, dict) and not doc.get("stale"):
+                doc = dict(doc, stale=True)   # mark the retained document stale in the meantime (item 3)
+            _cache[a] = (now, doc, hit[2], hit[3])   # expire freshness; keep the (now stale) doc/read_at as a fallback
 
 
 def _num(v):
@@ -122,19 +161,48 @@ def _sweep(now):
 
 def _load(a):
     gen0 = generation(a)   # WS37: the generation when this read starts; a fill during the read advances it (flag off: always 0)
+    forced = False
+    if _r17_on():
+        with _lock:
+            forced = a in _force_refresh
+            if forced:
+                _force_refresh.discard(a)   # one-shot post-fill refresh (item 3)
     try:
-        raw = I.fetch_ondemand(f"/api/account/{a}", ACCOUNT_EP, a)
+        # WS37 item 3: a post-fill refresh bypasses the ACCOUNT_MIN_S per-address floor ONCE (addr_min_s=0), within the
+        # existing per-client, endpoint and global on-demand budgets. Every other read keeps the ACCOUNT_MIN_S floor.
+        raw = I.fetch_ondemand(f"/api/account/{a}", ACCOUNT_EP, a, **({"addr_min_s": 0} if forced else {}))
         doc = parse(raw, a)
         err = None if doc else "empty account view"
         with _lock:
             now = time.time()
-            if doc is not None and _r17_on() and _gen.get(a, 0) != gen0:
-                # WS37 item 1: a fill landed while this read was in flight; it cannot be proven to reflect the fill, so
-                # cache it stale. The next read (generation now matching) serves the real post-fill value as fresh.
-                doc = dict(doc, stale=True)
-            _cache[a] = (now + ACCOUNT_TTL, doc, now, err)
+            if not _r17_on():
+                _cache[a] = (now + ACCOUNT_TTL, doc, now, err)   # byte-identical to origin/main when the flag is off
+                _sweep(now)
+                return doc, err, now
+            usable = isinstance(doc, dict) and not doc.get("warming")
+            prev = _cache.get(a)
+            if usable and _gen.get(a, 0) != gen0:
+                # WS37 item 1/6: a fill landed while this read was in flight; it cannot be proven to reflect the fill, so
+                # cache it STALE and expire its freshness NOW (fresh_until = now) so the next read refreshes instead of
+                # serving this copy fresh for the full TTL. Return the stale-marked copy, not the original doc.
+                sdoc = dict(doc, stale=True)
+                _cache[a] = (now, sdoc, now, err)
+                _sweep(now)
+                return sdoc, err, now
+            if usable:
+                _cache[a] = (now + ACCOUNT_TTL, doc, now, err)
+                _sweep(now)
+                return doc, err, now
+            # WS37 item 6: a warming or failed read must NOT overwrite the last good document with a warming/None copy.
+            # Keep the last good document as a stale fallback (freshness expired so the next read refreshes), and return
+            # it to the caller rather than None/warming.
+            if prev is not None and prev[1] is not None and not prev[1].get("warming"):
+                _cache[a] = (now, dict(prev[1], stale=True), prev[2], err)
+                _sweep(now)
+                return prev[1], err, prev[2]
+            _cache[a] = (now + ACCOUNT_TTL, doc, now, err)   # no prior good copy to keep: store what we have
             _sweep(now)
-        return doc, err, now
+            return doc, err, now
     except Exception as e:
         return None, str(e), None
     finally:
@@ -204,14 +272,27 @@ def account_read_bounded(a, timeout_s=3.0, force=False):
         if mine:
             ev = _inflight[a] = threading.Event()
     if mine:
-        try:
-            threading.Thread(target=_load, args=(a,), name="r17-account-bounded", daemon=True).start()
-        except Exception:
+        ip = getattr(I.CLIENT, "ip", None)        # WS37 item 9: carry the request's client context onto the worker
+        crawler = bool(getattr(I.CLIENT, "crawler", False))
+        if _refresh_sem.acquire(blocking=False):
+            try:
+                threading.Thread(target=_bg_load, args=(a, ip, crawler), name="r17-account-bounded", daemon=True).start()
+            except Exception:
+                try: _refresh_sem.release()
+                except ValueError: pass
+                with _lock:
+                    ev2 = _inflight.pop(a, None)
+                if ev2:
+                    ev2.set()
+                return (hit[1] if hit else None), "refresh start failed", (hit[2] if hit else None), True
+        else:
+            # WS37 item 9: the bounded refresh pool is saturated; do not spawn another thread. Release the single-flight
+            # claim and serve the last-known value with timed_out True so the balance selector marks it stale + pending.
             with _lock:
                 ev2 = _inflight.pop(a, None)
             if ev2:
                 ev2.set()
-            return (hit[1] if hit else None), "refresh start failed", (hit[2] if hit else None), True
+            return (hit[1] if hit else None), None, (hit[2] if hit else None), True
     try:
         fired = ev.wait(max(0.0, float(timeout_s)))
     except Exception:
