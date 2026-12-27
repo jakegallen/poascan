@@ -139,7 +139,7 @@ def record_node_fill(offer_id, fill_txid, taker, fill_ts, ext_ref, source="node"
 def node_fills(oids):
     """{offer_id: {fill_txid, taker, fill_ts, ext_ref}} durable node-fill evidence for these ids, the ONE shared source
     for the monotonic projection. Read only; empty with the flag off, no ids, or on error."""
-    if not _r16_item2():
+    if not (_r16_item2() or _r17()):   # WS37 item 3: the read projection reads durable evidence to surface ext_ref too (flag off: {})
         return {}
     ids = [o for o in dict.fromkeys(oids) if isinstance(o, str) and o]
     if not ids:
@@ -157,7 +157,7 @@ def node_fills(oids):
 
 def node_fill(oid):
     """The durable node-fill evidence for one offer, or None (flag off, unknown, or error)."""
-    if not (_r16_item2() and oid):
+    if not ((_r16_item2() or _r17()) and oid):   # WS37 item 3: also serve the read projection so ext_ref surfaces on the first filled response
         return None
     return node_fills([oid]).get(oid)
 
@@ -193,7 +193,11 @@ def project_rows(rows):
     returns rows unchanged (and reads nothing) with the flag off, so every list read path is byte-identical."""
     if (not _r16_item2() and not _r17()) or not rows:
         return rows
-    ev = node_fills([r.get("offer_id") for r in rows if isinstance(r, dict)]) if _r16_item2() else {}
+    # WS36 reads durable node-fill evidence to project status and backfill fill_txid/taker/fill_ts/ext_ref. WS37 item 3
+    # reads it too (independently of WS36), so ext_ref from the durable swap_node_fills row is surfaced on the FIRST
+    # filled response, not only after WS36 is on; project_fill only fills a null field, so a known ext_ref is never
+    # nulled and no upstream read happens.
+    ev = node_fills([r.get("offer_id") for r in rows if isinstance(r, dict)]) if (_r16_item2() or _r17()) else {}
     if not ev and not _r17():
         return rows
     return [project_fill(r, ev.get(r.get("offer_id"))) if isinstance(r, dict) else r for r in rows]
@@ -253,7 +257,7 @@ def offer(oid):
         return None
     r = effective(r)
     if _r16_item2() or _r17():
-        r = project_fill(r, node_fill(oid) if _r16_item2() else None)   # WS36 Addendum 1 / WS37: the shared monotonic projection (flag off: no-op)
+        r = project_fill(r, node_fill(oid) if (_r16_item2() or _r17()) else None)   # WS36 Addendum 1 / WS37 item 3: the shared monotonic projection with durable node-fill evidence (ext_ref surfaced; flag off: no-op)
     return r
 def statuses(ids):
     """WS33 item 3: current read-time status for a batch of offer ids, as {offer_id: status}, in one local query. For

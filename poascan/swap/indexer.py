@@ -111,6 +111,12 @@ def _r16_item2():
     f = getattr(H, "swap_r16_item2_fills_on", None)
     return bool(f()) if f else False
 
+def _r17_ix():
+    """WS37: whether the Round 17 fixes are on, via the host hook (a host without it reads off, so the indexer stays
+    byte-identical to origin/main 8fe804c1)."""
+    f = getattr(H, "swap_r17_fixes_on", None)
+    return bool(f()) if f else False
+
 def _fast_index_frozen():
     """WS36 Addendum 1 (Item 2 Part 2): True when the Fast index frozen guard reports the external index frozen. Only the
     bounded fill reconciliation consults it, and only under the Addendum 1 flag, so a host without the hook reads off."""
@@ -858,6 +864,9 @@ def job_swaps():
         log.warning("/api/swaps: %s", e)
     ingest_events(now)
     backfill_offer_fields(now)
+    if _r17_ix():   # WS37 item 3 (flag off: skipped, byte-identical): reconcile from local evidence NOW, before the slow node reads
+        try: _r17_early_local_reconcile(now)
+        except Exception as e: log.warning("r17 early reconcile: %s", type(e).__name__)
     try: job_node_states(now)
     except Exception as e: log.warning("node states: %s", type(e).__name__)
     if getattr(H, "swap_v2_round10_on", None) and H.swap_v2_round10_on():   # WS29 item 4: recover thin-body cancels (off by default)
@@ -875,6 +884,27 @@ def job_swaps():
         try: _recover_node_fills(now)       # fix 6: recover node-filled offers with null fill fields (the Round 16 case) from local data
         except Exception as e: log.warning("fill recover: %s", type(e).__name__)
         try: _reconcile_frozen_fills(now)   # fix 3/7/8: complete ext_ref while the Fast index is frozen (local + already-cached only)
+        except Exception as e: log.warning("fill reconcile: %s", type(e).__name__)
+
+def _r17_early_local_reconcile(now):
+    """WS37 item 3 (only called with the flag on): run the LOCAL-ONLY fill reconciliation early in the cycle, right after
+    ingest_events archived any new local swap txs and before the slow per-offer node reads, so local fill evidence (a
+    filled row's ext_ref, a node-filled row missing its fill fields, a filled row not yet in durable evidence) surfaces
+    within the same cycle instead of waiting a cadence for upstream work. Reuses the same bounded, rotating-cursor passes;
+    local and already-cached reads only, no upstream read, the per-run caps unchanged. The late maintenance block still
+    runs and is idempotent, so the only change is that local evidence is applied sooner. Never raises past each guard."""
+    for r in H.q("SELECT s.offer_id, s.fill_txid, s.chain, e.json AS body FROM swaps s JOIN swap_events e ON e.txid=s.fill_txid WHERE s.status='filled' AND (s.ext_ref IS NULL OR s.ext_ref='')"):
+        if _r16_ix():
+            ref = ext_ref_v2_stored(r["fill_txid"], r["body"], r["chain"], on_conflict=_log_ref_conflict)
+        else:
+            ref = _ref_from_stored(r["fill_txid"], r["body"])   # local swap_events and tx_detail only, no upstream call
+        if ref: H.write("UPDATE swaps SET ext_ref=? WHERE offer_id=?", (ref, r["offer_id"]))
+    if _r16_item2():   # the durable node-fill passes are a WS36 feature; in prod the WS36 flag is on, so they run early too
+        try: _recover_node_fills(now)       # recover a node-filled row with null fill fields from local data
+        except Exception as e: log.warning("fill recover: %s", type(e).__name__)
+        try: _mirror_fills(now)             # mirror a filled row into durable evidence (partial ok)
+        except Exception as e: log.warning("fill mirror: %s", type(e).__name__)
+        try: _reconcile_frozen_fills(now)   # complete ext_ref from local + already-cached data
         except Exception as e: log.warning("fill reconcile: %s", type(e).__name__)
 
 def backfill_offer_fields(now=None):

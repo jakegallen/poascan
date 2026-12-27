@@ -182,6 +182,11 @@ def _swap_filter_r17(rows, qs):
     if mk:
         if not V.ADDR_RX.match(mk): raise BadRequest("maker must be a poa1 address")
         out = [r for r in out if (r.get("maker") or "") == mk]
+    if _v1_launch_off():
+        # WS37 item 5 (flag off: never reached): while POASwap has v1 off, hide OPEN v1 offers from every open list and
+        # from the quote's open_offers, including an explicit version=1 request (the default while v1 is off). Historical
+        # v1 fills and cancels stay listable, and a direct offer detail (store.offer, not this filter) stays readable.
+        out = [r for r in out if not (r.get("status") == "open" and (r.get("version") or 1) == 1)]
     return out
 
 SWAP_PAGE_MAX = 1000
@@ -290,6 +295,16 @@ def _r17_srv():
     try:
         from . import swapv2 as _SV2
         return _SV2.r17_fixes_on()
+    except Exception:
+        return False
+
+def _v1_launch_off():
+    """WS37 item 5: True when POASwap's cached launch flag says v1 is off (code "v1_off", the same copy
+    hoststatus._apply_v2_gate reads). Read-only from the swapflag copy POAScan already polls; no new upstream read. Only
+    consulted under the WS37 flag, so with the flag off it is never called and open lists are byte-identical. Never raises."""
+    try:
+        from . import swapflag as _F
+        return _F.current().get("code") == "v1_off"
     except Exception:
         return False
 
@@ -3051,6 +3066,8 @@ class H(BaseHTTPRequestHandler):
             except (TypeError, ZeroDivisionError): return None
         opens = [r for r in rows if r.get("status") == "open" and (not asset or (r.get("asset") or "").upper() == asset)]
         opens = [r for r in opens if _price(r) is not None]
+        if _r17q and _v1_launch_off():   # WS37 item 5 (flag off: skipped): hide open v1 offers from the quote while v1 is off
+            opens = [r for r in opens if (r.get("version") or 1) == 2]
         opens.sort(key=lambda r: _price(r))   # best price first (cheapest native per POA)
         open_offers = opens[:limit]
         body = dict(as_of=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), commit=COMMIT,

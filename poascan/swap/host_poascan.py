@@ -396,6 +396,21 @@ def swap_v2_intents(offer_id):
     _v2_intents_store(offer_id, now, rows)
     return rows
 
+def swap_v2_intents_cached(offer_id):
+    """WS37 item 5: the ALREADY-cached reservation intents for offer_id as the stored list, or None when there is no
+    fresh cached copy. A pure PEEK: it NEVER fetches minepoa, never writes and never raises, so the read path can give
+    every open v2 offer a boolean takeable from cached data without a new upstream read (the on-demand fetch stays
+    swap_v2_intents, budgeted per build). A bad id, a miss or an expired entry all read None. Not flag gated (the caller
+    gates it under the WS37 flag); an empty list is a real cached value (no reservations), distinct from None (no copy)."""
+    if not isinstance(offer_id, str) or not _re.fullmatch(r"[0-9a-f]{64}", offer_id):
+        return None
+    now = _time.time()
+    with _V2_INTENTS_LOCK:
+        hit = _V2_INTENTS.get(offer_id)
+        if hit and now - hit[0] < V2_INTENTS_TTL_S:
+            return hit[1]
+    return None
+
 def swap_v2_reservation_fields(intents, chain, expires_ts, now):
     """WS9 S11.3: the read-only reservation fields (reservation_state, reserved_until, reservation_take_path, takeable)
     for an open v2 offer row, from the shared helper. Pure, no DB and no upstream read."""

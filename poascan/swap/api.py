@@ -113,7 +113,37 @@ def enrich(rows, detail=False):
         for r in rows:
             if r.get("status") == "filled" or r.get("fill_final") is True:
                 r["fill_value_usd"] = _fill_value_usd(r, _fx)
+        _r17_fill_takeable(rows)
     return rows
+
+def _r17_fill_takeable(rows, now=None):
+    """WS37 item 5 (only called with the flag on): every OPEN v2 offer row carries a boolean takeable. _apply_v2_reservation
+    already sets it for the rows it read within the per-build budget; an open v2 row still missing a boolean takeable (one
+    beyond the read budget, or on a host that did not read it) is completed from the ALREADY-cached reservation intents (a
+    pure peek through swap_v2_intents_cached, never a new upstream read). If no cached intents exist, or the chain or expiry
+    is unknown so the field math cannot decide, fail closed with takeable False and reservation_stale True rather than
+    omitting the field or guessing the offer is free. Local only; never raises."""
+    peek = getattr(H, "swap_v2_intents_cached", None)
+    fields = getattr(H, "swap_v2_reservation_fields", None)
+    now = time.time() if now is None else now
+    for r in rows:
+        if r.get("version") != 2 or r.get("status") != "open":
+            continue
+        if isinstance(r.get("takeable"), bool):
+            continue
+        if peek is not None and fields is not None:
+            try:
+                intents = peek(r.get("offer_id"))
+            except Exception:
+                intents = None
+            if intents is not None:
+                try:
+                    r.update(fields(intents, r.get("chain"), r.get("expires_ts"), now))
+                except Exception:
+                    pass
+        if not isinstance(r.get("takeable"), bool):
+            r["takeable"] = False
+            r["reservation_stale"] = True
 
 def _fill_value_usd(r, fx):
     """WS37 item 6 (pure): the USD value of a filled swap = the paid amount (want) times the USD price per unit of the
