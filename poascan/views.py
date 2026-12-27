@@ -1078,6 +1078,10 @@ def swaps_card(a, total, qs):
         rows = _SS.addr_rows(a, PAGE, off)
     except Exception:
         rows = []
+    try:
+        _SA.r17_fill_fields(rows)   # WS37 item 6 (flag off: no-op): a projected filled addr row carries fill_value_usd + a fail-closed takeable, matching the API paths (the card itself does not render the field; this keeps the row shape uniform)
+    except Exception:
+        pass
     out = []
     for r in rows:
         nf = _SA.node_fields(r)

@@ -552,7 +552,7 @@ def api(path, qs):
                     if row is None and _lacc is not None:
                         row = AL.account_only_payload(a, _lacc, _lacc_at, reason="busy")
                 except Exception:
-                    pass
+                    log.warning("WS37 light account read failed for %s", a, exc_info=True)   # nit: surface, do not silently serve without the account
             if not row: raise NotFound("address not found")
             if _r15_srv():
                 # WS35 Addendum 1 B (flag off: unchanged): even under load, prefer a newer in-memory address copy over the
@@ -586,7 +586,7 @@ def api(path, qs):
                         row["stale"] = True
                     row["refresh_pending"] = bool(_lacc_to) or row.get("balance_refresh") == "pending"
                 except Exception:
-                    pass
+                    log.warning("WS37 light balance fold failed for %s", a, exc_info=True)   # nit: surface, do not serve a light balance without the WS37 stale marking
             return row, False
         p = G.profile(a); d, err, at = V.address_read(a)
         bb = V.address_balance(a, d, at)   # the newer of the address read and the agent list row (15 min old at most)
@@ -648,15 +648,22 @@ def api(path, qs):
             _chg = SW.addr_change_ts(a)
             _SB.apply_swap_aware(out, a, dict(as_of=out.get("balance_as_of")), _chg,
                                  refresh=lambda ad: V.addr_refresh_r15(ad, ip=_ip))
-            if _r17_addr:
-                # WS37 items 1, 2 and 5 (flag off: skipped): fold next_nonce/spendable/locked from the account, never let
-                # a value behind a known fill read as fresh, and demote a nested account from source 'live' when behind.
-                _SB.apply_r17_account(out, a, acc_doc, _acc_at, _chg, nested=True, timed_out=_acc_timed_out)
+        except Exception:
+            pass
+        if _r17_addr:
+            # WS37 items 1, 2 and 5 (flag off: this block is skipped, byte-identical): fold next_nonce/spendable/locked
+            # from the account, never let a value behind a known fill read as fresh, and demote a nested account from
+            # source 'live' when behind. WS37 nit (funds-related): do NOT silently swallow a failure here - a stale-marking
+            # that threw would otherwise return a balance without the WS37 stale/nonce fold, invisibly. Surface it; the
+            # response is still served, never a 500.
+            try:
+                from . import swapbalance as _SB17
+                _SB17.apply_r17_account(out, a, acc_doc, _acc_at, SW.addr_change_ts(a), nested=True, timed_out=_acc_timed_out)
                 if out.get("balance_stale"):
                     out["stale"] = True
                 out["refresh_pending"] = bool(_acc_timed_out) or out.get("balance_refresh") == "pending"
-        except Exception:
-            pass
+            except Exception:
+                log.warning("WS37 account fold failed for /api/address/%s", a, exc_info=True)
         return out, False
     m = re.match(r"^/api/agents/([^/]{1,80})/addresses$", path)
     if m:
@@ -1754,18 +1761,13 @@ def tx_api(tid):
     # its tx route is Halted or Down and the archive already has the tx. source names the copy, as_of when it was read.
     _lookup_halted = not I.route_open("tx_lookup")
     if _r17_srv():
-        # WS37 item 4 (flag off: the byte-identical txs-only short-circuit below): when the lookup is halted, treat a copy
-        # in ANY local source (the txs archive OR a stored tx_detail) as present, so a tx stored only in tx_detail is
-        # served (200) instead of 404ing. Only query local sources when halted (the open-route short-circuit is kept, so
-        # flag-on behaviour adds no query on the normal open-route path either).
-        _has_arch = _lookup_halted and _tx_local_present(tid)
-        if _lookup_halted and not _has_arch:
-            # the upstream tx lookup is halted and POAScan has no local copy: answer immediately with a 404 local negative
-            # result (available:false, node:"paused"). No call to the halted route and no heavy slot (item 13 pre-gate),
-            # so repeated negative probes never trip 503. A tx that appears later is returned on the next request.
-            raise NotFound("transaction not confirmed (upstream lookup paused)", found=False, available=False, tx=tid,
-                           node="paused", source=None, upstream_notice=un(), hint=I._ST.HALT_NONE + " Try again after retry_after_ts.")
-        skip = _has_arch
+        # WS37 item 4 (flag off: the byte-identical txs-only short-circuit below): during a halt, serve a tx from ANY
+        # local source OR from the fast index. get_tx_detail(node=False) reads the stored detail and the fast index but
+        # never calls the halted minepoa route (and takes no heavy slot beyond item 13's pre-gate), so a tx POAScan holds
+        # only in tx_detail, or one known only to the fast index, is returned (200) as it is with the flag off, instead of
+        # 404ing on a txs-only check. Only when NEITHER a local copy nor the fast index has it does the Busy path below
+        # reach the 404 local-negative (available:false, node:"paused"). node stays False for the whole halt.
+        skip = _lookup_halted
     else:
         skip = _lookup_halted and bool(db.q1("SELECT 1 AS x FROM txs WHERE id=?", (tid,)))   # origin/main: byte-identical short-circuit
     try:
@@ -2566,19 +2568,27 @@ class H(BaseHTTPRequestHandler):
 
     _ADDR_API_RX = re.compile(r"^/api/address/(poa1\w+)$")
     def _tx_pregate_negative(self):
-        """WS37 item 13 (flag off: no-op): True when this is a GET/HEAD /api/tx/<hex> whose upstream lookup is halted and
-        for which POAScan has NO local copy. That is a deterministic local negative (tx_api returns a 404), so _gated runs
-        it with NO heavy slot: repeated negative probes while the heavy pool is saturated serve the 404 instead of shedding
-        to 503. Local reads only (route state + a point lookup); never raises."""
+        """WS37 item 13 (flag off: no-op): True when this GET/HEAD /api/tx/<hex> is answered LOCALLY with no minepoa
+        call, so _gated runs it with NO heavy slot and repeated probes while the heavy pool is saturated serve their
+        answer instead of shedding to 503. Three local-only cases, in order of cheapness:
+          (a) the upstream lookup is halted: item 4 serves the whole halt node=False, so no minepoa read happens whether
+              or not a local copy exists (the old 404 local-negative is one such case);
+          (b) POAScan already holds the tx locally (the txs archive or a stored tx_detail): served from the local copy;
+          (c) a recent negative-cache hit for this id (tx_api returns a cached 404).
+        The fast index, the local copy and the negative cache each carry their own budget; none takes a heavy slot. Local
+        reads only (route state, a point lookup, an in-memory cache peek); never raises."""
         if not _r17_srv() or getattr(self, "command", "GET") not in ("GET", "HEAD"):
             return False
         try:
             p = self._norm()
             if not TX_API_RX.match(p):
                 return False
-            if I.route_open("tx_lookup"):
-                return False
-            return not _tx_local_present(p.rsplit("/", 1)[-1].lower())
+            tid = p.rsplit("/", 1)[-1].lower()
+            if not I.route_open("tx_lookup"):
+                return True   # (a) halted: no minepoa call is made (item 4), with or without a local copy
+            if _tx_local_present(tid):
+                return True   # (b) a locally stored tx is served from the local copy
+            return I.neg_get(I.TX_EP + tid) is not None   # (c) a cached negative is served as a 404, no upstream
         except Exception:
             return False
     def _is_address_light_path(self):
@@ -2622,7 +2632,8 @@ class H(BaseHTTPRequestHandler):
         if self._ua_throttled(): return   # 1.26.287: before any slot or render
         if self._is_health() or self._is_free() or self._mcp_light() or self._is_snapshot() or self._is_moved() or self._chart_ready() or self._is_swap_status() or self._is_swap_quote() or self._is_params() or self._is_chains() or self._is_doc_ready() or self._txs_micro_hit(): return fn()
         if self._swap_cache_serve(): return   # WS28 item C1: a fresh /api/swaps or /api/swaps/<id> copy answers with no heavy slot (flag off: no-op)
-        if self._tx_pregate_negative(): return fn()   # WS37 item 13 (flag off: no-op): a halted tx lookup with no local copy serves its 404 with no heavy slot
+        if self._swap_filled_pregate(): return   # WS37 item 8 (flag off: no-op): a status=filled list (cold or snapshot) answers from the non-blocking store with no heavy slot, so a full pool never 503s it
+        if self._tx_pregate_negative(): return fn()   # WS37 item 13 (flag off: no-op): a tx answered locally (halted, a stored copy, or a cached negative) serves with no heavy slot
         if self._is_address_light_path(): return self._address_gated(fn)   # 1.26.319: get_address / /api/address light copy when no heavy slot
         path = self._path_only()
         if getattr(self, "command", "GET") in ("GET", "HEAD") and not known_route(path):
@@ -2937,6 +2948,61 @@ class H(BaseHTTPRequestHandler):
             # then serve the parsed copy unchanged rather than silently returning the raw string.
             log.warning("swap fill projection failed for %s", p, exc_info=True)
         return raw
+    def _swap_filled_pregate(self):
+        """WS37 item 8 (flag off: no-op): serve GET/HEAD /api/swaps?status=filled with NO heavy slot, from the
+        non-blocking snapshot / previous snapshot / local store (SW.swaps_nonblocking, never a cold synchronous rebuild
+        and never a blocking upstream call), so a COLD filled list under a full heavy pool serves its rows instead of
+        shedding to 503. Runs AFTER the same WS28 security checks as _swap_cache_serve (cf_origin / key_guard / ?segment=
+        / the version 426), so a request those would refuse still falls through to the normal gated path where the
+        403/400/segment/426 is produced. JSON only (a csv/format request keeps the slot path). The ETag hashes the
+        already-built rows (weak), never SW.etag -> _cached, which can rebuild synchronously on the request thread and
+        re-introduce the blocking this path exists to avoid. Returns True when it answered, False to fall through. Local
+        only; never raises."""
+        if not _r17_srv():
+            return False
+        if getattr(self, "command", "GET") not in ("GET", "HEAD"):
+            return False
+        if not hasattr(SW, "swaps_nonblocking"):
+            return False
+        try:
+            p = self._norm()
+        except Exception:
+            return False
+        if p != "/api/swaps":
+            return False
+        try:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        except Exception:
+            return False
+        if not _status_filled_only(qs):
+            return False
+        if "format" in qs:   # csv is served through the normal slot path (rare); this fast path is JSON only
+            return False
+        if self._cf_origin_reject() or self._key_guard_reject() or "segment" in qs:
+            return False   # same WS28 security fall-through as _swap_cache_serve: a refused request takes the gated path
+        if (_round11_srv() or _round12_srv()) and self._version_426():
+            return True   # a stale poascan-sdk / CLI gets the 426 here too, identical to the gated path (it sent the 426)
+        try:
+            rows, _is_list = SW.swaps_nonblocking()
+        except Exception:
+            return False
+        m = AG.meta(); mh = AG.meta_headers(m)
+        _cc = ROUND8_SWAP_CC if _round8_or_9_swap_api(p) else "max-age=15"
+        try:
+            data = swap_page(swap_filter(rows, qs), qs)
+        except BadRequest as e:
+            self.send(400, json.dumps(dict({"error": str(e)}, **getattr(e, "extra", {}))), "application/json",
+                      {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*"})
+            return True
+        tag = 'W/"' + hashlib.sha1(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()[:20] + '"'
+        tag = _swap_etag_fold(tag, p, qs)   # WS37 item 14: fold every filter param + the v1 launch state, as the gated path does
+        if tag:
+            mh = dict(mh, **{"ETag": tag, "Access-Control-Expose-Headers": mh["Access-Control-Expose-Headers"] + ", ETag"})
+            if tag in [t.strip() for t in (self.headers.get("If-None-Match") or "").split(",")]:
+                return self.send(304, b"", "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc})) or True
+        self.send(200, self.prep(json.dumps(data, default=str), "application/json"), "application/json",
+                  dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc}))
+        return True
     def _swap_cache_serve(self):
         """WS28 item C1: serve GET /api/swaps or /api/swaps/<id> from the SW response cache with no heavy slot when a
         fresh copy exists (never a cold build). Returns True when it answered, False to fall through to normal gating

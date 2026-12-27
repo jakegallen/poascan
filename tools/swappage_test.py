@@ -34,14 +34,23 @@ check("a negative or non-integer offset or limit is a 400 (BadRequest)",
       raises(lambda: SV.swap_page(rows, q(limit=-1))) and raises(lambda: SV.swap_page(rows, q(offset="x")))
       and raises(lambda: SV.swap_page(rows, q(limit="3.5"))))
 
-src = open(os.path.join(ROOT, "poascan", "server.py"), encoding="utf-8").read()
-check("the /api/swaps route composes swap_page over swap_filter (paging after the status filter)",
-      "swap_page(swap_filter(rows, qs), qs)" in src)
-check("the swap list ETag folds the filter and paging params so a paged copy does not share the full list's tag",
-      # WS37 item 14 moved the fold into _swap_etag_fold, which folds the pre-WS37 set (flag off, byte-identical) and
-      # the full filter set + v1 launch state under the flag. Verify the helper exists and still folds these params.
-      "_swap_etag_fold" in src and '_SWAP_FILTER_KEYS_R16 = ("status", "include_expired", "offset", "limit")' in src
-      and "tag = _swap_etag_fold(tag, p, qs)" in src)
+# Behavioral ETag fold (not a source grep): a paged/filtered copy must never share the full list's weak ETag, else the
+# edge 304s the wrong body. _swap_etag_fold is the single fold used by every /api/swaps serve path.
+BASE = 'W/"abcdef0123456789abcd"'
+os.environ["POASCAN_WS37_R17_FIXES"] = "0"   # flag off: the pre-WS37 fold set is status/include_expired/offset/limit
+t_full_off = SV._swap_etag_fold(BASE, "/api/swaps", {})
+check("off: a different offset yields a different /api/swaps ETag", SV._swap_etag_fold(BASE, "/api/swaps", q(offset=5)) != t_full_off)
+check("off: a different status yields a different /api/swaps ETag", SV._swap_etag_fold(BASE, "/api/swaps", q(status="filled")) != t_full_off)
+check("off: a WS37-only filter (version) does NOT change the ETag (byte-identical)", SV._swap_etag_fold(BASE, "/api/swaps", q(version=2)) == t_full_off)
+check("off: a non-/api/swaps path and a None tag pass through unchanged",
+      SV._swap_etag_fold(BASE, "/api/txs", q(offset=5)) == BASE and SV._swap_etag_fold(None, "/api/swaps", q(offset=5)) is None)
+os.environ["POASCAN_WS37_R17_FIXES"] = "1"   # flag on: the WS37 fold adds version/chain/max_price/takeable/maker + v1 launch state
+t_full_on = SV._swap_etag_fold(BASE, "/api/swaps", {})
+check("on: version folds into the /api/swaps ETag", SV._swap_etag_fold(BASE, "/api/swaps", q(version=2)) != t_full_on)
+check("on: chain folds into the /api/swaps ETag", SV._swap_etag_fold(BASE, "/api/swaps", q(chain="solana")) != t_full_on)
+check("on: version=1 and version=2 get different ETags",
+      SV._swap_etag_fold(BASE, "/api/swaps", q(version=1)) != SV._swap_etag_fold(BASE, "/api/swaps", q(version=2)))
+os.environ["POASCAN_WS37_R17_FIXES"] = "0"
 check("no em or en dash in the module or this test",
       not any(c in open(os.path.join(ROOT, f), encoding="utf-8").read() for f in ("tools/swappage_test.py",) for c in "\u2013\u2014"))
 

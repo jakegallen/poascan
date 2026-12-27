@@ -200,9 +200,13 @@ def _load(a):
                 _cache[a] = (now, dict(prev[1], stale=True), prev[2], err)
                 _sweep(now)
                 return prev[1], err, prev[2]
-            _cache[a] = (now + ACCOUNT_TTL, doc, now, err)   # no prior good copy to keep: store what we have
+            # WS37 item 6 nit: no prior good copy to keep. Store what we have (a warming dict or None) but EXPIRE its
+            # freshness NOW (fresh_until = now) and stale-mark the dict, so a warming/empty copy is never served fresh for
+            # the full TTL and never blocks the next read's refresh.
+            sdoc = dict(doc, stale=True) if isinstance(doc, dict) else doc
+            _cache[a] = (now, sdoc, now, err)
             _sweep(now)
-            return doc, err, now
+            return sdoc, err, now
     except Exception as e:
         return None, str(e), None
     finally:
