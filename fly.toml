@@ -23,6 +23,7 @@ kill_timeout = 10
   POASCAN_R15_MM_AND_INDEXING = "1"   # WS35 Round 15 market-maker and fill-indexing (#421): book last alignment, fill-indexing lag, combined quote endpoint, site-wide negative cache
   POASCAN_WS36_R16_FIXES = "1"   # WS36 Round 16 fixes (#425): negative tx caching no-store headers, shared balance selector folding /api/account, Fast index frozen guard, validated ext_ref, SDK 0.10.4 advertisement
   POASCAN_WS36_R16_ITEM2_FILLS = "1"   # WS36 Addendum 1 Item 2 fills (#427): monotonic fill projection and durable node-fill evidence
+  POASCAN_WS37_R17_FIXES = "1"   # WS37 Round 17 fixes (#429): balance freshness, latency, fill labels, tx 404, filters, status/USD
   POASCAN_CLI_LATEST = "1.5.0"   # advertised CLI latest (join-with-anything); valid semver override, never below the POASwap passthrough
   POASCAN_V2_RESERVE_BUDGET_S = "3.0"   # swap v2 reservation reads: 3 s wall-clock budget per /api/swaps build so up to 25 slow on-demand intent reads cannot stall the build; first open v2 row always read; needs POASCAN_SWAP_V2 on
   MALLOC_ARENA_MAX = "2"   # fewer glibc arenas: request threads stop fragmenting memory into per-thread pools
