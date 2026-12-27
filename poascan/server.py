@@ -128,9 +128,55 @@ def swap_filter(rows, qs):
     if bad: raise BadRequest("status must be one or more of live, " + ", ".join(SWAP_STATUSES) + f" (got {', '.join(bad)})")
     ie = (qs.get("include_expired") or [""])[0]
     if ie not in ("", "0", "1", "true", "false"): raise BadRequest("include_expired must be 1 or 0")
-    if not want: return rows
-    if ie in ("1", "true"): want.add("expired")
-    return [r for r in rows if r.get("status") in want]
+    if want:
+        if ie in ("1", "true"): want.add("expired")
+        rows = [r for r in rows if r.get("status") in want]
+    if _r17_srv():   # WS37 item 5 (flag off: skipped, byte-identical): version/chain/max_price/takeable/maker filters
+        rows = _swap_filter_r17(rows, qs)
+    return rows
+
+def _swap_price(r):
+    """native asset per POA (want / poa), the same price the quote uses, or None. Pure."""
+    try:
+        return (r.get("want") or 0) / (r.get("poa") or 0) if r.get("poa") else None
+    except (TypeError, ZeroDivisionError):
+        return None
+
+def _swap_filter_r17(rows, qs):
+    """WS37 item 5 (only reached with the flag on): the version, chain, max_price, takeable and maker filters for
+    /api/swaps and /api/v1/swaps, combined with AND and applied after projection (so a projected-filled offer is already
+    excluded from status=open) and before swap_page. An invalid value raises BadRequest (400). Pure read; no upstream."""
+    def one(k):
+        v = qs.get(k) or []
+        return (v[0] or "").strip() if v else ""
+    out = rows
+    ver = one("version").lower()
+    if ver:
+        if ver in ("1", "v1"): vset = {1}
+        elif ver in ("2", "v2"): vset = {2}
+        else: raise BadRequest("version must be 1 or 2")
+        out = [r for r in out if (r.get("version") or 1) in vset]
+    chain = one("chain")
+    if chain:
+        c = chain.lower()
+        out = [r for r in out if (r.get("chain") or "").lower() == c]
+    mp = one("max_price")
+    if mp:
+        try: mpv = float(mp)
+        except ValueError: raise BadRequest("max_price must be a number")
+        if mpv < 0 or mpv != mpv: raise BadRequest("max_price must be a non-negative number")
+        out = [r for r in out if (_swap_price(r) is not None and _swap_price(r) <= mpv)]
+    tk = one("takeable").lower()
+    if tk:
+        if tk in ("1", "true"): tv = True
+        elif tk in ("0", "false"): tv = False
+        else: raise BadRequest("takeable must be 1 or 0")
+        out = [r for r in out if bool(r.get("takeable")) is tv]
+    mk = one("maker")
+    if mk:
+        if not V.ADDR_RX.match(mk): raise BadRequest("maker must be a poa1 address")
+        out = [r for r in out if (r.get("maker") or "") == mk]
+    return out
 
 SWAP_PAGE_MAX = 1000
 def swap_page(rows, qs):
@@ -1637,7 +1683,16 @@ def tx_api(tid):
     un = lambda: I.halt_notice(I.TX_TPL, data="indexed")
     # 1.26.219: indexed copies first (stored detail, then the fast index); minepoa.com only on a miss, and not at all while
     # its tx route is Halted or Down and the archive already has the tx. source names the copy, as_of when it was read.
-    skip = not I.route_open("tx_lookup") and bool(db.q1("SELECT 1 AS x FROM txs WHERE id=?", (tid,)))
+    _lookup_halted = not I.route_open("tx_lookup")
+    _has_arch = bool(db.q1("SELECT 1 AS x FROM txs WHERE id=?", (tid,)))
+    if _r17_srv() and _lookup_halted and not _has_arch:
+        # WS37 item 4 (flag off: this branch is skipped, byte-identical): the upstream tx lookup is halted and POAScan has
+        # no local copy. Answer immediately from local data with a 404 local negative result, retaining available:false
+        # and node:"paused" to show upstream could not confirm absence. No call to the halted route and no heavy slot, so
+        # repeated negative probes never trip 503 server busy. A tx that appears later is returned on the next request.
+        raise NotFound("transaction not confirmed (upstream lookup paused)", found=False, available=False, tx=tid,
+                       node="paused", source=None, upstream_notice=un(), hint=I._ST.HALT_NONE + " Try again after retry_after_ts.")
+    skip = _lookup_halted and _has_arch
     try:
         d = I.public_tx(I.get_tx_detail(tid, node=not skip))
         if isinstance(d, dict) and d.get("id"): return dict(d, found=True, **tx_source(d), upstream_notice=None if d.get("final") else un(), slot_latch=_SL.for_detail(d))
@@ -1652,6 +1707,11 @@ def tx_api(tid):
     if a: return dict(a, upstream_notice=un(), slot_latch=_SL.of(tid))
     n = un()
     if n and node != "not_found":
+        if _r17_srv():
+            # WS37 item 4 (flag off: unchanged 200): the upstream lookup is paused and POAScan has no copy, so this is a
+            # 404 local negative result (not a 200), still carrying available:false and node:"paused".
+            raise NotFound("transaction not confirmed (upstream lookup paused)", found=False, available=False, tx=tid,
+                           node="paused", source=None, upstream_notice=n, hint=I._ST.HALT_NONE + " Try again after retry_after_ts.")
         return dict(found=False, available=False, tx=tid, node="paused", source=None, upstream_notice=n, hint=I._ST.HALT_NONE + " Try again after retry_after_ts.")
     raise NotFound("transaction not found", found=False, tx=tid, node=node, hint=TX_HINT)
 
@@ -2947,8 +3007,13 @@ class H(BaseHTTPRequestHandler):
             return self.send(429, json.dumps({"error": "rate limited"}), "application/json",
                              {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Retry-After": str(wait), "Cache-Control": "no-store"})
         allowed = {"maker", "addr", "limit", "asset"}
+        _r17q = _r17_srv()
+        if _r17q: allowed = allowed | {"include_names"}   # WS37 item 5 (flag off: unknown param -> 400, byte-identical)
         bad = sorted(set(qs) - allowed)
         if bad: return err("unknown parameter: " + ", ".join(bad))
+        if _r17q:
+            _inc = (qs.get("include_names") or [""])[0].strip().lower()
+            if _inc not in ("", "0", "1", "true", "false"): return err("include_names must be 1 or 0")
         maker = (qs.get("maker") or [""])[0].strip()
         addr = (qs.get("addr") or [""])[0].strip()
         if maker and not V.ADDR_RX.match(maker): return err("maker must be a poa1 address")
@@ -2983,6 +3048,19 @@ class H(BaseHTTPRequestHandler):
             ab = self._swap_quote_balance(addr)
             body["address_balance"] = ab
             _addr_nostore = True   # WS35 Addendum 1 B: a quote with addr is never micro-cached and sends no-store
+        if _r17q and isinstance(status, dict) and isinstance(status.get("names"), dict):
+            # WS37 item 5 (flag off: skipped, full map as today): trim the embedded status.names to only the agents the
+            # returned offers, maker and address reference, so the quote is not bloated by the whole book's names.
+            # include_names=1 keeps the full map. Copy before trimming so the shared status snapshot and
+            # /api/swaps/status are unchanged.
+            if (qs.get("include_names") or [""])[0].strip().lower() not in ("1", "true"):
+                refs = set()
+                for r in open_offers + body.get("maker_offers", []):
+                    for a in (r.get("maker"), r.get("taker")):
+                        if a: refs.add(a)
+                if maker: refs.add(maker)
+                if addr: refs.add(addr)
+                body["status"] = dict(status, names={k: v for k, v in status["names"].items() if k in refs})
         hd = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
               "X-API-Version": AG.VERSION, "Cache-Control": "no-store" if _addr_nostore else ROUND8_SWAP_CC}
         if _addr_nostore: hd["CDN-Cache-Control"] = "no-store"

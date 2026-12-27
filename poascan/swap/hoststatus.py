@@ -22,6 +22,16 @@ Neither fails open. Mining does not use this endpoint. Swap writes gate on write
 """
 import threading, time
 from ..hosted import WRITE_STALE_S as STALE_AFTER_S
+
+def _r17():
+    """WS37: whether the Round 17 fixes are on, via the swap host door (a host without the hook reads off, so render()
+    stays byte-identical to origin/main 8fe804c1)."""
+    try:
+        from . import host as _H
+        f = getattr(_H, "swap_r17_fixes_on", None)
+        return bool(f()) if f else False
+    except Exception:
+        return False
 # join-pow and /api/notices are scheduled every 300s. 420s covers one late loop.
 JOIN_STALE_S = 420
 # The pin thread rebuilds every _REFRESH_S. Past this, the copy is not being refreshed.
@@ -176,7 +186,14 @@ def render(facts, extra, built_at, now):
     if pin_stale:
         join, writes = _force_unknown(join), _force_unknown(writes)
         write_ok = False
-    stale = pin_stale or probe_stale
+    if _r17():
+        # WS37 item 6 (flag off: unchanged, stale = pin_stale or probe_stale): the top-level stale reflects SWAP data
+        # (the write routes and the status pin), not joining data. Live swaps with a stale join, notices or maintenance
+        # read still report stale: false; join_stale below stays accurate and the joining security gates stay
+        # fail-closed. A dead pin, a stale swap write, or no facts still reports stale: true.
+        stale = bool(pin_stale or write_old or (not facts))
+    else:
+        stale = pin_stale or probe_stale
     # 1.26.451: which side is stale, so a consumer can tell an old swap write read from an old join read. Additive;
     # stale above keeps its meaning (either side, or a dead pin or no facts). A row never read is UNKNOWN, not stale.
     write_stale, join_stale = bool(pin_stale or write_old), bool(pin_stale or join_old)

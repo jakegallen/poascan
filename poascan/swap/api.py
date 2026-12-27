@@ -104,7 +104,27 @@ def enrich(rows, detail=False):
         _apply_v2_outcome(rows, pr)        # S11.1: a v2 "filled" is refunded/settling/released, not always Released
         _apply_v2_attestation(rows, pr)    # S11.2: v2 attestation progress and the held landing warning
         _apply_v2_reservation(rows)        # S11.3: reservation state and takeable for open v2 offers (on-demand node read)
+    if _r17():
+        # WS37 item 6 (flag off: skipped, no field, byte-identical): fill_value_usd on every filled row = the paid amount
+        # (want) multiplied by the USD price per unit of the paid asset, preferring the price recorded at fill time
+        # (fill_usd) and otherwise the cached current reference. Null when no price. fill_usd keeps its own meaning. The
+        # cached FX is read once for the whole response, with no upstream call.
+        _fx = S.fx() or {}
+        for r in rows:
+            if r.get("status") == "filled" or r.get("fill_final") is True:
+                r["fill_value_usd"] = _fill_value_usd(r, _fx)
     return rows
+
+def _fill_value_usd(r, fx):
+    """WS37 item 6 (pure): the USD value of a filled swap = the paid amount (want) times the USD price per unit of the
+    paid asset. USDC is 1; otherwise prefer the price recorded at fill time (fill_usd) and fall back to the cached current
+    reference (fx[asset]). None when no price exists or want is not a real number. Never raises."""
+    a = (r.get("asset") or "").upper()
+    upu = 1.0 if a == "USDC" else (r.get("fill_usd") or (fx or {}).get(a) or None)
+    want = r.get("want")
+    if upu is None or not isinstance(want, (int, float)) or isinstance(want, bool):
+        return None
+    return want * upu
 
 _NO_CAP = object()    # WS34 Addendum 1 C1: stands in for H.CAP_TIMEOUT on a host without the cap hook (never matches a real result)
 V2_INTENTS_MAX = 25   # cap the on-demand intent reads per build: open v2 offers are few, so this is never a full-book poll
@@ -356,6 +376,12 @@ def _r16_item2():
     host hook (a host without it reads off, so the cache version, the ETag and every served copy stay byte-identical to
     origin/main)."""
     f = getattr(H, "swap_r16_item2_fills_on", None)
+    return bool(f()) if f else False
+
+def _r17():
+    """WS37: whether the Round 17 fixes are on, via the host hook (a host without it reads off, so enrich() and every
+    served copy stay byte-identical to origin/main 8fe804c1)."""
+    f = getattr(H, "swap_r17_fixes_on", None)
     return bool(f()) if f else False
 
 

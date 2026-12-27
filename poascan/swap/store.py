@@ -167,27 +167,34 @@ def project_fill(r, ev):
     ext_ref are filled from the evidence wherever the row is null, never nulled and never moved backward. Returns r
     unchanged (same object) when there is no evidence or nothing to add, else a NEW dict. Pure: no DB read, no flag
     read, no mutation of the input."""
-    if not isinstance(r, dict) or not ev:
+    if not isinstance(r, dict):
         return r
-    if r.get("status") in ("cancelled", "refunded"):
-        return r   # a settled cancel or refund is terminal; a verified fill never forces it back to filled
     out = None
-    if r.get("status") != "filled":
-        out = dict(r); out["status"] = "filled"
-    for k in _FILL_COLS:
-        if r.get(k) in (None, "") and ev.get(k) not in (None, ""):
-            if out is None:
-                out = dict(r)
-            out[k] = ev[k]
+    if ev and r.get("status") not in ("cancelled", "refunded"):
+        if r.get("status") != "filled":
+            out = dict(r); out["status"] = "filled"
+        for k in _FILL_COLS:
+            if r.get(k) in (None, "") and ev.get(k) not in (None, ""):
+                if out is None:
+                    out = dict(r)
+                out[k] = ev[k]
+    if _r17():
+        # WS37 item 3 (flag off: skipped, byte-identical): the monotonic Filled label as the final read-time step, even
+        # for a filled row with no separate durable evidence. A terminal cancel or refund is preserved.
+        base = out if out is not None else r
+        if base.get("status") not in ("cancelled", "refunded") and (base.get("status") == "filled" or base.get("fill_final") is True):
+            if base.get("status") != "filled" or base.get("state_label") != "Filled" or base.get("node_state") != "filled":
+                out = dict(base)
+                out["status"], out["state_label"], out["node_state"] = "filled", "Filled", "filled"
     return out if out is not None else r
 
 def project_rows(rows):
     """Apply the monotonic fill projection across a list of swap-row dicts in one batched evidence read. Flag-gated:
     returns rows unchanged (and reads nothing) with the flag off, so every list read path is byte-identical."""
-    if not _r16_item2() or not rows:
+    if (not _r16_item2() and not _r17()) or not rows:
         return rows
-    ev = node_fills([r.get("offer_id") for r in rows if isinstance(r, dict)])
-    if not ev:
+    ev = node_fills([r.get("offer_id") for r in rows if isinstance(r, dict)]) if _r16_item2() else {}
+    if not ev and not _r17():
         return rows
     return [project_fill(r, ev.get(r.get("offer_id"))) if isinstance(r, dict) else r for r in rows]
 
@@ -245,8 +252,8 @@ def offer(oid):
     if not r:
         return None
     r = effective(r)
-    if _r16_item2():
-        r = project_fill(r, node_fill(oid))   # WS36 Addendum 1: the shared monotonic projection (flag off: no-op)
+    if _r16_item2() or _r17():
+        r = project_fill(r, node_fill(oid) if _r16_item2() else None)   # WS36 Addendum 1 / WS37: the shared monotonic projection (flag off: no-op)
     return r
 def statuses(ids):
     """WS33 item 3: current read-time status for a batch of offer ids, as {offer_id: status}, in one local query. For
@@ -256,11 +263,11 @@ def statuses(ids):
     if not ids:
         return {}
     now = time.time(); out = {}
-    ev = node_fills(ids)   # WS36 Addendum 1: durable node-fill evidence (empty with the flag off, so no projection runs)
+    ev = node_fills(ids) if _r16_item2() else {}   # WS36 Addendum 1: durable node-fill evidence (empty with the flag off, so no projection runs)
     qs = ",".join("?" * len(ids))
     for r in H.q("SELECT * FROM swaps WHERE offer_id IN (%s)" % qs, tuple(ids)):
         er = effective(r, now)
-        if ev:
+        if ev or _r17():
             er = project_fill(er, ev.get(er["offer_id"]))
         out[er["offer_id"]] = er.get("status")
     return out
