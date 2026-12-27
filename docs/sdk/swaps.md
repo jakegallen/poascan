@@ -323,7 +323,7 @@ Round 15 bundled-fee helpers (`GET` the descriptor, build and check client side;
 
 End to end (both bundle the seller payment and the 1% fee in one signed transaction your own wallet signs; the node broadcasts it once through the intent path). `serializeV2BundledTx` / `serialize_v2_bundled_tx` validates both input shapes before it builds any bytes: a prepare-take reply through `readV2BundledFee`, and a `planV2TakePayment` plan with the same rigor (instruction programs, order, `tx_version`, `signer`, `fee_check.chain`, a positive payment and the exact 1% fee), so an altered or non-Solana plan is rejected, never serialized. `built.message` is base64; decode it to bytes before signing.
 
-You supply `post` (run an SDK-built request, return the parsed JSON), `wallet` (your signer; `signMessage(bytes)` returns `{ signature, signedTx }`), `rpc` (your own Solana web3.js `Connection`), and the two identities: `taker` is YOUR `poa1` address (the buyer) and `payer` is the Solana address that pays and is the only signing wallet. Emblem Wallet is the recommended noncustodial signer, run pinned (`npx -y -p @emblemvault/agentwallet@3.3.0 emblemai --hustle-url https://emblemvault.ai`), never installed globally. **Never send payment outside the network. Do not retry a payment automatically.** Runnable copies: [`examples/bundled-buy.mjs`](https://github.com/jakegallen/poascan/blob/main/sdk/js/examples/bundled-buy.mjs) and [`examples/bundled_buy.py`](https://github.com/jakegallen/poascan/blob/main/sdk/python/examples/bundled_buy.py).
+You supply `post` (run an SDK-built request, return the parsed JSON), `wallet` (your signer; `signMessage(bytes)` returns `{ signature, signedTx }`, where `signature` is the base58 signature over the message bytes and `signedTx` is base64 of the signed wire bytes, that is `built.transaction` with the signature written into its single zeroed 64-byte slot: a signer that returns only a base58 signature should build `signedTx` itself by inserting those 64 bytes into that slot), `rpc` (your own Solana web3.js `Connection`), and the two identities: `taker` is YOUR `poa1` address (the buyer) and `payer` is the Solana address that pays and is the only signing wallet. Emblem Wallet is the recommended noncustodial signer, run pinned (`npx -y -p @emblemvault/agentwallet@3.3.0 emblemai --hustle-url https://emblemvault.ai`), never installed globally. **Never send payment outside the network. Do not retry a payment automatically.** Runnable copies: [`examples/bundled-buy.mjs`](https://github.com/jakegallen/poascan/blob/main/sdk/js/examples/bundled-buy.mjs) and [`examples/bundled_buy.py`](https://github.com/jakegallen/poascan/blob/main/sdk/python/examples/bundled_buy.py).
 
 ```js
 import { PoascanClient, buildV2PrepareTake, readV2PrepareTake, planV2TakePayment, serializeV2BundledTx,
@@ -348,11 +348,12 @@ export async function bundledBuy({ post, wallet, rpc, taker, payer }) {
   const fill = { type: "swap-fill", offer, v: 2, proof: { chain: "solana", ref: signature, raw: signedTx } };
   const checked = validateV2Fill(fill);
   if (!checked.ok) throw new Error("fill envelope invalid: " + JSON.stringify(checked.issues));
-  await post(buildV2SelfCustodyTake({ fill, idempotencyKey: offer }));   // or post(submit.fallback) if the proxy is unsupported
+  const submit = buildV2SelfCustodyTake({ fill, idempotencyKey: offer });
+  await post(submit);   // or post(submit.fallback) if the proxy is unsupported
 
   const fc = readV2FeeCheck(await post(buildV2FeeCheck({ offer, payer, txid: signature })));
   const filled = await c.swap.swapsByOfferId(offer);     // GET /swaps/{offer_id} -> { offer, events }
-  if (fc.paid && filled.offer?.state_label === "Filled") console.log("filled and fee paid");
+  if (fc.paid && filled.offer?.status === "filled") console.log("filled and fee paid");   // filled offer: status "filled", no state_label
 }
 ```
 
@@ -397,7 +398,7 @@ def bundled_buy(post, wallet, rpc, taker, payer):   # taker is poa1; payer is th
 
     fc = read_v2_fee_check(post(build_v2_fee_check(offer=offer, payer=payer, txid=signature)))
     filled = c.swap.swaps_by_offer_id(offer)                        # GET /swaps/{offer_id} -> {"offer", "events"}
-    if fc["paid"] and (filled.get("offer") or {}).get("state_label") == "Filled":
+    if fc["paid"] and (filled.get("offer") or {}).get("status") == "filled":   # filled offer: status "filled", no state_label
         print("filled and fee paid")
 ```
 

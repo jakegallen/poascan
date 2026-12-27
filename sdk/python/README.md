@@ -64,7 +64,7 @@ def post(req):                           # run an SDK-built request and return t
         return json.loads(resp.read().decode())
 
 # taker: YOUR poa1 identity (the buyer).  payer: the Solana address that pays and is the only signing wallet.
-# Emblem Wallet is the recommended signer, run pinned rather than installed globally:
+# Emblem Wallet is the recommended signer, run pinned, never installed globally:
 #   npx -y -p @emblemvault/agentwallet@3.3.0 emblemai --hustle-url https://emblemvault.ai
 def bundled_buy(post, wallet, rpc, taker, payer):
     c = Client()
@@ -100,11 +100,11 @@ def bundled_buy(post, wallet, rpc, taker, payer):
     submit = build_v2_self_custody_take(fill=fill, idempotency_key=offer)
     post(submit)                                                # or post(submit["fallback"]) when the proxy is unsupported
 
-    # 6. Verify the bundled payment with fee-check, then read the offer. GET /swaps/{offer_id} returns {"offer","events"},
-    #    so the state label is on filled["offer"].
+    # 6. Verify the bundled payment with fee-check, then read the offer. GET /swaps/{offer_id} returns {"offer","events"};
+    #    a filled offer carries status "filled" (no state_label, that is a list-row field), so read filled["offer"]["status"].
     fc = read_v2_fee_check(post(build_v2_fee_check(offer=offer, payer=payer, txid=signature)))
     filled = c.swap.swaps_by_offer_id(offer)
-    if fc["paid"] and (filled.get("offer") or {}).get("state_label") == "Filled":
+    if fc["paid"] and (filled.get("offer") or {}).get("status") == "filled":
         print("filled and fee paid")
 ```
 

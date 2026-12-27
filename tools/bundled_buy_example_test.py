@@ -7,7 +7,7 @@ start to finish with:
   - a list row whose `want` is a NUMBER (POASCAN list shape), filtered on the row's top-level chain;
   - taker as a poa1 identity and payer as the Solana paying wallet, passed separately to prepare-take;
   - a Solana RPC whose get_latest_blockhash() exposes .value.blockhash;
-  - a fee-check reply read as paid and a GET /swaps/{offer_id} body shaped { offer, events } whose state label is on offer;
+  - a fee-check reply read as paid and a GET /swaps/{offer_id} body shaped { offer, events } whose filled offer carries status "filled" (no state_label);
   - a stub wallet and transport, so nothing is signed, sent or broadcast.
 Usage: PYTHONPATH=sdk/python python3 tools/bundled_buy_example_test.py"""
 import base64
@@ -103,8 +103,11 @@ class StubScan:
 
 class StubSwap:
     def swaps_by_offer_id(self, offer):
-        # GET /swaps/{offer_id} returns { offer, events }; the state label lives on offer, not at the top level.
-        return {"offer": {"offer_id": offer, "state_label": "Filled"}, "events": [{"type": "fill"}]}
+        # GET /swaps/{offer_id} returns { offer, events }. A LIVE filled offer carries status "filled" (offer_state
+        # "filled", fill_final true) and NO state_label (state_label is a POAScan list-row field, e.g. "Released").
+        # The example must read offer.status, not state_label; this mock has no state_label so a state_label read fails.
+        return {"offer": {"offer_id": offer, "status": "filled", "offer_state": "filled", "fill_final": True},
+                "events": [{"type": "fill"}]}
 
 
 class StubClient:
@@ -118,9 +121,12 @@ result = example.bundled_buy(mock_post, wallet, StubRpc(), TAKER, PAYER, client=
 check("example reported the offer it took", result["offer"] == OFFER, result)
 check("example signed exactly once (one bundled payment)", wallet.calls == 1, wallet.calls)
 check("example read the fee-check as paid", result["paid"] is True, result)
-check("example read state_label off filled.offer", result["state_label"] == "Filled", result)
-check("example resolved done (paid and Filled)", result["done"] is True, result)
+check("example read status off filled.offer", result["status"] == "filled", result)
+check("example resolved done (paid and status filled)", result["done"] is True, result)
 check("example posted prepare-take, self-custody take and fee-check (3 writes)", len(POSTS) == 3, [p.get("path") for p in POSTS])
+
+# The live filled offer carries no state_label: a reverted state_label read would see None and never resolve done.
+check("the mocked filled offer has no state_label (live shape)", "state_label" not in StubSwap().swaps_by_offer_id(OFFER)["offer"])
 
 # The want on the list row is a number: proves the example never did want.get("chain") on an int.
 check("the mocked list row stores want as a number", isinstance(StubScan().list_swaps()[0]["want"], int))

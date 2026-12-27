@@ -48,7 +48,7 @@ import { PoascanClient, buildV2PrepareTake, readV2PrepareTake, planV2TakePayment
          validateV2Fill, buildV2SelfCustodyTake, buildV2FeeCheck, readV2FeeCheck } from "@poascan/sdk";
 
 // taker: YOUR poa1 identity (the buyer).  payer: the Solana address that pays and is the only signing wallet.
-// Emblem Wallet is the recommended signer, run pinned rather than installed globally:
+// Emblem Wallet is the recommended signer, run pinned, never installed globally:
 //   npx -y -p @emblemvault/agentwallet@3.3.0 emblemai --hustle-url https://emblemvault.ai
 export async function bundledBuy({ post, wallet, rpc, taker, payer }) {
   const c = new PoascanClient();
@@ -81,11 +81,11 @@ export async function bundledBuy({ post, wallet, rpc, taker, payer }) {
   const submit = buildV2SelfCustodyTake({ fill, idempotencyKey: offer });
   await post(submit);                                   // or post(submit.fallback) when the POASwap proxy is unsupported
 
-  // 6. Verify the bundled payment with fee-check, then read the offer. GET /swaps/{offer_id} returns { offer, events },
-  //    so the state label is on filled.offer.
+  // 6. Verify the bundled payment with fee-check, then read the offer. GET /swaps/{offer_id} returns { offer, events };
+  //    a filled offer carries status "filled" (no state_label, that is a list-row field), so read filled.offer.status.
   const fc = readV2FeeCheck(await post(buildV2FeeCheck({ offer, payer, txid: signature })));
   const filled = await c.swap.swapsByOfferId(offer);
-  if (fc.paid && filled.offer?.state_label === "Filled") console.log("filled and fee paid");
+  if (fc.paid && filled.offer?.status === "filled") console.log("filled and fee paid");
 }
 ```
 

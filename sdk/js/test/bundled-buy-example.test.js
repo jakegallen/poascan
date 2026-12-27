@@ -4,7 +4,7 @@
 // Proves the example in sdk/js/examples/bundled-buy.mjs (mirrored in sdk/js/README.md and poascan/sdk_docs.md) runs start to
 // finish with: a list row whose `want` is a NUMBER filtered on the row's top-level chain; taker a poa1 identity and payer the
 // Solana paying wallet, passed separately to prepare-take; an RPC whose getLatestBlockhash() resolves to { blockhash, ... };
-// a fee-check reply read as paid; and a GET /swaps/{offer_id} body shaped { offer, events } whose state label is on offer.
+// a fee-check reply read as paid; and a GET /swaps/{offer_id} body shaped { offer, events } whose filled offer carries status "filled" (no state_label).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { bundledBuy } from "../examples/bundled-buy.mjs";
@@ -65,15 +65,18 @@ test("bundled-buy example runs end to end against mocked responses", async () =>
   const h = makeHarness();
   // a real POASCAN open row: `want` is a NUMBER and the chain is top-level (want.chain would be undefined).
   const rows = [{ offer_id: OFFER, v: 2, chain: "solana", want: 5000, maker: "poa1maker" }];
-  const filled = { offer: { offer_id: OFFER, state_label: "Filled" }, events: [{ type: "fill" }] };
+  // A LIVE filled offer carries status "filled" (offer_state "filled", fill_final true) and NO state_label
+  // (state_label is a POAScan list-row field). The example reads offer.status, so a state_label read would fail here.
+  const filled = { offer: { offer_id: OFFER, status: "filled", offer_state: "filled", fill_final: true }, events: [{ type: "fill" }] };
   const out = await bundledBuy({ post: h.post, wallet: h.wallet, rpc: h.rpc, taker: TAKER, payer: PAYER,
     client: client(rows, filled) });
 
   assert.equal(out.offer, OFFER);
   assert.equal(h.signCalls(), 1, "exactly one bundled payment signature");
   assert.equal(out.paid, true);
-  assert.equal(out.stateLabel, "Filled");   // read off filled.offer, not the top level
+  assert.equal(out.status, "filled");   // read off filled.offer.status, not state_label
   assert.equal(out.done, true);
+  assert.ok(!("state_label" in filled.offer), "the live filled offer carries no state_label");
   assert.equal(h.posts.length, 3, "prepare-take, self-custody take, fee-check");
   assert.ok(typeof rows[0].want === "number", "the list row stores want as a number");
 });

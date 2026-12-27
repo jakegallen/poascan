@@ -771,6 +771,18 @@ def _system_transfer_data(lamports):
     return [2, 0, 0, 0] + _u64le(lamports)
 
 
+def _assert_bundled_from(instructions, payer, where):
+    """The serializer funds every transfer from the payer. If a transfer instruction carries an explicit `from`, it must
+    be the "payer" signer sentinel or the resolved payer address, else the built tx would silently redirect the source;
+    reject it (fail closed). Instructions without a `from` are the canonical shape and pass. Checks the two transfers."""
+    ins = instructions if isinstance(instructions, list) else []
+    for i in range(2):
+        row = ins[i] if i < len(ins) else None
+        f = _str(row.get("from")) if isinstance(row, dict) else ""
+        if f and f != "payer" and not (payer and f == payer):
+            raise TypeError(f"bundled {where} instruction {i + 1} from must be the payer")
+
+
 def _normalize_bundled(input_):
     """Normalize the serializer input to a dict {offer, chain, want_to, want_lamports, fee_to, fee_lamports, memo,
     reply_payer}, or raise a clear TypeError. Two inputs are accepted: a prepare-take reply (validated by
@@ -782,9 +794,12 @@ def _normalize_bundled(input_):
         if not desc["supported"]:
             raise TypeError(f"not a supported bundled_fee prepare-take reply: {desc['reason']}")
         offer = r.get("offer") if isinstance(r.get("offer"), dict) else {}
+        # The serializer always funds from the payer: reject a transfer `from` that names a different source.
+        reply_payer = _payer_from_reply(r)
+        _assert_bundled_from(r.get("bundled_fee").get("instructions"), reply_payer, "reply")
         return {"offer": _str(offer.get("offer_id")), "chain": desc["chain"], "want_to": desc["want_to"],
                 "want_lamports": desc["want_lamports"], "fee_to": desc["fee_vault"], "fee_lamports": desc["fee_lamports"],
-                "memo": desc["memo"], "reply_payer": _payer_from_reply(r)}
+                "memo": desc["memo"], "reply_payer": reply_payer}
     ins = r.get("instructions")
     if _str(r.get("mode")) == "bundled_fee":
         # WS37 R17 item 7 round 2 (spec jakegallen/poascan#323): validate the plan path as rigorously as
@@ -796,11 +811,15 @@ def _normalize_bundled(input_):
             raise TypeError("bundled plan tx_version must be legacy")
         if _str(r.get("signer")) != "payer":
             raise TypeError("bundled plan signer must be payer")
+        if r.get("chain") is not None and _str(r.get("chain")).lower() != "solana":
+            raise TypeError("bundled plan chain conflict: a top-level chain must be solana")
         fc = r.get("fee_check") if isinstance(r.get("fee_check"), dict) else {}
         if _str(fc.get("chain")).lower() != "solana":
             raise TypeError("bundled plan is Solana only: fee_check.chain must be solana")
         if not (isinstance(ins, list) and len(ins) == 3):
             raise TypeError("bundled plan must carry exactly 3 instructions")
+        # The serializer always funds from the payer: reject a transfer `from` that names a different source.
+        _assert_bundled_from(ins, _str(fc.get("payer")) or None, "plan")
         a0, a1, a2 = ins
         if not (isinstance(a0, dict) and _str(a0.get("program")) == "system" and _str(a0.get("type")) == "transfer"):
             raise TypeError("bundled plan instruction 1 must be a system transfer")

@@ -12,7 +12,7 @@
 //   taker       YOUR poa1 identity (the buyer); the contract wants taker to be a poa1 address
 //   payer       the Solana address that pays and is the only signing wallet; never the SDK
 //
-// Emblem Wallet is the recommended noncustodial signer, run pinned rather than installed globally:
+// Emblem Wallet is the recommended noncustodial signer, run pinned, never installed globally:
 //   npx -y -p @emblemvault/agentwallet@3.3.0 emblemai --hustle-url https://emblemvault.ai
 //
 // **Never send payment outside the network. Do not retry a payment automatically.**
@@ -51,9 +51,10 @@ export async function bundledBuy({ post, wallet, rpc, taker, payer, client } = {
   await post(submit);                                      // or post(submit.fallback) when the POASwap proxy is unsupported
 
   // 6. The bundled signature IS the payment and carries the fee memo: verify it with fee-check, then read the filled
-  //    offer. GET /swaps/{offer_id} returns { offer, events }, so the state label is on filled.offer.
+  //    offer. GET /swaps/{offer_id} returns { offer, events }. A filled offer carries status "filled" (offer_state
+  //    "filled", fill_final true) and NO state_label (state_label is a POAScan list-row field), so read offer.status.
   const fc = readV2FeeCheck(await post(buildV2FeeCheck({ offer, payer, txid: signature })));
   const filled = await c.swap.swapsByOfferId(offer);
-  const stateLabel = filled && filled.offer ? filled.offer.state_label : null;
-  return { offer, signature, paid: fc.paid, stateLabel, done: fc.paid && stateLabel === "Filled" };
+  const status = filled && filled.offer ? filled.offer.status : null;
+  return { offer, signature, paid: fc.paid, status, done: fc.paid && status === "filled" };
 }

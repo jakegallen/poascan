@@ -678,6 +678,19 @@ function bytesToBase64(bytes) {
   return out;
 }
 
+// The serializer funds every transfer from the payer. If a transfer instruction carries an explicit `from`, it must be
+// the "payer" signer sentinel or the resolved payer address, else the built tx would silently redirect the source;
+// reject it (fail closed). Instructions without a `from` are the canonical shape and pass. Checks the two transfers.
+function assertBundledFrom(instructions, payer, where) {
+  const ins = Array.isArray(instructions) ? instructions : [];
+  for (let i = 0; i < 2; i++) {
+    const f = str(ins[i] && ins[i].from);
+    if (f && f !== "payer" && !(payer && f === payer)) {
+      throw new TypeError(`bundled ${where} instruction ${i + 1} from must be the payer`);
+    }
+  }
+}
+
 // Normalize the serializer input to { offer, chain, wantTo, wantLamports, feeTo, feeLamports, memo, replyPayer } or
 // throw a clear TypeError. Two inputs are accepted: a prepare-take reply (validated by readV2BundledFee) or a plan
 // from planV2TakePayment (mode bundled_fee). Both carry the same 3 instructions; the reply is the richest source.
@@ -687,8 +700,12 @@ function normalizeBundled(input) {
     const desc = readV2BundledFee(r);
     if (!desc.supported) throw new TypeError(`not a supported bundled_fee prepare-take reply: ${desc.reason}`);
     const offer = isObj(r.offer) ? r.offer : {};
+    // The serializer always funds from the payer. A transfer instruction that names a different `from` would be silently
+    // redirected, so reject it (the only accepted `from` is the "payer" signer sentinel or the reply's payer address).
+    const replyPayer = payerFromReply(r);
+    assertBundledFrom(r.bundled_fee.instructions, replyPayer, "reply");
     return { offer: str(offer.offer_id), chain: desc.chain, wantTo: desc.wantTo, wantLamports: desc.wantLamports,
-      feeTo: desc.feeVault, feeLamports: desc.feeLamports, memo: desc.memo, replyPayer: payerFromReply(r) };
+      feeTo: desc.feeVault, feeLamports: desc.feeLamports, memo: desc.memo, replyPayer };
   }
   if (str(r.mode) === "bundled_fee") {
     // WS37 R17 item 7 round 2 (spec jakegallen/poascan#323): the plan path must validate as rigorously as the reply
@@ -698,10 +715,13 @@ function normalizeBundled(input) {
     // still serialized because the final shape check compared the bytes against those same unvalidated values. Reject.
     if (str(r.tx_version) !== "legacy") throw new TypeError("bundled plan tx_version must be legacy");
     if (str(r.signer) !== "payer") throw new TypeError("bundled plan signer must be payer");
+    if (r.chain !== undefined && r.chain !== null && str(r.chain).toLowerCase() !== "solana") throw new TypeError("bundled plan chain conflict: a top-level chain must be solana");
     const fc = isObj(r.fee_check) ? r.fee_check : {};
     if (str(fc.chain).toLowerCase() !== "solana") throw new TypeError("bundled plan is Solana only: fee_check.chain must be solana");
     const ins = r.instructions;
     if (!(Array.isArray(ins) && ins.length === 3)) throw new TypeError("bundled plan must carry exactly 3 instructions");
+    // The serializer always funds from the payer: reject a transfer `from` that names a different source (see reply path).
+    assertBundledFrom(ins, str(fc.payer) || null, "plan");
     const [a0, a1, a2] = ins;
     if (!(isObj(a0) && str(a0.program) === "system" && str(a0.type) === "transfer")) throw new TypeError("bundled plan instruction 1 must be a system transfer");
     const wantTo = str(a0.to);

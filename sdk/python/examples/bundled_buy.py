@@ -23,7 +23,7 @@ A standard-library default transport (the Python SDK has no third-party dependen
         with urllib.request.urlopen(r) as resp:
             return json.loads(resp.read().decode())
 
-Emblem Wallet is the recommended noncustodial signer, run pinned rather than installed globally:
+Emblem Wallet is the recommended noncustodial signer, run pinned, never installed globally:
   npx -y -p @emblemvault/agentwallet@3.3.0 emblemai --hustle-url https://emblemvault.ai
 
 **Never send payment outside the network. Do not retry a payment automatically.**
@@ -73,9 +73,10 @@ def bundled_buy(post, wallet, rpc, taker, payer, client=None):
     post(submit)                                                # or post(submit["fallback"]) when the proxy is unsupported
 
     # 6. The bundled signature IS the payment and carries the fee memo: verify it with fee-check, then read the filled
-    #    offer. GET /swaps/{offer_id} returns {"offer","events"}, so the state label is on filled["offer"].
+    #    offer. GET /swaps/{offer_id} returns {"offer","events"}. A filled offer carries status "filled" (offer_state
+    #    "filled", fill_final true) and NO state_label (state_label is a POAScan list-row field), so read offer["status"].
     fc = read_v2_fee_check(post(build_v2_fee_check(offer=offer, payer=payer, txid=signature)))
     filled = c.swap.swaps_by_offer_id(offer)
-    state_label = (filled.get("offer") or {}).get("state_label") if isinstance(filled, dict) else None
-    return {"offer": offer, "signature": signature, "paid": fc["paid"], "state_label": state_label,
-            "done": fc["paid"] and state_label == "Filled"}
+    status = (filled.get("offer") or {}).get("status") if isinstance(filled, dict) else None
+    return {"offer": offer, "signature": signature, "paid": fc["paid"], "status": status,
+            "done": fc["paid"] and status == "filled"}
