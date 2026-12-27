@@ -1750,6 +1750,18 @@ def _tx_local_present(tid):
     except Exception:
         return False
 
+def _tx_detail_serves_local(tid):
+    """WS37 item 13 (local only, no upstream read): True ONLY when a stored tx_detail row would be served by
+    get_tx_detail(node=True) with no minepoa call, i.e. the exact condition indexer.get_tx_detail checks before any
+    fetch: the row is final, or it was fetched within TX_REFRESH_S. A txs-only row (no tx_detail) and a stale non-final
+    tx_detail row both return False, because for either one get_tx_detail falls through to fetch_ondemand (one minepoa
+    read); those must take the heavy slot. Local point lookup only; never raises."""
+    try:
+        r = db.q1("SELECT fetched, final FROM tx_detail WHERE id=?", (tid,))
+        return bool(r and (r["final"] or time.time() - r["fetched"] < I.TX_REFRESH_S))
+    except Exception:
+        return False
+
 def tx_api(tid):
     """/api/v1/tx/<hash>: the node's detail when it answers, else POAScan's archive, else a JSON 404 with found false.
     A spent upstream budget or a busy node never turns an archived tx into an error. 1.26.89: while minepoa has the tx
@@ -2573,7 +2585,9 @@ class H(BaseHTTPRequestHandler):
         answer instead of shedding to 503. Three local-only cases, in order of cheapness:
           (a) the upstream lookup is halted: item 4 serves the whole halt node=False, so no minepoa read happens whether
               or not a local copy exists (the old 404 local-negative is one such case);
-          (b) POAScan already holds the tx locally (the txs archive or a stored tx_detail): served from the local copy;
+          (b) POAScan holds a stored tx_detail that get_tx_detail would serve with NO upstream read (final, or fetched
+              within TX_REFRESH_S): served from that local copy. A txs-only row, or a stale non-final tx_detail row, is
+              NOT local-only here: get_tx_detail still makes one minepoa read for it, so it goes through the heavy slot;
           (c) a recent negative-cache hit for this id (tx_api returns a cached 404).
         The fast index, the local copy and the negative cache each carry their own budget; none takes a heavy slot. Local
         reads only (route state, a point lookup, an in-memory cache peek); never raises."""
@@ -2586,8 +2600,8 @@ class H(BaseHTTPRequestHandler):
             tid = p.rsplit("/", 1)[-1].lower()
             if not I.route_open("tx_lookup"):
                 return True   # (a) halted: no minepoa call is made (item 4), with or without a local copy
-            if _tx_local_present(tid):
-                return True   # (b) a locally stored tx is served from the local copy
+            if _tx_detail_serves_local(tid):
+                return True   # (b) a stored tx_detail get_tx_detail serves with no upstream read (final, or fetched within TX_REFRESH_S)
             return I.neg_get(I.TX_EP + tid) is not None   # (c) a cached negative is served as a 404, no upstream
         except Exception:
             return False
@@ -2633,7 +2647,7 @@ class H(BaseHTTPRequestHandler):
         if self._is_health() or self._is_free() or self._mcp_light() or self._is_snapshot() or self._is_moved() or self._chart_ready() or self._is_swap_status() or self._is_swap_quote() or self._is_params() or self._is_chains() or self._is_doc_ready() or self._txs_micro_hit(): return fn()
         if self._swap_cache_serve(): return   # WS28 item C1: a fresh /api/swaps or /api/swaps/<id> copy answers with no heavy slot (flag off: no-op)
         if self._swap_filled_pregate(): return   # WS37 item 8 (flag off: no-op): a status=filled list (cold or snapshot) answers from the non-blocking store with no heavy slot, so a full pool never 503s it
-        if self._tx_pregate_negative(): return fn()   # WS37 item 13 (flag off: no-op): a tx answered locally (halted, a stored copy, or a cached negative) serves with no heavy slot
+        if self._tx_pregate_negative(): return fn()   # WS37 item 13 (flag off: no-op): a tx answered locally (halted, a no-fetch stored tx_detail, or a cached negative) serves with no heavy slot
         if self._is_address_light_path(): return self._address_gated(fn)   # 1.26.319: get_address / /api/address light copy when no heavy slot
         path = self._path_only()
         if getattr(self, "command", "GET") in ("GET", "HEAD") and not known_route(path):
