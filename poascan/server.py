@@ -1984,7 +1984,8 @@ class H(BaseHTTPRequestHandler):
                 # WS34 item 6: with the hardening flag on the advertised latest is 0.10.2.
                 # WS35: with the WS35 flag on the advertised latest is 0.10.3.
                 # WS36: with the WS36 flag on the advertised latest is 0.10.4.
-                hdr.setdefault("X-POA-SDK-Latest", _SV2R11.sdk_latest_for(_r12, _hardening_srv(), _r15_srv(), _r16_srv()))
+                # WS40: with the WS38 flag on the advertised latest is 0.10.6.
+                hdr.setdefault("X-POA-SDK-Latest", _SV2R11.sdk_latest_for(_r12, _hardening_srv(), _r15_srv(), _r16_srv(), _ws38_srv()))
                 _exp = hdr.get("Access-Control-Expose-Headers")
                 if "X-POA-SDK-Latest" not in (_exp or ""):
                     hdr["Access-Control-Expose-Headers"] = (_exp + ", X-POA-SDK-Latest") if _exp else "X-POA-SDK-Latest"
@@ -2394,7 +2395,7 @@ class H(BaseHTTPRequestHandler):
         if not _round11_srv():
             return {}
         from . import swapv2 as _SV2
-        return {"X-POA-SDK-Latest": _SV2.sdk_latest_for(_round12_srv(), _hardening_srv(), _r15_srv(), _r16_srv())}
+        return {"X-POA-SDK-Latest": _SV2.sdk_latest_for(_round12_srv(), _hardening_srv(), _r15_srv(), _r16_srv(), _ws38_srv())}
     def _cli_426(self):
         """WS33 item 4b: HTTP 426 when the Round 12 flag is on, the request is a GET or HEAD on /api/ or /api/v1/ (never
         /api/health, pages or static files), and the User-Agent carries a join-with-anything/<ver> token with valid
@@ -2460,7 +2461,8 @@ class H(BaseHTTPRequestHandler):
         _h = _hardening_srv()
         _r15 = _r15_srv()   # WS35: advertise 0.10.3 in the 426 body and header when the WS35 flag is on
         _r16 = _r16_srv()   # WS36: advertise 0.10.4 in the 426 body and header when the WS36 flag is on
-        adv = _SV2.sdk_latest_for(_round12_srv(), _h, _r15, _r16) if (_h or _r15 or _r16) else _SV2.SDK_LATEST
+        _r38 = _ws38_srv()  # WS40: advertise 0.10.6 in the 426 body and header when the WS38 flag is on
+        adv = _SV2.sdk_latest_for(_round12_srv(), _h, _r15, _r16, _r38) if (_h or _r15 or _r16 or _r38) else _SV2.SDK_LATEST
         body = json.dumps(_SV2.sdk_426_body(adv))
         self.send(426, body, "application/json", {"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store",
                   "X-API-Version": AG.VERSION, "X-POA-SDK-Latest": adv,

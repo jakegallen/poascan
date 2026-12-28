@@ -154,12 +154,20 @@ SDK_LATEST_R35 = "0.10.3"
 # SDK_LATEST_R35 (0.10.3) with WS35 on, byte-identical to 708afa43. The SDK 0.10.4 code itself shipped under item 1 PR 424
 # regardless of this flag; this constant only controls what the server advertises as latest.
 SDK_LATEST_R36 = "0.10.4"
+# WS40 (Round 20): the SDK version the server advertises once the live WS38 flag POASCAN_WS38_R18_FIXES is on. SDK 0.10.5
+# shipped without an advertisement bump and SDK 0.10.6 shipped in PR 434; this constant moves the advertised latest to
+# 0.10.6 (status sdk_latest, embedded quote status, X-POA-SDK-Latest and the 426 body) ONLY with WS38 on. With WS38 off,
+# every older flag combination keeps its current value (0.10.4, 0.10.3, 0.10.2, 0.10.1 or 0.10.0), byte-identical to the
+# base. No SDK code or version changes here; this only controls what the server advertises as latest.
+SDK_LATEST_R40 = "0.10.6"
 
 
-def sdk_latest_for(round12=False, hardening=False, r15=False, r16=False):
-    """The SDK latest version the SERVER advertises: SDK_LATEST_R36 with the WS36 flag on (WS36), else SDK_LATEST_R35
-    with the WS35 flag on (WS35), else SDK_LATEST_R34 with the hardening flag on (WS34), else SDK_LATEST_R12 with the
-    Round 12 flag on, else SDK_LATEST. Pure."""
+def sdk_latest_for(round12=False, hardening=False, r15=False, r16=False, r38=False):
+    """The SDK latest version the SERVER advertises: SDK_LATEST_R40 with the WS38 flag on (WS40), else SDK_LATEST_R36
+    with the WS36 flag on (WS36), else SDK_LATEST_R35 with the WS35 flag on (WS35), else SDK_LATEST_R34 with the
+    hardening flag on (WS34), else SDK_LATEST_R12 with the Round 12 flag on, else SDK_LATEST. Pure."""
+    if r38:
+        return SDK_LATEST_R40
     if r16:
         return SDK_LATEST_R36
     if r15:
@@ -238,7 +246,7 @@ def _valid_semver(v):
     return parse_semver(v) is not None
 
 
-def sdk_version_fields(flag=None, round12=False, hardening=False, r15=False, r16=False):
+def sdk_version_fields(flag=None, round12=False, hardening=False, r15=False, r16=False, r38=False):
     """WS31 item 3a / WS33 item 4a: the four top-level SDK/CLI version-notice fields for the status routes: sdk_latest,
     sdk_min_supported, cli_latest, cli_min_supported.
 
@@ -257,13 +265,24 @@ def sdk_version_fields(flag=None, round12=False, hardening=False, r15=False, r16
     fields are unchanged by the WS35 flag.
 
     WS36: with the WS36 flag on sdk_latest advertises SDK_LATEST_R36 (0.10.4); off it is unchanged from WS35. The cli
-    fields are unchanged by the WS36 flag."""
-    latest, minsup = sdk_latest_for(round12, hardening, r15, r16), SDK_MIN_SUPPORTED
+    fields are unchanged by the WS36 flag.
+
+    WS40: with the WS38 flag on (r38) sdk_latest advertises SDK_LATEST_R40 (0.10.6); off it is unchanged from WS36. With
+    r38 on the POASwap passthrough can only RAISE sdk_latest, never lower it: a valid flag["sdk_latest"] replaces the
+    constant only when it is strictly newer by semver precedence (a 0.10.6 prerelease is older, so it does not), and the
+    passthrough flag["sdk_min_supported"] is ignored so sdk_min_supported stays SDK_MIN_SUPPORTED (0.9.4). With r38 off
+    the passthrough behaves exactly as before. The cli fields are unchanged by the WS38 flag."""
+    latest, minsup = sdk_latest_for(round12, hardening, r15, r16, r38), SDK_MIN_SUPPORTED
     if isinstance(flag, dict):
-        if _valid_semver(flag.get("sdk_latest")):
-            latest = flag.get("sdk_latest")
-        if _valid_semver(flag.get("sdk_min_supported")):
-            minsup = flag.get("sdk_min_supported")
+        if r38:
+            ps = flag.get("sdk_latest")
+            if _valid_semver(ps) and (semver_cmp(ps, latest) or 0) > 0:
+                latest = ps
+        else:
+            if _valid_semver(flag.get("sdk_latest")):
+                latest = flag.get("sdk_latest")
+            if _valid_semver(flag.get("sdk_min_supported")):
+                minsup = flag.get("sdk_min_supported")
     if not round12:
         return dict(sdk_latest=latest, sdk_min_supported=minsup, cli_latest=latest, cli_min_supported=minsup)
     # WS34 Addendum 1 D: the cli fields follow POASwap's passthrough, with the optional POASCAN_CLI_* env overrides when
