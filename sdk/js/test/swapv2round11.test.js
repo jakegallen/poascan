@@ -239,7 +239,9 @@ test("16: buildV2Take sets the Idempotency-Key header; readV2Take marks a replay
 
 // ---- 17: self-custody proxy 404 -> unsupported, fallback is minepoa /api/swap-v2-intent with the same fill ----
 test("17: self-custody proxy 404 falls back to minepoa /api/swap-v2-intent with the same fill", () => {
-  const fill = { type: "swap-fill", offer: OFFER, v: 2 };
+  // WS39 Round 19: buildV2SelfCustodyTake validates the signed envelope, so this uses a fully signed fill.
+  const fill = { type: "swap-fill", offer: OFFER, v: 2, proof: { chain: "solana", ref: "5".repeat(64), raw: "QQ==" },
+    from: "poa1" + "1".repeat(30), nonce: 3, parents: [], ts: 1700000000, cid: "poa-mainnet-1", sig: "3".repeat(88) };
   const built = buildV2SelfCustodyTake({ fill, idempotencyKey: "sc-1" });
   assert.equal(built.path, "/api/v1/v2/self-custody");
   assert.equal(built.fallback.path, "/api/swap-v2-intent");

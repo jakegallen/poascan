@@ -15,8 +15,8 @@ const fakeFetch = (fn) => { const calls = []; const f = async (url, init) => { c
 const noSleep = () => { const waits = []; const s = async (x) => { waits.push(x); }; s.waits = waits; return s; };
 
 test("version is 0.10.0 and matches package.json", () => {
-  assert.equal(VERSION, "0.10.5");
-  assert.equal(JSON.parse(readFileSync(join(HERE, "..", "package.json"), "utf8")).version, "0.10.5");
+  assert.equal(VERSION, "0.10.6");
+  assert.equal(JSON.parse(readFileSync(join(HERE, "..", "package.json"), "utf8")).version, "0.10.6");
 });
 
 // 1. host pinning
