@@ -11,10 +11,11 @@
 //   POST /api/wallet/v2/fee-check{ offer, payer, txid, chain? }  -> { state, chain, offer }
 // All /api/wallet/v2/* routes answer 404 not_found unless ?wallet=live is on the request while POASWAP_WALLET_LIVE is off.
 
-import { V2_INTENT } from "./swapintent.js";
+import { V2_INTENT, validateV2SignedFill, v2IntentStatusPath } from "./swapintent.js";
 import { paymentLandedMark } from "./flow.js";
 import { expectedV2FeeLamports, checkV2BundledFeeShape } from "./swappay.js";
-import { base58Decode } from "./selfcustody.js";
+import { base58Decode, buildUnsignedTx } from "./selfcustody.js";
+import { SwapValidationError } from "./errors.js";
 
 // An Idempotency-Key: 1 to 128 of letters, digits and . _ : - (same rule as MCP and the other take builders).
 const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -37,6 +38,7 @@ const EVM_CHAINS = new Set(["ethereum", "base"]);
 const str = (v) => (typeof v === "string" ? v.trim() : "");
 const isObj = (x) => x && typeof x === "object" && !Array.isArray(x);
 const asBool = (v) => (v === true ? true : v === false ? false : null);
+const INT = (v) => typeof v === "number" && Number.isInteger(v);
 // Append ?wallet=live while the wallet switch is off (the default); callers drop it with walletLive:false once the switch is on.
 function withWalletLive(path, walletLive) {
   return walletLive === false ? path : `${path}?wallet=live`;
@@ -45,6 +47,45 @@ function noKeylike(rest, where) {
   for (const k of Object.keys(rest || {})) {
     if (KEYLIKE_RE.test(k)) throw new TypeError(`${k} is not allowed on a ${where} request: it is keyless and the SDK never carries a key, seed or secret`);
   }
+}
+
+// WS39 Round 19: a self-custody take must carry a FULLY SIGNED fill envelope the node can verify, not the bare
+// { type, offer, v, proof } shape the old README built. Validate with validateV2SignedFill and, by default, throw a clear
+// error naming the missing envelope fields (NEVER the fill, proof.raw or sig values) and pointing at buildV2FillEnvelope.
+// allowUnsigned opts out for a caller that knowingly sends a bare fill (documented as not accepted by the node).
+// WS39 Round 19 round-2 (addendum 1 item 2): a key-like field name ANYWHERE in the fill (a nested proof.seed and the like) is
+// refused before any request leaves, even under allowUnsignedEnvelope. Names only: the value is never read, logged or echoed.
+// Mirror of the module-local scan in swapintent.js (kept internal so it is not re-exported onto the public SDK surface).
+const FILL_KEYLIKE_RE = /(key|seed|priv|secret|mnemonic|password)/i;
+const PUBLIC_KEY_RE = /pub(?:lic)?[_-]?key/i;
+function scanFillForKeylike(value) {
+  if (Array.isArray(value)) {
+    for (const v of value) { const hit = scanFillForKeylike(v); if (hit) return hit; }
+    return null;
+  }
+  if (value && typeof value === "object") {
+    for (const k of Object.keys(value)) {
+      if (FILL_KEYLIKE_RE.test(k) && !PUBLIC_KEY_RE.test(k)) return k;
+      const hit = scanFillForKeylike(value[k]);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+function assertNoKeylikeFill(fill, where) {
+  const hit = scanFillForKeylike(fill);
+  if (hit) throw new TypeError(`${where}: a key-like field name "${hit}" is not allowed anywhere in the fill; the SDK never carries a key, seed or secret`);
+}
+
+function assertSignedFill(fill, allowUnsigned, where) {
+  if (allowUnsigned === true) return;
+  const v = validateV2SignedFill(fill);
+  if (v.ok) return;
+  const named = v.issues.map((i) => i.msg).join("; ");
+  throw new SwapValidationError(
+    `${where}: the fill is not a signed self-custody envelope the node will accept. Build and sign it with buildV2FillEnvelope (type swap-fill, v 2, from, nonce, parents, ts, cid, sig) then signTx, or pass allowUnsignedEnvelope to send a bare fill knowingly. Missing or invalid: ${named}`,
+    { issues: v.issues },
+  );
 }
 
 // ----- WS35 item 3: the combined market-maker quote read -----
@@ -139,44 +180,123 @@ export function readV2Payment(reply, { status } = {}) {
 }
 
 /**
- * Build POST /api/v1/v2/take { offer, signed_tx, payer?, chain? } with an Idempotency-Key header (1 to 128 of letters, digits, . _ : -).
- * signed_tx is the caller's OWN already-signed payment; the SDK neither signs nor inspects it for a key. PURE. Returns { method, path,
- * headers, body }. Throws on a bad offer id or idempotency key, or a key-shaped extra field.
+ * Build POST /api/v1/v2/take with an Idempotency-Key header (1 to 128 of letters, digits, . _ : -).
+ *
+ * WS39 Round 19: two modes.
+ *   - No fill (the 0.10.5 hosted body, BYTE-IDENTICAL): { offer, signed_tx, payer?, chain? }. signed_tx is the caller's OWN
+ *     already-signed payment and stays REQUIRED. A hosted caller that attaches its own bearer header keeps working unchanged.
+ *   - With fill (self-custody on this route, Round 18 on): { offer, fill, signed_tx?, payer?, chain? }. The signed fill is the
+ *     node's authentication; POASwap forwards { fill } to minepoa's public intent. The fill is validated with validateV2SignedFill
+ *     (throws by default, naming the missing envelope fields; opt out with allowUnsignedEnvelope for a knowingly bare fill),
+ *     fill.offer must equal offer (case-insensitive hex), and when signedTx is also given fill.proof.raw must equal signedTx.
+ *
+ * The SDK neither signs nor inspects signed_tx / the fill for a key. PURE. Returns { method, path, headers, body }. Throws on a bad
+ * offer id or idempotency key, a key-shaped extra field, a missing signed_tx without a fill, an unsigned fill, or an offer / raw
+ * mismatch. The fill, proof.raw and signed_tx are never placed in an error message.
  */
-export function buildV2Take({ offer, signedTx, payer, chain, idempotencyKey, ...rest } = {}) {
+export function buildV2Take({ offer, signedTx, fill, payer, chain, idempotencyKey, allowUnsignedEnvelope = false, ...rest } = {}) {
   const o = str(offer);
   if (!OFFER_RE.test(o)) throw new TypeError("offer must be a 64 hex offer id");
   noKeylike(rest, "take");
   const sx = typeof signedTx === "string" ? signedTx : "";
-  if (!sx) throw new TypeError("signedTx (your own signed payment bytes) is required");
+  const hasFill = fill !== undefined && fill !== null;
+  if (!hasFill && !sx) throw new TypeError("signedTx (your own signed payment bytes) is required");
   const key = str(idempotencyKey);
   if (!IDEMPOTENCY_KEY_RE.test(key)) throw new TypeError("idempotencyKey must be 1 to 128 of letters, digits and . _ : -");
-  const body = { offer: o, signed_tx: sx };
+  let body;
+  if (hasFill) {
+    assertNoKeylikeFill(fill, "buildV2Take");
+    assertSignedFill(fill, allowUnsignedEnvelope, "buildV2Take");
+    const fillOffer = isObj(fill) ? str(fill.offer) : "";
+    if (fillOffer.toLowerCase() !== o.toLowerCase()) throw new TypeError("fill.offer must equal offer");
+    if (sx) {
+      const raw = isObj(fill.proof) ? fill.proof.raw : undefined;
+      if (raw !== sx) throw new TypeError("when signedTx is given with a fill, fill.proof.raw must equal signedTx");
+    }
+    body = { offer: o, fill };
+    if (sx) body.signed_tx = sx;
+  } else {
+    body = { offer: o, signed_tx: sx };
+  }
   if (payer !== undefined && payer !== null) body.payer = str(payer);
   if (chain !== undefined && chain !== null) body.chain = str(chain);
   return { method: "POST", path: TAKE_V2.hostedTake, headers: { "Idempotency-Key": key }, body };
 }
 
-/** Read a POST /api/v1/v2/take reply. Returns { ok, ref, state, idempotentReplay, paid, gated, code }. state is reserved, broadcast or
- *  landed; paid is true only on broadcast or landed. idempotent_replay marks a replay of the same take, which is never a second
- *  payment. PURE, never throws. */
-export function readV2Take(reply, { status } = {}) {
+/**
+ * Read a POST /api/v1/v2/take reply (WS39 Round 19). Returns
+ * { ok, ref, state, idempotentReplay, paid, gated, sent, selfCustodyRequired, retryAfter, code, guidance }. state is reserved,
+ * broadcast or landed; paid is true only on broadcast or landed. idempotent_replay marks a replay of the same take, which is never a
+ * second payment. sent is the reply's own sent flag (else null); selfCustodyRequired is true on 401 self_custody_required (nothing was
+ * sent, attach the signed fill and submit once on this one route, never the other route or the minepoa fallback). guidance maps the live error codes: 401 self_custody_required, 400
+ * bad_fill, node_auth_required, 503 precheck_unavailable / book_unconfirmed / v2_unconfirmed each say nothing was sent; 502, 504 and a
+ * timeout say the outcome is unknown, read the intent and offer state, never resend. The guidance NEVER advises an automatic resend.
+ * PURE, never throws. The raw fill and signed_tx are never read or echoed.
+ */
+export function readV2Take(reply, { status, retryAfterHeader } = {}) {
   const r = isObj(reply) ? reply : {};
   const httpStatus = Number.isInteger(status) ? status : (Number.isInteger(r.status) ? r.status : null);
   const code = str(r.code) || null;
-  if (code === "not_found" || code === "unknown API route" || httpStatus === 404) return { ok: false, ref: null, state: null, idempotentReplay: false, paid: false, gated: true, code: code || "not_found" };
+  const sent = asBool(r.sent);
+  const retryAfter = Number.isFinite(r.retry_after) ? r.retry_after : (Number.isFinite(retryAfterHeader) ? retryAfterHeader : null);
+  const base = { ok: false, ref: null, state: null, idempotentReplay: false, paid: false, gated: false, sent, selfCustodyRequired: false, retryAfter, code, guidance: null };
+  if (code === "not_found" || code === "unknown API route" || httpStatus === 404) {
+    return { ...base, gated: true, code: code || "not_found", guidance: "the wallet route is gated: pass ?wallet=live (this is not a missing offer)" };
+  }
   const state = str(r.state).toLowerCase() || null;
-  return { ok: r.ok === true, ref: str(r.ref) || null, state, idempotentReplay: asBool(r.idempotent_replay) === true, paid: state === "broadcast" || state === "landed", gated: false, code };
+  const paid = state === "broadcast" || state === "landed";
+  const selfCustodyRequired = code === "self_custody_required";
+  const unknownOutcome = httpStatus === 502 || httpStatus === 504 || code === "upstream" || code === "node_timeout" || r.timeout === true;
+  let guidance;
+  if (selfCustodyRequired) guidance = "self_custody_required: nothing was sent. Attach the signed fill (buildV2FillEnvelope + signTx) and submit once. Pick ONE route and never retry the same offer on the other route or the minepoa fallback.";
+  else if (code === "bad_fill") guidance = "bad_fill: nothing was sent. Rebuild and re-sign the fill envelope (fill.offer must equal offer; with a signed_tx, fill.proof.raw must equal it), then submit once.";
+  else if (code === "node_auth_required") guidance = "node_auth_required: nothing was sent. The node needs the caller's signed fill or hosted bearer; attach one and submit once.";
+  else if (code === "precheck_unavailable" || code === "book_unconfirmed" || code === "v2_unconfirmed") guidance = `${code}: nothing was sent. The node could not confirm yet; wait and submit once later, never resend blind.`;
+  else if (unknownOutcome) guidance = "outcome unknown: read the intent (GET /api/swap-v2-intents/<offer>) and the offer state before doing anything else, never resend.";
+  else if (r.ok === true) guidance = paid ? "the payment is out: poll the intent to settlement, never re-sign." : "reserved: the payment broadcasts through the intent path, poll it.";
+  else guidance = base.guidance;
+  return { ...base, ok: r.ok === true, ref: str(r.ref) || null, state, idempotentReplay: asBool(r.idempotent_replay) === true, paid, selfCustodyRequired, guidance };
 }
 
 /**
- * Build the POASwap self-custody proxy request, POST /api/v1/v2/self-custody { fill } with an Idempotency-Key. This route is feature
- * detected: a 404 not_found / unknown API route means it is unsupported and the caller falls back to minepoa POST /api/swap-v2-intent
- * with the SAME signed fill (never re-signed). The builder returns the proxy request AND the pre-built minepoa fallback request, both
- * carrying the same fill, so the fallback needs no re-sign. PURE. Returns { method, path, headers, body, fallback }.
+ * WS39 Round 19: build the signed swap-fill v2 envelope for a self-custody take, a thin async wrapper over buildUnsignedTx. The node
+ * verifies the fill against { from, nonce, parents, ts, cid, sig }, so the bare { type, offer, v, proof } shape the old README built is
+ * rejected. Pass the minepoa client plus { offer, from, proof: { chain, ref, raw }, nonce?, cid?, ts? }; the wrapper reads the next
+ * nonce (GET /api/nonce/<from>) and chain id (GET /api/params) unless they are passed, and returns the buildUnsignedTx result UNCHANGED
+ * ({ ok, unsigned, signingText, signingBytes, from, nonce, cid, submit, ... }, or { ok:false, reason } when a read fails) for the
+ * caller's OWN signer hook (signTx, which returns { status, signed }). This NEVER signs and NEVER holds a key. The one difference from
+ * buildUnsignedTx: the submit.path hint points at the POASwap self-custody route (/api/v1/v2/self-custody) for this wrapper, since the
+ * signed envelope is submitted there (or via buildV2SelfCustodyTake). proof.raw is never logged.
  */
-export function buildV2SelfCustodyTake({ fill, idempotencyKey } = {}) {
+export async function buildV2FillEnvelope(minepoa, { offer, from, proof, nonce, cid, ts } = {}) {
+  const p = isObj(proof) ? proof : {};
+  const built = await buildUnsignedTx(minepoa, {
+    type: "swap-fill", from, offer, v: 2,
+    proof: { chain: p.chain, ref: p.ref, raw: p.raw },
+    nonce, cid, ts,
+  });
+  // buildUnsignedTx points submit.path at minepoa's own intent route; for this POASwap self-custody wrapper point it at the POASwap
+  // self-custody route instead. Everything else in the result is returned unchanged for the caller's signer hook.
+  if (built && built.ok === true && isObj(built.submit)) {
+    return { ...built, submit: { ...built.submit, path: TAKE_V2.selfCustody } };
+  }
+  return built;
+}
+
+/**
+ * Build the POASwap self-custody proxy request, POST /api/v1/v2/self-custody { fill } with an Idempotency-Key. The fill must be a FULLY
+ * SIGNED envelope (build it with buildV2FillEnvelope + signTx): WS39 Round 19 validates it with validateV2SignedFill and throws by
+ * default, naming the missing envelope fields and pointing at buildV2FillEnvelope (the error never carries the fill, proof.raw or sig
+ * values). A caller that knowingly sends a bare fill opts out with allowUnsignedEnvelope (documented as not accepted by the node). This
+ * route is feature detected: a 404 not_found / unknown API route means it is unsupported and the caller falls back to minepoa POST
+ * /api/swap-v2-intent with the SAME signed fill (never re-signed). The builder returns the proxy request AND the pre-built minepoa
+ * fallback request, both carrying the same fill; the fallback is caller-decided, never sent automatically after an ambiguous reply.
+ * PURE. Returns { method, path, headers, body, fallback }.
+ */
+export function buildV2SelfCustodyTake({ fill, idempotencyKey, allowUnsignedEnvelope = false } = {}) {
   if (fill === undefined || fill === null) throw new TypeError("fill (your own signed swap-fill v2) is required");
+  assertNoKeylikeFill(fill, "buildV2SelfCustodyTake");
+  assertSignedFill(fill, allowUnsignedEnvelope, "buildV2SelfCustodyTake");
   const key = str(idempotencyKey);
   if (key && !IDEMPOTENCY_KEY_RE.test(key)) throw new TypeError("idempotencyKey must be 1 to 128 of letters, digits and . _ : -");
   const headers = key ? { "Idempotency-Key": key } : {};
@@ -185,11 +305,87 @@ export function buildV2SelfCustodyTake({ fill, idempotencyKey } = {}) {
   return { method: "POST", path: TAKE_V2.selfCustody, headers, body: { fill }, fallback };
 }
 
+// WS39 Round 19: the fill ts must be within 120 s of the node clock (go.md "Taking a v2 offer"). The planner checks it when a node time
+// is supplied, and skips it with a named reason otherwise (never a guess).
+const V2_FILL_TS_WINDOW_S = 120;
+
+/**
+ * WS39 Round 19: ONE pure, no-network planner for a self-custody take. Inputs { offer, fill, signedTx?, payer?, chain?, idempotencyKey?,
+ * maker?, verifiedPayer?, nodeTime?, route? } where route is "self-custody" (default, matching agent.json self_custody_take) or "take".
+ * Output { ok, route, request, pollPaths:{ intent, offer }, fee, checks:{ makerDistinct, payerVerified, tsFresh }, envelope, fallback,
+ * idempotencyKey }:
+ *   - request is the request for the chosen POASwap route (built with the same validators as the builders), or null when the envelope
+ *     is unsigned / the route inputs are incomplete (ok:false). It never auto-sends.
+ *   - pollPaths.intent is GET /api/swap-v2-intents/<offer>; pollPaths.offer is GET /api/swaps/<offer>.
+ *   - fee is the confirmed bundled-fee step: a bundled Solana payment built from the prepare-take bundled_fee settles the 1 percent
+ *     fee on EITHER route, so /api/wallet/v2/fee is skipped after a bundled payment; confirm with buildV2FeeCheck (chain solana, the
+ *     bundled signature as txid) and poll gently, never paying a second fee while fee-check is pending. The bundled-vs-separate
+ *     layout for a Solana prepare-take is built by planV2TakePayment / serializeV2BundledTx and sequenced by v2FeeNextStep.
+ *   - checks run only when the data is supplied: makerDistinct (taker fill.from is not the offer maker), payerVerified (payer is the
+ *     taker's verified chains-map address), tsFresh (fill ts within 120 s of nodeTime). A missing input is ok:null with a named reason,
+ *     never a guess.
+ *   - fallback is ALWAYS null here: there is never an automatic minepoa fallback to send. buildV2SelfCustodyTake still carries its own
+ *     caller-decided fallback field.
+ * Pure: no network, no keys, nothing signed or broadcast. Never echoes the fill, proof.raw or signed_tx.
+ */
+export function planV2SelfCustodyTake({ offer, fill, signedTx, payer, chain, idempotencyKey, maker, verifiedPayer, nodeTime, route = "self-custody" } = {}) {
+  const o = str(offer) || (isObj(fill) ? str(fill.offer) : "");
+  const chosen = route === "take" ? "take" : "self-custody";
+  const envelope = validateV2SignedFill(fill);
+  const key = str(idempotencyKey) || null;
+
+  const skip = (reason) => ({ ok: null, reason });
+  const fromAddr = isObj(fill) ? str(fill.from) : "";
+  const fillTs = isObj(fill) && INT(fill.ts) ? fill.ts : null;
+  const makerDistinct = !fromAddr || !str(maker) ? skip("offer maker or fill.from not supplied: skipped")
+    : { ok: fromAddr !== str(maker), reason: fromAddr !== str(maker) ? "taker fill.from is not the offer maker" : "taker fill.from equals the offer maker: a maker cannot take their own offer" };
+  const payerVerified = !str(payer) || !str(verifiedPayer) ? skip("payer or verified chains-map payer not supplied: skipped")
+    : { ok: str(payer) === str(verifiedPayer), reason: str(payer) === str(verifiedPayer) ? "payer is the taker's verified chains-map address" : "payer is not the taker's verified chains-map address for the chain" };
+  const tsFresh = fillTs === null || !INT(nodeTime) ? skip("fill ts or node time not supplied: skipped")
+    : { ok: Math.abs(fillTs - nodeTime) <= V2_FILL_TS_WINDOW_S, reason: Math.abs(fillTs - nodeTime) <= V2_FILL_TS_WINDOW_S ? `fill ts is within ${V2_FILL_TS_WINDOW_S} s of the node clock` : `fill ts is more than ${V2_FILL_TS_WINDOW_S} s from the node clock: re-sign with a fresh ts and your next nonce, only after confirming the payment state` };
+
+  // Nit: maker equals taker is a hard block (a maker cannot take their own offer), so no request is built. Addendum 1 item 1:
+  // route "take" records the fee-due row from payer, so a "take" plan refuses a missing payer (buildV2Take keeps payer optional).
+  const makerBlocks = isObj(makerDistinct) && makerDistinct.ok === false;
+  const takeNeedsPayer = chosen === "take" && !str(payer);
+  let request = null;
+  if (!makerBlocks && !takeNeedsPayer) {
+    try {
+      if (chosen === "take") request = buildV2Take({ offer: o, fill, signedTx, payer, chain, idempotencyKey });
+      else request = buildV2SelfCustodyTake({ fill, idempotencyKey });
+    } catch (e) {
+      request = null;
+    }
+  }
+
+  // Addendum 1 item 4 (confirmed): a bundled Solana payment built from the prepare-take bundled_fee settles the 1 percent fee on
+  // EITHER route, so /api/wallet/v2/fee is skipped after a bundled payment. There is no open question any more.
+  const fee = {
+    next: "bundled_fee",
+    reason: "a bundled Solana payment built from the prepare-take bundled_fee settles the 1 percent fee on either route (take or self-custody); after a bundled payment skip /api/wallet/v2/fee entirely",
+    verify: "confirm the bundled payment with buildV2FeeCheck({ offer, payer, chain: \"solana\", txid }) using the bundled signature, then poll gently while pending; never pay a second fee while fee-check is pending, 503, timed out or unreadable",
+  };
+
+  return {
+    ok: envelope.ok && request !== null,
+    route: chosen,
+    request,
+    pollPaths: { intent: v2IntentStatusPath(o), offer: `/api/swaps/${encodeURIComponent(o)}` },
+    fee,
+    checks: { makerDistinct, payerVerified, tsFresh },
+    envelope,
+    fallback: null,
+    idempotencyKey: key,
+  };
+}
+
 /**
  * Read a POASwap self-custody proxy reply. A 404 not_found / unknown API route (or a GET that 404s today) means the proxy is
  * unsupported: useFallback is true and fallback is the minepoa POST /api/swap-v2-intent request with the same fill (no re-sign). A 200
  * returns { ok, ref, state }. Pass the builder's fallback (or a fill) so useFallback carries a ready request. PURE, never throws.
- * Returns { supported, useFallback, ok, ref, state, fallback, code }.
+ * Returns { supported, useFallback, ok, ref, state, fallback, code, guidance }. addendum 1 item 3: /self-custody surfaces a node
+ * 401/403 and a guard precheck failure alike as 502, so a 502 is OUTCOME UNKNOWN: guidance says read the intent and offer state
+ * before any further action and never retry the same offer on the other route or the minepoa fallback.
  */
 export function readV2SelfCustodyTake(reply, { status, fallback, fill } = {}) {
   const r = isObj(reply) ? reply : {};
@@ -197,10 +393,14 @@ export function readV2SelfCustodyTake(reply, { status, fallback, fill } = {}) {
   const code = str(r.code) || null;
   const fb = fallback || (fill !== undefined && fill !== null ? { method: "POST", path: V2_INTENT.selfCustodyPath, body: { fill } } : null);
   if (code === "not_found" || code === "unknown API route" || httpStatus === 404) {
-    return { supported: false, useFallback: true, ok: false, ref: null, state: null, fallback: fb, code: code || "not_found" };
+    return { supported: false, useFallback: true, ok: false, ref: null, state: null, fallback: fb, code: code || "not_found", guidance: null };
+  }
+  if (httpStatus === 502) {
+    return { supported: true, useFallback: false, ok: false, ref: null, state: null, fallback: null, code,
+      guidance: "a /self-custody 502 is OUTCOME UNKNOWN (the node auth or a guard precheck): read the intent (GET /api/swap-v2-intents/<offer>) and the offer state before any further action, and never retry the same offer on the other route or the minepoa fallback." };
   }
   const state = str(r.state).toLowerCase() || null;
-  return { supported: true, useFallback: false, ok: r.ok === true, ref: str(r.ref) || null, state, fallback: null, code };
+  return { supported: true, useFallback: false, ok: r.ok === true, ref: str(r.ref) || null, state, fallback: null, code, guidance: null };
 }
 
 // ----- item 5: explorer and swap row fields -----
@@ -320,19 +520,24 @@ export function buildV2FeeCheck({ offer, payer, txid, chain, walletLive = true }
 }
 
 /**
- * Read a POST /api/wallet/v2/fee-check reply. Returns { ok, state, paid, pending, unpaid, reused, badChain, stop, gated, chain, offer, code }.
- * state paid is done; pending keeps polling gently; failed, short and missing report unpaid; 409 tx_reused stops; 409 bad_chain stops.
- * PURE, never throws.
+ * Read a POST /api/wallet/v2/fee-check reply. Returns { ok, state, paid, pending, unpaid, reused, badChain, stop, gated, unresolved,
+ * chain, offer, code }. state paid is done; pending keeps polling gently; failed, short and missing report unpaid; 409 tx_reused stops;
+ * 409 bad_chain stops. addendum 1 item 4: a 5xx, or a reply with no KNOWN state (paid / pending / failed / short / missing), is
+ * UNRESOLVED (ok:false, unresolved:true): keep polling gently and NEVER pay a second fee while fee-check is pending, 503, timed out or
+ * unreadable. Known states keep their existing results. PURE, never throws.
  */
 export function readV2FeeCheck(reply, { status } = {}) {
   const r = isObj(reply) ? reply : {};
   const httpStatus = Number.isInteger(status) ? status : (Number.isInteger(r.status) ? r.status : null);
   const code = str(r.code) || null;
-  const base = { ok: false, state: null, paid: false, pending: false, unpaid: false, reused: false, badChain: false, stop: false, gated: false, chain: str(r.chain) || null, offer: str(r.offer) || null, code };
+  const base = { ok: false, state: null, paid: false, pending: false, unpaid: false, reused: false, badChain: false, stop: false, gated: false, unresolved: false, chain: str(r.chain) || null, offer: str(r.offer) || null, code };
   if (code === "not_found" || code === "unknown API route" || httpStatus === 404) return { ...base, gated: true };
   if (code === "tx_reused") return { ...base, reused: true, stop: true };
   if (code === "bad_chain") return { ...base, badChain: true, stop: true };
   const state = str(r.state).toLowerCase() || null;
+  const known = state === "paid" || state === "pending" || state === "failed" || state === "short" || state === "missing";
+  // A 5xx (502/503/...), or any reply without a known state, is unresolved: ok false, unresolved true, keep polling, never pay again.
+  if ((Number.isInteger(httpStatus) && httpStatus >= 500 && httpStatus <= 599) || !known) return { ...base, state, unresolved: true };
   const paid = state === "paid";
   const pending = state === "pending";
   const unpaid = state === "failed" || state === "short" || state === "missing";
@@ -637,6 +842,7 @@ export function v2FeeNextStep({ plan, feeCheck, paymentLanded } = {}) {
   if (fc.stop === true || fc.reused === true || fc.badChain === true || fc.bad_chain === true) return { next: "stop", reason: "fee-check returned tx_reused / bad_chain: stop and re-read status" };
   if (fc.paid === true) return { next: "done", reason: "fee-check reports paid: done, do not call v2/fee" };
   if (fc.pending === true) return { next: "wait", reason: "fee-check reports pending: poll gently, bounded" };
+  if (fc.unresolved === true) return { next: "wait", reason: "fee-check is unresolved (a 5xx or no known state): keep polling gently, never pay a second fee" };
   if (fc.unpaid === true || fc.paid === false) return { next: "stop", reason: "fee-check is failed/short/missing after the bundled payment landed: re-read status, the vault may already be credited; the caller decides, never auto-send a separate fee" };
   return { next: "wait", reason: "fee-check state is not yet conclusive: wait and re-check" };
 }

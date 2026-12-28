@@ -252,7 +252,9 @@ class WS30(unittest.TestCase):
 
     # 17
     def test_self_custody_fallback(self):
-        fill = {"type": "swap-fill", "offer": OFFER, "v": 2}
+        # WS39 Round 19: build_v2_self_custody_take validates the signed envelope, so this uses a fully signed fill.
+        fill = {"type": "swap-fill", "offer": OFFER, "v": 2, "proof": {"chain": "solana", "ref": "5" * 64, "raw": "QQ=="},
+                "from": "poa1" + "1" * 30, "nonce": 3, "parents": [], "ts": 1700000000, "cid": "poa-mainnet-1", "sig": "3" * 88}
         built = build_v2_self_custody_take(fill=fill, idempotency_key="sc-1")
         self.assertEqual(built["path"], "/api/v1/v2/self-custody")
         self.assertEqual(built["fallback"]["path"], "/api/swap-v2-intent")

@@ -110,13 +110,29 @@ class StubSwap:
                 "events": [{"type": "fill"}]}
 
 
+class StubMinepoa:
+    """A read-only minepoa stub: answers the two reads build_v2_fill_envelope needs (next nonce, chain id). No network."""
+
+    def read(self, path, **_kw):
+        if path.startswith("/api/nonce/"):
+            return {"next_nonce": 7}
+        if path == "/api/params":
+            return {"chain_id": "poa-mainnet-1"}
+        raise AssertionError(f"unexpected minepoa read: {path}")
+
+
 class StubClient:
     scan = StubScan()
     swap = StubSwap()
+    minepoa = StubMinepoa()
 
+
+# A poa1 signer hook stub: signs the fill envelope and returns a base58 ed25519 signature. It never holds or reveals a key.
+# (WS39: the Python sign_tx does not verify the signature, so a well-formed base58 stub is enough for this hermetic test.)
+SIGNER = {"address": TAKER, "sign": lambda payload: "5" + "1" * 86}
 
 wallet = StubWallet()
-result = example.bundled_buy(mock_post, wallet, StubRpc(), TAKER, PAYER, client=StubClient())
+result = example.bundled_buy(mock_post, wallet, SIGNER, StubRpc(), TAKER, PAYER, client=StubClient())
 
 check("example reported the offer it took", result["offer"] == OFFER, result)
 check("example signed exactly once (one bundled payment)", wallet.calls == 1, wallet.calls)
@@ -140,10 +156,11 @@ class EmptyScan(StubScan):
 class EmptyClient:
     scan = EmptyScan()
     swap = StubSwap()
+    minepoa = StubMinepoa()
 
 
 try:
-    example.bundled_buy(mock_post, StubWallet(), StubRpc(), TAKER, PAYER, client=EmptyClient())
+    example.bundled_buy(mock_post, StubWallet(), SIGNER, StubRpc(), TAKER, PAYER, client=EmptyClient())
     check("no open v2 offer raises RuntimeError", False, "no error raised")
 except RuntimeError:
     check("no open v2 offer raises RuntimeError", True)

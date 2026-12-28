@@ -14,7 +14,7 @@ from .swapguard import validate_swap_ask, validate_swap_offer
 from .swapv2errors import v2_error_of, is_v2_error_code
 
 __all__ = ["V2_INTENT", "V2_RESERVE_CODES", "is_v2_paused", "v2_min_want", "v2_min_give", "validate_v2_offer",
-           "v2_cancel_guard", "validate_v2_fill", "build_v2_intent_reserve", "build_hosted_v2_intent_reserve",
+           "v2_cancel_guard", "validate_v2_fill", "validate_v2_signed_fill", "build_v2_intent_reserve", "build_hosted_v2_intent_reserve",
            "v2_intent_status_path", "hosted_v2_intent_status_path", "read_v2_intent", "read_v2_intent_list",
            "classify_v2_fill_error", "V2_LATE_PAYMENT_WINDOW_S", "v2_reservation_ttl", "v2_cutoff_guard",
            "v2_reservation_life", "v2_pre_sign_guard", "v2_ref_spent_guard",
@@ -82,6 +82,16 @@ def _chain_of(c):
 
 def _str(v):
     return v if isinstance(v, str) else None
+
+
+# A poa1 address (the fill's from) and a base58 ed25519 signature (the fill's sig). Used by the signed-fill envelope check only.
+# The sig is checked for the base58 alphabet and a plausible length for a 64-byte ed25519 signature; the node verifies the bytes.
+_POA1_ADDR_RE = re.compile(r"^poa1[1-9A-HJ-NP-Za-km-z]{20,60}$")
+_B58_SIG_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{64,120}$")
+
+
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
 
 
 def _code_of(x):
@@ -257,6 +267,66 @@ def validate_v2_fill(signed_fill):
             push("v2_bad_request", "proof.ref (the payment signature / tx hash) must be a string")
         if not _str(proof.get("raw")):
             push("v2_bad_request", "proof.raw (the base64 payment bytes) must be a string")
+    return {"ok": len(issues) == 0, "issues": issues}
+
+
+_FILL_KEYLIKE_RE = re.compile(r"(key|seed|priv|secret|mnemonic|password)", re.I)
+_PUBLIC_KEY_RE = re.compile(r"pub(?:lic)?[_-]?key", re.I)
+
+
+def scan_fill_for_keylike(value):
+    """WS39 Round 19 round-2 (addendum 1 item 2, spec test 2): reject key-like field NAMES anywhere in the fill the SDK
+    builds, so a nested proof.seed (or any key / seed / priv / secret / mnemonic / password field) can never ride along.
+    Public-key field names are allowed. Reads only KEYS, never values, so nothing secret is inspected, logged or echoed.
+    Returns the first offending key name, or None. Pure, recursive."""
+    if isinstance(value, (list, tuple)):
+        for v in value:
+            hit = scan_fill_for_keylike(v)
+            if hit:
+                return hit
+        return None
+    if isinstance(value, dict):
+        for k in value:
+            if isinstance(k, str) and _FILL_KEYLIKE_RE.search(k) and not _PUBLIC_KEY_RE.search(k):
+                return k
+            hit = scan_fill_for_keylike(value[k])
+            if hit:
+                return hit
+    return None
+
+
+def validate_v2_signed_fill(signed_fill):
+    """Validate a FULLY SIGNED swap-fill v2 self-custody envelope, the shape the minepoa node actually verifies (go.md "Taking a v2
+    offer", Round 10 cs_take): the validate_v2_fill shape plus the signed PoA tx envelope {"from", "nonce", "parents", "ts", "cid",
+    "sig"}. from is a poa1 address, nonce an integer >= 1, parents a list (normally []), ts an integer (unix seconds), cid a non-empty
+    chain id string ("poa-mainnet-1" on mainnet) and sig a base58 ed25519 signature. Build and sign the envelope with
+    build_v2_fill_envelope + sign_tx; a bare {"type", "offer", "v", "proof"} fill (what the old README and examples built) fails here,
+    because the node rejects it. This never signs and never inspects key material or the values of proof.raw / sig; it only checks the
+    envelope so a take builder fails closed instead of sending a body the node cannot verify. Returns {"ok", "issues"}. Pure."""
+    base = validate_v2_fill(signed_fill)
+    issues = list(base["issues"])
+
+    def push(code, msg):
+        issues.append({"code": code, "msg": msg})
+    # only inspect envelope fields when the fill is a dict (validate_v2_fill already flagged a non-dict fill)
+    if isinstance(signed_fill, dict):
+        if not _POA1_ADDR_RE.match(str(signed_fill.get("from") if signed_fill.get("from") is not None else "")):
+            push("v2_unsigned_fill", "the signed fill must carry from (your poa1 address)")
+        if not _is_int(signed_fill.get("nonce")) or signed_fill.get("nonce") < 1:
+            push("v2_unsigned_fill", "the signed fill must carry an integer nonce >= 1")
+        if not isinstance(signed_fill.get("parents"), list):
+            push("v2_unsigned_fill", "the signed fill must carry parents (an array, normally [])")
+        if not _is_int(signed_fill.get("ts")):
+            push("v2_unsigned_fill", "the signed fill must carry an integer ts (unix seconds)")
+        cid = signed_fill.get("cid")
+        if not isinstance(cid, str) or len(cid) == 0:
+            push("v2_unsigned_fill", "the signed fill must carry cid (a non-empty chain id string, poa-mainnet-1 on mainnet)")
+        if not _B58_SIG_RE.match(str(signed_fill.get("sig") if signed_fill.get("sig") is not None else "")):
+            push("v2_unsigned_fill", "the signed fill must carry sig (a base58 ed25519 signature)")
+        # addendum 1 item 2: a key-like field name ANYWHERE in the fill (for example a nested proof.seed) is rejected; names only, no values.
+        keylike = scan_fill_for_keylike(signed_fill)
+        if keylike:
+            push("v2_keylike_field", f'a key-like field name "{keylike}" is not allowed anywhere in the fill (the SDK never carries a key, seed or secret)')
     return {"ok": len(issues) == 0, "issues": issues}
 
 

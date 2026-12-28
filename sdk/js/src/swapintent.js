@@ -54,6 +54,11 @@ export const V2_RESERVE_CODES = Object.freeze({
 
 const CHAIN_OF = (c) => String(c ?? "").toLowerCase();
 const STR = (v) => (typeof v === "string" ? v : null);
+// A poa1 address (the fill's from) and a base58 ed25519 signature (the fill's sig). Used by the signed-fill envelope check only.
+// The sig is checked for the base58 alphabet and a plausible length for a 64-byte ed25519 signature; the node verifies the bytes.
+const POA1_ADDR_RE = /^poa1[1-9A-HJ-NP-Za-km-z]{20,60}$/;
+const B58_SIG_RE = /^[1-9A-HJ-NP-Za-km-z]{64,120}$/;
+const INT = (v) => typeof v === "number" && Number.isInteger(v);
 
 // POA is a 6-decimal money string. Parse a plain decimal POA string to base units (a BigInt), or null when it is not a plain
 // decimal with at most 6 places. Used by the v2 minimum-give check so money stays Decimal/string and never a float.
@@ -211,6 +216,55 @@ export function validateV2Fill(signedFill) {
     if (!V2_INTENT.chains.includes(CHAIN_OF(proof.chain))) push("chain_unsupported", "proof.chain must be solana, ethereum or base");
     if (!STR(proof.ref)) push("v2_bad_request", "proof.ref (the payment signature / tx hash) must be a string");
     if (!STR(proof.raw)) push("v2_bad_request", "proof.raw (the base64 payment bytes) must be a string");
+  }
+  return { ok: issues.length === 0, issues };
+}
+
+// WS39 Round 19 round-2 (addendum 1 item 2, spec test 2): reject key-like field NAMES anywhere in the fill the SDK builds, so a
+// nested proof.seed (or any key / seed / priv / secret / mnemonic / password field) can never ride along. Public-key field names
+// are allowed. This reads only KEYS, never values, so nothing secret is ever inspected, logged or echoed. Returns the first
+// offending key name, or null. Pure, recursive, depth-bounded by the input.
+const FILL_KEYLIKE_RE = /(key|seed|priv|secret|mnemonic|password)/i;
+const PUBLIC_KEY_RE = /pub(?:lic)?[_-]?key/i;
+function scanFillForKeylike(value) {
+  if (Array.isArray(value)) {
+    for (const v of value) { const hit = scanFillForKeylike(v); if (hit) return hit; }
+    return null;
+  }
+  if (value && typeof value === "object") {
+    for (const k of Object.keys(value)) {
+      if (FILL_KEYLIKE_RE.test(k) && !PUBLIC_KEY_RE.test(k)) return k;
+      const hit = scanFillForKeylike(value[k]);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+/**
+ * Validate a FULLY SIGNED swap-fill v2 self-custody envelope, the shape the minepoa node actually verifies (go.md "Taking a v2 offer",
+ * Round 10 cs_take): the validateV2Fill shape plus the signed PoA tx envelope { from, nonce, parents, ts, cid, sig }. from is a poa1
+ * address, nonce an integer >= 1, parents an array (normally []), ts an integer (unix seconds), cid a non-empty chain id string
+ * ("poa-mainnet-1" on mainnet) and sig a base58 ed25519 signature. Build and sign the envelope with buildV2FillEnvelope + signTx; a bare
+ * { type, offer, v, proof } fill (what the old README and examples built) fails here, because the node rejects it. This never signs and
+ * never inspects key material or the values of proof.raw / sig; it only checks the envelope so a take builder fails closed instead of
+ * sending a body the node cannot verify. Returns { ok, issues:[{code,msg}] }. Pure.
+ */
+export function validateV2SignedFill(signedFill) {
+  const base = validateV2Fill(signedFill);
+  const issues = base.issues.slice();
+  // only inspect envelope fields when the fill is an object (validateV2Fill already flagged a non-object fill)
+  if (signedFill && typeof signedFill === "object" && !Array.isArray(signedFill)) {
+    const push = (code, msg) => issues.push({ code, msg });
+    if (!POA1_ADDR_RE.test(String(signedFill.from ?? ""))) push("v2_unsigned_fill", "the signed fill must carry from (your poa1 address)");
+    if (!INT(signedFill.nonce) || signedFill.nonce < 1) push("v2_unsigned_fill", "the signed fill must carry an integer nonce >= 1");
+    if (!Array.isArray(signedFill.parents)) push("v2_unsigned_fill", "the signed fill must carry parents (an array, normally [])");
+    if (!INT(signedFill.ts)) push("v2_unsigned_fill", "the signed fill must carry an integer ts (unix seconds)");
+    if (!STR(signedFill.cid) || signedFill.cid.length === 0) push("v2_unsigned_fill", "the signed fill must carry cid (a non-empty chain id string, poa-mainnet-1 on mainnet)");
+    if (!B58_SIG_RE.test(String(signedFill.sig ?? ""))) push("v2_unsigned_fill", "the signed fill must carry sig (a base58 ed25519 signature)");
+    // addendum 1 item 2: a key-like field name ANYWHERE in the fill (for example a nested proof.seed) is rejected; names only, no values.
+    const keylike = scanFillForKeylike(signedFill);
+    if (keylike) push("v2_keylike_field", `a key-like field name "${keylike}" is not allowed anywhere in the fill (the SDK never carries a key, seed or secret)`);
   }
   return { ok: issues.length === 0, issues };
 }

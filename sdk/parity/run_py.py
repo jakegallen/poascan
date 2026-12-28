@@ -141,7 +141,59 @@ FNS = {
     # WS37 Round 17 item 7: the unsigned bundled Solana serializer and the explicit payer option, projected to the fields both runners agree on.
     "r17_serialize_bundled": lambda c: _r17_serialize(c.get("kwargs") or {}),
     "r17_plan_payer": lambda c: _r17_plan_payer(c.get("kwargs") or {}),
+    # WS39 Round 19 item 1 to 3: the self-custody signed fill, projected to the stable fields both runners agree on. The signing text is
+    # the canonical JSON of the unsigned envelope, so a byte-identical signing_text proves JS and Python build the same envelope.
+    "ws39_validate_signed_fill": lambda c: _ws39_validate_signed_fill(c.get("kwargs") or {}),
+    "ws39_fill_envelope": lambda c: _ws39_fill_envelope(c.get("kwargs") or {}),
+    "ws39_self_custody_take": lambda c: _ws39_self_custody_take(c.get("kwargs") or {}),
+    "ws39_take": lambda c: _ws39_take(c.get("kwargs") or {}),
+    "ws39_plan": lambda c: _ws39_plan(c.get("kwargs") or {}),
 }
+
+
+def _ws39_validate_signed_fill(k):
+    r = poascan.validate_v2_signed_fill(k.get("fill"))
+    return {"ok": r["ok"], "codes": [i["code"] for i in r["issues"]]}
+
+
+def _ws39_fill_envelope(k):
+    b = poascan.build_v2_fill_envelope(None, offer=k.get("offer"), from_=k.get("from"), proof=k.get("proof"),
+                                       nonce=k.get("nonce"), cid=k.get("cid"), ts=k.get("ts"))
+    return {"ok": b.get("ok"), "submit_path": b.get("submit", {}).get("path") if isinstance(b.get("submit"), dict) else None,
+            "signing_text": b.get("signing_text"), "nonce": b.get("nonce"), "cid": b.get("cid")}
+
+
+def _ws39_self_custody_take(k):
+    try:
+        b = poascan.build_v2_self_custody_take(fill=k.get("fill"), idempotency_key=k.get("idempotency_key"),
+                                               allow_unsigned_envelope=k.get("allow_unsigned_envelope", False))
+        f = b["body"]["fill"]
+        off = f.get("offer") if isinstance(f, dict) else None
+        return {"ok": True, "path": b["path"], "fallback_path": b["fallback"]["path"], "body_offer": off}
+    except Exception:
+        return {"ok": False, "path": None, "fallback_path": None, "body_offer": None}
+
+
+def _ws39_take(k):
+    try:
+        b = poascan.build_v2_take(offer=k.get("offer"), signed_tx=k.get("signed_tx"), fill=k.get("fill"), payer=k.get("payer"),
+                                  chain=k.get("chain"), idempotency_key=k.get("idempotency_key"),
+                                  allow_unsigned_envelope=k.get("allow_unsigned_envelope", False))
+        return {"ok": True, "path": b["path"], "body_keys": sorted(b["body"].keys()),
+                "has_fill": "fill" in b["body"], "has_signed_tx": "signed_tx" in b["body"]}
+    except Exception:
+        return {"ok": False, "path": None, "body_keys": [], "has_fill": False, "has_signed_tx": False}
+
+
+def _ws39_plan(k):
+    p = poascan.plan_v2_self_custody_take(offer=k.get("offer"), fill=k.get("fill"), signed_tx=k.get("signed_tx"),
+                                          payer=k.get("payer"), chain=k.get("chain"), idempotency_key=k.get("idempotency_key"),
+                                          maker=k.get("maker"), verified_payer=k.get("verified_payer"),
+                                          node_time=k.get("node_time"), route=k.get("route", "self-custody"))
+    return {"ok": p["ok"], "route": p["route"], "has_request": p["request"] is not None,
+            "poll_intent": p["poll_paths"]["intent"], "poll_offer": p["poll_paths"]["offer"],
+            "maker_ok": p["checks"]["maker_distinct"]["ok"], "payer_ok": p["checks"]["payer_verified"]["ok"],
+            "ts_ok": p["checks"]["ts_fresh"]["ok"], "fee_next": p["fee"]["next"]}
 
 
 def _r17_serialize(k):
@@ -239,7 +291,8 @@ def _ws30_read_fee(k):
 
 def _ws30_read_take(k):
     r = poascan.read_v2_take(k.get("reply"), status=k.get("status"))
-    return {"ok": r["ok"], "state": r["state"], "paid": r["paid"], "idempotent_replay": r["idempotent_replay"], "gated": r["gated"]}
+    return {"ok": r["ok"], "state": r["state"], "paid": r["paid"], "idempotent_replay": r["idempotent_replay"], "gated": r["gated"],
+            "sent": r["sent"], "self_custody_required": r["self_custody_required"], "retry_after": r["retry_after"]}
 
 
 def _ws30_row(k):
