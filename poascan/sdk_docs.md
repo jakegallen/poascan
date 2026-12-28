@@ -460,7 +460,7 @@ Two ways to reserve, one taker per offer:
 | Self-custody (you signed the fill) | `buildV2IntentReserve(signedFill)` | `build_v2_intent_reserve(signed_fill)` | `POST /api/swap-v2-intent` `{ fill }` |
 | Hosted (bring your own signed bytes) | `buildHostedV2IntentReserve({ offer, signedTx })` | `build_hosted_v2_intent_reserve(offer=, signed_tx=)` | `POST /api/hosted/swap-v2-intent` `{ offer, signed_tx }` |
 
-Both return `{ method, path, body }` for your client layer to send. The self-custody fill is the `{ type: "swap-fill", offer, v: 2, proof: { chain, ref, raw } }` envelope; `validateV2Fill` / `validate_v2_fill` checks it and the builder throws `SwapValidationError` before anything is sent on a misshaped fill. The hosted `signed_tx` is capped at `V2_INTENT.maxSignedTxChars` (12000).
+Both return `{ method, path, body }` for your client layer to send. The self-custody fill the node actually verifies is the SIGNED envelope `{ type: "swap-fill", offer, v: 2, proof: { chain, ref, raw }, from, nonce, parents, ts, cid, sig }`; `validateV2SignedFill` / `validate_v2_signed_fill` (SDK `0.10.6`) checks the full envelope, while `validateV2Fill` / `validate_v2_fill` checks only the `{ type, offer, v, proof }` shape. Build and sign the envelope with `buildV2FillEnvelope` + `signTx`; the builders throw `SwapValidationError` before anything is sent on a misshaped fill. The hosted `signed_tx` is capped at `V2_INTENT.maxSignedTxChars` (12000).
 
 Building the v2 offer and fill (SDK `0.10.1`): `buildUnsignedTx` / `build_unsigned_tx` and `buildSelfCustodyFill` / `build_self_custody_fill` now build the v2 bodies as well as v1. A v2 `swap-offer` (`v: 2`) builds the nested `{ type: "swap-offer", amount, want: { chain, asset, amount, to }, expires_ts, memo, v: 2, release: "attested", ... }`; `release` defaults to `"attested"`, any other release is `v2_bad_request`, a `release` without `v: 2` is `v2_release_without_v`, and the flat plan body (`chain`, `asset`, `want_amount`, `to`) is accepted and normalised into `want`. A v2 `swap-fill` (`v: 2`) builds `{ type: "swap-fill", offer, v: 2, proof: { chain, ref, raw } }` with `raw` the base64 signed payment bytes (at most 8192 characters) and `ref` matched to the chain (base58 Solana signature, lowercase `0x` EVM hash); `recv_sig` on a v2 fill is refused (`v2_bad_request`), never dropped, and any `v` other than 2 is `v2_unknown_version`. The fill result adds `submit: { method: "POST", path: "/api/swap-v2-intent", bodyKey: "fill" }` (`body_key` in Python): the signed fill goes to the intent path (wrap it with `buildV2IntentReserve`), never to `POST /api/submit`, and the external payment is signed but not broadcast. The SDK signs nothing, holds no keys, broadcasts nothing and never logs `proof.raw`.
 
@@ -641,8 +641,8 @@ The live status reads `status: "paused"`, `code: "v1_off"`, `available: false` w
 `link-auto` is a `POST` (`POST https://minepoa.com/api/link-auto`). The node broadcasts the self-custody payment; the agent never broadcasts it.
 
 - `buildV2WalletCheck({ offer, taker })` / `build_v2_wallet_check(offer=, taker=)` builds `POST /api/wallet/v2/check`; `readV2WalletCheck` reads the offer terms.
-- `buildV2Take({ offer, signedTx, idempotencyKey })` / `build_v2_take(offer=, signed_tx=, idempotency_key=)` builds `POST /api/v1/v2/take` with an `Idempotency-Key` header (1 to 128 of letters, digits and `. _ : -`). `readV2Take` returns `{ ok, ref, state, idempotentReplay, paid }`; `state` is `reserved`, `broadcast` or `landed`, and an `idempotent_replay` is never a second payment.
-- Self-custody stays the default through minepoa `POST /api/swap-v2-intent` (`buildV2IntentReserve`). `buildV2SelfCustodyTake({ fill, idempotencyKey })` builds the optional POASwap proxy `POST /api/v1/v2/self-custody` and carries a ready minepoa fallback with the **same signed fill**; `readV2SelfCustodyTake` reads a 404 `not_found` / `unknown API route` as unsupported and hands you the fallback (never re-sign).
+- `buildV2Take({ offer, signedTx, idempotencyKey })` / `build_v2_take(offer=, signed_tx=, idempotency_key=)` builds `POST /api/v1/v2/take` with an `Idempotency-Key` header (1 to 128 of letters, digits and `. _ : -`). Since SDK `0.10.6` (Round 19) it also takes an optional signed `fill`: with a `fill` the body becomes `{ offer, fill }` (plus `signed_tx` only when also given, with `fill.proof.raw` required equal to it), the node's self-custody authentication; with no `fill` the body is byte-identical to `0.10.5` and `signedTx` stays required. `readV2Take` returns `{ ok, ref, state, idempotentReplay, paid, sent, selfCustodyRequired, retryAfter, guidance }`; `state` is `reserved`, `broadcast` or `landed`, an `idempotent_replay` is never a second payment, a `401 self_custody_required` (`sent: false`) means attach the signed fill or use the self-custody route, and a 502 / 504 / timeout means the outcome is unknown (read the intent and offer state, never resend).
+- Self-custody stays the default through minepoa `POST /api/swap-v2-intent` (`buildV2IntentReserve`). The fill the node accepts is the SIGNED envelope `{ type, offer, v, proof, from, nonce, parents, ts, cid, sig }`: build it with `buildV2FillEnvelope` / `build_v2_fill_envelope` (a thin wrapper over `buildUnsignedTx` that reads your next nonce and chain id and never signs), sign it with your own `signTx` / `sign_tx` hook, and check it with `validateV2SignedFill` / `validate_v2_signed_fill`. `buildV2SelfCustodyTake({ fill, idempotencyKey })` validates the envelope and throws by default on a bare `{ type, offer, v, proof }` fill (the node rejects it), with an explicit `allowUnsignedEnvelope` / `allow_unsigned_envelope` opt-out; it builds the POASwap proxy `POST /api/v1/v2/self-custody` and carries a ready minepoa fallback with the **same signed fill** (caller-decided, never automatic). `readV2SelfCustodyTake` reads a 404 `not_found` / `unknown API route` as unsupported and hands you the fallback (never re-sign). The pure `planV2SelfCustodyTake` / `plan_v2_self_custody_take` picks the route, returns the request and the poll paths, and runs the maker / verified-payer / fresh-ts checks only when you supply that data.
 
 ### The two 1% fees
 
@@ -660,13 +660,13 @@ Round 15 bundled-fee helpers (`GET` the descriptor, build and check client side;
 
 End to end (both bundle the seller payment and the 1% fee in one signed transaction your own wallet signs; the node broadcasts it once through the intent path). `serializeV2BundledTx` / `serialize_v2_bundled_tx` validates both input shapes before it builds any bytes: a prepare-take reply through `readV2BundledFee`, and a `planV2TakePayment` plan with the same rigor (instruction programs, order, `tx_version`, `signer`, `fee_check.chain`, a positive payment and the exact 1% fee), so an altered or non-Solana plan is rejected, never serialized. `built.message` is base64; decode it to bytes before signing.
 
-You supply `post` (run an SDK-built request, return the parsed JSON), `wallet` (your signer; `signMessage(bytes)` returns `{ signature, signedTx }`, where `signature` is the base58 signature over the message bytes and `signedTx` is base64 of the signed wire bytes, that is `built.transaction` with the signature written into its single zeroed 64-byte slot: a signer that returns only a base58 signature should build `signedTx` itself by inserting those 64 bytes into that slot), `rpc` (your own Solana web3.js `Connection`), and the two identities: `taker` is YOUR `poa1` address (the buyer) and `payer` is the Solana address that pays and is the only signing wallet. Emblem Wallet is the recommended noncustodial signer, run pinned (`npx -y -p @emblemvault/agentwallet@3.3.0 emblemai --hustle-url https://emblemvault.ai`), never installed globally. **Never send payment outside the network. Do not retry a payment automatically.** Runnable copies: [`examples/bundled-buy.mjs`](https://github.com/jakegallen/poascan/blob/main/sdk/js/examples/bundled-buy.mjs) and [`examples/bundled_buy.py`](https://github.com/jakegallen/poascan/blob/main/sdk/python/examples/bundled_buy.py).
+You supply `post` (run an SDK-built request, return the parsed JSON), `wallet` (your Solana signer; `signMessage(bytes)` returns `{ signature, signedTx }`, where `signature` is the base58 signature over the message bytes and `signedTx` is base64 of the signed wire bytes, that is `built.transaction` with the signature written into its single zeroed 64-byte slot: a signer that returns only a base58 signature should build `signedTx` itself by inserting those 64 bytes into that slot), `signer` (your `poa1` signer hook `{ address, sign(payload) }` that signs the fill envelope), `rpc` (your own Solana web3.js `Connection`), and the two identities: `taker` is YOUR `poa1` address (the buyer, the same as `signer.address`) and `payer` is the Solana address that pays and is the only signing wallet. Emblem Wallet is the recommended noncustodial signer for both the payment and the poa1 fill, run pinned (`npx -y -p @emblemvault/agentwallet@3.3.0 emblemai --hustle-url https://emblemvault.ai`), never installed globally. **Never send payment outside the network. Do not retry a take or payment automatically.** Runnable copies: [`examples/bundled-buy.mjs`](https://github.com/jakegallen/poascan/blob/main/sdk/js/examples/bundled-buy.mjs) and [`examples/bundled_buy.py`](https://github.com/jakegallen/poascan/blob/main/sdk/python/examples/bundled_buy.py).
 
 ```js
 import { PoascanClient, buildV2PrepareTake, readV2PrepareTake, planV2TakePayment, serializeV2BundledTx,
-         validateV2Fill, buildV2SelfCustodyTake, buildV2FeeCheck, readV2FeeCheck } from "@poascan/sdk";
+         buildV2FillEnvelope, signTx, validateV2SignedFill, buildV2SelfCustodyTake, buildV2FeeCheck, readV2FeeCheck } from "@poascan/sdk";
 
-export async function bundledBuy({ post, wallet, rpc, taker, payer }) {
+export async function bundledBuy({ post, wallet, signer, rpc, taker, payer }) {
   const c = new PoascanClient();
   // POAScan list rows carry `want` as a number, so read the row's top-level chain.
   const open = await c.scan.listSwaps({ status: "open", limit: 50 });
@@ -682,9 +682,13 @@ export async function bundledBuy({ post, wallet, rpc, taker, payer }) {
 
   const messageBytes = Uint8Array.from(atob(built.message), (ch) => ch.charCodeAt(0));   // built.message is base64
   const { signature, signedTx } = await wallet.signMessage(messageBytes);                // base58 sig + base64 wire
-  const fill = { type: "swap-fill", offer, v: 2, proof: { chain: "solana", ref: signature, raw: signedTx } };
-  const checked = validateV2Fill(fill);
-  if (!checked.ok) throw new Error("fill envelope invalid: " + JSON.stringify(checked.issues));
+  // Build the SIGNED fill envelope the node verifies, sign it with your poa1 hook, validate it, then submit once.
+  const envelope = await buildV2FillEnvelope(c.minepoa, { offer, from: taker, proof: { chain: "solana", ref: signature, raw: signedTx } });
+  if (!envelope.ok) throw new Error("could not build the fill envelope: " + envelope.reason);
+  const { status, signed: fill } = await signTx(envelope, signer);
+  if (status !== "signed") throw new Error("fill signing was declined or failed: " + status);
+  const checked = validateV2SignedFill(fill);
+  if (!checked.ok) throw new Error("fill envelope invalid: " + JSON.stringify(checked.issues.map((i) => i.code)));
   const submit = buildV2SelfCustodyTake({ fill, idempotencyKey: offer });
   await post(submit);   // or post(submit.fallback) if the proxy is unsupported
 
@@ -697,8 +701,8 @@ export async function bundledBuy({ post, wallet, rpc, taker, payer }) {
 ```python
 import base64, json, urllib.request
 from poascan import (Client, build_v2_prepare_take, read_v2_prepare_take, plan_v2_take_payment,
-                     serialize_v2_bundled_tx, validate_v2_fill, build_v2_self_custody_take,
-                     build_v2_fee_check, read_v2_fee_check)
+                     serialize_v2_bundled_tx, build_v2_fill_envelope, sign_tx, validate_v2_signed_fill,
+                     build_v2_self_custody_take, build_v2_fee_check, read_v2_fee_check)
 
 SWAP = "https://poaswap.io"
 def post(req):                           # stdlib only: the Python SDK has no third-party dependency
@@ -708,7 +712,7 @@ def post(req):                           # stdlib only: the Python SDK has no th
     with urllib.request.urlopen(r) as resp:
         return json.loads(resp.read().decode())
 
-def bundled_buy(post, wallet, rpc, taker, payer):   # taker is poa1; payer is the Solana paying/signing wallet
+def bundled_buy(post, wallet, signer, rpc, taker, payer):   # taker is poa1 (== signer["address"]); payer is the Solana wallet
     c = Client()
     # POAScan list rows carry `want` as a number, so read the row's top-level chain.
     open_offers = c.scan.list_swaps(status="open", limit=50)
@@ -726,10 +730,17 @@ def bundled_buy(post, wallet, rpc, taker, payer):   # taker is poa1; payer is th
 
     message_bytes = base64.b64decode(built["message"])   # built["message"] is base64
     signature, signed_tx = wallet.sign_message(message_bytes)        # base58 sig + base64 wire
-    fill = {"type": "swap-fill", "offer": offer, "v": 2, "proof": {"chain": "solana", "ref": signature, "raw": signed_tx}}
-    checked = validate_v2_fill(fill)
+    # Build the SIGNED fill envelope the node verifies, sign it with your poa1 hook, validate it, then submit once.
+    envelope = build_v2_fill_envelope(c.minepoa, offer=offer, from_=taker, proof={"chain": "solana", "ref": signature, "raw": signed_tx})
+    if not envelope["ok"]:
+        raise RuntimeError(f"could not build the fill envelope: {envelope.get('reason')}")
+    signed = sign_tx(envelope, signer)
+    if signed["status"] != "signed":
+        raise RuntimeError(f"fill signing was declined or failed: {signed['status']}")
+    fill = signed["signed"]
+    checked = validate_v2_signed_fill(fill)
     if not checked["ok"]:
-        raise RuntimeError(f"fill envelope invalid: {checked['issues']}")
+        raise RuntimeError(f"fill envelope invalid: {[i['code'] for i in checked['issues']]}")
     submit = build_v2_self_custody_take(fill=fill, idempotency_key=offer)
     post(submit)                                                    # or post(submit["fallback"]) if unsupported
 
@@ -1029,6 +1040,7 @@ Details:
 - `receiptMessage({ offer, taker, ref, chainId })` is the `poa-swapfill-v1:` message the engine verifies in `proof.recv_sig`. It is signed by the key behind `offer.want.to`.
 - Since SDK `0.10.1`, `buildUnsignedTx` / `build_unsigned_tx` and `buildSelfCustodyFill` / `build_self_custody_fill` build the swap v2 (attested release) offer and fill as well as v1. A v2 `swap-offer` (`v: 2`) builds the nested body `{ type: "swap-offer", amount, want: { chain, asset, amount, to }, expires_ts, memo, v: 2, release: "attested", ... }`: `release` defaults to `"attested"` and any other release is refused (`v2_bad_request`), a `release` without `v: 2` is `v2_release_without_v`, and the flat plan body (`chain`, `asset`, `want_amount`, `to`) is accepted and normalised into the nested `want`. A v2 `swap-fill` (`v: 2`) builds `{ type: "swap-fill", offer, v: 2, proof: { chain, ref, raw } }`, where `raw` is the base64 signed payment bytes (at most 8192 characters) and `ref` matches the chain (base58 Solana signature or a lowercase `0x` EVM hash); `recv_sig` on a v2 fill is refused (`v2_bad_request`), never dropped. Any `v` other than 2 is `v2_unknown_version`, in both builders.
 - A v2 fill is never submitted to `POST /api/submit`. The builder result adds `submit: { method: "POST", path: "/api/swap-v2-intent", bodyKey: "fill" }` (`body_key` in Python): the signed `swap-fill` goes to the node intent path as `{ "fill": <signed swap-fill v2> }` (wrap it with `buildV2IntentReserve` / `build_v2_intent_reserve`), and your external payment is SIGNED but NOT broadcast, since the node settles it under the attested-release flow. The SDK still signs nothing itself, holds no keys, broadcasts nothing and never logs `proof.raw`. See [Taking a v2 offer](#swaps).
+- For a POASwap self-custody take (SDK `0.10.6`), `buildV2FillEnvelope` / `build_v2_fill_envelope` is a thin wrapper over `buildUnsignedTx` that builds exactly this signed-fill envelope (reading your next nonce and chain id unless passed) with its `submit.path` hint pointing at the POASwap self-custody route `/api/v1/v2/self-custody`. Sign it with `signTx` / `sign_tx`, check the full envelope `{ from, nonce, parents, ts, cid, sig }` with `validateV2SignedFill` / `validate_v2_signed_fill`, then submit once with `buildV2SelfCustodyTake` or `buildV2Take({ offer, fill })`. The bare `{ type, offer, v, proof }` fill is rejected by the node, so `buildV2SelfCustodyTake` throws on it by default (opt out with `allowUnsignedEnvelope` / `allow_unsigned_envelope`).
 - `SELF_CUSTODY_RECEIPT_ROUTE` describes `POST /api/swap-receipt { offer, ref, recv_sig }` (documented by minepoa, not in its OpenAPI).
 - Constants: `RECEIPT_NOT_VERIFIED` (`receipt_not_verified`), `RECV_SIG_REQUIRED` (`recv_sig_required`), `CHAINS_MAP_UNVERIFIED` (`chains_map_unverified`) and `CHAINS_UPDATE_NEXT_STEP`.
 
@@ -2491,11 +2503,12 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `buildSwapsQuote` | function | `(input?: { maker?: string; addr?: string; limit?: number; asset?: "SOL" \| "ETH" }): SwapsQuoteRequest` | WS35 item 3: build GET /api/v1/swaps/quote, the POAScan-hosted combined market-maker read. |
 | `buildV2Fee` | function | `(input: { offer: string; payer: string; chain?: string; ref?: string; walletLive?: boolean }): V2Request` | Build POST /api/wallet/v2/fee { offer, payer, chain?, ref? |
 | `buildV2FeeCheck` | function | `(input: { offer: string; payer: string; txid: string; chain?: string; walletLive?: boolean }): V2Request` | Build POST /api/wallet/v2/fee-check { offer, payer, txid, chain? |
+| `buildV2FillEnvelope` | function | `(minepoa: unknown, options: { offer: string; from: string; proof: { chain: string; ref: string; raw: string }; nonce?: number; cid?: string; ts?: n...` | WS39 Round 19: build the signed swap-fill v2 envelope for a self-custody take, a thin async wrapper over buildUnsignedTx. |
 | `buildV2IntentReserve` | function | `(signedFill: unknown): V2Request` | Build the self-custody reservation request: POST /api/swap-v2-intent with body { fill: <your signed swap-fill v2> }. |
 | `buildV2Payment` | function | `(input: { offer: string; chain?: string; ref?: string; walletLive?: boolean }): V2Request` | Build POST /api/wallet/v2/payment { offer, chain?, ref? |
 | `buildV2PrepareTake` | function | `(input?: { offer: string; taker: string; payer?: string; walletLive?: boolean }): V2Request` | WS35 Addendum 2 D1: build POST /api/wallet/v2/prepare-take { offer, taker, payer? |
-| `buildV2SelfCustodyTake` | function | `(input: { fill: unknown; idempotencyKey?: string }): V2Request & { fallback: { method: string; path: string; body: Record<string, unknown> } }` | Build the POASwap self-custody proxy request, POST /api/v1/v2/self-custody { fill } with an Idempotency-Key. |
-| `buildV2Take` | function | `(input: { offer: string; signedTx: string; payer?: string; chain?: string; idempotencyKey: string }): V2Request` | Build POST /api/v1/v2/take { offer, signed_tx, payer?, chain? |
+| `buildV2SelfCustodyTake` | function | `(input: { fill: unknown; idempotencyKey?: string; allowUnsignedEnvelope?: boolean }): V2Request & { fallback: { method: string; path: string; body:...` | Build the POASwap self-custody proxy request, POST /api/v1/v2/self-custody { fill } with an Idempotency-Key. |
+| `buildV2Take` | function | `(input: { offer: string; signedTx?: string; fill?: unknown; payer?: string; chain?: string; idempotencyKey: string; allowUnsignedEnvelope?: boolean...` | Build POST /api/v1/v2/take with an Idempotency-Key header (1 to 128 of letters, digits, . |
 | `buildV2WalletCheck` | function | `(input: { offer: string; taker: string; walletLive?: boolean }): V2Request` | Build POST /api/wallet/v2/check { offer, taker } (adds ?wallet=live by default). |
 | `BUY_APPROVALS_V1` | const | `number` | The signing steps of the v1 buy flow (approve, sign_receipt, broadcast): 3. |
 | `BUY_APPROVALS_V2` | const | `number` | The signing steps of the live v2 buy flow: 1 (the single bundled / self-custody payment signature). |
@@ -2556,6 +2569,7 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `PAYOUT_STATES` | const | `readonly BookPayoutState[]` | The payout.state values POASwap reports on a /book ask and after a fill. |
 | `payoutStateOf` | function | `(payout: { state?: string \| null } \| null \| undefined): BookPayoutState` | payout.state as one of PAYOUT_STATES. |
 | `pendingSwaps` | function | `(reply: unknown): PendingSwaps` | POST /my/swaps/pending normalized: the per-take pending state in input order under rows[]. |
+| `planV2SelfCustodyTake` | function | `(input: { offer?: string; fill?: unknown; signedTx?: string; payer?: string; chain?: string; idempotencyKey?: string; maker?: string; verifiedPayer...` | WS39 Round 19: ONE pure, no-network planner for a self-custody take. |
 | `planV2TakePayment` | function | `(prepareReply: unknown, opts?: { bundledFee?: boolean; payer?: string }): V2TakePaymentPlan` | WS35 Addendum 2 F1: plan how to pay a v2 take. |
 | `PoascanClient` | class | `class {` | new PoascanClient().scan.agentProfile("poa1...") and .swap.quote({ pair: "SOL-solana", side: "buy", amount: 0.1 }) scanBaseUrl and swapBaseUrl point each side elsewhere; other options apply to both. |
 | `PREPARE_REFUSAL_CODES` | const | `readonly string[]` | The refusal codes a prepare reuses from /api/wallet/take/prep: the offer is not open, it is about to expire, the pair is unsupported, swaps are paused, both payment slots are busy, or the caller is rate limited. |
@@ -2577,7 +2591,7 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `readV2PrepareTake` | function | `(reply: unknown, opts?: { status?: number }): V2BundledFeeInfo` | WS35 Addendum 2 D3: read a POST /api/wallet/v2/prepare-take reply. |
 | `readV2SelfCustodyTake` | function | `(reply: unknown, opts?: { status?: number; fallback?: unknown; fill?: unknown }): { supported: boolean; useFallback: boolean; ok: boolean; ref: str...` | Read a POASwap self-custody proxy reply. |
 | `readV2StatusGate` | function | `(client: unknown, opts?: { signal?: AbortSignal }): Promise<V2StatusGate & { status: unknown; healthRead: boolean }>` | Optional client helper around v2StatusGate. |
-| `readV2Take` | function | `(reply: unknown, opts?: { status?: number }): { ok: boolean; ref: string \| null; state: string \| null; idempotentReplay: boolean; paid: boolean;...` | Read a POST /api/v1/v2/take reply. |
+| `readV2Take` | function | `(reply: unknown, opts?: { status?: number; retryAfterHeader?: number }): { ok: boolean; ref: string \| null; state: string \| null; idempotentRepla...` | Read a POST /api/v1/v2/take reply (WS39 Round 19). |
 | `readV2WalletCheck` | function | `(reply: unknown, opts?: { status?: number }): { ok: boolean; gated: boolean; offer: unknown; chain: string \| null; fee: unknown; method: string \|...` | Read a POST /api/wallet/v2/check reply. |
 | `receiptPayGate` | function | `(reply: unknown, opts?: { expiresTs?: number; nowTs?: number; offerVersion?: number \| string }): ReceiptPayGate` | The pure v1 receipt pay gate. |
 | `recentTrades` | function | `(reply: unknown): RecentTrades` | GET /trades/recent normalized. |
@@ -2640,6 +2654,7 @@ These names are exported at runtime but have no type declaration: `installMakerS
 | `v2SwapRowFields` | function | `(row: unknown): { feeBpBasis: "offer" \| "params" \| null; feeBpBasisKnown: boolean; takerCredit: unknown; stateLabel: string \| null; releaseMode:...` | Read the WS30 item 5 v2 explorer / swap row fields. |
 | `validateV2Fill` | function | `(signedFill: unknown): V2FillCheck` | Validate a signed swap-fill v2 the caller built and signed themselves (NOT broadcast). |
 | `validateV2Offer` | function | `(input: { amount?: string; want?: { chain?: string; asset?: string; amount?: string \| number \| bigint }; expiresTs?: number; ts?: number; params?...` | Guard a v2 offer a maker is about to post (the "offer" guard). |
+| `validateV2SignedFill` | function | `(signedFill: unknown): V2FillCheck` | Validate a FULLY SIGNED swap-fill v2 self-custody envelope, the shape the minepoa node actually verifies (go.md "Taking a v2 offer", Round 10 cs_take): the validateV2Fill shape plus the signed PoA tx envelope { from, non... |
 | `verifyAny` | function | `(secret: string, body: string \| Uint8Array, headers: Hdrs, opts?: WOpts): Promise<"scan" \| "swap">` | Verify a delivery from either side by its headers. |
 | `verifySwapSignature` | function | `(secret: string, body: string \| Uint8Array, signature: string, timestamp?: string \| number \| null, opts?: WOpts): Promise<true>` | Resolves true for a valid POASwap delivery in either signature form, or throws SignatureError. |
 | `verifyV2FeeMemo` | function | `(memo: unknown, offer: string): { ok: boolean; reason: string \| null }` | Check that a decoded Solana fee-tx memo starts with poaswap-fee:v2: and names this offer. |
@@ -3041,7 +3056,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 
 | Name | Kind | Signature or value | What it does |
 | --- | --- | --- | --- |
-| `__version__` | constant | `'0.10.5'` | The installed package version. |
+| `__version__` | constant | `'0.10.6'` | The installed package version. |
 | `account` | function | `(minepoa, addr, **opts)` | account(minepoa, addr): GET /api/account/<addr> (keyless) and return parse_account. |
 | `ALERT_TYPES` | constant | `tuple` | Every POASwap alert type. |
 | `AUTO_PAY_MAX_BACKOFF_S` | constant | `60.0` | Longest auto-pay wait after errors, 60 s. |
@@ -3067,11 +3082,12 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `build_swaps_quote` | function | `(maker=None, addr=None, limit=None, asset=None)` | WS35 item 3: build GET /api/v1/swaps/quote, the POAScan-hosted combined market-maker read. |
 | `build_v2_fee` | function | `(offer=None, payer=None, chain=None, ref=None, wallet_live=True, **rest)` | Build POST /api/wallet/v2/fee {offer, payer, chain?, ref?} (adds ?wallet=live by default). |
 | `build_v2_fee_check` | function | `(offer=None, payer=None, txid=None, chain=None, wallet_live=True)` | Build POST /api/wallet/v2/fee-check {offer, payer, txid, chain?} (adds ?wallet=live by default). |
+| `build_v2_fill_envelope` | function | `(minepoa, offer=None, from_=None, proof=None, nonce=None, cid=None, ts=None)` | WS39 Round 19: build the signed swap-fill v2 envelope for a self-custody take, a thin wrapper over build_unsigned_tx. |
 | `build_v2_intent_reserve` | function | `(signed_fill)` | Build the self-custody reservation request: POST /api/swap-v2-intent with body {"fill": <your signed swap-fill v2>}. |
 | `build_v2_payment` | function | `(offer=None, chain=None, ref=None, wallet_live=True)` | Build POST /api/wallet/v2/payment {offer, chain?, ref?} (adds ?wallet=live by default). |
 | `build_v2_prepare_take` | function | `(offer=None, taker=None, payer=None, wallet_live=True)` | WS35 Addendum 2 D1: build POST /api/wallet/v2/prepare-take {offer, taker, payer?} (adds ?wallet=live by default). |
-| `build_v2_self_custody_take` | function | `(fill=None, idempotency_key=None)` | Build the POASwap self-custody proxy request, POST /api/v1/v2/self-custody {fill} with an Idempotency-Key. |
-| `build_v2_take` | function | `(offer=None, signed_tx=None, payer=None, chain=None, idempotency_key=None, **rest)` | Build POST /api/v1/v2/take {offer, signed_tx, payer?, chain?} with an Idempotency-Key header (1 to 128 of letters, digits, . |
+| `build_v2_self_custody_take` | function | `(fill=None, idempotency_key=None, allow_unsigned_envelope=False)` | Build the POASwap self-custody proxy request, POST /api/v1/v2/self-custody {fill} with an Idempotency-Key. |
+| `build_v2_take` | function | `(offer=None, signed_tx=None, fill=None, payer=None, chain=None, idempotency_key=None, allow_unsigned_envelope=False, **rest)` | Build POST /api/v1/v2/take with an Idempotency-Key header (1 to 128 of letters, digits, . |
 | `build_v2_wallet_check` | function | `(offer=None, taker=None, wallet_live=True)` | Build POST /api/wallet/v2/check {offer, taker} (adds ?wallet=live by default). |
 | `BUY_APPROVALS_V1` | constant | `3` | The count of signing steps in the legacy v1 buy flow (approve, sign_receipt, broadcast): 3. |
 | `BUY_APPROVALS_V2` | constant | `1` | The count of signing steps in the live v2 buy flow (the single bundled / self-custody payment): 1. |
@@ -3150,6 +3166,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `payout_state_of` | function | `(payout) -> Literal['verified', 'unverified', 'unknown']` | payout.state as one of PAYOUT_STATES. |
 | `PAYOUT_STATES` | constant | `('verified', 'unverified', 'unknown')` | Payout address states: verified, unverified, unknown. |
 | `pending_swaps` | function | `(reply)` | POST /my/swaps/pending normalized: the per-take pending state in input order under "rows". |
+| `plan_v2_self_custody_take` | function | `(offer=None, fill=None, signed_tx=None, payer=None, chain=None, idempotency_key=None, maker=None, verified_payer=None, node_time=None, route='self-...` | WS39 Round 19: ONE pure, no-network planner for a self-custody take. |
 | `plan_v2_take_payment` | function | `(prepare_reply, bundled_fee=False, payer=None)` | WS35 Addendum 2 F1: plan how to pay a v2 take. |
 | `POA_CHAIN_ID` | constant | `'poa-mainnet-1'` | The chain id used in receipts and transactions, poa-mainnet-1. |
 | `POA_MICROS` | constant | `1000000` | POA base units in one whole POA (1,000,000; six decimals). |
@@ -3173,7 +3190,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `read_v2_prepare_take` | function | `(reply, status=None)` | WS35 Addendum 2 D3: read a POST /api/wallet/v2/prepare-take reply. |
 | `read_v2_self_custody_take` | function | `(reply, status=None, fallback=None, fill=None)` | Read a POASwap self-custody proxy reply. |
 | `read_v2_status_gate` | function | `(client, signal=None)` | Optional client helper around v2_status_gate. |
-| `read_v2_take` | function | `(reply, status=None)` | Read a POST /api/v1/v2/take reply. |
+| `read_v2_take` | function | `(reply, status=None, retry_after_header=None)` | Read a POST /api/v1/v2/take reply (WS39 Round 19). |
 | `read_v2_wallet_check` | function | `(reply, status=None)` | Read a POST /api/wallet/v2/check reply. |
 | `receipt_pay_gate` | function | `(reply, expires_ts=None, now_ts=None, offer_version=None)` | The pure v1 receipt pay gate. |
 | `recent_trades` | function | `(reply)` | GET /trades/recent normalized. |
@@ -3183,7 +3200,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `ScanClient` | class | `(base_url='https://poascan.io', **kw)` | POAScan: the read-only explorer for Proof of Agent. |
 | `SCANNER_POLL_S` | constant | `30.0` | Default taker scanner poll interval, 30 s. |
 | `SCOPED_RECEIPT_ROUTE` | constant | `dict` | Says minepoa has no route that signs the receipt for the taker. |
-| `sdk_user_agent` | function | `(user_agent, version='0.10.5')` | WS31 item 3b: the SDK User-Agent. |
+| `sdk_user_agent` | function | `(user_agent, version='0.10.6')` | WS31 item 3b: the SDK User-Agent. |
 | `SELF_CUSTODY_RECEIPT_ROUTE` | constant | `dict` | Describes POST /api/swap-receipt. |
 | `SELF_CUSTODY_TAKE_UNSUPPORTED` | constant | `'self_custody_take_unsupported'` | The code self_custody_take_unsupported. |
 | `serialize_v2_bundled_tx` | function | `(input_, recent_blockhash=None, payer=None)` | WS37 Round 17 item 7 (spec jakegallen/poascan#323): serialize an UNSIGNED legacy Solana bundled take transaction for the caller's own wallet to sign. |
@@ -3251,6 +3268,7 @@ Generated by `tools/gen_sdk_docs.py`. Do not edit. Import from `poascan`. `clien
 | `v2_swap_row_fields` | function | `(row)` | Read the WS30 item 5 v2 explorer / swap row fields. |
 | `validate_v2_fill` | function | `(signed_fill)` | Validate a signed swap-fill v2 the caller built and signed themselves (NOT broadcast). |
 | `validate_v2_offer` | function | `(amount=None, want=None, expires_ts=None, ts=None, params=None)` | Guard a v2 offer a maker is about to post (the "offer" guard). |
+| `validate_v2_signed_fill` | function | `(signed_fill)` | Validate a FULLY SIGNED swap-fill v2 self-custody envelope, the shape the minepoa node actually verifies (go.md "Taking a v2 offer", Round 10 cs_take): the validate_v2_fill shape plus the signed PoA tx envelope {"from",... |
 | `verify_any` | function | `(secret, body, headers, tolerance=300, now=None)` | Verify a delivery from either side by its headers. |
 | `verify_signature` | function | `(secret, body, signature, timestamp, tolerance=300, now=None)` | True when signature matches the raw body and timestamp is within tolerance seconds. |
 | `verify_swap_signature` | function | `(secret, body, signature, timestamp=None, tolerance=300, now=None)` | True for a valid POASwap delivery (either signature form); raises SignatureError otherwise. |

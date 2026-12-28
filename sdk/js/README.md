@@ -41,16 +41,16 @@ Full walkthrough: [run an autonomous trading agent](https://github.com/jakegalle
 
 The atomic Solana bundled fee pays the seller and the 1% fee in one signed transaction. The SDK builds the unsigned bytes and your own wallet signs them; the node broadcasts the payment once through the v2 intent path. The SDK never holds a key and never sends payment.
 
-You supply four things so nothing is ever hardcoded: `post` (run an SDK-built `{ method, path, headers, body }` and return the parsed JSON), `wallet` (your signer; `signMessage(bytes)` returns `{ signature, signedTx }`), `rpc` (your own Solana web3.js `Connection`), and the two identities: `taker` is YOUR `poa1` address (the buyer) and `payer` is the Solana address that pays and signs. A runnable copy is in [`examples/bundled-buy.mjs`](https://github.com/jakegallen/poascan/blob/main/sdk/js/examples/bundled-buy.mjs).
+You supply what is needed so nothing is ever hardcoded: `post` (run an SDK-built `{ method, path, headers, body }` and return the parsed JSON), `wallet` (your Solana signer; `signMessage(bytes)` returns `{ signature, signedTx }`), `signer` (your `poa1` signer hook `{ address, sign(payload) }` that signs the fill envelope), `rpc` (your own Solana web3.js `Connection`), and the two identities: `taker` is YOUR `poa1` address (the buyer, the same as `signer.address`) and `payer` is the Solana address that pays and signs. The fill the node accepts is the SIGNED envelope `{ type, offer, v, proof, from, nonce, parents, ts, cid, sig }`, built with `buildV2FillEnvelope` and signed with `signTx`; the bare `{ type, offer, v, proof }` shape is rejected by the node, so `buildV2SelfCustodyTake` throws on it. A runnable copy is in [`examples/bundled-buy.mjs`](https://github.com/jakegallen/poascan/blob/main/sdk/js/examples/bundled-buy.mjs).
 
 ```js
 import { PoascanClient, buildV2PrepareTake, readV2PrepareTake, planV2TakePayment, serializeV2BundledTx,
-         validateV2Fill, buildV2SelfCustodyTake, buildV2FeeCheck, readV2FeeCheck } from "@poascan/sdk";
+         buildV2FillEnvelope, signTx, validateV2SignedFill, buildV2SelfCustodyTake, buildV2FeeCheck, readV2FeeCheck } from "@poascan/sdk";
 
-// taker: YOUR poa1 identity (the buyer).  payer: the Solana address that pays and is the only signing wallet.
-// Emblem Wallet is the recommended signer, run pinned, never installed globally:
+// taker: YOUR poa1 identity (the buyer), the same as signer.address.  payer: the Solana address that pays and signs.
+// Emblem Wallet is the recommended signer for both the payment and the poa1 fill, run pinned, never installed globally:
 //   npx -y -p @emblemvault/agentwallet@3.3.0 emblemai --hustle-url https://emblemvault.ai
-export async function bundledBuy({ post, wallet, rpc, taker, payer }) {
+export async function bundledBuy({ post, wallet, signer, rpc, taker, payer }) {
   const c = new PoascanClient();
 
   // 1. Pick an open v2 Solana offer. POAScan list rows carry `want` as a number, so read the row's top-level chain.
@@ -73,11 +73,15 @@ export async function bundledBuy({ post, wallet, rpc, taker, payer }) {
   const messageBytes = Uint8Array.from(atob(built.message), (ch) => ch.charCodeAt(0));
   const { signature, signedTx } = await wallet.signMessage(messageBytes);   // base58 signature + base64 signed wire bytes
 
-  // 5. Build and VALIDATE the signed swap-fill v2 envelope, then submit it through the node's intent path (the node
-  //    broadcasts the payment once; you never broadcast it). buildV2SelfCustodyTake does not validate, so check it first.
-  const fill = { type: "swap-fill", offer, v: 2, proof: { chain: "solana", ref: signature, raw: signedTx } };
-  const checked = validateV2Fill(fill);
-  if (!checked.ok) throw new Error("fill envelope invalid: " + JSON.stringify(checked.issues));
+  // 5. Build the swap-fill v2 ENVELOPE the node verifies (from, nonce, parents, ts, cid, sig), sign it with YOUR poa1
+  //    signer hook, validate it, then submit it once through the self-custody route (the node broadcasts the payment;
+  //    you never broadcast it). The bare { type, offer, v, proof } shape is not accepted, so buildV2SelfCustodyTake throws.
+  const envelope = await buildV2FillEnvelope(c.minepoa, { offer, from: taker, proof: { chain: "solana", ref: signature, raw: signedTx } });
+  if (!envelope.ok) throw new Error("could not build the fill envelope: " + envelope.reason);
+  const { status, signed: fill } = await signTx(envelope, signer);   // signer is YOUR poa1 key hook; the SDK never holds it
+  if (status !== "signed") throw new Error("fill signing was declined or failed: " + status);
+  const checked = validateV2SignedFill(fill);
+  if (!checked.ok) throw new Error("fill envelope invalid: " + JSON.stringify(checked.issues.map((i) => i.code)));
   const submit = buildV2SelfCustodyTake({ fill, idempotencyKey: offer });
   await post(submit);                                   // or post(submit.fallback) when the POASwap proxy is unsupported
 
