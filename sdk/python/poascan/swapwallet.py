@@ -13,11 +13,13 @@ All /api/wallet/v2/* routes answer 404 not_found unless ?wallet=live is on the r
 import base64
 import math
 import re
+from urllib.parse import quote
 
-from .swapintent import V2_INTENT
+from .swapintent import V2_INTENT, validate_v2_signed_fill, v2_intent_status_path
 from .flow import payment_landed_mark
 from .swappay import expected_v2_fee_lamports, check_v2_bundled_fee_shape
-from .selfcustody import base58_decode
+from .selfcustody import base58_decode, build_unsigned_tx
+from .errors import SwapValidationError
 
 _IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _OFFER_RE = re.compile(r"^[0-9a-f]{64}$", re.I)
@@ -51,6 +53,26 @@ def _no_keylike(rest, where):
     for k in (rest or {}):
         if _KEYLIKE_RE.search(k):
             raise TypeError(f"{k} is not allowed on a {where} request: it is keyless and the SDK never carries a key, seed or secret")
+
+
+def _assert_signed_fill(fill, allow_unsigned, where):
+    """WS39 Round 19: a self-custody take must carry a FULLY SIGNED fill envelope the node can verify, not the bare
+    {type, offer, v, proof} shape the old README built. Validate with validate_v2_signed_fill and, by default, raise a
+    clear error naming the missing envelope fields (NEVER the fill, proof.raw or sig values) and pointing at
+    build_v2_fill_envelope. allow_unsigned opts out for a caller that knowingly sends a bare fill (documented as not
+    accepted by the node)."""
+    if allow_unsigned is True:
+        return
+    v = validate_v2_signed_fill(fill)
+    if v["ok"]:
+        return
+    named = "; ".join(i["msg"] for i in v["issues"])
+    raise SwapValidationError(
+        f"{where}: the fill is not a signed self-custody envelope the node will accept. Build and sign it with "
+        f"build_v2_fill_envelope (type swap-fill, v 2, from, nonce, parents, ts, cid, sig) then sign_tx, or pass "
+        f"allow_unsigned_envelope to send a bare fill knowingly. Missing or invalid: {named}",
+        issues=v["issues"],
+    )
 
 
 def _http_status(r, status):
@@ -146,21 +168,46 @@ def read_v2_payment(reply, status=None):
     return {"ok": True, "sent": _as_bool(r.get("sent")), "chain": _str(r.get("chain")) or None, "offer": _str(r.get("offer")) or None, "gated": False, "never": r.get("never")}
 
 
-def build_v2_take(offer=None, signed_tx=None, payer=None, chain=None, idempotency_key=None, **rest):
-    """Build POST /api/v1/v2/take {offer, signed_tx, payer?, chain?} with an Idempotency-Key header (1 to 128 of letters, digits, . _ : -).
-    signed_tx is the caller's OWN already-signed payment; the SDK neither signs nor inspects it for a key. PURE. Returns {method, path,
-    headers, body}. Raises on a bad offer id or idempotency key, or a key-shaped extra field."""
+def build_v2_take(offer=None, signed_tx=None, fill=None, payer=None, chain=None, idempotency_key=None, allow_unsigned_envelope=False, **rest):
+    """Build POST /api/v1/v2/take with an Idempotency-Key header (1 to 128 of letters, digits, . _ : -).
+
+    WS39 Round 19: two modes.
+      - No fill (the 0.10.5 hosted body, BYTE-IDENTICAL): {offer, signed_tx, payer?, chain?}. signed_tx is the caller's OWN
+        already-signed payment and stays REQUIRED. A hosted caller that attaches its own bearer header keeps working unchanged.
+      - With fill (self-custody on this route, Round 18 on): {offer, fill, signed_tx?, payer?, chain?}. The signed fill is the
+        node's authentication; POASwap forwards {fill} to minepoa's public intent. The fill is validated with
+        validate_v2_signed_fill (raises by default, naming the missing envelope fields; opt out with allow_unsigned_envelope),
+        fill.offer must equal offer (case-insensitive hex), and when signed_tx is also given fill.proof.raw must equal signed_tx.
+
+    The SDK neither signs nor inspects signed_tx / the fill for a key. PURE. Returns {method, path, headers, body}. Raises on a bad
+    offer id or idempotency key, a key-shaped extra field, a missing signed_tx without a fill, an unsigned fill, or an offer / raw
+    mismatch. The fill, proof.raw and signed_tx are never placed in an error message."""
     o = _str(offer)
     if not _OFFER_RE.match(o):
         raise TypeError("offer must be a 64 hex offer id")
     _no_keylike(rest, "take")
     sx = signed_tx if isinstance(signed_tx, str) else ""
-    if not sx:
+    has_fill = fill is not None
+    if not has_fill and not sx:
         raise TypeError("signed_tx (your own signed payment bytes) is required")
     key = _str(idempotency_key)
     if not _IDEMPOTENCY_KEY_RE.match(key):
         raise TypeError("idempotency_key must be 1 to 128 of letters, digits and . _ : -")
-    body = {"offer": o, "signed_tx": sx}
+    if has_fill:
+        _assert_signed_fill(fill, allow_unsigned_envelope, "build_v2_take")
+        fill_offer = _str(fill.get("offer")) if isinstance(fill, dict) else ""
+        if fill_offer.lower() != o.lower():
+            raise TypeError("fill.offer must equal offer")
+        if sx:
+            proof = fill.get("proof") if isinstance(fill, dict) else None
+            raw = proof.get("raw") if isinstance(proof, dict) else None
+            if raw != sx:
+                raise TypeError("when signed_tx is given with a fill, fill.proof.raw must equal signed_tx")
+        body = {"offer": o, "fill": fill}
+        if sx:
+            body["signed_tx"] = sx
+    else:
+        body = {"offer": o, "signed_tx": sx}
     if payer is not None:
         body["payer"] = _str(payer)
     if chain is not None:
@@ -168,31 +215,165 @@ def build_v2_take(offer=None, signed_tx=None, payer=None, chain=None, idempotenc
     return {"method": "POST", "path": _TAKE_V2["hosted_take"], "headers": {"Idempotency-Key": key}, "body": body}
 
 
-def read_v2_take(reply, status=None):
-    """Read a POST /api/v1/v2/take reply. Returns {ok, ref, state, idempotent_replay, paid, gated, code}. state is reserved, broadcast
-    or landed; paid is True only on broadcast or landed. idempotent_replay marks a replay of the same take, never a second payment. PURE."""
+def build_v2_fill_envelope(minepoa, offer=None, from_=None, proof=None, nonce=None, cid=None, ts=None):
+    """WS39 Round 19: build the signed swap-fill v2 envelope for a self-custody take, a thin wrapper over build_unsigned_tx.
+    The node verifies the fill against {from, nonce, parents, ts, cid, sig}, so the bare {type, offer, v, proof} shape the
+    old README built is rejected. Pass the minepoa client plus offer, from_, proof {chain, ref, raw}, and optional nonce,
+    cid, ts; the wrapper reads the next nonce (GET /api/nonce/<from>) and chain id (GET /api/params) unless they are passed,
+    and returns the build_unsigned_tx result UNCHANGED ({ok, unsigned, signing_text, signing_bytes, from, nonce, cid, submit,
+    ...}, or {ok: False, reason} when a read fails) for the caller's OWN signer hook (sign_tx, which returns {status, signed}).
+    This NEVER signs and NEVER holds a key. The one difference from build_unsigned_tx: the submit.path hint points at the
+    POASwap self-custody route (/api/v1/v2/self-custody) for this wrapper. proof.raw is never logged."""
+    p = proof if isinstance(proof, dict) else {}
+    built = build_unsigned_tx(minepoa, "swap-fill", from_=from_, offer=offer, v=2,
+                              proof={"chain": p.get("chain"), "ref": p.get("ref"), "raw": p.get("raw")},
+                              nonce=nonce, cid=cid, ts=ts)
+    # build_unsigned_tx points submit.path at minepoa's own intent route; for this POASwap self-custody wrapper point it at
+    # the POASwap self-custody route instead. Everything else in the result is returned unchanged for the signer hook.
+    if isinstance(built, dict) and built.get("ok") is True and isinstance(built.get("submit"), dict):
+        out = dict(built)
+        out["submit"] = {**built["submit"], "path": _TAKE_V2["self_custody"]}
+        return out
+    return built
+
+
+def read_v2_take(reply, status=None, retry_after_header=None):
+    """Read a POST /api/v1/v2/take reply (WS39 Round 19). Returns {ok, ref, state, idempotent_replay, paid, gated, sent,
+    self_custody_required, retry_after, code, guidance}. state is reserved, broadcast or landed; paid is True only on broadcast or
+    landed. idempotent_replay marks a replay of the same take, never a second payment. sent is the reply's own sent flag (else None);
+    self_custody_required is True on 401 self_custody_required (nothing was sent, attach the signed fill or use the self-custody route).
+    guidance maps the live error codes: 401 self_custody_required, 400 bad_fill, node_auth_required, 503 precheck_unavailable /
+    book_unconfirmed / v2_unconfirmed each say nothing was sent; 502, 504 and a timeout say the outcome is unknown, read the intent and
+    offer state, never resend. The guidance NEVER advises an automatic resend. PURE. The raw fill and signed_tx are never read or echoed."""
     r = reply if isinstance(reply, dict) else {}
     http = _http_status(r, status)
     code = _str(r.get("code")) or None
+    sent = _as_bool(r.get("sent"))
+    ra = r.get("retry_after") if isinstance(r.get("retry_after"), (int, float)) and not isinstance(r.get("retry_after"), bool) else (
+        retry_after_header if isinstance(retry_after_header, (int, float)) and not isinstance(retry_after_header, bool) else None)
+    base = {"ok": False, "ref": None, "state": None, "idempotent_replay": False, "paid": False, "gated": False,
+            "sent": sent, "self_custody_required": False, "retry_after": ra, "code": code, "guidance": None}
     if code in ("not_found", "unknown API route") or http == 404:
-        return {"ok": False, "ref": None, "state": None, "idempotent_replay": False, "paid": False, "gated": True, "code": code or "not_found"}
+        return {**base, "gated": True, "code": code or "not_found", "guidance": "the wallet route is gated: pass ?wallet=live (this is not a missing offer)"}
     state = _str(r.get("state")).lower() or None
-    return {"ok": r.get("ok") is True, "ref": _str(r.get("ref")) or None, "state": state, "idempotent_replay": _as_bool(r.get("idempotent_replay")) is True, "paid": state in ("broadcast", "landed"), "gated": False, "code": code}
+    paid = state in ("broadcast", "landed")
+    self_custody_required = code == "self_custody_required"
+    unknown_outcome = http in (502, 504) or code in ("upstream", "node_timeout") or r.get("timeout") is True
+    if self_custody_required:
+        guidance = "self_custody_required: nothing was sent. Attach the signed fill (build_v2_fill_envelope + sign_tx) or use the self-custody route, then submit once."
+    elif code == "bad_fill":
+        guidance = "bad_fill: nothing was sent. Rebuild and re-sign the fill envelope (fill.offer must equal offer; with a signed_tx, fill.proof.raw must equal it), then submit once."
+    elif code == "node_auth_required":
+        guidance = "node_auth_required: nothing was sent. The node needs the caller's signed fill or hosted bearer; attach one and submit once."
+    elif code in ("precheck_unavailable", "book_unconfirmed", "v2_unconfirmed"):
+        guidance = f"{code}: nothing was sent. The node could not confirm yet; wait and submit once later, never resend blind."
+    elif unknown_outcome:
+        guidance = "outcome unknown: read the intent (GET /api/swap-v2-intents/<offer>) and the offer state before doing anything else, never resend."
+    elif r.get("ok") is True:
+        guidance = "the payment is out: poll the intent to settlement, never re-sign." if paid else "reserved: the payment broadcasts through the intent path, poll it."
+    else:
+        guidance = None
+    return {**base, "ok": r.get("ok") is True, "ref": _str(r.get("ref")) or None, "state": state,
+            "idempotent_replay": _as_bool(r.get("idempotent_replay")) is True, "paid": paid,
+            "self_custody_required": self_custody_required, "guidance": guidance}
 
 
-def build_v2_self_custody_take(fill=None, idempotency_key=None):
-    """Build the POASwap self-custody proxy request, POST /api/v1/v2/self-custody {fill} with an Idempotency-Key. This route is feature
-    detected: a 404 not_found / unknown API route means it is unsupported and the caller falls back to minepoa POST /api/swap-v2-intent
-    with the SAME signed fill (never re-signed). Returns the proxy request AND the pre-built minepoa fallback, both carrying the same
-    fill, so the fallback needs no re-sign. PURE. Returns {method, path, headers, body, fallback}."""
+def build_v2_self_custody_take(fill=None, idempotency_key=None, allow_unsigned_envelope=False):
+    """Build the POASwap self-custody proxy request, POST /api/v1/v2/self-custody {fill} with an Idempotency-Key. The fill must be a
+    FULLY SIGNED envelope (build it with build_v2_fill_envelope + sign_tx): WS39 Round 19 validates it with validate_v2_signed_fill and
+    raises by default, naming the missing envelope fields and pointing at build_v2_fill_envelope (the error never carries the fill,
+    proof.raw or sig values). A caller that knowingly sends a bare fill opts out with allow_unsigned_envelope (documented as not accepted
+    by the node). This route is feature detected: a 404 not_found / unknown API route means it is unsupported and the caller falls back
+    to minepoa POST /api/swap-v2-intent with the SAME signed fill (never re-signed). Returns the proxy request AND the pre-built minepoa
+    fallback, both carrying the same fill; the fallback is caller-decided, never sent automatically after an ambiguous reply. PURE.
+    Returns {method, path, headers, body, fallback}."""
     if fill is None:
         raise TypeError("fill (your own signed swap-fill v2) is required")
+    _assert_signed_fill(fill, allow_unsigned_envelope, "build_v2_self_custody_take")
     key = _str(idempotency_key)
     if key and not _IDEMPOTENCY_KEY_RE.match(key):
         raise TypeError("idempotency_key must be 1 to 128 of letters, digits and . _ : -")
     headers = {"Idempotency-Key": key} if key else {}
     fallback = {"method": "POST", "path": V2_INTENT["self_custody_path"], "body": {"fill": fill}}
     return {"method": "POST", "path": _TAKE_V2["self_custody"], "headers": headers, "body": {"fill": fill}, "fallback": fallback}
+
+
+# WS39 Round 19: the fill ts must be within 120 s of the node clock (go.md "Taking a v2 offer"). The planner checks it when a node time
+# is supplied, and skips it with a named reason otherwise (never a guess).
+_V2_FILL_TS_WINDOW_S = 120
+
+
+def plan_v2_self_custody_take(offer=None, fill=None, signed_tx=None, payer=None, chain=None, idempotency_key=None,
+                              maker=None, verified_payer=None, node_time=None, route="self-custody"):
+    """WS39 Round 19: ONE pure, no-network planner for a self-custody take. Inputs offer, fill, optional signed_tx, payer, chain,
+    idempotency_key, offer maker, verified chains-map payer, node_time, and route "self-custody" (default, matching agent.json
+    self_custody_take) or "take". Output {ok, route, request, poll_paths: {intent, offer}, fee, checks: {maker_distinct,
+    payer_verified, ts_fresh}, envelope, fallback, idempotency_key}:
+      - request is the request for the chosen POASwap route (built with the same validators as the builders), or None when the envelope
+        is unsigned / the route inputs are incomplete (ok False). It never auto-sends.
+      - poll_paths.intent is GET /api/swap-v2-intents/<offer>; poll_paths.offer is GET /api/swaps/<offer>.
+      - fee is the separate-fee next step (the self-custody route text: pay the 1 percent fee as a separate transaction AFTER the
+        payment lands; verify with build_v2_fee_check; do not pay a second fee while fee-check is pending). The bundled-vs-separate
+        choice for a Solana prepare-take is reported by plan_v2_take_payment / v2_fee_next_step, not here; the open question is noted.
+      - checks run only when the data is supplied: maker_distinct (taker fill.from is not the offer maker), payer_verified (payer is the
+        taker's verified chains-map address), ts_fresh (fill ts within 120 s of node_time). A missing input is ok None with a named
+        reason, never a guess.
+      - fallback is ALWAYS None here: there is never an automatic minepoa fallback to send. build_v2_self_custody_take still carries its
+        own caller-decided fallback field.
+    Pure: no network, no keys, nothing signed or broadcast. Never echoes the fill, proof.raw or signed_tx."""
+    o = _str(offer) or (_str(fill.get("offer")) if isinstance(fill, dict) else "")
+    chosen = "take" if route == "take" else "self-custody"
+    envelope = validate_v2_signed_fill(fill)
+    key = _str(idempotency_key) or None
+
+    def skip(reason):
+        return {"ok": None, "reason": reason}
+
+    from_addr = _str(fill.get("from")) if isinstance(fill, dict) else ""
+    fill_ts = fill.get("ts") if isinstance(fill, dict) and isinstance(fill.get("ts"), int) and not isinstance(fill.get("ts"), bool) else None
+    if not from_addr or not _str(maker):
+        maker_distinct = skip("offer maker or fill.from not supplied: skipped")
+    else:
+        distinct = from_addr != _str(maker)
+        maker_distinct = {"ok": distinct, "reason": "taker fill.from is not the offer maker" if distinct else "taker fill.from equals the offer maker: a maker cannot take their own offer"}
+    if not _str(payer) or not _str(verified_payer):
+        payer_verified = skip("payer or verified chains-map payer not supplied: skipped")
+    else:
+        matches = _str(payer) == _str(verified_payer)
+        payer_verified = {"ok": matches, "reason": "payer is the taker's verified chains-map address" if matches else "payer is not the taker's verified chains-map address for the chain"}
+    if fill_ts is None or not (isinstance(node_time, int) and not isinstance(node_time, bool)):
+        ts_fresh = skip("fill ts or node time not supplied: skipped")
+    else:
+        fresh = abs(fill_ts - node_time) <= _V2_FILL_TS_WINDOW_S
+        ts_fresh = {"ok": fresh, "reason": f"fill ts is within {_V2_FILL_TS_WINDOW_S} s of the node clock" if fresh else f"fill ts is more than {_V2_FILL_TS_WINDOW_S} s from the node clock: re-sign with a fresh ts and your next nonce, only after confirming the payment state"}
+
+    request = None
+    try:
+        if chosen == "take":
+            request = build_v2_take(offer=o, fill=fill, signed_tx=signed_tx, payer=payer, chain=chain, idempotency_key=idempotency_key)
+        else:
+            request = build_v2_self_custody_take(fill=fill, idempotency_key=idempotency_key)
+    except Exception:
+        request = None
+
+    fee = {
+        "next": "separate_fee",
+        "reason": "the self-custody route pays the 1 percent fee as a SEPARATE transaction after the payment lands; do not bundle it, and do not pay a second fee while fee-check is pending",
+        "verify": "build_v2_fee_check after the payment lands, then v2_fee_next_step",
+        "open_question": "a bundled Solana payment may settle the fee on both routes; POAScan is confirming with POASwap. Use plan_v2_take_payment / v2_fee_next_step for the bundled-vs-separate choice on a Solana prepare-take.",
+    }
+
+    return {
+        "ok": envelope["ok"] and request is not None,
+        "route": chosen,
+        "request": request,
+        "poll_paths": {"intent": v2_intent_status_path(o), "offer": f"/api/swaps/{quote(o, safe='')}"},
+        "fee": fee,
+        "checks": {"maker_distinct": maker_distinct, "payer_verified": payer_verified, "ts_fresh": ts_fresh},
+        "envelope": envelope,
+        "fallback": None,
+        "idempotency_key": key,
+    }
 
 
 def read_v2_self_custody_take(reply, status=None, fallback=None, fill=None):
