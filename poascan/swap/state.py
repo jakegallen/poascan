@@ -41,7 +41,9 @@ def correct(rows):
                 and r["refund_basis"].get("kind") == "segment_boundary" and r.get("maker"):
             # WS38 round-3 P1-1 (flag off: skipped, byte-identical): a segment-boundary refund returns the maker's
             # escrowed POA (a balance change), but it is derived from a boundary notice and never ingested as a swap tx,
-            # so no watermark existed and a pre-refund balance could read fresh. Record it, deduped per offer. Never raises.
-            try: hook([r.get("maker")], change_id="segref:" + str(r.get("offer_id")))
+            # so no watermark existed and a pre-refund balance could read fresh. Record it, deduped per offer. round-8:
+            # feed the +poa delta (poa) so the expectation is not stuck at the create-only value, and mark the maker as a
+            # non-signer (an automatic refund never advances its nonce). Never raises.
+            try: hook([r.get("maker")], change_id="segref:" + str(r.get("offer_id")), poa=r.get("poa"), maker=r.get("maker"), signer=False)
             except Exception: pass
     return rows

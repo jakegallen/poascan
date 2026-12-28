@@ -889,7 +889,7 @@ def _ws38_record_watermarks(now):
             try:
                 for r in H.q("SELECT offer_id, maker, poa FROM swaps WHERE offer_id IN (%s)" % ph, tuple(chunk)):
                     if r.get("maker"):
-                        try: hook([r["maker"]], change_id="escrow:" + str(r["offer_id"]), poa=r.get("poa"), maker=r["maker"])   # round-7: the escrow refund is a +poa delta to the maker
+                        try: hook([r["maker"]], change_id="escrow:" + str(r["offer_id"]), poa=r.get("poa"), maker=r["maker"], signer=False)   # round-7: the escrow refund is a +poa delta to the maker; round-8: an automatic refund is a non-signer change (the maker's nonce never advances for it)
                         except Exception: pass
             except Exception:
                 pass
@@ -1223,9 +1223,10 @@ def ingest_swap_tx(d, final=None, now=None):
         # parties here (recording the balance watermark) so the next read refreshes and is never served fresh until
         # proven. Deduped per tx by the host hooks. No upstream read; never raises.
         try:
-            mk = (H.q1("SELECT maker FROM swaps WHERE offer_id=?", (offer,)) or {}).get("maker")
+            _sr = H.q1("SELECT maker, poa FROM swaps WHERE offer_id=?", (offer,)) or {}
+            mk = _sr.get("maker"); mpoa = _sr.get("poa")
         except Exception:
-            mk = None
+            mk = None; mpoa = None
         if typ == "swap-fill":
             try:
                 hook = getattr(H, "note_swap_fill", None)
@@ -1234,7 +1235,7 @@ def ingest_swap_tx(d, final=None, now=None):
         else:
             try:
                 hook = getattr(H, "note_swap_change", None)
-                if hook: hook([d.get("from_addr"), mk], change_id=d["id"], signer=d.get("from_addr"))   # WS38 round-4: the cancel signer is from_addr
+                if hook: hook([d.get("from_addr"), mk], change_id=d["id"], signer=d.get("from_addr"), poa=mpoa, maker=mk)   # WS38 round-4: the cancel signer is from_addr; round-8: the released escrow is a +poa delta to the maker
             except Exception: pass
     return offer
 
@@ -1249,13 +1250,14 @@ def _note_fast_final(tid, offer, now):
         if not ev:
             return
         kind = ev.get("kind"); addr = ev.get("addr")
-        mk = ((H.q1("SELECT maker FROM swaps WHERE offer_id=?", (offer,)) or {}) if offer else {}).get("maker")
+        _sr = ((H.q1("SELECT maker, poa FROM swaps WHERE offer_id=?", (offer,)) or {}) if offer else {})
+        mk = _sr.get("maker"); mpoa = _sr.get("poa")
         if kind == "swap-fill":
             hook = getattr(H, "note_swap_fill", None)
             if hook: hook([x for x in (addr, mk) if x], fill_id=tid, signer=addr)   # the fill signer (taker) is the event addr; the maker is a non-signer balance change
         elif kind == "swap-cancel":
             hook = getattr(H, "note_swap_change", None)
-            if hook: hook([x for x in (addr, mk) if x], change_id=tid, signer=addr)
+            if hook: hook([x for x in (addr, mk) if x], change_id=tid, signer=addr, poa=mpoa, maker=mk)   # round-8: the released escrow is a +poa delta to the maker
     except Exception:
         pass
 
@@ -1306,12 +1308,20 @@ def resolve(offer, now=None):
         H.write("UPDATE swaps SET status=?, taker=NULL, fill_txid=NULL, fill_ts=NULL, ext_ref=NULL, fill_usd=NULL, cancel_txid=NULL, cancel_ts=NULL, "
                 "updated=? WHERE offer_id=?", (st, now, offer))
         if _ws38_ix():
-            # WS38 item 1 (flag off: skipped, byte-identical): a dropped/never-final fill reverting to the book state is a
-            # refund of the maker's POA, changing the maker's balance. Invalidate the maker (records the watermark) so a
-            # pre-refund balance never reads fresh; deduped per (offer, new status). No upstream read; never raises.
+            # WS38 item 1 (flag off: skipped, byte-identical): a dropped/never-final settlement reverting to the book state
+            # changes the maker's expected balance, so invalidate the maker (records the watermark) and record the exact
+            # delta: a FILLED row reverting keeps its escrow consumed (POA-neutral -> no delta, keep the running
+            # expectation), while a CANCELLED row reverting re-locks escrow the cancel hook already released (+poa), so it
+            # needs the REVERSE (-poa), not another +poa. The revert never advances the maker's nonce, so it is NOT a signer
+            # change (signer=False). Deduped per (offer, new status). No upstream read; never raises.
             try:
                 hook = getattr(H, "note_swap_change", None)
-                if hook: hook([r.get("maker")], change_id="resolve:%s:%s" % (offer, st), poa=r.get("poa"), maker=r.get("maker"))   # round-7: a dropped/never-final fill reverting to the book refunds the maker's escrow (+poa delta)
+                if hook:
+                    if r.get("status") == "cancelled":
+                        _bd = -_f(r.get("poa")) if _f(r.get("poa")) is not None else None   # round-8: reverse the cancel hook's +poa release
+                        hook([r.get("maker")], change_id="resolve:%s:%s" % (offer, st), maker=r.get("maker"), signer=False, balance_delta=_bd)
+                    else:
+                        hook([r.get("maker")], change_id="resolve:%s:%s" % (offer, st), maker=r.get("maker"), signer=False)   # round-8: filled->book is POA-neutral; keep the running expectation (no delta)
             except Exception: pass
 
 # WS29 (POASCAN_SWAP_V2_ROUND10_FIXES) item 4: a swap-cancel whose archived body is the thin {"epoch": null} placeholder

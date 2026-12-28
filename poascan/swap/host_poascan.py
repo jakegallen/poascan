@@ -315,7 +315,7 @@ def note_swap_offer(maker, offer_id=None, poa=None):
     except Exception: pass
 _change_seen_lock = _threading.Lock()
 _change_seen = {}   # (addr, change_id) -> last seen second, so the SAME cancel/refund/expiry does not re-invalidate (WS38)
-def note_swap_change(addrs, change_id=None, signer=None, poa=None, maker=None):
+def note_swap_change(addrs, change_id=None, signer=None, poa=None, maker=None, balance_delta=None):
     """WS38 item 1 (flag off: no-op): a balance-changing swap transition OTHER than an offer-create or a fill was
     recorded (a cancel or refund releases the maker's escrowed POA, an expiry refund returns it). None of these
     invalidated the balance caches before, so a pre-change balance could still read fresh. Invalidate each address
@@ -356,14 +356,19 @@ def note_swap_change(addrs, change_id=None, signer=None, poa=None, maker=None):
         sg = None if signer is None else (a == signer)
         # WS38 round-7 P1-3: a cancel/refund releases the maker's escrowed `poa` back to the displayed balance (a +poa
         # delta on the maker's running expectation). Only the maker address is credited; any other invalidated address
-        # keeps its running expectation (no fabricated value).
+        # keeps its running expectation (no fabricated value). WS38 round-8: an explicit signed `balance_delta` (a revert
+        # that re-locks escrow back into a dropped-then-reverted cancel uses -poa) overrides the +poa release credit.
         bd = None
         if maker is not None and a == maker:
-            try:
-                if poa is not None and float(poa) > 0:
-                    bd = float(poa)
-            except (TypeError, ValueError):
-                bd = None
+            if balance_delta is not None:
+                try: bd = float(balance_delta)
+                except (TypeError, ValueError): bd = None
+            else:
+                try:
+                    if poa is not None and float(poa) > 0:
+                        bd = float(poa)
+                except (TypeError, ValueError):
+                    bd = None
         try: _AL.invalidate(a, ident=ident, signer=sg, balance_delta=bd)
         except Exception: pass
         try: _V.invalidate_addr(a)

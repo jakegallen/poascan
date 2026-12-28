@@ -105,8 +105,14 @@ def enrich(rows, detail=False):
                 # WS38 round-3 P1-1 (flag off: skipped, byte-identical): a published escrow refund releases the maker's
                 # escrowed POA and so changes the maker's balance, but it is derived from a close record (never ingested
                 # as a swap tx), so no watermark was recorded and a pre-refund balance could read fresh. Record it,
-                # deduped per offer. No upstream read; never raises.
-                try: ws38_hook([r.get("maker")], change_id="escrow:" + str(r.get("offer_id")))
+                # deduped per offer. round-8: feed the +poa delta (prefer the published refund amount, else swaps.poa) so
+                # the request path (which wins the per-offer dedupe over the indexer cycle) does not leave the expectation
+                # at the create-only value, and mark the maker as a non-signer (an automatic refund never advances its
+                # nonce). No upstream read; never raises.
+                try:
+                    _amt = er.get("amount") if isinstance(er, dict) else None
+                    if _amt is None: _amt = r.get("poa")
+                    ws38_hook([r.get("maker")], change_id="escrow:" + str(r.get("offer_id")), poa=_amt, maker=r.get("maker"), signer=False)
                 except Exception: pass
         _expiry_fields(r)
     if flag:   # off by default: when off this block is skipped and the rows are byte-identical (version was set above)
