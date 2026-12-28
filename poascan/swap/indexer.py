@@ -1322,7 +1322,7 @@ def resolve(offer, now=None):
                 if hook:
                     if r.get("status") == "cancelled":
                         _bd = -_f(r.get("poa")) if _f(r.get("poa")) is not None else None   # round-8: reverse the cancel hook's +poa release
-                        hook([r.get("maker")], change_id="resolve:%s:%s" % (offer, st), maker=r.get("maker"), signer=False, balance_delta=_bd, revert=True)   # round-9: the dropped cancel never consumed a nonce, so undo the signed count it had been given (the maker recovers at the real nonce, not nonce+1)
+                        hook([r.get("maker")], change_id="resolve:%s:%s:%s" % (offer, st, r.get("cancel_txid")), maker=r.get("maker"), signer=False, balance_delta=_bd, revert=True)   # round-10: key the revert on the dropped cancel's txid so a SECOND dropped cancel on the same offer (same book status) is not skipped as a duplicate; the maker recovers at the real nonce (not nonce+1), and the revert never advances the nonce (non-signer)
                     else:
                         hook([r.get("maker")], change_id="resolve:%s:%s" % (offer, st), maker=r.get("maker"), signer=False)   # round-8: filled->book is POA-neutral; keep the running expectation (no delta)
             except Exception: pass

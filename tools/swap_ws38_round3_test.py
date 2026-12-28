@@ -836,6 +836,38 @@ m_ig = SB.apply_r17_account(out_ig, M_IG, live_doc(B100, 7, addr=M_IG), T0 + 30,
 check("R9 ingest_swap_tx cancel: the true post-cancel reading (B100 / nonce 7) RECOVERS on a LIVE doc",
       m_ig is False and out_ig["balance_stale"] is False and out_ig.get("balance") == B100)
 
+# ----- R10: a SECOND dropped cancel on the SAME offer (reverting to the SAME book status) must NOT be skipped as a
+# duplicate. The revert dedupe key now carries the dropped cancel's txid (resolve:<offer>:<book>:<txid>), so the second
+# revert re-locks the escrow and undoes that cancel's signer count too. With the old key (resolve:<offer>:<book>) the
+# second revert collided with the first, was deduped by note_swap_change, and left the maker stuck at the released
+# reading (B100 / nonce 7) forever stale. The revert stays non-signer (it never advances the maker's nonce). -----
+_clear_all()
+M_2C = "poa12cm" + "0" * 35; TK_2C = "poa12ct" + "0" * 35; OID_2C = B5OID("4a", "0")
+C1 = B5OID("4b", "0"); C2 = B5OID("4c", "0")
+prime(M_2C, B100, 5)
+H.note_swap_offer(M_2C, offer_id=OID_2C, poa=10.0)                               # create: -10 -> exp B90 (nonce 5->6)
+H.note_swap_fill([TK_2C, M_2C], fill_id="2cf" + "0" * 61, signer=TK_2C)          # a taker fill stacked (maker non-signer): exp keeps B90
+H.note_swap_change([M_2C], change_id=C1, signer=M_2C, poa=10.0, maker=M_2C)      # first cancel C1 final: +10 -> exp B100, maker signs (nonce 6->7)
+H.write("INSERT INTO swaps(offer_id, maker, poa, status, created_ts, updated, last_open_seen, expires_ts, cancel_txid) VALUES(?,?,?,?,?,?,?,?,?)",
+        (OID_2C, M_2C, 10.0, "cancelled", T0 - 100, T0 - 100, T0 + 10 ** 7, T0 + 10 ** 7, C1))
+SI.resolve(OID_2C, now=T0 + 3)                                                   # REAL caller: C1 dropped, revert cancelled->book (key resolve:...:C1) re-locks -10 -> exp B90, undoes C1's signer count
+wm_2c1 = AL.watermark(M_2C)
+check("R10 two dropped cancels: the FIRST dropped-cancel revert re-locks the escrow and undoes its signer count (exp B90 / signed 1)",
+      wm_2c1.get("exp_balance") == B90 and wm_2c1.get("signed") == 1)
+H.note_swap_change([M_2C], change_id=C2, signer=M_2C, poa=10.0, maker=M_2C)      # second cancel C2 final on the SAME offer: +10 -> exp B100, maker signs (nonce 6->7 again)
+H.write("UPDATE swaps SET status='cancelled', cancel_txid=?, updated=? WHERE offer_id=?", (C2, T0 - 50, OID_2C))
+SI.resolve(OID_2C, now=T0 + 6)                                                   # REAL caller: C2 dropped, revert to the SAME book status (key resolve:...:C2) is NOT a duplicate of C1's revert
+wm_2c2 = AL.watermark(M_2C)
+check("R10 two dropped cancels: the SECOND dropped-cancel revert is NOT skipped as a duplicate (re-locks -poa -> exp B90, undoes signer -> signed 1)",
+      wm_2c2.get("exp_balance") == B90 and wm_2c2.get("signed") == 1)
+out_2cp = quote_out(M_2C, B100, T0 + 40)
+m_2cp = SB.apply_r17_account(out_2cp, M_2C, live_doc(B100, 7, addr=M_2C), T0 + 40, 0, now=T0 + 40, nested=False)
+check("R10 two dropped cancels: the stale released reading (B100 / nonce 7) stays stale after the second revert", m_2cp is True and out_2cp["balance_stale"] is True)
+out_2c = quote_out(M_2C, B100, T0 + 41)
+m_2c = SB.apply_r17_account(out_2c, M_2C, live_doc(B90, 6, addr=M_2C), T0 + 41, 0, now=T0 + 41, nested=False)
+check("R10 two dropped cancels: the true re-locked reading (B90 / nonce 6) RECOVERS on a LIVE doc (the maker is NOT left stale)",
+      m_2c is False and out_2c["balance_stale"] is False and out_2c.get("balance") == B90)
+
 for s in (B100, B95, B90):
     check("no em/en dash in round-5 balance literal", nodash(s))
 
