@@ -667,6 +667,153 @@ m_pre = SB.apply_r17_account(out_pre, M_MG, live_doc(B95, 6, addr=M_MG), T0 + 60
 check("R6 P1-2 item 2: a pre-new-cancel reading is NOT served fresh (the provisional change was not dropped)",
       m_pre is True and out_pre["balance_stale"] is True)
 
+# ============ R8 P1-3: the cancel / revert / refund REAL callers feed the escrow delta and the non-signer flag ============
+# Round-7 closed the main create-then-fill path; round-8 closes the callers that did not pass the delta. Each case drives
+# the PRODUCTION caller (_note_fast_final, resolve, api.enrich, state.correct) stacked on a taker fill, and proves the
+# maker's expectation tracks the settled balance so the true reading recovers on a LIVE doc instead of staying stale
+# forever. (balances_after on note_swap_fill below has no production caller; it is test-only. Offers are all-or-nothing,
+# so the production default is a full fill with NO balances_after, covered by the last case.)
+B5OID = lambda a, b: (a + b * 62)[:64]
+def _clear_all():
+    on(); reset_mem(); wipe_wm_table(); wipe_seen()
+    for t in ("swaps", "swap_events", "swap_node_fills", "txs"):
+        try: H.write("DELETE FROM %s" % t)
+        except Exception: pass
+
+# ----- MF1: the _note_fast_final cancel fast path now passes poa/maker (the +poa release) -----
+_clear_all()
+M_NF = "poa1nfm" + "0" * 35; TK_NF = "poa1nft" + "0" * 35; OID_NF = B5OID("aa", "0"); TID_NF = B5OID("bb", "0")
+prime(M_NF, B100, 5)
+H.note_swap_offer(M_NF, offer_id=OID_NF, poa=10.0)                               # create: -10 -> exp B90, maker signs (nonce 5->6)
+H.note_swap_fill([TK_NF, M_NF], fill_id="nff" + "0" * 61, signer=TK_NF)          # a taker fill stacked (maker non-signer): exp keeps B90
+H.write("INSERT INTO swaps(offer_id, maker, poa, status, created_ts, updated, last_open_seen) VALUES(?,?,?,?,?,?,?)",
+        (OID_NF, M_NF, 10.0, "open", T0 - 100, T0 - 100, T0 + 10 ** 7))
+H.write("INSERT INTO swap_events(txid, offer_id, kind, addr, ts, final, dropped) VALUES(?,?,?,?,?,1,0)", (TID_NF, OID_NF, "swap-cancel", M_NF, T0))
+SI._note_fast_final(TID_NF, OID_NF, T0 + 2)                                       # REAL caller: cancel releases the escrow (+10 -> exp B100), maker signs (nonce 6->7)
+wm_nf = AL.watermark(M_NF)
+check("R8 MF1 _note_fast_final cancel: the +poa release is recorded (pending 3 / signed 2 / exp B100)",
+      (wm_nf.get("pending") or 0) == 3 and wm_nf.get("signed") == 2 and wm_nf.get("exp_balance") == B100)
+out_nfi = quote_out(M_NF, B100, T0 + 29)
+m_nfi = SB.apply_r17_account(out_nfi, M_NF, live_doc(B90, 6, addr=M_NF), T0 + 29, 0, now=T0 + 29, nested=False)
+check("R8 MF1 _note_fast_final cancel: a create-only intermediate (B90 / nonce 6) stays stale", m_nfi is True and out_nfi["balance_stale"] is True)
+out_nf = quote_out(M_NF, B100, T0 + 30)
+m_nf = SB.apply_r17_account(out_nf, M_NF, live_doc(B100, 7, addr=M_NF), T0 + 30, 0, now=T0 + 30, nested=False)
+check("R8 MF1 _note_fast_final cancel: the true post-cancel reading (B100 / nonce 7) RECOVERS on a LIVE doc",
+      m_nf is False and out_nf["balance_stale"] is False and out_nf.get("balance") == B100)
+
+# ----- MF2: resolve() reverting a dropped CANCEL to the book re-locks the escrow (-poa), not another +poa -----
+_clear_all()
+M_RV = "poa1rvm" + "0" * 35; TK_RV = "poa1rvt" + "0" * 35; OID_RV = B5OID("cc", "0")
+prime(M_RV, B100, 5)
+H.note_swap_offer(M_RV, offer_id=OID_RV, poa=10.0)                               # create: -10 -> exp B90 (nonce 5->6)
+H.note_swap_fill([TK_RV, M_RV], fill_id="rvf" + "0" * 61, signer=TK_RV)          # a taker fill stacked (maker non-signer): exp keeps B90
+H.note_swap_change([M_RV], change_id="rv-cancel", signer=M_RV, poa=10.0, maker=M_RV)   # the cancel became final: +10 -> exp B100, maker signs (nonce 6->7)
+H.write("INSERT INTO swaps(offer_id, maker, poa, status, created_ts, updated, last_open_seen, expires_ts) VALUES(?,?,?,?,?,?,?,?)",
+        (OID_RV, M_RV, 10.0, "cancelled", T0 - 100, T0 - 100, T0 + 10 ** 7, T0 + 10 ** 7))
+SI.resolve(OID_RV, now=T0 + 3)                                                   # REAL caller: the cancel dropped, revert cancelled->book re-locks escrow (-10 -> exp B90), non-signer
+wm_rv = AL.watermark(M_RV)
+check("R8 MF2 revert dropped cancel: resolve() applies -poa and does NOT advance signed (pending 4 / signed 2 / exp B90)",
+      (wm_rv.get("pending") or 0) == 4 and wm_rv.get("signed") == 2 and wm_rv.get("exp_balance") == B90)
+out_rvp = quote_out(M_RV, B100, T0 + 40)
+m_rvp = SB.apply_r17_account(out_rvp, M_RV, live_doc(B100, 7, addr=M_RV), T0 + 40, 0, now=T0 + 40, nested=False)
+check("R8 MF2 revert dropped cancel: the pre-revert released reading (B100 / nonce 7) is now stale (escrow re-locked)", m_rvp is True and out_rvp["balance_stale"] is True)
+out_rv = quote_out(M_RV, B100, T0 + 41)
+m_rv = SB.apply_r17_account(out_rv, M_RV, live_doc(B90, 7, addr=M_RV), T0 + 41, 0, now=T0 + 41, nested=False)
+check("R8 MF2 revert dropped cancel: the true re-locked reading (B90 / nonce 7) RECOVERS on a LIVE doc",
+      m_rv is False and out_rv["balance_stale"] is False and out_rv.get("balance") == B90)
+
+# ----- MF2: resolve() reverting a dropped FILL to the book is POA-neutral (no delta). R15 on returns early, so the
+# delta-0 branch is exercised with R15 off (it is the only state in which a filled row reverts). -----
+_clear_all()
+M_FR = "poa1frm" + "0" * 35; TK_FR = "poa1frt" + "0" * 35; OID_FR = B5OID("dd", "0")
+prime(M_FR, B100, 5)
+H.note_swap_offer(M_FR, offer_id=OID_FR, poa=10.0)                                           # create: -10 -> exp B90 (nonce 5->6)
+H.note_swap_fill([TK_FR, M_FR], fill_id="frf" + "0" * 61, signer=TK_FR, balances_after={M_FR: B90})   # the fill settles the maker at B90 (escrow consumed), non-signer (test-only balances_after)
+H.write("INSERT INTO swaps(offer_id, maker, poa, status, created_ts, updated, last_open_seen, expires_ts) VALUES(?,?,?,?,?,?,?,?)",
+        (OID_FR, M_FR, 10.0, "filled", T0 - 100, T0 - 100, T0 + 10 ** 7, T0 + 10 ** 7))
+os.environ["POASCAN_R15_MM_AND_INDEXING"] = "0"                                              # R15 on returns early for a filled->book revert; turn it off to exercise the branch
+try:
+    SI.resolve(OID_FR, now=T0 + 3)                                                           # REAL caller: filled->book is POA-neutral -> NO delta (exp stays B90), non-signer
+finally:
+    os.environ["POASCAN_R15_MM_AND_INDEXING"] = "1"
+wm_fr = AL.watermark(M_FR)
+check("R8 MF2 revert dropped fill: resolve() keeps the running expectation (no +poa), non-signer (pending 3 / signed 1 / exp B90)",
+      (wm_fr.get("pending") or 0) == 3 and wm_fr.get("signed") == 1 and wm_fr.get("exp_balance") == B90)
+out_frl = quote_out(M_FR, B100, T0 + 40)
+m_frl = SB.apply_r17_account(out_frl, M_FR, live_doc(B100, 5, addr=M_FR), T0 + 40, 0, now=T0 + 40, nested=False)
+check("R8 MF2 revert dropped fill: a laggy pre-trade reading (B100 / nonce 5) stays stale", m_frl is True and out_frl["balance_stale"] is True)
+out_fr = quote_out(M_FR, B100, T0 + 41)
+m_fr = SB.apply_r17_account(out_fr, M_FR, live_doc(B90, 6, addr=M_FR), T0 + 41, 0, now=T0 + 41, nested=False)
+check("R8 MF2 revert dropped fill: the true post-fill reading (B90 / nonce 6) RECOVERS on a LIVE doc (not credited back to B100)",
+      m_fr is False and out_fr["balance_stale"] is False and out_fr.get("balance") == B90)
+
+# ----- MF3(a): the request-path escrow refund (api.enrich) feeds the PUBLISHED amount (preferred over swaps.poa) and
+# marks the maker a non-signer. The published amount is 5 while swaps.poa is 10, proving the amount is used. -----
+_clear_all()
+M_E8 = "poa1e8m" + "0" * 35; TK_E8 = "poa1e8t" + "0" * 35; OID_X4 = B5OID("ee", "0"); OID_Z4 = B5OID("ff", "0")
+prime(M_E8, B100, 5)
+H.note_swap_offer(M_E8, offer_id=OID_X4, poa=10.0)                               # create X: -10 -> exp B90 (nonce 5->6)
+H.note_swap_fill([TK_E8, M_E8], fill_id="e8f" + "0" * 61, signer=TK_E8)          # a taker fill stacked on X (maker non-signer): exp keeps B90
+H.write("INSERT INTO swaps(offer_id, maker, poa, status, created_ts, updated, last_open_seen) VALUES(?,?,?,?,?,?,?)",
+        (OID_Z4, M_E8, 10.0, "expired", T0 - 1000, T0 - 1000, T0 - 900))         # offer Z: swaps.poa 10, but the close publishes amount 5
+_orig_er = H.escrow_refunds; os.environ["POASCAN_SWAP_V2"] = "0"                  # skip the v2 enrich passes; the escrow-refund hook is not gated under v2
+H.escrow_refunds = lambda: {OID_Z4: {"amount": 5.0, "close_ts": T0, "offer": OID_Z4, "maker": M_E8}}
+try:
+    SAPI.enrich([{"offer_id": OID_Z4, "maker": M_E8, "status": "expired", "poa": 10.0}])   # REAL request-path caller
+finally:
+    H.escrow_refunds = _orig_er; os.environ["POASCAN_SWAP_V2"] = "1"
+wm_e8 = AL.watermark(M_E8)
+check("R8 MF3 request-path escrow refund: enrich feeds the PUBLISHED amount 5 (exp B95, not B100 from poa 10), maker non-signer (pending 3 / signed 1)",
+      (wm_e8.get("pending") or 0) == 3 and wm_e8.get("signed") == 1 and wm_e8.get("exp_balance") == B95)
+out_e8l = quote_out(M_E8, B100, T0 + 40)
+m_e8l = SB.apply_r17_account(out_e8l, M_E8, live_doc(B90, 6, addr=M_E8), T0 + 40, 0, now=T0 + 40, nested=False)
+check("R8 MF3 request-path escrow refund: a pre-refund reading (B90 / nonce 6) stays stale", m_e8l is True and out_e8l["balance_stale"] is True)
+out_e8 = quote_out(M_E8, B100, T0 + 41)
+m_e8 = SB.apply_r17_account(out_e8, M_E8, live_doc(B95, 6, addr=M_E8), T0 + 41, 0, now=T0 + 41, nested=False)
+check("R8 MF3 request-path escrow refund: the true post-refund reading (B95 / nonce 6) RECOVERS on a LIVE doc",
+      m_e8 is False and out_e8["balance_stale"] is False and out_e8.get("balance") == B95)
+
+# ----- MF3(b): the segment-boundary refund (state.correct) feeds poa/maker and marks the maker a non-signer -----
+_clear_all()
+M_S8 = "poa1s8m" + "0" * 35; TK_S8 = "poa1s8t" + "0" * 35; OID_X5 = B5OID("1a", "0"); OID_W5 = B5OID("1b", "0")
+prime(M_S8, B100, 5)
+H.note_swap_offer(M_S8, offer_id=OID_X5, poa=10.0)                               # create X: -10 -> exp B90 (nonce 5->6)
+H.note_swap_fill([TK_S8, M_S8], fill_id="s8f" + "0" * 61, signer=TK_S8)          # a taker fill stacked (maker non-signer): exp keeps B90
+_orig_cuts = H.segment_cuts
+H.segment_cuts = lambda: [{"ts": T0, "label": "seg2", "notice_id": "n1", "txid": "cd" + "0" * 62, "segment": 2}]
+try:
+    SST.correct([{"offer_id": OID_W5, "maker": M_S8, "poa": 10.0, "status": "expired", "created_ts": T0 - 1000, "last_open_seen": T0 - 100}])   # REAL caller
+finally:
+    H.segment_cuts = _orig_cuts
+wm_s8 = AL.watermark(M_S8)
+check("R8 MF3 segref refund: state.correct feeds +poa (exp B100) and marks the maker non-signer (pending 3 / signed 1)",
+      (wm_s8.get("pending") or 0) == 3 and wm_s8.get("signed") == 1 and wm_s8.get("exp_balance") == B100)
+out_s8l = quote_out(M_S8, B100, T0 + 40)
+m_s8l = SB.apply_r17_account(out_s8l, M_S8, live_doc(B90, 6, addr=M_S8), T0 + 40, 0, now=T0 + 40, nested=False)
+check("R8 MF3 segref refund: a pre-refund reading (B90 / nonce 6) stays stale", m_s8l is True and out_s8l["balance_stale"] is True)
+out_s8 = quote_out(M_S8, B100, T0 + 41)
+m_s8 = SB.apply_r17_account(out_s8, M_S8, live_doc(B100, 6, addr=M_S8), T0 + 41, 0, now=T0 + 41, nested=False)
+check("R8 MF3 segref refund: the true post-refund reading (B100 / nonce 6) RECOVERS on a LIVE doc",
+      m_s8 is False and out_s8["balance_stale"] is False and out_s8.get("balance") == B100)
+
+# ----- Production default: a FULL fill with NO balances_after keeps the maker at the create expectation (B90). The
+# post-fill reading (B90 / nonce 6) recovers on a live doc; a laggy pre-trade reading (B100 / nonce 5) stays stale. -----
+_clear_all()
+M_PD = "poa1pdm" + "0" * 35; TK_PD = "poa1pdt" + "0" * 35
+prime(M_PD, B100, 5)
+H.note_swap_offer(M_PD, offer_id=B5OID("2a", "0"), poa=10.0)                     # create: -10 -> exp B90 (nonce 5->6)
+H.note_swap_fill([TK_PD, M_PD], fill_id="pdf" + "0" * 61, signer=TK_PD)          # PRODUCTION DEFAULT: full fill, NO balances_after -> maker keeps the create expectation B90
+wm_pd = AL.watermark(M_PD)
+check("R8 production default: a full fill with NO balances_after keeps the create expectation (pending 2 / signed 1 / exp B90)",
+      (wm_pd.get("pending") or 0) == 2 and wm_pd.get("signed") == 1 and wm_pd.get("exp_balance") == B90)
+out_pdl = quote_out(M_PD, B100, T0 + 29)
+m_pdl = SB.apply_r17_account(out_pdl, M_PD, live_doc(B100, 5, addr=M_PD), T0 + 29, 0, now=T0 + 29, nested=False)
+check("R8 production default: a laggy pre-trade reading (100.0 / nonce 5) stays stale", m_pdl is True and out_pdl["balance_stale"] is True)
+out_pd = quote_out(M_PD, B100, T0 + 30)
+m_pd = SB.apply_r17_account(out_pd, M_PD, live_doc(B90, 6, addr=M_PD), T0 + 30, 0, now=T0 + 30, nested=False)
+check("R8 production default: the post-fill reading (90.0 / nonce 6) RECOVERS on a live doc",
+      m_pd is False and out_pd["balance_stale"] is False and out_pd.get("balance") == B90)
+
 for s in (B100, B95, B90):
     check("no em/en dash in round-5 balance literal", nodash(s))
 
