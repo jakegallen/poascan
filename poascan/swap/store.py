@@ -140,7 +140,7 @@ def record_node_fill(offer_id, fill_txid, taker, fill_ts, ext_ref, source="node"
             hook = getattr(H, "note_swap_fill", None)
             if hook:
                 mr = H.q1("SELECT maker FROM swaps WHERE offer_id=?", (offer_id,))
-                hook([x for x in ((mr or {}).get("maker"), taker) if x], fill_ts, fill_id=txid)   # Round 2 fix 4: dedupe by fill txid + address
+                hook([x for x in ((mr or {}).get("maker"), taker) if x], fill_ts, fill_id=txid, signer=taker)   # Round 2 fix 4: dedupe by fill txid + address; WS38 round-4: the taker signs the fill, the maker does not
         except Exception:
             pass
     return ok is not False   # Round 2 note: a request-path write refused by a held lock returns False, not success
@@ -249,7 +249,7 @@ def _note_event_fills(rows, efids):
             continue
         taker, txid = ev
         try:
-            hook([r.get("maker"), taker], fill_id=txid or r.get("offer_id"))
+            hook([r.get("maker"), taker], fill_id=txid or r.get("offer_id"), signer=taker)   # WS38 round-4: the taker signs the fill, the maker does not
         except Exception:
             pass
 
@@ -370,13 +370,18 @@ def statuses(ids):
     ev = node_fills(ids) if _r16_item2() else {}   # WS36 Addendum 1: durable node-fill evidence (empty with the flag off, so no projection runs)
     efids = _event_filled_ids(ids) if _ws38() else set()   # WS38 item 6 (flag off: empty, no read): final swap-fill event / local-tx evidence
     qs = ",".join("?" * len(ids))
+    noted = []
     for r in H.q("SELECT * FROM swaps WHERE offer_id IN (%s)" % qs, tuple(ids)):
         er = effective(r, now)
         if ev or _r17():
             er = project_fill(er, ev.get(er["offer_id"]))
         if efids:
             er = _project_event_fill(er, efids)   # WS38 item 6: a final swap-fill known only from the event/local tx is not listed open
+            if er.get("offer_id") in efids:
+                noted.append(er)
         out[er["offer_id"]] = er.get("status")
+    if efids and noted:
+        _note_event_fills(noted, efids)   # WS38 round-4 P1-1: record the balance watermark here too, so a status read (not only /api/swaps) never leaves a local-txs-only fill without one
     return out
 def events(oid):
     """Every stored swap tx of the offer, oldest first, with final (bool) and dropped; pending ones are not applied."""

@@ -252,6 +252,143 @@ finally:
     SRV.SC.status = _orig_status; SRV.A.concentration = _orig_conc
 check("P2-4 flag off: summary computes swap status on the request thread (byte-identical)", sw_off == {"status": "computed"})
 
+# =====================================================================================================================
+# WS38 Round 18 round-4 reproductions (the four must-fixes the round-4 review raised). Flag off: every one is a no-op.
+# =====================================================================================================================
+M3 = "poa1" + "p" * 38      # addresses/ids distinct from the ones above, so a seen-dedupe row from a prior block never collides
+T3 = "poa1" + "q" * 38
+OID3 = "1" * 64
+OID4 = "2" * 64
+TXID3 = "3" * 64
+TXID4 = "4" * 64
+
+def wipe_seen():
+    for t in ("swap_wm_seen",):
+        try: db.write("DELETE FROM %s" % t)
+        except Exception: pass
+    for mp, lk in ((H._fill_seen, H._fill_seen_lock), (H._offer_seen, H._offer_seen_lock), (H._change_seen, H._change_seen_lock)):
+        try:
+            with lk: mp.clear()
+        except Exception: pass
+    with AL._wm_retry_lock: AL._wm_retry.clear()
+
+# ===================== R4 P1-1: store.statuses() records the watermark, independent of endpoint =====================
+on(); reset_mem(); wipe_wm_table(); wipe_seen()
+seed_open(OID3, M3)
+H.write("INSERT INTO swap_events(txid, offer_id, kind, addr, ts, final, dropped) VALUES(?,?,?,?,?,0,0)", (TXID3, OID3, "swap-fill", T3, T0))
+H.write("INSERT INTO txs(id, ts, final) VALUES(?,?,1)", (TXID3, T0))
+st = S.statuses([OID3])
+check("R4 P1-1: statuses() projects a local-txs-only fill filled", st.get(OID3) == "filled")
+check("R4 P1-1: statuses() records the maker watermark (endpoint-independent)", AL.watermark(M3) is not None)
+check("R4 P1-1: statuses() records the taker watermark (endpoint-independent)", AL.watermark(T3) is not None)
+off38(); reset_mem(); wipe_wm_table(); wipe_seen()
+st_off = S.statuses([OID3])
+check("R4 P1-1 flag off: statuses records no watermark (byte-identical)", AL.watermark(M3) is None)
+
+# ===================== R4 P1-1: fast finalization records the watermark even when resolve() returns early =====================
+on(); reset_mem(); wipe_wm_table(); wipe_seen()
+for _t in ("swaps", "swap_events", "swap_node_fills", "txs"):
+    try: H.write("DELETE FROM %s" % _t)
+    except Exception: pass
+# a final swap-fill event linked to an offer that has NO swaps row: resolve() hits `if not r: return` and records nothing
+H.write("INSERT INTO swap_events(txid, offer_id, kind, addr, ts, final, checked, dropped, first_seen) VALUES(?,?,?,?,?,1,?,0,?)",
+        (TXID4, OID4, "swap-fill", T3, T0, T0, T0))
+reset_mem()
+SI.resolve(OID4, T0)
+check("R4 P1-1: resolve() alone records no watermark when the swaps row is absent (returns early)", AL.watermark(T3) is None)
+SI._note_fast_final(TXID4, OID4, T0)
+check("R4 P1-1: fast finalization records the taker watermark even when resolve() returns early", AL.watermark(T3) is not None)
+off38(); reset_mem(); wipe_wm_table(); wipe_seen()
+SI._note_fast_final(TXID4, OID4, T0); on()
+check("R4 P1-1 flag off: fast finalization records no watermark (byte-identical)", AL.watermark(T3) is None)
+
+# ===================== R4 P1-2: a boot replay through the durable dedupe does NOT inflate pending =====================
+on(); reset_mem(); wipe_wm_table(); wipe_seen(); prime(M3, PRE, 5)
+AL.invalidate(M3, now=T0, ident="offer:boot:" + M3, signer=True)
+check("R4 P1-2: the first apply records pending 1", (AL.watermark(M3).get("pending") or 0) == 1)
+with AL._lock: AL._wm.clear(); AL._cache.clear()   # simulate a restart: in-memory empty, the durable watermark + seen rows survive
+for mp, lk in ((H._fill_seen, H._fill_seen_lock), (H._offer_seen, H._offer_seen_lock), (H._change_seen, H._change_seen_lock)):
+    with lk: mp.clear()
+AL.invalidate(M3, now=T0 + 2, ident="offer:boot:" + M3, signer=True)   # the boot replay of the SAME offer-create
+check("R4 P1-2: the boot replay does not inflate pending (durable dedupe)", (AL.watermark(M3).get("pending") or 0) == 1)
+
+# ===================== R4 P1-2: _wm_restore fails CLOSED on a read error (no false-fresh), no baseline wipe =====================
+on(); reset_mem(); wipe_wm_table(); wipe_seen(); prime(M3, PRE, 5)
+AL.invalidate(M3, now=T0, ident="offer:fc:" + M3, signer=True)
+base_pre = (db.q1("SELECT pre_balance FROM swap_bal_wm WHERE addr=?", (M3,)) or {}).get("pre_balance")
+with AL._lock: AL._wm.pop(M3, None)   # force a durable restore on the next read
+_orig_q1 = db.q1
+def _boom_r4(*a, **k): raise RuntimeError("db read down")
+db.q1 = _boom_r4
+try:
+    wmf = AL.watermark(M3)
+    outfc = quote_out(M3, PRE, T0 + 30)
+    SB.apply_r17_account(outfc, M3, live_doc(PRE, 5, addr=M3), T0 + 30, 0, now=T0 + 30, nested=False)
+finally:
+    db.q1 = _orig_q1
+check("R4 P1-2: a restore read error fails CLOSED (watermark present, not None)", isinstance(wmf, dict) and bool(wmf.get("ts")))
+check("R4 P1-2: a pre-change balance reads STALE under a restore read error (not false-fresh)", outfc["balance_stale"] is True)
+with AL._lock: AL._wm.pop(M3, None)
+db.q1 = _boom_r4
+try:
+    AL.invalidate(M3, now=T0 + 40, ident="change:fc:" + M3, signer=False)   # an invalidation while the restore read errors
+finally:
+    db.q1 = _orig_q1
+check("R4 P1-2: an invalidation during a restore error does not wipe the durable baseline",
+      (db.q1("SELECT pre_balance FROM swap_bal_wm WHERE addr=?", (M3,)) or {}).get("pre_balance") == base_pre)
+
+# ===================== R4 P1-2: a refused persist is retried on a later read and only then marked seen =====================
+on(); reset_mem(); wipe_wm_table(); wipe_seen(); prime(M3, PRE, 5)
+AL._wm_ensure(); AL._seen_ensure()
+_orig_write = db.write
+db.write = lambda *a, **k: False   # every durable write refused (write lock busy)
+try:
+    AL.invalidate(M3, now=T0, ident="offer:retry:" + M3, signer=True)
+finally:
+    db.write = _orig_write
+check("R4 P1-2: a refused persist leaves the identity NOT durably seen (so a restart replays it)", AL._seen_ident("offer:retry:" + M3) is False)
+check("R4 P1-2: a refused persist is queued for retry", M3 in AL._wm_retry)
+_ = AL.watermark(M3)   # a later read flushes the retry with a working write
+check("R4 P1-2: a later read retries the persist (now durable)", (db.q1("SELECT pending FROM swap_bal_wm WHERE addr=?", (M3,)) or {}).get("pending") == 1)
+check("R4 P1-2: once the retry lands the identity is marked seen", AL._seen_ident("offer:retry:" + M3) is True)
+check("R4 P1-2: the retry queue is drained", M3 not in AL._wm_retry)
+
+# ===================== R4 P1-3: a maker-create-then-taker-fill recovers (signer-nonce), durable cleared once proven =====================
+on(); reset_mem(); wipe_wm_table(); wipe_seen(); prime(M3, PRE, 5)
+AL.invalidate(M3, now=T0, ident="offer:cf:" + M3, signer=True)       # maker SIGNS the create (nonce 5 -> 6): pending 1, signed 1
+AL.invalidate(M3, now=T0 + 1, ident="fill:cf:" + M3, signer=False)   # a taker fills it; the maker does NOT sign: pending 2, signed 1
+wmcf = AL.watermark(M3)
+check("R4 P1-3: create then taker-fill stacks pending 2 with signed 1", (wmcf.get("pending") or 0) == 2 and wmcf.get("signed") == 1)
+caught = live_doc(POST, 6, addr=M3)   # the maker's nonce advanced only once (the create); the balance moved to the post-fill value
+outcf = quote_out(M3, PRE, T0 + 30)
+mcf = SB.apply_r17_account(outcf, M3, caught, T0 + 30, 0, now=T0 + 30, nested=False)
+check("R4 P1-3: a maker-create-then-taker-fill live reading RECOVERS to fresh (not stale forever)", mcf is False and outcf["balance_stale"] is False)
+check("R4 P1-3: the recovered balance is the post-fill value", outcf["balance"] == POST)
+check("R4 P1-3: the durable swap_bal_wm row is cleared once proven", db.q1("SELECT 1 FROM swap_bal_wm WHERE addr=?", (M3,)) is None)
+check("R4 P1-3: without the signer fix (signed == pending) the same reading would stay stale",
+      SB._balance_proven_fresh(caught, T0 + 30, {"ts": T0 + 1, "pre_balance": PRE, "pre_nonce": 5, "pending": 2, "signed": 2}) is False)
+
+# ===================== R4 P2: the 5 s address worker inherits the REQUESTED segment =====================
+import poascan.segments as _SG
+on()
+_oldBY, _oldNUM, _oldCUR = _SG.BY_N, _SG.NUMBERS, _SG.CURRENT
+try:
+    _SG.BY_N = {1: _SG.BY_N.get(1, {"label": "s1"}), 2: {"label": "s2", "chain_id": None}}
+    _SG.NUMBERS = (1, 2); _SG.CURRENT = 2   # a two-segment world: the current segment is 2
+    _captured = {}
+    def _seg_build():
+        _captured["seg"] = _SG.selected()   # what the WORKER thread reads
+        return ({"address": M3, "balance": PRE}, False)
+    _SG.set_selected(1)   # the request names ?segment=1 on the request thread
+    SRV._bounded_addr(M3, _seg_build, 5.0, light=lambda ad: {"address": M3, "balance": PRE})
+    check("R4 P2: the address worker builds in the REQUESTED segment (1), not the current (2)", _captured.get("seg") == 1)
+    _SG.reset(); _captured.clear()
+    SRV._bounded_addr(M3, _seg_build, 5.0, light=lambda ad: {"address": M3, "balance": PRE})
+    check("R4 P2: with no ?segment= the worker reads the current segment (2)", _captured.get("seg") == 2)
+finally:
+    _SG.BY_N, _SG.NUMBERS, _SG.CURRENT = _oldBY, _oldNUM, _oldCUR
+    _SG.reset()
+
 for s in (PRE, MID, POST):
     check("no em/en dash in balance literal", nodash(s))
 

@@ -394,10 +394,13 @@ def _bounded_addr(a, build, wait, light=None):
     Never blocks past `wait`; never raises except re-raising a non-Busy build error or a Busy with nothing local to serve."""
     box = {}
     ip = getattr(I.CLIENT, "ip", None); cr = bool(getattr(I.CLIENT, "crawler", False))
+    seg = SG.selected() if SG.explicit() else None   # WS38 round-4 P2: the worker thread does not inherit the request's ?segment= thread-local, so capture it and re-apply it (G.profile -> A.epochs_raw and the response cache key both depend on the selected segment)
     def _run():
         try:
             if ip is not None: I.CLIENT.ip = ip
             I.CLIENT.crawler = cr
+            SG.reset()
+            if seg is not None: SG.set_selected(seg)
         except Exception:
             pass
         try:

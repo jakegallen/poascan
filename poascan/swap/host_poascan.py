@@ -212,7 +212,7 @@ import threading as _threading
 _fill_seen_lock = _threading.Lock()
 _fill_seen = {}   # (addr, fill_id) -> last seen second, so the SAME fill does not re-invalidate the SAME address (WS37)
 _ADDR_PREFIX = "poa1"
-def note_swap_fill(addrs, fill_ts=None, fill_id=None):
+def note_swap_fill(addrs, fill_ts=None, fill_id=None, signer=None):
     """WS37 item 1 (flag off: no-op): a fill was indexed or recorded for these addresses (maker and taker). Invalidate
     the cached explorer and account balance for each so the next read refreshes to the post-trade value, keeping the
     last-known value as a stale fallback. Round 2 fix 4: dedupe by the fill TRANSACTION and the address (fill_id, the
@@ -257,7 +257,11 @@ def note_swap_fill(addrs, fill_ts=None, fill_id=None):
     except Exception:
         return
     for a in to_invalidate:
-        try: _AL.invalidate(a)
+        # WS38 round-4: a durable identity per (fill, address) so a boot replay is not re-counted; the taker (signer) is
+        # nonce-advancing, the maker is not. Unknown signer (older callers) stays None -> counted as a signer change.
+        ident = ("fill:%s:%s" % (dkey, a)) if dkey is not None else None
+        sg = None if signer is None else (a == signer)
+        try: _AL.invalidate(a, ident=ident, signer=sg)
         except Exception: pass
         try: _V.invalidate_addr(a)
         except Exception: pass
@@ -291,13 +295,15 @@ def note_swap_offer(maker, offer_id=None):
         from .. import accountlive as _AL, views as _V
     except Exception:
         return
-    try: _AL.invalidate(m)
+    # WS38 round-4: the maker SIGNS the offer-create (it advances the maker's nonce); a durable identity per (offer,
+    # maker) so a boot replay is not re-counted.
+    try: _AL.invalidate(m, ident=("offer:%s:%s" % (oid, m)) if oid else None, signer=True)
     except Exception: pass
     try: _V.invalidate_addr(m)
     except Exception: pass
 _change_seen_lock = _threading.Lock()
 _change_seen = {}   # (addr, change_id) -> last seen second, so the SAME cancel/refund/expiry does not re-invalidate (WS38)
-def note_swap_change(addrs, change_id=None):
+def note_swap_change(addrs, change_id=None, signer=None):
     """WS38 item 1 (flag off: no-op): a balance-changing swap transition OTHER than an offer-create or a fill was
     recorded (a cancel or refund releases the maker's escrowed POA, an expiry refund returns it). None of these
     invalidated the balance caches before, so a pre-change balance could still read fresh. Invalidate each address
@@ -332,7 +338,11 @@ def note_swap_change(addrs, change_id=None):
     except Exception:
         return
     for a in to_invalidate:
-        try: _AL.invalidate(a)
+        # WS38 round-4: a durable identity per (change, address); the cancel signer is nonce-advancing, a maker/escrow
+        # owner receiving an automatic refund is not. Unknown signer (automatic refunds) stays None.
+        ident = ("change:%s:%s" % (cid, a)) if cid is not None else None
+        sg = None if signer is None else (a == signer)
+        try: _AL.invalidate(a, ident=ident, signer=sg)
         except Exception: pass
         try: _V.invalidate_addr(a)
         except Exception: pass

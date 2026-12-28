@@ -67,27 +67,49 @@ def _balance_proven_fresh(acc_doc, acc_at, wm):
     read_at = int(acc_at) if acc_at else 0
     if read_at <= int(wm["ts"]):
         return False   # a reading at or before the change can never prove it by value alone
-    pending = int(wm.get("pending") or 1)
+    _p = wm.get("pending")
+    pending = int(_p) if isinstance(_p, int) and not isinstance(_p, bool) else 1
+    _sg = wm.get("signed")
+    signed = int(_sg) if isinstance(_sg, int) and not isinstance(_sg, bool) else pending   # default: all signer (pre-round-4 / absent)
     pre_bal, pre_nonce = wm.get("pre_balance"), wm.get("pre_nonce")
     cur_bal = acc_doc.get("balance") if isinstance(acc_doc, dict) else None
     cur_nonce = acc_doc.get("next_nonce") if isinstance(acc_doc, dict) else None
-    # (b) a nonce advance proves a reading is caught up. One step proves a single pending change; when several changes
-    # stacked on the baseline with no proven reading in between (pending > 1), the nonce must have advanced by at least
-    # `pending` steps. An INTERMEDIATE reading that reflects only the first change (nonce advanced by fewer) is then
-    # never fresh, while a reading that is truly caught up (every stacked change applied) still recovers to fresh.
-    # WS38 round-3 P1-3: a 'live' document carries no checkpoint, so without the cumulative rule a pending > 1 balance
-    # never recovered to fresh, staying stale indefinitely.
+    if pending <= 0:
+        # WS38 round-4 P1-3: a SETTLED baseline (rebased after a proven reading). Fresh only when the reading is at or
+        # ahead of it, never an older laggy copy (behind on nonce, or the same nonce with a different edge balance).
+        if cur_nonce is not None and pre_nonce is not None:
+            try:
+                if int(cur_nonce) < int(pre_nonce):
+                    return False
+                if int(cur_nonce) == int(pre_nonce) and cur_bal is not None and pre_bal is not None and cur_bal != pre_bal:
+                    return False
+            except (TypeError, ValueError):
+                pass
+        return True
+    # (b) a nonce advance proves a reading is caught up on the changes THIS address signed. WS38 round-4 P1-3: only the
+    # signer changes advance this address's nonce, so match the advance against `signed`, not the full `pending` (a
+    # maker-create-then-taker-fill advances the maker's nonce once but has two pending changes, so requiring >= pending
+    # left the maker stale forever). For the non-signer changes the nonce carries no signal, so the balance must also
+    # have moved from the pre-change reading. When every pending change was signed (signed >= pending, the pre-round-4
+    # all-signer case) this reduces to the original cumulative-nonce rule.
+    signed = max(0, min(signed, pending))
+    nonsigned = pending - signed
     if pre_nonce is not None and cur_nonce is not None:
         try:
             d = int(cur_nonce) - int(pre_nonce)
         except (TypeError, ValueError):
             d = None
-        if d is not None and ((pending <= 1 and d != 0) or (pending > 1 and d >= pending)):
-            return True
-    # the balance-moved proof is sound ONLY for a single pending change: a moved intermediate reading may reflect only
-    # the first of several stacked changes, so it never proves a pending > 1 baseline (only (a) or the cumulative nonce
-    # advance above does).
-    if pending <= 1 and pre_bal is not None and cur_bal is not None and cur_bal != pre_bal:
+        if d is not None:
+            if nonsigned <= 0:
+                if (pending <= 1 and d != 0) or (pending > 1 and d >= pending):
+                    return True
+            else:
+                nonce_ok = (d >= signed) if signed > 0 else True
+                if nonce_ok and pre_bal is not None and cur_bal is not None and cur_bal != pre_bal:
+                    return True
+    # a single pending change with the balance moved proves a caught-up reading (one change only): a moved intermediate
+    # reading may reflect only the first of several stacked changes, so it never proves a pending > 1 baseline.
+    if pending == 1 and pre_bal is not None and cur_bal is not None and cur_bal != pre_bal:
         return True   # (b) balance moved versus the pre-change reading (one change pending)
     return False
 
@@ -124,12 +146,14 @@ def apply_r17_account(out, addr, acc_doc, acc_at, newest_change, now=None, neste
     chg = int(newest_change or 0)
     ws38 = _ws38_on()
     wm = None
+    gen0 = None
     if ws38:
         # WS38 item 1 (P1, flag off: skipped, WS37 behaviour below is byte-identical): the per-address balance watermark
         # replaces read-time proof. It is kept in memory from the balance-changing event itself (not swaps.updated).
         try:
             from . import accountlive as _AL
             wm = _AL.watermark(addr)
+            gen0 = _AL.generation(addr)   # WS38 round-4 P1-3: capture the generation so a proven reading only clears the watermark it proved
         except Exception:
             wm = None
     valid = isinstance(acc_doc, dict) and not acc_doc.get("warming") and acc_doc.get("addr") in (None, addr) and acc_doc.get("balance") is not None
@@ -158,6 +182,14 @@ def apply_r17_account(out, addr, acc_doc, acc_at, newest_change, now=None, neste
         if nested and isinstance(acc, dict):
             acc = dict(acc); acc["stale"] = False
             out["account"] = acc
+        if ws38 and wm and wm.get("ts"):
+            # WS38 round-4 P1-3: the reading was PROVEN fresh, so clear/rebase the watermark to a settled baseline (it no
+            # longer forces re-proof and the durable row stops lingering with an inflated pending). Generation-guarded.
+            try:
+                from . import accountlive as _AL
+                _AL.mark_proven(addr, acc_doc.get("balance"), acc_doc.get("next_nonce"), now=now, gen0=gen0)
+            except Exception:
+                pass
         return False
     # Fall back to the explorer/agent copy already in `out`. The explorer can re-read a STALE value with a fresh
     # timestamp (it lags a fill), so its own as-of time never proves it reflects the fill. The ONLY proof of a post-fill

@@ -1078,7 +1078,9 @@ def ingest_events(now):
         m = marks.get(tid); final_mark = bool(m and m[1])   # the core feed (incl. the fast-index sync) already marks it final
         if k:   # pending: the explorer feed may already show it final (no upstream read), else re-read on schedule
             if final_mark and k["offer_id"]:   # offer already linked: finalize and resolve with no detail read at all
-                H.write("UPDATE swap_events SET final=1, checked=? WHERE txid=?", (now, tid)); touched.add(k["offer_id"]); continue
+                H.write("UPDATE swap_events SET final=1, checked=? WHERE txid=?", (now, tid)); touched.add(k["offer_id"])
+                if _ws38_ix(): _note_fast_final(tid, k["offer_id"], now)   # WS38 round-4 P1-1: record the watermark directly, so resolve() returning early never leaves the parties without one
+                continue
             age = now - (k["first_seen"] or now); every = RECHECK_SLOW_S if age > SLOW_AFTER_S else RECHECK_S
             if k["checked"] and now - k["checked"] < every: continue
             if rech >= RECHECK_PER_RUN: continue
@@ -1160,14 +1162,35 @@ def ingest_swap_tx(d, final=None, now=None):
         if typ == "swap-fill":
             try:
                 hook = getattr(H, "note_swap_fill", None)
-                if hook: hook([d.get("from_addr"), mk], fill_ts=ts, fill_id=d["id"])
+                if hook: hook([d.get("from_addr"), mk], fill_ts=ts, fill_id=d["id"], signer=d.get("from_addr"))   # WS38 round-4: the fill signer (taker) is from_addr; the maker is a non-signer balance change
             except Exception: pass
         else:
             try:
                 hook = getattr(H, "note_swap_change", None)
-                if hook: hook([d.get("from_addr"), mk], change_id=d["id"])
+                if hook: hook([d.get("from_addr"), mk], change_id=d["id"], signer=d.get("from_addr"))   # WS38 round-4: the cancel signer is from_addr
             except Exception: pass
     return offer
+
+def _note_fast_final(tid, offer, now):
+    """WS38 round-4 P1-1 (flag on only): record the per-address balance watermark for a swap-fill or swap-cancel the core
+    feed marked final with no detail read, directly from the stored event and the swaps row, so neither maker nor taker
+    waits on resolve() (which returns early when the swaps row is absent or an event is still unchecked, leaving both
+    with no watermark). Deduped by the host hooks (per fill tx / change id), so resolve() firing the same hook next does
+    not double-count. No upstream read; never raises."""
+    try:
+        ev = H.q1("SELECT kind, addr FROM swap_events WHERE txid=?", (tid,))
+        if not ev:
+            return
+        kind = ev.get("kind"); addr = ev.get("addr")
+        mk = ((H.q1("SELECT maker FROM swaps WHERE offer_id=?", (offer,)) or {}) if offer else {}).get("maker")
+        if kind == "swap-fill":
+            hook = getattr(H, "note_swap_fill", None)
+            if hook: hook([x for x in (addr, mk) if x], fill_id=tid, signer=addr)   # the fill signer (taker) is the event addr; the maker is a non-signer balance change
+        elif kind == "swap-cancel":
+            hook = getattr(H, "note_swap_change", None)
+            if hook: hook([x for x in (addr, mk) if x], change_id=tid, signer=addr)
+    except Exception:
+        pass
 
 def resolve(offer, now=None):
     """Offer status from its final fills and cancels (rule above); with none, the book status (open, expired, delisted)."""
@@ -1207,7 +1230,7 @@ def resolve(offer, now=None):
             # so a pre-cancel balance never reads fresh; deduped per cancel tx. No upstream read; never raises.
             try:
                 hook = getattr(H, "note_swap_change", None)
-                if hook: hook([r.get("maker"), w.get("addr")], change_id=w.get("txid"))
+                if hook: hook([r.get("maker"), w.get("addr")], change_id=w.get("txid"), signer=w.get("addr"))   # WS38 round-4: the cancel signer advances its own nonce
             except Exception: pass
     elif r.get("status") in ("filled", "cancelled"):   # no final settlement (dropped or never final): back to the book state
         if _r15_ix() and r.get("status") == "filled":
