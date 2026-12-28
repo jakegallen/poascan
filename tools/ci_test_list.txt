@@ -358,3 +358,7 @@ swap_ws37_item35_test.py
 swap_ws37_round2_test.py
 swap_ws37_round3_test.py
 swap_ws37_r17_item13_test.py
+swap_ws38_balance_test.py
+swap_ws38_latency_test.py
+swap_ws38_round2_test.py
+swap_ws38_round3_test.py

@@ -1706,6 +1706,15 @@ def start_writes():
     writes = [j for j in JOBS if j[0] in WRITE_JOBS]
     threading.Thread(target=_writes_loop, args=(writes,), daemon=True, name="indexer-writes").start()
 
+def _ws38_boot():
+    """WS38: whether the Round 18 fixes are on (POASCAN_WS38_R18_FIXES, exact "1"). Off by default, so boot order is
+    byte-identical to origin/main 816b8dd6."""
+    try:
+        from . import swapv2 as _V2
+        return _V2.ws38_r18_fixes_on()
+    except Exception:
+        return False
+
 def start(seed_dir=None):
     db.init()
     start_writes()
@@ -1735,6 +1744,16 @@ def start(seed_dir=None):
             _ART.backfill()
         except Exception as e: log.warning("ac1art backfill: %s", type(e).__name__)
     threading.Thread(target=_ac1art_boot, daemon=True, name="ac1art-backfill").start()
+    if _ws38_boot():
+        # WS38 item 2 (flag off: skipped, byte-identical boot): pre-warm the light epochs_raw cache once in the
+        # background so the first heavy route does not trigger several parallel cold closestore.slim() walks. Own thread,
+        # marked a background renderer so it takes at most one heavy slot; never raises, never blocks start().
+        def _prewarm_epochs():
+            try:
+                from . import analytics as _AN
+                _AN.background(); _AN.epochs_raw()
+            except Exception as e: log.warning("epochs_raw prewarm: %s", type(e).__name__)
+        threading.Thread(target=_prewarm_epochs, daemon=True, name="ws38-epochs-prewarm").start()
     try: log.info("join labels repaired: %d", repair_join_labels())
     except Exception as e: log.warning("join label repair: %s", type(e).__name__)
     threading.Thread(target=_purge_keys, daemon=True, name="keyscrub").start()

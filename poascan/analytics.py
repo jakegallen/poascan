@@ -13,6 +13,7 @@ _depth = threading.local()
 _bg = threading.local()
 _fast = threading.local()
 STALE_MAX = 300   # seconds a visitor may be served a previous value while every cold slot is busy
+COLD_JOIN_MAX = 30   # WS38 item 5: a nested cold-load join waits at most this long for the in-flight compute (a deadlock safety; the owner sets the event the moment it finishes, typically in a few seconds), then falls back to its own compute
 _bg_heavy = threading.BoundedSemaphore(1)   # 1.26.364: background renders hold at most one of the _heavy slots
 
 class Busy(Exception): pass   # 1.26.424: fast-mode bounded wait expired with no stale copy available
@@ -37,6 +38,13 @@ def background():
     while every request slot waited behind them."""
     _bg.on = True
 
+def _ws38_an():
+    try:
+        from . import swapv2 as _V2
+        return _V2.ws38_r18_fixes_on()
+    except Exception:
+        return False
+
 def cached(key, ttl=30, light=False):
     """TTL cache with single-flight: one thread recomputes an expired entry while the others get the stale
     value (or wait for the first compute). Concurrent requests never run the same heavy function at once.
@@ -58,6 +66,20 @@ def cached(key, ttl=30, light=False):
                         ev = _inflight[k] = threading.Event(); break
                 if hit: return hit[1]          # someone is already refreshing it: serve the previous value
                 if getattr(_depth, "n", 0):    # nested inside our own compute: never wait on another thread (no lock cycle)
+                    if _ws38_an() and ev is not None and k not in getattr(_depth, "stack", ()):
+                        # WS38 item 2/5 (flag off: the parallel own-compute below, byte-identical): a nested cold compute
+                        # of a key ANOTHER thread is already computing joins that in-flight compute for the WHOLE cold
+                        # load instead of running a second parallel copy (e.g. two page renders both cold-loading
+                        # epochs_raw -> closestore.slim() ran it twice because the old 2 s cap expired before the 2.6 s
+                        # compute finished). The no-lock-cycle rule is kept: this thread never waits on a key it is itself
+                        # computing (k not on its own compute stack). The wait is bounded (the fast deadline when set,
+                        # else COLD_JOIN_MAX), so a stuck peer still falls back to the own-compute path and never deadlocks.
+                        rem = (deadline - time.time()) if deadline is not None else COLD_JOIN_MAX
+                        if rem > 0:
+                            ev.wait(rem)
+                            with _lock:
+                                hit2 = _cache.get(k)
+                            if hit2 and time.time() - hit2[0] < ttl: return hit2[1]
                     own = False; ev = threading.Event(); break
                 if deadline is not None:
                     rem = deadline - time.time()
@@ -101,6 +123,9 @@ def cached(key, ttl=30, light=False):
                     else:
                         _heavy.acquire(); got = True        # nested cached calls run inside the outer slot (no self-deadlock)
                 _depth.n = getattr(_depth, "n", 0) + 1
+                _st = getattr(_depth, "stack", None)
+                if _st is None: _st = _depth.stack = set()   # WS38 item 2: the keys this thread is computing, for the no-lock-cycle join check (inert when the flag is off)
+                _st.add(k)
                 try:
                     v = fn(*a)
                     with _lock:
@@ -109,6 +134,7 @@ def cached(key, ttl=30, light=False):
                     return v
                 finally:
                     _depth.n -= 1
+                    _st.discard(k)
             finally:
                 if got: _heavy.release()
                 if got_bg: _bg_heavy.release()
@@ -280,13 +306,28 @@ def close_memo(name):
             with _cm_lock:
                 hit = _cm.get(k)
                 if hit and hit[0] == sig: return hit[1]
-            got = _cm_gate.acquire(timeout=CM_WAIT)
+            # WS38 item 4 (flag off, or no fast budget set: the CM_WAIT / CM_COLD_WAIT path below, byte-identical): inside a
+            # latency-bounded route (A.fast, e.g. /api/v1/summary and the address route) a close_memo gate miss must not
+            # block the request thread for CM_WAIT + CM_COLD_WAIT (60 s + 240 s). Cap each gate wait to the remaining fast
+            # budget and, when there is no previous value to serve, raise Busy (as analytics.cached already does) so the
+            # route serves its snapshot / last-good instead of stalling. Only takes effect under the flag AND inside a
+            # fast context, so every other caller keeps the full waits.
+            fw = getattr(_fast, "wait", None)
+            ws38_fast = _ws38_an() and fw is not None
+            deadline = (time.time() + fw) if ws38_fast else None
+            got = _cm_gate.acquire(timeout=(min(CM_WAIT, max(0.0, deadline - time.time())) if ws38_fast else CM_WAIT))
             if not got:
                 with _cm_lock: hit = _cm.get(k)
                 if hit is not None:
                     _cm_stats["stale"] += 1; return hit[1]   # a compute is running: the last value, never a parallel one
-                got = _cm_gate.acquire(timeout=CM_COLD_WAIT)
-                if not got: _cm_stats["alone"] += 1; log.warning("close_memo %s: computing without the gate", name)
+                if ws38_fast:
+                    rem = deadline - time.time()
+                    if rem <= 0: raise Busy(f"analytics busy: close_memo {name}")
+                    got = _cm_gate.acquire(timeout=min(CM_COLD_WAIT, rem))
+                    if not got: raise Busy(f"analytics busy: close_memo {name}")
+                else:
+                    got = _cm_gate.acquire(timeout=CM_COLD_WAIT)
+                    if not got: _cm_stats["alone"] += 1; log.warning("close_memo %s: computing without the gate", name)
             try:
                 with _cm_lock:
                     hit = _cm.get(k)

@@ -445,11 +445,26 @@ def _req_nowait():
     except Exception:
         return False
 
+WLOCK_WARN_S = 5   # WS38 item 2: log a background write-lock wait over this many seconds (diagnostic only, no semantics change)
+
+def _ws38_db():
+    try:
+        from . import swapv2 as _V2
+        return _V2.ws38_r18_fixes_on()
+    except Exception:
+        return False
+
 def write(sql, args=(), many=False):
     if _req_nowait(): return try_write(sql, args, many)
     args = [_clean(r) for r in args] if many else _clean(args)
     big = _has_big(args, many)
+    _t0 = time.time() if _ws38_db() else None   # WS38 item 2 (flag off: None, no timing, byte-identical): measure the lock wait
     with _wlock:
+        if _t0 is not None:
+            _w = time.time() - _t0
+            if _w > WLOCK_WARN_S:
+                import logging
+                logging.getLogger("poascan.db").warning("write-lock wait %.1fs on a background write", _w)
         GEN[0] += 1; c = _big_conn() if big else conn()
         try:
             if many: c.executemany(sql, args)
