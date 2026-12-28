@@ -2,8 +2,9 @@
 // self-custody routes. Pure, offline: no network, no keys, no money. Mirrors sdk/python/tests/test_ws39_signed_fill.py.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { webcrypto } from "node:crypto";   // Node 18 has no global crypto.subtle; the SDK uses webcrypto too
 import { validateV2SignedFill, validateV2Fill, buildV2FillEnvelope, signTx, buildV2Take, readV2Take,
-  buildV2SelfCustodyTake, planV2SelfCustodyTake, base58Encode } from "../src/index.js";
+  buildV2SelfCustodyTake, planV2SelfCustodyTake, readV2SelfCustodyTake, readV2FeeCheck, base58Encode } from "../src/index.js";
 
 const OFFER = "a".repeat(64);
 const FROM = "poa1" + "1".repeat(30);
@@ -41,7 +42,7 @@ test("validateV2SignedFill: bad types rejected (nonce 0, string ts, non-array pa
 });
 
 test("buildV2FillEnvelope: offline build (nonce/cid/ts passed) then signTx yields a valid envelope", async () => {
-  const { subtle } = globalThis.crypto;
+  const { subtle } = webcrypto;
   const kp = await subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
   const pub = new Uint8Array(await subtle.exportKey("raw", kp.publicKey));
   const addr = "poa1" + base58Encode(pub);
@@ -110,17 +111,74 @@ test("planV2SelfCustodyTake: route, checks and fee step", () => {
   assert.equal(sc.request.path, "/api/v1/v2/self-custody");
   assert.equal(sc.pollPaths.intent, "/api/swap-v2-intents/" + OFFER);
   assert.equal(sc.pollPaths.offer, "/api/swaps/" + OFFER);
-  assert.equal(sc.fee.next, "separate_fee");
+  assert.equal(sc.fee.next, "bundled_fee", "addendum 1 item 4: the confirmed bundled fee step, no open question");
+  assert.ok(!("openQuestion" in sc.fee), "the open question is dropped");
+  assert.ok(/chain: "solana"/.test(sc.fee.verify), "fee verify names chain solana");
   assert.equal(sc.fallback, null, "never an automatic minepoa fallback");
   assert.equal(sc.checks.makerDistinct.ok, true);
   assert.equal(sc.checks.payerVerified.ok, null, "skipped when not supplied");
   assert.equal(sc.checks.tsFresh.ok, true);
 
-  assert.equal(planV2SelfCustodyTake({ offer: OFFER, fill: SIGNED, idempotencyKey: OFFER, route: "take" }).request.path, "/api/v1/v2/take");
-  assert.equal(planV2SelfCustodyTake({ offer: OFFER, fill: SIGNED, maker: FROM }).checks.makerDistinct.ok, false, "maker equals taker rejected");
+  // addendum 1 item 1: route "take" records the fee-due row from payer, so a "take" plan needs a payer.
+  const takeNoPayer = planV2SelfCustodyTake({ offer: OFFER, fill: SIGNED, idempotencyKey: OFFER, route: "take" });
+  assert.equal(takeNoPayer.ok, false, "route take with no payer is refused");
+  assert.equal(takeNoPayer.request, null, "no request built without a payer on route take");
+  const takeWithPayer = planV2SelfCustodyTake({ offer: OFFER, fill: SIGNED, idempotencyKey: OFFER, route: "take", payer: "PayerSol" });
+  assert.equal(takeWithPayer.ok, true);
+  assert.equal(takeWithPayer.request.path, "/api/v1/v2/take");
+  assert.equal(takeWithPayer.request.body.payer, "PayerSol", "the take body carries the payer");
+
+  // Nit: maker equals taker is a hard block (ok:false, request:null), not just an advisory check.
+  const makerEq = planV2SelfCustodyTake({ offer: OFFER, fill: SIGNED, maker: FROM });
+  assert.equal(makerEq.checks.makerDistinct.ok, false, "maker equals taker rejected");
+  assert.equal(makerEq.ok, false, "maker equals taker is a hard block");
+  assert.equal(makerEq.request, null, "no request when maker equals taker");
   assert.equal(planV2SelfCustodyTake({ offer: OFFER, fill: SIGNED, payer: "A", verifiedPayer: "B" }).checks.payerVerified.ok, false);
   assert.equal(planV2SelfCustodyTake({ offer: OFFER, fill: SIGNED, nodeTime: 1700000200 }).checks.tsFresh.ok, false, "stale ts");
   const bare = planV2SelfCustodyTake({ offer: OFFER, fill: BARE, idempotencyKey: OFFER });
   assert.equal(bare.ok, false);
   assert.equal(bare.request, null, "no request built for an unsigned envelope");
+});
+
+test("addendum 1 item 2: a key-like field name anywhere in the fill is rejected (nested proof.seed)", () => {
+  const withSeed = { ...SIGNED, proof: { ...PROOF, seed: "nope" } };
+  assert.equal(validateV2SignedFill(withSeed).ok, false, "validateV2SignedFill rejects a nested proof.seed");
+  assert.ok(codes(withSeed).includes("v2_keylike_field"));
+  assert.throws(() => buildV2SelfCustodyTake({ fill: withSeed, idempotencyKey: OFFER }), /key-like field/);
+  assert.throws(() => buildV2Take({ offer: OFFER, fill: withSeed, idempotencyKey: OFFER }), /key-like field/);
+  // even the knowingly-bare opt-out never carries a key: the keylike scan runs regardless of allowUnsignedEnvelope.
+  assert.throws(() => buildV2Take({ offer: OFFER, fill: { ...BARE, private_key: "x" }, idempotencyKey: OFFER, allowUnsignedEnvelope: true }), /key-like field/);
+  // a public-key field name is allowed (not a secret).
+  assert.equal(validateV2SignedFill({ ...SIGNED, proof: { ...PROOF, pubkey: "ok" } }).ok, true);
+  // the error never echoes the value, only the field name.
+  try { buildV2SelfCustodyTake({ fill: withSeed, idempotencyKey: OFFER }); } catch (e) { assert.ok(!/nope/.test(e.message), "the key value is never echoed"); }
+});
+
+test("addendum 1 item 3: guidance never offers the other route or the minepoa fallback after an attempt", () => {
+  const scr = readV2Take({ ok: false, code: "self_custody_required", sent: false }, { status: 401 });
+  assert.ok(!/use the self-custody route/.test(scr.guidance), "no cross-route suggestion");
+  assert.ok(/one route/i.test(scr.guidance) && /never retry/i.test(scr.guidance));
+  // a /self-custody 502 is outcome unknown: read intent and offer state, never retry the other route or minepoa.
+  const sc502 = readV2SelfCustodyTake({ code: "upstream" }, { status: 502 });
+  assert.equal(sc502.ok, false);
+  assert.equal(sc502.useFallback, false, "a 502 is not the 404 feature-detect fallback");
+  assert.ok(/OUTCOME UNKNOWN/.test(sc502.guidance) && /never retry/i.test(sc502.guidance));
+});
+
+test("addendum 1 item 4: 503 / pending / stateless fee-check never leads to a fee payment", () => {
+  // 503 (and any 5xx) is unresolved: ok false, keep polling, do not pay.
+  const r503 = readV2FeeCheck({}, { status: 503 });
+  assert.equal(r503.ok, false);
+  assert.equal(r503.unresolved, true);
+  assert.equal(r503.paid, false);
+  // a 200 with no known state is unresolved too (not a silent ok:true).
+  const rStateless = readV2FeeCheck({ ok: true });
+  assert.equal(rStateless.ok, false);
+  assert.equal(rStateless.unresolved, true);
+  const rUnknown = readV2FeeCheck({ state: "huh" });
+  assert.equal(rUnknown.unresolved, true);
+  // a known pending still just waits; paid resolves.
+  assert.equal(readV2FeeCheck({ state: "pending" }).pending, true);
+  assert.equal(readV2FeeCheck({ state: "pending" }).ok, true);
+  assert.equal(readV2FeeCheck({ state: "paid" }).paid, true);
 });

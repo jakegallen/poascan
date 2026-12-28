@@ -226,7 +226,7 @@ export function validateV2Fill(signedFill) {
 // offending key name, or null. Pure, recursive, depth-bounded by the input.
 const FILL_KEYLIKE_RE = /(key|seed|priv|secret|mnemonic|password)/i;
 const PUBLIC_KEY_RE = /pub(?:lic)?[_-]?key/i;
-export function scanFillForKeylike(value) {
+function scanFillForKeylike(value) {
   if (Array.isArray(value)) {
     for (const v of value) { const hit = scanFillForKeylike(v); if (hit) return hit; }
     return null;

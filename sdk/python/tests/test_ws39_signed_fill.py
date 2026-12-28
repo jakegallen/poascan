@@ -3,7 +3,8 @@ self-custody routes. Pure, offline: no network, no keys, no money. Mirrors sdk/j
 import unittest
 
 from poascan import (validate_v2_signed_fill, validate_v2_fill, build_v2_fill_envelope, sign_tx, build_v2_take,
-                     read_v2_take, build_v2_self_custody_take, plan_v2_self_custody_take, SwapValidationError)
+                     read_v2_take, build_v2_self_custody_take, plan_v2_self_custody_take,
+                     read_v2_self_custody_take, read_v2_fee_check, SwapValidationError)
 
 OFFER = "a" * 64
 FROM = "poa1" + "1" * 30
@@ -128,18 +129,76 @@ class TestPlanner(unittest.TestCase):
         self.assertEqual(sc["request"]["path"], "/api/v1/v2/self-custody")
         self.assertEqual(sc["poll_paths"]["intent"], "/api/swap-v2-intents/" + OFFER)
         self.assertEqual(sc["poll_paths"]["offer"], "/api/swaps/" + OFFER)
-        self.assertEqual(sc["fee"]["next"], "separate_fee")
+        self.assertEqual(sc["fee"]["next"], "bundled_fee")  # addendum 1 item 4: confirmed bundled fee step, no open question
+        self.assertNotIn("open_question", sc["fee"])
+        self.assertIn('chain="solana"', sc["fee"]["verify"])
         self.assertIsNone(sc["fallback"])
         self.assertTrue(sc["checks"]["maker_distinct"]["ok"])
         self.assertIsNone(sc["checks"]["payer_verified"]["ok"])
         self.assertTrue(sc["checks"]["ts_fresh"]["ok"])
-        self.assertEqual(plan_v2_self_custody_take(offer=OFFER, fill=SIGNED, idempotency_key=OFFER, route="take")["request"]["path"], "/api/v1/v2/take")
-        self.assertFalse(plan_v2_self_custody_take(offer=OFFER, fill=SIGNED, maker=FROM)["checks"]["maker_distinct"]["ok"])
+        # addendum 1 item 1: route "take" records the fee-due row from payer, so a "take" plan needs a payer.
+        take_no_payer = plan_v2_self_custody_take(offer=OFFER, fill=SIGNED, idempotency_key=OFFER, route="take")
+        self.assertFalse(take_no_payer["ok"])
+        self.assertIsNone(take_no_payer["request"])
+        take_payer = plan_v2_self_custody_take(offer=OFFER, fill=SIGNED, idempotency_key=OFFER, route="take", payer="PayerSol")
+        self.assertTrue(take_payer["ok"])
+        self.assertEqual(take_payer["request"]["path"], "/api/v1/v2/take")
+        self.assertEqual(take_payer["request"]["body"]["payer"], "PayerSol")
+        # Nit: maker equals taker is a hard block (ok False, request None), not just an advisory check.
+        maker_eq = plan_v2_self_custody_take(offer=OFFER, fill=SIGNED, maker=FROM)
+        self.assertFalse(maker_eq["checks"]["maker_distinct"]["ok"])
+        self.assertFalse(maker_eq["ok"])
+        self.assertIsNone(maker_eq["request"])
         self.assertFalse(plan_v2_self_custody_take(offer=OFFER, fill=SIGNED, payer="A", verified_payer="B")["checks"]["payer_verified"]["ok"])
         self.assertFalse(plan_v2_self_custody_take(offer=OFFER, fill=SIGNED, node_time=1700000200)["checks"]["ts_fresh"]["ok"])
         bare = plan_v2_self_custody_take(offer=OFFER, fill=BARE, idempotency_key=OFFER)
         self.assertFalse(bare["ok"])
         self.assertIsNone(bare["request"])
+
+
+class TestKeylikeAndGuidance(unittest.TestCase):
+    def test_nested_keylike_rejected(self):
+        with_seed = {**SIGNED, "proof": {**PROOF, "seed": "nope"}}
+        self.assertFalse(validate_v2_signed_fill(with_seed)["ok"])  # addendum 1 item 2: nested proof.seed
+        self.assertIn("v2_keylike_field", codes(with_seed))
+        with self.assertRaises(TypeError):
+            build_v2_self_custody_take(fill=with_seed, idempotency_key=OFFER)
+        with self.assertRaises(TypeError):
+            build_v2_take(offer=OFFER, fill=with_seed, idempotency_key=OFFER)
+        # even the knowingly-bare opt-out never carries a key: the keylike scan runs regardless of allow_unsigned_envelope.
+        with self.assertRaises(TypeError):
+            build_v2_take(offer=OFFER, fill={**BARE, "private_key": "x"}, idempotency_key=OFFER, allow_unsigned_envelope=True)
+        # a public-key field name is allowed (not a secret).
+        self.assertTrue(validate_v2_signed_fill({**SIGNED, "proof": {**PROOF, "pubkey": "ok"}})["ok"])
+        # the error never echoes the value, only the field name.
+        try:
+            build_v2_self_custody_take(fill=with_seed, idempotency_key=OFFER)
+        except TypeError as e:
+            self.assertNotIn("nope", str(e))
+
+    def test_one_route_guidance_and_502(self):
+        scr = read_v2_take({"ok": False, "code": "self_custody_required", "sent": False}, status=401)
+        self.assertNotIn("use the self-custody route", scr["guidance"])
+        self.assertIn("one route", scr["guidance"].lower())
+        self.assertIn("never retry", scr["guidance"].lower())
+        sc502 = read_v2_self_custody_take({"code": "upstream"}, status=502)
+        self.assertFalse(sc502["ok"])
+        self.assertFalse(sc502["use_fallback"])
+        self.assertIn("OUTCOME UNKNOWN", sc502["guidance"])
+        self.assertIn("never retry", sc502["guidance"].lower())
+
+    def test_fee_check_unresolved_never_pays(self):
+        r503 = read_v2_fee_check({}, status=503)
+        self.assertFalse(r503["ok"])
+        self.assertTrue(r503["unresolved"])
+        self.assertFalse(r503["paid"])
+        stateless = read_v2_fee_check({"ok": True})
+        self.assertFalse(stateless["ok"])
+        self.assertTrue(stateless["unresolved"])
+        self.assertTrue(read_v2_fee_check({"state": "huh"})["unresolved"])
+        self.assertTrue(read_v2_fee_check({"state": "pending"})["pending"])
+        self.assertTrue(read_v2_fee_check({"state": "pending"})["ok"])
+        self.assertTrue(read_v2_fee_check({"state": "paid"})["paid"])
 
 
 if __name__ == "__main__":

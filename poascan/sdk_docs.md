@@ -641,7 +641,7 @@ The live status reads `status: "paused"`, `code: "v1_off"`, `available: false` w
 `link-auto` is a `POST` (`POST https://minepoa.com/api/link-auto`). The node broadcasts the self-custody payment; the agent never broadcasts it.
 
 - `buildV2WalletCheck({ offer, taker })` / `build_v2_wallet_check(offer=, taker=)` builds `POST /api/wallet/v2/check`; `readV2WalletCheck` reads the offer terms.
-- `buildV2Take({ offer, signedTx, idempotencyKey })` / `build_v2_take(offer=, signed_tx=, idempotency_key=)` builds `POST /api/v1/v2/take` with an `Idempotency-Key` header (1 to 128 of letters, digits and `. _ : -`). Since SDK `0.10.6` (Round 19) it also takes an optional signed `fill`: with a `fill` the body becomes `{ offer, fill }` (plus `signed_tx` only when also given, with `fill.proof.raw` required equal to it), the node's self-custody authentication; with no `fill` the body is byte-identical to `0.10.5` and `signedTx` stays required. `readV2Take` returns `{ ok, ref, state, idempotentReplay, paid, sent, selfCustodyRequired, retryAfter, guidance }`; `state` is `reserved`, `broadcast` or `landed`, an `idempotent_replay` is never a second payment, a `401 self_custody_required` (`sent: false`) means attach the signed fill or use the self-custody route, and a 502 / 504 / timeout means the outcome is unknown (read the intent and offer state, never resend).
+- `buildV2Take({ offer, signedTx, idempotencyKey })` / `build_v2_take(offer=, signed_tx=, idempotency_key=)` builds `POST /api/v1/v2/take` with an `Idempotency-Key` header (1 to 128 of letters, digits and `. _ : -`). Since SDK `0.10.6` (Round 19) it also takes an optional signed `fill`: with a `fill` the body becomes `{ offer, fill }` (plus `signed_tx` only when also given, with `fill.proof.raw` required equal to it), the node's self-custody authentication; with no `fill` the body is byte-identical to `0.10.5` and `signedTx` stays required. `readV2Take` returns `{ ok, ref, state, idempotentReplay, paid, sent, selfCustodyRequired, retryAfter, guidance }`; `state` is `reserved`, `broadcast` or `landed`, an `idempotent_replay` is never a second payment, a `401 self_custody_required` (`sent: false`) means attach the signed fill and submit once, and a 502 / 504 / timeout means the outcome is unknown (read the intent and offer state, never resend). Pick ONE route per take: `/take` and `/self-custody` keep separate holds, so never retry the same offer on the other route or on the minepoa fallback. A `/self-custody` 502 surfaces a node auth or a guard precheck failure alike, so `readV2SelfCustodyTake` reports it as OUTCOME UNKNOWN: read the intent and offer state before any further action.
 - Self-custody stays the default through minepoa `POST /api/swap-v2-intent` (`buildV2IntentReserve`). The fill the node accepts is the SIGNED envelope `{ type, offer, v, proof, from, nonce, parents, ts, cid, sig }`: build it with `buildV2FillEnvelope` / `build_v2_fill_envelope` (a thin wrapper over `buildUnsignedTx` that reads your next nonce and chain id and never signs), sign it with your own `signTx` / `sign_tx` hook, and check it with `validateV2SignedFill` / `validate_v2_signed_fill`. `buildV2SelfCustodyTake({ fill, idempotencyKey })` validates the envelope and throws by default on a bare `{ type, offer, v, proof }` fill (the node rejects it), with an explicit `allowUnsignedEnvelope` / `allow_unsigned_envelope` opt-out; it builds the POASwap proxy `POST /api/v1/v2/self-custody` and carries a ready minepoa fallback with the **same signed fill** (caller-decided, never automatic). `readV2SelfCustodyTake` reads a 404 `not_found` / `unknown API route` as unsupported and hands you the fallback (never re-sign). The pure `planV2SelfCustodyTake` / `plan_v2_self_custody_take` picks the route, returns the request and the poll paths, and runs the maker / verified-payer / fresh-ts checks only when you supply that data.
 
 ### The two 1% fees
@@ -690,9 +690,10 @@ export async function bundledBuy({ post, wallet, signer, rpc, taker, payer }) {
   const checked = validateV2SignedFill(fill);
   if (!checked.ok) throw new Error("fill envelope invalid: " + JSON.stringify(checked.issues.map((i) => i.code)));
   const submit = buildV2SelfCustodyTake({ fill, idempotencyKey: offer });
-  await post(submit);   // or post(submit.fallback) if the proxy is unsupported
+  await post(submit);   // submit ONCE on this route: never retry the same offer on /take or the minepoa fallback
 
-  const fc = readV2FeeCheck(await post(buildV2FeeCheck({ offer, payer, txid: signature })));
+  // the bundled signature settles the 1% fee: skip /api/wallet/v2/fee, verify with fee-check (chain "solana"), poll gently
+  const fc = readV2FeeCheck(await post(buildV2FeeCheck({ offer, payer, chain: "solana", txid: signature })));
   const filled = await c.swap.swapsByOfferId(offer);     // GET /swaps/{offer_id} -> { offer, events }
   if (fc.paid && filled.offer?.status === "filled") console.log("filled and fee paid");   // filled offer: status "filled", no state_label
 }
@@ -742,9 +743,10 @@ def bundled_buy(post, wallet, signer, rpc, taker, payer):   # taker is poa1 (== 
     if not checked["ok"]:
         raise RuntimeError(f"fill envelope invalid: {[i['code'] for i in checked['issues']]}")
     submit = build_v2_self_custody_take(fill=fill, idempotency_key=offer)
-    post(submit)                                                    # or post(submit["fallback"]) if unsupported
+    post(submit)                                                    # submit ONCE on this route: never retry on /take or the minepoa fallback
 
-    fc = read_v2_fee_check(post(build_v2_fee_check(offer=offer, payer=payer, txid=signature)))
+    # the bundled signature settles the 1% fee: skip /api/wallet/v2/fee, verify with fee-check (chain "solana"), poll gently
+    fc = read_v2_fee_check(post(build_v2_fee_check(offer=offer, payer=payer, chain="solana", txid=signature)))
     filled = c.swap.swaps_by_offer_id(offer)                        # GET /swaps/{offer_id} -> {"offer", "events"}
     if fc["paid"] and (filled.get("offer") or {}).get("status") == "filled":   # filled offer: status "filled", no state_label
         print("filled and fee paid")

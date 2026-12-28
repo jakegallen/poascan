@@ -11,7 +11,7 @@
 //   POST /api/wallet/v2/fee-check{ offer, payer, txid, chain? }  -> { state, chain, offer }
 // All /api/wallet/v2/* routes answer 404 not_found unless ?wallet=live is on the request while POASWAP_WALLET_LIVE is off.
 
-import { V2_INTENT, validateV2SignedFill, v2IntentStatusPath, scanFillForKeylike } from "./swapintent.js";
+import { V2_INTENT, validateV2SignedFill, v2IntentStatusPath } from "./swapintent.js";
 import { paymentLandedMark } from "./flow.js";
 import { expectedV2FeeLamports, checkV2BundledFeeShape } from "./swappay.js";
 import { base58Decode, buildUnsignedTx } from "./selfcustody.js";
@@ -55,6 +55,23 @@ function noKeylike(rest, where) {
 // allowUnsigned opts out for a caller that knowingly sends a bare fill (documented as not accepted by the node).
 // WS39 Round 19 round-2 (addendum 1 item 2): a key-like field name ANYWHERE in the fill (a nested proof.seed and the like) is
 // refused before any request leaves, even under allowUnsignedEnvelope. Names only: the value is never read, logged or echoed.
+// Mirror of the module-local scan in swapintent.js (kept internal so it is not re-exported onto the public SDK surface).
+const FILL_KEYLIKE_RE = /(key|seed|priv|secret|mnemonic|password)/i;
+const PUBLIC_KEY_RE = /pub(?:lic)?[_-]?key/i;
+function scanFillForKeylike(value) {
+  if (Array.isArray(value)) {
+    for (const v of value) { const hit = scanFillForKeylike(v); if (hit) return hit; }
+    return null;
+  }
+  if (value && typeof value === "object") {
+    for (const k of Object.keys(value)) {
+      if (FILL_KEYLIKE_RE.test(k) && !PUBLIC_KEY_RE.test(k)) return k;
+      const hit = scanFillForKeylike(value[k]);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
 function assertNoKeylikeFill(fill, where) {
   const hit = scanFillForKeylike(fill);
   if (hit) throw new TypeError(`${where}: a key-like field name "${hit}" is not allowed anywhere in the fill; the SDK never carries a key, seed or secret`);

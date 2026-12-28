@@ -7,6 +7,7 @@
 // a fee-check reply read as paid; and a GET /swaps/{offer_id} body shaped { offer, events } whose filled offer carries status "filled" (no state_label).
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { webcrypto } from "node:crypto";   // Node 18 has no global crypto.subtle; the SDK uses webcrypto too
 import { bundledBuy } from "../examples/bundled-buy.mjs";
 import { base58Encode } from "../src/index.js";
 
@@ -21,7 +22,7 @@ const OFFER = "a".repeat(64);
 // A real poa1 signer hook from a generated Ed25519 key: address is poa1 + base58(pubkey), and sign() returns the base58
 // ed25519 signature over the canonical signing bytes. The SDK never holds the key; the hook does the signing.
 async function makeSigner() {
-  const { subtle } = globalThis.crypto;
+  const { subtle } = webcrypto;
   const kp = await subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
   const pub = new Uint8Array(await subtle.exportKey("raw", kp.publicKey));
   const address = "poa1" + base58Encode(pub);
@@ -59,8 +60,12 @@ function makeHarness(taker) {
       assert.equal(req.body.payer, PAYER, "prepare-take must carry the Solana payer separately");
       return prepareReply();
     }
-    if (path.includes("fee-check")) return { state: "paid" };
-    return { ok: true, state: "reserved" };   // self-custody take and its fallback
+    if (path.includes("fee-check")) {
+      assert.equal(req.body.chain, "solana", "the bundled path confirms with fee-check chain solana");
+      return { state: "paid" };
+    }
+    assert.ok(!path.endsWith("/api/wallet/v2/fee"), "a bundled payment never calls the separate /api/wallet/v2/fee route");
+    return { ok: true, state: "reserved" };   // self-custody take
   };
   let signCalls = 0;
   const wallet = {
@@ -99,6 +104,9 @@ test("bundled-buy example runs end to end against mocked responses", async () =>
   assert.equal(out.done, true);
   assert.ok(!("state_label" in filled.offer), "the live filled offer carries no state_label");
   assert.equal(h.posts.length, 3, "prepare-take, self-custody take, fee-check");
+  const feeChecks = h.posts.filter((p) => (p.path || "").includes("fee-check"));
+  assert.equal(feeChecks.length, 1, "exactly one fee-check and no separate fee call");
+  assert.equal(feeChecks[0].body.chain, "solana", "the only fee call is fee-check with chain solana");
   assert.ok(typeof rows[0].want === "number", "the list row stores want as a number");
 });
 
