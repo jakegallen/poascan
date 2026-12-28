@@ -78,9 +78,14 @@ _wm = {}
 # WS38 round-5 P1-3: the expected address balance AFTER the newest pending change, when a caller can supply it (the
 # "expected balance effect" of a non-signer change). The maker's nonce does not advance on a taker's fill, so a live
 # reading reflecting ONLY the maker's own create cannot be told from one reflecting create+fill by nonce or by
-# "balance moved" alone; recording the expected settled balance lets the selector require the fill be reflected before
-# proving fresh. In-memory only (a restart falls back to the pre-change baseline / checkpointed proof); written only
-# under the flag (invalidate records it when balance_after is given), so with the flag off this map stays empty.
+# "balance moved" alone; recording the expected settled balance lets the selector prove the TRUE post-change live
+# reading fresh at once (an exact match), rather than waiting for a checkpointed reading. WS38 round-6: this is a
+# fast-path OPTIMISATION, not the security gate. The security-relevant expectation -- that a non-signer change is
+# STACKED and so a create-only intermediate must NOT prove fresh by "balance moved" alone -- lives in the durable
+# pending/signed columns (persisted since round-4), so it survives a restart on its own; losing _wm_exp on a restart
+# only delays the TRUE reading's live recovery to the next checkpointed read (condition (a)), which is the fail-safe
+# direction (an intermediate is never served fresh). In-memory only; written only under the flag (invalidate records it
+# when balance_after is given, which today is only the round-5 test), so with the flag off this map stays empty.
 _wm_exp = {}
 # WS38 round-5 P1-2: addresses whose in-memory watermark was written while the durable table was UNREADABLE (an empty
 # baseline, pre_balance=None). watermark() reloads the durable row for these once a read succeeds, so a real persisted
@@ -280,6 +285,37 @@ def _wm_restore(a):
     hit, _err = _wm_restore_ex(a)
     return hit
 
+def _wm_read_row(a):
+    """WS38 round-6 P1-2 item 2: read one durable watermark row WITHOUT mutating the in-memory map, for the reload-MERGE
+    path (watermark() below). Returns (hit, errored): hit is (ts, pre_balance, pre_nonce, pending, signed) or None;
+    errored is True ONLY on a DB read error against an existing table (same fail-closed contract as _wm_restore_ex, so the
+    caller keeps the provisional entry rather than dropping it). Never raises."""
+    try:
+        from . import db as _db
+        if not _WM_TABLE[0]:
+            _wm_ensure()
+        if not _WM_TABLE[0]:
+            try:
+                _db.q1("SELECT 1 FROM swap_bal_wm LIMIT 1"); _WM_TABLE[0] = True
+            except Exception as e:
+                if "no such table" in str(e).lower():
+                    return None, False
+                _WM_RESTORE_FAIL[0] += 1
+                log.warning("WS38 watermark row read table check failed for %s", a, exc_info=True)
+                return None, True
+        r = _db.q1("SELECT ts, pre_balance, pre_nonce, pending, signed FROM swap_bal_wm WHERE addr=?", (a,))
+    except Exception:
+        _WM_RESTORE_FAIL[0] += 1
+        log.warning("WS38 watermark row read failed for %s", a, exc_info=True)
+        return None, True
+    if not r or r.get("ts") is None:
+        return None, False
+    _sg = r.get("signed")
+    _pend = r.get("pending")
+    hit = (int(r["ts"]), r.get("pre_balance"), r.get("pre_nonce"), (int(_pend) if _pend is not None else 1),
+           (int(_sg) if isinstance(_sg, int) and not isinstance(_sg, bool) else None))
+    return hit, False
+
 def _r17_on():
     try:
         from . import swapv2 as _V2
@@ -308,14 +344,40 @@ def watermark(a):
         needs_reload = a in _wm_reload
     if hit is not None and needs_reload:
         # WS38 round-5 P1-2: this in-memory entry was written while the durable table was unreadable (an empty baseline,
-        # pre_balance None). Now that a read can be attempted, reload the durable row so a real persisted baseline
-        # replaces the empty one and a caught-up live reading can prove fresh again (the round-4 regression: the empty
-        # baseline stuck until a restart). On a still-failing read, keep the empty baseline (fail closed) and retry later.
-        dhit, derr = _wm_restore_ex(a, force=True)
+        # pre_balance None). Now that a read can be attempted, reload the durable row so a real persisted baseline is
+        # adopted and a caught-up live reading can prove fresh again (the round-4 regression: the empty baseline stuck
+        # until a restart). WS38 round-6 P1-2 item 2: MERGE the durable row onto the provisional entry rather than
+        # REPLACING it, so a balance change recorded during the outage is NOT dropped and a SETTLED durable row (pending 0)
+        # cannot hide it. Adopt the durable row's proven baseline (pre_balance / pre_nonce) but keep the stacked change
+        # count as the MAX of the two pendings/signeds, so neither the durable pre-outage changes nor the provisional
+        # outage change is lost, then PERSIST the merged row so it survives a further restart. On a still-failing read,
+        # keep the provisional entry (fail closed) and retry later.
+        drow, derr = _wm_read_row(a)
+        merged = None
         if not derr:
             with _lock:
+                prov = _wm.get(a)
+                if drow is not None and prov is not None:
+                    d_pending = int(drow[3]) if len(drow) > 3 and drow[3] is not None else 1
+                    p_pending = int(prov[3]) if len(prov) > 3 and prov[3] is not None else 1
+                    d_signed = int(drow[4]) if len(drow) > 4 and drow[4] is not None else d_pending
+                    p_signed = int(prov[4]) if len(prov) > 4 and prov[4] is not None else p_pending
+                    m_pending = max(d_pending, p_pending)
+                    m_signed = min(max(d_signed, p_signed), m_pending)
+                    merged = (max(int(drow[0]), int(prov[0])), drow[1], drow[2], m_pending, m_signed)
+                    _wm[a] = merged
+                elif drow is not None:
+                    _wm[a] = drow; merged = drow
+                else:
+                    merged = prov   # nothing durable yet: keep the provisional entry and persist it so it is not lost
                 _wm_reload.discard(a)
                 hit = _wm.get(a)
+            if merged is not None:
+                try:
+                    _wm_persist(a, int(merged[0]), merged[1], merged[2], (int(merged[3]) if len(merged) > 3 else 1),
+                                int(time.time()), (merged[4] if len(merged) > 4 else None))
+                except Exception:
+                    pass
     if not hit:
         hit, err = _wm_restore_ex(a)   # WS38 item 2: an in-memory miss (restart or eviction) falls back to the durable table
         if err:

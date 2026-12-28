@@ -88,9 +88,11 @@ H.write("DELETE FROM swaps")
 SI.apply_book([{"offer_id": OID2, "maker": MAKER2, "poa_locked": 10.0, "state": "open", "expires_ts": T0 + 10 ** 7,
                 "want": {"chain": "solana", "asset": "SOL", "amount": 1.0, "to": "soAddr"}, "fee": {"fee_bp": 50}}], T0)
 check("item 1: a book-only new offer records the maker watermark", AL.watermark(MAKER2) is not None)
+_pend_before = (AL.watermark(MAKER2) or {}).get("pending")   # the single create is pending 1 on the maker
 SI.apply_book([{"offer_id": OID2, "maker": MAKER2, "poa_locked": 10.0, "state": "open", "expires_ts": T0 + 10 ** 7,
                 "want": {"chain": "solana", "asset": "SOL", "amount": 1.0, "to": "soAddr"}, "fee": {"fee_bp": 50}}], T0 + 5)
-check("item 1: re-polling the same book offer does not re-record (dedup)", True)
+check("item 1: re-polling the same book offer does not re-record (dedup)",
+      _pend_before == 1 and (AL.watermark(MAKER2) or {}).get("pending") == _pend_before)
 
 # (c) a final swap-fill known only from swap_events (ingest, before resolve) records BOTH parties
 reset_mem(); wipe_wm_table()

@@ -94,16 +94,19 @@ def _balance_proven_fresh(acc_doc, acc_at, wm):
     # all-signer case) this reduces to the original cumulative-nonce rule.
     signed = max(0, min(signed, pending))
     nonsigned = pending - signed
-    # WS38 round-5 P1-3: a non-signer change (a taker's fill on the maker) does not advance this address's nonce, so the
-    # nonce can prove only the signer changes, and a live reading reflecting ONLY the earlier signer change (the maker's
-    # own create) cannot be told from one reflecting create+fill by "balance moved from pre_bal" alone (both moved). When
-    # the caller recorded the expected settled balance (exp_balance) for a pending set that includes a non-signer change,
-    # require the served balance to EQUAL it before proving fresh: an intermediate reading is then never served fresh, and
-    # mark_proven never settles on it, while the true post-change reading (and the all-signer cases) still prove. When no
-    # expected balance was recorded (every indexer caller), this is byte-identical to round-4 ("balance moved from pre").
-    exp = wm.get("exp_balance") if nonsigned > 0 else None
-    if exp is not None:
-        val_ok = _bal_eq(cur_bal, exp)
+    # WS38 round-5 P1-3 / round-6: a non-signer change (a taker's fill on the maker, an automatic refund) does not advance
+    # this address's nonce, so the nonce can prove only the signer changes. When a non-signer change is STACKED with an
+    # earlier signer change (pending > 1), a live reading reflecting ONLY the signer change (the maker's own create) also
+    # advanced the nonce once AND also "moved from pre_bal", so neither the nonce nor "balance moved" can tell it from a
+    # reading that also reflects the non-signer change (the round-6 hole: a create-only intermediate was served fresh on
+    # every real path, because no indexer caller records exp_balance). In that ambiguous case a reading proves fresh ONLY
+    # by the exact expected settled balance (exp_balance, when a caller recorded it) or by a checkpointed document at/after
+    # the change (condition (a), handled above); "balance moved from pre" alone must NOT prove it. A single pending change
+    # (pending == 1, below) or an all-signer set keeps the round-4 "balance moved from pre" proof, byte-identical.
+    ambiguous = nonsigned > 0 and pending > 1
+    exp = wm.get("exp_balance") if ambiguous else None
+    if ambiguous:
+        val_ok = _bal_eq(cur_bal, exp) if exp is not None else False
     else:
         val_ok = pre_bal is not None and cur_bal is not None and cur_bal != pre_bal
     if pre_nonce is not None and cur_nonce is not None:
