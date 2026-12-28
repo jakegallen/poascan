@@ -364,7 +364,8 @@ outcf = quote_out(M3, PRE, T0 + 30)
 mcf = SB.apply_r17_account(outcf, M3, caught, T0 + 30, 0, now=T0 + 30, nested=False)
 check("R4 P1-3: a maker-create-then-taker-fill live reading RECOVERS to fresh (not stale forever)", mcf is False and outcf["balance_stale"] is False)
 check("R4 P1-3: the recovered balance is the post-fill value", outcf["balance"] == POST)
-check("R4 P1-3: the durable swap_bal_wm row is cleared once proven", db.q1("SELECT 1 FROM swap_bal_wm WHERE addr=?", (M3,)) is None)
+check("R4 P1-3: the durable swap_bal_wm row is REBASED to the settled baseline once proven (round-5: not deleted)",
+      (db.q1("SELECT pending FROM swap_bal_wm WHERE addr=?", (M3,)) or {}).get("pending") == 0)
 check("R4 P1-3: without the signer fix (signed == pending) the same reading would stay stale",
       SB._balance_proven_fresh(caught, T0 + 30, {"ts": T0 + 1, "pre_balance": PRE, "pre_nonce": 5, "pending": 2, "signed": 2}) is False)
 
@@ -452,15 +453,15 @@ AL._WM_TABLE[0] = False   # simulate the first table check after a boot
 _orig_q1 = db.q1; _orig_write = db.write
 def _locked(*a, **k): raise RuntimeError("database is locked")
 db.q1 = _locked; db.write = _locked
+out_fc = quote_out(M_FC, PRE, T0 + 30)
 try:
-    wm_fc = AL.watermark(M_FC)
+    wm_fc = AL.watermark(M_FC)   # read while the DB errors: the fail-closed protection is transient
+    SB.apply_r17_account(out_fc, M_FC, live_doc(PRE, 5, addr=M_FC), T0 + 30, 0, now=T0 + 30, nested=False)
 finally:
     db.q1 = _orig_q1; db.write = _orig_write
 AL._WM_TABLE[0] = True   # restore for the following blocks
 check("R5 P1-2a: a non-'no such table' first-check error fails closed (unprovable sentinel, pre_balance None)",
       isinstance(wm_fc, dict) and wm_fc.get("pre_balance") is None and bool(wm_fc.get("ts")))
-out_fc = quote_out(M_FC, PRE, T0 + 30)
-SB.apply_r17_account(out_fc, M_FC, live_doc(PRE, 5, addr=M_FC), T0 + 30, 0, now=T0 + 30, nested=False)
 check("R5 P1-2a: the fail-closed sentinel marks the pre-change balance stale", out_fc["balance_stale"] is True)
 
 # ----- P1-2(b): an empty baseline cached during a restore error is RELOADED once the DB recovers -----

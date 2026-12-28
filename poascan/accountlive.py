@@ -265,7 +265,8 @@ def _wm_restore_ex(a, force=False):
     if not r or r.get("ts") is None:
         return None, False
     _sg = r.get("signed")
-    hit = (int(r["ts"]), r.get("pre_balance"), r.get("pre_nonce"), int(r.get("pending") or 1),
+    _pend = r.get("pending")   # WS38 round-5 P1-2: preserve a stored pending of 0 (a mark_proven settled baseline); `or 1` turned 0 into 1
+    hit = (int(r["ts"]), r.get("pre_balance"), r.get("pre_nonce"), (int(_pend) if _pend is not None else 1),
            (int(_sg) if isinstance(_sg, int) and not isinstance(_sg, bool) else None))
     with _lock:
         cur = _wm.get(a)   # a concurrent invalidate may have written a fresher value between the miss and here: keep it

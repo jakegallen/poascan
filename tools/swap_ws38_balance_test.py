@@ -61,6 +61,12 @@ def live_doc(balance=PRE, nonce=39, addr=MAKER, stale=False, warming=False):
 def reset():
     with AL._lock:
         AL._cache.clear(); AL._gen.clear(); AL._force_refresh.clear(); AL._wm.clear()
+        AL._wm_exp.clear(); AL._wm_reload.clear()
+    # round-5: mark_proven now REBASES the durable watermark instead of deleting it, so a settled row survives an
+    # in-memory clear; wipe the durable table here too so each independent block starts from a clean slate.
+    for _t in ("swap_bal_wm", "swap_wm_seen"):
+        try: db.write("DELETE FROM %s" % _t)
+        except Exception: pass
 
 def prime_cache(balance=PRE, nonce=39, read_at=T0 - 100):
     """Prime the account cache with a PROVEN pre-trade reading, as a real read before the fill would leave it."""
