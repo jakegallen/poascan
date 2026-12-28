@@ -202,30 +202,56 @@ def project_fill(r, ev):
     return out if out is not None else r
 
 def _event_filled_ids(oids):
-    """WS38 item 2/6 (flag off: empty set, no read): offer_ids with a final, non-dropped swap-fill, from local evidence
+    """WS38 item 2/6 (flag off: empty dict, no read): offer_ids with a final, non-dropped swap-fill, from local evidence
     only: a swap-fill in swap_events (where a local swap-fill tx lands with its offer_id) that is final either in
     swap_events (COALESCE(final,0)=1) OR in the core txs archive (txs.final=1, which is marked first and is the
     authority the swap_events final flag mirrors). This covers the case the matching swap_events row has not been marked
     final yet but the tx is already final locally. It is the evidence that an offer filled before resolve() or
-    record_node_fill wrote the durable node-fill row, so the offer no longer reads open. Batched; one cheap local read,
-    no upstream call. Never raises."""
+    record_node_fill wrote the durable node-fill row, so the offer no longer reads open. Returns {offer_id: (taker, txid)}
+    from the earliest such swap-fill per offer, so the balance watermark (WS38 round-3 P1-1) can name the taker and the
+    fill tx; membership (offer_id in the map) is all the projection needs. Batched; one cheap local read, no upstream
+    call. Never raises."""
     if not _ws38() or not oids:
-        return set()
+        return {}
     ids = [o for o in dict.fromkeys(oids) if isinstance(o, str) and o]
     if not ids:
-        return set()
-    out = set()
+        return {}
+    out = {}
     try:
         for i in range(0, len(ids), 400):
             chunk = ids[i:i + 400]; ph = ",".join("?" * len(chunk))
-            for r in H.q("SELECT DISTINCT se.offer_id AS offer_id FROM swap_events se LEFT JOIN txs t ON t.id=se.txid "
+            for r in H.q("SELECT se.offer_id AS offer_id, se.addr AS addr, se.txid AS txid FROM swap_events se "
+                         "LEFT JOIN txs t ON t.id=se.txid "
                          "WHERE se.offer_id IN (%s) AND se.kind='swap-fill' AND COALESCE(se.dropped,0)=0 "
-                         "AND (COALESCE(se.final,0)=1 OR COALESCE(t.final,0)=1)" % ph, tuple(chunk)):
-                if r["offer_id"]:
-                    out.add(r["offer_id"])
+                         "AND (COALESCE(se.final,0)=1 OR COALESCE(t.final,0)=1) ORDER BY se.ts, se.txid" % ph, tuple(chunk)):
+                oid = r["offer_id"]
+                if oid and oid not in out:   # keep the earliest final swap-fill per offer
+                    out[oid] = (r.get("addr"), r.get("txid"))
     except Exception:
         return out
     return out
+
+def _note_event_fills(rows, efids):
+    """WS38 round-3 P1-1 (flag off: never called): record the per-address balance watermark for an offer projected
+    filled from a final LOCAL swap-fill (txs.final=1) whose swap_events row is not marked final yet, so resolve() and
+    record_node_fill have not run and no watermark exists. Without this a maker's/taker's pre-fill balance still read
+    fresh while the list already showed the offer filled. Fire the host fill hook (which records the watermark and keeps
+    the pre-change reading) for the maker and the fill's taker, deduped per fill tx so repeated list reads do not
+    re-record. No upstream read. Never raises."""
+    hook = getattr(H, "note_swap_fill", None)
+    if not hook or not isinstance(efids, dict):
+        return
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        ev = efids.get(r.get("offer_id"))
+        if not ev:
+            continue
+        taker, txid = ev
+        try:
+            hook([r.get("maker"), taker], fill_id=txid or r.get("offer_id"))
+        except Exception:
+            pass
 
 def _project_event_fill(r, efids):
     """WS38 item 2 (pure): project an offer with final swap-fill event evidence (its offer_id in efids) to filled with
@@ -261,6 +287,7 @@ def project_rows(rows):
         efids = _event_filled_ids([r.get("offer_id") for r in out if isinstance(r, dict)])
         if efids:
             out = [_project_event_fill(r, efids) for r in out]
+            _note_event_fills(out, efids)   # WS38 round-3 P1-1: record the balance watermark for a local-txs-only fill
     return out
 
 def swaps_all():
@@ -330,6 +357,7 @@ def offer(oid):
         efids = _event_filled_ids([oid])
         if efids:
             r = _project_event_fill(r, efids)
+            _note_event_fills([r], efids)   # WS38 round-3 P1-1: record the balance watermark for a local-txs-only fill
     return r
 def statuses(ids):
     """WS33 item 3: current read-time status for a batch of offer ids, as {offer_id: status}, in one local query. For

@@ -367,6 +367,69 @@ def _ws38_srv():
     except Exception:
         return False
 
+def _summary_swaps_conc():
+    """WS38 item 4 (round-3 P2-4): the /api/summary swaps-status + concentration values. With the flag ON serve the warm
+    background snapshot (_ws38_summary_snap keeps _SUMMARY_LAST current) so NEITHER SC.status(strict=True) nor
+    A.concentration() runs on the request thread; compute on-thread only until the first snapshot is warm, then cache it.
+    Flag OFF: compute on-thread and update the snapshot exactly as before (behaviour-identical to origin/main). Returns
+    (swaps, concentration). Must be called inside the A.fast block so the flag-off compute keeps its bounded-wait."""
+    if _ws38_srv():
+        with _SUMMARY_LOCK:
+            sw = _SUMMARY_LAST["swaps"]; conc = _SUMMARY_LAST["concentration"]
+        if sw is not None and conc is not None:
+            return sw, conc
+    sw = SC.status(strict=True); conc = A.concentration()
+    with _SUMMARY_LOCK:
+        if sw: _SUMMARY_LAST["swaps"] = sw
+        if conc: _SUMMARY_LAST["concentration"] = conc
+    return sw, conc
+
+def _bounded_addr(a, build, wait, light=None):
+    """WS38 item 4 (round-3 P2-4): run the full /api/address build with a HARD overall wall-clock budget. The A.fast
+    analytics budget bounds close_memo and A.cached, but it cannot interrupt a slow upstream read inside
+    views.address_read(), so a 6 s read used to hold the request 6 s. Run the build on a bounded worker and return within
+    `wait` seconds no matter what it does; on timeout (or an analytics-busy build) serve the light last-good payload
+    marked stale, the same bounded answer the under-load path returns. The worker finishes in the background so its
+    caches stay warm. `light` is a callable(addr) returning the light row (defaults to AL.payload); injectable for tests.
+    Never blocks past `wait`; never raises except re-raising a non-Busy build error or a Busy with nothing local to serve."""
+    box = {}
+    ip = getattr(I.CLIENT, "ip", None); cr = bool(getattr(I.CLIENT, "crawler", False))
+    def _run():
+        try:
+            if ip is not None: I.CLIENT.ip = ip
+            I.CLIENT.crawler = cr
+        except Exception:
+            pass
+        try:
+            with A.fast(wait=wait):
+                box["r"] = build()
+        except (A.Busy, SW.Busy):
+            box["busy"] = True
+        except BaseException as e:
+            box["e"] = e
+        finally:
+            try:
+                db.release()
+            except Exception:
+                pass
+    t = threading.Thread(target=_run, name="ws38-addr-budget", daemon=True)
+    t.start(); t.join(max(0.0, float(wait)))
+    if "r" in box:
+        return box["r"]
+    if "e" in box:
+        raise box["e"]
+    # timed out past the budget, or the build raised Busy within it: serve the light last-good payload
+    row = None
+    try:
+        row = (light or (lambda ad: AL.payload(ad, reason="busy")))(a)
+    except Exception:
+        row = None
+    if not row:
+        raise SW.Busy("address build exceeded the %ss budget" % wait)
+    row["balance_stale"] = True; row["stale"] = True
+    row.setdefault("balance_refresh", "pending"); row["refresh_pending"] = True
+    return row, False
+
 def _v1_launch_off():
     """WS37 item 5: True when POASwap's cached launch flag says v1 is off (code "v1_off", the same copy
     hoststatus._apply_v2_gate reads). Read-only from the swapflag copy POAScan already polls; no new upstream read. Only
@@ -716,23 +779,15 @@ def api(path, qs):
                     log.warning("WS37 account fold failed for /api/address/%s", a, exc_info=True)
             return out, False
         if _ws38_srv():
-            # WS38 item 4 (flag off: the direct call below, byte-identical): bound the full address route (G.profile,
-            # address_read, rewards and the tx query) with a 5 s analytics budget so analytics.cached and close_memo
-            # raise Busy within it instead of waiting 60 s + 300 s; a cold miss then serves the light last-good payload
-            # (the same bounded answer the under-load path returns) rather than a 30-40 s response.
+            # WS38 item 4 (round-3 P2-4, flag off: the direct call below, byte-identical): enforce ONE hard 5 s overall
+            # wall-clock budget across the whole address route (G.profile, views.address_read, rewards, the tx query and
+            # the account fold). The A.fast analytics budget alone did NOT bound a slow upstream read inside
+            # address_read (a simulated 6 s read held 6 s); _bounded_addr runs the build on a bounded worker and serves
+            # the light last-good payload marked stale within the budget on a timeout, the same bounded under-load answer.
             try:
-                with A.fast(wait=ADDR_WAIT):
-                    return _addr_full()
+                return _bounded_addr(a, _addr_full, ADDR_WAIT)
             except (A.Busy, SW.Busy):
-                try:
-                    row = AL.payload(a, reason="busy")
-                except Exception:
-                    row = None
-                if not row:
-                    raise   # nothing local to serve: the top-level Busy handler sends a bounded 503 (still within the budget)
-                row["balance_stale"] = True; row["stale"] = True
-                row.setdefault("balance_refresh", "pending"); row["refresh_pending"] = True
-                return row, False
+                raise   # nothing local to serve within the budget: the top-level Busy handler sends a bounded 503
         return _addr_full()
     m = re.match(r"^/api/agents/([^/]{1,80})/addresses$", path)
     if m:
@@ -3462,11 +3517,11 @@ class H(BaseHTTPRequestHandler):
                     with A.fast(wait=SUMMARY_WAIT):
                         m = AG.meta(); d = json.loads(snap) if path == "/api/summary" else dict(HUB.stats())
                         if isinstance(d, dict) and path == "/api/summary":
-                            sw = SC.status(strict=True); conc = A.concentration()
+                            # WS38 item 4 (round-3 P2-4): under the flag this serves the warm background snapshot so swap
+                            # status + concentration are not computed on the request thread; flag off it computes
+                            # on-thread inside this A.fast block exactly as before (byte-identical).
+                            sw, conc = _summary_swaps_conc()
                             d["swaps"] = sw; d["concentration"] = conc
-                            with _SUMMARY_LOCK:
-                                if sw: _SUMMARY_LAST["swaps"] = sw
-                                if conc: _SUMMARY_LAST["concentration"] = conc
                 except (SW.Busy, A.Busy):
                     if path != "/api/summary":
                         return self.send(503, "server busy, retry shortly\n", TXT, {"Retry-After": "10", "Cache-Control": "no-store"})

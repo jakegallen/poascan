@@ -33,5 +33,15 @@ def correct(rows):
     """Apply _correct to each row (dicts, in place) with the host's segment boundaries and fill evidence (optional hooks)."""
     cuts = H.segment_cuts() if hasattr(H, "segment_cuts") else []
     evid = H.fill_evidence() if hasattr(H, "fill_evidence") else {}
-    for r in rows: _correct(r, cuts, evid)
+    ws38on = getattr(H, "swap_ws38_r18_fixes_on", None)   # WS38 round-3 P1-1: a segment-boundary refund records the maker's watermark
+    hook = getattr(H, "note_swap_change", None) if (ws38on and ws38on()) else None   # None (flag off): byte-identical
+    for r in rows:
+        _correct(r, cuts, evid)
+        if hook and r.get("status") == "refunded" and isinstance(r.get("refund_basis"), dict) \
+                and r["refund_basis"].get("kind") == "segment_boundary" and r.get("maker"):
+            # WS38 round-3 P1-1 (flag off: skipped, byte-identical): a segment-boundary refund returns the maker's
+            # escrowed POA (a balance change), but it is derived from a boundary notice and never ingested as a swap tx,
+            # so no watermark existed and a pre-refund balance could read fresh. Record it, deduped per offer. Never raises.
+            try: hook([r.get("maker")], change_id="segref:" + str(r.get("offer_id")))
+            except Exception: pass
     return rows

@@ -65,18 +65,30 @@ def _balance_proven_fresh(acc_doc, acc_at, wm):
     if isinstance(t, int) and not isinstance(t, bool) and t >= int(wm["ts"]):
         return True   # (a) a checkpointed document at or after the change
     read_at = int(acc_at) if acc_at else 0
-    if read_at > int(wm["ts"]) and (wm.get("pending") or 1) <= 1:
-        # WS38 item 3 (P1): the value-moved proof is sound ONLY for a single pending change. When more than one change
-        # stacked on the baseline before any proven reading (e.g. create then fill), a reading that moved may reflect
-        # only the first change (an INTERMEDIATE reading), so it must not read fresh by (b); only a checkpointed document
-        # (a), whose as_of_ts is at or after the latest change, proves it covers every change.
-        pre_bal, pre_nonce = wm.get("pre_balance"), wm.get("pre_nonce")
-        cur_bal = acc_doc.get("balance") if isinstance(acc_doc, dict) else None
-        cur_nonce = acc_doc.get("next_nonce") if isinstance(acc_doc, dict) else None
-        if pre_bal is not None and cur_bal is not None and cur_bal != pre_bal:
-            return True   # (b) balance moved versus the pre-change reading (only one change pending)
-        if pre_nonce is not None and cur_nonce is not None and cur_nonce != pre_nonce:
-            return True   # (b) next_nonce advanced versus the pre-change reading (only one change pending)
+    if read_at <= int(wm["ts"]):
+        return False   # a reading at or before the change can never prove it by value alone
+    pending = int(wm.get("pending") or 1)
+    pre_bal, pre_nonce = wm.get("pre_balance"), wm.get("pre_nonce")
+    cur_bal = acc_doc.get("balance") if isinstance(acc_doc, dict) else None
+    cur_nonce = acc_doc.get("next_nonce") if isinstance(acc_doc, dict) else None
+    # (b) a nonce advance proves a reading is caught up. One step proves a single pending change; when several changes
+    # stacked on the baseline with no proven reading in between (pending > 1), the nonce must have advanced by at least
+    # `pending` steps. An INTERMEDIATE reading that reflects only the first change (nonce advanced by fewer) is then
+    # never fresh, while a reading that is truly caught up (every stacked change applied) still recovers to fresh.
+    # WS38 round-3 P1-3: a 'live' document carries no checkpoint, so without the cumulative rule a pending > 1 balance
+    # never recovered to fresh, staying stale indefinitely.
+    if pre_nonce is not None and cur_nonce is not None:
+        try:
+            d = int(cur_nonce) - int(pre_nonce)
+        except (TypeError, ValueError):
+            d = None
+        if d is not None and ((pending <= 1 and d != 0) or (pending > 1 and d >= pending)):
+            return True
+    # the balance-moved proof is sound ONLY for a single pending change: a moved intermediate reading may reflect only
+    # the first of several stacked changes, so it never proves a pending > 1 baseline (only (a) or the cumulative nonce
+    # advance above does).
+    if pending <= 1 and pre_bal is not None and cur_bal is not None and cur_bal != pre_bal:
+        return True   # (b) balance moved versus the pre-change reading (one change pending)
     return False
 
 

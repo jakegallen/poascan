@@ -6,8 +6,14 @@ copy is already at most ~90 s old). locked is still-vesting emission rewards, no
 (F53: the field can read 0 while POA is in swap escrow). Open-offer escrow is already excluded
 from balance.
 """
-import threading, time
+import logging, threading, time
 from . import indexer as I
+
+log = logging.getLogger("poascan.accountlive")
+# WS38 round-3 P1-2: surface (never swallow) durable-watermark persistence/restore failures. Counters the operator and
+# the tests can read; also logged. The in-memory watermark still protects the live process when a durable write/read fails.
+_WM_PERSIST_FAIL = [0]
+_WM_RESTORE_FAIL = [0]
 
 ACCOUNT_EP = "/api/account/:addr"
 ACCOUNT_TTL = 90
@@ -95,18 +101,33 @@ def _wm_persist(a, ts, pre_bal, pre_nonce, pending, now):
     from the newest change only. Never raises; a failed write just leaves the in-memory watermark (still correct until a
     restart)."""
     if not _wm_ensure():
-        return
+        _WM_PERSIST_FAIL[0] += 1
+        log.warning("WS38 watermark table not ready; persist skipped for %s", a)
+        return False
+    sql = ("INSERT INTO swap_bal_wm(addr, ts, pre_balance, pre_nonce, pending, updated) VALUES(?,?,?,?,?,?) "
+           "ON CONFLICT(addr) DO UPDATE SET "
+           "pre_balance=CASE WHEN excluded.ts>=swap_bal_wm.ts THEN excluded.pre_balance ELSE swap_bal_wm.pre_balance END, "
+           "pre_nonce=CASE WHEN excluded.ts>=swap_bal_wm.ts THEN excluded.pre_nonce ELSE swap_bal_wm.pre_nonce END, "
+           "pending=CASE WHEN excluded.ts>=swap_bal_wm.ts THEN excluded.pending ELSE swap_bal_wm.pending END, "
+           "ts=MAX(swap_bal_wm.ts, excluded.ts), updated=excluded.updated")
+    args = (a, int(ts), pre_bal, pre_nonce, int(pending), int(now))
     try:
         from . import db as _db
-        _db.write("INSERT INTO swap_bal_wm(addr, ts, pre_balance, pre_nonce, pending, updated) VALUES(?,?,?,?,?,?) "
-                  "ON CONFLICT(addr) DO UPDATE SET "
-                  "pre_balance=CASE WHEN excluded.ts>=swap_bal_wm.ts THEN excluded.pre_balance ELSE swap_bal_wm.pre_balance END, "
-                  "pre_nonce=CASE WHEN excluded.ts>=swap_bal_wm.ts THEN excluded.pre_nonce ELSE swap_bal_wm.pre_nonce END, "
-                  "pending=CASE WHEN excluded.ts>=swap_bal_wm.ts THEN excluded.pending ELSE swap_bal_wm.pending END, "
-                  "ts=MAX(swap_bal_wm.ts, excluded.ts), updated=excluded.updated",
-                  (a, int(ts), pre_bal, pre_nonce, int(pending), int(now)))
+        ok = _db.write(sql, args)
+        if ok is False:
+            # WS38 round-3 P1-2: a request-path write refused by a held lock returns False. Retry once; the durable write
+            # is monotonic (ts=MAX), so a retry can never regress it. On a second refusal, surface it (do not swallow):
+            # the in-memory watermark keeps freshness protection for this process and the next change re-persists.
+            ok = _db.write(sql, args)
+            if ok is False:
+                _WM_PERSIST_FAIL[0] += 1
+                log.warning("WS38 watermark persist refused (write lock busy) for %s", a)
+                return False
     except Exception:
-        pass
+        _WM_PERSIST_FAIL[0] += 1
+        log.warning("WS38 watermark persist failed for %s", a, exc_info=True)
+        return False
+    return True
 
 def _wm_restore(a):
     """WS38 item 2 (flag on only): load the durable watermark for an address into memory after a restart or an eviction,
@@ -116,9 +137,13 @@ def _wm_restore(a):
         from . import db as _db
         if not _WM_TABLE[0]:
             try: _db.q1("SELECT 1 FROM swap_bal_wm LIMIT 1"); _WM_TABLE[0] = True   # the table may exist from a previous boot
-            except Exception: return None
+            except Exception: return None   # no table yet: there is genuinely no watermark (not an error)
         r = _db.q1("SELECT ts, pre_balance, pre_nonce, pending FROM swap_bal_wm WHERE addr=?", (a,))
     except Exception:
+        # WS38 round-3 P1-2: a read error on an existing table is surfaced (not swallowed). Returns None so the live
+        # process serves by the WS37 rule rather than crashing; the in-memory watermark, when present, still applies.
+        _WM_RESTORE_FAIL[0] += 1
+        log.warning("WS38 watermark restore failed for %s", a, exc_info=True)
         return None
     if not r or r.get("ts") is None:
         return None
@@ -173,6 +198,15 @@ def invalidate(a, now=None):
         return
     now = time.time() if now is None else now
     _persist = None
+    if _ws38_on() and a not in _wm:
+        # WS38 round-3 P1-2: fault the durable watermark into memory before recording, so the first post-restart indexer
+        # replay of a historical change stacks on the persisted baseline instead of overwriting it with an empty one
+        # (which would regress the watermark below its persisted value). Only on an in-memory miss, so steady state adds
+        # no DB read. Best-effort; a miss or a surfaced read error leaves it absent (treated as a fresh change, as today).
+        try:
+            _wm_restore(a)
+        except Exception:
+            pass
     with _lock:
         _gen[a] = _gen.get(a, 0) + 1
         _force_refresh.add(a)   # WS37 item 3: the next read may bypass ACCOUNT_MIN_S once (post-fill refresh)
@@ -188,9 +222,27 @@ def invalidate(a, now=None):
             # counts how many changes have stacked on the baseline with no proven reading in between.
             prev = _wm.get(a)
             cdoc = hit[1] if hit is not None else None
-            if isinstance(cdoc, dict) and not cdoc.get("warming") and not cdoc.get("stale") and cdoc.get("balance") is not None:
+            cdoc_at = hit[2] if hit is not None else None
+            usable = isinstance(cdoc, dict) and not cdoc.get("warming") and not cdoc.get("stale") and cdoc.get("balance") is not None
+            # WS38 round-3 P1-3: reset the pending count and rebase on the cached reading ONLY when that reading is PROVEN
+            # to reflect the prior watermark. A non-stale copy is not necessarily proven (a live doc carries no checkpoint
+            # and may reflect only an earlier change), so an unproven reading must NOT reset pending and let an
+            # intermediate balance read fresh. With no prior change (prev is None) any usable cached reading is a valid
+            # pre-change baseline.
+            proven = False
+            if usable:
+                if prev is None:
+                    proven = True
+                else:
+                    try:
+                        from . import swapbalance as _SB
+                        proven = _SB._balance_proven_fresh(cdoc, cdoc_at, {"ts": prev[0], "pre_balance": prev[1],
+                                                            "pre_nonce": prev[2], "pending": (prev[3] if len(prev) > 3 else 1)})
+                    except Exception:
+                        proven = False
+            if proven:
                 pre_bal, pre_nonce = cdoc.get("balance"), cdoc.get("next_nonce")
-                pending = 1   # WS38 item 3: a usable (proven) cached reading is this change's baseline, so exactly one change is pending on it
+                pending = 1   # WS38 item 3: a PROVEN cached reading is this change's baseline, so exactly one change is pending on it
             elif prev is not None:
                 pre_bal, pre_nonce = prev[1], prev[2]
                 pending = (prev[3] if len(prev) > 3 else 1) + 1   # WS38 item 3: another change stacked on the same baseline before any proven reading

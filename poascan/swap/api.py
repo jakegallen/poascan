@@ -37,6 +37,9 @@ def enrich(rows, detail=False):
     r9 = bool(r9on and r9on())            # off by default: when off settle gets no fallback and the credit is byte-identical
     r10on = getattr(H, "swap_v2_round10_on", None)   # WS29 item 3: fee_bp_basis on every filled row (POASCAN_SWAP_V2_ROUND10_FIXES, gated under v2)
     r10 = bool(r10on and r10on())         # off by default: when off settle adds no fee_bp_basis on own-fee rows (byte-identical)
+    ws38on = getattr(H, "swap_ws38_r18_fixes_on", None)   # WS38 round-3 P1-1: a published escrow refund records the maker's balance watermark
+    ws38 = bool(ws38on and ws38on())      # off by default: when off no watermark hook fires here (byte-identical)
+    ws38_hook = getattr(H, "note_swap_change", None) if ws38 else None
     r9_fee_bp = r9_fee_basis = None
     if r9:   # one params read per build: swap_fee_bp from the cached /api/params mirror, else pnl's default 100
         r9_fee_bp = _params_fee_bp(_safe_params())
@@ -98,6 +101,13 @@ def enrich(rows, detail=False):
         er = refunds.get(r.get("offer_id"))
         if er:
             r["escrow_refund"] = er
+            if ws38_hook and r.get("maker"):
+                # WS38 round-3 P1-1 (flag off: skipped, byte-identical): a published escrow refund releases the maker's
+                # escrowed POA and so changes the maker's balance, but it is derived from a close record (never ingested
+                # as a swap tx), so no watermark was recorded and a pre-refund balance could read fresh. Record it,
+                # deduped per offer. No upstream read; never raises.
+                try: ws38_hook([r.get("maker")], change_id="escrow:" + str(r.get("offer_id")))
+                except Exception: pass
         _expiry_fields(r)
     if flag:   # off by default: when off this block is skipped and the rows are byte-identical (version was set above)
         pr = _safe_params()
