@@ -1313,13 +1313,16 @@ def resolve(offer, now=None):
             # delta: a FILLED row reverting keeps its escrow consumed (POA-neutral -> no delta, keep the running
             # expectation), while a CANCELLED row reverting re-locks escrow the cancel hook already released (+poa), so it
             # needs the REVERSE (-poa), not another +poa. The revert never advances the maker's nonce, so it is NOT a signer
-            # change (signer=False). Deduped per (offer, new status). No upstream read; never raises.
+            # change (signer=False); round-9: a reverting CANCEL also UNDOES the dropped cancel's signer count (revert=True),
+            # since that cancel never consumed the nonce it was counted for, so the maker recovers at the real nonce (not
+            # nonce+1, which the chain never reaches). A reverting FILL had no signer count to undo (a fill is non-signer for
+            # the maker), so it stays signer=False with no revert. Deduped per (offer, new status). No upstream read; never raises.
             try:
                 hook = getattr(H, "note_swap_change", None)
                 if hook:
                     if r.get("status") == "cancelled":
                         _bd = -_f(r.get("poa")) if _f(r.get("poa")) is not None else None   # round-8: reverse the cancel hook's +poa release
-                        hook([r.get("maker")], change_id="resolve:%s:%s" % (offer, st), maker=r.get("maker"), signer=False, balance_delta=_bd)
+                        hook([r.get("maker")], change_id="resolve:%s:%s" % (offer, st), maker=r.get("maker"), signer=False, balance_delta=_bd, revert=True)   # round-9: the dropped cancel never consumed a nonce, so undo the signed count it had been given (the maker recovers at the real nonce, not nonce+1)
                     else:
                         hook([r.get("maker")], change_id="resolve:%s:%s" % (offer, st), maker=r.get("maker"), signer=False)   # round-8: filled->book is POA-neutral; keep the running expectation (no delta)
             except Exception: pass

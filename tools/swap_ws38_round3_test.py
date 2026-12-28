@@ -710,16 +710,16 @@ H.note_swap_fill([TK_RV, M_RV], fill_id="rvf" + "0" * 61, signer=TK_RV)         
 H.note_swap_change([M_RV], change_id="rv-cancel", signer=M_RV, poa=10.0, maker=M_RV)   # the cancel became final: +10 -> exp B100, maker signs (nonce 6->7)
 H.write("INSERT INTO swaps(offer_id, maker, poa, status, created_ts, updated, last_open_seen, expires_ts) VALUES(?,?,?,?,?,?,?,?)",
         (OID_RV, M_RV, 10.0, "cancelled", T0 - 100, T0 - 100, T0 + 10 ** 7, T0 + 10 ** 7))
-SI.resolve(OID_RV, now=T0 + 3)                                                   # REAL caller: the cancel dropped, revert cancelled->book re-locks escrow (-10 -> exp B90), non-signer
+SI.resolve(OID_RV, now=T0 + 3)                                                   # REAL caller: the cancel dropped, revert cancelled->book re-locks escrow (-10 -> exp B90) AND undoes the dropped cancel's signer count (nonce never consumed)
 wm_rv = AL.watermark(M_RV)
-check("R8 MF2 revert dropped cancel: resolve() applies -poa and does NOT advance signed (pending 4 / signed 2 / exp B90)",
-      (wm_rv.get("pending") or 0) == 4 and wm_rv.get("signed") == 2 and wm_rv.get("exp_balance") == B90)
+check("R8 MF2 revert dropped cancel: resolve() applies -poa and UNDOES the dropped cancel's signer count (pending 4 / signed 1 / exp B90)",
+      (wm_rv.get("pending") or 0) == 4 and wm_rv.get("signed") == 1 and wm_rv.get("exp_balance") == B90)
 out_rvp = quote_out(M_RV, B100, T0 + 40)
 m_rvp = SB.apply_r17_account(out_rvp, M_RV, live_doc(B100, 7, addr=M_RV), T0 + 40, 0, now=T0 + 40, nested=False)
 check("R8 MF2 revert dropped cancel: the pre-revert released reading (B100 / nonce 7) is now stale (escrow re-locked)", m_rvp is True and out_rvp["balance_stale"] is True)
 out_rv = quote_out(M_RV, B100, T0 + 41)
-m_rv = SB.apply_r17_account(out_rv, M_RV, live_doc(B90, 7, addr=M_RV), T0 + 41, 0, now=T0 + 41, nested=False)
-check("R8 MF2 revert dropped cancel: the true re-locked reading (B90 / nonce 7) RECOVERS on a LIVE doc",
+m_rv = SB.apply_r17_account(out_rv, M_RV, live_doc(B90, 6, addr=M_RV), T0 + 41, 0, now=T0 + 41, nested=False)
+check("R8 MF2 revert dropped cancel: the true re-locked reading (B90 / nonce 6, the real chain state) RECOVERS on a LIVE doc",
       m_rv is False and out_rv["balance_stale"] is False and out_rv.get("balance") == B90)
 
 # ----- MF2: resolve() reverting a dropped FILL to the book is POA-neutral (no delta). R15 on returns early, so the
@@ -813,6 +813,28 @@ out_pd = quote_out(M_PD, B100, T0 + 30)
 m_pd = SB.apply_r17_account(out_pd, M_PD, live_doc(B90, 6, addr=M_PD), T0 + 30, 0, now=T0 + 30, nested=False)
 check("R8 production default: the post-fill reading (90.0 / nonce 6) RECOVERS on a live doc",
       m_pd is False and out_pd["balance_stale"] is False and out_pd.get("balance") == B90)
+
+# ----- R9: the ingest_swap_tx cancel path (the core-feed indexer caller) releases the maker's escrow and marks the maker a
+# non-signer balance change, stacked on a taker fill, so the maker recovers on a live doc. Round-2 drove only the swap-fill
+# path through ingest_swap_tx (swap_ws38_round2_test.py); this drives the production swap-cancel path through it. -----
+_clear_all()
+M_IG = "poa1igm" + "0" * 35; TK_IG = "poa1igt" + "0" * 35; OID_IG = B5OID("3a", "0"); TID_IG = B5OID("3b", "0")
+prime(M_IG, B100, 5)
+H.note_swap_offer(M_IG, offer_id=OID_IG, poa=10.0)                               # create: -10 -> exp B90, maker signs (nonce 5->6)
+H.note_swap_fill([TK_IG, M_IG], fill_id="igf" + "0" * 61, signer=TK_IG)          # a taker fill stacked (maker non-signer): exp keeps B90
+H.write("INSERT INTO swaps(offer_id, maker, poa, status, created_ts, updated, last_open_seen) VALUES(?,?,?,?,?,?,?)",
+        (OID_IG, M_IG, 10.0, "open", T0 - 100, T0 - 100, T0 + 10 ** 7))
+SI.ingest_swap_tx({"id": TID_IG, "type": "swap-cancel", "from_addr": M_IG, "body": {"offer": OID_IG}, "final": True, "ts": T0}, now=T0 + 2)   # REAL caller: a final cancel releases the escrow (+10 -> exp B100), maker signs (nonce 6->7)
+wm_ig = AL.watermark(M_IG)
+check("R9 ingest_swap_tx cancel: the +poa release is recorded through the real caller (pending 3 / signed 2 / exp B100)",
+      (wm_ig.get("pending") or 0) == 3 and wm_ig.get("signed") == 2 and wm_ig.get("exp_balance") == B100)
+out_igi = quote_out(M_IG, B100, T0 + 29)
+m_igi = SB.apply_r17_account(out_igi, M_IG, live_doc(B90, 6, addr=M_IG), T0 + 29, 0, now=T0 + 29, nested=False)
+check("R9 ingest_swap_tx cancel: a create-only intermediate (B90 / nonce 6) stays stale", m_igi is True and out_igi["balance_stale"] is True)
+out_ig = quote_out(M_IG, B100, T0 + 30)
+m_ig = SB.apply_r17_account(out_ig, M_IG, live_doc(B100, 7, addr=M_IG), T0 + 30, 0, now=T0 + 30, nested=False)
+check("R9 ingest_swap_tx cancel: the true post-cancel reading (B100 / nonce 7) RECOVERS on a LIVE doc",
+      m_ig is False and out_ig["balance_stale"] is False and out_ig.get("balance") == B100)
 
 for s in (B100, B95, B90):
     check("no em/en dash in round-5 balance literal", nodash(s))

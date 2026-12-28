@@ -315,7 +315,7 @@ def note_swap_offer(maker, offer_id=None, poa=None):
     except Exception: pass
 _change_seen_lock = _threading.Lock()
 _change_seen = {}   # (addr, change_id) -> last seen second, so the SAME cancel/refund/expiry does not re-invalidate (WS38)
-def note_swap_change(addrs, change_id=None, signer=None, poa=None, maker=None, balance_delta=None):
+def note_swap_change(addrs, change_id=None, signer=None, poa=None, maker=None, balance_delta=None, revert=False):
     """WS38 item 1 (flag off: no-op): a balance-changing swap transition OTHER than an offer-create or a fill was
     recorded (a cancel or refund releases the maker's escrowed POA, an expiry refund returns it). None of these
     invalidated the balance caches before, so a pre-change balance could still read fresh. Invalidate each address
@@ -358,6 +358,8 @@ def note_swap_change(addrs, change_id=None, signer=None, poa=None, maker=None, b
         # delta on the maker's running expectation). Only the maker address is credited; any other invalidated address
         # keeps its running expectation (no fabricated value). WS38 round-8: an explicit signed `balance_delta` (a revert
         # that re-locks escrow back into a dropped-then-reverted cancel uses -poa) overrides the +poa release credit.
+        # WS38 round-9 P1-3: `revert` also steps the signed target back down, since the dropped cancel it reverses never
+        # consumed the nonce it had been counted for (the balance delta alone left the maker's gate waiting on nonce+1).
         bd = None
         if maker is not None and a == maker:
             if balance_delta is not None:
@@ -369,7 +371,7 @@ def note_swap_change(addrs, change_id=None, signer=None, poa=None, maker=None, b
                         bd = float(poa)
                 except (TypeError, ValueError):
                     bd = None
-        try: _AL.invalidate(a, ident=ident, signer=sg, balance_delta=bd)
+        try: _AL.invalidate(a, ident=ident, signer=sg, balance_delta=bd, revert=bool(revert))
         except Exception: pass
         try: _V.invalidate_addr(a)
         except Exception: pass

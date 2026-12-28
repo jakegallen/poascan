@@ -444,7 +444,7 @@ def _bal_add(base, delta):
     except (TypeError, ValueError):
         return None
 
-def invalidate(a, now=None, ident=None, signer=None, balance_after=None, balance_delta=None):
+def invalidate(a, now=None, ident=None, signer=None, balance_after=None, balance_delta=None, revert=False):
     """WS37 item 1 (flag off: no-op): a fill touched this address, so the cached account document can no longer be served
     as fresh. Bump the generation and expire the cached entry (set fresh_until to now) while keeping the last-known
     document as a stale fallback, so the next read refreshes but a failed refresh still has a value to serve. Idempotent
@@ -456,7 +456,9 @@ def invalidate(a, now=None, ident=None, signer=None, balance_after=None, balance
     is not inflated and an already fresh balance is not turned stale. `signer` is whether THIS address signed the change
     (nonce-advancing): True for the maker on an offer-create or the taker on a fill, False for a non-signer balance change
     (the maker on a taker's fill, an automatic refund); None (the default and the pre-round-4 callers) counts as a signer
-    change, so existing behaviour is unchanged.
+    change, so existing behaviour is unchanged. WS38 round-9 P1-3: `revert` UNDOES one prior signer change on the running
+    target: a dropped cancel reverting to the book never consumed the nonce it was counted for, so the signed target steps
+    back down (else the maker's freshness gate waits on a nonce the chain never reaches and stays stale forever).
 
     WS38 round-5/round-7 P1-3: `balance_after` / `balance_delta` record the expected settled balance for the non-signer
     gate (the selector requires the served balance to equal it before proving an ambiguous stacked reading fresh, so an
@@ -490,7 +492,7 @@ def invalidate(a, now=None, ident=None, signer=None, balance_after=None, balance
                 _, restore_err = _wm_restore_ex(a)
             except Exception:
                 restore_err = True
-    sinc = 0 if signer is False else 1   # WS38 round-4 P1-3: None/True -> a signer (nonce-advancing) change (pre-round-4 default)
+    sinc = -1 if revert else (0 if signer is False else 1)   # WS38 round-4 P1-3: None/True -> a signer (nonce-advancing) change (pre-round-4 default). WS38 round-9 P1-3: revert -> undo a dropped signer change
     with _lock:
         _gen[a] = _gen.get(a, 0) + 1
         _force_refresh.add(a)   # WS37 item 3: the next read may bypass ACCOUNT_MIN_S once (post-fill refresh)
@@ -534,6 +536,7 @@ def invalidate(a, now=None, ident=None, signer=None, balance_after=None, balance
             else:
                 pre_bal, pre_nonce = None, None
                 pending = 1; signed = sinc
+            signed = max(0, signed)   # WS38 round-9 P1-3: a revert undoes a signer change but never drives the signed target below the baseline
             ts = max(int(now), int(prev[0]) if prev else 0)   # WS38 item 3: monotonic record time
             _wm[a] = (ts, pre_bal, pre_nonce, pending, signed)
             # WS38 round-5/round-7 P1-3: record the expected settled balance for the non-signer gate. An absolute
