@@ -887,9 +887,9 @@ def _ws38_record_watermarks(now):
         for i in range(0, len(ids), 400):
             chunk = ids[i:i + 400]; ph = ",".join("?" * len(chunk))
             try:
-                for r in H.q("SELECT offer_id, maker FROM swaps WHERE offer_id IN (%s)" % ph, tuple(chunk)):
+                for r in H.q("SELECT offer_id, maker, poa FROM swaps WHERE offer_id IN (%s)" % ph, tuple(chunk)):
                     if r.get("maker"):
-                        try: hook([r["maker"]], change_id="escrow:" + str(r["offer_id"]))
+                        try: hook([r["maker"]], change_id="escrow:" + str(r["offer_id"]), poa=r.get("poa"), maker=r["maker"])   # round-7: the escrow refund is a +poa delta to the maker
                         except Exception: pass
             except Exception:
                 pass
@@ -1042,7 +1042,7 @@ def apply_book(d, now):
             # maker once (records the balance watermark) so a pre-offer balance never reads fresh. Deduped in the hook.
             try:
                 hook = getattr(H, "note_swap_offer", None)
-                if hook: hook(o.get("maker"), offer_id=o["offer_id"])
+                if hook: hook(o.get("maker"), offer_id=o["offer_id"], poa=_f(o.get("poa_locked")))   # WS38 round-7 P1-3: the escrowed POA is a -poa delta to the maker's expected settled balance
             except Exception: pass
     for o in d:   # 1.26.448: a book row that names held or filled is node state too (the book usually omits both)
         if isinstance(o, dict) and o.get("offer_id") and o.get("state") in ("held", "filled"):
@@ -1209,7 +1209,7 @@ def ingest_swap_tx(d, final=None, now=None):
             try:
                 hook = getattr(H, "note_swap_offer", None)
                 if hook:
-                    hook(d.get("from_addr"), offer_id=offer)
+                    hook(d.get("from_addr"), offer_id=offer, poa=_f(b.get("amount") or d.get("amount")))   # WS38 round-7 P1-3: the escrowed POA is a -poa delta to the maker's expected settled balance
             except Exception:
                 pass
     H.write("""INSERT INTO swap_events(txid,offer_id,kind,addr,ts,json,final,checked,dropped,first_seen) VALUES(?,?,?,?,?,?,?,?,0,?)
@@ -1297,7 +1297,7 @@ def resolve(offer, now=None):
             # so a pre-cancel balance never reads fresh; deduped per cancel tx. No upstream read; never raises.
             try:
                 hook = getattr(H, "note_swap_change", None)
-                if hook: hook([r.get("maker"), w.get("addr")], change_id=w.get("txid"), signer=w.get("addr"))   # WS38 round-4: the cancel signer advances its own nonce
+                if hook: hook([r.get("maker"), w.get("addr")], change_id=w.get("txid"), signer=w.get("addr"), poa=r.get("poa"), maker=r.get("maker"))   # WS38 round-4: the cancel signer advances its own nonce; round-7: the released escrow is a +poa delta to the maker
             except Exception: pass
     elif r.get("status") in ("filled", "cancelled"):   # no final settlement (dropped or never final): back to the book state
         if _r15_ix() and r.get("status") == "filled":
@@ -1311,7 +1311,7 @@ def resolve(offer, now=None):
             # pre-refund balance never reads fresh; deduped per (offer, new status). No upstream read; never raises.
             try:
                 hook = getattr(H, "note_swap_change", None)
-                if hook: hook([r.get("maker")], change_id="resolve:%s:%s" % (offer, st))
+                if hook: hook([r.get("maker")], change_id="resolve:%s:%s" % (offer, st), poa=r.get("poa"), maker=r.get("maker"))   # round-7: a dropped/never-final fill reverting to the book refunds the maker's escrow (+poa delta)
             except Exception: pass
 
 # WS29 (POASCAN_SWAP_V2_ROUND10_FIXES) item 4: a swap-cancel whose archived body is the thin {"epoch": null} placeholder

@@ -106,33 +106,39 @@ def _wm_ensure():
     try:
         from . import db as _db
         _db.write("CREATE TABLE IF NOT EXISTS swap_bal_wm(addr TEXT PRIMARY KEY, ts INTEGER NOT NULL, "
-                  "pre_balance TEXT, pre_nonce INTEGER, pending INTEGER, signed INTEGER, updated INTEGER)")
+                  "pre_balance TEXT, pre_nonce INTEGER, pending INTEGER, signed INTEGER, exp_balance TEXT, updated INTEGER)")
         try: _db.write("ALTER TABLE swap_bal_wm ADD COLUMN signed INTEGER")   # WS38 round-4 P1-3: additive, idempotent; a table created by round-3 lacks this column
+        except Exception: pass
+        try: _db.write("ALTER TABLE swap_bal_wm ADD COLUMN exp_balance TEXT")   # WS38 round-7 P1-3: additive, idempotent; persists the expected settled balance so the non-signer gate survives a restart
         except Exception: pass
         _WM_TABLE[0] = True
         return True
     except Exception:
         return False
 
-def _wm_persist(a, ts, pre_bal, pre_nonce, pending, now, signed=None):
+def _wm_persist(a, ts, pre_bal, pre_nonce, pending, now, signed=None, exp=None):
     """WS38 item 2 (flag on only): persist the watermark durably. Monotonic: ts only moves forward (MAX), so a late or
     out-of-order write can never regress the recorded change time, and the pre-change baseline, pending and signed counts
     are kept from the newest change only. `signed` (WS38 round-4 P1-3) is how many of the pending changes THIS address
     signed (nonce-advancing); None means unknown and is treated as all-signer by the selector (the pre-round-4 default).
+    `exp` (WS38 round-7 P1-3) is the expected settled balance for the non-signer gate (None when none is known), persisted
+    so a stacked non-signer expectation survives a restart (round-6 kept it in memory only, so it was lost on restart).
     Never raises; a failed write just leaves the in-memory watermark (still correct until a restart)."""
     if not _wm_ensure():
         _WM_PERSIST_FAIL[0] += 1
         log.warning("WS38 watermark table not ready; persist skipped for %s", a)
         return False
-    sql = ("INSERT INTO swap_bal_wm(addr, ts, pre_balance, pre_nonce, pending, signed, updated) VALUES(?,?,?,?,?,?,?) "
+    sql = ("INSERT INTO swap_bal_wm(addr, ts, pre_balance, pre_nonce, pending, signed, exp_balance, updated) VALUES(?,?,?,?,?,?,?,?) "
            "ON CONFLICT(addr) DO UPDATE SET "
            "pre_balance=CASE WHEN excluded.ts>=swap_bal_wm.ts THEN excluded.pre_balance ELSE swap_bal_wm.pre_balance END, "
            "pre_nonce=CASE WHEN excluded.ts>=swap_bal_wm.ts THEN excluded.pre_nonce ELSE swap_bal_wm.pre_nonce END, "
            "pending=CASE WHEN excluded.ts>=swap_bal_wm.ts THEN excluded.pending ELSE swap_bal_wm.pending END, "
            "signed=CASE WHEN excluded.ts>=swap_bal_wm.ts THEN excluded.signed ELSE swap_bal_wm.signed END, "
+           "exp_balance=CASE WHEN excluded.ts>=swap_bal_wm.ts THEN excluded.exp_balance ELSE swap_bal_wm.exp_balance END, "
            "ts=MAX(swap_bal_wm.ts, excluded.ts), updated=excluded.updated")
     _sg = int(signed) if isinstance(signed, int) and not isinstance(signed, bool) else None
-    args = (a, int(ts), pre_bal, pre_nonce, int(pending), _sg, int(now))
+    _ex = None if exp is None else str(exp)
+    args = (a, int(ts), pre_bal, pre_nonce, int(pending), _sg, _ex, int(now))
     try:
         from . import db as _db
         ok = _db.write(sql, args)
@@ -261,7 +267,7 @@ def _wm_restore_ex(a, force=False):
                 _WM_RESTORE_FAIL[0] += 1
                 log.warning("WS38 watermark table check failed for %s", a, exc_info=True)
                 return None, True
-        r = _db.q1("SELECT ts, pre_balance, pre_nonce, pending, signed FROM swap_bal_wm WHERE addr=?", (a,))
+        r = _db.q1("SELECT ts, pre_balance, pre_nonce, pending, signed, exp_balance FROM swap_bal_wm WHERE addr=?", (a,))
     except Exception:
         # WS38 round-3 P1-2: a read error on an existing table is surfaced (not swallowed) and (round-4) fails closed.
         _WM_RESTORE_FAIL[0] += 1
@@ -271,12 +277,17 @@ def _wm_restore_ex(a, force=False):
         return None, False
     _sg = r.get("signed")
     _pend = r.get("pending")   # WS38 round-5 P1-2: preserve a stored pending of 0 (a mark_proven settled baseline); `or 1` turned 0 into 1
+    _exp = r.get("exp_balance")   # WS38 round-7 P1-3: restore the expected settled balance so the non-signer gate survives a restart
     hit = (int(r["ts"]), r.get("pre_balance"), r.get("pre_nonce"), (int(_pend) if _pend is not None else 1),
            (int(_sg) if isinstance(_sg, int) and not isinstance(_sg, bool) else None))
     with _lock:
         cur = _wm.get(a)   # a concurrent invalidate may have written a fresher value between the miss and here: keep it
         if cur is None or force:   # WS38 round-5 P1-2: `force` replaces the provisional empty baseline with the durable row
             _wm[a] = hit; cur = hit
+            if _exp is not None:   # WS38 round-7 P1-3: adopt the durable expected balance alongside the restored baseline
+                _wm_exp[a] = _exp
+            else:
+                _wm_exp.pop(a, None)
     return cur, False
 
 def _wm_restore(a):
@@ -373,9 +384,11 @@ def watermark(a):
                 _wm_reload.discard(a)
                 hit = _wm.get(a)
             if merged is not None:
+                with _lock:
+                    _mexp = _wm_exp.get(a)   # round-7: carry the running expectation onto the merged durable row
                 try:
                     _wm_persist(a, int(merged[0]), merged[1], merged[2], (int(merged[3]) if len(merged) > 3 else 1),
-                                int(time.time()), (merged[4] if len(merged) > 4 else None))
+                                int(time.time()), (merged[4] if len(merged) > 4 else None), _mexp)
                 except Exception:
                     pass
     if not hit:
@@ -414,7 +427,7 @@ def mark_proven(a, balance, next_nonce, now=None, gen0=None):
     # durable seen row), and a laggy pre-change reading was then served fresh. The persist is monotonic (ts=MAX) and the
     # CASE-WHEN keeps a newer durable baseline, so rebasing at the same ts only replaces THIS settled change. Never raises.
     try:
-        _wm_persist(a, ts, balance, next_nonce, 0, int(time.time() if now is None else now), 0)
+        _wm_persist(a, ts, balance, next_nonce, 0, int(time.time() if now is None else now), 0, None)   # round-7: a settled baseline clears exp_balance durably too
     except Exception:
         pass
 
@@ -423,7 +436,15 @@ def generation(a):
     with _lock:
         return _gen.get(a, 0)
 
-def invalidate(a, now=None, ident=None, signer=None, balance_after=None):
+def _bal_add(base, delta):
+    """WS38 round-7 P1-3: a base balance (6dp string or number) plus a signed POA delta, returned as a 6dp string that
+    matches the /api/account balance format exactly, or None when base cannot be parsed. Pure; never raises."""
+    try:
+        return "%.6f" % (float(base) + float(delta))
+    except (TypeError, ValueError):
+        return None
+
+def invalidate(a, now=None, ident=None, signer=None, balance_after=None, balance_delta=None):
     """WS37 item 1 (flag off: no-op): a fill touched this address, so the cached account document can no longer be served
     as fresh. Bump the generation and expire the cached entry (set fresh_until to now) while keeping the last-known
     document as a stale fallback, so the next read refreshes but a failed refresh still has a value to serve. Idempotent
@@ -437,12 +458,18 @@ def invalidate(a, now=None, ident=None, signer=None, balance_after=None):
     (the maker on a taker's fill, an automatic refund); None (the default and the pre-round-4 callers) counts as a signer
     change, so existing behaviour is unchanged.
 
-    WS38 round-5 P1-3: `balance_after` is the expected address balance once this change (and all pending before it) is
-    settled, when the caller can supply it. A non-signer change (a taker's fill on the maker) does not advance this
-    address's nonce, so a live reading reflecting only the earlier signer change (the maker's own create) cannot be told
-    from one reflecting create+fill by nonce or by "balance moved" alone; the selector then requires the served balance to
-    equal balance_after before proving fresh, so an intermediate reading is never served fresh and mark_proven never
-    settles on it. None (the default, every indexer caller) leaves the gate off, byte-identical to round-4. Never raises."""
+    WS38 round-5/round-7 P1-3: `balance_after` / `balance_delta` record the expected settled balance for the non-signer
+    gate (the selector requires the served balance to equal it before proving an ambiguous stacked reading fresh, so an
+    intermediate reading is never served fresh and mark_proven never settles on it):
+      * `balance_after` (absolute): the caller knows the exact settled balance (a partial fill; the round-5 direct test).
+      * `balance_delta` (signed POA change this one event makes): offer-create locks -poa into escrow (excluded from the
+        displayed balance), a cancel/refund releases +poa back. Added to the running expectation, or to the proven
+        pre-change baseline when this is the first change, so the expectation tracks the settled balance across a stack of
+        escrow changes WITHOUT the host ever needing the absolute balance (which it does not have).
+      * neither (round-7): KEEP any running expectation unchanged. A taker's fill on the maker is POA-neutral (the
+        escrowed POA already left the displayed balance at offer-create), so the offer-create's expectation still stands.
+    It never fabricates an expectation from the pre-change balance alone, which would let a laggy pre-trade reading read
+    fresh. Lost on a restart only for the delay to the next checkpointed read; persisted since round-7. Never raises."""
     if not _r17_on() or not (isinstance(a, str) and a):
         return
     now = time.time() if now is None else now
@@ -509,19 +536,29 @@ def invalidate(a, now=None, ident=None, signer=None, balance_after=None):
                 pending = 1; signed = sinc
             ts = max(int(now), int(prev[0]) if prev else 0)   # WS38 item 3: monotonic record time
             _wm[a] = (ts, pre_bal, pre_nonce, pending, signed)
-            # WS38 round-5 P1-3: record the expected settled balance for the non-signer gate when the caller supplied it;
-            # a change with no expected balance clears any stale prior expectation (the gate then falls back to round-4).
+            # WS38 round-5/round-7 P1-3: record the expected settled balance for the non-signer gate. An absolute
+            # balance_after sets it directly; a balance_delta adds to the running expectation (or to this change's proven
+            # baseline when it is the first change), so a stack of escrow changes tracks the settled balance without the
+            # host knowing the absolute; neither KEEPS the running expectation (a POA-neutral fill on the maker leaves the
+            # offer-create's expectation standing). Never fabricated from pre_bal alone (that would read a laggy pre-trade
+            # balance fresh). round-7: lives in the durable row below, so it survives a restart.
             if balance_after is not None:
                 _wm_exp[a] = balance_after
-            else:
-                _wm_exp.pop(a, None)
+            elif balance_delta is not None:
+                base = _wm_exp.get(a)
+                if base is None:
+                    base = pre_bal
+                nb = _bal_add(base, balance_delta)
+                if nb is not None:
+                    _wm_exp[a] = nb
+            # else: keep any running expectation unchanged (round-7)
             if restore_err:
                 _wm_reload.add(a)   # WS38 round-5 P1-2: this is a provisional empty baseline (the durable table was unreadable); reload it once reads succeed
             if len(_wm) > ACCOUNT_MAX:
                 for k in sorted(_wm, key=lambda k: _wm[k][0])[:len(_wm) - ACCOUNT_MAX]:
                     _wm.pop(k, None)
                     _wm_exp.pop(k, None); _wm_reload.discard(k)   # keep the side maps bounded with _wm
-            _persist = (a, ts, pre_bal, pre_nonce, pending, int(now), signed)   # WS38 item 2: persisted below, outside the lock
+            _persist = (a, ts, pre_bal, pre_nonce, pending, int(now), signed, _wm_exp.get(a))   # WS38 item 2 / round-7: persisted below (incl. exp_balance), outside the lock
         if hit is not None:
             doc = hit[1]
             if isinstance(doc, dict) and not doc.get("stale"):

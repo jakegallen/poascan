@@ -212,7 +212,7 @@ import threading as _threading
 _fill_seen_lock = _threading.Lock()
 _fill_seen = {}   # (addr, fill_id) -> last seen second, so the SAME fill does not re-invalidate the SAME address (WS37)
 _ADDR_PREFIX = "poa1"
-def note_swap_fill(addrs, fill_ts=None, fill_id=None, signer=None):
+def note_swap_fill(addrs, fill_ts=None, fill_id=None, signer=None, balances_after=None):
     """WS37 item 1 (flag off: no-op): a fill was indexed or recorded for these addresses (maker and taker). Invalidate
     the cached explorer and account balance for each so the next read refreshes to the post-trade value, keeping the
     last-known value as a stale fallback. Round 2 fix 4: dedupe by the fill TRANSACTION and the address (fill_id, the
@@ -261,13 +261,18 @@ def note_swap_fill(addrs, fill_ts=None, fill_id=None, signer=None):
         # nonce-advancing, the maker is not. Unknown signer (older callers) stays None -> counted as a signer change.
         ident = ("fill:%s:%s" % (dkey, a)) if dkey is not None else None
         sg = None if signer is None else (a == signer)
-        try: _AL.invalidate(a, ident=ident, signer=sg)
+        # WS38 round-7 P1-3: the maker (a non-signer on the taker's fill) keeps the offer-create's expected settled
+        # balance (a full fill is POA-neutral for the maker: the escrowed POA already left the displayed balance). When
+        # the caller knows an exact post-fill settled balance for an address (a partial fill), it supplies it here; the
+        # default None keeps the running expectation, which is the fail-safe direction (never a laggy pre-trade fresh).
+        ba = balances_after.get(a) if isinstance(balances_after, dict) else None
+        try: _AL.invalidate(a, ident=ident, signer=sg, balance_after=ba)
         except Exception: pass
         try: _V.invalidate_addr(a)
         except Exception: pass
 _offer_seen_lock = _threading.Lock()
 _offer_seen = {}   # (maker, offer_id) -> last seen second, so the SAME offer does not re-invalidate the SAME maker (WS38)
-def note_swap_offer(maker, offer_id=None):
+def note_swap_offer(maker, offer_id=None, poa=None):
     """WS38 item 1 (flag off: no-op): an offer was created, which locks the maker's POA into escrow and so changes the
     maker's balance (the account endpoint already excludes open-offer escrow). Offer creation never invalidated the
     account or explorer caches before, so a maker's pre-offer balance could still read fresh. Invalidate the maker's
@@ -296,14 +301,21 @@ def note_swap_offer(maker, offer_id=None):
     except Exception:
         return
     # WS38 round-4: the maker SIGNS the offer-create (it advances the maker's nonce); a durable identity per (offer,
-    # maker) so a boot replay is not re-counted.
-    try: _AL.invalidate(m, ident=("offer:%s:%s" % (oid, m)) if oid else None, signer=True)
+    # maker) so a boot replay is not re-counted. WS38 round-7 P1-3: the create locks `poa` POA into escrow, which the
+    # account endpoint excludes from the displayed balance, so the expected settled balance drops by poa (a -poa delta).
+    bd = None
+    try:
+        if poa is not None and float(poa) > 0:
+            bd = -float(poa)
+    except (TypeError, ValueError):
+        bd = None
+    try: _AL.invalidate(m, ident=("offer:%s:%s" % (oid, m)) if oid else None, signer=True, balance_delta=bd)
     except Exception: pass
     try: _V.invalidate_addr(m)
     except Exception: pass
 _change_seen_lock = _threading.Lock()
 _change_seen = {}   # (addr, change_id) -> last seen second, so the SAME cancel/refund/expiry does not re-invalidate (WS38)
-def note_swap_change(addrs, change_id=None, signer=None):
+def note_swap_change(addrs, change_id=None, signer=None, poa=None, maker=None):
     """WS38 item 1 (flag off: no-op): a balance-changing swap transition OTHER than an offer-create or a fill was
     recorded (a cancel or refund releases the maker's escrowed POA, an expiry refund returns it). None of these
     invalidated the balance caches before, so a pre-change balance could still read fresh. Invalidate each address
@@ -342,7 +354,17 @@ def note_swap_change(addrs, change_id=None, signer=None):
         # owner receiving an automatic refund is not. Unknown signer (automatic refunds) stays None.
         ident = ("change:%s:%s" % (cid, a)) if cid is not None else None
         sg = None if signer is None else (a == signer)
-        try: _AL.invalidate(a, ident=ident, signer=sg)
+        # WS38 round-7 P1-3: a cancel/refund releases the maker's escrowed `poa` back to the displayed balance (a +poa
+        # delta on the maker's running expectation). Only the maker address is credited; any other invalidated address
+        # keeps its running expectation (no fabricated value).
+        bd = None
+        if maker is not None and a == maker:
+            try:
+                if poa is not None and float(poa) > 0:
+                    bd = float(poa)
+            except (TypeError, ValueError):
+                bd = None
+        try: _AL.invalidate(a, ident=ident, signer=sg, balance_delta=bd)
         except Exception: pass
         try: _V.invalidate_addr(a)
         except Exception: pass
