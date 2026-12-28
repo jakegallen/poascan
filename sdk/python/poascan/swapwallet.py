@@ -15,7 +15,7 @@ import math
 import re
 from urllib.parse import quote
 
-from .swapintent import V2_INTENT, validate_v2_signed_fill, v2_intent_status_path
+from .swapintent import V2_INTENT, validate_v2_signed_fill, v2_intent_status_path, scan_fill_for_keylike
 from .flow import payment_landed_mark
 from .swappay import expected_v2_fee_lamports, check_v2_bundled_fee_shape
 from .selfcustody import base58_decode, build_unsigned_tx
@@ -53,6 +53,15 @@ def _no_keylike(rest, where):
     for k in (rest or {}):
         if _KEYLIKE_RE.search(k):
             raise TypeError(f"{k} is not allowed on a {where} request: it is keyless and the SDK never carries a key, seed or secret")
+
+
+def _assert_no_keylike_fill(fill, where):
+    """WS39 Round 19 round-2 (addendum 1 item 2): a key-like field name ANYWHERE in the fill (a nested proof.seed and the
+    like) is refused before any request leaves, even under allow_unsigned_envelope. Names only: the value is never read,
+    logged or echoed."""
+    hit = scan_fill_for_keylike(fill)
+    if hit:
+        raise TypeError(f'{where}: a key-like field name "{hit}" is not allowed anywhere in the fill; the SDK never carries a key, seed or secret')
 
 
 def _assert_signed_fill(fill, allow_unsigned, where):
@@ -194,6 +203,7 @@ def build_v2_take(offer=None, signed_tx=None, fill=None, payer=None, chain=None,
     if not _IDEMPOTENCY_KEY_RE.match(key):
         raise TypeError("idempotency_key must be 1 to 128 of letters, digits and . _ : -")
     if has_fill:
+        _assert_no_keylike_fill(fill, "build_v2_take")
         _assert_signed_fill(fill, allow_unsigned_envelope, "build_v2_take")
         fill_offer = _str(fill.get("offer")) if isinstance(fill, dict) else ""
         if fill_offer.lower() != o.lower():
@@ -241,7 +251,7 @@ def read_v2_take(reply, status=None, retry_after_header=None):
     """Read a POST /api/v1/v2/take reply (WS39 Round 19). Returns {ok, ref, state, idempotent_replay, paid, gated, sent,
     self_custody_required, retry_after, code, guidance}. state is reserved, broadcast or landed; paid is True only on broadcast or
     landed. idempotent_replay marks a replay of the same take, never a second payment. sent is the reply's own sent flag (else None);
-    self_custody_required is True on 401 self_custody_required (nothing was sent, attach the signed fill or use the self-custody route).
+    self_custody_required is True on 401 self_custody_required (nothing was sent, attach the signed fill and submit once on this one route, never the other route or the minepoa fallback).
     guidance maps the live error codes: 401 self_custody_required, 400 bad_fill, node_auth_required, 503 precheck_unavailable /
     book_unconfirmed / v2_unconfirmed each say nothing was sent; 502, 504 and a timeout say the outcome is unknown, read the intent and
     offer state, never resend. The guidance NEVER advises an automatic resend. PURE. The raw fill and signed_tx are never read or echoed."""
@@ -260,7 +270,7 @@ def read_v2_take(reply, status=None, retry_after_header=None):
     self_custody_required = code == "self_custody_required"
     unknown_outcome = http in (502, 504) or code in ("upstream", "node_timeout") or r.get("timeout") is True
     if self_custody_required:
-        guidance = "self_custody_required: nothing was sent. Attach the signed fill (build_v2_fill_envelope + sign_tx) or use the self-custody route, then submit once."
+        guidance = "self_custody_required: nothing was sent. Attach the signed fill (build_v2_fill_envelope + sign_tx) and submit once. Pick ONE route and never retry the same offer on the other route or the minepoa fallback."
     elif code == "bad_fill":
         guidance = "bad_fill: nothing was sent. Rebuild and re-sign the fill envelope (fill.offer must equal offer; with a signed_tx, fill.proof.raw must equal it), then submit once."
     elif code == "node_auth_required":
@@ -289,6 +299,7 @@ def build_v2_self_custody_take(fill=None, idempotency_key=None, allow_unsigned_e
     Returns {method, path, headers, body, fallback}."""
     if fill is None:
         raise TypeError("fill (your own signed swap-fill v2) is required")
+    _assert_no_keylike_fill(fill, "build_v2_self_custody_take")
     _assert_signed_fill(fill, allow_unsigned_envelope, "build_v2_self_custody_take")
     key = _str(idempotency_key)
     if key and not _IDEMPOTENCY_KEY_RE.match(key):
@@ -312,9 +323,10 @@ def plan_v2_self_custody_take(offer=None, fill=None, signed_tx=None, payer=None,
       - request is the request for the chosen POASwap route (built with the same validators as the builders), or None when the envelope
         is unsigned / the route inputs are incomplete (ok False). It never auto-sends.
       - poll_paths.intent is GET /api/swap-v2-intents/<offer>; poll_paths.offer is GET /api/swaps/<offer>.
-      - fee is the separate-fee next step (the self-custody route text: pay the 1 percent fee as a separate transaction AFTER the
-        payment lands; verify with build_v2_fee_check; do not pay a second fee while fee-check is pending). The bundled-vs-separate
-        choice for a Solana prepare-take is reported by plan_v2_take_payment / v2_fee_next_step, not here; the open question is noted.
+      - fee is the confirmed bundled-fee step: a bundled Solana payment built from the prepare-take bundled_fee settles the 1 percent
+        fee on EITHER route, so /api/wallet/v2/fee is skipped after a bundled payment; confirm with build_v2_fee_check (chain solana,
+        the bundled signature as txid) and poll gently, never paying a second fee while fee-check is pending. The bundled-vs-separate
+        layout for a Solana prepare-take is built by plan_v2_take_payment / serialize_v2_bundled_tx and sequenced by v2_fee_next_step.
       - checks run only when the data is supplied: maker_distinct (taker fill.from is not the offer maker), payer_verified (payer is the
         taker's verified chains-map address), ts_fresh (fill ts within 120 s of node_time). A missing input is ok None with a named
         reason, never a guess.
@@ -347,20 +359,26 @@ def plan_v2_self_custody_take(offer=None, fill=None, signed_tx=None, payer=None,
         fresh = abs(fill_ts - node_time) <= _V2_FILL_TS_WINDOW_S
         ts_fresh = {"ok": fresh, "reason": f"fill ts is within {_V2_FILL_TS_WINDOW_S} s of the node clock" if fresh else f"fill ts is more than {_V2_FILL_TS_WINDOW_S} s from the node clock: re-sign with a fresh ts and your next nonce, only after confirming the payment state"}
 
+    # Nit: maker equals taker is a hard block (a maker cannot take their own offer), so no request is built. Addendum 1 item 1:
+    # route "take" records the fee-due row from payer, so a "take" plan refuses a missing payer (build_v2_take keeps payer optional).
+    maker_blocks = isinstance(maker_distinct, dict) and maker_distinct.get("ok") is False
+    take_needs_payer = chosen == "take" and not _str(payer)
     request = None
-    try:
-        if chosen == "take":
-            request = build_v2_take(offer=o, fill=fill, signed_tx=signed_tx, payer=payer, chain=chain, idempotency_key=idempotency_key)
-        else:
-            request = build_v2_self_custody_take(fill=fill, idempotency_key=idempotency_key)
-    except Exception:
-        request = None
+    if not maker_blocks and not take_needs_payer:
+        try:
+            if chosen == "take":
+                request = build_v2_take(offer=o, fill=fill, signed_tx=signed_tx, payer=payer, chain=chain, idempotency_key=idempotency_key)
+            else:
+                request = build_v2_self_custody_take(fill=fill, idempotency_key=idempotency_key)
+        except Exception:
+            request = None
 
+    # Addendum 1 item 4 (confirmed): a bundled Solana payment built from the prepare-take bundled_fee settles the 1 percent fee on
+    # EITHER route, so /api/wallet/v2/fee is skipped after a bundled payment. There is no open question any more.
     fee = {
-        "next": "separate_fee",
-        "reason": "the self-custody route pays the 1 percent fee as a SEPARATE transaction after the payment lands; do not bundle it, and do not pay a second fee while fee-check is pending",
-        "verify": "build_v2_fee_check after the payment lands, then v2_fee_next_step",
-        "open_question": "a bundled Solana payment may settle the fee on both routes; POAScan is confirming with POASwap. Use plan_v2_take_payment / v2_fee_next_step for the bundled-vs-separate choice on a Solana prepare-take.",
+        "next": "bundled_fee",
+        "reason": "a bundled Solana payment built from the prepare-take bundled_fee settles the 1 percent fee on either route (take or self-custody); after a bundled payment skip /api/wallet/v2/fee entirely",
+        "verify": 'confirm the bundled payment with build_v2_fee_check(offer=, payer=, chain="solana", txid=) using the bundled signature, then poll gently while pending; never pay a second fee while fee-check is pending, 503, timed out or unreadable',
     }
 
     return {
@@ -379,15 +397,21 @@ def plan_v2_self_custody_take(offer=None, fill=None, signed_tx=None, payer=None,
 def read_v2_self_custody_take(reply, status=None, fallback=None, fill=None):
     """Read a POASwap self-custody proxy reply. A 404 not_found / unknown API route (or a GET that 404s today) means the proxy is
     unsupported: use_fallback is True and fallback is the minepoa POST /api/swap-v2-intent request with the same fill (no re-sign). A
-    200 returns {ok, ref, state}. PURE, never raises. Returns {supported, use_fallback, ok, ref, state, fallback, code}."""
+    200 returns {ok, ref, state}. PURE, never raises. Returns {supported, use_fallback, ok, ref, state, fallback, code, guidance}.
+    addendum 1 item 3: /self-custody surfaces a node 401/403 and a guard precheck failure alike as 502, so a 502 is OUTCOME
+    UNKNOWN: guidance says read the intent and offer state before any further action and never retry the same offer on the
+    other route or the minepoa fallback."""
     r = reply if isinstance(reply, dict) else {}
     http = _http_status(r, status)
     code = _str(r.get("code")) or None
     fb = fallback or ({"method": "POST", "path": V2_INTENT["self_custody_path"], "body": {"fill": fill}} if fill is not None else None)
     if code in ("not_found", "unknown API route") or http == 404:
-        return {"supported": False, "use_fallback": True, "ok": False, "ref": None, "state": None, "fallback": fb, "code": code or "not_found"}
+        return {"supported": False, "use_fallback": True, "ok": False, "ref": None, "state": None, "fallback": fb, "code": code or "not_found", "guidance": None}
+    if http == 502:
+        return {"supported": True, "use_fallback": False, "ok": False, "ref": None, "state": None, "fallback": None, "code": code,
+                "guidance": "a /self-custody 502 is OUTCOME UNKNOWN (the node auth or a guard precheck): read the intent (GET /api/swap-v2-intents/<offer>) and the offer state before any further action, and never retry the same offer on the other route or the minepoa fallback."}
     state = _str(r.get("state")).lower() or None
-    return {"supported": True, "use_fallback": False, "ok": r.get("ok") is True, "ref": _str(r.get("ref")) or None, "state": state, "fallback": None, "code": code}
+    return {"supported": True, "use_fallback": False, "ok": r.get("ok") is True, "ref": _str(r.get("ref")) or None, "state": state, "fallback": None, "code": code, "guidance": None}
 
 
 # ----- item 5: explorer and swap row fields -----
@@ -507,12 +531,15 @@ def build_v2_fee_check(offer=None, payer=None, txid=None, chain=None, wallet_liv
 
 
 def read_v2_fee_check(reply, status=None):
-    """Read a POST /api/wallet/v2/fee-check reply. Returns {ok, state, paid, pending, unpaid, reused, bad_chain, stop, gated, chain,
-    offer, code}. paid is done; pending keeps polling gently; failed, short, missing report unpaid; 409 tx_reused and 409 bad_chain stop. PURE."""
+    """Read a POST /api/wallet/v2/fee-check reply. Returns {ok, state, paid, pending, unpaid, reused, bad_chain, stop, gated,
+    unresolved, chain, offer, code}. paid is done; pending keeps polling gently; failed, short, missing report unpaid; 409 tx_reused
+    and 409 bad_chain stop. addendum 1 item 4: a 5xx, or a reply with no KNOWN state (paid / pending / failed / short / missing), is
+    UNRESOLVED (ok False, unresolved True): keep polling gently and NEVER pay a second fee while fee-check is pending, 503, timed out
+    or unreadable. Known states keep their existing results. PURE."""
     r = reply if isinstance(reply, dict) else {}
     http = _http_status(r, status)
     code = _str(r.get("code")) or None
-    base = {"ok": False, "state": None, "paid": False, "pending": False, "unpaid": False, "reused": False, "bad_chain": False, "stop": False, "gated": False, "chain": _str(r.get("chain")) or None, "offer": _str(r.get("offer")) or None, "code": code}
+    base = {"ok": False, "state": None, "paid": False, "pending": False, "unpaid": False, "reused": False, "bad_chain": False, "stop": False, "gated": False, "unresolved": False, "chain": _str(r.get("chain")) or None, "offer": _str(r.get("offer")) or None, "code": code}
     if code in ("not_found", "unknown API route") or http == 404:
         return {**base, "gated": True}
     if code == "tx_reused":
@@ -520,6 +547,10 @@ def read_v2_fee_check(reply, status=None):
     if code == "bad_chain":
         return {**base, "bad_chain": True, "stop": True}
     state = _str(r.get("state")).lower() or None
+    known = state in ("paid", "pending", "failed", "short", "missing")
+    # A 5xx (502/503/...), or any reply without a known state, is unresolved: ok False, unresolved True, keep polling, never pay again.
+    if (isinstance(http, int) and 500 <= http <= 599) or not known:
+        return {**base, "state": state, "unresolved": True}
     return {**base, "ok": True, "state": state, "paid": state == "paid", "pending": state == "pending", "unpaid": state in ("failed", "short", "missing")}
 
 
@@ -908,6 +939,8 @@ def v2_fee_next_step(plan=None, fee_check=None, payment_landed=None):
         return {"next": "done", "reason": "fee-check reports paid: done, do not call v2/fee"}
     if fc.get("pending") is True:
         return {"next": "wait", "reason": "fee-check reports pending: poll gently, bounded"}
+    if fc.get("unresolved") is True:
+        return {"next": "wait", "reason": "fee-check is unresolved (a 5xx or no known state): keep polling gently, never pay a second fee"}
     if fc.get("unpaid") is True or fc.get("paid") is False:
         return {"next": "stop", "reason": "fee-check is failed/short/missing after the bundled payment landed: re-read status, the vault may already be credited; the caller decides, never auto-send a separate fee"}
     return {"next": "wait", "reason": "fee-check state is not yet conclusive: wait and re-check"}

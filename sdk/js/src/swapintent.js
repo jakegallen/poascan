@@ -220,6 +220,27 @@ export function validateV2Fill(signedFill) {
   return { ok: issues.length === 0, issues };
 }
 
+// WS39 Round 19 round-2 (addendum 1 item 2, spec test 2): reject key-like field NAMES anywhere in the fill the SDK builds, so a
+// nested proof.seed (or any key / seed / priv / secret / mnemonic / password field) can never ride along. Public-key field names
+// are allowed. This reads only KEYS, never values, so nothing secret is ever inspected, logged or echoed. Returns the first
+// offending key name, or null. Pure, recursive, depth-bounded by the input.
+const FILL_KEYLIKE_RE = /(key|seed|priv|secret|mnemonic|password)/i;
+const PUBLIC_KEY_RE = /pub(?:lic)?[_-]?key/i;
+export function scanFillForKeylike(value) {
+  if (Array.isArray(value)) {
+    for (const v of value) { const hit = scanFillForKeylike(v); if (hit) return hit; }
+    return null;
+  }
+  if (value && typeof value === "object") {
+    for (const k of Object.keys(value)) {
+      if (FILL_KEYLIKE_RE.test(k) && !PUBLIC_KEY_RE.test(k)) return k;
+      const hit = scanFillForKeylike(value[k]);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
 /**
  * Validate a FULLY SIGNED swap-fill v2 self-custody envelope, the shape the minepoa node actually verifies (go.md "Taking a v2 offer",
  * Round 10 cs_take): the validateV2Fill shape plus the signed PoA tx envelope { from, nonce, parents, ts, cid, sig }. from is a poa1
@@ -241,6 +262,9 @@ export function validateV2SignedFill(signedFill) {
     if (!INT(signedFill.ts)) push("v2_unsigned_fill", "the signed fill must carry an integer ts (unix seconds)");
     if (!STR(signedFill.cid) || signedFill.cid.length === 0) push("v2_unsigned_fill", "the signed fill must carry cid (a non-empty chain id string, poa-mainnet-1 on mainnet)");
     if (!B58_SIG_RE.test(String(signedFill.sig ?? ""))) push("v2_unsigned_fill", "the signed fill must carry sig (a base58 ed25519 signature)");
+    // addendum 1 item 2: a key-like field name ANYWHERE in the fill (for example a nested proof.seed) is rejected; names only, no values.
+    const keylike = scanFillForKeylike(signedFill);
+    if (keylike) push("v2_keylike_field", `a key-like field name "${keylike}" is not allowed anywhere in the fill (the SDK never carries a key, seed or secret)`);
   }
   return { ok: issues.length === 0, issues };
 }

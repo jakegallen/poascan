@@ -55,12 +55,13 @@ export async function bundledBuy({ post, wallet, signer, rpc, taker, payer, clie
   const checked = validateV2SignedFill(fill);
   if (!checked.ok) throw new Error("fill envelope invalid: " + JSON.stringify(checked.issues.map((i) => i.code)));
   const submit = buildV2SelfCustodyTake({ fill, idempotencyKey: offer });
-  await post(submit);                                      // or post(submit.fallback) when the POASwap proxy is unsupported
+  await post(submit);                                      // submit ONCE on this route: never retry the same offer on /take or the minepoa fallback
 
-  // 6. The bundled signature IS the payment and carries the fee memo: verify it with fee-check, then read the filled
-  //    offer. GET /swaps/{offer_id} returns { offer, events }. A filled offer carries status "filled" (offer_state
-  //    "filled", fill_final true) and NO state_label (state_label is a POAScan list-row field), so read offer.status.
-  const fc = readV2FeeCheck(await post(buildV2FeeCheck({ offer, payer, txid: signature })));
+  // 6. The bundled signature IS the payment and carries the fee memo, so it settles the 1% fee: skip /api/wallet/v2/fee
+  //    and verify with fee-check (chain "solana", the bundled signature as txid), polling gently while pending. Then read
+  //    the filled offer. GET /swaps/{offer_id} returns { offer, events }. A filled offer carries status "filled"
+  //    (offer_state "filled", fill_final true) and NO state_label (state_label is a POAScan list-row field).
+  const fc = readV2FeeCheck(await post(buildV2FeeCheck({ offer, payer, chain: "solana", txid: signature })));
   const filled = await c.swap.swapsByOfferId(offer);
   const status = filled && filled.offer ? filled.offer.status : null;
   return { offer, signature, paid: fc.paid, status, done: fc.paid && status === "filled" };

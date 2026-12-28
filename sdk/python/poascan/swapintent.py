@@ -270,6 +270,31 @@ def validate_v2_fill(signed_fill):
     return {"ok": len(issues) == 0, "issues": issues}
 
 
+_FILL_KEYLIKE_RE = re.compile(r"(key|seed|priv|secret|mnemonic|password)", re.I)
+_PUBLIC_KEY_RE = re.compile(r"pub(?:lic)?[_-]?key", re.I)
+
+
+def scan_fill_for_keylike(value):
+    """WS39 Round 19 round-2 (addendum 1 item 2, spec test 2): reject key-like field NAMES anywhere in the fill the SDK
+    builds, so a nested proof.seed (or any key / seed / priv / secret / mnemonic / password field) can never ride along.
+    Public-key field names are allowed. Reads only KEYS, never values, so nothing secret is inspected, logged or echoed.
+    Returns the first offending key name, or None. Pure, recursive."""
+    if isinstance(value, (list, tuple)):
+        for v in value:
+            hit = scan_fill_for_keylike(v)
+            if hit:
+                return hit
+        return None
+    if isinstance(value, dict):
+        for k in value:
+            if isinstance(k, str) and _FILL_KEYLIKE_RE.search(k) and not _PUBLIC_KEY_RE.search(k):
+                return k
+            hit = scan_fill_for_keylike(value[k])
+            if hit:
+                return hit
+    return None
+
+
 def validate_v2_signed_fill(signed_fill):
     """Validate a FULLY SIGNED swap-fill v2 self-custody envelope, the shape the minepoa node actually verifies (go.md "Taking a v2
     offer", Round 10 cs_take): the validate_v2_fill shape plus the signed PoA tx envelope {"from", "nonce", "parents", "ts", "cid",
@@ -298,6 +323,10 @@ def validate_v2_signed_fill(signed_fill):
             push("v2_unsigned_fill", "the signed fill must carry cid (a non-empty chain id string, poa-mainnet-1 on mainnet)")
         if not _B58_SIG_RE.match(str(signed_fill.get("sig") if signed_fill.get("sig") is not None else "")):
             push("v2_unsigned_fill", "the signed fill must carry sig (a base58 ed25519 signature)")
+        # addendum 1 item 2: a key-like field name ANYWHERE in the fill (for example a nested proof.seed) is rejected; names only, no values.
+        keylike = scan_fill_for_keylike(signed_fill)
+        if keylike:
+            push("v2_keylike_field", f'a key-like field name "{keylike}" is not allowed anywhere in the fill (the SDK never carries a key, seed or secret)')
     return {"ok": len(issues) == 0, "issues": issues}
 
 

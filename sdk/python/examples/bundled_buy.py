@@ -80,12 +80,13 @@ def bundled_buy(post, wallet, signer, rpc, taker, payer, client=None):
     if not checked["ok"]:
         raise RuntimeError(f"fill envelope invalid: {[i['code'] for i in checked['issues']]}")
     submit = build_v2_self_custody_take(fill=fill, idempotency_key=offer)
-    post(submit)                                                # or post(submit["fallback"]) when the proxy is unsupported
+    post(submit)                                                # submit ONCE on this route: never retry the same offer on /take or the minepoa fallback
 
-    # 6. The bundled signature IS the payment and carries the fee memo: verify it with fee-check, then read the filled
-    #    offer. GET /swaps/{offer_id} returns {"offer","events"}. A filled offer carries status "filled" (offer_state
-    #    "filled", fill_final true) and NO state_label (state_label is a POAScan list-row field), so read offer["status"].
-    fc = read_v2_fee_check(post(build_v2_fee_check(offer=offer, payer=payer, txid=signature)))
+    # 6. The bundled signature IS the payment and carries the fee memo, so it settles the 1% fee: skip /api/wallet/v2/fee
+    #    and verify with fee-check (chain "solana", the bundled signature as txid), polling gently while pending. Then read
+    #    the filled offer. GET /swaps/{offer_id} returns {"offer","events"}. A filled offer carries status "filled"
+    #    (offer_state "filled", fill_final true) and NO state_label (state_label is a POAScan list-row field).
+    fc = read_v2_fee_check(post(build_v2_fee_check(offer=offer, payer=payer, chain="solana", txid=signature)))
     filled = c.swap.swaps_by_offer_id(offer)
     status = (filled.get("offer") or {}).get("status") if isinstance(filled, dict) else None
     return {"offer": offer, "signature": signature, "paid": fc["paid"], "status": status,
