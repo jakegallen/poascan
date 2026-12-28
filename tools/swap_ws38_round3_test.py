@@ -60,6 +60,7 @@ def live_doc(balance=PRE, nonce=39, addr=MAKER, stale=False, warming=False):
 def reset_mem():
     with AL._lock:
         AL._cache.clear(); AL._gen.clear(); AL._force_refresh.clear(); AL._wm.clear()
+        AL._wm_exp.clear(); AL._wm_reload.clear()   # WS38 round-7: the expected-balance and reload side maps clear with _wm
 def wipe_wm_table():
     try: db.write("DELETE FROM swap_bal_wm")
     except Exception: pass
@@ -353,30 +354,30 @@ check("R4 P1-2: a later read retries the persist (now durable)", (db.q1("SELECT 
 check("R4 P1-2: once the retry lands the identity is marked seen", AL._seen_ident("offer:retry:" + M3) is True)
 check("R4 P1-2: the retry queue is drained", M3 not in AL._wm_retry)
 
-# ============ R6 P1-3: a maker-create-then-taker-fill intermediate stays stale; a checkpointed reading recovers ============
-# Round-6: a non-signer fill STACKED on the maker's own create (pending 2, signed 1) cannot be told from a create-only
-# reading by nonce (both advanced once) or by "balance moved from pre" (both moved). With NO exact expected balance (every
-# real indexer caller) a live reading is NOT proven fresh by balance-moved alone; it recovers only via a checkpointed
-# reading (condition a) or the exact-balance gate (R5 below). This closes the round-5 hole where a create-only intermediate
-# was served fresh and mark_proven settled on it.
+# ============ R4 P1-3 (restored): a maker-create-then-taker-fill intermediate stays stale; the TRUE post-fill value
+# RECOVERS to fresh on a LIVE document (not only a checkpointed one) ============
+# The offer-create records the expected settled balance (a -poa delta from the proven baseline) and the fill carries it
+# forward, so an ambiguous stacked non-signer reading recovers on a LIVE doc the moment the served balance matches the
+# expectation (MID = create-only, never matches and stays stale; POST = the settled value, matches and recovers). Round-6
+# wrongly inverted this to assert the live POST reading stayed stale (it required an exp_balance no caller fed); restored.
 on(); reset_mem(); wipe_wm_table(); wipe_seen(); prime(M3, PRE, 5)
-AL.invalidate(M3, now=T0, ident="offer:cf:" + M3, signer=True)       # maker SIGNS the create (nonce 5 -> 6): pending 1, signed 1
-AL.invalidate(M3, now=T0 + 1, ident="fill:cf:" + M3, signer=False)   # a taker fills it; the maker does NOT sign: pending 2, signed 1
+AL.invalidate(M3, now=T0, ident="offer:cf:" + M3, signer=True, balance_delta=-5)        # maker SIGNS the create (nonce 5 -> 6): pending 1, signed 1, expected settled MID
+AL.invalidate(M3, now=T0 + 1, ident="fill:cf:" + M3, signer=False, balance_delta=-5)    # a taker fills it; the maker does NOT sign: pending 2, signed 1, expected settled POST
 wmcf = AL.watermark(M3)
-check("R6 P1-3: create then taker-fill stacks pending 2 with signed 1", (wmcf.get("pending") or 0) == 2 and wmcf.get("signed") == 1)
-live_cf = live_doc(POST, 6, addr=M3)   # the maker's nonce advanced only once (the create); the balance moved to POST
-out_live = quote_out(M3, PRE, T0 + 30)
-m_live = SB.apply_r17_account(out_live, M3, live_cf, T0 + 30, 0, now=T0 + 30, nested=False)
-check("R6 P1-3: a live balance-moved reading alone does NOT prove fresh (ambiguous stacked non-signer change)",
-      m_live is True and out_live["balance_stale"] is True)
-check("R6 P1-3: mark_proven did not settle on the live intermediate reading", (AL.watermark(M3) or {}).get("pending") == 2)
-cp = dict(live_cf); cp["as_of"] = {"height": 1000, "tail_ts": T0 + 1, "push_seq": None, "live": False}
-cp["as_of_ts"] = T0 + 1; cp["source"] = "account"   # a checkpointed reading whose own tail_ts is at/after the change
-out_cp = quote_out(M3, PRE, T0 + 31)
-m_cp = SB.apply_r17_account(out_cp, M3, cp, T0 + 31, 0, now=T0 + 31, nested=False)
-check("R6 P1-3: a checkpointed reading at/after the change RECOVERS to fresh (condition a)", m_cp is False and out_cp["balance_stale"] is False)
-check("R6 P1-3: the recovered balance is the post-fill value", out_cp["balance"] == POST)
-check("R6 P1-3: the durable swap_bal_wm row is REBASED to the settled baseline once proven (not deleted)",
+check("R4 P1-3: create then taker-fill stacks pending 2 with signed 1", (wmcf.get("pending") or 0) == 2 and wmcf.get("signed") == 1)
+check("R4 P1-3: the stacked expected settled balance is the post-fill value", wmcf.get("exp_balance") == POST)
+# the create-only intermediate (MID / nonce 6) reflects ONLY the create: it must NOT be served fresh on a live doc
+out_int = quote_out(M3, PRE, T0 + 30)
+m_int = SB.apply_r17_account(out_int, M3, live_doc(MID, 6, addr=M3), T0 + 30, 0, now=T0 + 30, nested=False)
+check("R4 P1-3: a create-only intermediate LIVE reading (MID / nonce 6) is NOT served fresh", m_int is True and out_int["balance_stale"] is True)
+check("R4 P1-3: mark_proven did not settle on the intermediate reading", (AL.watermark(M3) or {}).get("pending") == 2)
+# the true post-fill reading (POST / nonce 6) on a LIVE doc (as_of live, tail_ts None) RECOVERS to fresh at once
+out_live = quote_out(M3, PRE, T0 + 31)
+m_live = SB.apply_r17_account(out_live, M3, live_doc(POST, 6, addr=M3), T0 + 31, 0, now=T0 + 31, nested=False)
+check("R4 P1-3: the TRUE post-fill reading (POST / nonce 6) RECOVERS to fresh on a LIVE doc (not only a checkpoint)",
+      m_live is False and out_live["balance_stale"] is False)
+check("R4 P1-3: the recovered balance is the post-fill value", out_live["balance"] == POST)
+check("R4 P1-3: the durable swap_bal_wm row is REBASED to the settled baseline once proven (not deleted)",
       (db.q1("SELECT pending FROM swap_bal_wm WHERE addr=?", (M3,)) or {}).get("pending") == 0)
 
 # ===================== R4 P2: the 5 s address worker inherits the REQUESTED segment =====================
@@ -403,7 +404,7 @@ finally:
 # =====================================================================================================================
 # WS38 Round 18 round-5 reproductions (the three P1 items the round-5 review raised). Flag off: every one is a no-op.
 # =====================================================================================================================
-B100, B95, B90 = "100.000000", "95.000000", "90.000000"
+B100, B95, B93, B90 = "100.000000", "95.000000", "93.000000", "90.000000"
 
 # ----- P1-1: the INDEXER CYCLE records the watermark (no request-path swap read first) -----
 # (a) a published escrow refund
@@ -529,39 +530,108 @@ m_post = SB.apply_r17_account(out_post, M_CF, live_doc(B95, 6, addr=M_CF), T0 + 
 check("R5 P1-3: the true post-fill reading (95 / nonce 6) is served fresh", m_post is False and out_post["balance_stale"] is False)
 check("R5 P1-3: the served balance is the post-fill value", out_post.get("balance") == B95)
 
-# ============ R6 P1-3: the REAL host callers protect a create-then-fill, and the protection survives a restart ============
-# Round-6: drive note_swap_offer + note_swap_fill(signer=taker) (NOT AL.invalidate), so the fix is proven on the path the
-# indexer actually uses. No real caller records an exact expected balance, so the create-only intermediate must be caught
-# by the stacked non-signer gate (pending/signed), which is durable and survives a restart.
+# ============ R7 P1-3: the REAL host callers FEED the expected settled balance; the TRUE post-fill value recovers on a
+# LIVE doc, and the expectation survives a restart ============
+# Round-7: drive note_swap_offer(poa=...) + note_swap_fill(signer=taker, balances_after=...) (NOT AL.invalidate), so the
+# fix is proven on the path the indexer uses. The create locks 10 POA (-10 -> expected B90); a partial fill settles the
+# maker at B95. The create-only intermediate (B90) stays stale; the true post-fill reading (B95) recovers on a LIVE doc
+# (not only a checkpoint); the expectation is durable, so after a restart the live reading still recovers.
 on(); reset_mem(); wipe_wm_table(); wipe_seen()
 for _mp, _lk in ((H._fill_seen, H._fill_seen_lock), (H._offer_seen, H._offer_seen_lock), (H._change_seen, H._change_seen_lock)):
     with _lk: _mp.clear()
 M_RC = "poa1" + "k" * 38
 TK_RC = "poa1" + "u" * 38
 prime(M_RC, B100, 5)
-H.note_swap_offer(M_RC, offer_id="rc" + "0" * 62)                             # REAL caller: the maker signs the create (pending 1, signed 1)
-H.note_swap_fill([TK_RC, M_RC], fill_id="rcfill" + "0" * 58, signer=TK_RC)    # REAL caller: taker fill; the maker is a non-signer change
+H.note_swap_offer(M_RC, offer_id="rc" + "0" * 62, poa=10.0)                                              # REAL caller: create locks 10 POA (-10 -> expected B90), pending 1 signed 1
+H.note_swap_fill([TK_RC, M_RC], fill_id="rcfill" + "0" * 58, signer=TK_RC, balances_after={M_RC: B95})   # REAL caller: a partial fill settles the maker at B95; the maker is a non-signer change
 wm_rc = AL.watermark(M_RC)
-check("R6 P1-3 real: note_swap_offer + note_swap_fill(signer=taker) stack pending 2 / signed 1 on the maker",
+check("R7 P1-3 real: note_swap_offer + note_swap_fill(signer=taker) stack pending 2 / signed 1 on the maker",
       (wm_rc.get("pending") or 0) == 2 and wm_rc.get("signed") == 1)
+check("R7 P1-3 real: the real callers feed the maker's expected settled balance (B95)", wm_rc.get("exp_balance") == B95)
 out_rc = quote_out(M_RC, B100, T0 + 30)
 m_rc = SB.apply_r17_account(out_rc, M_RC, live_doc(B90, 6, addr=M_RC), T0 + 30, 0, now=T0 + 30, nested=False)
-check("R6 P1-3 real: a create-only intermediate live reading (90 / nonce 6) is NOT served fresh", m_rc is True and out_rc["balance_stale"] is True)
-check("R6 P1-3 real: the intermediate value is not served", out_rc.get("balance") != B90)
-check("R6 P1-3 real: mark_proven did not settle on the intermediate reading", (AL.watermark(M_RC) or {}).get("pending") == 2)
-with AL._lock: AL._wm.clear(); AL._wm_exp.clear(); AL._cache.clear()   # simulate a restart (the durable pending/signed survive)
-wm_rs = AL.watermark(M_RC)
-check("R6 P1-3 real: after a restart the stacked non-signer expectation is restored (pending 2 / signed 1)",
-      (wm_rs.get("pending") or 0) == 2 and wm_rs.get("signed") == 1)
-out_rs = quote_out(M_RC, B100, T0 + 40)
-m_rs = SB.apply_r17_account(out_rs, M_RC, live_doc(B90, 6, addr=M_RC), T0 + 40, 0, now=T0 + 40, nested=False)
-check("R6 P1-3 real: after a restart the create-only intermediate is STILL not served fresh", m_rs is True and out_rs["balance_stale"] is True)
-cp_rc = live_doc(B95, 6, addr=M_RC); cp_rc["as_of"] = {"height": 2000, "tail_ts": T0 + 2, "push_seq": None, "live": False}
-cp_rc["as_of_ts"] = T0 + 2; cp_rc["source"] = "account"   # a checkpointed post-fill reading recovers (condition a)
-out_ck = quote_out(M_RC, B100, T0 + 41)
-m_ck = SB.apply_r17_account(out_ck, M_RC, cp_rc, T0 + 41, 0, now=T0 + 41, nested=False)
-check("R6 P1-3 real: a checkpointed post-fill reading recovers to fresh and serves the post-fill value",
-      m_ck is False and out_ck["balance_stale"] is False and out_ck.get("balance") == B95)
+check("R7 P1-3 real: a create-only intermediate LIVE reading (90 / nonce 6) is NOT served fresh", m_rc is True and out_rc["balance_stale"] is True)
+check("R7 P1-3 real: the intermediate value is not served", out_rc.get("balance") != B90)
+check("R7 P1-3 real: mark_proven did not settle on the intermediate reading", (AL.watermark(M_RC) or {}).get("pending") == 2)
+out_rc2 = quote_out(M_RC, B100, T0 + 31)
+m_rc2 = SB.apply_r17_account(out_rc2, M_RC, live_doc(B95, 6, addr=M_RC), T0 + 31, 0, now=T0 + 31, nested=False)
+check("R7 P1-3 real: the TRUE post-fill reading (95 / nonce 6) RECOVERS to fresh on a LIVE doc (not only a checkpoint)",
+      m_rc2 is False and out_rc2["balance_stale"] is False and out_rc2.get("balance") == B95)
+# the expectation is durable: after a restart (in-memory maps cleared) the live reading still recovers
+on(); reset_mem(); wipe_wm_table(); wipe_seen()
+for _mp, _lk in ((H._fill_seen, H._fill_seen_lock), (H._offer_seen, H._offer_seen_lock), (H._change_seen, H._change_seen_lock)):
+    with _lk: _mp.clear()
+M_RS = "poa1" + "v" * 38
+TK_RS = "poa1" + "s" * 38
+prime(M_RS, B100, 5)
+H.note_swap_offer(M_RS, offer_id="rs" + "0" * 62, poa=10.0)
+H.note_swap_fill([TK_RS, M_RS], fill_id="rsfill" + "0" * 58, signer=TK_RS, balances_after={M_RS: B95})
+with AL._lock: AL._wm.clear(); AL._wm_exp.clear(); AL._cache.clear()   # simulate a restart BEFORE any proven reading
+wm_rs = AL.watermark(M_RS)
+check("R7 P1-3 real: after a restart the stacked expectation is restored from the durable row (pending 2 / signed 1 / exp B95)",
+      (wm_rs.get("pending") or 0) == 2 and wm_rs.get("signed") == 1 and wm_rs.get("exp_balance") == B95)
+out_rs = quote_out(M_RS, B100, T0 + 40)
+m_rs = SB.apply_r17_account(out_rs, M_RS, live_doc(B90, 6, addr=M_RS), T0 + 40, 0, now=T0 + 40, nested=False)
+check("R7 P1-3 real: after a restart the create-only intermediate is STILL not served fresh", m_rs is True and out_rs["balance_stale"] is True)
+out_rsf = quote_out(M_RS, B100, T0 + 41)
+m_rsf = SB.apply_r17_account(out_rsf, M_RS, live_doc(B95, 6, addr=M_RS), T0 + 41, 0, now=T0 + 41, nested=False)
+check("R7 P1-3 real: after a restart the TRUE post-fill reading RECOVERS to fresh on a LIVE doc (expectation persisted)",
+      m_rsf is False and out_rsf["balance_stale"] is False and out_rsf.get("balance") == B95)
+
+# ============ R7 P1-3: create-then-cancel, post-fill-first and two-taker-fills all still RECOVER ============
+# create-then-cancel: the maker signs BOTH the create and the cancel (nonsigned 0), so the post-cancel reading recovers
+# via the nonce advance; the released escrow also rebalances the expectation back to B100.
+on(); reset_mem(); wipe_wm_table(); wipe_seen()
+for _mp, _lk in ((H._offer_seen, H._offer_seen_lock), (H._change_seen, H._change_seen_lock)):
+    with _lk: _mp.clear()
+M_CX = "poa1" + "x" * 38
+prime(M_CX, B100, 5)
+H.note_swap_offer(M_CX, offer_id="cx" + "0" * 62, poa=10.0)                                  # -10 -> expected B90, pending 1 signed 1
+H.note_swap_change([M_CX], change_id="cx-cancel", signer=M_CX, poa=10.0, maker=M_CX)         # the maker signs the cancel: +10 -> expected B100, pending 2 signed 2
+wm_cx = AL.watermark(M_CX)
+check("R7 create-then-cancel: pending 2 / signed 2 (both signer), expectation rebalanced to B100",
+      (wm_cx.get("pending") or 0) == 2 and wm_cx.get("signed") == 2 and wm_cx.get("exp_balance") == B100)
+out_cx = quote_out(M_CX, B100, T0 + 30)
+m_cx = SB.apply_r17_account(out_cx, M_CX, live_doc(B100, 7, addr=M_CX), T0 + 30, 0, now=T0 + 30, nested=False)
+check("R7 create-then-cancel: the post-cancel reading (B100 / nonce 7) recovers to fresh (nonce advanced by the pending count)",
+      m_cx is False and out_cx["balance_stale"] is False and out_cx.get("balance") == B100)
+
+# post-fill-first: the first account reading after a create+fill already reflects the fill (B95); it recovers at once.
+on(); reset_mem(); wipe_wm_table(); wipe_seen()
+for _mp, _lk in ((H._fill_seen, H._fill_seen_lock), (H._offer_seen, H._offer_seen_lock)):
+    with _lk: _mp.clear()
+M_PF = "poa1" + "y" * 38
+TK_PF = "poa1" + "z" * 38
+prime(M_PF, B100, 5)
+H.note_swap_offer(M_PF, offer_id="pf" + "0" * 62, poa=10.0)
+H.note_swap_fill([TK_PF, M_PF], fill_id="pffill" + "0" * 58, signer=TK_PF, balances_after={M_PF: B95})
+out_pf = quote_out(M_PF, B100, T0 + 30)
+m_pf = SB.apply_r17_account(out_pf, M_PF, live_doc(B95, 6, addr=M_PF), T0 + 30, 0, now=T0 + 30, nested=False)
+check("R7 post-fill-first: the first reading already at the post-fill value (B95 / nonce 6) recovers to fresh at once",
+      m_pf is False and out_pf["balance_stale"] is False and out_pf.get("balance") == B95)
+
+# two-taker-fills: a maker offer partially filled by two takers stacks three changes (one signer create + two non-signer
+# fills); an intermediate single-fill reading stays stale, the final settled reading recovers.
+on(); reset_mem(); wipe_wm_table(); wipe_seen()
+for _mp, _lk in ((H._fill_seen, H._fill_seen_lock), (H._offer_seen, H._offer_seen_lock)):
+    with _lk: _mp.clear()
+M_2F = "poa1" + "p" * 38
+TK_A = "poa1" + "q" * 38
+TK_B = "poa1" + "r" * 38
+prime(M_2F, B100, 5)
+H.note_swap_offer(M_2F, offer_id="2f" + "0" * 62, poa=10.0)                                          # -10 -> expected B90
+H.note_swap_fill([TK_A, M_2F], fill_id="2fa" + "0" * 61, signer=TK_A, balances_after={M_2F: B93})    # first partial fill settles the maker at B93
+H.note_swap_fill([TK_B, M_2F], fill_id="2fb" + "0" * 61, signer=TK_B, balances_after={M_2F: B95})    # second partial fill settles the maker at B95
+wm_2f = AL.watermark(M_2F)
+check("R7 two-taker-fills: three stacked changes (pending 3 / signed 1), expectation at the final settled B95",
+      (wm_2f.get("pending") or 0) == 3 and wm_2f.get("signed") == 1 and wm_2f.get("exp_balance") == B95)
+out_mid2 = quote_out(M_2F, B100, T0 + 29)
+m_mid2 = SB.apply_r17_account(out_mid2, M_2F, live_doc(B93, 6, addr=M_2F), T0 + 29, 0, now=T0 + 29, nested=False)
+check("R7 two-taker-fills: an intermediate single-fill reading (B93) is NOT served fresh", m_mid2 is True and out_mid2["balance_stale"] is True)
+out_2f = quote_out(M_2F, B100, T0 + 30)
+m_2f = SB.apply_r17_account(out_2f, M_2F, live_doc(B95, 6, addr=M_2F), T0 + 30, 0, now=T0 + 30, nested=False)
+check("R7 two-taker-fills: the final settled reading (B95 / nonce 6) recovers to fresh",
+      m_2f is False and out_2f["balance_stale"] is False and out_2f.get("balance") == B95)
 
 # ============ R6 P1-2 item 2: a provisional change during a restore error is MERGED, not dropped by the reload ============
 on(); reset_mem(); wipe_wm_table(); wipe_seen()
