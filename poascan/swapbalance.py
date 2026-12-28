@@ -94,6 +94,18 @@ def _balance_proven_fresh(acc_doc, acc_at, wm):
     # all-signer case) this reduces to the original cumulative-nonce rule.
     signed = max(0, min(signed, pending))
     nonsigned = pending - signed
+    # WS38 round-5 P1-3: a non-signer change (a taker's fill on the maker) does not advance this address's nonce, so the
+    # nonce can prove only the signer changes, and a live reading reflecting ONLY the earlier signer change (the maker's
+    # own create) cannot be told from one reflecting create+fill by "balance moved from pre_bal" alone (both moved). When
+    # the caller recorded the expected settled balance (exp_balance) for a pending set that includes a non-signer change,
+    # require the served balance to EQUAL it before proving fresh: an intermediate reading is then never served fresh, and
+    # mark_proven never settles on it, while the true post-change reading (and the all-signer cases) still prove. When no
+    # expected balance was recorded (every indexer caller), this is byte-identical to round-4 ("balance moved from pre").
+    exp = wm.get("exp_balance") if nonsigned > 0 else None
+    if exp is not None:
+        val_ok = _bal_eq(cur_bal, exp)
+    else:
+        val_ok = pre_bal is not None and cur_bal is not None and cur_bal != pre_bal
     if pre_nonce is not None and cur_nonce is not None:
         try:
             d = int(cur_nonce) - int(pre_nonce)
@@ -105,13 +117,26 @@ def _balance_proven_fresh(acc_doc, acc_at, wm):
                     return True
             else:
                 nonce_ok = (d >= signed) if signed > 0 else True
-                if nonce_ok and pre_bal is not None and cur_bal is not None and cur_bal != pre_bal:
+                if nonce_ok and val_ok:
                     return True
     # a single pending change with the balance moved proves a caught-up reading (one change only): a moved intermediate
     # reading may reflect only the first of several stacked changes, so it never proves a pending > 1 baseline.
-    if pending == 1 and pre_bal is not None and cur_bal is not None and cur_bal != pre_bal:
+    if pending == 1 and val_ok:
         return True   # (b) balance moved versus the pre-change reading (one change pending)
     return False
+
+
+def _bal_eq(a, b):
+    """WS38 round-5 P1-3: True when two balance values are equal to 6 decimal places (string or number). A balance string
+    the account endpoint formats to 6 dp compares exactly; this also tolerates a different numeric form. Pure."""
+    if a is None or b is None:
+        return False
+    if a == b:
+        return True
+    try:
+        return round(float(a), 6) == round(float(b), 6)
+    except (TypeError, ValueError):
+        return False
 
 
 def _acc_effective_ts(acc_doc, acc_at):

@@ -389,6 +389,138 @@ finally:
     _SG.BY_N, _SG.NUMBERS, _SG.CURRENT = _oldBY, _oldNUM, _oldCUR
     _SG.reset()
 
+# =====================================================================================================================
+# WS38 Round 18 round-5 reproductions (the three P1 items the round-5 review raised). Flag off: every one is a no-op.
+# =====================================================================================================================
+B100, B95, B90 = "100.000000", "95.000000", "90.000000"
+
+# ----- P1-1: the INDEXER CYCLE records the watermark (no request-path swap read first) -----
+# (a) a published escrow refund
+on(); reset_mem(); wipe_wm_table(); wipe_seen()
+for t in ("swaps", "swap_events", "swap_node_fills", "txs"): H.write("DELETE FROM %s" % t)
+OID_ER = "1" * 64; M_ER = "poa1" + "a" * 38
+H.write("INSERT INTO swaps(offer_id, maker, poa, status, created_ts, updated, last_open_seen) VALUES(?,?,?,?,?,?,?)",
+        (OID_ER, M_ER, 10.0, "expired", T0 - 10000, T0 - 10000, T0 - 9000))
+prime(M_ER, PRE, 5)
+_orig_er = H.escrow_refunds
+H.escrow_refunds = lambda: {OID_ER: {"amount": 10.0, "close_ts": T0, "offer": OID_ER, "maker": M_ER}}
+try:
+    SI._ws38_record_watermarks(T0)   # the INDEXER cycle, not SAPI.enrich / a request read
+finally:
+    H.escrow_refunds = _orig_er
+check("R5 P1-1: the indexer cycle records the escrow-refund maker watermark (no swap read)", AL.watermark(M_ER) is not None)
+out_er = quote_out(M_ER, PRE, T0 + 30)
+SB.apply_r17_account(out_er, M_ER, live_doc(PRE, 5, addr=M_ER), T0 + 30, 0, now=T0 + 30, nested=False)
+check("R5 P1-1: the pre-refund balance then reads stale (not served fresh)", out_er["balance_stale"] is True)
+
+# (b) a segment-boundary refund
+on(); reset_mem(); wipe_wm_table(); wipe_seen()
+for t in ("swaps", "swap_events", "swap_node_fills", "txs"): H.write("DELETE FROM %s" % t)
+OID_SG = "2" * 64; M_SG = "poa1" + "e" * 38
+H.write("INSERT INTO swaps(offer_id, maker, status, created_ts, last_open_seen, updated) VALUES(?,?,?,?,?,?)",
+        (OID_SG, M_SG, "expired", T0 - 1000, T0 - 100, T0 - 100))
+prime(M_SG, PRE, 5)
+_orig_cuts = H.segment_cuts
+H.segment_cuts = lambda: [{"ts": T0, "label": "seg2", "notice_id": "n1", "txid": "c" * 64, "segment": 2}]
+try:
+    SI._ws38_record_watermarks(T0)
+finally:
+    H.segment_cuts = _orig_cuts
+check("R5 P1-1: the indexer cycle records the segment-boundary refund maker watermark (no swap read)", AL.watermark(M_SG) is not None)
+
+# (c) a local-txs-only fill (txs.final=1, swap_events.final=0), read before any project/statuses/indexer finalize
+on(); reset_mem(); wipe_wm_table(); wipe_seen()
+for t in ("swaps", "swap_events", "swap_node_fills", "txs"): H.write("DELETE FROM %s" % t)
+OID_LF = "6" * 64; M_LF = "poa1" + "b" * 38; TK_LF = "poa1" + "c" * 38; TX_LF = "d" * 64
+H.write("INSERT INTO swaps(offer_id, maker, status, created_ts, updated, last_open_seen) VALUES(?,?,?,?,?,?)",
+        (OID_LF, M_LF, "open", T0 - 100, T0 - 100, T0 + 10 ** 7))
+H.write("INSERT INTO swap_events(txid, offer_id, kind, addr, ts, final, dropped) VALUES(?,?,?,?,?,0,0)", (TX_LF, OID_LF, "swap-fill", TK_LF, T0))
+H.write("INSERT INTO txs(id, ts, final) VALUES(?,?,1)", (TX_LF, T0))
+SI._ws38_record_watermarks(T0)   # the indexer cycle, not S.project_rows / S.statuses
+check("R5 P1-1: the indexer cycle records the maker watermark for a local-txs-only fill", AL.watermark(M_LF) is not None)
+check("R5 P1-1: the indexer cycle records the taker watermark for a local-txs-only fill", AL.watermark(TK_LF) is not None)
+# flag off: the indexer pass records nothing (byte-identical)
+off38(); reset_mem(); wipe_wm_table(); wipe_seen()
+SI._ws38_record_watermarks(T0)
+check("R5 P1-1 flag off: the indexer pass records no watermark", AL.watermark(M_LF) is None)
+
+# ----- P1-2(a): a non-"no such table" error on the first table check FAILS CLOSED -----
+on(); reset_mem(); wipe_wm_table(); wipe_seen()
+M_FC = "poa1" + "f" * 38
+with AL._lock: AL._wm.pop(M_FC, None)
+AL._WM_TABLE[0] = False   # simulate the first table check after a boot
+_orig_q1 = db.q1; _orig_write = db.write
+def _locked(*a, **k): raise RuntimeError("database is locked")
+db.q1 = _locked; db.write = _locked
+try:
+    wm_fc = AL.watermark(M_FC)
+finally:
+    db.q1 = _orig_q1; db.write = _orig_write
+AL._WM_TABLE[0] = True   # restore for the following blocks
+check("R5 P1-2a: a non-'no such table' first-check error fails closed (unprovable sentinel, pre_balance None)",
+      isinstance(wm_fc, dict) and wm_fc.get("pre_balance") is None and bool(wm_fc.get("ts")))
+out_fc = quote_out(M_FC, PRE, T0 + 30)
+SB.apply_r17_account(out_fc, M_FC, live_doc(PRE, 5, addr=M_FC), T0 + 30, 0, now=T0 + 30, nested=False)
+check("R5 P1-2a: the fail-closed sentinel marks the pre-change balance stale", out_fc["balance_stale"] is True)
+
+# ----- P1-2(b): an empty baseline cached during a restore error is RELOADED once the DB recovers -----
+on(); reset_mem(); wipe_wm_table(); wipe_seen(); prime(M_RL := "poa1" + "g" * 38, PRE, 5)
+AL.invalidate(M_RL, now=T0, ident="offer:b5:" + M_RL, signer=True)   # persists a real durable baseline PRE
+check("R5 P1-2b setup: a durable baseline PRE is persisted", (db.q1("SELECT pre_balance FROM swap_bal_wm WHERE addr=?", (M_RL,)) or {}).get("pre_balance") == PRE)
+with AL._lock: AL._wm.clear(); AL._cache.clear()   # simulate a restart
+_orig_q1 = db.q1; _orig_write = db.write
+db.q1 = _locked; db.write = _locked
+try:
+    AL.invalidate(M_RL, now=T0 + 2, ident="change:b5b:" + M_RL, signer=True)   # restore errors -> empty baseline + reload-marked
+finally:
+    db.q1 = _orig_q1; db.write = _orig_write
+with AL._lock: prov = AL._wm.get(M_RL)
+check("R5 P1-2b: an invalidation during a restore error caches an empty baseline and marks it for reload",
+      prov is not None and prov[1] is None and M_RL in AL._wm_reload)
+wm_rl = AL.watermark(M_RL)   # the DB has recovered: this read reloads the durable baseline, replacing the empty one
+check("R5 P1-2b: after DB recovery, watermark() reloads the durable baseline (not the empty one)", (wm_rl or {}).get("pre_balance") == PRE)
+check("R5 P1-2b: the reload flag is cleared once reloaded", M_RL not in AL._wm_reload)
+out_rl = quote_out(M_RL, PRE, T0 + 40)
+m_rl = SB.apply_r17_account(out_rl, M_RL, live_doc(POST, 6, addr=M_RL), T0 + 40, 0, now=T0 + 40, nested=False)
+check("R5 P1-2b: a caught-up live reading recovers to fresh after DB recovery (not stuck until a restart)", m_rl is False and out_rl["balance_stale"] is False)
+
+# ----- P1-2(c): mark_proven REBASES the durable row (does not delete it) -----
+on(); reset_mem(); wipe_wm_table(); wipe_seen(); prime(M_PC := "poa1" + "h" * 38, PRE, 5)
+AL.invalidate(M_PC, now=T0, ident="change:c5:" + M_PC, signer=True)   # a cancel-like change: baseline PRE pending 1
+out_pc = quote_out(M_PC, PRE, T0 + 20)
+SB.apply_r17_account(out_pc, M_PC, live_doc(POST, 6, addr=M_PC), T0 + 20, 0, now=T0 + 20, nested=False)   # a proven reading settles
+row_pc = db.q1("SELECT pre_balance, pending FROM swap_bal_wm WHERE addr=?", (M_PC,))
+check("R5 P1-2c: mark_proven rebases the durable row (not deletes it)", row_pc is not None)
+check("R5 P1-2c: the rebased durable row is the settled baseline (pending 0, balance POST)",
+      (row_pc or {}).get("pending") == 0 and (row_pc or {}).get("pre_balance") == POST)
+with AL._lock: AL._wm.clear(); AL._cache.clear()   # simulate a restart (the resolve() replay is skipped by the durable seen row)
+out_lag = quote_out(M_PC, PRE, T0 + 40)
+SB.apply_r17_account(out_lag, M_PC, live_doc(PRE, 5, addr=M_PC), T0 + 40, 0, now=T0 + 40, nested=False)
+check("R5 P1-2c: after a restart a laggy pre-change reading is still stale (durable rebased, not gone)", out_lag["balance_stale"] is True)
+out_st = quote_out(M_PC, PRE, T0 + 41)
+m_st = SB.apply_r17_account(out_st, M_PC, live_doc(POST, 6, addr=M_PC), T0 + 41, 0, now=T0 + 41, nested=False)
+check("R5 P1-2c: after a restart the settled reading still reads fresh", m_st is False and out_st["balance_stale"] is False)
+
+# ----- P1-3: a maker-create-then-taker-fill intermediate reading is NOT proven; the post-fill value is served -----
+on(); reset_mem(); wipe_wm_table(); wipe_seen(); prime(M_CF := "poa1" + "j" * 38, B100, 5)
+AL.invalidate(M_CF, now=T0, ident="offer:cf5:" + M_CF, signer=True)                               # maker create (nonce 5 -> 6)
+AL.invalidate(M_CF, now=T0 + 1, ident="fill:cf5:" + M_CF, signer=False, balance_after=B95)         # taker fill; expected settled 95
+wm_cf = AL.watermark(M_CF)
+check("R5 P1-3: create-then-fill stacks pending 2 / signed 1 and records the expected settled balance",
+      (wm_cf.get("pending") or 0) == 2 and wm_cf.get("signed") == 1 and wm_cf.get("exp_balance") == B95)
+out_int = quote_out(M_CF, B100, T0 + 30)
+m_int = SB.apply_r17_account(out_int, M_CF, live_doc(B90, 6, addr=M_CF), T0 + 30, 0, now=T0 + 30, nested=False)
+check("R5 P1-3: an intermediate create-only reading (90 / nonce 6) is NOT served fresh", m_int is True and out_int["balance_stale"] is True)
+check("R5 P1-3: the intermediate value is not served", out_int.get("balance") != B90)
+check("R5 P1-3: mark_proven did not settle on the intermediate reading", (AL.watermark(M_CF) or {}).get("pending") == 2)
+out_post = quote_out(M_CF, B100, T0 + 31)
+m_post = SB.apply_r17_account(out_post, M_CF, live_doc(B95, 6, addr=M_CF), T0 + 31, 0, now=T0 + 31, nested=False)
+check("R5 P1-3: the true post-fill reading (95 / nonce 6) is served fresh", m_post is False and out_post["balance_stale"] is False)
+check("R5 P1-3: the served balance is the post-fill value", out_post.get("balance") == B95)
+
+for s in (B100, B95, B90):
+    check("no em/en dash in round-5 balance literal", nodash(s))
+
 for s in (PRE, MID, POST):
     check("no em/en dash in balance literal", nodash(s))
 

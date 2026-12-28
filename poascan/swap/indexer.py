@@ -868,6 +868,70 @@ def job_node_states(now=None):
         time.sleep(0.5)
     return n
 
+def _ws38_record_watermarks(now):
+    """WS38 round-5 P1-1 (flag on only): from the INDEXER CYCLE, record the per-address balance watermark for the three
+    balance-changing transitions that were otherwise recorded only on a request-path swap read or projection, so a pure
+    balance read before any swap read never served the pre-change balance as fresh: a published escrow refund, a
+    segment-boundary refund, and a local-txs-only fill (txs.final=1 while the swap_events row is not final yet). Each goes
+    through the SAME host hook (and change_id) the request path uses, deduped per offer/tx, so this never double-counts and
+    the watermark exists before any /api/swaps read. Local reads only; bounded (published refunds + boundary-window offers
+    + the open book); never raises past each guard."""
+    # 1. published escrow refunds -> the maker's watermark (api.enrich records it on the request path; here from the cycle)
+    try:
+        refunds = H.escrow_refunds() if hasattr(H, "escrow_refunds") else {}
+    except Exception:
+        refunds = {}
+    hook = getattr(H, "note_swap_change", None)
+    if refunds and hook:
+        ids = [o for o in refunds if isinstance(o, str) and o]
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]; ph = ",".join("?" * len(chunk))
+            try:
+                for r in H.q("SELECT offer_id, maker FROM swaps WHERE offer_id IN (%s)" % ph, tuple(chunk)):
+                    if r.get("maker"):
+                        try: hook([r["maker"]], change_id="escrow:" + str(r["offer_id"]))
+                        except Exception: pass
+            except Exception:
+                pass
+    # 2. segment-boundary refunds -> the maker's watermark (state.correct records it on the request path). Reuse the EXACT
+    # detection in state._correct by passing the boundary-window candidate rows through state.correct, which fires the same
+    # note_swap_change(change_id="segref:...") hook; bounded to offers open around a cut so it is never a full-table scan.
+    try:
+        from . import state as ST
+        cuts = H.segment_cuts() if hasattr(H, "segment_cuts") else []
+    except Exception:
+        ST = None; cuts = []
+    if ST is not None and cuts:
+        try:
+            cts = [int(c["ts"]) for c in cuts if isinstance(c, dict) and c.get("ts")]
+            if cts:
+                rows = [dict(r) for r in H.q(
+                    "SELECT offer_id, maker, status, created_ts, last_open_seen, fill_txid, cancel_txid FROM swaps "
+                    "WHERE status IN ('open','expired','delisted') AND fill_txid IS NULL AND cancel_txid IS NULL "
+                    "AND COALESCE(last_open_seen,0) >= ? AND COALESCE(created_ts,0) < ?",
+                    (min(cts) - ST.OPEN_AT_CUT_S, max(cts) + 60))]
+                if rows:
+                    ST.correct(rows)   # fires note_swap_change for each segment-boundary refund (deduped per offer)
+        except Exception:
+            pass
+    # 3. local-txs-only fills -> the maker + taker watermark (store.statuses/project record it on the request path). Scan
+    # the OPEN book for an offer with a final LOCAL swap-fill (txs.final=1) whose swap_events row is not final yet, so a
+    # pure balance read before ingest_events finalizes it still finds the watermark. One batched local read; deduped per tx.
+    try:
+        from . import store as S
+        open_ids = [r["offer_id"] for r in H.q("SELECT offer_id FROM swaps WHERE status='open'") if r.get("offer_id")]
+        efids = S._event_filled_ids(open_ids) if open_ids else {}
+        if efids:
+            keys = [k for k in efids if isinstance(k, str)]
+            rows = []
+            for i in range(0, len(keys), 400):
+                chunk = keys[i:i + 400]; ph = ",".join("?" * len(chunk))
+                rows += [dict(r) for r in H.q("SELECT offer_id, maker FROM swaps WHERE offer_id IN (%s)" % ph, tuple(chunk))]
+            if rows:
+                S._note_event_fills(rows, efids)
+    except Exception:
+        pass
+
 def job_swaps():
     now = int(time.time())
     try:
@@ -879,6 +943,9 @@ def job_swaps():
         log.warning("/api/swaps: %s", e)
     ingest_events(now)
     backfill_offer_fields(now)
+    if _ws38_ix():   # WS38 round-5 P1-1 (flag off: skipped, byte-identical): record escrow/segment-refund and local-txs-only-fill watermarks from the cycle, so a pre-change balance is never served fresh before any swap read
+        try: _ws38_record_watermarks(now)
+        except Exception as e: log.warning("ws38 watermarks: %s", type(e).__name__)
     if _r17_ix():   # WS37 item 3 (flag off: skipped, byte-identical): reconcile from local evidence NOW, before the slow node reads
         try: _r17_early_local_reconcile(now)
         except Exception as e: log.warning("r17 early reconcile: %s", type(e).__name__)

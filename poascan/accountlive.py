@@ -75,6 +75,18 @@ _force_refresh = set()
 # reflects only the first of several changes is never served fresh. Written only under POASCAN_WS38_R18_FIXES (invalidate
 # records it), so with the flag off this map stays empty and the freshness rule is byte-identical to WS37.
 _wm = {}
+# WS38 round-5 P1-3: the expected address balance AFTER the newest pending change, when a caller can supply it (the
+# "expected balance effect" of a non-signer change). The maker's nonce does not advance on a taker's fill, so a live
+# reading reflecting ONLY the maker's own create cannot be told from one reflecting create+fill by nonce or by
+# "balance moved" alone; recording the expected settled balance lets the selector require the fill be reflected before
+# proving fresh. In-memory only (a restart falls back to the pre-change baseline / checkpointed proof); written only
+# under the flag (invalidate records it when balance_after is given), so with the flag off this map stays empty.
+_wm_exp = {}
+# WS38 round-5 P1-2: addresses whose in-memory watermark was written while the durable table was UNREADABLE (an empty
+# baseline, pre_balance=None). watermark() reloads the durable row for these once a read succeeds, so a real persisted
+# baseline replaces the empty one after the DB recovers (the round-4 regression: the empty baseline stuck until a
+# restart). Written only under the flag.
+_wm_reload = set()
 # WS38 item 2 (P1): the watermark is also persisted to a durable table so a restart or an eviction past ACCOUNT_MAX never
 # loses freshness protection (the Round 18 NO-GO: an in-memory-only watermark let a pre-change balance read fresh again
 # after a restart). The table is created lazily on the first persist, so with the flag off there is no schema change and
@@ -221,19 +233,29 @@ def _mark_seen(ident, now=None):
     except Exception:
         pass
 
-def _wm_restore_ex(a):
+def _wm_restore_ex(a, force=False):
     """WS38 item 2 (flag on only): load the durable watermark into memory after a restart or an eviction. Returns
     (hit, errored): hit is the (ts, pre_balance, pre_nonce, pending, signed) tuple or None; errored is True ONLY on a DB
     read error against an existing table (not the no-table / no-row cases). WS38 round-4 P1-2: the selector FAILS CLOSED
     on errored (marks the balance stale until a verified read or a successful restore) rather than fail-open to a fresh
-    pre-change balance."""
+    pre-change balance. WS38 round-5 P1-2: `force` is the empty-baseline reload path: replace an in-memory entry that was
+    written while the table was unreadable with the real persisted row once a read succeeds."""
     try:
         from . import db as _db
         if not _WM_TABLE[0]:
             _wm_ensure()   # WS38 round-4: idempotently migrate the schema (adds the signed column) before the first read
         if not _WM_TABLE[0]:
-            try: _db.q1("SELECT 1 FROM swap_bal_wm LIMIT 1"); _WM_TABLE[0] = True   # ensure's write was refused but the table may exist from a prior boot
-            except Exception: return None, False   # no table yet: there is genuinely no watermark (not an error)
+            try:
+                _db.q1("SELECT 1 FROM swap_bal_wm LIMIT 1"); _WM_TABLE[0] = True   # ensure's write was refused but the table may exist from a prior boot
+            except Exception as e:
+                # WS38 round-5 P1-2: only a genuine "no such table" is the no-watermark case (fail open is safe: nothing
+                # recorded). ANY OTHER error (a locked or corrupt DB) must FAIL CLOSED, so the selector marks the balance
+                # stale rather than serve a pre-change value as fresh (the round-4 bug treated every error as no-table).
+                if "no such table" in str(e).lower():
+                    return None, False
+                _WM_RESTORE_FAIL[0] += 1
+                log.warning("WS38 watermark table check failed for %s", a, exc_info=True)
+                return None, True
         r = _db.q1("SELECT ts, pre_balance, pre_nonce, pending, signed FROM swap_bal_wm WHERE addr=?", (a,))
     except Exception:
         # WS38 round-3 P1-2: a read error on an existing table is surfaced (not swallowed) and (round-4) fails closed.
@@ -247,7 +269,7 @@ def _wm_restore_ex(a):
            (int(_sg) if isinstance(_sg, int) and not isinstance(_sg, bool) else None))
     with _lock:
         cur = _wm.get(a)   # a concurrent invalidate may have written a fresher value between the miss and here: keep it
-        if cur is None:
+        if cur is None or force:   # WS38 round-5 P1-2: `force` replaces the provisional empty baseline with the durable row
             _wm[a] = hit; cur = hit
     return cur, False
 
@@ -282,6 +304,17 @@ def watermark(a):
     except Exception: pass
     with _lock:
         hit = _wm.get(a)
+        needs_reload = a in _wm_reload
+    if hit is not None and needs_reload:
+        # WS38 round-5 P1-2: this in-memory entry was written while the durable table was unreadable (an empty baseline,
+        # pre_balance None). Now that a read can be attempted, reload the durable row so a real persisted baseline
+        # replaces the empty one and a caught-up live reading can prove fresh again (the round-4 regression: the empty
+        # baseline stuck until a restart). On a still-failing read, keep the empty baseline (fail closed) and retry later.
+        dhit, derr = _wm_restore_ex(a, force=True)
+        if not derr:
+            with _lock:
+                _wm_reload.discard(a)
+                hit = _wm.get(a)
     if not hit:
         hit, err = _wm_restore_ex(a)   # WS38 item 2: an in-memory miss (restart or eviction) falls back to the durable table
         if err:
@@ -290,8 +323,10 @@ def watermark(a):
             return {"ts": int(time.time()), "pre_balance": None, "pre_nonce": None, "pending": 1, "signed": 0}
     if not hit:
         return None
+    with _lock:
+        exp = _wm_exp.get(a)   # WS38 round-5 P1-3: the expected settled balance after the newest change, when recorded
     return {"ts": hit[0], "pre_balance": hit[1], "pre_nonce": hit[2], "pending": (hit[3] if len(hit) > 3 else 1),
-            "signed": (hit[4] if len(hit) > 4 else None)}
+            "signed": (hit[4] if len(hit) > 4 else None), "exp_balance": exp}
 
 
 def mark_proven(a, balance, next_nonce, now=None, gen0=None):
@@ -309,12 +344,14 @@ def mark_proven(a, balance, next_nonce, now=None, gen0=None):
             return
         ts = int(_wm[a][0])   # keep the change ts (a checkpointed doc at/after it must still prove condition (a))
         _wm[a] = (ts, balance, next_nonce, 0, 0)   # settled baseline in memory: pending 0, signed 0 (an older laggy copy is still judged stale)
-    # Clear the DURABLE row so it does not linger with an inflated pending; the in-memory settled baseline still guards
-    # an older live copy this process. On an eviction/restart the durable miss reads fresh, which is correct: the reading
-    # was just proven. A later change records a fresh watermark again.
+        _wm_exp.pop(a, None)   # WS38 round-5 P1-3: the reading was proven and settled; the expected-balance gate is done
+    # WS38 round-5 P1-2: REBASE the durable row to the settled baseline (do NOT delete it). After a restart the durable
+    # restore then loads the settled baseline (pending 0), so a laggy pre-change live reading is still judged stale. The
+    # round-4 regression deleted the row, leaving the watermark None after a restart (its resolve() replay skipped by the
+    # durable seen row), and a laggy pre-change reading was then served fresh. The persist is monotonic (ts=MAX) and the
+    # CASE-WHEN keeps a newer durable baseline, so rebasing at the same ts only replaces THIS settled change. Never raises.
     try:
-        from . import db as _db
-        _db.write("DELETE FROM swap_bal_wm WHERE addr=?", (a,))
+        _wm_persist(a, ts, balance, next_nonce, 0, int(time.time() if now is None else now), 0)
     except Exception:
         pass
 
@@ -323,7 +360,7 @@ def generation(a):
     with _lock:
         return _gen.get(a, 0)
 
-def invalidate(a, now=None, ident=None, signer=None):
+def invalidate(a, now=None, ident=None, signer=None, balance_after=None):
     """WS37 item 1 (flag off: no-op): a fill touched this address, so the cached account document can no longer be served
     as fresh. Bump the generation and expire the cached entry (set fresh_until to now) while keeping the last-known
     document as a stale fallback, so the next read refreshes but a failed refresh still has a value to serve. Idempotent
@@ -335,7 +372,14 @@ def invalidate(a, now=None, ident=None, signer=None):
     is not inflated and an already fresh balance is not turned stale. `signer` is whether THIS address signed the change
     (nonce-advancing): True for the maker on an offer-create or the taker on a fill, False for a non-signer balance change
     (the maker on a taker's fill, an automatic refund); None (the default and the pre-round-4 callers) counts as a signer
-    change, so existing behaviour is unchanged. Never raises."""
+    change, so existing behaviour is unchanged.
+
+    WS38 round-5 P1-3: `balance_after` is the expected address balance once this change (and all pending before it) is
+    settled, when the caller can supply it. A non-signer change (a taker's fill on the maker) does not advance this
+    address's nonce, so a live reading reflecting only the earlier signer change (the maker's own create) cannot be told
+    from one reflecting create+fill by nonce or by "balance moved" alone; the selector then requires the served balance to
+    equal balance_after before proving fresh, so an intermediate reading is never served fresh and mark_proven never
+    settles on it. None (the default, every indexer caller) leaves the gate off, byte-identical to round-4. Never raises."""
     if not _r17_on() or not (isinstance(a, str) and a):
         return
     now = time.time() if now is None else now
@@ -402,9 +446,18 @@ def invalidate(a, now=None, ident=None, signer=None):
                 pending = 1; signed = sinc
             ts = max(int(now), int(prev[0]) if prev else 0)   # WS38 item 3: monotonic record time
             _wm[a] = (ts, pre_bal, pre_nonce, pending, signed)
+            # WS38 round-5 P1-3: record the expected settled balance for the non-signer gate when the caller supplied it;
+            # a change with no expected balance clears any stale prior expectation (the gate then falls back to round-4).
+            if balance_after is not None:
+                _wm_exp[a] = balance_after
+            else:
+                _wm_exp.pop(a, None)
+            if restore_err:
+                _wm_reload.add(a)   # WS38 round-5 P1-2: this is a provisional empty baseline (the durable table was unreadable); reload it once reads succeed
             if len(_wm) > ACCOUNT_MAX:
                 for k in sorted(_wm, key=lambda k: _wm[k][0])[:len(_wm) - ACCOUNT_MAX]:
                     _wm.pop(k, None)
+                    _wm_exp.pop(k, None); _wm_reload.discard(k)   # keep the side maps bounded with _wm
             _persist = (a, ts, pre_bal, pre_nonce, pending, int(now), signed)   # WS38 item 2: persisted below, outside the lock
         if hit is not None:
             doc = hit[1]
