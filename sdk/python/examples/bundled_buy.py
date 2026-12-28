@@ -7,9 +7,10 @@ READ FIRST, and reread the section for a call before each write (do not skim):
 
 Inject your own transport, wallet and RPC so this is testable and never hardcodes a key:
   post(req)   run an SDK-built {"method","path","headers","body"} and return the parsed JSON answer
-  wallet      your own signer: sign_message(bytes) -> (signature base58, signed_tx base64 wire bytes)
+  wallet      your own Solana signer: sign_message(bytes) -> (signature base58, signed_tx base64 wire bytes)
+  signer      your own poa1 signer hook: {"address": your poa1, "sign": payload -> base58 ed25519 signature}; signs the fill
   rpc         your own Solana RPC client
-  taker       YOUR poa1 identity (the buyer); the contract wants taker to be a poa1 address
+  taker       YOUR poa1 identity (the buyer), the same address as signer["address"]; the contract wants taker to be a poa1 address
   payer       the Solana address that pays and is the only signing wallet; never the SDK
 
 A standard-library default transport (the Python SDK has no third-party dependency, so use urllib, not requests):
@@ -23,10 +24,11 @@ A standard-library default transport (the Python SDK has no third-party dependen
         with urllib.request.urlopen(r) as resp:
             return json.loads(resp.read().decode())
 
-Emblem Wallet is the recommended noncustodial signer, run pinned, never installed globally:
+Emblem Wallet is the recommended noncustodial signer (both the Solana payment and the poa1 fill), run pinned, never
+installed globally:
   npx -y -p @emblemvault/agentwallet@3.3.0 emblemai --hustle-url https://emblemvault.ai
 
-**Never send payment outside the network. Do not retry a payment automatically.**
+**Never send payment outside the network. Do not retry a take or payment automatically.**
 """
 import base64
 import os
@@ -34,11 +36,11 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from poascan import (Client, build_v2_prepare_take, read_v2_prepare_take, plan_v2_take_payment,  # noqa: E402
-                     serialize_v2_bundled_tx, validate_v2_fill, build_v2_self_custody_take,
-                     build_v2_fee_check, read_v2_fee_check)
+                     serialize_v2_bundled_tx, build_v2_fill_envelope, sign_tx, validate_v2_signed_fill,
+                     build_v2_self_custody_take, build_v2_fee_check, read_v2_fee_check)
 
 
-def bundled_buy(post, wallet, rpc, taker, payer, client=None):
+def bundled_buy(post, wallet, signer, rpc, taker, payer, client=None):
     c = client or Client()
 
     # 1. Pick an open v2 Solana offer. POAScan list rows carry `want` as a number, so read the row's top-level chain.
@@ -63,12 +65,20 @@ def bundled_buy(post, wallet, rpc, taker, payer, client=None):
     message_bytes = base64.b64decode(built["message"])
     signature, signed_tx = wallet.sign_message(message_bytes)   # base58 signature + base64 signed wire bytes
 
-    # 5. Build and VALIDATE the signed swap-fill v2 envelope, then submit it through the node's intent path (the node
-    #    broadcasts the payment once; you never broadcast it). build_v2_self_custody_take does not validate, so check first.
-    fill = {"type": "swap-fill", "offer": offer, "v": 2, "proof": {"chain": "solana", "ref": signature, "raw": signed_tx}}
-    checked = validate_v2_fill(fill)
+    # 5. Build the swap-fill v2 ENVELOPE the node verifies (from, nonce, parents, ts, cid, sig), sign it with YOUR poa1
+    #    signer hook, validate it, then submit it once through the self-custody route (the node broadcasts the payment; you
+    #    never broadcast it). The bare {type, offer, v, proof} shape is NOT accepted by the node, so build_v2_self_custody_take
+    #    raises on it; build_v2_fill_envelope + sign_tx produce the signed envelope it wants.
+    envelope = build_v2_fill_envelope(c.minepoa, offer=offer, from_=taker, proof={"chain": "solana", "ref": signature, "raw": signed_tx})
+    if not envelope["ok"]:
+        raise RuntimeError(f"could not build the fill envelope: {envelope.get('reason')}")
+    signed = sign_tx(envelope, signer)                          # signer is YOUR poa1 key hook; the SDK never holds it
+    if signed["status"] != "signed":
+        raise RuntimeError(f"fill signing was declined or failed: {signed['status']}")
+    fill = signed["signed"]
+    checked = validate_v2_signed_fill(fill)
     if not checked["ok"]:
-        raise RuntimeError(f"fill envelope invalid: {checked['issues']}")
+        raise RuntimeError(f"fill envelope invalid: {[i['code'] for i in checked['issues']]}")
     submit = build_v2_self_custody_take(fill=fill, idempotency_key=offer)
     post(submit)                                                # or post(submit["fallback"]) when the proxy is unsupported
 

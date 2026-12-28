@@ -3967,6 +3967,492 @@
      }
     }
    }
+  },
+  {
+   "id": "ws39_vsf_full",
+   "fn": "ws39_validate_signed_fill",
+   "note": "full signed envelope passes",
+   "kwargs": {
+    "fill": {
+     "type": "swap-fill",
+     "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "v": 2,
+     "proof": {
+      "chain": "solana",
+      "ref": "5555555555555555555555555555555555555555555555555555555555555555",
+      "raw": "QQ=="
+     },
+     "from": "poa1111111111111111111111111111111",
+     "nonce": 7,
+     "parents": [],
+     "ts": 1700000000,
+     "cid": "poa-mainnet-1",
+     "sig": "3333333333333333333333333333333333333333333333333333333333333333333333333333333333333333"
+    }
+   }
+  },
+  {
+   "id": "ws39_vsf_bare",
+   "fn": "ws39_validate_signed_fill",
+   "note": "bare README shape fails all envelope fields",
+   "kwargs": {
+    "fill": {
+     "type": "swap-fill",
+     "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "v": 2,
+     "proof": {
+      "chain": "solana",
+      "ref": "5555555555555555555555555555555555555555555555555555555555555555",
+      "raw": "QQ=="
+     }
+    }
+   }
+  },
+  {
+   "id": "ws39_vsf_nosig",
+   "fn": "ws39_validate_signed_fill",
+   "note": "missing sig only",
+   "kwargs": {
+    "fill": {
+     "type": "swap-fill",
+     "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "v": 2,
+     "proof": {
+      "chain": "solana",
+      "ref": "5555555555555555555555555555555555555555555555555555555555555555",
+      "raw": "QQ=="
+     },
+     "from": "poa1111111111111111111111111111111",
+     "nonce": 7,
+     "parents": [],
+     "ts": 1700000000,
+     "cid": "poa-mainnet-1"
+    }
+   }
+  },
+  {
+   "id": "ws39_vsf_badnonce",
+   "fn": "ws39_validate_signed_fill",
+   "note": "nonce 0 fails",
+   "kwargs": {
+    "fill": {
+     "type": "swap-fill",
+     "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "v": 2,
+     "proof": {
+      "chain": "solana",
+      "ref": "5555555555555555555555555555555555555555555555555555555555555555",
+      "raw": "QQ=="
+     },
+     "from": "poa1111111111111111111111111111111",
+     "nonce": 0,
+     "parents": [],
+     "ts": 1700000000,
+     "cid": "poa-mainnet-1",
+     "sig": "3333333333333333333333333333333333333333333333333333333333333333333333333333333333333333"
+    }
+   }
+  },
+  {
+   "id": "ws39_vsf_nonobject",
+   "fn": "ws39_validate_signed_fill",
+   "note": "non-object fill",
+   "kwargs": {
+    "fill": "x"
+   }
+  },
+  {
+   "id": "ws39_env_basic",
+   "fn": "ws39_fill_envelope",
+   "note": "offline envelope (nonce+cid+ts passed); signing_text byte-identical",
+   "kwargs": {
+    "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "from": "poa1111111111111111111111111111111",
+    "proof": {
+     "chain": "solana",
+     "ref": "5555555555555555555555555555555555555555555555555555555555555555",
+     "raw": "QQ=="
+    },
+    "nonce": 7,
+    "cid": "poa-mainnet-1",
+    "ts": 1700000000
+   }
+  },
+  {
+   "id": "ws39_sc_signed",
+   "fn": "ws39_self_custody_take",
+   "note": "signed fill builds the proxy + fallback",
+   "kwargs": {
+    "fill": {
+     "type": "swap-fill",
+     "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "v": 2,
+     "proof": {
+      "chain": "solana",
+      "ref": "5555555555555555555555555555555555555555555555555555555555555555",
+      "raw": "QQ=="
+     },
+     "from": "poa1111111111111111111111111111111",
+     "nonce": 7,
+     "parents": [],
+     "ts": 1700000000,
+     "cid": "poa-mainnet-1",
+     "sig": "3333333333333333333333333333333333333333333333333333333333333333333333333333333333333333"
+    },
+    "idempotency_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   }
+  },
+  {
+   "id": "ws39_sc_bare_throws",
+   "fn": "ws39_self_custody_take",
+   "note": "bare fill throws by default",
+   "kwargs": {
+    "fill": {
+     "type": "swap-fill",
+     "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "v": 2,
+     "proof": {
+      "chain": "solana",
+      "ref": "5555555555555555555555555555555555555555555555555555555555555555",
+      "raw": "QQ=="
+     }
+    }
+   }
+  },
+  {
+   "id": "ws39_sc_bare_optout",
+   "fn": "ws39_self_custody_take",
+   "note": "bare fill passes with the opt-out",
+   "kwargs": {
+    "fill": {
+     "type": "swap-fill",
+     "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "v": 2,
+     "proof": {
+      "chain": "solana",
+      "ref": "5555555555555555555555555555555555555555555555555555555555555555",
+      "raw": "QQ=="
+     }
+    },
+    "allow_unsigned_envelope": true
+   }
+  },
+  {
+   "id": "ws39_take_nofill",
+   "fn": "ws39_take",
+   "note": "no fill is byte-identical 0.10.5 hosted body",
+   "kwargs": {
+    "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "signed_tx": "QQ==",
+    "idempotency_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   }
+  },
+  {
+   "id": "ws39_take_fill",
+   "fn": "ws39_take",
+   "note": "fill only gives {offer, fill}",
+   "kwargs": {
+    "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "fill": {
+     "type": "swap-fill",
+     "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "v": 2,
+     "proof": {
+      "chain": "solana",
+      "ref": "5555555555555555555555555555555555555555555555555555555555555555",
+      "raw": "QQ=="
+     },
+     "from": "poa1111111111111111111111111111111",
+     "nonce": 7,
+     "parents": [],
+     "ts": 1700000000,
+     "cid": "poa-mainnet-1",
+     "sig": "3333333333333333333333333333333333333333333333333333333333333333333333333333333333333333"
+    },
+    "idempotency_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   }
+  },
+  {
+   "id": "ws39_take_fill_and_tx",
+   "fn": "ws39_take",
+   "note": "fill plus matching signed_tx",
+   "kwargs": {
+    "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "fill": {
+     "type": "swap-fill",
+     "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "v": 2,
+     "proof": {
+      "chain": "solana",
+      "ref": "5555555555555555555555555555555555555555555555555555555555555555",
+      "raw": "QQ=="
+     },
+     "from": "poa1111111111111111111111111111111",
+     "nonce": 7,
+     "parents": [],
+     "ts": 1700000000,
+     "cid": "poa-mainnet-1",
+     "sig": "3333333333333333333333333333333333333333333333333333333333333333333333333333333333333333"
+    },
+    "signed_tx": "QQ==",
+    "idempotency_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   }
+  },
+  {
+   "id": "ws39_take_fill_mismatch_tx",
+   "fn": "ws39_take",
+   "note": "signed_tx different from fill.proof.raw throws",
+   "kwargs": {
+    "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "fill": {
+     "type": "swap-fill",
+     "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "v": 2,
+     "proof": {
+      "chain": "solana",
+      "ref": "5555555555555555555555555555555555555555555555555555555555555555",
+      "raw": "QQ=="
+     },
+     "from": "poa1111111111111111111111111111111",
+     "nonce": 7,
+     "parents": [],
+     "ts": 1700000000,
+     "cid": "poa-mainnet-1",
+     "sig": "3333333333333333333333333333333333333333333333333333333333333333333333333333333333333333"
+    },
+    "signed_tx": "ZZ==",
+    "idempotency_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   }
+  },
+  {
+   "id": "ws39_take_bare_throws",
+   "fn": "ws39_take",
+   "note": "bare fill throws by default",
+   "kwargs": {
+    "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "fill": {
+     "type": "swap-fill",
+     "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "v": 2,
+     "proof": {
+      "chain": "solana",
+      "ref": "5555555555555555555555555555555555555555555555555555555555555555",
+      "raw": "QQ=="
+     }
+    },
+    "idempotency_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   }
+  },
+  {
+   "id": "ws39_take_missing_both",
+   "fn": "ws39_take",
+   "note": "no fill and no signed_tx throws",
+   "kwargs": {
+    "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "idempotency_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   }
+  },
+  {
+   "id": "ws39_plan_sc",
+   "fn": "ws39_plan",
+   "note": "self-custody route, fresh ts, maker distinct",
+   "kwargs": {
+    "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "fill": {
+     "type": "swap-fill",
+     "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "v": 2,
+     "proof": {
+      "chain": "solana",
+      "ref": "5555555555555555555555555555555555555555555555555555555555555555",
+      "raw": "QQ=="
+     },
+     "from": "poa1111111111111111111111111111111",
+     "nonce": 7,
+     "parents": [],
+     "ts": 1700000000,
+     "cid": "poa-mainnet-1",
+     "sig": "3333333333333333333333333333333333333333333333333333333333333333333333333333333333333333"
+    },
+    "idempotency_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "maker": "poa1222222222222222222222222222222",
+    "node_time": 1700000050
+   }
+  },
+  {
+   "id": "ws39_plan_take_route",
+   "fn": "ws39_plan",
+   "note": "take route selection",
+   "kwargs": {
+    "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "fill": {
+     "type": "swap-fill",
+     "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "v": 2,
+     "proof": {
+      "chain": "solana",
+      "ref": "5555555555555555555555555555555555555555555555555555555555555555",
+      "raw": "QQ=="
+     },
+     "from": "poa1111111111111111111111111111111",
+     "nonce": 7,
+     "parents": [],
+     "ts": 1700000000,
+     "cid": "poa-mainnet-1",
+     "sig": "3333333333333333333333333333333333333333333333333333333333333333333333333333333333333333"
+    },
+    "idempotency_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "route": "take"
+   }
+  },
+  {
+   "id": "ws39_plan_maker_equal",
+   "fn": "ws39_plan",
+   "note": "maker equals taker fill.from rejection",
+   "kwargs": {
+    "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "fill": {
+     "type": "swap-fill",
+     "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "v": 2,
+     "proof": {
+      "chain": "solana",
+      "ref": "5555555555555555555555555555555555555555555555555555555555555555",
+      "raw": "QQ=="
+     },
+     "from": "poa1111111111111111111111111111111",
+     "nonce": 7,
+     "parents": [],
+     "ts": 1700000000,
+     "cid": "poa-mainnet-1",
+     "sig": "3333333333333333333333333333333333333333333333333333333333333333333333333333333333333333"
+    },
+    "idempotency_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "maker": "poa1111111111111111111111111111111",
+    "node_time": 1700000050
+   }
+  },
+  {
+   "id": "ws39_plan_stale_ts",
+   "fn": "ws39_plan",
+   "note": "fill ts more than 120 s from node time",
+   "kwargs": {
+    "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "fill": {
+     "type": "swap-fill",
+     "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "v": 2,
+     "proof": {
+      "chain": "solana",
+      "ref": "5555555555555555555555555555555555555555555555555555555555555555",
+      "raw": "QQ=="
+     },
+     "from": "poa1111111111111111111111111111111",
+     "nonce": 7,
+     "parents": [],
+     "ts": 1700000000,
+     "cid": "poa-mainnet-1",
+     "sig": "3333333333333333333333333333333333333333333333333333333333333333333333333333333333333333"
+    },
+    "idempotency_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "node_time": 1700000200
+   }
+  },
+  {
+   "id": "ws39_plan_payer_mismatch",
+   "fn": "ws39_plan",
+   "note": "payer not the verified chains-map address",
+   "kwargs": {
+    "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "fill": {
+     "type": "swap-fill",
+     "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "v": 2,
+     "proof": {
+      "chain": "solana",
+      "ref": "5555555555555555555555555555555555555555555555555555555555555555",
+      "raw": "QQ=="
+     },
+     "from": "poa1111111111111111111111111111111",
+     "nonce": 7,
+     "parents": [],
+     "ts": 1700000000,
+     "cid": "poa-mainnet-1",
+     "sig": "3333333333333333333333333333333333333333333333333333333333333333333333333333333333333333"
+    },
+    "idempotency_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "payer": "PA",
+    "verified_payer": "PB"
+   }
+  },
+  {
+   "id": "ws39_plan_bare",
+   "fn": "ws39_plan",
+   "note": "bare fill: envelope invalid, no request",
+   "kwargs": {
+    "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "fill": {
+     "type": "swap-fill",
+     "offer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "v": 2,
+     "proof": {
+      "chain": "solana",
+      "ref": "5555555555555555555555555555555555555555555555555555555555555555",
+      "raw": "QQ=="
+     }
+    },
+    "idempotency_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   }
+  },
+  {
+   "id": "ws39_read_401_scr",
+   "fn": "read_v2_take",
+   "note": "401 self_custody_required, sent false",
+   "kwargs": {
+    "reply": {
+     "ok": false,
+     "code": "self_custody_required",
+     "sent": false
+    },
+    "status": 401
+   }
+  },
+  {
+   "id": "ws39_read_502_unknown",
+   "fn": "read_v2_take",
+   "note": "502 upstream: outcome unknown",
+   "kwargs": {
+    "reply": {
+     "ok": false,
+     "code": "upstream"
+    },
+    "status": 502
+   }
+  },
+  {
+   "id": "ws39_read_429_retry",
+   "fn": "read_v2_take",
+   "note": "429 rate limited with retry_after",
+   "kwargs": {
+    "reply": {
+     "ok": false,
+     "code": "rate_limited",
+     "retry_after": 5
+    },
+    "status": 429
+   }
+  },
+  {
+   "id": "ws39_read_bad_fill",
+   "fn": "read_v2_take",
+   "note": "400 bad_fill: nothing sent",
+   "kwargs": {
+    "reply": {
+     "ok": false,
+     "code": "bad_fill"
+    },
+    "status": 400
+   }
   }
  ]
 }
