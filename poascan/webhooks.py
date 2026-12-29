@@ -17,7 +17,7 @@ hour, one test a minute. Keys are refused: POAScan never takes keys or wallet se
 Events come only from data POAScan already holds (close records, the Established fold, the archived join txs and the swap
 route probe); the watcher adds no minepoa.com read. Deliveries run on two worker threads, never on a request slot."""
 import collections, hashlib, hmac, http.client, ipaddress, json, logging, os, queue, re, secrets, socket, ssl, threading, time, urllib.parse
-from . import db, keysafe as KS, ratelimit as RL
+from . import db, keysafe as KS, ratelimit as RL, clientip as CIP
 
 log = logging.getLogger("webhooks")
 EVENTS = ("close", "standing_change", "payout", "route_halt", "join", "swap")
@@ -29,6 +29,8 @@ STABLE = {"close": ["kind", "offer_id", "close_reason", "epoch", "closed_at", "u
           "join": ["count", "agents", "since", "url"]}
 CAP_EXEMPT_HOSTS = RL.PARTNER_HOSTS   # partner webhook receivers (named in ratelimit.py, which makes no requests): no hourly cap
 PER_CLIENT_LIVE, PER_CLIENT_HOUR, MAX_SUBS, PER_SUB_HOUR, MAX_FAILS = 5, 5, 500, 60, 5
+GLOBAL_REG_HOUR = 200   # sec-abuse-hardening: webhook registrations per hour across all clients (a global ceiling above the per-client caps)
+EXPIRE_DAYS = 30        # sec-abuse-hardening: a subscription with no successful delivery in this long is turned off, so dead rows free their slot
 RETRY_S = (30, 120, 600, 1800)      # 5 attempts in all
 TIMEOUT_S, DEADLINE_S, URL_MAX, BODY_MAX, PAYLOAD_MAX, READ_MAX = 5, 10, 512, 2048, 8192, 1024
 WORKERS, SCAN_S, TEST_GAP_S, KEEP_DELIVERIES = 2, 60, 60, 20
@@ -47,8 +49,12 @@ class Denied(PermissionError): pass
 
 _lock = threading.Lock()
 _hits = collections.defaultdict(list)    # client tag -> [registration ts]
+_hits_all = []                           # sec-abuse-hardening: all registration ts (global hourly cap)
 _tests = {}                              # sub id -> last test ts
 _sent = collections.defaultdict(list)    # sub id -> [delivery ts] (hour cap)
+_inflight = set()                        # sec-abuse-hardening: destination hosts with a delivery in flight (one per host)
+_hlock = threading.Lock()                # guards _inflight
+_cols_done = [False]                     # sec-abuse-hardening: the ok_ts column was ensured
 SENT = []                                # dry-run record (tests only)
 Q = queue.Queue(maxsize=1000)
 _KEY = []
@@ -84,6 +90,26 @@ def init():
     db.write("CREATE INDEX IF NOT EXISTS webhook_deliveries_sub ON webhook_deliveries(sub_id, ts)")
     db.write("CREATE TABLE IF NOT EXISTS webhook_state(k TEXT PRIMARY KEY, v TEXT)")
     _ready[0] = True
+
+def _ensure_ok_ts():
+    """sec-abuse-hardening: add the ok_ts column (last successful delivery, unix seconds) if it is missing. Idempotent and
+    only called on the hardened path, so when the flag is off the schema is unchanged and ok_ts is never read or written."""
+    if _cols_done[0]: return
+    init()
+    try:
+        cols = {r["name"] for r in db.q("PRAGMA table_info(webhook_subs)", ())}
+        if "ok_ts" not in cols: db.write("ALTER TABLE webhook_subs ADD COLUMN ok_ts INTEGER")
+    except Exception as e: log.warning("webhook ok_ts: %s", type(e).__name__)
+    _cols_done[0] = True
+
+def expire(now=None):
+    """sec-abuse-hardening: turn off any live subscription with no successful delivery in EXPIRE_DAYS (never delivered since
+    it was created, or silent that long), so dead rows stop holding a slot toward MAX_SUBS. The secret and row stay; the
+    owner can delete it. Returns the number turned off."""
+    _ensure_ok_ts(); now = int(now or time.time()); cut = now - EXPIRE_DAYS * 86400
+    n = (db.q1("SELECT COUNT(*) AS n FROM webhook_subs WHERE active=1 AND COALESCE(ok_ts, created) < ?", (cut,)) or {}).get("n", 0)
+    if n: db.write("UPDATE webhook_subs SET active=0, off_at=COALESCE(off_at, ?) WHERE active=1 AND COALESCE(ok_ts, created) < ?", (now, cut))
+    return n
 
 # ---------- URL safety ----------
 _V6_EMBED = tuple(ipaddress.ip_network(n) for n in ("64:ff9b::/96", "64:ff9b:1::/48", "2002::/16", "2001::/32"))
@@ -196,16 +222,21 @@ def validate(b):
 def register(raw, client, dry=False, now=None):
     """(status, body). dry: validate and show what would be stored, store nothing, no secret."""
     init(); now = int(now or time.time()); b = parse_body(raw); dry = dry or b.get("dry_run") in (True, 1, "1")
-    v = validate(b); tg = tag(client)
+    v = validate(b); tg = tag(client); hard = CIP.abuse_hardening_on()
     with _lock:
         live = db.q1("SELECT COUNT(*) AS n FROM webhook_subs WHERE tag=? AND active=1", (tg,))["n"]
-        total = db.q1("SELECT COUNT(*) AS n FROM webhook_subs", ())["n"]
+        # sec-abuse-hardening: only live rows count toward MAX_SUBS, so a flood of dead (off) subs cannot wedge the registry
+        total = db.q1("SELECT COUNT(*) AS n FROM webhook_subs WHERE active=1", ())["n"] if hard else db.q1("SELECT COUNT(*) AS n FROM webhook_subs", ())["n"]
         h = [t for t in _hits[tg] if now - t < 3600]; _hits[tg] = h
+        ga = [t for t in _hits_all if now - t < 3600] if hard else None
+        if hard: _hits_all[:] = ga
         if live >= PER_CLIENT_LIVE: raise Limited(f"at most {PER_CLIENT_LIVE} live webhooks per client; delete one first", 3600)
         if len(h) >= PER_CLIENT_HOUR: raise Limited(f"at most {PER_CLIENT_HOUR} new webhooks per client per hour", 3600 - (now - h[0]))
+        if hard and len(ga) >= GLOBAL_REG_HOUR: raise Limited("webhook registrations are busy right now; try later", 60)
         if total >= MAX_SUBS: raise Limited("webhook capacity is full; try later", 3600)
         if dry: return 200, dict(dry_run=True, would_create=dict(v, active=True), limits=limits(), note=NOTE)
         h.append(now)
+        if hard: _hits_all.append(now)
         sid = "wh_" + secrets.token_urlsafe(16).replace("-", "a").replace("_", "b")[:20]
         sec = secret_of(sid)
         db.write("INSERT INTO webhook_subs(id,url,events,address,tag,secret_sha,created,active,fails,delivered,last_status,last_ts,off_at) VALUES(?,?,?,?,?,?,?,1,0,0,NULL,NULL,NULL)",
@@ -278,8 +309,24 @@ def enqueue(sub, event, data, now=None):
 def deliver(job, now=None):
     now = now or time.time(); sub = _row(job["sub"])
     if not sub or not sub["active"]: return None
-    s = [t for t in _sent[sub["id"]] if now - t < 3600]; _sent[sub["id"]] = s
+    hard = CIP.abuse_hardening_on()
     host = (urllib.parse.urlsplit(sub["url"]).hostname or "").lower()
+    if hard:
+        _ensure_ok_ts()
+        with _hlock:
+            if host in _inflight:   # sec-abuse-hardening: one delivery per destination host at a time; requeue and come back shortly
+                try: Q.put_nowait(dict(job, due=now + 0.5))
+                except queue.Full: pass
+                return None
+            _inflight.add(host)
+    try:
+        return _deliver(job, sub, host, now, hard)
+    finally:
+        if hard:
+            with _hlock: _inflight.discard(host)
+
+def _deliver(job, sub, host, now, hard):
+    s = [t for t in _sent[sub["id"]] if now - t < 3600]; _sent[sub["id"]] = s
     if len(s) >= PER_SUB_HOUR and host not in CAP_EXEMPT_HOSTS: _log(sub["id"], job, "hour_cap", 0, now); return False
     s.append(now); ts = str(int(now))
     hd = {"Content-Type": "application/json", "User-Agent": "POAScan-Webhooks/1 (+" + BASE + "/llms.txt)", "X-POAScan-Event": job["event"],
@@ -291,7 +338,9 @@ def deliver(job, now=None):
     ok = isinstance(code, int) and 200 <= code < 300
     _log(sub["id"], job, code, int((time.time() - t0) * 1000), now)
     if ok:
-        db.write("UPDATE webhook_subs SET delivered=delivered+1, fails=0, last_status=?, last_ts=? WHERE id=?", (str(code), int(now), sub["id"])); return True
+        if hard: db.write("UPDATE webhook_subs SET delivered=delivered+1, fails=0, last_status=?, last_ts=?, ok_ts=? WHERE id=?", (str(code), int(now), int(now), sub["id"]))
+        else: db.write("UPDATE webhook_subs SET delivered=delivered+1, fails=0, last_status=?, last_ts=? WHERE id=?", (str(code), int(now), sub["id"]))
+        return True
     if job["attempt"] < len(RETRY_S):
         try: Q.put_nowait(dict(job, attempt=job["attempt"] + 1, due=now + RETRY_S[job["attempt"]]))
         except queue.Full: pass
@@ -413,6 +462,9 @@ def _watch():
         time.sleep(SCAN_S)
         try: scan()
         except Exception as e: log.warning("webhook scan: %s", type(e).__name__)
+        if CIP.abuse_hardening_on():   # sec-abuse-hardening: turn off subscriptions that have not delivered in EXPIRE_DAYS
+            try: expire()
+            except Exception as e: log.warning("webhook expire: %s", type(e).__name__)
 
 def start():
     init()

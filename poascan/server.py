@@ -2089,7 +2089,13 @@ class H(BaseHTTPRequestHandler):
         ok, wait = EVENT_LIMIT.allow(self.limiter_key())
         if not ok: return self.send(429, "", TXT, dict(hd, **{"Retry-After": str(wait)}))
         org = self.headers.get("Origin")
-        if org and org != "null":
+        if CIP.abuse_hardening_on():
+            # sec-abuse-hardening (flag off: unchanged): a real prompt-button click is a fetch from the page, which carries a
+            # same-site Origin. Requiring one keeps a scripted no-Origin POST from inflating the human click counters.
+            if not org or org == "null": return self.send(403, "", TXT, hd)
+            oh = (urllib.parse.urlsplit(org).hostname or "").lower(); host = (self.headers.get("Host") or "").split(":")[0].lower()
+            if oh != host and oh not in VS.OWN_HOSTS: return self.send(403, "", TXT, hd)
+        elif org and org != "null":
             oh = (urllib.parse.urlsplit(org).hostname or "").lower(); host = (self.headers.get("Host") or "").split(":")[0].lower()
             if oh != host and oh not in VS.OWN_HOSTS: return self.send(403, "", TXT, hd)
         n = self.headers.get("Content-Length") or ""
@@ -2159,7 +2165,12 @@ class H(BaseHTTPRequestHandler):
     def webhooks_write(self, method, pth):
         """1.26.457 (API review P7): POST /api/v1/webhooks registers; POST .../{id}/test pings; DELETE .../{id} removes.
         Bodies are small JSON, keys are refused, ?dry_run=1 checks without a change. The secret rides only in X-POAScan-Secret."""
-        hd = {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"}
+        # sec-abuse-hardening (flag off: unchanged): no Access-Control-Allow-Origin, so a browser on another origin can never
+        # read the register response (which carries the signing secret once). Paired with the application/json requirement
+        # below, which forces a CORS preflight that do_OPTIONS does not answer, a web page cannot register from a visitor IP.
+        hard = CIP.abuse_hardening_on()
+        hd = {"X-API-Version": AG.VERSION, "Cache-Control": "no-store"}
+        if not hard: hd["Access-Control-Allow-Origin"] = "*"
         p = "/api/" + pth[len(AG.API_PREFIX) + 1:] if pth.startswith(AG.API_PREFIX + "/") else pth
         qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         if set(qs) - {"dry_run"}: return self.send(400, json.dumps({"error": "only dry_run is a query parameter; the secret goes in X-POAScan-Secret"}), "application/json", hd)
@@ -2169,6 +2180,9 @@ class H(BaseHTTPRequestHandler):
         m = re.match(r"^/api/webhooks/([^/]+)(/test)?$", p)
         try:
             if method == "POST" and p == "/api/webhooks":
+                if hard:
+                    ct = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                    if ct != "application/json": return self.send(415, json.dumps({"error": "Content-Type: application/json required"}), "application/json", hd)
                 n = self.headers.get("Content-Length") or ""
                 if not n.isdigit(): return self.send(411, json.dumps({"error": "Content-Length required"}), "application/json", hd)
                 if int(n) > WH.BODY_MAX: return self.send(413, json.dumps({"error": f"body over {WH.BODY_MAX} bytes"}), "application/json", hd)
@@ -3574,7 +3588,11 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, blob[0], blob[1], {"Cache-Control": IMMUTABLE})
             if path.startswith("/static/"):
                 f = os.path.normpath(os.path.join(STATIC, path[8:]))
-                if not f.startswith(os.path.normpath(STATIC)) or not os.path.isfile(f): return self.send(404, "not found", "text/plain")
+                snorm = os.path.normpath(STATIC)
+                # sec-abuse-hardening (flag off: the original prefix match): a bare startswith also accepts a sibling like
+                # "<STATIC>-secret/...", so require the path to be STATIC itself or sit under STATIC + os.sep.
+                contained = (f == snorm or f.startswith(snorm + os.sep)) if CIP.abuse_hardening_on() else f.startswith(snorm)
+                if not contained or not os.path.isfile(f): return self.send(404, "not found", "text/plain")
                 ct = {".ico": "image/x-icon", ".webmanifest": "application/manifest+json", ".woff2": "font/woff2"}.get(os.path.splitext(f)[1]) or mimetypes.guess_type(f)[0] or "application/octet-stream"
                 return self.send(200, open(f, "rb").read(), ct, {"Cache-Control": IMMUTABLE if "v" in qs else "public, max-age=3600"})
             if path in ROOT_FILES:

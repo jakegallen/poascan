@@ -369,3 +369,8 @@ swap_rc_lru_test.py
 swap_events_fast_test.py
 swap_pnl_fast_test.py
 swap_receipt_sql_test.py
+sec_limiter_test.py
+sec_live_hub_test.py
+sec_webhooks_test.py
+sec_checkin_test.py
+sec_server_guards_test.py
