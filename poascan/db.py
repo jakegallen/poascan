@@ -419,6 +419,15 @@ def _clean(a):
     return _KS.redact(a) if isinstance(a, str) else a
 
 GEN = [0]   # bumped on every write; short read memos (maint.grading_state) key on it so a write is seen at once
+SWAP_GEN = [0]   # perf-memory-hotpath: a monotonic generation bumped ONLY when a write touches a swap table
+                 # (swaps / swap_events / swap_node_fills). swap/api._version() keys on this under
+                 # POASCAN_SWAP_VER_GEN instead of per-read COUNT/SUM/MAX full scans, so a fx/tx/fetch_log
+                 # write does not invalidate the swap read cache. Additive: nothing reads it with the flag off.
+def swap_gen():
+    return SWAP_GEN[0]
+def _bump_swap_gen(sql):
+    if isinstance(sql, str) and "swap" in sql:   # over-bump (never under-bump) is safe: at worst one extra rebuild
+        SWAP_GEN[0] += 1
 
 BIG_ARG = 1 << 20
 
@@ -465,7 +474,7 @@ def write(sql, args=(), many=False):
             if _w > WLOCK_WARN_S:
                 import logging
                 logging.getLogger("poascan.db").warning("write-lock wait %.1fs on a background write", _w)
-        GEN[0] += 1; c = _big_conn() if big else conn()
+        GEN[0] += 1; _bump_swap_gen(sql); c = _big_conn() if big else conn()
         try:
             if many: c.executemany(sql, args)
             else: c.execute(sql, args)
@@ -480,7 +489,7 @@ def try_write(sql, args=(), many=False):
     try:
         args = [_clean(r) for r in args] if many else _clean(args)
         big = _has_big(args, many)
-        GEN[0] += 1; c = _big_conn() if big else conn()
+        GEN[0] += 1; _bump_swap_gen(sql); c = _big_conn() if big else conn()
         try:
             if many: c.executemany(sql, args)
             else: c.execute(sql, args)
@@ -498,7 +507,9 @@ def write_tx(stmts):
     nowait = _req_nowait()
     if not _wlock.acquire(blocking=not nowait): return False
     try:
-        GEN[0] += 1; c = _big_conn() if big else conn()
+        GEN[0] += 1
+        for sql, _a, _m in stmts: _bump_swap_gen(sql)
+        c = _big_conn() if big else conn()
         try:
             for sql, args, many in stmts:
                 if many:

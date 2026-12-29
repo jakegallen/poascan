@@ -110,6 +110,10 @@ def fill_evidence():
 def blob_ts(kind):
     """When the host last stored a blob (no JSON parse)."""
     r = _db.q1("SELECT ts FROM blobs WHERE kind=?", (kind,)); return r["ts"] if r else None
+def swap_gen():
+    """perf-memory-hotpath: a monotonic generation bumped only when a write touches a swap table. swap/api._version()
+    keys on this under POASCAN_SWAP_VER_GEN instead of per-read COUNT/SUM/MAX full scans over swaps + swap_events."""
+    return _db.swap_gen()
 def swap_flag():
     """POASwap's swap flag as POAScan reads it (poascan/swapflag.py): status, available, url, message, source, fetched_at.
     A host without this hook keeps the module's own minepoa.com read."""

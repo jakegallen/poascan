@@ -58,6 +58,18 @@ def init(conn):
         conn.execute("UPDATE swap_events SET final=1, checked=0 WHERE txid IN (SELECT id FROM txs WHERE final=1)")
         conn.execute("UPDATE swap_events SET final=0, first_seen=COALESCE(ts, 0) WHERE final IS NULL")
         conn.execute("UPDATE swap_events SET first_seen=COALESCE(first_seen, ts, 0)")
+    # perf-memory-hotpath (fix 2): indexes for the swap read hot paths. Idempotent and additive (output unchanged,
+    # only faster); created after the ALTERs above so final/dropped exist. swap_events(offer_id,kind) and
+    # (kind,final,dropped) back the per-offer event reads and the receipt_signed/fill_submitted membership scans;
+    # swaps(maker)/(taker) back the address and pnl reads; swaps(updated) backs the change watermark.
+    for ddl in (
+        "CREATE INDEX IF NOT EXISTS idx_swap_events_offer_kind ON swap_events(offer_id, kind)",
+        "CREATE INDEX IF NOT EXISTS idx_swap_events_kind_final_dropped ON swap_events(kind, final, dropped)",
+        "CREATE INDEX IF NOT EXISTS idx_swaps_maker ON swaps(maker)",
+        "CREATE INDEX IF NOT EXISTS idx_swaps_taker ON swaps(taker)",
+        "CREATE INDEX IF NOT EXISTS idx_swaps_updated ON swaps(updated)",
+    ):
+        conn.execute(ddl)
 
 def effective(r, now=None):
     """Read-time status (SC-006): an open or delisted offer past its expires_ts reads as expired, even between book reads.

@@ -1328,7 +1328,43 @@ _rc, _rc_lock, _rc_build = {}, threading.Lock(), {}
 
 class Busy(Exception): pass   # raised when a cold build is held past BUILD_WAIT with no cached copy available
 
+# perf-memory-hotpath (fix 2): off by default _version() runs COUNT/SUM/MAX full scans over swaps + swap_events on
+# EVERY read and folds fetch_log.last_ok/last_err (which move on every upstream poll, so each poll evicted a fresh
+# /api/swaps copy). With POASCAN_SWAP_VER_GEN=1 it keys on a monotonic swap-table write generation (db.swap_gen via
+# the host hook) memoized at most once a second, folds the SAME flag/overlay/ingested/blob signatures, and does NOT
+# fold the fetch timestamps. A swap write still bumps the generation (so a cached copy is never served past a swap
+# change), while an fx/tx/fetch_log write no longer invalidates it. Flag off: the original path below runs, byte-identical.
+_VER_GEN = os.environ.get("POASCAN_SWAP_VER_GEN", "") not in ("", "0", "false", "False")
+_ver_memo = [0.0, None]   # (computed_at, version) ; guarded by _ver_memo_lock
+_ver_memo_lock = threading.Lock()
+_VER_MEMO_TTL = 1.0       # recompute the generation version at most once a second
+
+def _version_gen():
+    """The cheap generation-keyed swap cache version (POASCAN_SWAP_VER_GEN on). Memoized at most once a second."""
+    now = time.time()
+    with _ver_memo_lock:
+        if _ver_memo[1] is not None and now - _ver_memo[0] < _VER_MEMO_TTL:
+            return _ver_memo[1]
+    if _r11() and hasattr(H, "swap_flag_content_version"):
+        flagv = H.swap_flag_content_version()
+    else:
+        flagv = H.swap_flag_version() if hasattr(H, "swap_flag_version") else None
+    g = H.swap_gen() if hasattr(H, "swap_gen") else None
+    ver = ("gen", g,
+           tuple(H.blob_ts(k) for k in ("fx", "chains", "status", "epochs")) if hasattr(H, "blob_ts") else None,
+           flagv)
+    if _r8_or_r9():
+        ver = ver + (_ingested_sig(),)   # in-memory remembered-ingested set (no DB scan)
+    if _r10():
+        ver = ver + (_overlay_sig(),)    # in-memory detail overlay (no DB scan)
+    # the r16 node-fill fold is subsumed by swap_gen: a swap_node_fills write bumps the generation too.
+    with _ver_memo_lock:
+        _ver_memo[0], _ver_memo[1] = now, ver
+    return ver
+
 def _version():
+    if _VER_GEN:
+        return _version_gen()
     v = H.q1("SELECT (SELECT MAX(updated) FROM swaps) AS u, (SELECT COUNT(*) FROM swaps) AS n, (SELECT COUNT(*) FROM swap_events) AS e, "
              "(SELECT COALESCE(SUM(final), 0) FROM swap_events) AS f, (SELECT COALESCE(SUM(dropped), 0) FROM swap_events) AS d") or {}
     fl = H.fetch_log(C.SWAPS_EP)
