@@ -1,5 +1,5 @@
 """The module's own tables. The host database creates them through init() (called from the host's db.init)."""
-import json, re, time
+import json, os, re, time
 from . import host as H
 
 def _r15():
@@ -58,6 +58,23 @@ def init(conn):
         conn.execute("UPDATE swap_events SET final=1, checked=0 WHERE txid IN (SELECT id FROM txs WHERE final=1)")
         conn.execute("UPDATE swap_events SET final=0, first_seen=COALESCE(ts, 0) WHERE final IS NULL")
         conn.execute("UPDATE swap_events SET first_seen=COALESCE(first_seen, ts, 0)")
+    # perf-memory-hotpath (fix 2): indexes for the swap read hot paths. Idempotent and additive (output unchanged,
+    # only faster); created after the ALTERs above so final/dropped exist. swap_events(offer_id,kind) and
+    # (kind,final,dropped) back the per-offer event reads and the receipt_signed/fill_submitted membership scans;
+    # swaps(maker)/(taker) back the address and pnl reads; swaps(updated) backs the change watermark.
+    for ddl in (
+        "CREATE INDEX IF NOT EXISTS idx_swap_events_offer_kind ON swap_events(offer_id, kind)",
+        "CREATE INDEX IF NOT EXISTS idx_swap_events_kind_final_dropped ON swap_events(kind, final, dropped)",
+        "CREATE INDEX IF NOT EXISTS idx_swaps_maker ON swaps(maker)",
+        "CREATE INDEX IF NOT EXISTS idx_swaps_taker ON swaps(taker)",
+        "CREATE INDEX IF NOT EXISTS idx_swaps_updated ON swaps(updated)",
+        # fix 4: the events feed orders/filters on the greatest per-offer change ts; an expression index on the exact
+        # (deterministic) expression lets that MAX(COALESCE(...)) query use an index instead of a full table scan.
+        "CREATE INDEX IF NOT EXISTS idx_swaps_change_ts ON swaps("
+        "MAX(COALESCE(created_ts,0), COALESCE(node_state_ts,0), COALESCE(payment_landed_at,0), "
+        "COALESCE(fill_ts,0), COALESCE(cancel_ts,0), COALESCE(expires_ts,0)))",
+    ):
+        conn.execute(ddl)
 
 def effective(r, now=None):
     """Read-time status (SC-006): an open or delisted offer past its expires_ts reads as expired, even between book reads.
@@ -403,9 +420,25 @@ def _has_receipt(body):
     if not isinstance(b, dict): return False
     p = b.get("proof") if isinstance(b.get("proof"), dict) else {}
     return any(isinstance(src.get(k), str) and src[k] for src in (b, p) for k in RECEIPT_KEYS)
+
+# perf-memory-hotpath (fix 3). Off by default receipt_signed() pulls every final swap-fill body out of SQLite and
+# runs json.loads on each one on EVERY /api/swaps build. With POASCAN_SWAP_ENRICH_FAST=1 the same set is computed
+# with one indexed query that tests the four receipt-signature paths with json_extract, so no fill body crosses into
+# Python. The predicate is the exact equivalent of _has_receipt (a non-empty text at $.recv_sig, $.receipt_sig,
+# $.proof.recv_sig or $.proof.receipt_sig), guarded by json_valid so a malformed body is excluded, as json.loads
+# would fail it. Off by default the Python path runs, byte-identical to origin/main.
+_ENRICH_FAST = os.environ.get("POASCAN_SWAP_ENRICH_FAST", "") not in ("", "0", "false", "False")
+_RECEIPT_SQL = (
+    "SELECT DISTINCT offer_id FROM swap_events WHERE kind='swap-fill' AND final=1 AND COALESCE(dropped,0)=0 "
+    "AND COALESCE(json_valid(json),0)=1 AND ("
+    + " OR ".join("(typeof(json_extract(json,'%s'))='text' AND length(json_extract(json,'%s'))>0)" % (p, p)
+                  for p in ("$.recv_sig", "$.receipt_sig", "$.proof.recv_sig", "$.proof.receipt_sig"))
+    + ")")
 def receipt_signed():
     """Offer ids with a finalized swap-fill tx (not dropped) that carries the seller's receipt signature. A fill that never
     finalized does not count."""
+    if _ENRICH_FAST:
+        return {e["offer_id"] for e in H.q(_RECEIPT_SQL)}
     return {e["offer_id"] for e in H.q("SELECT offer_id, json FROM swap_events WHERE kind='swap-fill' AND final=1 AND dropped=0") if _has_receipt(e.get("json"))}
 def fill_submitted():
     """Offer ids with any archived swap-fill tx that is not dropped (final or not)."""
