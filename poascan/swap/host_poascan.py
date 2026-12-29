@@ -124,6 +124,13 @@ def swap_flag_content_version():
     for the Round 11 swap cache version so a per-read poll no longer evicts a fresh /api/swaps or detail copy."""
     from .. import swapflag as _F
     return _F.content_version()
+def swap_v1_launch_off():
+    """WS41 PR 436 round 2 M3: True when POASwap's cached launch flag says v1 is off (code "v1_off"), the same copy
+    server._v1_launch_off reads. The swap module reads this through the host door (swap/api.py may not `from ..` import
+    swapflag directly: the swap-boundary smoke check forbids a host import outside host*.py). Read-only from the swapflag
+    copy POAScan already polls; no new upstream read."""
+    from .. import swapflag as _F
+    return _F.current().get("code") == "v1_off"
 def swap_v2_on():
     """WS9 (POASCAN_SWAP_V2, off by default): whether the attested swap v2 version/release_mode fields are exposed on
     the swap rows. A host without this hook reads off (no v2 fields)."""

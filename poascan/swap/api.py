@@ -1551,10 +1551,11 @@ def _ws41_etag(body):
 def _v1_off():
     """PR 436 round 2 M3: True when POASwap's cached launch flag says v1 is off (code 'v1_off'), the same copy
     server._v1_launch_off reads. Used to hide OPEN v1 offers from the prebuilt full list so the unfiltered body matches
-    what swap_filter serves for ?status=open. Read-only from the swapflag copy POAScan already polls; never raises."""
+    what swap_filter serves for ?status=open. Read through the host door (H.swap_v1_launch_off), never a direct `..`
+    import here (the swap-boundary check forbids a host import outside host*.py). Read-only from the swapflag copy
+    POAScan already polls; a host without the hook reads off; never raises."""
     try:
-        from .. import swapflag as _F
-        return _F.current().get("code") == "v1_off"
+        return bool(H.swap_v1_launch_off())
     except Exception:
         return False
 
