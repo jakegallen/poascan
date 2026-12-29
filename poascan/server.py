@@ -2899,6 +2899,11 @@ class H(BaseHTTPRequestHandler):
         rk = self._ws42_coalesce_key()
         if rk is None:
             return False
+        if not AG.meta_fresh():
+            # WS42 item 4 (round 2): a cache-only serve builds its response from the AG.meta() snapshot. When that
+            # snapshot is missing or older than STALE_AFTER_S, take the normal gated path instead, so it is rebuilt
+            # under a slot and stale metadata is never served as current (and a missing snapshot does not 503-loop).
+            return False
         key, ttl, args, seg = rk
         if A.peek_fresh(key, ttl, *args, segment=seg):
             self._ws42_serve_cached(fn); return True

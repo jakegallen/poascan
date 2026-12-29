@@ -145,7 +145,7 @@ def replay():
     T20._ensure()
     T721._ensure()
     with LOCK:
-        gen0 = _pending_gen()   # WS42 item 6: capture the generation before _replay reads the ops
+        gen0 = _pending_gen() if WS42.on() else 0   # WS42 item 6: capture the generation before _replay reads the ops (flag off: no extra blob read, byte-identical)
         out = _replay()
     _clear_pending_if(gen0)   # clear only if no newer change was recorded during the replay (no-op with the flag off)
     return out

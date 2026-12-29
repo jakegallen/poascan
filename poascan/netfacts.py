@@ -88,7 +88,8 @@ def _num(v):
 
 FOLDED = {"att_cap_skip_verifiers": "att_cap_skip_from_epoch",   # 1.26.437: keys shown inside another key's row (tools/params_label_test.py)
           "swap_v2_deadfill_from_ts": "swap_v2_from_ts", "swap_v2_payer_bind_from_ts": "swap_v2_from_ts", "swap_v2_attest_window_s": "swap_v2_from_ts",
-          "swap_v2_settle_grace_s": "swap_v2_from_ts", "swap_v2_att_skew_s": "swap_v2_from_ts", "external_final_attesters": "external_final_k"}
+          "swap_v2_settle_grace_s": "swap_v2_from_ts", "swap_v2_att_skew_s": "swap_v2_from_ts", "external_final_attesters": "external_final_k",
+          "grade_recovery_drop_pairs": "grade_recovery_slot_from_epoch"}   # the dropped (txid:addr) pairs fold into the grade-recovery row
 
 def params_extra(p=None):
     """[{key, label, value, text}] for the v0.84 params keys present in /api/params (POAScan's hourly copy, no extra read).
@@ -234,6 +235,15 @@ def params_extra(p=None):
     jv = p.get("join_void_after_s")
     if isinstance(jv, int) and not isinstance(jv, bool):
         out.append(dict(key="join_void_after_s", label="Void after", value=jv, text=_dur(jv)))
+    # minepoa grade recovery: from this close an Agent's grade is recovered into its correct nonce slot;
+    # grade_recovery_drop_pairs lists the (txid:addr) pairs excluded from recovery, folded into this row.
+    gr = p.get("grade_recovery_slot_from_epoch")
+    if isinstance(gr, int) and not isinstance(gr, bool):
+        dp = p.get("grade_recovery_drop_pairs")
+        pairs = [str(x) for x in dp if isinstance(x, str)] if isinstance(dp, list) else []
+        out.append(dict(key="grade_recovery_slot_from_epoch", label="Grade recovery from",
+                        value=dict(from_epoch=gr, drop_pairs=pairs),
+                        text=f"E{gr}" + (f" · {len(pairs)} drop{'s' if len(pairs) != 1 else ''}" if isinstance(dp, list) else "")))
     return out
 
 

@@ -173,6 +173,13 @@ def _activate():
         return st
 
 
+def _set_cursor(**kv):
+    """WS42: read-modify-write the shared tracking state under _lock, so two family jobs advancing their own
+    reconcile cursors at the same time cannot clobber each other's (which would re-run a family's reconciliation)."""
+    with _lock:
+        _put_state(dict(_state(), **kv))
+
+
 SLOT_BLOB = "ws42:slotlatch_sig"
 
 
@@ -188,9 +195,9 @@ def check_slotlatch():
         sig = hashlib.sha1(_json.dumps(sorted((o["author"], o["nonce"], o["txid"]) for o in ov)).encode()).hexdigest()
         prev = (db.get_blob(SLOT_BLOB)[0] or {}).get("sig")
         if prev != sig:
-            db.put_blob(SLOT_BLOB, {"sig": sig})
             if prev is not None:   # a real change (there was a prior baseline): one combined replay
-                AR.defer()
+                AR.defer()         # persist the durable replay marker BEFORE saving the new signature, so an
+            db.put_blob(SLOT_BLOB, {"sig": sig})   # interruption between the two re-detects the change and replays again
     except Exception:
         pass
 
@@ -232,7 +239,7 @@ def consume(fam, ingest_fn):
                 n += ingest_fn(rows[i:i + MAX_BATCH]) or 0
         else:
             last_rowid = tip
-        _put_state(dict(_state(), **{key: last_rowid}))
+        _set_cursor(**{key: last_rowid})
     # queued ids: paginate by txid (not always the top rows), so an id that cannot be cleared yet (a detail that
     # arrived before its txs row, or a gen that changed under us) never blocks progress or loops forever.
     col = _COL[fam]
@@ -332,9 +339,12 @@ def ac1_ack(acked=None):
                      "AND rowid > ? AND rowid <= ? ORDER BY rowid ASC LIMIT ?", (_LIKE["ac1"], cursor, tip, MAX_RECON))
         # advance to the last rowid this chunk read; reach the tip only when the chunk was the last one
         nxt = tip if len(chunk) < MAX_RECON else max(int(r["rid"]) for r in chunk) if chunk else tip
-        _put_state(dict(_state(), rac1=nxt))
-    if acked:
-        db.write("UPDATE ws42_dirty SET pac1=0 WHERE txid=? AND gen=?", acked, many=True)
-    else:
+        _set_cursor(rac1=nxt)
+    # WS42 item 4 (round 2): clear ONLY the exact (txid, gen) entries captured before the rebuild. An EMPTY list
+    # (a reconciliation or 6 hour full pass that started with an empty queue) must clear NOTHING, so an artwork
+    # change that arrived during the rebuild stays queued; only a None argument (a legacy/direct call) clears all.
+    if acked is None:
         db.write("UPDATE ws42_dirty SET pac1=0 WHERE pac1=1")
+    elif acked:
+        db.write("UPDATE ws42_dirty SET pac1=0 WHERE txid=? AND gen=?", acked, many=True)
     db.write("DELETE FROM ws42_dirty WHERE p20=0 AND p721=0 AND pac1=0")

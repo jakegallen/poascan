@@ -381,10 +381,17 @@ def g11():
     AG._meta_build = lambda now: (built.__setitem__(0, built[0] + 1), real_build(now))[1]
     A.cache_only(True)
     try:
+        ok(AG.meta_fresh() is True, "WS42: a snapshot within STALE_AFTER_S is fresh")
         m = AG.meta()
-        ok(built[0] == 0 and m.get("api_version") == AG.VERSION, "WS42: cache-only meta serves the last snapshot without rebuilding")
-        # no snapshot yet: NoCache (the handler maps it to 503 + Retry-After), never a 500
+        ok(built[0] == 0 and m.get("api_version") == AG.VERSION and m.get("stale") is False,
+           "WS42: cache-only meta serves a fresh snapshot without rebuilding and not stale")
+        # a snapshot older than STALE_AFTER_S is NOT fresh, and cache-only never reports it stale=false
+        AG._META[0] = _t.time() - AG.STALE_AFTER_S - 100
+        ok(AG.meta_fresh() is False, "WS42: a snapshot older than STALE_AFTER_S is not fresh (server takes the normal path)")
+        ok(AG.meta().get("stale") is True, "WS42: cache-only meta past STALE_AFTER_S is reported stale, never fresh")
+        # no snapshot yet: not fresh, and a direct cache-only meta raises NoCache (503), never a 500
         AG._META[1] = None
+        ok(AG.meta_fresh() is False, "WS42: no snapshot is not fresh")
         try:
             AG.meta(); raised = False
         except A.NoCache:
@@ -395,7 +402,31 @@ def g11():
     AG._META[0] = 0.0; AG._META[1] = None
 
 
-for g in (g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11):
+# ============ 12. AC1 ack never clears a change that arrived during a rebuild (item 1 round 2) ============
+def g12():
+    ON(); _wipe_atp()
+    TR._inited[0] = False; TR._ensure()
+    _real_write("DELETE FROM ws42_dirty")
+    db.put_blob(TR.STATE, {"active": True, "r20": 0, "tip20": 0, "r721": 0, "tip721": 0, "rac1": 0, "tipac1": 0})
+    # a full/reconciliation pass that started with an EMPTY queue captures acked=[]; a new AC1 change arrives during
+    # the rebuild. ac1_ack([]) must clear NOTHING (the new change stays queued), never "WHERE pac1=1".
+    _real_write("INSERT OR REPLACE INTO ws42_dirty(txid,p20,p721,pac1,ts,gen) VALUES('mid',0,0,1,0,7)")
+    TR.ac1_ack([])
+    still = db.q1("SELECT pac1 FROM ws42_dirty WHERE txid='mid'")
+    ok(still and still["pac1"] == 1, "WS42 AC1: ac1_ack([]) (empty capture) does not clear a change that arrived during the rebuild")
+    # a captured (txid, gen) is cleared only when the generation still matches
+    _real_write("INSERT OR REPLACE INTO ws42_dirty(txid,p20,p721,pac1,ts,gen) VALUES('cap',0,0,1,0,3)")
+    TR.ac1_ack([("cap", 3)])
+    got = db.q1("SELECT pac1 FROM ws42_dirty WHERE txid='cap'")
+    ok((got is None) or got["pac1"] == 0, "WS42 AC1: ac1_ack clears exactly the captured (txid, gen)")
+    ok(db.q1("SELECT pac1 FROM ws42_dirty WHERE txid='mid'")["pac1"] == 1, "WS42 AC1: the mid-rebuild change is still queued after a targeted ack")
+    # a gen that moved under us is NOT cleared (a newer write landed)
+    _real_write("INSERT OR REPLACE INTO ws42_dirty(txid,p20,p721,pac1,ts,gen) VALUES('moved',0,0,1,0,9)")
+    TR.ac1_ack([("moved", 3)])   # captured gen 3, but the stored gen is 9
+    ok(db.q1("SELECT pac1 FROM ws42_dirty WHERE txid='moved'")["pac1"] == 1, "WS42 AC1: a gen that changed under the ack is retained")
+
+
+for g in (g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12):
     try:
         g()
     except Exception as e:
