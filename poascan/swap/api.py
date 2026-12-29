@@ -455,6 +455,12 @@ def _r17():
     f = getattr(H, "swap_r17_fixes_on", None)
     return bool(f()) if f else False
 
+def _ws41():
+    """WS41: whether restart-swaps serving is on, via the host hook (a host without it reads off, so the prebuilt
+    full-list snapshot is never built or served and every copy stays byte-identical to origin/main)."""
+    f = getattr(H, "swap_ws41_restart_swaps_on", None)
+    return bool(f()) if f else False
+
 
 def _settle_prio(r, has_event, now, r8=False, r10=False, detail=False):
     """The settlement-read priority of a row, or None when it should get no settlement read. An INGESTED row (the
@@ -1525,6 +1531,152 @@ def swaps_nonblocking(now=None):
         _kick_rebuild("/api/swaps", now)   # cold cache: warm it in the background rather than only ever serving store rows
         rows = S.swaps_all()
     return _r17_serve_label(rows, now), True
+
+# WS41 (flag on only): the prebuilt, serialized full default /api/swaps list, published as ONE snapshot so the restart
+# list pregate serves it without reprojecting or reserializing every row per request (addendum 1: the full list is about
+# 2 MB and over 1,300 rows). The snapshot holds the serialized body, its rows (for deriving a filtered or paged request),
+# the ETag, the build second, whether it is the enriched copy (fresh within CACHE_TTL) or a local-store copy (always
+# stale), and a source label. Memory stays bounded to the current snapshot plus the one being built. Off by default this
+# is never touched, so every response stays byte-identical to origin/main.
+_WS41_SNAP = {"body": None, "rows": None, "etag": None, "ts": 0.0, "enriched": False, "source": None}
+_WS41_LOCK = threading.Lock()
+_WS41_STORE_FLIGHT = threading.Lock()                     # single-flight store build (item 5: cap store-built lists at 1)
+_WS41_STORE_WAIT = float(os.environ.get("POASCAN_WS41_STORE_WAIT_S", "2.0"))   # a loser waits this long for the winner's store build, then serves whatever snapshot exists
+_WS41_REFRESH = {"running": False, "last": 0.0}
+_WS41_REFRESH_LOCK = threading.Lock()
+
+def _ws41_etag(body):
+    return 'W/"' + hashlib.sha1(body.encode()).hexdigest()[:20] + '"'
+
+def _ws41_publish(rows, enriched, source):
+    """Serialize the full default list ONCE and publish it as the current snapshot (body, its rows and the ETag together,
+    in one swap). rows are already projected and labelled. Keeps memory bounded to the one published snapshot."""
+    body = json.dumps(rows, default=str)
+    snap = {"body": body, "rows": rows, "etag": _ws41_etag(body), "ts": time.time(), "enriched": bool(enriched), "source": source}
+    with _WS41_LOCK:
+        _WS41_SNAP.update(snap)
+    return dict(snap)
+
+def ws41_snapshot():
+    """A shallow copy of the current prebuilt full-list snapshot, or None when nothing is published yet. Read only; no
+    build, no slot, no upstream read."""
+    with _WS41_LOCK:
+        if _WS41_SNAP["body"] is None:
+            return None
+        return dict(_WS41_SNAP)
+
+def _ws41_store_rows(now=None):
+    """The full default list rows from the LOCAL store only (store.swaps_all, already projected), run through the WS41
+    serve-label pass so a filled or cancelled offer is never shown open and last_open_seen is retained. No upstream read,
+    no heavy slot, never a cold synchronous rebuild."""
+    now = time.time() if now is None else now
+    return _r17_serve_label(S.swaps_all(), now)
+
+def ws41_build_store_snapshot(now=None):
+    """Single-flight (item 5): build the full default list from LOCAL store rows and publish it as a STALE snapshot
+    (source 'store'). While another store build is in flight a concurrent caller gets the snapshot that build produces, or
+    the previous one. Local only; never raises."""
+    now = time.time() if now is None else now
+    got = _WS41_STORE_FLIGHT.acquire(blocking=False)
+    if not got:
+        # another store build is in flight (item 5 single-flight): wait briefly for it, then serve its copy (or the
+        # previous one), never a second concurrent store build
+        if _WS41_STORE_FLIGHT.acquire(timeout=_WS41_STORE_WAIT):
+            _WS41_STORE_FLIGHT.release()
+        return ws41_snapshot()
+    try:
+        rows = _ws41_store_rows(now)
+        return _ws41_publish(rows, enriched=False, source="store")
+    except Exception:
+        return ws41_snapshot()
+    finally:
+        _WS41_STORE_FLIGHT.release()
+
+def ws41_build_fresh_snapshot():
+    """Build the ENRICHED full default list (the same rows api('/api/swaps') serves: enrich, the ingested merge, the
+    detail overlay, the read-time projection and the r17 fill fields) and publish it as the fresh snapshot (enriched
+    True). Reuses the normal single-flight cache build (_cached), so no new upstream polling and the existing local-data
+    rules apply. Called only in the background; never raises."""
+    try:
+        data, is_list, _tag = _cached("/api/swaps")   # the normal build (enrich / ingested merge / overlay), single-flight
+    except Exception:
+        return ws41_snapshot()
+    if not is_list:
+        return ws41_snapshot()
+    now = time.time()
+    rows = [S.effective(dict(r), now) for r in data]   # mirror api(): honour expiry on this copy
+    rows = S.project_rows(rows)                         # settle fills from durable evidence before serialize (never open once filled)
+    if _r17():
+        r17_fill_fields(rows)
+    return _ws41_publish(rows, enriched=True, source="live")
+
+def _ws41_refresh_worker():
+    try:
+        ws41_build_fresh_snapshot()
+    except Exception:
+        pass
+    finally:
+        with _WS41_REFRESH_LOCK:
+            _WS41_REFRESH["running"] = False
+            _WS41_REFRESH["last"] = time.time()
+        try:
+            rel = getattr(H, "release", None)   # a background worker releases its own SQLite connection when it ends
+            if rel: rel()
+        except Exception:
+            pass
+
+def ws41_kick_refresh(now=None):
+    """Start at most one background enriched full-list refresh (single-flight), rate limited to the existing CACHE_TTL
+    cadence, so a stale snapshot refreshes without blocking the caller and without new upstream polling. Never raises."""
+    now = time.time() if now is None else now
+    with _WS41_REFRESH_LOCK:
+        if _WS41_REFRESH["running"]:
+            return
+        if now - _WS41_REFRESH["last"] < CACHE_TTL:
+            return
+        _WS41_REFRESH["running"] = True
+    try:
+        threading.Thread(target=_ws41_refresh_worker, name="ws41-list-refresh", daemon=True).start()
+    except Exception:
+        with _WS41_REFRESH_LOCK:
+            _WS41_REFRESH["running"] = False
+
+def ws41_serve_rows(now=None):
+    """The rows the WS41 list pregate serves, plus freshness, for a full or filtered or paged request. Returns
+    (rows, body_or_None, etag_or_None, stale, source, age_s): when the current snapshot is the fresh enriched copy and
+    under CACHE_TTL it is not stale and body/etag are the prebuilt serialized full list; otherwise it is served stale (a
+    previous snapshot or a store-built one) and a background refresh is kicked. With no snapshot yet, a store snapshot is
+    built single-flight. Returns None only when no local rows can be read (the caller keeps today's 503). Local only; never
+    an upstream read, never a heavy slot."""
+    now = time.time() if now is None else now
+    snap = ws41_snapshot()
+    if snap is None:
+        snap = ws41_build_store_snapshot(now)
+        ws41_kick_refresh(now)
+    if snap is None or snap.get("rows") is None:
+        return None
+    age = max(0, int(now - (snap.get("ts") or now)))
+    fresh = bool(snap.get("enriched")) and (now - (snap.get("ts") or 0)) < CACHE_TTL
+    if not fresh:
+        ws41_kick_refresh(now)   # previous snapshot or store copy: refresh in the background, keep serving this one
+    stale = not fresh
+    return (snap["rows"], snap.get("body"), snap.get("etag"), stale, snap.get("source"), age)
+
+def ws41_warm(now=None):
+    """Boot warm (item 2, flag on only): publish the first full-list snapshot from LOCAL store rows (marked stale) as
+    early as possible, then kick one background enriched refresh. No minepoa read, no heavy slot. Returns the published
+    snapshot (or None when the store cannot be read)."""
+    now = time.time() if now is None else now
+    snap = ws41_build_store_snapshot(now)
+    ws41_kick_refresh(now)
+    return snap
+
+def ws41_reset():
+    """Tests only: drop the prebuilt snapshot and the refresh single-flight state."""
+    with _WS41_LOCK:
+        _WS41_SNAP.update(body=None, rows=None, etag=None, ts=0.0, enriched=False, source=None)
+    with _WS41_REFRESH_LOCK:
+        _WS41_REFRESH["running"] = False; _WS41_REFRESH["last"] = 0.0
 
 def detail_lastgood_stale(oid, body_json):
     """WS33 item 3: True when a stored detail last-good copy must NOT be served because the stored offer row has moved on

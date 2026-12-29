@@ -208,6 +208,14 @@ def swap_ws38_r18_fixes_on():
     byte-identical to origin/main 816b8dd6. From the shared helper."""
     from .. import swapv2 as _V2
     return _V2.ws38_r18_fixes_on()
+def swap_ws41_restart_swaps_on():
+    """WS41: whether restart-swaps serving (the list pregate, the prebuilt full-list snapshot, the boot warm, the
+    local-facts status and the cold page budget) is on (POASCAN_WS41_RESTART_SWAPS, exact "1"). Like the WS35, WS36, WS37
+    and WS38 hooks it is NOT gated under POASCAN_SWAP_V2. A host without this hook reads off, so the prebuilt snapshot is
+    never built or served and every copy, header and the boot order stay byte-identical to origin/main. From the shared
+    helper."""
+    from .. import swapv2 as _V2
+    return _V2.ws41_restart_swaps_on()
 import threading as _threading
 _fill_seen_lock = _threading.Lock()
 _fill_seen = {}   # (addr, fill_id) -> last seen second, so the SAME fill does not re-invalidate the SAME address (WS37)

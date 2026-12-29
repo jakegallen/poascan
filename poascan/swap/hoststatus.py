@@ -297,6 +297,42 @@ def _r16():
         return False
 
 
+def _ws41():
+    """WS41: whether restart-swaps serving is on, via the shared helper (a host without it reads off, so serve() stays
+    byte-identical to origin/main: a cold status returns the unknown body)."""
+    try:
+        from .. import swapv2 as _V2
+        return _V2.ws41_restart_swaps_on()
+    except Exception:
+        return False
+
+
+def _ws41_local_body(now):
+    """WS41 item 3 (flag on only): a cold /api/swaps/status body built from LOCAL facts and the local swap health
+    (open_offers, last_good_read) WITHOUT the market computation, so a status poll right after a restart reports
+    availability from local facts instead of the unknown body. render() derives available/state/write_ok from the stored
+    write-route probe, so it NEVER reports available true from a copy that is not known good. Returns the body, or None to
+    keep the unknown body when local facts cannot be read. Status does not depend on the market block finishing."""
+    try:
+        facts = _facts(now)
+    except Exception:
+        return None
+    if not facts:
+        return None
+    extra = {}
+    try:
+        from . import market as MK
+        h = MK.swap_health()
+        extra.update(open_offers=h.get("open_offers"), last_good_read=_iso(h.get("last_good_read")),
+                     last_good_read_age_s=h.get("last_good_read_age_s"))
+    except Exception:
+        pass
+    try:
+        return render(facts, extra, now, now)
+    except Exception:
+        return None
+
+
 def _r38():
     """WS40: the live WS38 flag POASCAN_WS38_R18_FIXES gates advertising SDK 0.10.6 as sdk_latest. hoststatus has no WS38
     helper of its own, so read swapv2.ws38_r18_fixes_on() here."""
@@ -542,7 +578,12 @@ def serve(now=None):
     with _lock:
         facts, extra, built = _pin["facts"], _pin["extra"], _pin["built_at"]
     refresh_bg(now)
-    if not facts or built is None: return _unknown(now)
+    if not facts or built is None:
+        if _ws41():   # WS41 item 3 (flag off: the unknown body below, byte-identical): a cold status reports availability from local facts without waiting on the market block
+            body = _ws41_local_body(now)
+            if body is not None:
+                return body
+        return _unknown(now)
     return render(facts, extra, built, now)
 
 
