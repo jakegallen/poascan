@@ -216,6 +216,38 @@ try:
 finally:
     HS._facts = _orig_facts
 
+# ===================== M6: a background timestamp change does not rebuild on the request path =====================
+reset_all()
+H.write("DELETE FROM swaps")
+OM6 = "a6" + "f" * 62
+seed(OM6, status="open")
+A_api.ws41_build_fresh_snapshot()            # publish the enriched snapshot that holds OM6 open
+_rebuilds = {"n": 0}
+_orig_store = A_api.ws41_build_store_snapshot
+def _count_store(now=None):
+    _rebuilds["n"] += 1; return _orig_store(now)
+A_api.ws41_build_store_snapshot = _count_store
+try:
+    rv0, fv0 = A_api._ws41_row_version(), A_api._version()
+    # move ONLY background state: the swaps-read fetch_log last_ok and the fx blob timestamp (no row changed)
+    H.write("INSERT OR REPLACE INTO fetch_log(endpoint,last_ok,last_err,err,fails) VALUES(?,?,?,?,?)",
+            (A_api.C.SWAPS_EP, int(time.time()) + 999, None, None, 0))
+    db.put_blob("fx", {"usd": {"ETH": 1234.0}, "m6_nudge": time.time()})
+    rv1, fv1 = A_api._ws41_row_version(), A_api._version()
+    check("M6: a background-only change moves the full version but NOT the row-changing version", fv1 != fv0 and rv1 == rv0)
+    h = TH("/api/v1/swaps"); h._swap_list_pregate()
+    served = {r.get("offer_id"): r.get("status") for r in (body_of(h) or [])}
+    check("M6: the offer is still served open after a background-only change", served.get(OM6) == "open")
+    check("M6: moving only last_ok / the fx blob does not rebuild from the store on the request path", _rebuilds["n"] == 0)
+    # contrast: a durable fill IS a row change, so the snapshot invalidates and is rebuilt from the projected store
+    S.record_node_fill(OM6, "f6" + "a" * 62, TAKER, FTS, None)
+    h2 = TH("/api/v1/swaps"); h2._swap_list_pregate()
+    served2 = {r.get("offer_id"): r.get("status") for r in (body_of(h2) or [])}
+    check("M6: a real fill still advances the row version, rebuilds, and is served filled never open",
+          served2.get(OM6) == "filled" and _rebuilds["n"] >= 1)
+finally:
+    A_api.ws41_build_store_snapshot = _orig_store
+
 # ===================== no dash in this test =====================
 check("no em or en dash in this test", nodash(open(os.path.join(ROOT, "tools/swap_ws41_round2_test.py"), encoding="utf-8").read()))
 

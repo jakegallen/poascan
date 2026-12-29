@@ -1334,10 +1334,17 @@ _rc, _rc_lock, _rc_build = {}, threading.Lock(), {}
 
 class Busy(Exception): pass   # raised when a cold build is held past BUILD_WAIT with no cached copy available
 
-def _version():
+def _version(include_bg=True):
+    """The swap list/detail cache version. include_bg True (default, every existing caller) folds the background
+    fetch timestamps exactly as before, so the version is byte-identical. include_bg False (PR 436 M6, the WS41
+    snapshot path only) returns the ROW-CHANGING evidence only: new/changed offers, events, fills and cancels, the
+    flag CONTENT version, the ingested set, the detail overlay and the durable node-fill evidence. The background
+    timestamps (swaps last_ok/last_err/fails and the fx/chains/status/epochs blob times) move about once a minute
+    without changing any row, so folding them into the WS41 snapshot version made the ~60 s swaps poll invalidate the
+    snapshot and force an inline store rebuild on the request path."""
     v = H.q1("SELECT (SELECT MAX(updated) FROM swaps) AS u, (SELECT COUNT(*) FROM swaps) AS n, (SELECT COUNT(*) FROM swap_events) AS e, "
              "(SELECT COALESCE(SUM(final), 0) FROM swap_events) AS f, (SELECT COALESCE(SUM(dropped), 0) FROM swap_events) AS d") or {}
-    fl = H.fetch_log(C.SWAPS_EP)
+    fl = H.fetch_log(C.SWAPS_EP) if include_bg else None
     # WS31 item 2a: with Round 11 on, the swap cache version no longer folds the per-read swap_flag_version() (which
     # moves on every POASwap status poll, so each /api/swaps and /api/swaps/<id> copy went stale within seconds and a
     # busy detail could not be served from cache). Instead fold a flag CONTENT version that moves only when the
@@ -1347,9 +1354,12 @@ def _version():
         flagv = H.swap_flag_content_version()
     else:
         flagv = H.swap_flag_version() if hasattr(H, "swap_flag_version") else None
-    ver = (v.get("u"), v.get("n"), v.get("e"), v.get("f"), v.get("d"), fl.get("last_ok"), fl.get("last_err"), fl.get("fails"),
-           tuple(H.blob_ts(k) for k in ("fx", "chains", "status", "epochs")) if hasattr(H, "blob_ts") else None,
-           flagv)   # the host's swap flag (POAScan: each POASwap read, or the stable flag content under Round 11)
+    if include_bg:
+        ver = (v.get("u"), v.get("n"), v.get("e"), v.get("f"), v.get("d"), fl.get("last_ok"), fl.get("last_err"), fl.get("fails"),
+               tuple(H.blob_ts(k) for k in ("fx", "chains", "status", "epochs")) if hasattr(H, "blob_ts") else None,
+               flagv)   # the host's swap flag (POAScan: each POASwap read, or the stable flag content under Round 11)
+    else:
+        ver = (v.get("u"), v.get("n"), v.get("e"), v.get("f"), v.get("d"), flagv)   # PR 436 M6: row-changing evidence only
     if _r8_or_r9():                              # WS27 item 6 / WS28 item A: fold the remembered-ingested set into the
         ver = ver + (_ingested_sig(),)           # version (Round 8 or Round 9) so a just-remembered offer cannot be omitted
     if _r10():                                   # WS29 item 2: fold the detail overlay so a cached list rebuilds when a
@@ -1567,11 +1577,24 @@ def _ws41_hide_launch_off(rows):
         return rows
     return [r for r in rows if not (isinstance(r, dict) and r.get("status") == "open" and (r.get("version") or 1) == 1)]
 
+def _ws41_row_version():
+    """PR 436 M6: the ROW-CHANGING swap version only (new/changed offers, events, fills/cancels, flag content, the
+    ingested set, detail overlay and durable node-fill evidence), WITHOUT the background fetch timestamps that move
+    about once a minute without changing a row. The WS41 snapshot is keyed on this, so the ~60 s swaps poll (and an
+    fx/chains/status/epochs blob refresh) no longer invalidates it and forces an inline store rebuild on the request
+    path; a genuine fill, cancel, new offer or flag/v1 change still advances it immediately, so a filled or cancelled
+    offer is never served open (the round-2 M2 guarantee is preserved). Not time-cached: that would delay durable
+    fill/cancel invalidation and risk serving a filled offer open; the version is two cheap indexed COUNT/MAX reads."""
+    return _version(include_bg=False)
+
+
 def _ws41_safe_version():
-    """PR 436 round 2 M2: the current list cache _version() for folding into the snapshot, or None when it cannot be read
-    (so a transient local read error degrades to time-only freshness rather than raising on the serve path)."""
+    """PR 436 round 2 M2 / M6: the current WS41 snapshot version for folding into (and comparing against) a snapshot,
+    or None when it cannot be read (so a transient local read error degrades to time-only freshness rather than raising
+    on the serve path). With WS41 on this is the row-changing version (background timestamps excluded, cached ~1 s);
+    otherwise it falls back to the full _version()."""
     try:
-        return _version()
+        return _ws41_row_version() if _ws41() else _version()
     except Exception:
         return None
 
