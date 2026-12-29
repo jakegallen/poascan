@@ -117,6 +117,45 @@ def ip_heavy_inflight():
     with _ip_heavy_lock:
         return len(_ip_heavy)
 
+# WS42 item 3: a SEPARATE per-client concurrency counter, limit 1, for the heavy analytics API routes only. It sits
+# in front of the global per-IP gate and the heavy slot, so one automated client walking the cold analytics routes
+# cannot hold several of them at once. It reuses IP_HEAVY_MAX's bypass: off when IP_HEAVY_MAX is 0 or less, and a
+# client with no Fly address (local runs, the CI tests) is never gated. The limit is min(1, IP_HEAVY_MAX).
+_ip_an = {}
+_ip_an_lock = threading.Lock()
+ip_an_stats = {"shed": 0, "admitted": 0}
+
+def analytics_limit():
+    return 0 if IP_HEAVY_MAX <= 0 else min(1, IP_HEAVY_MAX)
+
+def analytics_acquire(ip):
+    """True when this client may run a listed analytics request now (and its count is reserved). False when it is
+    already at the analytics limit; the caller sheds. A falsy ip or a disabled limit is always admitted, untracked."""
+    if not ip or analytics_limit() <= 0:
+        return True
+    with _ip_an_lock:
+        n = _ip_an.get(ip, 0)
+        if n >= analytics_limit():
+            ip_an_stats["shed"] += 1
+            return False
+        _ip_an[ip] = n + 1
+        ip_an_stats["admitted"] += 1
+        return True
+
+def analytics_release(ip):
+    if not ip or analytics_limit() <= 0:
+        return
+    with _ip_an_lock:
+        n = _ip_an.get(ip, 0)
+        if n <= 1:
+            _ip_an.pop(ip, None)
+        else:
+            _ip_an[ip] = n - 1
+
+def analytics_inflight():
+    with _ip_an_lock:
+        return len(_ip_an)
+
 # 1.26.287: one shared token bucket per throttled User-Agent, across every client IP. poa-dashboard/1.0 spread about
 # 9 requests a second over ~150 IPs (Nov 9), so a per-IP limit never fired and it held the one core. The match is the
 # exact User-Agent string (minepoa-dashboard/1.0 and everyone else are untouched). Checked in server._gated before any
