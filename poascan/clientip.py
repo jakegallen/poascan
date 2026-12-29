@@ -70,3 +70,22 @@ def limiter_key(s):
     if a.version == 6:
         return str(ipaddress.ip_network(f"{a}/64", strict=False).network_address) + "/64"
     return str(a)
+
+def coarse_key(s):
+    """A coarser subnet bucket for a client key or address (sec-abuse-hardening): the /64 network for IPv6 and the /24 for
+    IPv4. Accepts either a raw address or a limiter_key() result (an already "<ip>/64" IPv6 key passes through unchanged).
+    Used only by the rate limiter's secondary bucket, so one /64 or /24 that rotates addresses past the per-key limit still
+    meets a shared ceiling. Anything that is not an address (local runs: a peer or a header value) is returned unchanged."""
+    if isinstance(s, str) and s.endswith("/64") and _addr(s[:-3]):
+        return s
+    a = _addr(s)
+    if a is None: return s
+    if a.version == 6:
+        return str(ipaddress.ip_network(f"{a}/64", strict=False).network_address) + "/64"
+    return str(ipaddress.ip_network(f"{a}/24", strict=False).network_address) + "/24"
+
+def abuse_hardening_on():
+    """Pre-launch abuse hardening (sec-abuse-hardening). Off by default so every affected path is byte-identical; enable at
+    runtime with `fly secrets set POASCAN_ABUSE_HARDENING=on`. Read per call (a dict read and a lowercase compare), like
+    cf_only_on() in server.py, so the restart that a secret change triggers picks it up with no code change."""
+    return (os.environ.get("POASCAN_ABUSE_HARDENING") or "").strip().lower() in ("1", "true", "on", "yes")
