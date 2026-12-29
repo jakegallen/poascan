@@ -1326,6 +1326,40 @@ def _build_wait(path):
     return BUILD_WAIT
 _rc, _rc_lock, _rc_build = {}, threading.Lock(), {}
 
+# perf-memory-hotpath (fix 5): off by default a full _rc.clear() + _rc_build.clear() ran once the cache passed 512
+# entries, throwing away the EXPENSIVE list/status/price copies (and the build locks) along with the cheap per-offer
+# details, so the next list read cold-built under the lock. With POASCAN_SWAP_RC_LRU=1 the cache is bounded per class:
+# the handful of non-detail paths (list/status/price/price-history) are never count-evicted, and only the OLDEST
+# per-offer detail entries are evicted past _RC_DETAIL_MAX, never a clear(). Off by default the clear() runs,
+# byte-identical to origin/main.
+_RC_LRU = os.environ.get("POASCAN_SWAP_RC_LRU", "") not in ("", "0", "false", "False")
+_RC_DETAIL_MAX = max(1, int(os.environ.get("POASCAN_SWAP_RC_DETAIL_MAX", "512") or "512"))
+# the expensive, fixed-cardinality paths: never count-evicted. Everything else matching OFFER is a per-offer detail.
+# NB: OFFER also matches /api/swaps/status and /api/swaps/price-history (both handled before it in _build), so a plain
+# OFFER.match is NOT enough to tell a detail apart; exclude the known non-detail paths explicitly.
+_RC_NON_DETAIL = frozenset(("/api/swaps", "/api/swaps/status", "/api/swaps/price-history", "/api/price"))
+
+def _rc_is_detail(path):
+    return bool(path not in _RC_NON_DETAIL and OFFER.match(path))
+
+def _rc_store(path, entry):
+    """Insert one built copy into _rc (caller holds _rc_lock). Flag off: the original clear-at-512 behaviour. Flag on:
+    a bounded per-class LRU that evicts only the oldest per-offer DETAIL entries, never the expensive list/status copies."""
+    if not _RC_LRU:
+        if len(_rc) > 512: _rc.clear(); _rc_build.clear()
+        _rc[path] = entry
+        return
+    _rc.pop(path, None)   # pop first so the reinsert makes this the most-recent detail entry
+    _rc[path] = entry
+    # count-evict only the oldest detail paths (a non-detail path is never dropped by count)
+    details = [k for k in _rc if _rc_is_detail(k)]
+    drop = len(details) - _RC_DETAIL_MAX
+    for k in details[:drop] if drop > 0 else ():
+        _rc.pop(k, None)
+        lk = _rc_build.get(k)
+        if lk is not None and not lk.locked():   # a build in flight keeps its lock; never pop a locked one
+            _rc_build.pop(k, None)
+
 class Busy(Exception): pass   # raised when a cold build is held past BUILD_WAIT with no cached copy available
 
 # perf-memory-hotpath (fix 2): off by default _version() runs COUNT/SUM/MAX full scans over swaps + swap_events on
@@ -1449,8 +1483,7 @@ def _cached(path):
             raise
         tag = 'W/"' + hashlib.sha1(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()[:20] + '"'
         with _rc_lock:
-            if len(_rc) > 512: _rc.clear(); _rc_build.clear()
-            _rc[path] = (time.time(), ver, (data, is_list, tag))
+            _rc_store(path, (time.time(), ver, (data, is_list, tag)))
         return data, is_list, tag
     finally:
         lk.release()
