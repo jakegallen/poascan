@@ -1,5 +1,5 @@
 """The module's own tables. The host database creates them through init() (called from the host's db.init)."""
-import json, re, time
+import json, os, re, time
 from . import host as H
 
 def _r15():
@@ -420,9 +420,25 @@ def _has_receipt(body):
     if not isinstance(b, dict): return False
     p = b.get("proof") if isinstance(b.get("proof"), dict) else {}
     return any(isinstance(src.get(k), str) and src[k] for src in (b, p) for k in RECEIPT_KEYS)
+
+# perf-memory-hotpath (fix 3). Off by default receipt_signed() pulls every final swap-fill body out of SQLite and
+# runs json.loads on each one on EVERY /api/swaps build. With POASCAN_SWAP_ENRICH_FAST=1 the same set is computed
+# with one indexed query that tests the four receipt-signature paths with json_extract, so no fill body crosses into
+# Python. The predicate is the exact equivalent of _has_receipt (a non-empty text at $.recv_sig, $.receipt_sig,
+# $.proof.recv_sig or $.proof.receipt_sig), guarded by json_valid so a malformed body is excluded, as json.loads
+# would fail it. Off by default the Python path runs, byte-identical to origin/main.
+_ENRICH_FAST = os.environ.get("POASCAN_SWAP_ENRICH_FAST", "") not in ("", "0", "false", "False")
+_RECEIPT_SQL = (
+    "SELECT DISTINCT offer_id FROM swap_events WHERE kind='swap-fill' AND final=1 AND COALESCE(dropped,0)=0 "
+    "AND COALESCE(json_valid(json),0)=1 AND ("
+    + " OR ".join("(typeof(json_extract(json,'%s'))='text' AND length(json_extract(json,'%s'))>0)" % (p, p)
+                  for p in ("$.recv_sig", "$.receipt_sig", "$.proof.recv_sig", "$.proof.receipt_sig"))
+    + ")")
 def receipt_signed():
     """Offer ids with a finalized swap-fill tx (not dropped) that carries the seller's receipt signature. A fill that never
     finalized does not count."""
+    if _ENRICH_FAST:
+        return {e["offer_id"] for e in H.q(_RECEIPT_SQL)}
     return {e["offer_id"] for e in H.q("SELECT offer_id, json FROM swap_events WHERE kind='swap-fill' AND final=1 AND dropped=0") if _has_receipt(e.get("json"))}
 def fill_submitted():
     """Offer ids with any archived swap-fill tx that is not dropped (final or not)."""
