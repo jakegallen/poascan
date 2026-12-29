@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.join(ROOT, "tools"))
 
 import run_tests as R  # noqa: E402
 
-EXPECTED_COUNT = 376   # #438 added 6 and sec-abuse-hardening (#439) added 5 over the 365 baseline
+EXPECTED_COUNT = 378   # #438 added 6, sec-abuse-hardening (#439) added 5, perf-followup (prepage + resp-bytes) added 2 over the 365 baseline
 
 fails = []
 

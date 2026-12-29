@@ -374,3 +374,5 @@ sec_live_hub_test.py
 sec_webhooks_test.py
 sec_checkin_test.py
 sec_server_guards_test.py
+swap_prepage_test.py
+swap_resp_bytes_test.py
