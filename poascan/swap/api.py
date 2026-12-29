@@ -1538,7 +1538,7 @@ def swaps_nonblocking(now=None):
 # the ETag, the build second, whether it is the enriched copy (fresh within CACHE_TTL) or a local-store copy (always
 # stale), and a source label. Memory stays bounded to the current snapshot plus the one being built. Off by default this
 # is never touched, so every response stays byte-identical to origin/main.
-_WS41_SNAP = {"body": None, "rows": None, "etag": None, "ts": 0.0, "enriched": False, "source": None}
+_WS41_SNAP = {"body": None, "rows": None, "etag": None, "ts": 0.0, "enriched": False, "source": None, "ver": None, "v1_off": False}
 _WS41_LOCK = threading.Lock()
 _WS41_STORE_FLIGHT = threading.Lock()                     # single-flight store build (item 5: cap store-built lists at 1)
 _WS41_STORE_WAIT = float(os.environ.get("POASCAN_WS41_STORE_WAIT_S", "2.0"))   # a loser waits this long for the winner's store build, then serves whatever snapshot exists
@@ -1548,11 +1548,46 @@ _WS41_REFRESH_LOCK = threading.Lock()
 def _ws41_etag(body):
     return 'W/"' + hashlib.sha1(body.encode()).hexdigest()[:20] + '"'
 
-def _ws41_publish(rows, enriched, source):
+def _v1_off():
+    """PR 436 round 2 M3: True when POASwap's cached launch flag says v1 is off (code 'v1_off'), the same copy
+    server._v1_launch_off reads. Used to hide OPEN v1 offers from the prebuilt full list so the unfiltered body matches
+    what swap_filter serves for ?status=open. Read-only from the swapflag copy POAScan already polls; never raises."""
+    try:
+        from .. import swapflag as _F
+        return _F.current().get("code") == "v1_off"
+    except Exception:
+        return False
+
+def _ws41_hide_launch_off(rows):
+    """PR 436 round 2 M3: while v1 is off, drop OPEN v1 offers from the prebuilt full list (historical v1 fills and
+    cancels stay listable), matching swap_filter's hiding so the unfiltered body and ?status=open agree. Gated the same
+    way swap_filter is (r17 on AND v1 off); off by default rows are returned unchanged. Pure; never raises."""
+    if not (_r17() and _v1_off()) or not rows:
+        return rows
+    return [r for r in rows if not (isinstance(r, dict) and r.get("status") == "open" and (r.get("version") or 1) == 1)]
+
+def _ws41_safe_version():
+    """PR 436 round 2 M2: the current list cache _version() for folding into the snapshot, or None when it cannot be read
+    (so a transient local read error degrades to time-only freshness rather than raising on the serve path)."""
+    try:
+        return _version()
+    except Exception:
+        return None
+
+def _ws41_publish(rows, enriched, source, ver=None):
     """Serialize the full default list ONCE and publish it as the current snapshot (body, its rows and the ETag together,
-    in one swap). rows are already projected and labelled. Keeps memory bounded to the one published snapshot."""
+    in one swap). rows are already projected and labelled. PR 436 round 2 M3: open v1 offers are dropped here while v1 is
+    off so the unfiltered body matches ?status=open; the applied hiding state (v1_off) is stored so a flip invalidates the
+    snapshot. PR 436 round 2 M2: the list cache version at build time is stored (ver), so later durable fill/cancel
+    evidence invalidates the snapshot and a just-filled offer is never served open. Keeps memory bounded to the one
+    published snapshot."""
+    rows = _ws41_hide_launch_off(rows)
+    hide = bool(_r17() and _v1_off())
     body = json.dumps(rows, default=str)
-    snap = {"body": body, "rows": rows, "etag": _ws41_etag(body), "ts": time.time(), "enriched": bool(enriched), "source": source}
+    if ver is None:
+        ver = _ws41_safe_version()
+    snap = {"body": body, "rows": rows, "etag": _ws41_etag(body), "ts": time.time(), "enriched": bool(enriched),
+            "source": source, "ver": ver, "v1_off": hide}
     with _WS41_LOCK:
         _WS41_SNAP.update(snap)
     return dict(snap)
@@ -1585,8 +1620,9 @@ def ws41_build_store_snapshot(now=None):
             _WS41_STORE_FLIGHT.release()
         return ws41_snapshot()
     try:
+        ver = _ws41_safe_version()   # PR 436 round 2 M2: read the version BEFORE the rows, so evidence landing during the read reliably invalidates this snapshot
         rows = _ws41_store_rows(now)
-        return _ws41_publish(rows, enriched=False, source="store")
+        return _ws41_publish(rows, enriched=False, source="store", ver=ver)
     except Exception:
         return ws41_snapshot()
     finally:
@@ -1597,6 +1633,7 @@ def ws41_build_fresh_snapshot():
     detail overlay, the read-time projection and the r17 fill fields) and publish it as the fresh snapshot (enriched
     True). Reuses the normal single-flight cache build (_cached), so no new upstream polling and the existing local-data
     rules apply. Called only in the background; never raises."""
+    ver = _ws41_safe_version()   # PR 436 round 2 M2: read the version BEFORE the cached build, so evidence landing during the build invalidates this snapshot
     try:
         data, is_list, _tag = _cached("/api/swaps")   # the normal build (enrich / ingested merge / overlay), single-flight
     except Exception:
@@ -1608,7 +1645,7 @@ def ws41_build_fresh_snapshot():
     rows = S.project_rows(rows)                         # settle fills from durable evidence before serialize (never open once filled)
     if _r17():
         r17_fill_fields(rows)
-    return _ws41_publish(rows, enriched=True, source="live")
+    return _ws41_publish(rows, enriched=True, source="live", ver=ver)
 
 def _ws41_refresh_worker():
     try:
@@ -1649,14 +1686,30 @@ def ws41_serve_rows(now=None):
     built single-flight. Returns None only when no local rows can be read (the caller keeps today's 503). Local only; never
     an upstream read, never a heavy slot."""
     now = time.time() if now is None else now
+    cur_ver = _ws41_safe_version()        # PR 436 round 2 M2: the current list cache version (durable fills/cancels folded in)
+    cur_hide = bool(_r17() and _v1_off())  # PR 436 round 2 M3: the current v1-off hiding state
     snap = ws41_snapshot()
     if snap is None:
         snap = ws41_build_store_snapshot(now)
         ws41_kick_refresh(now)
     if snap is None or snap.get("rows") is None:
         return None
+    # PR 436 round 2 M2/M3: the published snapshot is invalid once durable evidence advanced (a fill or cancel landed) or
+    # the v1-off launch state flipped since it was built. Rebuild it from the LOCAL store (projected through swaps_all, so
+    # a filled or cancelled offer is never served open, and the current v1-off hiding applied), serve it stale, and kick
+    # the enriched refresh at once (bypassing the CACHE_TTL cooldown). Never an upstream read, never a heavy slot.
+    invalid = ((cur_ver is not None and snap.get("ver") is not None and snap.get("ver") != cur_ver)
+               or (snap.get("v1_off") != cur_hide))
+    if invalid:
+        snap2 = ws41_build_store_snapshot(now)
+        if snap2 is not None and snap2.get("rows") is not None:
+            snap = snap2
+        with _WS41_REFRESH_LOCK:
+            _WS41_REFRESH["last"] = 0.0   # bypass the CACHE_TTL cooldown so a version/launch change refreshes immediately (still single-flight)
+        ws41_kick_refresh(now)
     age = max(0, int(now - (snap.get("ts") or now)))
-    fresh = bool(snap.get("enriched")) and (now - (snap.get("ts") or 0)) < CACHE_TTL
+    fresh = (bool(snap.get("enriched")) and (now - (snap.get("ts") or 0)) < CACHE_TTL
+             and (cur_ver is None or snap.get("ver") == cur_ver) and snap.get("v1_off") == cur_hide)
     if not fresh:
         ws41_kick_refresh(now)   # previous snapshot or store copy: refresh in the background, keep serving this one
     stale = not fresh
@@ -1674,7 +1727,7 @@ def ws41_warm(now=None):
 def ws41_reset():
     """Tests only: drop the prebuilt snapshot and the refresh single-flight state."""
     with _WS41_LOCK:
-        _WS41_SNAP.update(body=None, rows=None, etag=None, ts=0.0, enriched=False, source=None)
+        _WS41_SNAP.update(body=None, rows=None, etag=None, ts=0.0, enriched=False, source=None, ver=None, v1_off=False)
     with _WS41_REFRESH_LOCK:
         _WS41_REFRESH["running"] = False; _WS41_REFRESH["last"] = 0.0
 
