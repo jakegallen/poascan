@@ -327,6 +327,15 @@ def _ws41_local_body(now):
         return None
     if not facts:
         return None
+    # PR 436 (round 4 nit): only report availability from local facts when there is a REAL local swap-write read. On a
+    # truly cold/empty store (no write probe yet) _facts() still returns a dict (every row UNKNOWN), and render() with
+    # built_at=now would treat the pin as fresh and emit stale false / maintenance_active false / swaps_writable set,
+    # i.e. NOT fail-closed. Fall back to the canonical unknown body in that case (the flag-off cold behavior), so a cold
+    # status is byte-identical with the flag on or off. A persisted write read (the post-restart case this path exists
+    # for) has kind OK/DOWN and still gets the local-facts body.
+    wk = (((facts.get("writes") or {}).get("swap_offer") or {}).get("kind"))
+    if wk not in ("OK", "DOWN"):
+        return None
     extra = {}
     try:
         from . import market as MK
@@ -635,6 +644,6 @@ def reset():
     """Tests: drop the pin."""
     with _lock:
         _pin.update(facts=None, extra=None, built_at=None)
+        _building[0] = False   # PR 436 (carried nit): _building is guarded by _lock, so reset it under _lock
     with _ws41_local_lock:   # PR 436 round 2 M5: drop the cold local-facts status pin too, so a test's next cold serve rebuilds
         _ws41_local["body"], _ws41_local["ts"] = None, 0.0
-        _building[0] = False

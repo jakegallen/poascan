@@ -216,35 +216,69 @@ try:
 finally:
     HS._facts = _orig_facts
 
-# ===================== M6: a background timestamp change does not rebuild on the request path =====================
-reset_all()
-H.write("DELETE FROM swaps")
+# ===================== M6: routine polling does not rebuild on the request path; fills/cancels never served open =====================
+def _bust_ver():
+    with A_api._WS41_VER_LOCK:
+        A_api._WS41_VER["ts"] = 0.0; A_api._WS41_VER["v"] = None   # drop the ~1 s row-version cache so the next read recomputes
 OM6 = "a6" + "f" * 62
-seed(OM6, status="open")
-A_api.ws41_build_fresh_snapshot()            # publish the enriched snapshot that holds OM6 open
+_book = [{"offer_id": OM6, "maker": MAKER, "poa_locked": 1000.0,
+          "want": {"chain": "ethereum", "asset": "ETH", "amount": 0.5, "to": "0xpay"},
+          "expires_ts": FTS + 10_000, "state": "open", "fee": {"fee_bp": 0}}]
 _rebuilds = {"n": 0}
 _orig_store = A_api.ws41_build_store_snapshot
 def _count_store(now=None):
     _rebuilds["n"] += 1; return _orig_store(now)
 A_api.ws41_build_store_snapshot = _count_store
 try:
-    rv0, fv0 = A_api._ws41_row_version(), A_api._version()
-    # move ONLY background state: the swaps-read fetch_log last_ok and the fx blob timestamp (no row changed)
+    # ---- item 1: two identical apply_book polls (which upsert updated/last_open_seen=now every run) do NOT move the
+    #      row version and do NOT rebuild on the request path ----
+    reset_all(); H.write("DELETE FROM swaps")
+    A_api.IX.apply_book(_book, FTS)              # first poll seeds the offer
+    A_api.ws41_build_fresh_snapshot()            # publish the enriched snapshot that holds OM6 open
+    _bust_ver(); rv0 = A_api._ws41_row_version()
+    A_api.IX.apply_book(_book, FTS + 120)        # a later routine poll: same book, updated/last_open_seen bump to now
+    _bust_ver(); rv1 = A_api._ws41_row_version()
+    check("M6: an identical apply_book poll does not move the row version (updated/last_open_seen excluded)", rv1 == rv0)
+    _rebuilds["n"] = 0
+    h = TH("/api/v1/swaps"); h._swap_list_pregate()
+    served = {r.get("offer_id"): r.get("status") for r in (body_of(h) or [])}
+    check("M6: a routine poll serves the offer open and does NOT rebuild from the store on the request path",
+          served.get(OM6) == "open" and _rebuilds["n"] == 0)
+    # ---- item 1 (background blobs): moving only fetch_log last_ok / the fx blob does not move the row version either ----
+    _bust_ver(); rv2, fv2 = A_api._ws41_row_version(), A_api._version()
     H.write("INSERT OR REPLACE INTO fetch_log(endpoint,last_ok,last_err,err,fails) VALUES(?,?,?,?,?)",
             (A_api.C.SWAPS_EP, int(time.time()) + 999, None, None, 0))
     db.put_blob("fx", {"usd": {"ETH": 1234.0}, "m6_nudge": time.time()})
-    rv1, fv1 = A_api._ws41_row_version(), A_api._version()
-    check("M6: a background-only change moves the full version but NOT the row-changing version", fv1 != fv0 and rv1 == rv0)
-    h = TH("/api/v1/swaps"); h._swap_list_pregate()
-    served = {r.get("offer_id"): r.get("status") for r in (body_of(h) or [])}
-    check("M6: the offer is still served open after a background-only change", served.get(OM6) == "open")
-    check("M6: moving only last_ok / the fx blob does not rebuild from the store on the request path", _rebuilds["n"] == 0)
-    # contrast: a durable fill IS a row change, so the snapshot invalidates and is rebuilt from the projected store
-    S.record_node_fill(OM6, "f6" + "a" * 62, TAKER, FTS, None)
+    _bust_ver(); rv3, fv3 = A_api._ws41_row_version(), A_api._version()
+    check("M6: a background-only change moves the full version but NOT the row-changing version", fv3 != fv2 and rv3 == rv2)
+    _rebuilds["n"] = 0
     h2 = TH("/api/v1/swaps"); h2._swap_list_pregate()
-    served2 = {r.get("offer_id"): r.get("status") for r in (body_of(h2) or [])}
-    check("M6: a real fill still advances the row version, rebuilds, and is served filled never open",
-          served2.get(OM6) == "filled" and _rebuilds["n"] >= 1)
+    check("M6: moving only last_ok / the fx blob does not rebuild on the request path", _rebuilds["n"] == 0)
+    # ---- item 2: a durable fill is served FILLED (never open) via the serve-time overlay, even within the version cache
+    #      window (no rebuild required for the never-open guarantee) ----
+    S.record_node_fill(OM6, "f6" + "a" * 62, TAKER, FTS, None)   # version cache still warm from the serve above
+    h3 = TH("/api/v1/swaps"); h3._swap_list_pregate()
+    served3 = {r.get("offer_id"): r.get("status") for r in (body_of(h3) or [])}
+    check("M6: a fill inside the version-cache window is overlaid and served filled, never open", served3.get(OM6) == "filled")
+    _bust_ver()
+    check("M6: a real fill does advance the row version once the cache clears", A_api._ws41_row_version() != rv3)
+    # ---- item 2 (single-flight loser): a cancel lands, the store build is held (slow build), the loser gets the old
+    #      snapshot back, yet the overlay never serves the cancelled offer as open ----
+    reset_all(); H.write("DELETE FROM swaps")
+    OC = "a7" + "f" * 62
+    seed(OC, status="open")
+    A_api.ws41_build_fresh_snapshot()             # enriched snapshot holds OC open
+    H.write("UPDATE swaps SET status='cancelled', cancel_txid=?, updated=? WHERE offer_id=?", ("c7" + "a" * 62, FTS, OC))
+    A_api._WS41_STORE_FLIGHT.acquire()            # stand in for a slow in-flight store build: the serve path loses the single-flight
+    try:
+        hl = TH("/api/v1/swaps"); hl._swap_list_pregate()
+        servedl = {r.get("offer_id"): r.get("status") for r in (body_of(hl) or [])}
+        check("M6: the single-flight loser never serves a cancelled offer as open", servedl.get(OC) == "cancelled")
+        hlo = TH("/api/v1/swaps?status=open"); hlo._swap_list_pregate()
+        check("M6: ?status=open from the loser excludes the cancelled offer",
+              not any(r.get("offer_id") == OC for r in (body_of(hlo) or [])))
+    finally:
+        A_api._WS41_STORE_FLIGHT.release()
 finally:
     A_api.ws41_build_store_snapshot = _orig_store
 
