@@ -45,6 +45,26 @@ _DATA_IMG_RE = re.compile(r"^data:image/(gif|png|webp);base64,([A-Za-z0-9+/=\s]+
 _TXID_RE = re.compile(r"^[0-9a-f]{64}$")
 _img_lock = threading.Lock()
 _img_store = {}
+# Pre-launch hardening (perf-memory-hotpath): _img_store is an on-demand cache of decoded Posts memo
+# image bytes (<=64 KB each). Off by default it is an UNBOUNDED dict, byte-identical to origin/main: an
+# attacker posting image memos or crawling /apps/memo-img/<txid> grows it until the RSS guard restart-loops.
+# With POASCAN_IMG_LRU=1 it becomes a byte-capped LRU (default 32 MB, like htmlcache): the oldest entries are
+# evicted past the cap and a later lookup re-derives them from txs.memo (memo_raster already does this on a
+# miss via _img_from_tx), so a served image is unchanged, only the resident set is bounded. Flag off: no byte
+# accounting, no eviction, no recency bump run, so the store behaves exactly as before.
+_IMG_LRU = os.environ.get("POASCAN_IMG_LRU", "") not in ("", "0", "false", "False")
+_IMG_LRU_BYTES = max(1, int(os.environ.get("POASCAN_IMG_LRU_BYTES", str(32 * 1024 * 1024)) or (32 * 1024 * 1024)))
+_img_bytes = [0]   # resident decoded bytes, maintained only when _IMG_LRU is on
+
+
+def _img_entry_bytes(row):
+    """Decoded bytes an _img_store entry holds (animated raw plus its still frame when distinct). Pure."""
+    raw = row.get("raw") or b""
+    still = row.get("still")
+    n = len(raw)
+    if still is not None and still is not raw:
+        n += len(still)
+    return n
 _ACCENTS = ("var(--gold)", "var(--verd)", "var(--apps-teal)", "var(--apps-violet)", "var(--apps-magenta)")
 BARS = 14
 DAY = 86400
@@ -416,10 +436,21 @@ def memo_image(text):
 def _img_put(txid, img):
     if not img or not img.get("ok") or not _TXID_RE.fullmatch(txid or ""):
         return
+    row = dict(mime=img["mime"], raw=img["raw"], still=img["still"],
+               still_mime=img["still_mime"], width=img.get("width"),
+               height=img.get("height"))
     with _img_lock:
-        _img_store[txid] = dict(mime=img["mime"], raw=img["raw"], still=img["still"],
-                                still_mime=img["still_mime"], width=img.get("width"),
-                                height=img.get("height"))
+        if not _IMG_LRU:
+            _img_store[txid] = row   # unbounded, byte-identical to origin/main
+            return
+        old = _img_store.pop(txid, None)   # pop first so the reinsert moves this key to the most-recent end
+        if old is not None:
+            _img_bytes[0] -= _img_entry_bytes(old)
+        _img_store[txid] = row
+        _img_bytes[0] += _img_entry_bytes(row)
+        while _img_bytes[0] > _IMG_LRU_BYTES and len(_img_store) > 1:
+            k0 = next(iter(_img_store))   # insertion order is recency order: the oldest key is evicted first
+            _img_bytes[0] -= _img_entry_bytes(_img_store.pop(k0))
 
 
 def _img_from_tx(txid):
@@ -446,6 +477,8 @@ def memo_raster(txid, still=False):
         return None
     with _img_lock:
         row = _img_store.get(txid)
+        if row is not None and _IMG_LRU:
+            _img_store[txid] = _img_store.pop(txid)   # bump recency on a hit (no-op shape change when the flag is off)
     if not row:
         row = _img_from_tx(txid)
         if not row:
