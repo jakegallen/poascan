@@ -742,6 +742,35 @@ def backfill():
     return n
 
 
+def backfill_ws42():
+    """WS42 item 1: the periodic AC1 pass driven by the durable dirty queue. When no AC1 memo, final flag or
+    relevant detail changed, the reconciliation has caught up, the 6 hour safety pass is not due and a listing is
+    present, this writes nothing and does no discovery scan. Otherwise it invalidates only the affected works (a
+    late final seal or late detail republishes its work even though its rowid is old), rebuilds, and keeps the
+    previous listing while the rebuild runs. The 6 hour FULL_EVERY_S safety pass and the boot pass are unchanged."""
+    from . import ws42track as _TR
+    cids, reconciling = _TR.ac1_pending()
+    full = time.time() - _last_full[0] >= FULL_EVERY_S
+    if not cids and not reconciling and not full and _listed[0] is not None:
+        return 0   # no-op run: nothing relevant changed, so no discovery scan, rebuild or listing write
+    if full:
+        _last_full[0] = time.time()
+    if cids:
+        invalidate(cids)
+    n = 0
+    _bf_running[0] = True
+    try:
+        for cid in discover_cids():
+            row = work(cid, force=full)
+            if row.get("ok"):
+                n += 1
+    finally:
+        _bf_running[0] = False
+    _rebuild()
+    _TR.ac1_ack()
+    return n
+
+
 def coverage():
     rows = works()
     return dict(official=OFFICIAL, official_note=OFFICIAL_NOTE,
