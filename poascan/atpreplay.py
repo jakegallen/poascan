@@ -4,7 +4,7 @@ ATP-721 mint fees debit the minter's unofficial ATP-20 balance (LabLeak 3218). A
 combined replay is cheap at the current size. Both atp20.replay and atp721.replay call
 this so a later ATP-20-only rebuild cannot wipe the fee burns.
 """
-import threading, time
+import threading, time, json
 from . import db
 from . import atp20 as T20
 from . import atp721 as T721
@@ -51,19 +51,46 @@ DEFER_SOURCES = ("explorer/tx", "explorer/address", "fast-index")
 FLUSH_S = 30
 _DIRTY = threading.Event()
 PENDING_BLOB = "ws42:replay_pending"   # WS42 item 1: durable marker so a crash between ingest and replay is recovered
+_PLOCK = threading.Lock()   # WS42 item 6: serialize generation bumps so two concurrent ingests never collide on the marker
+
+
+def _pending_gen():
+    try: return int((db.get_blob(PENDING_BLOB)[0] or {}).get("gen") or 0)
+    except Exception: return 0
 
 
 def mark_pending():
-    """WS42: persist a pending-replay marker before changed ops are stored. Cleared only after a successful replay."""
-    if WS42.on():
-        try: db.put_blob(PENDING_BLOB, {"pending": 1, "ts": int(time.time())})
-        except Exception: pass
+    """WS42 item 6: persist a pending-replay marker carrying a NEW generation before changed ops are stored. Raises
+    when the marker cannot be persisted (for example a visitor write skipped because the write lock is busy), so the
+    caller leaves its dirty-queue entry in place for retry instead of storing ops with no durable marker. A no-op
+    with the flag off."""
+    if not WS42.on():
+        return
+    with _PLOCK:
+        g = _pending_gen() + 1
+        ok = db.write("INSERT OR REPLACE INTO blobs(kind, ts, json) VALUES(?,?,?)",
+                      (PENDING_BLOB, int(time.time()), json.dumps({"pending": 1, "gen": g})))
+    if not ok:
+        raise RuntimeError("ws42 pending-replay marker not persisted (write lock busy)")
 
 
 def clear_pending():
     if WS42.on():
-        try: db.put_blob(PENDING_BLOB, {"pending": 0})
+        try: db.put_blob(PENDING_BLOB, {"pending": 0, "gen": _pending_gen()})
         except Exception: pass
+
+
+def _clear_pending_if(gen0):
+    """WS42 item 6: clear the durable marker only when no newer change was recorded during the replay (the stored
+    generation is still the one captured before _replay read the ops). A change that arrived meanwhile left a higher
+    generation, so the marker stays and the next flush replays again."""
+    if not WS42.on():
+        return
+    with _PLOCK:
+        cur = _pending_gen()
+        if cur <= gen0:
+            try: db.put_blob(PENDING_BLOB, {"pending": 0, "gen": cur})
+            except Exception: pass
 
 
 def pending():
@@ -73,16 +100,25 @@ def pending():
 
 
 def defer():
-    """Mark ATP-20 and ATP-721 state for one replay by the background flush (no work on the caller's thread)."""
+    """Mark ATP-20 and ATP-721 state for one replay by the background flush (no work on the caller's thread). The
+    in-memory event alone schedules the replay for this process; the durable marker is best effort here (if it cannot
+    be persisted the set event still drives flush, and flush also recovers a durable marker on its own)."""
     _DIRTY.set()
-    mark_pending()
+    try: mark_pending()
+    except Exception: pass
 
 def dirty():
     return _DIRTY.is_set()
 
 def flush():
-    """The background job: one combined replay when a deferred ingest changed an op. Local database only."""
-    if not _DIRTY.is_set(): return 0
+    """The background job: one combined replay when a deferred ingest changed an op. Local database only. WS42 item 6:
+    also recover a durable owed replay (a marker persisted by an ingest whose in-memory event was lost to a crash or a
+    defer that could not set it) without needing a restart."""
+    if not _DIRTY.is_set():
+        if WS42.on() and pending():
+            _DIRTY.set()
+        else:
+            return 0
     _DIRTY.clear()
     try: return replay()
     except Exception:
@@ -109,8 +145,9 @@ def replay():
     T20._ensure()
     T721._ensure()
     with LOCK:
+        gen0 = _pending_gen()   # WS42 item 6: capture the generation before _replay reads the ops
         out = _replay()
-    clear_pending()   # WS42: a completed replay satisfies the durable pending marker (no-op when the flag is off)
+    _clear_pending_if(gen0)   # clear only if no newer change was recorded during the replay (no-op with the flag off)
     return out
 
 

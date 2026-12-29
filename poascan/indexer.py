@@ -1340,6 +1340,21 @@ def cap_upstream(fn, cap=None):
     if "e" in box: raise box["e"]
     return CAP_TIMEOUT
 
+def _write_tx_detail(tid, d, nowait):
+    """Store a tx detail. WS42 item 3 (flag on): record its ws42_dirty entry in the SAME transaction, so a late
+    nonce, anchor, final or memo change is tracked even when the following txs write is skipped (a visitor write the
+    lock turned away). The family is taken from the detail's memo or, when the copy omits it, the stored txs row, so
+    AC1 and not-yet-ingested ATP transactions are caught too. Flag off: a single detail write, byte-identical."""
+    row = (tid, json.dumps(d), int(time.time()), 1 if d.get("final") else 0)
+    sql = "INSERT OR REPLACE INTO tx_detail VALUES(?,?,?,?)"
+    if _WS42.on():
+        from . import ws42track as _TR
+        stmts = [(sql, row, False)]
+        dstmt = _TR.dirty_statement([d])
+        if dstmt: stmts.append(dstmt)
+        return db.write_tx(stmts)   # write_tx honors the request-scope nowait (skip-when-busy) itself
+    return (db.try_write if nowait else db.write)(sql, row)
+
 def get_tx_detail(tid, allow_fetch=True, bg=None, node=True):
     """Stored detail when final (or read in the last 120 s), else one read. bg=None is a visitor read (fetch_ondemand);
     bg=<endpoint key> is a scheduled job's read (BG_TX_EP or SWAP_TX_EP). Raises Missing, Limited or Busy when nothing is stored.
@@ -1372,10 +1387,10 @@ def get_tx_detail(tid, allow_fetch=True, bg=None, node=True):
         ev.set()
     visitor = bool(getattr(CLIENT, "ip", None)) and not bg
     if visitor:
-        db.try_write("INSERT OR REPLACE INTO tx_detail VALUES(?,?,?,?)", (tid, json.dumps(d), int(time.time()), 1 if d.get("final") else 0))
+        _write_tx_detail(tid, d, nowait=True)
         upsert_txs([d], "explorer/tx" if d is not fx else _FX.SOURCE, nowait=True)
     else:
-        db.write("INSERT OR REPLACE INTO tx_detail VALUES(?,?,?,?)", (tid, json.dumps(d), int(time.time()), 1 if d.get("final") else 0))
+        _write_tx_detail(tid, d, nowait=False)
         upsert_txs([d], "explorer/tx" if d is not fx else _FX.SOURCE)
     if d.get("type") == "grade-sealed": _FX.link_seal(d)
     return _served(d, "index" if d is fx else "node", time.time())
@@ -1509,6 +1524,7 @@ def job_atp20():
         # ingests only the queued ids (deferring one combined replay via atp_flush), independently of
         # POASCAN_FAST_BOOT_ATP. _lock serializes the boot and periodic backfills for this family.
         from . import ws42track as _TR
+        _TR.check_slotlatch()   # WS42 item 3: a changed /api/params slot-latch override schedules one combined replay
         with _ATP._lock:
             _TR.consume("20", lambda rows: _ATP.ingest(rows, "backfill"))
         return

@@ -24,7 +24,7 @@ os.environ.pop("POASCAN_WS42_OVERLOAD_RELIEF", None)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 from poascan import db, ws42 as WS42, ws42track as TR, nodewarm as NW, atp20 as T20, atp721 as T721, atpreplay as AR
-from poascan import ac1art as ART, agents as G, analytics as A, guard as GD, indexer as I
+from poascan import ac1art as ART, agents as G, analytics as A, guard as GD, indexer as I, agentapi as AG
 
 fails = []
 def ok(c, m):
@@ -368,7 +368,34 @@ def g10():
     ok(WS42.on() is True, "WS42 stays on regardless of WS41")
 
 
-for g in (g1, g2, g3, g4, g5, g6, g7, g8, g9, g10):
+# ============ 11. cache-only meta (item 4 fix 7): fresh analytics, expired/absent metadata ============
+def g11():
+    import time as _t
+    ON()
+    # a present snapshot is served under cache-only WITHOUT rebuilding, so an expired freshness()/cp_moved() inside
+    # _meta_build can never turn a fresh analytics serve into a 500.
+    AG._META[0] = _t.time()
+    AG._META[1] = {"api_version": AG.VERSION, "source_height": None, "checkpoint": None, "epoch": None,
+                   "fetched_at": None, "stale": False}
+    built = [0]; real_build = AG._meta_build
+    AG._meta_build = lambda now: (built.__setitem__(0, built[0] + 1), real_build(now))[1]
+    A.cache_only(True)
+    try:
+        m = AG.meta()
+        ok(built[0] == 0 and m.get("api_version") == AG.VERSION, "WS42: cache-only meta serves the last snapshot without rebuilding")
+        # no snapshot yet: NoCache (the handler maps it to 503 + Retry-After), never a 500
+        AG._META[1] = None
+        try:
+            AG.meta(); raised = False
+        except A.NoCache:
+            raised = True
+        ok(raised is True, "WS42: cache-only meta with no snapshot raises NoCache (503), not a 500")
+    finally:
+        A.cache_only(False); AG._meta_build = real_build
+    AG._META[0] = 0.0; AG._META[1] = None
+
+
+for g in (g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11):
     try:
         g()
     except Exception as e:

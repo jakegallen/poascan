@@ -2846,9 +2846,12 @@ class H(BaseHTTPRequestHandler):
         return getattr(self, "command", "GET") in ("GET", "HEAD") and self._norm() in WS42_ANALYTICS_ROUTES
 
     def _ws42_coalesce_key(self):
-        """WS42 item 4: (cache key, ttl, args) for a coalesced analytics route, or None (not coalesced, a format/CSV
-        request, or the cache key cannot be determined -> the normal gated path). The thread's segment is already set
-        by _get before _gated runs, so route_key reads the right segment. calibration's sort is part of the key."""
+        """WS42 item 4: (cache key, ttl, args, segment) for a coalesced analytics route, or None (not coalesced, a
+        format/CSV request, an invalid segment, or the cache key cannot be determined -> the normal gated path).
+        _ws42_preslot runs in _gated BEFORE _get applies ?segment= to this thread, so the segment is parsed here from
+        the request query (without touching thread state) and used for the lookup, reservation and release; the actual
+        serve runs _get, which sets the segment and so caches under the same (key, segment). An invalid segment falls
+        through so _get sends its 400. calibration's sort is part of the key."""
         if getattr(self, "command", "GET") != "GET":
             return None   # HEAD and other methods keep the normal path
         norm = self._norm()
@@ -2861,6 +2864,14 @@ class H(BaseHTTPRequestHandler):
             return None
         if qs.get("format"):
             return None   # CSV and other format views keep the normal path
+        seg = SG.CURRENT   # the segment _get will select, parsed here without changing this thread's segment
+        if "segment" in qs:
+            try:
+                n = SG.parse((qs.get("segment") or [""])[0])
+            except ValueError:
+                return None   # an invalid segment: the normal path, where _get sends the 400
+            if n is not None:
+                seg = n
         args = ()
         if norm == "/api/agents/calibration":
             by = (qs.get("sort") or ["name"])[0]
@@ -2870,7 +2881,7 @@ class H(BaseHTTPRequestHandler):
         extra = set(qs) - {"format", "segment", "sort"} if norm == "/api/agents/calibration" else set(qs) - {"format", "segment"}
         if extra:
             return None   # any other query parameter: the exact cache key is not known, so keep the normal path
-        return (km[0], km[1], args)
+        return (km[0], km[1], args, seg)
 
     def _ws42_serve_cached(self, fn):
         """WS42 item 4: run the normal handler in cache-only mode (no heavy slot). A fresh cache hit yields the exact
@@ -2888,10 +2899,10 @@ class H(BaseHTTPRequestHandler):
         rk = self._ws42_coalesce_key()
         if rk is None:
             return False
-        key, ttl, args = rk
-        if A.peek_fresh(key, ttl, *args):
+        key, ttl, args, seg = rk
+        if A.peek_fresh(key, ttl, *args, segment=seg):
             self._ws42_serve_cached(fn); return True
-        k = A.route_key(key, *args)
+        k = A.route_key(key, *args, segment=seg)
         is_first, ev = A.preslot_reserve(k)
         if is_first:
             self._ws42_reserved = k   # the slot path computes; its finally releases the reservation and wakes waiters
@@ -2900,7 +2911,7 @@ class H(BaseHTTPRequestHandler):
             self._shed(); return True   # more than PRESLOT_MAX pre-slot waiters server-wide: shed immediately
         try:
             ev.wait(A.PRESLOT_WAIT)
-            if A.peek_fresh(key, ttl, *args):
+            if A.peek_fresh(key, ttl, *args, segment=seg):
                 self._ws42_serve_cached(fn); return True
             self._shed(); return True   # still cold (or the compute failed/evicted): 503 with Retry-After, never a no-slot compute
         finally:
@@ -3941,7 +3952,13 @@ class H(BaseHTTPRequestHandler):
                     h503 = {"X-API-Version": AG.VERSION, "Retry-After": "60", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"}
                     if _r15_srv() and API_TXADDR_404.match(p): h503["CDN-Cache-Control"] = "no-store"   # WS35 item 2: an unavailable tx/address answer is never kept by the edge either
                     return self.send(503, json.dumps({"error": str(e)}), "application/json", h503)
-                m = AG.meta(); mh = AG.meta_headers(m)
+                try:
+                    m = AG.meta(); mh = AG.meta_headers(m)
+                except A.NoCache as e:
+                    # WS42 item 4: a cache-only serve whose freshness/cp_moved metadata expired has no fresh stamp;
+                    # answer 503 with Retry-After instead of letting the NoCache become a 500. Only reachable with the
+                    # flag on (cache-only mode is never set otherwise), so the flag-off path is byte-identical.
+                    return self.send(503, json.dumps({"error": str(e)}), "application/json", {"X-API-Version": AG.VERSION, "Retry-After": "10", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
                 try:
                     if _r17_srv() and p == "/api/swaps" and _status_filled_only(qs) and fmt != "csv":
                         # WS37 item 8: the status=filled non-blocking list must NOT call SW.etag -> _cached, which can

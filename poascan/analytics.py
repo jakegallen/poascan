@@ -35,14 +35,17 @@ def cache_only(on):
 def _cache_only_on():
     return getattr(_cacheonly, "on", False)
 
-def route_key(key, *args):
-    """The exact cached() key for this thread's selected segment: (key, segment) + args."""
-    return (key, S.selected()) + args
+def route_key(key, *args, segment=None):
+    """The exact cached() key for a segment: (key, segment) + args. `segment` is the one parsed from the request
+    query by the caller (the thread's segment is not yet applied when pre-slot coalescing runs); None falls back to
+    this thread's selected segment."""
+    return (key, S.selected() if segment is None else segment) + args
 
-def peek_fresh(key, ttl, *args):
-    """WS42 item 4: True when (key, selected segment) + args has a cache entry younger than ttl. Read-only under
-    _lock; never computes, refreshes or waits. The segment is this thread's already-selected one (set by _get)."""
-    k = (key, S.selected()) + args
+def peek_fresh(key, ttl, *args, segment=None):
+    """WS42 item 4: True when (key, segment) + args has a cache entry younger than ttl. Read-only under _lock; never
+    computes, refreshes or waits. `segment` is the one parsed from the request query (pre-slot coalescing runs before
+    _get applies the thread's segment); None falls back to this thread's selected segment."""
+    k = (key, S.selected() if segment is None else segment) + args
     with _lock:
         hit = _cache.get(k)
         return bool(hit and time.time() - hit[0] < ttl)

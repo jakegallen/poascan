@@ -749,14 +749,20 @@ def backfill_ws42():
     late final seal or late detail republishes its work even though its rowid is old), rebuilds, and keeps the
     previous listing while the rebuild runs. The 6 hour FULL_EVERY_S safety pass and the boot pass are unchanged."""
     from . import ws42track as _TR
-    cids, reconciling = _TR.ac1_pending()
+    cids, reconciling, acked = _TR.ac1_pending()
     full = time.time() - _last_full[0] >= FULL_EVERY_S
     if not cids and not reconciling and not full and _listed[0] is not None:
         return 0   # no-op run: nothing relevant changed, so no discovery scan, rebuild or listing write
     if full:
         _last_full[0] = time.time()
-    if cids:
-        invalidate(cids)
+    # WS42 item 5: invalidate the dirty cids AND the works in this reconciliation chunk before rebuilding, so a work
+    # whose cache predates a missed memo, final flip or detail change is re-derived now, not left stale for the 6 h
+    # pass. The queue entries acknowledged below were captured BEFORE this rebuild (gen-matched in ac1_ack).
+    inval = set(cids)
+    if reconciling:
+        inval |= _TR.ac1_recon_cids()
+    if inval:
+        invalidate(inval)
     n = 0
     _bf_running[0] = True
     try:
@@ -767,7 +773,7 @@ def backfill_ws42():
     finally:
         _bf_running[0] = False
     _rebuild()
-    _TR.ac1_ack()
+    _TR.ac1_ack(acked)
     return n
 
 

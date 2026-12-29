@@ -28,7 +28,14 @@ def meta():
     """Freshness stamp shared by the HTTP API and MCP tool results. Cached 5 s, single flight: while one thread rebuilds an
     expired stamp the others serve the previous copy (only the very first build waits)."""
     now = time.time()
-    if now - _META[0] > 5 or _META[1] is None:
+    if A._cache_only_on():
+        # WS42 item 4: a no-slot cache-only serve must not rebuild the stamp. _meta_build recomputes A.freshness()
+        # (15 s) and A.cp_moved() (60 s), which raise NoCache when expired and would surface as a 500 at the caller.
+        # Serve the last snapshot (re-stamped with the cheap, non-cached strain/node-warming bits below); when no
+        # snapshot exists yet, raise NoCache so the handler answers 503 with Retry-After, never a 500.
+        if _META[1] is None:
+            raise A.NoCache("meta cache-only miss: no snapshot yet")
+    elif now - _META[0] > 5 or _META[1] is None:
         got = _META_LOCK.acquire(blocking=False) if _META[1] is not None else _META_LOCK.acquire(timeout=5.0)
         if got:
             try:
