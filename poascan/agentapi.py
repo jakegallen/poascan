@@ -133,7 +133,7 @@ class Limiter:
             ctok = min(cburst, ctok + (now - clast) * crate)
             if ctok < cost:
                 self.cb[ckey] = (ctok, now); self.cb.move_to_end(ckey); self._bound(self.cb)
-                return False, int((cost - ctok) / crate) + 1
+                return False, (int((cost - ctok) / crate) + 1 if crate else 1)
             if ip in self.b:
                 self.b.move_to_end(ip)          # true LRU: a touched key is newest
                 tok, last = self.b[ip]
@@ -144,7 +144,7 @@ class Limiter:
             tok = min(self.burst, tok + (now - last) * self.rate)
             if tok < cost:
                 self.b[ip] = (tok, now); self.b.move_to_end(ip)   # the coarse bucket is not charged when the fine bucket already refused
-                return False, int((cost - tok) / self.rate) + 1
+                return False, (int((cost - tok) / self.rate) + 1 if self.rate else 1)
             self.b[ip] = (tok - cost, now); self.b.move_to_end(ip)
             self.cb[ckey] = (ctok - cost, now); self.cb.move_to_end(ckey); self._bound(self.cb)
             return True, 0
