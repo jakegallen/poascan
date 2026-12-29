@@ -68,6 +68,11 @@ def init(conn):
         "CREATE INDEX IF NOT EXISTS idx_swaps_maker ON swaps(maker)",
         "CREATE INDEX IF NOT EXISTS idx_swaps_taker ON swaps(taker)",
         "CREATE INDEX IF NOT EXISTS idx_swaps_updated ON swaps(updated)",
+        # fix 4: the events feed orders/filters on the greatest per-offer change ts; an expression index on the exact
+        # (deterministic) expression lets that MAX(COALESCE(...)) query use an index instead of a full table scan.
+        "CREATE INDEX IF NOT EXISTS idx_swaps_change_ts ON swaps("
+        "MAX(COALESCE(created_ts,0), COALESCE(node_state_ts,0), COALESCE(payment_landed_at,0), "
+        "COALESCE(fill_ts,0), COALESCE(cancel_ts,0), COALESCE(expires_ts,0)))",
     ):
         conn.execute(ddl)
 
