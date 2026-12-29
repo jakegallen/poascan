@@ -11,6 +11,7 @@ A hit is held in memory (like a halt) until Retry-After plus a short floor, or u
 live-feed read succeeds. Display only: fetch, backoff and storage stay on the Busy path.
 """
 import re, threading, time
+from . import ws42 as WS42
 
 # Visible copy never uses an em or en dash.
 WARM_RX = re.compile(r"^\s*warm(?:ing|up|-up)?(?:\s+up)?\s*$", re.I)
@@ -32,6 +33,14 @@ _lock = threading.Lock()
 _active = {}  # template -> dict(fields, first_seen, last_seen, until, path)
 _BLOB = "node_warming"
 
+# WS42 item 1: clear() used to put_blob on every successful upstream fetch even when nothing was held, so 23 of
+# 26 blocked background threads in the Dec 28 dump were waiting on the write lock inside clear(). Under the flag
+# a clear writes only when it actually removed a held record, loads the persisted copy once before the first
+# clear (so a clear after a restart still removes a saved entry memory has not loaded yet), and keeps a dirty
+# marker to retry a failed save on the next relevant clear instead of writing on every call.
+_wm_loaded = [False]   # WS42: persisted warming state pulled into memory before the first clear this process
+_wm_dirty = [False]    # WS42: a real removal whose save did not land; retried on the next clear that removes something
+
 
 def _save():
     try:
@@ -40,6 +49,21 @@ def _save():
         db.put_blob(_BLOB, snap)
     except Exception:
         pass
+
+
+def _persist():
+    """WS42: save the held set and report whether the write landed. Unlike _save() (which swallows every error)
+    this lets clear() keep a dirty marker when a write did not happen, so a real removal is retried on the next
+    clear rather than written on every call. A dict blob for this kind, the same shape _load() reads."""
+    try:
+        import json
+        from . import db
+        with _lock:
+            snap = {k: dict(v, fields=dict(v["fields"])) for k, v in _active.items()}
+        return bool(db.write("INSERT OR REPLACE INTO blobs(kind, ts, json) VALUES(?,?,?)",
+                             (_BLOB, int(time.time()), json.dumps(snap))))
+    except Exception:
+        return False
 
 
 def _load():
@@ -60,6 +84,7 @@ def _load():
 def reset():
     """Tests: drop every held record, including the saved copy."""
     with _lock: _active.clear()
+    _wm_loaded[0] = False; _wm_dirty[0] = False   # WS42: a fresh process has not loaded or deferred a save yet
     try:
         from . import db
         db.put_blob(_BLOB, {})
@@ -204,11 +229,26 @@ def record(path, fields, now=None, retry=None):
 def clear(path):
     """Drop the record for this path. A live-feed 200 clears every path (the node is ready)."""
     tpl = _tpl(path)
+    if not WS42.on():
+        with _lock:
+            _active.pop(tpl, None)
+            if any(tpl == p or tpl.startswith(p + "/") for p in CLEAR_ALL):
+                _active.clear()
+        _save()
+        return
+    # WS42: a clear writes only when it removed a held record. Load the persisted copy once before the first
+    # clear so a clear after a restart still removes a saved entry memory has not loaded.
+    if not _wm_loaded[0]:
+        _load()
+        _wm_loaded[0] = True
     with _lock:
-        _active.pop(tpl, None)
+        removed = _active.pop(tpl, None) is not None
         if any(tpl == p or tpl.startswith(p + "/") for p in CLEAR_ALL):
+            if _active:
+                removed = True
             _active.clear()
-    _save()
+    if removed or _wm_dirty[0]:
+        _wm_dirty[0] = not _persist()
 
 
 def _live(now=None):
