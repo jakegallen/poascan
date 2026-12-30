@@ -570,12 +570,29 @@ V2_INTENTS_STALE = ("v2_intents_stale",)
 # list/detail reservation reads never see it.
 V2_INTENTS_LIMITED = ("v2_intents_limited",)
 
+def _ws45_store_guard_on():
+    """WS45 must-fix B2: whether the monotonic store guard is active (the POASCAN_WS45_RESERVATION_CHECKS flag). Off: the
+    store behaves EXACTLY as origin/main (no guard). Cheap; never raises."""
+    try:
+        from .. import swapv2 as _V2
+        return _V2.ws45_reservation_checks_on()
+    except Exception:
+        return False
+
 def _v2_intents_store(offer_id, now, rows):
     """Store a good intents read and bound the cache. Re-inserts the offer at the most-recent end, then evicts the
     OLDEST offer one at a time while over _V2_INTENTS_MAX, so a hot offer's last-good copy survives a flood of new
-    offer ids instead of the whole cache being flushed. Holds the lock; never raises."""
+    offer ids instead of the whole cache being flushed. Holds the lock; never raises.
+
+    WS45 must-fix B2 (flag off: byte-identical to origin/main): when WS45 is on, IGNORE a write whose fetched_at is
+    STRICTLY OLDER than the cached entry's, so a helper that timed out and only later succeeds cannot overwrite a NEWER
+    refresh (e.g. replace a held reservation with an older free read whose fetched_at is still inside the 20 s TTL, which
+    would serve takeable:true for a held offer). An equal or newer fetched_at refreshes as before."""
     with _V2_INTENTS_LOCK:
-        if offer_id in _V2_INTENTS:
+        cur = _V2_INTENTS.get(offer_id)
+        if cur is not None:
+            if _ws45_store_guard_on() and cur[0] > now:
+                return   # a strictly older late write: keep the newer cached entry
             del _V2_INTENTS[offer_id]      # re-insert so this offer moves to the most-recent end
         _V2_INTENTS[offer_id] = (now, rows)
         while len(_V2_INTENTS) > _V2_INTENTS_MAX:

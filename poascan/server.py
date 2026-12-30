@@ -3982,9 +3982,25 @@ class H(BaseHTTPRequestHandler):
             k = VS.kind(p, ua); GD.ACTIVE[threading.get_ident()] = (time.time(), self.command, p, k, h)
             GD.note_req(self._shed_bucket(), k)
         except Exception: pass
+    def _ws45_mark_demand(self):
+        """WS45 must-fix A: note live reservation-refresher demand at the EARLIEST external-HTTP chokepoint (do_GET, before
+        _gated), for exactly the external swaps LIST (/api/swaps + the /api/v1 alias, any query), the /api/swaps/<64hex>
+        DETAIL and the /swaps HTML page. This runs BEFORE _swap_list_pregate / _swap_cache_serve answer, so normal list +
+        cached-detail traffic (which those fast paths serve before _get) actually warms the refresher. /api/swaps/status,
+        /quote and /diagnostics never match, and the background /swaps warmer calls swapclient.offers() directly (never an
+        HTTP GET), so demand stays external-only. No-op off-flag (byte-identical)."""
+        if not _ws45_srv():
+            return
+        try:
+            n = self._norm()
+            if n == "/api/swaps" or _SWAP_DETAIL_RX.match(n) or self._path_only() == "/swaps":
+                SW.ws45_note_demand()
+        except Exception:
+            pass
     def do_GET(self):
         if self._health_reserve_guard(): return
         self._track(); MT.request_scope(True)
+        self._ws45_mark_demand()   # WS45 must-fix A (flag off: no-op): warm the refresher on external list/detail/page GETs, before the fast serve paths answer
         try: return self._gated(self._get)
         finally:
             SG.reset(); MT.request_scope(False); GD.ACTIVE.pop(threading.get_ident(), None)
@@ -4011,12 +4027,8 @@ class H(BaseHTTPRequestHandler):
                              {"Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=300", "X-API-Version": AG.VERSION, "Link": AG.discovery_link()})
         if path == AG.API_PREFIX: path = "/api"                                   # /api/v1 is canonical; /api/... stays as an alias
         elif path.startswith(AG.API_PREFIX + "/"): path = "/api/" + path[len(AG.API_PREFIX) + 1:]
-        if _ws45_srv() and (path == "/api/swaps" or _SWAP_DETAIL_RX.match(path)):
-            # WS45 must-fix 5 (flag off: skipped, byte-identical): note live demand ONLY here, on the EXTERNAL /api/v1/swaps
-            # list and /api/v1/swaps/<id> detail HTTP requests, so the reservation refresher runs while real reads arrive and
-            # idles after 120 s. Background warmers / rebuilds do NOT ride this path, so they can never hold the gate open.
-            try: SW.ws45_note_demand()
-            except Exception: pass
+        # WS45 must-fix A: demand is noted at the earlier do_GET chokepoint (self._ws45_mark_demand), before the fast serve
+        # paths answer, so no note is needed here.
         if _ws42_srv() and self._ws42_bad_param():   # WS42 item 3: after origin/key/version/host/query-length precedence, before any route or DB work
             return self.send(400, json.dumps({"error": "invalid path parameter", "code": "bad_request"}), "application/json",
                              {"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*"})

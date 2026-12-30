@@ -2718,6 +2718,8 @@ _WS45_BACKOFF_LOCK = threading.Lock()
 _WS45_BACKOFF = {"until": 0.0, "level": 0, "consec": 0}
 _WS45_INFLIGHT_LOCK = threading.Lock()
 _WS45_INFLIGHT = {"n": 0, "max": 0}
+_WS45_HELPERS_LOCK = threading.Lock()   # must-fix B1: live ws45-resv-fetch helper threads INCLUDING orphans (a thread decrements in its own finally when it truly ends, so an orphan is counted until the upstream read returns)
+_WS45_HELPERS = {"n": 0, "max": 0}
 
 def _ws45_ttl_s():
     return getattr(H, "V2_INTENTS_TTL_S", _V2_INTENTS_TTL_S)
@@ -3048,24 +3050,44 @@ def _ws45_entry_fetched_at(oid):
     return None
 
 def _ws45_fetch_deadline(get, oid, t):
-    """WS45 must-fix 6: run ONE forced reservation read under a HARD wall-clock deadline, so a hung upstream (a DNS /
+    """WS45 must-fix 6 + B1: run ONE forced reservation read under a HARD wall-clock deadline, so a hung upstream (a DNS /
     connect / TLS / read that ignores the per-read timeout) can never stall a worker past the deadline. The read runs on a
     short-lived daemon helper and is joined for at most t + _WS45_RESV_WALL_MARGIN seconds; if it is still running the
-    worker returns AT ONCE with wall_timed_out True and the orphan dies on its own per-read deadline (set to t), so at most
-    one brief bounded orphan trails each worker and the live-read count stays <= POASCAN_WS45_RESV_WORKERS (plus that brief
-    orphan). Returns (res, exc, wall_timed_out). Never raises on the worker's thread."""
+    worker returns AT ONCE and the orphan dies on its own per-read deadline (set to t).
+
+    must-fix B1 (bound orphans): a lock-protected LIVE-HELPER counter caps outstanding helper threads at
+    POASCAN_WS45_RESV_WORKERS INCLUDING orphans (a helper decrements in its OWN finally, when it truly ends, not when the
+    worker gives up). When the cap is already reached the read is SKIPPED (status 'skip', counted resv_rate_limited, never
+    resv_ok) instead of piling up a new thread, so total ws45-resv-fetch threads stay <= RESV_WORKERS. Returns
+    (res, exc, status) where status is 'ok' (joined in time), 'wall' (deadline fired) or 'skip' (helper cap reached).
+    Never raises on the worker's thread."""
+    cap = _ws45_resv_workers()
+    with _WS45_HELPERS_LOCK:
+        if _WS45_HELPERS["n"] >= cap:
+            return None, None, "skip"   # too many live helpers (orphans still running): do not spawn another
+        _WS45_HELPERS["n"] += 1
+        if _WS45_HELPERS["n"] > _WS45_HELPERS["max"]:
+            _WS45_HELPERS["max"] = _WS45_HELPERS["n"]
     box = {}
     def _run():
         try:
             box["res"] = get(oid, timeout=t, force=True)   # force: actually fetch and refresh fetched_at before the 20 s TTL
         except Exception as e:
             box["exc"] = e
-    th = threading.Thread(target=_run, name="ws45-resv-fetch", daemon=True)
-    th.start()
+        finally:
+            with _WS45_HELPERS_LOCK:
+                _WS45_HELPERS["n"] -= 1   # decrement when the helper TRULY ends (so an orphan is counted until upstream returns)
+    try:
+        th = threading.Thread(target=_run, name="ws45-resv-fetch", daemon=True)
+        th.start()
+    except Exception:
+        with _WS45_HELPERS_LOCK:
+            _WS45_HELPERS["n"] -= 1
+        return None, None, "skip"
     th.join(t + _WS45_RESV_WALL_MARGIN)
     if th.is_alive():
-        return None, None, True
-    return box.get("res"), box.get("exc"), False
+        return None, None, "wall"
+    return box.get("res"), box.get("exc"), "ok"
 
 def _ws45_do_refresh(oid):
     """One bounded reservation read for offer_id through the host hook, under a hard wall-clock deadline (must-fix 6) and
@@ -3085,12 +3107,15 @@ def _ws45_do_refresh(oid):
         if _WS45_INFLIGHT["n"] > _WS45_INFLIGHT["max"]:
             _WS45_INFLIGHT["max"] = _WS45_INFLIGHT["n"]
     t0 = time.monotonic()
-    res, exc, wall = _ws45_fetch_deadline(get, oid, t)
+    res, exc, status = _ws45_fetch_deadline(get, oid, t)
     elapsed = time.monotonic() - t0
     with _WS45_INFLIGHT_LOCK:
         _WS45_INFLIGHT["n"] -= 1
     ms = elapsed * 1000.0
-    if wall:
+    if status == "skip":
+        _ws45_bump("resv_rate_limited")   # the live-helper cap was reached: this refresh is skipped, never counted ok
+        return
+    if status == "wall":
         kind = "timeout"   # the hard wall-clock deadline fired: a hung upstream read
     elif exc is not None:
         cls = type(exc).__name__
@@ -3258,6 +3283,8 @@ def _ws45_reset():
     _ws45_reset_backoff()
     with _WS45_INFLIGHT_LOCK:
         _WS45_INFLIGHT["n"] = 0; _WS45_INFLIGHT["max"] = 0
+    with _WS45_HELPERS_LOCK:
+        _WS45_HELPERS["n"] = 0; _WS45_HELPERS["max"] = 0
 
 def detail_lastgood_stale(oid, body_json):
     """WS33 item 3: True when a stored detail last-good copy must NOT be served because the stored offer row has moved on

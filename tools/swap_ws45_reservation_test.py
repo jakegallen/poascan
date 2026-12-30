@@ -374,6 +374,8 @@ cc = hdr_of(h3).get("Cache-Control"); cdn = hdr_of(h3).get("CDN-Cache-Control")
 check("mf3: a served takeable:true row caps Cache-Control to the remaining TTL (max-age<=20, swr=0) and mirrors CDN-Cache-Control",
       cc is not None and cc.startswith("public, max-age=") and "stale-while-revalidate=0" in cc and cc == cdn
       and 1 <= int(cc.split("max-age=")[1].split(",")[0]) <= 20)
+with HP._V2_INTENTS_LOCK:
+    HP._V2_INTENTS.pop(OM3, None)   # clear first: the must-fix B2 monotonic guard would otherwise reject this older-timestamp write
 HP._v2_intents_store(OM3, time.time() - 19.5, [])   # a FREE read 19.5 s old -> still takeable:true, < 1 s remaining
 h3b = TH("/api/v1/swaps"); h3b._swap_list_pregate()
 check("mf3: when the remaining TTL is under 1 s the takeable:true row is served no-store (edge/browser cannot extend it)",
@@ -470,6 +472,84 @@ ok0 = dbody["swap_ws45"].get("resv_ok")
 A_api._ws45_record_outcome("ok", 7)   # a counter advances
 hd2 = TH("/api/v1/swaps/diagnostics"); hd2._get()
 check("item5: the counters are LIVE (advance between reads, not a frozen snapshot)", body_of(hd2)["swap_ws45"].get("resv_ok") == (ok0 or 0) + 1)
+
+# ===================== must-fix A: EVERY external list/detail/page GET flips the demand gate; background does NOT ========
+# _ws45_mark_demand runs at the TOP of do_GET (before _gated), so it fires even though the pregate / cache-serve answer
+# before _get. Probe each external path through that chokepoint directly.
+_dem = hx("aa", 1)
+def _demand_of(): return A_api._WS45_DEMAND["last"]
+for _p in ("/api/swaps", "/api/v1/swaps", "/api/swaps?limit=20", "/api/v1/swaps?status=open&limit=20&offset=0",
+           "/api/swaps/" + _dem, "/api/v1/swaps/" + _dem, "/swaps"):
+    A_api._WS45_DEMAND["last"] = 0.0
+    TH(_p)._ws45_mark_demand()
+    check("mfA: external GET %s flips the demand gate" % _p, _demand_of() > 0.0)
+for _p in ("/api/swaps/status", "/api/v1/swaps/quote", "/api/v1/swaps/diagnostics"):
+    A_api._WS45_DEMAND["last"] = 0.0
+    TH(_p)._ws45_mark_demand()
+    check("mfA: GET %s does NOT flip demand (status/quote/diagnostics excluded)" % _p, _demand_of() == 0.0)
+# the background /swaps warmer (ws44_page_offers, reached by swapclient.offers()) and the enriched rebuild do NOT flip it.
+reset_all(); H.write("DELETE FROM swaps"); H.write("DELETE FROM swap_events")
+seed(hx("af", 3), status="open"); A_api.ws41_build_fresh_snapshot()
+A_api._WS45_DEMAND["last"] = 0.0
+A_api.ws44_page_offers()
+check("mfA: the background /swaps warmer (ws44_page_offers / swapclient.offers) does NOT flip demand", _demand_of() == 0.0)
+A_api._ws43_build_fresh_snapshot()
+check("mfA: a background enriched rebuild does NOT flip demand", _demand_of() == 0.0)
+
+# ===================== must-fix B1: live ws45-resv-fetch helper threads never exceed RESV_WORKERS (orphans bounded) =====
+os.environ["POASCAN_WS45_RESV_WORKERS"] = "2"; os.environ["POASCAN_WS45_RESV_TIMEOUT_S"] = "0.5"
+# drain any orphan helper from an earlier hung-read block, so the live-helper baseline is clean (an orphan that decrements
+# after we zeroed the counter would corrupt it and let the cap under-trigger).
+_bd = time.time() + 6
+while time.time() < _bd and any(t.name == "ws45-resv-fetch" for t in threading.enumerate()):
+    time.sleep(0.1)
+with A_api._WS45_HELPERS_LOCK:
+    A_api._WS45_HELPERS["n"] = 0; A_api._WS45_HELPERS["max"] = 0
+A_api._ws45_reset_backoff()
+_release = threading.Event(); _started = []
+def _hang_until_released(oid, timeout=None, force=False):
+    _started.append(oid)
+    _release.wait(5.0)   # a helper that hangs (bounded) until the test releases it, so orphans stay live
+    return []
+H.swap_v2_intents = _hang_until_released
+rl0 = A_api.ws45_stats().get("resv_rate_limited")
+try:
+    for i in range(5):   # 5 sequential hung reads: only RESV_WORKERS (2) helpers may be live at once; the rest are skipped
+        A_api._ws45_do_refresh(hx("ea", i + 1))
+    check("mfB1: live ws45-resv-fetch helpers never exceeded RESV_WORKERS (2), orphans bounded", A_api._WS45_HELPERS["max"] <= 2)
+    check("mfB1: only RESV_WORKERS helpers were actually started (the extra reads were skipped, not piled)", len(_started) == 2)
+    check("mfB1: the skipped reads were counted resv_rate_limited, NOT resv_ok", A_api.ws45_stats().get("resv_rate_limited") == rl0 + 3)
+    _hthreads = [t for t in threading.enumerate() if t.name == "ws45-resv-fetch"]
+    check("mfB1: at most RESV_WORKERS ws45-resv-fetch threads are alive", len(_hthreads) <= 2)
+finally:
+    _release.set()
+    time.sleep(0.3)   # let the 2 helpers finish and decrement
+os.environ.pop("POASCAN_WS45_RESV_WORKERS", None); os.environ.pop("POASCAN_WS45_RESV_TIMEOUT_S", None)
+check("mfB1: every helper decremented on its own finish (live count back to 0)", A_api._WS45_HELPERS["n"] == 0)
+H.swap_v2_intents = lambda oid, timeout=None, force=False: []
+
+# ===================== must-fix B2: _v2_intents_store rejects a strictly-older fetched_at when WS45 on, unchanged when off =
+with HP._V2_INTENTS_LOCK:
+    HP._V2_INTENTS.clear()
+OB = hx("bb", 7)
+HP._v2_intents_store(OB, 2000.0, [{"state": "reserved", "created": 1, "ttl_s": 600}])   # a NEWER held read
+HP._v2_intents_store(OB, 1000.0, [])   # a late OLDER free read: must be IGNORED (WS45 on)
+_eb = HP.swap_v2_intents_cached_entry(OB)
+check("mfB2: WS45 on: a strictly-older fetched_at write is ignored (the newer held entry survives)",
+      _eb[0] == 2000.0 and _eb[1] and _eb[1][0].get("state") == "reserved")
+HP._v2_intents_store(OB, 3000.0, [])   # a NEWER read is accepted
+check("mfB2: WS45 on: a newer fetched_at write is accepted", HP.swap_v2_intents_cached_entry(OB)[0] == 3000.0)
+os.environ["POASCAN_WS45_RESERVATION_CHECKS"] = "0"
+try:
+    with HP._V2_INTENTS_LOCK:
+        HP._V2_INTENTS.clear()
+    HP._v2_intents_store(OB, 2000.0, [{"a": 1}])
+    HP._v2_intents_store(OB, 1000.0, [{"b": 2}])   # off-flag: the older write OVERWRITES, exactly as origin/main
+    _eo = HP.swap_v2_intents_cached_entry(OB)
+    check("mfB2: WS45 off: the store is byte-identical to origin/main (an older write overwrites)", _eo[0] == 1000.0 and _eo[1] == [{"b": 2}])
+finally:
+    os.environ["POASCAN_WS45_RESERVATION_CHECKS"] = "1"
+H.swap_v2_reservation_fields = SV2.reservation_fields
 
 # ===================== h: FLAG OFF is byte-identical (route 404s, no ws45 threads, enrich reads reservation inline) =====
 reset_all(); H.write("DELETE FROM swaps"); H.write("DELETE FROM swap_events")
