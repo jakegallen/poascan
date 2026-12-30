@@ -1730,7 +1730,7 @@ def swaps_nonblocking(now=None):
 # the ETag, the build second, whether it is the enriched copy (fresh within CACHE_TTL) or a local-store copy (always
 # stale), and a source label. Memory stays bounded to the current snapshot plus the one being built. Off by default this
 # is never touched, so every response stays byte-identical to origin/main.
-_WS41_SNAP = {"body": None, "rows": None, "etag": None, "ts": 0.0, "enriched": False, "source": None, "ver": None, "v1_off": False}
+_WS41_SNAP = {"body": None, "rows": None, "etag": None, "ts": 0.0, "enriched": False, "source": None, "ver": None, "v1_off": False, "v1_hidden": frozenset()}
 _WS41_LOCK = threading.Lock()
 _WS41_STORE_FLIGHT = threading.Lock()                     # single-flight store build (item 5: cap store-built lists at 1)
 _WS41_STORE_WAIT = float(os.environ.get("POASCAN_WS41_STORE_WAIT_S", "2.0"))   # a loser waits this long for the winner's store build, then serves whatever snapshot exists
@@ -1832,20 +1832,28 @@ def _ws41_safe_version():
     except Exception:
         return None
 
-def _ws41_publish(rows, enriched, source, ver=None):
+def _ws41_publish(rows, enriched, source, ver=None, ts=None):
     """Serialize the full default list ONCE and publish it as the current snapshot (body, its rows and the ETag together,
     in one swap). rows are already projected and labelled. PR 436 round 2 M3: open v1 offers are dropped here while v1 is
     off so the unfiltered body matches ?status=open; the applied hiding state (v1_off) is stored so a flip invalidates the
     snapshot. PR 436 round 2 M2: the list cache version at build time is stored (ver), so later durable fill/cancel
     evidence invalidates the snapshot and a just-filled offer is never served open. Keeps memory bounded to the one
     published snapshot."""
-    rows = _ws41_hide_launch_off(rows)
     hide = bool(_r17() and _v1_off())
+    v1_hidden = frozenset()
+    if hide and _ws43():
+        # WS43 MUST-FIX 1 (flag off: always the empty set, byte-identical): record the OPEN v1 offer ids that
+        # _ws41_hide_launch_off is about to drop, so the serve-time missing-offer check does NOT treat an
+        # intentionally-hidden open v1 offer as a snapshot that fell behind (which would mark every response stale and
+        # kick the refresh on every request while v1 is off). The predicate matches _ws41_hide_launch_off exactly.
+        v1_hidden = frozenset(r.get("offer_id") for r in rows if isinstance(r, dict) and r.get("offer_id")
+                              and r.get("status") == "open" and (r.get("version") or 1) == 1)
+    rows = _ws41_hide_launch_off(rows)
     body = json.dumps(rows, default=str)
     if ver is None:
         ver = _ws41_safe_version()
-    snap = {"body": body, "rows": rows, "etag": _ws41_etag(body), "ts": time.time(), "enriched": bool(enriched),
-            "source": source, "ver": ver, "v1_off": hide}
+    snap = {"body": body, "rows": rows, "etag": _ws41_etag(body), "ts": time.time() if ts is None else ts,
+            "enriched": bool(enriched), "source": source, "ver": ver, "v1_off": hide, "v1_hidden": v1_hidden}
     with _WS41_LOCK:
         _WS41_SNAP.update(snap)
     return dict(snap)
@@ -1986,8 +1994,9 @@ def ws41_serve_rows(now=None):
     if _ws43():
         # WS43 items 3/4 (flag off: skipped, byte-identical): overlay the current stored last_open_seen onto served open
         # rows (the row version excludes it, so a book poll that only bumped it is otherwise invisible until a rebuild),
-        # and flag + background-refresh a snapshot that lacks an open offer the store holds.
-        rows, body, etag, stale = _ws43_serve_augment(rows, body, etag, stale, now)
+        # and flag + background-refresh a snapshot that lacks an open offer the store holds. The snapshot's v1_hidden set
+        # (open v1 offers dropped while v1 is off) is excluded from the missing check so v1_off does not force stale.
+        rows, body, etag, stale = _ws43_serve_augment(rows, body, etag, stale, now, snap.get("v1_hidden"))
     return (rows, body, etag, stale, snap.get("source"), age)
 
 def ws41_warm(now=None):
@@ -2002,7 +2011,7 @@ def ws41_warm(now=None):
 def ws41_reset():
     """Tests only: drop the prebuilt snapshot and the refresh single-flight state."""
     with _WS41_LOCK:
-        _WS41_SNAP.update(body=None, rows=None, etag=None, ts=0.0, enriched=False, source=None, ver=None, v1_off=False)
+        _WS41_SNAP.update(body=None, rows=None, etag=None, ts=0.0, enriched=False, source=None, ver=None, v1_off=False, v1_hidden=frozenset())
     with _WS41_REFRESH_LOCK:
         _WS41_REFRESH["running"] = False; _WS41_REFRESH["last"] = 0.0
     with _WS41_VER_LOCK:
@@ -2027,8 +2036,7 @@ _log = logging.getLogger("swap.ws43")
 _WS43_STORE_FB = {"last": 0.0}
 _WS43_STORE_FB_LOCK = threading.Lock()
 _WS43_STORE_FB_TTL = float(os.environ.get("POASCAN_WS43_STORE_FB_S", str(CACHE_TTL)) or str(CACHE_TTL))   # rate-limit the store fallback (item 2)
-_WS43_BUILD_TRIES = max(1, int(os.environ.get("POASCAN_WS43_BUILD_TRIES", "3") or "3"))                   # bounded background rebuild retries (item 5)
-_WS43_BUILD_GAP_S = max(0.0, float(os.environ.get("POASCAN_WS43_BUILD_GAP_S", "0.2") or "0.2"))
+_WS43_BG_WAIT_S = max(0.0, float(os.environ.get("POASCAN_WS43_BG_WAIT_S", "5.0") or "5.0"))   # MUST-FIX 3: the single bg refresh worker waits this long on the build lock (off the request thread) so a real build finishes under load
 _WS43_OPEN = {"ts": 0.0, "los": None, "ids": None}
 _WS43_OPEN_LOCK = threading.Lock()
 _WS43_OPEN_TTL = float(os.environ.get("POASCAN_WS43_OPEN_TTL_S", "1.0") or "1.0")   # memoize the open-rows read ~1 s so repeated serves share it
@@ -2072,54 +2080,77 @@ def _ws43_store_fallback(now=None):
     except Exception:
         return ws41_snapshot()
 
-def _ws43_cached_fresh_list():
-    """WS43 item 1 (flag on; WS41 on): run the normal single-flight _cached build for /api/swaps and return its data
-    ONLY when, after the call, _rc holds a CURRENT-version list copy under CACHE_TTL (i.e. _cached actually produced,
-    or found, current data). Returns (data, ver_full) or None when _cached could only hand back a PREVIOUS copy (the
-    build lock was held, or the analytics build was busy). Publishes nothing. Never raises."""
-    try:
-        res = _cached("/api/swaps")
-    except Exception:
-        return None
-    data, is_list, _tag = res
-    if not is_list:
-        return None
-    cur = _version()
-    now = time.time()
+def _ws43_rebuild_list(wait_s):
+    """WS43 MUST-FIX 2 + 3 (flag on; WS41 on): the honest, background enriched /api/swaps build. Mirrors _cached's lock /
+    version / store discipline but (a) EXPLICITLY reports whether a real _build ran and the entry's build second, (b)
+    marks the thread as a BACKGROUND renderer (H.analytics_background: its heavy reads take a background slot, not a
+    request slot), and (c) WAITS up to wait_s for the single-flight build lock (off the request thread) so a real build
+    finishes under load instead of giving up. Returns (payload, rebuilt, built_ts): payload is (data, is_list, tag) ONLY
+    when it is the CURRENT-version copy (freshly built here, or a current copy another thread just built); rebuilt is
+    True only when THIS call ran _build; built_ts is the entry's ORIGINAL build second (so the caller never relabels an
+    old copy as new). (None, False, None) when only a PREVIOUS copy or no copy is available. Crucially it does NOT re-read
+    _version() after the build, so a swap_gen bump DURING the build never discards the completed build. Does NOT touch
+    _cached, so every non-WS43 caller is byte-identical. Background worker only; never raises."""
+    path = "/api/swaps"
+    now = time.time(); ver = _version()
     with _rc_lock:
-        ent = _rc.get("/api/swaps")
-        ok = (ent is not None and ent[1] == cur and (now - ent[0]) < CACHE_TTL and ent[2] and ent[2][1])
-        payload = ent[2][0] if ok else None
-    if not ok:
-        return None
-    return payload, cur
+        hit = _rc.get(path)
+        if hit and hit[1] == ver and now - hit[0] < CACHE_TTL and hit[2] and hit[2][1]:
+            return hit[2], False, hit[0]   # a current-version copy already exists: publish it with its ORIGINAL ts, no rebuild
+        lk = _rc_build.setdefault(path, threading.Lock())
+    got = lk.acquire(timeout=max(0.0, wait_s))   # MUST-FIX 3: bounded WAIT on the build lock, not a non-blocking give-up
+    if not got:
+        return None, False, None
+    try:
+        with _rc_lock:
+            hit = _rc.get(path)
+            if hit and hit[1] == ver and time.time() - hit[0] < CACHE_TTL and hit[2] and hit[2][1]:
+                return hit[2], False, hit[0]   # another thread rebuilt the current version while we waited: publish it with its ts
+        bg = getattr(H, "analytics_background", None)
+        if bg:
+            try: bg()        # MUST-FIX 3: run the enriched build's analytics reads as background work (bg heavy slot), not on the request pool
+            except Exception: pass
+        abusy = getattr(H, "AnalyticsBusy", None) or ()
+        try:
+            data, is_list = _build(path)
+        except abusy:
+            return None, False, None   # analytics still busy even as background work: the caller falls back to the store copy
+        except Exception:
+            with _rc_lock:
+                if _rc.get(path) is None:
+                    _rc_build.pop(path, None)   # an unknown-id build must not leave its lock behind (mirrors _cached)
+            return None, False, None
+        tag = 'W/"' + hashlib.sha1(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()[:20] + '"'
+        built_ts = time.time()
+        with _rc_lock:
+            _rc_store(path, (built_ts, ver, (data, is_list, tag)))   # stored under the version read at entry; a swap_gen bump during the build does not discard it
+        return (data, is_list, tag), True, built_ts
+    finally:
+        lk.release()
 
 def _ws43_build_fresh_snapshot():
-    """WS43 items 1, 2 and 5 (flag on; WS41 on): the HONEST enriched refresh. Publish the enriched full list ONLY when
-    the single-flight _cached build actually produced a CURRENT-version copy; NEVER republish a previous cached copy as a
-    new fresh snapshot (which would reset ts to now and relabel it source live, making a stale copy look fresh). When a
-    real enriched build cannot run (the build lock is held or analytics is busy), retry a bounded number of times off the
-    request thread (one background worker, no request heavy slot), then fall back to a store-built STALE snapshot so new
-    offers and current timestamps still appear, and log the skip rate-limited. Background only; never raises."""
-    ver = _ws41_safe_version()   # round 2 M2 ordering: read the version BEFORE the build so evidence landing during it invalidates this snapshot
-    got = None
-    for i in range(_WS43_BUILD_TRIES):
-        got = _ws43_cached_fresh_list()
-        if got is not None:
-            break
-        if i + 1 < _WS43_BUILD_TRIES and _WS43_BUILD_GAP_S > 0:
-            time.sleep(_WS43_BUILD_GAP_S)   # let a busy heavy pool free; bounded, background thread only, never a request slot
-    if got is None:
+    """WS43 MUST-FIX 2 + 3 (flag on; WS41 on): the HONEST enriched refresh. Publish the enriched full list ONLY when a
+    CURRENT-version copy is in hand (freshly built here, or one another thread just built), stamped with that copy's
+    ORIGINAL build second (never ts=now for an old copy, so a 25 s-old cache hit is not relabelled as 30 s-fresh). The
+    single background worker waits boundedly on the build lock and runs its analytics reads as background work, so under
+    heavy request load it completes a real build instead of falling back every cycle. When even that cannot produce a
+    current copy, fall back to a store-built STALE snapshot so new offers and current timestamps still appear, and log the
+    skip rate-limited. Background only; never raises."""
+    ver = _ws41_safe_version()   # round 2 M2 ordering: read the row version BEFORE the build so evidence landing during it invalidates this snapshot
+    payload, rebuilt, built_ts = _ws43_rebuild_list(_WS43_BG_WAIT_S)
+    if payload is None or not payload[1]:
         _ws43_log("WS43 enriched swaps refresh could not rebuild (build lock held or analytics busy); serving from the local store")
         _ws43_store_fallback()
         return ws41_snapshot()
-    data, _cur = got
+    data = payload[0]
     now = time.time()
     rows = [S.effective(dict(r), now) for r in data]   # mirror api(): honour expiry on this copy
     rows = S.project_rows(rows)                         # settle fills from durable evidence before serialize (never open once filled)
     if _r17():
         r17_fill_fields(rows)
-    return _ws41_publish(rows, enriched=True, source="live", ver=ver)
+    # MUST-FIX 2: stamp the snapshot with the copy's ORIGINAL build second, not now, so a found (not freshly built) copy
+    # keeps its true age and goes stale on schedule instead of looking brand-new.
+    return _ws41_publish(rows, enriched=True, source="live", ver=ver, ts=built_ts)
 
 def _ws43_open_read(now=None):
     """WS43 items 3 and 4 (flag on; WS41 on): ONE bounded, memoized (~_WS43_OPEN_TTL s) LOCAL read of the currently-open
@@ -2149,20 +2180,21 @@ def _ws43_open_read(now=None):
         _WS43_OPEN.update(ts=now, los=los, ids=ids)
     return los, ids
 
-def _ws43_los_overlay(rows, now=None):
+def _ws43_los_overlay(rows, now=None, hidden=None):
     """WS43 items 3 and 4 (flag on; WS41 on): a read-only, serve-time overlay so a served OPEN row carries the CURRENT
     stored last_open_seen (which the WS41 row version deliberately excludes, so a book poll that only bumped it never
-    rebuilds), and so a snapshot that LACKS an open offer the store holds is caught. Never moves last_open_seen backward.
+    rebuilds), and so a snapshot that LACKS an open offer the store holds is caught. `hidden` is the set of open offer ids
+    the snapshot INTENTIONALLY dropped (v1 offers while v1 is off, from _ws41_publish); those are not treated as missing
+    (MUST-FIX 1), so an open v1 offer under v1_off does not mark every response stale. Never moves last_open_seen backward.
     Copies a row before mutating it; never mutates the shared snapshot rows. One memoized local read (open rows only),
     no heavy slot, no upstream read. Returns (rows, changed, missing). On no open rows / empty store / a read error the
     rows are returned unchanged (changed False)."""
     now = time.time() if now is None else now
+    hidden = hidden or frozenset()
     los, ids = _ws43_open_read(now)
-    if not rows:
-        return rows, False, bool(ids)   # an empty snapshot while the store has an open offer is a missing offer (item 4)
-    present = {r.get("offer_id") for r in rows if isinstance(r, dict) and r.get("offer_id")}
-    missing = any(i not in present for i in ids)
-    if not los:
+    present = {r.get("offer_id") for r in rows if isinstance(r, dict) and r.get("offer_id")} if rows else set()
+    missing = any(i not in present and i not in hidden for i in ids)   # a deliberately-hidden v1 offer is NOT missing
+    if not rows or not los:
         return rows, False, missing
     changed = False
     out = []
@@ -2176,20 +2208,22 @@ def _ws43_los_overlay(rows, now=None):
         out.append(r)
     return out, changed, missing
 
-def _ws43_serve_augment(rows, body, etag, stale, now):
+def _ws43_serve_augment(rows, body, etag, stale, now, hidden=None):
     """WS43 items 3 and 4 (flag on; WS41 on): on the request path, overlay the current stored last_open_seen onto served
-    open rows and, when the store holds an open offer the snapshot lacks, kick the background refresh (bypassing the
-    CACHE_TTL cooldown, reusing the ONE refresh worker) and mark the response stale until it catches up. No heavy slot,
-    no rebuild, no upstream read here. Returns (rows, body, etag, stale)."""
+    open rows and, when the store holds an open offer the snapshot lacks (excluding the intentionally-hidden v1 ids), kick
+    the background refresh (bypassing the CACHE_TTL cooldown, reusing the ONE refresh worker) and mark the response stale
+    until it catches up. NONBLOCKING fix: a last_open_seen-only overlay onto an otherwise-fresh snapshot does NOT force
+    stale (the ~60 s book poll must not mark healthy responses stale and disable edge caching); only a missing offer (or an
+    already-stale snapshot) carries X-Stale. No heavy slot, no rebuild, no upstream read here. Returns (rows, body, etag,
+    stale)."""
     try:
-        ov, changed, missing = _ws43_los_overlay(rows, now)
+        ov, changed, missing = _ws43_los_overlay(rows, now, hidden)
     except Exception:
         return rows, body, etag, stale
     if changed:
         rows = ov
-        body = json.dumps(rows, default=str)   # the overlay moved a value: reserialize, as _ws41_overlay does on a change
+        body = json.dumps(rows, default=str)   # the overlay moved last_open_seen: reserialize, but keep the freshness unchanged
         etag = _ws41_etag(body)
-        stale = True
     if missing:
         stale = True
         _ws43_kick_refresh_now(now)   # a new open offer the snapshot lacks: refresh in the background, serve stale until it catches up

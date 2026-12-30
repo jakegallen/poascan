@@ -46,7 +46,7 @@ import poascan.server as SV
 import poascan.swap.host as H
 from poascan import swap as SW
 from poascan.swap import store as S
-from poascan import analytics as A, agentapi as AG
+from poascan import analytics as A, agentapi as AG, swapflag as FLAG
 A_api = importlib.import_module("poascan.swap.api")
 
 fails = []
@@ -55,11 +55,11 @@ def check(name, ok):
 DASH = (chr(0x2014), chr(0x2013))
 def nodash(s): return not any(c in (s or "") for c in DASH)
 
-# Make the background enriched refresh deterministic: no real thread, retries instant (so a blocked build returns at once).
+# Make the background enriched refresh deterministic: no real thread. Keep the bg build-lock wait short so a held-lock
+# subtest returns quickly (prod default is 5 s; the bounded WAIT itself is asserted in the MF3 section).
 _kick = {"n": 0}
 A_api.ws41_kick_refresh = lambda now=None: _kick.__setitem__("n", _kick["n"] + 1)
-A_api._WS43_BUILD_GAP_S = 0.0
-A_api._WS43_BUILD_TRIES = 2
+A_api._WS43_BG_WAIT_S = 0.3
 
 MAKER = "poa1" + "m" * 38
 TAKER = "poa1" + "t" * 38
@@ -111,9 +111,9 @@ def hdr_of(h):
 def row_in(body, oid):
     return next((r for r in (body or []) if r.get("offer_id") == oid), None)
 
-try: AG.meta()
-except Exception: pass
-
+# Deliberately do NOT prime AG.meta(): with the indexer off the cached meta reads as stale, and the pregate merges
+# AG.meta_headers() which would inject X-Stale into EVERY response (a test-env artifact), masking the WS43 freshness
+# signal. Left None, the pregate uses minimal headers and X-Stale reflects only the real serve-time stale flag.
 check("WS43 is on and WS41 is on (the WS43 work only takes effect with WS41 on)", A_api._ws43() and A_api._ws41())
 
 # ===================== item 1: a busy / lock-held refresh never re-stamps a previous copy as fresh =====================
@@ -181,7 +181,8 @@ try:
     check("item3: the served open row shows the CURRENT stored last_open_seen via the serve-time overlay",
           served is not None and served.get("status") == "open" and served.get("last_open_seen") == NEWLOS)
     check("item3: the overlay did NOT rebuild from the store on the request path", _rebuilds["n"] == 0)
-    check("item3: an overlaid snapshot is served stale (X-Stale), as the fills/cancels overlay is", hdr_of(h).get("X-Stale") == "true")
+    check("item3 (nonblocking): a last_open_seen-only overlay on an otherwise-fresh snapshot stays FRESH, not X-Stale",
+          hdr_of(h).get("X-Stale") != "true")
 finally:
     A_api.ws41_build_store_snapshot = _orig_store
 
@@ -230,6 +231,88 @@ bust_ver()
 hc = TH("/api/v1/swaps"); hc._swap_list_pregate()
 check("overlay: a later cancel is served CANCELLED, never open (WS43 on)",
       (row_in(body_of(hc), OCAN) or {}).get("status") == "cancelled")
+
+# ===================== MUST-FIX 1: v1_off + an open v1 offer stays fresh (no permanent stale / refresh-kick loop) =====================
+reset_all(); H.write("DELETE FROM swaps")
+OV1 = "c1" + "f" * 62            # a plain (v1) open offer
+seed(OV1, status="open")
+_orig_cur = FLAG.current
+FLAG.current = lambda *a, **k: {"code": "v1_off"}   # POASwap's launch flag says v1 is off, so _ws41_publish hides open v1 offers
+try:
+    reset_all()
+    s0 = A_api.ws41_build_fresh_snapshot()
+    check("MF1: with v1 off the open v1 offer is hidden from the snapshot body",
+          row_in(s0.get("rows"), OV1) is None)
+    check("MF1: the snapshot recorded the hidden v1 offer id", OV1 in (s0.get("v1_hidden") or frozenset()))
+    drop_open_memo()
+    k0 = _kick["n"]
+    h1 = TH("/api/v1/swaps"); h1._swap_list_pregate()
+    h2 = TH("/api/v1/swaps"); h2._swap_list_pregate()
+    check("MF1: a hidden open v1 offer is NOT treated as missing, so the response stays fresh (no permanent X-Stale)",
+          hdr_of(h1).get("X-Stale") != "true" and hdr_of(h2).get("X-Stale") != "true")
+    check("MF1: and it does NOT kick the background refresh on every request (no refresh-kick loop)", _kick["n"] == k0)
+finally:
+    FLAG.current = _orig_cur
+
+# ===================== MUST-FIX 2: a found current-version copy keeps its ORIGINAL ts; a swap_gen race does not discard a build =====================
+reset_all(); H.write("DELETE FROM swaps")
+OM2 = "c2" + "f" * 62
+seed(OM2, status="open")
+A_api._cached("/api/swaps")                          # populate _rc with a current-version enriched copy
+OLD = time.time() - 25
+with A_api._rc_lock:                                 # backdate that copy so it is current-version but 25 s old
+    ts0, ver0, payload0 = A_api._rc["/api/swaps"]
+    A_api._rc["/api/swaps"] = (OLD, ver0, payload0)
+s = A_api.ws41_build_fresh_snapshot()
+check("MF2: a 25 s-old current-version cache copy is published with its ORIGINAL build ts, NOT re-stamped 30 s-fresh",
+      s is not None and s.get("enriched") is True and abs((s.get("ts") or 0) - OLD) < 1.0)
+
+reset_all(); H.write("DELETE FROM swaps")
+ORC = "c2" + "e" * 62
+seed(ORC, status="open")
+_orig_build = A_api._build
+def _racing_build(path):
+    d = _orig_build(path)
+    if path == "/api/swaps":
+        H.write("UPDATE swaps SET updated=updated+1 WHERE offer_id=?", (ORC,))   # a swap write bumps swap_gen DURING the build
+    return d
+A_api._build = _racing_build
+try:
+    bust_ver(); pre_ver = A_api._version()
+    s = A_api.ws41_build_fresh_snapshot()
+    bust_ver(); post_ver = A_api._version()
+    check("MF2: a swap_gen bump DURING the enriched build does not discard the completed build (published live, not store)",
+          s is not None and s.get("enriched") is True and s.get("source") == "live" and post_ver != pre_ver)
+finally:
+    A_api._build = _orig_build
+
+# ===================== MUST-FIX 3: the bg refresh WAITS boundedly on the build lock and runs as background work =====================
+import threading as _threading
+reset_all(); H.write("DELETE FROM swaps")
+OM3 = "c3" + "f" * 62
+seed(OM3, status="open")
+_bg_calls = {"n": 0}
+_orig_bg = getattr(H, "analytics_background", None)
+H.analytics_background = lambda: (_bg_calls.__setitem__("n", _bg_calls["n"] + 1), _orig_bg() if _orig_bg else None)[1]
+try:
+    s = A_api.ws41_build_fresh_snapshot()   # a clean build: it must run and mark the thread background
+    check("MF3: a real background build runs and marks the thread background (bg slot, not a request slot)",
+          s is not None and s.get("enriched") is True and _bg_calls["n"] >= 1)
+finally:
+    if _orig_bg is not None: H.analytics_background = _orig_bg
+# bounded WAIT on the build lock: hold it with a previous (stale) _rc copy present, time the rebuild helper
+A_api._cached("/api/swaps")                          # a current _rc copy exists
+seed("c3" + "e" * 62, status="open"); bust_ver()     # advance the version so the existing copy is now PREVIOUS
+lk = A_api._rc_build.setdefault("/api/swaps", _threading.Lock())
+lk.acquire()
+try:
+    t0 = time.time()
+    payload, rebuilt, built_ts = A_api._ws43_rebuild_list(0.5)
+    dt = time.time() - t0
+    check("MF3: with the build lock held, the bg rebuild WAITS the bounded window instead of giving up instantly",
+          payload is None and rebuilt is False and 0.45 <= dt < 2.0)
+finally:
+    lk.release()
 
 # ===================== item 5 flag off: the overlay is absent and the original refresh behaviour is intact =====================
 os.environ["POASCAN_WS43_SWAPS_FRESHNESS"] = "0"
