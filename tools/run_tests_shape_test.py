@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.join(ROOT, "tools"))
 
 import run_tests as R  # noqa: E402
 
-EXPECTED_COUNT = 384   # WS41 restart (#436), WS42 overload relief (#437), WS43 swaps freshness and WS44 enriched rebuild
+EXPECTED_COUNT = 385   # WS41 restart (#436), WS42 overload relief (#437), WS43 swaps freshness, WS44 enriched rebuild, WS45 reservation checks
 
 fails = []
 

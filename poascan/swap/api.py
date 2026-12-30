@@ -1,7 +1,7 @@
 """The module's HTTP surface. The host server calls api() for JSON; it takes paths without the
 /v1 prefix (the host maps /api/v1/... onto /api/...). The explorer side reads swaps only through these same routes
 (poascan/swapclient.py): /api/v1/price, /api/v1/swaps, /api/v1/swaps/status, /api/v1/swaps/price-history, /api/v1/swaps/<offer_id>."""
-import contextlib, hashlib, json, logging, math, os, re, threading, time
+import contextlib, hashlib, json, logging, math, os, queue, re, threading, time
 from collections import OrderedDict as _OrderedDict
 from . import config as C, market as M, store as S, host as H, state as ST, indexer as IX
 
@@ -29,6 +29,7 @@ def enrich(rows, detail=False):
     refunds = H.escrow_refunds() if hasattr(H, "escrow_refunds") else {}
     ep = getattr(H, "epoch_of_ts", None)   # optional host hook: network epoch of a ledger timestamp
     ws44 = _ws44()
+    ws45 = _ws45()
     ep_index = None
     if ws44:
         # WS44 item 1: ONE light close-index read for the whole build (solely from epochs_raw, no _heavy/_bg_heavy), reused
@@ -36,7 +37,16 @@ def enrich(rows, detail=False):
         # back to the per-row ep() below (still correct, just heavy) so a fill_epoch is never silently wrong.
         _cidx = getattr(H, "epoch_close_index", None)
         if _cidx is not None:
+            _abusy = getattr(H, "AnalyticsBusy", None) or ()
             try: ep_index = _cidx()
+            except _abusy:
+                # WS45 item 4 (flag off: byte-identical, the AnalyticsBusy is swallowed to None exactly as on origin/main):
+                # an analytics-busy close-index read at cold boot must NOT fall back to the per-row heavy epoch_of_ts()
+                # (400+ heavy reads). Propagate so _ws43_rebuild_list's `except abusy:` records analytics_busy and falls
+                # back to the store snapshot. The non-busy fallback to None below stays for hosts without the hook or a
+                # genuine non-busy read error.
+                if ws45: raise
+                ep_index = None
             except Exception: ep_index = None
     ST.correct(rows)
     on = getattr(H, "swap_v2_on", None)   # WS9 (POASCAN_SWAP_V2): a host without the hook, or the flag off, skips every v2 pass
@@ -66,18 +76,20 @@ def enrich(rows, detail=False):
         if ws44:
             if r10:
                 _apply_v2_seen(rows)      # WS44 item 3: tag remembered v2 BEFORE reservation so a known thin/missing-body v2 offer is covered (not left fail-closed takeable:false)
-            _apply_v2_reservation(rows)   # WS44 item 3: reservation FIRST (shared upstream budget priority), over archived + seen open v2 rows
+            if not ws45:
+                _apply_v2_reservation(rows)   # WS44 item 3: reservation FIRST (shared upstream budget priority), over archived + seen open v2 rows. WS45 item 1: SKIP the upstream reservation fetches in the build; reservation is overlaid at serve time from the dedicated refresher's cache (_ws45_resv_overlay / _r17_fill_takeable).
         _apply_explorer(rows, bodies, refunds, r8=r8, r10=r10, detail=detail)
         _apply_node_filled(rows, refunds)
         if r8:
             _apply_round8_fill_link(rows, fev, refunds)   # WS27 item 3: taker/fill_ts from the stored (non-final) swap-fill event, plus the 1/1 takes derivation
         if r10:
             _apply_v2_seen(rows)   # WS29 item 2: remember v2 offers and never emit v1 for a known one again (before the v2 passes read version)
-        if ws44:
+        if ws44 and not ws45:
             # WS44 item 3: any open offer _apply_explorer just upgraded thin->v2 missed the reservation pass above; read
             # it now within the SAME shared upstream budget (only the still-missing open v2 rows, so already-covered
             # offers are never re-read). A row the settlement passes moved off open v2 keeps no reservation fields
             # (_ws44_strip_reservation below drops them), so the field set matches the non-WS44 order exactly.
+            # WS45 item 1: SKIP this second upstream pass too; reservation is overlaid at serve time.
             _apply_v2_reservation([r for r in rows if r.get("version") == 2 and r.get("status") == "open"
                                    and "takeable" not in r and "reservation_state" not in r])
     for r in rows:
@@ -165,10 +177,23 @@ def _r17_fill_takeable(rows, now=None):
     beyond the read budget, or on a host that did not read it) is completed from the ALREADY-cached reservation intents (a
     pure peek through swap_v2_intents_cached, never a new upstream read). If no cached intents exist, or the chain or expiry
     is unknown so the field math cannot decide, fail closed with takeable False and reservation_stale True rather than
-    omitting the field or guessing the offer is free. Local only; never raises."""
+    omitting the field or guessing the offer is free. Local only; never raises.
+
+    WS45 item 3 (flag on): the serve-time reservation overlay is STRICT and fail-closed. On every open v2 row (not only the
+    ones missing a boolean takeable) it RE-DECIDES from the cached entry's own fetched_at: a takeable:true is emitted ONLY
+    when a cached reservation read under V2_INTENTS_TTL_S exists and decides a boolean, otherwise the row is flipped to
+    takeable:false / reservation_stale:true with any stale reservation_state / reserved_until / reservation_take_path
+    dropped. This is the chokepoint the detail path and every last-good / projection copy ride through (r17_fill_fields),
+    so a cached body or a 304 can never extend a takeable:true past its 20 s TTL. Off (WS45 unset): byte-identical to the
+    WS37 completeness pass above."""
+    now = time.time() if now is None else now
+    if _ws45():
+        for r in rows:
+            if isinstance(r, dict) and r.get("version") == 2 and r.get("status") == "open":
+                _ws45_resv_decide(r, now)   # strict fail-closed re-decide (ignores any build-time takeable), mutates r in place
+        return
     peek = getattr(H, "swap_v2_intents_cached", None)
     fields = getattr(H, "swap_v2_reservation_fields", None)
-    now = time.time() if now is None else now
     for r in rows:
         if r.get("version") != 2 or r.get("status") != "open":
             continue
@@ -198,6 +223,10 @@ def r17_fill_fields(rows):
     one. Reads the cached FX once; no upstream read, no DB write. Mutates and returns the same list; never raises."""
     if not _r17() or not rows:
         return rows
+    # WS45 must-fix 5: do NOT note demand here. This chokepoint also runs inside background work (the /swaps HTML warmer
+    # via ws44_page_offers, and the _ws43 enriched rebuild), which would hold the 120 s demand gate open forever and block
+    # idle shutdown. Demand is noted ONLY on the EXTERNAL /api/v1/swaps list and /api/v1/swaps/<id> detail HTTP handlers
+    # (server.py), via SW.ws45_note_demand().
     try:
         _fx = S.fx() or {}
     except Exception:
@@ -295,7 +324,7 @@ def _apply_v2_reservation(rows, now=None):
     for r in order:
         if read >= V2_INTENTS_MAX: break
         if budget and read and time.monotonic() - start >= budget: break   # wall-clock budget (default off): stop starting new soft reads, first row always read
-        if ws44 and read and _ws44_up_over(): break   # WS44 item 3: the shared build upstream budget elapsed; start no new read
+        if ws44 and _ws44_up_over() and (read or _ws45()): break   # WS44 item 3: the shared build upstream budget elapsed; start no new read. WS45 item 1: with WS45 on, honour the budget EVEN on the first read of a pass (read == 0), so an already-exhausted build budget can never start another upstream read on a second _apply_v2_reservation pass (flag off: byte-identical, the `read and` guard is unchanged).
         read += 1
         _t = time.monotonic()
         intents = get(r.get("offer_id"))
@@ -1615,6 +1644,13 @@ def prepaged_next_flip(rows, now):
             ex = r.get("expires_ts")
             if ex is not None and ex > now and (nf is None or ex < nf):
                 nf = ex
+    if _ws45():
+        # WS45 must-fix 3 (flag off: skipped, byte-identical): a cached takeable decision must also flip at fetched_at +
+        # V2_INTENTS_TTL_S, so fold the earliest reservation TTL expiry into the next-flip boundary; the prepage /
+        # response-bytes cache then re-projects (and re-decides, fail-closed) before a takeable:true outlives its 20 s read.
+        rnf = _ws45_resv_next_flip(rows, now)
+        if rnf is not None and (nf is None or rnf < nf):
+            nf = rnf
     return nf
 
 def prepaged_full(data, now=None):
@@ -2038,6 +2074,14 @@ def ws41_serve_rows(now=None):
         # and flag + background-refresh a snapshot that lacks an open offer the store holds. The snapshot's v1_hidden set
         # (open v1 offers dropped while v1 is off) is excluded from the missing check so v1_off does not force stale.
         rows, body, etag, stale = _ws43_serve_augment(rows, body, etag, stale, now, snap.get("v1_hidden"))
+    if _ws45():
+        # WS45 item 3 (flag off: skipped, byte-identical): make sure the refresher is running, and apply the STRICT
+        # fail-closed reservation overlay (re-decide every open v2 row's takeable from the cached read's own 20 s TTL). The
+        # overlay reserializes the body/ETag only when a decision changed (memoized by snapshot ETag + decision signature)
+        # and never forces X-Stale, like the WS43 overlay. Demand is NOT noted here (must-fix 5): it is noted only on the
+        # external HTTP list/detail handler in server.py, so a background rebuild/warmer cannot hold the demand gate open.
+        _ws45_resv_start()
+        rows, body, etag = _ws45_serve_overlay(rows, body, etag, now)
     return (rows, body, etag, stale, snap.get("source"), age)
 
 def ws41_warm(now=None):
@@ -2047,6 +2091,9 @@ def ws41_warm(now=None):
     now = time.time() if now is None else now
     snap = ws41_build_store_snapshot(now)
     ws41_kick_refresh(now)
+    if _ws45():
+        _ws45_note_demand(now)
+        _ws45_resv_start()   # WS45 item 2: start the dedicated reservation refresher at boot warm (flag off: no thread)
     return snap
 
 def ws41_reset():
@@ -2075,6 +2122,9 @@ def ws41_reset():
             _WS44_STATS[_k] = 0
         for _k in ("last_build_ms", "max_build_ms", "last_upstream_ms", "last_outcome", "last_outcome_ts", "last_err"):
             _WS44_STATS[_k] = None
+    # WS45 state (inert when the WS45 flag is off, so resetting it is a no-op off-flag): stop the refresher threads and
+    # clear the counters / demand / overlay memo / scheduler books so a test starts thread-free.
+    _ws45_reset()
 
 # ============================ WS43 (flag on AND WS41 on only): keep the snapshot current under load ============================
 # The WS41 refresh worker published whatever _cached("/api/swaps") handed back as a FRESH enriched snapshot (ts=now,
@@ -2589,6 +2639,652 @@ def ws44_page_offers(now=None):
         return _ws41_store_rows(now)
     except Exception:
         return None
+
+# ============================ WS45 (flag on AND WS44 AND WS43 AND WS41 on only): reservation checks OUT of the rebuild ==
+# origin/main (2c3a103a) ran the on-demand v2 reservation reads INSIDE the enriched /api/swaps rebuild (_apply_v2_reservation
+# in enrich()), so a slow or timing-out minepoa intents read stretched a local 1.0-1.2 s build to 3.6-19.7 s and dropped
+# X-Stale:false below 70% under load. WS45, behind POASCAN_WS45_RESERVATION_CHECKS (exact "1") and only when WS41+WS43+WS44
+# are also on: (1) enrich() stops fetching reservation intents during the build (local build only); (2) a dedicated,
+# bounded background refresher (at most POASCAN_WS45_RESV_WORKERS fetch workers + 1 scheduler, a global RPM token bucket,
+# per-offer min interval, demand gating, fair non-dust-first rotation and a 429 / consecutive-error backoff brake) keeps
+# the existing _V2_INTENTS cache warm through the host hooks; (3) a STRICT fail-closed serve-time overlay re-decides every
+# open v2 row's takeable from the cached read's own TTL (never emitting takeable:true for a read >= V2_INTENTS_TTL_S old);
+# (4) the boot AnalyticsBusy close-index read propagates to the store fallback; (5) live in-memory counters plus a
+# slot-exempt GET /api/v1/swaps/diagnostics. Off by default none of this is reached: enrich() reads reservation inline
+# exactly as WS44 does, no refresher thread starts, the diagnostics route 404s and every copy, header, status code, thread
+# count and boot order stay byte-identical to origin/main.
+_log45 = logging.getLogger("swap.ws45")
+_V2_INTENTS_TTL_S = 20   # mirror of host_poascan.V2_INTENTS_TTL_S for the serve-time strict check; read via getattr(H, ...) with this as the fallback
+
+def _ws45():
+    """WS45: whether the reservation-checks-out-of-the-rebuild work is on, via the host hook, AND only when WS44 (hence
+    WS43 and WS41) is also on (the WS45 work lives entirely inside the WS44 enriched-rebuild path). A host without the
+    hook, or WS44 off, reads off, so the decoupled build, the refresher threads, the serve-time overlay, the AnalyticsBusy
+    boot fix and the ws45 counters/route are all absent and every copy stays byte-identical to origin/main."""
+    if not _ws44():
+        return False
+    f = getattr(H, "swap_ws45_reservation_checks_on", None)
+    return bool(f()) if f else False
+
+# ---- config readers (env, clamped; the defaults are the prod values) ----
+def _ws45_resv_workers():
+    try: v = int(float(os.environ.get("POASCAN_WS45_RESV_WORKERS", "2") or "2"))
+    except ValueError: v = 2
+    return max(1, min(4, v))
+
+def _ws45_resv_timeout_s():
+    try: v = float(os.environ.get("POASCAN_WS45_RESV_TIMEOUT_S", "2.5") or "2.5")
+    except ValueError: v = 2.5
+    return max(0.5, min(5.0, v))
+
+def _ws45_resv_rpm():
+    try: v = float(os.environ.get("POASCAN_WS45_RESV_RPM", "30") or "30")
+    except ValueError: v = 30.0
+    return max(1.0, min(50.0, v))
+
+def _ws45_resv_refresh_s():
+    try: v = float(os.environ.get("POASCAN_WS45_RESV_REFRESH_S", "15.0") or "15.0")
+    except ValueError: v = 15.0
+    return max(10.0, v)   # hard floor >= 10 s so the per-offer read rate can never exceed 6 reads/min/offer
+
+def _ws45_demand_window_s():
+    try: v = float(os.environ.get("POASCAN_WS45_RESV_DEMAND_S", "120") or "120")
+    except ValueError: v = 120.0
+    return max(1.0, v)
+
+_WS45_RESV_BURST = 6   # token-bucket burst
+_WS45_RESV_TICK = 0.5  # scheduler tick
+_WS45_RESV_WALL_MARGIN = 0.25   # must-fix 6: the hard wall-clock cap is the per-read timeout + this, so a worker returns within ~timeout even when the upstream read hangs
+
+# ---- counters (lock-protected, zero DB) ----
+_WS45_STATS_LOCK = threading.Lock()
+_WS45_STATS = {"resv_ok": 0, "resv_timeout": 0, "resv_err": 0, "resv_429": 0, "resv_rate_limited": 0,
+               "resv_last_ms": None, "resv_max_ms": None, "resv_open_v2_count": 0, "resv_fresh_count": 0,
+               "resv_stale_count": 0, "resv_last_ok_ts": None, "resv_last_err_ts": None, "resv_last_err": None}
+
+# ---- demand gate / overlay memo / refresher runtime ----
+_WS45_DEMAND = {"last": 0.0}
+_WS45_DEMAND_LOCK = threading.Lock()
+_WS45_OV_MEMO = {"key": None, "rows": None, "body": None, "etag": None}
+_WS45_OV_MEMO_LOCK = threading.Lock()
+_WS45_RT_LOCK = threading.Lock()
+_WS45_RT = {"threads": [], "stop": None, "queue": None, "running": False}
+_WS45_SCHED_LOCK = threading.Lock()
+_WS45_LAST_ATTEMPT = {}
+_WS45_LAST_SUCCESS = {}
+_WS45_TB_LOCK = threading.Lock()
+_WS45_TB = {"tokens": float(_WS45_RESV_BURST), "ts": 0.0}
+_WS45_BACKOFF_LOCK = threading.Lock()
+_WS45_BACKOFF = {"until": 0.0, "level": 0, "consec": 0}
+_WS45_INFLIGHT_LOCK = threading.Lock()
+_WS45_INFLIGHT = {"n": 0, "max": 0}
+_WS45_HELPERS_LOCK = threading.Lock()   # must-fix B1: live ws45-resv-fetch helper threads INCLUDING orphans (a thread decrements in its own finally when it truly ends, so an orphan is counted until the upstream read returns)
+_WS45_HELPERS = {"n": 0, "max": 0}
+
+def _ws45_ttl_s():
+    return getattr(H, "V2_INTENTS_TTL_S", _V2_INTENTS_TTL_S)
+
+def _ws45_bump(key, n=1):
+    with _WS45_STATS_LOCK:
+        if key in _WS45_STATS and isinstance(_WS45_STATS[key], (int, float)):
+            _WS45_STATS[key] = (_WS45_STATS[key] or 0) + n
+
+def _ws45_note_demand(now=None):
+    """WS45 item 2: record that a swaps list or detail read just arrived, so the refresher stays warm; outside the demand
+    window it idles. Uses monotonic (the scheduler compares monotonic), so it is immune to a wall-clock step. Never raises."""
+    try:
+        with _WS45_DEMAND_LOCK:
+            _WS45_DEMAND["last"] = time.monotonic()
+    except Exception:
+        pass
+
+def ws45_note_demand():
+    """WS45 must-fix 5 (public): the server's EXTERNAL /api/v1/swaps list and /api/v1/swaps/<id> detail HTTP handlers call
+    this (and ONLY they do) to record live demand, so the refresher runs while real reads arrive and idles otherwise. A
+    background warmer / rebuild must never call it (that would hold the 120 s demand gate open and block idle shutdown).
+    No-op off-flag. Never raises."""
+    if _ws45():
+        _ws45_note_demand()
+
+def ws45_cache_control_cap(rows, now=None):
+    """WS45 must-fix 3 (public): the capped Cache-Control a swap response must use when it carries any OPEN v2 row with
+    takeable:true, so an edge or browser copy cannot outlive the reservation read's 20 s TTL. Returns
+    'public, max-age=N, s-maxage=N, stale-while-revalidate=0, stale-if-error=0' (N = floor of the smallest remaining TTL
+    across the served takeable rows) when N > 0, 'no-store' when N <= 0, or None when no cap is needed (no takeable:true
+    open v2 row) so the caller keeps its normal Cache-Control. The same string is used for CDN-Cache-Control. No-op
+    off-flag (None). Never raises."""
+    if not _ws45():
+        return None
+    try:
+        rem = _ws45_min_remaining_ttl(rows, now)
+    except Exception:
+        return None
+    if rem is None:
+        return None
+    n = int(math.floor(rem))
+    if n <= 0:
+        return "no-store"
+    return "public, max-age=%d, s-maxage=%d, stale-while-revalidate=0, stale-if-error=0" % (n, n)
+
+def _ws45_demand_active(now_mono):
+    with _WS45_DEMAND_LOCK:
+        last = _WS45_DEMAND["last"]
+    return last > 0.0 and (now_mono - last) < _ws45_demand_window_s()
+
+def _ws45_min_remaining_ttl(rows, now=None):
+    """WS45 must-fix 3: the smallest remaining reservation-read TTL (seconds) across the served OPEN v2 rows that carry
+    takeable:true, i.e. min(V2_INTENTS_TTL_S - (now - fetched_at)) over those rows' cached reads. Used by the server to cap
+    Cache-Control / CDN-Cache-Control so an edge or browser copy of a takeable:true row cannot outlive its 20 s read.
+    Returns None when no served open v2 row is takeable:true (no cap needed). Pure peek; never raises."""
+    if not rows:
+        return None
+    now = time.time() if now is None else now
+    peek = getattr(H, "swap_v2_intents_cached_entry", None)
+    ttl = _ws45_ttl_s()
+    out = None
+    for r in rows:
+        if not (isinstance(r, dict) and r.get("version") == 2 and r.get("status") == "open" and r.get("takeable") is True):
+            continue
+        rem = 0.0   # a takeable:true row with no cached entry should not be cached at all (fail-closed on the edge too)
+        if peek is not None:
+            try:
+                e = peek(r.get("offer_id"), now)
+            except Exception:
+                e = None
+            if e is not None:
+                try:
+                    fa = e[0]
+                    if isinstance(fa, (int, float)):
+                        rem = ttl - (now - fa)
+                except Exception:
+                    rem = 0.0
+        if out is None or rem < out:
+            out = rem
+    return out
+
+def _ws45_resv_next_flip(rows, now):
+    """WS45 must-fix 3: the earliest moment an open v2 row's reservation decision can change (fetched_at + V2_INTENTS_TTL_S)
+    across the projected rows that have a cached read, folded into prepaged_next_flip so POASCAN_SWAP_PREPAGE / the
+    response-bytes cache cannot serve a cached takeable:true past its 20 s TTL. Returns None when nothing applies. Pure
+    peek; never raises."""
+    if not rows:
+        return None
+    peek = getattr(H, "swap_v2_intents_cached_entry", None)
+    if peek is None:
+        return None
+    ttl = _ws45_ttl_s()
+    nf = None
+    for r in rows:
+        if not (isinstance(r, dict) and r.get("version") == 2 and r.get("status") == "open"):
+            continue
+        try:
+            e = peek(r.get("offer_id"), now)
+        except Exception:
+            e = None
+        if e is not None:
+            try:
+                fa = e[0]
+                if isinstance(fa, (int, float)):
+                    exp = fa + ttl
+                    if exp > now and (nf is None or exp < nf):
+                        nf = exp
+            except Exception:
+                pass
+    return nf
+
+def _ws45_resv_decide(r, now):
+    """WS45 item 3 (pure-ish, mutates r in place): the STRICT fail-closed serve-time reservation decision for ONE open v2
+    row. Drops any stale reservation_state / reserved_until / reservation_take_path, then, ONLY when a cached intents read
+    strictly under V2_INTENTS_TTL_S exists and the pure field math decides a boolean takeable, applies the fresh fields
+    (takeable + held reservation_state / reserved_until / reservation_take_path, reservation_stale:False). Otherwise (no
+    cached entry, the entry is >= TTL old, or the chain/expiry cannot decide a boolean) it FAILS CLOSED: takeable:False,
+    reservation_stale:True. Reads the cached entry's OWN fetched_at (H.swap_v2_intents_cached_entry), so a takeable:true can
+    never outlive its 20 s read even on a 21-30 s-old or last-good snapshot. Returns a small signature tuple for memoizing
+    the overlaid body. Never raises."""
+    for k in ("reservation_state", "reserved_until", "reservation_take_path"):
+        r.pop(k, None)
+    decided = False
+    peek = getattr(H, "swap_v2_intents_cached_entry", None)
+    fields = getattr(H, "swap_v2_reservation_fields", None)
+    ttl = _ws45_ttl_s()
+    if peek is not None and fields is not None:
+        try:
+            entry = peek(r.get("offer_id"), now)
+        except Exception:
+            entry = None
+        if entry is not None:
+            try:
+                fetched_at, intents = entry
+            except Exception:
+                fetched_at, intents = None, None
+            if isinstance(fetched_at, (int, float)) and (now - fetched_at) < ttl:
+                try:
+                    f = fields(intents, r.get("chain"), r.get("expires_ts"), now)
+                except Exception:
+                    f = None
+                if isinstance(f, dict) and isinstance(f.get("takeable"), bool):
+                    r.update(f)
+                    r["reservation_stale"] = False
+                    decided = True
+    if not decided:
+        r["takeable"] = False
+        r["reservation_stale"] = True
+    return (r.get("offer_id"), r.get("takeable"), r.get("reservation_state"), r.get("reserved_until"),
+            r.get("reservation_take_path"), r.get("reservation_stale"))
+
+def _ws45_resv_overlay(rows, now=None):
+    """WS45 item 3: copy and re-decide every OPEN v2 row's reservation fields strictly (fail-closed) at serve time. The
+    shared snapshot rows are NEVER mutated (a changed open v2 row is copied first). Returns (out_rows, changed, sig) where
+    sig is a stable tuple of the per-row decisions, used to memoize the reserialized body so a 1500-row response is not
+    rebuilt per request. Local only; never raises."""
+    now = time.time() if now is None else now
+    if not rows:
+        return rows, False, ()
+    out = []
+    changed = False
+    sig = []
+    for r in rows:
+        if isinstance(r, dict) and r.get("version") == 2 and r.get("status") == "open":
+            rc = dict(r)
+            sig.append(_ws45_resv_decide(rc, now))
+            if rc != r:
+                changed = True
+            out.append(rc)
+        else:
+            out.append(r)
+    return (out if changed else rows), changed, tuple(sig)
+
+def _ws45_serve_overlay(rows, body, etag, now):
+    """WS45 item 3 (list / filtered / paged serve path): apply the strict fail-closed reservation overlay to the rows
+    ws41_serve_rows is about to return, reserializing the full body / ETag ONLY when a decision actually changed and
+    memoizing the result by (incoming etag, decision signature) so an unchanged decision set never reserializes the full
+    list. Does NOT touch freshness (a serve-time reservation overlay on a fresh snapshot stays not-stale, like the WS43
+    last_open_seen overlay). Returns (rows, body, etag). Never raises."""
+    try:
+        ov, changed, sig = _ws45_resv_overlay(rows, now)
+    except Exception:
+        return rows, body, etag
+    if not changed:
+        return rows, body, etag
+    key = (etag, sig)
+    with _WS45_OV_MEMO_LOCK:
+        if _WS45_OV_MEMO.get("key") == key and _WS45_OV_MEMO.get("body") is not None:
+            return _WS45_OV_MEMO["rows"], _WS45_OV_MEMO["body"], _WS45_OV_MEMO["etag"]
+    nbody = json.dumps(ov, default=str)
+    netag = _ws41_etag(nbody)
+    with _WS45_OV_MEMO_LOCK:
+        _WS45_OV_MEMO.update(key=key, rows=ov, body=nbody, etag=netag)
+    return ov, nbody, netag
+
+# ---- the dedicated bounded reservation refresher (item 2) ----
+def _ws45_tb_take():
+    rpm = _ws45_resv_rpm(); rate = rpm / 60.0
+    now = time.monotonic()
+    with _WS45_TB_LOCK:
+        if _WS45_TB["ts"] <= 0.0:
+            _WS45_TB["ts"] = now
+        el = now - _WS45_TB["ts"]; _WS45_TB["ts"] = now
+        _WS45_TB["tokens"] = min(float(_WS45_RESV_BURST), _WS45_TB["tokens"] + el * rate)
+        if _WS45_TB["tokens"] >= 1.0:
+            _WS45_TB["tokens"] -= 1.0
+            return True
+        return False
+
+def _ws45_tb_refund():
+    with _WS45_TB_LOCK:
+        _WS45_TB["tokens"] = min(float(_WS45_RESV_BURST), _WS45_TB["tokens"] + 1.0)
+
+def _ws45_backoff_active(now_mono):
+    with _WS45_BACKOFF_LOCK:
+        return now_mono < _WS45_BACKOFF["until"]
+
+def _ws45_engage_backoff(now_mono):
+    with _WS45_BACKOFF_LOCK:
+        _WS45_BACKOFF["level"] = min(_WS45_BACKOFF["level"] + 1, 4)
+        delay = min(10.0 * (2 ** (_WS45_BACKOFF["level"] - 1)), 60.0)   # 10 -> 20 -> 40, cap 60
+        _WS45_BACKOFF["until"] = now_mono + delay
+        _WS45_BACKOFF["consec"] = 0
+
+def _ws45_reset_backoff():
+    with _WS45_BACKOFF_LOCK:
+        _WS45_BACKOFF["until"] = 0.0; _WS45_BACKOFF["level"] = 0; _WS45_BACKOFF["consec"] = 0
+
+def _ws45_open_v2_offers():
+    try:
+        snap = ws41_snapshot()
+    except Exception:
+        snap = None
+    rows = (snap or {}).get("rows") or []
+    out = []
+    for r in rows:
+        if isinstance(r, dict) and r.get("version") == 2 and r.get("status") == "open" and r.get("offer_id"):
+            try: poa = float(r.get("poa") or 0)
+            except (TypeError, ValueError): poa = 0.0
+            out.append((r["offer_id"], poa))
+    return out
+
+def _ws45_refresh_order(offers, now_mono):
+    refresh_s = _ws45_resv_refresh_s()
+    warm_n = max(1, int(_ws45_resv_rpm() * refresh_s / 60.0))
+    nondust = sorted([o for o in offers if o[1] >= _V2_RESV_DUST_POA], key=lambda o: o[1], reverse=True)
+    dust = sorted([o for o in offers if o[1] < _V2_RESV_DUST_POA], key=lambda o: o[1], reverse=True)
+    ranked = nondust + dust            # non-dust outrank dust; largest first within each tier
+    warm = ranked[:warm_n]; rest = ranked[warm_n:]
+    def due(oid):
+        la = _WS45_LAST_ATTEMPT.get(oid)
+        return la is None or (now_mono - la) >= refresh_s
+    with _WS45_SCHED_LOCK:
+        warm_due = [o[0] for o in warm if due(o[0])]
+        rest_due = sorted([o[0] for o in rest if due(o[0])], key=lambda oid: _WS45_LAST_ATTEMPT.get(oid, 0.0))
+    return warm_due + rest_due
+
+def _ws45_update_cache_counts(offers):
+    ttl = _ws45_ttl_s(); now = time.time()
+    peek = getattr(H, "swap_v2_intents_cached_entry", None)
+    fresh = 0
+    if peek is not None:
+        for oid, _poa in offers:
+            try:
+                e = peek(oid, now)
+            except Exception:
+                e = None
+            if e is not None:
+                try:
+                    fa = e[0]
+                    if isinstance(fa, (int, float)) and (now - fa) < ttl:
+                        fresh += 1
+                except Exception:
+                    pass
+    with _WS45_STATS_LOCK:
+        _WS45_STATS["resv_open_v2_count"] = len(offers)
+        _WS45_STATS["resv_fresh_count"] = fresh
+        _WS45_STATS["resv_stale_count"] = max(0, len(offers) - fresh)
+
+def _ws45_record_outcome(kind, ms):
+    nowm = time.monotonic(); nowt = time.time()
+    with _WS45_STATS_LOCK:
+        if ms is not None:
+            _WS45_STATS["resv_last_ms"] = int(ms)
+            if _WS45_STATS["resv_max_ms"] is None or ms > _WS45_STATS["resv_max_ms"]:
+                _WS45_STATS["resv_max_ms"] = int(ms)
+    if kind == "ok":
+        _ws45_bump("resv_ok")
+        with _WS45_STATS_LOCK:
+            _WS45_STATS["resv_last_ok_ts"] = nowt
+        _ws45_reset_backoff()
+        return
+    # an error/timeout/429: record and drive the backoff brake
+    if kind == "429":
+        _ws45_bump("resv_429")
+    elif kind == "timeout":
+        _ws45_bump("resv_timeout")
+    else:
+        _ws45_bump("resv_err")
+    with _WS45_STATS_LOCK:
+        _WS45_STATS["resv_last_err_ts"] = nowt
+        _WS45_STATS["resv_last_err"] = kind
+    if kind == "429":
+        _ws45_engage_backoff(nowm)   # 429: brake at once
+        return
+    with _WS45_BACKOFF_LOCK:
+        _WS45_BACKOFF["consec"] += 1
+        hit = _WS45_BACKOFF["consec"] >= 3
+    if hit:
+        _ws45_engage_backoff(nowm)
+
+def _ws45_entry_fetched_at(oid):
+    """WS45 must-fix 2: the cached entry's fetched_at for oid (None when no copy), through the pure host peek. Used to
+    confirm a forced refresh ACTUALLY fetched (advanced fetched_at) before counting it resv_ok. Never raises."""
+    peek = getattr(H, "swap_v2_intents_cached_entry", None)
+    if peek is None:
+        return None
+    try:
+        e = peek(oid, time.time())
+    except Exception:
+        return None
+    if e is not None:
+        try:
+            return e[0]
+        except Exception:
+            return None
+    return None
+
+def _ws45_fetch_deadline(get, oid, t):
+    """WS45 must-fix 6 + B1: run ONE forced reservation read under a HARD wall-clock deadline, so a hung upstream (a DNS /
+    connect / TLS / read that ignores the per-read timeout) can never stall a worker past the deadline. The read runs on a
+    short-lived daemon helper and is joined for at most t + _WS45_RESV_WALL_MARGIN seconds; if it is still running the
+    worker returns AT ONCE and the orphan dies on its own per-read deadline (set to t).
+
+    must-fix B1 (bound orphans): a lock-protected LIVE-HELPER counter caps outstanding helper threads at
+    POASCAN_WS45_RESV_WORKERS INCLUDING orphans (a helper decrements in its OWN finally, when it truly ends, not when the
+    worker gives up). When the cap is already reached the read is SKIPPED (status 'skip', counted resv_rate_limited, never
+    resv_ok) instead of piling up a new thread, so total ws45-resv-fetch threads stay <= RESV_WORKERS. Returns
+    (res, exc, status) where status is 'ok' (joined in time), 'wall' (deadline fired) or 'skip' (helper cap reached).
+    Never raises on the worker's thread."""
+    cap = _ws45_resv_workers()
+    with _WS45_HELPERS_LOCK:
+        if _WS45_HELPERS["n"] >= cap:
+            return None, None, "skip"   # too many live helpers (orphans still running): do not spawn another
+        _WS45_HELPERS["n"] += 1
+        if _WS45_HELPERS["n"] > _WS45_HELPERS["max"]:
+            _WS45_HELPERS["max"] = _WS45_HELPERS["n"]
+    box = {}
+    def _run():
+        try:
+            box["res"] = get(oid, timeout=t, force=True)   # force: actually fetch and refresh fetched_at before the 20 s TTL
+        except Exception as e:
+            box["exc"] = e
+        finally:
+            with _WS45_HELPERS_LOCK:
+                _WS45_HELPERS["n"] -= 1   # decrement when the helper TRULY ends (so an orphan is counted until upstream returns)
+    try:
+        th = threading.Thread(target=_run, name="ws45-resv-fetch", daemon=True)
+        th.start()
+    except Exception:
+        with _WS45_HELPERS_LOCK:
+            _WS45_HELPERS["n"] -= 1
+        return None, None, "skip"
+    th.join(t + _WS45_RESV_WALL_MARGIN)
+    if th.is_alive():
+        return None, None, "wall"
+    return box.get("res"), box.get("exc"), "ok"
+
+def _ws45_do_refresh(oid):
+    """One bounded reservation read for offer_id through the host hook, under a hard wall-clock deadline (must-fix 6) and
+    forcing a real fetch (must-fix 2). Classifies the outcome (ok / timeout / 429 / error) to drive the counters and the
+    backoff brake. resv_ok is recorded ONLY when a REAL fetch landed (the cached fetched_at actually advanced), so a
+    within-TTL no-op can never be mistaken for a fresh read. At most POASCAN_WS45_RESV_WORKERS of these run at once (the
+    worker pool); a hung read leaves at most one brief bounded orphan. Never raises."""
+    get = getattr(H, "swap_v2_intents", None)
+    if get is None:
+        return
+    t = _ws45_resv_timeout_s()
+    STALE = getattr(H, "V2_INTENTS_STALE", None)
+    LIMITED = getattr(H, "V2_INTENTS_LIMITED", None)
+    before = _ws45_entry_fetched_at(oid)
+    with _WS45_INFLIGHT_LOCK:
+        _WS45_INFLIGHT["n"] += 1
+        if _WS45_INFLIGHT["n"] > _WS45_INFLIGHT["max"]:
+            _WS45_INFLIGHT["max"] = _WS45_INFLIGHT["n"]
+    t0 = time.monotonic()
+    res, exc, status = _ws45_fetch_deadline(get, oid, t)
+    elapsed = time.monotonic() - t0
+    with _WS45_INFLIGHT_LOCK:
+        _WS45_INFLIGHT["n"] -= 1
+    ms = elapsed * 1000.0
+    if status == "skip":
+        _ws45_bump("resv_rate_limited")   # the live-helper cap was reached: this refresh is skipped, never counted ok
+        return
+    if status == "wall":
+        kind = "timeout"   # the hard wall-clock deadline fired: a hung upstream read
+    elif exc is not None:
+        cls = type(exc).__name__
+        if "Limited" in cls or "429" in str(exc):
+            kind = "429"
+        elif elapsed >= t * 0.9:
+            kind = "timeout"
+        else:
+            kind = "error"
+    elif LIMITED is not None and res is LIMITED:
+        kind = "429"
+    elif elapsed >= t * 0.9 and (res is None or (STALE is not None and res is STALE)):
+        kind = "timeout"   # a slow read that yielded no usable copy is an effective timeout
+    elif (STALE is not None and res is STALE) or res is None:
+        kind = "error"
+    elif isinstance(res, (list, tuple)):
+        after = _ws45_entry_fetched_at(oid)
+        if after is not None and (before is None or after > before):
+            kind = "ok"        # a REAL fetch landed (fetched_at advanced): a good read
+            _ws45_mark_success(oid)
+        else:
+            kind = "error"     # a list returned but fetched_at did not advance (no real fetch): do not count resv_ok
+    else:
+        kind = "error"
+    _ws45_record_outcome(kind, ms)
+
+def _ws45_mark_attempt(oid, now_mono):
+    with _WS45_SCHED_LOCK:
+        _WS45_LAST_ATTEMPT[oid] = now_mono
+
+def _ws45_mark_success(oid):
+    with _WS45_SCHED_LOCK:
+        _WS45_LAST_SUCCESS[oid] = time.monotonic()
+
+def _ws45_resv_worker(stop, q):
+    while not stop.is_set():
+        try:
+            oid = q.get(timeout=0.25)
+        except queue.Empty:
+            continue
+        if oid is None:
+            try: q.task_done()
+            except Exception: pass
+            break
+        try:
+            _ws45_do_refresh(oid)
+        except Exception:
+            pass
+        finally:
+            try: q.task_done()
+            except Exception: pass
+
+def _ws45_resv_scheduler(stop, q):
+    while not stop.is_set():
+        stop.wait(_WS45_RESV_TICK)
+        if stop.is_set():
+            break
+        try:
+            if not _ws45():
+                continue
+            now_mono = time.monotonic()
+            if not _ws45_demand_active(now_mono):
+                continue   # idle: no swaps list/detail read in the demand window, spend nothing
+            offers = _ws45_open_v2_offers()
+            _ws45_update_cache_counts(offers)
+            if not offers:
+                continue
+            if _ws45_backoff_active(now_mono):
+                continue   # braked after a 429 / consecutive errors
+            for oid in _ws45_refresh_order(offers, now_mono):
+                if stop.is_set() or _ws45_backoff_active(time.monotonic()):
+                    break
+                if not _ws45_tb_take():
+                    _ws45_bump("resv_rate_limited")
+                    break   # RPM budget spent for now
+                try:
+                    q.put_nowait(oid)
+                except queue.Full:
+                    _ws45_tb_refund()   # the worker pool is saturated; keep the token, try next tick (in-flight stays <= workers)
+                    break
+                _ws45_mark_attempt(oid, time.monotonic())
+        except Exception:
+            try: _log45.debug("ws45 scheduler tick error", exc_info=True)
+            except Exception: pass
+
+def _ws45_resv_start():
+    """WS45 item 2: start the dedicated reservation refresher lazily (boot warm / first WS41 or WS43 serve), idempotent.
+    A FIXED set of threads (POASCAN_WS45_RESV_WORKERS fetch workers + 1 scheduler); never a thread per tick. No-op when
+    WS45 is off or the pool is already running. Import-safe: nothing starts a thread at import, only this call. Never raises."""
+    if not _ws45():
+        return
+    try:
+        with _WS45_RT_LOCK:
+            if _WS45_RT["running"]:
+                return
+            stop = threading.Event()
+            q = queue.Queue(maxsize=max(1, _ws45_resv_workers()))
+            threads = [threading.Thread(target=_ws45_resv_worker, args=(stop, q), name="ws45-resv-worker-%d" % i, daemon=True)
+                       for i in range(_ws45_resv_workers())]
+            threads.append(threading.Thread(target=_ws45_resv_scheduler, args=(stop, q), name="ws45-resv-sched", daemon=True))
+            with _WS45_TB_LOCK:
+                _WS45_TB["tokens"] = float(_WS45_RESV_BURST); _WS45_TB["ts"] = time.monotonic()
+            _WS45_RT.update(threads=threads, stop=stop, queue=q, running=True)
+        for t in threads:
+            t.start()
+    except Exception:
+        with _WS45_RT_LOCK:
+            _WS45_RT.update(threads=[], stop=None, queue=None, running=False)
+
+def _ws45_resv_stop():
+    """Stop the refresher cleanly (tests via ws41_reset, and a flag flip). Signals the stop event, drains sentinels, and
+    joins briefly so no ws45 thread survives a reset. No-op when nothing is running. Never raises."""
+    try:
+        with _WS45_RT_LOCK:
+            rt = dict(_WS45_RT)
+            _WS45_RT.update(threads=[], stop=None, queue=None, running=False)
+        stop = rt.get("stop"); q = rt.get("queue"); threads = rt.get("threads") or []
+        if stop is not None:
+            stop.set()
+        if q is not None:
+            for _ in threads:
+                try: q.put_nowait(None)
+                except Exception: pass
+        for t in threads:
+            try: t.join(timeout=1.0)
+            except Exception: pass
+    except Exception:
+        pass
+
+def ws45_stats():
+    """WS45 item 5 (read-only, zero DB, zero upstream): a lock-protected copy of the live reservation-refresher counters
+    plus the live backoff / inflight / rpm-cap state. Safe whatever the flag; off-flag the counters stay at their initial
+    zeros and no thread ever touched them. The server surfaces this in /api/status diagnostics and the slot-exempt
+    /api/v1/swaps/diagnostics route, both only when WS45 is effective."""
+    with _WS45_STATS_LOCK:
+        out = dict(_WS45_STATS)
+    with _WS45_BACKOFF_LOCK:
+        out["resv_backoff_active"] = bool(time.monotonic() < _WS45_BACKOFF["until"])
+    with _WS45_INFLIGHT_LOCK:
+        out["resv_inflight"] = _WS45_INFLIGHT["n"]
+    try:
+        out["resv_rpm_cap"] = int(_ws45_resv_rpm())
+    except Exception:
+        out["resv_rpm_cap"] = None
+    return out
+
+def _ws45_reset():
+    """Tests only (called from ws41_reset): stop the refresher and clear the counters / demand / memo / scheduler books, so
+    each test starts from a clean, thread-free state. Inert when WS45 is off. Never raises."""
+    _ws45_resv_stop()
+    with _WS45_STATS_LOCK:
+        for _k in ("resv_ok", "resv_timeout", "resv_err", "resv_429", "resv_rate_limited"):
+            _WS45_STATS[_k] = 0
+        for _k in ("resv_last_ms", "resv_max_ms", "resv_last_ok_ts", "resv_last_err_ts", "resv_last_err"):
+            _WS45_STATS[_k] = None
+        _WS45_STATS["resv_open_v2_count"] = 0; _WS45_STATS["resv_fresh_count"] = 0; _WS45_STATS["resv_stale_count"] = 0
+    with _WS45_DEMAND_LOCK:
+        _WS45_DEMAND["last"] = 0.0
+    with _WS45_OV_MEMO_LOCK:
+        _WS45_OV_MEMO.update(key=None, rows=None, body=None, etag=None)
+    with _WS45_SCHED_LOCK:
+        _WS45_LAST_ATTEMPT.clear(); _WS45_LAST_SUCCESS.clear()
+    with _WS45_TB_LOCK:
+        _WS45_TB["tokens"] = float(_WS45_RESV_BURST); _WS45_TB["ts"] = 0.0
+    _ws45_reset_backoff()
+    with _WS45_INFLIGHT_LOCK:
+        _WS45_INFLIGHT["n"] = 0; _WS45_INFLIGHT["max"] = 0
+    with _WS45_HELPERS_LOCK:
+        _WS45_HELPERS["n"] = 0; _WS45_HELPERS["max"] = 0
 
 def detail_lastgood_stale(oid, body_json):
     """WS33 item 3: True when a stored detail last-good copy must NOT be served because the stored offer row has moved on

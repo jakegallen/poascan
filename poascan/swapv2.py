@@ -165,6 +165,18 @@ def ws44_enriched_rebuild_on():
     return os.environ.get("POASCAN_WS44_ENRICHED_REBUILD", "0") == "1"
 
 
+def ws45_reservation_checks_on():
+    """WS45 (move the v2 reservation checks OUT of the swaps rebuild): POASCAN_WS45_RESERVATION_CHECKS on. Like the
+    WS35..WS44 flags it is NOT gated under POASCAN_SWAP_V2. On ONLY for the exact string "1" (no strip, no case fold, and
+    NOT "true"): "true", "0", "2", "on" and unset all read off. This flag only ever takes effect WHEN ALL of
+    POASCAN_WS41_RESTART_SWAPS, POASCAN_WS43_SWAPS_FRESHNESS and POASCAN_WS44_ENRICHED_REBUILD are also on (the WS45 work
+    lives entirely inside the WS44 enriched-rebuild path); _ws45() in swap/api.py enforces that pairing. Off by default,
+    so every server response, header, status code, cache entry, thread count and boot order is byte-identical to
+    origin/main (the decoupled rebuild, the dedicated reservation refresher threads, the serve-time reservation overlay
+    and the /api/v1/swaps/diagnostics route are all absent). It assumes the WS35..WS44 flags are on, as they are live."""
+    return os.environ.get("POASCAN_WS45_RESERVATION_CHECKS", "0") == "1"
+
+
 def epoch_close_resolver(close_triples, cur_len, cur_last, epochs_closed, seen):
     """WS44 item 1 (pure, no DB and no upstream read): build a once-per-build resolver ts -> network epoch from the close
     archive, reproducing host_poascan.epoch_of_ts EXACTLY without touching _heavy / _bg_heavy / _epoch_rows_build.

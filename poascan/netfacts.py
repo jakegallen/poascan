@@ -218,6 +218,9 @@ def params_extra(p=None):
     cf = p.get("cp_fallback_from_height")
     if isinstance(cf, int) and not isinstance(cf, bool):
         out.append(dict(key="cp_fallback_from_height", label="CP fallback", value=cf, text=f"H{cf:,}"))
+    ct = p.get("cutoff_txcmp_from_height")   # prod drift: a chain height, labelled the same as the other *_from_height keys
+    if isinstance(ct, (int, float)) and not isinstance(ct, bool):
+        out.append(dict(key="cutoff_txcmp_from_height", label="Tx-compare cutoff", value=ct, text=f"H{ct:,}"))
     # minepoa E248 join-gate. join_ticket_key stays in tools/params_baseline.json (not shown on Protocol pages).
     jg = p.get("join_gate_from_epoch")
     if isinstance(jg, int) and not isinstance(jg, bool):
