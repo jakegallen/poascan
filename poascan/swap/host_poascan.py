@@ -582,7 +582,7 @@ def _v2_intents_store(offer_id, now, rows):
             _V2_INTENTS.popitem(last=False)   # drop the oldest offer only, keep every other last-good copy
 
 
-def swap_v2_intents(offer_id, timeout=None):
+def swap_v2_intents(offer_id, timeout=None, force=False):
     """WS9 S11.3 (POASCAN_SWAP_V2): the read-only reservation intents for ONE open v2 offer, as a list, or None when the
     offer could not be read. On demand only, never a full-book poll: the swap api calls this for an open v2 offer while
     the flag is on. A good read is cached V2_INTENTS_TTL_S (one upstream read per offer per window) and goes through the
@@ -595,7 +595,12 @@ def swap_v2_intents(offer_id, timeout=None):
     reservation refresher so a slow DNS/TLS/read cannot stall a worker. When timeout is given AND the read is rate limited
     (_I.Limited / HTTP 429) the V2_INTENTS_LIMITED sentinel is returned so the refresher can brake at once; a timeout=None
     caller (every existing list/detail read) is byte-identical to origin/main (default 8 s, a 429 reads as stale/last-good
-    exactly as before)."""
+    exactly as before).
+
+    WS45 must-fix 2: an OPTIONAL `force` (refresher only) BYPASSES the within-TTL cache-hit short-circuit, so the refresher
+    ACTUALLY fetches minepoa and refreshes fetched_at BEFORE the 20 s TTL expires (otherwise a 15 s refresh hit the 15 s-old
+    copy without fetching, so the copy kept aging and every warm offer went stale for 10 s each cycle). force=False (the
+    default, and every list/detail caller) keeps the within-TTL copy exactly as before: byte-identical to origin/main."""
     from .. import swapv2 as _V2
     if not _V2.swap_v2_on():
         return None
@@ -606,7 +611,7 @@ def swap_v2_intents(offer_id, timeout=None):
     now = _time.time()
     with _V2_INTENTS_LOCK:
         hit = _V2_INTENTS.get(offer_id)
-        if hit and now - hit[0] < V2_INTENTS_TTL_S:
+        if hit and not force and now - hit[0] < V2_INTENTS_TTL_S:
             _V2_INTENTS.move_to_end(offer_id)   # LRU on read: a hot offer bumps recency too, so a flood of new offer ids evicts a cold offer first, not this one
             return hit[1]
     try:

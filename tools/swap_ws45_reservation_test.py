@@ -30,7 +30,7 @@ sys.path.insert(0, ROOT)
 # on are real. The reservation timeout floor is 0.5 s; the demand window is left at the 120 s default.
 os.environ.update(POASCAN_INDEXER="0", POASCAN_MAINTENANCE="0", POASCAN_MAX_WORKERS="1", POASCAN_HEAVY_WAIT="1.0",
                   POASCAN_DB=os.path.join(tempfile.mkdtemp(), "ws45.db"), POA_BASE="http://127.0.0.1:9",
-                  POASCAN_SWAP_V2="1", POASCAN_SWAP_V2_ROUND9_FIXES="1", POASCAN_SWAP_V2_ROUND10_FIXES="1",
+                  POASCAN_SWAP_V2="1", POASCAN_PRE_MAINNET_HARDENING="1", POASCAN_SWAP_V2_ROUND9_FIXES="1", POASCAN_SWAP_V2_ROUND10_FIXES="1",
                   POASCAN_R15_MM_AND_INDEXING="1", POASCAN_WS36_R16_FIXES="1", POASCAN_WS36_R16_ITEM2_FILLS="1",
                   POASCAN_WS37_R17_FIXES="1", POASCAN_WS38_R18_FIXES="1", POASCAN_WS41_RESTART_SWAPS="1",
                   POASCAN_WS43_SWAPS_FRESHNESS="1", POASCAN_WS44_ENRICHED_REBUILD="1",
@@ -137,7 +137,7 @@ reset_all(); H.write("DELETE FROM swaps"); H.write("DELETE FROM swap_events")
 for i in range(25):
     seed(hx("aa", i + 1), status="open")
 _intents = {"n": 0}
-def _slow_intents(oid, timeout=None):
+def _slow_intents(oid, timeout=None, force=False):
     _intents["n"] += 1
     time.sleep(5.0)   # if the build ever fetched reservation, this would stall it for 5 s per offer
     return []
@@ -146,7 +146,7 @@ H.swap_v2_reservation_fields = lambda intents, chain, exp, now: {"takeable": Tru
 try:
     t0 = time.time(); snap = A_api.ws41_build_fresh_snapshot(); dt = time.time() - t0
 finally:
-    H.swap_v2_intents = lambda oid, timeout=None: []
+    H.swap_v2_intents = lambda oid, timeout=None, force=False: []
 check("item1: the enriched build completed well under 1500 ms despite a 5 s-sleeping swap_v2_intents", dt < 1.5)
 check("item1: the build made ZERO upstream reservation reads (reservation is decoupled from the rebuild)", _intents["n"] == 0)
 check("item1: it published a FRESH enriched live snapshot", snap is not None and snap.get("enriched") is True and snap.get("source") == "live")
@@ -160,7 +160,7 @@ check("item1: an open v2 row with no cached intents fails closed (takeable false
 # ===================== item 1: the WS44 double-pass budget guard honours an exhausted budget on a first read (WS45 on) =====
 # Directly: with the budget already elapsed, a fresh _apply_v2_reservation pass must start NO read when read == 0.
 _seen = {"n": 0}
-H.swap_v2_intents = lambda oid, timeout=None: _seen.__setitem__("n", _seen["n"] + 1) or []
+H.swap_v2_intents = lambda oid, timeout=None, force=False: _seen.__setitem__("n", _seen["n"] + 1) or []
 A_api._WS44_UP.deadline = time.monotonic() - 1.0   # the shared build upstream budget already elapsed
 A_api._WS44_UP.spent = 0.0
 try:
@@ -169,7 +169,7 @@ try:
 finally:
     A_api._WS44_UP.deadline = None
 check("item1: with WS45 on, an exhausted build budget starts NO read even on the first row of a pass", _seen["n"] == 0)
-H.swap_v2_intents = lambda oid, timeout=None: []
+H.swap_v2_intents = lambda oid, timeout=None, force=False: []
 
 # ===================== item 3: STRICT fail-closed serve-time TTL (unit: _ws45_resv_decide) =====================
 H.swap_v2_reservation_fields = SV2.reservation_fields   # the REAL pure field math
@@ -269,7 +269,7 @@ check("item2: no read in the last 120 s idles the refresher (no calls)", A_api._
 os.environ["POASCAN_WS45_RESV_TIMEOUT_S"] = "0.5"
 A_api._ws45_reset_backoff()
 _got_timeout = {"v": None}
-def _hung(oid, timeout=None):
+def _hung(oid, timeout=None, force=False):
     _got_timeout["v"] = timeout
     time.sleep(0.5)            # a hung read that the per-read deadline (0.5 s) bounds
     return H.V2_INTENTS_STALE
@@ -286,13 +286,112 @@ os.environ.pop("POASCAN_WS45_RESV_TIMEOUT_S", None)
 # A 429 (the LIMITED sentinel on the refresher path) brakes at once and resets the consec counter on the next good read.
 A_api._ws45_reset_backoff()
 b429 = A_api.ws45_stats().get("resv_429")
-H.swap_v2_intents = lambda oid, timeout=None: H.V2_INTENTS_LIMITED
+H.swap_v2_intents = lambda oid, timeout=None, force=False: H.V2_INTENTS_LIMITED
 A_api._ws45_do_refresh(hx("eb", 1))
 check("item5: a single 429 brakes immediately and bumps resv_429", A_api.ws45_stats().get("resv_429") == b429 + 1 and A_api._ws45_backoff_active(time.monotonic()) is True)
-H.swap_v2_intents = lambda oid, timeout=None: []
+def _ok_store(oid, timeout=None, force=False):
+    HP._v2_intents_store(oid, time.time(), []); return []
+H.swap_v2_intents = _ok_store
 A_api._ws45_do_refresh(hx("eb", 1))
 check("item5: a first good read resets the backoff brake and bumps resv_ok",
       A_api._ws45_backoff_active(time.monotonic()) is False and A_api.ws45_stats().get("resv_ok") >= 1)
+
+# ===================== must-fix 6: a HARD wall-clock deadline returns the worker within ~timeout even if upstream hangs ====
+os.environ["POASCAN_WS45_RESV_TIMEOUT_S"] = "0.5"
+A_api._ws45_reset_backoff()
+_tt0 = A_api.ws45_stats().get("resv_timeout")
+def _really_hung(oid, timeout=None, force=False):
+    time.sleep(3.5)   # a hung upstream that ignores the per-read deadline entirely
+    return []
+H.swap_v2_intents = _really_hung
+t0 = time.time()
+A_api._ws45_do_refresh(hx("ec", 1))
+dt = time.time() - t0
+check("mf6: a 3.5 s hung call with timeout_s=0.5 returns the worker in well under 1 s (hard wall-clock deadline)", dt < 1.0)
+check("mf6: the hung call is recorded as a timeout", A_api.ws45_stats().get("resv_timeout") == _tt0 + 1)
+os.environ.pop("POASCAN_WS45_RESV_TIMEOUT_S", None)
+H.swap_v2_intents = lambda oid, timeout=None, force=False: []
+
+# ===================== must-fix 2: the refresher FORCE-fetches within the 20 s TTL (no 10 s stale gap) =====================
+# host-level: force=True bypasses the within-TTL cache short-circuit and actually fetches + advances fetched_at.
+import poascan.indexer as _IX
+_fetch_n = {"n": 0}
+_orig_fetch = _IX.fetch
+def _fake_fetch(path, timeout=60, endpoint=None, cond=False, soft=False, gate=None, epoch_sink=None, expect_sha256=None):
+    _fetch_n["n"] += 1
+    return []   # a good (empty = free) intents body
+_IX.fetch = _fake_fetch
+OM2 = hx("ad", 1)
+BASE2 = time.time()
+HP._v2_intents_store(OM2, BASE2 - 15.0, [])   # a 15 s-old copy (still within the 20 s TTL)
+try:
+    n0 = _fetch_n["n"]
+    r_cached = HP.swap_v2_intents(OM2)                 # force=False: returns the within-TTL copy WITHOUT fetching
+    check("mf2: a normal (force=False) read keeps the within-TTL copy and does NOT fetch", _fetch_n["n"] == n0)
+    r_forced = HP.swap_v2_intents(OM2, timeout=0.5, force=True)   # force=True: actually fetches
+    check("mf2: a forced (refresher) read ACTUALLY fetches even within the TTL", _fetch_n["n"] == n0 + 1)
+    fa_after = HP.swap_v2_intents_cached_entry(OM2)[0]
+    check("mf2: the forced fetch advanced fetched_at (the copy never ages to the 20 s TTL -> no 10 s stale gap)", fa_after > BASE2 - 15.0 + 1.0)
+finally:
+    _IX.fetch = _orig_fetch
+# refresher-level: _ws45_do_refresh counts resv_ok ONLY when a real fetch advanced fetched_at.
+OM2b = hx("ae", 1)
+ok0 = A_api.ws45_stats().get("resv_ok")
+def _store_fetch(oid, timeout=None, force=False):
+    HP._v2_intents_store(oid, time.time(), [])   # a real fetch would store + advance fetched_at
+    return []
+H.swap_v2_intents = _store_fetch
+A_api._ws45_do_refresh(OM2b)
+check("mf2: a refresher read that advanced fetched_at is counted resv_ok", A_api.ws45_stats().get("resv_ok") == ok0 + 1)
+ok1 = A_api.ws45_stats().get("resv_ok"); er1 = A_api.ws45_stats().get("resv_err")
+H.swap_v2_intents = lambda oid, timeout=None, force=False: []   # returns a list but NEVER stores (no real fetch)
+A_api._ws45_do_refresh(hx("ae", 2))
+check("mf2: a list return that did NOT advance fetched_at is NOT counted resv_ok (treated as error)",
+      A_api.ws45_stats().get("resv_ok") == ok1 and A_api.ws45_stats().get("resv_err") == er1 + 1)
+H.swap_v2_intents = lambda oid, timeout=None, force=False: []
+
+# ===================== must-fix 5: a background rebuild / warmer does NOT hold the demand gate open =====================
+reset_all(); H.write("DELETE FROM swaps"); H.write("DELETE FROM swap_events")
+seed(hx("af", 1), status="open")
+with A_api._WS45_DEMAND_LOCK:
+    A_api._WS45_DEMAND["last"] = 0.0
+A_api.r17_fill_fields([dict(offer_id=hx("af", 1), version=2, status="open", chain="ethereum", expires_ts=1_900_010_000)])
+check("mf5: r17_fill_fields (the background chokepoint) does NOT note demand", A_api._WS45_DEMAND["last"] == 0.0)
+A_api._ws43_build_fresh_snapshot()   # a background enriched rebuild rides r17_fill_fields
+check("mf5: a background enriched rebuild does NOT note demand (idle shutdown can happen)", A_api._WS45_DEMAND["last"] == 0.0)
+SW.ws45_note_demand()   # the EXTERNAL list/detail handler path
+check("mf5: only the external SW.ws45_note_demand() (server route) records demand", A_api._WS45_DEMAND["last"] > 0.0)
+
+# ===================== must-fix 3: Cache-Control capped to the remaining reservation TTL; no-store when spent =============
+reset_all(); H.write("DELETE FROM swaps"); H.write("DELETE FROM swap_events")
+OM3 = hx("bf", 1)
+seed(OM3, status="open")
+H.swap_v2_reservation_fields = SV2.reservation_fields
+A_api.ws41_build_fresh_snapshot()
+HP._v2_intents_store(OM3, time.time() - 1.0, [])   # a FREE read 1 s old -> takeable:true, ~19 s remaining
+h3 = TH("/api/v1/swaps"); h3._swap_list_pregate()
+cc = hdr_of(h3).get("Cache-Control"); cdn = hdr_of(h3).get("CDN-Cache-Control")
+check("mf3: a served takeable:true row caps Cache-Control to the remaining TTL (max-age<=20, swr=0) and mirrors CDN-Cache-Control",
+      cc is not None and cc.startswith("public, max-age=") and "stale-while-revalidate=0" in cc and cc == cdn
+      and 1 <= int(cc.split("max-age=")[1].split(",")[0]) <= 20)
+HP._v2_intents_store(OM3, time.time() - 19.5, [])   # a FREE read 19.5 s old -> still takeable:true, < 1 s remaining
+h3b = TH("/api/v1/swaps"); h3b._swap_list_pregate()
+check("mf3: when the remaining TTL is under 1 s the takeable:true row is served no-store (edge/browser cannot extend it)",
+      hdr_of(h3b).get("Cache-Control") == "no-store" and hdr_of(h3b).get("CDN-Cache-Control") == "no-store")
+# prepaged_next_flip folds the reservation TTL expiry so the prepage / resp-bytes cache re-projects before 20 s.
+nowp = time.time()
+HP._v2_intents_store(OM3, nowp, [])
+prows = [dict(offer_id=OM3, version=2, status="open", chain="ethereum", expires_ts=nowp + 100000)]
+nf = A_api.prepaged_next_flip(prows, nowp)
+check("mf3: prepaged_next_flip is capped by the reservation TTL expiry (fetched_at + 20 s), not the far offer expiry",
+      nf is not None and abs(nf - (nowp + 20)) < 1.0)
+
+# ===================== must-fix 4: the diagnostics endpoint is per-client rate limited =====================
+reset_all()
+_codes = []
+for _ in range(70):
+    hdx = TH("/api/v1/swaps/diagnostics"); hdx._swap_diag_fast(); _codes.append(code_of(hdx))
+check("mf4: /api/v1/swaps/diagnostics is per-client rate limited (a rapid poll eventually 429s)", 429 in _codes and 200 in _codes)
 
 # ===================== item 2: the REAL fixed thread pool is bounded, respects demand, and stops cleanly =====================
 reset_all(); H.write("DELETE FROM swaps"); H.write("DELETE FROM swap_events")
@@ -301,33 +400,35 @@ for i in range(6):
 A_api.ws41_build_fresh_snapshot()   # a snapshot the refresher reads open v2 ids from
 os.environ["POASCAN_WS45_RESV_WORKERS"] = "2"
 _conc = {"cur": 0, "max": 0}; _conc_lock = threading.Lock()
-def _busy(oid, timeout=None):
+def _busy(oid, timeout=None, force=False):
     with _conc_lock:
         _conc["cur"] += 1; _conc["max"] = max(_conc["max"], _conc["cur"])
     time.sleep(0.05)
     with _conc_lock:
         _conc["cur"] -= 1
+    HP._v2_intents_store(oid, time.time(), [])   # a real fetch stores + advances fetched_at, so _ws45_do_refresh counts resv_ok
     return []
 H.swap_v2_intents = _busy
-before = [t for t in threading.enumerate() if t.name.startswith("ws45-")]
+_pool = lambda: [t for t in threading.enumerate() if t.name.startswith("ws45-resv-worker") or t.name == "ws45-resv-sched"]
+before = _pool()
 A_api._ws45_resv_start = _REAL_START   # restore the real lazy-start for this check only
 try:
     A_api._ws45_note_demand()
     A_api._ws45_resv_start()
-    during = [t for t in threading.enumerate() if t.name.startswith("ws45-")]
+    during = _pool()
     time.sleep(1.2)   # let the scheduler + workers run a few bounded ticks
     ncalls = A_api.ws45_stats().get("resv_ok")
     A_api._ws45_resv_stop()
     time.sleep(0.2)
-    after = [t for t in threading.enumerate() if t.name.startswith("ws45-")]
+    after = _pool()
 finally:
     A_api._ws45_resv_start = lambda: None
-check("item2: exactly RESV_WORKERS + 1 ws45 threads run (2 workers + 1 scheduler), no unbounded spawn",
+check("item2: exactly RESV_WORKERS + 1 pool threads run (2 workers + 1 scheduler), no unbounded spawn",
       len(before) == 0 and len(during) == 3)
 check("item2: the refresher actually refreshed some offers while demand was active", (ncalls or 0) >= 1)
 check("item2: in-flight never exceeded RESV_WORKERS (2)", _conc["max"] <= 2)
-check("item2: the pool stops cleanly (no ws45 thread survives the stop)", len(after) == 0)
-H.swap_v2_intents = lambda oid, timeout=None: []
+check("item2: the pool stops cleanly (no ws45 pool thread survives the stop)", len(after) == 0)
+H.swap_v2_intents = lambda oid, timeout=None, force=False: []
 
 # ===================== item 4: a boot AnalyticsBusy close-index read falls back to the store, not per-row epoch_of_ts =====
 reset_all(); H.write("DELETE FROM swaps"); H.write("DELETE FROM swap_events")
@@ -383,14 +484,14 @@ try:
     # enrich reads reservation INLINE off-flag (WS44 behavior): a build fetches swap_v2_intents.
     seed(hx("hb", 1), status="open")
     _inl = {"n": 0}
-    H.swap_v2_intents = lambda oid, timeout=None: _inl.__setitem__("n", _inl["n"] + 1) or []
+    H.swap_v2_intents = lambda oid, timeout=None, force=False: _inl.__setitem__("n", _inl["n"] + 1) or []
     H.swap_v2_reservation_fields = lambda intents, chain, exp, now: {"takeable": True}
     A_api.ws41_build_fresh_snapshot()
     check("h: with WS45 off, enrich() fetches reservation INLINE during the build (WS44 behavior restored)", _inl["n"] >= 1)
-    check("h: no ws45 refresher thread exists off-flag", [t for t in threading.enumerate() if t.name.startswith("ws45-")] == [])
+    check("h: no ws45 refresher pool thread exists off-flag", [t for t in threading.enumerate() if t.name.startswith("ws45-resv-worker") or t.name == "ws45-resv-sched"] == [])
 finally:
     os.environ["POASCAN_WS45_RESERVATION_CHECKS"] = "1"
-    H.swap_v2_intents = lambda oid, timeout=None: []
+    H.swap_v2_intents = lambda oid, timeout=None, force=False: []
     H.swap_v2_reservation_fields = SV2.reservation_fields
 check("h: WS45 is back on after the flag-off section", A_api._ws45())
 

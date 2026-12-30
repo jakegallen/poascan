@@ -3557,6 +3557,7 @@ class H(BaseHTTPRequestHandler):
             _body = full_body
             tag = _swap_etag_fold(full_tag, p, qs)
             _prepped = _ws41_prep_full(full_tag, full_body)   # WS41 round 2 N1: prep to bytes once per snapshot, not per request
+        _cap_rows = data if (filtered or full_body is None) else rows
         expose = mh["Access-Control-Expose-Headers"]
         if stale:
             # WS41 round 2 N2: expose the stale copy headers so a cross-origin browser/agent caller can read them
@@ -3566,6 +3567,13 @@ class H(BaseHTTPRequestHandler):
                              "X-POAScan-Copy-Age": str(int(age)), "Access-Control-Expose-Headers": expose})
         else:
             hd = dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc})
+            # WS45 must-fix 3 (flag off: _cap is None, byte-identical): a served OPEN v2 row with takeable:true must not be
+            # cached (edge or browser) past its reservation read's remaining 20 s TTL, so cap Cache-Control AND
+            # CDN-Cache-Control to that remaining TTL (no-store when it is already spent).
+            try: _cap = SW.ws45_cache_control_cap(_cap_rows)
+            except Exception: _cap = None
+            if _cap is not None:
+                hd["Cache-Control"] = _cap; hd["CDN-Cache-Control"] = _cap
         if tag:
             hd = dict(hd, **{"ETag": tag, "Access-Control-Expose-Headers": expose + ", ETag"})
             if tag in [t.strip() for t in (self.headers.get("If-None-Match") or "").split(",")]:
@@ -3693,7 +3701,10 @@ class H(BaseHTTPRequestHandler):
             elif _round10_srv() and p == "/api/swaps":
                 _swap_lastgood_put(p, json.dumps(data, default=str))   # WS29 item 2: a filtered/paged read still refreshes last-good from the FULL list
             _raw = self._r16_item2_apply_fill(p, _raw)   # WS36 Addendum 1 (Item 2 Part 2, flag off: unchanged): a cached list never regresses a verified fill
-            self.send(200, self.prep(_raw, "application/json"), "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc}))
+            _hdl = dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc})
+            _capl = self._ws45_cc_cap(rows)   # WS45 must-fix 3: cap a cached list body carrying a takeable:true open v2 row
+            if _capl is not None: _hdl["Cache-Control"] = _capl; _hdl["CDN-Cache-Control"] = _capl
+            self.send(200, self.prep(_raw, "application/json"), "application/json", _hdl)
             return True
         d = data
         if isinstance(d, dict):
@@ -3703,7 +3714,17 @@ class H(BaseHTTPRequestHandler):
             _swap_lastgood_put(p, _raw)
         _raw = self._r15_apply_v(p, _raw)   # WS35 Addendum 1 A: the response-cache detail copy carries offer.v == offer.version (last-good is stored before this, unchanged off-flag)
         _raw = self._r16_item2_apply_fill(p, _raw)   # WS36 Addendum 1 (Item 2 Part 2, flag off: unchanged): the response-cache detail copy never regresses a verified fill
-        self.send(200, self.prep(_raw, "application/json"), "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc}))
+        _hdd = dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc})
+        # WS45 must-fix 3 (flag off: no cap, byte-identical): a cached detail copy whose offer is a takeable:true open v2
+        # row must not be edge/browser-cached past its reservation read's remaining 20 s TTL.
+        _capd = None
+        if _ws45_srv():
+            try:
+                _off = json.loads(_raw).get("offer")
+                if isinstance(_off, dict): _capd = self._ws45_cc_cap([_off])
+            except Exception: _capd = None
+        if _capd is not None: _hdd["Cache-Control"] = _capd; _hdd["CDN-Cache-Control"] = _capd
+        self.send(200, self.prep(_raw, "application/json"), "application/json", _hdd)
         return True
     def _swap_list_entry(self, p, data, qs, base_tag, mh, cc, now, key):
         """ITEM D (only called with POASCAN_RESP_BYTES_CACHE on): build the /api/swaps LIST 200 response ENTRY
@@ -3803,7 +3824,14 @@ class H(BaseHTTPRequestHandler):
         served no-store + CDN-Cache-Control:no-store (never cached at the edge, so a cached body can never freeze a stale
         count). Slot-exempt (_is_swap_diag), so it answers in well under 50 ms even when the heavy pool is saturated 4/4.
         Only reached when WS45 is effective (the dispatcher gates on _ws45_srv()); off-flag it is an unknown endpoint and
-        404s, byte-identical to origin/main."""
+        404s, byte-identical to origin/main.
+
+        WS45 must-fix 4: normal per-client rate limiting (the same SWAP_QUOTE_LIMIT bucket /api/v1/swaps/quote uses), so a
+        rapid poll is throttled with a 429 + Retry-After even though the route is slot-exempt."""
+        ok, wait = SWAP_QUOTE_LIMIT.allow(self.limiter_key())
+        if not ok:
+            return self.send(429, json.dumps({"error": "rate limited"}), "application/json",
+                             {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Retry-After": str(wait), "Cache-Control": "no-store"})
         d = {}
         try: d["swap_ws44"] = SW.ws44_stats()
         except Exception: d["swap_ws44"] = None
@@ -3812,6 +3840,16 @@ class H(BaseHTTPRequestHandler):
         hd = {"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store", "CDN-Cache-Control": "no-store",
               "X-API-Version": AG.VERSION}
         return self.send(200, json.dumps(d, default=str), "application/json", hd)
+    def _ws45_cc_cap(self, rows):
+        """WS45 must-fix 3: the capped Cache-Control a swap body must use when it carries an OPEN v2 row with takeable:true
+        (floor of the remaining reservation-read TTL, or no-store when spent), else None so the caller keeps its policy.
+        No-op off-flag. rows is a list of offer dicts (a detail passes [offer])."""
+        if not _ws45_srv():
+            return None
+        try:
+            return SW.ws45_cache_control_cap(rows if isinstance(rows, list) else [rows])
+        except Exception:
+            return None
     def _swap_quote(self, qs):
         """WS35 item 3: GET /api/v1/swaps/quote (and /api/swaps/quote), read only, built from local data only (no upstream
         read on the request path): the pinned /api/v1/swaps/status body, the cached /api/swaps list and local balance
@@ -3973,6 +4011,12 @@ class H(BaseHTTPRequestHandler):
                              {"Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=300", "X-API-Version": AG.VERSION, "Link": AG.discovery_link()})
         if path == AG.API_PREFIX: path = "/api"                                   # /api/v1 is canonical; /api/... stays as an alias
         elif path.startswith(AG.API_PREFIX + "/"): path = "/api/" + path[len(AG.API_PREFIX) + 1:]
+        if _ws45_srv() and (path == "/api/swaps" or _SWAP_DETAIL_RX.match(path)):
+            # WS45 must-fix 5 (flag off: skipped, byte-identical): note live demand ONLY here, on the EXTERNAL /api/v1/swaps
+            # list and /api/v1/swaps/<id> detail HTTP requests, so the reservation refresher runs while real reads arrive and
+            # idles after 120 s. Background warmers / rebuilds do NOT ride this path, so they can never hold the gate open.
+            try: SW.ws45_note_demand()
+            except Exception: pass
         if _ws42_srv() and self._ws42_bad_param():   # WS42 item 3: after origin/key/version/host/query-length precedence, before any route or DB work
             return self.send(400, json.dumps({"error": "invalid path parameter", "code": "bad_request"}), "application/json",
                              {"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*"})
@@ -4364,6 +4408,13 @@ class H(BaseHTTPRequestHandler):
                 if _r15_neg or _r15_addr_live:
                     hd = dict(hd, **{"Cache-Control": "no-store", "CDN-Cache-Control": "no-store"})
                 _r15_neg = _r15_neg or _r15_addr_live   # both skip the micro cache below
+                if _ws45_srv() and _ROUND8_SWAP_RX.match(p):
+                    # WS45 must-fix 3 (flag off: no-op): a slot-gated swap build carrying a takeable:true open v2 row must be
+                    # capped to the reservation read's remaining TTL (no-store when spent) and never micro-cached.
+                    _wrows = data if isinstance(data, list) else ([data.get("offer")] if isinstance(data, dict) and isinstance(data.get("offer"), dict) else [])
+                    _wcap = self._ws45_cc_cap(_wrows)
+                    if _wcap is not None:
+                        hd = dict(hd, **{"Cache-Control": _wcap, "CDN-Cache-Control": _wcap}); _r15_neg = True
                 if p in AG.DEPRECATED: hd.update(AG.deprecation_headers(p))   # 1.26.455: still served, successor named
                 _raw = json.dumps(data, default=str)
                 if _round8_or_9_swap_api(p) and not _swap_is_filtered(p, qs):
