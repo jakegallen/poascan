@@ -247,6 +247,13 @@ def _swap_is_filtered(p, qs):
     WS37 folds the new filters in too; flag off it is the pre-WS37 set (byte-identical)."""
     return p == "/api/swaps" and any(k in qs for k in _swap_filter_keys())
 
+def _prepage_fkey(qs):
+    """ITEM C: the canonical filter key for the pre-pagination cache -- the present filter/paging params (status,
+    include_expired, offset, limit, and, under their flags, version/chain/max_price/takeable/maker/asset/side) in the
+    canonical order of _swap_filter_keys(). Two requests with the same filter_key resolve to the same filtered+sliced
+    page. Pure."""
+    return tuple((k, tuple(qs[k])) for k in _swap_filter_keys() if k in qs)
+
 def _swap_etag_fold(tag, p, qs):
     """WS37 item 14 (flag off: the pre-WS37 fold, byte-identical): fold ALL the swap filter/paging params AND the v1
     launch state into a /api/swaps ETag, so a filtered copy or one varied only by the v1-off hiding never shares a tag
@@ -2120,7 +2127,13 @@ class H(BaseHTTPRequestHandler):
         ok, wait = EVENT_LIMIT.allow(self.limiter_key())
         if not ok: return self.send(429, "", TXT, dict(hd, **{"Retry-After": str(wait)}))
         org = self.headers.get("Origin")
-        if org and org != "null":
+        if CIP.abuse_hardening_on():
+            # sec-abuse-hardening (flag off: unchanged): a real prompt-button click is a fetch from the page, which carries a
+            # same-site Origin. Requiring one keeps a scripted no-Origin POST from inflating the human click counters.
+            if not org or org == "null": return self.send(403, "", TXT, hd)
+            oh = (urllib.parse.urlsplit(org).hostname or "").lower(); host = (self.headers.get("Host") or "").split(":")[0].lower()
+            if oh != host and oh not in VS.OWN_HOSTS: return self.send(403, "", TXT, hd)
+        elif org and org != "null":
             oh = (urllib.parse.urlsplit(org).hostname or "").lower(); host = (self.headers.get("Host") or "").split(":")[0].lower()
             if oh != host and oh not in VS.OWN_HOSTS: return self.send(403, "", TXT, hd)
         n = self.headers.get("Content-Length") or ""
@@ -2190,7 +2203,12 @@ class H(BaseHTTPRequestHandler):
     def webhooks_write(self, method, pth):
         """1.26.457 (API review P7): POST /api/v1/webhooks registers; POST .../{id}/test pings; DELETE .../{id} removes.
         Bodies are small JSON, keys are refused, ?dry_run=1 checks without a change. The secret rides only in X-POAScan-Secret."""
-        hd = {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"}
+        # sec-abuse-hardening (flag off: unchanged): no Access-Control-Allow-Origin, so a browser on another origin can never
+        # read the register response (which carries the signing secret once). Paired with the application/json requirement
+        # below, which forces a CORS preflight that do_OPTIONS does not answer, a web page cannot register from a visitor IP.
+        hard = CIP.abuse_hardening_on()
+        hd = {"X-API-Version": AG.VERSION, "Cache-Control": "no-store"}
+        if not hard: hd["Access-Control-Allow-Origin"] = "*"
         p = "/api/" + pth[len(AG.API_PREFIX) + 1:] if pth.startswith(AG.API_PREFIX + "/") else pth
         qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         if set(qs) - {"dry_run"}: return self.send(400, json.dumps({"error": "only dry_run is a query parameter; the secret goes in X-POAScan-Secret"}), "application/json", hd)
@@ -2200,6 +2218,9 @@ class H(BaseHTTPRequestHandler):
         m = re.match(r"^/api/webhooks/([^/]+)(/test)?$", p)
         try:
             if method == "POST" and p == "/api/webhooks":
+                if hard:
+                    ct = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                    if ct != "application/json": return self.send(415, json.dumps({"error": "Content-Type: application/json required"}), "application/json", hd)
                 n = self.headers.get("Content-Length") or ""
                 if not n.isdigit(): return self.send(411, json.dumps({"error": "Content-Length required"}), "application/json", hd)
                 if int(n) > WH.BODY_MAX: return self.send(413, json.dumps({"error": f"body over {WH.BODY_MAX} bytes"}), "application/json", hd)
@@ -3418,13 +3439,52 @@ class H(BaseHTTPRequestHandler):
         m = AG.meta(); mh = AG.meta_headers(m)
         _cc = ROUND8_SWAP_CC if _round8_or_9_swap_api(p) else "max-age=15"   # same policy the slot-gated path uses for these paths (Round 8 or Round 9)
         if is_list:
-            data = SW.project_rows(data)   # Round 2 fix 3: project the FULL list BEFORE swap_filter/swap_page (and before the ETag 304 below, whose tag already folds the evidence via _version); flag off: unchanged
-            try:
-                rows = swap_page(swap_filter(data, qs), qs)
-            except BadRequest as e:
-                self.send(400, json.dumps(dict({"error": str(e)}, **getattr(e, "extra", {}))), "application/json",
-                          {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*"})
+            _rb_on = _RESP_BYTES and p == "/api/swaps" and "format" not in qs and "segment" not in qs   # ITEM D: LIST only, never csv/segment
+            _now = time.time() if (_rb_on or SW._PREPAGE) else None
+            if _rb_on:
+                # ITEM D: serve the swap LIST from the response-bytes cache (final prepped bytes + the folded ETag + the
+                # 200 headers + a gzip slot), skipping project_rows/swap_filter/swap_page/json.dumps/prep/gzip on a warm
+                # hit. The key folds the version and v1-launch state; next_flip bounds it in time exactly as item C (the
+                # SHARED TRAP). A bad param still 400s via the live swap_filter and is never cached. Single-flight per key.
+                _rbk = _rb_key(p, qs)
+                _hit = _rb_get(_rbk); _miss = _hit is None or _now >= _hit[0]
+                if _miss:
+                    with _rb_lock:
+                        _lk = _rb_build.setdefault(_rbk, threading.Lock())
+                    with _lk:   # single-flight: one builder per key; waiters reuse the just-built bytes
+                        _hit = _rb_get(_rbk); _miss = _hit is None or _now >= _hit[0]
+                        if _miss:
+                            try:
+                                _hit = self._swap_list_entry(p, data, qs, tag, mh, _cc, _now, _rbk)
+                            except BadRequest as e:
+                                self.send(400, json.dumps(dict({"error": str(e)}, **getattr(e, "extra", {}))), "application/json",
+                                          {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*"})
+                                return True
+                _nf, _tagh, _hdrsh, _pre = _hit
+                _h2 = dict(_hdrsh)
+                if _RESP_BYTES_DEBUG: _h2["X-POAScan-Resp-Cache"] = "miss" if _miss else "hit"   # optional debug only; default off so headers are byte-identical off-vs-on
+                if _tagh and _tagh in [t.strip() for t in (self.headers.get("If-None-Match") or "").split(",")]:
+                    return self.send(304, b"", "application/json", _h2) or True
+                self.send(200, _pre[0], "application/json", _h2, pre=_pre)
                 return True
+            if SW._PREPAGE:
+                # ITEM C: the projected full list and the filtered+sliced page are memoized (version + next_flip); the
+                # else below is the original two lines, verbatim, so with the flag off the path is byte-identical.
+                data = SW.prepaged_full(data, now=_now)   # memoized S.project_rows(data) -> keeps the last-good copy byte-identical
+                try:
+                    rows = SW.prepaged_page(p, data, qs, _prepage_fkey(qs), swap_filter, swap_page, now=_now)
+                except BadRequest as e:
+                    self.send(400, json.dumps(dict({"error": str(e)}, **getattr(e, "extra", {}))), "application/json",
+                              {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*"})
+                    return True
+            else:
+                data = SW.project_rows(data)   # Round 2 fix 3: project the FULL list BEFORE swap_filter/swap_page (and before the ETag 304 below, whose tag already folds the evidence via _version); flag off: unchanged
+                try:
+                    rows = swap_page(swap_filter(data, qs), qs)
+                except BadRequest as e:
+                    self.send(400, json.dumps(dict({"error": str(e)}, **getattr(e, "extra", {}))), "application/json",
+                              {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*"})
+                    return True
             tag = _swap_etag_fold(tag, p, qs)   # WS37 item 14 (flag off: the pre-WS37 fold, byte-identical): fold every filter param + the v1 launch state
             if tag:
                 mh = dict(mh, **{"ETag": tag, "Access-Control-Expose-Headers": mh["Access-Control-Expose-Headers"] + ", ETag"})
@@ -3448,6 +3508,35 @@ class H(BaseHTTPRequestHandler):
         _raw = self._r16_item2_apply_fill(p, _raw)   # WS36 Addendum 1 (Item 2 Part 2, flag off: unchanged): the response-cache detail copy never regresses a verified fill
         self.send(200, self.prep(_raw, "application/json"), "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc}))
         return True
+    def _swap_list_entry(self, p, data, qs, base_tag, mh, cc, now, key):
+        """ITEM D (only called with POASCAN_RESP_BYTES_CACHE on): build the /api/swaps LIST 200 response ENTRY
+        (next_flip, folded ETag, 200 header dict, pre=[bytes, hdr, gzip-slot]) and store it under key. Reproduces the
+        live serialize path EXACTLY -- project (item C memoized when POASCAN_SWAP_PREPAGE is on, else SW.project_rows),
+        swap_filter, swap_page, the SAME _swap_etag_fold ETag, the SAME last-good puts, the r16 fill-apply and prep -- so
+        the stored bytes are byte-identical to the uncached path. Raises BadRequest (never stored) on a bad param. The
+        304 / Accept-Encoding decision is made per request by the caller against this entry (the gzip slot is filled once,
+        on the first send that gzips)."""
+        if SW._PREPAGE:
+            data = SW.prepaged_full(data, now=now)
+            rows = SW.prepaged_page(p, data, qs, _prepage_fkey(qs), swap_filter, swap_page, now=now)
+        else:
+            data = SW.project_rows(data)
+            rows = swap_page(swap_filter(data, qs), qs)   # BadRequest (bad param) propagates -> caller 400s, nothing stored
+        tag = _swap_etag_fold(base_tag, p, qs)
+        if tag:
+            mh = dict(mh, **{"ETag": tag, "Access-Control-Expose-Headers": mh["Access-Control-Expose-Headers"] + ", ETag"})
+        _raw = json.dumps(rows, default=str)
+        if _round8_or_9_swap_api(p) and not _swap_is_filtered(p, qs):
+            _swap_lastgood_put(p, _raw)
+        elif _round10_srv() and p == "/api/swaps":
+            _swap_lastgood_put(p, json.dumps(data, default=str))
+        _raw = self._r16_item2_apply_fill(p, _raw)
+        hdrs = dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": cc})
+        b = self.prep(_raw, "application/json")
+        nf = SW.prepaged_next_flip(data, now)   # SAME next_flip bound as item C (the SHARED TRAP)
+        entry = ((nf if nf is not None else float("inf")), tag, hdrs, [b, dict(hdrs), None])
+        _rb_put(key, entry)
+        return entry
     def _health_budgeted(self, path, qs):
         """WS34 Addendum 1 C4 (flag on): build /api/health within a short budget. The body build (feeds, status and
         AG.meta, which can wait on the close-memo gate for tens of seconds) runs on a worker; if it does not finish within
@@ -3776,7 +3865,11 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, blob[0], blob[1], {"Cache-Control": IMMUTABLE})
             if path.startswith("/static/"):
                 f = os.path.normpath(os.path.join(STATIC, path[8:]))
-                if not f.startswith(os.path.normpath(STATIC)) or not os.path.isfile(f): return self.send(404, "not found", "text/plain")
+                snorm = os.path.normpath(STATIC)
+                # sec-abuse-hardening (flag off: the original prefix match): a bare startswith also accepts a sibling like
+                # "<STATIC>-secret/...", so require the path to be STATIC itself or sit under STATIC + os.sep.
+                contained = (f == snorm or f.startswith(snorm + os.sep)) if CIP.abuse_hardening_on() else f.startswith(snorm)
+                if not contained or not os.path.isfile(f): return self.send(404, "not found", "text/plain")
                 ct = {".ico": "image/x-icon", ".webmanifest": "application/manifest+json", ".woff2": "font/woff2"}.get(os.path.splitext(f)[1]) or mimetypes.guess_type(f)[0] or "application/octet-stream"
                 return self.send(200, open(f, "rb").read(), ct, {"Cache-Control": IMMUTABLE if "v" in qs else "public, max-age=3600"})
             if path in ROOT_FILES:
@@ -4134,6 +4227,47 @@ def _micro_put(key, b, hd):
         while len(_micro) > 1 and (len(_micro) > MICRO_MAX or _micro_total() > MICRO_TOTAL_MAX):   # evict oldest when over either cap (the gzip copy counts)
             _micro.pop(next(iter(_micro)))
 
+# ITEM D (response-bytes cache, POASCAN_RESP_BYTES_CACHE): the generic _micro cache above is deliberately SKIPPED for swap
+# reads (r16 fill projection must stay current), so a swap LIST read is re-serialized (json.dumps) and re-prepped + re-gzipped
+# on every request. With the flag on the final response bytes (post prep + r16 fill-apply), the folded ETag and the 200
+# header set are cached per (path, canonical filter qs, version, v1off), reusing the SAME _swap_etag_fold ETag and the SAME
+# pre=[b, hdr, gz] gzip slot (gzip computed once by send()). SHARED TRAP (same as item C): a swap list is time-dependent via
+# store.effective(), which does NOT move the version, so each entry carries the SAME next_flip bound and is stale once
+# now >= next_flip. LIST only; a 400 (bad param), a 304, csv, segment and any meta-bearing body are never stored. This pays
+# off mainly with POASCAN_SWAP_VER_GEN on (live in prod): _version() is then a memoized generation token, so an unrelated
+# fetch_log / fx poll does not move the key and a warm entry survives. With VER_GEN off _version() is a per-read scan that
+# also folds the fetch timestamps, so such a poll turns the entry over (still correct, just rebuilt). Off by default none of
+# these symbols are touched and the serialize+send runs exactly as today (byte-identical).
+_RESP_BYTES = os.environ.get("POASCAN_RESP_BYTES_CACHE", "") not in ("", "0", "false", "False")
+_RESP_BYTES_DEBUG = os.environ.get("POASCAN_RESP_BYTES_DEBUG", "") not in ("", "0", "false", "False")   # optional X-POAScan-Resp-Cache: hit|miss; default OFF so headers are byte-identical off-vs-on
+# Clean shed (POASCAN_SHED_503, default off): when the total-thread pool is full and a new connection cannot get a slot
+# within CONN_WAIT (and is not a /healthz reserve), write a real HTTP 503 with Retry-After before closing, so clients and
+# the Cloudflare edge back off cleanly instead of seeing a bare connection reset. This is the CONNECTION-LEVEL drop only, where
+# no handler runs; the existing heavy-slot 503 "server busy" (served through the handler) is untouched. Off => the exact
+# silent-close path below runs, byte-identical to main.
+_SHED_503 = os.environ.get("POASCAN_SHED_503", "") not in ("", "0", "false", "False")
+_RB_MAX = 128; _RB_MAX_BYTES = MICRO_MAX_BYTES; _RB_TOTAL_MAX = 16 * 1024 * 1024   # entry count + per-body + ~16 MB total caps (like _micro)
+_rb = {}                 # key -> (next_flip, tag, headers, pre=[b, hdr, gz])
+_rb_lock = threading.Lock()
+_rb_build = {}           # key -> Lock (single-flight per key), trimmed with the cache (the _ev_build_locks pattern)
+def _rb_qs_key(qs):
+    return tuple(sorted((k, tuple(qs[k])) for k in _swap_filter_keys() if k in qs))
+def _rb_key(p, qs):
+    return (p, _rb_qs_key(qs), SW._version(), _v1_launch_off())   # version + v1off: everything _swap_etag_fold varies the body on
+def _rb_total():
+    """Sum of each stored body and its gzip copy (set by send() on first serve), over the cache. Caller holds the lock."""
+    return sum(len(e[3][0]) + (len(e[3][2]) if e[3][2] is not None else 0) for e in _rb.values())
+def _rb_get(key):
+    if not _RESP_BYTES: return None
+    with _rb_lock:
+        return _rb.get(key)
+def _rb_put(key, entry):
+    if not _RESP_BYTES or len(entry[3][0]) > _RB_MAX_BYTES: return
+    with _rb_lock:
+        _rb[key] = entry
+        while len(_rb) > 1 and (len(_rb) > _RB_MAX or _rb_total() > _RB_TOTAL_MAX):   # evict oldest when over either cap (the gzip copy counts)
+            k0 = next(iter(_rb)); _rb.pop(k0, None); _rb_build.pop(k0, None)
+
 # Strict CSP: own scripts plus the one inline class toggle (by hash), own fonts and images, same-origin fetch and WebSocket.
 CSP = ("default-src 'self'; script-src 'self' 'sha256-cvlem2Rlcb+inScVb7910PMAU98gRDEfAIUVUKXOWd4='; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; "
        "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'")
@@ -4159,6 +4293,19 @@ class Server(ThreadingHTTPServer):
             elif is_loop and GD.loopback_health.acquire(timeout=0.5):
                 kind, sem = "loopback", GD.loopback_health
             else:
+                if _SHED_503:   # clean shed: a real 503 so clients and the Cloudflare edge back off, not a bare connection reset
+                    try:
+                        body = b'{"error":"server busy, retry shortly","code":"busy"}'
+                        request.settimeout(2)   # no handler runs here; do not let a slow reader pin this thread
+                        request.sendall(
+                            b"HTTP/1.0 503 Service Unavailable\r\n"
+                            b"Retry-After: 1\r\n"
+                            b"Content-Type: application/json\r\n"
+                            b"Connection: close\r\n"
+                            b"Cache-Control: no-store\r\n"
+                            b"Content-Length: " + str(len(body)).encode() + b"\r\n"
+                            b"\r\n" + body)
+                    except Exception: pass   # broken pipe / reset: fall through and close cleanly
                 try: self.shutdown_request(request)
                 finally: return
         with self._conn_lock: self._conn_slot[id(request)] = (kind, sem)

@@ -4,7 +4,7 @@ minepoa before it signs or pays.
 
 GET /api/v1/swaps/events?since=<id>&offer=<id,...>&agent=<poa1>&limit=  JSON {events, next, as_of}
 GET /api/v1/swaps/events/stream (Last-Event-ID)                         emit-and-close SSE catch-up, same events."""
-import json, re, time
+import json, os, re, threading, time
 from . import host as H
 
 TYPES = ("offer", "intent", "payment_landed", "fill", "release", "cancel", "expire")
@@ -12,6 +12,25 @@ WINDOW_S = 24 * 3600          # events from the last 24 h only
 LIMIT_MAX = 500
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _POA = re.compile(r"^poa1[1-9A-HJ-NP-Za-km-z]{20,60}$")
+
+# perf-memory-hotpath (fix 4). Off by default the feed query is SELECT * ... LIMIT 5000 with NO ORDER BY: the
+# unindexable MAX(COALESCE(...)) scans the whole swaps table, and an arbitrary 5000-row cut can silently drop rows
+# newer than the page, so the cursor skips them for good (a correctness bug under load). With
+# POASCAN_SWAP_EVENTS_FAST=1 the query selects only the columns _row_events reads, ORDERs by the change watermark
+# ASC (deterministic) before LIMIT so truncation is contiguous and the cursor never skips, and the result is held
+# in a 1.5 s single-flight micro-cache keyed by (since, offers, agent). Off by default the original query runs,
+# byte-identical to origin/main.
+_EVENTS_FAST = os.environ.get("POASCAN_SWAP_EVENTS_FAST", "") not in ("", "0", "false", "False")
+# the greatest of an offer's change timestamps; backed by idx_swaps_change_ts (an expression index added in store.init).
+_CHANGE_TS = ("MAX(COALESCE(created_ts,0), COALESCE(node_state_ts,0), COALESCE(payment_landed_at,0), "
+              "COALESCE(fill_ts,0), COALESCE(cancel_ts,0), COALESCE(expires_ts,0))")
+# exactly the columns _row_events reads, no SELECT *.
+_EV_COLS = ("offer_id, maker, taker, poa, chain, asset, want, created_ts, expires_ts, pay_to, node_state, "
+            "node_state_ts, payment_landed, payment_landed_at, fill_ts, fill_txid, cancel_ts, cancel_txid, status")
+_EVENTS_TTL = 1.5
+_ev_cache = {}            # key -> (built_at, result)
+_ev_cache_lock = threading.Lock()
+_ev_build_locks = {}      # key -> Lock (single-flight per key)
 
 
 class BadQuery(ValueError):
@@ -67,6 +86,8 @@ def events(since=None, offers=None, agent=None, limit=200, now=None):
             raise BadQuery("offer must be up to 50 comma-separated 64-hex offer ids")
     if agent and not _POA.match(agent):
         raise BadQuery("agent must be a poa1 address")
+    if _EVENTS_FAST:
+        return _events_cached(since, cur, offers, agent, lim, floor, now)
     sql = ("SELECT * FROM swaps WHERE MAX(COALESCE(created_ts,0), COALESCE(node_state_ts,0), COALESCE(payment_landed_at,0), COALESCE(fill_ts,0), "
            "COALESCE(cancel_ts,0), COALESCE(expires_ts,0)) >= ?")
     args = [max(floor, cur[0]) if cur else floor]
@@ -88,6 +109,56 @@ def events(since=None, offers=None, agent=None, limit=200, now=None):
     page = evs[:lim]
     return {"events": page, "next": page[-1]["id"] if page else since, "more": len(evs) > lim, "as_of": now,
             "note": "speed hint only: verify signatures and terms against minepoa before signing or paying"}
+
+
+def _events_build(since, cur, offers, agent, lim, floor, now):
+    """POASCAN_SWAP_EVENTS_FAST on: select only the needed columns, ORDER by the change watermark ASC before LIMIT so a
+    5000-row cut is the OLDEST contiguous slice (the cursor can never skip a newer un-returned row), then expand/filter."""
+    sql = f"SELECT {_EV_COLS} FROM swaps WHERE {_CHANGE_TS} >= ?"
+    args = [max(floor, cur[0]) if cur else floor]
+    if offers:
+        sql += f" AND offer_id IN ({','.join('?' * len(offers))})"
+        args += offers
+    if agent:
+        sql += " AND (maker=? OR taker=?)"
+        args += [agent, agent]
+    sql += f" ORDER BY {_CHANGE_TS} ASC, offer_id ASC LIMIT 5000"
+    evs = []
+    for r in H.q(sql, tuple(args)):
+        for e in _row_events(dict(r), now):
+            if e["ts"] < floor or e["ts"] > now + 300:
+                continue
+            if cur and (e["ts"], e["type"], e["offer"]) <= cur:
+                continue
+            evs.append(e)
+    evs.sort(key=lambda e: (e["ts"], TYPES.index(e["type"]), e["offer"]))
+    page = evs[:lim]
+    return {"events": page, "next": page[-1]["id"] if page else since, "more": len(evs) > lim, "as_of": now,
+            "note": "speed hint only: verify signatures and terms against minepoa before signing or paying"}
+
+
+def _events_cached(since, cur, offers, agent, lim, floor, now):
+    """A 1.5 s single-flight micro-cache keyed by (since, offers, agent, lim) so a burst of identical polls builds once.
+    The cached copy's as_of may trail real time by up to the TTL (bounded staleness, only when the flag is on)."""
+    key = (since, tuple(offers) if offers else None, agent, lim)
+    t = time.time()
+    with _ev_cache_lock:
+        hit = _ev_cache.get(key)
+        if hit and t - hit[0] < _EVENTS_TTL:
+            return hit[1]
+        lk = _ev_build_locks.setdefault(key, threading.Lock())
+    with lk:   # single-flight: one builder per key; a waiter re-reads the just-built copy
+        with _ev_cache_lock:
+            hit = _ev_cache.get(key)
+            if hit and time.time() - hit[0] < _EVENTS_TTL:
+                return hit[1]
+        res = _events_build(since, cur, offers, agent, lim, floor, now)
+        with _ev_cache_lock:
+            _ev_cache[key] = (time.time(), res)
+            if len(_ev_cache) > 256:   # bound the cache: drop the oldest keys, never an unbounded grow
+                for k0 in list(_ev_cache)[:len(_ev_cache) - 256]:
+                    _ev_cache.pop(k0, None); _ev_build_locks.pop(k0, None)
+        return res
 
 
 def _qs_list(qs, k):

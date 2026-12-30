@@ -1,5 +1,5 @@
 """Status, growth, unlocks, reward tracker, leaderboards, safety. Minimal text, Assay styling."""
-import json, time, math, collections, statistics, datetime as dt
+import time, collections, statistics, datetime as dt
 from . import db, analytics as A, agents as G
 from .ui import *
 from . import prompts as PR, indexer as I

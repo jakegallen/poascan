@@ -2,12 +2,26 @@
 The 1% fee is paid by the taker, in POA. Running profit = net POA and net paid asset, each valued in USD (fill_usd when the fill
 recorded it, else the current reference); None when a moved asset has no USD price."""
 import importlib
+import os
+import threading
 import time
 
 S = importlib.import_module("poascan.swap.store")
 H = importlib.import_module("poascan.swap.host")
 M = importlib.import_module("poascan.swap.market")   # sibling, no cycle: nothing imports pnl
 FEE_BP = 100
+
+# perf-memory-hotpath (fix 4, pnl). Off by default pnl() reads every maker/taker swap row, json-free but unbounded,
+# and recomputes on every poll. With POASCAN_SWAP_PNL_FAST=1: a 1.5 s single-flight micro-cache keyed by
+# (address, offset, limit) folds a burst of identical polls into one build, and rows_for caps its scan at
+# POASCAN_SWAP_PNL_MAX_ROWS (a high safety ceiling, newest trades kept) so one address cannot pull an unbounded row
+# set into memory. Off by default neither runs, so output is byte-identical to origin/main.
+_PNL_FAST = os.environ.get("POASCAN_SWAP_PNL_FAST", "") not in ("", "0", "false", "False")
+_PNL_MAX_ROWS = max(1, int(os.environ.get("POASCAN_SWAP_PNL_MAX_ROWS", "20000") or "20000"))
+_PNL_TTL = 1.5
+_pnl_cache = {}
+_pnl_cache_lock = threading.Lock()
+_pnl_build_locks = {}
 
 
 def _usd_per_unit(r):
@@ -35,12 +49,13 @@ def _poa_usd(rows):
 
 def rows_for(a):
     now = time.time()
+    cap = " LIMIT %d" % _PNL_MAX_ROWS if _PNL_FAST else ""   # safety ceiling (flag on); below it the row set is unchanged
     if S._r16_item2():   # Round 2 fix 9: also select offers this address took per durable node-fill evidence, and project the rows so the fill reads through (flag off: byte-identical)
         raw = S.project_rows([S.effective(dict(r), now) for r in H.q(
             "SELECT * FROM swaps WHERE (maker=? OR taker=? OR offer_id IN (SELECT offer_id FROM swap_node_fills WHERE taker=?)) "
-            "ORDER BY COALESCE(fill_ts, created_ts) ASC, offer_id", (a, a, a))])
+            "ORDER BY COALESCE(fill_ts, created_ts) ASC, offer_id" + cap, (a, a, a))])
     else:
-        raw = [S.effective(dict(r), now) for r in H.q("SELECT * FROM swaps WHERE (maker=? OR taker=?) ORDER BY COALESCE(fill_ts, created_ts) ASC, offer_id", (a, a))]
+        raw = [S.effective(dict(r), now) for r in H.q("SELECT * FROM swaps WHERE (maker=? OR taker=?) ORDER BY COALESCE(fill_ts, created_ts) ASC, offer_id" + cap, (a, a))]
     ref = M.v2_refunded_ids(raw)   # S11.1: a v2 dead-fill refund is not a trade this address made, exclude from pnl
     out = []
     for r in raw:
@@ -53,6 +68,35 @@ def rows_for(a):
 
 
 def pnl(a, offset=0, limit=20):
+    if _PNL_FAST:
+        return _pnl_cached(a, offset, limit)
+    return _pnl_build(a, offset, limit)
+
+
+def _pnl_cached(a, offset, limit):
+    """A 1.5 s single-flight micro-cache keyed by (address, offset, limit): a burst of identical polls builds once."""
+    key = (a, int(offset or 0), int(limit or 20))
+    t = time.time()
+    with _pnl_cache_lock:
+        hit = _pnl_cache.get(key)
+        if hit and t - hit[0] < _PNL_TTL:
+            return hit[1]
+        lk = _pnl_build_locks.setdefault(key, threading.Lock())
+    with lk:
+        with _pnl_cache_lock:
+            hit = _pnl_cache.get(key)
+            if hit and time.time() - hit[0] < _PNL_TTL:
+                return hit[1]
+        res = _pnl_build(a, offset, limit)
+        with _pnl_cache_lock:
+            _pnl_cache[key] = (time.time(), res)
+            if len(_pnl_cache) > 256:   # bound the cache: drop the oldest keys
+                for k0 in list(_pnl_cache)[:len(_pnl_cache) - 256]:
+                    _pnl_cache.pop(k0, None); _pnl_build_locks.pop(k0, None)
+        return res
+
+
+def _pnl_build(a, offset=0, limit=20):
     rows = rows_for(a)
     poa_usd = _poa_usd(rows)
     items, net = [], {"POA": 0.0}
