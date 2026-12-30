@@ -591,7 +591,7 @@ def swap_v2_intents(offer_id, timeout=None):
     and never writes. UNVERIFIED: the live GET /api/swap-v2-intents/<id> route and its body shape are not probed in this
     branch; intent_rows tolerates a bare list or a wrapped list and anything else reads no rows.
 
-    WS45 item 2: an OPTIONAL `timeout` (seconds) overrides the default 8 s per-read socket deadline, used by the dedicated
+    WS45 item 2: an OPTIONAL `timeout` (seconds) overrides the default 8 s per-read connection deadline, used by the dedicated
     reservation refresher so a slow DNS/TLS/read cannot stall a worker. When timeout is given AND the read is rate limited
     (_I.Limited / HTTP 429) the V2_INTENTS_LIMITED sentinel is returned so the refresher can brake at once; a timeout=None
     caller (every existing list/detail read) is byte-identical to origin/main (default 8 s, a 429 reads as stale/last-good

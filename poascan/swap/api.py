@@ -2934,7 +2934,7 @@ def _ws45_record_outcome(kind, ms):
 def _ws45_do_refresh(oid):
     """One bounded reservation read for offer_id through the host hook, with the per-read timeout and a hard wall-clock
     cap tracked. Classifies the outcome (ok / timeout / 429 / error) to drive the counters and the backoff brake. At most
-    POASCAN_WS45_RESV_WORKERS of these run at once (the worker pool), so at most that many sockets are open. Never raises."""
+    POASCAN_WS45_RESV_WORKERS of these run at once (the worker pool), so at most that many upstream reads are open. Never raises."""
     get = getattr(H, "swap_v2_intents", None)
     if get is None:
         return
