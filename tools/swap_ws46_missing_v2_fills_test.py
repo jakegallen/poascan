@@ -39,6 +39,8 @@ import poascan.swap.host_poascan as HP
 import poascan.swap.store as S
 import poascan.swap.indexer as I
 import poascan.swapv2 as V2
+import poascan.analytics as AN
+import poascan.swaprefund as SR
 import importlib
 A = importlib.import_module("poascan.swap.api")
 
@@ -47,7 +49,7 @@ def check(name, ok):
     print(("ok   " if ok else "FAIL ") + name); ok or fails.append(name)
 DASH = (chr(0x2014), chr(0x2013))
 
-NOW = 1_900_000_000
+NOW = int(time.time())   # the serve paths (effective/project/suppress) use the real clock, so seed relative to it
 MAKER = "poa1" + "m" * 38
 
 _PFX = {"v2": "a0", "v1": "b0", "nb": "c0", "u": "e0", "x": "d0", "f": "f0", "rf": "fa", "c": "ca"}
@@ -316,6 +318,93 @@ check("4 the reserve is capped", len(pri) <= I.WS46_INGEST_RESERVE)
 I._WS46_INGEST_ATTEMPT.clear()   # reset the per-tx attempt memo so the order call re-reserves (the prior calls counted attempts)
 order = I._ws46_ingest_order(NOW, ids, {})
 check("4 the reserved recent fill is read first within NEW_PER_RUN", order and order[0] == hx("rf", 1))
+
+# ============================ MF1: a refund/cancel AFTER a WS46 write is never served filled (STATUS, every path) ============================
+D7 = "d7259adad26b04dd52f6c097af4c44d3eaa919097109aafe5bfae7dd1b853ca5"
+def raw(oid): return dict(H.q1("SELECT * FROM swaps WHERE offer_id=?", (oid,)))
+def status_on_every_path(oid):
+    """The read-time status the key serve chokepoints give for oid, so a revert can be asserted everywhere at once."""
+    paths = {}
+    paths["project_rows"] = S.project_rows([raw(oid)])[0].get("status")
+    paths["offer"] = (S.offer(oid) or {}).get("status")
+    paths["statuses"] = S.statuses([oid]).get(oid)
+    paths["project_detail"] = A.project_detail({"offer": raw(oid), "events": []})["offer"].get("status")
+    srd = A.stored_row_detail(oid)
+    paths["stored_row_detail"] = (srd or {}).get("offer", {}).get("status")
+    paths["ws41_overlay"] = A._ws41_overlay([raw(oid)])[0][0].get("status")
+    # enrich() and _r17_serve_label() always receive rows already projected by the store layer (swaps_all / snapshot),
+    # so feed them the projected row exactly as production does (never a raw un-projected swaps row).
+    proj = S.project_rows([raw(oid)])
+    paths["r17_serve_label"] = next((r.get("status") for r in A._r17_serve_label(proj) if r.get("offer_id") == oid), None)
+    snap = {r.get("offer_id"): r for r in A._ws41_store_rows()}
+    paths["ws41_store_rows"] = snap.get(oid, {}).get("status")
+    try:
+        paths["enrich"] = next((r.get("status") for r in A.enrich(proj) if r.get("offer_id") == oid), None)
+    except Exception as e:
+        paths["enrich"] = "ERR:" + type(e).__name__
+    return paths
+
+wipe(); S.ws46_ensure_table()
+seed(D7, status="expired", last_open_seen=NOW - 10000, expires_ts=NOW - 5000)   # thin/missing body, past expiry
+I._ws46_backfill(NOW)
+base_paths = status_on_every_path(D7)
+check("MF1 baseline: the backfilled offer reads filled on every path", all(v == "filled" for v in base_paths.values()), )
+# (a) publish an escrow refund AFTER the write
+REFUNDS[D7] = {"offer": D7, "close_ts": NOW, "amount": 1000.0, "maker": MAKER}
+rp = status_on_every_path(D7)
+not_filled = {k: v for k, v in rp.items() if v == "filled"}
+check("MF1 escrow refund: STATUS is not filled on ANY path " + json.dumps(rp), not not_filled)
+check("MF1 escrow refund: reverted to the pre-repair expired status", rp["project_rows"] == "expired" and rp["offer"] == "expired" and rp["statuses"] == "expired")
+# the Refunded dead-fill outcome rides along
+orow = S.project_rows([raw(D7)])[0]
+check("MF1 escrow refund: Refunded outcome, money_moved false", orow.get("outcome") == "refunded_dead_fill" and orow.get("money_moved") is False)
+# and it leaves ?status=filled / joins ?status=expired
+check("MF1 escrow refund: not in a status=filled list, present in status=expired", S.statuses([D7])[D7] == "expired")
+# (b) separately, a final swap-cancel event AFTER the write
+REFUNDS.clear()
+H.write("INSERT OR REPLACE INTO swap_events(txid, offer_id, kind, addr, ts, json, final, checked, dropped, first_seen) "
+        "VALUES(?,?,?,?,?,?,?,?,0,?)", (hx("c", 9), D7, "swap-cancel", MAKER, NOW, "{}", 1, NOW, NOW))
+cp = status_on_every_path(D7)
+check("MF1 final swap-cancel: STATUS is cancelled on every path " + json.dumps(cp),
+      all(v == "cancelled" for v in cp.values()))
+
+# ============================ MF2: a FAILED escrow-refund read (real hook) writes no WS46 evidence ============================
+_real_hook = H.escrow_refunds_result
+_orig_epochs = AN.epochs_raw
+try:
+    H.escrow_refunds_result = HP.escrow_refunds_result   # the REAL hook (strict refund read), not the stub
+    def _boom():
+        raise RuntimeError("close-record read failed")
+    AN.epochs_raw = _boom
+    ok, mp = HP.escrow_refunds_result()
+    check("MF2 a failed close-record read -> escrow_refunds_result ok False", ok is False and mp == {})
+    wipe(); S.ws46_ensure_table()
+    H.escrow_refunds_result = HP.escrow_refunds_result   # wipe() does not touch this; keep the real hook
+    mf2 = hx("a0", 77); seed(mf2, status="delisted", last_open_seen=NOW - 400); seed_offer_body(mf2, V2BODY)
+    NODE[mf2] = {"offer_id": mf2, "state": "filled", "fill_txids": [hx("f", 77)]}
+    I.job_node_states(now=NOW)
+    check("MF2 the cycle writes NO WS46 evidence when the refund read failed", S.node_fill(mf2) is None)
+finally:
+    AN.epochs_raw = _orig_epochs
+    H.escrow_refunds_result = _real_hook
+    I._WS46_REFUNDS["cycle"] = None
+
+# ============================ MF3: version 2 + attested on the WS41 store/boot snapshot path ============================
+wipe(); S.ws46_ensure_table()
+seed(D7, status="expired", last_open_seen=NOW - 10000, expires_ts=NOW - 5000)   # thin/missing body
+I._ws46_backfill(NOW)
+snap = {r.get("offer_id"): r for r in A._ws41_store_rows()}
+d7snap = snap.get(D7, {})
+check("MF3 the recovered thin-body offer reads version 2 on the WS41 store/boot snapshot",
+      d7snap.get("version") == 2 and d7snap.get("release_mode") == "attested")
+sl = next((r for r in A._r17_serve_label([raw(D7)]) if r.get("offer_id") == D7), {})
+check("MF3 _r17_serve_label applies the v2/attested overlay too", sl.get("version") == 2 and sl.get("release_mode") == "attested")
+# a real non-thin v1 body still wins on the snapshot path
+wipe(); S.ws46_ensure_table()
+v1o = hx("b0", 5); seed(v1o, status="expired", last_open_seen=NOW - 10000, expires_ts=NOW - 5000); seed_offer_body(v1o, V1BODY)
+S.record_node_fill(v1o, hx("f", 5), "poa1t", NOW, "r", source="ws46-backfill", now=NOW)
+sl1 = next((r for r in A._r17_serve_label([raw(v1o)]) if r.get("offer_id") == v1o), {})
+check("MF3 a real non-thin v1 offer body still wins on the snapshot path", sl1.get("version") == 1)
 
 # ============================ FLAG OFF: byte-identical candidate selection / writes / diagnostics ============================
 _real = HP.swap_ws46_missing_v2_fills_on

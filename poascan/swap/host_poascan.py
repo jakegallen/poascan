@@ -271,13 +271,14 @@ def swap_ws46_missing_v2_fills_on():
     return _V2.ws46_missing_v2_fills_on()
 def escrow_refunds_result():
     """WS46 item 5: like escrow_refunds(), but distinguishes an EMPTY published set from a FAILED read, as
-    (ok, {offer_id: escrow_refund}). ok is True with the mapping (possibly empty) on a clean read; ok is False with an
-    empty mapping when the close-record read raised, so a WS46 write can fail closed that cycle (never project a fill the
-    refund data could have blocked). escrow_refunds() keeps its {}-on-error contract for every existing caller. Never
-    raises."""
+    (ok, {offer_id: escrow_refund}). Uses the STRICT swaprefund.refund_by_offer_strict, which PROPAGATES the underlying
+    close-record read failure (A.epochs_raw / segment read raising) instead of swallowing it to {} the way the plain
+    refund_by_offer / _close_records do. ok is True with the mapping (possibly empty) on a clean read; ok is False with an
+    empty mapping when the read raised, so a WS46 write fails closed that cycle (never projects a fill the refund data
+    could have blocked). escrow_refunds() keeps its {}-on-error contract for every existing caller. Never raises."""
     from .. import swaprefund as _SR
     try:
-        d = _SR.refund_by_offer()
+        d = _SR.refund_by_offer_strict()
         return (True, d if isinstance(d, dict) else {})
     except Exception:
         return (False, {})
