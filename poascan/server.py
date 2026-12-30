@@ -396,6 +396,17 @@ def _ws44_srv():
     except Exception:
         return False
 
+def _ws45_srv():
+    """WS45: the swap module's _ws45() gate mirrored here (WS41 + WS43 + WS44 + WS45 reservation-checks all on). Used only
+    to gate surfacing SW.ws45_stats() in /api/status diagnostics and the slot-exempt /api/v1/swaps/diagnostics route; the
+    reservation serving behavior is gated inside the swap module (_ws45()). Must match _ws45() so the diag body is
+    byte-identical to origin/main and the route 404s whenever WS45 is not actually effective (e.g. WS44 off)."""
+    try:
+        from . import swapv2 as _SV2
+        return bool(_ws44_srv() and _SV2.ws45_reservation_checks_on())
+    except Exception:
+        return False
+
 def _ws42_srv():
     """WS42: POASCAN_WS42_OVERLOAD_RELIEF on (exact "1"). Off by default, so every server response, header, status
     code, cache entry and boot order is byte-identical to origin/main. See PR 436 for the WS41 split."""
@@ -989,6 +1000,9 @@ def api(path, qs):
                     note="endpoints[].p50/p95 are the upstream minepoa probe; page_cache.self_render_ms and page_cache.warm_paths are POAScan's own render latency and warm-set health; sheds counts requests turned away (503 busy, 429 rate_limited) in the last 60 min by reason and route")
         if _ws44_srv():   # WS44 item 5 (flag off: key absent, byte-identical): the WS44 enriched-rebuild counters + snapshot state
             try: diag["swap_ws44"] = SW.ws44_stats()
+            except Exception: pass
+        if _ws45_srv():   # WS45 item 5 (flag off: key absent, byte-identical): the WS45 reservation-refresher counters + backoff/inflight state
+            try: diag["swap_ws45"] = SW.ws45_stats()
             except Exception: pass
         return dict(endpoints=d["eps"], incidents=[dict(start=a, end=b, what=w, fails=f) for a, b, w, f in d["inc"]], anchors=d["anchors"], last_checkpoint_change=d["last_cp_change"],
                     segment=SG.CURRENT, segments=SG.all_info(), genesis_cut=SG.cut(), diagnostics=diag, **V.joins_fields()), False
@@ -2487,6 +2501,13 @@ class H(BaseHTTPRequestHandler):
         """1.26.278: /api/v1/swaps/status is a pinned local copy. No heavy slot and no upstream wait.
         1.26.320: /api/v1/trading/status is an alias of the same body."""
         return self._norm() in ("/api/swaps/status", "/api/trading/status")
+    def _is_swap_diag(self):
+        """WS45 item 5 (flag off: False, so the route is an unknown endpoint -> 404, byte-identical): GET
+        /api/v1/swaps/diagnostics (alias /api/swaps/diagnostics) is a tiny read-only live-counters endpoint. Zero SQLite,
+        zero upstream, pure in-memory ws44_stats() + ws45_stats(), so it is served out of _gated with NO heavy slot and
+        answers in well under 50 ms even when every heavy slot is saturated 4/4 (the frozen-counter blind spot fix). Only
+        True when WS45 is effective (WS41 + WS43 + WS44 + WS45)."""
+        return getattr(self, "command", "GET") in ("GET", "HEAD") and self._norm() == "/api/swaps/diagnostics" and _ws45_srv()
     def _is_swap_quote(self):
         """WS35 item 3 (flag off: False, so the route is an unknown endpoint, byte-identical to 87447980): the combined
         market-maker quote is a local-only read (the pinned status copy, the cached swap list and local balance rows). It
@@ -2991,7 +3012,7 @@ class H(BaseHTTPRequestHandler):
     def _gated(self, fn):
         if self._ua_throttled(): return   # 1.26.287: before any slot or render
         if _ws42_srv() and self._ws42_bad_param(): return fn()   # WS42 item 3: an impossible path parameter -> 400 with no slot, counter or DB work (fn runs the origin, key, version and host checks first, then rejects before any route work)
-        if self._is_health() or self._is_free() or self._mcp_light() or self._is_snapshot() or self._is_moved() or self._chart_ready() or self._is_swap_status() or self._is_swap_quote() or self._is_params() or self._is_chains() or self._is_doc_ready() or self._txs_micro_hit(): return fn()
+        if self._is_health() or self._is_free() or self._mcp_light() or self._is_snapshot() or self._is_moved() or self._chart_ready() or self._is_swap_status() or self._is_swap_quote() or self._is_swap_diag() or self._is_params() or self._is_chains() or self._is_doc_ready() or self._txs_micro_hit(): return fn()
         if self._swap_list_pregate(): return   # WS41 (flag off: no-op): the full /api/swaps list (any status/filter/paging) answers from the prebuilt snapshot with no heavy slot, so a full pool never 503s it after a restart
         if self._swap_cache_serve(): return   # WS28 item C1: a fresh /api/swaps or /api/swaps/<id> copy answers with no heavy slot (flag off: no-op)
         if self._swap_filled_pregate(): return   # WS37 item 8 (flag off: no-op): a status=filled list (cold or snapshot) answers from the non-blocking store with no heavy slot, so a full pool never 503s it
@@ -3776,6 +3797,21 @@ class H(BaseHTTPRequestHandler):
         d = dict(d, meta=meta, writes=d.get("writes"))
         hd = {"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store", "X-API-Version": AG.VERSION}
         return self.send(200, json.dumps(d, default=str), "application/json", hd)
+    def _swap_diag_fast(self):
+        """WS45 item 5: GET /api/v1/swaps/diagnostics (alias /api/swaps/diagnostics). The live in-memory WS44 + WS45
+        counters, so a frozen /api/status snapshot is never the only view. Zero SQLite, zero upstream, pure counter copies,
+        served no-store + CDN-Cache-Control:no-store (never cached at the edge, so a cached body can never freeze a stale
+        count). Slot-exempt (_is_swap_diag), so it answers in well under 50 ms even when the heavy pool is saturated 4/4.
+        Only reached when WS45 is effective (the dispatcher gates on _ws45_srv()); off-flag it is an unknown endpoint and
+        404s, byte-identical to origin/main."""
+        d = {}
+        try: d["swap_ws44"] = SW.ws44_stats()
+        except Exception: d["swap_ws44"] = None
+        try: d["swap_ws45"] = SW.ws45_stats()
+        except Exception: d["swap_ws45"] = None
+        hd = {"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store", "CDN-Cache-Control": "no-store",
+              "X-API-Version": AG.VERSION}
+        return self.send(200, json.dumps(d, default=str), "application/json", hd)
     def _swap_quote(self, qs):
         """WS35 item 3: GET /api/v1/swaps/quote (and /api/swaps/quote), read only, built from local data only (no upstream
         read on the request path): the pinned /api/v1/swaps/status body, the cached /api/swaps list and local balance
@@ -3963,6 +3999,7 @@ class H(BaseHTTPRequestHandler):
             if path == "/ws":
                 return HUB.accept(self)
             if path in ("/api/swaps/status", "/api/trading/status"): return self._swap_status_fast()
+            if path == "/api/swaps/diagnostics" and _ws45_srv(): return self._swap_diag_fast()   # WS45 item 5 (flag off: falls through to the unknown-endpoint 404): live reservation-refresher counters, no slot, no DB, no-store
             if path in ("/api/swaps/quote", "/api/trading/quote") and _r15_srv(): return self._swap_quote(qs)   # WS35 item 3 (flag off: falls through to the unknown-endpoint 404)
             if _hardening_srv() and self._norm() == "/api/health" and (qs.get("format") or [""])[0] != "csv":
                 return self._health_budgeted(path, qs)   # WS34 Addendum 1 C4: budgeted build, last-good under the budget

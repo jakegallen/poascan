@@ -245,6 +245,16 @@ def swap_ws44_enriched_rebuild_on():
     origin/main. From the shared helper."""
     from .. import swapv2 as _V2
     return _V2.ws44_enriched_rebuild_on()
+def swap_ws45_reservation_checks_on():
+    """WS45: whether the move-v2-reservation-checks-out-of-the-rebuild work (the decoupled enriched rebuild, the
+    dedicated bounded reservation refresher, the serve-time fail-closed reservation overlay, the AnalyticsBusy boot fix,
+    the live diagnostics counters and the /api/v1/swaps/diagnostics route) is on (POASCAN_WS45_RESERVATION_CHECKS, exact
+    "1"). Like the WS35..WS44 hooks it is NOT gated under POASCAN_SWAP_V2, and it only takes effect when the WS41
+    restart-swaps, WS43 freshness AND WS44 enriched-rebuild flags are also on (enforced by _ws45() in swap/api.py). A host
+    without this hook reads off, so every copy, header, status code, thread count and the boot order stay byte-identical
+    to origin/main. From the shared helper."""
+    from .. import swapv2 as _V2
+    return _V2.ws45_reservation_checks_on()
 def epoch_close_index():
     """WS44 item 1: a once-per-build resolver ts -> network epoch read SOLELY from analytics.epochs_raw() (light=True,
     cached; it never waits for a _heavy or _bg_heavy slot, never walks paychannels and never runs _epoch_rows_build)
@@ -554,6 +564,11 @@ V2_INTENTS_EP = "/api/swap-v2-intents/:id"   # the fetch_log endpoint key (its o
 # TTL. It is neither None (no host result) nor a rows list: _apply_v2_reservation reads it as "stale, fail closed"
 # (reservation_stale: true, takeable: false), so a past-TTL empty copy can never report an offer as free/takeable.
 V2_INTENTS_STALE = ("v2_intents_stale",)
+# WS45 item 2: a sentinel the reader returns ONLY on the dedicated refresher path (timeout given) when the upstream read
+# was rate limited (HTTP 429 / _I.Limited), so the refresher can engage its backoff brake immediately instead of waiting
+# for three consecutive stale reads. It is never returned to a timeout=None caller (byte-identical off), so the existing
+# list/detail reservation reads never see it.
+V2_INTENTS_LIMITED = ("v2_intents_limited",)
 
 def _v2_intents_store(offer_id, now, rows):
     """Store a good intents read and bound the cache. Re-inserts the offer at the most-recent end, then evicts the
@@ -567,14 +582,20 @@ def _v2_intents_store(offer_id, now, rows):
             _V2_INTENTS.popitem(last=False)   # drop the oldest offer only, keep every other last-good copy
 
 
-def swap_v2_intents(offer_id):
+def swap_v2_intents(offer_id, timeout=None):
     """WS9 S11.3 (POASCAN_SWAP_V2): the read-only reservation intents for ONE open v2 offer, as a list, or None when the
     offer could not be read. On demand only, never a full-book poll: the swap api calls this for an open v2 offer while
     the flag is on. A good read is cached V2_INTENTS_TTL_S (one upstream read per offer per window) and goes through the
     host's rate-limited, backed-off minepoa.com client (fetch handles 503 warming and 429). On any failure the last good
     copy is returned so a 503 keeps the previous reservation view, or None when there was never a good read. Never raises
     and never writes. UNVERIFIED: the live GET /api/swap-v2-intents/<id> route and its body shape are not probed in this
-    branch; intent_rows tolerates a bare list or a wrapped list and anything else reads no rows."""
+    branch; intent_rows tolerates a bare list or a wrapped list and anything else reads no rows.
+
+    WS45 item 2: an OPTIONAL `timeout` (seconds) overrides the default 8 s per-read socket deadline, used by the dedicated
+    reservation refresher so a slow DNS/TLS/read cannot stall a worker. When timeout is given AND the read is rate limited
+    (_I.Limited / HTTP 429) the V2_INTENTS_LIMITED sentinel is returned so the refresher can brake at once; a timeout=None
+    caller (every existing list/detail read) is byte-identical to origin/main (default 8 s, a 429 reads as stale/last-good
+    exactly as before)."""
     from .. import swapv2 as _V2
     if not _V2.swap_v2_on():
         return None
@@ -589,7 +610,15 @@ def swap_v2_intents(offer_id):
             _V2_INTENTS.move_to_end(offer_id)   # LRU on read: a hot offer bumps recency too, so a flood of new offer ids evicts a cold offer first, not this one
             return hit[1]
     try:
-        d = _I.fetch("/api/swap-v2-intents/" + offer_id, timeout=8, endpoint=V2_INTENTS_EP, soft=True)
+        d = _I.fetch("/api/swap-v2-intents/" + offer_id, timeout=(timeout if timeout else 8), endpoint=V2_INTENTS_EP, soft=True)
+    except _I.Limited:
+        # WS45 item 2: a 429 (rate limited). Only the refresher (timeout given) gets the explicit sentinel so it brakes at
+        # once; a timeout=None caller is byte-identical to the broad-except path below (stale under hardening, else last good).
+        if timeout is not None:
+            return V2_INTENTS_LIMITED
+        if harden:
+            return V2_INTENTS_STALE
+        return hit[1] if hit else None
     except Exception:
         # Busy, Shed, Missing, Notice. A copy here is past the TTL (a fresh one returned above). WS34 item 3: with the
         # hardening flag on do not serve a past-TTL copy as current; signal stale so the row fails closed. Off: last good.
@@ -620,6 +649,20 @@ def swap_v2_intents_cached(offer_id):
         hit = _V2_INTENTS.get(offer_id)
         if hit and now - hit[0] < V2_INTENTS_TTL_S:
             return hit[1]
+    return None
+
+def swap_v2_intents_cached_entry(offer_id, now=None):
+    """WS45 item 3: a pure PEEK at the cached reservation entry for offer_id as (fetched_at, intents), or None when there
+    is no copy. Unlike swap_v2_intents_cached this does NOT enforce the TTL: it returns the raw fetched_at so the
+    serve-time overlay can apply its own STRICT fail-closed TTL check (never emit takeable:true for a read >= V2_INTENTS_TTL_S
+    old), whatever the age of the snapshot it rides on. Never fetches minepoa, never writes and never raises. A bad id or a
+    miss reads None; an empty intents list is a real cached value (no reservations), distinct from None (no copy)."""
+    if not isinstance(offer_id, str) or not _re.fullmatch(r"[0-9a-f]{64}", offer_id):
+        return None
+    with _V2_INTENTS_LOCK:
+        hit = _V2_INTENTS.get(offer_id)
+        if hit:
+            return (hit[0], hit[1])
     return None
 
 def swap_v2_reservation_fields(intents, chain, expires_ts, now):
