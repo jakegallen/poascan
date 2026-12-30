@@ -13,7 +13,7 @@ Assumptions (easy to change: ORDERING, BURN_DEBIT, sort_key, burn_account):
 - Pending deploys do not reserve a tick. The first final valid deploy wins.
 - Balances and holder figures are unofficial and may differ from other indexers.
 """
-import re, threading, time
+import re, threading
 from . import db
 from . import history as HI
 from . import ws42 as WS42

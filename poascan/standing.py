@@ -6,7 +6,7 @@ second rule: at risk means the estimated drop close is the open epoch's close or
 
 Marks are shown as the close record lists them. That they match the Agent's losing-side jury votes at E11 is an
 observation, not documented upstream, and is said so only in the tooltip and on /about#standing."""
-import os, time
+import os
 from html import escape as E
 from . import db, analytics as A, segments as _SG, econ as X
 

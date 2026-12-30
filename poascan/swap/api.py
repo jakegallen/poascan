@@ -1326,9 +1326,98 @@ def _build_wait(path):
     return BUILD_WAIT
 _rc, _rc_lock, _rc_build = {}, threading.Lock(), {}
 
+# perf-memory-hotpath (fix 5): off by default a full _rc.clear() + _rc_build.clear() ran once the cache passed 512
+# entries, throwing away the EXPENSIVE list/status/price copies (and the build locks) along with the cheap per-offer
+# details, so the next list read cold-built under the lock. With POASCAN_SWAP_RC_LRU=1 the cache is bounded per class:
+# the handful of non-detail paths (list/status/price/price-history) are never count-evicted, and only the OLDEST
+# per-offer detail entries are evicted past _RC_DETAIL_MAX, never a clear(). Off by default the clear() runs,
+# byte-identical to origin/main.
+_RC_LRU = os.environ.get("POASCAN_SWAP_RC_LRU", "") not in ("", "0", "false", "False")
+_RC_DETAIL_MAX = max(1, int(os.environ.get("POASCAN_SWAP_RC_DETAIL_MAX", "512") or "512"))
+# the expensive, fixed-cardinality paths: never count-evicted. Everything else matching OFFER is a per-offer detail.
+# NB: OFFER also matches /api/swaps/status and /api/swaps/price-history (both handled before it in _build), so a plain
+# OFFER.match is NOT enough to tell a detail apart; exclude the known non-detail paths explicitly.
+_RC_NON_DETAIL = frozenset(("/api/swaps", "/api/swaps/status", "/api/swaps/price-history", "/api/price"))
+
+def _rc_is_detail(path):
+    return bool(path not in _RC_NON_DETAIL and OFFER.match(path))
+
+def _rc_store(path, entry):
+    """Insert one built copy into _rc (caller holds _rc_lock). Flag off: the original clear-at-512 behaviour. Flag on:
+    a bounded per-class LRU that evicts only the oldest per-offer DETAIL entries, never the expensive list/status copies."""
+    if not _RC_LRU:
+        if len(_rc) > 512: _rc.clear(); _rc_build.clear()
+        _rc[path] = entry
+        return
+    _rc.pop(path, None)   # pop first so the reinsert makes this the most-recent detail entry
+    _rc[path] = entry
+    # count-evict only the oldest detail paths (a non-detail path is never dropped by count)
+    details = [k for k in _rc if _rc_is_detail(k)]
+    drop = len(details) - _RC_DETAIL_MAX
+    for k in details[:drop] if drop > 0 else ():
+        _rc.pop(k, None)
+        lk = _rc_build.get(k)
+        if lk is not None and not lk.locked():   # a build in flight keeps its lock; never pop a locked one
+            _rc_build.pop(k, None)
+
 class Busy(Exception): pass   # raised when a cold build is held past BUILD_WAIT with no cached copy available
 
+# perf-memory-hotpath (fix 2): off by default _version() runs COUNT/SUM/MAX full scans over swaps + swap_events on
+# EVERY read and folds fetch_log.last_ok/last_err (which move on every upstream poll, so each poll evicted a fresh
+# /api/swaps copy). With POASCAN_SWAP_VER_GEN=1 it keys on a monotonic swap-table write generation (db.swap_gen via
+# the host hook) memoized at most once a second, folds the SAME flag/overlay/ingested/blob signatures, and does NOT
+# fold the fetch timestamps. A swap write still bumps the generation (so a cached copy is never served past a swap
+# change), while an fx/tx/fetch_log write no longer invalidates it. Flag off: the original path below runs, byte-identical.
+_VER_GEN = os.environ.get("POASCAN_SWAP_VER_GEN", "") not in ("", "0", "false", "False")
+_ver_memo = [0.0, None]   # (computed_at, version) ; guarded by _ver_memo_lock
+_ver_memo_lock = threading.Lock()
+_VER_MEMO_TTL = 1.0       # recompute the generation version at most once a second
+
+# ITEM C (serving-path pre-pagination, POASCAN_SWAP_PREPAGE): off by default the server's _serve_swap_cached runs a full
+# project_rows + swap_filter + swap_page over the ENTIRE swap list on EVERY request (even ?limit=20). With the flag on the
+# projected full list and each already filtered+sliced page are memoized, keyed on (version, filter_key), and rebuilt only
+# when the data-version moves OR a next_flip boundary passes. SHARED TRAP: the swap list is time-dependent -- store.effective()
+# flips an open row to expired at its expires_ts at READ time, which does NOT move _version(). A copy keyed on the version
+# alone would therefore serve an expired row as still open. next_flip = min(expires_ts) over rows still open past now at build
+# time; once now >= next_flip the entry is stale (in addition to a version change). See prepaged_next_flip. This pays off
+# mainly with POASCAN_SWAP_VER_GEN on (live in prod): _version() is then a cheap memoized generation token. With VER_GEN off
+# _version() is a per-read COUNT/SUM/MAX scan over swaps + swap_events, so the version moves far more often and the memo turns
+# over faster -- still correct, just less of a win. Off by default none of these symbols are touched and the server runs the
+# original two lines verbatim (byte-identical).
+_PREPAGE = os.environ.get("POASCAN_SWAP_PREPAGE", "") not in ("", "0", "false", "False")
+_PREPAGE_MAX = 256                      # bound the per-(version, filter_key) page cache
+_prepage = {}                           # (version, filter_key) -> (next_flip, page rows)
+_prepage_full = {}                      # version -> (next_flip, projected full list)
+_prepage_lock = threading.Lock()
+_prepage_build = {}                     # (version, filter_key) -> Lock (single-flight per page key)
+_prepage_full_build = {}                # version -> Lock (single-flight for the full projection)
+
+def _version_gen():
+    """The cheap generation-keyed swap cache version (POASCAN_SWAP_VER_GEN on). Memoized at most once a second."""
+    now = time.time()
+    with _ver_memo_lock:
+        if _ver_memo[1] is not None and now - _ver_memo[0] < _VER_MEMO_TTL:
+            return _ver_memo[1]
+    if _r11() and hasattr(H, "swap_flag_content_version"):
+        flagv = H.swap_flag_content_version()
+    else:
+        flagv = H.swap_flag_version() if hasattr(H, "swap_flag_version") else None
+    g = H.swap_gen() if hasattr(H, "swap_gen") else None
+    ver = ("gen", g,
+           tuple(H.blob_ts(k) for k in ("fx", "chains", "status", "epochs")) if hasattr(H, "blob_ts") else None,
+           flagv)
+    if _r8_or_r9():
+        ver = ver + (_ingested_sig(),)   # in-memory remembered-ingested set (no DB scan)
+    if _r10():
+        ver = ver + (_overlay_sig(),)    # in-memory detail overlay (no DB scan)
+    # the r16 node-fill fold is subsumed by swap_gen: a swap_node_fills write bumps the generation too.
+    with _ver_memo_lock:
+        _ver_memo[0], _ver_memo[1] = now, ver
+    return ver
+
 def _version():
+    if _VER_GEN:
+        return _version_gen()
     v = H.q1("SELECT (SELECT MAX(updated) FROM swaps) AS u, (SELECT COUNT(*) FROM swaps) AS n, (SELECT COUNT(*) FROM swap_events) AS e, "
              "(SELECT COALESCE(SUM(final), 0) FROM swap_events) AS f, (SELECT COALESCE(SUM(dropped), 0) FROM swap_events) AS d") or {}
     fl = H.fetch_log(C.SWAPS_EP)
@@ -1413,8 +1502,7 @@ def _cached(path):
             raise
         tag = 'W/"' + hashlib.sha1(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()[:20] + '"'
         with _rc_lock:
-            if len(_rc) > 512: _rc.clear(); _rc_build.clear()
-            _rc[path] = (time.time(), ver, (data, is_list, tag))
+            _rc_store(path, (time.time(), ver, (data, is_list, tag)))
         return data, is_list, tag
     finally:
         lk.release()
@@ -1434,6 +1522,74 @@ def cached_fresh(path):
     if path == "/api/swaps" and is_list:
         data = [S.effective(dict(r), now) for r in data]   # mirror api(): honour expiry on this copy
     return data, is_list, tag
+
+def prepaged_next_flip(rows, now):
+    """ITEM C / ITEM D: the earliest READ-TIME expiry boundary over a (projected) swap list -- min(expires_ts) over rows
+    still open/delisted whose expires_ts is strictly after now (store.effective flips exactly those to expired once now
+    reaches expires_ts). None when no such row exists (no time-based invalidation needed). Pure, no DB, no clock read."""
+    nf = None
+    for r in rows:
+        if isinstance(r, dict) and r.get("status") in ("open", "delisted"):
+            ex = r.get("expires_ts")
+            if ex is not None and ex > now and (nf is None or ex < nf):
+                nf = ex
+    return nf
+
+def prepaged_full(data, now=None):
+    """ITEM C (only called with POASCAN_SWAP_PREPAGE on): the projected FULL swap list for the current version, memoized
+    under (version + next_flip). Returns the SAME list S.project_rows(data) returns (so the server's last-good copy and
+    ETag stay byte-identical), without re-running the DB-touching projection on every request. Stale once the version
+    moves (a new key) OR now >= the earliest open-offer expiry captured at build time (the SHARED TRAP: store.effective
+    flips open->expired at read time without moving the version). Single-flight per version."""
+    now = time.time() if now is None else now
+    ver = _version()
+    with _prepage_lock:
+        hit = _prepage_full.get(ver)
+        if hit is not None and now < hit[0]:
+            return hit[1]
+        lk = _prepage_full_build.setdefault(ver, threading.Lock())
+    with lk:
+        with _prepage_lock:
+            hit = _prepage_full.get(ver)
+            if hit is not None and now < hit[0]:
+                return hit[1]
+        pdata = S.project_rows(data)
+        nf = prepaged_next_flip(pdata, now)
+        nf = float("inf") if nf is None else nf
+        with _prepage_lock:
+            _prepage_full[ver] = (nf, pdata)
+            for k0 in [k for k in _prepage_full if k != ver][: max(0, len(_prepage_full) - 4)]:
+                _prepage_full.pop(k0, None); _prepage_full_build.pop(k0, None)
+        return pdata
+
+def prepaged_page(path, data, qs, filter_key, swap_filter, swap_page, now=None):
+    """ITEM C (only called with POASCAN_SWAP_PREPAGE on): the already filtered+sliced page for a swap list read, memoized
+    under (version, filter_key) + next_flip. data is the ALREADY-projected full list (from prepaged_full); this applies
+    only swap_filter then swap_page -- the SAME transforms and order the server's live path uses -- so the page is
+    byte-identical. A BadRequest from swap_filter (a bad param) propagates and is NEVER cached, so a bad param still 400s
+    via the live filter. Stale on a version move or once now >= next_flip (the SHARED TRAP). Single-flight per key."""
+    now = time.time() if now is None else now
+    ver = _version()
+    key = (ver, filter_key)
+    with _prepage_lock:
+        hit = _prepage.get(key)
+        if hit is not None and now < hit[0]:
+            return hit[1]
+        lk = _prepage_build.setdefault(key, threading.Lock())
+    with lk:
+        with _prepage_lock:
+            hit = _prepage.get(key)
+            if hit is not None and now < hit[0]:
+                return hit[1]
+        rows = swap_page(swap_filter(data, qs), qs)   # BadRequest (bad param) propagates here, never stored -> live 400
+        nf = prepaged_next_flip(data, now)
+        nf = float("inf") if nf is None else nf
+        with _prepage_lock:
+            _prepage[key] = (nf, rows)
+            if len(_prepage) > _PREPAGE_MAX:
+                for k0 in list(_prepage)[: len(_prepage) - _PREPAGE_MAX]:
+                    _prepage.pop(k0, None); _prepage_build.pop(k0, None)
+        return rows
 
 _nb_rebuild = {}   # WS37 item 2: path -> last background rebuild kick time, so a non-blocking serve kicks at most one
 def _kick_rebuild(path, now=None):

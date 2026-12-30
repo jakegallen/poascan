@@ -121,6 +121,7 @@ gxappend_test.py
 writelock_hot_test.py
 stuckdump_test.py
 shedcount_test.py
+shed503_test.py
 bootpeak_test.py
 bigwrite_test.py
 bloblist_test.py
@@ -363,4 +364,17 @@ swap_ws38_latency_test.py
 swap_ws38_round2_test.py
 swap_ws38_round3_test.py
 ws40_sdk_latest_test.py
+apps_img_lru_test.py
+swap_vergen_test.py
+swap_rc_lru_test.py
+swap_events_fast_test.py
+swap_pnl_fast_test.py
+swap_receipt_sql_test.py
+sec_limiter_test.py
+sec_live_hub_test.py
+sec_webhooks_test.py
+sec_checkin_test.py
+sec_server_guards_test.py
+swap_prepage_test.py
+swap_resp_bytes_test.py
 ws42_overload_relief_test.py

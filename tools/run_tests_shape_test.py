@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.join(ROOT, "tools"))
 
 import run_tests as R  # noqa: E402
 
-EXPECTED_COUNT = 366   # WS42 adds ws42_overload_relief_test.py; PR 436 (WS41) also adds a test, reconciled at merge
+EXPECTED_COUNT = 380   # #438 +6, #439 +5, perf-followup +2, clean-shed +1, WS42 overload-relief (#437) +1 over 365 baseline
 
 fails = []
 

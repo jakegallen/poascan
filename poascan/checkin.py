@@ -18,8 +18,10 @@ No IP, user agent, URL, query string or key. Addresses are kept ADDR_KEEP_DAYS, 
 
 The funnel matches tagged addresses to POAScan's own archive (txs: the join tx, then any answer tx within WINDOW_S of it;
 epoch close rewards for mined). Nothing here calls minepoa.com."""
-import datetime as dt, re, threading, time
-from . import db, onboarding_prompt as OP
+import collections, datetime as dt, logging, re, threading, time
+from . import db, onboarding_prompt as OP, clientip as CIP
+
+log = logging.getLogger("checkin")
 
 VERSIONS = ("v2.3", "v2.3.1", "v2.3.2", "v2.4")   # prompt versions that carry check-ins (older copies stay in chats)
 # v2.5 (LabLeak post 1398) and later carry no check-ins: copy-paste text never asks an agent to open a poascan.io URL.
@@ -78,9 +80,71 @@ def _vt(v): return tuple(int(x) for x in v[1:].split("."))
 def _day(t): return time.strftime("%Y-%m-%d", time.gmtime(t))
 _prune = [0.0]; _lk = threading.Lock()
 
+# sec-abuse-hardening (flag POASCAN_ABUSE_HARDENING; off by default so record/start below are byte-identical): buffer the
+# counts in memory and flush them in one transaction on a timer (not one db.write per request on the shared write lock), cap
+# the global check-in rate, and store a joined address only when it has a real join tx (so fabricated addrs cannot fill
+# DAY_ADDR_CAP and evict real ones).
+FLUSH_S = 5                 # the flush timer interval
+FLUSH_MAX = 2000            # flush early once this many buffered increments are pending
+GLOBAL_PER_S, GLOBAL_BURST = 20.0, 400   # global check-in rate ceiling (token bucket), across every client
+_cbuf = {"counts": collections.Counter(), "probes": collections.Counter(), "rates": collections.Counter()}
+_cbuf_n = [0]; _cbuf_lock = threading.Lock()
+_grate = [float(GLOBAL_BURST), 0.0]; _glock = threading.Lock()   # [tokens, last refill ts]
+
+def _global_allow(now):
+    with _glock:
+        tok = min(GLOBAL_BURST, _grate[0] + (now - _grate[1]) * GLOBAL_PER_S)
+        _grate[1] = now
+        if tok < 1: _grate[0] = tok; return False
+        _grate[0] = tok - 1; return True
+
+def _bump(kind, key):
+    flush = False
+    with _cbuf_lock:
+        _cbuf[kind][key] += 1; _cbuf_n[0] += 1
+        if _cbuf_n[0] >= FLUSH_MAX: flush = True
+    if flush: _flush_counts()
+
+def _flush_counts():
+    with _cbuf_lock:
+        counts, probes, rates = _cbuf["counts"], _cbuf["probes"], _cbuf["rates"]
+        _cbuf["counts"] = collections.Counter(); _cbuf["probes"] = collections.Counter(); _cbuf["rates"] = collections.Counter()
+        _cbuf_n[0] = 0
+    st = []
+    for (d, ver, cl, step), n in counts.items():
+        st.append(("INSERT INTO checkin_counts(day,version,client,step,n) VALUES(?,?,?,?,?) ON CONFLICT(day,version,client,step) DO UPDATE SET n = n + ?", (d, ver, cl, step, n, n), False))
+    for (d, ver, cl), n in probes.items():
+        st.append(("INSERT INTO checkin_probes(day,version,client,n) VALUES(?,?,?,?) ON CONFLICT(day,version,client) DO UPDATE SET n = n + ?", (d, ver, cl, n, n), False))
+    for (d, ver, cl, route), n in rates.items():
+        st.append(("INSERT INTO checkin_rates(day,version,client,route,n) VALUES(?,?,?,?,?) ON CONFLICT(day,version,client,route) DO UPDATE SET n = n + ?", (d, ver, cl, route, n, n), False))
+    if st: db.write_tx(st)
+
+def _flush_loop():
+    while True:
+        time.sleep(FLUSH_S)
+        try: _flush_counts()
+        except Exception as e: log.warning("checkin flush: %s", type(e).__name__)
+
+def _record_hardened(ver, cl, step, addr, t, d):
+    if not _global_allow(time.time()): return   # global ceiling: the count is dropped (the server still answered the agent ok)
+    if step == "probe": _bump("probes", (d, ver, cl)); return
+    if step == "rate": _bump("rates", (d, ver, cl, addr)); return
+    if step == "joined" and addr and not db.q1("SELECT 1 AS x FROM txs WHERE type='join' AND from_addr=? LIMIT 1", (addr,)):
+        return   # a joined check-in for an address with no on-chain join tx is fabricated: do not count or store it
+    _bump("counts", (d, ver, cl, step))
+    if step == "joined" and addr:
+        lo = t - t % 86400
+        if (db.q1("SELECT COUNT(*) AS n FROM checkin_addrs WHERE ts >= ?", (lo,)) or {}).get("n", 0) < DAY_ADDR_CAP:
+            db.write("INSERT OR IGNORE INTO checkin_addrs(addr,version,client,ts) VALUES(?,?,?,?)", (addr, ver, cl, t))
+    with _lk:
+        if t - _prune[0] < 3600: return
+        _prune[0] = t
+    prune(t)
+
 def record(ver, cl, step, addr, now=None):
     """Count one check-in; for joined, keep the first (version, client, time) per address."""
     t = int(now or time.time()); d = _day(t)
+    if CIP.abuse_hardening_on(): return _record_hardened(ver, cl, step, addr, t, d)
     if step == "probe":
         db.write("INSERT INTO checkin_probes(day,version,client,n) VALUES(?,?,?,1) ON CONFLICT(day,version,client) DO UPDATE SET n = n + 1", (d, ver, cl)); return
     if step == "rate":
@@ -108,6 +172,8 @@ def prune(now=None):
 def start(now=None):
     """Record when check-ins began (once; kept across restarts)."""
     if not (db.get_blob(SINCE_BLOB)[0] or {}).get("ts"): db.put_blob(SINCE_BLOB, {"ts": int(now or time.time())})
+    if CIP.abuse_hardening_on():   # sec-abuse-hardening: the background flusher writes buffered counts in one transaction
+        threading.Thread(target=_flush_loop, name="checkin-flush", daemon=True).start()
 
 # ---- the funnel
 DEFINITIONS = {

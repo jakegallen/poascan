@@ -8,7 +8,7 @@ Earn: ways to earn as short rows (Pays, Qualifies, Next); the FAQ stays on /abou
 Live panel: the open epoch with its answer countdown and three KPIs (Joined today, Pass rate, Median to pay) with the joins per hour history.
 
 Data: Build's 7a lifecycle (agents.agent_lifecycle) and 7b joiners (agents.joiners), read in process, the same data as /api/v1/agents/{addr}/lifecycle and /api/v1/agents/joiners."""
-import time, re, statistics, calendar
+import time, calendar
 from html import escape as E
 from . import db, analytics as A, kit as KIT, segments as SG
 from .ui import *
