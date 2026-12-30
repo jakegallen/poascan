@@ -16,7 +16,7 @@ Assumptions (easy to change: ORDERING):
 - Pending deploys do not reserve a name. Ownership is the last valid mint or transfer.
 - Figures are unofficial and may differ from other indexers.
 """
-import re, threading, time
+import re, threading
 from . import db
 
 ORDERING = "ts_id"
