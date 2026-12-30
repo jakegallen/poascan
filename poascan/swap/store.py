@@ -162,6 +162,139 @@ def record_node_fill(offer_id, fill_txid, taker, fill_ts, ext_ref, source="node"
             pass
     return ok is not False   # Round 2 note: a request-path write refused by a held lock returns False, not success
 
+def _ws46():
+    """WS46: whether the catch-missing-v2-fills work is on, via the host hook (a host without it reads off, so the lazy
+    swap_ws46_checks table is never created and every read/write path stays byte-identical to origin/main)."""
+    f = getattr(H, "swap_ws46_missing_v2_fills_on", None)
+    return bool(f()) if f else False
+
+# WS46: the additive per-offer attempt ledger for the before-expiry left-book checks. Created LAZILY only when WS46 is on
+# (not in SCHEMA), so with the flag off the table never exists and boot is byte-identical to origin/main. PK offer_id so a
+# restart does not reset the attempt cap or the spacing. Written and read ONLY through the helpers below, all WS46-gated.
+_WS46_TABLE_SQL = ("CREATE TABLE IF NOT EXISTS swap_ws46_checks(offer_id TEXT PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0, "
+                   "last_at INTEGER, next_at INTEGER, done INTEGER NOT NULL DEFAULT 0, expires_ts INTEGER, created_ts INTEGER, updated INTEGER)")
+_WS46_TABLE = [False]   # per-process: ensured once, so a cold WS46 cycle does not re-run the DDL on every call
+
+def ws46_ensure_table():
+    """WS46: create swap_ws46_checks on first use when WS46 is on (idempotent, additive). No-op and False with the flag
+    off, so the table never exists on an off-flag box. Never raises."""
+    if not _ws46():
+        return False
+    if _WS46_TABLE[0]:
+        return True
+    try:
+        H.write(_WS46_TABLE_SQL)
+        _WS46_TABLE[0] = True
+    except Exception:
+        return False
+    return True
+
+def ws46_check(oid):
+    """WS46: the attempt ledger row for one offer as a dict, or None (flag off, no table yet, unknown, or error)."""
+    if not (_ws46() and oid and _WS46_TABLE[0]):
+        return None
+    try:
+        r = H.q1("SELECT offer_id, attempts, last_at, next_at, done, expires_ts FROM swap_ws46_checks WHERE offer_id=?", (oid,))
+    except Exception:
+        return None
+    return dict(r) if r else None
+
+def ws46_checks(oids):
+    """WS46: {offer_id: ledger dict} for a batch of offer ids (flag off or no table: {}). Never raises."""
+    if not (_ws46() and _WS46_TABLE[0]):
+        return {}
+    ids = [o for o in dict.fromkeys(oids) if isinstance(o, str) and o]
+    if not ids:
+        return {}
+    out = {}
+    try:
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]; ph = ",".join("?" * len(chunk))
+            for r in H.q("SELECT offer_id, attempts, last_at, next_at, done, expires_ts FROM swap_ws46_checks WHERE offer_id IN (%s)" % ph, tuple(chunk)):
+                out[r["offer_id"]] = dict(r)
+    except Exception:
+        return out
+    return out
+
+def ws46_record_attempt(oid, now, next_at, done=False, expires_ts=None):
+    """WS46: count one attempt against an offer and persist last_at / next_at / done, so a restart never resets the cap or
+    the spacing. Lazily ensures the table. No-op (False) with the flag off. Never raises."""
+    if not _ws46() or not (isinstance(oid, str) and oid):
+        return False
+    if not ws46_ensure_table():
+        return False
+    now = int(now)
+    try:
+        return H.write(
+            "INSERT INTO swap_ws46_checks(offer_id, attempts, last_at, next_at, done, expires_ts, created_ts, updated) "
+            "VALUES(?,1,?,?,?,?,?,?) ON CONFLICT(offer_id) DO UPDATE SET attempts=swap_ws46_checks.attempts+1, "
+            "last_at=excluded.last_at, next_at=excluded.next_at, done=MAX(swap_ws46_checks.done, excluded.done), "
+            "expires_ts=COALESCE(excluded.expires_ts, swap_ws46_checks.expires_ts), updated=excluded.updated",
+            (oid, now, next_at, 1 if done else 0, expires_ts, now, now)) is not False
+    except Exception:
+        return False
+
+def ws46_mark_done(oid, now=None):
+    """WS46: stop checking an offer (recorded evidence, cancel, refund or expiry). No-op with the flag off. Never raises."""
+    if not _ws46() or not (isinstance(oid, str) and oid) or not ws46_ensure_table():
+        return False
+    now = int(time.time() if now is None else now)
+    try:
+        return H.write("UPDATE swap_ws46_checks SET done=1, updated=? WHERE offer_id=?", (now, oid)) is not False
+    except Exception:
+        return False
+
+def ws46_prune(now, limit=100):
+    """WS46: delete at most `limit` rows whose offer expired more than 7 days ago, so the ledger does not grow without
+    bound. No-op with the flag off. Returns the number deleted (0 on error)."""
+    if not _ws46() or not _WS46_TABLE[0]:
+        return 0
+    cutoff = int(now) - 7 * 86400
+    try:
+        H.write("DELETE FROM swap_ws46_checks WHERE offer_id IN (SELECT offer_id FROM swap_ws46_checks "
+                "WHERE expires_ts IS NOT NULL AND expires_ts < ? ORDER BY expires_ts LIMIT ?)", (cutoff, int(limit)))
+    except Exception:
+        return 0
+    return 0
+
+def fill_conflict(offer_id, fill_txid):
+    """WS46 item 2: True when recording this fill for this offer would conflict, so the guarded write must be skipped:
+    the swaps row or a durable node-fill row for THIS offer already names a DIFFERENT fill txid, or the SAME fill txid is
+    already linked to ANOTHER offer. Pure read; conservatively True on a read error. The caller then records nothing."""
+    if not (isinstance(offer_id, str) and offer_id and _valid_txid(fill_txid)):
+        return True
+    txid = fill_txid.lower()
+    try:
+        r = H.q1("SELECT fill_txid FROM swaps WHERE offer_id=?", (offer_id,)) or {}
+        cur = (r.get("fill_txid") or "").lower()
+        if cur and cur != txid:
+            return True
+        n = H.q1("SELECT fill_txid FROM swap_node_fills WHERE offer_id=?", (offer_id,)) or {}
+        ncur = (n.get("fill_txid") or "").lower()
+        if ncur and ncur != txid:
+            return True
+        other = H.q1("SELECT offer_id FROM swap_node_fills WHERE fill_txid=? AND offer_id<>? LIMIT 1", (txid, offer_id))
+        if other:
+            return True
+        other2 = H.q1("SELECT offer_id FROM swaps WHERE fill_txid=? AND offer_id<>? LIMIT 1", (txid, offer_id))
+        if other2:
+            return True
+    except Exception:
+        return True
+    return False
+
+def record_fill_ws46(offer_id, fill_txid, taker, fill_ts, ext_ref, source, now=None):
+    """WS46 item 2: the guarded fill write for a WS46-eligible offer, used INSTEAD of the indexer's _discover_node_fill so
+    the refund check still covers it. Re-checks fill_conflict() and only then records durable evidence through
+    record_node_fill (which merges per field with COALESCE), so the conflict check and the insert are safe together.
+    source is exactly one of ws46-node, ws46-intents, ws46-backfill. Leaves the stored swaps row unchanged (evidence
+    only), so a later refund can still suppress the repair. Returns True only when a row was written. Never raises."""
+    if not _ws46() or not (isinstance(offer_id, str) and offer_id) or not _valid_txid(fill_txid):
+        return False
+    if fill_conflict(offer_id, fill_txid):
+        return False
+    return record_node_fill(offer_id, fill_txid, taker, fill_ts, ext_ref, source=source, now=now)
+
 def node_fills(oids):
     """{offer_id: {fill_txid, taker, fill_ts, ext_ref}} durable node-fill evidence for these ids, the ONE shared source
     for the monotonic projection. Read only; empty with the flag off, no ids, or on error."""

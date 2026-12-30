@@ -177,6 +177,23 @@ def ws45_reservation_checks_on():
     return os.environ.get("POASCAN_WS45_RESERVATION_CHECKS", "0") == "1"
 
 
+def ws46_missing_v2_fills_on():
+    """WS46 (catch v2 fills before expiry and recover the ones stored as expired): POASCAN_WS46_MISSING_V2_FILLS on. On
+    ONLY for the exact string "1" (no strip, no case fold, and NOT "true"): "true", "0", "2", "on" and unset all read
+    off. Unlike the pure round flags, WS46 IS gated under POASCAN_SWAP_V2 AND under POASCAN_WS37_R17_FIXES or
+    POASCAN_WS36_R16_ITEM2_FILLS (the durable swap_node_fills projection WS46 writes to): with any of those off the flag
+    reads off and every candidate selection, write, response, header, status code, cache entry, thread count and boot
+    order is byte-identical to origin/main (the additive swap_ws46_checks table is created LAZILY only when WS46 is on, so
+    with the flag off it never exists). Item 1 additionally needs POASCAN_SWAP_V2_ROUND12_FIXES and item 4 additionally
+    needs POASCAN_SWAP_RECOVERY; each of those per-item prerequisites is checked at its own call site, so a part whose
+    prerequisite is off keeps its existing behavior. It assumes the WS35..WS45 flags are on, as they are live."""
+    if os.environ.get("POASCAN_WS46_MISSING_V2_FILLS", "0") != "1":
+        return False
+    if not swap_v2_on():
+        return False
+    return r17_fixes_on() or r16_item2_fills_on()
+
+
 def epoch_close_resolver(close_triples, cur_len, cur_last, epochs_closed, seen):
     """WS44 item 1 (pure, no DB and no upstream read): build a once-per-build resolver ts -> network epoch from the close
     archive, reproducing host_poascan.epoch_of_ts EXACTLY without touching _heavy / _bg_heavy / _epoch_rows_build.
@@ -895,6 +912,33 @@ def reservation_fields(intents, chain, expires_ts, now):
     exp = expires_ts if isinstance(expires_ts, (int, float)) and not isinstance(expires_ts, bool) else None
     if cutoff is not None and exp is not None and isinstance(now, (int, float)) and not isinstance(now, bool):
         out["takeable"] = (int(exp) - int(now)) > cutoff
+    return out
+
+
+def landed_intent_fills(intents, offer_id=None):
+    """WS46 item 2 (pure): the DISTINCT landed fills a GET /api/swap-v2-intents/<id> response names, each as
+    {"fill_txid", "taker", "ext_ref"}. ONLY a row with state == "landed" and a 64-hex "fill" counts (reserved and
+    broadcast are holds, not fills, and never count here). When a row carries an "offer" or "offer_id" it must equal
+    offer_id (when given), else the row is skipped. taker is the row's "taker" (a non-empty string else null); ext_ref is
+    the row's "ref" (a non-empty string else null), left for the caller to validate against the chain. Deduped by fill
+    txid, order preserved. Pure: no DB, no upstream read. So the caller can tell one landed fill from several naming
+    different fills (a conflict)."""
+    out = []
+    seen = set()
+    for row in intent_rows(intents):
+        if not isinstance(row, dict) or row.get("state") != "landed":
+            continue
+        fid = _hexid(row.get("fill"))
+        if not fid:
+            continue
+        if offer_id:
+            ro = row.get("offer") or row.get("offer_id")
+            if isinstance(ro, str) and ro and ro != offer_id:
+                continue
+        if fid in seen:
+            continue
+        seen.add(fid)
+        out.append(dict(fill_txid=fid, taker=_s(row.get("taker")), ext_ref=_s(row.get("ref"))))
     return out
 
 

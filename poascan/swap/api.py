@@ -73,6 +73,8 @@ def enrich(rows, detail=False):
         bodies = S.offer_bodies([r.get("offer_id") for r in rows])
         fbs = S.fill_bodies([r.get("offer_id") for r in rows]) if hasattr(S, "fill_bodies") else {}
         _apply_versions(rows, bodies, fbs)
+        if _ws46():
+            _ws46_version_overlay(rows, bodies)   # WS46 item 6: a backfilled/attested fill with a thin/missing offer body reads v2 on list + detail + snapshot
         if ws44:
             if r10:
                 _apply_v2_seen(rows)      # WS44 item 3: tag remembered v2 BEFORE reservation so a known thin/missing-body v2 offer is covered (not left fail-closed takeable:false)
@@ -516,6 +518,51 @@ def _r17():
     f = getattr(H, "swap_r17_fixes_on", None)
     return bool(f()) if f else False
 
+def _ws46():
+    """WS46: whether the catch-missing-v2-fills work is on, via the host hook (a host without it reads off, so the
+    expired-node-filled upgrade, the WS46 version overlay and the diagnostics counters are absent and every served copy
+    stays byte-identical to origin/main)."""
+    f = getattr(H, "swap_ws46_missing_v2_fills_on", None)
+    return bool(f()) if f else False
+
+def ws46_on():
+    """WS46: the server's diag gate (item 7 adds swap_ws46 to /api/v1/swaps/diagnostics only when BOTH WS45 and WS46 are
+    on). Mirrors _ws46(); exported so server.py can gate the diag body without reaching into the swap module internals."""
+    return _ws46()
+
+def ws46_stats():
+    """WS46 item 7 (read-only, zero DB, zero upstream): the in-memory WS46 indexer counters (checked, node_recorded,
+    intents_recorded, backfilled, skipped_refund, conflicts, errors). Safe whatever the flag; zeros off-flag."""
+    from . import indexer as _I
+    try:
+        return _I.ws46_stats()
+    except Exception:
+        return None
+
+def _ws46_version_overlay(rows, bodies):
+    """WS46 item 6 (only called with the flag on): a row with durable fill evidence whose archived swap-offer body is
+    missing or thin reads version 2 / release_mode 'attested' in the list, detail and WS41 snapshot (fixes the
+    backfilled offer that lists v1 but details v2). A real non-thin v1 offer body still wins (never guessed up). Reads
+    durable evidence once for the batch; pure over the pre-fetched bodies otherwise."""
+    if not rows:
+        return
+    is_thin = getattr(H, "swap_v2_is_thin", None)
+    try:
+        ev = S.node_fills([r.get("offer_id") for r in rows if isinstance(r, dict)])
+    except Exception:
+        ev = {}
+    for r in rows:
+        if not isinstance(r, dict) or r.get("version") == 2:
+            continue
+        oid = r.get("offer_id")
+        if oid not in ev:
+            continue
+        body = bodies.get(oid)
+        thin = bool(is_thin(body)) if is_thin else (body is None)
+        if thin:
+            r["version"] = 2
+            r["release_mode"] = "attested"
+
 def _ws41():
     """WS41: whether restart-swaps serving is on, via the host hook (a host without it reads off, so the prebuilt
     full-list snapshot is never built or served and every copy stays byte-identical to origin/main)."""
@@ -702,10 +749,18 @@ def _apply_node_filled(rows, refunds):
     refund. fill_txid and fill_ts are left as stored (null until the fill is linked), never invented. Applied before
     node_fields so state_label, settle and the v2 passes see the corrected status. Pure over the rows and the
     escrow-refund map; no DB or upstream read."""
+    ws46 = _ws46()
     for r in rows:
         if r.get("node_state") != "filled":
             continue
-        if r.get("status") not in ("open", "held", "delisted"):
+        _st = r.get("status")
+        if _st not in ("open", "held", "delisted"):
+            # WS46 item 6 (flag off: unchanged, byte-identical): an EXPIRED row the node says is filled becomes filled
+            # ONLY when a valid fill txid is known (swaps.fill_txid, or durable node-fill evidence already projected onto
+            # the row), and no cancel / escrow refund blocks it (item 5). Without a fill txid it stays expired.
+            if ws46 and _st == "expired" and r.get("fill_txid") and not r.get("cancel_txid") and not refunds.get(r.get("offer_id")):
+                r["status"] = "filled"
+                r.setdefault("status_basis", "node")
             continue
         if r.get("cancel_txid") or refunds.get(r.get("offer_id")):
             continue
