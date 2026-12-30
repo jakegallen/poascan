@@ -374,6 +374,17 @@ def _ws38_srv():
     except Exception:
         return False
 
+def _ws41_srv():
+    """WS41: POASCAN_WS41_RESTART_SWAPS on (exact "1"). Like the WS35..WS38 helpers it is NOT gated under POASCAN_SWAP_V2
+    (the list pregate, the prebuilt full-list snapshot, the boot warm, the local-facts status and the cold page budget
+    cover every read path). Off by default, so every server response, header, status code, cache entry and boot order is
+    byte-identical to origin/main (the new boot phase is absent and the prebuilt snapshot stays empty and unread)."""
+    try:
+        from . import swapv2 as _SV2
+        return _SV2.ws41_restart_swaps_on()
+    except Exception:
+        return False
+
 def _ws42_srv():
     """WS42: POASCAN_WS42_OVERLOAD_RELIEF on (exact "1"). Off by default, so every server response, header, status
     code, cache entry and boot order is byte-identical to origin/main. See PR 436 for the WS41 split."""
@@ -1782,6 +1793,26 @@ _SWAP_LASTGOOD_MAX_AGE_R10 = 600   # WS29 item 2: Round 10 serves a stale copy u
 _HEALTH_LAST = {"body": None}      # WS34 Addendum 1 C4: the last fully-built /api/health body, served stale under the budget
 _HEALTH_INFLIGHT = {"ev": None, "lock": threading.Lock()}   # single-flight: one /api/health build at a time, shared by concurrent polls
 _HEALTH_BUDGET_S = float(os.environ.get("POASCAN_HEALTH_BUDGET_S", "1.0"))   # the /api/health build budget on the request path (flag on)
+_WS41_PAGE_BUDGET_S = float(os.environ.get("POASCAN_WS41_PAGE_BUDGET_S", "10.0"))   # WS41 item 7 (flag on): the cold-render budget for / and /chain/txs before serving the stored last-good page marked stale
+_WS41_PAGE_SEM = threading.BoundedSemaphore(2)   # WS41 round 2 M4: cap concurrent ws41-page-budget cold-render workers (/ and /chain/txs)
+_WS41_PREP = {"tag": None, "bytes": None}   # WS41 round 2 N1: the full-list body prepped to bytes once per snapshot (keyed by its ETag), so the prebuilt full-list path does zero prep work per request
+_WS41_PREP_LOCK = threading.Lock()
+def _ws41_prep_full(tag, body):
+    """WS41 round 2 N1 (flag on only): the full prebuilt list body prepped to bytes (nodash / plainjson / redact /
+    encode) ONCE per snapshot, memoized by the snapshot ETag, so a repeated full-list request serves the bytes with no
+    per-request prep. A tagless body (no ETag) is prepped inline by the caller. Never raises out."""
+    if not tag:
+        return None
+    with _WS41_PREP_LOCK:
+        if _WS41_PREP["tag"] == tag and _WS41_PREP["bytes"] is not None:
+            return _WS41_PREP["bytes"]
+    try:
+        b = H.prep(body, "application/json")
+    except Exception:
+        return None
+    with _WS41_PREP_LOCK:
+        _WS41_PREP["tag"], _WS41_PREP["bytes"] = tag, b
+    return b
 _SWAP_BG = set()
 _SWAP_BG_LOCK = threading.Lock()
 def _swap_bg_rebuild(p):
@@ -2947,6 +2978,7 @@ class H(BaseHTTPRequestHandler):
         if self._ua_throttled(): return   # 1.26.287: before any slot or render
         if _ws42_srv() and self._ws42_bad_param(): return fn()   # WS42 item 3: an impossible path parameter -> 400 with no slot, counter or DB work (fn runs the origin, key, version and host checks first, then rejects before any route work)
         if self._is_health() or self._is_free() or self._mcp_light() or self._is_snapshot() or self._is_moved() or self._chart_ready() or self._is_swap_status() or self._is_swap_quote() or self._is_params() or self._is_chains() or self._is_doc_ready() or self._txs_micro_hit(): return fn()
+        if self._swap_list_pregate(): return   # WS41 (flag off: no-op): the full /api/swaps list (any status/filter/paging) answers from the prebuilt snapshot with no heavy slot, so a full pool never 503s it after a restart
         if self._swap_cache_serve(): return   # WS28 item C1: a fresh /api/swaps or /api/swaps/<id> copy answers with no heavy slot (flag off: no-op)
         if self._swap_filled_pregate(): return   # WS37 item 8 (flag off: no-op): a status=filled list (cold or snapshot) answers from the non-blocking store with no heavy slot, so a full pool never 503s it
         if self._tx_pregate_negative(): return fn()   # WS37 item 13 (flag off: no-op): a tx answered locally (halted, a no-fetch stored tx_detail, or a cached negative) serves with no heavy slot
@@ -2970,11 +3002,13 @@ class H(BaseHTTPRequestHandler):
             # waits <=10 s outside all slots and counters, then serves if fresh or sheds. The first cold caller falls
             # through to the normal gated path below and reserves the key (released in the finally there).
             if self._ws42_preslot(fn): return
-        if getattr(self, "command", "GET") in ("GET", "HEAD") and self._crawl_limited(path): return   # 1.26.451: a crawler's cache miss over its budget, before any slot
-        if self._is_scrape(): return self._scrape_gated(fn)   # still a heavy slot, but a flood sheds at the cap
-        sem = GD.cheap if (GD.cheap is not None and path in self.CHEAP_PATHS) else GD.slots
         _rk = getattr(self, "_ws42_reserved", None)   # WS42 item 4: a reserved route key, released once this request finishes
         try:
+            if getattr(self, "command", "GET") in ("GET", "HEAD") and self._crawl_limited(path): return   # 1.26.451: a crawler's cache miss over its budget, before any slot (WS41 round 2 M4: kept AHEAD of the cold page budget so a crawler stays on the crawl/slot path)
+            if _ws41_srv() and getattr(self, "command", "GET") in ("GET", "HEAD") and self._norm() in ("/", "/chain/txs") and not urllib.parse.urlparse(self.path).query:
+                return self._cold_page_budgeted()   # WS41 item 7 (flag off: skipped): a cold UNPARAMETERIZED / or /chain/txs render is budgeted (a parameterized /chain/txs?... stays on the normal slot/crawler path, M4); past the budget the caller gets the stored page stale or the busy card while the bg render fills the cache
+            if self._is_scrape(): return self._scrape_gated(fn)   # still a heavy slot, but a flood sheds at the cap
+            sem = GD.cheap if (GD.cheap is not None and path in self.CHEAP_PATHS) else GD.slots
             if sem is not GD.slots:   # the cheap reserve (homepage, /chain) is never per-IP gated: those pages must always serve
                 if sem.acquire(timeout=GD.HEAVY_WAIT):
                     try: return fn()
@@ -3055,6 +3089,89 @@ class H(BaseHTTPRequestHandler):
             return False
         self.send(200, page, extra={"Cache-Control": "no-store", "X-POAScan-Copy": "last-good", "X-Stale": "true"})
         return True
+    def _cold_page_budgeted(self):
+        """WS41 item 7 (flag off: never called): bound a COLD render of / and /chain/txs to _WS41_PAGE_BUDGET_S (these two
+        pages held heavy slots for minutes after the Dec 28 restart). The build runs on a bounded worker that caches via
+        HC.render (single-flight per key, so concurrent cold requests for the same page share ONE render and never pile up
+        heavy renders); within the budget the request sends the fresh page, past it the request stops waiting and serves
+        the stored last-good page marked stale (or the warming/busy card if none), while the worker finishes in the
+        background to fill the cache. The request holds NO heavy slot past the budget. Simpler safe option: the request
+        never holds a request heavy slot (the single-flight bg render does the heavy work, capped to these two keys), so a
+        saturated pool cannot make these pages shed. Returns True when it answered. Local render only; never raises out.
+        WS41 round 2 M4: the number of concurrent ws41-page-budget workers is capped (a bounded semaphore), so a flood of
+        distinct cold requests cannot spawn an unbounded number of render threads; past the cap the request serves the
+        stored page stale with no new worker. HC.take_copy_kind() is read INSIDE the worker (it is thread-local)."""
+        try:
+            bpath, qs, seg, bot = self._bits()
+        except Exception:
+            return False
+        if not _WS41_PAGE_SEM.acquire(blocking=False):
+            return self._ws41_page_fallback(bpath, qs, seg, bot)   # the worker cap is full: serve the stored page stale, spawn no new worker
+        caller = __import__("threading").current_thread()
+        box = {}
+        _released = {"v": False}
+        def _release():
+            if not _released["v"]:
+                _released["v"] = True
+                try: _WS41_PAGE_SEM.release()
+                except Exception: pass
+        def _run():
+            try:
+                if __import__("threading").current_thread() is not caller:
+                    SG.reset()
+                    if seg is not None: SG.set_selected(seg)
+                    V.REQ.path, V.REQ.qs = bpath, qs; I.CLIENT.crawler = bot; I.CLIENT.ip = "ws41-page"
+                def rebuild():
+                    return page(bpath, qs)
+                box["html"] = HC.render(HC.key(bpath, qs, seg, bot), HC.ttl(bpath, qs) + HC.grace(bpath, qs), rebuild, 0)
+                box["kind"] = HC.take_copy_kind()   # WS41 round 2 M4: read what render() served on THIS worker thread (take_copy_kind is thread-local, so the request thread always read None after join)
+            except Exception as e:
+                box["e"] = e
+            finally:
+                try: db.release()
+                except Exception: pass
+                try: SG.reset()
+                except Exception: pass
+                _release()   # release the worker cap when the render thread ends, not when the request stops waiting at the budget
+        t = __import__("threading").Thread(target=_run, name="ws41-page-budget", daemon=True)
+        try:
+            t.start()
+        except Exception:
+            _release()
+            return self._ws41_page_fallback(bpath, qs, seg, bot)
+        t.join(max(0.0, float(_WS41_PAGE_BUDGET_S)))
+        html = box.get("html")
+        if isinstance(html, str):
+            if box.get("kind") == "restored":
+                return self.send(200, html, extra={"Cache-Control": "no-store", "X-POAScan-Copy": "restored"}) or True
+            return self.send(200, html) or True
+        if isinstance(html, tuple):
+            return self.send(*html) or True
+        # the budget was exceeded (the worker keeps running and caches on completion) or the build raised: serve the
+        # stored last-good page marked stale, else the warming/busy card, and let the background render fill the cache
+        return self._ws41_page_fallback(bpath, qs, seg, bot)
+    def _ws41_page_fallback(self, bpath, qs, seg, bot):
+        """WS41 item 7 (flag on only): serve the stored last-good / or /chain/txs page marked stale, else the warming or
+        busy card, when the cold-render budget was exceeded or the worker cap was full (the single-flight background
+        render still fills the cache). Always answers; returns True. Never raises out."""
+        h = None
+        if HC.ENABLED:
+            try:
+                for k in self._html_keys(bpath, qs, seg, bot):
+                    if HC.last(k) is not None and not HC.warm_pin_expired(k):
+                        h = HC.last(k); break
+                if not h:
+                    for k in self._html_keys(bpath, qs, seg, bot):
+                        h = HC.last_on_disk(k)
+                        if h: break
+            except Exception:
+                h = None
+        if h:
+            return self.send(200, h, extra={"Cache-Control": "no-store", "X-POAScan-Copy": "last-good", "X-Stale": "true"}) or True
+        GD.note_shed(self._shed_bucket(), self._kind())
+        if warming():
+            return self.send(503, WARM_HTML, extra={"Retry-After": "10", "Cache-Control": "no-store", "X-POAScan-Warming": "1"}) or True
+        return self.send(503, BUSY_HTML, extra={"Retry-After": "15", "Cache-Control": "no-store"}) or True
     def _shed(self):
         """1.26.288 (P0): no slot. A human page gets its last good copy (any key, up to PIN_MAX_AGE_S old, no slot, never
         cached at the edge) or the small branded busy page; the API, MCP and data files keep the plain text 503.
@@ -3334,6 +3451,91 @@ class H(BaseHTTPRequestHandler):
                 return self.send(304, b"", "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc})) or True
         self.send(200, self.prep(json.dumps(data, default=str), "application/json"), "application/json",
                   dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc}))
+        return True
+    def _swap_list_pregate(self):
+        """WS41 (flag off: no-op, byte-identical): serve GET/HEAD /api/swaps and /api/v1/swaps (JSON, ANY status, filter,
+        offset or limit) with NO heavy slot, from the prebuilt full-list snapshot (SW.ws41_serve_rows), so a cold list
+        under a full heavy pool serves its rows instead of shedding to 503. Order inside ws41_serve_rows: the fresh
+        enriched snapshot (served not stale); else the previous snapshot or a single-flight store-built copy (served
+        stale, one background refresh). Runs AFTER the same WS28 security checks as _swap_cache_serve (cf_origin /
+        key_guard / ?segment= / the version 426), so a request those would refuse falls through to the normal gated path.
+        JSON only (a csv/format request keeps the slot path). The full default (unfiltered, unpaginated) list is served
+        from the ONE prebuilt serialized body without reprojecting or reserializing per request; a filtered or paged
+        request derives from the same snapshot rows (swap_filter/swap_page). A stale answer carries X-Stale / no-store /
+        X-POAScan-Copy / X-POAScan-Copy-Age; a filled or cancelled offer is never shown open (the snapshot rows are
+        projected at build time). No heavy slot, no wait on a rebuild, no upstream read. Returns True when it answered,
+        False to fall through. Local only; never raises."""
+        if not _ws41_srv():
+            return False
+        if getattr(self, "command", "GET") not in ("GET", "HEAD"):
+            return False
+        if not hasattr(SW, "ws41_serve_rows"):
+            return False
+        try:
+            p = self._norm()
+        except Exception:
+            return False
+        if p != "/api/swaps":   # the list only; a detail (/api/swaps/<id>) keeps the normal cache/stale paths
+            return False
+        try:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        except Exception:
+            return False
+        if "format" in qs:   # csv is served through the normal slot path (rare); this fast path is JSON only
+            return False
+        if self._cf_origin_reject() or self._key_guard_reject() or "segment" in qs:
+            return False   # same WS28 security fall-through as _swap_cache_serve: a refused request takes the gated path
+        if (_round11_srv() or _round12_srv()) and self._version_426():
+            return True   # a stale poascan-sdk / CLI gets the 426 here too, identical to the gated path (it sent the 426)
+        try:
+            served = SW.ws41_serve_rows()
+        except Exception:
+            return False
+        if served is None:
+            return False   # no local rows could be read: fall through to today's 503-when-full
+        rows, full_body, full_tag, stale, source, age = served
+        # WS41 round 2 M1: read the cached freshness stamp WITHOUT triggering a blocking _meta_build on the request thread
+        # (as _swap_status_fast does with AG._META[1]). Right after a restart AG.meta() would call _meta_build (analytics /
+        # SQLite, which stalled for minutes on the Dec 28 restart) and raise A.Busy to concurrent callers; this path must
+        # answer promptly. When the stamp is cached, use its headers; when it is None, fall back to minimal headers.
+        m = AG._META[1]
+        try:
+            mh = AG.meta_headers(m) if m is not None else None
+        except Exception:
+            mh = None
+        if mh is None:
+            mh = {"X-API-Version": AG.VERSION, "Access-Control-Expose-Headers": ", ".join(AG.META_HEADERS)}
+        _cc = ROUND8_SWAP_CC if _round8_or_9_swap_api(p) else "max-age=15"
+        filtered = _swap_is_filtered(p, qs)
+        if filtered or full_body is None:
+            try:
+                data = swap_page(swap_filter(rows, qs), qs)
+            except BadRequest as e:
+                self.send(400, json.dumps(dict({"error": str(e)}, **getattr(e, "extra", {}))), "application/json",
+                          {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*"})
+                return True
+            _body = json.dumps(data, default=str)
+            tag = _swap_etag_fold('W/"' + hashlib.sha1(_body.encode()).hexdigest()[:20] + '"', p, qs)
+            _prepped = None   # a filtered/paged body is reserialized per request, so it is prepped at send time
+        else:
+            # the full default (unfiltered, unpaginated) list: the ONE prebuilt serialized body, no reserialize
+            _body = full_body
+            tag = _swap_etag_fold(full_tag, p, qs)
+            _prepped = _ws41_prep_full(full_tag, full_body)   # WS41 round 2 N1: prep to bytes once per snapshot, not per request
+        expose = mh["Access-Control-Expose-Headers"]
+        if stale:
+            # WS41 round 2 N2: expose the stale copy headers so a cross-origin browser/agent caller can read them
+            expose = expose + ", X-POAScan-Copy, X-POAScan-Copy-Age"
+            hd = dict(mh, **{"Access-Control-Allow-Origin": "*", "X-Stale": "true", "Cache-Control": "no-store",
+                             "CDN-Cache-Control": "no-store", "X-POAScan-Copy": ("store" if source == "store" else "last-good"),
+                             "X-POAScan-Copy-Age": str(int(age)), "Access-Control-Expose-Headers": expose})
+        else:
+            hd = dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc})
+        if tag:
+            hd = dict(hd, **{"ETag": tag, "Access-Control-Expose-Headers": expose + ", ETag"})
+            if tag in [t.strip() for t in (self.headers.get("If-None-Match") or "").split(",")]:
+                return self.send(304, b"", "application/json", hd) or True
+        self.send(200, _prepped if _prepped is not None else self.prep(_body, "application/json"), "application/json", hd)
         return True
     def _swap_cache_serve(self):
         """WS28 item C1: serve GET /api/swaps or /api/swaps/<id> from the SW response cache with no heavy slot when a
@@ -4325,6 +4527,28 @@ def warm_txs_micro():
     _micro_put(ck, b, hd)
     return ck, b, hd
 
+def _boot_warm_swaps(ph):
+    """WS41 item 2 (flag off: no-op, no boot phase, byte-identical boot order): warm the default /api/swaps list from
+    LOCAL store rows into the prebuilt full-list snapshot and _SWAP_LASTGOOD. Called from main() right after the listener
+    starts and BEFORE the HTML warm loop and chart warm, so a swaps read right after a restart serves from local data at
+    once. No minepoa read, no heavy slot; the enriched refresh runs on its own background thread (kicked by ws41_warm),
+    not queued behind page renders. Records the swaps_list_warm phase. Never raises."""
+    if not _ws41_srv():
+        return
+    t0 = time.time()
+    try:
+        snap = SW.ws41_warm()
+        if snap and snap.get("body"):
+            _swap_lastgood_put("/api/swaps", snap["body"])
+    except Exception as e:
+        log.warning("boot swaps_list_warm: %s", type(e).__name__)
+    try:
+        from .swap import hoststatus as _SS   # WS41 round 2 M5: warm the cold local-facts status pin off the request path, so the first status polls after a restart hit the pin instead of stacking on SQLite
+        _SS.ws41_warm_local()
+    except Exception as e:
+        log.warning("boot swaps_status_warm: %s", type(e).__name__)
+    ph["swaps_list_warm"] = round(time.time() - t0, 2)
+
 def main():
     """1.26.437: answer first, then do the boot work. Before this the indexer's boot backfills, the txs micro warm and the
     chart warm all ran before the server answered, so a deploy had about 4 minutes with nothing listening (Fly: no healthy
@@ -4379,6 +4603,7 @@ def main():
     try: WH.start()   # 1.26.457: webhook watcher and two delivery workers, never on a request slot
     except Exception as e: log.warning("webhooks start: %s", type(e).__name__)
     if indexer: I.start_writes()   # 1.26.451: the swap write check thread starts with the listener, not after the boot backfills
+    _boot_warm_swaps(ph)   # WS41 item 2 (flag off: no-op): warm the swaps list from local store rows BEFORE the HTML warm loop and chart warm
     _harden_boot = _hardening_srv()
     if _harden_boot:
         # WS34 item 9: run the txs micro warm in a background daemon thread instead of on the blocking boot chain, so it no

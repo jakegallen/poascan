@@ -455,6 +455,12 @@ def _r17():
     f = getattr(H, "swap_r17_fixes_on", None)
     return bool(f()) if f else False
 
+def _ws41():
+    """WS41: whether restart-swaps serving is on, via the host hook (a host without it reads off, so the prebuilt
+    full-list snapshot is never built or served and every copy stays byte-identical to origin/main)."""
+    f = getattr(H, "swap_ws41_restart_swaps_on", None)
+    return bool(f()) if f else False
+
 
 def _settle_prio(r, has_event, now, r8=False, r10=False, detail=False):
     """The settlement-read priority of a row, or None when it should get no settlement read. An INGESTED row (the
@@ -1362,6 +1368,14 @@ def _rc_store(path, entry):
 
 class Busy(Exception): pass   # raised when a cold build is held past BUILD_WAIT with no cached copy available
 
+_SIG_EXPR = ("offer_id||'~'||COALESCE(status,'')||'~'||COALESCE(poa,'')||'~'||COALESCE(maker,'')||'~'||COALESCE(chain,'')"
+             "||'~'||COALESCE(asset,'')||'~'||COALESCE(want,'')||'~'||COALESCE(pay_to,'')||'~'||COALESCE(expires_ts,'')"
+             "||'~'||COALESCE(fee_bp,'')||'~'||COALESCE(taker,'')||'~'||COALESCE(fill_txid,'')||'~'||COALESCE(fill_ts,'')"
+             "||'~'||COALESCE(ext_ref,'')||'~'||COALESCE(cancel_txid,'')||'~'||COALESCE(node_state,'')"
+             "||'~'||COALESCE(node_fill_atts,'')||'~'||COALESCE(node_atts,'')||'~'||COALESCE(qualified_atts,'')"
+             "||'~'||COALESCE(payment_landed,'')")   # PR 436 M6: row-content columns only; excludes updated/last_open_seen/created_ts/*_ts
+
+
 # perf-memory-hotpath (fix 2): off by default _version() runs COUNT/SUM/MAX full scans over swaps + swap_events on
 # EVERY read and folds fetch_log.last_ok/last_err (which move on every upstream poll, so each poll evicted a fresh
 # /api/swaps copy). With POASCAN_SWAP_VER_GEN=1 it keys on a monotonic swap-table write generation (db.swap_gen via
@@ -1415,12 +1429,19 @@ def _version_gen():
         _ver_memo[0], _ver_memo[1] = now, ver
     return ver
 
-def _version():
-    if _VER_GEN:
-        return _version_gen()
+def _version(include_bg=True):
+    """The swap list/detail cache version. include_bg True (default, every existing caller) folds the background
+    fetch timestamps exactly as before, so the version is byte-identical. include_bg False (PR 436 M6, the WS41
+    snapshot path only) returns the ROW-CHANGING evidence only: new/changed offers, events, fills and cancels, the
+    flag CONTENT version, the ingested set, the detail overlay and the durable node-fill evidence. The background
+    timestamps (swaps last_ok/last_err/fails and the fx/chains/status/epochs blob times) move about once a minute
+    without changing any row, so folding them into the WS41 snapshot version made the ~60 s swaps poll invalidate the
+    snapshot and force an inline store rebuild on the request path."""
+    if _VER_GEN and include_bg:   # M6 (PR436): the WS41 snapshot path (include_bg=False) must NOT key on swap_gen,
+        return _version_gen()        # which every book poll bumps; it uses the content signature below. Default path byte-identical to main.
     v = H.q1("SELECT (SELECT MAX(updated) FROM swaps) AS u, (SELECT COUNT(*) FROM swaps) AS n, (SELECT COUNT(*) FROM swap_events) AS e, "
              "(SELECT COALESCE(SUM(final), 0) FROM swap_events) AS f, (SELECT COALESCE(SUM(dropped), 0) FROM swap_events) AS d") or {}
-    fl = H.fetch_log(C.SWAPS_EP)
+    fl = H.fetch_log(C.SWAPS_EP) if include_bg else None
     # WS31 item 2a: with Round 11 on, the swap cache version no longer folds the per-read swap_flag_version() (which
     # moves on every POASwap status poll, so each /api/swaps and /api/swaps/<id> copy went stale within seconds and a
     # busy detail could not be served from cache). Instead fold a flag CONTENT version that moves only when the
@@ -1430,9 +1451,20 @@ def _version():
         flagv = H.swap_flag_content_version()
     else:
         flagv = H.swap_flag_version() if hasattr(H, "swap_flag_version") else None
-    ver = (v.get("u"), v.get("n"), v.get("e"), v.get("f"), v.get("d"), fl.get("last_ok"), fl.get("last_err"), fl.get("fails"),
-           tuple(H.blob_ts(k) for k in ("fx", "chains", "status", "epochs")) if hasattr(H, "blob_ts") else None,
-           flagv)   # the host's swap flag (POAScan: each POASwap read, or the stable flag content under Round 11)
+    if include_bg:
+        ver = (v.get("u"), v.get("n"), v.get("e"), v.get("f"), v.get("d"), fl.get("last_ok"), fl.get("last_err"), fl.get("fails"),
+               tuple(H.blob_ts(k) for k in ("fx", "chains", "status", "epochs")) if hasattr(H, "blob_ts") else None,
+               flagv)   # the host's swap flag (POAScan: each POASwap read, or the stable flag content under Round 11)
+    else:
+        # PR 436 M6: row-changing evidence only. MAX(updated) cannot be used here: apply_book() upserts every listed
+        # offer with updated=now on EVERY poll (even a 304 no-change), so MAX(updated) moved about once a minute and
+        # forced a request-path rebuild. Use a content signature over the fields that actually affect the served list
+        # (status, price, lifecycle, gating, node progress), excluding updated/last_open_seen/created_ts and the other
+        # pure timestamps, so a poll that only refreshes those does not move the version.
+        sig = H.q1("SELECT COUNT(*) AS n, COALESCE(group_concat(s, char(10)), '') AS g FROM (SELECT "
+                   + _SIG_EXPR + " AS s FROM swaps ORDER BY offer_id)") or {}
+        csig = hashlib.sha1((sig.get("g") or "").encode()).hexdigest()
+        ver = (sig.get("n"), v.get("e"), v.get("f"), v.get("d"), csig, flagv)   # count + swap_events + content sig + flag content
     if _r8_or_r9():                              # WS27 item 6 / WS28 item A: fold the remembered-ingested set into the
         ver = ver + (_ingested_sig(),)           # version (Round 8 or Round 9) so a just-remembered offer cannot be omitted
     if _r10():                                   # WS29 item 2: fold the detail overlay so a cached list rebuilds when a
@@ -1681,6 +1713,283 @@ def swaps_nonblocking(now=None):
         _kick_rebuild("/api/swaps", now)   # cold cache: warm it in the background rather than only ever serving store rows
         rows = S.swaps_all()
     return _r17_serve_label(rows, now), True
+
+# WS41 (flag on only): the prebuilt, serialized full default /api/swaps list, published as ONE snapshot so the restart
+# list pregate serves it without reprojecting or reserializing every row per request (addendum 1: the full list is about
+# 2 MB and over 1,300 rows). The snapshot holds the serialized body, its rows (for deriving a filtered or paged request),
+# the ETag, the build second, whether it is the enriched copy (fresh within CACHE_TTL) or a local-store copy (always
+# stale), and a source label. Memory stays bounded to the current snapshot plus the one being built. Off by default this
+# is never touched, so every response stays byte-identical to origin/main.
+_WS41_SNAP = {"body": None, "rows": None, "etag": None, "ts": 0.0, "enriched": False, "source": None, "ver": None, "v1_off": False}
+_WS41_LOCK = threading.Lock()
+_WS41_STORE_FLIGHT = threading.Lock()                     # single-flight store build (item 5: cap store-built lists at 1)
+_WS41_STORE_WAIT = float(os.environ.get("POASCAN_WS41_STORE_WAIT_S", "2.0"))   # a loser waits this long for the winner's store build, then serves whatever snapshot exists
+_WS41_REFRESH = {"running": False, "last": 0.0}
+_WS41_REFRESH_LOCK = threading.Lock()
+
+def _ws41_etag(body):
+    return 'W/"' + hashlib.sha1(body.encode()).hexdigest()[:20] + '"'
+
+def _v1_off():
+    """PR 436 round 2 M3: True when POASwap's cached launch flag says v1 is off (code 'v1_off'), the same copy
+    server._v1_launch_off reads. Used to hide OPEN v1 offers from the prebuilt full list so the unfiltered body matches
+    what swap_filter serves for ?status=open. Read through the host door (H.swap_v1_launch_off), never a direct `..`
+    import here (the swap-boundary check forbids a host import outside host*.py). Read-only from the swapflag copy
+    POAScan already polls; a host without the hook reads off; never raises."""
+    try:
+        return bool(H.swap_v1_launch_off())
+    except Exception:
+        return False
+
+def _ws41_hide_launch_off(rows):
+    """PR 436 round 2 M3: while v1 is off, drop OPEN v1 offers from the prebuilt full list (historical v1 fills and
+    cancels stay listable), matching swap_filter's hiding so the unfiltered body and ?status=open agree. Gated the same
+    way swap_filter is (r17 on AND v1 off); off by default rows are returned unchanged. Pure; never raises."""
+    if not (_r17() and _v1_off()) or not rows:
+        return rows
+    return [r for r in rows if not (isinstance(r, dict) and r.get("status") == "open" and (r.get("version") or 1) == 1)]
+
+_WS41_VER = {"ts": 0.0, "v": None}
+_WS41_VER_LOCK = threading.Lock()
+_WS41_VER_TTL = 1.0
+
+
+def _ws41_row_version():
+    """PR 436 M6: the ROW-CHANGING swap version only (a content signature over the offer fields that affect the served
+    list, plus swap_events, the flag content, the ingested set, detail overlay and durable node-fill evidence). It
+    excludes the background fetch timestamps AND the per-poll updated/last_open_seen bumps, so neither the ~60 s swaps
+    poll nor an fx/status blob refresh invalidates the snapshot and forces a request-path rebuild. Cached ~1 s to keep
+    the aggregate/signature reads off every hot-path serve; this is safe because ws41_serve_rows overlays durable
+    fills and cancels onto every served response (see _ws41_overlay), so a fill or cancel that lands inside the cache
+    window is still never served as open."""
+    now = time.time()
+    with _WS41_VER_LOCK:
+        if _WS41_VER["v"] is not None and now - _WS41_VER["ts"] < _WS41_VER_TTL:
+            return _WS41_VER["v"]
+    v = _version(include_bg=False)
+    with _WS41_VER_LOCK:
+        _WS41_VER["ts"] = now
+        _WS41_VER["v"] = v
+    return v
+
+
+def _ws41_overlay(rows, now=None):
+    """PR 436 M6: a read-only, serve-time overlay so a fill or cancel that landed after the snapshot was built (or that
+    the single-flight loser's older snapshot predates) is never served as OPEN. Projects durable node-fill/event
+    evidence (S.project_rows) and then re-reads the current terminal status (filled/cancelled/expired/delisted) from
+    the local store for any row still shown open, overlaying it. Copies rows before mutating. Local only, a couple of
+    indexed reads, no heavy slot, no upstream read. Returns (rows, changed)."""
+    now = time.time() if now is None else now
+    if not rows:
+        return rows, False
+    before = {r.get("offer_id"): r.get("status") for r in rows if isinstance(r, dict)}
+    try:
+        out = S.project_rows(rows)   # fills from durable node-fill / final-event evidence (copies when it changes a row)
+    except Exception:
+        out = rows
+    open_ids = [r.get("offer_id") for r in out if isinstance(r, dict) and r.get("status") == "open" and r.get("offer_id")]
+    if open_ids:
+        term = {}
+        try:
+            for i in range(0, len(open_ids), 400):
+                ch = open_ids[i:i + 400]; ph = ",".join("?" * len(ch))
+                for r in H.q("SELECT offer_id, status, taker, fill_txid, fill_ts, cancel_txid FROM swaps "
+                             "WHERE status IN ('filled','cancelled','expired','delisted') AND offer_id IN (%s)" % ph, tuple(ch)):
+                    term[r["offer_id"]] = r
+        except Exception:
+            term = {}
+        if term:
+            res = []
+            for r in out:
+                if isinstance(r, dict) and r.get("status") == "open" and r.get("offer_id") in term:
+                    t = term[r["offer_id"]]; r = dict(r); r["status"] = t["status"]
+                    for k in ("taker", "fill_txid", "fill_ts"):
+                        if t.get(k) is not None and r.get(k) is None:
+                            r[k] = t[k]
+                res.append(r)
+            out = res
+    changed = any(isinstance(r, dict) and before.get(r.get("offer_id")) != r.get("status") for r in out)
+    return out, changed
+
+
+def _ws41_safe_version():
+    """PR 436 round 2 M2 / M6: the current WS41 snapshot version for folding into (and comparing against) a snapshot,
+    or None when it cannot be read (so a transient local read error degrades to time-only freshness rather than raising
+    on the serve path). With WS41 on this is the row-changing version (background timestamps excluded, cached ~1 s);
+    otherwise it falls back to the full _version()."""
+    try:
+        return _ws41_row_version() if _ws41() else _version()
+    except Exception:
+        return None
+
+def _ws41_publish(rows, enriched, source, ver=None):
+    """Serialize the full default list ONCE and publish it as the current snapshot (body, its rows and the ETag together,
+    in one swap). rows are already projected and labelled. PR 436 round 2 M3: open v1 offers are dropped here while v1 is
+    off so the unfiltered body matches ?status=open; the applied hiding state (v1_off) is stored so a flip invalidates the
+    snapshot. PR 436 round 2 M2: the list cache version at build time is stored (ver), so later durable fill/cancel
+    evidence invalidates the snapshot and a just-filled offer is never served open. Keeps memory bounded to the one
+    published snapshot."""
+    rows = _ws41_hide_launch_off(rows)
+    hide = bool(_r17() and _v1_off())
+    body = json.dumps(rows, default=str)
+    if ver is None:
+        ver = _ws41_safe_version()
+    snap = {"body": body, "rows": rows, "etag": _ws41_etag(body), "ts": time.time(), "enriched": bool(enriched),
+            "source": source, "ver": ver, "v1_off": hide}
+    with _WS41_LOCK:
+        _WS41_SNAP.update(snap)
+    return dict(snap)
+
+def ws41_snapshot():
+    """A shallow copy of the current prebuilt full-list snapshot, or None when nothing is published yet. Read only; no
+    build, no slot, no upstream read."""
+    with _WS41_LOCK:
+        if _WS41_SNAP["body"] is None:
+            return None
+        return dict(_WS41_SNAP)
+
+def _ws41_store_rows(now=None):
+    """The full default list rows from the LOCAL store only (store.swaps_all, already projected), run through the WS41
+    serve-label pass so a filled or cancelled offer is never shown open and last_open_seen is retained. No upstream read,
+    no heavy slot, never a cold synchronous rebuild."""
+    now = time.time() if now is None else now
+    return _r17_serve_label(S.swaps_all(), now)
+
+def ws41_build_store_snapshot(now=None):
+    """Single-flight (item 5): build the full default list from LOCAL store rows and publish it as a STALE snapshot
+    (source 'store'). While another store build is in flight a concurrent caller gets the snapshot that build produces, or
+    the previous one. Local only; never raises."""
+    now = time.time() if now is None else now
+    got = _WS41_STORE_FLIGHT.acquire(blocking=False)
+    if not got:
+        # another store build is in flight (item 5 single-flight): wait briefly for it, then serve its copy (or the
+        # previous one), never a second concurrent store build
+        if _WS41_STORE_FLIGHT.acquire(timeout=_WS41_STORE_WAIT):
+            _WS41_STORE_FLIGHT.release()
+        return ws41_snapshot()
+    try:
+        ver = _ws41_safe_version()   # PR 436 round 2 M2: read the version BEFORE the rows, so evidence landing during the read reliably invalidates this snapshot
+        rows = _ws41_store_rows(now)
+        return _ws41_publish(rows, enriched=False, source="store", ver=ver)
+    except Exception:
+        return ws41_snapshot()
+    finally:
+        _WS41_STORE_FLIGHT.release()
+
+def ws41_build_fresh_snapshot():
+    """Build the ENRICHED full default list (the same rows api('/api/swaps') serves: enrich, the ingested merge, the
+    detail overlay, the read-time projection and the r17 fill fields) and publish it as the fresh snapshot (enriched
+    True). Reuses the normal single-flight cache build (_cached), so no new upstream polling and the existing local-data
+    rules apply. Called only in the background; never raises."""
+    ver = _ws41_safe_version()   # PR 436 round 2 M2: read the version BEFORE the cached build, so evidence landing during the build invalidates this snapshot
+    try:
+        data, is_list, _tag = _cached("/api/swaps")   # the normal build (enrich / ingested merge / overlay), single-flight
+    except Exception:
+        return ws41_snapshot()
+    if not is_list:
+        return ws41_snapshot()
+    now = time.time()
+    rows = [S.effective(dict(r), now) for r in data]   # mirror api(): honour expiry on this copy
+    rows = S.project_rows(rows)                         # settle fills from durable evidence before serialize (never open once filled)
+    if _r17():
+        r17_fill_fields(rows)
+    return _ws41_publish(rows, enriched=True, source="live", ver=ver)
+
+def _ws41_refresh_worker():
+    try:
+        ws41_build_fresh_snapshot()
+    except Exception:
+        pass
+    finally:
+        with _WS41_REFRESH_LOCK:
+            _WS41_REFRESH["running"] = False
+            _WS41_REFRESH["last"] = time.time()
+        try:
+            rel = getattr(H, "release", None)   # a background worker releases its own SQLite connection when it ends
+            if rel: rel()
+        except Exception:
+            pass
+
+def ws41_kick_refresh(now=None):
+    """Start at most one background enriched full-list refresh (single-flight), rate limited to the existing CACHE_TTL
+    cadence, so a stale snapshot refreshes without blocking the caller and without new upstream polling. Never raises."""
+    now = time.time() if now is None else now
+    with _WS41_REFRESH_LOCK:
+        if _WS41_REFRESH["running"]:
+            return
+        if now - _WS41_REFRESH["last"] < CACHE_TTL:
+            return
+        _WS41_REFRESH["running"] = True
+    try:
+        threading.Thread(target=_ws41_refresh_worker, name="ws41-list-refresh", daemon=True).start()
+    except Exception:
+        with _WS41_REFRESH_LOCK:
+            _WS41_REFRESH["running"] = False
+
+def ws41_serve_rows(now=None):
+    """The rows the WS41 list pregate serves, plus freshness, for a full or filtered or paged request. Returns
+    (rows, body_or_None, etag_or_None, stale, source, age_s): when the current snapshot is the fresh enriched copy and
+    under CACHE_TTL it is not stale and body/etag are the prebuilt serialized full list; otherwise it is served stale (a
+    previous snapshot or a store-built one) and a background refresh is kicked. With no snapshot yet, a store snapshot is
+    built single-flight. Returns None only when no local rows can be read (the caller keeps today's 503). Local only; never
+    an upstream read, never a heavy slot."""
+    now = time.time() if now is None else now
+    cur_ver = _ws41_safe_version()        # PR 436 round 2 M2: the current list cache version (durable fills/cancels folded in)
+    cur_hide = bool(_r17() and _v1_off())  # PR 436 round 2 M3: the current v1-off hiding state
+    snap = ws41_snapshot()
+    if snap is None:
+        snap = ws41_build_store_snapshot(now)
+        ws41_kick_refresh(now)
+    if snap is None or snap.get("rows") is None:
+        return None
+    # PR 436 round 2 M2/M3: the published snapshot is invalid once durable evidence advanced (a fill or cancel landed) or
+    # the v1-off launch state flipped since it was built. Rebuild it from the LOCAL store (projected through swaps_all, so
+    # a filled or cancelled offer is never served open, and the current v1-off hiding applied), serve it stale, and kick
+    # the enriched refresh at once (bypassing the CACHE_TTL cooldown). Never an upstream read, never a heavy slot.
+    invalid = ((cur_ver is not None and snap.get("ver") is not None and snap.get("ver") != cur_ver)
+               or (snap.get("v1_off") != cur_hide))
+    if invalid:
+        snap2 = ws41_build_store_snapshot(now)
+        if snap2 is not None and snap2.get("rows") is not None:
+            snap = snap2
+        with _WS41_REFRESH_LOCK:
+            _WS41_REFRESH["last"] = 0.0   # bypass the CACHE_TTL cooldown so a version/launch change refreshes immediately (still single-flight)
+        ws41_kick_refresh(now)
+    age = max(0, int(now - (snap.get("ts") or now)))
+    fresh = (bool(snap.get("enriched")) and (now - (snap.get("ts") or 0)) < CACHE_TTL
+             and (cur_ver is None or snap.get("ver") == cur_ver) and snap.get("v1_off") == cur_hide)
+    if not fresh:
+        ws41_kick_refresh(now)   # previous snapshot or store copy: refresh in the background, keep serving this one
+    # PR 436 M6: overlay durable fills and cancels onto whatever snapshot is served, so a fill or cancel that landed
+    # after this snapshot was built is never served OPEN, including to the single-flight loser that got back the older
+    # snapshot during a slow store build and to a caller inside the ~1 s version-cache window. When the overlay changed
+    # a row the body/etag are reserialized and the answer is marked stale; otherwise the prebuilt body is served as is.
+    rows, body, etag = snap["rows"], snap.get("body"), snap.get("etag")
+    ov, changed = _ws41_overlay(rows, now)
+    if changed:
+        rows = ov
+        body = json.dumps(rows, default=str)
+        etag = _ws41_etag(body)
+    stale = (not fresh) or changed
+    return (rows, body, etag, stale, snap.get("source"), age)
+
+def ws41_warm(now=None):
+    """Boot warm (item 2, flag on only): publish the first full-list snapshot from LOCAL store rows (marked stale) as
+    early as possible, then kick one background enriched refresh. No minepoa read, no heavy slot. Returns the published
+    snapshot (or None when the store cannot be read)."""
+    now = time.time() if now is None else now
+    snap = ws41_build_store_snapshot(now)
+    ws41_kick_refresh(now)
+    return snap
+
+def ws41_reset():
+    """Tests only: drop the prebuilt snapshot and the refresh single-flight state."""
+    with _WS41_LOCK:
+        _WS41_SNAP.update(body=None, rows=None, etag=None, ts=0.0, enriched=False, source=None, ver=None, v1_off=False)
+    with _WS41_REFRESH_LOCK:
+        _WS41_REFRESH["running"] = False; _WS41_REFRESH["last"] = 0.0
+    with _WS41_VER_LOCK:
+        _WS41_VER["ts"] = 0.0; _WS41_VER["v"] = None   # PR 436 M6: drop the ~1 s row-version cache
 
 def detail_lastgood_stale(oid, body_json):
     """WS33 item 3: True when a stored detail last-good copy must NOT be served because the stored offer row has moved on
