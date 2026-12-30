@@ -4038,6 +4038,12 @@ def _micro_put(key, b, hd):
 # these symbols are touched and the serialize+send runs exactly as today (byte-identical).
 _RESP_BYTES = os.environ.get("POASCAN_RESP_BYTES_CACHE", "") not in ("", "0", "false", "False")
 _RESP_BYTES_DEBUG = os.environ.get("POASCAN_RESP_BYTES_DEBUG", "") not in ("", "0", "false", "False")   # optional X-POAScan-Resp-Cache: hit|miss; default OFF so headers are byte-identical off-vs-on
+# Clean shed (POASCAN_SHED_503, default off): when the total-thread pool is full and a new connection cannot get a slot
+# within CONN_WAIT (and is not a /healthz reserve), write a real HTTP 503 with Retry-After before closing, so clients and
+# the Cloudflare edge back off cleanly instead of seeing a bare socket reset. This is the CONNECTION-LEVEL drop only, where
+# no handler runs; the existing heavy-slot 503 "server busy" (served through the handler) is untouched. Off => the exact
+# silent-close path below runs, byte-identical to main.
+_SHED_503 = os.environ.get("POASCAN_SHED_503", "") not in ("", "0", "false", "False")
 _RB_MAX = 128; _RB_MAX_BYTES = MICRO_MAX_BYTES; _RB_TOTAL_MAX = 16 * 1024 * 1024   # entry count + per-body + ~16 MB total caps (like _micro)
 _rb = {}                 # key -> (next_flip, tag, headers, pre=[b, hdr, gz])
 _rb_lock = threading.Lock()
@@ -4085,6 +4091,19 @@ class Server(ThreadingHTTPServer):
             elif is_loop and GD.loopback_health.acquire(timeout=0.5):
                 kind, sem = "loopback", GD.loopback_health
             else:
+                if _SHED_503:   # clean shed: a real 503 so clients and the Cloudflare edge back off, not a bare socket reset
+                    try:
+                        body = b'{"error":"server busy, retry shortly","code":"busy"}'
+                        request.settimeout(2)   # no handler runs here; do not let a slow reader pin this thread
+                        request.sendall(
+                            b"HTTP/1.0 503 Service Unavailable\r\n"
+                            b"Retry-After: 1\r\n"
+                            b"Content-Type: application/json\r\n"
+                            b"Connection: close\r\n"
+                            b"Cache-Control: no-store\r\n"
+                            b"Content-Length: " + str(len(body)).encode() + b"\r\n"
+                            b"\r\n" + body)
+                    except Exception: pass   # broken pipe / reset: fall through and close cleanly
                 try: self.shutdown_request(request)
                 finally: return
         with self._conn_lock: self._conn_slot[id(request)] = (kind, sem)

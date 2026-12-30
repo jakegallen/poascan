@@ -121,6 +121,7 @@ gxappend_test.py
 writelock_hot_test.py
 stuckdump_test.py
 shedcount_test.py
+shed503_test.py
 bootpeak_test.py
 bigwrite_test.py
 bloblist_test.py
