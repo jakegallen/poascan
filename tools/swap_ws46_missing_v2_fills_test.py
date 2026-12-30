@@ -367,6 +367,13 @@ H.write("INSERT OR REPLACE INTO swap_events(txid, offer_id, kind, addr, ts, json
 cp = status_on_every_path(D7)
 check("MF1 final swap-cancel: STATUS is cancelled on every path " + json.dumps(cp),
       all(v == "cancelled" for v in cp.values()))
+# item B: a cancel revert reads as a plain cancel (Cancelled label, money_moved false), not Settling / money true
+pdc = A.project_detail({"offer": raw(D7), "events": []})["offer"]
+srdc = (A.stored_row_detail(D7) or {}).get("offer", {})
+enc = next((r for r in A.enrich(S.project_rows([raw(D7)])) if r.get("offer_id") == D7), {})
+for _nm, _row in (("project_detail", pdc), ("stored_row_detail", srdc), ("enrich", enc)):
+    check("B %s cancel: Cancelled label + money_moved false (st=%s label=%s mm=%s)" % (_nm, _row.get("status"), _row.get("state_label"), _row.get("money_moved")),
+          _row.get("status") == "cancelled" and _row.get("state_label") == "Cancelled" and _row.get("money_moved") is False)
 
 # ============================ MF2: a FAILED escrow-refund read (real hook) writes no WS46 evidence ============================
 _real_hook = H.escrow_refunds_result
@@ -405,6 +412,24 @@ v1o = hx("b0", 5); seed(v1o, status="expired", last_open_seen=NOW - 10000, expir
 S.record_node_fill(v1o, hx("f", 5), "poa1t", NOW, "r", source="ws46-backfill", now=NOW)
 sl1 = next((r for r in A._r17_serve_label([raw(v1o)]) if r.get("offer_id") == v1o), {})
 check("MF3 a real non-thin v1 offer body still wins on the snapshot path", sl1.get("version") == 1)
+
+# ============================ item A (carried): stored_row_detail reads v2/attested on a COLD db (before enrich) ============================
+wipe(); S.ws46_ensure_table()
+try: A._V2_SEEN.clear()   # cold v2-seen memory, so the overlay is the only v2 signal for the stored-row detail
+except Exception: pass
+seed(D7, status="expired", last_open_seen=NOW - 10000, expires_ts=NOW - 5000)   # thin/missing body
+I._ws46_backfill(NOW)
+srdA = (A.stored_row_detail(D7) or {}).get("offer", {})
+check("A stored_row_detail reads version 2 + attested on a cold DB (before any enrich) " + json.dumps({k: srdA.get(k) for k in ("version", "release_mode", "version_confirmed")}),
+      srdA.get("version") == 2 and srdA.get("release_mode") == "attested")
+check("A version_confirmed is consistent (not False) when WS46 evidence confirms v2", srdA.get("version_confirmed") is not False)
+wipe(); S.ws46_ensure_table()
+try: A._V2_SEEN.clear()
+except Exception: pass
+v1a = hx("b0", 8); seed(v1a, status="expired", last_open_seen=NOW - 10000, expires_ts=NOW - 5000); seed_offer_body(v1a, V1BODY)
+S.record_node_fill(v1a, hx("f", 8), "poa1t", NOW, "r", source="ws46-backfill", now=NOW)
+srdV1 = (A.stored_row_detail(v1a) or {}).get("offer", {})
+check("A a real non-thin v1 body still reads v1 on stored_row_detail", srdV1.get("version") == 1)
 
 # ============================ FLAG OFF: byte-identical candidate selection / writes / diagnostics ============================
 _real = HP.swap_ws46_missing_v2_fills_on

@@ -1421,6 +1421,14 @@ def stored_row_detail(oid, now=None):
     offer.setdefault("release_mode", "attested" if ver == 2 else "receipt")
     if not confirmed:
         offer["version_confirmed"] = False
+    if _ws46():
+        # WS46 item 6/MF A: the stored-row detail (served directly before enrich warms the v2-seen memory) must agree with
+        # the list / WS41 snapshot. Apply the SAME shared overlay: a WS46-evidence thin/missing-body offer reads version 2
+        # + release_mode attested, and durable evidence confirms the version so the unconfirmed marker is dropped. A real
+        # non-thin v1 offer body still wins (the overlay leaves it v1, keeping version_confirmed False as derived).
+        _ws46_version_overlay([offer])
+        if offer.get("version") == 2 and ver != 2:
+            offer.pop("version_confirmed", None)
     try:
         _apply_v2_outcome([offer], _safe_params(), now)   # local read-time state_label (Settling / Released / Refunded); no upstream read
     except Exception:

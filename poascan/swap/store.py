@@ -465,7 +465,13 @@ def _ws46_revert(r, b, refund, cancelled, now):
         out["status"] = "cancelled"
         if b.get("cancel_txid") and not out.get("cancel_txid"):
             out["cancel_txid"] = b["cancel_txid"]
-        out.pop("state_label", None)   # the serve label pass / STATE_LABEL maps cancelled -> Cancelled
+        # Item B: a cancelled WS46 row is a plain cancel, no money moved. Clear the projected node_state='filled' so the
+        # downstream enrich passes (settle sets money_moved False for a non-filled row; _apply_v2_outcome skips a row that
+        # is neither status nor node_state 'filled') do not relabel it Settling / money_moved true, and set the normal
+        # Cancelled label explicitly for the store-level paths that run no serve-label recompute.
+        out["node_state"] = None
+        out["state_label"] = "Cancelled"   # matches api.STATE_LABEL['cancelled']
+        out["money_moved"] = False
         out.pop("outcome", None)
         return out
     out["status"] = _ws46_pre_repair_status(b, now)   # escrow refund: back to the pre-repair book status, not filled
