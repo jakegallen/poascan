@@ -61,8 +61,10 @@ def check(name, ok):
 DASH = (chr(0x2014), chr(0x2013))
 def nodash(s): return not any(c in (s or "") for c in DASH)
 
-# Deterministic background refresh: no real thread (mirrors the WS43 test); synchronous builds are called directly.
-A_api.ws41_kick_refresh = lambda now=None: None
+# Deterministic background refresh: no real thread (mirrors the WS43 test); synchronous builds are called directly. The
+# kick is counted so the follow-up-refresh wiring (item 4) can be observed.
+_kick = {"n": 0}
+A_api.ws41_kick_refresh = lambda now=None: _kick.__setitem__("n", _kick["n"] + 1)
 A_api._WS43_BG_WAIT_S = 0.5
 
 MAKER = "poa1" + "m" * 38
@@ -229,20 +231,31 @@ check("item1: a filled row carries fill_epoch (from the light index), fee_poa, m
 h = TH("/api/v1/swaps"); h._swap_list_pregate()
 check("item1: the list serves X-Stale false (a fresh enriched snapshot, not a store copy)", hdr_of(h).get("X-Stale") != "true")
 
-# ===================== item 2: the /swaps page warmer SHARES the snapshot and never blocks on _rc_build =====================
+# ===================== item 2 (fix 1): swapclient.offers() REACHES ws44_page_offers (the shared build), not _cached =====================
 reset_all(); H.write("DELETE FROM swaps"); H.write("DELETE FROM swap_events")
 OW = hx("bb", 1)
 seed(OW, status="open")
 A_api.ws41_build_fresh_snapshot()   # a current enriched copy now lives in _rc
+_page = {"n": 0}; _cachedn = {"n": 0}
+_opage, _ocached = SW.ws44_page_offers, A_api._cached
+def _spy_page(now=None):
+    _page["n"] += 1; return _opage(now)
+def _spy_cached(path):
+    _cachedn["n"] += 1; return _ocached(path)
+SW.ws44_page_offers = _spy_page   # swapclient calls `from . import swap as _SW; _SW.ws44_page_offers()` -> this
+A_api._cached = _spy_cached
 lk = A_api._rc_build.setdefault("/api/swaps", threading.Lock())
-lk.acquire()   # hold the build lock: a warmer that competed on _cached would block here
+lk.acquire()   # hold the build lock: a warmer that competed on _cached would block here (or at least call _cached)
 try:
     t0 = time.time()
     rows = SC.offers()
     dt = time.time() - t0
 finally:
     lk.release()
-check("item2: swapclient.offers() returns the shared snapshot WITHOUT blocking on the held _rc_build lock",
+    SW.ws44_page_offers = _opage; A_api._cached = _ocached
+check("item2 (fix1): swapclient.offers() actually REACHED ws44_page_offers (not dead code falling through to _cached)",
+      _page["n"] >= 1 and _cachedn["n"] == 0)
+check("item2 (fix1): offers() returned the shared snapshot WITHOUT blocking on the held _rc_build lock",
       row_in(rows, OW) is not None and dt < 0.3)
 check("item2: ws44_page_offers returns the enriched rows directly (shared build, no competing _cached)",
       row_in(A_api.ws44_page_offers(), OW) is not None)
@@ -262,6 +275,29 @@ check("item2: the book-poll build ADOPTS the existing current-row-version _rc co
       payload is not None and payload[1] and rebuilt is False)
 check("item2: the adopted copy keeps its ORIGINAL built_ts (old is never relabelled new)", abs((built_ts or 0) - _ts0) < 0.001)
 check("item2: ws44 counters recorded the adoption", A_api.ws44_stats().get("adopted_rc") > before)
+
+# ===================== item 2 (fix 2a): after a book poll the page peek still accepts the adopted _rc copy (no 2 s spin) =====================
+reset_all(); H.write("DELETE FROM swaps"); H.write("DELETE FROM swap_events")
+OP = hx("bc", 1)
+seed(OP, status="open")
+A_api.ws41_build_fresh_snapshot()
+H.write("UPDATE swaps SET last_open_seen=last_open_seen+1, updated=updated+1 WHERE offer_id=?", (OP,))   # book poll: swap_gen moves, rows do not
+bust_ver()
+t0 = time.time()
+rows = A_api.ws44_page_offers()
+dt = time.time() - t0
+check("item2 (fix2a): the page peek accepts the row-version-matched _rc copy after a book poll (no full-wait spin)",
+      row_in(rows, OP) is not None and dt < 0.3)
+
+# ===================== item 2 (fix 2b): a cancel after the _rc build is never returned OPEN (the serve-time overlay is applied) =====================
+reset_all(); H.write("DELETE FROM swaps"); H.write("DELETE FROM swap_events")
+OC = hx("bd", 1)
+seed(OC, status="open")
+A_api.ws41_build_fresh_snapshot()   # _rc holds OC OPEN
+H.write("UPDATE swaps SET status='cancelled', cancel_txid=?, updated=? WHERE offer_id=?", (hx("cd", 1), 1_900_000_500, OC))
+le = A_api._ws44_last_enriched(time.time())
+check("item2 (fix2b): _ws44_last_enriched overlays terminal status, so the cancelled offer is NOT returned open",
+      (row_in(le, OC) or {}).get("status") == "cancelled")
 
 # ===================== item 3: a slow upstream run is bounded by POASCAN_WS44_UPSTREAM_BUDGET_S and still publishes enriched =====================
 reset_all(); H.write("DELETE FROM swaps"); H.write("DELETE FROM swap_events")
@@ -288,6 +324,61 @@ finally:
 check("item3: the 0.3 s upstream budget stopped starting new reads (far fewer than the 25 open offers)", _intents["n"] <= 2)
 check("item3: the build still finished promptly, not after 25 x 0.5 s", dt < 3.0)
 check("item3: it still published an enriched live snapshot", snap is not None and snap.get("enriched") is True and snap.get("source") == "live")
+
+# ===================== item 3 (fix 3): a thin-body open v2 offer KNOWN via the seen set gets a real reservation (not fail-closed) =====================
+# _apply_v2_seen must run BEFORE reservation: an open offer with NO archived body detects v1, but is known v2 (the seen
+# set from a prior build). With the buggy order (reservation before seen) it stayed takeable:false / reservation_stale.
+reset_all(); H.write("DELETE FROM swaps"); H.write("DELETE FROM swap_events")
+OT = hx("be", 1)
+seed(OT, status="open")           # no archived swap-offer body -> _apply_versions detects v1
+A_api._v2_seen_add(OT)            # but a prior build remembered it as v2
+_of2, _oi2 = H.swap_v2_reservation_fields, H.swap_v2_intents
+H.swap_v2_reservation_fields = lambda intents, chain, exp, now: {"takeable": True, "reservation_state": "free"}
+H.swap_v2_intents = lambda oid: []   # a GOOD read (not None, not stale)
+try:
+    snap = A_api.ws41_build_fresh_snapshot()
+finally:
+    H.swap_v2_reservation_fields, H.swap_v2_intents = _of2, _oi2
+_rt = row_in(snap.get("rows"), OT)
+check("item3 (fix3): the seen-tagged thin-body open v2 offer is v2 and got a REAL reservation (seen ran before reservation)",
+      _rt is not None and _rt.get("version") == 2 and _rt.get("reservation_state") == "free" and _rt.get("takeable") is True
+      and _rt.get("reservation_stale") is not True)
+
+# ===================== item 4 (fix 4): the follow-up refresh survives the worker finally (not clobbered) =====================
+# 4a: the pending-flag mechanism directly: _ws44_followup records pending; the worker-finally consumer kicks ONCE and clears it.
+with A_api._WS44_FOLLOWUP_LOCK:
+    A_api._WS44_FOLLOWUP["last"] = 0.0; A_api._WS44_FOLLOWUP["pending"] = False
+A_api._ws44_followup(time.time())
+k0 = _kick["n"]
+A_api._ws44_followup_consume()
+check("item4 (fix4a): a pending follow-up kicks exactly one single-flight refresh from the worker finally", _kick["n"] == k0 + 1)
+check("item4 (fix4a): the pending flag is cleared after the consume (no repeat kick)", A_api._WS44_FOLLOWUP.get("pending") is False)
+k1 = _kick["n"]; A_api._ws44_followup_consume()
+check("item4 (fix4a): a second consume with nothing pending does not kick again", _kick["n"] == k1)
+# 4b: a row-version change DURING the build arranges the follow-up, and the worker finally runs it AFTER clearing running.
+reset_all(); H.write("DELETE FROM swaps"); H.write("DELETE FROM swap_events")
+with A_api._WS44_FOLLOWUP_LOCK:
+    A_api._WS44_FOLLOWUP["last"] = 0.0; A_api._WS44_FOLLOWUP["pending"] = False
+seed(hx("ac", 1), status="open")
+inv0 = A_api.ws44_stats().get("invalidated_after_publish"); k0 = _kick["n"]
+_orig_build_f = A_api._build
+def _racing_build_f(path):
+    d = _orig_build_f(path)
+    if path == "/api/swaps":
+        seed(hx("ac", 2), status="open")   # a NEW offer moves the row version DURING the build
+        bust_ver()                          # expire the ~1 s row-version cache so the post-build read sees it
+    return d
+A_api._build = _racing_build_f
+with A_api._WS41_REFRESH_LOCK:
+    A_api._WS41_REFRESH["running"] = True   # as ws41_kick_refresh sets it before spawning the one worker
+try:
+    A_api._ws41_refresh_worker()            # run the single background worker synchronously (build + finally)
+finally:
+    A_api._build = _orig_build_f
+check("item4 (fix4b): a mid-build row-version change recorded invalidated_after_publish",
+      A_api.ws44_stats().get("invalidated_after_publish") > inv0)
+check("item4 (fix4b): the worker finally ran the follow-up kick AFTER clearing running (not clobbered)",
+      _kick["n"] > k0 and A_api._WS41_REFRESH["running"] is False)
 
 # ===================== item 6 / f: a durable fill after the snapshot is never served open (overlay still holds under WS44) =====================
 reset_all(); H.write("DELETE FROM swaps"); H.write("DELETE FROM swap_events")
@@ -343,6 +434,15 @@ try:
 finally:
     os.environ["POASCAN_WS44_ENRICHED_REBUILD"] = "1"
 check("WS44 is back on after the flag-off section", A_api._ws44())
+
+# ===================== item 5 (fix 5): server._ws44_srv() gates on WS41 + WS43 + WS44 (no diag leak with WS43 off) =====================
+os.environ["POASCAN_WS43_SWAPS_FRESHNESS"] = "0"   # WS44 still "1", but WS43 off -> WS44 is NOT effective
+try:
+    check("fix5: with WS43 off, swap.api._ws44() is off (WS44 only effective with WS43+WS41)", not A_api._ws44())
+    check("fix5: server._ws44_srv() ALSO reads off (no diagnostics.swap_ws44 leak), matching _ws44()", not SV._ws44_srv())
+finally:
+    os.environ["POASCAN_WS43_SWAPS_FRESHNESS"] = "1"
+check("fix5: both back on after restoring WS43", A_api._ws44() and SV._ws44_srv())
 
 check("no em or en dash in this test", nodash(open(os.path.join(ROOT, "tools/swap_ws44_enriched_rebuild_test.py"), encoding="utf-8").read()))
 

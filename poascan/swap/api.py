@@ -64,13 +64,22 @@ def enrich(rows, detail=False):
         fbs = S.fill_bodies([r.get("offer_id") for r in rows]) if hasattr(S, "fill_bodies") else {}
         _apply_versions(rows, bodies, fbs)
         if ws44:
-            _apply_v2_reservation(rows)   # WS44 item 3: run reservation FIRST so the explorer reads cannot starve its shared upstream budget; stripped from any row the settlement passes then move off open
+            if r10:
+                _apply_v2_seen(rows)      # WS44 item 3: tag remembered v2 BEFORE reservation so a known thin/missing-body v2 offer is covered (not left fail-closed takeable:false)
+            _apply_v2_reservation(rows)   # WS44 item 3: reservation FIRST (shared upstream budget priority), over archived + seen open v2 rows
         _apply_explorer(rows, bodies, refunds, r8=r8, r10=r10, detail=detail)
         _apply_node_filled(rows, refunds)
         if r8:
             _apply_round8_fill_link(rows, fev, refunds)   # WS27 item 3: taker/fill_ts from the stored (non-final) swap-fill event, plus the 1/1 takes derivation
         if r10:
             _apply_v2_seen(rows)   # WS29 item 2: remember v2 offers and never emit v1 for a known one again (before the v2 passes read version)
+        if ws44:
+            # WS44 item 3: any open offer _apply_explorer just upgraded thin->v2 missed the reservation pass above; read
+            # it now within the SAME shared upstream budget (only the still-missing open v2 rows, so already-covered
+            # offers are never re-read). A row the settlement passes moved off open v2 keeps no reservation fields
+            # (_ws44_strip_reservation below drops them), so the field set matches the non-WS44 order exactly.
+            _apply_v2_reservation([r for r in rows if r.get("version") == 2 and r.get("status") == "open"
+                                   and "takeable" not in r and "reservation_state" not in r])
     for r in rows:
         tl = [dict(event=EVENT.get(e["kind"], e["kind"]), ts=e["ts"], txid=e["txid"]) for e in ev.get(r["offer_id"], [])]
         if r.get("status") == "expired" and r.get("expires_ts"): tl.append(dict(event="expired", ts=r["expires_ts"]))
@@ -1955,6 +1964,7 @@ def _ws41_refresh_worker():
         with _WS41_REFRESH_LOCK:
             _WS41_REFRESH["running"] = False
             _WS41_REFRESH["last"] = time.time()
+        _ws44_followup_consume()   # WS44 item 4 (no-op off-flag / no pending): run AFTER running is cleared so the kick is not clobbered
         try:
             rel = getattr(H, "release", None)   # a background worker releases its own SQLite connection when it ends
             if rel: rel()
@@ -2056,7 +2066,7 @@ def ws41_reset():
     with _WS44_ADOPT_LOCK:
         _WS44_ADOPT.update(ts=0.0, rowver=None)
     with _WS44_FOLLOWUP_LOCK:
-        _WS44_FOLLOWUP["last"] = 0.0
+        _WS44_FOLLOWUP["last"] = 0.0; _WS44_FOLLOWUP["pending"] = False
     with _WS44_LOG_LOCK:
         _WS44_LOG["last"] = 0.0
     with _WS44_STATS_LOCK:
@@ -2367,7 +2377,7 @@ _log44 = logging.getLogger("swap.ws44")
 _WS44_UP = threading.local()   # per-build upstream wall-clock deadline (monotonic) + spent accumulator; set ONLY inside a WS44 bg enriched build
 _WS44_ADOPT = {"ts": 0.0, "rowver": None}   # the row version of the last real enriched _rc build, tied to its built_ts (Part 2 adoption)
 _WS44_ADOPT_LOCK = threading.Lock()
-_WS44_FOLLOWUP = {"last": 0.0}   # rate-limit the ONE follow-up refresh when the row version moved during a build (Part 4)
+_WS44_FOLLOWUP = {"last": 0.0, "pending": False}   # rate-limit (last) the ONE follow-up refresh, and a pending flag the refresh worker's finally consumes AFTER it clears running (Part 4)
 _WS44_FOLLOWUP_LOCK = threading.Lock()
 _WS44_PAGE_WAIT_S = max(0.0, float(os.environ.get("POASCAN_WS44_PAGE_WAIT_S", "2.0") or "2.0"))   # the /swaps page warmer waits this long for the shared build
 _WS44_POLL_S = 0.05
@@ -2477,31 +2487,61 @@ def _ws44_strip_reservation(rows):
 def _ws44_followup(now=None):
     """WS44 item 4: the row version moved DURING the enriched build, so the just-published snapshot is already behind.
     Keep today's safe behavior (ws41_serve_rows sees the version mismatch, serves stale and store-rebuilds) AND arrange
-    ONE immediate follow-up enriched refresh, at most once per CACHE_TTL cadence, so the list does not stay in store mode.
-    The current refresh worker is still marked running (it resets in its finally after this returns), so we cannot kick a
-    second here; instead clear the cooldown and the row-version cache so the very next serve kicks the ONE single-flight
-    worker immediately. Never raises."""
+    ONE immediate follow-up enriched refresh, at most once per CACHE_TTL cadence. This runs INSIDE the refresh worker's
+    try (via _ws43_build_fresh_snapshot), and the worker's finally sets _WS41_REFRESH['last']=time.time() AFTER us, which
+    would clobber any cooldown clear we made here. So we only RECORD a pending follow-up (rate-limited); the worker's
+    finally consumes it AFTER it clears running, clearing the cooldown and kicking the ONE single-flight refresh. The
+    row-version cache is dropped now so the next serve recomputes it and sees the change. Never raises."""
     now = time.time() if now is None else now
     with _WS44_FOLLOWUP_LOCK:
         if now - _WS44_FOLLOWUP["last"] < CACHE_TTL:
             return
         _WS44_FOLLOWUP["last"] = now
+        _WS44_FOLLOWUP["pending"] = True
     try:
-        with _WS41_REFRESH_LOCK:
-            _WS41_REFRESH["last"] = 0.0
         with _WS41_VER_LOCK:
             _WS41_VER["ts"] = 0.0; _WS41_VER["v"] = None
     except Exception:
         pass
 
+def _ws44_followup_consume():
+    """WS44 item 4: called from _ws41_refresh_worker's finally AFTER it clears running. When a follow-up is pending (the
+    row version moved during the just-finished build, rate-limited once per cadence by _ws44_followup), clear the refresh
+    cooldown and kick the ONE single-flight refresh so the list does not stay in store mode. No-op off-flag / no pending.
+    Never raises."""
+    if not _ws44():
+        return
+    with _WS44_FOLLOWUP_LOCK:
+        pend = _WS44_FOLLOWUP.get("pending")
+        _WS44_FOLLOWUP["pending"] = False
+    if not pend:
+        return
+    try:
+        with _WS41_REFRESH_LOCK:
+            _WS41_REFRESH["last"] = 0.0   # the cadence cap was already enforced in _ws44_followup; allow the one kick now
+        ws41_kick_refresh()
+    except Exception:
+        pass
+
 def _ws44_peek_enriched(now):
-    """WS44 item 2: a pure PEEK at a fresh, current-version enriched /api/swaps copy already in _rc (via cached_fresh,
-    which never builds and never takes a slot), post-processed exactly as api('/api/swaps') does (S.effective is applied
-    inside cached_fresh; then project_rows and the r17 fill fields). None when no fresh current copy exists."""
-    fr = cached_fresh("/api/swaps")
-    if fr is None or not fr[1]:
+    """WS44 item 2: a pure PEEK at a fresh enriched /api/swaps copy already in _rc (no build, no slot). The copy is
+    accepted when it is under CACHE_TTL AND either its full version matches _version() OR (a book poll moved swap_gen
+    but not the rows) the WS44 adopt row version recorded for THIS entry still matches _ws41_safe_version() -- so a
+    routine book poll does not force the page warmer to spin the full wait. S.effective honours read-time expiry, then
+    _ws41_overlay projects durable fills and re-reads the current terminal status so a filled or cancelled offer is NEVER
+    returned open. None when no acceptable copy exists."""
+    ver = _version()
+    with _rc_lock:
+        hit = _rc.get("/api/swaps")
+    if not (hit and hit[2] and hit[2][1] and now - hit[0] < CACHE_TTL):
         return None
-    rows = S.project_rows(fr[0])
+    if hit[1] != ver:
+        with _WS44_ADOPT_LOCK:
+            a_ts, a_rv = _WS44_ADOPT["ts"], _WS44_ADOPT["rowver"]
+        if not (a_ts == hit[0] and a_rv is not None and a_rv == _ws41_safe_version()):
+            return None
+    rows = [S.effective(dict(r), now) for r in hit[2][0]]
+    rows, _ = _ws41_overlay(rows, now)   # project durable fills + re-read terminal status: never serve filled/cancelled as open
     if _r17():
         r17_fill_fields(rows)
     return rows
@@ -2509,13 +2549,14 @@ def _ws44_peek_enriched(now):
 def _ws44_last_enriched(now):
     """WS44 item 2: the LAST enriched /api/swaps copy in _rc, even when its version has moved on (a book poll), so the
     page never falls back to a store copy where it had enriched rows before. _rc only ever holds enriched copies (store
-    snapshots live in _WS41_SNAP, not _rc). Post-processed as api() does. None when _rc never held an enriched copy."""
+    snapshots live in _WS41_SNAP, not _rc). S.effective then _ws41_overlay (durable fills + terminal re-read), so a
+    cancelled or filled offer is never returned open. None when _rc never held an enriched copy."""
     with _rc_lock:
         hit = _rc.get("/api/swaps")
     if not (hit and hit[2] and hit[2][1]):
         return None
     rows = [S.effective(dict(r), now) for r in hit[2][0]]
-    rows = S.project_rows(rows)
+    rows, _ = _ws41_overlay(rows, now)
     if _r17():
         r17_fill_fields(rows)
     return rows

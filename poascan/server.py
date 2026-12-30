@@ -386,12 +386,13 @@ def _ws41_srv():
         return False
 
 def _ws44_srv():
-    """WS44: POASCAN_WS44_ENRICHED_REBUILD on (exact "1"). Used only to gate surfacing SW.ws44_stats() in /api/status
-    diagnostics; the swap serving behavior is gated inside the swap module (_ws44()). Off by default so the diag body is
-    byte-identical to origin/main (the swap_ws44 key is absent)."""
+    """WS44: the swap module's _ws44() gate mirrored here (WS41 on AND WS43 freshness on AND WS44 enriched-rebuild on).
+    Used only to gate surfacing SW.ws44_stats() in /api/status diagnostics; the swap serving behavior is gated inside the
+    swap module (_ws44()). Must match _ws44() so the diag body is byte-identical to origin/main whenever WS44 is not
+    actually effective (e.g. WS43 off): the swap_ws44 key is then absent."""
     try:
         from . import swapv2 as _SV2
-        return _SV2.ws44_enriched_rebuild_on()
+        return bool(_ws41_srv() and _SV2.ws43_swaps_freshness_on() and _SV2.ws44_enriched_rebuild_on())
     except Exception:
         return False
 

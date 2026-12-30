@@ -60,8 +60,8 @@ def offers(status=None):
     remote, or on any failure, the normal path runs and the result is byte-identical."""
     if not REMOTE:
         try:
-            from .swap import api as _SA
-            shared = _SA.ws44_page_offers()
+            from . import swap as _SW   # the swap PACKAGE (poascan.swap.__init__ exports ws44_page_offers); NOT the api() function
+            shared = _SW.ws44_page_offers()
             if shared is not None:
                 return shared if not status else [r for r in shared if r.get("status") == status]
         except Exception:
