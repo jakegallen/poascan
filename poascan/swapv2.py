@@ -153,6 +153,46 @@ def ws43_swaps_freshness_on():
     return os.environ.get("POASCAN_WS43_SWAPS_FRESHNESS", "0") == "1"
 
 
+def ws44_enriched_rebuild_on():
+    """WS44 (let the WS43 enriched swaps rebuild complete under live load): POASCAN_WS44_ENRICHED_REBUILD on. Like the
+    WS35..WS43 flags it is NOT gated under POASCAN_SWAP_V2. On ONLY for the exact string "1" (no strip, no case fold, and
+    NOT "true"): "true", "0", "2", "on" and unset all read off. This flag only ever takes effect WHEN BOTH
+    POASCAN_WS41_RESTART_SWAPS and POASCAN_WS43_SWAPS_FRESHNESS are also on (the WS44 work lives entirely inside the WS43
+    freshness path); _ws44() in swap/api.py enforces that pairing. Off by default, so every server response, header,
+    status code, cache entry and boot order is byte-identical to origin/main (the light once-per-build epoch index, the
+    shared-build page path, the upstream budget, the honest follow-up refresh and the ws44 counters are all absent). It
+    assumes the WS35..WS43 flags are on, as they are live."""
+    return os.environ.get("POASCAN_WS44_ENRICHED_REBUILD", "0") == "1"
+
+
+def epoch_close_resolver(close_triples, cur_len, cur_last, epochs_closed, seen):
+    """WS44 item 1 (pure, no DB and no upstream read): build a once-per-build resolver ts -> network epoch from the close
+    archive, reproducing host_poascan.epoch_of_ts EXACTLY without touching _heavy / _bg_heavy / _epoch_rows_build.
+    close_triples are (close_ts, g, epoch) across every segment, where g is the lifetime close number (segments.gkey) used
+    only as the stable tiebreak so equal close seconds sort as epoch_rows_all sorts them. cur_len / cur_last are the
+    current segment's close count and last epoch; epochs_closed is status.epochs_closed; seen is min(status.as_of,
+    status read ts). The resolver: sorted (close_ts, g), bisect_right on close_ts, the epoch at that index (never 0 for a
+    genesis/cut close -> None), and after the newest close the current OPEN epoch (cur_last + 1) only when
+    epochs_closed == cur_len and seen >= ts, else None. A falsy ts or an empty archive is None."""
+    import bisect
+    triples = sorted(close_triples, key=lambda x: (x[0], x[1]))
+    closes = [t[0] for t in triples]
+    epochs = [t[2] for t in triples]
+    def resolve(ts):
+        if not ts:
+            return None
+        if not closes:
+            return None
+        k = bisect.bisect_right(closes, int(ts))
+        if k < len(closes):
+            ep = int(epochs[k])
+            return ep if ep else None   # never 0: a genesis/cut close is not a fill epoch
+        if cur_len == 0 or cur_last is None:
+            return None
+        return int(cur_last) + 1 if epochs_closed == cur_len and seen >= ts else None
+    return resolve
+
+
 # ---------------- WS31 item 3a: SDK/CLI version notice (the ONE place the version constants live) ----------------
 # POASwap does not publish these live, so POAScan owns them. sdk_min_supported is the currently published SDK (0.9.4)
 # so today's installs are never refused; sdk_latest is the version this PR ships (0.10.0). POAScan ships no separate CLI,

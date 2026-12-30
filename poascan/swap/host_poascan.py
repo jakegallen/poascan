@@ -236,6 +236,49 @@ def swap_ws43_swaps_freshness_on():
     order stay byte-identical to origin/main. From the shared helper."""
     from .. import swapv2 as _V2
     return _V2.ws43_swaps_freshness_on()
+def swap_ws44_enriched_rebuild_on():
+    """WS44: whether the enriched-swaps-rebuild-under-load work (the light once-per-build epoch index, the shared-build
+    /swaps page path, the upstream budget, the honest follow-up refresh and the ws44 counters) is on
+    (POASCAN_WS44_ENRICHED_REBUILD, exact "1"). Like the WS35..WS43 hooks it is NOT gated under POASCAN_SWAP_V2, and it
+    only takes effect when the WS41 restart-swaps AND WS43 freshness flags are also on (enforced by _ws44() in swap/api.py).
+    A host without this hook reads off, so every copy, header, status code and the boot order stay byte-identical to
+    origin/main. From the shared helper."""
+    from .. import swapv2 as _V2
+    return _V2.ws44_enriched_rebuild_on()
+def epoch_close_index():
+    """WS44 item 1: a once-per-build resolver ts -> network epoch read SOLELY from analytics.epochs_raw() (light=True,
+    cached; it never waits for a _heavy or _bg_heavy slot, never walks paychannels and never runs _epoch_rows_build)
+    across every segment, plus the status blob for the open-epoch rule. enrich() fetches this ONCE before the filled-row
+    loop and reuses it for every fill, so enrich acquires ZERO heavy slots even under full saturation (unlike the per-row
+    epoch_of_ts, which goes through _A.epoch_rows_all()/_A.epoch_rows()). Reproduces epoch_of_ts semantics EXACTLY via the
+    shared pure resolver (sorted (close_ts, g), bisect_right, never 0 for a genesis/cut close, the current open epoch only
+    when status.epochs_closed == the current segment's close count and the status read saw ts). An empty archive or a
+    missing status blob yields a resolver that returns None for every ts (no exception). Never raises."""
+    import datetime as _dt
+    from .. import segments as _S, swapv2 as _V2
+    sel = _S.selected()
+    triples = []
+    cur_len = 0; cur_last = None
+    for n in _S.NUMBERS:
+        with _S.use(n):
+            raw = _A.epochs_raw() or []
+        for e in raw:
+            try:
+                ep = int(e["epoch"]); ct = int(e["ts"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            triples.append((ct, _S.gkey(ep, n), ep))
+        if n == sel:
+            cur_len = len(raw)
+            if raw:
+                try: cur_last = int(raw[-1]["epoch"])
+                except (KeyError, TypeError, ValueError): cur_last = None
+    st, read_ts = _db.get_blob("status")
+    st = st or {}
+    try: as_of = int(_dt.datetime.fromisoformat(str(st.get("as_of")).replace("Z", "+00:00")).timestamp())
+    except Exception: as_of = None
+    seen = min([x for x in (as_of, read_ts) if x] or [0])
+    return _V2.epoch_close_resolver(triples, cur_len, cur_last, st.get("epochs_closed"), seen)
 import threading as _threading
 _fill_seen_lock = _threading.Lock()
 _fill_seen = {}   # (addr, fill_id) -> last seen second, so the SAME fill does not re-invalidate the SAME address (WS37)

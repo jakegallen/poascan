@@ -28,6 +28,16 @@ def enrich(rows, detail=False):
     ch = S.chains(); ev = S.events_all(); marks = H.tx_marks([r.get("fill_txid") for r in rows]); rs = S.receipt_signed(); fs = S.fill_submitted()
     refunds = H.escrow_refunds() if hasattr(H, "escrow_refunds") else {}
     ep = getattr(H, "epoch_of_ts", None)   # optional host hook: network epoch of a ledger timestamp
+    ws44 = _ws44()
+    ep_index = None
+    if ws44:
+        # WS44 item 1: ONE light close-index read for the whole build (solely from epochs_raw, no _heavy/_bg_heavy), reused
+        # for every filled row instead of the per-row heavy epoch_of_ts. On a host without the hook, or a read error, fall
+        # back to the per-row ep() below (still correct, just heavy) so a fill_epoch is never silently wrong.
+        _cidx = getattr(H, "epoch_close_index", None)
+        if _cidx is not None:
+            try: ep_index = _cidx()
+            except Exception: ep_index = None
     ST.correct(rows)
     on = getattr(H, "swap_v2_on", None)   # WS9 (POASCAN_SWAP_V2): a host without the hook, or the flag off, skips every v2 pass
     flag = bool(on and on())              # off by default: when off the version/explorer/node-filled passes are skipped and the rows are byte-identical
@@ -53,6 +63,8 @@ def enrich(rows, detail=False):
         bodies = S.offer_bodies([r.get("offer_id") for r in rows])
         fbs = S.fill_bodies([r.get("offer_id") for r in rows]) if hasattr(S, "fill_bodies") else {}
         _apply_versions(rows, bodies, fbs)
+        if ws44:
+            _apply_v2_reservation(rows)   # WS44 item 3: run reservation FIRST so the explorer reads cannot starve its shared upstream budget; stripped from any row the settlement passes then move off open
         _apply_explorer(rows, bodies, refunds, r8=r8, r10=r10, detail=detail)
         _apply_node_filled(rows, refunds)
         if r8:
@@ -78,7 +90,10 @@ def enrich(rows, detail=False):
         t = _verified(ch, r.get("taker"))
         if t: r["taker_chains"] = t
         if r.get("status") == "filled":
-            r["fill_epoch"] = ep(r.get("fill_ts")) if ep else None   # always on fills: null when the epoch is not determinable
+            if ws44 and ep_index is not None:
+                r["fill_epoch"] = ep_index(r.get("fill_ts"))   # WS44 item 1: the once-per-build light index (zero heavy slots)
+            else:
+                r["fill_epoch"] = ep(r.get("fill_ts")) if ep else None   # always on fills: null when the epoch is not determinable
             if r.get("fee_bp") is not None and r.get("poa"): r["fee_poa"] = round(r["poa"] * r["fee_bp"] / 10000, 6)
             mk = marks.get(r.get("fill_txid"))
             if mk:
@@ -119,7 +134,10 @@ def enrich(rows, detail=False):
         pr = _safe_params()
         _apply_v2_outcome(rows, pr)        # S11.1: a v2 "filled" is refunded/settling/released, not always Released
         _apply_v2_attestation(rows, pr)    # S11.2: v2 attestation progress and the held landing warning
-        _apply_v2_reservation(rows)        # S11.3: reservation state and takeable for open v2 offers (on-demand node read)
+        if ws44:
+            _ws44_strip_reservation(rows)  # WS44 item 3: reservation already ran first; drop its fields from rows no longer open v2
+        else:
+            _apply_v2_reservation(rows)    # S11.3: reservation state and takeable for open v2 offers (on-demand node read)
     if _r17():
         # WS37 item 6 (flag off: skipped, no field, byte-identical): fill_value_usd on every filled row = the paid amount
         # (want) multiplied by the USD price per unit of the paid asset, preferring the price recorded at fill time
@@ -255,10 +273,12 @@ def _apply_v2_reservation(rows, now=None):
     budget = _reserve_budget_s()
     start = time.monotonic()
     harden = _hardening()
+    ws44 = _ws44()
     stale = getattr(H, "V2_INTENTS_STALE", None)
-    if harden:
-        # WS34 item 3: read non-dust offers first and rotate cache misses round-robin, so 25 dust offers cannot starve a
-        # real offer's reservation check. Same V2_INTENTS_MAX cap and POASCAN_V2_RESERVE_BUDGET_S budget as before.
+    if harden or ws44:
+        # WS34 item 3 / WS44 item 3: read non-dust offers first and rotate cache misses round-robin, so 25 dust offers
+        # cannot starve a real offer's reservation check AND an offer skipped past the cap in one build is read in a later
+        # one. Same V2_INTENTS_MAX cap and POASCAN_V2_RESERVE_BUDGET_S budget as before.
         order = _v2_reservation_order([r for r in rows if r.get("version") == 2 and r.get("status") == "open"])
     else:
         order = [r for r in rows if r.get("version") == 2 and r.get("status") == "open"]
@@ -266,8 +286,11 @@ def _apply_v2_reservation(rows, now=None):
     for r in order:
         if read >= V2_INTENTS_MAX: break
         if budget and read and time.monotonic() - start >= budget: break   # wall-clock budget (default off): stop starting new soft reads, first row always read
+        if ws44 and read and _ws44_up_over(): break   # WS44 item 3: the shared build upstream budget elapsed; start no new read
         read += 1
+        _t = time.monotonic()
         intents = get(r.get("offer_id"))
+        _ws44_up_add(time.monotonic() - _t)
         if harden and stale is not None and intents is stale:
             # WS34 item 3: a past-TTL or failed intents read fails closed, so a reserved offer is never shown takeable.
             r["reservation_stale"] = True
@@ -554,7 +577,11 @@ def _apply_explorer(rows, bodies, refunds, now=None, r8=False, r10=False, detail
         fresh = not (xpeek and xpeek(key))
         if fresh and budget[0] <= 0:
             return None            # over budget: do not start a NEW fetch (a cached copy would have been free)
+        if fresh and _ws44_up_over():
+            return None            # WS44 item 3: the shared build upstream budget elapsed; start no NEW read (a cached copy was free)
+        _t = time.monotonic()
         tx = _capped(lambda: explorer(key))
+        _ws44_up_add(time.monotonic() - _t)
         if fresh:
             budget[0] -= 1
         if tx is _CAP:   # WS34 C1: the read overran the cap; leave the row to the stored copy / a later build
@@ -569,7 +596,11 @@ def _apply_explorer(rows, bodies, refunds, now=None, r8=False, r10=False, detail
         fresh = not (npeek and npeek(key))
         if fresh and budget[0] <= 0:
             return (False, None)
+        if fresh and _ws44_up_over():
+            return (False, None)   # WS44 item 3: the shared build upstream budget elapsed; treat as a budget skip
+        _t = time.monotonic()
         nb = _capped(lambda: node(key))
+        _ws44_up_add(time.monotonic() - _t)
         if fresh:
             budget[0] -= 1
         if nb is _CAP:   # WS34 C1: overran the cap; treat as a budget skip so the row keeps its stored status
@@ -2021,6 +2052,19 @@ def ws41_reset():
         _WS43_STORE_FB["last"] = 0.0
     with _WS43_OPEN_LOCK:
         _WS43_OPEN.update(ts=0.0, los=None, ids=None)
+    # WS44 state (inert when the WS44 flag is off, so resetting it is a no-op off-flag)
+    with _WS44_ADOPT_LOCK:
+        _WS44_ADOPT.update(ts=0.0, rowver=None)
+    with _WS44_FOLLOWUP_LOCK:
+        _WS44_FOLLOWUP["last"] = 0.0
+    with _WS44_LOG_LOCK:
+        _WS44_LOG["last"] = 0.0
+    with _WS44_STATS_LOCK:
+        for _k in ("built_fresh", "adopted_rc", "lock_timeout", "analytics_busy", "exception", "store_fallback",
+                   "invalidated_after_publish"):
+            _WS44_STATS[_k] = 0
+        for _k in ("last_build_ms", "max_build_ms", "last_upstream_ms", "last_outcome", "last_outcome_ts", "last_err"):
+            _WS44_STATS[_k] = None
 
 # ============================ WS43 (flag on AND WS41 on only): keep the snapshot current under load ============================
 # The WS41 refresh worker published whatever _cached("/api/swaps") handed back as a FRESH enriched snapshot (ts=now,
@@ -2095,19 +2139,36 @@ def _ws43_rebuild_list(wait_s):
     _version() after the build, so a swap_gen bump DURING the build never discards the completed build. Does NOT touch
     _cached, so every non-WS43 caller is byte-identical. Background worker only; never raises."""
     path = "/api/swaps"
+    ws44 = _ws44()
     now = time.time(); ver = _version()
     with _rc_lock:
         hit = _rc.get(path)
         if hit and hit[1] == ver and now - hit[0] < CACHE_TTL and hit[2] and hit[2][1]:
+            if ws44: _ws44_record("adopted_rc")
             return hit[2], False, hit[0]   # a current-version copy already exists: publish it with its ORIGINAL ts, no rebuild
+        adopt_hit = None
+        if ws44 and hit and hit[2] and hit[2][1] and now - hit[0] < CACHE_TTL:
+            # WS44 item 2: the FULL version moved (a book poll bumped swap_gen) but the ROW version is unchanged, so this
+            # cached enriched copy still reflects the current rows. Adopt it with its ORIGINAL built_ts (never relabel old
+            # as new) rather than rebuild under a saturated pool. Tied to the entry's built_ts so a copy some other path
+            # built (whose row version we did not record) is never wrongly adopted.
+            with _WS44_ADOPT_LOCK:
+                a_ts, a_rv = _WS44_ADOPT["ts"], _WS44_ADOPT["rowver"]
+            if a_ts == hit[0] and a_rv is not None and a_rv == _ws41_safe_version():
+                adopt_hit = hit
+        if adopt_hit is not None:
+            _ws44_record("adopted_rc")
+            return adopt_hit[2], False, adopt_hit[0]
         lk = _rc_build.setdefault(path, threading.Lock())
     got = lk.acquire(timeout=max(0.0, wait_s))   # MUST-FIX 3: bounded WAIT on the build lock, not a non-blocking give-up
     if not got:
+        if ws44: _ws44_record("lock_timeout")
         return None, False, None
     try:
         with _rc_lock:
             hit = _rc.get(path)
             if hit and hit[1] == ver and time.time() - hit[0] < CACHE_TTL and hit[2] and hit[2][1]:
+                if ws44: _ws44_record("adopted_rc")
                 return hit[2], False, hit[0]   # another thread rebuilt the current version while we waited: publish it with its ts
         bg = getattr(H, "analytics_background", None)
         if bg:
@@ -2115,6 +2176,13 @@ def _ws43_rebuild_list(wait_s):
             except Exception: pass
         afast = getattr(H, "analytics_fast", None)
         abusy = getattr(H, "AnalyticsBusy", None) or ()
+        _t0 = time.monotonic()
+        _prev_dl = getattr(_WS44_UP, "deadline", None); _prev_sp = getattr(_WS44_UP, "spent", None)
+        if ws44:
+            # WS44 item 3: bound the on-demand upstream reads inside this background enriched build to a wall-clock budget,
+            # shared by _apply_explorer and _apply_v2_reservation. Once it elapses they start no new read (fail closed on
+            # uncached v2 takeable) and the build publishes from whatever landed. Add NO new minepoa requests.
+            _WS44_UP.deadline = time.monotonic() + _ws44_upstream_budget_s(); _WS44_UP.spent = 0.0
         try:
             # MUST-FIX 3 (re-review): bound the build end to end. Background mode alone leaves analytics.cached doing an
             # UNBOUNDED _bg_heavy + _heavy acquire, so AnalyticsBusy was unreachable and the worker blocked for as long as
@@ -2124,16 +2192,32 @@ def _ws43_rebuild_list(wait_s):
             with (afast(wait_s) if afast else contextlib.nullcontext()):
                 data, is_list = _build(path)
         except abusy:
+            if ws44: _ws44_record("analytics_busy")
             return None, False, None   # pool saturated past the budget: the caller falls back to the store copy instead of blocking
-        except Exception:
+        except Exception as e:
             with _rc_lock:
                 if _rc.get(path) is None:
                     _rc_build.pop(path, None)   # an unknown-id build must not leave its lock behind (mirrors _cached)
+            if ws44:
+                # WS44 item 4: never swallow an unexpected build exception silently; record it and log the class + message
+                # (class name only in the counter, no secrets) rate-limited.
+                _ws44_record("exception", err=type(e).__name__)
+                _ws44_log("WS44 enriched swaps rebuild raised %s: %s" % (type(e).__name__, e))
             return None, False, None
+        finally:
+            if ws44:
+                up_ms = (getattr(_WS44_UP, "spent", 0.0) or 0.0) * 1000.0
+                _WS44_UP.deadline = _prev_dl; _WS44_UP.spent = _prev_sp
+                _WS44_UP._up_ms = up_ms   # carried out to the built_fresh record below
         tag = 'W/"' + hashlib.sha1(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()[:20] + '"'
         built_ts = time.time()
         with _rc_lock:
             _rc_store(path, (built_ts, ver, (data, is_list, tag)))   # stored under the version read at entry; a swap_gen bump during the build does not discard it
+        if ws44:
+            with _WS44_ADOPT_LOCK:
+                _WS44_ADOPT["ts"] = built_ts; _WS44_ADOPT["rowver"] = _ws41_safe_version()
+            _ws44_record("built_fresh", build_ms=(time.monotonic() - _t0) * 1000.0,
+                         upstream_ms=getattr(_WS44_UP, "_up_ms", None))
         return (data, is_list, tag), True, built_ts
     finally:
         lk.release()
@@ -2147,10 +2231,12 @@ def _ws43_build_fresh_snapshot():
     past the budget, falls back WITHIN the budget to a store-built STALE snapshot (so new offers and current timestamps
     still appear and the refresh flag clears) instead of blocking. Logs a skipped rebuild rate-limited. Background only;
     never raises."""
+    ws44 = _ws44()
     ver = _ws41_safe_version()   # round 2 M2 ordering: read the row version BEFORE the build so evidence landing during it invalidates this snapshot
     payload, rebuilt, built_ts = _ws43_rebuild_list(_WS43_BG_WAIT_S)
     if payload is None or not payload[1]:
         _ws43_log("WS43 enriched swaps refresh could not rebuild (build lock held or analytics busy); serving from the local store")
+        if ws44: _ws44_record("store_fallback")
         _ws43_store_fallback()
         return ws41_snapshot()
     data = payload[0]
@@ -2161,7 +2247,15 @@ def _ws43_build_fresh_snapshot():
         r17_fill_fields(rows)
     # MUST-FIX 2: stamp the snapshot with the copy's ORIGINAL build second, not now, so a found (not freshly built) copy
     # keeps its true age and goes stale on schedule instead of looking brand-new.
-    return _ws41_publish(rows, enriched=True, source="live", ver=ver, ts=built_ts)
+    snap = _ws41_publish(rows, enriched=True, source="live", ver=ver, ts=built_ts)
+    if ws44:
+        # WS44 item 4: if a fill/cancel moved the row version DURING the build, this snapshot is already behind. Keep
+        # today's safe behavior (ws41_serve_rows serves stale + store-rebuilds on the version mismatch) AND arrange ONE
+        # immediate follow-up enriched refresh (at most once per cadence) so the list does not stay in store mode.
+        if _ws41_safe_version() != ver:
+            _ws44_record("invalidated_after_publish")
+            _ws44_followup(now)
+    return snap
 
 def _ws43_open_read(now=None):
     """WS43 items 3 and 4 (flag on; WS41 on): ONE bounded, memoized (~_WS43_OPEN_TTL s) LOCAL read of the currently-open
@@ -2255,6 +2349,205 @@ def _ws43_kick_refresh_now(now=None):
         ws41_kick_refresh(now)
     except Exception:
         pass
+
+# ============================ WS44 (flag on AND WS43 on AND WS41 on): let the enriched rebuild complete under load =====
+# At 31caa0cc, with WS41+WS43 on, GET /api/v1/swaps served 100% stale store copies because enrich() called the host's
+# epoch_of_ts per filled row (~384/build) and epoch_of_ts goes through analytics.epoch_rows_all()/epoch_rows(), which
+# acquire _bg_heavy (cap 1) + _heavy (cap 2). Under saturation every filled row blocked for the full analytics wait while
+# holding _rc_build["/api/swaps"], so the single-flight refresh and the /swaps page warmer (swapclient.offers ->
+# _cached) both timed out and fell back to the store. WS44, behind POASCAN_WS44_ENRICHED_REBUILD (exact "1") and only when
+# WS41+WS43 are also on: (1) a LIGHT once-per-build epoch index read solely from epochs_raw() so enrich acquires ZERO
+# heavy slots; (2) the /swaps page warmer SHARES the one build instead of starting its own, and _ws43_rebuild_list adopts
+# an already-fresh _rc copy whose ROW version matches even when a book poll moved swap_gen; (3) a bounded upstream
+# wall-clock budget inside the bg build, reservation reads first and rotated; (4) honest freshness plus a single
+# follow-up refresh when the version moved mid-build and no silent exception swallow; (5) cheap in-memory counters; (6)
+# the request path stays free of heavy slots / rebuilds / upstream reads and the bg refresh stays single-flight. Off by
+# default none of this is reached and every response, header, status code and the boot order stay byte-identical.
+_log44 = logging.getLogger("swap.ws44")
+_WS44_UP = threading.local()   # per-build upstream wall-clock deadline (monotonic) + spent accumulator; set ONLY inside a WS44 bg enriched build
+_WS44_ADOPT = {"ts": 0.0, "rowver": None}   # the row version of the last real enriched _rc build, tied to its built_ts (Part 2 adoption)
+_WS44_ADOPT_LOCK = threading.Lock()
+_WS44_FOLLOWUP = {"last": 0.0}   # rate-limit the ONE follow-up refresh when the row version moved during a build (Part 4)
+_WS44_FOLLOWUP_LOCK = threading.Lock()
+_WS44_PAGE_WAIT_S = max(0.0, float(os.environ.get("POASCAN_WS44_PAGE_WAIT_S", "2.0") or "2.0"))   # the /swaps page warmer waits this long for the shared build
+_WS44_POLL_S = 0.05
+_WS44_LOG = {"last": 0.0}
+_WS44_LOG_LOCK = threading.Lock()
+_WS44_LOG_TTL = 30.0
+_WS44_STATS_LOCK = threading.Lock()
+_WS44_STATS = {"built_fresh": 0, "adopted_rc": 0, "lock_timeout": 0, "analytics_busy": 0, "exception": 0,
+               "store_fallback": 0, "invalidated_after_publish": 0, "last_build_ms": None, "max_build_ms": None,
+               "last_upstream_ms": None, "last_outcome": None, "last_outcome_ts": None, "last_err": None}
+
+def _ws44():
+    """WS44: whether the enriched-rebuild-under-load work is on, via the host hook, AND only when WS43 (hence WS41) is
+    also on (the WS44 work lives entirely inside the WS43 freshness path). A host without the hook, or WS43 off, reads
+    off, so the light epoch index, the shared-build page path, the upstream budget, the follow-up refresh and the ws44
+    counters are all absent and every copy stays byte-identical to origin/main."""
+    if not _ws43():
+        return False
+    f = getattr(H, "swap_ws44_enriched_rebuild_on", None)
+    return bool(f()) if f else False
+
+def _ws44_upstream_budget_s():
+    """WS44 item 3: the total wall-clock budget for the on-demand upstream reads in one WS44 background enriched build
+    (POASCAN_WS44_UPSTREAM_BUDGET_S, default 3.0 s). A non-positive or unparseable value reads as the 3.0 s default."""
+    try:
+        v = float(os.environ.get("POASCAN_WS44_UPSTREAM_BUDGET_S", "3.0") or "3.0")
+    except ValueError:
+        return 3.0
+    return v if v > 0 else 3.0
+
+def _ws44_up_over():
+    """WS44 item 3: True only when a WS44 background enriched BUILD set an upstream wall-clock deadline and it has elapsed.
+    The request path and every off-flag / non-WS44-build path never set the deadline, so this reads False there and the
+    upstream readers behave byte-identically."""
+    dl = getattr(_WS44_UP, "deadline", None)
+    return dl is not None and time.monotonic() >= dl
+
+def _ws44_up_add(dt):
+    """WS44 item 5: accumulate upstream read time for the current WS44 build (no-op outside a WS44 build). Cheap."""
+    cur = getattr(_WS44_UP, "spent", None)
+    if cur is not None:
+        _WS44_UP.spent = cur + dt
+
+def _ws44_record(outcome, build_ms=None, upstream_ms=None, err=None):
+    """WS44 item 5: bump the lock-protected in-memory counters (zero DB writes). err is an exception CLASS NAME only,
+    never a message or secret. Never raises."""
+    with _WS44_STATS_LOCK:
+        if outcome in _WS44_STATS:
+            _WS44_STATS[outcome] += 1
+        _WS44_STATS["last_outcome"] = outcome
+        _WS44_STATS["last_outcome_ts"] = time.time()
+        if build_ms is not None:
+            _WS44_STATS["last_build_ms"] = int(build_ms)
+            if _WS44_STATS["max_build_ms"] is None or build_ms > _WS44_STATS["max_build_ms"]:
+                _WS44_STATS["max_build_ms"] = int(build_ms)
+        if upstream_ms is not None:
+            _WS44_STATS["last_upstream_ms"] = int(upstream_ms)
+        if err is not None:
+            _WS44_STATS["last_err"] = str(err)[:64]
+
+def ws44_stats():
+    """WS44 item 5 (read-only, zero DB writes): a lock-protected copy of the WS44 counters plus the current snapshot
+    state (snap_source / snap_enriched / snap_age_s). Safe whatever the flag; off-flag the counters stay at their initial
+    zeros. The server surfaces this in guard telemetry and the rate-limited log line folds a compact summary."""
+    with _WS44_STATS_LOCK:
+        out = dict(_WS44_STATS)
+    try:
+        snap = ws41_snapshot()
+    except Exception:
+        snap = None
+    if snap is not None:
+        out["snap_source"] = snap.get("source")
+        out["snap_enriched"] = bool(snap.get("enriched"))
+        out["snap_age_s"] = max(0, int(time.time() - (snap.get("ts") or time.time())))
+    else:
+        out["snap_source"] = None; out["snap_enriched"] = False; out["snap_age_s"] = None
+    return out
+
+def _ws44_log(msg):
+    """WS44 item 4: surface a swallowed/failed enriched refresh at a rate-limited WARNING (at most once per _WS44_LOG_TTL),
+    folding a compact ws44_stats summary. Standard-library logging only (no host import, keeps the swap boundary clean).
+    Never raises."""
+    now = time.time()
+    with _WS44_LOG_LOCK:
+        if now - _WS44_LOG["last"] < _WS44_LOG_TTL:
+            return
+        _WS44_LOG["last"] = now
+    try:
+        s = ws44_stats()
+        _log44.warning("%s | ws44 built_fresh=%s adopted=%s lock_timeout=%s busy=%s exc=%s store_fb=%s last_err=%s",
+                       msg, s.get("built_fresh"), s.get("adopted_rc"), s.get("lock_timeout"), s.get("analytics_busy"),
+                       s.get("exception"), s.get("store_fallback"), s.get("last_err"))
+    except Exception:
+        pass
+
+def _ws44_strip_reservation(rows):
+    """WS44 item 3: reservation ran at the TOP of the enriched build (before the settlement passes) so its bounded
+    upstream reads get the budget first. A row that the settlement passes then moved off 'open' (or that is not v2) must
+    not keep the reservation-only fields, which the non-WS44 order (reservation AFTER settlement) would never have added.
+    Pop them so the output field set matches the original order. Pure; never raises."""
+    for r in rows:
+        if r.get("version") == 2 and r.get("status") == "open":
+            continue
+        for k in ("reservation_state", "reserved_until", "reservation_take_path", "takeable", "reservation_stale"):
+            r.pop(k, None)
+
+def _ws44_followup(now=None):
+    """WS44 item 4: the row version moved DURING the enriched build, so the just-published snapshot is already behind.
+    Keep today's safe behavior (ws41_serve_rows sees the version mismatch, serves stale and store-rebuilds) AND arrange
+    ONE immediate follow-up enriched refresh, at most once per CACHE_TTL cadence, so the list does not stay in store mode.
+    The current refresh worker is still marked running (it resets in its finally after this returns), so we cannot kick a
+    second here; instead clear the cooldown and the row-version cache so the very next serve kicks the ONE single-flight
+    worker immediately. Never raises."""
+    now = time.time() if now is None else now
+    with _WS44_FOLLOWUP_LOCK:
+        if now - _WS44_FOLLOWUP["last"] < CACHE_TTL:
+            return
+        _WS44_FOLLOWUP["last"] = now
+    try:
+        with _WS41_REFRESH_LOCK:
+            _WS41_REFRESH["last"] = 0.0
+        with _WS41_VER_LOCK:
+            _WS41_VER["ts"] = 0.0; _WS41_VER["v"] = None
+    except Exception:
+        pass
+
+def _ws44_peek_enriched(now):
+    """WS44 item 2: a pure PEEK at a fresh, current-version enriched /api/swaps copy already in _rc (via cached_fresh,
+    which never builds and never takes a slot), post-processed exactly as api('/api/swaps') does (S.effective is applied
+    inside cached_fresh; then project_rows and the r17 fill fields). None when no fresh current copy exists."""
+    fr = cached_fresh("/api/swaps")
+    if fr is None or not fr[1]:
+        return None
+    rows = S.project_rows(fr[0])
+    if _r17():
+        r17_fill_fields(rows)
+    return rows
+
+def _ws44_last_enriched(now):
+    """WS44 item 2: the LAST enriched /api/swaps copy in _rc, even when its version has moved on (a book poll), so the
+    page never falls back to a store copy where it had enriched rows before. _rc only ever holds enriched copies (store
+    snapshots live in _WS41_SNAP, not _rc). Post-processed as api() does. None when _rc never held an enriched copy."""
+    with _rc_lock:
+        hit = _rc.get("/api/swaps")
+    if not (hit and hit[2] and hit[2][1]):
+        return None
+    rows = [S.effective(dict(r), now) for r in hit[2][0]]
+    rows = S.project_rows(rows)
+    if _r17():
+        r17_fill_fields(rows)
+    return rows
+
+def ws44_page_offers(now=None):
+    """WS44 item 2 (None when the flag is off -> the caller keeps its normal path, byte-identical): the full enriched
+    /api/swaps rows for the /swaps page warmer (swaprefund.page -> swapclient.offers), SHARED with the one WS44 build
+    instead of starting a competing _cached('/api/swaps') build that holds _rc_build while enrich stalls. Prefers a fresh
+    current-version enriched copy already in _rc (a pure peek, no build, no slot); else kicks the ONE shared background
+    refresh and waits a bounded time for it; else serves the LAST enriched copy (never a store copy where enriched rows
+    existed); and only when no enriched copy was ever built falls back to the local store rows. The page shows the SAME
+    rows it shows today (same post-processing api('/api/swaps') applies). Local only; never raises."""
+    if not _ws44():
+        return None
+    now = time.time() if now is None else now
+    try:
+        rows = _ws44_peek_enriched(now)
+        if rows is not None:
+            return rows
+        _ws43_kick_refresh_now(now)   # share the ONE single-flight bg refresh; never build on this (page) thread
+        deadline = time.monotonic() + _WS44_PAGE_WAIT_S
+        while time.monotonic() < deadline:
+            time.sleep(_WS44_POLL_S)
+            rows = _ws44_peek_enriched(now)
+            if rows is not None:
+                return rows
+        rows = _ws44_last_enriched(now)
+        if rows is not None:
+            return rows
+        return _ws41_store_rows(now)
+    except Exception:
+        return None
 
 def detail_lastgood_stale(oid, body_json):
     """WS33 item 3: True when a stored detail last-good copy must NOT be served because the stored offer row has moved on

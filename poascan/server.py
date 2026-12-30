@@ -385,6 +385,16 @@ def _ws41_srv():
     except Exception:
         return False
 
+def _ws44_srv():
+    """WS44: POASCAN_WS44_ENRICHED_REBUILD on (exact "1"). Used only to gate surfacing SW.ws44_stats() in /api/status
+    diagnostics; the swap serving behavior is gated inside the swap module (_ws44()). Off by default so the diag body is
+    byte-identical to origin/main (the swap_ws44 key is absent)."""
+    try:
+        from . import swapv2 as _SV2
+        return _SV2.ws44_enriched_rebuild_on()
+    except Exception:
+        return False
+
 def _ws42_srv():
     """WS42: POASCAN_WS42_OVERLOAD_RELIEF on (exact "1"). Off by default, so every server response, header, status
     code, cache entry and boot order is byte-identical to origin/main. See PR 436 for the WS41 split."""
@@ -976,6 +986,9 @@ def api(path, qs):
         # in endpoints[] above are minepoa fetch latency; page_cache.self_render_ms is POAScan's own warm-render latency.
         diag = dict(restarts=STARTS, mem_guard=GD.telemetry(), page_cache=HC.state(), sheds=APT.sheds(60),
                     note="endpoints[].p50/p95 are the upstream minepoa probe; page_cache.self_render_ms and page_cache.warm_paths are POAScan's own render latency and warm-set health; sheds counts requests turned away (503 busy, 429 rate_limited) in the last 60 min by reason and route")
+        if _ws44_srv():   # WS44 item 5 (flag off: key absent, byte-identical): the WS44 enriched-rebuild counters + snapshot state
+            try: diag["swap_ws44"] = SW.ws44_stats()
+            except Exception: pass
         return dict(endpoints=d["eps"], incidents=[dict(start=a, end=b, what=w, fails=f) for a, b, w, f in d["inc"]], anchors=d["anchors"], last_checkpoint_change=d["last_cp_change"],
                     segment=SG.CURRENT, segments=SG.all_info(), genesis_cut=SG.cut(), diagnostics=diag, **V.joins_fields()), False
     if path == "/api/telemetry":   # 6a: in-process API telemetry (per-minute counts by surface, success rate, p50/p95, top route templates)

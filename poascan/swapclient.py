@@ -54,7 +54,18 @@ def trading_status():
     try: return SS.serve() or {}
     except Exception: return {}
 def offers(status=None):
-    """/api/v1/swaps: every offer, newest activity first; status filters one state (open, filled, cancelled, expired, delisted)."""
+    """/api/v1/swaps: every offer, newest activity first; status filters one state (open, filled, cancelled, expired, delisted).
+    WS44 item 2 (in-process, flag on only): SHARE the one WS41/WS43 enriched build (swap.api.ws44_page_offers) instead of
+    starting a competing _cached('/api/swaps') build that would hold _rc_build while enrich stalls under load. Off-flag, or
+    remote, or on any failure, the normal path runs and the result is byte-identical."""
+    if not REMOTE:
+        try:
+            from .swap import api as _SA
+            shared = _SA.ws44_page_offers()
+            if shared is not None:
+                return shared if not status else [r for r in shared if r.get("status") == status]
+        except Exception:
+            pass
     try: rows = _call("/swaps") or []
     except Exception: rows = []
     return rows if not status else [r for r in rows if r.get("status") == status]
