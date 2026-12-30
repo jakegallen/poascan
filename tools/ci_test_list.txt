@@ -380,3 +380,4 @@ sec_server_guards_test.py
 swap_prepage_test.py
 swap_resp_bytes_test.py
 ws42_overload_relief_test.py
+swap_ws43_freshness_test.py

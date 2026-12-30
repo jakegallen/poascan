@@ -227,6 +227,14 @@ def swap_ws41_restart_swaps_on():
     helper."""
     from .. import swapv2 as _V2
     return _V2.ws41_restart_swaps_on()
+def swap_ws43_swaps_freshness_on():
+    """WS43: whether the keep-the-WS41-snapshot-current-under-load freshness work (honest enriched refresh, serve-time
+    last_open_seen overlay, store fallback and bounded background refresh retry) is on (POASCAN_WS43_SWAPS_FRESHNESS,
+    exact "1"). Like the WS35..WS41 hooks it is NOT gated under POASCAN_SWAP_V2, and it only takes effect when the WS41
+    restart-swaps flag is also on. A host without this hook reads off, so every copy, header, status code and the boot
+    order stay byte-identical to origin/main. From the shared helper."""
+    from .. import swapv2 as _V2
+    return _V2.ws43_swaps_freshness_on()
 import threading as _threading
 _fill_seen_lock = _threading.Lock()
 _fill_seen = {}   # (addr, fill_id) -> last seen second, so the SAME fill does not re-invalidate the SAME address (WS37)
