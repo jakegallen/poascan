@@ -11,7 +11,7 @@ generic User-Agent (curl, python, a fetch library) is limited per client only, n
 of client is blocked wholesale. Agents fetching a page for a person (ChatGPT-User, Claude-User, Perplexity-User) and
 people in a browser are never limited here. The first WARM_COST_S after boot a miss costs CRAWL_WARM_COST tokens, so
 crawlers back off while the cache refills. In memory only; addresses are never logged or stored."""
-import os, re, threading, time
+import os, re, threading
 from . import clientip as CIP
 from . import visits as VS
 from .agentapi import Limiter

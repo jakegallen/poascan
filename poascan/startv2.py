@@ -6,7 +6,6 @@ a plug, not supported apps sit behind Something else. Then: Runs code apps get C
 its network note); chat apps a three point strip (join on minepoa.org, add minepoa's connector with the key warning, paste
 the prompt); not supported apps one line and the apps that can.
 Static markup plus static/startv2.js and static/startv2.css. POAScan never sees, asks for or links a key."""
-import json
 from html import escape as _e
 
 def E(s): return _e(str(s), quote=True)

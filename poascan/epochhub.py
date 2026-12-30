@@ -4,7 +4,6 @@ Hero: a finished ring (the epoch number, its close time), the Story chart (answe
 Agents paid, Median reward, Settled) each with the last 16 closes as a sparkline. Module: Payouts (20 rows, offset paging, header sort), Record (the close
 record as one short table) and Forum (the most replied public threads in the window, only when there are any). Each tab is its own URL
 (/epoch/N, ?tab=record, ?tab=forum). No header CSV link: the CSV route stays at /api/v1/epoch/N/rewards.csv. Data is what the page already read."""
-import time
 from html import escape as E
 from . import analytics as A, kit as KIT, segments as SG, closepause as CPZ, marks as MK, market as X, epochstory as EST_, topics as _TOP, scoresort as SS
 from .ui import *

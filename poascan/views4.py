@@ -1,5 +1,5 @@
 """Batch 4: leaderboard tabs (sortable, identicons, CSV)."""
-import time, collections
+import collections
 from html import escape as E
 from . import db, analytics as A, agents as G
 from .ui import *
