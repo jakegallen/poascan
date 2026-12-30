@@ -15,7 +15,7 @@ def release():
 from .. import analytics as _A
 cached = _A.cached
 analytics_fast = _A.fast
-analytics_background = _A.background   # WS43: a background refresh worker marks itself so its heavy reads take a bg slot, not a request slot
+analytics_background = _A.background   # WS43: a background refresh worker marks itself so its heavy reads are capped to ONE heavy slot (it does NOT avoid the request pool)
 AnalyticsBusy = _A.Busy
 
 # ---- network facts the module needs from the core indexer ----

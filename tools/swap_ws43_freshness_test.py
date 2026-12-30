@@ -296,7 +296,7 @@ _orig_bg = getattr(H, "analytics_background", None)
 H.analytics_background = lambda: (_bg_calls.__setitem__("n", _bg_calls["n"] + 1), _orig_bg() if _orig_bg else None)[1]
 try:
     s = A_api.ws41_build_fresh_snapshot()   # a clean build: it must run and mark the thread background
-    check("MF3: a real background build runs and marks the thread background (bg slot, not a request slot)",
+    check("MF3: a real background build runs and marks the thread background (heavy reads capped to one slot)",
           s is not None and s.get("enriched") is True and _bg_calls["n"] >= 1)
 finally:
     if _orig_bg is not None: H.analytics_background = _orig_bg
@@ -313,6 +313,46 @@ try:
           payload is None and rebuilt is False and 0.45 <= dt < 2.0)
 finally:
     lk.release()
+
+# ===================== MF3 (re-review): a SATURATED heavy pool bounds the refresh and falls back to the store =====================
+# Both analytics._heavy slots held + a cold heavy read in the build: the bg refresh must raise AnalyticsBusy within the
+# budget and fall back to the store copy (never block for the whole hold, never leave the build lock or refresh flag set).
+reset_all(); H.write("DELETE FROM swaps")
+OSAT = "c4" + "f" * 62
+seed(OSAT, status="open")                            # a NEW open offer the store holds
+A_api._WS43_BG_WAIT_S = 0.5
+_orig_build2 = A_api._build
+def _cold_heavy_build(path):
+    if path == "/api/swaps":
+        # a genuinely COLD analytics heavy read: with both _heavy slots held and the fast budget it raises A.Busy (the
+        # lambda body never runs because the slot is never granted), exactly the saturated-pool condition from prod
+        A.cached("ws43_satur_probe_%d" % int(time.time() * 1000), ttl=300)(lambda: {"x": 1})()
+        return _orig_build2(path)
+    return _orig_build2(path)
+A_api._build = _cold_heavy_build
+_held = 0
+while A._heavy.acquire(blocking=False):              # drain every _heavy slot (POASCAN_HEAVY_MAX, default 2)
+    _held += 1
+try:
+    with A_api._WS41_REFRESH_LOCK:
+        A_api._WS41_REFRESH["running"] = True        # as ws41_kick_refresh sets it before spawning the one worker
+    t0 = time.time()
+    A_api._ws41_refresh_worker()                     # run the single background worker synchronously
+    dt = time.time() - t0
+    snap = SW.ws41_snapshot()
+    _bl = A_api._rc_build.get("/api/swaps")
+    check("MF3sat: the bg refresh RETURNS within ~budget under a saturated heavy pool (not blocked for the whole hold)",
+          dt < 2.0)
+    check("MF3sat: it falls back to a STORE snapshot (source store, not a live enriched copy)",
+          snap is not None and snap.get("source") == "store" and snap.get("enriched") is False)
+    check("MF3sat: the new open offer is visible in the store fallback", row_in(snap.get("rows"), OSAT) is not None)
+    check("MF3sat: the build lock is released and the refresh running flag is cleared afterward",
+          (_bl is None or not _bl.locked()) and A_api._WS41_REFRESH["running"] is False)
+finally:
+    for _ in range(_held):
+        A._heavy.release()
+    A_api._build = _orig_build2
+    A_api._WS43_BG_WAIT_S = 0.3
 
 # ===================== item 5 flag off: the overlay is absent and the original refresh behaviour is intact =====================
 os.environ["POASCAN_WS43_SWAPS_FRESHNESS"] = "0"

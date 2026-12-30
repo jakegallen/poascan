@@ -2083,9 +2083,12 @@ def _ws43_store_fallback(now=None):
 def _ws43_rebuild_list(wait_s):
     """WS43 MUST-FIX 2 + 3 (flag on; WS41 on): the honest, background enriched /api/swaps build. Mirrors _cached's lock /
     version / store discipline but (a) EXPLICITLY reports whether a real _build ran and the entry's build second, (b)
-    marks the thread as a BACKGROUND renderer (H.analytics_background: its heavy reads take a background slot, not a
-    request slot), and (c) WAITS up to wait_s for the single-flight build lock (off the request thread) so a real build
-    finishes under load instead of giving up. Returns (payload, rebuilt, built_ts): payload is (data, is_list, tag) ONLY
+    marks the thread as a BACKGROUND renderer (H.analytics_background: its heavy reads are capped to ONE heavy slot, so it
+    does not hold both against request threads) and runs _build under analytics_fast(wait_s) so both the _bg_heavy and
+    _heavy waits are bounded and a saturated pool raises AnalyticsBusy instead of blocking, and (c) WAITS up to wait_s for
+    the single-flight build lock (off the request thread) so a real build finishes under load instead of giving up. When
+    the pool stays saturated past the budget it returns no current copy, so the caller falls back to the store snapshot.
+    Returns (payload, rebuilt, built_ts): payload is (data, is_list, tag) ONLY
     when it is the CURRENT-version copy (freshly built here, or a current copy another thread just built); rebuilt is
     True only when THIS call ran _build; built_ts is the entry's ORIGINAL build second (so the caller never relabels an
     old copy as new). (None, False, None) when only a PREVIOUS copy or no copy is available. Crucially it does NOT re-read
@@ -2108,13 +2111,20 @@ def _ws43_rebuild_list(wait_s):
                 return hit[2], False, hit[0]   # another thread rebuilt the current version while we waited: publish it with its ts
         bg = getattr(H, "analytics_background", None)
         if bg:
-            try: bg()        # MUST-FIX 3: run the enriched build's analytics reads as background work (bg heavy slot), not on the request pool
+            try: bg()        # MUST-FIX 3: mark this worker background so its heavy reads are capped to ONE heavy slot (it does not avoid the request pool)
             except Exception: pass
+        afast = getattr(H, "analytics_fast", None)
         abusy = getattr(H, "AnalyticsBusy", None) or ()
         try:
-            data, is_list = _build(path)
+            # MUST-FIX 3 (re-review): bound the build end to end. Background mode alone leaves analytics.cached doing an
+            # UNBOUNDED _bg_heavy + _heavy acquire, so AnalyticsBusy was unreachable and the worker blocked for as long as
+            # the request pool stayed saturated (holding _rc_build, so the store fallback never ran). Wrapping _build in
+            # analytics_fast(wait_s) bounds BOTH waits, so a saturated pool raises AnalyticsBusy within the budget and the
+            # caller falls back to the store copy instead of blocking.
+            with (afast(wait_s) if afast else contextlib.nullcontext()):
+                data, is_list = _build(path)
         except abusy:
-            return None, False, None   # analytics still busy even as background work: the caller falls back to the store copy
+            return None, False, None   # pool saturated past the budget: the caller falls back to the store copy instead of blocking
         except Exception:
             with _rc_lock:
                 if _rc.get(path) is None:
@@ -2132,10 +2142,11 @@ def _ws43_build_fresh_snapshot():
     """WS43 MUST-FIX 2 + 3 (flag on; WS41 on): the HONEST enriched refresh. Publish the enriched full list ONLY when a
     CURRENT-version copy is in hand (freshly built here, or one another thread just built), stamped with that copy's
     ORIGINAL build second (never ts=now for an old copy, so a 25 s-old cache hit is not relabelled as 30 s-fresh). The
-    single background worker waits boundedly on the build lock and runs its analytics reads as background work, so under
-    heavy request load it completes a real build instead of falling back every cycle. When even that cannot produce a
-    current copy, fall back to a store-built STALE snapshot so new offers and current timestamps still appear, and log the
-    skip rate-limited. Background only; never raises."""
+    single background worker waits boundedly on the build lock and runs its analytics reads as background work under a
+    bounded fast budget, so under heavy request load it either completes a real build or, when the pool stays saturated
+    past the budget, falls back WITHIN the budget to a store-built STALE snapshot (so new offers and current timestamps
+    still appear and the refresh flag clears) instead of blocking. Logs a skipped rebuild rate-limited. Background only;
+    never raises."""
     ver = _ws41_safe_version()   # round 2 M2 ordering: read the row version BEFORE the build so evidence landing during it invalidates this snapshot
     payload, rebuilt, built_ts = _ws43_rebuild_list(_WS43_BG_WAIT_S)
     if payload is None or not payload[1]:
