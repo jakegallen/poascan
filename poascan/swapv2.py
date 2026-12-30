@@ -142,6 +142,17 @@ def ws41_restart_swaps_on():
     return os.environ.get("POASCAN_WS41_RESTART_SWAPS", "0") == "1"
 
 
+def ws43_swaps_freshness_on():
+    """WS43 (keep the WS41 swaps snapshot current under load): POASCAN_WS43_SWAPS_FRESHNESS on. Like the WS35..WS41 flags
+    it is NOT gated under POASCAN_SWAP_V2. On ONLY for the exact string "1" (no strip, no case fold, and NOT "true"):
+    "true", "0", "2", "on" and unset all read off. This flag only ever takes effect WHEN POASCAN_WS41_RESTART_SWAPS is
+    also on (the WS43 freshness work lives entirely inside the WS41 restart-swaps serving path); _ws43() in swap/api.py
+    enforces that pairing. Off by default, so every server response, header, status code, cache entry and boot order is
+    byte-identical to origin/main (the honest-freshness build, the serve-time last_open_seen overlay, the store fallback
+    and the background refresh retry are all absent). It assumes the WS35..WS41 flags are on, as they are live."""
+    return os.environ.get("POASCAN_WS43_SWAPS_FRESHNESS", "0") == "1"
+
+
 # ---------------- WS31 item 3a: SDK/CLI version notice (the ONE place the version constants live) ----------------
 # POASwap does not publish these live, so POAScan owns them. sdk_min_supported is the currently published SDK (0.9.4)
 # so today's installs are never refused; sdk_latest is the version this PR ships (0.10.0). POAScan ships no separate CLI,
