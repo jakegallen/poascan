@@ -17,6 +17,68 @@ COLD_JOIN_MAX = 30   # WS38 item 5: a nested cold-load join waits at most this l
 _bg_heavy = threading.BoundedSemaphore(1)   # 1.26.364: background renders hold at most one of the _heavy slots
 
 class Busy(Exception): pass   # 1.26.424: fast-mode bounded wait expired with no stale copy available
+class NoCache(Busy): pass     # WS42 item 4: a cache-only serve found no fresh entry; the handler must 503, never compute
+
+# WS42 item 4: pre-slot coalescing of in-flight heavy analytics. A request-local cache-only flag makes cached()
+# serve a fresh hit with no heavy slot and never compute, refresh or wait; a route-key reservation lets a second
+# cold caller join the first instead of taking a second slot; pre-slot waiters are bounded server-wide.
+_cacheonly = threading.local()
+_preslot_lock = threading.Lock()
+_preslot_reserve = {}    # route cache key -> Event set when the first cold request finishes
+_preslot_waiters = [0]   # pre-slot waiting requests in flight (bounded to PRESLOT_MAX)
+PRESLOT_MAX = 20
+PRESLOT_WAIT = 10.0
+
+def cache_only(on):
+    _cacheonly.on = bool(on)
+
+def _cache_only_on():
+    return getattr(_cacheonly, "on", False)
+
+def route_key(key, *args, segment=None):
+    """The exact cached() key for a segment: (key, segment) + args. `segment` is the one parsed from the request
+    query by the caller (the thread's segment is not yet applied when pre-slot coalescing runs); None falls back to
+    this thread's selected segment."""
+    return (key, S.selected() if segment is None else segment) + args
+
+def peek_fresh(key, ttl, *args, segment=None):
+    """WS42 item 4: True when (key, segment) + args has a cache entry younger than ttl. Read-only under _lock; never
+    computes, refreshes or waits. `segment` is the one parsed from the request query (pre-slot coalescing runs before
+    _get applies the thread's segment); None falls back to this thread's selected segment."""
+    k = (key, S.selected() if segment is None else segment) + args
+    with _lock:
+        hit = _cache.get(k)
+        return bool(hit and time.time() - hit[0] < ttl)
+
+def preslot_reserve(k):
+    """WS42 item 4: reserve a route cache key for the first cold request. Returns (is_first, event). The first
+    caller gets (True, event) and must call preslot_release(k) when it finishes; a later caller for the same key
+    gets (False, event) and waits on the event instead of taking a second heavy slot."""
+    with _preslot_lock:
+        ev = _preslot_reserve.get(k)
+        if ev is None:
+            _preslot_reserve[k] = threading.Event()
+            return True, _preslot_reserve[k]
+        return False, ev
+
+def preslot_release(k):
+    with _preslot_lock:
+        ev = _preslot_reserve.pop(k, None)
+    if ev is not None:
+        ev.set()
+
+def preslot_enter():
+    """Reserve one of PRESLOT_MAX server-wide pre-slot waiter slots. False (shed) when full."""
+    with _preslot_lock:
+        if _preslot_waiters[0] >= PRESLOT_MAX:
+            return False
+        _preslot_waiters[0] += 1
+        return True
+
+def preslot_leave():
+    with _preslot_lock:
+        if _preslot_waiters[0] > 0:
+            _preslot_waiters[0] -= 1
 
 class fast:
     """Bounded-wait, stale-preferring analytics mode for latency-sensitive routes (/api/summary, swap/api.py):
@@ -54,6 +116,14 @@ def cached(key, ttl=30, light=False):
     def deco(fn):
         def wrap(*a):
             k = (key, S.selected()) + a; own = True   # every cached value is per segment (segments.py)
+            if _cache_only_on():
+                # WS42 item 4: a no-slot serve must never compute, refresh or wait. A fresh hit is returned; any
+                # other state (missing, expired or evicted) raises NoCache so the handler 503s before any DB work.
+                with _lock:
+                    hit = _cache.get(k)
+                    if hit and time.time() - hit[0] < ttl:
+                        _cache.move_to_end(k); return hit[1]
+                raise NoCache("analytics cache-only miss: %s" % key)
             fw = getattr(_fast, "wait", None)
             deadline = (time.time() + fw) if fw is not None else None
             while True:

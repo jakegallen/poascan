@@ -28,6 +28,12 @@ def row(i, memo, fr, to=None, ts=1795214976, final=1, typ="transfer"):
 
 def load(*rows, source="test"):
     IX.upsert_txs([copy.deepcopy(r) for r in rows], source)
+    # WS42 (POASCAN_WS42_OVERLOAD_RELIEF): with the flag on, live token ingestion only marks the derived tables dirty
+    # and defers ONE combined replay to the atp_flush indexer job (up to ~30 s later), so a balance can lag that long.
+    # Run the deferred replay here so these fixtures assert the same materialized state with the flag on or off.
+    if os.environ.get("POASCAN_WS42_OVERLOAD_RELIEF") == "1":
+        from poascan import atpreplay as AR
+        AR.flush()
 
 def fund(*addrs, tick="MAM", amt=1000000, ts=1795174507):
     """Deploy an open ATP-20 tick and mint amt to each address, earlier than any ATP-721 op."""

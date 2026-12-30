@@ -18,6 +18,7 @@ Assumptions (easy to change: ORDERING):
 """
 import re, threading
 from . import db
+from . import ws42 as WS42
 
 ORDERING = "ts_id"
 MEMO_PREFIX = "ATP-721|"
@@ -240,12 +241,20 @@ def ingest(rows, source=""):
                    memo=memo, ts=ts, nonce=nonce, final=fin,
                    source=source or t.get("source") or st.get("source") or (prev or {}).get("source"),
                    valid=None, reason=reason)
+        rc = (not prev) or any(prev.get(k) != rec.get(k) for k in ("memo", "final", "ts", "nonce", "from_addr", "to_addr", "unit"))
+        rec["_rc"] = rc
         writes.append(rec)
-        if not prev or any(prev.get(k) != rec.get(k) for k in ("memo", "final", "ts", "nonce", "from_addr", "to_addr", "unit")):
+        if rc:
             changed = True
     if not writes:
         return 0
-    db.write("""INSERT INTO atp721_ops(txid,col,op,unit,from_addr,to_addr,file_sha,mime,total,fee,fee_tick,burn_pct,max_per_addr,title,memo,ts,nonce,final,source,valid,reason)
+    from . import atpreplay as AR   # 1.26.464: a request path source defers to the atp_flush job
+    _ws42 = WS42.on()
+    to_write = [w for w in writes if w["_rc"]] if _ws42 else writes   # WS42 item 1: write only new or changed ops
+    if to_write:
+        if _ws42:
+            AR.mark_pending()
+        db.write("""INSERT INTO atp721_ops(txid,col,op,unit,from_addr,to_addr,file_sha,mime,total,fee,fee_tick,burn_pct,max_per_addr,title,memo,ts,nonce,final,source,valid,reason)
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(txid) DO UPDATE SET
         col=COALESCE(excluded.col, atp721_ops.col),
@@ -266,12 +275,13 @@ def ingest(rows, source=""):
         nonce=COALESCE(excluded.nonce, atp721_ops.nonce),
         final=MAX(atp721_ops.final, excluded.final),
         source=COALESCE(excluded.source, atp721_ops.source)""",
-             [(w["txid"], w["col"], w["op"], w["unit"], w["from_addr"], w["to_addr"], w["file_sha"], w["mime"],
-               w["total"], w["fee"], w["fee_tick"], w["burn_pct"], w["max_per_addr"], w["title"], w["memo"],
-               w["ts"], w["nonce"], w["final"], w["source"], w["valid"], w["reason"]) for w in writes], many=True)
-    if changed or any(not known.get(w["txid"]) for w in writes):
-        from . import atpreplay as AR   # 1.26.464: a request path source defers to the atp_flush job
-        if source in AR.DEFER_SOURCES: AR.defer()
+                 [(w["txid"], w["col"], w["op"], w["unit"], w["from_addr"], w["to_addr"], w["file_sha"], w["mime"],
+                   w["total"], w["fee"], w["fee_tick"], w["burn_pct"], w["max_per_addr"], w["title"], w["memo"],
+                   w["ts"], w["nonce"], w["final"], w["source"], w["valid"], w["reason"]) for w in to_write], many=True)
+    needs = bool(to_write) if _ws42 else (changed or any(not known.get(w["txid"]) for w in writes))
+    if needs:
+        if _ws42: AR.defer()                       # WS42: one combined replay through atp_flush, never per-job
+        elif source in AR.DEFER_SOURCES: AR.defer()
         else: AR.replay()
     return len(writes)
 

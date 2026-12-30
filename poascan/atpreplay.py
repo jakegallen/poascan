@@ -4,12 +4,45 @@ ATP-721 mint fees debit the minter's unofficial ATP-20 balance (LabLeak 3218). A
 combined replay is cheap at the current size. Both atp20.replay and atp721.replay call
 this so a later ATP-20-only rebuild cannot wipe the fee burns.
 """
-import threading, time
+import threading, time, json
 from . import db
 from . import atp20 as T20
 from . import atp721 as T721
+from . import ws42 as WS42
 
 LOCK = threading.Lock()
+WS42_BATCH = 200   # WS42 item 1: a diff-based replay writes at most this many rows per transaction, releasing db._wlock between batches
+
+
+def _ws42_apply(table, pk_cols, all_cols, desired):
+    """WS42 item 1: bring a derived table to `desired` by writing only the difference. Current rows are read and
+    diffed OUTSIDE the write lock; inserts and changed rows go through INSERT OR REPLACE and gone rows through
+    DELETE, both in <=WS42_BATCH batches. Each db.write takes and releases db._wlock on its own, so the lock is
+    freed between batches and a waiting writer (a live close ingest, a swaps update) runs between them. The table
+    is never emptied first, so a reader never sees a momentarily empty table. desired: {pk_tuple: full_tuple}."""
+    cur = {}
+    for r in db.q("SELECT " + ", ".join(all_cols) + " FROM " + table):
+        cur[tuple(r[c] for c in pk_cols)] = tuple(r[c] for c in all_cols)
+    upsert = [v for k, v in desired.items() if cur.get(k) != v]
+    delete = [k for k in cur if k not in desired]
+    ins = "INSERT OR REPLACE INTO " + table + "(" + ", ".join(all_cols) + ") VALUES(" + ",".join("?" * len(all_cols)) + ")"
+    for i in range(0, len(upsert), WS42_BATCH):
+        db.write(ins, upsert[i:i + WS42_BATCH], many=True); time.sleep(0)
+    where = " AND ".join(c + "=?" for c in pk_cols)
+    for i in range(0, len(delete), WS42_BATCH):
+        db.write("DELETE FROM " + table + " WHERE " + where, delete[i:i + WS42_BATCH], many=True); time.sleep(0)
+
+
+def _ws42_ops(table, results):
+    """WS42 item 1: update atp20_ops / atp721_ops valid+reason, writing only the rows whose (valid, reason) differ
+    from what is stored, in <=WS42_BATCH batches with the lock released between them. The ops rows themselves are
+    inserted by ingest(); this only refreshes the replay verdict, so no row is deleted here."""
+    if not results:
+        return
+    cur = {r["txid"]: (r["valid"], r["reason"]) for r in db.q("SELECT txid, valid, reason FROM " + table)}
+    changed = [(v, rsn, tid) for tid, v, rsn in results if cur.get(tid) != (v, rsn)]
+    for i in range(0, len(changed), WS42_BATCH):
+        db.write("UPDATE " + table + " SET valid=?, reason=? WHERE txid=?", changed[i:i + WS42_BATCH], many=True); time.sleep(0)
 # 1.26.464: a page or API read that stores one tx (a tx page, an address read, the fast index) used to run the full
 # combined replay inline, under LOCK, while holding a heavy slot. On Dec 9 2026 the stuck and spike dumps showed tx page
 # renders queued on LOCK and the db write lock with every heavy slot held, so /api/v1/tx, address txs and receipts shed
@@ -17,17 +50,75 @@ LOCK = threading.Lock()
 DEFER_SOURCES = ("explorer/tx", "explorer/address", "fast-index")
 FLUSH_S = 30
 _DIRTY = threading.Event()
+PENDING_BLOB = "ws42:replay_pending"   # WS42 item 1: durable marker so a crash between ingest and replay is recovered
+_PLOCK = threading.Lock()   # WS42 item 6: serialize generation bumps so two concurrent ingests never collide on the marker
+
+
+def _pending_gen():
+    try: return int((db.get_blob(PENDING_BLOB)[0] or {}).get("gen") or 0)
+    except Exception: return 0
+
+
+def mark_pending():
+    """WS42 item 6: persist a pending-replay marker carrying a NEW generation before changed ops are stored. Raises
+    when the marker cannot be persisted (for example a visitor write skipped because the write lock is busy), so the
+    caller leaves its dirty-queue entry in place for retry instead of storing ops with no durable marker. A no-op
+    with the flag off."""
+    if not WS42.on():
+        return
+    with _PLOCK:
+        g = _pending_gen() + 1
+        ok = db.write("INSERT OR REPLACE INTO blobs(kind, ts, json) VALUES(?,?,?)",
+                      (PENDING_BLOB, int(time.time()), json.dumps({"pending": 1, "gen": g})))
+    if not ok:
+        raise RuntimeError("ws42 pending-replay marker not persisted (write lock busy)")
+
+
+def clear_pending():
+    if WS42.on():
+        try: db.put_blob(PENDING_BLOB, {"pending": 0, "gen": _pending_gen()})
+        except Exception: pass
+
+
+def _clear_pending_if(gen0):
+    """WS42 item 6: clear the durable marker only when no newer change was recorded during the replay (the stored
+    generation is still the one captured before _replay read the ops). A change that arrived meanwhile left a higher
+    generation, so the marker stays and the next flush replays again."""
+    if not WS42.on():
+        return
+    with _PLOCK:
+        cur = _pending_gen()
+        if cur <= gen0:
+            try: db.put_blob(PENDING_BLOB, {"pending": 0, "gen": cur})
+            except Exception: pass
+
+
+def pending():
+    """WS42: True when ingest stored changed ops and no replay has succeeded since (survives a restart)."""
+    try: return bool((db.get_blob(PENDING_BLOB)[0] or {}).get("pending"))
+    except Exception: return False
+
 
 def defer():
-    """Mark ATP-20 and ATP-721 state for one replay by the background flush (no work on the caller's thread)."""
+    """Mark ATP-20 and ATP-721 state for one replay by the background flush (no work on the caller's thread). The
+    in-memory event alone schedules the replay for this process; the durable marker is best effort here (if it cannot
+    be persisted the set event still drives flush, and flush also recovers a durable marker on its own)."""
     _DIRTY.set()
+    try: mark_pending()
+    except Exception: pass
 
 def dirty():
     return _DIRTY.is_set()
 
 def flush():
-    """The background job: one combined replay when a deferred ingest changed an op. Local database only."""
-    if not _DIRTY.is_set(): return 0
+    """The background job: one combined replay when a deferred ingest changed an op. Local database only. WS42 item 6:
+    also recover a durable owed replay (a marker persisted by an ingest whose in-memory event was lost to a crash or a
+    defer that could not set it) without needing a restart."""
+    if not _DIRTY.is_set():
+        if WS42.on() and pending():
+            _DIRTY.set()
+        else:
+            return 0
     _DIRTY.clear()
     try: return replay()
     except Exception:
@@ -54,7 +145,10 @@ def replay():
     T20._ensure()
     T721._ensure()
     with LOCK:
-        return _replay()
+        gen0 = _pending_gen() if WS42.on() else 0   # WS42 item 6: capture the generation before _replay reads the ops (flag off: no extra blob read, byte-identical)
+        out = _replay()
+    _clear_pending_if(gen0)   # clear only if no newer change was recorded during the replay (no-op with the flag off)
+    return out
 
 
 def _replay():
@@ -230,23 +324,32 @@ def _replay():
         else:
             apply721(op)
 
-    db.write("DELETE FROM atp20_tokens")
-    db.write("DELETE FROM atp20_balances")
-    if tokens:
-        holders20 = {}
-        for (tick, addr), n in bals.items():
-            holders20[tick] = holders20.get(tick, 0) + 1
-        db.write("""INSERT INTO atp20_tokens(tick,deployer,max_supply,decimals,meta_cid,mint_auth,deploy_txid,deploy_ts,minted,burned,holder_count)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-                 [(t["tick"], t["deployer"], t["max_supply"], t["decimals"], t.get("meta_cid"), t.get("mint_auth"),
-                   t["deploy_txid"], t["deploy_ts"], str(t["minted"]), str(t["burned"]), holders20.get(t["tick"], 0))
-                  for t in tokens.values()], many=True)
-    if bals:
-        db.write("INSERT INTO atp20_balances(tick,addr,amount,mint_count) VALUES(?,?,?,?)",
-                 [(tick, addr, str(n), int(mints.get((tick, addr), 0))) for (tick, addr), n in bals.items()], many=True)
-    if results20:
-        db.write("UPDATE atp20_ops SET valid=?, reason=? WHERE txid=?",
-                 [(v, r, tid) for tid, v, r in results20], many=True)
+    holders20 = {}
+    for (tick, addr), n in bals.items():
+        holders20[tick] = holders20.get(tick, 0) + 1
+    _tok20_rows = [(t["tick"], t["deployer"], t["max_supply"], t["decimals"], t.get("meta_cid"), t.get("mint_auth"),
+                    t["deploy_txid"], t["deploy_ts"], str(t["minted"]), str(t["burned"]), holders20.get(t["tick"], 0))
+                   for t in tokens.values()]
+    _bal20_rows = [(tick, addr, str(n), int(mints.get((tick, addr), 0))) for (tick, addr), n in bals.items()]
+    if WS42.on():
+        # WS42 item 1: write only the rows that changed, in <=200 batches, never emptying a table first.
+        _ws42_apply("atp20_tokens",
+                    ("tick",), ("tick", "deployer", "max_supply", "decimals", "meta_cid", "mint_auth", "deploy_txid", "deploy_ts", "minted", "burned", "holder_count"),
+                    {(r[0],): r for r in _tok20_rows})
+        _ws42_apply("atp20_balances", ("tick", "addr"), ("tick", "addr", "amount", "mint_count"),
+                    {(r[0], r[1]): r for r in _bal20_rows})
+        _ws42_ops("atp20_ops", results20)
+    else:
+        db.write("DELETE FROM atp20_tokens")
+        db.write("DELETE FROM atp20_balances")
+        if tokens:
+            db.write("""INSERT INTO atp20_tokens(tick,deployer,max_supply,decimals,meta_cid,mint_auth,deploy_txid,deploy_ts,minted,burned,holder_count)
+              VALUES(?,?,?,?,?,?,?,?,?,?,?)""", _tok20_rows, many=True)
+        if bals:
+            db.write("INSERT INTO atp20_balances(tick,addr,amount,mint_count) VALUES(?,?,?,?)", _bal20_rows, many=True)
+        if results20:
+            db.write("UPDATE atp20_ops SET valid=?, reason=? WHERE txid=?",
+                     [(v, r, tid) for tid, v, r in results20], many=True)
     applied20 = sum(1 for _, v, _ in results20 if v == 1)
     ignored20 = sum(1 for _, v, _ in results20 if v == 0)
     pending20 = sum(1 for _, v, _ in results20 if v is None)
@@ -265,27 +368,35 @@ def _replay():
         "ops": str(len(ops20)),
     })
 
-    db.write("DELETE FROM atp721_collections")
-    db.write("DELETE FROM atp721_units")
-    if cols:
-        holders721 = {}
-        for (c, _u), u in units.items():
-            holders721.setdefault(c, set()).add(u["addr"])
-        db.write("""INSERT INTO atp721_collections(col,deployer,file_sha,mime,total,fee,fee_tick,burn_pct,burn_fee,max_per_addr,title,deploy_txid,deploy_ts,minted,holder_count,deployer_fees,fee_burned)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                 [(t["col"], t["deployer"], t["file_sha"], t["mime"], t["total"], t["fee"], t["fee_tick"],
-                   t["burn_pct"], t.get("burn_fee"), t["max_per_addr"], t.get("title"), t["deploy_txid"],
-                   t["deploy_ts"], t["minted"], len(holders721.get(t["col"]) or ()),
-                   str(t.get("deployer_fees") or 0), str(t.get("fee_burned") or 0))
-                  for t in cols.values()], many=True)
-    if units:
-        db.write("""INSERT INTO atp721_units(col,unit,addr,mint_txid,mint_ts,last_txid,last_ts)
-          VALUES(?,?,?,?,?,?,?)""",
-                 [(u["col"], u["unit"], u["addr"], u["mint_txid"], u["mint_ts"], u["last_txid"], u["last_ts"])
-                  for u in units.values()], many=True)
-    if results721:
-        db.write("UPDATE atp721_ops SET valid=?, reason=? WHERE txid=?",
-                 [(v, r, tid) for tid, v, r in results721], many=True)
+    holders721 = {}
+    for (c, _u), u in units.items():
+        holders721.setdefault(c, set()).add(u["addr"])
+    _col721_rows = [(t["col"], t["deployer"], t["file_sha"], t["mime"], t["total"], t["fee"], t["fee_tick"],
+                     t["burn_pct"], t.get("burn_fee"), t["max_per_addr"], t.get("title"), t["deploy_txid"],
+                     t["deploy_ts"], t["minted"], len(holders721.get(t["col"]) or ()),
+                     str(t.get("deployer_fees") or 0), str(t.get("fee_burned") or 0))
+                    for t in cols.values()]
+    _unit721_rows = [(u["col"], u["unit"], u["addr"], u["mint_txid"], u["mint_ts"], u["last_txid"], u["last_ts"])
+                     for u in units.values()]
+    if WS42.on():
+        _ws42_apply("atp721_collections",
+                    ("col",), ("col", "deployer", "file_sha", "mime", "total", "fee", "fee_tick", "burn_pct", "burn_fee", "max_per_addr", "title", "deploy_txid", "deploy_ts", "minted", "holder_count", "deployer_fees", "fee_burned"),
+                    {(r[0],): r for r in _col721_rows})
+        _ws42_apply("atp721_units", ("col", "unit"), ("col", "unit", "addr", "mint_txid", "mint_ts", "last_txid", "last_ts"),
+                    {(r[0], r[1]): r for r in _unit721_rows})
+        _ws42_ops("atp721_ops", results721)
+    else:
+        db.write("DELETE FROM atp721_collections")
+        db.write("DELETE FROM atp721_units")
+        if cols:
+            db.write("""INSERT INTO atp721_collections(col,deployer,file_sha,mime,total,fee,fee_tick,burn_pct,burn_fee,max_per_addr,title,deploy_txid,deploy_ts,minted,holder_count,deployer_fees,fee_burned)
+              VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", _col721_rows, many=True)
+        if units:
+            db.write("""INSERT INTO atp721_units(col,unit,addr,mint_txid,mint_ts,last_txid,last_ts)
+              VALUES(?,?,?,?,?,?,?)""", _unit721_rows, many=True)
+        if results721:
+            db.write("UPDATE atp721_ops SET valid=?, reason=? WHERE txid=?",
+                     [(v, r, tid) for tid, v, r in results721], many=True)
     applied721 = sum(1 for _, v, _ in results721 if v == 1)
     ignored721 = sum(1 for _, v, _ in results721 if v == 0)
     pending721 = sum(1 for _, v, _ in results721 if v is None)

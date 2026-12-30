@@ -29,7 +29,14 @@ def meta():
     """Freshness stamp shared by the HTTP API and MCP tool results. Cached 5 s, single flight: while one thread rebuilds an
     expired stamp the others serve the previous copy (only the very first build waits)."""
     now = time.time()
-    if now - _META[0] > 5 or _META[1] is None:
+    if A._cache_only_on():
+        # WS42 item 4: a no-slot cache-only serve must not rebuild the stamp. _meta_build recomputes A.freshness()
+        # (15 s) and A.cp_moved() (60 s), which raise NoCache when expired and would surface as a 500 at the caller.
+        # Serve the last snapshot (re-stamped with the cheap, non-cached strain/node-warming bits below); when no
+        # snapshot exists yet, raise NoCache so the handler answers 503 with Retry-After, never a 500.
+        if _META[1] is None:
+            raise A.NoCache("meta cache-only miss: no snapshot yet")
+    elif now - _META[0] > 5 or _META[1] is None:
         got = _META_LOCK.acquire(blocking=False) if _META[1] is not None else _META_LOCK.acquire(timeout=5.0)
         if got:
             try:
@@ -45,8 +52,21 @@ def meta():
         nw = _NWM.public(now)
         nw = {k: nw.get(k) for k in ("phase", "ready_eta_seconds", "ready_at", "since", "as_of", "elapsed_s")} if nw else None
     except Exception: nw = None
+    # WS42 item 4 (round 2): a cache-only serve of a snapshot older than STALE_AFTER_S must not report stale=false.
+    # The server gate (meta_fresh) already routes such a request through the normal gated path, so this is a backstop
+    # so a cache-only snapshot past its freshness window is never presented as current. The normal path (not cache-only)
+    # keeps the snapshot's own stale flag, byte-identical.
+    stale_over = A._cache_only_on() and (now - _META[0] > STALE_AFTER_S)
     if un: return dict(_META[1], stale=True, upstream_notice=un, node_warming=nw, generated_at=_iso(now))
-    return dict(_META[1], upstream_notice=None, node_warming=nw, generated_at=_iso(now))
+    return dict(_META[1], stale=bool(_META[1].get("stale")) or stale_over, upstream_notice=None, node_warming=nw, generated_at=_iso(now))
+
+
+def meta_fresh(max_age=None):
+    """WS42 item 4 (round 2): True when a metadata snapshot exists and is younger than max_age (default STALE_AFTER_S).
+    The server uses this to decide whether a no-slot cache-only analytics serve may rely on the snapshot, or must take
+    the normal gated path so the snapshot is rebuilt under a slot (never serving metadata older than this as current,
+    and never 503-looping when no snapshot exists yet)."""
+    return _META[1] is not None and (time.time() - _META[0]) <= (STALE_AFTER_S if max_age is None else max_age)
 
 def _meta_build(now):
     st, nw, h, o = A.status(), A.networks(), A.health(), A.open_epoch() or {}

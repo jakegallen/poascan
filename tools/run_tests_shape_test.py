@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.join(ROOT, "tools"))
 
 import run_tests as R  # noqa: E402
 
-EXPECTED_COUNT = 381   # #438 +6, abuse-hardening(#439) +5, perf-followup(prepage+resp-bytes) +2, clean-shed 503 +1, WS41 restart(#436) +2 over the 365 baseline
+EXPECTED_COUNT = 382   # WS41 restart (#436) and WS42 overload relief (#437)
 
 fails = []
 

@@ -1,6 +1,7 @@
 """Polite poller for public minepoa.com endpoints. Read-only GETs only; never uses keys."""
 import collections, hashlib, json, os, random, re, shutil, tempfile, threading, time, urllib.request, urllib.error, glob, logging, zlib
 from . import db, strain as _ST, segments as _SG, fastindex as _FX, nodewarm as _NW, upstream as _UP, dormant as _DM
+from . import ws42 as _WS42
 
 BASE = os.environ.get("POA_BASE", "https://minepoa.com")
 UA = "POAScan-indexer/1.0 (+https://poascan.io; read-only)"
@@ -599,11 +600,22 @@ def upsert_txs(rows, source, nowait=False):
                     ts, int(t.get("atts") or 0), t.get("K"), fin, now, now, source, _SG.of_ts(ts)))
     # segment is set once, from the tx time (segments.py); a later copy of the same id never moves it
     _txw = db.try_write if nowait else db.write
-    _txw("""INSERT INTO txs(id,type,from_addr,to_addr,amount,memo,invited_by,epoch,ts,atts,k,final,first_seen,last_seen,source,segment)
+    _txs_sql = """INSERT INTO txs(id,type,from_addr,to_addr,amount,memo,invited_by,epoch,ts,atts,k,final,first_seen,last_seen,source,segment)
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(id) DO UPDATE SET atts=MAX(txs.atts, excluded.atts), final=MAX(txs.final, excluded.final),
         last_seen=excluded.last_seen, memo=COALESCE(txs.memo, excluded.memo), invited_by=COALESCE(txs.invited_by, excluded.invited_by),
-        epoch=COALESCE(txs.epoch, excluded.epoch), k=COALESCE(txs.k, excluded.k)""", out, many=True)
+        epoch=COALESCE(txs.epoch, excluded.epoch), k=COALESCE(txs.k, excluded.k)"""
+    if _WS42.on():
+        # WS42 item 1: capture the dirty-queue entries for relevant transfer memos in the SAME transaction as the
+        # txs write, so an archived change and its dirty entry commit together (or, on a request thread with the
+        # write lock held, skip together). Flag off keeps the single txs write, byte-identical.
+        from . import ws42track as _TR
+        _stmts = [(_txs_sql, out, True)]
+        _dstmt = _TR.dirty_statement(rows)
+        if _dstmt: _stmts.append(_dstmt)
+        db.write_tx(_stmts)
+    else:
+        _txw(_txs_sql, out, many=True)
     labs = []
     for t in rows:
         if t.get("type") == "join":
@@ -1328,6 +1340,21 @@ def cap_upstream(fn, cap=None):
     if "e" in box: raise box["e"]
     return CAP_TIMEOUT
 
+def _write_tx_detail(tid, d, nowait):
+    """Store a tx detail. WS42 item 3 (flag on): record its ws42_dirty entry in the SAME transaction, so a late
+    nonce, anchor, final or memo change is tracked even when the following txs write is skipped (a visitor write the
+    lock turned away). The family is taken from the detail's memo or, when the copy omits it, the stored txs row, so
+    AC1 and not-yet-ingested ATP transactions are caught too. Flag off: a single detail write, byte-identical."""
+    row = (tid, json.dumps(d), int(time.time()), 1 if d.get("final") else 0)
+    sql = "INSERT OR REPLACE INTO tx_detail VALUES(?,?,?,?)"
+    if _WS42.on():
+        from . import ws42track as _TR
+        stmts = [(sql, row, False)]
+        dstmt = _TR.dirty_statement([d])
+        if dstmt: stmts.append(dstmt)
+        return db.write_tx(stmts)   # write_tx honors the request-scope nowait (skip-when-busy) itself
+    return (db.try_write if nowait else db.write)(sql, row)
+
 def get_tx_detail(tid, allow_fetch=True, bg=None, node=True):
     """Stored detail when final (or read in the last 120 s), else one read. bg=None is a visitor read (fetch_ondemand);
     bg=<endpoint key> is a scheduled job's read (BG_TX_EP or SWAP_TX_EP). Raises Missing, Limited or Busy when nothing is stored.
@@ -1360,10 +1387,10 @@ def get_tx_detail(tid, allow_fetch=True, bg=None, node=True):
         ev.set()
     visitor = bool(getattr(CLIENT, "ip", None)) and not bg
     if visitor:
-        db.try_write("INSERT OR REPLACE INTO tx_detail VALUES(?,?,?,?)", (tid, json.dumps(d), int(time.time()), 1 if d.get("final") else 0))
+        _write_tx_detail(tid, d, nowait=True)
         upsert_txs([d], "explorer/tx" if d is not fx else _FX.SOURCE, nowait=True)
     else:
-        db.write("INSERT OR REPLACE INTO tx_detail VALUES(?,?,?,?)", (tid, json.dumps(d), int(time.time()), 1 if d.get("final") else 0))
+        _write_tx_detail(tid, d, nowait=False)
         upsert_txs([d], "explorer/tx" if d is not fx else _FX.SOURCE)
     if d.get("type") == "grade-sealed": _FX.link_seal(d)
     return _served(d, "index" if d is fx else "node", time.time())
@@ -1492,16 +1519,33 @@ _SWAP_BY_NAME = {j[0]: j for j in _SWAP_JOBS}   # selected by name so an extra s
 def job_atp20():
     """Refresh unofficial ATP-20 state from transfer memos already in txs. Local only; no upstream."""
     from . import atp20 as _ATP
+    if _WS42.on():
+        # WS42 item 1: the periodic run reads the durable dirty queue (and one bounded reconciliation chunk),
+        # ingests only the queued ids (deferring one combined replay via atp_flush), independently of
+        # POASCAN_FAST_BOOT_ATP. _lock serializes the boot and periodic backfills for this family.
+        from . import ws42track as _TR
+        _TR.check_slotlatch()   # WS42 item 3: a changed /api/params slot-latch override schedules one combined replay
+        with _ATP._lock:
+            _TR.consume("20", lambda rows: _ATP.ingest(rows, "backfill"))
+        return
     _ATP.backfill()
 
 def job_atp721():
     """Refresh unofficial ATP-721 state from transfer memos already in txs. Local only; no upstream."""
     from . import atp721 as _ATP721
+    if _WS42.on():
+        from . import ws42track as _TR
+        with _ATP721._lock:
+            _TR.consume("721", lambda rows: _ATP721.ingest(rows, "backfill"))
+        return
     _ATP721.backfill()
 
 def job_ac1art():
     """Refresh unofficial AC1 artwork from transfer memos already in txs. Local only; no upstream."""
     from . import ac1art as _ART
+    if _WS42.on():
+        _ART.backfill_ws42()
+        return
     _ART.backfill()
 
 JOBS = [  # name, fn, interval seconds, endpoint key used for backoff
@@ -1726,16 +1770,34 @@ def start(seed_dir=None):
     def _atp_backfill(incremental):
         try:
             from . import atp20 as _ATP
-            (_ATP.backfill_incremental if incremental else _ATP.backfill)()   # unofficial ATP-20 state from already-stored transfer memos; no upstream read
+            # WS42 item 1: serialize a family's boot and periodic backfills under its _lock so neither moves the
+            # watermark backwards or races the other. Flag off takes the same call with no lock (byte-identical).
+            if _WS42.on():
+                with _ATP._lock: (_ATP.backfill_incremental if incremental else _ATP.backfill)()
+            else:
+                (_ATP.backfill_incremental if incremental else _ATP.backfill)()   # unofficial ATP-20 state from already-stored transfer memos; no upstream read
         except Exception as e: log.warning("atp20 backfill: %s", type(e).__name__)
         try:
             from . import atp721 as _ATP721
-            (_ATP721.backfill_incremental if incremental else _ATP721.backfill)()
+            if _WS42.on():
+                with _ATP721._lock: (_ATP721.backfill_incremental if incremental else _ATP721.backfill)()
+            else:
+                (_ATP721.backfill_incremental if incremental else _ATP721.backfill)()
         except Exception as e: log.warning("atp721 backfill: %s", type(e).__name__)
     if os.environ.get("POASCAN_FAST_BOOT_ATP", "0") in ("1", "true"):
         threading.Thread(target=_atp_backfill, args=(True,), daemon=True, name="atp-boot").start()
     else:
         _atp_backfill(False)
+    if _WS42.on():
+        try:   # WS42 item 1: recover a replay owed before a restart (the atp_flush job runs the one combined replay)
+            from . import atpreplay as _AR
+            if _AR.pending(): _AR.defer()
+        except Exception as e: log.warning("ws42 replay recovery: %s", type(e).__name__)
+    else:
+        try:   # WS42 disabled start: if a prior enabled run left tracking state, mark it inactive and stop tracking
+            from . import ws42track as _TR
+            _TR.mark_inactive_if_present()
+        except Exception as e: log.warning("ws42 track cleanup: %s", type(e).__name__)
     def _ac1art_boot():
         # 2026-12-05: a blocking backfill held start() for 15+ min after a restart, so the live job loop never began
         # and /api/health stayed Stale. Run it in the background; job_ac1art still refreshes on the slow loop.

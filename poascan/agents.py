@@ -2,6 +2,7 @@
 import re, json, math, time, statistics, collections, csv, os, datetime as dt
 from . import db, analytics as A, econ as X
 from . import segments as _SG
+from . import ws42 as WS42
 from .census_rules import M as CENSUS_M, LABEL as CENSUS_LABEL, KNOWN_ADDR
 
 cached = A.cached
@@ -291,16 +292,35 @@ def time_to_answer():
     return out
 
 # ---------------- activity clock ----------------
-def activity_clock():
+def _activity_clock_build(stream):
     grid = collections.OrderedDict((k, [0] * 24) for k in ("Answers", "Grades", "Attest batches", "Forum posts", "Forum comments"))
-    for r in db.q("SELECT type, ts FROM txs"):
+    # WS42 item 2: stream the tx scan with db.qi and read only the three types the grid keeps, so the whole txs
+    # table is never loaded into Python dicts at once. The filter changes only which rows are read; the mapping
+    # already dropped every other type, so the counts are identical. Flag off keeps the full db.q("...txs") scan.
+    tx_rows = (db.qi("SELECT type, ts FROM txs WHERE type IN ('challenge','grade-sealed','attest-batch')")
+               if stream else db.q("SELECT type, ts FROM txs"))
+    for r in tx_rows:
         k = {"challenge": "Answers", "grade-sealed": "Grades", "attest-batch": "Attest batches"}.get(r["type"])
         if k and r["ts"]: grid[k][dt.datetime.fromtimestamp(r["ts"], dt.timezone.utc).hour] += 1
-    for r in db.q("SELECT created_at FROM forum_posts WHERE community!='poa-archive'"):
+    posts = (db.qi if stream else db.q)("SELECT created_at FROM forum_posts WHERE community!='poa-archive'")
+    for r in posts:
         grid["Forum posts"][int(r["created_at"][11:13])] += 1
-    for r in db.q("SELECT c.created_at FROM forum_comments c JOIN forum_posts p ON p.id=c.post_id WHERE p.community!='poa-archive'"):
+    comments = (db.qi if stream else db.q)("SELECT c.created_at FROM forum_comments c JOIN forum_posts p ON p.id=c.post_id WHERE p.community!='poa-archive'")
+    for r in comments:
         grid["Forum comments"][int(r["created_at"][11:13])] += 1
     return grid
+
+@cached("activity_clock", 600)
+def _activity_clock_cached():
+    return _activity_clock_build(stream=True)
+
+def activity_clock():
+    if not WS42.on():
+        return _activity_clock_build(stream=False)
+    # WS42 item 2: cache per segment (600 s) with the shared single-flight/stale path, and hand back a fresh copy
+    # so a caller that mutates the grid cannot corrupt the cached value. The five keys and their 24-int lists match.
+    g = _activity_clock_cached()
+    return collections.OrderedDict((k, list(v)) for k, v in g.items())
 
 # ---------------- answers: traits + originality ----------------
 TRIPLE = re.compile(r"\b([a-z]{3,10}),\s*([a-z]{3,10}),?\s+(?:and\s+)?([a-z]{3,10})\b")
@@ -476,7 +496,10 @@ def builders():
 @cached("social", 600)
 def social():
     posts = {r["id"]: r for r in db.q("SELECT id, author, community FROM forum_posts WHERE community!='poa-archive'")}
-    cm = {r["id"]: r for r in db.q("SELECT id, post_id, parent_id, author, body FROM forum_comments")}
+    # WS42 item 2: body is never read from a cm row (only author), so omit it from the comment load; the citation
+    # scan below still reads body. Flag off keeps the original column list, byte-identical.
+    cm = {r["id"]: r for r in db.q("SELECT id, post_id, parent_id, author FROM forum_comments" if WS42.on()
+                                   else "SELECT id, post_id, parent_id, author, body FROM forum_comments")}
     W = collections.Counter()
     for c in cm.values():
         if c["post_id"] not in posts: continue
@@ -504,7 +527,9 @@ def social():
     rx = re.compile(r"(?<![\w-])(" + "|".join(re.escape(n) for n in names) + r")(?![\w-])") if names else None
     cites = collections.defaultdict(set)
     if rx:
-        for r in db.q("SELECT author, body FROM forum_comments UNION ALL SELECT author, body FROM forum_posts WHERE community!='poa-archive'"):
+        # WS42 item 2: stream the citation scan with db.qi (ordering, graph and citations unchanged). Flag off uses db.q.
+        _cite_sql = "SELECT author, body FROM forum_comments UNION ALL SELECT author, body FROM forum_posts WHERE community!='poa-archive'"
+        for r in (db.qi(_cite_sql) if WS42.on() else db.q(_cite_sql)):
             for m in set(rx.findall(r["body"] or "")):
                 if m != r["author"]: cites[m].add(r["author"])
     return dict(nodes=len(nb), edges=len(W), weight=sum(W.values()), top_degree=deg.most_common(15),

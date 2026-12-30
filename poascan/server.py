@@ -385,6 +385,45 @@ def _ws41_srv():
     except Exception:
         return False
 
+def _ws42_srv():
+    """WS42: POASCAN_WS42_OVERLOAD_RELIEF on (exact "1"). Off by default, so every server response, header, status
+    code, cache entry and boot order is byte-identical to origin/main. See PR 436 for the WS41 split."""
+    try:
+        from . import ws42 as _W42
+        return _W42.on()
+    except Exception:
+        return False
+
+# WS42 items 3 and 4: the heavy analytics API routes (both /api/... and the /api/v1 alias via _norm()). Item 3 gives
+# each a per-client counter (limit 1); item 4 coalesces in-flight cold computes of the cached ones. /api/network/events
+# is uncached, so it is capped (item 3) but excluded from coalescing (item 4).
+WS42_ANALYTICS_ROUTES = frozenset((
+    "/api/forum", "/api/governance/never-established", "/api/governance/established", "/api/governance/grade-history",
+    "/api/governance/settle-age", "/api/network/events", "/api/agents/activity-clock", "/api/agents/social",
+    "/api/agents/calibration", "/api/cohorts", "/api/unlocks"))
+# item 4 mapping: normalized route -> (analytics cache key, ttl). /api/network/events is deliberately absent.
+WS42_COALESCE = {
+    "/api/agents/calibration": ("calibration", 300), "/api/cohorts": ("cohorts", 300),
+    "/api/agents/activity-clock": ("activity_clock", 600), "/api/agents/social": ("social", 600),
+    "/api/governance/settle-age": ("settleage", 300), "/api/governance/never-established": ("govv2_never", 300)}
+# item 3 fast 400: routes whose single parameter segment is inspected for impossible characters before any slot.
+WS42_PARAM_ROUTES = frozenset(("address", "established", "wallet", "kin", "tx", "receipt"))
+WS42_BAD_CHARS = frozenset("<>'\"")
+
+def _ws42_seg_invalid(seg):
+    """WS42 item 3: True when a path parameter segment, raw or after ONE urllib.parse.unquote, holds an impossible
+    character: <, >, a single or double quote, or any whitespace (space, tab, newline, decoded control characters).
+    Percent-encodings match case-insensitively (unquote handles %3C and %3c). + is not whitespace in a path
+    (unquote, not unquote_plus). No address or hex validation is done: every other value keeps its existing route."""
+    def hit(s):
+        return any(c in WS42_BAD_CHARS or c.isspace() for c in s)
+    if hit(seg):
+        return True
+    try:
+        return hit(urllib.parse.unquote(seg))
+    except Exception:
+        return False
+
 def _summary_swaps_conc():
     """WS38 item 4 (round-3 P2-4): the /api/summary swaps-status + concentration values. With the flag ON serve the warm
     background snapshot (_ws38_summary_snap keeps _SUMMARY_LAST current) so NEITHER SC.status(strict=True) nor
@@ -2829,8 +2868,115 @@ class H(BaseHTTPRequestHandler):
         AL.enter_light()
         try: return fn()
         finally: AL.exit_light()
+    def _ws42_param_segment(self):
+        """WS42 item 3: the RAW parameter segment of a listed route, or None. The raw path is split into segments
+        FIRST, so an encoded slash in the parameter cannot shift which segment is inspected; only that one segment
+        is handed to the character check (which decodes it once). Both /api/... and /api/v1/... are handled."""
+        try:
+            segs = urllib.parse.urlparse(self.path).path.split("/")   # ['', 'api', ('v1'), route, param, ...]
+        except Exception:
+            return None
+        if len(segs) >= 3 and segs[1] == "api" and segs[2] == "v1":
+            segs = segs[:2] + segs[3:]
+        if len(segs) < 4 or segs[1] != "api":
+            return None
+        route = segs[2]
+        if route in WS42_PARAM_ROUTES:
+            return segs[3]
+        if route == "agents" and len(segs) >= 5 and segs[4] in ("addresses", "lifecycle"):
+            return segs[3]   # /api/agents/<addr>/addresses|lifecycle; a bare /api/agents/<name> lookup is left alone
+        return None
+
+    def _ws42_bad_param(self):
+        if getattr(self, "command", "GET") not in ("GET", "HEAD"):
+            return False
+        seg = self._ws42_param_segment()
+        return seg is not None and _ws42_seg_invalid(seg)
+
+    def _ws42_analytics_route(self):
+        """WS42 items 3 and 4: a GET/HEAD to one of the listed heavy analytics routes (either URL prefix)."""
+        return getattr(self, "command", "GET") in ("GET", "HEAD") and self._norm() in WS42_ANALYTICS_ROUTES
+
+    def _ws42_coalesce_key(self):
+        """WS42 item 4: (cache key, ttl, args, segment) for a coalesced analytics route, or None (not coalesced, a
+        format/CSV request, an invalid segment, or the cache key cannot be determined -> the normal gated path).
+        _ws42_preslot runs in _gated BEFORE _get applies ?segment= to this thread, so the segment is parsed here from
+        the request query (without touching thread state) and used for the lookup, reservation and release; the actual
+        serve runs _get, which sets the segment and so caches under the same (key, segment). An invalid segment falls
+        through so _get sends its 400. calibration's sort is part of the key."""
+        if getattr(self, "command", "GET") != "GET":
+            return None   # HEAD and other methods keep the normal path
+        norm = self._norm()
+        km = WS42_COALESCE.get(norm)
+        if km is None:
+            return None
+        try:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        except Exception:
+            return None
+        if qs.get("format"):
+            return None   # CSV and other format views keep the normal path
+        seg = SG.CURRENT   # the segment _get will select, parsed here without changing this thread's segment
+        if "segment" in qs:
+            try:
+                n = SG.parse((qs.get("segment") or [""])[0])
+            except ValueError:
+                return None   # an invalid segment: the normal path, where _get sends the 400
+            if n is not None:
+                seg = n
+        args = ()
+        if norm == "/api/agents/calibration":
+            by = (qs.get("sort") or ["name"])[0]
+            if by not in ("name", "n"):
+                return None   # an invalid sort is rejected by the handler; keep the normal path
+            # calibration.calibration() is cached without args; both sort orders share the one cached value.
+        extra = set(qs) - {"format", "segment", "sort"} if norm == "/api/agents/calibration" else set(qs) - {"format", "segment"}
+        if extra:
+            return None   # any other query parameter: the exact cache key is not known, so keep the normal path
+        return (km[0], km[1], args, seg)
+
+    def _ws42_serve_cached(self, fn):
+        """WS42 item 4: run the normal handler in cache-only mode (no heavy slot). A fresh cache hit yields the exact
+        same status, body and headers as a slotted fresh serve; a missing or evicted entry raises analytics.NoCache,
+        which the handler's existing A.Busy path turns into a 503 with Retry-After. The mode is cleared in finally."""
+        A.cache_only(True)
+        try:
+            return fn()
+        finally:
+            A.cache_only(False)
+
+    def _ws42_preslot(self, fn):
+        """WS42 item 4. Returns True when it answered (a fresh no-slot serve, or a bounded wait then serve/503),
+        False to continue on the normal gated path (the first cold request computes under a heavy slot)."""
+        rk = self._ws42_coalesce_key()
+        if rk is None:
+            return False
+        if not AG.meta_fresh():
+            # WS42 item 4 (round 2): a cache-only serve builds its response from the AG.meta() snapshot. When that
+            # snapshot is missing or older than STALE_AFTER_S, take the normal gated path instead, so it is rebuilt
+            # under a slot and stale metadata is never served as current (and a missing snapshot does not 503-loop).
+            return False
+        key, ttl, args, seg = rk
+        if A.peek_fresh(key, ttl, *args, segment=seg):
+            self._ws42_serve_cached(fn); return True
+        k = A.route_key(key, *args, segment=seg)
+        is_first, ev = A.preslot_reserve(k)
+        if is_first:
+            self._ws42_reserved = k   # the slot path computes; its finally releases the reservation and wakes waiters
+            return False
+        if not A.preslot_enter():
+            self._shed(); return True   # more than PRESLOT_MAX pre-slot waiters server-wide: shed immediately
+        try:
+            ev.wait(A.PRESLOT_WAIT)
+            if A.peek_fresh(key, ttl, *args, segment=seg):
+                self._ws42_serve_cached(fn); return True
+            self._shed(); return True   # still cold (or the compute failed/evicted): 503 with Retry-After, never a no-slot compute
+        finally:
+            A.preslot_leave()
+
     def _gated(self, fn):
         if self._ua_throttled(): return   # 1.26.287: before any slot or render
+        if _ws42_srv() and self._ws42_bad_param(): return fn()   # WS42 item 3: an impossible path parameter -> 400 with no slot, counter or DB work (fn runs the origin, key, version and host checks first, then rejects before any route work)
         if self._is_health() or self._is_free() or self._mcp_light() or self._is_snapshot() or self._is_moved() or self._chart_ready() or self._is_swap_status() or self._is_swap_quote() or self._is_params() or self._is_chains() or self._is_doc_ready() or self._txs_micro_hit(): return fn()
         if self._swap_list_pregate(): return   # WS41 (flag off: no-op): the full /api/swaps list (any status/filter/paging) answers from the prebuilt snapshot with no heavy slot, so a full pool never 503s it after a restart
         if self._swap_cache_serve(): return   # WS28 item C1: a fresh /api/swaps or /api/swaps/<id> copy answers with no heavy slot (flag off: no-op)
@@ -2851,28 +2997,44 @@ class H(BaseHTTPRequestHandler):
             if ev is not None:
                 ev.wait(10)   # someone is already rendering this page; do not take a second slot to wait
                 if self._html_hit(): return fn()
-        if getattr(self, "command", "GET") in ("GET", "HEAD") and self._crawl_limited(path): return   # 1.26.451: a crawler's cache miss over its budget, before any slot (WS41 round 2 M4: kept AHEAD of the cold page budget so a crawler stays on the crawl/slot path)
-        if _ws41_srv() and getattr(self, "command", "GET") in ("GET", "HEAD") and self._norm() in ("/", "/chain/txs") and not urllib.parse.urlparse(self.path).query:
-            return self._cold_page_budgeted()   # WS41 item 7 (flag off: skipped): a cold UNPARAMETERIZED / or /chain/txs render is budgeted (a parameterized /chain/txs?... stays on the normal slot/crawler path, M4); past the budget the caller gets the stored page stale or the busy card while the bg render fills the cache
-        if self._is_scrape(): return self._scrape_gated(fn)   # still a heavy slot, but a flood sheds at the cap
-        sem = GD.cheap if (GD.cheap is not None and path in self.CHEAP_PATHS) else GD.slots
-        if sem is not GD.slots:   # the cheap reserve (homepage, /chain) is never per-IP gated: those pages must always serve
-            if sem.acquire(timeout=GD.HEAVY_WAIT):
-                try: return fn()
-                finally: sem.release()
-            if self._html_hit(): return fn()
-            return self._shed()
-        ipk = self._ip_key()   # R2: a heavy page past the client's per-IP cap sheds before it takes a slot
-        if not GD.ip_heavy_acquire(ipk):
-            return self._shed()
+        if _ws42_srv():
+            # WS42 item 4: a fresh cached analytics route serves with no slot; a second cold caller for the same key
+            # waits <=10 s outside all slots and counters, then serves if fresh or sheds. The first cold caller falls
+            # through to the normal gated path below and reserves the key (released in the finally there).
+            if self._ws42_preslot(fn): return
+        _rk = getattr(self, "_ws42_reserved", None)   # WS42 item 4: a reserved route key, released once this request finishes
         try:
-            if sem.acquire(timeout=GD.HEAVY_WAIT):
-                try: return fn()
-                finally: sem.release()
+            if getattr(self, "command", "GET") in ("GET", "HEAD") and self._crawl_limited(path): return   # 1.26.451: a crawler's cache miss over its budget, before any slot (WS41 round 2 M4: kept AHEAD of the cold page budget so a crawler stays on the crawl/slot path)
+            if _ws41_srv() and getattr(self, "command", "GET") in ("GET", "HEAD") and self._norm() in ("/", "/chain/txs") and not urllib.parse.urlparse(self.path).query:
+                return self._cold_page_budgeted()   # WS41 item 7 (flag off: skipped): a cold UNPARAMETERIZED / or /chain/txs render is budgeted (a parameterized /chain/txs?... stays on the normal slot/crawler path, M4); past the budget the caller gets the stored page stale or the busy card while the bg render fills the cache
+            if self._is_scrape(): return self._scrape_gated(fn)   # still a heavy slot, but a flood sheds at the cap
+            sem = GD.cheap if (GD.cheap is not None and path in self.CHEAP_PATHS) else GD.slots
+            if sem is not GD.slots:   # the cheap reserve (homepage, /chain) is never per-IP gated: those pages must always serve
+                if sem.acquire(timeout=GD.HEAVY_WAIT):
+                    try: return fn()
+                    finally: sem.release()
+                if self._html_hit(): return fn()
+                return self._shed()
+            ipk = self._ip_key()   # R2: a heavy page past the client's per-IP cap sheds before it takes a slot
+            an = _ws42_srv() and self._ws42_analytics_route()   # WS42 item 3: a listed analytics route also takes the per-client analytics counter (limit 1)
+            if an and not GD.analytics_acquire(ipk):
+                return self._shed()
+            try:
+                if not GD.ip_heavy_acquire(ipk):
+                    return self._shed()
+                try:
+                    if sem.acquire(timeout=GD.HEAVY_WAIT):
+                        try: return fn()
+                        finally: sem.release()
+                finally:
+                    GD.ip_heavy_release(ipk)
+                if self._html_hit(): return fn()   # a copy landed while we waited
+                return self._shed()
+            finally:
+                if an: GD.analytics_release(ipk)
         finally:
-            GD.ip_heavy_release(ipk)
-        if self._html_hit(): return fn()   # a copy landed while we waited
-        return self._shed()
+            if _rk is not None:
+                A.preslot_release(_rk); self._ws42_reserved = None
     def _unknown_gated(self, fn):
         """1.26.448: a path no route serves. With a free slot it routes as before (the normal 404 page); with none, the
         light 404 card, never a 503."""
@@ -3761,6 +3923,9 @@ class H(BaseHTTPRequestHandler):
                              {"Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=300", "X-API-Version": AG.VERSION, "Link": AG.discovery_link()})
         if path == AG.API_PREFIX: path = "/api"                                   # /api/v1 is canonical; /api/... stays as an alias
         elif path.startswith(AG.API_PREFIX + "/"): path = "/api/" + path[len(AG.API_PREFIX) + 1:]
+        if _ws42_srv() and self._ws42_bad_param():   # WS42 item 3: after origin/key/version/host/query-length precedence, before any route or DB work
+            return self.send(400, json.dumps({"error": "invalid path parameter", "code": "bad_request"}), "application/json",
+                             {"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*"})
         # 1.26.91: ?segment=<n> reads an archived chain segment (segments.py); dropped from qs so routes that take no
         # parameters still answer. Cache keys keep the remaining query, so each segment is cached apart.
         # 1.26.272: / and /chain drop keys that do not change the page (see htmlcache.canon_qs) just before the render.
@@ -4087,7 +4252,13 @@ class H(BaseHTTPRequestHandler):
                     h503 = {"X-API-Version": AG.VERSION, "Retry-After": "60", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"}
                     if _r15_srv() and API_TXADDR_404.match(p): h503["CDN-Cache-Control"] = "no-store"   # WS35 item 2: an unavailable tx/address answer is never kept by the edge either
                     return self.send(503, json.dumps({"error": str(e)}), "application/json", h503)
-                m = AG.meta(); mh = AG.meta_headers(m)
+                try:
+                    m = AG.meta(); mh = AG.meta_headers(m)
+                except A.NoCache as e:
+                    # WS42 item 4: a cache-only serve whose freshness/cp_moved metadata expired has no fresh stamp;
+                    # answer 503 with Retry-After instead of letting the NoCache become a 500. Only reachable with the
+                    # flag on (cache-only mode is never set otherwise), so the flag-off path is byte-identical.
+                    return self.send(503, json.dumps({"error": str(e)}), "application/json", {"X-API-Version": AG.VERSION, "Retry-After": "10", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
                 try:
                     if _r17_srv() and p == "/api/swaps" and _status_filled_only(qs) and fmt != "csv":
                         # WS37 item 8: the status=filled non-blocking list must NOT call SW.etag -> _cached, which can
