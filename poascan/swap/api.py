@@ -1437,8 +1437,8 @@ def _version(include_bg=True):
     timestamps (swaps last_ok/last_err/fails and the fx/chains/status/epochs blob times) move about once a minute
     without changing any row, so folding them into the WS41 snapshot version made the ~60 s swaps poll invalidate the
     snapshot and force an inline store rebuild on the request path."""
-    if _VER_GEN:
-        return _version_gen()
+    if _VER_GEN and include_bg:   # M6 (PR436): the WS41 snapshot path (include_bg=False) must NOT key on swap_gen,
+        return _version_gen()        # which every book poll bumps; it uses the content signature below. Default path byte-identical to main.
     v = H.q1("SELECT (SELECT MAX(updated) FROM swaps) AS u, (SELECT COUNT(*) FROM swaps) AS n, (SELECT COUNT(*) FROM swap_events) AS e, "
              "(SELECT COALESCE(SUM(final), 0) FROM swap_events) AS f, (SELECT COALESCE(SUM(dropped), 0) FROM swap_events) AS d") or {}
     fl = H.fetch_log(C.SWAPS_EP) if include_bg else None

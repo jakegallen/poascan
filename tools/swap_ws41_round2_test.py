@@ -19,6 +19,14 @@ import email.message, importlib, json, os, sys, tempfile, threading, time
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
+# M6 coverage: POASCAN_SWAP_VER_GEN is live in prod, so run the whole file once more under it (the WS41 row
+# version must stay on the content signature and never key on swap_gen). Guard prevents infinite recursion.
+if os.environ.get("POASCAN_SWAP_VER_GEN") in (None, "", "0") and os.environ.get("_WS41_R2_VERGEN") != "1":
+    import subprocess
+    _r = subprocess.run([sys.executable, os.path.abspath(__file__)],
+                        env=dict(os.environ, POASCAN_SWAP_VER_GEN="1", _WS41_R2_VERGEN="1"))
+    if _r.returncode != 0:
+        print("FAILED: swap_ws41_round2_test re-run under POASCAN_SWAP_VER_GEN=1"); sys.exit(1)
 os.environ.update(POASCAN_INDEXER="0", POASCAN_MAINTENANCE="0", POASCAN_MAX_WORKERS="1", POASCAN_HEAVY_WAIT="1.0",
                   POASCAN_DB=os.path.join(tempfile.mkdtemp(), "ws41r2.db"), POA_BASE="http://127.0.0.1:9",
                   POASCAN_SWAP_V2="1", POASCAN_SWAP_V2_ROUND9_FIXES="1", POASCAN_SWAP_V2_ROUND10_FIXES="1",
@@ -220,6 +228,8 @@ finally:
 def _bust_ver():
     with A_api._WS41_VER_LOCK:
         A_api._WS41_VER["ts"] = 0.0; A_api._WS41_VER["v"] = None   # drop the ~1 s row-version cache so the next read recomputes
+    with A_api._ver_memo_lock:   # and the VER_GEN generation memo (main #441), so _version() recomputes under POASCAN_SWAP_VER_GEN too
+        A_api._ver_memo[0] = 0.0; A_api._ver_memo[1] = None
 OM6 = "a6" + "f" * 62
 _book = [{"offer_id": OM6, "maker": MAKER, "poa_locked": 1000.0,
           "want": {"chain": "ethereum", "asset": "ETH", "amount": 0.5, "to": "0xpay"},
