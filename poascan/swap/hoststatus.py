@@ -43,6 +43,14 @@ _lock = threading.Lock()
 _pin = {"facts": None, "extra": None, "built_at": None}
 _building = [False]
 
+# PR 436 round 2 M5: single-flight + brief pin for the cold local-facts status body, so concurrent cold
+# /api/swaps/status polls during a restart do not each run _facts + swap_health against SQLite. One builder fills the
+# pin; the others serve the pinned copy (or wait briefly on the single-flight), never a second concurrent SQLite build.
+_ws41_local = {"body": None, "ts": 0.0}
+_ws41_local_lock = threading.Lock()
+_ws41_local_flight = threading.Lock()
+_WS41_LOCAL_WAIT = 1.0
+
 
 def _iso(t):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(t))) if t else None
@@ -297,6 +305,87 @@ def _r16():
         return False
 
 
+def _ws41():
+    """WS41: whether restart-swaps serving is on, via the shared helper (a host without it reads off, so serve() stays
+    byte-identical to origin/main: a cold status returns the unknown body)."""
+    try:
+        from .. import swapv2 as _V2
+        return _V2.ws41_restart_swaps_on()
+    except Exception:
+        return False
+
+
+def _ws41_local_body(now):
+    """WS41 item 3 (flag on only): a cold /api/swaps/status body built from LOCAL facts and the local swap health
+    (open_offers, last_good_read) WITHOUT the market computation, so a status poll right after a restart reports
+    availability from local facts instead of the unknown body. render() derives available/state/write_ok from the stored
+    write-route probe, so it NEVER reports available true from a copy that is not known good. Returns the body, or None to
+    keep the unknown body when local facts cannot be read. Status does not depend on the market block finishing."""
+    try:
+        facts = _facts(now)
+    except Exception:
+        return None
+    if not facts:
+        return None
+    # PR 436 (round 4 nit): only report availability from local facts when there is a REAL local swap-write read. On a
+    # truly cold/empty store (no write probe yet) _facts() still returns a dict (every row UNKNOWN), and render() with
+    # built_at=now would treat the pin as fresh and emit stale false / maintenance_active false / swaps_writable set,
+    # i.e. NOT fail-closed. Fall back to the canonical unknown body in that case (the flag-off cold behavior), so a cold
+    # status is byte-identical with the flag on or off. A persisted write read (the post-restart case this path exists
+    # for) has kind OK/DOWN and still gets the local-facts body.
+    wk = (((facts.get("writes") or {}).get("swap_offer") or {}).get("kind"))
+    if wk not in ("OK", "DOWN"):
+        return None
+    extra = {}
+    try:
+        from . import market as MK
+        h = MK.swap_health()
+        extra.update(open_offers=h.get("open_offers"), last_good_read=_iso(h.get("last_good_read")),
+                     last_good_read_age_s=h.get("last_good_read_age_s"))
+    except Exception:
+        pass
+    try:
+        return render(facts, extra, now, now)
+    except Exception:
+        return None
+
+
+def _ws41_local_body_pinned(now):
+    """PR 436 round 2 M5 (flag on only): the cold /api/swaps/status local-facts body, single-flighted and briefly pinned
+    (within _REFRESH_S), so concurrent cold status polls do not each run _facts + swap_health against SQLite. A hit on the
+    pin returns it; a cold miss lets ONE caller build and pin while the others wait briefly on the single-flight and serve
+    whatever is pinned. Returns the body or None (then serve() keeps the unknown body). Never raises."""
+    with _ws41_local_lock:
+        b, ts = _ws41_local["body"], _ws41_local["ts"]
+    if b is not None and (now - ts) < _REFRESH_S:
+        return b
+    got = _ws41_local_flight.acquire(blocking=False)
+    if not got:
+        if _ws41_local_flight.acquire(timeout=_WS41_LOCAL_WAIT):
+            _ws41_local_flight.release()
+        with _ws41_local_lock:
+            return _ws41_local["body"]
+    try:
+        body = _ws41_local_body(now)
+        if body is not None:
+            with _ws41_local_lock:
+                _ws41_local["body"], _ws41_local["ts"] = body, now
+        return body
+    finally:
+        _ws41_local_flight.release()
+
+
+def ws41_warm_local(now=None):
+    """PR 436 round 2 M5 (flag on only): warm the local-facts status pin OFF the request path (called from the server
+    boot warm), so the first cold /api/swaps/status polls after a restart hit the pin instead of stacking on SQLite.
+    Returns the warmed body or None. Never raises."""
+    now = time.time() if now is None else now
+    try:
+        return _ws41_local_body_pinned(now)
+    except Exception:
+        return None
+
+
 def _r38():
     """WS40: the live WS38 flag POASCAN_WS38_R18_FIXES gates advertising SDK 0.10.6 as sdk_latest. hoststatus has no WS38
     helper of its own, so read swapv2.ws38_r18_fixes_on() here."""
@@ -542,7 +631,12 @@ def serve(now=None):
     with _lock:
         facts, extra, built = _pin["facts"], _pin["extra"], _pin["built_at"]
     refresh_bg(now)
-    if not facts or built is None: return _unknown(now)
+    if not facts or built is None:
+        if _ws41():   # WS41 item 3 (flag off: the unknown body below, byte-identical): a cold status reports availability from local facts without waiting on the market block
+            body = _ws41_local_body_pinned(now)   # PR 436 round 2 M5: single-flighted + pinned so concurrent cold polls do not stack on SQLite
+            if body is not None:
+                return body
+        return _unknown(now)
     return render(facts, extra, built, now)
 
 
@@ -550,4 +644,6 @@ def reset():
     """Tests: drop the pin."""
     with _lock:
         _pin.update(facts=None, extra=None, built_at=None)
-        _building[0] = False
+        _building[0] = False   # PR 436 (carried nit): _building is guarded by _lock, so reset it under _lock
+    with _ws41_local_lock:   # PR 436 round 2 M5: drop the cold local-facts status pin too, so a test's next cold serve rebuilds
+        _ws41_local["body"], _ws41_local["ts"] = None, 0.0
