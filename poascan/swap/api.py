@@ -73,6 +73,8 @@ def enrich(rows, detail=False):
         bodies = S.offer_bodies([r.get("offer_id") for r in rows])
         fbs = S.fill_bodies([r.get("offer_id") for r in rows]) if hasattr(S, "fill_bodies") else {}
         _apply_versions(rows, bodies, fbs)
+        if _ws46():
+            _ws46_version_overlay(rows, bodies)   # WS46 item 6: a backfilled/attested fill with a thin/missing offer body reads v2 on list + detail + snapshot
         if ws44:
             if r10:
                 _apply_v2_seen(rows)      # WS44 item 3: tag remembered v2 BEFORE reservation so a known thin/missing-body v2 offer is covered (not left fail-closed takeable:false)
@@ -169,6 +171,12 @@ def enrich(rows, detail=False):
             if r.get("status") == "filled" or r.get("fill_final") is True:
                 r["fill_value_usd"] = _fill_value_usd(r, _fx)
         _r17_fill_takeable(rows)
+    if _ws46():
+        # WS46 item 5/MF1: the live list/detail build reverts a WS46-recovered fill whose refund or cancel is now
+        # published, AFTER _apply_v2_outcome so the reverted STATUS (not only the Refunded label) wins. enrich already
+        # works on copied rows, so replacing the list is safe.
+        try: rows = S.ws46_suppress(rows)
+        except Exception: pass
     return rows
 
 def _r17_fill_takeable(rows, now=None):
@@ -240,6 +248,18 @@ def r17_fill_fields(rows):
         _r17_fill_takeable(rows)
     except Exception:
         pass
+    if _ws46():
+        # WS46 item 5/MF1: the detail / last-good / stored-row / projection copy chokepoint reverts a WS46-recovered fill
+        # whose refund or cancel is now published (status, not only label). r17_fill_fields mutates in place (its callers
+        # keep their row references), so the reverted fields are merged back into each original dict.
+        try:
+            sup = S.ws46_suppress(rows)
+            if sup is not rows:
+                for orig, rr in zip(rows, sup):
+                    if rr is not orig and isinstance(orig, dict) and isinstance(rr, dict):
+                        orig.clear(); orig.update(rr)
+        except Exception:
+            pass
     return rows
 
 def _fill_value_usd(r, fx):
@@ -516,6 +536,59 @@ def _r17():
     f = getattr(H, "swap_r17_fixes_on", None)
     return bool(f()) if f else False
 
+def _ws46():
+    """WS46: whether the catch-missing-v2-fills work is on, via the host hook (a host without it reads off, so the
+    expired-node-filled upgrade, the WS46 version overlay and the diagnostics counters are absent and every served copy
+    stays byte-identical to origin/main)."""
+    f = getattr(H, "swap_ws46_missing_v2_fills_on", None)
+    return bool(f()) if f else False
+
+def ws46_on():
+    """WS46: the server's diag gate (item 7 adds swap_ws46 to /api/v1/swaps/diagnostics only when BOTH WS45 and WS46 are
+    on). Mirrors _ws46(); exported so server.py can gate the diag body without reaching into the swap module internals."""
+    return _ws46()
+
+def ws46_stats():
+    """WS46 item 7 (read-only, zero DB, zero upstream): the in-memory WS46 indexer counters (checked, node_recorded,
+    intents_recorded, backfilled, skipped_refund, conflicts, errors). Safe whatever the flag; zeros off-flag."""
+    from . import indexer as _I
+    try:
+        return _I.ws46_stats()
+    except Exception:
+        return None
+
+def _ws46_version_overlay(rows, bodies=None):
+    """WS46 item 6 (only called with the flag on): a row with durable fill evidence whose archived swap-offer body is
+    missing or thin reads version 2 / release_mode 'attested' on the list, detail AND the WS41 store/boot snapshot (fixes
+    the backfilled offer that lists v1 but details v2). A real non-thin v1 offer body still wins (never guessed up). The
+    ONE shared overlay enrich() and _r17_serve_label both call, so they cannot diverge. `bodies` is the pre-fetched
+    offer-body map when the caller has one (enrich); when None it is read here (the snapshot path). Reads durable
+    evidence once for the batch."""
+    if not rows:
+        return
+    is_thin = getattr(H, "swap_v2_is_thin", None)
+    oids = [r.get("offer_id") for r in rows if isinstance(r, dict)]
+    if bodies is None:
+        try:
+            bodies = S.offer_bodies(oids)
+        except Exception:
+            bodies = {}
+    try:
+        ev = S.node_fills(oids)
+    except Exception:
+        ev = {}
+    for r in rows:
+        if not isinstance(r, dict) or r.get("version") == 2:
+            continue
+        oid = r.get("offer_id")
+        if oid not in ev:
+            continue
+        body = bodies.get(oid)
+        thin = bool(is_thin(body)) if is_thin else (body is None)
+        if thin:
+            r["version"] = 2
+            r["release_mode"] = "attested"
+
 def _ws41():
     """WS41: whether restart-swaps serving is on, via the host hook (a host without it reads off, so the prebuilt
     full-list snapshot is never built or served and every copy stays byte-identical to origin/main)."""
@@ -702,10 +775,18 @@ def _apply_node_filled(rows, refunds):
     refund. fill_txid and fill_ts are left as stored (null until the fill is linked), never invented. Applied before
     node_fields so state_label, settle and the v2 passes see the corrected status. Pure over the rows and the
     escrow-refund map; no DB or upstream read."""
+    ws46 = _ws46()
     for r in rows:
         if r.get("node_state") != "filled":
             continue
-        if r.get("status") not in ("open", "held", "delisted"):
+        _st = r.get("status")
+        if _st not in ("open", "held", "delisted"):
+            # WS46 item 6 (flag off: unchanged, byte-identical): an EXPIRED row the node says is filled becomes filled
+            # ONLY when a valid fill txid is known (swaps.fill_txid, or durable node-fill evidence already projected onto
+            # the row), and no cancel / escrow refund blocks it (item 5). Without a fill txid it stays expired.
+            if ws46 and _st == "expired" and r.get("fill_txid") and not r.get("cancel_txid") and not refunds.get(r.get("offer_id")):
+                r["status"] = "filled"
+                r.setdefault("status_basis", "node")
             continue
         if r.get("cancel_txid") or refunds.get(r.get("offer_id")):
             continue
@@ -1340,6 +1421,14 @@ def stored_row_detail(oid, now=None):
     offer.setdefault("release_mode", "attested" if ver == 2 else "receipt")
     if not confirmed:
         offer["version_confirmed"] = False
+    if _ws46():
+        # WS46 item 6/MF A: the stored-row detail (served directly before enrich warms the v2-seen memory) must agree with
+        # the list / WS41 snapshot. Apply the SAME shared overlay: a WS46-evidence thin/missing-body offer reads version 2
+        # + release_mode attested, and durable evidence confirms the version so the unconfirmed marker is dropped. A real
+        # non-thin v1 offer body still wins (the overlay leaves it v1, keeping version_confirmed False as derived).
+        _ws46_version_overlay([offer])
+        if offer.get("version") == 2 and ver != 2:
+            offer.pop("version_confirmed", None)
     try:
         _apply_v2_outcome([offer], _safe_params(), now)   # local read-time state_label (Settling / Released / Refunded); no upstream read
     except Exception:
@@ -1758,6 +1847,8 @@ def _r17_serve_label(rows, now=None):
             bodies = S.offer_bodies([r.get("offer_id") for r in dicts])
             fbs = S.fill_bodies([r.get("offer_id") for r in dicts]) if hasattr(S, "fill_bodies") else {}
             _apply_versions(dicts, bodies, fbs)
+            if _ws46():
+                _ws46_version_overlay(dicts, bodies)   # WS46 item 6/MF3: the WS41 store/boot snapshot reads a thin/missing-body recovered offer as v2 too
         except Exception:
             pass
         try:
@@ -1770,6 +1861,9 @@ def _r17_serve_label(rows, now=None):
         except Exception:
             pass
     r17_fill_fields(dicts)
+    if _ws46():
+        try: out = S.ws46_suppress(out, now)   # WS46 item 5/MF1: the snapshot/non-blocking/cold path reverts a refunded/cancelled WS46 fill too (status, not only label)
+        except Exception: pass
     return out
 
 def swaps_nonblocking(now=None):

@@ -132,10 +132,44 @@ def refunds(limit=PAGE, offset=0):
         return rows[off:]
     return rows[off:off + int(limit)]
 
-def refund_by_offer():
-    """{offer_id: escrow_refund API object} for offers named in close escrow_refunds. First (newest) close wins."""
+def _close_records_strict():
+    """WS46 item 5: like _close_records but PROPAGATES a close-record read error (A.epochs_raw or a segment context
+    raising) instead of swallowing it per segment, so a WS46-only caller can tell an EMPTY published set apart from a
+    FAILED read. Never used by any existing caller (refund_by_offer keeps _close_records' swallow-and-continue contract)."""
+    out = []
+    try:
+        from . import segments as SG
+        nums = list(getattr(SG, "NUMBERS", None) or [None])
+    except Exception:
+        nums = [None]
+    for n in nums:
+        ctx = SG.use(n) if n is not None else contextlib.nullcontext()
+        with ctx:
+            for rec in (A.epochs_raw() or []):
+                if isinstance(rec, dict):
+                    row = dict(rec)
+                    if n is not None and "segment" not in row:
+                        row["segment"] = n
+                    out.append(row)
+    out.sort(key=lambda r: (int(r.get("ts") or r.get("close_ts") or 0), int(r.get("epoch") or 0)))
+    return out
+
+def refund_by_offer_strict():
+    """WS46 item 5: refund_by_offer that PROPAGATES a close-record read failure instead of swallowing it to {}, so the
+    WS46 write path can fail closed and record NO evidence that cycle. Returns the SAME map refund_by_offer returns on a
+    clean read (an empty {} when no close carries escrow_refunds, or CLOSE_FIELD is unset); RAISES when the underlying
+    close-record read raises. refund_by_offer and every other caller keep the existing {}-on-error contract unchanged."""
+    if not CLOSE_FIELD:
+        return {}
+    rows = []
+    for rec in reversed(_close_records_strict()):
+        rows.extend(_rows_from_close(rec, CLOSE_FIELD))
+    return _by_offer(rows)
+
+def _by_offer(rows):
+    """{offer_id: escrow_refund API object}, first (newest) close wins. Pure over the pre-read rows."""
     out = {}
-    for r in _all_refunds():
+    for r in rows:
         oid = r.get("offer")
         if not oid or oid in out:
             continue
@@ -164,6 +198,11 @@ def refund_by_offer():
         if item:
             out[oid] = item
     return out
+
+def refund_by_offer():
+    """{offer_id: escrow_refund API object} for offers named in close escrow_refunds. First (newest) close wins. Keeps
+    the {}-on-error contract (_close_records swallows a read error per segment); every existing caller is unchanged."""
+    return _by_offer(_all_refunds())
 
 def time_iso(ts):
     import time

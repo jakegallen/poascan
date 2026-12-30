@@ -145,6 +145,11 @@ def swap_v2_version(body):
     """WS9: (version, release_mode) for a swap-offer body, from the shared detector. v1/receipt for a non-v2 body."""
     from .. import swapv2 as _V2
     return _V2.detect_version(body)
+def swap_v2_pairs():
+    """WS46: the (asset, chain) pairs a v2 attested offer is allowed on (swapv2.V2_PAIRS), so the WS46 candidate selector
+    can tell whether a thin-body offer's stored asset/chain is an eligible unknown-version candidate. Read-only."""
+    from .. import swapv2 as _V2
+    return _V2.V2_PAIRS
 def swap_v2_round8_on():
     """WS27: whether the swap v2 Round 8 display/list fixes are on (POASCAN_SWAP_V2_ROUND8_FIXES and POASCAN_SWAP_V2).
     A host without this hook reads off, so the module stays byte-identical. From the shared helper."""
@@ -255,6 +260,28 @@ def swap_ws45_reservation_checks_on():
     to origin/main. From the shared helper."""
     from .. import swapv2 as _V2
     return _V2.ws45_reservation_checks_on()
+def swap_ws46_missing_v2_fills_on():
+    """WS46: whether the catch-v2-fills-before-expiry and recover-expired work is on (POASCAN_WS46_MISSING_V2_FILLS, exact
+    "1"). Unlike the pure round hooks it IS gated under POASCAN_SWAP_V2 and under POASCAN_WS37_R17_FIXES or
+    POASCAN_WS36_R16_ITEM2_FILLS (the durable fill projection WS46 writes to). A host without this hook reads off, so the
+    extended left-book candidate selection, the guarded node-fill writes, the seven-row backfill, the recent-fill ingest
+    priority, the serve-time repair and the diagnostics counters are all absent and every copy, header, status code, cache
+    entry, thread count and boot order stay byte-identical to origin/main. From the shared helper."""
+    from .. import swapv2 as _V2
+    return _V2.ws46_missing_v2_fills_on()
+def escrow_refunds_result():
+    """WS46 item 5: like escrow_refunds(), but distinguishes an EMPTY published set from a FAILED read, as
+    (ok, {offer_id: escrow_refund}). Uses the STRICT swaprefund.refund_by_offer_strict, which PROPAGATES the underlying
+    close-record read failure (A.epochs_raw / segment read raising) instead of swallowing it to {} the way the plain
+    refund_by_offer / _close_records do. ok is True with the mapping (possibly empty) on a clean read; ok is False with an
+    empty mapping when the read raised, so a WS46 write fails closed that cycle (never projects a fill the refund data
+    could have blocked). escrow_refunds() keeps its {}-on-error contract for every existing caller. Never raises."""
+    from .. import swaprefund as _SR
+    try:
+        d = _SR.refund_by_offer_strict()
+        return (True, d if isinstance(d, dict) else {})
+    except Exception:
+        return (False, {})
 def epoch_close_index():
     """WS44 item 1: a once-per-build resolver ts -> network epoch read SOLELY from analytics.epochs_raw() (light=True,
     cached; it never waits for a _heavy or _bg_heavy slot, never walks paychannels and never runs _epoch_rows_build)
@@ -692,6 +719,11 @@ def swap_v2_reservation_fields(intents, chain, expires_ts, now):
     for an open v2 offer row, from the shared helper. Pure, no DB and no upstream read."""
     from .. import swapv2 as _V2
     return _V2.reservation_fields(intents, chain, expires_ts, now)
+def swap_v2_landed_intent_fills(intents, offer_id=None):
+    """WS46 item 2: the distinct landed fills a GET /api/swap-v2-intents/<id> response names (fill_txid/taker/ext_ref per
+    row with state landed and a 64-hex fill, offer-matched), from the shared helper. Pure, no DB and no upstream read."""
+    from .. import swapv2 as _V2
+    return _V2.landed_intent_fills(intents, offer_id)
 
 # ---- WS25 swap v2 status polish: bounded, cached minepoa GET /api/explorer/tx/<id> reads (POASCAN_SWAP_V2, off) ----
 # The Round 7 fixes read the minepoa explorer tx of an offer (v/release when the archived body is thin), of a known

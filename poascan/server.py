@@ -3837,6 +3837,10 @@ class H(BaseHTTPRequestHandler):
         except Exception: d["swap_ws44"] = None
         try: d["swap_ws45"] = SW.ws45_stats()
         except Exception: d["swap_ws45"] = None
+        try:   # WS46 item 7 (flag off: key absent, byte-identical): the WS46 indexer counters, ONLY when BOTH WS45 and WS46 are on
+            if getattr(SW, "ws46_on", None) and SW.ws46_on():
+                d["swap_ws46"] = SW.ws46_stats()
+        except Exception: pass
         hd = {"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store", "CDN-Cache-Control": "no-store",
               "X-API-Version": AG.VERSION}
         return self.send(200, json.dumps(d, default=str), "application/json", hd)

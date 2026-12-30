@@ -123,6 +123,19 @@ def _ws38_ix():
     f = getattr(H, "swap_ws38_r18_fixes_on", None)
     return bool(f()) if f else False
 
+def _ws46_ix():
+    """WS46: whether the catch-missing-v2-fills work is on, via the host hook (a host without it reads off, so the indexer
+    stays byte-identical to origin/main: no extended candidate selection, no guarded writes, no backfill and no ingest
+    reservation)."""
+    f = getattr(H, "swap_ws46_missing_v2_fills_on", None)
+    return bool(f()) if f else False
+
+def _r12_ix():
+    """WS46 item 1 additionally needs the Round 12 left-book path (POASCAN_SWAP_V2_ROUND12_FIXES), via the host hook. A
+    host without it reads off, so the WS46 prevention path keeps the existing behavior."""
+    f = getattr(H, "swap_v2_round12_on", None)
+    return bool(f()) if f else False
+
 def _fast_index_frozen():
     """WS36 Addendum 1 (Item 2 Part 2): True when the Fast index frozen guard reports the external index frozen. Only the
     bounded fill reconciliation consults it, and only under the Addendum 1 flag, so a host without the hook reads off."""
@@ -712,6 +725,489 @@ def _node_due(now, is_v2, count, params, node_checked):
     return node_checked <= now - (NODE_RECHECK_NEAR_QUORUM_S if fast else NODE_RECHECK_S)
 
 
+# ================= WS46: catch v2 fills before expiry, recover the ones stored as expired (POASCAN_WS46_MISSING_V2_FILLS) =================
+# Off by default every function below is inert: node_candidates adds no WS46 slot, job_node_states applies no WS46
+# handling, job_swaps runs no backfill and ingest_events reserves no slot, so every stored row, response and the read
+# budget stay byte-identical to origin/main. On, item 1 extends the existing left-book node path (no new job, thread or
+# read): a bounded set of open/delisted v2 (or thin-body V2_PAIRS) offers that left the book is checked BEFORE expiry,
+# reusing the node response job_node_states already fetched and, when still needed, one cached-or-fresh intents read.
+WS46_MIN_AGE_S = 180            # "left the book": last seen open at least this long ago
+WS46_MAX_AGE_S = 3600           # ... and at most this long ago (settle grace + attest window order of magnitude)
+WS46_UNKNOWN_MAX_AGE_S = 1800   # an unknown-version (thin-body) candidate is only eligible this recently seen
+WS46_NODE_GUARD_S = 300         # do not check an offer within this of another path's node check
+WS46_SCAN_MAX = 200             # SQL scan bound per cycle (ordered last_open_seen DESC), version filtering applied after
+WS46_SLOTS = NODE_V2_LEFTBOOK_PER_RUN   # keep the existing 3 left-book slots
+WS46_KNOWN_CAP = 4              # at most 4 attempts per known v2 offer
+WS46_UNKNOWN_CAP = 2            # at most 2 attempts per unknown-version offer
+WS46_SPACING = (300, 600, 1200)   # wait 300 s after attempt 1, 600 s after attempt 2, 1200 s after attempt 3
+WS46_INTENT_FRESH_S = 20        # accept a cached intents entry only younger than this (never a stale last-good copy)
+WS46_READ_WINDOW_S = 60         # rolling-window length for the read caps
+WS46_INTENT_READS_PER_WIN = 3   # at most 3 NEW intent reads per 60 s (the only new WS46 reads; node reads reuse existing slots)
+WS46_READS_PER_WIN = 6          # worst-case WS46 left-book reads per 60 s (3 node + 3 intent)
+
+_WS46_STATS = {"checked": 0, "node_recorded": 0, "intents_recorded": 0, "backfilled": 0, "skipped_refund": 0, "conflicts": 0, "errors": 0}
+_WS46_STATS_LOCK = __import__("threading").Lock()
+_WS46_READS = []          # monotonic timestamps of WS46 left-book reads (node + intent) in the rolling window
+_WS46_INTENT_READS = []   # monotonic timestamps of WS46 NEW intent reads in the rolling window
+_WS46_REFUNDS = {"cycle": None, "ok": False, "map": {}}   # per-cycle escrow-refund read (empty vs failed distinguished)
+_WS46_CYCLE = {"now": None, "stop": False, "elig": {}, "done": False}   # per-cycle state (reads stopped on 429/Busy/Shed; eligibility map)
+_WS46_BACKFILL_TRIED = {}   # per-process per-offer backfill attempt count (at most 3 per process start per offer)
+_WS46_INGEST_ATTEMPT = {}   # WS46 item 4: per-process per-txid recent-fill ingest attempts {txid: (count, last_mono)} (<= 1000 txids)
+WS46_INGEST_RESERVE = 3     # item 4: reserve up to this many of NEW_PER_RUN for recent (<= 48 h) archived swap-fill txs
+WS46_INGEST_MAX_AGE_S = 48 * 3600
+WS46_INGEST_MAX_ATTEMPTS = 3
+WS46_INGEST_MIN_GAP_S = 600
+
+def _ws46_bump(key, n=1):
+    with _WS46_STATS_LOCK:
+        if key in _WS46_STATS:
+            _WS46_STATS[key] += n
+
+def ws46_stats():
+    """WS46 item 7 (read-only, zero DB, zero upstream): a copy of the in-memory WS46 counters (checked, node_recorded,
+    intents_recorded, backfilled, skipped_refund, conflicts, errors). Safe whatever the flag; off-flag the counters stay
+    at their initial zeros and no cycle ever touched them."""
+    with _WS46_STATS_LOCK:
+        return dict(_WS46_STATS)
+
+def _ws46_refunds(now):
+    """WS46 item 5: read local escrow-refund data ONCE per cycle, distinguishing empty from a failed read. Returns
+    (ok, {offer_id: refund}). ok False (a failed read) means write no WS46 evidence this cycle. Cached per cycle `now`."""
+    if _WS46_REFUNDS["cycle"] == now:
+        return _WS46_REFUNDS["ok"], _WS46_REFUNDS["map"]
+    fn = getattr(H, "escrow_refunds_result", None)
+    if fn is not None:
+        try:
+            ok, m = fn()
+        except Exception:
+            ok, m = False, {}
+    else:   # a host without the empty-vs-failed hook: fall back to the plain read ({}-on-error, treated as ok)
+        try:
+            m = H.escrow_refunds() if hasattr(H, "escrow_refunds") else {}
+            ok = True
+        except Exception:
+            ok, m = False, {}
+    _WS46_REFUNDS.update(cycle=now, ok=bool(ok), map=m if isinstance(m, dict) else {})
+    return _WS46_REFUNDS["ok"], _WS46_REFUNDS["map"]
+
+def _ws46_window_prune(lst, now_mono):
+    while lst and lst[0] <= now_mono - WS46_READS_PER_WIN_S():
+        lst.pop(0)
+
+def WS46_READS_PER_WIN_S():
+    return WS46_READ_WINDOW_S
+
+def _ws46_read_allowed(intent, now_mono):
+    """Rolling 60 s read cap so a manual run cannot burst: WS46_READS_PER_WIN total left-book reads/min and, for an
+    intent read, WS46_INTENT_READS_PER_WIN new intent reads/min. Returns True when a read may start (and records it)."""
+    _ws46_window_prune(_WS46_READS, now_mono)
+    if len(_WS46_READS) >= WS46_READS_PER_WIN:
+        return False
+    if intent:
+        _ws46_window_prune(_WS46_INTENT_READS, now_mono)
+        if len(_WS46_INTENT_READS) >= WS46_INTENT_READS_PER_WIN:
+            return False
+        _WS46_INTENT_READS.append(now_mono)
+    _WS46_READS.append(now_mono)
+    return True
+
+def _ws46_refund_blocked(oid, row, refmap):
+    """WS46 item 5: True when a published refund or cancel must block (or suppress) a WS46 write for this offer: an escrow
+    refund keyed by the offer; the stored swaps row status/node_state cancelled or refunded, or a cancel_txid; a final
+    non-dropped swap-cancel event; or a segment-boundary refund from state.correct(). The current node response is checked
+    by the caller. Local reads only; conservatively True on a read error (never project a fill a refund could have blocked)."""
+    try:
+        if refmap.get(oid):
+            return True
+        st = (row.get("status") or ""); ns = (row.get("node_state") or "")
+        if st in ("cancelled", "refunded") or ns in ("cancelled", "refunded") or row.get("cancel_txid"):
+            return True
+        ev = H.q1("SELECT 1 AS x FROM swap_events WHERE offer_id=? AND kind='swap-cancel' AND final=1 AND COALESCE(dropped,0)=0 LIMIT 1", (oid,))
+        if ev:
+            return True
+        try:
+            from . import state as ST
+            seg = [dict(row)]
+            ST.correct(seg)
+            if (seg[0].get("status") in ("refunded",)) or seg[0].get("refund_basis"):
+                return True
+        except Exception:
+            pass
+    except Exception:
+        return True
+    return False
+
+def _ws46_version_class(oid, body, fbody, has_evidence):
+    """WS46 item 1 version gate for a candidate: "known" (a confirmed v2 signal), "unknown" (a thin/missing body with no
+    signal but a V2_PAIRS asset/chain), or None (ineligible: a real non-thin v1 body, or no v2 route). known v2 comes
+    from the archived offer body, the archived fill body, or persisted WS46/durable evidence; an offer whose non-thin
+    archived body is v1 is NEVER included. Pure over the pre-fetched bodies."""
+    detect = H.swap_v2_version
+    try:
+        if detect(body)[0] == 2:
+            return "known"
+    except Exception:
+        pass
+    if has_evidence:
+        return "known"
+    fb = getattr(H, "swap_v2_detect_fallback", None)
+    if fb is not None:
+        try:
+            if fb(body, fbody)[0] == 2:
+                return "known"
+        except Exception:
+            pass
+    is_thin = getattr(H, "swap_v2_is_thin", None)
+    thin = bool(is_thin(body)) if is_thin else (body is None)
+    if not thin:
+        return None   # a real non-thin v1 body is never guessed up
+    return "unknown"
+
+def _ws46_due(oid, chk, now, cap):
+    """Whether a candidate is due for a WS46 attempt now: never attempted (no ledger row) is due; otherwise due when the
+    persisted next_at has passed and the attempt cap and done flag allow it. chk is the swap_ws46_checks row or None."""
+    if chk is None:
+        return True
+    if chk.get("done"):
+        return False
+    if int(chk.get("attempts") or 0) >= cap:
+        return False
+    na = chk.get("next_at")
+    return na is None or int(na) <= now
+
+def _ws46_next_at(attempts, last_open_seen, now):
+    """The next_at to persist after an attempt (attempts already includes this one): now + the spacing for this attempt
+    number (300/600/1200 s; the last value held past attempt 3)."""
+    i = min(max(int(attempts), 1), len(WS46_SPACING)) - 1
+    return int(now) + WS46_SPACING[i]
+
+def _ws46_leftbook_candidates(now, exclude):
+    """WS46 item 1: the extra open/delisted (or thin-body V2_PAIRS) offers to check BEFORE expiry this cycle, at most
+    WS46_SLOTS, fair-ordered. Replaces _leftbook_v2_candidates when WS46 (and the Round 12 left-book path) is on. Selects
+    in SQL ordered last_open_seen DESC (<= WS46_SCAN_MAX rows), batch-reads bodies, then applies version + eligibility +
+    spacing filtering so ineligible rows at the front cannot hide eligible ones. Slot 1 goes to the newest due offer never
+    attempted; the other slots to the due offer with the earliest next_at (never-attempted uses last_open_seen + 180),
+    ties by offer_id. Unknown-version candidates take at most 1 slot, after known are considered. Also records the
+    per-cycle eligibility map so job_node_states applies WS46 handling to these and to any main-query/r15 offer that is
+    WS46-eligible. Returns [] off-flag or when nothing qualifies."""
+    if not (_ws46_ix() and _r12_ix()):
+        return []
+    rows = H.q(
+        "SELECT offer_id, last_open_seen, expires_ts, node_checked, asset, chain, status, node_state FROM swaps "
+        "WHERE status IN ('open','delisted') AND expires_ts IS NOT NULL AND expires_ts > ? "
+        "AND last_open_seen IS NOT NULL AND last_open_seen <= ? AND last_open_seen >= ? "
+        "AND (fill_txid IS NULL OR fill_txid='') AND (cancel_txid IS NULL OR cancel_txid='') "
+        "AND offer_id NOT IN (SELECT offer_id FROM swap_node_fills) "
+        "AND offer_id NOT IN (SELECT offer_id FROM swap_events WHERE kind IN ('swap-fill','swap-cancel') AND COALESCE(dropped,0)=0) "
+        "ORDER BY last_open_seen DESC LIMIT ?",
+        (now, now - WS46_MIN_AGE_S, now - WS46_MAX_AGE_S, WS46_SCAN_MAX))
+    if not rows:
+        return []
+    from . import store as S
+    ids = [r["offer_id"] for r in rows]
+    bodies = S.offer_bodies(ids)
+    fbodies = S.fill_bodies(ids) if hasattr(S, "fill_bodies") else {}
+    checks = S.ws46_checks(ids)
+    known_due, unknown_due = [], []
+    for r in rows:
+        oid = r["offer_id"]
+        if oid in exclude:
+            continue
+        if r.get("node_checked") is not None and int(r["node_checked"]) > now - WS46_NODE_GUARD_S:
+            continue   # honor another path's recent node check
+        klass = _ws46_version_class(oid, bodies.get(oid), fbodies.get(oid), False)
+        if klass == "unknown":
+            pair = ((r.get("asset") or "").upper(), r.get("chain"))
+            if pair not in H.swap_v2_pairs() or (r.get("last_open_seen") or 0) < now - WS46_UNKNOWN_MAX_AGE_S:
+                continue
+        elif klass != "known":
+            continue
+        chk = checks.get(oid)
+        cap = WS46_KNOWN_CAP if klass == "known" else WS46_UNKNOWN_CAP
+        if not _ws46_due(oid, chk, now, cap):
+            continue
+        attempts = int((chk or {}).get("attempts") or 0)
+        na = int(chk["next_at"]) if (chk and chk.get("next_at") is not None) else int((r.get("last_open_seen") or 0) + WS46_MIN_AGE_S)
+        entry = (oid, attempts, na, int(r.get("last_open_seen") or 0))
+        (known_due if klass == "known" else unknown_due).append(entry)
+    out = []
+    # Slot 1: the newest (largest last_open_seen) due offer never attempted (known preferred, then unknown).
+    never = sorted([e for e in known_due if e[1] == 0], key=lambda e: (-e[3], e[0]))
+    if never:
+        out.append(never[0][0])
+    elif unknown_due:
+        nu = sorted([e for e in unknown_due if e[1] == 0], key=lambda e: (-e[3], e[0]))
+        if nu:
+            out.append(nu[0][0])
+    # Remaining slots: the due offer with the earliest next_at, ties by offer_id; known first, unknown gets <= 1 slot.
+    unknown_used = any(o in {e[0] for e in unknown_due} for o in out)
+    pool_known = sorted([e for e in known_due if e[0] not in out], key=lambda e: (e[2], e[0]))
+    pool_unknown = sorted([e for e in unknown_due if e[0] not in out], key=lambda e: (e[2], e[0]))
+    ki = ui = 0
+    while len(out) < WS46_SLOTS and (ki < len(pool_known) or (ui < len(pool_unknown) and not unknown_used)):
+        if ki < len(pool_known):
+            out.append(pool_known[ki][0]); ki += 1
+        elif ui < len(pool_unknown) and not unknown_used:
+            out.append(pool_unknown[ui][0]); ui += 1; unknown_used = True
+        else:
+            break
+    return out[:WS46_SLOTS]
+
+def _ws46_eligible(oid, now):
+    """WS46: whether this offer (in the combined node_candidates output) should get WS46 handling on its node response:
+    an open/delisted/held/expired v2-or-thin-V2_PAIRS offer with no linked fill/cancel. Cheap local read; cached in the
+    per-cycle map. Returns the version class ("known"/"unknown") or None."""
+    from . import store as S
+    row = H.q1("SELECT offer_id, status, node_state, fill_txid, cancel_txid, asset, chain, last_open_seen FROM swaps WHERE offer_id=?", (oid,))
+    if not row:
+        return None
+    if (row.get("status") or "") not in ("open", "delisted", "held", "expired"):
+        return None
+    if row.get("fill_txid") or row.get("cancel_txid"):
+        return None
+    body = S.offer_bodies([oid]).get(oid)
+    fbody = S.fill_bodies([oid]).get(oid) if hasattr(S, "fill_bodies") else None
+    has_ev = bool(S.node_fill(oid)) if hasattr(S, "node_fill") else False
+    klass = _ws46_version_class(oid, body, fbody, has_ev)
+    if klass == "unknown":
+        pair = ((row.get("asset") or "").upper(), row.get("chain"))
+        if pair not in H.swap_v2_pairs():
+            return None
+    return klass
+
+def _ws46_cycle_start(now):
+    """Reset the per-cycle WS46 state (refund read, read-stop flag, eligibility memo) at the top of a WS46 node pass."""
+    _WS46_CYCLE.update(now=now, stop=False, elig={})
+
+def _ws46_read_intents(oid, now):
+    """WS46 item 1 reads: the fresh cached intents when present (cached_entry younger than 20 s), else ONE cached-or-fresh
+    read through H.swap_v2_intents(timeout=2.5, force=False), rolling-cap gated. Returns (rows_list_or_None, stop) where
+    stop requests halting WS46 reads for the cycle (a 429/Busy/Shed). Never a stale last-good copy."""
+    ce = getattr(H, "swap_v2_intents_cached_entry", None)
+    if ce is not None:
+        try:
+            entry = ce(oid, now)
+        except Exception:
+            entry = None
+        if entry and isinstance(entry[1], list) and (now - (entry[0] or 0)) < WS46_INTENT_FRESH_S:
+            return entry[1], False
+    get = getattr(H, "swap_v2_intents", None)
+    if get is None:
+        return None, False
+    if not _ws46_read_allowed(True, time.monotonic()):
+        return None, False
+    try:
+        d = get(oid, timeout=2.5, force=False)
+    except Exception:
+        return None, False
+    lim = getattr(H, "V2_INTENTS_LIMITED", None)
+    if d is lim:   # 429: stop WS46 reads for the cycle
+        return None, True
+    if not isinstance(d, list):   # STALE sentinel, None or malformed
+        return None, False
+    return d, False
+
+def _ws46_handle(oid, d, now):
+    """WS46 items 2 and 5: apply WS46 handling to the node response d already fetched for an eligible offer. The GUARDED
+    durable write (store.record_fill_ws46) is used instead of _discover_node_fill, so the refund check covers it. Reads
+    local refund data once per cycle; writes nothing when a prerequisite is off, a refund/cancel blocks it, the read
+    failed, a conflict is detected, or no v2 fill signal appears. Counts an attempt (persisted) and marks the offer done
+    on recorded evidence, a block or the attempt cap. Never raises."""
+    if not (_ws46_ix() and _r12_ix()):
+        return
+    if _WS46_CYCLE.get("stop"):
+        return
+    try:
+        from . import store as S
+        klass = _WS46_CYCLE["elig"].get(oid)
+        if klass is None:
+            klass = _ws46_eligible(oid, now)
+        if klass is None:
+            return
+        row = H.q1("SELECT * FROM swaps WHERE offer_id=?", (oid,)) or {}
+        ok_ref, refmap = _ws46_refunds(now)
+        if not ok_ref:
+            return   # a failed refund read: write no WS46 evidence this cycle
+        chk = S.ws46_check(oid)
+        cap = WS46_KNOWN_CAP if klass == "known" else WS46_UNKNOWN_CAP
+        _ws46_bump("checked")
+        # Node settlement from the response already fetched (no extra read).
+        nset = {}
+        try:
+            fn = getattr(H, "swap_v2_node_settlement", None)
+            nset = (fn(d) or {}) if fn else {}
+        except Exception:
+            nset = {}
+        attempts = int((chk or {}).get("attempts") or 0) + 1
+        # Refund / cancel wins: block and stop checking.
+        node_cancel = bool(nset.get("cancel_txid"))
+        node_refunded = (nset.get("state") in ("cancelled", "refunded"))
+        if node_cancel or node_refunded or _ws46_refund_blocked(oid, row, refmap):
+            _ws46_bump("skipped_refund")
+            S.ws46_record_attempt(oid, now, _ws46_next_at(attempts, row.get("last_open_seen"), now), done=True, expires_ts=row.get("expires_ts"))
+            return
+        node_filled = nset.get("state") == "filled"
+        node_fill = nset.get("fill_txid") if node_filled else None
+        # Unknown version: confirm v2 from intents or the node body before recording ws46-node.
+        node_v = (d.get("v") if isinstance(d, dict) else None) or ((d.get("offer") or {}).get("v") if isinstance(d, dict) and isinstance(d.get("offer"), dict) else None)
+        need_intents = (not (node_filled and node_fill)) or (klass == "unknown")
+        taker = nset.get("taker")
+        if node_filled and node_fill and klass == "known" and taker:
+            need_intents = False   # node named the fill and the taker; no read needed
+        intents = None
+        if need_intents:
+            intents, stop = _ws46_read_intents(oid, now)
+            if stop:
+                _WS46_CYCLE["stop"] = True
+                S.ws46_record_attempt(oid, now, _ws46_next_at(attempts, row.get("last_open_seen"), now), done=False, expires_ts=row.get("expires_ts"))
+                return
+        landed = []
+        if intents is not None:
+            try:
+                lf = getattr(H, "swap_v2_landed_intent_fills", None)
+                landed = lf(intents, oid) if lf else []
+            except Exception:
+                landed = []
+        # Conflict: two landed intents name different fills.
+        if len(landed) > 1:
+            _ws46_bump("conflicts")
+            S.ws46_record_attempt(oid, now, _ws46_next_at(attempts, row.get("last_open_seen"), now), done=False, expires_ts=row.get("expires_ts"))
+            return
+        intent_fill = landed[0]["fill_txid"] if landed else None
+        # Conflict: node and intents disagree on the fill txid.
+        if node_fill and intent_fill and node_fill.lower() != intent_fill.lower():
+            _ws46_bump("conflicts")
+            S.ws46_record_attempt(oid, now, _ws46_next_at(attempts, row.get("last_open_seen"), now), done=False, expires_ts=row.get("expires_ts"))
+            return
+        source = None; txid = None; itk = None; iref = None
+        if node_filled and node_fill:
+            if klass == "unknown" and not (intents or node_v == 2):
+                txid = None   # unknown version with no v2 signal: record nothing this attempt
+            else:
+                source, txid = "ws46-node", node_fill
+                if landed and landed[0]["fill_txid"].lower() == node_fill.lower():
+                    itk, iref = landed[0].get("taker"), landed[0].get("ext_ref")
+        elif intent_fill:
+            source, txid = "ws46-intents", intent_fill
+            itk, iref = landed[0].get("taker"), landed[0].get("ext_ref")
+        done = False
+        if txid and source:
+            taker = taker or itk or _local_taker(txid)
+            fill_ts = _local_fill_ts(txid)   # never the intent's created or the offer's time
+            ext = _local_ext_ref(txid, row.get("chain")) or iref
+            if S.record_fill_ws46(oid, txid, taker, fill_ts, ext, source, now=now):
+                _ws46_bump("node_recorded" if source == "ws46-node" else "intents_recorded")
+                done = True
+            else:
+                _ws46_bump("conflicts")
+        # Stop checking when evidence recorded, or the cap is reached with no v2 signal.
+        if attempts >= cap and not done:
+            done = True
+        S.ws46_record_attempt(oid, now, _ws46_next_at(attempts, row.get("last_open_seen"), now), done=done, expires_ts=row.get("expires_ts"))
+    except Exception as e:
+        _ws46_bump("errors")
+        log.warning("ws46 handle %s: %s", oid, type(e).__name__)
+
+# WS46 item 3: the seven known fills, re-read from minepoa GET /api/explorer/tx/<fill> on Dec 30 2026 (id matches,
+# type swap-fill, final 1, body.v 2, body.offer matches, body.proof.ref matches). (offer, fill, ext_ref, taker, fill_ts).
+WS46_BACKFILL = (
+    ("5514a5f1aada4fa806318043bbcaddef5cdaba68267962127dffe4cc8aaca06c", "81cdf43ebcb51758926f0deabf32611494bc48ea6e15747cdbce1784b213a0f6", "5fZMsvdcA2A3PRsSYxXKHcfMbCYXJ77RJv3dsbgtpP4qBBzzS27phVe7otRteeCuBerKEwUEsAjb5dE6y6ZKWWY3", "poa178f9a4tTTTNTQfKS8LRVNufMnvdAZtU8gr9KwrrN3Xso", 1798606887),
+    ("67b8c7cc111223bf8f16994516572139c6133bc624e13b07fa6bdfed8e0fcd4e", "786e393cfeaae88fdd7e9c11e4cf1daac3f5b4212797c38ade17b703e3c98f98", "3TBG4JNUXRfYkrbK8QaBePSwBc5pUzrq9bjCHgLgkMJi8WW4uYdf7jKfEzCKwhh3UMgwdY1Wj2DCnQxyzywHijsc", "poa178f9a4tTTTNTQfKS8LRVNufMnvdAZtU8gr9KwrrN3Xso", 1798607338),
+    ("acf9db4298e03ba4ac197641dd4a5747d894a7dc8cea49ba32cc7e7d5e211c2b", "99c0d45d4e6f195be4827d1a7284cf611cb6b1c94156158cb0f38f69383d31f0", "3iuLpdHuvDFGxNqcmqgvR28zSUajQ5V7nU78sf2T6Mek57eoxDjTy9w6VUnU8ZR5Sfc9vQ7h9ST2BteMiLmFNMiE", "poa13HcCkTMvKu8SsoZfrZnPekXS5X4ptHSs6vKnq3pWPKig", 1798455737),
+    ("cd70396ac67cec3fb913fbecea549ee58db1ea63c3e05229a734950ba493a7c0", "bc32ce8c14439f6c6888300ce6dae3cbd218d26fd6de4807697d585a43700588", "2XC9Azfnxj83VLtQPer5jJGsKdJC16atapS3KKFbvDKjRoQnouEgksG8D2GteRQJcNtWtdMikoSpmZEzA1VZts9r", "poa1EHUYe2UUmYW5ykBUrq2oWRJnfHFoiiYTaAYExNpAAD8b", 1798519993),
+    ("0fae77d89e5cbe08af6688dd56e6254a52ef4765b4349365512612b26eee3b82", "094989c8fb177b01da712175ef6f7b81d5f7b973a43208fb996dff4a9fce60a8", "4NTq2Zt9c6zzSENRFcWLx8ydQrRAYjKZgLRab1Twi6aye4TFBdzt7BzLzmRm7Un5vMUY6AYsPpkpMCibccM7HRA2", "poa178f9a4tTTTNTQfKS8LRVNufMnvdAZtU8gr9KwrrN3Xso", 1798599084),
+    ("adcab6b1b814db486374966b3ddc8d263babc0c8d9b491aaeb4660f452ec0bcf", "8eb77e5f4c48ee5557d2eec7b8d44ffce7ace7d84fc9a128af8948f917673496", "2CwcEqyMJF29GWzXbp3peENVehR74BXvPtvzkfyBGDkKNSgKKUYisusWxsPXqoJajWq3VtZegLRj5hcopmHr9axP", "poa18u1PiDvvzvKBocrErLFzfLNr4WXTWpc1sFePmLEePdEy", 1797745985),
+    ("d7259adad26b04dd52f6c097af4c44d3eaa919097109aafe5bfae7dd1b853ca5", "cf97daeb96cc42ad69b1a3a1496e3220a1e7c02266f8a688b3499820c7062b9a", "63W4FDHjf7CvekbuzGyh9PxZYrAWDBW3QYKC31RGDdrV3LGMoKgdacQNDDvdNb1ff6qToUW8HmGfSUxMti6dkDa8", "poa18u1PiDvvzvKBocrErLFzfLNr4WXTWpc1sFePmLEePdEy", 1798305248),
+)
+
+def _ws46_backfill(now):
+    """WS46 item 3 (no network): write the seven known fills to swap_node_fills with source ws46-backfill, on the first
+    WS46 cycle and, after a restart, again only for rows still missing. A row is written only when the offer exists, is
+    expired or delisted, has no conflicting fill, and item 5 does not block it. Evidence only: the stored swaps row is
+    left unchanged so a later refund can suppress the repair. Writing again writes nothing (record_fill_ws46 is a no-op
+    on an already-stored fill) and fires no invalidation again. A refused write is retried, at most 3 attempts per
+    process start per offer. Never raises."""
+    if not _ws46_ix():
+        return 0
+    from . import store as S
+    if not S.ws46_ensure_table():
+        return 0
+    ok_ref, refmap = _ws46_refunds(now)
+    if not ok_ref:
+        return 0
+    n = 0
+    for oid, fill, ext, taker, fill_ts in WS46_BACKFILL:
+        if _WS46_BACKFILL_TRIED.get(oid, 0) >= 3:
+            continue
+        try:
+            if S.node_fill(oid):   # already-stored evidence: write nothing, do not fire invalidation again
+                continue
+            row = H.q1("SELECT offer_id, status, node_state, cancel_txid, expires_ts, chain FROM swaps WHERE offer_id=?", (oid,))
+            if not row:
+                continue
+            now2 = int(now)
+            st = (row.get("status") or "")
+            expired = (st == "expired") or (row.get("expires_ts") is not None and int(row["expires_ts"]) <= now2)
+            if not (expired or st == "delisted"):
+                continue
+            if _ws46_refund_blocked(oid, dict(row), refmap):
+                continue
+            _WS46_BACKFILL_TRIED[oid] = _WS46_BACKFILL_TRIED.get(oid, 0) + 1
+            if S.record_fill_ws46(oid, fill, taker, fill_ts, ext, "ws46-backfill", now=now):
+                _ws46_bump("backfilled")
+                n += 1
+                try:
+                    hook = getattr(H, "swap_snapshot_changed", None)
+                    if hook: hook()
+                except Exception:
+                    pass
+        except Exception:
+            _ws46_bump("errors")
+    return n
+
+def _ws46_recent_fill_ids(now, known, ids):
+    """WS46 item 4: up to WS46_INGEST_RESERVE recent (ts >= now - 48 h) archived swap-fill txids with no swap_events row,
+    newest first, so a fresh fill's detail is read before a backlog of older txs spends the whole NEW_PER_RUN budget.
+    Tracked in memory (at most WS46_INGEST_MAX_ATTEMPTS attempts per tx, at least WS46_INGEST_MIN_GAP_S apart, <= 1000
+    txids). Never guesses an offer from time or taker; the offer is taken from the body in ingest_swap_tx. Returns []
+    off-flag, without POASCAN_SWAP_RECOVERY, or when nothing qualifies."""
+    if not (_ws46_ix() and RECOVERY):
+        return []
+    try:
+        rows = H.q("SELECT id FROM txs WHERE type='swap-fill' AND ts IS NOT NULL AND ts >= ? ORDER BY ts DESC LIMIT 100",
+                   (now - WS46_INGEST_MAX_AGE_S,))
+    except Exception:
+        return []
+    idset = set(ids); mono = time.monotonic(); out = []
+    for r in rows:
+        tid = r["id"]
+        if tid in known or tid not in idset:
+            continue
+        a = _WS46_INGEST_ATTEMPT.get(tid)
+        if a and (a[0] >= WS46_INGEST_MAX_ATTEMPTS or mono - a[1] < WS46_INGEST_MIN_GAP_S):
+            continue
+        out.append(tid)
+        if len(out) >= WS46_INGEST_RESERVE:
+            break
+    for tid in out:
+        c = _WS46_INGEST_ATTEMPT.get(tid, (0, 0.0))
+        _WS46_INGEST_ATTEMPT[tid] = (c[0] + 1, mono)
+    while len(_WS46_INGEST_ATTEMPT) > 1000:
+        _WS46_INGEST_ATTEMPT.pop(next(iter(_WS46_INGEST_ATTEMPT)), None)
+    return out
+
+def _ws46_ingest_order(now, ids, known):
+    """WS46 item 4: _scan_order with the recent-fill reserve prepended (deduped), so up to WS46_INGEST_RESERVE recent
+    swap-fill txs are read first within the SAME NEW_PER_RUN budget; unused reserved slots fall through to the normal
+    scan. Byte-identical to _scan_order off-flag or without POASCAN_SWAP_RECOVERY."""
+    base = _scan_order(ids, known)
+    pri = _ws46_recent_fill_ids(now, known, ids)
+    if not pri:
+        return base
+    pset = set(pri)
+    return pri + [t for t in base if t not in pset]
+
+
 def _leftbook_v2_candidates(now, exclude):
     """WS33 item 4 (Round 12 only): up to NODE_V2_LEFTBOOK_PER_RUN open/delisted v2 offers that LEFT the book (last seen
     open at least NODE_V2_LEFTBOOK_MIN_S ago) within the settle grace + attest window, so a fill or cancel that promptly
@@ -833,8 +1329,14 @@ def node_candidates(now, limit=NODE_PER_RUN):
                     out.append(r["offer_id"])
                     if len(out) >= int(limit):
                         break
-        out += _leftbook_v2_candidates(now, set(out))   # WS33 item 4: also recheck a few open/delisted v2 offers that left the book (flag off: [])
+        if _ws46_ix() and _r12_ix():
+            out += _ws46_leftbook_candidates(now, set(out))   # WS46 item 1: extend the left-book path (bounded, fair-ordered, before expiry); replaces _leftbook_v2_candidates when on
+        else:
+            out += _leftbook_v2_candidates(now, set(out))   # WS33 item 4: also recheck a few open/delisted v2 offers that left the book (flag off: [])
         out += _r15_inflight_candidates(now, set(out))   # WS35 item 1: fast 30 s recheck of in-flight v2 fills (flag off: [])
+        # WS46: dedupe the combined output so each offer is fetched once per cycle.
+        if _ws46_ix():
+            seen = set(); out = [o for o in out if not (o in seen or seen.add(o))]
         return out
     return [r["offer_id"] for r in H.q(
         "SELECT offer_id FROM swaps WHERE COALESCE(node_state,'') <> 'filled' AND (status IN ('filled','held') OR node_state='held' "
@@ -851,18 +1353,36 @@ def job_node_states(now=None):
     except Exception:
         pass
     n = 0
+    _ws46 = _ws46_ix() and _r12_ix()
+    if _ws46:
+        _ws46_cycle_start(now)
     for oid in node_candidates(now):
-        if not re.fullmatch(r"[0-9a-f]{64}", oid or ""): 
+        if not re.fullmatch(r"[0-9a-f]{64}", oid or ""):
             H.write("UPDATE swaps SET node_checked=?, node_err=? WHERE offer_id=?", (now, "bad id", oid)); continue
         try:
             d = H.fetch("/api/swaps/" + oid, timeout=10, endpoint=NODE_EP, soft=True)
         except H.Missing:
-            H.write("UPDATE swaps SET node_checked=?, node_err=? WHERE offer_id=?", (now, "not found", oid)); continue
+            H.write("UPDATE swaps SET node_checked=?, node_err=? WHERE offer_id=?", (now, "not found", oid))
+            if _ws46 and not _WS46_CYCLE.get("stop"):   # WS46 edge: node 404 -> try intents once (empty/timeout change nothing)
+                _k404 = _ws46_eligible(oid, now)
+                if _k404 is not None:
+                    _WS46_CYCLE["elig"][oid] = _k404
+                    try: _ws46_handle(oid, {}, now)
+                    except Exception: pass
+            continue
         except Exception as e:   # Busy, Shed, Notice: keep the last good state, stop this run (no hammering)
             H.write("UPDATE swaps SET node_checked=?, node_err=? WHERE offer_id=?", (now, type(e).__name__, oid))
+            if _ws46: _WS46_CYCLE["stop"] = True   # WS46: a 429/Busy/Shed stops WS46 reads for the cycle too
             break
         st = apply_node(oid, d, now); n += 1
-        if (_r16_item2() or _r17_ix()) and st == "filled":   # WS36 Addendum 1 / WS37 item 3+11: discover the fill txid + ext_ref from this same body (no extra read) so a node-filled row carries ext_ref on the first filled response
+        _kl = _ws46_eligible(oid, now) if (_ws46 and not _WS46_CYCLE.get("stop")) else None
+        if _kl is not None:
+            # WS46 items 2/5: the guarded durable write for a WS46-eligible offer, INSTEAD of _discover_node_fill, so the
+            # refund check also covers node-reported fills. Reuses this same response (no extra node read).
+            _WS46_CYCLE["elig"][oid] = _kl
+            try: _ws46_handle(oid, d, now)
+            except Exception: pass
+        elif (_r16_item2() or _r17_ix()) and st == "filled":   # WS36 Addendum 1 / WS37 item 3+11: discover the fill txid + ext_ref from this same body (no extra read) so a node-filled row carries ext_ref on the first filled response
             try: _discover_node_fill(oid, d, now)
             except Exception: pass
         time.sleep(0.5)
@@ -949,6 +1469,13 @@ def job_swaps():
     if _r17_ix():   # WS37 item 3 (flag off: skipped, byte-identical): reconcile from local evidence NOW, before the slow node reads
         try: _r17_early_local_reconcile(now)
         except Exception as e: log.warning("r17 early reconcile: %s", type(e).__name__)
+    if _ws46_ix():   # WS46 item 3 (flag off: skipped, byte-identical): backfill the seven known fills (no network), then prune expired ledger rows
+        try: _ws46_backfill(now)
+        except Exception as e: log.warning("ws46 backfill: %s", type(e).__name__)
+        try:
+            from . import store as _SW46
+            _SW46.ws46_prune(now)
+        except Exception as e: log.warning("ws46 prune: %s", type(e).__name__)
     try: job_node_states(now)
     except Exception as e: log.warning("node states: %s", type(e).__name__)
     if getattr(H, "swap_v2_round10_on", None) and H.swap_v2_round10_on():   # WS29 item 4: recover thin-body cancels (off by default)
@@ -1139,7 +1666,7 @@ def ingest_events(now):
     known = {r["txid"]: r for r in H.q("SELECT txid, offer_id, final, checked, dropped, first_seen FROM swap_events")}
     ids = H.swap_tx_ids(); marks = H.tx_marks(ids); touched = set(); new = rech = 0
     fx_up = H.fast_index_up() if hasattr(H, "fast_index_up") else False   # 1.26.283: a final swap tx's body can come from the fast index
-    for tid in _scan_order(ids, known):
+    for tid in _ws46_ingest_order(now, ids, known):   # WS46 item 4 (flag off / no recovery: byte-identical _scan_order): recent fills read first within NEW_PER_RUN
         k = known.get(tid)
         if k and (k["final"] or k["dropped"]): continue
         m = marks.get(tid); final_mark = bool(m and m[1])   # the core feed (incl. the fast-index sync) already marks it final

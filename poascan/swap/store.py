@@ -162,6 +162,139 @@ def record_node_fill(offer_id, fill_txid, taker, fill_ts, ext_ref, source="node"
             pass
     return ok is not False   # Round 2 note: a request-path write refused by a held lock returns False, not success
 
+def _ws46():
+    """WS46: whether the catch-missing-v2-fills work is on, via the host hook (a host without it reads off, so the lazy
+    swap_ws46_checks table is never created and every read/write path stays byte-identical to origin/main)."""
+    f = getattr(H, "swap_ws46_missing_v2_fills_on", None)
+    return bool(f()) if f else False
+
+# WS46: the additive per-offer attempt ledger for the before-expiry left-book checks. Created LAZILY only when WS46 is on
+# (not in SCHEMA), so with the flag off the table never exists and boot is byte-identical to origin/main. PK offer_id so a
+# restart does not reset the attempt cap or the spacing. Written and read ONLY through the helpers below, all WS46-gated.
+_WS46_TABLE_SQL = ("CREATE TABLE IF NOT EXISTS swap_ws46_checks(offer_id TEXT PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0, "
+                   "last_at INTEGER, next_at INTEGER, done INTEGER NOT NULL DEFAULT 0, expires_ts INTEGER, created_ts INTEGER, updated INTEGER)")
+_WS46_TABLE = [False]   # per-process: ensured once, so a cold WS46 cycle does not re-run the DDL on every call
+
+def ws46_ensure_table():
+    """WS46: create swap_ws46_checks on first use when WS46 is on (idempotent, additive). No-op and False with the flag
+    off, so the table never exists on an off-flag box. Never raises."""
+    if not _ws46():
+        return False
+    if _WS46_TABLE[0]:
+        return True
+    try:
+        H.write(_WS46_TABLE_SQL)
+        _WS46_TABLE[0] = True
+    except Exception:
+        return False
+    return True
+
+def ws46_check(oid):
+    """WS46: the attempt ledger row for one offer as a dict, or None (flag off, no table yet, unknown, or error)."""
+    if not (_ws46() and oid and _WS46_TABLE[0]):
+        return None
+    try:
+        r = H.q1("SELECT offer_id, attempts, last_at, next_at, done, expires_ts FROM swap_ws46_checks WHERE offer_id=?", (oid,))
+    except Exception:
+        return None
+    return dict(r) if r else None
+
+def ws46_checks(oids):
+    """WS46: {offer_id: ledger dict} for a batch of offer ids (flag off or no table: {}). Never raises."""
+    if not (_ws46() and _WS46_TABLE[0]):
+        return {}
+    ids = [o for o in dict.fromkeys(oids) if isinstance(o, str) and o]
+    if not ids:
+        return {}
+    out = {}
+    try:
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]; ph = ",".join("?" * len(chunk))
+            for r in H.q("SELECT offer_id, attempts, last_at, next_at, done, expires_ts FROM swap_ws46_checks WHERE offer_id IN (%s)" % ph, tuple(chunk)):
+                out[r["offer_id"]] = dict(r)
+    except Exception:
+        return out
+    return out
+
+def ws46_record_attempt(oid, now, next_at, done=False, expires_ts=None):
+    """WS46: count one attempt against an offer and persist last_at / next_at / done, so a restart never resets the cap or
+    the spacing. Lazily ensures the table. No-op (False) with the flag off. Never raises."""
+    if not _ws46() or not (isinstance(oid, str) and oid):
+        return False
+    if not ws46_ensure_table():
+        return False
+    now = int(now)
+    try:
+        return H.write(
+            "INSERT INTO swap_ws46_checks(offer_id, attempts, last_at, next_at, done, expires_ts, created_ts, updated) "
+            "VALUES(?,1,?,?,?,?,?,?) ON CONFLICT(offer_id) DO UPDATE SET attempts=swap_ws46_checks.attempts+1, "
+            "last_at=excluded.last_at, next_at=excluded.next_at, done=MAX(swap_ws46_checks.done, excluded.done), "
+            "expires_ts=COALESCE(excluded.expires_ts, swap_ws46_checks.expires_ts), updated=excluded.updated",
+            (oid, now, next_at, 1 if done else 0, expires_ts, now, now)) is not False
+    except Exception:
+        return False
+
+def ws46_mark_done(oid, now=None):
+    """WS46: stop checking an offer (recorded evidence, cancel, refund or expiry). No-op with the flag off. Never raises."""
+    if not _ws46() or not (isinstance(oid, str) and oid) or not ws46_ensure_table():
+        return False
+    now = int(time.time() if now is None else now)
+    try:
+        return H.write("UPDATE swap_ws46_checks SET done=1, updated=? WHERE offer_id=?", (now, oid)) is not False
+    except Exception:
+        return False
+
+def ws46_prune(now, limit=100):
+    """WS46: delete at most `limit` rows whose offer expired more than 7 days ago, so the ledger does not grow without
+    bound. No-op with the flag off. Returns the number deleted (0 on error)."""
+    if not _ws46() or not _WS46_TABLE[0]:
+        return 0
+    cutoff = int(now) - 7 * 86400
+    try:
+        H.write("DELETE FROM swap_ws46_checks WHERE offer_id IN (SELECT offer_id FROM swap_ws46_checks "
+                "WHERE expires_ts IS NOT NULL AND expires_ts < ? ORDER BY expires_ts LIMIT ?)", (cutoff, int(limit)))
+    except Exception:
+        return 0
+    return 0
+
+def fill_conflict(offer_id, fill_txid):
+    """WS46 item 2: True when recording this fill for this offer would conflict, so the guarded write must be skipped:
+    the swaps row or a durable node-fill row for THIS offer already names a DIFFERENT fill txid, or the SAME fill txid is
+    already linked to ANOTHER offer. Pure read; conservatively True on a read error. The caller then records nothing."""
+    if not (isinstance(offer_id, str) and offer_id and _valid_txid(fill_txid)):
+        return True
+    txid = fill_txid.lower()
+    try:
+        r = H.q1("SELECT fill_txid FROM swaps WHERE offer_id=?", (offer_id,)) or {}
+        cur = (r.get("fill_txid") or "").lower()
+        if cur and cur != txid:
+            return True
+        n = H.q1("SELECT fill_txid FROM swap_node_fills WHERE offer_id=?", (offer_id,)) or {}
+        ncur = (n.get("fill_txid") or "").lower()
+        if ncur and ncur != txid:
+            return True
+        other = H.q1("SELECT offer_id FROM swap_node_fills WHERE fill_txid=? AND offer_id<>? LIMIT 1", (txid, offer_id))
+        if other:
+            return True
+        other2 = H.q1("SELECT offer_id FROM swaps WHERE fill_txid=? AND offer_id<>? LIMIT 1", (txid, offer_id))
+        if other2:
+            return True
+    except Exception:
+        return True
+    return False
+
+def record_fill_ws46(offer_id, fill_txid, taker, fill_ts, ext_ref, source, now=None):
+    """WS46 item 2: the guarded fill write for a WS46-eligible offer, used INSTEAD of the indexer's _discover_node_fill so
+    the refund check still covers it. Re-checks fill_conflict() and only then records durable evidence through
+    record_node_fill (which merges per field with COALESCE), so the conflict check and the insert are safe together.
+    source is exactly one of ws46-node, ws46-intents, ws46-backfill. Leaves the stored swaps row unchanged (evidence
+    only), so a later refund can still suppress the repair. Returns True only when a row was written. Never raises."""
+    if not _ws46() or not (isinstance(offer_id, str) and offer_id) or not _valid_txid(fill_txid):
+        return False
+    if fill_conflict(offer_id, fill_txid):
+        return False
+    return record_node_fill(offer_id, fill_txid, taker, fill_ts, ext_ref, source=source, now=now)
+
 def node_fills(oids):
     """{offer_id: {fill_txid, taker, fill_ts, ext_ref}} durable node-fill evidence for these ids, the ONE shared source
     for the monotonic projection. Read only; empty with the flag off, no ids, or on error."""
@@ -305,7 +438,101 @@ def project_rows(rows):
         if efids:
             out = [_project_event_fill(r, efids) for r in out]
             _note_event_fills(out, efids)   # WS38 round-3 P1-1: record the balance watermark for a local-txs-only fill
+    out = ws46_suppress(out)   # WS46 item 5 (flag off: no-op, byte-identical): revert a WS46-recovered fill when a refund/cancel is now published
     return out
+
+def _ws46_pre_repair_status(b, now):
+    """WS46 item 5 (pure): the pre-repair status for a reverted WS46-recovered fill: expired when past expires_ts, else
+    open when still recently in the book (last_open_seen within 180 s), else delisted. Mirrors resolve()'s revert rule."""
+    exp = b.get("expires_ts")
+    if exp is not None and exp <= now:
+        return "expired"
+    return "open" if (b.get("last_open_seen") or 0) >= now - 180 else "delisted"
+
+def _ws46_revert(r, b, refund, cancelled, now):
+    """WS46 item 5 (pure): revert ONE row whose filled status came solely from WS46 node-fill evidence, given the stored
+    base row b and whether a refund / cancel is now published. A cancel reads cancelled (cancel_txid carried from the
+    base when the row has none); an escrow refund reads the pre-repair status plus the existing Refunded dead-fill
+    outcome (outcome refunded_dead_fill, money_moved false). Returns a NEW dict when it changes the row, else r unchanged
+    (a cancel wins over a refund). Never mutates r."""
+    bst = (b.get("status") or ""); bns = (b.get("node_state") or "")
+    has_cancel = bool(cancelled or b.get("cancel_txid") or bst == "cancelled" or bns == "cancelled")
+    has_refund = bool(refund or bst == "refunded" or bns == "refunded")
+    if not (has_cancel or has_refund):
+        return r
+    out = dict(r)
+    if has_cancel:
+        out["status"] = "cancelled"
+        if b.get("cancel_txid") and not out.get("cancel_txid"):
+            out["cancel_txid"] = b["cancel_txid"]
+        # Item B: a cancelled WS46 row is a plain cancel, no money moved. Clear the projected node_state='filled' so the
+        # downstream enrich passes (settle sets money_moved False for a non-filled row; _apply_v2_outcome skips a row that
+        # is neither status nor node_state 'filled') do not relabel it Settling / money_moved true, and set the normal
+        # Cancelled label explicitly for the store-level paths that run no serve-label recompute.
+        out["node_state"] = None
+        out["state_label"] = "Cancelled"   # matches api.STATE_LABEL['cancelled']
+        out["money_moved"] = False
+        out.pop("outcome", None)
+        return out
+    out["status"] = _ws46_pre_repair_status(b, now)   # escrow refund: back to the pre-repair book status, not filled
+    out["outcome"] = "refunded_dead_fill"
+    out["money_moved"] = False
+    out["state_label"] = "Refunded"
+    return out
+
+def ws46_suppress(rows, now=None):
+    """WS46 item 5/6 (money-safety): the ONE shared serve-time suppression every list/detail/snapshot path funnels
+    through, so a refund or cancel published AFTER a WS46 write is never served as filled anywhere. A row is a candidate
+    ONLY when its filled status came SOLELY from durable node-fill evidence: status 'filled', a swap_node_fills row for
+    the offer, and NO live fill_txid on the STORED swaps row (a real resolved fill, _discover_node_fill, resolve or
+    mirror all set swaps.fill_txid, so they are never touched). For such a row, when a refund (escrow_refund keyed by the
+    offer, swaps status/node_state refunded) or cancel (cancel_txid, swaps status/node_state cancelled, or a final
+    non-dropped swap-cancel event) is now published, the STATUS (not only the label) is reverted through _ws46_revert so
+    the row leaves ?status=filled and no later projection re-fills it. Idempotent, copy-on-change; one batched local read
+    each for the stored rows, durable evidence, the escrow-refund map and the cancel events. No-op (rows unchanged) with
+    WS46 off, so every path stays byte-identical to origin/main. Never raises past its guards."""
+    if not _ws46() or not rows:
+        return rows
+    now = time.time() if now is None else now
+    ids = [r["offer_id"] for r in rows if isinstance(r, dict) and r.get("status") == "filled" and r.get("offer_id")]
+    if not ids:
+        return rows
+    base = {}
+    try:
+        for i in range(0, len(ids), 400):
+            ch = ids[i:i + 400]; ph = ",".join("?" * len(ch))
+            for b in H.q("SELECT offer_id, fill_txid, status, node_state, cancel_txid, expires_ts, last_open_seen FROM swaps WHERE offer_id IN (%s)" % ph, tuple(ch)):
+                base[b["offer_id"]] = b
+    except Exception:
+        return rows
+    ev = node_fills(ids)
+    try:
+        refunds = H.escrow_refunds() if hasattr(H, "escrow_refunds") else {}
+    except Exception:
+        refunds = {}
+    if not isinstance(refunds, dict):
+        refunds = {}
+    cancels = set()
+    try:
+        for i in range(0, len(ids), 400):
+            ch = ids[i:i + 400]; ph = ",".join("?" * len(ch))
+            for c in H.q("SELECT DISTINCT offer_id FROM swap_events WHERE kind='swap-cancel' AND final=1 "
+                         "AND COALESCE(dropped,0)=0 AND offer_id IN (%s)" % ph, tuple(ch)):
+                cancels.add(c["offer_id"])
+    except Exception:
+        pass
+    out = []; changed = False
+    for r in rows:
+        if not (isinstance(r, dict) and r.get("status") == "filled" and r.get("offer_id") in base):
+            out.append(r); continue
+        oid = r["offer_id"]; b = base[oid]
+        if (b.get("fill_txid") or "") or oid not in ev:   # a real resolved fill, or no durable evidence: not a WS46-only repair
+            out.append(r); continue
+        rr = _ws46_revert(r, b, refunds.get(oid), oid in cancels, now)
+        if rr is not r:
+            changed = True
+        out.append(rr)
+    return out if changed else rows
 
 def swaps_all():
     now = time.time()
@@ -375,6 +602,8 @@ def offer(oid):
         if efids:
             r = _project_event_fill(r, efids)
             _note_event_fills([r], efids)   # WS38 round-3 P1-1: record the balance watermark for a local-txs-only fill
+    if _ws46() and isinstance(r, dict):
+        r = ws46_suppress([r])[0]   # WS46 item 5 (flag off: no-op): revert a WS46-recovered fill on a published refund/cancel
     return r
 def statuses(ids):
     """WS33 item 3: current read-time status for a batch of offer ids, as {offer_id: status}, in one local query. For
@@ -387,7 +616,7 @@ def statuses(ids):
     ev = node_fills(ids) if _r16_item2() else {}   # WS36 Addendum 1: durable node-fill evidence (empty with the flag off, so no projection runs)
     efids = _event_filled_ids(ids) if _ws38() else set()   # WS38 item 6 (flag off: empty, no read): final swap-fill event / local-tx evidence
     qs = ",".join("?" * len(ids))
-    noted = []
+    noted = []; projected = []
     for r in H.q("SELECT * FROM swaps WHERE offer_id IN (%s)" % qs, tuple(ids)):
         er = effective(r, now)
         if ev or _r17():
@@ -396,6 +625,10 @@ def statuses(ids):
             er = _project_event_fill(er, efids)   # WS38 item 6: a final swap-fill known only from the event/local tx is not listed open
             if er.get("offer_id") in efids:
                 noted.append(er)
+        projected.append(er)
+    if _ws46():
+        projected = ws46_suppress(projected, now)   # WS46 item 5 (flag off: no-op): a status read never lists a refunded/cancelled WS46-recovered fill as filled
+    for er in projected:
         out[er["offer_id"]] = er.get("status")
     if efids and noted:
         _note_event_fills(noted, efids)   # WS38 round-4 P1-1: record the balance watermark here too, so a status read (not only /api/swaps) never leaves a local-txs-only fill without one
