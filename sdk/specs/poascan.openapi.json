@@ -3471,6 +3471,11 @@
      "diagnostics": {
       "additionalProperties": true,
       "properties": {
+       "ws51": {
+        "additionalProperties": true,
+        "description": "WS51 (POASCAN_WS51_WARM_STALE on only): live counters for stale warm-page serves (stale_warm_serves, stale_warm_serves_by), background refreshes (stale_refresh_started, stale_refresh_failed), the reserved-pages cycle (reserved, reserved_cycle_last_at), the incremental snapshot (snapshot) and busy metadata serves (meta_busy, meta_busy_last_served, meta_busy_503). Absent when the flag is off. Also exposed on GET /api/v1/swaps/diagnostics.",
+        "type": "object"
+       },
        "mem_guard": {
         "additionalProperties": true,
         "properties": {

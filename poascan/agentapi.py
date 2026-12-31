@@ -68,6 +68,66 @@ def meta_fresh(max_age=None):
     and never 503-looping when no snapshot exists yet)."""
     return _META[1] is not None and (time.time() - _META[0]) <= (STALE_AFTER_S if max_age is None else max_age)
 
+# ------------------------------------------------------------------ WS51 (POASCAN_WS51_WARM_STALE) metadata handling
+# Fix 4: a busy metadata build must never surface as a 500. meta_or_last() returns the last stamp marked stale when the
+# build raises analytics.Busy (or its subclass NoCache) and a stamp exists, else raises MetaBusy so the caller answers a
+# 503 busy body. Off (flag != "1") meta_or_last() is byte-identical to meta(): same return, same Busy/NoCache propagation.
+def _ws51_on():
+    try:
+        return os.environ.get("POASCAN_WS51_WARM_STALE", "0") == "1"
+    except Exception:
+        return False
+
+class MetaBusy(Exception):
+    """WS51: the metadata build is busy AND no last stamp exists. The caller answers the JSON busy 503 (or an MCP busy
+    error). Never raised when the flag is off."""
+    pass
+
+# The JSON busy body (contract): never 500 {"error":"internal"} for a busy metadata build.
+BUSY_BODY = {"error": "meta busy, retry shortly", "code": "busy", "retry_after_s": 10}
+
+_ws51_meta = dict(meta_busy=0, meta_busy_last_served=0, meta_busy_503=0)
+_ws51_meta_lock = threading.Lock()
+_ws51_tl = threading.local()
+
+def meta_or_last():
+    """Fix 4 helper. meta(), or (the flag on and the build raising analytics.Busy/NoCache) a copy of the last stamp
+    (AG._META[1]) marked stale, keeping its original fetched_at, node_as_of, checkpoint and source_height (the stored
+    stamp is not mutated). Raises MetaBusy when the flag is on and no stamp exists. Flag off: exactly meta()."""
+    _ws51_tl.stale = False
+    if not _ws51_on():
+        return meta()
+    try:
+        return meta()
+    except A.Busy:   # NoCache is a subclass: both routed here
+        with _ws51_meta_lock:
+            _ws51_meta["meta_busy"] += 1
+        last = _META[1]   # a stamp published between the failure and here may be used
+        if last is not None:
+            with _ws51_meta_lock:
+                _ws51_meta["meta_busy_last_served"] += 1
+            _ws51_tl.stale = True
+            return dict(last, stale=True)
+        # LOW 7c: do NOT count meta_busy_503 here -- a caller may swallow MetaBusy and still serve a 200 (the stored-row
+        # detail). meta_busy_503 is bumped by ws51_meta_note_503() only where a JSON busy 503 or an MCP busy is actually sent.
+        raise MetaBusy()
+
+def ws51_meta_note_503():
+    """WS51 (LOW 7c): count one JSON busy 503 or MCP busy actually sent (not every MetaBusy raised)."""
+    with _ws51_meta_lock:
+        _ws51_meta["meta_busy_503"] += 1
+
+def meta_stale_fallback():
+    """WS51: True when the most recent meta_or_last() on THIS thread returned the stored last stamp because the build was
+    busy (the caller then forces X-Stale and all three no-store headers). Cleared by the next meta_or_last(). Always
+    False when the flag is off."""
+    return bool(getattr(_ws51_tl, "stale", False))
+
+def ws51_meta_counters():
+    """Fix 5: the metadata-busy counters for the ws51 diagnostics object."""
+    with _ws51_meta_lock:
+        return dict(_ws51_meta)
+
 def _meta_build(now):
     st, nw, h, o = A.status(), A.networks(), A.health(), A.open_epoch() or {}
     live = A.freshness()["fetched_at"]   # 1.26.94: last good read of the live network (status, networks or tx feed), not the tx feed alone
@@ -104,7 +164,7 @@ def plainjson(t):
 
 META_HEADERS = ["X-API-Version", "X-Source-Height", "X-Checkpoint", "X-Epoch", "X-Segment", "X-Fetched-At", "X-Stale"]
 def meta_headers(m=None):
-    m = m or meta()
+    m = m or meta_or_last()   # WS51 fix 4: an empty value rebuilds via the busy-aware helper (flag off: exactly meta())
     return {"X-API-Version": VERSION, "X-Source-Height": str(m["source_height"] if m["source_height"] is not None else ""),
             "X-Checkpoint": str(m["checkpoint"] if m["checkpoint"] is not None else ""), "X-Epoch": str(m["epoch"] if m["epoch"] is not None else ""),
             "X-Segment": str(SG.selected()), "X-Fetched-At": m["fetched_at"] or "", "X-Stale": "true" if m["stale"] else "false",
@@ -1147,11 +1207,18 @@ def _one(m):
             try: seg = SG.parse(args.get("segment")) if "segment" in args else None
             except ValueError as e: raise ToolError(str(e))
             with SG.use(seg): data = _clean(json.loads(json.dumps(TOOL_FN[name](args), default=str)))
-            if isinstance(data, dict): data.setdefault("meta", meta())
-            else: data = {"result": data, "meta": meta()}
+            if isinstance(data, dict): data.setdefault("meta", meta_or_last())
+            else: data = {"result": data, "meta": meta_or_last()}
             return ok({"content": [{"type": "text", "text": plainjson(json.dumps(data))}], "structuredContent": data, "isError": False})
+        except MetaBusy:
+            # WS51 fix 4: no metadata stamp yet -> an MCP busy error carrying the same JSON busy body as structuredContent,
+            # instead of the generic "internal error". meta() is not called again while building this error.
+            ws51_meta_note_503()   # LOW 7c: count the MCP busy actually sent
+            return ok({"content": [{"type": "text", "text": BUSY_BODY["error"]}], "structuredContent": dict(BUSY_BODY), "isError": True})
         except ToolError as e:
-            return ok({"content": [{"type": "text", "text": str(e)}], "structuredContent": {"error": str(e), "meta": meta()}, "isError": True})
+            try: _m = meta_or_last()
+            except MetaBusy: _m = dict(BUSY_BODY)
+            return ok({"content": [{"type": "text", "text": str(e)}], "structuredContent": {"error": str(e), "meta": _m}, "isError": True})
         except Exception as e:
             import logging; logging.getLogger("mcp").exception("tool %s failed", name)
             return ok({"content": [{"type": "text", "text": "internal error; the archive may still be loading"}], "isError": True})

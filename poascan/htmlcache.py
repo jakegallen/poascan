@@ -405,6 +405,8 @@ def _drop_key(k):
         old = _c.pop(k, None)
         if old:
             _bytes[0] -= old[2]
+        _ws51_foreign.discard(k)        # WS51: empty when the flag is off (no-op, byte-identical)
+        _ws51_refresh_at.pop(k, None)
 
 def ttl(path, qs):
     for rx, test, t in TTLS:
@@ -471,8 +473,10 @@ def size(html):
 
 def put(k, html, now=None):
     """Store a finished render. A warmed page replaces its pin in one assignment, so readers keep the previous copy
-    until this one is complete. The pin is not part of the 24 MB FIFO and is never evicted to make room."""
-    if not isinstance(html, str): return
+    until this one is complete. The pin is not part of the 24 MB FIFO and is never evicted to make room. Returns True
+    when a copy was stored, False when the body was refused (not a string, an empty Domains tab, or over the per-pin
+    cap); WS51 uses that to tell a successful refresh from one the cache rejected."""
+    if not isinstance(html, str): return False
     # Never pin an empty Domains tab: a last-good copy is served at any age, and an empty first-boot
     # body would hide the feed until the warmer loop (thousands of paths) came back around.
     if _is_domains_key(k) and _domains_html_empty(html):
@@ -481,22 +485,25 @@ def put(k, html, now=None):
             old = _c.pop(k, None)
             if old:
                 _bytes[0] -= old[2]
-        return
+        return False
     n = size(html)
-    if n > MAX_BYTES // 8: return
+    if n > MAX_BYTES // 8: return False
     ts = now or time.time()
     with _lock:
         old = _c.pop(k, None)
         if old: _bytes[0] -= old[2]
         if _pinned_key(k):
             _pin[k] = (ts, html, n)   # atomic publish: the old pin is dropped only as this tuple is stored
-            return
+            _ws51_foreign.discard(k)        # WS51: a fresh render replaces a foreign/stale copy (empty set when off)
+            _ws51_refresh_at.pop(k, None)
+            return True
         _pin.pop(k, None)
         _c[k] = (ts, html, n); _bytes[0] += n   # insertion order is age order: a put moves its key to the end
         _restored.discard(k)   # 1.26.451: a fresh render replaces a copy reloaded from disk
         if disk_ok(k): _dirty.add(k)
         while _bytes[0] > MAX_BYTES and _c:
             k0 = next(iter(_c)); _bytes[0] -= _c.pop(k0)[2]; stats["evict"] += 1; _restored.discard(k0); _dirty.discard(k0)
+    return True
 
 def _background():
     try:
@@ -512,10 +519,12 @@ def _reserve():
     except Exception:
         return None
 
-def _refresh(k, fn, sem=None):
+def _refresh(k, fn, sem=None, on_start=None, on_result=None):
     """Render k once in the background. No-op when a render is already in flight or the cheap reserve is full,
     so a visitor is never blocked and a flood of stale reads does not start a thread each. 1.26.451: sem overrides the
-    cheap reserve (a restored disk copy refreshes on its own one-at-a-time semaphore, so it never takes the homepage reserve)."""
+    cheap reserve (a restored disk copy refreshes on its own one-at-a-time semaphore, so it never takes the homepage reserve).
+    WS51: on_start()/on_result(ok) are optional hooks (None for every existing caller, so the off path is byte-identical);
+    on_start fires when the render thread actually begins, on_result(ok) when it ends (ok = a string was stored)."""
     with _lock:
         if k in _inflight: return
         ev = _inflight[k] = threading.Event()
@@ -527,12 +536,16 @@ def _refresh(k, fn, sem=None):
             with _lock: _inflight.pop(k, None)
             ev.set(); return
     def run():
+        ok = False
+        if on_start is not None:
+            try: on_start()
+            except Exception: pass
         try:
             _background()
             t0 = time.time(); h = fn()
             if isinstance(h, str):
-                put(k, h)
-                u = _warm_url(k)   # E3: a background render that actually stored a new copy is a real warm success
+                ok = bool(put(k, h))   # WS51 (LOW 7b): a body put() refused (oversize, empty Domains) is not a successful refresh
+                u = _warm_url(k)   # E3: a background render that actually stored a new copy is a real warm success (unchanged: fires on any string render, so flag-off warm telemetry is byte-identical)
                 if u: _warm_ok(u, time.time() - t0)
         except Exception as ex:
             log.warning("htmlcache: refresh failed (%s)", type(ex).__name__)
@@ -542,6 +555,9 @@ def _refresh(k, fn, sem=None):
                 except ValueError: pass
             with _lock: _inflight.pop(k, None)
             ev.set()
+            if on_result is not None:
+                try: on_result(ok)
+                except Exception: pass
     threading.Thread(target=run, daemon=True, name="htmlrefresh").start()
 
 def render(k, t, fn, stale=0):
@@ -551,7 +567,13 @@ def render(k, t, fn, stale=0):
     if not ENABLED: return fn()
     if protocol_pin_expired(k):
         _drop_key(k)
-    if warm_pin_expired(k):   # recovery item 3: an expired warm pin renders fresh here, and dropping it keeps it out of the last()/waiter fallbacks below (off by default, so flag-off is byte-identical)
+    if ws51_on():
+        # WS51 fix 1: an expired or foreign-build warm copy is kept and served stale (200, no slot) with a single-flight
+        # background refresh, instead of being dropped. Past the PIN_MAX_AGE_S hard limit it is dropped and rendered cold.
+        _h51 = _ws51_render_stale(k, fn)
+        if _h51 is not None:
+            return _h51
+    elif warm_pin_expired(k):   # recovery item 3: an expired warm pin renders fresh here, and dropping it keeps it out of the last()/waiter fallbacks below (off by default, so flag-off is byte-identical)
         _drop_key(k)
     h = get(k, t)
     if h is not None: return h
@@ -623,6 +645,12 @@ def warm_once(render_path, seg=lambda: None, force=False):
         p, _, q = u.partition("?"); qs = urllib.parse.parse_qs(q)
         k = key(p, qs, seg(), False); t = ttl(p, qs)
         this_force = force or (swaps_force and p == "/swaps")   # WS34 item 5: a dirty /swaps page rebuilds even when its pin is still fresh
+        if ws51_on() and not this_force and not q and p in RESERVED_PATHS:
+            # WS51 fix 2: the reserved cycle owns these; skip the main pass while the copy is younger than the reserved
+            # refresh age, so the two loops never render the same page twice in a row.
+            a = age(k)
+            if a is not None and a < (RESERVED_ABOUT_TTL if p == "/about" else RESERVED_REFRESH_AGE):
+                continue
         with _lock: e = _entry(k)
         if not this_force and e and time.time() - e[0] < t - 5: continue
         try:
@@ -656,6 +684,11 @@ def warm_once(render_path, seg=lambda: None, force=False):
                 else: _warm_fail(u)
             log.debug("warm %s %.2fs", u, time.time() - t0)
         except Exception as ex: _warm_fail(u); log.warning("htmlcache: warm %s failed (%s)", u, type(ex).__name__)
+        if ws51_on():
+            # WS51 fix 3: checkpoint the snapshot during a pass (rate limited), so a stuck or very long main pass cannot
+            # stop checkpoints. Serialized and non-blocking; never raises out of the pass.
+            try: _ws51_persist(force=False)
+            except Exception as ex: log.warning("htmlcache: ws51 checkpoint failed (%s)", type(ex).__name__)
     return n
 
 def _key_to_list(k):
@@ -680,6 +713,8 @@ def persist_pins(force=False):
     to PIN_PERSIST_EVERY. Bounded: an oversized pin is skipped and the total is capped at PIN_PERSIST_MAX_BYTES, freshest
     pins kept first."""
     if not ENABLED: return 0
+    if ws51_on():   # WS51 fix 3: incremental, reserved-first, merged snapshot (serialized). Off: the original end-of-pass write below.
+        return _ws51_persist(force=force)
     now = time.time()
     if not force and now - _last_persist[0] < PIN_PERSIST_EVERY: return 0
     _last_persist[0] = now
@@ -708,14 +743,23 @@ def load_pins():
         from . import db
         obj, _ = db.get_blob(PIN_BLOB)
     except Exception as ex:
-        log.warning("htmlcache: load pins failed (%s)", type(ex).__name__); return 0
-    if not isinstance(obj, dict) or not isinstance(obj.get("pins"), list): return 0
+        log.warning("htmlcache: load pins failed (%s)", type(ex).__name__)
+        _ws51_loaded[0] = True   # WS51 fix 3 (MUST-FIX 1): a missing/unreadable snapshot means load has RUN (empty), so a cold boot may still write its first incremental checkpoint
+        return 0
+    if not isinstance(obj, dict) or not isinstance(obj.get("pins"), list):
+        _ws51_loaded[0] = True   # WS51: an empty/corrupt snapshot also counts as "load finished, empty"
+        return 0
     # 1.26.286: pins from another build (or an unstamped older blob) are reloaded as already expired, past TTL plus grace,
     # so a deploy still boots warm (1.26.285 dropped them and the first minutes after a deploy went cold: /chain timed out
     # at the edge on Nov 9) but the warm pass replaces each one on its first round (warm_once renders a pin past grace
     # itself). The same build keeps the original timestamps.
     foreign = obj.get("build") != _build_id()
     now = time.time(); loaded = 0
+    # WS51 fix 1 / edge "Expired copy during a deploy": when the flag is on and POASCAN_WARM_MAX_AGE_S is set, a reloaded
+    # copy keeps its ORIGINAL render time (a foreign build must not make an old copy look new) and a copy from another
+    # build is tracked so it is served stale until a fresh render replaces it. Off, or with WARM_MAX_AGE_S=0, the
+    # original backdating behaviour is kept exactly (byte-identical).
+    ws51 = ws51_on() and WARM_MAX_AGE_S > 0
     for e in obj["pins"]:
         if not isinstance(e, dict): continue
         k = _key_from_list(e.get("k")); html = e.get("html"); ts = e.get("ts")
@@ -724,10 +768,21 @@ def load_pins():
         if not _pinned_key(k): continue   # only a key that is still a warm page may be reloaded as a pin
         nbytes = size(html)
         if nbytes > MAX_BYTES // 8: continue
+        if ws51_on():
+            eb = e.get("b")   # WS51 optional per-entry build (the old loader ignores it); a merged copy carries its own
+            ent_foreign = (eb != _build_id()) if eb is not None else foreign
+        else:
+            ent_foreign = foreign
         with _lock:
             if k not in _pin and k not in _c:   # never overwrite a copy rendered since boot
-                t0 = float(ts) if not foreign else min(float(ts), now - ttl(k[0], dict(k[1])) - WARM_GRACE - 1)
-                _pin[k] = (t0, html, nbytes); loaded += 1
+                if ws51:
+                    _pin[k] = (float(ts), html, nbytes)
+                    if ent_foreign: _ws51_foreign.add(k)
+                else:
+                    t0 = float(ts) if not ent_foreign else min(float(ts), now - ttl(k[0], dict(k[1])) - WARM_GRACE - 1)
+                    _pin[k] = (t0, html, nbytes)
+                loaded += 1
+    _ws51_loaded[0] = True   # WS51 fix 3: a checkpoint may only run after load_pins (never erase the previous snapshot first)
     if loaded: log.info("htmlcache: reloaded %d persisted pins%s", loaded, " (another build: expired)" if foreign else "")
     return loaded
 
@@ -761,13 +816,20 @@ _last_disk = [0.0]
 _disk_lock = threading.Lock()
 _copy_tl = threading.local()
 
-def _note_copy(kind):
+def _note_copy(kind, age=None):
     _copy_tl.kind = kind
+    _copy_tl.age = age   # WS51: seconds since the served copy was rendered (for X-POAScan-Copy-Age), None for a non-stale copy
 
 def take_copy_kind():
-    """What render() last served on this thread ('restored' or None), cleared on read. server.py tags the response."""
+    """What render() last served on this thread ('restored', WS51 'stale', or None), cleared on read. server.py tags the response."""
     k = getattr(_copy_tl, "kind", None); _copy_tl.kind = None
     return k
+
+def take_copy_age():
+    """WS51: the age in seconds of the copy render() last served on this thread (set with a 'stale' copy), cleared on
+    read. None when the last copy was not a stale WS51 serve."""
+    a = getattr(_copy_tl, "age", None); _copy_tl.age = None
+    return a
 
 def disk_ok(k):
     """A key whose page may be written to disk: a public id route, the visitor copy, a short paging query only."""
@@ -976,3 +1038,351 @@ def warm_loop(render_path, seg=lambda: None, stop=None):
         persist_disk()   # 1.26.451: the other rendered pages (rate limited, never raises)
         _wake.wait(WARM_EVERY)
         _wake.clear()
+
+# ------------------------------------------------------------------ WS51 (POASCAN_WS51_WARM_STALE)
+# Keep warmed pages and tx metadata serving through warmup. Five fixes, all gated on the one flag; off (unset, "0",
+# "true" or anything other than exactly "1") every response, header, status, cache entry, thread count, snapshot write
+# and boot order is byte-identical to origin/main. Fail-closed: any exception reading the flag is off.
+def ws51_on():
+    try:
+        return os.environ.get("POASCAN_WS51_WARM_STALE", "0") == "1"
+    except Exception:
+        return False
+
+# Fix 2: the reserved pages refreshed on their own short cycle. /start and / first.
+RESERVED_PATHS = ["/start", "/", "/chain", "/chain/txs", "/about", "/agents"]
+RESERVED_REFRESH_AGE = 60          # refresh a reserved page when its copy reaches this age
+RESERVED_ABOUT_TTL = 300           # /about has a 300 s TTL; refresh at that age
+RESERVED_SNAPSHOT_SOON = 30        # save the snapshot within this long after a newly rendered reserved page, max 1 write / 30 s
+
+_ws51_lock = threading.Lock()
+_ws51 = dict(stale_warm_serves=0, stale_refresh_started=0, stale_refresh_failed=0, snapshot_writes=0, snapshot_failures=0)
+_ws51_by = {}                      # reserved path or "other" -> stale serve count
+_ws51_reserved = {}                # path -> dict(last_ok, last_ms, ok, fail, inflight)
+_ws51_reserved_last_at = [None]    # reserved cycle last tick (epoch seconds)
+_ws51_foreign = set()              # keys reloaded from another build (served stale until a fresh render replaces)
+_ws51_refresh_at = {}              # key -> last stale-refresh attempt ts (30 s backoff)
+_ws51_snapshot = dict(last_saved_at=None, reserved_saved=[])
+_ws51_persist_lock = threading.Lock()
+_ws51_last_persist = [0.0]
+_ws51_loaded = [False]
+_WS51_REFRESH_BACKOFF = 30
+_WS51_FOREIGN_B = ""   # per-entry snapshot build id for a foreign copy: a sentinel _build_id() never returns, so a reload stays foreign even on a same-build restart
+
+def _ws51_iso(ts):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts)) if ts else None
+
+def _ws51_render_stale(k, fn):
+    """Fix 1: if k holds a warm copy that is expired (>= POASCAN_WARM_MAX_AGE_S) or from another build, serve it stale
+    (no slot, no wait on an in-flight render), queue one single-flight background refresh, and return the HTML. Past the
+    PIN_MAX_AGE_S hard limit, drop it and return None (cold render). Return None otherwise (fall through to the normal
+    path), so a fresh pin or a pin past TTL but younger than the max keeps its usual headers. A crawler never starts a
+    refresh."""
+    if not _pinned_key(k):
+        return None
+    now = time.time()
+    with _lock:
+        e = _entry(k); fr = k in _ws51_foreign
+    if not e:
+        return None
+    age_s = now - e[0]
+    if not ((WARM_MAX_AGE_S > 0 and age_s >= WARM_MAX_AGE_S) or fr):
+        return None
+    if age_s > PIN_MAX_AGE_S:
+        _drop_key(k)   # hard limit: never serve HTML older than 24 h; fall through to a cold render
+        return None
+    with _lock:
+        stats["hit"] += 1
+    _note_copy("stale", int(age_s))
+    if not k[3]:
+        _ws51_queue_refresh(k, fn)
+    return e[1]
+
+def ws51_warm_hit(k, now=None):
+    """Fix 1 (serve-path gate, flag on): True when a warm pin for k may be served with no slot (fresh, or expired/foreign
+    but within the PIN_MAX_AGE_S hard limit). False only past the hard limit, when the page renders cold. Pure read."""
+    now = now or time.time()
+    with _lock:
+        e = _entry(k)
+    return bool(e and now - e[0] <= PIN_MAX_AGE_S)
+
+def ws51_is_stale(k, now=None):
+    """True when a stored warm copy for k is expired (older than POASCAN_WARM_MAX_AGE_S > 0) or reloaded from another
+    build, and within the hard age limit: a serve of it is a stale serve (X-Stale, all no-store). False when the flag is
+    off, k is not a warm key, there is no copy, or the copy is fresh. Pure read."""
+    if not ws51_on() or not _pinned_key(k):
+        return False
+    now = now or time.time()
+    with _lock:
+        e = _entry(k); fr = k in _ws51_foreign
+    if not e:
+        return False
+    age_s = now - e[0]
+    if age_s > PIN_MAX_AGE_S:
+        return False
+    return (WARM_MAX_AGE_S > 0 and age_s >= WARM_MAX_AGE_S) or fr
+
+def _ws51_queue_refresh(k, fn):
+    """Fix 1: start at most one background refresh of a stale warm key, bounded to one attempt per key per 30 s, shared
+    single-flight with the warmer, the reserved cycle and visitor renders. Never blocks the request."""
+    now = time.time()
+    with _lock:
+        if k in _inflight:
+            return
+        last = _ws51_refresh_at.get(k)
+        if last is not None and now - last < _WS51_REFRESH_BACKOFF:
+            return
+    # WS51 (LOW 7a): record the 30 s backoff stamp and count a started refresh only when the render thread ACTUALLY
+    # begins (on_start). If _refresh cannot get a slot (cheap reserve full) it never starts: no stamp is set, so the key
+    # stays eligible for the reserved cycle / the next visit instead of being blocked for 30 s for nothing.
+    def _started():
+        with _lock: _ws51_refresh_at[k] = time.time()
+        with _ws51_lock: _ws51["stale_refresh_started"] += 1
+    def _done(ok):
+        if not ok:
+            with _ws51_lock: _ws51["stale_refresh_failed"] += 1
+    _refresh(k, fn, on_start=_started, on_result=_done)
+
+def ws51_note_stale_serve(path):
+    """Fix 5: count one sent stale 200 (server.py calls this exactly once per stale response). Keyed by reserved path or
+    'other'. No query strings, addresses or tx ids are recorded."""
+    key_by = path if path in RESERVED_PATHS else "other"
+    with _ws51_lock:
+        _ws51["stale_warm_serves"] += 1
+        _ws51_by[key_by] = _ws51_by.get(key_by, 0) + 1
+
+# ---- Fix 2: reserved cycle ------------------------------------------------------------------------
+def _ws51_reserved_due(k, path, now):
+    with _lock:
+        if k in _inflight:
+            return False   # the main warmer, a visitor or a prior tick is already rendering this key
+        e = _entry(k)
+    if e is None:
+        return True
+    return (now - e[0]) >= (RESERVED_ABOUT_TTL if path == "/about" else RESERVED_REFRESH_AGE)
+
+def _ws51_reserved_render(render_path, seg, path, reset=None):
+    """Render one reserved page on the reserved thread (no GD slot), single-flight via _inflight. Returns True when it
+    actually stored a fresh copy. reset() (fix 2: "reset the request context afterwards") clears the request context the
+    render_path set, so the long-lived reserved thread does not leave a segment/crawler/ip set between renders. Never raises."""
+    qs = {}
+    k = key(path, qs, seg(), False)
+    now = time.time()
+    if not _ws51_reserved_due(k, path, now):
+        return False
+    with _lock:
+        if k in _inflight:
+            return False
+        ev = _inflight[k] = threading.Event()
+    with _ws51_lock:
+        _ws51_reserved.setdefault(path, dict(last_ok=None, last_ms=None, ok=0, fail=0, inflight=False))["inflight"] = True
+    ok = False; t0 = time.time()
+    try:
+        h = render_path(path, qs)
+        if isinstance(h, str):
+            put(k, h); ok = True
+            u = _warm_url(k) or path
+            if u: _warm_ok(u, time.time() - t0)
+    except Exception as ex:
+        log.warning("htmlcache: ws51 reserved %s failed (%s)", path, type(ex).__name__)
+    finally:
+        with _lock:
+            _inflight.pop(k, None); ev.set()
+        with _ws51_lock:
+            rs = _ws51_reserved.setdefault(path, dict(last_ok=None, last_ms=None, ok=0, fail=0, inflight=False))
+            rs["inflight"] = False
+            if ok:
+                rs["ok"] += 1; rs["last_ok"] = time.time(); rs["last_ms"] = round((time.time() - t0) * 1000)
+            else:
+                rs["fail"] += 1
+        if reset is not None:
+            try: reset()   # fix 2: reset the request context the render set (segment, crawler, ip), like _warm_render's caller teardown
+            except Exception: pass
+    return ok
+
+def _ws51_boot_order(seg):
+    s = seg()
+    def has(p):
+        with _lock:
+            return _entry(key(p, {}, s, False)) is not None
+    prio = ["/start", "/"]
+    missing = [p for p in prio if not has(p)]
+    present = [p for p in prio if has(p)]
+    rest = [p for p in RESERVED_PATHS if p not in prio]
+    return missing + present + rest
+
+def reserved_loop(render_path, seg=lambda: None, stop=None, reset=None):
+    """Fix 2: refresh the reserved CHEAP_PATHS on their own short cycle, independent of warm_once() and the 2683-path
+    pass, so a cold boot renders /start early. One dedicated thread, never a GD slot, single-flight shared with the main
+    warmer and visitor renders. Checkpoints the snapshot (fix 3) off the main pass. reset() clears the request context
+    after each render. Stops cleanly on stop."""
+    if not (ENABLED and ws51_on()):
+        return
+    _background()
+    for p in _ws51_boot_order(seg):
+        if stop and stop.is_set():
+            return
+        did = _ws51_reserved_render(render_path, seg, p, reset)
+        if did:
+            _ws51_checkpoint_reserved(p)
+    while not (stop and stop.is_set()):
+        with _ws51_lock:
+            _ws51_reserved_last_at[0] = time.time()
+        for p in RESERVED_PATHS:   # /start and / first
+            if stop and stop.is_set():
+                return
+            did = _ws51_reserved_render(render_path, seg, p, reset)
+            if did:
+                _ws51_checkpoint_reserved(p)
+        try:
+            # WS51 fix 3 (MED 5): while a rendered reserved page is still missing from the last snapshot, keep asking for
+            # a soon (30 s gate) save each tick, so the 2nd reserved page of a cold boot is saved within ~30 s instead of
+            # waiting for the 180 s timer. Still at most one write per 30 s. Otherwise the ordinary 180 s checkpoint.
+            with _ws51_lock:
+                saved = set(_ws51_snapshot["reserved_saved"])
+                pending = any(d.get("ok", 0) > 0 and p not in saved for p, d in _ws51_reserved.items())
+            _ws51_persist(force=False, soon=pending)
+        except Exception as ex: log.warning("htmlcache: ws51 checkpoint failed (%s)", type(ex).__name__)
+        if stop: stop.wait(WARM_EVERY)
+        else: time.sleep(WARM_EVERY)
+
+# ---- Fix 3: incremental, reserved-first, merged snapshot ------------------------------------------
+def _ws51_checkpoint_reserved(path):
+    """Save the snapshot sooner after a reserved page that is missing from the last saved snapshot was rendered (within
+    30 s, max one write per 30 s)."""
+    with _ws51_lock:
+        saved = list(_ws51_snapshot["reserved_saved"])
+    if path not in saved:
+        try: _ws51_persist(force=False, soon=True)
+        except Exception as ex: log.warning("htmlcache: ws51 checkpoint failed (%s)", type(ex).__name__)
+
+def _ws51_build_snapshot(now):
+    """Reserved visitor pages first (/ and /start, then the other CHEAP_PATHS), then /swaps, then the remaining pins
+    freshest first. Keeps PIN_PERSIST_MAX_BYTES and the per-pin size limit. Returns (entries, reserved_saved_paths)."""
+    with _lock:
+        items = list(_pin.items())
+        foreign = set(_ws51_foreign)
+    build = _build_id()
+    out, used, total, reserved_saved = [], set(), [0], []
+    def add(k, v):
+        ts, html, nbytes = v
+        if not isinstance(html, str) or nbytes > MAX_BYTES // 8:
+            return False
+        if total[0] + nbytes > PIN_PERSIST_MAX_BYTES:
+            return False
+        # WS51 fix 3 (HIGH 2): a foreign key is stamped with a sentinel _build_id() can never return (""), so on reload
+        # "b" != _build_id() stays True even on a same-build restart; otherwise the live build id. Never None for a
+        # foreign key (None would fall back to the file-level build and reload an old-build copy as fresh).
+        out.append({"k": _key_to_list(k), "ts": ts, "html": html, "b": (_WS51_FOREIGN_B if k in foreign else build)})
+        total[0] += nbytes; used.add(k)
+        return True
+    priority = ["/", "/start"] + [p for p in RESERVED_PATHS if p not in ("/", "/start")] + ["/swaps"]
+    for path in priority:
+        for k, v in items:
+            if k in used or k[0] != path or k[3]:
+                continue
+            if add(k, v) and path in RESERVED_PATHS and path not in reserved_saved:
+                reserved_saved.append(path)
+    for k, v in sorted((it for it in items if it[0] not in used), key=lambda it: it[1][0], reverse=True):
+        if not add(k, v):
+            break   # freshest first, stop at the byte cap (as the off-path snapshot does)
+    return out, reserved_saved, total[0]
+
+def _ws51_merge_prev(out, obj_prev, now, total):
+    """Keep a reserved visitor page from the previous snapshot that this process has not rendered yet, so a checkpoint
+    before any render never erases reserved pages from the previous snapshot. WS51 fix 3 (MED 4): merged entries honour
+    the per-pin size limit (MAX_BYTES // 8) and the running PIN_PERSIST_MAX_BYTES budget left by _ws51_build_snapshot,
+    stay reserved visitor pages only, keep their exact key (segment included, so a copy is never served for another
+    segment), and are younger than PIN_MAX_AGE_S. Returns the merged list."""
+    if not isinstance(obj_prev, dict) or not isinstance(obj_prev.get("pins"), list):
+        return out
+    have = set()
+    for e in out:
+        kk = _key_from_list(e.get("k"))
+        if kk is not None:
+            have.add(kk)
+    prev_build = obj_prev.get("build")
+    for e in obj_prev["pins"]:
+        if not isinstance(e, dict):
+            continue
+        k = _key_from_list(e.get("k")); ts = e.get("ts"); html = e.get("html")
+        if k is None or not isinstance(html, str) or not isinstance(ts, (int, float)):
+            continue
+        if k in have or k[0] not in RESERVED_PATHS or k[3]:   # reserved visitor pages only, exact key kept (segment-correct)
+            continue
+        if now - ts > PIN_MAX_AGE_S:
+            continue
+        nbytes = size(html)
+        if nbytes > MAX_BYTES // 8 or total + nbytes > PIN_PERSIST_MAX_BYTES:   # same per-pin and total caps as the live snapshot
+            continue
+        out.append({"k": e["k"], "ts": ts, "html": html, "b": e.get("b") if e.get("b") is not None else prev_build})
+        have.add(k); total += nbytes
+    return out
+
+def _ws51_persist(force=False, soon=False):
+    """Fix 3: write the pin snapshot (reserved first, merged with the previous one) as one atomic v:1 blob, serialized so
+    two checkpoints never overlap and a newer copy is never overwritten by an older one. Rate limited (30 s for a soon
+    save after a new reserved page, else PIN_PERSIST_EVERY). Never before load_pins() ran. A failed write logs, counts a
+    failure and retries on the next checkpoint. Returns the number of entries written (0 when skipped)."""
+    if not ENABLED:
+        return 0
+    if not _ws51_loaded[0]:
+        return 0
+    now = time.time()
+    gap = RESERVED_SNAPSHOT_SOON if soon else PIN_PERSIST_EVERY
+    if not force and now - _ws51_last_persist[0] < gap:
+        return 0
+    # Serialize writers. A forced flush (SIGTERM) waits briefly for an in-flight checkpoint so the final snapshot is not
+    # skipped just because a checkpoint was mid-write (LOW 7e); a normal checkpoint never blocks a visitor path.
+    if not (_ws51_persist_lock.acquire(timeout=3) if force else _ws51_persist_lock.acquire(blocking=False)):
+        return 0   # a checkpoint is already running; serialize writers
+    try:
+        _ws51_last_persist[0] = now
+        _last_persist[0] = now   # keep the off-path field advanced so a flag flip does not double-write at once
+        from . import db
+        try:
+            obj_prev, _ = db.get_blob(PIN_BLOB)
+        except Exception:
+            obj_prev = None
+        if isinstance(obj_prev, dict) and isinstance(obj_prev.get("saved_at"), (int, float)) and obj_prev["saved_at"] > now:
+            return 0   # never overwrite a newer snapshot with an older one
+        out, reserved_saved, total = _ws51_build_snapshot(now)
+        out = _ws51_merge_prev(out, obj_prev, now, total)
+        db.put_blob(PIN_BLOB, {"v": 1, "saved_at": now, "build": _build_id(), "pins": out})
+        with _ws51_lock:
+            _ws51["snapshot_writes"] += 1
+            _ws51_snapshot["last_saved_at"] = now
+            _ws51_snapshot["reserved_saved"] = reserved_saved
+        return len(out)
+    except Exception as ex:
+        with _ws51_lock:
+            _ws51["snapshot_failures"] += 1
+        log.warning("htmlcache: ws51 persist failed (%s)", type(ex).__name__)
+        return 0
+    finally:
+        _ws51_persist_lock.release()
+
+# ---- Fix 5: diagnostics ---------------------------------------------------------------------------
+def ws51_diag(reserved_age):
+    """Fix 5: the ws51 diagnostics object (in-memory, reset on restart, thread safe). reserved_age(path) -> int|None is
+    supplied by server.py (it knows the current segment). Omitted from /api/status etc. when the flag is off."""
+    now = time.time()
+    with _ws51_lock:
+        c = dict(_ws51); by = dict(_ws51_by)
+        rsv = {p: dict(d) for p, d in _ws51_reserved.items()}
+        last_at = _ws51_reserved_last_at[0]
+        snap = dict(_ws51_snapshot)
+    reserved = {}
+    for p in RESERVED_PATHS:
+        d = rsv.get(p, {})
+        reserved[p] = dict(age_s=reserved_age(p), last_ok=_ws51_iso(d.get("last_ok")), last_ms=d.get("last_ms"),
+                           ok=d.get("ok", 0), fail=d.get("fail", 0), inflight=bool(d.get("inflight", False)))
+    return dict(
+        stale_warm_serves=c["stale_warm_serves"],
+        stale_warm_serves_by={**{p: by.get(p, 0) for p in RESERVED_PATHS}, "other": by.get("other", 0)},
+        stale_refresh_started=c["stale_refresh_started"],
+        stale_refresh_failed=c["stale_refresh_failed"],
+        reserved=reserved,
+        reserved_cycle_last_at=_ws51_iso(last_at),
+        snapshot=dict(last_saved_at=_ws51_iso(snap["last_saved_at"]), writes=c["snapshot_writes"],
+                      failures=c["snapshot_failures"], reserved_saved=list(snap["reserved_saved"])))
