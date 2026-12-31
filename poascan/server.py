@@ -437,6 +437,34 @@ def _ws42_srv():
     except Exception:
         return False
 
+def _ws51_srv():
+    """WS51: POASCAN_WS51_WARM_STALE on (exact "1"), delegated to htmlcache.ws51_on() (one source of truth). Off by
+    default, so every response, header, status code, cache entry, thread count, snapshot write and boot order is
+    byte-identical to origin/main. Fail-closed: any exception reading the flag is off."""
+    try:
+        return HC.ws51_on()
+    except Exception:
+        return False
+
+# WS51 fix 2: the reserved-pages cycle stop event (None when the flag is off; no thread is started then).
+_WS51_RESERVED_STOP = None
+# WS51 contract: a stale page / stale metadata / metadata 503 must never be stored by a browser, Cloudflare or a second CDN.
+_WS51_NOSTORE = {"Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "Cloudflare-CDN-Cache-Control": "no-store"}
+
+def _ws51_diag():
+    """WS51 fix 5: the ws51 diagnostics object -- htmlcache serve/reserved/snapshot counters plus agentapi metadata-busy
+    counters. Reserved ages use the current segment's canonical visitor key. Live in-memory view, no SQLite, no upstream."""
+    def reserved_age(path):
+        try:
+            a = HC.age(HC.key(path, {}, SG.selected(), False))
+            return None if a is None else int(a)
+        except Exception:
+            return None
+    d = HC.ws51_diag(reserved_age)
+    try: d.update(AG.ws51_meta_counters())
+    except Exception: pass
+    return d
+
 # WS42 items 3 and 4: the heavy analytics API routes (both /api/... and the /api/v1 alias via _norm()). Item 3 gives
 # each a per-client counter (limit 1); item 4 coalesces in-flight cold computes of the cached ones. /api/network/events
 # is uncached, so it is capped (item 3) but excluded from coalescing (item 4).
@@ -1024,6 +1052,9 @@ def api(path, qs):
             except Exception: pass
         if _ws45_srv():   # WS45 item 5 (flag off: key absent, byte-identical): the WS45 reservation-refresher counters + backoff/inflight state
             try: diag["swap_ws45"] = SW.ws45_stats()
+            except Exception: pass
+        if _ws51_srv():   # WS51 fix 5 (flag off: key absent, byte-identical): stale-serve / reserved-cycle / snapshot / metadata-busy counters
+            try: diag["ws51"] = _ws51_diag()
             except Exception: pass
         return dict(endpoints=d["eps"], incidents=[dict(start=a, end=b, what=w, fails=f) for a, b, w, f in d["inc"]], anchors=d["anchors"], last_checkpoint_change=d["last_cp_change"],
                     segment=SG.CURRENT, segments=SG.all_info(), genesis_cut=SG.cut(), diagnostics=diag, **V.joins_fields()), False
@@ -2175,7 +2206,9 @@ class H(BaseHTTPRequestHandler):
         if tag in inm or "*" in inm: return self.send(304, b"", "application/json", hd)
         return self.send(200, body, "application/json", hd)
     def records(self, p, qs, fmt):
-        m = AG.meta(); mh = AG.meta_headers(m)
+        try: m = AG.meta_or_last(); mh = AG.meta_headers(m)   # WS51 fix 4 (flag off: == AG.meta(), A.Busy propagates as today)
+        except AG.MetaBusy: return self._ws51_meta_busy()
+        if AG.meta_stale_fallback(): mh = dict(mh, **_WS51_NOSTORE)   # the last stamp is served no-store on both CDNs; X-Stale already set
         def nf(msg, **k):
             _h = {"Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=60"}
             if _hardening_srv() and API_TXADDR_404.match(p):   # WS34 item 1: a valid tx/address shape 404 is never kept by the edge (records() serves epoch only, so this is a no-op here; flag off: unchanged)
@@ -2762,6 +2795,36 @@ class H(BaseHTTPRequestHandler):
             visitor = HC.key(path, qs, seg, False)
             if visitor != keys[0]: keys.append(visitor)
         return keys
+    def _ws51_stale_headers(self, age):
+        """WS51 contract: the headers for a stale warmed page (HTTP 200, stored HTML unchanged). All three no-store, so
+        no browser or CDN stores it; X-POAScan-Copy-Age is the integer seconds since the copy was rendered."""
+        h = dict(_WS51_NOSTORE); h["X-Stale"] = "true"; h["X-POAScan-Copy"] = "last-good"
+        if age is not None:
+            try: h["X-POAScan-Copy-Age"] = str(int(age))
+            except Exception: pass
+        return h
+    def _ws51_meta_busy(self):
+        """WS51 fix 4 / contract: the JSON busy 503 when no metadata stamp exists (Retry-After 10, all three no-store,
+        code:'busy'). Used for every API read, swap route and CSV request. Never a 500 {"error":"internal"}."""
+        hd = dict(_WS51_NOSTORE, **{"Retry-After": "10", "Access-Control-Allow-Origin": "*", "X-API-Version": AG.VERSION})
+        return self.send(503, json.dumps(AG.BUSY_BODY), "application/json", hd)
+    def _ws51_queue_page_refresh(self, path, qs, seg, bot):
+        """WS51 fix 1: queue one single-flight background refresh of a stale HTML page (no slot, 30 s backoff), shared
+        with htmlcache._inflight so a key already rendering (the warmer, the reserved cycle or a visitor) is skipped. A
+        crawler request never starts a render."""
+        if bot:
+            return
+        try:
+            k = HC.key(path, qs, seg, bot)
+            def rebuild():
+                SG.reset()
+                if seg is not None: SG.set_selected(seg)
+                V.REQ.path, V.REQ.qs = path, qs; I.CLIENT.crawler = bot; I.CLIENT.ip = "ws51-stale"
+                try: return page(path, qs)
+                finally: SG.reset()
+            HC._ws51_queue_refresh(k, rebuild)
+        except Exception:
+            pass
     def _html_hit(self):
         """A rendered page already in memory. / and /chain also hit on a copy younger than CHEAP_STALE, so a full
         reserve serves that copy instead of 503. The key uses the canonical query (a cache buster is not a miss).
@@ -2773,7 +2836,7 @@ class H(BaseHTTPRequestHandler):
         t = HC.ttl(path, qs) + HC.grace(path, qs)
         for k in self._html_keys(path, qs, seg, bot):
             if HC.fresh(k, t): return True
-            if HC.is_warm(path, qs) and HC.last(k) is not None and not HC.warm_pin_expired(k): return True   # 1.26.275: pinned last-good, any age, no slot; recovery item 3: not past POASCAN_WARM_MAX_AGE_S (off by default)
+            if HC.is_warm(path, qs) and HC.last(k) is not None and (HC.ws51_warm_hit(k) if _ws51_srv() else not HC.warm_pin_expired(k)): return True   # 1.26.275: pinned last-good, any age, no slot; recovery item 3: not past POASCAN_WARM_MAX_AGE_S (off by default); WS51 fix 1: an expired copy still serves (stale, no slot) within the PIN_MAX_AGE_S hard limit
             if HC.restored_ok(k): return True   # 1.26.451: a page reloaded from disk after a restart, no slot
             if path in self.CHEAP_PATHS and HC.within(k, self.CHEAP_STALE) is not None: return True
         return False
@@ -3210,12 +3273,12 @@ class H(BaseHTTPRequestHandler):
         """WS41 item 7 (flag on only): serve the stored last-good / or /chain/txs page marked stale, else the warming or
         busy card, when the cold-render budget was exceeded or the worker cap was full (the single-flight background
         render still fills the cache). Always answers; returns True. Never raises out."""
-        h = None
+        h = None; _k51 = None
         if HC.ENABLED:
             try:
                 for k in self._html_keys(bpath, qs, seg, bot):
-                    if HC.last(k) is not None and not HC.warm_pin_expired(k):
-                        h = HC.last(k); break
+                    if HC.last(k) is not None and (HC.ws51_warm_hit(k) if _ws51_srv() else not HC.warm_pin_expired(k)):
+                        h = HC.last(k); _k51 = k; break
                 if not h:
                     for k in self._html_keys(bpath, qs, seg, bot):
                         h = HC.last_on_disk(k)
@@ -3223,6 +3286,9 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 h = None
         if h:
+            if _ws51_srv() and _k51 is not None and HC.ws51_is_stale(_k51):   # WS51 fix 1: an expired copy through the WS41 cold-render path serves with the full stale headers
+                HC.ws51_note_stale_serve(bpath); self._ws51_queue_page_refresh(bpath, qs, seg, bot)
+                return self.send(200, h, extra=self._ws51_stale_headers(HC.age(_k51))) or True
             return self.send(200, h, extra={"Cache-Control": "no-store", "X-POAScan-Copy": "last-good", "X-Stale": "true"}) or True
         GD.note_shed(self._shed_bucket(), self._kind())
         if warming():
@@ -3237,13 +3303,14 @@ class H(BaseHTTPRequestHandler):
         bkt = self._shed_bucket()
         if self._html_shed_ok():
             h = None
+            _k51 = None
             if HC.ENABLED:
                 try:
                     path, qs, seg, bot = self._bits()
                     for k in self._html_keys(path, qs, seg, bot):
                         a = HC.age(k)
-                        if a is not None and a <= HC.PIN_MAX_AGE_S and not HC.warm_pin_expired(k):   # recovery item 3: do not serve a warm pin past POASCAN_WARM_MAX_AGE_S under shed either (off by default; non-warm keys are never gated)
-                            h = HC.last(k); break
+                        if a is not None and a <= HC.PIN_MAX_AGE_S and (_ws51_srv() or not HC.warm_pin_expired(k)):   # recovery item 3: do not serve a warm pin past POASCAN_WARM_MAX_AGE_S under shed either (off by default; non-warm keys are never gated); WS51 fix 1: an expired warm pin within the hard limit serves stale
+                            h = HC.last(k); _k51 = k; break
                     if not h:   # 1.26.451: the page's last checkpoint on /data (Agent, tx and close pages) before the Busy card
                         for k in self._html_keys(path, qs, seg, bot):
                             h = HC.last_on_disk(k)
@@ -3252,6 +3319,9 @@ class H(BaseHTTPRequestHandler):
             if h:
                 _ex = {"Cache-Control": "no-store", "X-POAScan-Copy": "last-good"}
                 if _hardening_srv() and path == "/swaps": _ex["X-Stale"] = "true"   # WS34 item 5: a /swaps last-good under shed is served stale (never 503), dirty pin until the rebuild lands
+                if _ws51_srv() and _k51 is not None and HC.ws51_is_stale(_k51):   # WS51 fix 1: an expired warm pin served under shed carries the full stale headers + a single-flight refresh
+                    HC.ws51_note_stale_serve(path); self._ws51_queue_page_refresh(path, qs, seg, bot)
+                    _ex = self._ws51_stale_headers(HC.age(_k51))
                 return self.send(200, h, extra=_ex)
             if _round12_srv() and self._tx_swap_lastgood():   # WS33 item 1: a swap-offer /tx page falls back to the detail last-good before the Busy card
                 return
@@ -3303,13 +3373,16 @@ class H(BaseHTTPRequestHandler):
             body = SW.stored_row_detail(oid)   # effective + WS35 item 1 fill rule + read-time state_label + version fields, all local
             if not body:
                 return False
-            body.setdefault("meta", AG.meta())
+            body.setdefault("meta", AG.meta_or_last())   # WS51 fix 4: the last stamp on a busy build (flag off: == AG.meta())
+        except AG.MetaBusy:
+            pass   # WS51: no stamp yet -> still serve the stored-row body (already X-Stale), just without a meta block
         except Exception:
             return False
         _swap_bg_rebuild(p)   # single-flight background rebuild of the fresh detail
-        self.send(200, json.dumps(body, default=str), "application/json",
-                  {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "X-Stale": "true",
-                   "Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "X-POAScan-Copy": "stored-row"})
+        _h = {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "X-Stale": "true",
+              "Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "X-POAScan-Copy": "stored-row"}
+        if AG.meta_stale_fallback(): _h["Cloudflare-CDN-Cache-Control"] = "no-store"   # WS51: all three no-store on a last-stamp body
+        self.send(200, json.dumps(body, default=str), "application/json", _h)
         return True
     def _swap_stale_inner(self, p=None):
         """WS27 item 2: send the last good swap body for path p (200, X-Stale true, never kept at the edge) and return
@@ -3491,7 +3564,9 @@ class H(BaseHTTPRequestHandler):
             rows, _is_list = SW.swaps_nonblocking()
         except Exception:
             return False
-        m = AG.meta(); mh = AG.meta_headers(m)
+        try: m = AG.meta_or_last(); mh = AG.meta_headers(m)   # WS51 fix 4 (flag off: == AG.meta())
+        except AG.MetaBusy: self._ws51_meta_busy(); return True
+        _st51 = AG.meta_stale_fallback(); _ns = _WS51_NOSTORE if _st51 else {}
         _cc = ROUND8_SWAP_CC if _round8_or_9_swap_api(p) else "max-age=15"
         try:
             data = swap_page(swap_filter(rows, qs), qs)
@@ -3504,9 +3579,9 @@ class H(BaseHTTPRequestHandler):
         if tag:
             mh = dict(mh, **{"ETag": tag, "Access-Control-Expose-Headers": mh["Access-Control-Expose-Headers"] + ", ETag"})
             if tag in [t.strip() for t in (self.headers.get("If-None-Match") or "").split(",")]:
-                return self.send(304, b"", "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc})) or True
+                return self.send(304, b"", "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc}, **_ns)) or True
         self.send(200, self.prep(json.dumps(data, default=str), "application/json"), "application/json",
-                  dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc}))
+                  dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc}, **_ns))
         return True
     def _swap_list_pregate(self):
         """WS41 (flag off: no-op, byte-identical): serve GET/HEAD /api/swaps and /api/v1/swaps (JSON, ANY status, filter,
@@ -3665,10 +3740,12 @@ class H(BaseHTTPRequestHandler):
         and the ETag folds the same filter/paging keys as the slot-gated path; a fresh 200/304 carries the swap read
         cache policy; the default body is remembered as last-good (same gate as the slot path). No build, no slot."""
         data, is_list, tag = cached
-        m = AG.meta(); mh = AG.meta_headers(m)
+        try: m = AG.meta_or_last(); mh = AG.meta_headers(m)   # WS51 fix 4 (flag off: == AG.meta())
+        except AG.MetaBusy: self._ws51_meta_busy(); return True
+        _st51 = AG.meta_stale_fallback(); _ns = _WS51_NOSTORE if _st51 else {}
         _cc = ROUND8_SWAP_CC if _round8_or_9_swap_api(p) else "max-age=15"   # same policy the slot-gated path uses for these paths (Round 8 or Round 9)
         if is_list:
-            _rb_on = _RESP_BYTES and p == "/api/swaps" and "format" not in qs and "segment" not in qs   # ITEM D: LIST only, never csv/segment
+            _rb_on = _RESP_BYTES and p == "/api/swaps" and "format" not in qs and "segment" not in qs and not _st51   # ITEM D: LIST only, never csv/segment; WS51: never cache a last-stamp (stale) response in the response-bytes cache
             _now = time.time() if (_rb_on or SW._PREPAGE) else None
             if _rb_on:
                 # ITEM D: serve the swap LIST from the response-bytes cache (final prepped bytes + the folded ETag + the
@@ -3718,14 +3795,14 @@ class H(BaseHTTPRequestHandler):
             if tag:
                 mh = dict(mh, **{"ETag": tag, "Access-Control-Expose-Headers": mh["Access-Control-Expose-Headers"] + ", ETag"})
                 if tag in [t.strip() for t in (self.headers.get("If-None-Match") or "").split(",")]:
-                    return self.send(304, b"", "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc})) or True
+                    return self.send(304, b"", "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc}, **_ns)) or True
             _raw = json.dumps(rows, default=str)
-            if _round8_or_9_swap_api(p) and not _swap_is_filtered(p, qs):
-                _swap_lastgood_put(p, _raw)   # remember the default body for a later shed (same gate as the slot path)
-            elif _round10_srv() and p == "/api/swaps":
+            if not _st51 and _round8_or_9_swap_api(p) and not _swap_is_filtered(p, qs):
+                _swap_lastgood_put(p, _raw)   # remember the default body for a later shed (same gate as the slot path); WS51: never store a stale-metadata response as last-good
+            elif not _st51 and _round10_srv() and p == "/api/swaps":
                 _swap_lastgood_put(p, json.dumps(data, default=str))   # WS29 item 2: a filtered/paged read still refreshes last-good from the FULL list
             _raw = self._r16_item2_apply_fill(p, _raw)   # WS36 Addendum 1 (Item 2 Part 2, flag off: unchanged): a cached list never regresses a verified fill
-            _hdl = dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc})
+            _hdl = dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc}, **_ns)
             _capl = self._ws45_cc_cap(rows)   # WS45 must-fix 3: cap a cached list body carrying a takeable:true open v2 row
             if _capl is not None: _hdl["Cache-Control"] = _capl; _hdl["CDN-Cache-Control"] = _capl
             self.send(200, self.prep(_raw, "application/json"), "application/json", _hdl)
@@ -3734,11 +3811,11 @@ class H(BaseHTTPRequestHandler):
         if isinstance(d, dict):
             d = dict(d); d.setdefault("meta", m)
         _raw = json.dumps(d, default=str)
-        if _round8_or_9_swap_api(p):
-            _swap_lastgood_put(p, _raw)
+        if not _st51 and _round8_or_9_swap_api(p):
+            _swap_lastgood_put(p, _raw)   # WS51: never store a stale-metadata detail as last-good
         _raw = self._r15_apply_v(p, _raw)   # WS35 Addendum 1 A: the response-cache detail copy carries offer.v == offer.version (last-good is stored before this, unchanged off-flag)
         _raw = self._r16_item2_apply_fill(p, _raw)   # WS36 Addendum 1 (Item 2 Part 2, flag off: unchanged): the response-cache detail copy never regresses a verified fill
-        _hdd = dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc})
+        _hdd = dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc}, **_ns)
         # WS45 must-fix 3 (flag off: no cap, byte-identical): a cached detail copy whose offer is a takeable:true open v2
         # row must not be edge/browser-cached past its reservation read's remaining 20 s TTL.
         _capd = None
@@ -3798,7 +3875,7 @@ class H(BaseHTTPRequestHandler):
         def work():
             try:
                 data, _ = api(path, qs)
-                m = AG.meta()
+                m = AG.meta_or_last()   # WS51 fix 4: the last stamp on a busy build; no stamp raises MetaBusy -> the existing health fallback below (flag off: == AG.meta(), A.Busy swallowed as today)
                 if isinstance(data, dict):
                     data = dict(data); data.setdefault("meta", m)
                     data["process_ok"] = True
@@ -3865,6 +3942,9 @@ class H(BaseHTTPRequestHandler):
             if getattr(SW, "ws46_on", None) and SW.ws46_on():
                 d["swap_ws46"] = SW.ws46_stats()
         except Exception: pass
+        if _ws51_srv():   # WS51 fix 5 (flag off: key absent, byte-identical): the same live ws51 counters as /api/status
+            try: d["ws51"] = _ws51_diag()
+            except Exception: pass
         hd = {"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store", "CDN-Cache-Control": "no-store",
               "X-API-Version": AG.VERSION}
         return self.send(200, json.dumps(d, default=str), "application/json", hd)
@@ -4117,14 +4197,14 @@ class H(BaseHTTPRequestHandler):
                     return self._summary_fallback()
                 try:
                     with A.fast(wait=SUMMARY_WAIT):
-                        m = AG.meta(); d = json.loads(snap) if path == "/api/summary" else dict(HUB.stats())
+                        m = AG.meta_or_last(); d = json.loads(snap) if path == "/api/summary" else dict(HUB.stats())   # WS51 fix 4: try the last stamp first (flag off: == AG.meta())
                         if isinstance(d, dict) and path == "/api/summary":
                             # WS38 item 4 (round-3 P2-4): under the flag this serves the warm background snapshot so swap
                             # status + concentration are not computed on the request thread; flag off it computes
                             # on-thread inside this A.fast block exactly as before (byte-identical).
                             sw, conc = _summary_swaps_conc()
                             d["swaps"] = sw; d["concentration"] = conc
-                except (SW.Busy, A.Busy):
+                except (SW.Busy, A.Busy, AG.MetaBusy):   # WS51: a busy build with no stamp (MetaBusy) keeps the existing summary fallback
                     if path != "/api/summary":
                         return self.send(503, "server busy, retry shortly\n", TXT, {"Retry-After": "10", "Cache-Control": "no-store"})
                     with _SUMMARY_LOCK:
@@ -4132,12 +4212,13 @@ class H(BaseHTTPRequestHandler):
                     if sw is None or conc is None:
                         return self._summary_fallback()
                     try:
-                        with A.fast(wait=SUMMARY_WAIT): m = AG.meta()
-                    except A.Busy:
+                        with A.fast(wait=SUMMARY_WAIT): m = AG.meta_or_last()
+                    except (A.Busy, AG.MetaBusy):
                         return self._summary_fallback()
                     d = json.loads(snap)
                     if isinstance(d, dict):
                         d["swaps"] = sw; d["concentration"] = conc
+                _st51 = AG.meta_stale_fallback()   # WS51: the served stamp is a busy fallback -> no-store on both CDNs, never saved as the last-good summary
                 if isinstance(d, dict):
                     d.setdefault("meta", m)
                 hd = {"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*"}
@@ -4146,9 +4227,10 @@ class H(BaseHTTPRequestHandler):
                     for k in ("cards", "frags", "feed"): d.pop(k, None)
                     if isinstance(d.get("pill"), dict): d["pill"] = {k: v for k, v in d["pill"].items() if k != "pop"}
                     d["lite"] = True
-                if path == "/api/summary" and not lite: hd["CDN-Cache-Control"] = self.SUMMARY_CDN   # refresh the edge copy; a 503 must not revive an old epoch
+                if path == "/api/summary" and not lite and not _st51: hd["CDN-Cache-Control"] = self.SUMMARY_CDN   # refresh the edge copy; a 503 must not revive an old epoch
+                if _st51: hd = dict(hd, **_WS51_NOSTORE)
                 body = json.dumps(d, default=str)
-                if path == "/api/summary" and not lite: summary_disk_save(body)
+                if path == "/api/summary" and not lite and not _st51: summary_disk_save(body)
                 return self.send(200, body, "application/json", dict(AG.meta_headers(m), **hd))
             if self._norm() == "/api/apps/feed/stream":
                 # Emit-and-close SSE catch-up (poll/reconnect style): never holds a request slot open.
@@ -4316,8 +4398,11 @@ class H(BaseHTTPRequestHandler):
                     return self.send(200, json.dumps(d), "application/json", hd)
                 if p == "/api/limits":
                     if set(qs) - {"cb"}: return self.send(400, json.dumps({"error": "unknown parameter"}), "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*"})
-                    return self.send(200, json.dumps(dict(RL.public(self.limiter_key()), meta=AG.meta()), default=str), "application/json",
-                                     {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
+                    try: _lm = AG.meta_or_last()   # WS51 fix 4 (flag off: == AG.meta())
+                    except AG.MetaBusy: return self._ws51_meta_busy()
+                    _lhd = {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"}
+                    if AG.meta_stale_fallback(): _lhd = dict(_lhd, **_WS51_NOSTORE); _lhd["X-Stale"] = "true"
+                    return self.send(200, json.dumps(dict(RL.public(self.limiter_key()), meta=_lm), default=str), "application/json", _lhd)
                 if p == "/api/epoch-records" or re.match(r"^/api/epoch/\d+/record$", p): return self.records(p, qs, fmt)
                 if p == "/api/agents/name-available":   # names.available: POAScan's archive only, no upstream read; the name is never logged
                     ok, wait = NAME_LIMIT.allow(self.limiter_key())
@@ -4360,7 +4445,10 @@ class H(BaseHTTPRequestHandler):
                     try: body, etag = G.agents_view(qs.get("after", [""])[0], qint(qs, "limit", 100, 1, 500))
                     except BadRequest as e: return self.send(400, json.dumps({"error": str(e)}), "application/json", {"X-API-Version": AG.VERSION})
                     except ValueError: return self.send(400, json.dumps({"error": "bad cursor"}), "application/json", {"X-API-Version": AG.VERSION})
-                    m = AG.meta(); hd = dict(AG.meta_headers(m), **{"ETag": etag, "Cache-Control": "max-age=15", "Access-Control-Allow-Origin": "*", "Access-Control-Expose-Headers": "ETag"})
+                    try: m = AG.meta_or_last()   # WS51 fix 4 (flag off: == AG.meta())
+                    except AG.MetaBusy: return self._ws51_meta_busy()
+                    hd = dict(AG.meta_headers(m), **{"ETag": etag, "Cache-Control": "max-age=15", "Access-Control-Allow-Origin": "*", "Access-Control-Expose-Headers": "ETag"})
+                    if AG.meta_stale_fallback(): hd = dict(hd, **_WS51_NOSTORE)   # WS51: the last stamp is served no-store (incl. CSV); X-Stale already set by meta_headers
                     inm = [t.strip() for t in (self.headers.get("If-None-Match") or "").split(",")]
                     if etag in inm or etag.replace('W/', '') in inm or "*" in inm: return self.send(304, b"", "application/json", hd)
                     if fmt == "csv": return self.send(200, to_csv(body["rows"]), "text/csv; charset=utf-8", dict(hd, **{"Content-Disposition": 'attachment; filename="api_agents_view.csv"'}))
@@ -4394,12 +4482,18 @@ class H(BaseHTTPRequestHandler):
                     if _r15_srv() and API_TXADDR_404.match(p): h503["CDN-Cache-Control"] = "no-store"   # WS35 item 2: an unavailable tx/address answer is never kept by the edge either
                     return self.send(503, json.dumps({"error": str(e)}), "application/json", h503)
                 try:
-                    m = AG.meta(); mh = AG.meta_headers(m)
+                    m = AG.meta_or_last(); mh = AG.meta_headers(m)
+                except AG.MetaBusy:
+                    # WS51 fix 4 (flag on): a busy metadata build with no last stamp answers the JSON busy 503, never the
+                    # generic 500 {"error":"internal"} that reached the live /api/v1/tx/<id> during warmup. Flag off:
+                    # meta_or_last() == meta() and MetaBusy is never raised, so A.Busy propagates to the 500 as today.
+                    return self._ws51_meta_busy()
                 except A.NoCache as e:
                     # WS42 item 4: a cache-only serve whose freshness/cp_moved metadata expired has no fresh stamp;
-                    # answer 503 with Retry-After instead of letting the NoCache become a 500. Only reachable with the
-                    # flag on (cache-only mode is never set otherwise), so the flag-off path is byte-identical.
+                    # answer 503 with Retry-After instead of letting the NoCache become a 500. Only reachable with WS51
+                    # off (on, NoCache is a Busy subclass routed through meta_or_last), so the flag-off path is byte-identical.
                     return self.send(503, json.dumps({"error": str(e)}), "application/json", {"X-API-Version": AG.VERSION, "Retry-After": "10", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
+                _st51 = AG.meta_stale_fallback()   # WS51 fix 4: this response carries the last stamp (busy fallback); force no-store + X-Stale and never micro-cache it
                 try:
                     if _r17_srv() and p == "/api/swaps" and _status_filled_only(qs) and fmt != "csv":
                         # WS37 item 8: the status=filled non-blocking list must NOT call SW.etag -> _cached, which can
@@ -4416,12 +4510,12 @@ class H(BaseHTTPRequestHandler):
                     mh = dict(mh, **{"ETag": tag, "Access-Control-Expose-Headers": mh["Access-Control-Expose-Headers"] + ", ETag"})
                     if tag in [t.strip() for t in (self.headers.get("If-None-Match") or "").split(",")]:
                         _cc304 = ROUND8_SWAP_CC if _round8_or_9_swap_api(p) else "max-age=15"   # WS27 item 1: a 304 for a swap read carries the same bounded edge headers as its 200, so the edge never pins a stale copy (Round 8 or Round 9)
-                        return self.send(304, b"", "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc304}))
+                        return self.send(304, b"", "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc304}, **(_WS51_NOSTORE if _st51 else {})))   # WS51: a 304 for a stale-metadata response stays no-store, never cacheable
                 if isinstance(data, dict) and data.get("next_cursor"):
                     mh = dict(mh, **{"X-Next-Cursor": data["next_cursor"], "Access-Control-Expose-Headers": mh["Access-Control-Expose-Headers"] + ", X-Next-Cursor"})
                 if not is_list and isinstance(data, dict) and fmt != "csv": data = dict(data); data.setdefault("meta", m)
                 if p == "/api/health" and fmt != "csv":   # for uptime monitors; Fly checks /healthz so stale upstream data never pulls the machine
-                    return self.send(200 if data["ok"] else 503, json.dumps(data, default=str), "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store", "CDN-Cache-Control": "no-store"}))   # 1.26.464: Cloudflare served a 5 h old OK copy of /api/v1/health on Dec 9 while origin said Partial
+                    return self.send(200 if data["ok"] else 503, json.dumps(data, default=str), "application/json", dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store", "CDN-Cache-Control": "no-store"}, **(_WS51_NOSTORE if _st51 else {})))   # 1.26.464: Cloudflare served a 5 h old OK copy of /api/v1/health on Dec 9 while origin said Partial
                 if fmt == "csv":
                     rows = data if is_list else data.get("records") if p == "/api/notices/verified" else (data.get("txs") if isinstance(data, dict) and "txs" in data else data.get("rows") if p.endswith("/assignments") or p in ("/api/agents/calibration", "/api/cohorts", "/api/reconcile", "/api/agents/at-risk", "/api/governance/at-risk", "/api/governance/directory", "/api/governance/proposals", "/api/governance/established", "/api/governance/queue", "/api/governance/grade-history", "/api/governance/grader-patterns", "/api/governance/settlement", "/api/governance/standing-changes", "/api/governance/never-established", "/api/governance/pending-horizon", "/api/governance/settle-age", "/api/governance/intake", "/api/protocol") else [data])
                     if p == "/api/governance/grader-patterns":
@@ -4431,7 +4525,7 @@ class H(BaseHTTPRequestHandler):
                     if p == "/api/governance/pending-horizon":
                         from . import horizon as _HZ; rows = _HZ.csv_rows(rows)
                     name = p.strip("/").replace("/", "_") + ".csv"
-                    return self.send(200, to_csv(rows), "text/csv; charset=utf-8", dict(mh, **{"Content-Disposition": f'attachment; filename="{name}"', "Access-Control-Allow-Origin": "*"}))
+                    return self.send(200, to_csv(rows), "text/csv; charset=utf-8", dict(mh, **{"Content-Disposition": f'attachment; filename="{name}"', "Access-Control-Allow-Origin": "*"}, **(_WS51_NOSTORE if _st51 else {})))
                 _cc = self.TXS_CDN if p == "/api/txs" else (ROUND8_SWAP_CC if _round8_or_9_swap_api(p) else "max-age=15")   # WS27 item 1: swap reads get s-maxage=15 + stale-if-error=0 so the edge never serves a copy older than 30 s (Round 8 or Round 9)
                 hd = dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": _cc})
                 # WS35 item 2 (flag off: no-op): a negative, not-found or unavailable 200 answer on /api/tx/<hex> or
@@ -4466,7 +4560,8 @@ class H(BaseHTTPRequestHandler):
                 if _round8_or_9_swap_api(p) and not _swap_is_filtered(p, qs):
                     _swap_lastgood_put(p, _raw)   # WS27 item 2 / WS37 item 14: remember the DEFAULT swap body only (a new-filter copy is not the default)
                 b = self.prep(_raw, "application/json")
-                if not tag and p not in MICRO_SKIP and not _r15_neg and not (_r16_item2_srv() and _ROUND8_SWAP_RX.match(p)): _micro_put(ck, b, hd)   # Round 2 fix 2: a swap read is never micro-cached under the flag, so its fill projection is always current (flag off: cached as before)
+                if _st51: hd = dict(hd, **_WS51_NOSTORE)   # WS51 fix 4: a last-stamp (busy fallback) response is no-store on the browser and both CDNs, X-Stale already set by meta_headers
+                if not tag and p not in MICRO_SKIP and not _r15_neg and not _st51 and not (_r16_item2_srv() and _ROUND8_SWAP_RX.match(p)): _micro_put(ck, b, hd)   # Round 2 fix 2: a swap read is never micro-cached under the flag; WS51: a stale-metadata response is never micro-cached either (so it is never later sent as fresh)
                 return self.send(200, b, "application/json", hd)
             qs = HC.canon_qs(path, qs); V.REQ.qs = qs   # 1.26.280: every cached page drops keys it does not vary on so a buster reuses the canonical render (a no-op for unlisted paths); the key in _bits drops the same keys
             caller = __import__("threading").current_thread(); segment, crawler = SG.selected(), bool(I.crawler())
@@ -4501,8 +4596,12 @@ class H(BaseHTTPRequestHandler):
                     return self.send(html[0], html[1], extra={"Cache-Control": "public, max-age=60, s-maxage=300"})
                 return self.send(*html)
             if crawler and path.startswith("/address/") and isinstance(html, str): crawl_addr_put(path, html)   # 1.26.441
-            if HC.take_copy_kind() == "restored":   # 1.26.451: a copy reloaded from disk; the edge must not keep it
+            _ck = HC.take_copy_kind()
+            if _ck == "restored":   # 1.26.451: a copy reloaded from disk; the edge must not keep it
                 return self.send(200, html, extra={"Cache-Control": "no-store", "X-POAScan-Copy": "restored"})
+            if _ck == "stale":   # WS51 fix 1: render() served an expired/foreign warm copy; count it and send the stale headers
+                HC.ws51_note_stale_serve(path)
+                return self.send(200, html, extra=self._ws51_stale_headers(HC.take_copy_age()))
             return self.send(200, html)
         except BrokenPipeError:
             pass
@@ -4668,7 +4767,9 @@ def warm_txs_micro():
     """Fill the default /api/txs JSON micro-cache key (no query). Called at boot so pollers do not wait on a heavy slot."""
     p, qs, fmt = "/api/txs", {}, "json"
     data, _is_list = api(p, qs)
-    m = AG.meta(); mh = AG.meta_headers(m)
+    try: m = AG.meta_or_last(); mh = AG.meta_headers(m)   # WS51 fix 4 (flag off: == AG.meta())
+    except AG.MetaBusy: return None   # no stamp yet: skip storing the micro-cache entry, retry on the next boot or visit (must not fail the boot)
+    if AG.meta_stale_fallback(): return None   # WS51: never micro-cache a stale-metadata response (it would later be served as fresh)
     hd = dict(mh, **{"Access-Control-Allow-Origin": "*", "Cache-Control": H.TXS_CDN})
     b = H.prep(json.dumps(data, default=str), "application/json")
     ck = (p, _micro_ck(p, qs), fmt, SG.selected(), SG.explicit())
@@ -4728,6 +4829,12 @@ def main():
         except Exception: pass
         try: HC.persist_disk(force=True, budget_s=3)   # 1.26.451: the pages rendered since the last checkpoint (kill_timeout is 10 s)
         except Exception: pass
+        if _WS51_RESERVED_STOP is not None:   # WS51 fix 2: stop the reserved cycle cleanly (no-op when the flag is off, byte-identical)
+            try: _WS51_RESERVED_STOP.set()
+            except Exception: pass
+        if _ws51_srv():   # WS51 fix 3: flush the warm-page snapshot within the shutdown budget (off: no new flush, byte-identical)
+            try: HC.persist_pins(force=True)
+            except Exception: pass
         logging.shutdown(); os._exit(0)
     signal.signal(signal.SIGTERM, _term)
     signal.signal(signal.SIGINT, _term)   # Fly's default stop signal; fly.toml sets SIGTERM, this is the second safeguard
@@ -4751,6 +4858,12 @@ def main():
     try: WH.start()   # 1.26.457: webhook watcher and two delivery workers, never on a request slot
     except Exception as e: log.warning("webhooks start: %s", type(e).__name__)
     if indexer: I.start_writes()   # 1.26.451: the swap write check thread starts with the listener, not after the boot backfills
+    if indexer and HC.ENABLED and _ws51_srv():
+        # WS51 fix 2 (flag off: no thread, byte-identical boot order): start the reserved-pages cycle right after the
+        # listener, before the swaps-list warm and the main warmer, so a cold boot renders /start and / early.
+        global _WS51_RESERVED_STOP
+        _WS51_RESERVED_STOP = __import__("threading").Event()
+        __import__("threading").Thread(target=lambda: HC.reserved_loop(_warm_render, SG.selected, _WS51_RESERVED_STOP), daemon=True, name="ws51reserved").start()
     _boot_warm_swaps(ph)   # WS41 item 2 (flag off: no-op): warm the swaps list from local store rows BEFORE the HTML warm loop and chart warm
     _harden_boot = _hardening_srv()
     if _harden_boot:
