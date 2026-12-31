@@ -208,6 +208,31 @@ AG._meta_build = lambda now: (_ for _ in ()).throw(A.Busy("busy"))
 mh = AG.meta_headers()
 check("meta_headers() no-arg on a busy build uses the last stamp (X-Stale true)", mh.get("X-Stale") == "true")
 
+# MUST-FIX 2: /api/epoch-records with a last stamp (busy build) must be no-store on the browser AND both CDNs, even
+# though cond()'s cache arg would otherwise set Cache-Control: max-age=60. Drive records() with a fake handler.
+class _RecH:
+    def __init__(self): self.sent = None; self.headers = {}; self.path = "/api/v1/epoch-records"
+    def send(self, status, body=b"", ct="application/json", extra=None):
+        self.sent = (status, body, ct, extra or {}); return None
+    def _seg_explicit(self): return False
+    cond = SV.H.cond
+    records = SV.H.records
+    _ws51_meta_busy = SV.H._ws51_meta_busy
+AG._META[1] = dict(STAMP); AG._META[0] = time.time() - 100
+AG._meta_build = lambda now: (_ for _ in ()).throw(A.Busy("busy"))
+rh = _RecH()
+rh.records("/api/epoch-records", {}, "json")
+_rst, _rb, _rct, _rhd = rh.sent
+check("epoch-records last-stamp: Cache-Control no-store AND both CDN no-store + X-Stale (MUST-FIX 2)",
+      _rst == 200 and _rhd.get("Cache-Control") == "no-store" and _rhd.get("CDN-Cache-Control") == "no-store"
+      and _rhd.get("Cloudflare-CDN-Cache-Control") == "no-store" and _rhd.get("X-Stale") == "true")
+# a fresh (non-busy) epoch-records response keeps the browser-cacheable max-age=60 (no WS51 override).
+AG._META[1] = dict(STAMP); AG._META[0] = time.time()   # fresh stamp, no rebuild -> not a busy fallback
+AG._meta_build = _orig_build
+rh2 = _RecH(); rh2.records("/api/epoch-records", {}, "json")
+check("a fresh epoch-records response keeps max-age=60 (no WS51 override)", rh2.sent[3].get("Cache-Control") == "max-age=60")
+_restore_meta()
+
 # Flag off: meta_or_last == meta(); A.Busy propagates, MetaBusy never raised.
 set_ws51(False)
 AG._META[1] = None; AG._META[0] = 0.0
@@ -326,6 +351,27 @@ check("a checkpoint before any render keeps the previous reserved pages", "/star
 HC._ws51_loaded[0] = False; HC._ws51_last_persist[0] = 0.0
 check("no save before load_pins ran", HC.persist_pins(force=True) == 0)
 HC._ws51_loaded[0] = True
+
+# MUST-FIX 1: a cold boot with NO snapshot (missing/corrupt blob) still marks load finished, so the reserved cycle's
+# first incremental checkpoint writes a snapshot (otherwise diagnostics.ws51.snapshot.writes would stay 0 forever).
+_save_gb = _db.get_blob
+HC._ws51_loaded[0] = False
+_db.get_blob = lambda kind: (None, None)   # simulate a fresh DB with no htmlcache_pins row
+HC.load_pins()
+_db.get_blob = _save_gb
+check("load_pins on a missing snapshot marks load finished (MUST-FIX 1)", HC._ws51_loaded[0] is True)
+HC._ws51_loaded[0] = False
+_db.get_blob = lambda kind: ({"not": "pins"}, None)   # a corrupt/non-pins blob
+HC.load_pins()
+_db.get_blob = _save_gb
+check("load_pins on a corrupt snapshot also marks load finished", HC._ws51_loaded[0] is True)
+# and the first checkpoint actually writes on the fresh DB
+HC._pin.clear(); HC._c.clear(); HC._bytes[0] = 0; HC._ws51_last_persist[0] = 0.0
+_w0 = HC._ws51["snapshot_writes"]
+HC.put(HC.key("/start", {}, None, False), "<html>cold-boot</html>", now=time.time())
+_ncold = HC.persist_pins(force=True)
+check("a cold boot with no prior snapshot writes a first snapshot (MUST-FIX 1)",
+      _ncold >= 1 and HC._ws51["snapshot_writes"] == _w0 + 1 and _db.get_blob(HC.PIN_BLOB)[0] is not None)
 
 # MED 5: a 2nd reserved page rendered within 30 s of the 1st is saved on the next soon window (1 write / 30 s overall),
 # not left for the 180 s timer. _db has the previous blob; start clean.

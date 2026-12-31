@@ -2208,9 +2208,11 @@ class H(BaseHTTPRequestHandler):
     def records(self, p, qs, fmt):
         try: m = AG.meta_or_last(); mh = AG.meta_headers(m)   # WS51 fix 4 (flag off: == AG.meta(), A.Busy propagates as today)
         except AG.MetaBusy: return self._ws51_meta_busy()
-        if AG.meta_stale_fallback(): mh = dict(mh, **_WS51_NOSTORE)   # the last stamp is served no-store on both CDNs; X-Stale already set
+        _st51 = AG.meta_stale_fallback()
+        if _st51: mh = dict(mh, **_WS51_NOSTORE)   # the last stamp is served no-store on the browser and both CDNs; X-Stale already set
+        _cc = (lambda x: "no-store") if _st51 else (lambda x: x)   # WS51 (MUST-FIX 2): cond()'s cache arg overwrites Cache-Control, so a stale-stamp response forces no-store there too (not just the CDN headers)
         def nf(msg, **k):
-            _h = {"Access-Control-Allow-Origin": "*", "Cache-Control": "max-age=60"}
+            _h = {"Access-Control-Allow-Origin": "*", "Cache-Control": _cc("max-age=60")}
             if _hardening_srv() and API_TXADDR_404.match(p):   # WS34 item 1: a valid tx/address shape 404 is never kept by the edge (records() serves epoch only, so this is a no-op here; flag off: unchanged)
                 _h = dict(_h, **{"Cache-Control": "no-store", "CDN-Cache-Control": "no-store"})
             return self.send(404, json.dumps(dict(error=msg, **k)), "application/json", dict(mh, **_h))
@@ -2223,18 +2225,18 @@ class H(BaseHTTPRequestHandler):
             # immutable only under an explicit ?segment=: a bare /epoch/<n>/record names the current segment's close n, which
             # a genesis cut gives to a different record (segments.py)
             cc = RR.IMMUTABLE if self._seg_explicit() or not SG.has_cut() else "public, max-age=300"
-            return self.cond(b, h, cc, dict(mh, **{"X-Record-SHA256": h, "X-Record-Bytes": str(len(b)), "X-Canonical": RR.CANON}))
+            return self.cond(b, h, _cc(cc), dict(mh, **{"X-Record-SHA256": h, "X-Record-Bytes": str(len(b)), "X-Canonical": RR.CANON}))
         fr = qs.get("from", [None])[0]
         rows = [dict(r, url=f"{AG.BASE}{AG.API_PREFIX}/epoch/{r['epoch']}/record{SG.qs()}") for r in ix]
         if fr is None:
             if fmt == "csv": return self.send(200, to_csv(rows), "text/csv; charset=utf-8", dict(mh, **{"Content-Disposition": 'attachment; filename="api_epoch_records.csv"', "Access-Control-Allow-Origin": "*"}))
-            b = RR.canonical(rows); return self.cond(b, RR.sha256(b), "max-age=60", mh)
+            b = RR.canonical(rows); return self.cond(b, RR.sha256(b), _cc("max-age=60"), mh)
         if not fr.isdigit(): return self.send(400, json.dumps({"error": "from must be a closed epoch number"}), "application/json", mh)
         try: lim = qint(qs, "limit", RR.FROM_MAX, 1, RR.FROM_MAX)
         except BadRequest as e: return self.send(400, json.dumps({"error": str(e)}), "application/json", mh)
         if len(fr) > 9: return self.send(404, json.dumps({"error": f"no close record for epoch {fr}", "last_close": last}), "application/json", mh)
         b, nxt = RR.page(int(fr), lim)
-        return self.cond(b, RR.sha256(b), "max-age=60", dict(mh, **({"X-Next-From": str(nxt)} if nxt is not None else {})))
+        return self.cond(b, RR.sha256(b), _cc("max-age=60"), dict(mh, **({"X-Next-From": str(nxt)} if nxt is not None else {})))
     def _seg_explicit(self):
         return "segment" in urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
     def client_ip(self):

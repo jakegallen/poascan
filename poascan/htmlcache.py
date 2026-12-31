@@ -743,8 +743,12 @@ def load_pins():
         from . import db
         obj, _ = db.get_blob(PIN_BLOB)
     except Exception as ex:
-        log.warning("htmlcache: load pins failed (%s)", type(ex).__name__); return 0
-    if not isinstance(obj, dict) or not isinstance(obj.get("pins"), list): return 0
+        log.warning("htmlcache: load pins failed (%s)", type(ex).__name__)
+        _ws51_loaded[0] = True   # WS51 fix 3 (MUST-FIX 1): a missing/unreadable snapshot means load has RUN (empty), so a cold boot may still write its first incremental checkpoint
+        return 0
+    if not isinstance(obj, dict) or not isinstance(obj.get("pins"), list):
+        _ws51_loaded[0] = True   # WS51: an empty/corrupt snapshot also counts as "load finished, empty"
+        return 0
     # 1.26.286: pins from another build (or an unstamped older blob) are reloaded as already expired, past TTL plus grace,
     # so a deploy still boots warm (1.26.285 dropped them and the first minutes after a deploy went cold: /chain timed out
     # at the edge on Nov 9) but the warm pass replaces each one on its first round (warm_once renders a pin past grace
