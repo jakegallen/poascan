@@ -240,6 +240,15 @@ check("price() excludes the confirmed v1 fill from its window", isinstance(pr, d
 pnl_ids = {r.get("offer_id") for r in PNL.rows_for(TAKER)}
 check("pnl excludes the confirmed v1 fill, keeps v2 + unknown", f_v1 not in pnl_ids and f_v2 in pnl_ids and f_unk in pnl_ids)
 
+# ---------- item 3: maker aggregation (store.addr_rows / addr_count, the local agent-page maker record) ----------
+# f_v1 (confirmed v1), f_v2 (confirmed v2) and f_unk (unknown) all have maker=MAKER, taker=TAKER.
+addr_ids = {r.get("offer_id") for r in S.addr_rows(MAKER, limit=50)}
+check("maker aggregation (addr_rows) excludes archived confirmed v1, keeps v2 + unknown",
+      f_v1 not in addr_ids and f_v2 in addr_ids and f_unk in addr_ids)
+check("maker aggregation total (addr_count) filters BEFORE counting", S.addr_count(MAKER) == 2)
+check("taker aggregation excludes archived confirmed v1 too",
+      f_v1 not in {r.get("offer_id") for r in S.addr_rows(TAKER, limit=50)})
+
 # ---------- item 1: v1 -> v2 upgrade unarchives + bumps generation ----------
 g1 = S.ws47_gen()
 S.ws47_record(f_v1, 2, "later-v2-evidence")
@@ -255,6 +264,8 @@ try:
     check("flag off: archived_fill_ids empty", M.ws47_archived_fill_ids(S.swaps_all()) == frozenset())
     det = {"offer": {"offer_id": o_v1, "version": 1, "v": 1}, "events": []}
     check("flag off: detail marker is identity", A.ws47_mark_archived_detail(det) is det)
+    check("flag off: maker aggregation includes the (no-longer-archived) v1 offer again",
+          f_v1 in {r.get("offer_id") for r in S.addr_rows(MAKER, limit=50)} and S.addr_count(MAKER) == 3)
     READS["explorer"] = READS["node"] = 0
     check("flag off: backfill + resolver no-op, no read", I._ws47_backfill(NOW) == 0 and I._ws47_resolver(NOW) == 0
           and READS["explorer"] == 0 and READS["node"] == 0)

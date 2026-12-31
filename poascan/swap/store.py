@@ -712,6 +712,18 @@ def addr_count(a):
     """1.26.451: offers this address made or took (the address page Swaps tab). Round 2 fix 9: with the flag on also
     count offers this address took per durable node-fill evidence (swap_node_fills.taker), so a fill whose taker is known
     only durably (the swaps row taker still null) is not missing from the count. Flag off: byte-identical."""
+    if _ws47() and _WS47_TABLE[0]:
+        # WS47 item 3 (flag off: skipped, byte-identical): the agent Swaps count excludes this address's ARCHIVED
+        # confirmed-v1 offers, so the card total matches the (also-excluded) addr_rows list. Reuses the SAME shared durable
+        # archived-ids read (ws47_archived_ids = confirmed version 1) the list/quote/stats exclusion uses, so it cannot
+        # diverge; confirmed v2 and unknown stay counted. Counts AFTER the exclusion.
+        if _r16_item2():
+            ids = [r["offer_id"] for r in H.q("SELECT offer_id FROM swaps WHERE maker=? OR taker=? OR offer_id IN "
+                                              "(SELECT offer_id FROM swap_node_fills WHERE taker=?)", (a, a, a))]
+        else:
+            ids = [r["offer_id"] for r in H.q("SELECT offer_id FROM swaps WHERE maker=? OR taker=?", (a, a))]
+        arch = ws47_archived_ids(ids)
+        return len([o for o in ids if o not in arch])
     if _r16_item2():
         r = H.q1("SELECT COUNT(*) AS n FROM swaps WHERE maker=? OR taker=? OR offer_id IN "
                  "(SELECT offer_id FROM swap_node_fills WHERE taker=?)", (a, a, a))
@@ -747,6 +759,21 @@ def addr_rows(a, limit=20, offset=0):
     select offers this address took per durable node-fill evidence (swap_node_fills.taker) so a durable-only taker still
     appears on its address page, then project the rows so the fill fields read through. Flag off: byte-identical."""
     now = time.time()
+    if _ws47() and _WS47_TABLE[0]:
+        # WS47 item 3 (flag off: skipped, byte-identical): exclude this address's ARCHIVED confirmed-v1 offers from the
+        # agent Swaps aggregation BEFORE paginating (so the list AND addr_count agree with the list/quote/stats
+        # exclusion), via the SAME shared durable archived-ids read. Confirmed v2 and unknown remain. The address's own
+        # ordered offer set is fetched (bounded per address), filtered, then sliced, so page counts and the Next link stay
+        # correct after filtering.
+        if _r16_item2():
+            raw = H.q("SELECT * FROM swaps WHERE maker=? OR taker=? OR offer_id IN (SELECT offer_id FROM swap_node_fills WHERE taker=?) "
+                      "ORDER BY COALESCE(fill_ts, cancel_ts, created_ts, last_open_seen) DESC, offer_id", (a, a, a))
+        else:
+            raw = H.q("SELECT * FROM swaps WHERE maker=? OR taker=? ORDER BY COALESCE(fill_ts, cancel_ts, created_ts, last_open_seen) DESC, offer_id", (a, a))
+        rows = [effective(r, now) for r in raw]
+        arch = ws47_archived_ids([r.get("offer_id") for r in rows])
+        rows = [r for r in rows if r.get("offer_id") not in arch][int(offset):int(offset) + int(limit)]
+        return project_rows(rows)
     if _r16_item2():
         rows = [effective(r, now) for r in H.q(
             "SELECT * FROM swaps WHERE maker=? OR taker=? OR offer_id IN (SELECT offer_id FROM swap_node_fills WHERE taker=?) "
