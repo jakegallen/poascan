@@ -570,6 +570,46 @@ def _ws50():
     f = getattr(H, "swap_ws50_tx_local_fallback_on", None)
     return bool(f()) if f else False
 
+def _ws50_conflict_fill(tid, offer_ids):
+    """WS50 review fix 1: two or more DISTINCT offers claim the SAME fill txid. Read only. Do not guess an offer: return
+    ONLY the fields that are identical across every claiming offer (anything that differs becomes null), mark conflict True
+    so the host serves it partial, and attach NO credit or settlement field. fill_final stays a pure tx property (the one
+    swap_events row for this txid). Returns None if fewer than two offers actually project (the caller then continues with
+    its single-offer result); never raises, never writes."""
+    try:
+        projs = [p for p in (S.ws50_project_ro(o) for o in offer_ids) if p]
+        if len(projs) < 2:
+            return None
+        def common(key):
+            vals = [p.get(key) for p in projs]
+            return vals[0] if vals and all(v == vals[0] for v in vals) else None
+        ev = H.q1("SELECT final, dropped FROM swap_events WHERE txid=? AND kind='swap-fill'", (tid,))
+        fill_final = bool(ev and ev["final"] and not ev["dropped"])
+        vers = set()
+        for o in offer_ids:
+            v = S.ws47_version_ro(o)
+            vers.add(v if v in (1, 2) else None)
+        ver = next(iter(vers)) if len(vers) == 1 else None
+        labels = set()
+        for p in projs:
+            try:
+                labels.add(node_fields(p).get("state_label"))
+            except Exception:
+                labels.add(None)
+        def _as_of(p):
+            return p.get("updated") or p.get("node_state_ts") or p.get("fill_ts") or p.get("created_ts")
+        as_ofs = [x for x in (_as_of(p) for p in projs) if x]
+        return dict(offer_id=None, role="fill", src="swaps", version=ver,
+                    archived=bool(_ws47() and ver == 1 and len(vers) == 1), conflict=True,
+                    status=common("status"), state_label=(next(iter(labels)) if len(labels) == 1 else None),
+                    maker=common("maker"), taker=common("taker"), poa=common("poa"), asset=common("asset"),
+                    want=common("want"), fill_txid=tid, cancel_txid=None,
+                    fill_ts=common("fill_ts"), cancel_ts=None, created_ts=common("created_ts"),
+                    node_state_ts=common("node_state_ts"), updated=common("updated"),
+                    fill_final=fill_final, as_of_ts=(max(as_ofs) if as_ofs else None))
+    except Exception:
+        return None
+
 def ws50_swap_for_txid(tid):
     """WS50 (read only, NO upstream read, NO DB write, NO lazy table): the local swap evidence for one exact tx id, as a
     plain dict the host tx fallback maps onto a tx, or None when no swap row references the id. The id is matched as an
@@ -606,6 +646,17 @@ def ws50_swap_for_txid(tid):
                         oid, role, matched = r0["offer_id"], "fill", "swap_node_fills"
         if not oid:
             return None
+        # WS50 review fix 1: if this is a fill txid that 2+ DISTINCT offers claim, do not guess an offer (the LIMIT 1 above
+        # picks one). Serve only the common fields, no credit. One offer (even listed in both swaps and swap_node_fills) is
+        # not a conflict.
+        if role == "fill":
+            claimers = []
+            for _t, _col in (("swaps", "fill_txid"), ("swap_node_fills", "fill_txid")):
+                for row in (H.q("SELECT DISTINCT offer_id FROM %s WHERE %s=?" % (_t, _col), (tid,)) or []):
+                    if row["offer_id"] and row["offer_id"] not in claimers:
+                        claimers.append(row["offer_id"])
+            if len(claimers) > 1:
+                return _ws50_conflict_fill(tid, claimers)
         r = S.ws50_project_ro(oid)
         if not r:
             return None

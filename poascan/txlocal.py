@@ -185,6 +185,8 @@ def local_tx(tid):
         src = "swap_node_fills" if sw.get("src") == "swap_node_fills" else "swaps"
         _set_primary(src, sw.get("as_of_ts"))
         archived = bool(sw.get("archived"))
+        if sw.get("conflict"):
+            partial = True   # WS50 review fix 1: 2+ offers claim this fill; common fields only, no credit (the swap evidence carries none)
         if role == "fill":
             typ = typ or "swap-fill"
             if fields.get("from_addr") is None and sw.get("taker"):
@@ -240,6 +242,29 @@ def local_tx(tid):
                 typ = typ or txd.get("type")
                 # NEVER treat an address row as finality evidence (spec): explicit_final stays False here
 
+    # invalid_txs (host table): a tx the node refused is a KNOWN, definitive state, not an absence. Serve it as a found
+    # local record marked invalid, never final, and strip any settlement credit / settled-looking swap outcome (the fill
+    # tx did not land). Read only (same host-table access as tx_detail/txs above); a bare invalid id is found, not
+    # not-yet-indexed.
+    try:
+        iv = db.q1("SELECT error, first_seen FROM invalid_txs WHERE txid=?", (tid,))
+    except Exception:
+        iv = None
+    if iv:
+        found_any = True
+        invalid = True
+        explicit_final = False
+        dropped = False
+        _set_primary("invalid_txs", iv.get("first_seen"))
+        if typ is None:
+            typ = "invalid"
+        if swap_obj is not None:
+            for _k in ("fee_poa", "taker_credit", "taker_credit_at", "taker_credit_txid",
+                       "money_moved", "receipt_state", "refund_txid", "refund_at"):
+                swap_obj.pop(_k, None)
+            swap_obj["state_label"] = None
+            swap_obj["status"] = None
+
     if not found_any:
         return None
 
@@ -260,7 +285,7 @@ def local_tx(tid):
     if dropped:
         out["dropped"] = True; out["final"] = 0; out["confirmation"] = "unconfirmed"
     if invalid:
-        out["invalid"] = True; out["final"] = 0
+        out["invalid"] = True; out["final"] = 0; out["confirmation"] = "invalid"
     if swap_obj is not None:
         out["swap"] = {k: v for k, v in swap_obj.items() if v is not None or k in ("taker_credit", "taker_credit_at", "taker_credit_txid", "money_moved", "receipt_state", "refund_txid", "refund_at", "fee_poa")}
     if archived:

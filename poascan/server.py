@@ -2118,7 +2118,7 @@ def tx_api(tid):
     if a: return dict(a, upstream_notice=un(), slot_latch=_SL.of(tid))
     # WS50 fix 2: no local source and the lookup is paused or failing -> the clear not-yet-indexed 200 (never a plain 404
     # during a pause). A genuine 404 is kept only when upstream is available and gives a definitive not-found.
-    if _ws50 and _ws50_paused():
+    if _ws50 and (_ws50_paused() or node != "not_found"):   # WS50 review fix 2: a pause, backoff or Busy (node stays "unavailable") is NOT a confirmed absence -> not-yet-indexed 200, same guard as the found-copy fallback above. A definitive upstream not-found (node=="not_found", not paused) still 404s below.
         return _ws50_not_yet_indexed(tid, un, node, address_url=_ws50_addr_url(tid))
     n = un()
     if n and node != "not_found":

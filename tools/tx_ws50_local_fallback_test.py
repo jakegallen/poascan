@@ -77,8 +77,13 @@ def up_trip(*a, **k):
 I.fetch_ondemand = up_trip
 FX.tx_detail = lambda tid, visitor=True: None   # fast index: never has it in these tests
 _orig_write = db.write
+# The WS50 fallback must write NONE of the served tx/swap data tables. Scope the tripwire to exactly those tables, so an
+# incidental page-chrome write under prod flags (e.g. WS44 persisting a since_fill 'blobs' entry while rendering the /tx
+# page) is NOT miscounted as a fallback write. A genuine write to any served table below is still caught.
+_WRITE_WATCH = ("tx_detail", "txs", "swaps", "swap_node_fills", "swap_events", "invalid_txs")
 def guard_write(*a, **k):
-    if IO["armed"]: IO["write"] += 1
+    sql = a[0] if (a and isinstance(a[0], str)) else ""
+    if IO["armed"] and any(t in sql for t in _WRITE_WATCH): IO["write"] += 1
     return _orig_write(*a, **k)
 
 # pause controls
@@ -281,6 +286,54 @@ try: S.tx_api(FILL)
 except Exception as e: raised = e
 check("flag off: a paused swap-only fill keeps origin/main's paused NotFound (no WS50 200 local)",
       raised is not None and type(raised).__name__ == "NotFound" and getattr(raised, "extra", {}).get("found") is False)
+
+# ---------------------------------------------------------------- 9. review fix 1: conflicting fills -> common fields only, no credit
+OFFER2 = "b1b2" + "9" * 60
+MAKER2 = "poa1" + "x" * 38
+def put_offer2():
+    db.write("INSERT OR REPLACE INTO swaps(offer_id, maker, poa, chain, asset, want, status, taker, fill_txid, fill_ts, "
+             "cancel_txid, fee_bp, created_ts, last_open_seen, updated, node_state) "
+             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+             (OFFER2, MAKER2, 4057874.618697, "solana", "sol", 10.0, "filled", TAKER, FILL, FILL_TS,
+              None, 100, FILL_TS - 60, FILL_TS - 60, FILL_TS, None))
+reset_swaps(); put_offer(); put_offer2(); set_ws50(True)
+r = S.tx_api(FILL); sw = r.get("swap") or {}
+check("conflict: two offers claim the fill -> 200 local, found, marked partial",
+      bool(r.get("found")) and r.get("source") == "local" and r.get("stale") is True and r.get("partial") is True)
+check("conflict: NO taker_credit and NO single offer_id shown (common fields only)",
+      "taker_credit" not in sw and sw.get("offer_id") is None)
+check("conflict: differing maker dropped, shared taker kept",
+      sw.get("maker") is None and sw.get("taker") == TAKER)
+
+# ---------------------------------------------------------------- 10. review fix 2: unknown tx during BACKOFF (not halt) -> not_yet_indexed, not 404
+BACKOFF_ID = "d" * 64
+reset_swaps(); set_ws50(True)
+PAUSE.update(halted=False, route=True)   # not paused/halted: a pure endpoint backoff -> get_tx_detail Busy, node stays "unavailable"
+_orig_gtd = I.get_tx_detail
+def _boom(t, node=True): raise I.Busy("backing off")
+I.get_tx_detail = _boom
+try:
+    rb = S.tx_api(BACKOFF_ID)
+finally:
+    I.get_tx_detail = _orig_gtd; PAUSE.update(halted=True, route=False)
+check("backoff: unknown tx during backoff/Busy (not halted) -> 200 not_yet_indexed, NOT a plain 404",
+      rb.get("code") == "not_yet_indexed" and rb.get("found") is False and rb.get("node") == "unavailable" and "id" not in rb)
+
+# ---------------------------------------------------------------- 11. review fix 3: invalid_txs preserved (not final, no credit); bare invalid id is found
+reset_swaps(); put_offer(); put_node_fill(); set_ws50(True)
+db.write("INSERT OR REPLACE INTO invalid_txs(txid, error, first_seen) VALUES(?,?,?)", (FILL, "bad-sig", FILL_TS))
+r = S.tx_api(FILL); sw = r.get("swap") or {}
+check("invalid: an invalid swap-fill is marked invalid, never final, confirmation invalid",
+      bool(r.get("found")) and r.get("invalid") is True and r.get("final") == 0 and r.get("confirmation") == "invalid")
+check("invalid: no credit and no settled state_label on an invalid fill",
+      "taker_credit" not in sw and sw.get("state_label") is None)
+reset_swaps(); set_ws50(True)
+BARE_INVALID = "e" * 64
+db.write("INSERT OR REPLACE INTO invalid_txs(txid, error, first_seen) VALUES(?,?,?)", (BARE_INVALID, "refused", FILL_TS))
+r = S.tx_api(BARE_INVALID)
+check("invalid: a bare invalid id is served found+invalid (not not_yet_indexed)",
+      bool(r.get("found")) and r.get("invalid") is True and r.get("code") != "not_yet_indexed" and r.get("id") == BARE_INVALID)
+db.write("DELETE FROM invalid_txs")
 
 print("ALL OK" if not fails else f"FAIL: {len(fails)}: {fails}")
 sys.exit(1 if fails else 0)
