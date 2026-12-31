@@ -307,6 +307,33 @@ def swap_tx_detail_bodies(oids):
     except Exception:
         return out
     return out
+def swap_tx_detail_nonoffer(oids):
+    """WS48 MUST-FIX (round 4): the subset of these offer ids that have a stored LOCAL tx_detail row (the copy that backs
+    GET /api/v1/tx/<id>) whose body is positively NOT a swap-offer body - its $.type is present and not 'swap-offer', a
+    node/state body (served_from=node) that can NEVER confirm a v1. This is POSITIVE LOCAL evidence (no upstream read) that
+    the offer's only stored tx read was node-served and was never confirmed from a valid explorer OFFER body. The WS48
+    repair uses it to decide a bare resolver:offer_body durable v1 with no re-confirming body: present here -> clear (the
+    mark is unsupported, e.g. d3c43e24 / 1c2660b3); absent here -> a GENUINE pre-existing resolver v1 whose offer body was
+    simply not persisted, so KEEP it archived (keep unless positive evidence). The exact complement of
+    swap_tx_detail_bodies's swap-offer filter: a swap-offer typed body is returned THERE (and re-confirms v1), never here.
+    BATCHED (one query per 400 ids), LOCAL only, no upstream read. frozenset() when WS47 is off or on any error; never
+    raises - so with the flag off this adds no read and stays byte-identical to origin/main."""
+    if not swap_ws47_retire_v1_on():
+        return frozenset()
+    ids = [o for o in dict.fromkeys(oids) if isinstance(o, str) and o]
+    if not ids:
+        return frozenset()
+    out = set()
+    try:
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]
+            ph = ",".join("?" * len(chunk))
+            for r in q("SELECT id FROM tx_detail WHERE id IN (%s) AND json_extract(json, '$.type') IS NOT NULL "
+                       "AND json_extract(json, '$.type') <> 'swap-offer'" % ph, tuple(chunk)):
+                out.add(r["id"])
+    except Exception:
+        return frozenset(out)
+    return frozenset(out)
 def swap_ws49_fallback_taker_credit_on():
     """WS49: whether keeping taker credit on stored-copy fallbacks is on (POASCAN_WS49_FALLBACK_TAKER_CREDIT, exact "1"),
     effective only with POASCAN_SWAP_V2 on. A host without this hook reads off, so no stored-copy fallback computes

@@ -335,6 +335,29 @@ def ws47_version(oid):
         return None
     return ws47_versions([oid]).get(oid)
 
+def ws47_sources(oids):
+    """WS48 MUST-FIX (round 4): {offer_id: source} for the durable confirmed rows of these offers (absent when unknown).
+    The WS48 repair reads the SOURCE to recognise a RESOLVER explorer offer-body v1 ("resolver:offer_body") - a v1 the
+    resolver confirmed from the offer's OWN explorer body, which leaves NO local swap_events/tx_detail body to re-confirm
+    against. A PRE-EXISTING such v1 (persisted before the confirm-body table existed, so it has no persisted body either)
+    STAYS archived UNLESS there is POSITIVE LOCAL evidence against it (a contradicting node/non-swap-offer tx_detail, via
+    host.swap_tx_detail_nonoffer); a non-resolver source (served / bad / book-learned) with no body still clears as before.
+    ONE batched query per 400 ids (never per row). Flag off / no table: {}. Read only, never raises."""
+    if not ws47_ensure_table():
+        return {}
+    ids = [o for o in dict.fromkeys(oids) if isinstance(o, str) and o]
+    if not ids:
+        return {}
+    out = {}
+    try:
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]; ph = ",".join("?" * len(chunk))
+            for r in H.q("SELECT offer_id, source FROM swap_offer_versions WHERE offer_id IN (%s)" % ph, tuple(chunk)):
+                out[r["offer_id"]] = r["source"]
+    except Exception:
+        return out
+    return out
+
 def ws47_archived_ids(oids):
     """WS47 item 3: the subset of these offers that are ARCHIVED (durable confirmed version 1). Unknown and confirmed v2
     are never here. Batched, read only, {}-safe, never raises. MF1: ws47_versions lazily ensures the table, so the archive

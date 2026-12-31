@@ -65,6 +65,7 @@ S.ws47_ensure_table()   # create the durable tables up front (lazy on a real box
 V1BODY = {"want": {"asset": "SOL", "chain": "solana"}, "amount": 1000}            # non-thin, no "v": reads v1
 V2BODY = {"v": 2, "release": "attested", "want": {"asset": "SOL", "chain": "solana", "amount": 1.0}, "amount": 1000}
 ATTEST_NO_V = {"release": "attested", "want": {"asset": "SOL", "chain": "solana"}, "amount": 1000}   # attested, no v==2
+NODEBODY = {"status": "open", "want": {"asset": "SOL", "chain": "solana"}}   # a node/state body (served_from=node), NOT a swap-offer tx
 
 def put_swap(oid, status="open", created_ts=None, maker=MAKER, taker=None, fill_ts=None):
     H.write("INSERT OR REPLACE INTO swaps(offer_id, maker, poa, chain, asset, want, status, taker, fill_ts, created_ts, "
@@ -148,18 +149,24 @@ check("fix4: the no-op repair made NO upstream read", READS["explorer"] == 0 and
 # persisted for them. They MUST return to unknown. A GENUINE resolver v1 is told apart ONLY by a persisted confirm-body
 # (store.ws47_record_confirm_body), which re-confirms LOCALLY in the repair with NO upstream read and NO loop.
 
-# ---- (a) d3c43e24 / 1c2660b3: source "resolver:offer_body", NO swap_events, NO tx_detail, NO persisted body -> CLEARED ----
+# ---- (a) d3c43e24 / 1c2660b3: source "resolver:offer_body", NO swap_events, NO persisted body, but their ONLY stored tx
+#         read is a node/served_from=node body (type != swap-offer) that NEVER confirmed the offer -> POSITIVE local
+#         evidence the v1 is unsupported -> CLEARED. (Round 4: the bare source alone no longer clears; the node-body
+#         footprint is the positive distinguisher from a genuine pre-existing resolver v1 - see section (e).) ----
 H.write("DELETE FROM swaps"); H.write("DELETE FROM swap_events"); H.write("DELETE FROM swap_offer_versions")
 H.write("DELETE FROM tx_detail"); H.write("DELETE FROM swap_offer_version_bodies")
 RESBAD = ["d3c43e24", "1c2660b3"]
 for oid in RESBAD:
     put_swap(oid, "open", created_ts=NOW - 30)
-    S.ws47_record(oid, 1, "resolver:offer_body")   # the bare resolver source, but NO confirming OFFER body was ever persisted
+    put_tx_detail(oid, NODEBODY, typ="swap")        # served_from=node footprint: a non-swap-offer tx body, can NEVER confirm v1
+    S.ws47_record(oid, 1, "resolver:offer_body")    # the bare resolver source, but NO confirming OFFER body was ever persisted
 check("mustfix(a): d3c43e24 / 1c2660b3 carry source resolver:offer_body with NO persisted confirm-body", S.ws47_confirm_bodies(RESBAD) == {})
+check("mustfix(a): their only stored tx is a node/non-swap-offer body (positive unsupported evidence)",
+      H.swap_tx_detail_nonoffer(RESBAD) == set(RESBAD) and H.swap_tx_detail_bodies(RESBAD) == {})
 reset_cursors(); S.ws48_set_repair_cursor("", False)
 READS["explorer"] = READS["node"] = 0
 I._ws48_repair(NOW)
-check("mustfix(a): d3c43e24 / 1c2660b3 (resolver:offer_body, no stored body) CLEAR to unknown + visible",
+check("mustfix(a): d3c43e24 / 1c2660b3 (resolver:offer_body + node-body footprint) CLEAR to unknown + visible",
       S.ws47_version("d3c43e24") is None and S.ws47_version("1c2660b3") is None)
 check("mustfix(a): the clearing repair made NO upstream read", READS["explorer"] == 0 and READS["node"] == 0)
 det_a = A.ws47_mark_archived_detail({"offer": {"offer_id": "d3c43e24", "version": 1, "v": 1}, "events": []})
@@ -218,6 +225,42 @@ check("nit: a thin swap_events placeholder + non-thin tx_detail v1 body stays v1
       S.ws47_version(NITOID) == 1)
 check("mustfix(d): the repair made NO upstream read", READS["explorer"] == 0 and READS["node"] == 0)
 
+# ---- (e) a PRE-EXISTING resolver v1 (persisted BEFORE the confirm-body table): source "resolver:offer_body", NO
+#         confirm-body, NO local offer body (no swap_events / tx_detail), and NO contradicting node tx body. It is a
+#         genuine archived v1 whose offer body simply was not persisted, so it STAYS archived with NO upstream read and NO
+#         resolver-ledger reset - including a FINAL (expired) offer already at the 3-attempt resolver cap, which must stay
+#         archived with ZERO resolver reads across several cycles (the keep-unless-positive-evidence rule; it differs from
+#         d3c43e24 / 1c2660b3 ONLY by the absence of their node-body footprint). ----
+H.write("DELETE FROM swaps"); H.write("DELETE FROM swap_events"); H.write("DELETE FROM swap_offer_versions")
+H.write("DELETE FROM tx_detail"); H.write("DELETE FROM swap_offer_version_bodies"); H.write("DELETE FROM swap_version_probe")
+PREEX = "pre3x1st"                                     # open pre-existing resolver v1: no body of any kind, no node tx
+put_swap(PREEX, "open", created_ts=NOW - 60); S.ws47_record(PREEX, 1, "resolver:offer_body")
+PREEXF = "pre3xfin"                                    # FINAL (expired) pre-existing resolver v1, already at the attempt cap
+put_swap(PREEXF, "expired", created_ts=NOW - 9000); S.ws47_record(PREEXF, 1, "resolver:offer_body")
+for _ in range(I.WS47_FINAL_MAX_ATTEMPTS):             # drive the probe ledger to the final cap, as a restart would have persisted it
+    S.ws47_record_probe(PREEXF, NOW, NOW + 600, True)
+check("mustfix(e): neither pre-existing resolver v1 has a persisted confirm-body or a contradicting node tx body",
+      S.ws47_confirm_bodies([PREEX, PREEXF]) == {} and H.swap_tx_detail_nonoffer([PREEX, PREEXF]) == frozenset())
+pf = S.ws47_probes([PREEXF]).get(PREEXF) or {}
+check("mustfix(e): the final pre-existing resolver v1 is at the 3-attempt resolver cap",
+      (pf.get("attempts") or 0) >= I.WS47_FINAL_MAX_ATTEMPTS)
+READS["explorer"] = READS["node"] = 0
+g_e = S.ws47_gen()
+for _ in range(3):                                     # several repair + resolver cycles: it must never flicker, re-read or loop
+    S.ws48_set_repair_cursor("", False)
+    I._ws48_repair(NOW)
+    I._ws47_resolver(NOW)
+check("mustfix(e): a PRE-EXISTING resolver v1 (no body, no node tx) STAYS durable v1 across repair + resolver cycles",
+      S.ws47_version(PREEX) == 1 and S.ws47_version(PREEXF) == 1)
+check("mustfix(e): neither the repair nor the resolver made ANY upstream read (no re-read, no loop)",
+      READS["explorer"] == 0 and READS["node"] == 0)
+check("mustfix(e): the no-op keep did NOT bump the classification generation", S.ws47_gen() == g_e)
+pf2 = S.ws47_probes([PREEXF]).get(PREEXF) or {}
+check("mustfix(e): the repair did NOT reset or advance the final offer's resolver ledger",
+      (pf2.get("attempts") or 0) == (pf.get("attempts") or 0))
+det_e = A.ws47_mark_archived_detail({"offer": {"offer_id": PREEX, "version": 1, "v": 1}, "events": []})
+check("mustfix(e): the kept pre-existing resolver v1 is still marked archived on its detail", det_e["offer"].get("archived") is True)
+
 # ================= fix 2: the Escrow refunds card routes through the shared exclusion =================
 ARCH5 = ["3f6c9e7a", "c0a3ef94", "701e1702", "2215e13f", "da8c60e5"]
 H.write("DELETE FROM swap_offer_versions")
@@ -259,6 +302,7 @@ try:
     off_refunds = [dict(r) for r in synthetic]
     check("flag off: _ws47_refunds is identity (same object)", SR._ws47_refunds(off_refunds) is off_refunds)
     check("flag off: swap_tx_detail_bodies returns {}", H.swap_tx_detail_bodies(FIVE) == {})
+    check("flag off: swap_tx_detail_nonoffer returns empty (no read, byte-identical)", H.swap_tx_detail_nonoffer(RESBAD) == frozenset())
     check("flag off: ws47_clear_version / version_counts no-op", S.ws47_clear_version("4bf54fff") is False
           and S.ws47_version_counts() == {"confirmed_v1": 0, "confirmed_v2": 0, "unknown": 0})
     check("flag off: confirm-body helpers no-op (no table)", S.ws47_record_confirm_body("x", V1BODY) is False

@@ -1705,23 +1705,34 @@ def _ws47_resolver(now):
         _S.ws47_bump_gen()
     return used
 
+_WS48_RESOLVER_V1_SOURCE = "resolver:offer_body"   # WS48 MUST-FIX round 4: the exact source the resolver writes for a v1
+# it confirmed from the offer's OWN explorer OFFER body (no local swap_events/tx_detail body). A pre-existing such v1
+# (persisted before the confirm-body table) is kept archived by the repair unless POSITIVE local evidence contradicts it;
+# resolver_local:/backfill:/ws48_repair: sources always have a local body and never reach the keep branch, and a
+# served/bad/book-learned source is never this string, so it still clears.
+
 def _ws48_repair(now):
     """WS48 fixes 3 + 4 (only called with the flag on): the SAFE re-classification repair over rows already stored wrong.
     A LOCAL backfill, NO upstream read and no burst: consecutive ~200-row batches walked from a resumable cursor over the
     whole swaps set (separate from the WS47 backfill cursor). For an UNCLASSIFIED row it applies fix 1 (classify from local
     evidence INCLUDING the stored tx_detail body) and records a confirmed v1/v2. For a durable V1 row it applies fix 3: a
     durable v1 stays archived when local evidence still confirms v1 (a present non-thin no-v2-marker body from swap_events
-    OR tx_detail OR the persisted resolver confirm-body); with NO such confirming LOCAL body the durable v1 is CLEARED so
-    the offer is unknown + visible again (a served version 1, a missing/thin body, a 404 or a release receipt alone is NOT
-    a confirmation). MUST-FIX: the keep decision is driven by STORED EVIDENCE, never by the bare source string - a genuine
-    resolver v1 persisted its own non-thin explorer OFFER body (store.ws47_record_confirm_body), so the repair re-confirms
-    it LOCALLY here with no upstream read; a durable v1 whose source happens to read "resolver:offer_body" but has NO
-    persisted body and no swap_events/tx_detail body (e.g. a node-body mark that never actually confirmed v1) now CLEARS to
-    unknown. This is NOT the old clear/re-confirm loop: a genuine resolver v1 re-confirms + re-persists on its next explorer
-    read (so it sticks after at most one bounded cycle), while a node-only offer never persists and stays unknown. A local
-    v2 body still upgrades it (that positive contradiction wins over any source/body). A durable v2 is NEVER touched.
-    Does NOT reset the resolver attempt ledger and issues NO resolver/upstream read. Bumps the classification generation ONCE per committed batch, and ONLY when at least one
-    classification changed, so a no-op batch does not churn the cache version / ETags. Never raises past each guard."""
+    OR tx_detail OR the persisted resolver confirm-body); otherwise the durable v1 is CLEARED so the offer is unknown +
+    visible again (a served version 1, a missing/thin body, a 404 or a release receipt alone is NOT a confirmation).
+    MUST-FIX: the keep decision is driven by STORED EVIDENCE, never by a bare source string alone - a genuine resolver v1
+    persisted its own non-thin explorer OFFER body (store.ws47_record_confirm_body), so the repair re-confirms it LOCALLY
+    here with no upstream read. MUST-FIX round 4: a PRE-EXISTING resolver offer-body v1 (source "resolver:offer_body"),
+    confirmed before that confirm-body table existed, has NO persisted body and NO local swap_events/tx_detail body - yet it
+    is a genuine archived v1 and clearing it would permanently drop a FINAL offer already at the resolver attempt cap out of
+    the archive (the resolver never re-reads it). So the repair KEEPS such a bare resolver:offer_body v1 archived UNLESS
+    there is POSITIVE LOCAL evidence it was never offer-confirmed - namely a contradicting node/non-swap-offer tx_detail
+    (host.swap_tx_detail_nonoffer): present -> CLEAR (d3c43e24 / 1c2660b3, whose only stored tx is a served_from=node body);
+    absent -> STAY archived with NO upstream read and NO resolver-ledger reset (a genuine v1 whose offer body simply was not
+    persisted). This is NOT the old clear/re-confirm loop: the kept v1 is never re-read, and a genuine resolver v1 with a
+    persisted body re-confirms LOCALLY. A local v2 body still upgrades it (that positive contradiction wins over any
+    source/body). A durable v2 is NEVER touched. Does NOT reset the resolver attempt ledger and issues NO resolver/upstream
+    read. Bumps the classification generation ONCE per committed batch, and ONLY when at least one classification changed, so
+    a no-op batch does not churn the cache version / ETags. Never raises past each guard."""
     from . import store as _S
     if not _ws47_ix():
         return 0
@@ -1741,6 +1752,9 @@ def _ws48_repair(now):
         bodies, td_ids = _ws47_merged_bodies(ids, _S.offer_bodies(ids))
         fbodies = _S.fill_bodies(ids); nf = _S.node_fills(ids)
         cbodies = _S.ws47_confirm_bodies(ids)   # WS48 MUST-FIX: the persisted resolver v1 confirm-bodies, LOCAL evidence (no upstream read)
+        smap = _S.ws47_sources(ids)             # WS48 MUST-FIX round 4: the stored source per durable row (recognise a resolver offer-body v1)
+        _nofn = getattr(H, "swap_tx_detail_nonoffer", None)   # WS48 MUST-FIX round 4: POSITIVE local evidence a mark was node-served, not offer-confirmed
+        node_only = _nofn(ids) if _nofn else frozenset()      # ids with a contradicting node/non-swap-offer tx_detail (LOCAL, no upstream read)
         changed = False
         for oid in ids:
             dv = vmap.get(oid)
@@ -1763,7 +1777,13 @@ def _ws48_repair(now):
                             changed = True   # the persisted body itself reads v2: positive contradiction upgrades (sticky)
                     elif cv == 1:
                         pass             # MUST-FIX: a persisted confirm-body re-confirms v1 LOCALLY -> STAY archived, NO read, NO loop
-                    elif _S.ws47_clear_version(oid):   # no confirming local body anywhere: unarchive back to unknown + visible
+                    elif smap.get(oid) == _WS48_RESOLVER_V1_SOURCE and oid not in node_only:
+                        pass             # MUST-FIX round 4: a PRE-EXISTING resolver offer-body v1 (persisted before the
+                        # confirm-body table, so it has NO persisted body) with NO POSITIVE local evidence against it (no
+                        # contradicting node/non-swap-offer tx_detail) STAYS archived - keep unless positive evidence, NO
+                        # upstream read, NO resolver-ledger reset, so a FINAL offer already at the attempt cap never flickers
+                        # or is re-read. d3c43e24 / 1c2660b3 (same bare source) carry a node tx body -> node_only -> they clear
+                    elif _S.ws47_clear_version(oid):   # no confirming local body + not a supported resolver v1: unarchive to unknown + visible
                         changed = True
                         _WS47_CTR["unarchived_unsupported_v1"] += 1
                 # v == 1: a present non-thin no-v2-marker confirming body (swap_events or tx_detail): stay archived
