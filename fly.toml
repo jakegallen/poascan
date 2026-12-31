@@ -32,6 +32,7 @@ kill_timeout = 10
   POASCAN_WS45_RESERVATION_CHECKS = "1"
   POASCAN_WS46_MISSING_V2_FILLS = "1"
   POASCAN_WS47_RETIRE_V1_SWAPS = "1"
+  POASCAN_WS49_FALLBACK_TAKER_CREDIT = "1"
   POASCAN_CLI_LATEST = "1.5.0"   # advertised CLI latest (join-with-anything); valid semver override, never below the POASwap passthrough
   POASCAN_V2_RESERVE_BUDGET_S = "3.0"   # swap v2 reservation reads: 3 s wall-clock budget per /api/swaps build so up to 25 slow on-demand intent reads cannot stall the build; first open v2 row always read; needs POASCAN_SWAP_V2 on
   MALLOC_ARENA_MAX = "2"   # fewer glibc arenas: request threads stop fragmenting memory into per-thread pools
