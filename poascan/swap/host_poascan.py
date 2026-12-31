@@ -280,6 +280,14 @@ def swap_ws47_classify(offer_body, fill_body=None, has_node_fill=False, intents_
     """WS47: the pure LOCAL version classification (version, source) or (None, None) for unknown, from the shared helper."""
     from .. import swapv2 as _V2
     return _V2.ws47_classify(offer_body, fill_body, has_node_fill, intents_seen, v2_seen)
+def swap_ws49_fallback_taker_credit_on():
+    """WS49: whether keeping taker credit on stored-copy fallbacks is on (POASCAN_WS49_FALLBACK_TAKER_CREDIT, exact "1"),
+    effective only with POASCAN_SWAP_V2 on. A host without this hook reads off, so no stored-copy fallback computes
+    settlement, no field is added and no read is added, and every copy, header, status code, cache entry, thread count and
+    boot order stay byte-identical to origin/main. The swap module reads it through this door (swap/api.py never `from `
+    the parent package imports swapv2). From the shared helper."""
+    from .. import swapv2 as _V2
+    return _V2.ws49_fallback_taker_credit_on()
 def escrow_refunds_result():
     """WS46 item 5: like escrow_refunds(), but distinguishes an EMPTY published set from a FAILED read, as
     (ok, {offer_id: escrow_refund}). Uses the STRICT swaprefund.refund_by_offer_strict, which PROPAGATES the underlying
