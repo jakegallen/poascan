@@ -135,6 +135,13 @@ def swap_filter(rows, qs):
         rows = [r for r in rows if r.get("status") in want]
     if _r17_srv():   # WS37 item 5 (flag off: skipped, byte-identical): version/chain/max_price/takeable/maker filters
         rows = _swap_filter_r17(rows, qs)
+    if _ws47_srv():
+        # WS47 item 3 (flag off: skipped, byte-identical): the durable archive exclusion and the redefined ?version
+        # semantics, applied AFTER the other filters and BEFORE swap_page (so counts, totals and Next links are correct).
+        # Uses the DURABLE classification only, never the served (version or 1) label the old hide used; a confirmed v2 a
+        # store copy labelled v1 is kept (and relabelled 2), a confirmed v1 is archived out of the default and ?version=2
+        # views, and ?version=1 returns the archived confirmed v1 only. A direct offer detail (store.offer) is unaffected.
+        rows = SW.ws47_filter(rows, (qs.get("version") or [""])[0])
     return rows
 
 def _status_filled_only(qs):
@@ -169,7 +176,11 @@ def _swap_filter_r17(rows, qs):
         if ver in ("1", "v1"): vset = {1}
         elif ver in ("2", "v2"): vset = {2}
         else: raise BadRequest("version must be 1 or 2")
-        out = [r for r in out if (r.get("version") or 1) in vset]
+        # WS47 (flag off: the served-label filter as today): under WS47 the ?version filter is applied on the DURABLE
+        # classification by SW.ws47_filter after this pass, so the served (version or 1) filter is skipped here (it would
+        # wrongly keep an unknown as v1 and drop a store-mislabelled v2). The value is still validated above (400 on a bad one).
+        if not _ws47_srv():
+            out = [r for r in out if (r.get("version") or 1) in vset]
     chain = one("chain")
     if chain:
         c = chain.lower()
@@ -206,10 +217,12 @@ def _swap_filter_r17(rows, qs):
             # locks POA. Every current offer locks POA (there is no reliable per-row field for the other direction), so
             # buy matches every offer and sell matches none until a maker-wants-POA offer exists.
             out = [r for r in out if _offer_side(r) == side]
-    if _v1_launch_off():
+    if _v1_launch_off() and not _ws47_srv():
         # WS37 item 5 (flag off: never reached): while POASwap has v1 off, hide OPEN v1 offers from every open list and
         # from the quote's open_offers, including an explicit version=1 request (the default while v1 is off). Historical
         # v1 fills and cancels stay listable, and a direct offer detail (store.offer, not this filter) stays readable.
+        # WS47 (flag on): this served-label hide is REPLACED by SW.ws47_filter's durable-confirmed-v1 archive exclusion
+        # (never the served label), so a store-mislabelled v2 is not hidden even if POASwap later reports v1_off.
         out = [r for r in out if not (r.get("status") == "open" and (r.get("version") or 1) == 1)]
     return out
 
@@ -371,6 +384,14 @@ def _ws38_srv():
     try:
         from . import swapv2 as _SV2
         return _SV2.ws38_r18_fixes_on()
+    except Exception:
+        return False
+
+def _ws47_srv():
+    """WS47: POASCAN_WS47_RETIRE_V1_SWAPS on (exact "1") AND POASCAN_SWAP_V2 on. Off by default, so swap_filter, the quote
+    and every server-rendered swap page are byte-identical to origin/main (no archive exclusion, no durable version read)."""
+    try:
+        return bool(SW.ws47_on())
     except Exception:
         return False
 
@@ -3541,7 +3562,10 @@ class H(BaseHTTPRequestHandler):
         if mh is None:
             mh = {"X-API-Version": AG.VERSION, "Access-Control-Expose-Headers": ", ".join(AG.META_HEADERS)}
         _cc = ROUND8_SWAP_CC if _round8_or_9_swap_api(p) else "max-age=15"
-        filtered = _swap_is_filtered(p, qs)
+        # WS47 (flag off: _swap_is_filtered only, byte-identical): the prebuilt full_body is the whole stored book
+        # (archived rows included, so a ?version=1 request can still derive them); under WS47 serve the default list
+        # through swap_filter too (which applies the durable archive exclusion) rather than the raw prebuilt body.
+        filtered = _swap_is_filtered(p, qs) or _ws47_srv()
         if filtered or full_body is None:
             try:
                 data = swap_page(swap_filter(rows, qs), qs)
@@ -3900,7 +3924,11 @@ class H(BaseHTTPRequestHandler):
             except (TypeError, ZeroDivisionError): return None
         opens = [r for r in rows if r.get("status") == "open" and (not asset or (r.get("asset") or "").upper() == asset)]
         opens = [r for r in opens if _price(r) is not None]
-        if _r17q and _v1_launch_off():   # WS37 item 5 (flag off: skipped): hide open v1 offers from the quote while v1 is off
+        if _ws47_srv():
+            # WS47 item 3 (flag off: skipped): the quote's open_offers omits the archived confirmed open v1 (keeps unknown
+            # and confirmed v2), on the DURABLE classification, never the served label the v1_off hide used.
+            opens = SW.ws47_filter(opens)
+        elif _r17q and _v1_launch_off():   # WS37 item 5 (flag off: skipped): hide open v1 offers from the quote while v1 is off
             opens = [r for r in opens if (r.get("version") or 1) == 2]
         opens.sort(key=lambda r: _price(r))   # best price first (cheapest native per POA)
         open_offers = opens[:limit]
@@ -3908,6 +3936,8 @@ class H(BaseHTTPRequestHandler):
                     status=status, market=(status or {}).get("market"), open_offers=open_offers)
         if maker:
             mk = [r for r in rows if (r.get("maker") or "") == maker]
+            if _ws47_srv():   # WS47 item 3: quote maker_offers uses the same archive exclusion (archived confirmed v1 omitted)
+                mk = SW.ws47_filter(mk)
             mk.sort(key=lambda r: (r.get("created_ts") or r.get("last_open_seen") or 0), reverse=True)   # newest first, all statuses
             body["maker_offers"] = mk[:limit]
         _addr_nostore = False

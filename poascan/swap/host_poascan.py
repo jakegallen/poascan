@@ -269,6 +269,17 @@ def swap_ws46_missing_v2_fills_on():
     entry, thread count and boot order stay byte-identical to origin/main. From the shared helper."""
     from .. import swapv2 as _V2
     return _V2.ws46_missing_v2_fills_on()
+def swap_ws47_retire_v1_on():
+    """WS47: whether retiring and archiving v1 swaps is on (POASCAN_WS47_RETIRE_V1_SWAPS, exact "1"), effective only with
+    POASCAN_SWAP_V2 on. A host without this hook reads off, so the durable swap_offer_versions / swap_version_probe tables
+    are never created, the backfill and resolver never run, no archive exclusion applies and every copy, header, status
+    code, cache entry, thread count and boot order stay byte-identical to origin/main. From the shared helper."""
+    from .. import swapv2 as _V2
+    return _V2.ws47_retire_v1_swaps_on()
+def swap_ws47_classify(offer_body, fill_body=None, has_node_fill=False, intents_seen=False, v2_seen=False):
+    """WS47: the pure LOCAL version classification (version, source) or (None, None) for unknown, from the shared helper."""
+    from .. import swapv2 as _V2
+    return _V2.ws47_classify(offer_body, fill_body, has_node_fill, intents_seen, v2_seen)
 def escrow_refunds_result():
     """WS46 item 5: like escrow_refunds(), but distinguishes an EMPTY published set from a FAILED read, as
     (ok, {offer_id: escrow_refund}). Uses the STRICT swaprefund.refund_by_offer_strict, which PROPAGATES the underlying

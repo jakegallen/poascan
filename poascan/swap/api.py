@@ -543,6 +543,90 @@ def _ws46():
     f = getattr(H, "swap_ws46_missing_v2_fills_on", None)
     return bool(f()) if f else False
 
+def _ws47():
+    """WS47: whether retiring/archiving v1 swaps is on, via the host hook (a host without it reads off, so the durable
+    version table is never read, no archive exclusion applies and every served copy and ETag stays byte-identical to
+    origin/main). Gated under POASCAN_SWAP_V2 by the hook itself."""
+    f = getattr(H, "swap_ws47_retire_v1_on", None)
+    return bool(f()) if f else False
+
+def ws47_on():
+    """WS47: exported gate so server.py and the quote reach the flag through the swap package (never a `..` host import).
+    False off-flag or when POASCAN_SWAP_V2 is off."""
+    return _ws47()
+
+def ws47_versions(oids):
+    """WS47: {offer_id: durable version (1 or 2)} for these offers (absent = unknown), through the store. {} off-flag or
+    on error. ONE batched read, never per-row. The exported door server.py and the quote read the durable map through."""
+    if not _ws47():
+        return {}
+    try:
+        return S.ws47_versions(oids)
+    except Exception:
+        return {}
+
+def _ws47_resolve(rows):
+    """WS47 items 1/3 (only with the flag on): resolve the DURABLE version onto each row (a confirmed v2 WINS over a
+    served/snapshot/store label of 1, so a real v2 a store copy mislabelled v1 is never dropped) and return the ARCHIVED
+    offer-id set (durable confirmed v1). ONE batched read. Mutates the rows it is given (callers pass copies on a shared
+    cache path). Empty set off-flag, no rows, or on error. Never raises."""
+    if not _ws47() or not rows:
+        return frozenset()
+    try:
+        dv = S.ws47_versions([r.get("offer_id") for r in rows if isinstance(r, dict)])
+    except Exception:
+        return frozenset()
+    if not dv:
+        return frozenset()
+    for r in rows:
+        if isinstance(r, dict) and dv.get(r.get("offer_id")) == 2 and r.get("version") != 2:
+            r["version"] = 2
+            r["release_mode"] = "attested"
+    return frozenset(o for o, v in dv.items() if v == 1)
+
+def ws47_filter(rows, version_param=None):
+    """WS47 item 3 (only with the flag on): apply the durable archive exclusion and the redefined ?version semantics to a
+    row list BEFORE counting and pagination, so the API and every server-rendered page agree. First resolves durable
+    versions (a confirmed v2 wins over a mislabel); then by version_param:
+      * '1'  -> ONLY archived confirmed v1 (unknown is NEVER returned as v1).
+      * '2'  -> confirmed v2 AND unknown (never drops a real v2 a store copy labelled v1).
+      * else -> drop archived confirmed v1 (unknown + confirmed v2 stay).
+    COPIES the rows so a shared cache snapshot is never mutated, and returns the new list. Uses the DURABLE classification
+    only, never the served (version or 1) label the old hide used. rows are returned unchanged off-flag. Never raises."""
+    if not _ws47() or not rows:
+        return rows
+    out = [dict(r) if isinstance(r, dict) else r for r in rows]
+    archived = _ws47_resolve(out)
+    vp = (version_param or "").strip().lower()
+    if vp in ("1", "v1"):
+        return [r for r in out if isinstance(r, dict) and r.get("offer_id") in archived]
+    # default and ?version=2 both exclude archived confirmed v1; ?version=2 additionally keeps only non-archived (which
+    # is confirmed v2 + unknown). Since archived IS the confirmed-v1 set, dropping it covers both cases.
+    return [r for r in out if not (isinstance(r, dict) and r.get("offer_id") in archived)]
+
+def ws47_mark_archived_detail(body):
+    """WS47 item 4 (only with the flag on): add archived:true to a {offer, events} detail whose offer is a DURABLE
+    confirmed v1, and resolve a durable v2 onto the offer version. Unknown and v2 details are returned unchanged (no
+    archived field). Does NOT mutate the input (fresh dicts). Never raises."""
+    if not _ws47() or not isinstance(body, dict):
+        return body
+    offer = body.get("offer")
+    if not isinstance(offer, dict):
+        return body
+    oid = offer.get("offer_id")
+    dv = ws47_versions([oid]).get(oid) if oid else None
+    if dv is None:
+        return body
+    out_offer = dict(offer)
+    if dv == 2:
+        out_offer["version"] = 2; out_offer["v"] = 2
+        out_offer["release_mode"] = out_offer.get("release_mode") or "attested"
+        out_offer.pop("version_confirmed", None)
+    elif dv == 1:
+        out_offer["archived"] = True
+    out = dict(body); out["offer"] = out_offer
+    return out
+
 def ws46_on():
     """WS46: the server's diag gate (item 7 adds swap_ws46 to /api/v1/swaps/diagnostics only when BOTH WS45 and WS46 are
     on). Mirrors _ws46(); exported so server.py can gate the diag body without reaching into the swap module internals."""
@@ -718,8 +802,23 @@ def _apply_explorer(rows, bodies, refunds, now=None, r8=False, r10=False, detail
             return (False, None)
         return (True, nb)
 
+    # WS47 item 6 (flag off: empty set, byte-identical): skip node-state rechecks AND explorer version-fallback fetches
+    # for offers already DURABLE-confirmed v1 AND already final (filled/cancelled/expired/delisted/refunded). An open or
+    # not-confirmed offer stays eligible (it may be v2). ONE batched durable read for the whole build, never per-row.
+    _ws47_skip = frozenset()
+    if _ws47():
+        try:
+            _dv = S.ws47_versions([r.get("offer_id") for r in rows])
+            _ws47_final = ("filled", "cancelled", "expired", "delisted", "refunded")
+            _ws47_skip = frozenset(r.get("offer_id") for r in rows
+                                   if _dv.get(r.get("offer_id")) == 1 and r.get("status") in _ws47_final)
+        except Exception:
+            _ws47_skip = frozenset()
+
     def work(r):
         oid = r.get("offer_id")
+        if oid in _ws47_skip:
+            return None   # WS47 item 6: a final, durable confirmed-v1 offer needs no further version/settlement read
         sp = _settle_prio(r, bool(sev.get(oid)), now, r8, r10, detail)
         thin_v1 = r.get("version") != 2 and is_thin(bodies.get(oid))
         if sp is not None:
@@ -1438,7 +1537,10 @@ def stored_row_detail(oid, now=None):
         except Exception: pass
     offer["node_state_stale"] = True
     ev = [{k: e[k] for k in ("txid", "kind", "addr", "ts", "final")} for e in S.events(oid) if not e.get("dropped")]
-    return apply_detail_version({"offer": offer, "events": ev})
+    out = apply_detail_version({"offer": offer, "events": ev})
+    if _ws47():   # WS47 item 4: a durable confirmed-v1 stored-row detail stays 200 with archived:true; a durable v2 wins
+        out = ws47_mark_archived_detail(out)
+    return out
 
 
 def offer_json(oid):
@@ -1480,6 +1582,8 @@ def offer_json(oid):
     out = dict(offer=offer, events=ev)
     if _r15_api():   # WS35 Addendum 1 A (flag off: no v field, byte-identical): the detail carries offer.v == offer.version
         out = apply_detail_version(out)
+    if _ws47():   # WS47 item 4: a durable confirmed-v1 detail stays 200 (never 404) with archived:true; a durable v2 wins; unknown/v2 unchanged
+        out = ws47_mark_archived_detail(out)
     return out
 
 # Response cache (SC-004): each swap route's data is built once per data version and reused for at most CACHE_TTL s.
@@ -1593,6 +1697,8 @@ def _version_gen():
     if _r10():
         ver = ver + (_overlay_sig(),)    # in-memory detail overlay (no DB scan)
     # the r16 node-fill fold is subsumed by swap_gen: a swap_node_fills write bumps the generation too.
+    if _ws47():
+        ver = ver + (S.ws47_gen(),)      # WS47 item 1: a durable classification change invalidates the cached copy + ETag
     with _ver_memo_lock:
         _ver_memo[0], _ver_memo[1] = now, ver
     return ver
@@ -1640,6 +1746,8 @@ def _version(include_bg=True):
     if _r16_item2():                             # Round 2 fix 2: fold the durable node-fill evidence so a cached list or
         nf = H.q1("SELECT COUNT(*) AS n, COALESCE(MAX(updated), 0) AS u FROM swap_node_fills") or {}
         ver = ver + (nf.get("n"), nf.get("u"))   # detail (and its ETag) rebuilds the moment evidence is recorded, never serving a pre-evidence copy; off by default this fold is absent and the version is byte-identical
+    if _ws47():                                  # WS47 item 1: fold the durable-classification generation so a new
+        ver = ver + (S.ws47_gen(),)              # classification or a v1->v2 upgrade invalidates the list/snapshot/detail cache and its ETag (no stale 304); off by default this fold is absent and the version is byte-identical
     return ver                                   # by a cached list for up to CACHE_TTL; off by default the version is byte-identical
 
 def _build(path):

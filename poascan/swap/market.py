@@ -96,7 +96,7 @@ def _wash_analysis(now, fx=None):
     Pure float math over S.swaps_all(); the Decimal /price headline is overridden with this result when the flag is on."""
     f = fx if fx is not None else S.fx()
     usd = lambda a: 1.0 if (a or "").upper() == "USDC" else (f.get((a or "").upper()) or None)
-    rows = S.swaps_all(); ref = v2_refunded_ids(rows)
+    rows = S.swaps_all(); ref = v2_refunded_ids(rows) | ws47_archived_fill_ids(rows)   # WS47 item 5: + archived confirmed v1
     by_pair = {}        # pair key -> list of (price, poa)
     n_qualifying = 0
     priced = False      # at least one window fill (>= 1000 POA, not self/test/refund) had a USD rate, so the USD
@@ -255,6 +255,20 @@ def v2_refunded_ids(rows):
     bodies = S.offer_bodies(ids)
     return frozenset(oid for oid in ids if detect(bodies.get(oid))[0] == 2)
 
+def ws47_archived_fill_ids(rows):
+    """WS47 item 5 (flag on only): the offer ids among `rows` that are ARCHIVED (durable confirmed version 1). Their
+    fills are excluded from the default market stats, /api/v1/price, price history, volume, trade counts, open depth and
+    PnL, ADDED BESIDE the existing v2 dead-fill refund exclusion (v2_refunded_ids, which is unchanged). Unknown fills STAY
+    IN (a mislabelled v2 fill is never dropped), and confirmed v2 fills stay in. Empty set off-flag or on error; a batched
+    local read of swap_offer_versions, no upstream call. The archive decision itself makes no upstream call."""
+    on = getattr(H, "swap_ws47_retire_v1_on", None)
+    if not (on and on()):
+        return frozenset()
+    try:
+        return S.ws47_archived_ids([r.get("offer_id") for r in rows if isinstance(r, dict) and r.get("offer_id")])
+    except Exception:
+        return frozenset()
+
 # ---------------- price: the one POA/USD reference ----------------
 PRICE_WINDOW_S = 7 * 86400          # no fill in this window: no USD anywhere
 THIN_FILLS, THIN_USD = 5, 100.0     # fewer fills, or less volume, in the window: thin (2 significant figures)
@@ -277,7 +291,7 @@ def price():
     if C.PRICE_PARITY: return _price_parity()
     if _round11(): return _price_round11()
     now = time.time(); fx = S.fx()
-    _all = S.swaps_all(); _ref_out = v2_refunded_ids(_all)   # S11.1: v2 dead-fill refunds are not a price point
+    _all = S.swaps_all(); _ref_out = v2_refunded_ids(_all) | ws47_archived_fill_ids(_all)   # S11.1: v2 dead-fill refunds are not a price point; WS47 item 5: + archived confirmed v1
     fl = sorted((r for r in _all if r["status"] == "filled" and r["fill_ts"] and r["poa"] and r["want"] and r.get("offer_id") not in _ref_out), key=lambda r: -r["fill_ts"])
     pts = [(r, r["want"] / r["poa"] * u, r["want"] * u) for r in fl for u in [_ref(r)] if u]
     win = [p for p in pts if p[0]["fill_ts"] >= now - PRICE_WINDOW_S]
@@ -381,7 +395,7 @@ def _local_fills(tag_self=False):
     byte-identical to 405cd558."""
     from decimal import Decimal
     out = []
-    _all = S.swaps_all(); _ref_out = v2_refunded_ids(_all)   # S11.1: exclude v2 dead-fill refunds from the parity reference too
+    _all = S.swaps_all(); _ref_out = v2_refunded_ids(_all) | ws47_archived_fill_ids(_all)   # S11.1: exclude v2 dead-fill refunds from the parity reference too; WS47 item 5: + archived confirmed v1
     for r in _all:
         if r["status"] != "filled" or not r["fill_ts"] or not r["poa"] or not r["want"] or r.get("offer_id") in _ref_out:
             continue
@@ -447,7 +461,7 @@ def live_open(rows=None, now=None):
 
 def swap_stats():
     rows = S.swaps_all(); op = live_open(rows)
-    _ref_out = v2_refunded_ids(rows)   # S11.1: a dead-fill refund is not the last trade or a fill count
+    _ref_out = v2_refunded_ids(rows) | ws47_archived_fill_ids(rows)   # S11.1: a dead-fill refund is not the last trade or a fill count; WS47 item 5: + archived confirmed v1
     fills = [r for r in rows if r["status"] == "filled" and r.get("offer_id") not in _ref_out]
     # WS33 item 3: with the Round 12 flag on, last_trade follows the newest fill that passes the 1000 POA floor and is
     # not marked test, the SAME rule as the Round 11 last_src in swap_market(), so the headline last trade stops showing
@@ -486,7 +500,7 @@ def swap_market():
     u = _up("market")
     if u is not None: return u
     now = time.time(); f = S.fx(); usd = lambda a: 1.0 if (a or "").upper() == "USDC" else (f.get((a or "").upper()) or None)
-    _all = S.swaps_all(); _ref_out = v2_refunded_ids(_all)   # S11.1: dead-fill refunds leave trades_24h/all_time, volume and fill_usd
+    _all = S.swaps_all(); _ref_out = v2_refunded_ids(_all) | ws47_archived_fill_ids(_all)   # S11.1: dead-fill refunds leave trades_24h/all_time, volume and fill_usd; WS47 item 5: + archived confirmed v1
     fl = sorted([r for r in _all if r["status"] == "filled" and r["fill_ts"] and r["poa"] and r["want"] and r.get("offer_id") not in _ref_out], key=lambda r: -r["fill_ts"])
     # WS31 item 1: with the flag on the last-fill price and ts follow the newest fill that passes the 1000 POA floor (and
     # is not test), so the headline last fill and the guarded cap agree; off by default this is fl[0], byte-identical.
@@ -571,7 +585,7 @@ def swap_names():
 SUPPORTED = [("SOL", "solana"), ("ETH", "base"), ("ETH", "ethereum"), ("USDC", "solana")]
 
 def rows():
-    rs = S.swaps_all(); ref = v2_refunded_ids(rs)   # S11.1: v2 dead-fill refunds are not a last-fill price per pair
+    rs = S.swaps_all(); ref = v2_refunded_ids(rs) | ws47_archived_fill_ids(rs)   # S11.1: v2 dead-fill refunds are not a last-fill price per pair; WS47 item 5: + archived confirmed v1
     return [r for r in rs if r["status"] == "open"], sorted([r for r in rs if r["status"] == "filled" and r["fill_ts"] and r.get("offer_id") not in ref], key=lambda r: -r["fill_ts"])
 
 def book(asset=None):
@@ -639,7 +653,7 @@ def price_history():
     # WS34 item 2: maker and taker are selected too (only to detect self-fills under the hardening flag); the output row
     # shape is unchanged. Off by default this filter is dormant, so price_history() is byte-identical to 405cd558.
     qr = [dict(r, status="filled") for r in H.q("SELECT offer_id, fill_txid, fill_ts, chain, asset, poa, want, maker, taker FROM swaps WHERE status='filled' AND fill_ts IS NOT NULL AND COALESCE(node_state,'') <> 'held' ORDER BY fill_ts")]
-    ref = v2_refunded_ids(qr)   # S11.1: v2 dead-fill refunds leave the price history
+    ref = v2_refunded_ids(qr) | ws47_archived_fill_ids(qr)   # S11.1: v2 dead-fill refunds leave the price history; WS47 item 5: + archived confirmed v1
     harden = _hardening()
     _wa = _wash_analysis(time.time()) if harden else None   # WS34 Addendum 1 (F-05): outlier-excluded counterparty pairs
     for r in qr:

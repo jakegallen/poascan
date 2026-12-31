@@ -194,6 +194,46 @@ def ws46_missing_v2_fills_on():
     return r17_fixes_on() or r16_item2_fills_on()
 
 
+def ws47_retire_v1_swaps_on():
+    """WS47 (retire and archive v1 swaps, serve v2 only): POASCAN_WS47_RETIRE_V1_SWAPS on. On ONLY for the exact string
+    "1" (no strip, no case fold, and NOT "true"): "true", "0", "2", "on" and unset all read off. It is EFFECTIVE only with
+    POASCAN_SWAP_V2 on (the prerequisite): with POASCAN_SWAP_V2 off the flag reads off and every response, header, status
+    code, cache entry, thread count and boot order is byte-identical to origin/main (the durable swap_offer_versions and
+    swap_version_probe tables are created LAZILY only when WS47 is on, so with the flag off they never exist). Unknown is
+    never archived; only a durable-confirmed version 1 is."""
+    if os.environ.get("POASCAN_WS47_RETIRE_V1_SWAPS", "0") != "1":
+        return False
+    return swap_v2_on()
+
+
+def ws47_classify(offer_body, fill_body=None, has_node_fill=False, intents_seen=False, v2_seen=False):
+    """WS47 item 1 (pure, LOCAL evidence only): the durable version classification for one offer as (version, source) or
+    (None, None) when it cannot be settled yet (unknown). CONFIRM v2 on ANY positive v2 signal: a clear v2 offer body
+    (detect_version == 2); a thin or missing offer body upgraded by a v2 swap-fill body or a v2 intent read
+    (detect_version_fallback); durable WS46 node-fill evidence on a thin/missing body; or the offer already remembered v2
+    in this process (v2_seen). CONFIRM v1 ONLY when the offer's OWN body is present and NOT thin, detect_version reads 1,
+    the body carries NO v2 marker (never confirm v1 for a body with v == 2 or release == "attested", e.g. a non-native
+    pair or an attested body), and there is NO v2 evidence. Everything else is unknown (None); a missing body, a thin
+    body, a failed read or a mere served version 1 is NOT a v1 confirmation. v2 is positive evidence and wins over a v1
+    body (sticky). Pure, read-only."""
+    v, _ = detect_version(offer_body)
+    if v == 2:
+        return (2, "offer_body")
+    if is_thin_offer_body(offer_body):
+        if detect_version_fallback(offer_body, fill_body, intents_seen)[0] == 2:
+            return (2, "fill_body")
+        if has_node_fill:
+            return (2, "node_fill")
+        if v2_seen:
+            return (2, "v2_seen")
+        return (None, None)   # thin or missing body, no v2 signal: unknown, NOT v1
+    if isinstance(offer_body, dict) and (offer_body.get("v") == 2 or offer_body.get("release") == "attested"):
+        return (None, None)   # a v2 marker on a non-native pair, or attested without a clear v2: never confirm v1
+    if v2_seen:
+        return (2, "v2_seen")   # a non-thin v1 body but independently confirmed v2: v2 wins (sticky)
+    return (1, "offer_body")
+
+
 def epoch_close_resolver(close_triples, cur_len, cur_last, epochs_closed, seen):
     """WS44 item 1 (pure, no DB and no upstream read): build a once-per-build resolver ts -> network epoch from the close
     archive, reproducing host_poascan.epoch_of_ts EXACTLY without touching _heavy / _bg_heavy / _epoch_rows_build.

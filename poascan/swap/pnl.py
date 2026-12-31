@@ -56,7 +56,7 @@ def rows_for(a):
             "ORDER BY COALESCE(fill_ts, created_ts) ASC, offer_id" + cap, (a, a, a))])
     else:
         raw = [S.effective(dict(r), now) for r in H.q("SELECT * FROM swaps WHERE (maker=? OR taker=?) ORDER BY COALESCE(fill_ts, created_ts) ASC, offer_id" + cap, (a, a))]
-    ref = M.v2_refunded_ids(raw)   # S11.1: a v2 dead-fill refund is not a trade this address made, exclude from pnl
+    ref = M.v2_refunded_ids(raw) | M.ws47_archived_fill_ids(raw)   # S11.1: a v2 dead-fill refund is not a trade this address made; WS47 item 5: + archived confirmed v1, exclude from pnl
     out = []
     for r in raw:
         if r.get("offer_id") in ref:

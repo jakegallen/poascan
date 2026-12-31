@@ -1452,6 +1452,176 @@ def _ws38_record_watermarks(now):
     except Exception:
         pass
 
+# ---------------- WS47: durable version backfill + bounded upstream resolver (POASCAN_WS47_RETIRE_V1_SWAPS) ----------------
+def _ws47_ix():
+    """WS47: whether retiring/archiving v1 swaps is on, via the host hook (off without it, so the backfill and resolver
+    never run and every candidate selection, write and cadence stays byte-identical to origin/main)."""
+    f = getattr(H, "swap_ws47_retire_v1_on", None)
+    return bool(f()) if f else False
+
+WS47_BACKFILL_BATCH = 200          # local backfill transaction size (bodies read + classified per batch, NO upstream read)
+WS47_BACKFILL_MAX = 20000          # safety cap on rows examined in one straight-through initial pass (resumes next cycle beyond it)
+WS47_RESOLVER_PER_RUN = 3          # item 2: at most this many NEW upstream reads per 60 s cycle; every request counts
+WS47_FINAL_MAX_ATTEMPTS = 3        # item 2: a final-state unknown gets at most this many resolver upstream attempts total
+WS47_BACKOFF_BASE_S = 600          # exponential backoff starting at 10 min
+WS47_BACKOFF_MAX_S = 6 * 3600
+
+def _ws47_seen_v2(oid):
+    """True when this offer is remembered v2 in-process (api._V2_SEEN). Local only; False on any error."""
+    try:
+        from . import api as _A
+        return _A._v2_seen_has(oid)
+    except Exception:
+        return False
+
+def _ws47_classify_one(oid, body, fbody, has_node_fill, intents_seen=False):
+    """The durable classification (version, source) or (None, None) for one offer from LOCAL evidence, via the shared host
+    helper plus the in-process v2-seen memory. The caller pre-fetches the bodies (no per-row DB read here). Never raises."""
+    fn = getattr(H, "swap_ws47_classify", None)
+    if fn is None:
+        return (None, None)
+    try:
+        return fn(body, fbody, bool(has_node_fill), bool(intents_seen), _ws47_seen_v2(oid))
+    except Exception:
+        return (None, None)
+
+def _ws47_backfill(now):
+    """WS47 item 2 (only called with the flag on): the BULK LOCAL backfill. Classify + persist every unclassified offer
+    any LOCAL evidence can settle (archived swap-offer body, swap-fill body, WS46 durable node-fill evidence, the in-process
+    v2-seen memory), with NO upstream read and NOT subject to the resolver's 3/cycle cap. Processes eligible rows as
+    consecutive ~200-row transactions, resumes from a persisted cursor (so a restart continues), and on the initial pass
+    runs straight through (does not wait one swaps cycle per batch). Idempotent: a settled row gets a durable row and is
+    skipped by the NOT IN next time; a still-unknown row keeps no row and is re-examined on a later pass when new local
+    evidence arrives. Never raises past each guard."""
+    from . import store as _S
+    if not _ws47_ix():
+        return 0
+    _S.ws47_ensure_table()
+    cursor, _done = _S.ws47_backfill_cursor()
+    processed = 0
+    while processed < WS47_BACKFILL_MAX:
+        try:
+            rows = H.q("SELECT offer_id FROM swaps WHERE offer_id > ? AND offer_id NOT IN "
+                       "(SELECT offer_id FROM swap_offer_versions) ORDER BY offer_id LIMIT ?", (cursor, WS47_BACKFILL_BATCH))
+        except Exception:
+            break
+        if not rows:
+            _S.ws47_set_backfill_cursor("", True)   # sweep complete: wrap so a later cycle re-scans the tail for new/late-settleable offers
+            break
+        ids = [r["offer_id"] for r in rows]
+        bodies = _S.offer_bodies(ids); fbodies = _S.fill_bodies(ids); nf = _S.node_fills(ids)
+        for oid in ids:
+            v, src = _ws47_classify_one(oid, bodies.get(oid), fbodies.get(oid), oid in nf)
+            if v in (1, 2):
+                _S.ws47_record(oid, v, "backfill:" + (src or ""), now)
+            cursor = oid
+            processed += 1
+        _S.ws47_set_backfill_cursor(cursor, False)
+    return processed
+
+class _WS47Shed(Exception):
+    """Raised inside the resolver when an upstream read sheds (Busy/Shed/429), so the resolver stops for the cycle."""
+
+def _ws47_upstream_read(kind, oid):
+    """One NEW upstream resolver read through the host's bounded, cached, rate-limited door: the explorer tx for the
+    offer id, or the per-offer node body. Raises _WS47Shed when the door signals an upstream shed so the resolver stops
+    for the cycle. Returns the body dict or None. (In production the door backs off internally and returns None rather
+    than raising, so the stop-on-shed branch is a conservative extra.)"""
+    fn = getattr(H, "swap_explorer_tx", None) if kind == "explorer" else getattr(H, "swap_node_offer", None)
+    if fn is None:
+        return None
+    try:
+        return fn(oid)
+    except Exception as e:
+        raise _WS47Shed(str(e))
+
+def _ws47_classify_upstream(oid, kind, raw, lbody, lfbody, has_node_fill):
+    """Classify one offer from an upstream resolver read. For an explorer offer tx the inner body is the offer's OWN body,
+    so it can confirm v2 OR v1 (the v1 rule still needs a present, non-thin, no-v2-marker body). For a node state body only
+    a positive v2 marker confirms (v2); a state body NEVER confirms v1. Returns (version, source) or (None, None)."""
+    from .. import swapv2 as _V2
+    ob = _V2.tx_body(raw) if isinstance(raw, dict) else None
+    if kind == "explorer":
+        return _ws47_classify_one(oid, ob if ob is not None else None, lfbody, has_node_fill)
+    v, _src = _ws47_classify_one(oid, ob, lfbody, has_node_fill)
+    return (2, "node") if v == 2 else (None, None)
+
+def _ws47_backoff(attempts, now):
+    """next_at for a resolver attempt: exponential backoff starting at 10 min (attempts is the PRIOR count, 0 on the
+    first try), capped. Persisted so a restart keeps the spacing."""
+    return int(now) + min(WS47_BACKOFF_MAX_S, WS47_BACKOFF_BASE_S * (2 ** min(int(attempts or 0), 10)))
+
+def _ws47_resolver(now):
+    """WS47 item 2 (only called with the flag on): the BOUNDED upstream resolver. ONLY offers still unknown after the
+    local backfill are eligible (a locally-settleable row is classified here first, for free, and never consumes budget).
+    At most WS47_RESOLVER_PER_RUN NEW upstream reads per 60 s cycle; EVERY upstream request counts (incl. a second for the
+    same offer). Priority: open unknown first, then newest unknown, then the rest; within a group a never-read offer before
+    a retried one, and a backed-off offer is skipped until its next_at. A clear v2 persists v2; a present non-thin
+    no-v2-marker v1 body persists v1; a thin/missing/unresolved read stays unknown and is retried with backoff (a
+    failed/thin read is NEVER treated as v1). A final-state offer (filled/cancelled/expired/delisted/refunded) gets at most
+    WS47_FINAL_MAX_ATTEMPTS resolver reads total, persisted so a restart does not reset; after the cap it gets no further
+    resolver reads and stays unknown + visible. The resolver STOPS for the cycle on an upstream shed. Returns the number of
+    NEW upstream reads used. Never raises past each guard."""
+    from . import store as _S
+    if not _ws47_ix():
+        return 0
+    _S.ws47_ensure_table()
+    try:
+        rows = H.q("SELECT offer_id, status, created_ts, last_open_seen FROM swaps WHERE offer_id NOT IN "
+                   "(SELECT offer_id FROM swap_offer_versions)")
+    except Exception:
+        return 0
+    if not rows:
+        return 0
+    FINAL = ("filled", "cancelled", "expired", "delisted", "refunded")
+    ids = [r["offer_id"] for r in rows]
+    bodies = _S.offer_bodies(ids); fbodies = _S.fill_bodies(ids); nf = _S.node_fills(ids)
+    pend = []
+    for r in rows:
+        oid = r["offer_id"]
+        v, src = _ws47_classify_one(oid, bodies.get(oid), fbodies.get(oid), oid in nf)
+        if v in (1, 2):
+            _S.ws47_record(oid, v, "resolver_local:" + (src or ""), now)   # locally settleable: no budget spent
+            continue
+        pend.append(r)
+    if not pend:
+        return 0
+    probes = _S.ws47_probes([r["offer_id"] for r in pend])
+    def _key(r):
+        oid = r["offer_id"]; pr = probes.get(oid) or {}
+        return (0 if r["status"] == "open" else 1,                         # open unknown first
+                1 if (pr.get("attempts") or 0) > 0 else 0,                 # never-read before retried
+                -(r.get("created_ts") or r.get("last_open_seen") or 0),    # then newest
+                oid)
+    pend.sort(key=_key)
+    used = 0
+    for r in pend:
+        if used >= WS47_RESOLVER_PER_RUN:
+            break
+        oid = r["offer_id"]; pr = probes.get(oid) or {}
+        attempts = pr.get("attempts") or 0
+        is_final = r["status"] in FINAL
+        if is_final and attempts >= WS47_FINAL_MAX_ATTEMPTS:
+            continue                                   # final unknown: no further resolver reads, stays visible
+        if pr.get("next_at") and now < pr["next_at"]:
+            continue                                   # backoff not elapsed
+        settled = None
+        try:
+            for kind in ("explorer", "node"):
+                if used >= WS47_RESOLVER_PER_RUN:
+                    break
+                raw = _ws47_upstream_read(kind, oid)
+                used += 1                               # every upstream request counts (even a second for the same offer)
+                v, src = _ws47_classify_upstream(oid, kind, raw, bodies.get(oid), fbodies.get(oid), oid in nf)
+                if v in (1, 2):
+                    settled = (v, src); break
+        except _WS47Shed:
+            break                                       # Busy/Shed/429: stop the resolver for this cycle (no probe write on the shed)
+        if settled:
+            _S.ws47_record(oid, settled[0], "resolver:" + (settled[1] or ""), now)
+        _S.ws47_record_probe(oid, now, _ws47_backoff(attempts, now), is_final)   # count this attempt + persist backoff/final
+    return used
+
 def job_swaps():
     now = int(time.time())
     try:
@@ -1476,6 +1646,11 @@ def job_swaps():
             from . import store as _SW46
             _SW46.ws46_prune(now)
         except Exception as e: log.warning("ws46 prune: %s", type(e).__name__)
+    if _ws47_ix():   # WS47 item 2 (flag off: skipped, byte-identical): local bulk backfill (no upstream read) then the
+        try: _ws47_backfill(now)                     # bounded upstream resolver (<= 3 new reads/cycle) over still-unknown offers
+        except Exception as e: log.warning("ws47 backfill: %s", type(e).__name__)
+        try: _ws47_resolver(now)
+        except Exception as e: log.warning("ws47 resolver: %s", type(e).__name__)
     try: job_node_states(now)
     except Exception as e: log.warning("node states: %s", type(e).__name__)
     if getattr(H, "swap_v2_round10_on", None) and H.swap_v2_round10_on():   # WS29 item 4: recover thin-body cancels (off by default)
