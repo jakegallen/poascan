@@ -336,6 +336,28 @@ finally:
     if h2: A._heavy.release()
     V.WS52_LIGHT_DEADLINE_S = _sv
 
+# review round 2 MUST-FIX: local_tx runs on the light path BEFORE the page build and can itself wait in analytics
+# (swaprefund._close_records -> cached() ev.wait). Prove it is now invoked UNDER the whole-build cache_only + deadline
+# when WS52 is on (so it can't wait unbounded), and NOT wrapped when the flag is off (byte-identical).
+_orig_lt = TXL.local_tx
+_seen = {}
+def _spy_lt(tid, _o=_orig_lt):
+    _seen["co"] = A._cache_only_on(); _seen["until"] = getattr(A._fast, "until", None)
+    return _o(tid)
+TXL.local_tx = _spy_lt
+try:
+    reset_swaps(); put_offer_final()
+    _seen.clear(); light("/tx/" + FILL)
+    check("review MF: WS52 on -> local_tx invoked under cache_only AND a light deadline",
+          _seen.get("co") is True and _seen.get("until") is not None)
+    os.environ.pop("POASCAN_WS52_RESERVED_BUDGET", None)
+    _seen.clear(); light("/tx/" + FILL)
+    check("review MF: flag off -> local_tx NOT wrapped (no cache_only, no deadline; byte-identical)",
+          _seen.get("co") is False and _seen.get("until") is None)
+    os.environ["POASCAN_WS52_RESERVED_BUDGET"] = "1"
+finally:
+    TXL.local_tx = _orig_lt
+
 # MF4: a COLD empty analytics cache must NOT start a compute or wait; the light build is cache-only and still serves the
 # local-copy page (freshness falls back to the shell dict, names to empty), never unbounded, never 500, never fallthrough.
 with A._lock:

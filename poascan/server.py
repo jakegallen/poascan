@@ -3080,12 +3080,21 @@ class H(BaseHTTPRequestHandler):
             if self._cf_origin_reject() or self._key_guard_reject():
                 return False   # a direct poascan.fly.dev hit or a key-shaped value: fall through to the normal 403/400 path
             tid = m.group(1).lower()
+            _w52 = _ws52_srv()   # WS52 fix 3 (off: the WS50 builders unchanged, byte-identical): build the light page under the analytics deadline
             try:
-                lr = _TXL.local_tx(tid)
+                if _w52:
+                    # WS52 review must-fix: local_tx runs BEFORE the page build and can wait in analytics
+                    # (swaprefund._close_records -> cached() ev.wait(60)), outside the build's deadline. Bound it under the
+                    # same whole-build deadline + cache_only so cached() returns the last value / raises instantly instead
+                    # of waiting; the light path then falls back to the local copy or the not-yet-indexed 503, never hangs,
+                    # never 500. Off-flag this is the original unbounded local_tx (byte-identical).
+                    with A.light_deadline(V.WS52_LIGHT_DEADLINE_S), V._ws52_light():
+                        lr = _TXL.local_tx(tid)
+                else:
+                    lr = _TXL.local_tx(tid)
             except Exception:
                 lr = None
             no_store = {"Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "Cloudflare-CDN-Cache-Control": "no-store"}
-            _w52 = _ws52_srv()   # WS52 fix 3 (off: the WS50 builders unchanged, byte-identical): build the light page under the analytics deadline
             if lr is not None:
                 _lp = V.ws52_tx_local_page(tid, lr) if _w52 else V.ws50_tx_local_page(tid, lr)
                 self.send(200, _lp, extra=dict(no_store, **{"X-Stale": "true", "X-POAScan-Copy": "local"}))
