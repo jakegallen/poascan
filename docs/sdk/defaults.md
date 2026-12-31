@@ -14,8 +14,8 @@ Anything that makes a swap faster or safer is on. Anything that starts a trade b
 | Retries on reads (3) | on | nothing | `maxRetries: 0` / `max_retries=0` |
 | Write retries | off | `retryWrites: true` | already off |
 | Update check | on, cached 24 h | nothing | `updateCheck: false` / `update_check=False` |
-| Maker auto-sign | on | a `signer` | `autoSign: false` / `auto_sign=False` |
-| Taker auto-pay | on | a `payer` | `autoPay: false` / `auto_pay=False` |
+| Maker auto-sign (legacy v1, retired) | on | a `signer` | `autoSign: false` / `auto_sign=False` |
+| Taker auto-pay (legacy v1, retired) | on | a `payer` | `autoPay: false` / `auto_pay=False` |
 | Risk limits | on | nothing | `limits: false` / `limits=False` |
 | Kill switch | armed | nothing | `killSwitch: false` / `kill_switch=False` |
 | Swap daemon | on | a `MinepoaClient` | `daemon: false` |

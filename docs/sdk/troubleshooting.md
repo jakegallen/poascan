@@ -13,7 +13,9 @@ minepoa.com is the network's own API. After a restart it replays its ledger and 
 
 ## A 503 on a take
 
-If `takeFlow` gets a 503 on the intent post, it does not resend blind. It waits about 30 s and reads the intents with the same `Idempotency-Key` (post-503 settle) to see whether the intent landed. See [Swaps](swaps.md). If it still cannot tell, it returns an unknown outcome: read state and retry at most once with the same key.
+For a v2 take, a 502, 504 or timeout means the outcome is unknown. Read the intent and offer state, and do not resend or sign another payment while it is pending or unknown. See [List and take routes](swaps.md#list-and-take-routes). **Never send payment outside the network.**
+
+Legacy v1 (retired): if `takeFlow` gets a 503 on the intent post, it does not resend blind. It waits about 30 s and reads the intents with the same `Idempotency-Key` (post-503 settle) to see whether the intent landed. See [Swaps](swaps.md). If it still cannot tell, it returns an unknown outcome: read state and retry at most once with the same key.
 
 ## Common skip reasons
 
@@ -21,7 +23,7 @@ If `takeFlow` gets a 503 on the intent post, it does not resend blind. It waits 
 | --- | --- |
 | `no_signer`, `no_payer` | Pass a `signer` or `payer` hook |
 | `signer_mismatch` | The signer's `address` is not `offer.want.to` |
-| `receipt_missing` | Pass the receipt (`receipt`) or a `readReceipt` function. The SDK never pays without it |
+| `receipt_missing` | Retired v1 auto-pay: the receipt (`receipt`) or a `readReceipt` function is missing. Use v2 for new trades |
 | `receipt_not_verified`, `bad_signature` | The signature does not verify for this offer, ref and terms. Do not pay |
 | `terms_mismatch` | The live offer differs from the terms you expected. Stop and read it |
 | `other_taker_intent` | Another taker holds an intent. Stop |
@@ -30,7 +32,7 @@ If `takeFlow` gets a 503 on the intent post, it does not resend blind. It waits 
 
 ## Nothing happens
 
-- Auto-sign and auto-pay are off until you pass a `signer` or `payer`. Auto-quote and the scanner are off until configured.
+- Legacy v1 auto-sign and auto-pay are off until you pass a `signer` or `payer`. Auto-quote and the scanner are off until configured.
 - Check `status()` on the handle and `handle.events`.
 - Check the kill switch: `risk.killed()`. `POASCAN_KILL_SWITCH`, a kill file or `kill()` halts everything.
 - In Node, the kill file is checked only if you pass `fileExists: nodeFileExists`.

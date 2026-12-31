@@ -1,5 +1,7 @@
 # Taker auto-pay
 
+> **Legacy v1, retired.** v1 swaps are retired. This page remains as a reference for existing integrations and their records. Do not use these receipt flows for new trades; use the [bundled Solana buy (v2)](swaps.md#bundled-solana-buy-v2) or [list POA for sale (v2)](swaps.md#listing-poa-for-sale-v2).
+
 Added in 0.7.4. A taker pays for one intent only after holding a receipt that verifies. The auto-pay watcher does that for you, for ONE offer and ONE intent `ref`. It is **on and live by default when you supply a payer**. **Never send payment outside the network:** pay only through your own wallet hook, only for the exact terms of the offer.
 
 ## Use

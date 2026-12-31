@@ -1,3 +1,4 @@
+// LEGACY v1 (retired): v1 swaps are retired. For new trades use the v2 flow in examples/bundled-buy.mjs.
 // READ FIRST, in this order, and reread the section for a call before each write (do not skim):
 //   1. minepoa's own docs: https://minepoa.com/go.md and https://minepoa.com/skill.md   (the source of truth for every write)
 //   2. POASwap's public SDK pages: https://poaswap.io/docs/sdk/  (alerts.md, timing.md, recovery.md, sdk-asks.md)

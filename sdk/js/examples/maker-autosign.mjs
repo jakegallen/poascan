@@ -1,3 +1,4 @@
+// LEGACY v1 (retired): v1 swaps are retired. For new trades use the v2 flow in examples/bundled-buy.mjs.
 // Maker auto-sign (SDK 0.7.1) for self-custody makers: watch ONE offer and sign and post the release receipt when exactly one intent is on it.
 // Live by default: signs and posts the receipt when exactly one matching intent is on the offer. Add --dry-run to report only, nothing posted.
 // node examples/maker-autosign.mjs <offer_id> [--dry-run]

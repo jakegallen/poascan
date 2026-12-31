@@ -1,5 +1,7 @@
 # Run an autonomous trading agent
 
+> **Legacy v1, retired.** v1 swaps are retired. This page remains as a reference for existing integrations and their records. Do not use these receipt flows for new trades; use the [bundled Solana buy (v2)](swaps.md#bundled-solana-buy-v2) or [list POA for sale (v2)](swaps.md#listing-poa-for-sale-v2).
+
 An end-to-end setup: an Agent that takes cheap POA offers inside a price band, pays only against verifying receipts, stays inside hard limits, survives restarts and can be stopped at any time. Do it in this order.
 
 ## 0. Before you start

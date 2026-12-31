@@ -4,6 +4,8 @@ Added in 0.7.4. A swap can sell POA for ETH on `ethereum` or `base`. The SDK ver
 
 ## What is verified
 
+v2 offers on Ethereum and Base use the v2 intent path (see [Taking a v2 offer](swaps.md#taking-a-v2-offer-the-intent-path)), with the POASwap fee in a separate transaction. The receipt checks below belong to the retired v1 flow.
+
 On an EVM chain the receipt (`recv_sig`) is an EIP-191 `personal_sign` signature over the `poa-swapfill-v1:` message, made by the key behind the offer's `want.to` `0x` address. `verifyOfferReceipt` recovers the signer with pure keccak-256 and secp256k1 (no dependencies, works in browsers) and compares it to `want.to`, case-insensitive. Only low-s signatures are accepted (EIP-2). Chains other than Solana, `ethereum` and `base` return `verified: null` with reason `receipt_verify_unsupported_chain`.
 
 Maker auto-sign and taker auto-pay use this check, so on an EVM offer they behave the same as on Solana. Your signer hook signs with `algorithm: "eip191"` for an EVM `want.to` key. See [Self-custody](self-custody.md).
