@@ -406,6 +406,17 @@ def _ws41_srv():
     except Exception:
         return False
 
+def _ws50_srv():
+    """WS50: POASCAN_WS50_TX_LOCAL_FALLBACK on (exact "1"). NOT gated under POASCAN_SWAP_V2 (it applies to every tx type);
+    the swap-specific fields still follow the swap flags at their own call sites, and it works with WS49 on or off and
+    does not require WS48. Off by default, so every server response, header, status code, cache entry, ETag, thread
+    count, boot order and page HTML is byte-identical to origin/main (the local tx fallback never fires)."""
+    try:
+        from . import swapv2 as _SV2
+        return _SV2.ws50_tx_local_fallback_on()
+    except Exception:
+        return False
+
 def _ws44_srv():
     """WS44: the swap module's _ws44() gate mirrored here (WS41 on AND WS43 freshness on AND WS44 enriched-rebuild on).
     Used only to gate surfacing SW.ws44_stats() in /api/status diagnostics; the swap serving behavior is gated inside the
@@ -2028,6 +2039,43 @@ def notices_notice():
     return I.halt_notice(I.NOTICES_TPL, data="last_known", as_of=I.last_ok("/api/notices"))
 
 from . import slotlatch as _SL   # 1.26.263: slot_latch on /api/v1/tx (pinned winner or superseded twin, else null)
+from . import txlocal as _TXL   # WS50 (flag off: never consulted): the shared read-only local tx fallback
+
+def _ws50_paused():
+    """WS50: True when the tx lookup is paused, halted or backing off, so the local fallback / not-yet-indexed response
+    applies. Local reads only (routewatch + the persisted halt); never raises."""
+    try:
+        return (not I.route_open("tx_lookup")) or (I.halted(I.TX_TPL) is not None)
+    except Exception:
+        return False
+
+def _ws50_tx_payload(lr, un):
+    """WS50 fix 1: shape a local fallback dict into the public tx API response. Keeps the existing tx fields (unknown
+    ones null) and adds stale / partial / local_source / confirmation / swap / archived; passed through public_tx and the
+    existing redaction. upstream_notice is the halt notice, slot_latch comes from the id. source stays 'local'."""
+    base = I.public_tx(dict(lr))
+    base.setdefault("source_label", "POAScan local index")
+    base["upstream_notice"] = un()
+    base["slot_latch"] = _SL.of(lr.get("id"))
+    return base
+
+def _ws50_not_yet_indexed(tid, un, node, address_url=None):
+    """WS50 fix 2: the not-yet-indexed API body (HTTP 200). found/available false, status + code not_yet_indexed, tx (NOT
+    a top-level id, so no client stores it as a transaction), source null, stale true, as_of null, node paused/unavailable,
+    retry_after_s 60, the existing upstream_notice, and address_url (null when unknown)."""
+    nd = "paused" if (not I.route_open("tx_lookup") or I.halted(I.TX_TPL)) else "unavailable"
+    return dict(found=False, available=False, status="not_yet_indexed", code="not_yet_indexed", tx=tid,
+                source=None, stale=True, as_of=None, node=nd, retry_after_s=60, upstream_notice=un(),
+                address_url=address_url)
+
+def _ws50_addr_url(tid):
+    """WS50 fix 2: the absolute /address/<poa1> URL for a not-yet-indexed tx when a LOCAL related record names a valid
+    address, else None. Read only; validated poa1 shape only (txlocal does the validation)."""
+    try:
+        a = _TXL.related_address(tid)
+        return f"{AG.BASE}/address/{a}" if a else None
+    except Exception:
+        return None
 
 def _tx_local_present(tid):
     """WS37 item 4 (local only, no upstream read): True when POAScan already holds this tx in ANY local source: the core
@@ -2072,18 +2120,37 @@ def tx_api(tid):
         skip = _lookup_halted
     else:
         skip = _lookup_halted and bool(db.q1("SELECT 1 AS x FROM txs WHERE id=?", (tid,)))   # origin/main: byte-identical short-circuit
+    _ws50 = _ws50_srv()   # WS50 (flag off: no-op, byte-identical)
     try:
         d = I.public_tx(I.get_tx_detail(tid, node=not skip))
-        if isinstance(d, dict) and d.get("id"): return dict(d, found=True, **tx_source(d), upstream_notice=None if d.get("final") else un(), slot_latch=_SL.for_detail(d))
+        if isinstance(d, dict) and d.get("id"):
+            # WS50 fix 1: during a pause, a NON-FINAL stored/archive/cache copy is superseded by the merged local copy
+            # (stale, source:"local", plus swap/address evidence); a final copy or a healthy fresh success is kept as is.
+            if _ws50 and not d.get("final") and _ws50_paused():
+                lr = _TXL.local_tx(tid)
+                if lr is not None: return _ws50_tx_payload(lr, un)
+            return dict(d, found=True, **tx_source(d), upstream_notice=None if d.get("final") else un(), slot_latch=_SL.for_detail(d))
         node = "not_found"
     except I.Missing: node = "not_found"
     except I.Limited as e:
         a = I.public_tx(archived_tx(tid))
         if a: return dict(a, upstream_notice=un(), slot_latch=_SL.of(tid))
+        if _ws50:   # WS50 rate-limit edge: serve local data if it exists, else keep the existing 429
+            lr = _TXL.local_tx(tid)
+            if lr is not None: return _ws50_tx_payload(lr, un)
         raise TooMany(str(e), e.retry)
     except I.Busy: pass
+    # WS50 fix 1: before the archive-only answer, serve the full merged local copy during a pause or failure (this is the
+    # incident path: a fill known only from swaps / swap_node_fills while the lookup is paused).
+    if _ws50 and (_ws50_paused() or node != "not_found"):
+        lr = _TXL.local_tx(tid)
+        if lr is not None: return _ws50_tx_payload(lr, un)
     a = I.public_tx(archived_tx(tid))
     if a: return dict(a, upstream_notice=un(), slot_latch=_SL.of(tid))
+    # WS50 fix 2: no local source and the lookup is paused or failing -> the clear not-yet-indexed 200 (never a plain 404
+    # during a pause). A genuine 404 is kept only when upstream is available and gives a definitive not-found.
+    if _ws50 and (_ws50_paused() or node != "not_found"):   # WS50 review fix 2: a pause, backoff or Busy (node stays "unavailable") is NOT a confirmed absence -> not-yet-indexed 200, same guard as the found-copy fallback above. A definitive upstream not-found (node=="not_found", not paused) still 404s below.
+        return _ws50_not_yet_indexed(tid, un, node, address_url=_ws50_addr_url(tid))
     n = un()
     if n and node != "not_found":
         if _r17_srv():
@@ -2948,11 +3015,72 @@ class H(BaseHTTPRequestHandler):
             tid = p.rsplit("/", 1)[-1].lower()
             if not I.route_open("tx_lookup"):
                 return True   # (a) halted: no minepoa call is made (item 4), with or without a local copy
+            if _ws50_srv() and I.halted(I.TX_TPL) is not None:
+                return True   # WS50: a persisted/strain halt with the route still open is still served locally, no slot
             if _tx_detail_serves_local(tid):
                 return True   # (b) a stored tx_detail get_tx_detail serves with no upstream read (final, or fetched within TX_REFRESH_S)
             return I.neg_get(I.TX_EP + tid) is not None   # (c) a cached negative is served as a 404, no upstream
         except Exception:
             return False
+    _WS50_TX_RX = re.compile(r"^/tx/([0-9a-fA-F]{64})$")
+    def _ws50_tx_page_light(self):
+        """WS50 fix 1/2/3 (flag off: never called): a GET/HEAD /tx/<64hex> while the tx lookup is paused/halted answers
+        on the LIGHT path (no heavy slot, no minepoa read) from the local index, or with the exact not-yet-indexed 503.
+        Returns True when it answered, False to continue on the normal path (not WS50, not a tx page, not paused, a direct
+        origin hit, or a key-shaped request). Local reads only; never raises out; nothing is written to the page cache."""
+        try:
+            if getattr(self, "command", "GET") not in ("GET", "HEAD"):
+                return False
+            m = self._WS50_TX_RX.match(self._path_only())
+            if not m:
+                return False
+            if not _ws50_paused():
+                return False
+            if self._cf_origin_reject() or self._key_guard_reject():
+                return False   # a direct poascan.fly.dev hit or a key-shaped value: fall through to the normal 403/400 path
+            tid = m.group(1).lower()
+            try:
+                lr = _TXL.local_tx(tid)
+            except Exception:
+                lr = None
+            no_store = {"Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "Cloudflare-CDN-Cache-Control": "no-store"}
+            if lr is not None:
+                self.send(200, V.ws50_tx_local_page(tid, lr), extra=dict(no_store, **{"X-Stale": "true", "X-POAScan-Copy": "local"}))
+                return True
+            addr = self._ws50_page_address(tid)
+            self.send(503, V.ws50_not_yet_indexed_page(tid, addr), extra=dict(no_store, **{"Retry-After": "60"}))
+            return True
+        except Exception:
+            return False
+    def _ws50_page_address(self, tid):
+        """WS50 fix 2: the address a not-yet-indexed /tx page links to, in order: a LOCAL related record, then an optional
+        ?address=<poa1> query, then a SAME-ORIGIN Referer pointing to /address/<poa1>. Validated poa1 shape only; external
+        or malformed candidates are ignored; None when unknown. Read only; never triggers an address read."""
+        try:
+            a = _TXL.related_address(tid)
+            if a and V.ADDR_RX.match(a):
+                return a
+        except Exception:
+            pass
+        try:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            cand = (qs.get("address") or [""])[0]
+            if V.ADDR_RX.match(cand or ""):
+                return cand
+        except Exception:
+            pass
+        try:
+            ref = self.headers.get("Referer") or ""
+            if ref:
+                ru = urllib.parse.urlparse(ref)
+                rh = (ru.hostname or "").lower(); host = (self.headers.get("Host") or "").split(":")[0].lower()
+                if rh and (rh == host or rh in VS.OWN_HOSTS):   # same-origin only; external referers are ignored
+                    mm = re.match(r"^/address/(poa1[1-9A-HJ-NP-Za-km-z]{20,60})$", ru.path or "")
+                    if mm:
+                        return mm.group(1)
+        except Exception:
+            pass
+        return None
     def _is_address_light_path(self):
         """GET /api/v1/address/<poa1> (not /txs, /standing or the HTML page) or a single MCP get_address tools/call."""
         if getattr(self, "command", "GET") == "GET" and self._ADDR_API_RX.match(self._norm()):
@@ -3104,6 +3232,7 @@ class H(BaseHTTPRequestHandler):
         if self._swap_cache_serve(): return   # WS28 item C1: a fresh /api/swaps or /api/swaps/<id> copy answers with no heavy slot (flag off: no-op)
         if self._swap_filled_pregate(): return   # WS37 item 8 (flag off: no-op): a status=filled list (cold or snapshot) answers from the non-blocking store with no heavy slot, so a full pool never 503s it
         if self._tx_pregate_negative(): return fn()   # WS37 item 13 (flag off: no-op): a tx answered locally (halted, a no-fetch stored tx_detail, or a cached negative) serves with no heavy slot
+        if _ws50_srv() and self._ws50_tx_page_light(): return   # WS50 (flag off: no-op): a paused /tx page serves the local copy / not-yet-indexed 503 on the light path (no heavy slot)
         if self._is_address_light_path(): return self._address_gated(fn)   # 1.26.319: get_address / /api/address light copy when no heavy slot
         path = self._path_only()
         if getattr(self, "command", "GET") in ("GET", "HEAD") and not known_route(path):
@@ -3330,6 +3459,8 @@ class H(BaseHTTPRequestHandler):
                     HC.ws51_note_stale_serve(path); self._ws51_queue_page_refresh(path, qs, seg, bot)
                     _ex = self._ws51_stale_headers(HC.age(_k51))
                 return self.send(200, h, extra=_ex)
+            if _ws50_srv() and self._ws50_tx_page_light():   # WS50 (flag off: no-op): under a full heavy pool during a pause, serve the local copy / not-yet-indexed before the busy card
+                return
             if _round12_srv() and self._tx_swap_lastgood():   # WS33 item 1: a swap-offer /tx page falls back to the detail last-good before the Busy card
                 return
             retry = "60" if self._is_search_crawler() else "15"   # 1.26.342 (A): 15 (was 3) so a shed client backs off instead of hammer-retrying into the jam
@@ -4565,6 +4696,15 @@ class H(BaseHTTPRequestHandler):
                     _wcap = self._ws45_cc_cap(_wrows)
                     if _wcap is not None:
                         hd = dict(hd, **{"Cache-Control": _wcap, "CDN-Cache-Control": _wcap}); _r15_neg = True
+                if _ws50_srv() and TX_API_RX.match(p) and isinstance(data, dict) and (data.get("source") == "local" or data.get("code") == "not_yet_indexed"):
+                    # WS50 (flag off: no-op): a local fallback or not-yet-indexed tx answer is no-store for the browser and
+                    # BOTH CDN headers, never micro-cached, so a full copy replaces it the moment upstream recovers. A local
+                    # copy carries X-Stale:true; a not-yet-indexed copy carries Retry-After:60 (the client retry hint, not
+                    # POAScan's own upstream backoff). Positive non-local answers keep today's headers and cache.
+                    hd = dict(hd, **{"Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "Cloudflare-CDN-Cache-Control": "no-store"})
+                    if data.get("source") == "local": hd["X-Stale"] = "true"
+                    if data.get("code") == "not_yet_indexed": hd["Retry-After"] = "60"
+                    _r15_neg = True
                 if p in AG.DEPRECATED: hd.update(AG.deprecation_headers(p))   # 1.26.455: still served, successor named
                 _raw = json.dumps(data, default=str)
                 if _round8_or_9_swap_api(p) and not _swap_is_filtered(p, qs):
@@ -4591,6 +4731,8 @@ class H(BaseHTTPRequestHandler):
             if isinstance(html, str) and SG.archived(): html = seg_links(html)
             elif isinstance(html, tuple) and len(html) == 2 and isinstance(html[1], str) and SG.archived(): html = (html[0], seg_links(html[1]))
             if html is None: return self.send(404, V.not_found(path=path))
+            if isinstance(html, tuple) and len(html) == 3:   # WS50 (flag off: never produced): (status, html, headers) sent as is, no page cache, no ETag
+                return self.send(html[0], html[1], extra=html[2])
             if isinstance(html, tuple):   # (status, html): a known route with an unknown subject
                 # 1.26.252: a syntactically valid but unknown /tx/<hash> or /address/<poa1> is a 404 Cloudflare can absorb on
                 # repeat probes; every other error (400, 429, generic 404, dynamic) stays no-store (send() sets it).

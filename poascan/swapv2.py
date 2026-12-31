@@ -219,6 +219,18 @@ def ws49_fallback_taker_credit_on():
     return swap_v2_on()
 
 
+def ws50_tx_local_fallback_on():
+    """WS50 (serve tx lookups from the local index when upstream is paused): POASCAN_WS50_TX_LOCAL_FALLBACK on. On ONLY
+    for the exact string "1" (no strip, no case fold, and NOT "true"): "true", "0", "2", "on" and unset all read off.
+    Unlike the swap-gated flags, WS50 is NOT gated under POASCAN_SWAP_V2: it applies to EVERY tx type (the local tx
+    fallback and the not-yet-indexed response cover every tx lookup), and the swap-specific fields it may add still
+    follow the swap flags at their own call sites. WS50 works with WS49 on or off and does NOT require WS48. Off by
+    default, so every server response, header, status code, cache entry, ETag, thread count, boot order and page HTML is
+    byte-identical to origin/main (the local fallback never fires, no field is added, no reverse index is built, and the
+    page/API keep their existing paused behavior). It assumes the WS35..WS47 and WS49 flags are on, as they are live."""
+    return os.environ.get("POASCAN_WS50_TX_LOCAL_FALLBACK", "0") == "1"
+
+
 def ws47_classify(offer_body, fill_body=None, has_node_fill=False, intents_seen=False, v2_seen=False):
     """WS47 item 1 (pure, LOCAL evidence only): the durable version classification for one offer as (version, source) or
     (None, None) when it cannot be settled yet (unknown). CONFIRM v2 on ANY positive v2 signal: a clear v2 offer body

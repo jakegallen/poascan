@@ -386,4 +386,5 @@ swap_ws45_reservation_test.py
 swap_ws46_missing_v2_fills_test.py
 swap_ws47_retire_v1_swaps_test.py
 swap_ws49_fallback_taker_credit_test.py
+tx_ws50_local_fallback_test.py
 ws51_warm_stale_and_meta_busy_test.py
