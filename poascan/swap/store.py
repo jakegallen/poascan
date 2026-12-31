@@ -320,6 +320,27 @@ def ws47_versions(oids):
         return out
     return out
 
+def ws47_version_sources(oids):
+    """WS48 MUST-FIX: {offer_id: (version, source)} for the durable confirmed rows of these offers (an absent offer is
+    omitted). The WS48 repair needs the stored SOURCE alongside the version to tell a RESOLVER EXPLORER v1 confirmation
+    (source "resolver:offer_body", which has NO local swap_events/tx_detail body and must STAY archived, or clearing it
+    loops) from a bad/served-version write it must still clear. ONE batched query per 400 ids (never a per-row query).
+    Flag off / no table: {}. Read only, never raises."""
+    if not ws47_ensure_table():
+        return {}
+    ids = [o for o in dict.fromkeys(oids) if isinstance(o, str) and o]
+    if not ids:
+        return {}
+    out = {}
+    try:
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]; ph = ",".join("?" * len(chunk))
+            for r in H.q("SELECT offer_id, version, source FROM swap_offer_versions WHERE offer_id IN (%s)" % ph, tuple(chunk)):
+                out[r["offer_id"]] = (r["version"], r["source"])
+    except Exception:
+        return out
+    return out
+
 def ws47_version(oid):
     """WS47: the durable confirmed version (1 or 2) of one offer, or None (flag off, unknown, or error). MF1: ws47_versions
     lazily ensures the table, so a fresh process reads the durable version on the first request, no indexer cycle needed."""

@@ -142,6 +142,56 @@ I._ws48_repair(NOW)
 check("fix4: a no-op repair batch does NOT bump the generation", S.ws47_gen() == g_noop)
 check("fix4: the no-op repair made NO upstream read", READS["explorer"] == 0 and READS["node"] == 0)
 
+# ===== MUST-FIX: a resolver-explorer-confirmed v1 (no local body) stays archived; the repair makes NO read =====
+# The resolver confirmed v1 from the offer's OWN explorer body, which was never stored locally -> source
+# "resolver:offer_body", NO swap_events, NO tx_detail. Clearing it would loop (resolver re-reads + re-confirms v1 every
+# cycle). The nit case (NIT): a THIN swap_events placeholder must not block a confirming tx_detail v1 body (else wrong-clear).
+H.write("DELETE FROM swaps"); H.write("DELETE FROM swap_events"); H.write("DELETE FROM swap_offer_versions")
+H.write("DELETE FROM tx_detail")
+RESV1 = "re501ver1"                                   # resolver-explorer v1, no local body -> must STAY archived
+put_swap(RESV1, "open", created_ts=NOW - 30); S.ws47_record(RESV1, 1, "resolver:offer_body")
+UPG = "upg2v2aa"                                       # durable v1 (resolver source) but a LOCAL v2 body now -> upgrades to v2
+put_swap(UPG, "open", created_ts=NOW - 20); put_tx_detail(UPG, V2BODY); S.ws47_record(UPG, 1, "resolver:offer_body")
+NITOID = "n1thin01"                                    # durable v1, NON-resolver source: only the nit prevents a wrong-clear
+put_swap(NITOID, "open", created_ts=NOW - 40)
+put_swap_event_offer(NITOID, {"epoch": None})          # THIN placeholder swap_events body
+put_tx_detail(NITOID, V1BODY)                          # non-thin tx_detail v1 body (preferred by the nit over the thin placeholder)
+S.ws47_record(NITOID, 1, "prior")
+reset_cursors()
+# an explorer stub that WOULD re-confirm v1 if the repair/resolver ever read RESV1 (and counts every read)
+def explorer_v1(oid):
+    READS["explorer"] += 1
+    return V1BODY
+_orig_expl = H.swap_explorer_tx
+H.swap_explorer_tx = explorer_v1
+READS["explorer"] = READS["node"] = 0
+try:
+    I._ws48_repair(NOW)
+    check("mustfix: resolver-explorer v1 (no local body) STAYS durable v1 after the repair", S.ws47_version(RESV1) == 1)
+    check("mustfix: the repair itself made NO upstream/explorer read", READS["explorer"] == 0 and READS["node"] == 0)
+    check("mustfix: a LOCAL v2 body still upgrades a resolver-source durable v1 to v2", S.ws47_version(UPG) == 2)
+    check("nit: a thin swap_events placeholder + non-thin tx_detail v1 body stays v1 (tx_detail preferred, not cleared)",
+          S.ws47_version(NITOID) == 1)
+    # the following resolver cycle: the kept v1 is NOT unknown, so the resolver never reads it (the loop is gone)
+    I._ws47_resolver(NOW)
+    check("mustfix: the kept v1 stays durable v1 across the following resolver cycle", S.ws47_version(RESV1) == 1)
+    check("mustfix: the resolver made NO read for the kept v1 (no clear -> re-confirm loop)", READS["explorer"] == 0 and READS["node"] == 0)
+finally:
+    H.swap_explorer_tx = _orig_expl
+
+# re-establish the fix 3/4 state the later sections do not depend on, then confirm a NON-resolver bad write still clears
+H.write("DELETE FROM swaps"); H.write("DELETE FROM swap_events"); H.write("DELETE FROM swap_offer_versions")
+H.write("DELETE FROM tx_detail")
+BAD2 = ["d3c43e24", "1c2660b3"]
+for oid in BAD2:
+    put_swap(oid, "open", created_ts=None); S.ws47_record(oid, 1, "wrongly-archived")
+S.ws48_set_repair_cursor("", False)
+READS["explorer"] = READS["node"] = 0
+I._ws48_repair(NOW)
+check("mustfix: d3c43e24 / 1c2660b3 (source NOT a resolver confirmation, no local body) STILL clear to unknown",
+      S.ws47_version("d3c43e24") is None and S.ws47_version("1c2660b3") is None)
+check("mustfix: the clearing repair made NO upstream read", READS["explorer"] == 0 and READS["node"] == 0)
+
 # ================= fix 2: the Escrow refunds card routes through the shared exclusion =================
 ARCH5 = ["3f6c9e7a", "c0a3ef94", "701e1702", "2215e13f", "da8c60e5"]
 H.write("DELETE FROM swap_offer_versions")
