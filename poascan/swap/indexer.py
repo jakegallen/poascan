@@ -1539,8 +1539,8 @@ def _ws47_classify_upstream(oid, kind, raw, lbody, lfbody, has_node_fill):
     """Classify one offer from an upstream resolver read. For an explorer offer tx the inner body is the offer's OWN body,
     so it can confirm v2 OR v1 (the v1 rule still needs a present, non-thin, no-v2-marker body). For a node state body only
     a positive v2 marker confirms (v2); a state body NEVER confirms v1. Returns (version, source) or (None, None)."""
-    from .. import swapv2 as _V2
-    ob = _V2.tx_body(raw) if isinstance(raw, dict) else None
+    _tb = getattr(H, "swap_v2_tx_body", None)   # swap module boundary: reach swapv2.tx_body only through the host hook, never a direct parent-package import
+    ob = _tb(raw) if (_tb is not None and isinstance(raw, dict)) else None
     if kind == "explorer":
         return _ws47_classify_one(oid, ob if ob is not None else None, lfbody, has_node_fill)
     v, _src = _ws47_classify_one(oid, ob, lfbody, has_node_fill)
