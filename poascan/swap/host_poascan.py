@@ -288,6 +288,15 @@ def swap_ws49_fallback_taker_credit_on():
     the parent package imports swapv2). From the shared helper."""
     from .. import swapv2 as _V2
     return _V2.ws49_fallback_taker_credit_on()
+def swap_ws50_tx_local_fallback_on():
+    """WS50: whether serving tx lookups from the local index when upstream is paused is on
+    (POASCAN_WS50_TX_LOCAL_FALLBACK, exact "1"). NOT gated under POASCAN_SWAP_V2 (the host-side tx fallback covers every
+    tx type); the swap package reads this only to decide whether the swap-row credit projection the host asks for should
+    run at all. A host without this hook reads off, so the swap-for-txid helper returns nothing and every copy, header,
+    status, cache entry, thread count and boot order stay byte-identical to origin/main. The swap module reads it through
+    this door (swap/api.py never `from ` the parent package imports swapv2). From the shared helper."""
+    from .. import swapv2 as _V2
+    return _V2.ws50_tx_local_fallback_on()
 def escrow_refunds_result():
     """WS46 item 5: like escrow_refunds(), but distinguishes an EMPTY published set from a FAILED read, as
     (ok, {offer_id: escrow_refund}). Uses the STRICT swaprefund.refund_by_offer_strict, which PROPAGATES the underlying

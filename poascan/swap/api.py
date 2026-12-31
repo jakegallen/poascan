@@ -562,6 +562,118 @@ def _ws49():
     f = getattr(H, "swap_ws49_fallback_taker_credit_on", None)
     return bool(f()) if f else False
 
+def _ws50():
+    """WS50: whether the host serves tx lookups from the local index when upstream is paused, via the host hook (a host
+    without it reads off, so ws50_swap_for_txid returns None and every copy, header and ETag stays byte-identical to
+    origin/main). NOT gated under POASCAN_SWAP_V2: the swap-row evidence it exposes is read regardless of v2, while the
+    WS49 credit it may attach still gates on _ws49() at its own call."""
+    f = getattr(H, "swap_ws50_tx_local_fallback_on", None)
+    return bool(f()) if f else False
+
+def ws50_swap_for_txid(tid):
+    """WS50 (read only, NO upstream read, NO DB write, NO lazy table): the local swap evidence for one exact tx id, as a
+    plain dict the host tx fallback maps onto a tx, or None when no swap row references the id. The id is matched as an
+    offer id, a fill_txid, a cancel_txid (all in swaps) or a durable swap_node_fills.fill_txid; the offer is then
+    projected read only (store.ws50_project_ro, the SAME projection offer() builds, minus its writes). The returned dict
+    carries: offer_id, role ('offer' | 'fill' | 'cancel'), version, archived (WS47 durable v1, read only), status,
+    state_label, maker, taker, poa, asset, want, fill_txid, cancel_txid, fill_ts, cancel_ts, created_ts, as_of_ts (the
+    stored time of the primary copy: updated, else node_state_ts, else fill/cancel/created ts), fill_final (True only
+    when a final, non-dropped swap_events row records THIS fill id; node/book evidence alone is never final), and, only
+    when WS49 is on AND the id is the offer's CURRENT fill, the settlement credit fields (fee_poa, taker_credit,
+    taker_credit_at, taker_credit_txid, money_moved, receipt_state, refund_txid, refund_at) from
+    _ws49_fallback_settlement on a read-only projection. Refunded / cancelled / held / WS46-reverted fills carry null
+    credit (settle() + _apply_v2_outcome + ws46 enforce it). Returns None off the WS50 hook or on any error; never
+    raises, never writes. The swap module never calls the host back; the host maps this dict onto the public tx."""
+    if not (_ws50() and isinstance(tid, str) and re.fullmatch(r"[0-9a-fA-F]{64}", tid or "")):
+        return None
+    tid = tid.lower()
+    try:
+        oid = None; role = None; matched = None
+        r0 = H.q1("SELECT offer_id FROM swaps WHERE offer_id=?", (tid,))
+        if r0:
+            oid, role, matched = tid, "offer", "swaps"
+        else:
+            r0 = H.q1("SELECT offer_id FROM swaps WHERE fill_txid=? LIMIT 1", (tid,))
+            if r0:
+                oid, role, matched = r0["offer_id"], "fill", "swaps"
+            else:
+                r0 = H.q1("SELECT offer_id FROM swaps WHERE cancel_txid=? LIMIT 1", (tid,))
+                if r0:
+                    oid, role, matched = r0["offer_id"], "cancel", "swaps"
+                else:
+                    r0 = H.q1("SELECT offer_id FROM swap_node_fills WHERE fill_txid=? LIMIT 1", (tid,))
+                    if r0:
+                        oid, role, matched = r0["offer_id"], "fill", "swap_node_fills"
+        if not oid:
+            return None
+        r = S.ws50_project_ro(oid)
+        if not r:
+            return None
+        # fill finality: ONLY a final, non-dropped swap_events row for THIS exact id proves the fill final. A node-fill
+        # row or a 'filled' book status is the swap OUTCOME, never tx finality (reported distinctly).
+        fill_final = False
+        if role == "fill":
+            ev = H.q1("SELECT final, dropped FROM swap_events WHERE txid=? AND kind='swap-fill'", (tid,))
+            fill_final = bool(ev and ev["final"] and not ev["dropped"])
+        ver = S.ws47_version_ro(oid)
+        if ver is None and r.get("version") in (1, 2):
+            ver = r.get("version")
+        out = dict(offer_id=oid, role=role, src=matched, version=ver,
+                   archived=bool(_ws47() and ver == 1),
+                   status=r.get("status"), maker=r.get("maker"), taker=r.get("taker"),
+                   poa=r.get("poa"), asset=r.get("asset"), want=r.get("want"),
+                   fill_txid=r.get("fill_txid"), cancel_txid=r.get("cancel_txid"),
+                   fill_ts=r.get("fill_ts"), cancel_ts=r.get("cancel_ts"), created_ts=r.get("created_ts"),
+                   node_state_ts=r.get("node_state_ts"), updated=r.get("updated"),
+                   fill_final=fill_final)
+        try:
+            out["state_label"] = node_fields(r).get("state_label")
+        except Exception:
+            out["state_label"] = None
+        out["as_of_ts"] = (r.get("updated") or r.get("node_state_ts")
+                           or (r.get("fill_ts") if role == "fill" else None)
+                           or (r.get("cancel_ts") if role == "cancel" else None)
+                           or r.get("created_ts"))
+        # WS49 credit: only when the id is the offer's CURRENT fill (not an offer tx, a cancel tx, or a different fill).
+        if _ws49() and role == "fill" and r.get("fill_txid") == tid:
+            try:
+                st = _ws49_fallback_settlement([dict(r)])[0]
+            except Exception:
+                st = {}
+            for k in ("fee_poa", "taker_credit", "taker_credit_at", "taker_credit_txid",
+                      "money_moved", "receipt_state", "refund_txid", "refund_at"):
+                if k in st:
+                    out[k] = st.get(k)
+        return out
+    except Exception:
+        return None
+
+def ws50_event_for_txid(tid):
+    """WS50 (read only, NO write): the stored swap tx event for one exact tx id, as {kind, offer_id, body, final,
+    dropped, ts, as_of_ts}, or None. Keeps the swap_events read inside the swap package (the host tx fallback never reads
+    swap tables itself). body is the actually-stored swap tx body (never synthesized). Never raises."""
+    if not (_ws50() and isinstance(tid, str) and re.fullmatch(r"[0-9a-fA-F]{64}", tid or "")):
+        return None
+    tid = tid.lower()
+    try:
+        e = H.q1("SELECT * FROM swap_events WHERE txid=?", (tid,))
+        if not e:
+            return None
+        k = e.keys()
+        body = None
+        try:
+            body = json.loads(e["json"]) if e["json"] else None
+        except Exception:
+            body = None
+        return dict(kind=e["kind"], offer_id=e["offer_id"],
+                    body=body if isinstance(body, dict) else None,
+                    final=bool(e["final"]) if "final" in k else False,
+                    dropped=bool(e["dropped"]) if "dropped" in k else False,
+                    ts=e["ts"],
+                    as_of_ts=(e["checked"] if "checked" in k else None) or (e["first_seen"] if "first_seen" in k else None) or e["ts"])
+    except Exception:
+        return None
+
 def ws47_versions(oids):
     """WS47: {offer_id: durable version (1 or 2)} for these offers (absent = unknown), through the store. {} off-flag or
     on error. ONE batched read, never per-row. The exported door server.py and the quote read the durable map through."""

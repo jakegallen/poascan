@@ -335,6 +335,46 @@ def ws47_archived_ids(oids):
         return frozenset()
     return frozenset(o for o, v in ws47_versions(oids).items() if v == 1)
 
+def ws47_version_ro(oid):
+    """WS50 (read only, never creates the table): the durable confirmed version (1 or 2) of one offer, or None, WITHOUT
+    the lazy CREATE TABLE ws47_versions/ws47_archived_ids run (those write). Checks the table exists first (sqlite_master
+    read) and only then selects; returns None off-flag, for an absent table/offer, or on any error. Never writes."""
+    if not (_ws47() and isinstance(oid, str) and oid):
+        return None
+    try:
+        if not H.q1("SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name='swap_offer_versions'"):
+            return None
+        r = H.q1("SELECT version FROM swap_offer_versions WHERE offer_id=?", (oid,))
+        return r["version"] if r else None
+    except Exception:
+        return None
+
+def ws50_project_ro(oid):
+    """WS50 (read only, NO DB write, NO lazy table): the SAME read-time projection offer() builds, but with the write
+    side effects stripped. effective() + the monotonic node-fill projection + the WS38 event-fill projection (without
+    _note_event_fills, which writes the balance watermark) + the WS46 suppress. Returns the projected swaps row dict, or
+    None (no row). Every projection stays behind its own live flag exactly as offer() gates it, so with those flags in
+    their live state the projection matches the swap API's for the same local data. Never raises, never writes."""
+    try:
+        r = H.q1("SELECT * FROM swaps WHERE offer_id=?", (oid,)) if (isinstance(oid, str) and oid) else None
+    except Exception:
+        r = None
+    if not r:
+        return None
+    try:
+        r = effective(r)
+        if _r16_item2() or _r17():
+            r = project_fill(r, node_fill(oid))
+        if _ws38():
+            efids = _event_filled_ids([oid])   # read only; _note_event_fills (a write) is deliberately NOT called
+            if efids:
+                r = _project_event_fill(r, efids)
+        if _ws46() and isinstance(r, dict):
+            r = ws46_suppress([r])[0]
+    except Exception:
+        return None
+    return r
+
 def ws47_bump_gen():
     """WS47 nit 2: bump the durable-classification generation ONCE (per committed batch). The batch callers (backfill,
     resolver) record rows with bump=False and call this once per committed batch, and only when at least one

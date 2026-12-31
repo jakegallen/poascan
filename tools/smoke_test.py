@@ -577,7 +577,7 @@ def swap_module(base, spec, check):
     bad = []
     for f in glob.glob(os.path.join(root, "poascan", "*.py")):
         n = os.path.basename(f); t = open(f).read()
-        if n in ("swapclient.py", "server.py", "db.py", "indexer.py", "faq.py", "views.py"): pass
+        if n in ("swapclient.py", "server.py", "db.py", "indexer.py", "faq.py", "views.py", "txlocal.py"): pass   # txlocal.py (WS50) reaches swap evidence only through the swap package API, like swapclient
         elif n == "swapflag.py" and _re.search(r"from \.swap\b|poascan\.swap\b|import swap\b", t): bad.append(n)   # reads POASwap only, never the module   # the five wiring points plus the client
         elif _re.search(r"from \.swap\b|poascan\.swap\b|import swap\b", t): bad.append(n)
         if n != "db.py" and _re.search(r"\b(FROM|JOIN|INTO|UPDATE)\s+swap(s|_events)\b", t): bad.append(n + " (swap tables)")
