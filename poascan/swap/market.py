@@ -269,6 +269,19 @@ def ws47_archived_fill_ids(rows):
     except Exception:
         return frozenset()
 
+def ws47_open_excluded(op):
+    """WS47 MF3 (flag on only): drop ARCHIVED confirmed-v1 offers from an OPEN set, so open depth, poa_on_offer, the order
+    book asks and best_ask count only confirmed v2 AND unknown opens (a mislabelled v2 is never dropped). Reuses the SAME
+    shared durable archived-ids read (ws47_archived_fill_ids = confirmed version 1) the fill exclusion uses, so the open
+    and fill stats cannot diverge. Returns op unchanged off-flag or when nothing is archived. Never raises."""
+    try:
+        arch = ws47_archived_fill_ids(op)
+    except Exception:
+        return op
+    if not arch:
+        return op
+    return [r for r in op if r.get("offer_id") not in arch]
+
 # ---------------- price: the one POA/USD reference ----------------
 PRICE_WINDOW_S = 7 * 86400          # no fill in this window: no USD anywhere
 THIN_FILLS, THIN_USD = 5, 100.0     # fewer fills, or less volume, in the window: thin (2 significant figures)
@@ -460,7 +473,7 @@ def live_open(rows=None, now=None):
     return out
 
 def swap_stats():
-    rows = S.swaps_all(); op = live_open(rows)
+    rows = S.swaps_all(); op = ws47_open_excluded(live_open(rows))   # WS47 MF3 (flag off: identity): open depth, on_offer and best_ask exclude archived confirmed v1 (keep v2 + unknown)
     _ref_out = v2_refunded_ids(rows) | ws47_archived_fill_ids(rows)   # S11.1: a dead-fill refund is not the last trade or a fill count; WS47 item 5: + archived confirmed v1
     fills = [r for r in rows if r["status"] == "filled" and r.get("offer_id") not in _ref_out]
     # WS33 item 3: with the Round 12 flag on, last_trade follows the newest fill that passes the 1000 POA floor and is
@@ -589,7 +602,7 @@ def rows():
     return [r for r in rs if r["status"] == "open"], sorted([r for r in rs if r["status"] == "filled" and r["fill_ts"] and r.get("offer_id") not in ref], key=lambda r: -r["fill_ts"])
 
 def book(asset=None):
-    op, fl = rows(); op = live_open(op)
+    op, fl = rows(); op = ws47_open_excluded(live_open(op))   # WS47 MF3 (flag off: identity): the order book asks exclude archived confirmed v1 (keep v2 + unknown)
     asks = [dict(id=r["offer_id"], poa=r["poa"], want=r["want"], asset=(r["asset"] or "").upper(), chain=r["chain"], exp=r["expires_ts"],
                  px=r["want"] / r["poa"] * 1e6, maker=r["maker"]) for r in op if r["poa"] and r["want"]]
     last = {}

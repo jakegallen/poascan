@@ -272,5 +272,65 @@ try:
 finally:
     os.environ["POASCAN_WS47_RETIRE_V1_SWAPS"] = "1"
 
+# ================= MF1: durable versions read on the FIRST request after a restart (no indexer ensure) =================
+# A fresh process: the durable table already exists on disk, but the in-process _WS47_TABLE flag is not set and NO indexer
+# cycle (ws47_ensure_table from job_swaps) has run yet. The read path must still serve durable v2 and exclude durable v1.
+H.write("DELETE FROM swaps"); H.write("DELETE FROM swap_offer_versions"); H.write("DELETE FROM swap_version_probe")
+mf1_v1, mf1_v2 = hid("b", 80), hid("a", 80)
+put_offer(mf1_v1, "filled", V1BODY, poa=1000, want=5.0, asset="SOL", fill_ts=NOW - 20, fill_usd=100.0, maker=MAKER, taker=TAKER)
+put_offer(mf1_v2, "filled", V2BODY, poa=1000, want=5.0, asset="SOL", fill_ts=NOW - 10, fill_usd=100.0, maker=MAKER, taker=TAKER)
+S.ws47_record(mf1_v1, 1, "t"); S.ws47_record(mf1_v2, 2, "t")
+mf1_rows = [{"offer_id": mf1_v1, "status": "filled", "version": 1}, {"offer_id": mf1_v2, "status": "filled", "version": 2}]
+S._WS47_TABLE[0] = False   # simulate the restart: durable rows persist, but the in-process ensure flag is cleared, no indexer cycle
+mf1_default = {r["offer_id"] for r in A.ws47_filter([dict(r) for r in mf1_rows])}
+check("MF1: default filter excludes durable v1 + keeps durable v2 on the FIRST read (no indexer ensure)", mf1_default == {mf1_v2})
+S._WS47_TABLE[0] = False   # clear again: each store reader must lazily ensure the table on its own first read
+check("MF1: addr_rows returns the durable v2 fill only on the first read after a restart",
+      {r.get("offer_id") for r in S.addr_rows(MAKER, limit=50)} == {mf1_v2})
+S._WS47_TABLE[0] = False
+check("MF1: addr_count returns 1 (v2 only) on the first read after a restart", S.addr_count(MAKER) == 1)
+
+# ================= MF2: the server-rendered /swaps page (fills_card) uses the SHARED archive exclusion =================
+import poascan.swaprefund as SR
+import poascan.swapclient as SC
+mf2_v1, mf2_v2, mf2_unk = hid("b", 90), hid("a", 90), hid("e", 90)
+H.write("DELETE FROM swap_offer_versions")
+S.ws47_record(mf2_v1, 1, "t"); S.ws47_record(mf2_v2, 2, "t")   # mf2_unk stays unknown
+mf2_offers = [{"offer_id": mf2_v1, "status": "filled", "version": 1, "maker": MAKER, "poa": 1000.0, "fill_ts": NOW - 5},
+              {"offer_id": mf2_v2, "status": "filled", "version": 2, "maker": MAKER, "poa": 1000.0, "fill_ts": NOW - 4},
+              {"offer_id": mf2_unk, "status": "filled", "version": 1, "maker": MAKER, "poa": 1000.0, "fill_ts": NOW - 3}]
+_orig_offers = SC.offers
+SC.offers = lambda status=None: [dict(r) for r in mf2_offers if not status or r.get("status") == status]
+try:
+    frows = {r.get("offer_id") for r in SR.fills()[0]}
+    check("MF2: /swaps fills() excludes archived confirmed v1, keeps v2 + unknown",
+          mf2_v1 not in frows and mf2_v2 in frows and mf2_unk in frows)
+    html = SR.fills_card()
+    check("MF2: fills_card HTML omits the confirmed v1 offer, shows v2 + unknown (matches the API)",
+          mf2_v1[:10] not in html and mf2_v2[:10] in html and mf2_unk[:10] in html)
+finally:
+    SC.offers = _orig_offers
+
+# ================= MF3: open depth / order book / best_ask / poa_on_offer exclude confirmed v1 opens =================
+H.write("DELETE FROM swaps"); H.write("DELETE FROM swap_offer_versions"); H.write("DELETE FROM swap_version_probe")
+db.put_blob("fx", {"SOL": 100.0, "ETH": 2000.0, "src": "test"})
+op_v1, op_v2, op_fill = hid("b", 95), hid("a", 95), hid("a", 96)
+put_offer(op_v1, "open", V1BODY, poa=2000, want=3.0, asset="SOL", chain="solana")
+put_offer(op_v2, "open", V2BODY, poa=1000, want=2.0, asset="SOL", chain="solana")
+put_offer(op_fill, "filled", V2BODY, poa=1000, want=2.0, asset="SOL", chain="solana", fill_ts=NOW - 10, fill_usd=100.0)   # a fill so asks/best are computed
+S.ws47_record(op_v1, 1, "t"); S.ws47_record(op_v2, 2, "t"); S.ws47_record(op_fill, 2, "t")
+st = M.swap_stats()
+check("MF3: swap_stats open counts only the confirmed v2 open (v1 excluded)", st["open"] == 1)
+check("MF3: open_depth POA is the v2 open's POA only (1000, not 3000)",
+      st["open_depth"]["poa"] == 1000.0 and st["open_depth"]["offers"] == 1 and st["on_offer"] == 1000)
+mk = M.swap_market()
+check("MF3: market poa_on_offer + open_depth match swap_stats (v1 excluded)",
+      mk["poa_on_offer"] == 1000 and mk["open_depth"]["poa"] == 1000.0 and mk["open_depth"]["offers"] == 1)
+bk_asks, _ = M.book()
+ask_ids = {a["id"] for a in bk_asks}
+check("MF3: order book asks exclude the confirmed v1 open ask (keep v2)", op_v1 not in ask_ids and op_v2 in ask_ids)
+check("MF3: best_ask is from the v2 set (the v1 open is not the best ask)",
+      st["best"] is not None and st["best"][2].get("offer_id") == op_v2)
+
 print("\n%d checks, %d FAILED" % (0, len(fails)) if fails else "\nALL PASS")
 sys.exit(1 if fails else 0)

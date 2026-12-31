@@ -1510,13 +1510,16 @@ def _ws47_backfill(now):
             break
         ids = [r["offer_id"] for r in rows]
         bodies = _S.offer_bodies(ids); fbodies = _S.fill_bodies(ids); nf = _S.node_fills(ids)
-        for oid in ids:
+        changed = False   # nit 2: bump the durable-classification generation ONCE per committed batch, and only when a
+        for oid in ids:   # row actually changed, so a no-op backfill batch does not churn the cache version / ETags
             v, src = _ws47_classify_one(oid, bodies.get(oid), fbodies.get(oid), oid in nf)
-            if v in (1, 2):
-                _S.ws47_record(oid, v, "backfill:" + (src or ""), now)
+            if v in (1, 2) and _S.ws47_record(oid, v, "backfill:" + (src or ""), now, bump=False):
+                changed = True
             cursor = oid
             processed += 1
         _S.ws47_set_backfill_cursor(cursor, False)
+        if changed:
+            _S.ws47_bump_gen()
     return processed
 
 class _WS47Shed(Exception):
@@ -1577,14 +1580,18 @@ def _ws47_resolver(now):
     ids = [r["offer_id"] for r in rows]
     bodies = _S.offer_bodies(ids); fbodies = _S.fill_bodies(ids); nf = _S.node_fills(ids)
     pend = []
+    changed = False   # nit 2: one durable-classification generation bump per resolver run, only when a row changed
     for r in rows:
         oid = r["offer_id"]
         v, src = _ws47_classify_one(oid, bodies.get(oid), fbodies.get(oid), oid in nf)
         if v in (1, 2):
-            _S.ws47_record(oid, v, "resolver_local:" + (src or ""), now)   # locally settleable: no budget spent
+            if _S.ws47_record(oid, v, "resolver_local:" + (src or ""), now, bump=False):   # locally settleable: no budget spent
+                changed = True
             continue
         pend.append(r)
     if not pend:
+        if changed:
+            _S.ws47_bump_gen()
         return 0
     probes = _S.ws47_probes([r["offer_id"] for r in pend])
     def _key(r):
@@ -1602,7 +1609,7 @@ def _ws47_resolver(now):
         attempts = pr.get("attempts") or 0
         is_final = r["status"] in FINAL
         if is_final and attempts >= WS47_FINAL_MAX_ATTEMPTS:
-            continue                                   # final unknown: no further resolver reads, stays visible
+            continue                                   # final unknown already at the cap: no further resolver reads, stays visible
         if pr.get("next_at") and now < pr["next_at"]:
             continue                                   # backoff not elapsed
         settled = None
@@ -1610,16 +1617,21 @@ def _ws47_resolver(now):
             for kind in ("explorer", "node"):
                 if used >= WS47_RESOLVER_PER_RUN:
                     break
+                if is_final and attempts >= WS47_FINAL_MAX_ATTEMPTS:
+                    break                               # nit 3: the final cap counts EVERY upstream read; re-checked before each read in the visit
                 raw = _ws47_upstream_read(kind, oid)
                 used += 1                               # every upstream request counts (even a second for the same offer)
+                attempts += 1
+                _S.ws47_record_probe(oid, now, _ws47_backoff(attempts - 1, now), is_final)   # nit 3: ONE probe attempt PER upstream read, so the 3-attempt total truly bounds a final offer's upstream reads
                 v, src = _ws47_classify_upstream(oid, kind, raw, bodies.get(oid), fbodies.get(oid), oid in nf)
                 if v in (1, 2):
                     settled = (v, src); break
         except _WS47Shed:
             break                                       # Busy/Shed/429: stop the resolver for this cycle (no probe write on the shed)
-        if settled:
-            _S.ws47_record(oid, settled[0], "resolver:" + (settled[1] or ""), now)
-        _S.ws47_record_probe(oid, now, _ws47_backoff(attempts, now), is_final)   # count this attempt + persist backoff/final
+        if settled and _S.ws47_record(oid, settled[0], "resolver:" + (settled[1] or ""), now, bump=False):
+            changed = True
+    if changed:
+        _S.ws47_bump_gen()
     return used
 
 def job_swaps():

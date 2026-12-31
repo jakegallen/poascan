@@ -301,8 +301,11 @@ def ws47_ensure_table():
 
 def ws47_versions(oids):
     """WS47: {offer_id: version (1 or 2)} for the durable confirmed versions of these offers (an absent offer is unknown).
-    Flag off or no table yet: {}. Read only, in ONE batched query per 400 ids (never a per-row query), never raises."""
-    if not (_ws47() and _WS47_TABLE[0]):
+    Flag off: {}. Read only, in ONE batched query per 400 ids (never a per-row query), never raises.
+    MF1: lazily ensure/confirm the durable table on the FIRST read (idempotent CREATE TABLE IF NOT EXISTS, sets the flag),
+    so a fresh process serves durable v2 and excludes durable v1 on the FIRST request without waiting for an indexer
+    cycle. Flag off: ws47_ensure_table returns False, no table, {}, byte-identical."""
+    if not ws47_ensure_table():
         return {}
     ids = [o for o in dict.fromkeys(oids) if isinstance(o, str) and o]
     if not ids:
@@ -318,23 +321,36 @@ def ws47_versions(oids):
     return out
 
 def ws47_version(oid):
-    """WS47: the durable confirmed version (1 or 2) of one offer, or None (flag off, no table, unknown, or error)."""
-    if not (_ws47() and _WS47_TABLE[0] and isinstance(oid, str) and oid):
+    """WS47: the durable confirmed version (1 or 2) of one offer, or None (flag off, unknown, or error). MF1: ws47_versions
+    lazily ensures the table, so a fresh process reads the durable version on the first request, no indexer cycle needed."""
+    if not (isinstance(oid, str) and oid):
         return None
     return ws47_versions([oid]).get(oid)
 
 def ws47_archived_ids(oids):
     """WS47 item 3: the subset of these offers that are ARCHIVED (durable confirmed version 1). Unknown and confirmed v2
-    are never here. Batched, read only, {}-safe, never raises."""
-    if not (_ws47() and _WS47_TABLE[0]):
+    are never here. Batched, read only, {}-safe, never raises. MF1: ws47_versions lazily ensures the table, so the archive
+    exclusion applies on the FIRST request after a restart without waiting for an indexer cycle."""
+    if not _ws47():
         return frozenset()
     return frozenset(o for o, v in ws47_versions(oids).items() if v == 1)
 
-def ws47_record(oid, version, source, now=None):
+def ws47_bump_gen():
+    """WS47 nit 2: bump the durable-classification generation ONCE (per committed batch). The batch callers (backfill,
+    resolver) record rows with bump=False and call this once per committed batch, and only when at least one
+    classification actually changed, so a no-op batch does not churn the cache version / ETags. No-op off-flag."""
+    if not _ws47():
+        return False
+    _WS47_GEN[0] += 1
+    return True
+
+def ws47_record(oid, version, source, now=None, bump=True):
     """WS47 item 1: persist a CONFIRMED version (1 or 2), idempotent + sticky. A confirmed v2 is NEVER downgraded (v2
     sticky); a confirmed v1 MAY upgrade to v2, never the reverse; no creation-time cutoff is ever a confirmation. Returns
     True when the stored classification CHANGED (a new row, or a v1 -> v2 upgrade) so the caller can bump the version
     generation and invalidate dependent caches, else False. No-op False with the flag off, a bad id/version, or no change.
+    nit 2: with bump=True (a direct single write) a change bumps the generation inline; batch callers pass bump=False and
+    bump ONCE per committed batch via ws47_bump_gen() only when a row changed, so N backfilled rows do not bump N times.
     Local + idempotent; never raises."""
     if not _ws47() or not (isinstance(oid, str) and oid) or version not in (1, 2):
         return False
@@ -358,8 +374,9 @@ def ws47_record(oid, version, source, now=None):
     except Exception:
         return False
     if ok is not False:
-        _WS47_GEN[0] += 1   # a classification was added or upgraded: bump the generation so every cache/ETag folds it
-        return True
+        if bump:
+            _WS47_GEN[0] += 1   # a single write: bump the generation inline so every cache/ETag folds this classification
+        return True             # a batch caller passes bump=False and bumps once per batch via ws47_bump_gen()
     return False
 
 def ws47_probe(oid):
@@ -712,11 +729,12 @@ def addr_count(a):
     """1.26.451: offers this address made or took (the address page Swaps tab). Round 2 fix 9: with the flag on also
     count offers this address took per durable node-fill evidence (swap_node_fills.taker), so a fill whose taker is known
     only durably (the swaps row taker still null) is not missing from the count. Flag off: byte-identical."""
-    if _ws47() and _WS47_TABLE[0]:
+    if ws47_ensure_table():
         # WS47 item 3 (flag off: skipped, byte-identical): the agent Swaps count excludes this address's ARCHIVED
         # confirmed-v1 offers, so the card total matches the (also-excluded) addr_rows list. Reuses the SAME shared durable
         # archived-ids read (ws47_archived_ids = confirmed version 1) the list/quote/stats exclusion uses, so it cannot
-        # diverge; confirmed v2 and unknown stay counted. Counts AFTER the exclusion.
+        # diverge; confirmed v2 and unknown stay counted. Counts AFTER the exclusion. MF1: lazily ensures the durable table
+        # so a fresh process's agent card excludes archived v1 on the first request, no indexer cycle needed.
         if _r16_item2():
             ids = [r["offer_id"] for r in H.q("SELECT offer_id FROM swaps WHERE maker=? OR taker=? OR offer_id IN "
                                               "(SELECT offer_id FROM swap_node_fills WHERE taker=?)", (a, a, a))]
@@ -759,12 +777,13 @@ def addr_rows(a, limit=20, offset=0):
     select offers this address took per durable node-fill evidence (swap_node_fills.taker) so a durable-only taker still
     appears on its address page, then project the rows so the fill fields read through. Flag off: byte-identical."""
     now = time.time()
-    if _ws47() and _WS47_TABLE[0]:
+    if ws47_ensure_table():
         # WS47 item 3 (flag off: skipped, byte-identical): exclude this address's ARCHIVED confirmed-v1 offers from the
         # agent Swaps aggregation BEFORE paginating (so the list AND addr_count agree with the list/quote/stats
         # exclusion), via the SAME shared durable archived-ids read. Confirmed v2 and unknown remain. The address's own
         # ordered offer set is fetched (bounded per address), filtered, then sliced, so page counts and the Next link stay
-        # correct after filtering.
+        # correct after filtering. MF1: lazily ensures the durable table so a fresh process's agent page excludes archived
+        # v1 on the first request, no indexer cycle needed.
         if _r16_item2():
             raw = H.q("SELECT * FROM swaps WHERE maker=? OR taker=? OR offer_id IN (SELECT offer_id FROM swap_node_fills WHERE taker=?) "
                       "ORDER BY COALESCE(fill_ts, cancel_ts, created_ts, last_open_seen) DESC, offer_id", (a, a, a))
