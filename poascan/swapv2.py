@@ -206,6 +206,19 @@ def ws47_retire_v1_swaps_on():
     return swap_v2_on()
 
 
+def ws49_fallback_taker_credit_on():
+    """WS49 (keep taker credit on stored-copy fallbacks): POASCAN_WS49_FALLBACK_TAKER_CREDIT on. On ONLY for the exact
+    string "1" (no strip, no case fold, and NOT "true"): "true", "0", "2", "on" and unset all read off. It is EFFECTIVE
+    only with POASCAN_SWAP_V2 on (the prerequisite): with POASCAN_SWAP_V2 off the flag reads off and every response,
+    header, status code, cache entry, thread count and boot order is byte-identical to origin/main (no stored-copy
+    fallback computes settlement, no field is added and no read is added). WS49 does NOT require WS48 and WS48 does NOT
+    require WS49; the two share the swap API area but gate independently. It assumes the WS35..WS47 flags are on, as they
+    are live."""
+    if os.environ.get("POASCAN_WS49_FALLBACK_TAKER_CREDIT", "0") != "1":
+        return False
+    return swap_v2_on()
+
+
 def ws47_classify(offer_body, fill_body=None, has_node_fill=False, intents_seen=False, v2_seen=False):
     """WS47 item 1 (pure, LOCAL evidence only): the durable version classification for one offer as (version, source) or
     (None, None) when it cannot be settled yet (unknown). CONFIRM v2 on ANY positive v2 signal: a clear v2 offer body

@@ -555,6 +555,13 @@ def ws47_on():
     False off-flag or when POASCAN_SWAP_V2 is off."""
     return _ws47()
 
+def _ws49():
+    """WS49: whether keeping taker credit on stored-copy fallbacks is on, via the host hook (a host without it reads off,
+    so no stored-copy fallback computes settlement, no field is added and no read is added, and every served copy and
+    ETag stays byte-identical to origin/main). Gated under POASCAN_SWAP_V2 by the hook itself."""
+    f = getattr(H, "swap_ws49_fallback_taker_credit_on", None)
+    return bool(f()) if f else False
+
 def ws47_versions(oids):
     """WS47: {offer_id: durable version (1 or 2)} for these offers (absent = unknown), through the store. {} off-flag or
     on error. ONE batched read, never per-row. The exported door server.py and the quote read the durable map through."""
@@ -1124,6 +1131,106 @@ def settle(r, signed, submitted=False, fee_bp_fallback=None, fee_bp_basis=None, 
         out["refund_at"] = r["refund_basis"]["at"]; out["money_moved"] = False   # refund_txid stays null: no per-offer refund tx is public
     return out
 
+def _ws49_fallback_settlement(rows, now=None):
+    """WS49 (only effective with the flag on, gated under v2): give the stored-copy fallbacks the SAME settlement fields
+    enrich() computes, from LOCAL data ONLY (no minepoa / upstream read, no DB write). The stored-row detail, the WS41
+    boot + store snapshots, the WS43 store fallback, the cold swaps_nonblocking() and the WS44 page store fallback all
+    skipped settle(), so a filled offer answered with no taker_credit. This reuses settle() for the per-row credit, joins
+    the batched escrow refunds, then applies _apply_v2_outcome and S.ws46_suppress so a current refund, cancel or dead
+    fill ALWAYS wins over any credit (even one a prior enriched copy carried). Batches the local reads (receipts,
+    submitted fills, refunds); never per-row. COPIES rows and is IDEMPOTENT (an already-enriched row recomputes to the
+    same values, so _r17_serve_label may hand it rows it already settled). Off-flag: rows returned unchanged
+    (byte-identical). Never raises past its guards."""
+    if not _ws49() or not rows:
+        return rows
+    out = [dict(r) if isinstance(r, dict) else r for r in rows]
+    dicts = [r for r in out if isinstance(r, dict)]
+    if not dicts:
+        return out
+    now = time.time() if now is None else now
+    # batched LOCAL reads (never per-row); no upstream read, no DB write
+    try: rs = S.receipt_signed()
+    except Exception: rs = frozenset()
+    try: fs = S.fill_submitted()
+    except Exception: fs = frozenset()
+    refund_ok = True
+    rfn = getattr(H, "escrow_refunds_result", None)   # the WS46 door: (ok, mapping) tells a FAILED read from an empty one
+    if rfn is not None:
+        try: refund_ok, refunds = rfn()
+        except Exception: refund_ok, refunds = False, {}
+    else:
+        try: refunds = H.escrow_refunds() if hasattr(H, "escrow_refunds") else {}
+        except Exception: refunds = {}; refund_ok = False
+    if not isinstance(refunds, dict):
+        refunds = {}
+    # Round 9 taker_credit fallback fee: the SAME cached params / default fee enrich() uses, read once for the batch
+    r9on = getattr(H, "swap_v2_round9_on", None)
+    r9 = bool(r9on and r9on())
+    r9_fee_bp = r9_fee_basis = None
+    if r9:
+        r9_fee_bp = _params_fee_bp(_safe_params())
+        r9_fee_basis = "params" if r9_fee_bp is not None else "default"
+        if r9_fee_bp is None: r9_fee_bp = 100
+    r10 = _r10()
+    for r in dicts:
+        oid = r.get("offer_id")
+        # recompute the settlement fields from LOCAL stored data (idempotent). settle() only credits a status=='filled'
+        # row WITH a fill txid, so refunded / cancelled / held / no-txid rows get no credit; a different current fill_txid
+        # naturally recomputes against it, so a stale cached credit for another txid can never survive.
+        r.update(settle(r, oid in rs, oid in fs, fee_bp_fallback=r9_fee_bp, fee_bp_basis=r9_fee_basis, r10=r10))
+        er = refunds.get(oid)
+        if er and r.get("escrow_refund") is None:
+            r["escrow_refund"] = er
+    # v2 outcomes authoritative: the refunded_dead_fill / released / settling label and the credit CLEARED on a dead fill,
+    # exactly as enrich() runs it AFTER settle()
+    on = getattr(H, "swap_v2_on", None)
+    if on and on():
+        try: _apply_v2_outcome(dicts, _safe_params(), now)
+        except Exception: pass
+    # WS46: a recovered fill reverted by a published refund / cancel leaves ?status=filled (status, not only the label)
+    if _ws46():
+        try: sup = S.ws46_suppress(out, now)
+        except Exception: sup = out
+        if sup is not out:
+            out = sup
+            dicts = [r for r in out if isinstance(r, dict)]
+    # a non-filled row (refunded / cancelled / held / WS46-reverted) NEVER carries a credit, even one a prior copy had
+    for r in dicts:
+        if r.get("status") != "filled" and (r.get("taker_credit") is not None or r.get("taker_credit_at") is not None
+                                            or r.get("taker_credit_txid") is not None):
+            r["taker_credit"] = None; r["taker_credit_at"] = None; r["taker_credit_txid"] = None
+            r.pop("fee_bp_basis", None)
+    # a FAILED local refund read must NEVER invent or restore a credit: leave it null and mark the row stale
+    if not refund_ok:
+        for r in dicts:
+            if r.get("taker_credit") is not None or r.get("taker_credit_at") is not None or r.get("taker_credit_txid") is not None:
+                r["taker_credit"] = None; r["taker_credit_at"] = None; r["taker_credit_txid"] = None
+                r.pop("fee_bp_basis", None)
+            r["node_state_stale"] = True
+    return out
+
+def _ws49_mark_stale(rows, now=None):
+    """WS49 fix 4 (only effective with the flag on): the additive stale markers on a STORED-COPY fallback's rows, so a
+    copy served without a fresh node read says so. Each row (and the single detail offer) gets node_state_stale:true and
+    stale:true; node_state_at is the ISO UTC of the last good node read (node_state_ts, or an already-set node_state_at on
+    an enriched previous-snapshot copy) or null; as_of is the ISO UTC of the data served (the row's stored `updated`, else
+    node_state_ts, else fill_ts, else null) and is NEVER the current request time. COPIES rows; mutates and returns the
+    list. Off-flag: rows returned unchanged (byte-identical)."""
+    if not _ws49() or not rows:
+        return rows
+    out = [dict(r) if isinstance(r, dict) else r for r in rows]
+    for r in out:
+        if not isinstance(r, dict):
+            continue
+        r["node_state_stale"] = True
+        r["stale"] = True
+        if not r.get("node_state_at"):
+            nts = r.get("node_state_ts")
+            r["node_state_at"] = _iso(nts) if nts else None
+        ak = r.get("updated") or r.get("node_state_ts") or r.get("fill_ts")
+        r["as_of"] = _iso(ak) if ak else None
+    return out
+
 class MissingOffer(Exception):
     """A well-formed 64-hex offer id that is not in the archive yet (or ever)."""
     def __init__(self, offer_id):
@@ -1575,7 +1682,22 @@ def stored_row_detail(oid, now=None):
     if _r17():
         try: r17_fill_fields([offer])   # WS37 items 5/6: fill_value_usd + fail-closed takeable on the stored-row detail too
         except Exception: pass
+    if _ws49():
+        # WS49 (flag off: skipped, byte-identical): the stored-row detail skipped settle(), so a filled offer answered
+        # with NO taker_credit / taker_credit_at / taker_credit_txid / money_moved / refund fields. Give it the SAME
+        # settlement enrich() computes (credit, batched refund join, v2 outcome, WS46 suppress), from LOCAL data only.
+        try: offer = _ws49_fallback_settlement([offer], now)[0]
+        except Exception: pass
     offer["node_state_stale"] = True
+    if _ws49():
+        # WS49 fix 4: the stored-copy stale markers (node_state_stale stays true above; stale + node_state_at + as_of are
+        # additive). node_state_at is the ISO of the last good node read; as_of is the data's own time, never request time.
+        offer["stale"] = True
+        if not offer.get("node_state_at"):
+            _nts = offer.get("node_state_ts")
+            offer["node_state_at"] = _iso(_nts) if _nts else None
+        _ak = offer.get("updated") or offer.get("node_state_ts") or offer.get("fill_ts")
+        offer["as_of"] = _iso(_ak) if _ak else None
     ev = [{k: e[k] for k in ("txid", "kind", "addr", "ts", "final")} for e in S.events(oid) if not e.get("dropped")]
     out = apply_detail_version({"offer": offer, "events": ev})
     if _ws47():   # WS47 item 4: a durable confirmed-v1 stored-row detail stays 200 with archived:true; a durable v2 wins
@@ -1788,6 +1910,8 @@ def _version(include_bg=True):
         ver = ver + (nf.get("n"), nf.get("u"))   # detail (and its ETag) rebuilds the moment evidence is recorded, never serving a pre-evidence copy; off by default this fold is absent and the version is byte-identical
     if _ws47():                                  # WS47 item 1: fold the durable-classification generation so a new
         ver = ver + (S.ws47_gen(),)              # classification or a v1->v2 upgrade invalidates the list/snapshot/detail cache and its ETag (no stale 304); off by default this fold is absent and the version is byte-identical
+    if _ws49():                                  # WS49: fold the flag state so a copy built with WS49 on (stored-copy
+        ver = ver + ("ws49",)                    # settlement + stale markers) is never served under WS49 off and vice versa (cache key + ETag differ); off by default this fold is absent and the version is byte-identical
     return ver                                   # by a cached list for up to CACHE_TTL; off by default the version is byte-identical
 
 def _build(path):
@@ -2012,6 +2136,13 @@ def _r17_serve_label(rows, now=None):
     if _ws46():
         try: out = S.ws46_suppress(out, now)   # WS46 item 5/MF1: the snapshot/non-blocking/cold path reverts a refunded/cancelled WS46 fill too (status, not only label)
         except Exception: pass
+    if _ws49():
+        # WS49 (flag off: skipped, byte-identical): this serve-label pass never ran settle(), so a filled row served off
+        # the WS41 store / boot snapshot, the WS43 store fallback, the cold swaps_nonblocking() or the WS44 page store
+        # fallback carried no taker_credit. Give every such row the SAME credit enrich() computes, from LOCAL data only.
+        # Idempotent, so an already-enriched row (the swaps_nonblocking fresh path) recomputes to the same values.
+        try: out = _ws49_fallback_settlement(out, now)
+        except Exception: pass
     return out
 
 def swaps_nonblocking(now=None):
@@ -2025,6 +2156,7 @@ def swaps_nonblocking(now=None):
     and every filled row carries fill_value_usd. Returns (rows, is_list). Local only; never raises."""
     now = time.time() if now is None else now
     rows = None
+    stored = False   # WS49: the previous-snapshot and cold-store branches are stored copies; the fresh cached copy is not
     try:
         fr = cached_fresh("/api/swaps")
         if fr is not None:
@@ -2035,12 +2167,17 @@ def swaps_nonblocking(now=None):
             if hit is not None and hit[2] and hit[2][1]:
                 _kick_rebuild("/api/swaps", now)
                 rows = S.project_rows([S.effective(dict(r), now) for r in hit[2][0]])
+                stored = True
     except Exception:
         rows = None
     if rows is None:
         _kick_rebuild("/api/swaps", now)   # cold cache: warm it in the background rather than only ever serving store rows
         rows = S.swaps_all()
-    return _r17_serve_label(rows, now), True
+        stored = True
+    out = _r17_serve_label(rows, now)
+    if stored and _ws49():
+        out = _ws49_mark_stale(out, now)   # WS49 fix 4: a stored-copy fallback list carries stale / node_state_stale / node_state_at / as_of
+    return out, True
 
 # WS41 (flag on only): the prebuilt, serialized full default /api/swaps list, published as ONE snapshot so the restart
 # list pregate serves it without reprojecting or reserializing every row per request (addendum 1: the full list is about
@@ -2189,7 +2326,13 @@ def _ws41_store_rows(now=None):
     serve-label pass so a filled or cancelled offer is never shown open and last_open_seen is retained. No upstream read,
     no heavy slot, never a cold synchronous rebuild."""
     now = time.time() if now is None else now
-    return _r17_serve_label(S.swaps_all(), now)
+    rows = _r17_serve_label(S.swaps_all(), now)
+    if _ws49():
+        # WS49 fix 4 (flag off: skipped, byte-identical): the WS41 store / boot snapshot is always a stored copy (source
+        # 'store', served X-POAScan-Copy:store). Bake the stale markers into its rows BEFORE the snapshot is serialized so
+        # the body and ETag agree. _r17_serve_label above already gave each row its taker_credit (via the WS49 helper).
+        rows = _ws49_mark_stale(rows, now)
+    return rows
 
 def ws41_build_store_snapshot(now=None):
     """Single-flight (item 5): build the full default list from LOCAL store rows and publish it as a STALE snapshot
@@ -2307,6 +2450,12 @@ def ws41_serve_rows(now=None):
     ov, changed = _ws41_overlay(rows, now)
     if changed:
         rows = ov
+        if _ws49():
+            # WS49 fix 2 (flag off: skipped, byte-identical): _ws41_overlay just promoted one or more rows to filled from
+            # durable evidence AFTER the snapshot was labelled, so those rows carry no taker_credit. Settle them (LOCAL
+            # only, idempotent) BEFORE reserializing, so the returned rows, body and ETag all agree on the credit.
+            try: rows = _ws49_fallback_settlement(rows, now)
+            except Exception: pass
         body = json.dumps(rows, default=str)
         etag = _ws41_etag(body)
     stale = (not fresh) or changed
