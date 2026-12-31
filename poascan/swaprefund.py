@@ -434,10 +434,22 @@ def v2_detail_rows(o, intents=None, held=False):
             rows.append(("Intents", f'<div class="v2-intents">{" ".join(chips)}</div>'))
     return rows
 
+def _ws47_offers(rows):
+    """WS47 MF2 (flag off: identity, byte-identical): route the server-rendered /swaps offer rows through the SAME shared
+    durable archive-exclusion predicate the API uses, via the swapclient door (swaprefund must not import the swap package
+    directly - the top-level boundary), so a filled or open confirmed-v1 offer is dropped from the page's Open v2, Fills and
+    Takes cards BEFORE counting and pagination, matching the API (and a store-mislabelled durable v2 is relabelled 2 and
+    kept). Reuses the shared predicate, not a parallel check. Never raises."""
+    try:
+        from . import swapclient as SC
+        return SC.ws47_filter(rows)
+    except Exception:
+        return rows
+
 def fills(offset=0):
     """Offers with a fill: Pending (node held) first, then fills newest first. 20 a page."""
     from . import swapclient as SC
-    rows = [r for r in (SC.offers() or []) if r.get("status") in ("held", "filled")]
+    rows = _ws47_offers([r for r in (SC.offers() or []) if r.get("status") in ("held", "filled")])   # WS47 MF2: drop archived confirmed v1 BEFORE counting/pagination
     rows.sort(key=lambda r: (r.get("status") != "held", -int(r.get("fill_ts") or r.get("created_ts") or 0)))
     total = len(rows); off = max(0, int(offset or 0))
     if total and off >= total: off = (total - 1) // PAGE * PAGE
@@ -617,7 +629,7 @@ def page_html(qs=None):
     except (TypeError, ValueError):
         v2off = 0
     from . import takesview as TV, swapclient as SC
-    offers = SC.offers() or []
+    offers = _ws47_offers(SC.offers() or [])   # WS47 MF2 (flag off: identity): the Open v2 and Takes cards read the archive-excluded offers, matching the API and fills_card
     return head + open_v2_card(offers, v2off, names) + fills_card(off, names) + TV.takes_card(offers, toff, names) + refunds_card(roff)
 
 def page(qs=None):

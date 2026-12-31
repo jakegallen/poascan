@@ -69,6 +69,15 @@ def offers(status=None):
     try: rows = _call("/swaps") or []
     except Exception: rows = []
     return rows if not status else [r for r in rows if r.get("status") == status]
+def ws47_filter(rows, version=None):
+    """WS47 MF2: the shared durable archive-exclusion predicate (swap.ws47_filter), exposed through the API client so the
+    server-rendered /swaps page (swaprefund) reaches it WITHOUT importing the swap package directly (the top-level boundary
+    only lets the client/server/db/indexer/faq/views reach the swap module). Identity off-flag or on any error."""
+    try:
+        from . import swap as _SW
+        return _SW.ws47_filter(rows, version)
+    except Exception:
+        return rows
 def offer(oid):
     """/api/v1/swaps/<offer_id>: {offer, events} or None."""
     try: return _call("/swaps/" + oid) if oid else None

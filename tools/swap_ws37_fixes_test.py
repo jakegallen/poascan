@@ -25,6 +25,7 @@ db.init()
 import poascan.server as SV
 import poascan.swap.host as H
 from poascan.swap import store as S, hoststatus as SS
+import poascan.swapv2 as V2
 A = importlib.import_module("poascan.swap.api")
 
 fails = []
@@ -66,8 +67,17 @@ def flt(**params):
     qs = {k: [v] for k, v in params.items()}
     return [r["offer_id"] for r in SV.swap_filter([dict(r) for r in ROWS], qs)]
 on()
-check("item5: version=2 keeps only v2", set(flt(version="2")) == {"o1", "o3"})
-check("item5: version=v1 alias keeps only v1", set(flt(version="v1")) == {"o2"})
+# NIT 1: the ?version filter is flag-aware. WS47 redefines ?version on the DURABLE classification (not the served label):
+# ?version=2 => confirmed v2 + unknown, ?version=1 => confirmed v1 only. These three rows have NO durable classification
+# recorded (all unknown), so with WS47 ON version=2 keeps all three and version=1 returns none; with WS47 OFF the WS37
+# served-label filter stands (version=2 keeps v2, version=v1 keeps v1). Do not weaken the off-flag assertions.
+_WS47 = V2.ws47_retire_v1_swaps_on()
+if _WS47:
+    check("item5 (WS47 on): version=2 keeps confirmed v2 + unknown (all here unknown)", set(flt(version="2")) == {"o1", "o2", "o3"})
+    check("item5 (WS47 on): version=1 returns confirmed v1 only (none here)", set(flt(version="v1")) == set())
+else:
+    check("item5: version=2 keeps only v2", set(flt(version="2")) == {"o1", "o3"})
+    check("item5: version=v1 alias keeps only v1", set(flt(version="v1")) == {"o2"})
 check("item5: chain is case-insensitive", set(flt(chain="solana")) == {"o1", "o3"})
 check("item5: max_price filters by want/poa inclusive", set(flt(max_price="0.0015")) == {"o3"})
 check("item5: takeable=1 keeps only takeable", set(flt(takeable="1")) == {"o1", "o3"})

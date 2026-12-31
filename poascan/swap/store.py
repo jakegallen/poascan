@@ -257,6 +257,193 @@ def ws46_prune(now, limit=100):
         return 0
     return 0
 
+# ---------------- WS47: durable per-offer version + resolver probe ledger (POASCAN_WS47_RETIRE_V1_SWAPS) ----------------
+# swap_offer_versions is the ONE durable classification every serve path (list, snapshot, detail, quote, stats, price,
+# pnl) and the archive decision read: version 1 or 2, and ONLY when confirmed. No row means unknown, and unknown is NOT
+# v1 and is never archived. A confirmed v2 is sticky (never downgraded); a confirmed v1 may upgrade to v2, never the
+# reverse. swap_version_probe is the bounded upstream-resolver attempt ledger (attempts, spacing, final-state cap) so a
+# restart never resets it. BOTH tables are created LAZILY only when WS47 is on (not in SCHEMA), so with the flag off they
+# never exist and boot is byte-identical to origin/main. Written and read ONLY through the WS47-gated helpers below.
+def _ws47():
+    """WS47: whether retiring/archiving v1 swaps is on, via the host hook (a host without it reads off, so the durable
+    tables are never created and every read/write path stays byte-identical to origin/main)."""
+    f = getattr(H, "swap_ws47_retire_v1_on", None)
+    return bool(f()) if f else False
+
+_WS47_VER_SQL = ("CREATE TABLE IF NOT EXISTS swap_offer_versions(offer_id TEXT PRIMARY KEY, version INTEGER NOT NULL, "
+                 "source TEXT NOT NULL, confirmed_ts INTEGER NOT NULL)")
+_WS47_PROBE_SQL = ("CREATE TABLE IF NOT EXISTS swap_version_probe(offer_id TEXT PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0, "
+                   "last_at INTEGER, next_at INTEGER, final INTEGER NOT NULL DEFAULT 0, updated INTEGER)")
+_WS47_TABLE = [False]   # per-process: ensured once, so a warm WS47 cycle does not re-run the DDL on every call
+_WS47_GEN = [0]         # per-process durable-classification generation; bumped on every confirmed add/upgrade so the
+# swap cache version, ETags and the WS41 snapshot fold it and a stale 304/snapshot cannot serve a pre-classification copy
+
+def ws47_gen():
+    """WS47 item 1: the current durable-classification generation (bumped on every confirmed add or v1 -> v2 upgrade).
+    Folded into the swap cache version and ETags when WS47 is on, so a new classification invalidates the prebuilt list,
+    store/last-good snapshots, filtered pages, CSV, quote, micro caches and server-rendered pages. 0 off-flag."""
+    return _WS47_GEN[0]
+
+def ws47_ensure_table():
+    """WS47: create the two durable tables on first use when WS47 is on (idempotent, additive). No-op and False with the
+    flag off, so they never exist on an off-flag box. Never raises."""
+    if not _ws47():
+        return False
+    if _WS47_TABLE[0]:
+        return True
+    try:
+        H.write(_WS47_VER_SQL)
+        H.write(_WS47_PROBE_SQL)
+        _WS47_TABLE[0] = True
+    except Exception:
+        return False
+    return True
+
+def ws47_versions(oids):
+    """WS47: {offer_id: version (1 or 2)} for the durable confirmed versions of these offers (an absent offer is unknown).
+    Flag off: {}. Read only, in ONE batched query per 400 ids (never a per-row query), never raises.
+    MF1: lazily ensure/confirm the durable table on the FIRST read (idempotent CREATE TABLE IF NOT EXISTS, sets the flag),
+    so a fresh process serves durable v2 and excludes durable v1 on the FIRST request without waiting for an indexer
+    cycle. Flag off: ws47_ensure_table returns False, no table, {}, byte-identical."""
+    if not ws47_ensure_table():
+        return {}
+    ids = [o for o in dict.fromkeys(oids) if isinstance(o, str) and o]
+    if not ids:
+        return {}
+    out = {}
+    try:
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]; ph = ",".join("?" * len(chunk))
+            for r in H.q("SELECT offer_id, version FROM swap_offer_versions WHERE offer_id IN (%s)" % ph, tuple(chunk)):
+                out[r["offer_id"]] = r["version"]
+    except Exception:
+        return out
+    return out
+
+def ws47_version(oid):
+    """WS47: the durable confirmed version (1 or 2) of one offer, or None (flag off, unknown, or error). MF1: ws47_versions
+    lazily ensures the table, so a fresh process reads the durable version on the first request, no indexer cycle needed."""
+    if not (isinstance(oid, str) and oid):
+        return None
+    return ws47_versions([oid]).get(oid)
+
+def ws47_archived_ids(oids):
+    """WS47 item 3: the subset of these offers that are ARCHIVED (durable confirmed version 1). Unknown and confirmed v2
+    are never here. Batched, read only, {}-safe, never raises. MF1: ws47_versions lazily ensures the table, so the archive
+    exclusion applies on the FIRST request after a restart without waiting for an indexer cycle."""
+    if not _ws47():
+        return frozenset()
+    return frozenset(o for o, v in ws47_versions(oids).items() if v == 1)
+
+def ws47_bump_gen():
+    """WS47 nit 2: bump the durable-classification generation ONCE (per committed batch). The batch callers (backfill,
+    resolver) record rows with bump=False and call this once per committed batch, and only when at least one
+    classification actually changed, so a no-op batch does not churn the cache version / ETags. No-op off-flag."""
+    if not _ws47():
+        return False
+    _WS47_GEN[0] += 1
+    return True
+
+def ws47_record(oid, version, source, now=None, bump=True):
+    """WS47 item 1: persist a CONFIRMED version (1 or 2), idempotent + sticky. A confirmed v2 is NEVER downgraded (v2
+    sticky); a confirmed v1 MAY upgrade to v2, never the reverse; no creation-time cutoff is ever a confirmation. Returns
+    True when the stored classification CHANGED (a new row, or a v1 -> v2 upgrade) so the caller can bump the version
+    generation and invalidate dependent caches, else False. No-op False with the flag off, a bad id/version, or no change.
+    nit 2: with bump=True (a direct single write) a change bumps the generation inline; batch callers pass bump=False and
+    bump ONCE per committed batch via ws47_bump_gen() only when a row changed, so N backfilled rows do not bump N times.
+    Local + idempotent; never raises."""
+    if not _ws47() or not (isinstance(oid, str) and oid) or version not in (1, 2):
+        return False
+    if not ws47_ensure_table():
+        return False
+    now = int(time.time() if now is None else now)
+    try:
+        cur = H.q1("SELECT version FROM swap_offer_versions WHERE offer_id=?", (oid,))
+    except Exception:
+        return False
+    if cur is not None:
+        if cur["version"] == 2 or cur["version"] == version:
+            return False   # v2 is sticky, and v1 staying v1 is no change: skip the write
+    try:
+        # ON CONFLICT guard protects the sticky/monotonic rule under a race: an existing v2 is never overwritten, and a
+        # v1 row is updated only by a v2 upgrade. A fresh offer_id inserts cleanly (no conflict).
+        ok = H.write("INSERT INTO swap_offer_versions(offer_id, version, source, confirmed_ts) VALUES(?,?,?,?) "
+                     "ON CONFLICT(offer_id) DO UPDATE SET version=excluded.version, source=excluded.source, "
+                     "confirmed_ts=excluded.confirmed_ts WHERE excluded.version=2 AND swap_offer_versions.version=1",
+                     (oid, version, source, now))
+    except Exception:
+        return False
+    if ok is not False:
+        if bump:
+            _WS47_GEN[0] += 1   # a single write: bump the generation inline so every cache/ETag folds this classification
+        return True             # a batch caller passes bump=False and bumps once per batch via ws47_bump_gen()
+    return False
+
+def ws47_probe(oid):
+    """WS47 item 2: the upstream-resolver attempt ledger row for one offer as a dict, or None."""
+    if not (_ws47() and _WS47_TABLE[0] and isinstance(oid, str) and oid):
+        return None
+    try:
+        r = H.q1("SELECT offer_id, attempts, last_at, next_at, final FROM swap_version_probe WHERE offer_id=?", (oid,))
+    except Exception:
+        return None
+    return dict(r) if r else None
+
+def ws47_probes(oids):
+    """WS47 item 2: {offer_id: ledger dict} for a batch of ids (flag off or no table: {}). Batched; never raises."""
+    if not (_ws47() and _WS47_TABLE[0]):
+        return {}
+    ids = [o for o in dict.fromkeys(oids) if isinstance(o, str) and o]
+    if not ids:
+        return {}
+    out = {}
+    try:
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]; ph = ",".join("?" * len(chunk))
+            for r in H.q("SELECT offer_id, attempts, last_at, next_at, final FROM swap_version_probe WHERE offer_id IN (%s)" % ph, tuple(chunk)):
+                out[r["offer_id"]] = dict(r)
+    except Exception:
+        return out
+    return out
+
+def ws47_record_probe(oid, now, next_at, final=False):
+    """WS47 item 2: count one upstream resolver attempt against an offer and persist last_at / next_at / final, so a
+    restart never resets the attempt cap or the backoff spacing. No-op (False) with the flag off. Never raises."""
+    if not _ws47() or not (isinstance(oid, str) and oid) or not ws47_ensure_table():
+        return False
+    now = int(now)
+    try:
+        return H.write(
+            "INSERT INTO swap_version_probe(offer_id, attempts, last_at, next_at, final, updated) VALUES(?,1,?,?,?,?) "
+            "ON CONFLICT(offer_id) DO UPDATE SET attempts=swap_version_probe.attempts+1, last_at=excluded.last_at, "
+            "next_at=excluded.next_at, final=MAX(swap_version_probe.final, excluded.final), updated=excluded.updated",
+            (oid, now, int(next_at), 1 if final else 0, now)) is not False
+    except Exception:
+        return False
+
+def ws47_backfill_cursor():
+    """WS47 item 2: the resumable bulk-backfill cursor as (cursor_offer_id, done), from a local blob. ('', False) when
+    unset or the flag is off. Local only; never raises."""
+    if not _ws47():
+        return ("", False)
+    try:
+        v = H.get_blob("swap_ws47_backfill")[0] or {}
+    except Exception:
+        v = {}
+    if not isinstance(v, dict):
+        v = {}
+    return (v.get("cursor") or "", bool(v.get("done")))
+
+def ws47_set_backfill_cursor(cursor, done):
+    """WS47 item 2: persist the bulk-backfill cursor + done flag so a restart resumes where it left off. No-op with the
+    flag off. Never raises."""
+    if not _ws47():
+        return False
+    try:
+        return H.put_blob("swap_ws47_backfill", {"cursor": cursor or "", "done": bool(done)}) is not False
+    except Exception:
+        return False
+
 def fill_conflict(offer_id, fill_txid):
     """WS46 item 2: True when recording this fill for this offer would conflict, so the guarded write must be skipped:
     the swaps row or a durable node-fill row for THIS offer already names a DIFFERENT fill txid, or the SAME fill txid is
@@ -542,6 +729,19 @@ def addr_count(a):
     """1.26.451: offers this address made or took (the address page Swaps tab). Round 2 fix 9: with the flag on also
     count offers this address took per durable node-fill evidence (swap_node_fills.taker), so a fill whose taker is known
     only durably (the swaps row taker still null) is not missing from the count. Flag off: byte-identical."""
+    if ws47_ensure_table():
+        # WS47 item 3 (flag off: skipped, byte-identical): the agent Swaps count excludes this address's ARCHIVED
+        # confirmed-v1 offers, so the card total matches the (also-excluded) addr_rows list. Reuses the SAME shared durable
+        # archived-ids read (ws47_archived_ids = confirmed version 1) the list/quote/stats exclusion uses, so it cannot
+        # diverge; confirmed v2 and unknown stay counted. Counts AFTER the exclusion. MF1: lazily ensures the durable table
+        # so a fresh process's agent card excludes archived v1 on the first request, no indexer cycle needed.
+        if _r16_item2():
+            ids = [r["offer_id"] for r in H.q("SELECT offer_id FROM swaps WHERE maker=? OR taker=? OR offer_id IN "
+                                              "(SELECT offer_id FROM swap_node_fills WHERE taker=?)", (a, a, a))]
+        else:
+            ids = [r["offer_id"] for r in H.q("SELECT offer_id FROM swaps WHERE maker=? OR taker=?", (a, a))]
+        arch = ws47_archived_ids(ids)
+        return len([o for o in ids if o not in arch])
     if _r16_item2():
         r = H.q1("SELECT COUNT(*) AS n FROM swaps WHERE maker=? OR taker=? OR offer_id IN "
                  "(SELECT offer_id FROM swap_node_fills WHERE taker=?)", (a, a, a))
@@ -577,6 +777,22 @@ def addr_rows(a, limit=20, offset=0):
     select offers this address took per durable node-fill evidence (swap_node_fills.taker) so a durable-only taker still
     appears on its address page, then project the rows so the fill fields read through. Flag off: byte-identical."""
     now = time.time()
+    if ws47_ensure_table():
+        # WS47 item 3 (flag off: skipped, byte-identical): exclude this address's ARCHIVED confirmed-v1 offers from the
+        # agent Swaps aggregation BEFORE paginating (so the list AND addr_count agree with the list/quote/stats
+        # exclusion), via the SAME shared durable archived-ids read. Confirmed v2 and unknown remain. The address's own
+        # ordered offer set is fetched (bounded per address), filtered, then sliced, so page counts and the Next link stay
+        # correct after filtering. MF1: lazily ensures the durable table so a fresh process's agent page excludes archived
+        # v1 on the first request, no indexer cycle needed.
+        if _r16_item2():
+            raw = H.q("SELECT * FROM swaps WHERE maker=? OR taker=? OR offer_id IN (SELECT offer_id FROM swap_node_fills WHERE taker=?) "
+                      "ORDER BY COALESCE(fill_ts, cancel_ts, created_ts, last_open_seen) DESC, offer_id", (a, a, a))
+        else:
+            raw = H.q("SELECT * FROM swaps WHERE maker=? OR taker=? ORDER BY COALESCE(fill_ts, cancel_ts, created_ts, last_open_seen) DESC, offer_id", (a, a))
+        rows = [effective(r, now) for r in raw]
+        arch = ws47_archived_ids([r.get("offer_id") for r in rows])
+        rows = [r for r in rows if r.get("offer_id") not in arch][int(offset):int(offset) + int(limit)]
+        return project_rows(rows)
     if _r16_item2():
         rows = [effective(r, now) for r in H.q(
             "SELECT * FROM swaps WHERE maker=? OR taker=? OR offer_id IN (SELECT offer_id FROM swap_node_fills WHERE taker=?) "
