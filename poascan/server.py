@@ -457,6 +457,43 @@ def _ws51_srv():
     except Exception:
         return False
 
+def _ws52_srv():
+    """WS52: POASCAN_WS52_RESERVED_BUDGET on (exact "1"), delegated to htmlcache.ws52_on() (one source of truth). Off by
+    default, so the WS50 light /tx page build keeps its WS51/WS50 behavior and every response, header, status, cache
+    entry, thread count and boot order is byte-identical to origin/main. Fail-closed: any exception reading the flag is
+    off. Gates fixes 1 to 4 (the reserved budget lives in htmlcache; this gates the server-side light /tx page build)."""
+    try:
+        return HC.ws52_on()
+    except Exception:
+        return False
+
+def _ws52_epoch_srv():
+    """WS52 fix 5 (optional, INDEPENDENT flag): POASCAN_WS52_EPOCH_RECORDS_STALE on (exact "1"). Off by default, so
+    /api/epoch-records shedding stays byte-identical even when POASCAN_WS52_RESERVED_BUDGET is on. Fail-closed."""
+    try:
+        return os.environ.get("POASCAN_WS52_EPOCH_RECORDS_STALE", "0") == "1"
+    except Exception:
+        return False
+
+# WS52 fix 5: the last fresh full /api/epoch-records JSON body + its stamp headers, keyed by (segment, api prefix), so a
+# stale copy is only ever served back to a request of the SAME segment and prefix (the body embeds SG.qs() per row url).
+# Remembered only when the epoch flag is on; empty off. Bounded (segments and the two prefixes are few).
+_WS52_EPOCH_LAST = collections.OrderedDict()
+_WS52_EPOCH_LAST_MAX = 16
+
+def _ws52_epoch_key(h):
+    """WS52 fix 5: the (segment, api prefix) key for the epoch-records stale store, from a request handler. The prefix
+    distinguishes /api from /api/v1 so a stale body is never served across either axis."""
+    try:
+        seg = SG.selected()
+    except Exception:
+        seg = None
+    try:
+        pfx = "/api/v1" if (h._path_only() or "").startswith("/api/v1") else "/api"
+    except Exception:
+        pfx = "/api"
+    return (seg, pfx)
+
 # WS51 fix 2: the reserved-pages cycle stop event (None when the flag is off; no thread is started then).
 _WS51_RESERVED_STOP = None
 # WS51 contract: a stale page / stale metadata / metadata 503 must never be stored by a browser, Cloudflare or a second CDN.
@@ -2297,7 +2334,11 @@ class H(BaseHTTPRequestHandler):
         rows = [dict(r, url=f"{AG.BASE}{AG.API_PREFIX}/epoch/{r['epoch']}/record{SG.qs()}") for r in ix]
         if fr is None:
             if fmt == "csv": return self.send(200, to_csv(rows), "text/csv; charset=utf-8", dict(mh, **{"Content-Disposition": 'attachment; filename="api_epoch_records.csv"', "Access-Control-Allow-Origin": "*"}))
-            b = RR.canonical(rows); return self.cond(b, RR.sha256(b), _cc("max-age=60"), mh)
+            b = RR.canonical(rows)
+            if _ws52_epoch_srv() and not _st51:   # WS52 fix 5 (flag off: never written, byte-identical): the last fresh full epoch-records body + stamp, keyed by segment + prefix
+                _WS52_EPOCH_LAST[_ws52_epoch_key(self)] = (b, dict(mh)); _WS52_EPOCH_LAST.move_to_end(_ws52_epoch_key(self))
+                while len(_WS52_EPOCH_LAST) > _WS52_EPOCH_LAST_MAX: _WS52_EPOCH_LAST.popitem(last=False)
+            return self.cond(b, RR.sha256(b), _cc("max-age=60"), mh)
         if not fr.isdigit(): return self.send(400, json.dumps({"error": "from must be a closed epoch number"}), "application/json", mh)
         try: lim = qint(qs, "limit", RR.FROM_MAX, 1, RR.FROM_MAX)
         except BadRequest as e: return self.send(400, json.dumps({"error": str(e)}), "application/json", mh)
@@ -3039,16 +3080,28 @@ class H(BaseHTTPRequestHandler):
             if self._cf_origin_reject() or self._key_guard_reject():
                 return False   # a direct poascan.fly.dev hit or a key-shaped value: fall through to the normal 403/400 path
             tid = m.group(1).lower()
+            _w52 = _ws52_srv()   # WS52 fix 3 (off: the WS50 builders unchanged, byte-identical): build the light page under the analytics deadline
             try:
-                lr = _TXL.local_tx(tid)
+                if _w52:
+                    # WS52 review must-fix: local_tx runs BEFORE the page build and can wait in analytics
+                    # (swaprefund._close_records -> cached() ev.wait(60)), outside the build's deadline. Bound it under the
+                    # same whole-build deadline + cache_only so cached() returns the last value / raises instantly instead
+                    # of waiting; the light path then falls back to the local copy or the not-yet-indexed 503, never hangs,
+                    # never 500. Off-flag this is the original unbounded local_tx (byte-identical).
+                    with A.light_deadline(V.WS52_LIGHT_DEADLINE_S), V._ws52_light():
+                        lr = _TXL.local_tx(tid)
+                else:
+                    lr = _TXL.local_tx(tid)
             except Exception:
                 lr = None
             no_store = {"Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "Cloudflare-CDN-Cache-Control": "no-store"}
             if lr is not None:
-                self.send(200, V.ws50_tx_local_page(tid, lr), extra=dict(no_store, **{"X-Stale": "true", "X-POAScan-Copy": "local"}))
+                _lp = V.ws52_tx_local_page(tid, lr) if _w52 else V.ws50_tx_local_page(tid, lr)
+                self.send(200, _lp, extra=dict(no_store, **{"X-Stale": "true", "X-POAScan-Copy": "local"}))
                 return True
             addr = self._ws50_page_address(tid)
-            self.send(503, V.ws50_not_yet_indexed_page(tid, addr), extra=dict(no_store, **{"Retry-After": "60"}))
+            _np = V.ws52_not_yet_indexed_page(tid, addr) if _w52 else V.ws50_not_yet_indexed_page(tid, addr)
+            self.send(503, _np, extra=dict(no_store, **{"Retry-After": "60"}))
             return True
         except Exception:
             return False
@@ -3078,6 +3131,24 @@ class H(BaseHTTPRequestHandler):
                     mm = re.match(r"^/address/(poa1[1-9A-HJ-NP-Za-km-z]{20,60})$", ru.path or "")
                     if mm:
                         return mm.group(1)
+        except Exception:
+            pass
+        return None
+    def _ws52_referer_address(self):
+        """WS52 fix 4: the poa1 address from a SAME-ORIGIN Referer of /address/<poa1>, validated; None for an external,
+        malformed or absent Referer. The server-rendered /tx backoff page is built by views.tx() (no request headers), so
+        the handler resolves the Referer address here and stashes it on V.REQ.ref_addr for _ws52_tx_page_address to use as
+        the third fallback (after a local related record and a valid ?address=). Read only; never raises out."""
+        try:
+            ref = self.headers.get("Referer") or ""
+            if not ref:
+                return None
+            ru = urllib.parse.urlparse(ref)
+            rh = (ru.hostname or "").lower(); host = (self.headers.get("Host") or "").split(":")[0].lower()
+            if rh and (rh == host or rh in VS.OWN_HOSTS):   # same-origin only; external referers are ignored
+                mm = re.match(r"^/address/(poa1[1-9A-HJ-NP-Za-km-z]{20,60})$", ru.path or "")
+                if mm:
+                    return mm.group(1)
         except Exception:
             pass
         return None
@@ -3467,9 +3538,34 @@ class H(BaseHTTPRequestHandler):
             GD.note_shed(bkt, self._kind())
             if warming(): return self.send(503, WARM_HTML, extra={"Retry-After": "10", "Cache-Control": "no-store", "X-POAScan-Warming": "1"})
             return self.send(503, BUSY_HTML, extra={"Retry-After": retry, "Cache-Control": "no-store"})
+        if _ws52_epoch_srv() and self._ws52_epoch_records_stale():   # WS52 fix 5 (flag off: never called): serve the last epoch-records body stale instead of the plain 503
+            return
         GD.note_shed(kind=self._kind())
         if warming(): return self.send(503, "warming up after a restart, retry shortly\n", TXT, {"Retry-After": "10", "Cache-Control": "no-store", "X-POAScan-Warming": "1"})
         return self.send(503, "server busy, retry shortly\n", TXT, {"Retry-After": "15", "Cache-Control": "no-store"})
+    def _ws52_epoch_records_stale(self):
+        """WS52 fix 5 (flag POASCAN_WS52_EPOCH_RECORDS_STALE, off by default): instead of the plain heavy-busy 503, serve
+        the last full /api/epoch-records body (200, X-Stale, all three no-store), keeping its original fetched_at / as_of
+        stamp headers (the stored stamp is not mutated). GET/HEAD and only the canonical full-list read (no from/format
+        param); a paged or csv read, or no stored copy, falls through to today's 503. Local read only; never raises."""
+        try:
+            if getattr(self, "command", "GET") not in ("GET", "HEAD"):
+                return False
+            if self._norm() != "/api/epoch-records":
+                return False
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            if "from" in qs or "format" in qs:
+                return False   # only the canonical full-list read has a stored copy
+            got = _WS52_EPOCH_LAST.get(_ws52_epoch_key(self))   # WS52 fix 5: match the request's segment + prefix exactly; a mismatch falls through to the 503
+            if not got:
+                return False   # no last good copy for this segment/prefix: keep today's 503 and Retry-After 15
+            body, mh = got
+            hd = dict(mh, **{"Access-Control-Allow-Origin": "*", "X-Stale": "true", "X-POAScan-Copy": "last-good",
+                             "Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "Cloudflare-CDN-Cache-Control": "no-store"})
+            self.send(200, body, "application/json", hd)
+            return True
+        except Exception:
+            return False
     def _summary_fallback(self):
         """1.26.464: the last good summary from the volume (200, X-Stale true, never kept at the edge), else the 503."""
         got = summary_disk_load()
@@ -4714,6 +4810,9 @@ class H(BaseHTTPRequestHandler):
                 if not tag and p not in MICRO_SKIP and not _r15_neg and not _st51 and not (_r16_item2_srv() and _ROUND8_SWAP_RX.match(p)): _micro_put(ck, b, hd)   # Round 2 fix 2: a swap read is never micro-cached under the flag; WS51: a stale-metadata response is never micro-cached either (so it is never later sent as fresh)
                 return self.send(200, b, "application/json", hd)
             qs = HC.canon_qs(path, qs); V.REQ.qs = qs   # 1.26.280: every cached page drops keys it does not vary on so a buster reuses the canonical render (a no-op for unlisted paths); the key in _bits drops the same keys
+            if _ws52_srv() and self._WS50_TX_RX.match(path):   # WS52 fix 4 (flag off: never set, byte-identical): stash the same-origin Referer address so a backoff /tx page from views.tx() can add the address link
+                try: V.REQ.ref_addr = self._ws52_referer_address()
+                except Exception: V.REQ.ref_addr = None
             caller = __import__("threading").current_thread(); segment, crawler = SG.selected(), bool(I.crawler())
             def rebuild():
                 bg = __import__("threading").current_thread() is not caller   # a background refresh has its own segment

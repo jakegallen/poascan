@@ -1,5 +1,5 @@
 """Server-rendered pages."""
-import json, time, math, collections, threading, datetime as dt, re
+import json, os, time, math, collections, threading, datetime as dt, re
 from . import db, analytics as A, agents as G, indexer as I
 from . import segments as SG, outcome as OC, econ as EC
 from .ui import *
@@ -23,19 +23,67 @@ from . import cohorts as CO
 from . import standing as SD
 from . import strain as ST   # 1.26.89: halted-lookup note and empty state on /tx
 
+# WS52 fix 3 (POASCAN_WS52_RESERVED_BUDGET, exact "1", off by default, fail-closed): the WS50 light /tx page build runs
+# under an analytics deadline so a held analytics lock (the Dec 31 outage: 80 threads waiting in analytics.freshness)
+# never makes it wait unbounded. While a light page is building (_ws52_tl.on), page()/names() degrade to the last cached
+# value or an empty value instead of blocking or raising. Off the light path _ws52_tl.on is unset, so page()/names()
+# are byte-identical to origin/main.
+WS52_LIGHT_DEADLINE_S = 2.0
+_ws52_tl = threading.local()
+
+def _ws52():
+    try:
+        return os.environ.get("POASCAN_WS52_RESERVED_BUDGET", "0") == "1"
+    except Exception:
+        return False
+
+class _ws52_light:
+    """WS52 fix 3: mark this thread as building a WS50 light /tx page. While active, page()/names() read analytics
+    CACHE-ONLY (last value at any age, never computing or waiting), and A.cache_only(True) makes every other cached()
+    call on the build (e.g. feeds() inside the header pill) return a fresh hit or raise NoCache instantly rather than
+    becoming the computer or waiting. So the whole build is bounded with no new analytics compute (spec fix 3), and no
+    analytics-busy exception escapes to make the handler fall through to a heavy slot. Restores both flags on exit."""
+    def __enter__(self):
+        self.prev = getattr(_ws52_tl, "on", False); _ws52_tl.on = True
+        self.prev_co = A._cache_only_on(); A.cache_only(True)
+        return self
+    def __exit__(self, *a):
+        _ws52_tl.on = self.prev; A.cache_only(self.prev_co)
+
+# WS52 fix 3: a neutral freshness shell used only when the light /tx build cannot read freshness in time AND nothing is
+# cached (layout() re-reads freshness when live is not a dict, so the fallback must always be a dict, never None).
+_WS52_FRESH_FALLBACK = {"state": "live", "label": "Live", "why": "", "href": "/live", "maintenance": False,
+                        "fetched_at": None, "node_age_s": None, "node_stale": False, "checkpoint_moved": None,
+                        "checkpoint_age_s": None, "checkpoint_stalled": False, "tx_feed_down": False}
+
+def _ws52_page_live():
+    """WS52 fix 3: the page shell's freshness. Off the WS50 light tx path it is exactly A.freshness() (byte-identical);
+    on it, the LAST cached freshness value (any age, no compute, no wait) or a neutral shell dict. Never starts a compute
+    just to fill the shell, never waits, never raises. Always a dict, so layout() never re-reads freshness and re-blocks."""
+    if not getattr(_ws52_tl, "on", False):
+        return A.freshness()
+    try:
+        return A.last_cached("freshness") or dict(_WS52_FRESH_FALLBACK)
+    except Exception:
+        return dict(_WS52_FRESH_FALLBACK)
+
 def is_live(): return A.freshness()["state"] != "stale"
 
 def pill():
     """Header pill for the live snapshot: freshness plus grading (ui.status_pill), with the note's HTML (pop) app.js swaps in."""
     return _ui.status_pill(A.freshness())
 
-def page(title, body, active, head=""): return layout(title, body, active, live=A.freshness(), head=head)
+def page(title, body, active, head=""): return layout(title, body, active, live=_ws52_page_live(), head=head)
 
 def _TV_HEAD():
     from . import takesview as TV
     return TV.HEAD()
 
-def names(): return A.forum_names()
+def names():
+    if getattr(_ws52_tl, "on", False):   # WS52 fix 3: a WS50 light page build reads forum_names cache-only (last value, no compute, no wait, no raise)
+        try: return A.last_cached("forum_names") or {}
+        except Exception: return {}
+    return A.forum_names()
 def _rev(): return {v: k for k, v in A.forum_names().items() if v}
 
 # ---------------- live fragments (also used by /api/summary) ----------------
@@ -441,10 +489,12 @@ def tx_unavailable(tid, paused):
     return (503, html) if _hardening() else html
 
 def _ws50_label(lr):
-    """WS50: the confirmation label shown once. Never Final/Confirmed for an unconfirmed local copy."""
+    """WS50: the confirmation label shown once. Never Final/Confirmed for an unconfirmed local copy. WS52 fix 4: a
+    local-copy page never says Final/Confirmed even when the local record is final -> 'Unconfirmed' (the API final field
+    is unchanged). Off: the WS50 'Final (local copy)' label, byte-identical."""
     c = lr.get("confirmation")
     if lr.get("final") and c == "final":
-        return "Final (local copy)"
+        return "Unconfirmed" if _ws52() else "Final (local copy)"
     if c == "unconfirmed":
         return "Unconfirmed"
     return "Unknown"
@@ -467,7 +517,7 @@ def ws50_tx_local_page(tid, lr):
             ("Epoch", _cell(lr.get("epoch")))]
     sw = lr.get("swap") or {}
     if sw:
-        rows += [("Swap offer", _cell(sw.get("offer_id"))), ("Swap state", _cell(sw.get("state_label") or sw.get("status")))]
+        rows += [("Swap offer", _cell(sw.get("offer_id"))), ("Swap state", _cell(_ws52_safe_state(sw.get("state_label") or sw.get("status"))))]
         if sw.get("maker"): rows.append(("Maker", addr_link(sw.get("maker"), nm, (48, 0))))
         if sw.get("taker"): rows.append(("Taker", addr_link(sw.get("taker"), nm, (48, 0))))
         if sw.get("poa") is not None: rows.append(("POA", _cell(sw.get("poa"))))
@@ -488,6 +538,54 @@ def ws50_not_yet_indexed_page(tid, address):
     link = f' <a class="more" href="/address/{E(address)}" rel="nofollow">Address page</a>' if (address and ADDR_RX.match(address)) else ""
     body = f'<p>Still being indexed. Check the address page.</p>{("<p>" + link + "</p>") if link else ""}'
     return page("Tx being indexed", card("Transaction", na(body), id="txidx"), "/txs")
+
+def ws52_tx_local_page(tid, lr):
+    """WS52 fix 3: ws50_tx_local_page() built under the light-path analytics deadline and the graceful page shell, so a
+    held analytics lock cannot make the build wait unbounded; the result is the local-copy page within the deadline plus
+    the local read. The wording/headers come from ws50_tx_local_page / its caller."""
+    with A.light_deadline(WS52_LIGHT_DEADLINE_S), _ws52_light():
+        return ws50_tx_local_page(tid, lr)
+
+def ws52_not_yet_indexed_page(tid, address):
+    """WS52 fix 3: ws50_not_yet_indexed_page() built under the light-path analytics deadline and graceful page shell."""
+    with A.light_deadline(WS52_LIGHT_DEADLINE_S), _ws52_light():
+        return ws50_not_yet_indexed_page(tid, address)
+
+def _ws52_tx_page_address(tid):
+    """WS52 fix 4: the address a backoff not-yet-indexed /tx page from views.tx() links to, in the spec order: a LOCAL
+    related record, then a valid ?address=<poa1> from the request query, then a SAME-ORIGIN Referer to /address/<poa1>
+    (the server validated it from the request headers and stashed it on REQ.ref_addr, since views has no request Referer).
+    External or malformed values are ignored; None when unknown. Read only; never triggers an address read."""
+    try:
+        from . import txlocal as _TXL52
+        a = _TXL52.related_address(tid)
+        if a and ADDR_RX.match(a):
+            return a
+    except Exception:
+        pass
+    try:
+        cand = (getattr(REQ, "qs", None) or {}).get("address") or [""]
+        cand = cand[0] if isinstance(cand, (list, tuple)) else cand
+        if cand and ADDR_RX.match(cand):
+            return cand
+    except Exception:
+        pass
+    try:
+        ra = getattr(REQ, "ref_addr", None)   # the server's validated same-origin Referer address (poa1), or None
+        if ra and ADDR_RX.match(ra):
+            return ra
+    except Exception:
+        pass
+    return None
+
+def _ws52_safe_state(v):
+    """WS52 fix 4 / ALSO-CHECK: a local-copy page must never render the words Final/Confirmed, even via a swap
+    state_label or status string. Under WS52, a value containing 'final' or 'confirm' (any case) becomes 'Unconfirmed';
+    the normal swap labels (Filled, Pending, Open, Cancelled, Refunded, Released, Expired, Delisted) are unaffected. Off:
+    v unchanged, byte-identical."""
+    if _ws52() and isinstance(v, str) and re.search(r"final|confirm", v, re.I):
+        return "Unconfirmed"
+    return v
 
 def lt_from_iso(iso):
     """WS50: render an ISO UTC string (txlocal as_of) as the page's local time cell; falls back to the raw string."""
@@ -528,6 +626,10 @@ def tx(tid):
             addr = _TXL50.related_address(tid)
         except Exception:
             addr = None
+        if _ws52():
+            # WS52 fix 4: the backoff not-yet-indexed page also accepts a valid ?address= query (a local related record
+            # first); views.tx() passes that address through. Headers unchanged (all three no-store, Retry-After 60).
+            return (503, ws50_not_yet_indexed_page(tid, _ws52_tx_page_address(tid)), {"Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "Cloudflare-CDN-Cache-Control": "no-store", "Retry-After": "60"})
         return (503, ws50_not_yet_indexed_page(tid, addr), {"Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "Cloudflare-CDN-Cache-Control": "no-store", "Retry-After": "60"})
     if (not d or not d.get("id")) and re.fullmatch(r"[0-9a-f]{64}", tid or ""):
         # WS34 Addendum 1 C6 (hardening on): the archived-row read uses a short SQLite busy timeout and falls back to no
