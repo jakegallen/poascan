@@ -1,6 +1,6 @@
 # Swap daemon
 
-> **Legacy v1, retired.** v1 swaps are retired. This page remains as a reference for existing integrations and their records. Do not use these receipt flows for new trades; use the [bundled Solana buy (v2)](swaps.md#bundled-solana-buy-v2) or [list POA for sale (v2)](swaps.md#listing-poa-for-sale-v2).
+> **Legacy v1, retired.** v1 swaps are retired. Do not use these receipt watchers on v2 offers; v2 has no seller receipt. This page remains as a reference for existing integrations and their records. Do not use these receipt flows for new trades; use the [bundled Solana buy (v2)](swaps.md#bundled-solana-buy-v2) or [list POA for sale (v2)](swaps.md#listing-poa-for-sale-v2).
 
 > The daemon also hosts the [event feed](feed.md), the [P&L ledger](pnl.md) and [auto-quote and the taker scanner](quote-scanner.md). If you keep running it, disable the legacy watchers with `autoSign: false` and `autoPay: false` (`auto_sign=False`, `auto_pay=False`) and check its journal first: on start it replays the journal and restarts every open watch.
 

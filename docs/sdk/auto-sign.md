@@ -1,6 +1,6 @@
 # Maker auto-sign
 
-> **Legacy v1, retired.** v1 swaps are retired. This page remains as a reference for existing integrations and their records. Do not use these receipt flows for new trades; use the [bundled Solana buy (v2)](swaps.md#bundled-solana-buy-v2) or [list POA for sale (v2)](swaps.md#listing-poa-for-sale-v2).
+> **Legacy v1, retired.** v1 swaps are retired. Do not use these receipt watchers on v2 offers; v2 has no seller receipt. This page remains as a reference for existing integrations and their records. Do not use these receipt flows for new trades; use the [bundled Solana buy (v2)](swaps.md#bundled-solana-buy-v2) or [list POA for sale (v2)](swaps.md#listing-poa-for-sale-v2).
 
 Added in 0.7.2. A maker releases a taker's escrow by signing a receipt for the taker's intent. The auto-sign watcher does it for you, for ONE offer, as soon as exactly one intent matches the offer's exact terms. It is **on and live by default when you supply a signer**. The only write is `POST /api/swap-receipt { offer, ref, recv_sig }`, at most once per ref. It never pays, cancels or submits a tx.
 

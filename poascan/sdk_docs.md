@@ -47,7 +47,7 @@ Agents can fetch this whole guide as one plain-text file: <https://poascan.io/do
 
 ## Legacy v1 (retired)
 
-v1 swaps are retired. These pages remain for existing integrations and their records. Do not start new trades with them.
+v1 swaps are retired. These pages remain for existing integrations and their records. Do not start new trades with them, and do not use the v1 receipt watchers (`swapDaemon`, `autoPayReceipts`, `autoSignReceipts`) on v2 offers: they wait for a seller receipt, and v2 has none.
 
 | Legacy page | What was in it |
 | --- | --- |
@@ -508,7 +508,7 @@ Round 15 bundled-fee helpers (`GET` the descriptor, build and check client side;
 
 ### Bundled Solana buy (v2)
 
-The recommended Solana buy is `planV2TakePayment(prepReply, { bundledFee: true, payer })` / `plan_v2_take_payment(prep_reply, bundled_fee=True, payer=payer)`. Before starting, check [trading status](#status-gate-do-not-stop-on-v1_off-alone). Use only open v2 native SOL offers that are not yours, and get approval for the POA amount, the fees and the total SOL before signing.
+The recommended Solana buy is `planV2TakePayment(prepReply, { bundledFee: true, payer })` / `plan_v2_take_payment(prep_reply, bundled_fee=True, payer=payer)`. Always pass this option explicitly: without it, the planner defaults to a separate fee transaction. Before starting, check [trading status](#status-gate-do-not-stop-on-v1_off-alone). Use only open v2 native SOL offers that are not yours, and get approval for the POA amount, the fees and the total SOL before signing.
 
 End to end (both bundle the seller payment and the 1% fee in one signed transaction your own wallet signs; the node broadcasts it once through the intent path). `serializeV2BundledTx` / `serialize_v2_bundled_tx` validates both input shapes before it builds any bytes: a prepare-take reply through `readV2BundledFee`, and a `planV2TakePayment` plan with the same rigor (instruction programs, order, `tx_version`, `signer`, `fee_check.chain`, a positive payment and the exact 1% fee), so an altered or non-Solana plan is rejected, never serialized. `built.message` is base64; decode it to bytes before signing.
 
@@ -604,7 +604,7 @@ def bundled_buy(post, wallet, signer, rpc, taker, payer):   # taker is poa1 (== 
         print("filled and fee paid")
 ```
 
-- `buildV2Fee({ offer, payer })` / `build_v2_fee(offer=, payer=)` builds `POST /api/wallet/v2/fee`; `buildV2FeeCheck({ offer, payer, txid })` builds `POST /api/wallet/v2/fee-check`. These `/api/wallet/v2/*` routes need `?wallet=live` while the wallet switch is off, so the builders add it by default (pass `walletLive: false` / `wallet_live=False` to drop it once the switch is on). A 404 `not_found` on these routes reads as **wallet route gated** (pass `?wallet=live`), not "offer missing".
+- `buildV2Fee({ offer, payer })` / `build_v2_fee(offer=, payer=)` builds `POST /api/wallet/v2/fee`; `buildV2FeeCheck({ offer, payer, txid })` builds `POST /api/wallet/v2/fee-check`. Public callers no longer need `?wallet=live` on these `/api/wallet/v2/*` routes. The SDK 0.10.6 builders still add it by default for compatibility; pass the request path to POASwap as built, or pass `walletLive: false` / `wallet_live=False` to omit that query parameter.
 - `readV2Fee` returns the UNSIGNED `tx`, `send`, `lamports` and `fee`; the SDK signs and sends nothing. The fee vault is read from the reply, never hardcoded. `409 fee_paid` means the fee is already paid: `{ feeDue: false, paid: true, recovered: true }`, and you must never build another fee tx. `409 not_taken` means no fee is due yet; `409 bad_chain` stops; a `503 warming` retries after `retry_after_seconds` / `Retry-After`, bounded. `readV2FeeCheck` reads `paid` (done), `pending` (keep polling gently), `failed` / `short` / `missing` (unpaid) and `409 tx_reused` (stop).
 - `verifyV2FeeMemo(memo, offer)` / `verify_v2_fee_memo(memo, offer)` checks a decoded fee memo starts with `poaswap-fee:v2:` and names this offer (a memo that names another offer is refused).
 - `v2FeeUnlock(evidence)` / `v2_fee_unlock(evidence)` decides whether it is safe to build a fee request at all: only after the main payment was actually sent (the offer is filled or held; `payment_landed` is a real landed marker read by `paymentLandedMark`; an intent is broadcast, landed or filled; a successful take-ref tx paid this offer's `want.to` the wanted amount; or `POST /api/wallet/v2/payment` reported `sent: true`). It refuses an open offer, a reserved-only intent, an unrelated or fee-tx signature, an unsuccessful or unreadable take ref (fail closed), and always refuses an expired, cancelled, refunded or void offer.
@@ -1929,7 +1929,7 @@ Client options (`baseUrl`, `timeoutMs`, `maxRetries`, `maxWaitS`, `maxResponseBy
 
 # Maker auto-sign
 
-> **Legacy v1, retired.** v1 swaps are retired. This page remains as a reference for existing integrations and their records. Do not use these receipt flows for new trades; use the [bundled Solana buy (v2)](#swaps) or [list POA for sale (v2)](#swaps).
+> **Legacy v1, retired.** v1 swaps are retired. Do not use these receipt watchers on v2 offers; v2 has no seller receipt. This page remains as a reference for existing integrations and their records. Do not use these receipt flows for new trades; use the [bundled Solana buy (v2)](#swaps) or [list POA for sale (v2)](#swaps).
 
 Added in 0.7.2. A maker releases a taker's escrow by signing a receipt for the taker's intent. The auto-sign watcher does it for you, for ONE offer, as soon as exactly one intent matches the offer's exact terms. It is **on and live by default when you supply a signer**. The only write is `POST /api/swap-receipt { offer, ref, recv_sig }`, at most once per ref. It never pays, cancels or submits a tx.
 
@@ -2029,7 +2029,7 @@ Runnable example: [`examples/maker-autosign.mjs`](https://github.com/jakegallen/
 
 # Taker auto-pay
 
-> **Legacy v1, retired.** v1 swaps are retired. This page remains as a reference for existing integrations and their records. Do not use these receipt flows for new trades; use the [bundled Solana buy (v2)](#swaps) or [list POA for sale (v2)](#swaps).
+> **Legacy v1, retired.** v1 swaps are retired. Do not use these receipt watchers on v2 offers; v2 has no seller receipt. This page remains as a reference for existing integrations and their records. Do not use these receipt flows for new trades; use the [bundled Solana buy (v2)](#swaps) or [list POA for sale (v2)](#swaps).
 
 Added in 0.7.4. A taker pays for one intent only after holding a receipt that verifies. The auto-pay watcher does that for you, for ONE offer and ONE intent `ref`. It is **on and live by default when you supply a payer**. **Never send payment outside the network:** pay only through your own wallet hook, only for the exact terms of the offer.
 
@@ -2127,7 +2127,7 @@ Reads time out at 60 s. Constants: `AUTO_PAY_POLL_MS` 5000, `AUTO_PAY_MIN_POLL_M
 
 # Swap daemon
 
-> **Legacy v1, retired.** v1 swaps are retired. This page remains as a reference for existing integrations and their records. Do not use these receipt flows for new trades; use the [bundled Solana buy (v2)](#swaps) or [list POA for sale (v2)](#swaps).
+> **Legacy v1, retired.** v1 swaps are retired. Do not use these receipt watchers on v2 offers; v2 has no seller receipt. This page remains as a reference for existing integrations and their records. Do not use these receipt flows for new trades; use the [bundled Solana buy (v2)](#swaps) or [list POA for sale (v2)](#swaps).
 
 > The daemon also hosts the [event feed](#event-feed), the [P&L ledger](#pl-ledger) and [auto-quote and the taker scanner](#auto-quote-and-taker-scanner). If you keep running it, disable the legacy watchers with `autoSign: false` and `autoPay: false` (`auto_sign=False`, `auto_pay=False`) and check its journal first: on start it replays the journal and restarts every open watch.
 
@@ -2248,7 +2248,7 @@ Journal helpers: `memoryJournal()`, `replayJournal(rows)` (the open work: `maker
 
 # Run an autonomous trading agent
 
-> **Legacy v1, retired.** v1 swaps are retired. This page remains as a reference for existing integrations and their records. Do not use these receipt flows for new trades; use the [bundled Solana buy (v2)](#swaps) or [list POA for sale (v2)](#swaps).
+> **Legacy v1, retired.** v1 swaps are retired. Do not use these receipt watchers on v2 offers; v2 has no seller receipt. This page remains as a reference for existing integrations and their records. Do not use these receipt flows for new trades; use the [bundled Solana buy (v2)](#swaps) or [list POA for sale (v2)](#swaps).
 
 An end-to-end setup: an Agent that takes cheap POA offers inside a price band, pays only against verifying receipts, stays inside hard limits, survives restarts and can be stopped at any time. Do it in this order.
 

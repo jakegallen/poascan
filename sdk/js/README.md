@@ -30,7 +30,8 @@ We recommend [Emblem Wallet](https://emblemvault.ai) for both signatures: `npx -
 import { PoascanClient, readV2StatusGate, buildV2PrepareTake, readV2PrepareTake, planV2TakePayment, serializeV2BundledTx,
          buildV2FillEnvelope, signTx, validateV2SignedFill, buildV2SelfCustodyTake, buildV2FeeCheck, readV2FeeCheck } from "@poascan/sdk";
 
-// Send each SDK-built request to POASwap once.
+// Send each SDK-built request to POASwap once, using req.path as built.
+// Public callers no longer need ?wallet=live; SDK 0.10.6 still adds it to some paths for compatibility.
 export async function post(req) {
   const r = await fetch("https://poaswap.io" + req.path, {
     method: req.method,
@@ -64,6 +65,7 @@ export async function bundledBuy({ post, wallet, signer, rpc, approve, offer, ta
   if (!readV2PrepareTake(prepReply).bundledFeeSupported) throw new Error("this offer does not support a bundled v2 payment");
 
   // 3. Plan and serialize the unsigned Solana transaction.
+  // bundledFee: true is required for a bundled buy; without it the plan uses a separate fee transaction.
   const plan = planV2TakePayment(prepReply, { bundledFee: true, payer });
   let { blockhash } = await rpc.getLatestBlockhash();
   let built = serializeV2BundledTx(plan, { recentBlockhash: blockhash, payer });
@@ -175,7 +177,7 @@ minepoa's own docs are the source of truth for every write: [go.md](https://mine
 
 ## Legacy v1 (retired)
 
-v1 swaps are retired. The receipt-based APIs remain in the package for reference and for reading old records; do not use them to start new trades. If you still run one of these watchers, stop it and check its journal for past payments.
+v1 swaps are retired. The receipt-based APIs remain in the package for reference and for reading old records; do not use them to start new trades. Do not use `swapDaemon`, `autoPayReceipts` or `autoSignReceipts` for v2 offers: these watchers wait for a seller receipt, and v2 has none. Track v2 trades by reading the offer. If you still run one of these watchers, stop it and check its journal for past payments.
 
 | Legacy v1 | Reference | Use for v2 |
 | --- | --- | --- |

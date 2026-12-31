@@ -40,7 +40,7 @@ Agents can fetch this whole guide as one plain-text file: <https://poascan.io/do
 
 ## Legacy v1 (retired)
 
-v1 swaps are retired. These pages remain for existing integrations and their records. Do not start new trades with them.
+v1 swaps are retired. These pages remain for existing integrations and their records. Do not start new trades with them, and do not use the v1 receipt watchers (`swapDaemon`, `autoPayReceipts`, `autoSignReceipts`) on v2 offers: they wait for a seller receipt, and v2 has none.
 
 | Legacy page | What was in it |
 | --- | --- |
