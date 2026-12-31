@@ -60,7 +60,7 @@ d = json.loads(b)
 check("load marks served last_good and stale", d["epoch"]["n"] == 181 and d["served"] == "last_good" and d["stale"] is True and d["served_as_of"].endswith("Z"))
 check("too old a copy is not served", S.summary_disk_load(now=time.time() + S.SUMMARY_DISK_MAX_AGE + 5) is None)
 src = open(S.__file__).read()
-check("health sends CDN-Cache-Control no-store", '"Cache-Control": "no-store", "CDN-Cache-Control": "no-store"}))   # 1.26.464' in src)
+check("health sends CDN-Cache-Control no-store", '"Cache-Control": "no-store", "CDN-Cache-Control": "no-store"}, **(_WS51_NOSTORE if _st51 else {})))   # 1.26.464' in src)   # WS51: both no-store headers still present; the WS51 guard only adds Cloudflare-CDN-Cache-Control no-store on a stale-metadata response
 check("summary fallback is never kept at the edge", '"CDN-Cache-Control": "no-store", "Access-Control-Allow-Origin": "*",\n                         "X-API-Version": AG.VERSION, "X-Stale": "true", "X-POAScan-Copy": "last-good"' in src)
 for f in ("poascan/atpreplay.py", "tools/reliability_1209_test.py"):
     t = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", f)).read()

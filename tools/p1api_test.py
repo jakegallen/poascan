@@ -29,7 +29,7 @@ check("at-risk: rows are sliced by offset and the response carries offset and li
 op = AG.openapi() if hasattr(AG, "openapi") else None
 spec = json.dumps(op) if op else open(os.path.join(ROOT, "poascan", "agentapi.py")).read()
 check("OpenAPI: sybil route, uptime incidents, leaderboard limit/offset, at-risk offset, summary lite", all(x in spec for x in ("/api/agents/sybil", "sybilSignals", '"incidents"', '"lite"')))
-check("summary lite: drops cards, frags, feed, pill.pop and is never edge-cached", 'for k in ("cards", "frags", "feed"): d.pop(k, None)' in src and 'if path == "/api/summary" and not lite: hd["CDN-Cache-Control"]' in src)
+check("summary lite: drops cards, frags, feed, pill.pop and is never edge-cached", 'for k in ("cards", "frags", "feed"): d.pop(k, None)' in src and 'if path == "/api/summary" and not lite and not _st51: hd["CDN-Cache-Control"]' in src)   # WS51: the SUMMARY_CDN edge header is still set only for the non-lite summary, and now never for a stale-metadata (busy-fallback) response
 check("leaderboard: paging only when asked", 'if qs.get("limit") or qs.get("offset"):' in src)
 up = SV.api("/api/uptime", {"incidents": ["1"]})
 check("uptime incidents=1 returns a list", isinstance(up[0], list))
