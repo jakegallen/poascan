@@ -250,7 +250,8 @@ SDK_LATEST_R36 = "0.10.4"
 # 0.10.6 (status sdk_latest, embedded quote status, X-POA-SDK-Latest and the 426 body) ONLY with WS38 on. With WS38 off,
 # every older flag combination keeps its current value (0.10.4, 0.10.3, 0.10.2, 0.10.1 or 0.10.0), byte-identical to the
 # base. No SDK code or version changes here; this only controls what the server advertises as latest.
-SDK_LATEST_R40 = "0.10.6"
+# SDK 0.10.7 (documentation-only release) updates the advertised latest; the minimum stays 0.9.4.
+SDK_LATEST_R40 = "0.10.7"
 
 
 def sdk_latest_for(round12=False, hardening=False, r15=False, r16=False, r38=False):
