@@ -444,6 +444,66 @@ def ws47_set_backfill_cursor(cursor, done):
     except Exception:
         return False
 
+def ws47_clear_version(oid):
+    """WS48 fix 3: DELETE a durable version-1 row so the offer returns to unknown + visible, used ONLY when the offer's
+    local evidence no longer confirms v1 (no present non-thin no-v2-marker body from swap_events or tx_detail). NEVER
+    clears a confirmed v2 (sticky) or a non-existent row. Returns True when a durable v1 row was removed (so the caller
+    bumps the classification generation), else False. No-op False with the flag off; never raises."""
+    if not _ws47() or not (isinstance(oid, str) and oid):
+        return False
+    if not ws47_ensure_table():
+        return False
+    try:
+        r = H.q1("SELECT version FROM swap_offer_versions WHERE offer_id=?", (oid,))
+        if not r or r["version"] != 1:
+            return False   # only an existing durable v1 is cleared: a v2 is sticky, an unknown is already clear
+        return H.write("DELETE FROM swap_offer_versions WHERE offer_id=? AND version=1", (oid,)) is not False
+    except Exception:
+        return False
+
+def ws48_repair_cursor():
+    """WS48 fix 4: the resumable re-classification repair cursor as (cursor_offer_id, done), from a local blob, separate
+    from the WS47 backfill cursor (the repair walks ALL swaps rows, not only the unclassified ones). ('', False) when
+    unset or the flag is off. Local only; never raises."""
+    if not _ws47():
+        return ("", False)
+    try:
+        v = H.get_blob("swap_ws48_repair")[0] or {}
+    except Exception:
+        v = {}
+    if not isinstance(v, dict):
+        v = {}
+    return (v.get("cursor") or "", bool(v.get("done")))
+
+def ws48_set_repair_cursor(cursor, done):
+    """WS48 fix 4: persist the re-classification repair cursor + done flag so a restart resumes where it left off. No-op
+    with the flag off. Never raises."""
+    if not _ws47():
+        return False
+    try:
+        return H.put_blob("swap_ws48_repair", {"cursor": cursor or "", "done": bool(done)}) is not False
+    except Exception:
+        return False
+
+def ws47_version_counts():
+    """WS48 fix 5 (read-only, LOCAL batched reads, NO upstream): {confirmed_v1, confirmed_v2, unknown} across the durable
+    swap_offer_versions table and the swaps set (unknown = a swaps row with no durable row). Zeros off-flag or when the
+    durable table does not exist. Never raises."""
+    out = {"confirmed_v1": 0, "confirmed_v2": 0, "unknown": 0}
+    if not ws47_ensure_table():
+        return out
+    try:
+        for r in H.q("SELECT version, COUNT(*) AS n FROM swap_offer_versions GROUP BY version"):
+            if r["version"] == 1:
+                out["confirmed_v1"] = r["n"]
+            elif r["version"] == 2:
+                out["confirmed_v2"] = r["n"]
+        u = H.q1("SELECT COUNT(*) AS n FROM swaps WHERE offer_id NOT IN (SELECT offer_id FROM swap_offer_versions)")
+        out["unknown"] = (u or {}).get("n") or 0
+    except Exception:
+        return out
+    return out
+
 def fill_conflict(offer_id, fill_txid):
     """WS46 item 2: True when recording this fill for this offer would conflict, so the guarded write must be skipped:
     the swaps row or a durable node-fill row for THIS offer already names a DIFFERENT fill txid, or the SAME fill txid is

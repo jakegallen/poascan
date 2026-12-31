@@ -280,6 +280,33 @@ def swap_ws47_classify(offer_body, fill_body=None, has_node_fill=False, intents_
     """WS47: the pure LOCAL version classification (version, source) or (None, None) for unknown, from the shared helper."""
     from .. import swapv2 as _V2
     return _V2.ws47_classify(offer_body, fill_body, has_node_fill, intents_seen, v2_seen)
+def swap_tx_detail_bodies(oids):
+    """WS48 fix 1: {offer_id: swap-offer body dict} read from POAScan's LOCAL stored tx copy (the tx_detail table that
+    backs GET /api/v1/tx/<id>), for offer ids whose swap-offer body is NOT already in swap_events. BATCHED (one query per
+    400 ids, never per row), LOCAL only (no upstream read, no resolver budget), and unwrapped the SAME way offer_bodies
+    does (store._unwrap: the body envelope of the stored detail). Only a stored swap-offer detail is returned; a missing
+    id, a non-swap-offer type or an unparseable body is absent from the map, so the classifier reads it as unknown. {}
+    when WS47 is off (the WS48 callers are themselves flag-gated) or on any error; never raises. This is the stored tx
+    detail serving as LOCAL offer-body evidence equal to an archived swap-offer body when the swap_events body is absent."""
+    if not swap_ws47_retire_v1_on():
+        return {}
+    ids = [o for o in dict.fromkeys(oids) if isinstance(o, str) and o]
+    if not ids:
+        return {}
+    from . import store as _S
+    out = {}
+    try:
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]
+            ph = ",".join("?" * len(chunk))
+            for r in q("SELECT id, json FROM tx_detail WHERE id IN (%s) AND json_extract(json, '$.type')='swap-offer'" % ph,
+                       tuple(chunk)):
+                b = _S._unwrap(r["json"])
+                if isinstance(b, dict):
+                    out[r["id"]] = b
+    except Exception:
+        return out
+    return out
 def escrow_refunds_result():
     """WS46 item 5: like escrow_refunds(), but distinguishes an EMPTY published set from a FAILED read, as
     (ok, {offer_id: escrow_refund}). Uses the STRICT swaprefund.refund_by_offer_strict, which PROPAGATES the underlying

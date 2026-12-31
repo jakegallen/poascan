@@ -1465,6 +1465,40 @@ WS47_RESOLVER_PER_RUN = 3          # item 2: at most this many NEW upstream read
 WS47_FINAL_MAX_ATTEMPTS = 3        # item 2: a final-state unknown gets at most this many resolver upstream attempts total
 WS47_BACKOFF_BASE_S = 600          # exponential backoff starting at 10 min
 WS47_BACKOFF_MAX_S = 6 * 3600
+WS48_REPAIR_BATCH = 200            # WS48 fix 4: re-classification repair transaction size (LOCAL read + classify per batch, NO upstream read)
+WS48_REPAIR_MAX = 20000           # WS48 fix 4: safety cap on rows examined in one straight-through repair pass (resumes next cycle beyond it)
+
+# WS48 fix 5: in-memory process counters surfaced on /api/v1/swaps/diagnostics (swap_ws47) when WS47 is on. Read-only
+# copies; zeros on a fresh process and off-flag (the passes that update them only run under the WS47 flag).
+_WS47_CTR = {"resolver_reads_last_cycle": 0, "resolver_reads_total": 0, "resolver_retries": 0,
+             "backfill_classified": 0, "reclassified_from_tx_detail": 0, "unarchived_unsupported_v1": 0}
+
+def ws47_counters():
+    """WS48 fix 5 (read-only): a copy of the WS47/WS48 indexer counters for the swap_ws47 diagnostics block. Never raises."""
+    return dict(_WS47_CTR)
+
+def _ws47_merged_bodies(ids, bodies):
+    """WS48 fix 1: the offer-body map for LOCAL classification with the stored tx_detail body as a FALLBACK source. The
+    pre-fetched swap_events `bodies` WIN (a present swap_events body is never downgraded by a conflicting tx_detail); for
+    ids with NO swap_events swap-offer body, read the stored tx_detail body through the BATCHED host hook and fill the gap,
+    so an offer whose confirmed v1 body lives only in POAScan's tx copy is classified locally with NO upstream read and NO
+    resolver budget. Returns (merged_bodies, tx_detail_ids) where tx_detail_ids is the set of ids whose body came from
+    tx_detail (for the reclassified counter). Never raises past its guards."""
+    merged = dict(bodies)
+    td_ids = set()
+    miss = [o for o in ids if o not in merged]
+    fn = getattr(H, "swap_tx_detail_bodies", None)
+    if not miss or fn is None:
+        return merged, td_ids
+    try:
+        td = fn(miss) or {}
+    except Exception:
+        td = {}
+    for oid, b in td.items():
+        if oid not in merged and isinstance(b, dict):
+            merged[oid] = b
+            td_ids.add(oid)
+    return merged, td_ids
 
 def _ws47_seen_v2(oid):
     """True when this offer is remembered v2 in-process (api._V2_SEEN). Local only; False on any error."""
@@ -1509,12 +1543,17 @@ def _ws47_backfill(now):
             _S.ws47_set_backfill_cursor("", True)   # sweep complete: wrap so a later cycle re-scans the tail for new/late-settleable offers
             break
         ids = [r["offer_id"] for r in rows]
-        bodies = _S.offer_bodies(ids); fbodies = _S.fill_bodies(ids); nf = _S.node_fills(ids)
+        bodies, td_ids = _ws47_merged_bodies(ids, _S.offer_bodies(ids))   # WS48 fix 1: the stored tx_detail body is LOCAL evidence when swap_events has none
+        fbodies = _S.fill_bodies(ids); nf = _S.node_fills(ids)
         changed = False   # nit 2: bump the durable-classification generation ONCE per committed batch, and only when a
         for oid in ids:   # row actually changed, so a no-op backfill batch does not churn the cache version / ETags
             v, src = _ws47_classify_one(oid, bodies.get(oid), fbodies.get(oid), oid in nf)
             if v in (1, 2) and _S.ws47_record(oid, v, "backfill:" + (src or ""), now, bump=False):
                 changed = True
+                if oid in td_ids:   # WS48 fix 5: classified from the stored tx copy (swap_events had no offer body)
+                    _WS47_CTR["reclassified_from_tx_detail"] += 1
+                else:
+                    _WS47_CTR["backfill_classified"] += 1
             cursor = oid
             processed += 1
         _S.ws47_set_backfill_cursor(cursor, False)
@@ -1578,7 +1617,9 @@ def _ws47_resolver(now):
         return 0
     FINAL = ("filled", "cancelled", "expired", "delisted", "refunded")
     ids = [r["offer_id"] for r in rows]
-    bodies = _S.offer_bodies(ids); fbodies = _S.fill_bodies(ids); nf = _S.node_fills(ids)
+    bodies, _td = _ws47_merged_bodies(ids, _S.offer_bodies(ids))   # WS48 fix 1: a locally-settleable row (incl. a tx_detail-only body) is confirmed here first, for free, and never consumes resolver budget
+    fbodies = _S.fill_bodies(ids); nf = _S.node_fills(ids)
+    _WS47_CTR["resolver_reads_last_cycle"] = 0   # WS48 fix 5: reset the per-cycle read gauge (stays 0 when nothing is read this cycle)
     pend = []
     changed = False   # nit 2: one durable-classification generation bump per resolver run, only when a row changed
     for r in rows:
@@ -1607,6 +1648,7 @@ def _ws47_resolver(now):
             break
         oid = r["offer_id"]; pr = probes.get(oid) or {}
         attempts = pr.get("attempts") or 0
+        _retry = attempts > 0   # WS48 fix 5: a read against an already-probed offer counts as a resolver retry
         is_final = r["status"] in FINAL
         if is_final and attempts >= WS47_FINAL_MAX_ATTEMPTS:
             continue                                   # final unknown already at the cap: no further resolver reads, stays visible
@@ -1621,6 +1663,9 @@ def _ws47_resolver(now):
                     break                               # nit 3: the final cap counts EVERY upstream read; re-checked before each read in the visit
                 raw = _ws47_upstream_read(kind, oid)
                 used += 1                               # every upstream request counts (even a second for the same offer)
+                _WS47_CTR["resolver_reads_total"] += 1   # WS48 fix 5: cumulative upstream reads; _retry counts a read against a previously-probed offer
+                if _retry:
+                    _WS47_CTR["resolver_retries"] += 1
                 attempts += 1
                 _S.ws47_record_probe(oid, now, _ws47_backoff(attempts - 1, now), is_final)   # nit 3: ONE probe attempt PER upstream read, so the 3-attempt total truly bounds a final offer's upstream reads
                 v, src = _ws47_classify_upstream(oid, kind, raw, bodies.get(oid), fbodies.get(oid), oid in nf)
@@ -1630,9 +1675,68 @@ def _ws47_resolver(now):
             break                                       # Busy/Shed/429: stop the resolver for this cycle (no probe write on the shed)
         if settled and _S.ws47_record(oid, settled[0], "resolver:" + (settled[1] or ""), now, bump=False):
             changed = True
+    _WS47_CTR["resolver_reads_last_cycle"] = used   # WS48 fix 5: the reads used this cycle (always <= WS47_RESOLVER_PER_RUN)
     if changed:
         _S.ws47_bump_gen()
     return used
+
+def _ws48_repair(now):
+    """WS48 fixes 3 + 4 (only called with the flag on): the SAFE re-classification repair over rows already stored wrong.
+    A LOCAL backfill, NO upstream read and no burst: consecutive ~200-row batches walked from a resumable cursor over the
+    whole swaps set (separate from the WS47 backfill cursor). For an UNCLASSIFIED row it applies fix 1 (classify from local
+    evidence INCLUDING the stored tx_detail body) and records a confirmed v1/v2. For a durable V1 row it applies fix 3: a
+    durable v1 stays archived ONLY when local evidence still confirms v1 (a present non-thin no-v2-marker body from
+    swap_events OR tx_detail); with NO such confirming body the durable v1 is CLEARED so the offer is unknown + visible
+    again (a served version 1, a missing/thin body, a 404 or a release receipt alone is NOT a confirmation); a local v2
+    body upgrades it (sticky). A durable v2 is NEVER touched. Does NOT reset the resolver attempt ledger and issues NO
+    resolver/upstream read. Bumps the classification generation ONCE per committed batch, and ONLY when at least one
+    classification changed, so a no-op batch does not churn the cache version / ETags. Never raises past each guard."""
+    from . import store as _S
+    if not _ws47_ix():
+        return 0
+    _S.ws47_ensure_table()
+    cursor, _done = _S.ws48_repair_cursor()
+    processed = 0
+    while processed < WS48_REPAIR_MAX:
+        try:
+            rows = H.q("SELECT offer_id FROM swaps WHERE offer_id > ? ORDER BY offer_id LIMIT ?", (cursor, WS48_REPAIR_BATCH))
+        except Exception:
+            break
+        if not rows:
+            _S.ws48_set_repair_cursor("", True)   # sweep complete: wrap so a later cycle re-scans for new/late evidence
+            break
+        ids = [r["offer_id"] for r in rows]
+        vers = _S.ws47_versions(ids)
+        bodies, td_ids = _ws47_merged_bodies(ids, _S.offer_bodies(ids))
+        fbodies = _S.fill_bodies(ids); nf = _S.node_fills(ids)
+        changed = False
+        for oid in ids:
+            dv = vers.get(oid)
+            if dv == 2:
+                cursor = oid; processed += 1; continue   # confirmed v2 is sticky: never re-checked or cleared
+            v, src = _ws47_classify_one(oid, bodies.get(oid), fbodies.get(oid), oid in nf)
+            if dv == 1:
+                if v == 2:
+                    if _S.ws47_record(oid, 2, "ws48_repair:" + (src or ""), now, bump=False):
+                        changed = True   # a local v2 body upgrades the stored v1 (sticky)
+                elif v != 1:
+                    if _S.ws47_clear_version(oid):   # no confirming local body: unarchive back to unknown + visible
+                        changed = True
+                        _WS47_CTR["unarchived_unsupported_v1"] += 1
+                # v == 1: a present non-thin no-v2-marker confirming body (swap_events or tx_detail): stay archived
+            elif v in (1, 2):
+                if _S.ws47_record(oid, v, "ws48_repair:" + (src or ""), now, bump=False):
+                    changed = True
+                    if oid in td_ids:
+                        _WS47_CTR["reclassified_from_tx_detail"] += 1
+                    else:
+                        _WS47_CTR["backfill_classified"] += 1
+            cursor = oid
+            processed += 1
+        _S.ws48_set_repair_cursor(cursor, False)
+        if changed:
+            _S.ws47_bump_gen()
+    return processed
 
 def job_swaps():
     now = int(time.time())
@@ -1658,9 +1762,11 @@ def job_swaps():
             from . import store as _SW46
             _SW46.ws46_prune(now)
         except Exception as e: log.warning("ws46 prune: %s", type(e).__name__)
-    if _ws47_ix():   # WS47 item 2 (flag off: skipped, byte-identical): local bulk backfill (no upstream read) then the
-        try: _ws47_backfill(now)                     # bounded upstream resolver (<= 3 new reads/cycle) over still-unknown offers
+    if _ws47_ix():   # WS47 item 2 (flag off: skipped, byte-identical): local bulk backfill (no upstream read), the WS48
+        try: _ws47_backfill(now)                     # re-classification repair (local, no upstream), then the bounded
         except Exception as e: log.warning("ws47 backfill: %s", type(e).__name__)
+        try: _ws48_repair(now)                       # upstream resolver (<= 3 new reads/cycle) over still-unknown offers
+        except Exception as e: log.warning("ws48 repair: %s", type(e).__name__)
         try: _ws47_resolver(now)
         except Exception as e: log.warning("ws47 resolver: %s", type(e).__name__)
     try: job_node_states(now)

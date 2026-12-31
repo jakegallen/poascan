@@ -498,10 +498,25 @@ def _epoch_href(epoch, segment=None):
         q = f"?segment={int(segment)}"
     return f"/epoch/{int(epoch)}{q}"
 
+def _ws47_refunds(rows):
+    """WS48 fix 2 (flag off: identity, byte-identical): route the Escrow refunds rows through the SAME shared durable
+    confirmed-v1 exclusion (swapclient.ws47_archived_ids) BEFORE grouping, counting and pagination, so an archived
+    confirmed-v1 offer is dropped from the card exactly as the API list / quote / stats drop it. Unknown and confirmed v2
+    refunds stay; a direct /tx link to an archived offer still resolves (the detail stays 200 archived:true). Refund
+    RECORDS are never deleted. Reuses the shared predicate, not a parallel check. Never raises."""
+    try:
+        from . import swapclient as SC
+        arch = SC.ws47_archived_ids([r.get("offer") for r in rows if isinstance(r, dict)])
+        if not arch:
+            return rows
+        return [r for r in rows if not (isinstance(r, dict) and r.get("offer") in arch)]
+    except Exception:
+        return rows
+
 def refunds_card(offset=0):
     """Escrow refunds grouped per close. Offer links to /tx; a refund txid links to the explorer when present."""
     from .govhub import pager
-    all_rows = _all_refunds()
+    all_rows = _ws47_refunds(_all_refunds())   # WS48 fix 2 (flag off: identity): drop archived confirmed v1 BEFORE counting/grouping/pagination
     total = len(all_rows)
     off = max(0, int(offset or 0))
     if total and off >= total:
