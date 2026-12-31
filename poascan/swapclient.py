@@ -78,6 +78,16 @@ def ws47_filter(rows, version=None):
         return _SW.ws47_filter(rows, version)
     except Exception:
         return rows
+def ws47_archived_ids(oids):
+    """WS48 fix 2: the shared durable ARCHIVED (confirmed v1) offer-id set (swap.ws47_archived_ids), exposed through the
+    API client so the server-rendered Escrow refunds card (swaprefund) reaches it WITHOUT importing the swap package
+    directly (the top-level boundary only lets the client/server/db/indexer/faq/views reach the swap module). An empty set
+    off-flag or on any error, so the refund card stays byte-identical when WS47 is off."""
+    try:
+        from . import swap as _SW
+        return _SW.ws47_archived_ids(oids)
+    except Exception:
+        return frozenset()
 def offer(oid):
     """/api/v1/swaps/<offer_id>: {offer, events} or None."""
     try: return _call("/swaps/" + oid) if oid else None

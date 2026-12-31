@@ -634,6 +634,46 @@ def ws47_mark_archived_detail(body):
     out = dict(body); out["offer"] = out_offer
     return out
 
+def ws47_archived_ids(oids):
+    """WS48 fix 2: the ARCHIVED (durable confirmed v1) subset of these offer ids, through the store's shared durable
+    archived-ids read. frozenset() off-flag or on error. ONE batched read, never per-row. The exported door the Escrow
+    refunds card reaches (via swapclient) so it excludes the SAME confirmed-v1 set the list/quote/stats exclusion uses."""
+    if not _ws47():
+        return frozenset()
+    try:
+        return S.ws47_archived_ids(oids)
+    except Exception:
+        return frozenset()
+
+def ws47_stats():
+    """WS48 fix 5 (read-only, NO upstream read; counts via batched LOCAL reads): the swap_ws47 diagnostics block when WS47
+    is on, else None so /api/v1/swaps/diagnostics stays byte-identical off-flag. confirmed_v1 / confirmed_v2 / unknown and
+    archived (= confirmed v1) from the durable table + swaps set; resolver_reads_last_cycle (always <= the per-cycle cap),
+    resolver_reads_total, resolver_retries, backfill_classified, reclassified_from_tx_detail and unarchived_unsupported_v1
+    from the indexer's in-memory process counters. Never raises."""
+    if not _ws47():
+        return None
+    out = {"confirmed_v1": 0, "confirmed_v2": 0, "unknown": 0, "archived": 0,
+           "resolver_reads_last_cycle": 0, "resolver_reads_total": 0, "resolver_retries": 0,
+           "backfill_classified": 0, "reclassified_from_tx_detail": 0, "unarchived_unsupported_v1": 0}
+    try:
+        c = S.ws47_version_counts()
+        out["confirmed_v1"] = c.get("confirmed_v1", 0)
+        out["confirmed_v2"] = c.get("confirmed_v2", 0)
+        out["unknown"] = c.get("unknown", 0)
+        out["archived"] = out["confirmed_v1"]
+    except Exception:
+        pass
+    try:
+        from . import indexer as _I
+        ctr = _I.ws47_counters()
+        for k in ("resolver_reads_last_cycle", "resolver_reads_total", "resolver_retries",
+                  "backfill_classified", "reclassified_from_tx_detail", "unarchived_unsupported_v1"):
+            out[k] = ctr.get(k, 0)
+    except Exception:
+        pass
+    return out
+
 def ws46_on():
     """WS46: the server's diag gate (item 7 adds swap_ws46 to /api/v1/swaps/diagnostics only when BOTH WS45 and WS46 are
     on). Mirrors _ws46(); exported so server.py can gate the diag body without reaching into the swap module internals."""

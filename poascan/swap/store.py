@@ -274,6 +274,13 @@ _WS47_VER_SQL = ("CREATE TABLE IF NOT EXISTS swap_offer_versions(offer_id TEXT P
                  "source TEXT NOT NULL, confirmed_ts INTEGER NOT NULL)")
 _WS47_PROBE_SQL = ("CREATE TABLE IF NOT EXISTS swap_version_probe(offer_id TEXT PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0, "
                    "last_at INTEGER, next_at INTEGER, final INTEGER NOT NULL DEFAULT 0, updated INTEGER)")
+# WS48 MUST-FIX: the durable confirm-body table. When the resolver GENUINELY confirms a v1 from the offer's OWN non-thin
+# explorer OFFER body, it persists that body here as LOCAL evidence so the WS48 repair can RE-confirm the v1 with NO upstream
+# read. This STORED evidence (not the bare source string "resolver:offer_body") is what keeps a genuine resolver v1 archived;
+# a durable v1 with no persisted body AND no swap_events/tx_detail body clears to unknown. Lazily created with the other WS47
+# tables only when the flag is on, so an off-flag box never has it and boot is byte-identical to origin/main.
+_WS47_CONFIRM_SQL = ("CREATE TABLE IF NOT EXISTS swap_offer_version_bodies(offer_id TEXT PRIMARY KEY, body TEXT NOT NULL, "
+                     "confirmed_ts INTEGER NOT NULL)")
 _WS47_TABLE = [False]   # per-process: ensured once, so a warm WS47 cycle does not re-run the DDL on every call
 _WS47_GEN = [0]         # per-process durable-classification generation; bumped on every confirmed add/upgrade so the
 # swap cache version, ETags and the WS41 snapshot fold it and a stale 304/snapshot cannot serve a pre-classification copy
@@ -294,6 +301,7 @@ def ws47_ensure_table():
     try:
         H.write(_WS47_VER_SQL)
         H.write(_WS47_PROBE_SQL)
+        H.write(_WS47_CONFIRM_SQL)   # WS48 MUST-FIX: the durable resolver v1 confirm-body evidence table
         _WS47_TABLE[0] = True
     except Exception:
         return False
@@ -326,6 +334,29 @@ def ws47_version(oid):
     if not (isinstance(oid, str) and oid):
         return None
     return ws47_versions([oid]).get(oid)
+
+def ws47_sources(oids):
+    """WS48 MUST-FIX (round 4): {offer_id: source} for the durable confirmed rows of these offers (absent when unknown).
+    The WS48 repair reads the SOURCE to recognise a RESOLVER explorer offer-body v1 ("resolver:offer_body") - a v1 the
+    resolver confirmed from the offer's OWN explorer body, which leaves NO local swap_events/tx_detail body to re-confirm
+    against. A PRE-EXISTING such v1 (persisted before the confirm-body table existed, so it has no persisted body either)
+    STAYS archived UNLESS there is POSITIVE LOCAL evidence against it (a contradicting node/non-swap-offer tx_detail, via
+    host.swap_tx_detail_nonoffer); a non-resolver source (served / bad / book-learned) with no body still clears as before.
+    ONE batched query per 400 ids (never per row). Flag off / no table: {}. Read only, never raises."""
+    if not ws47_ensure_table():
+        return {}
+    ids = [o for o in dict.fromkeys(oids) if isinstance(o, str) and o]
+    if not ids:
+        return {}
+    out = {}
+    try:
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]; ph = ",".join("?" * len(chunk))
+            for r in H.q("SELECT offer_id, source FROM swap_offer_versions WHERE offer_id IN (%s)" % ph, tuple(chunk)):
+                out[r["offer_id"]] = r["source"]
+    except Exception:
+        return out
+    return out
 
 def ws47_archived_ids(oids):
     """WS47 item 3: the subset of these offers that are ARCHIVED (durable confirmed version 1). Unknown and confirmed v2
@@ -443,6 +474,110 @@ def ws47_set_backfill_cursor(cursor, done):
         return H.put_blob("swap_ws47_backfill", {"cursor": cursor or "", "done": bool(done)}) is not False
     except Exception:
         return False
+
+def ws47_clear_version(oid):
+    """WS48 fix 3: DELETE a durable version-1 row so the offer returns to unknown + visible, used ONLY when the offer's
+    local evidence no longer confirms v1 (no present non-thin no-v2-marker body from swap_events or tx_detail). NEVER
+    clears a confirmed v2 (sticky) or a non-existent row. Returns True when a durable v1 row was removed (so the caller
+    bumps the classification generation), else False. No-op False with the flag off; never raises."""
+    if not _ws47() or not (isinstance(oid, str) and oid):
+        return False
+    if not ws47_ensure_table():
+        return False
+    try:
+        r = H.q1("SELECT version FROM swap_offer_versions WHERE offer_id=?", (oid,))
+        if not r or r["version"] != 1:
+            return False   # only an existing durable v1 is cleared: a v2 is sticky, an unknown is already clear
+        return H.write("DELETE FROM swap_offer_versions WHERE offer_id=? AND version=1", (oid,)) is not False
+    except Exception:
+        return False
+
+def ws47_record_confirm_body(oid, body, now=None):
+    """WS48 MUST-FIX: persist the present non-thin OFFER body that GENUINELY confirmed a durable v1 (the resolver's own
+    explorer offer body), as LOCAL evidence so the WS48 repair can RE-confirm the v1 with NO upstream read. This stored
+    evidence - NOT the bare source string - is what distinguishes a genuine resolver v1 (re-confirms from this body, stays
+    archived, no loop) from an unsupported mark with no body (clears to unknown). Written ONLY on the resolver/upstream
+    write path; the repair never writes here. Idempotent upsert keyed by offer id. No-op False off-flag, on a bad id, or a
+    non-dict body; never raises."""
+    if not _ws47() or not (isinstance(oid, str) and oid) or not isinstance(body, dict):
+        return False
+    if not ws47_ensure_table():
+        return False
+    now = int(time.time() if now is None else now)
+    try:
+        return H.write("INSERT INTO swap_offer_version_bodies(offer_id, body, confirmed_ts) VALUES(?,?,?) "
+                       "ON CONFLICT(offer_id) DO UPDATE SET body=excluded.body, confirmed_ts=excluded.confirmed_ts",
+                       (oid, json.dumps(body), now)) is not False
+    except Exception:
+        return False
+
+def ws47_confirm_bodies(oids):
+    """WS48 MUST-FIX: {offer_id: offer body dict} of the PERSISTED resolver v1 confirm-bodies for these offers (absent when
+    none). The WS48 repair feeds this as LOCAL offer-body evidence so a genuine resolver-confirmed v1 re-confirms with NO
+    upstream read, while a durable v1 with no persisted body (and no swap_events/tx_detail body) clears. ONE batched query
+    per 400 ids (never per row). Flag off / no table: {}. Read only, never raises."""
+    if not ws47_ensure_table():
+        return {}
+    ids = [o for o in dict.fromkeys(oids) if isinstance(o, str) and o]
+    if not ids:
+        return {}
+    out = {}
+    try:
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]; ph = ",".join("?" * len(chunk))
+            for r in H.q("SELECT offer_id, body FROM swap_offer_version_bodies WHERE offer_id IN (%s)" % ph, tuple(chunk)):
+                try:
+                    b = json.loads(r["body"] or "")
+                except (ValueError, TypeError):
+                    b = None
+                if isinstance(b, dict):
+                    out[r["offer_id"]] = b
+    except Exception:
+        return out
+    return out
+
+def ws48_repair_cursor():
+    """WS48 fix 4: the resumable re-classification repair cursor as (cursor_offer_id, done), from a local blob, separate
+    from the WS47 backfill cursor (the repair walks ALL swaps rows, not only the unclassified ones). ('', False) when
+    unset or the flag is off. Local only; never raises."""
+    if not _ws47():
+        return ("", False)
+    try:
+        v = H.get_blob("swap_ws48_repair")[0] or {}
+    except Exception:
+        v = {}
+    if not isinstance(v, dict):
+        v = {}
+    return (v.get("cursor") or "", bool(v.get("done")))
+
+def ws48_set_repair_cursor(cursor, done):
+    """WS48 fix 4: persist the re-classification repair cursor + done flag so a restart resumes where it left off. No-op
+    with the flag off. Never raises."""
+    if not _ws47():
+        return False
+    try:
+        return H.put_blob("swap_ws48_repair", {"cursor": cursor or "", "done": bool(done)}) is not False
+    except Exception:
+        return False
+
+def ws47_version_counts():
+    """WS48 fix 5 (read-only, LOCAL batched reads, NO upstream): {confirmed_v1, confirmed_v2, unknown} across the durable
+    swap_offer_versions table and the swaps set (unknown = a swaps row with no durable row). Zeros off-flag or when the
+    durable table does not exist. Never raises."""
+    out = {"confirmed_v1": 0, "confirmed_v2": 0, "unknown": 0}
+    if not ws47_ensure_table():
+        return out
+    try:
+        for r in H.q("SELECT version, COUNT(*) AS n FROM swap_offer_versions GROUP BY version"):
+            if r["version"] == 1:
+                out["confirmed_v1"] = r["n"]
+            elif r["version"] == 2:
+                out["confirmed_v2"] = r["n"]
+        u = H.q1("SELECT COUNT(*) AS n FROM swaps WHERE offer_id NOT IN (SELECT offer_id FROM swap_offer_versions)")
+        out["unknown"] = (u or {}).get("n") or 0
+    except Exception:
+        return out
+    return out
 
 def fill_conflict(offer_id, fill_txid):
     """WS46 item 2: True when recording this fill for this offer would conflict, so the guarded write must be skipped:
