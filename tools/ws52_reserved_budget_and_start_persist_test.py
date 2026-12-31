@@ -35,7 +35,7 @@ os.environ.update(
 os.environ["POASCAN_WS52_RESERVED_BUDGET_S"] = "0.3"
 
 from poascan import db as _db, htmlcache as HC, analytics as A, views as V, server as SV, agentapi as AG
-from poascan import txlocal as TXL, indexer as I
+from poascan import txlocal as TXL, indexer as I, segments as SG
 _db.init()
 
 fails = []
@@ -140,6 +140,27 @@ check("/agents over budget, no copy yet", HC.last(K_AG) is None and "/agents" in
 gate2.set(); time.sleep(0.4)
 check("a late success with no newer copy stores the result", HC.last(K_AG) == "<html>LATE-AGENTS</html>")
 
+# MF1 (HIGH): the worker renders in BACKGROUND mode, so its cold render takes the bounded _bg_heavy slot, not a visitor
+# _heavy slot unbounded (the Dec 31 jam). _background() must run at the top of the worker, before render_path.
+reset_hc()
+bg_seen = []
+def rp_bg(path, qs):
+    bg_seen.append(getattr(A._bg, "on", False)); return "<html>bg</html>"
+HC._ws52_reserved_render_budgeted(rp_bg, seg, "/chain", None)
+time.sleep(0.2)
+check("MF1: the reserved worker runs in background mode (uses _bg_heavy, never the visitor _heavy pool)", bg_seen == [True])
+
+# SF5: a set stop event shortcuts the over-budget wait, so SIGTERM is not delayed up to the budget
+os.environ["POASCAN_WS52_RESERVED_BUDGET_S"] = "5"
+reset_hc()
+g5 = threading.Event(); stop5 = threading.Event(); stop5.set()
+def block5(p, q): g5.wait(5.0); return "<html>x</html>"
+t0 = time.time()
+HC._ws52_reserved_render_budgeted(block5, seg, "/chain", None, stop5)
+check("SF5: a set stop event ends the over-budget wait fast (clean shutdown, not delayed to the budget)", (time.time() - t0) < 1.0)
+g5.set(); time.sleep(0.2)
+os.environ["POASCAN_WS52_RESERVED_BUDGET_S"] = "0.3"
+
 # ------------------------------------------------------------------ Fix 1: multiple reserved pages stuck + caps
 reset_hc(); calls.clear()
 g3 = threading.Event()
@@ -239,6 +260,16 @@ page_off = V.ws50_tx_local_page(FILL, lr_final)
 check("flag off: a final local record keeps the WS50 'Final (local copy)' label (byte-identical)", "Final (local copy)" in page_off)
 ws52(True)
 
+# ALSO-CHECK: a swap state_label/status that contains Final/Confirmed is scrubbed to Unconfirmed on a local-copy page
+lr_bad = dict(lr_final, swap={"state_label": "Confirmed", "status": "finalized", "offer_id": OFFER})
+pg_bad = V.ws52_tx_local_page(FILL, lr_bad)
+check("ALSO-CHECK: a swap 'Confirmed'/'Finalized' state is scrubbed, page has neither 'Final' nor 'Confirmed'",
+      "Final" not in pg_bad and "Confirmed" not in pg_bad and "Unconfirmed" in pg_bad)
+ws52(False)
+check("flag off: _ws52_safe_state passes the value through (byte-identical)", V._ws52_safe_state("Confirmed") == "Confirmed")
+ws52(True)
+check("flag on: _ws52_safe_state scrubs Final/Confirmed, keeps normal labels", V._ws52_safe_state("Confirmed") == "Unconfirmed" and V._ws52_safe_state("Filled") == "Filled")
+
 # ------------------------------------------------------------------ Fix 3/4: server light path (FakeReq), headers + deadline
 class Hdrs(dict):
     def get(self, k, d=None): return dict.get(self, k, d)
@@ -305,21 +336,49 @@ finally:
     if h2: A._heavy.release()
     V.WS52_LIGHT_DEADLINE_S = _sv
 
+# MF4: a COLD empty analytics cache must NOT start a compute or wait; the light build is cache-only and still serves the
+# local-copy page (freshness falls back to the shell dict, names to empty), never unbounded, never 500, never fallthrough.
+with A._lock:
+    A._cache.clear()
+reset_swaps(); put_offer_final()
+t0 = time.time(); raised = None
+try: handled, sent = light("/tx/" + FILL)
+except Exception as e: raised, handled, sent = e, None, None
+check("MF4: cold empty cache -> light local-copy page still served (cache-only, no compute, no 500, no fallthrough)",
+      raised is None and handled and sent[0] == 200 and (time.time() - t0) < 2.0)
+check("MF4: the light build set cache-only mode and restored it (off after the build)", A._cache_only_on() is False)
+reset_swaps()
+try: handled, sent = light("/tx/" + UNKNOWN)
+except Exception as e: raised, handled, sent = e, None, None
+check("MF4: cold empty cache -> unknown tx still the not-yet-indexed 503 (no compute, no 500)", handled and sent[0] == 503)
+
 # light_deadline sets and restores the absolute thread-local deadline
 _prev = getattr(A._fast, "until", None)
 with A.light_deadline(1.0):
     check("light_deadline sets _fast.until", getattr(A._fast, "until", None) is not None)
 check("light_deadline restores _fast.until on exit", getattr(A._fast, "until", None) == _prev)
 
-# ------------------------------------------------------------------ Fix 4: backoff address link via views.tx() (?address= passed through)
-V.REQ.qs = {}
+# ------------------------------------------------------------------ Fix 4 / MF3: backoff address link via views.tx() (local -> ?address= -> same-origin Referer)
+V.REQ.qs = {}; V.REQ.ref_addr = None
 check("_ws52_tx_page_address: no address known -> None", V._ws52_tx_page_address(UNKNOWN) is None)
 V.REQ.qs = {"address": [TAKER]}
 check("_ws52_tx_page_address: valid ?address= -> that address", V._ws52_tx_page_address(UNKNOWN) == TAKER)
 V.REQ.qs = {"address": ["poa1BAD!!!"]}
 check("_ws52_tx_page_address: malformed ?address -> None", V._ws52_tx_page_address(UNKNOWN) is None)
+V.REQ.qs = {}; V.REQ.ref_addr = TAKER
+check("_ws52_tx_page_address: same-origin Referer address (REQ.ref_addr) is the 3rd fallback", V._ws52_tx_page_address(UNKNOWN) == TAKER)
+V.REQ.ref_addr = None
 
-# drive views.tx() on the BACKOFF path (not halted): it must pass the ?address= through to the not-yet-indexed page
+# MF3: the server resolves the same-origin Referer address (views has no request headers). Unit-test the handler helper.
+def ref_addr(headers):
+    fr = FakeReq("/tx/" + UNKNOWN, headers); return SV.H._ws52_referer_address(fr)
+check("MF3 _ws52_referer_address: same-origin Referer to /address/<poa1> -> the address",
+      ref_addr({"Host": "poascan.io", "Referer": "https://poascan.io/address/" + TAKER}) == TAKER)
+check("MF3 _ws52_referer_address: external Referer -> None", ref_addr({"Host": "poascan.io", "Referer": "https://evil.example/address/" + TAKER}) is None)
+check("MF3 _ws52_referer_address: malformed Referer path -> None", ref_addr({"Host": "poascan.io", "Referer": "https://poascan.io/address/poa1BAD!!!"}) is None)
+check("MF3 _ws52_referer_address: no Referer -> None", ref_addr({"Host": "poascan.io"}) is None)
+
+# drive views.tx() on the BACKOFF path (not halted): it passes the resolved address (query OR stashed Referer) through
 _save_hard = os.environ.get("POASCAN_PRE_MAINNET_HARDENING")
 os.environ["POASCAN_PRE_MAINNET_HARDENING"] = "0"   # drive the plain tx() read path (no cap_upstream); WS50/WS52 branch unchanged
 I.halted = lambda tpl, now=None: None       # backoff, not halted
@@ -331,18 +390,20 @@ def _busy_gtd(t, node=True, allow_fetch=True):
 I.get_tx_detail = _busy_gtd
 reset_swaps()
 try:
-    V.REQ.qs = {"address": [TAKER]}
+    V.REQ.qs = {"address": [TAKER]}; V.REQ.ref_addr = None
     r = V.tx(UNKNOWN)
-    ok_link = isinstance(r, tuple) and r[0] == 503 and ("/address/" + TAKER) in r[1]
-    check("backoff views.tx(): valid ?address= -> the 503 page links to that address", ok_link)
-    V.REQ.qs = {"address": ["poa1BAD!!!"]}
+    check("backoff views.tx(): valid ?address= -> the 503 page links to that address", isinstance(r, tuple) and r[0] == 503 and ("/address/" + TAKER) in r[1])
+    V.REQ.qs = {}; V.REQ.ref_addr = TAKER   # only a same-origin Referer (no ?address=): link must still appear (MF3)
+    r = V.tx(UNKNOWN)
+    check("backoff views.tx(): same-origin Referer only (no ?address=) -> the 503 page links to that address", isinstance(r, tuple) and r[0] == 503 and ("/address/" + TAKER) in r[1])
+    V.REQ.qs = {"address": ["poa1BAD!!!"]}; V.REQ.ref_addr = None
     r = V.tx(UNKNOWN)
     check("backoff views.tx(): malformed ?address -> no link", isinstance(r, tuple) and r[0] == 503 and "/address/" not in r[1])
-    V.REQ.qs = {}
+    V.REQ.qs = {}; V.REQ.ref_addr = None
     r = V.tx(UNKNOWN)
     check("backoff views.tx(): no address -> no link, exact message kept", isinstance(r, tuple) and r[0] == 503 and "/address/" not in r[1] and "Still being indexed" in r[1])
 finally:
-    I.get_tx_detail = _orig_gtd; V.REQ.qs = {}
+    I.get_tx_detail = _orig_gtd; V.REQ.qs = {}; V.REQ.ref_addr = None
     if _save_hard is not None: os.environ["POASCAN_PRE_MAINNET_HARDENING"] = _save_hard
     I.halted = lambda tpl, now=None: {"text": "halted", "until": int(time.time()) + 3600}
     I.route_open = lambda rid="tx_lookup": False
@@ -359,48 +420,60 @@ class RecH:
     def __init__(self, path="/api/epoch-records", cmd="GET"):
         self.command = cmd; self.path = path; self.headers = Hdrs({}); self.sent = None
     def _path_only(self): return self.path.split("?")[0]
-    def _norm(self): return self._path_only()
+    def _norm(self):   # mirror H._norm: /api/v1/... is the same route as /api/...
+        p = self._path_only()
+        return ("/api" + p[len("/api/v1"):]) if (p == "/api/v1" or p.startswith("/api/v1/")) else p
     def send(self, status, body=b"", ct="application/json", extra=None):
         self.sent = (status, body if isinstance(body, str) else str(body), ct, extra or {}); return None
 RecH._ws52_epoch_records_stale = SV.H._ws52_epoch_records_stale
 
 BODY = json.dumps([{"epoch": 180}, {"epoch": 181}])
 MH = {"X-API-Version": "1", "X-Fetched-At": "2026-12-31T04:55:00Z", "X-Stale": "false"}
+SEG = SG.selected()
 ws52_epoch(True)
-SV._WS52_EPOCH_LAST[0] = (BODY, dict(MH))
+SV._WS52_EPOCH_LAST.clear()
+_vkey = SV._ws52_epoch_key(RecH(path="/api/v1/epoch-records"))   # (segment, "/api/v1")
+SV._WS52_EPOCH_LAST[_vkey] = (BODY, dict(MH))
 for cmd in ("GET", "HEAD"):
-    rh = RecH(cmd=cmd); served = rh._ws52_epoch_records_stale()
-    st, body, ct, hd = rh.sent
+    rh = RecH(path="/api/v1/epoch-records", cmd=cmd); served = rh._ws52_epoch_records_stale()
+    st, body, ct, hd = rh.sent if rh.sent else (None, None, None, {})
     check(f"[{cmd}] epoch-records stale shed: 200 last body, X-Stale, 3 no-store, original fetched_at kept",
           served and st == 200 and body == BODY and hd.get("X-Stale") == "true" and all(hd.get(h) == "no-store" for h in NOSTORE)
           and hd.get("X-Fetched-At") == MH["X-Fetched-At"] and "max-age" not in json.dumps(hd))
-check("epoch-records stale shed does not mutate the stored stamp", SV._WS52_EPOCH_LAST[0][1]["X-Stale"] == "false")
+check("epoch-records stale shed does not mutate the stored stamp", SV._WS52_EPOCH_LAST[_vkey][1]["X-Stale"] == "false")
+# MF2: a capture under one segment must NOT be served to a different segment, nor across the /api vs /api/v1 prefix
+SV._WS52_EPOCH_LAST.clear(); SV._WS52_EPOCH_LAST[(SEG + 1, "/api/v1")] = (BODY, dict(MH))
+rh = RecH(path="/api/v1/epoch-records"); check("MF2: a different-segment capture is NOT served (falls through to 503)", rh._ws52_epoch_records_stale() is False)
+SV._WS52_EPOCH_LAST.clear(); SV._WS52_EPOCH_LAST[(SEG, "/api")] = (BODY, dict(MH))
+rh = RecH(path="/api/v1/epoch-records"); check("MF2: a different-prefix capture is NOT served (falls through to 503)", rh._ws52_epoch_records_stale() is False)
 # a paged / from read keeps the 503 (no stored copy for it)
-rh = RecH(path="/api/epoch-records?from=5"); check("epoch-records paged read falls through to 503 (not served stale)", rh._ws52_epoch_records_stale() is False)
+SV._WS52_EPOCH_LAST[_vkey] = (BODY, dict(MH))
+rh = RecH(path="/api/v1/epoch-records?from=5"); check("epoch-records paged read falls through to 503 (not served stale)", rh._ws52_epoch_records_stale() is False)
 # no stored copy -> fall through to today's 503
-SV._WS52_EPOCH_LAST[0] = None
-rh = RecH(); check("epoch-records no stored copy -> 503 fall-through", rh._ws52_epoch_records_stale() is False)
+SV._WS52_EPOCH_LAST.clear()
+rh = RecH(path="/api/v1/epoch-records"); check("epoch-records no stored copy -> 503 fall-through", rh._ws52_epoch_records_stale() is False)
 # flag off: epoch-records shedding stays byte-identical even with WS52 on
 ws52_epoch(False)
 check("epoch flag off: shed interception never runs (byte-identical)", SV._ws52_epoch_srv() is False)
 
-# capture: records() remembers the last full body only when the epoch flag is on
+# capture: records() remembers the last full body only when the epoch flag is on, keyed by segment + prefix
 class RecCap:
-    def __init__(self): self.sent = None; self.headers = Hdrs({}); self.path = "/api/v1/epoch-records"
+    def __init__(self, path="/api/v1/epoch-records"): self.sent = None; self.headers = Hdrs({}); self.path = path
     def send(self, status, body=b"", ct="application/json", extra=None): self.sent = (status, body, ct, extra or {}); return None
     def _seg_explicit(self): return False
+    def _path_only(self): return self.path.split("?")[0]
     cond = SV.H.cond
     records = SV.H.records
     _ws51_meta_busy = SV.H._ws51_meta_busy
 AG._META[1] = dict(api_version="1", source_height=10, checkpoint=9, epoch=2, node_as_of="t", fetched_at="2026-12-31T05:00:00Z", stale=False)
 AG._META[0] = time.time()
-ws52_epoch(False); SV._WS52_EPOCH_LAST[0] = None
+ws52_epoch(False); SV._WS52_EPOCH_LAST.clear()
 RecCap().records("/api/epoch-records", {}, "json")
-check("epoch flag off: records() does NOT capture a last body (byte-identical)", SV._WS52_EPOCH_LAST[0] is None)
+check("epoch flag off: records() does NOT capture a last body (byte-identical)", len(SV._WS52_EPOCH_LAST) == 0)
 ws52_epoch(True)
 RecCap().records("/api/epoch-records", {}, "json")
-check("epoch flag on: records() captures the last full body for the shed", SV._WS52_EPOCH_LAST[0] is not None and isinstance(SV._WS52_EPOCH_LAST[0][0], (str, bytes)))
-ws52_epoch(False); SV._WS52_EPOCH_LAST[0] = None
+check("epoch flag on: records() captures the last full body keyed by segment + prefix", len(SV._WS52_EPOCH_LAST) == 1 and isinstance(next(iter(SV._WS52_EPOCH_LAST.values()))[0], (str, bytes)))
+ws52_epoch(False); SV._WS52_EPOCH_LAST.clear()
 
 # ------------------------------------------------------------------ flag off byte-identical spot checks
 ws52(False)

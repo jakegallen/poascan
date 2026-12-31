@@ -1222,7 +1222,7 @@ def reserved_loop(render_path, seg=lambda: None, stop=None, reset=None):
     for p in _ws51_boot_order(seg):
         if stop and stop.is_set():
             return
-        did = _reserved_render_one(render_path, seg, p, reset)
+        did = _reserved_render_one(render_path, seg, p, reset, stop)
         if did:
             _ws51_checkpoint_reserved(p)
     while not (stop and stop.is_set()):
@@ -1231,7 +1231,7 @@ def reserved_loop(render_path, seg=lambda: None, stop=None, reset=None):
         for p in RESERVED_PATHS:   # /start and / first
             if stop and stop.is_set():
                 return
-            did = _reserved_render_one(render_path, seg, p, reset)
+            did = _reserved_render_one(render_path, seg, p, reset, stop)
             if did:
                 _ws51_checkpoint_reserved(p)
         try:
@@ -1430,14 +1430,14 @@ def _ws52_store_if_newer(k, html, ts):
             return False   # a newer (or equal) copy is already stored: keep it
     return bool(put(k, html, now=ts))
 
-def _reserved_render_one(render_path, seg, path, reset=None):
+def _reserved_render_one(render_path, seg, path, reset=None, stop=None):
     """WS52 fix 1: render one reserved page on a worker with a time budget (the flag on), so a stuck render never blocks
     the reserved loop thread; the original inline WS51 render (byte-identical) when the flag is off."""
     if ws52_on():
-        return _ws52_reserved_render_budgeted(render_path, seg, path, reset)
+        return _ws52_reserved_render_budgeted(render_path, seg, path, reset, stop)
     return _ws51_reserved_render(render_path, seg, path, reset)
 
-def _ws52_reserved_render_budgeted(render_path, seg, path, reset=None):
+def _ws52_reserved_render_budgeted(render_path, seg, path, reset=None, stop=None):
     """WS52 fix 1: render one reserved page on a worker and wait at most the budget. Over budget -> skip for this cycle,
     keep any stored copy (served stale by WS51), bound the outstanding workers (<= 1 per path, <= WS52_OUTSTANDING_MAX
     total), and retry next cycle. Single-flight via _inflight (never a 2nd render of a key whose over-budget render is
@@ -1464,6 +1464,7 @@ def _ws52_reserved_render_budgeted(render_path, seg, path, reset=None):
     state = {"settled": False, "over": False, "ok": False}
     def run():
         ok = False
+        _background()   # WS52 MUST-FIX: the worker is a fresh thread; mark it a background renderer so its cold render takes the bounded _bg_heavy slot (as the WS51 reserved-loop thread did), NOT a visitor _heavy slot unbounded
         try:
             h = render_path(path, qs)
             if isinstance(h, str):
@@ -1500,11 +1501,17 @@ def _ws52_reserved_render_budgeted(render_path, seg, path, reset=None):
                 except Exception as ex: log.warning("htmlcache: ws52 late checkpoint failed (%s)", type(ex).__name__)
             done.set()
     threading.Thread(target=run, daemon=True, name="ws52reserved").start()
-    if done.wait(_ws52_reserved_budget_s()):
+    # WS52 SHOULD-FIX: wait at most the budget, but in short slices tied to `stop`, so a SIGTERM is not delayed up to the
+    # budget by an over-budget render (the worker is a daemon; the process exit reaps it).
+    deadline = time.time() + _ws52_reserved_budget_s()
+    while not done.wait(0.05):
+        if (stop is not None and stop.is_set()) or time.time() >= deadline:
+            break
+    if done.is_set():
         with _ws52_lock:
             return bool(state["ok"] and not state["over"])
     with _ws52_lock:
         if not state["settled"]:
-            state["over"] = True            # over budget: leave the worker running, track it, keep the stale copy
+            state["over"] = True            # over budget (or shutting down): leave the worker running, track it, keep the stale copy
             _ws52_outstanding.add(path)
     return False

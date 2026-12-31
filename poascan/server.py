@@ -475,9 +475,24 @@ def _ws52_epoch_srv():
     except Exception:
         return False
 
-# WS52 fix 5: the last fresh full /api/epoch-records JSON body + its stamp headers, remembered (only when the epoch flag
-# is on) so a heavy-busy shed can serve it stale instead of the plain 503. None until one is captured; off -> never set.
-_WS52_EPOCH_LAST = [None]
+# WS52 fix 5: the last fresh full /api/epoch-records JSON body + its stamp headers, keyed by (segment, api prefix), so a
+# stale copy is only ever served back to a request of the SAME segment and prefix (the body embeds SG.qs() per row url).
+# Remembered only when the epoch flag is on; empty off. Bounded (segments and the two prefixes are few).
+_WS52_EPOCH_LAST = collections.OrderedDict()
+_WS52_EPOCH_LAST_MAX = 16
+
+def _ws52_epoch_key(h):
+    """WS52 fix 5: the (segment, api prefix) key for the epoch-records stale store, from a request handler. The prefix
+    distinguishes /api from /api/v1 so a stale body is never served across either axis."""
+    try:
+        seg = SG.selected()
+    except Exception:
+        seg = None
+    try:
+        pfx = "/api/v1" if (h._path_only() or "").startswith("/api/v1") else "/api"
+    except Exception:
+        pfx = "/api"
+    return (seg, pfx)
 
 # WS51 fix 2: the reserved-pages cycle stop event (None when the flag is off; no thread is started then).
 _WS51_RESERVED_STOP = None
@@ -2320,7 +2335,9 @@ class H(BaseHTTPRequestHandler):
         if fr is None:
             if fmt == "csv": return self.send(200, to_csv(rows), "text/csv; charset=utf-8", dict(mh, **{"Content-Disposition": 'attachment; filename="api_epoch_records.csv"', "Access-Control-Allow-Origin": "*"}))
             b = RR.canonical(rows)
-            if _ws52_epoch_srv() and not _st51: _WS52_EPOCH_LAST[0] = (b, dict(mh))   # WS52 fix 5 (flag off: never written, byte-identical): the last fresh full epoch-records body + its stamp headers
+            if _ws52_epoch_srv() and not _st51:   # WS52 fix 5 (flag off: never written, byte-identical): the last fresh full epoch-records body + stamp, keyed by segment + prefix
+                _WS52_EPOCH_LAST[_ws52_epoch_key(self)] = (b, dict(mh)); _WS52_EPOCH_LAST.move_to_end(_ws52_epoch_key(self))
+                while len(_WS52_EPOCH_LAST) > _WS52_EPOCH_LAST_MAX: _WS52_EPOCH_LAST.popitem(last=False)
             return self.cond(b, RR.sha256(b), _cc("max-age=60"), mh)
         if not fr.isdigit(): return self.send(400, json.dumps({"error": "from must be a closed epoch number"}), "application/json", mh)
         try: lim = qint(qs, "limit", RR.FROM_MAX, 1, RR.FROM_MAX)
@@ -3108,6 +3125,24 @@ class H(BaseHTTPRequestHandler):
         except Exception:
             pass
         return None
+    def _ws52_referer_address(self):
+        """WS52 fix 4: the poa1 address from a SAME-ORIGIN Referer of /address/<poa1>, validated; None for an external,
+        malformed or absent Referer. The server-rendered /tx backoff page is built by views.tx() (no request headers), so
+        the handler resolves the Referer address here and stashes it on V.REQ.ref_addr for _ws52_tx_page_address to use as
+        the third fallback (after a local related record and a valid ?address=). Read only; never raises out."""
+        try:
+            ref = self.headers.get("Referer") or ""
+            if not ref:
+                return None
+            ru = urllib.parse.urlparse(ref)
+            rh = (ru.hostname or "").lower(); host = (self.headers.get("Host") or "").split(":")[0].lower()
+            if rh and (rh == host or rh in VS.OWN_HOSTS):   # same-origin only; external referers are ignored
+                mm = re.match(r"^/address/(poa1[1-9A-HJ-NP-Za-km-z]{20,60})$", ru.path or "")
+                if mm:
+                    return mm.group(1)
+        except Exception:
+            pass
+        return None
     def _is_address_light_path(self):
         """GET /api/v1/address/<poa1> (not /txs, /standing or the HTML page) or a single MCP get_address tools/call."""
         if getattr(self, "command", "GET") == "GET" and self._ADDR_API_RX.match(self._norm()):
@@ -3512,9 +3547,9 @@ class H(BaseHTTPRequestHandler):
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             if "from" in qs or "format" in qs:
                 return False   # only the canonical full-list read has a stored copy
-            got = _WS52_EPOCH_LAST[0]
+            got = _WS52_EPOCH_LAST.get(_ws52_epoch_key(self))   # WS52 fix 5: match the request's segment + prefix exactly; a mismatch falls through to the 503
             if not got:
-                return False   # no last good copy: keep today's 503 and Retry-After 15
+                return False   # no last good copy for this segment/prefix: keep today's 503 and Retry-After 15
             body, mh = got
             hd = dict(mh, **{"Access-Control-Allow-Origin": "*", "X-Stale": "true", "X-POAScan-Copy": "last-good",
                              "Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "Cloudflare-CDN-Cache-Control": "no-store"})
@@ -4766,6 +4801,9 @@ class H(BaseHTTPRequestHandler):
                 if not tag and p not in MICRO_SKIP and not _r15_neg and not _st51 and not (_r16_item2_srv() and _ROUND8_SWAP_RX.match(p)): _micro_put(ck, b, hd)   # Round 2 fix 2: a swap read is never micro-cached under the flag; WS51: a stale-metadata response is never micro-cached either (so it is never later sent as fresh)
                 return self.send(200, b, "application/json", hd)
             qs = HC.canon_qs(path, qs); V.REQ.qs = qs   # 1.26.280: every cached page drops keys it does not vary on so a buster reuses the canonical render (a no-op for unlisted paths); the key in _bits drops the same keys
+            if _ws52_srv() and self._WS50_TX_RX.match(path):   # WS52 fix 4 (flag off: never set, byte-identical): stash the same-origin Referer address so a backoff /tx page from views.tx() can add the address link
+                try: V.REQ.ref_addr = self._ws52_referer_address()
+                except Exception: V.REQ.ref_addr = None
             caller = __import__("threading").current_thread(); segment, crawler = SG.selected(), bool(I.crawler())
             def rebuild():
                 bg = __import__("threading").current_thread() is not caller   # a background refresh has its own segment
