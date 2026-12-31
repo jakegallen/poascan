@@ -93,6 +93,29 @@ HC.render(WARM_K, 50, lambda: (503, "busy"))
 time.sleep(0.3)
 check("a refresh returning a 503 tuple keeps the old copy and ts", HC.last(WARM_K) == "<html>KEEP</html>" and abs(HC._stored_ts(WARM_K) - old_ts) < 0.01)
 
+# LOW 7b: a refresh whose render returns an oversized string (put() refuses it) keeps the old copy AND counts a failure.
+HC._drop_key(WARM_K); HC._ws51_refresh_at.clear()
+HC.put(WARM_K, "<html>KEEP2</html>", now=time.time() - 10_000)
+_f0 = HC._ws51["stale_refresh_failed"]
+HC.render(WARM_K, 50, lambda: "x" * (HC.MAX_BYTES // 8 + 1000))   # too big for put()
+time.sleep(0.3)
+check("a put-refused (oversize) refresh keeps the old copy", HC.last(WARM_K) == "<html>KEEP2</html>")
+check("a put-refused refresh counts stale_refresh_failed (LOW 7b)", HC._ws51["stale_refresh_failed"] == _f0 + 1)
+check("put() returns True on store, False on refuse", HC.put(HC.key("/live", {}, None, False), "<html>ok</html>") is True and HC.put(HC.key("/live", {}, None, False), "x" * (HC.MAX_BYTES // 8 + 1000)) is False)
+
+# LOW 7a: when the cheap reserve is full the refresh never starts, so no 30 s backoff stamp is recorded (the key stays
+# eligible for the reserved cycle / the next visit) and no started/failed count moves.
+import threading as _th
+_full = _th.BoundedSemaphore(1); _full.acquire()   # a full reserve: acquire(blocking=False) will fail
+_save_reserve = HC._reserve; HC._reserve = lambda: _full
+HC._drop_key(WARM_K); HC._ws51_refresh_at.clear()
+HC.put(WARM_K, "<html>KEEP3</html>", now=time.time() - 10_000)
+_s0 = HC._ws51["stale_refresh_started"]
+HC.render(WARM_K, 50, lambda: "<html>NEVER</html>"); time.sleep(0.2)
+check("slot-full refresh records no backoff stamp (LOW 7a)", WARM_K not in HC._ws51_refresh_at)
+check("slot-full refresh starts nothing (count unchanged)", HC._ws51["stale_refresh_started"] == _s0)
+HC._reserve = _save_reserve
+
 # Hard age limit: a copy older than PIN_MAX_AGE_S is dropped and rendered cold (never served stale).
 HC._drop_key(WARM_K); HC._ws51_refresh_at.clear()
 HC.put(WARM_K, "<html>ANCIENT</html>", now=time.time() - HC.PIN_MAX_AGE_S - 100)
@@ -139,10 +162,10 @@ _orig_build = AG._meta_build
 def _restore_meta():
     AG._meta_build = _orig_build; AG._META[0] = 0.0; AG._META[1] = None; A.cache_only(False)
 
-# No stamp + busy build -> MetaBusy, counted in meta_busy_503.
+# No stamp + busy build -> MetaBusy. LOW 7c: meta_or_last bumps meta_busy but NOT meta_busy_503 (a caller may swallow it);
+# meta_busy_503 is only bumped by ws51_meta_note_503() where a 503/MCP-busy is actually sent.
 AG._META[0] = 0.0; AG._META[1] = None
 AG._meta_build = lambda now: (_ for _ in ()).throw(A.Busy("busy"))
-# force the single-flight to return busy fast: _META[1] is None so meta() waits on the lock; make build raise immediately
 c0 = AG.ws51_meta_counters()
 raised = False
 try: AG.meta_or_last()
@@ -150,7 +173,10 @@ except AG.MetaBusy: raised = True
 except A.Busy: raised = "A.Busy leaked"
 c1 = AG.ws51_meta_counters()
 check("no stamp + busy -> MetaBusy (not A.Busy)", raised is True)
-check("meta_busy and meta_busy_503 incremented", c1["meta_busy"] == c0["meta_busy"] + 1 and c1["meta_busy_503"] == c0["meta_busy_503"] + 1)
+check("meta_busy incremented, meta_busy_503 NOT bumped by a swallowed MetaBusy (LOW 7c)",
+      c1["meta_busy"] == c0["meta_busy"] + 1 and c1["meta_busy_503"] == c0["meta_busy_503"])
+AG.ws51_meta_note_503()
+check("meta_busy_503 bumped only when a 503/MCP-busy is actually sent", AG.ws51_meta_counters()["meta_busy_503"] == c0["meta_busy_503"] + 1)
 check("meta_stale_fallback False when no stamp", AG.meta_stale_fallback() is False)
 
 # A last stamp exists + busy build -> the stale stamp, original fetched_at kept, not mutated.
@@ -225,6 +251,12 @@ did = HC._ws51_reserved_render(fake_render, lambda: None, "/agents")
 with HC._lock: HC._inflight.pop(k_inf, None)
 check("a reserved render skips a key already in flight", did is False)
 
+# LOW 6: the reset callback runs after a reserved render (so the long-lived thread does not leave the context set).
+HC._drop_key(HC.key("/about", {}, None, False))
+_reset_hits = [0]
+HC._ws51_reserved_render(fake_render, lambda: None, "/about", reset=lambda: _reset_hits.__setitem__(0, _reset_hits[0] + 1))
+check("reserved render resets the request context afterwards (LOW 6)", _reset_hits[0] == 1)
+
 # ------------------------------------------------------------------ Fix 3: incremental snapshot (reserved first, merge, foreign)
 HC._pin.clear(); HC._c.clear(); HC._bytes[0] = 0; HC._ws51_foreign.clear()
 HC._ws51_loaded[0] = True; HC._ws51_last_persist[0] = 0.0
@@ -254,7 +286,35 @@ check("load_pins restored /start", loaded >= 2 and HC.last(k_start) == "<html>ST
 check("a reloaded copy from another build is marked stale", k_start in HC._ws51_foreign and HC.ws51_is_stale(k_start) is True)
 HC._build_id = _save_build
 
+# HIGH 2: a foreign copy written to the snapshot must still reload foreign on a SAME-BUILD restart (a secret-only
+# restart reloads the same blob under the same build id). Write a snapshot with a foreign key, reload same-build, assert
+# it is still foreign / served stale (not reloaded as fresh old-build HTML).
+HC._pin.clear(); HC._c.clear(); HC._bytes[0] = 0; HC._ws51_foreign.clear(); HC._ws51_last_persist[0] = 0.0
+k_fr = HC.key("/start", {}, None, False)
+HC.put(k_fr, "<html>FOREIGN-START</html>", now=time.time() - 50)
+HC._ws51_foreign.add(k_fr)   # mark this pin as reloaded-from-another-build
+HC.persist_pins(force=True)
+_fb, _ = _db.get_blob(HC.PIN_BLOB)
+_fe = [e for e in _fb["pins"] if e["k"][0] == "/start"][0]
+check("a foreign entry is stamped with a non-current build sentinel (HIGH 2)", _fe.get("b") != HC._build_id() and _fe.get("b") is not None)
+HC._pin.clear(); HC._c.clear(); HC._bytes[0] = 0; HC._ws51_foreign.clear()
+HC.load_pins()   # SAME build id (no _build_id override) -> must still be foreign
+check("a foreign copy reloads foreign on a same-build restart (not fresh)", k_fr in HC._ws51_foreign and HC.ws51_is_stale(k_fr) is True)
+
+# MED 4: a previous-snapshot reserved entry that is oversized must NOT be merged in (per-pin cap honoured).
+HC._pin.clear(); HC._c.clear(); HC._bytes[0] = 0; HC._ws51_foreign.clear(); HC._ws51_last_persist[0] = 0.0
+# craft a previous blob directly with an oversized /start reserved entry
+_db.put_blob(HC.PIN_BLOB, {"v": 1, "saved_at": time.time() - 5, "build": HC._build_id(),
+                           "pins": [{"k": HC._key_to_list(HC.key("/start", {}, None, False)), "ts": time.time() - 10, "html": "y" * (HC.MAX_BYTES // 8 + 5000)}]})
+HC._ws51_last_persist[0] = 0.0
+HC.persist_pins(force=True)   # pins empty; merge should skip the oversized previous /start
+_mb, _ = _db.get_blob(HC.PIN_BLOB)
+check("merge skips an oversized previous reserved entry (MED 4 per-pin cap)", all(e["k"][0] != "/start" for e in _mb["pins"]))
+
 # a checkpoint before any render does not erase reserved pages from the previous snapshot (merge keeps them).
+_db.put_blob(HC.PIN_BLOB, {"v": 1, "saved_at": time.time() - 5, "build": HC._build_id(),
+                           "pins": [{"k": HC._key_to_list(HC.key("/start", {}, None, False)), "ts": time.time() - 10, "html": "<html>START</html>"},
+                                    {"k": HC._key_to_list(HC.key("/", {}, None, False)), "ts": time.time() - 10, "html": "<html>HOME</html>"}]})
 HC._pin.clear(); HC._c.clear(); HC._bytes[0] = 0; HC._ws51_foreign.clear()
 HC._ws51_last_persist[0] = 0.0
 n2 = HC.persist_pins(force=True)   # pins empty now, but the previous snapshot had /start and / (young)
@@ -266,6 +326,32 @@ check("a checkpoint before any render keeps the previous reserved pages", "/star
 HC._ws51_loaded[0] = False; HC._ws51_last_persist[0] = 0.0
 check("no save before load_pins ran", HC.persist_pins(force=True) == 0)
 HC._ws51_loaded[0] = True
+
+# MED 5: a 2nd reserved page rendered within 30 s of the 1st is saved on the next soon window (1 write / 30 s overall),
+# not left for the 180 s timer. _db has the previous blob; start clean.
+HC._pin.clear(); HC._c.clear(); HC._bytes[0] = 0; HC._ws51_foreign.clear(); HC._ws51_last_persist[0] = 0.0
+_db.put_blob(HC.PIN_BLOB, {"v": 1, "saved_at": 0, "build": HC._build_id(), "pins": []})
+HC.put(HC.key("/start", {}, None, False), "<html>s</html>", now=time.time())
+HC._ws51_persist(soon=True)   # writes /start
+HC.put(HC.key("/", {}, None, False), "<html>h</html>", now=time.time())
+check("a soon save within 30 s of the last write is skipped (1 write / 30 s)", HC._ws51_persist(soon=True) == 0)
+HC._ws51_last_persist[0] = time.time() - 31   # the 30 s window has passed (what the reserved loop retries toward)
+HC._ws51_persist(soon=True)
+_p5 = [e["k"][0] for e in _db.get_blob(HC.PIN_BLOB)[0]["pins"]]
+check("the 2nd reserved page is saved on the next soon window (MED 5)", "/" in _p5 and "/start" in _p5)
+
+# LOW 7e: a forced SIGTERM flush waits for an in-flight checkpoint lock instead of skipping the final snapshot.
+HC._pin.clear(); HC._c.clear(); HC._bytes[0] = 0; HC._ws51_last_persist[0] = 0.0
+HC.put(HC.key("/start", {}, None, False), "<html>flush</html>", now=time.time())
+_held = threading.Event(); _rel = threading.Event()
+def _holder():
+    HC._ws51_persist_lock.acquire(); _held.set(); _rel.wait(3); HC._ws51_persist_lock.release()
+threading.Thread(target=_holder, daemon=True).start(); _held.wait(2)
+_res = [None]
+def _flusher(): _res[0] = HC.persist_pins(force=True)
+_ft = threading.Thread(target=_flusher, daemon=True); _ft.start()
+time.sleep(0.4); _rel.set(); _ft.join(6)
+check("a forced flush waits for an in-flight checkpoint lock, then writes (LOW 7e)", bool(_res[0]) and _res[0] >= 1)
 
 # ------------------------------------------------------------------ Fix 5: diagnostics object shape + off-absence
 d = SV._ws51_diag()

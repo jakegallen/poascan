@@ -108,9 +108,14 @@ def meta_or_last():
                 _ws51_meta["meta_busy_last_served"] += 1
             _ws51_tl.stale = True
             return dict(last, stale=True)
-        with _ws51_meta_lock:
-            _ws51_meta["meta_busy_503"] += 1
+        # LOW 7c: do NOT count meta_busy_503 here -- a caller may swallow MetaBusy and still serve a 200 (the stored-row
+        # detail). meta_busy_503 is bumped by ws51_meta_note_503() only where a JSON busy 503 or an MCP busy is actually sent.
         raise MetaBusy()
+
+def ws51_meta_note_503():
+    """WS51 (LOW 7c): count one JSON busy 503 or MCP busy actually sent (not every MetaBusy raised)."""
+    with _ws51_meta_lock:
+        _ws51_meta["meta_busy_503"] += 1
 
 def meta_stale_fallback():
     """WS51: True when the most recent meta_or_last() on THIS thread returned the stored last stamp because the build was
@@ -1188,6 +1193,7 @@ def _one(m):
         except MetaBusy:
             # WS51 fix 4: no metadata stamp yet -> an MCP busy error carrying the same JSON busy body as structuredContent,
             # instead of the generic "internal error". meta() is not called again while building this error.
+            ws51_meta_note_503()   # LOW 7c: count the MCP busy actually sent
             return ok({"content": [{"type": "text", "text": BUSY_BODY["error"]}], "structuredContent": dict(BUSY_BODY), "isError": True})
         except ToolError as e:
             try: _m = meta_or_last()

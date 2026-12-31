@@ -2807,6 +2807,7 @@ class H(BaseHTTPRequestHandler):
         """WS51 fix 4 / contract: the JSON busy 503 when no metadata stamp exists (Retry-After 10, all three no-store,
         code:'busy'). Used for every API read, swap route and CSV request. Never a 500 {"error":"internal"}."""
         hd = dict(_WS51_NOSTORE, **{"Retry-After": "10", "Access-Control-Allow-Origin": "*", "X-API-Version": AG.VERSION})
+        AG.ws51_meta_note_503()   # WS51 fix 5 (LOW 7c): count the 503 actually sent
         return self.send(503, json.dumps(AG.BUSY_BODY), "application/json", hd)
     def _ws51_queue_page_refresh(self, path, qs, seg, bot):
         """WS51 fix 1: queue one single-flight background refresh of a stale HTML page (no slot, 30 s backoff), shared
@@ -3244,6 +3245,7 @@ class H(BaseHTTPRequestHandler):
                     return page(bpath, qs)
                 box["html"] = HC.render(HC.key(bpath, qs, seg, bot), HC.ttl(bpath, qs) + HC.grace(bpath, qs), rebuild, 0)
                 box["kind"] = HC.take_copy_kind()   # WS41 round 2 M4: read what render() served on THIS worker thread (take_copy_kind is thread-local, so the request thread always read None after join)
+                box["age"] = HC.take_copy_age()     # WS51 fix 1: the stale-copy age is thread-local too, so pass it back from the worker thread
             except Exception as e:
                 box["e"] = e
             finally:
@@ -3263,6 +3265,9 @@ class H(BaseHTTPRequestHandler):
         if isinstance(html, str):
             if box.get("kind") == "restored":
                 return self.send(200, html, extra={"Cache-Control": "no-store", "X-POAScan-Copy": "restored"}) or True
+            if box.get("kind") == "stale":   # WS51 fix 1: render() on the worker served an expired/foreign warm copy; ship the stale headers (never a cacheable default), count it once
+                HC.ws51_note_stale_serve(bpath)
+                return self.send(200, html, extra=self._ws51_stale_headers(box.get("age"))) or True
             return self.send(200, html) or True
         if isinstance(html, tuple):
             return self.send(*html) or True
@@ -3879,7 +3884,8 @@ class H(BaseHTTPRequestHandler):
                 if isinstance(data, dict):
                     data = dict(data); data.setdefault("meta", m)
                     data["process_ok"] = True
-                    _HEALTH_LAST["body"] = data   # cache on completion (in time OR late), so the next poll is fresh
+                    if not AG.meta_stale_fallback():   # WS51 (LOW 7d): never store a stale-metadata health body as the last-good copy (a later poll must not serve it as fresh); flag off: always stores, byte-identical
+                        _HEALTH_LAST["body"] = data   # cache on completion (in time OR late), so the next poll is fresh
             except Exception:
                 pass
             finally:
@@ -4204,8 +4210,10 @@ class H(BaseHTTPRequestHandler):
                             # on-thread inside this A.fast block exactly as before (byte-identical).
                             sw, conc = _summary_swaps_conc()
                             d["swaps"] = sw; d["concentration"] = conc
-                except (SW.Busy, A.Busy, AG.MetaBusy):   # WS51: a busy build with no stamp (MetaBusy) keeps the existing summary fallback
+                except (SW.Busy, A.Busy, AG.MetaBusy) as _bex:   # WS51: a busy build with no stamp (MetaBusy) keeps the existing summary fallback
                     if path != "/api/summary":
+                        if isinstance(_bex, AG.MetaBusy):   # WS51 contract: no stamp -> the JSON busy 503 (code "busy", all no-store), never a bare text 503; the SW.Busy/A.Busy text path is unchanged (flag off never raises MetaBusy, byte-identical)
+                            return self._ws51_meta_busy()
                         return self.send(503, "server busy, retry shortly\n", TXT, {"Retry-After": "10", "Cache-Control": "no-store"})
                     with _SUMMARY_LOCK:
                         sw = _SUMMARY_LAST["swaps"]; conc = _SUMMARY_LAST["concentration"]
@@ -4863,7 +4871,7 @@ def main():
         # listener, before the swaps-list warm and the main warmer, so a cold boot renders /start and / early.
         global _WS51_RESERVED_STOP
         _WS51_RESERVED_STOP = __import__("threading").Event()
-        __import__("threading").Thread(target=lambda: HC.reserved_loop(_warm_render, SG.selected, _WS51_RESERVED_STOP), daemon=True, name="ws51reserved").start()
+        __import__("threading").Thread(target=lambda: HC.reserved_loop(_warm_render, SG.selected, _WS51_RESERVED_STOP, SG.reset), daemon=True, name="ws51reserved").start()
     _boot_warm_swaps(ph)   # WS41 item 2 (flag off: no-op): warm the swaps list from local store rows BEFORE the HTML warm loop and chart warm
     _harden_boot = _hardening_srv()
     if _harden_boot:
