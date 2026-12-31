@@ -457,6 +457,28 @@ def _ws51_srv():
     except Exception:
         return False
 
+def _ws52_srv():
+    """WS52: POASCAN_WS52_RESERVED_BUDGET on (exact "1"), delegated to htmlcache.ws52_on() (one source of truth). Off by
+    default, so the WS50 light /tx page build keeps its WS51/WS50 behavior and every response, header, status, cache
+    entry, thread count and boot order is byte-identical to origin/main. Fail-closed: any exception reading the flag is
+    off. Gates fixes 1 to 4 (the reserved budget lives in htmlcache; this gates the server-side light /tx page build)."""
+    try:
+        return HC.ws52_on()
+    except Exception:
+        return False
+
+def _ws52_epoch_srv():
+    """WS52 fix 5 (optional, INDEPENDENT flag): POASCAN_WS52_EPOCH_RECORDS_STALE on (exact "1"). Off by default, so
+    /api/epoch-records shedding stays byte-identical even when POASCAN_WS52_RESERVED_BUDGET is on. Fail-closed."""
+    try:
+        return os.environ.get("POASCAN_WS52_EPOCH_RECORDS_STALE", "0") == "1"
+    except Exception:
+        return False
+
+# WS52 fix 5: the last fresh full /api/epoch-records JSON body + its stamp headers, remembered (only when the epoch flag
+# is on) so a heavy-busy shed can serve it stale instead of the plain 503. None until one is captured; off -> never set.
+_WS52_EPOCH_LAST = [None]
+
 # WS51 fix 2: the reserved-pages cycle stop event (None when the flag is off; no thread is started then).
 _WS51_RESERVED_STOP = None
 # WS51 contract: a stale page / stale metadata / metadata 503 must never be stored by a browser, Cloudflare or a second CDN.
@@ -2297,7 +2319,9 @@ class H(BaseHTTPRequestHandler):
         rows = [dict(r, url=f"{AG.BASE}{AG.API_PREFIX}/epoch/{r['epoch']}/record{SG.qs()}") for r in ix]
         if fr is None:
             if fmt == "csv": return self.send(200, to_csv(rows), "text/csv; charset=utf-8", dict(mh, **{"Content-Disposition": 'attachment; filename="api_epoch_records.csv"', "Access-Control-Allow-Origin": "*"}))
-            b = RR.canonical(rows); return self.cond(b, RR.sha256(b), _cc("max-age=60"), mh)
+            b = RR.canonical(rows)
+            if _ws52_epoch_srv() and not _st51: _WS52_EPOCH_LAST[0] = (b, dict(mh))   # WS52 fix 5 (flag off: never written, byte-identical): the last fresh full epoch-records body + its stamp headers
+            return self.cond(b, RR.sha256(b), _cc("max-age=60"), mh)
         if not fr.isdigit(): return self.send(400, json.dumps({"error": "from must be a closed epoch number"}), "application/json", mh)
         try: lim = qint(qs, "limit", RR.FROM_MAX, 1, RR.FROM_MAX)
         except BadRequest as e: return self.send(400, json.dumps({"error": str(e)}), "application/json", mh)
@@ -3044,11 +3068,14 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 lr = None
             no_store = {"Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "Cloudflare-CDN-Cache-Control": "no-store"}
+            _w52 = _ws52_srv()   # WS52 fix 3 (off: the WS50 builders unchanged, byte-identical): build the light page under the analytics deadline
             if lr is not None:
-                self.send(200, V.ws50_tx_local_page(tid, lr), extra=dict(no_store, **{"X-Stale": "true", "X-POAScan-Copy": "local"}))
+                _lp = V.ws52_tx_local_page(tid, lr) if _w52 else V.ws50_tx_local_page(tid, lr)
+                self.send(200, _lp, extra=dict(no_store, **{"X-Stale": "true", "X-POAScan-Copy": "local"}))
                 return True
             addr = self._ws50_page_address(tid)
-            self.send(503, V.ws50_not_yet_indexed_page(tid, addr), extra=dict(no_store, **{"Retry-After": "60"}))
+            _np = V.ws52_not_yet_indexed_page(tid, addr) if _w52 else V.ws50_not_yet_indexed_page(tid, addr)
+            self.send(503, _np, extra=dict(no_store, **{"Retry-After": "60"}))
             return True
         except Exception:
             return False
@@ -3467,9 +3494,34 @@ class H(BaseHTTPRequestHandler):
             GD.note_shed(bkt, self._kind())
             if warming(): return self.send(503, WARM_HTML, extra={"Retry-After": "10", "Cache-Control": "no-store", "X-POAScan-Warming": "1"})
             return self.send(503, BUSY_HTML, extra={"Retry-After": retry, "Cache-Control": "no-store"})
+        if _ws52_epoch_srv() and self._ws52_epoch_records_stale():   # WS52 fix 5 (flag off: never called): serve the last epoch-records body stale instead of the plain 503
+            return
         GD.note_shed(kind=self._kind())
         if warming(): return self.send(503, "warming up after a restart, retry shortly\n", TXT, {"Retry-After": "10", "Cache-Control": "no-store", "X-POAScan-Warming": "1"})
         return self.send(503, "server busy, retry shortly\n", TXT, {"Retry-After": "15", "Cache-Control": "no-store"})
+    def _ws52_epoch_records_stale(self):
+        """WS52 fix 5 (flag POASCAN_WS52_EPOCH_RECORDS_STALE, off by default): instead of the plain heavy-busy 503, serve
+        the last full /api/epoch-records body (200, X-Stale, all three no-store), keeping its original fetched_at / as_of
+        stamp headers (the stored stamp is not mutated). GET/HEAD and only the canonical full-list read (no from/format
+        param); a paged or csv read, or no stored copy, falls through to today's 503. Local read only; never raises."""
+        try:
+            if getattr(self, "command", "GET") not in ("GET", "HEAD"):
+                return False
+            if self._norm() != "/api/epoch-records":
+                return False
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            if "from" in qs or "format" in qs:
+                return False   # only the canonical full-list read has a stored copy
+            got = _WS52_EPOCH_LAST[0]
+            if not got:
+                return False   # no last good copy: keep today's 503 and Retry-After 15
+            body, mh = got
+            hd = dict(mh, **{"Access-Control-Allow-Origin": "*", "X-Stale": "true", "X-POAScan-Copy": "last-good",
+                             "Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "Cloudflare-CDN-Cache-Control": "no-store"})
+            self.send(200, body, "application/json", hd)
+            return True
+        except Exception:
+            return False
     def _summary_fallback(self):
         """1.26.464: the last good summary from the volume (200, X-Stale true, never kept at the edge), else the 503."""
         got = summary_disk_load()

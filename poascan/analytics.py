@@ -94,6 +94,30 @@ class fast:
     def __exit__(self, *a):
         _fast.wait = self.prev
 
+class light_deadline:
+    """WS52 fix 3 (POASCAN_WS52_RESERVED_BUDGET, used only by the WS50 light /tx page build and the heavy-pool shed
+    fallback): an ABSOLUTE, whole-page-build analytics deadline. Every cached() wait reached while this is active shares
+    one deadline (now + seconds), so the whole page build is bounded, not each nested call. Nested with fast() the
+    earlier deadline wins. Off this path nothing sets _fast.until, so cached() is byte-identical to origin/main. On the
+    deadline a cold cached() raises analytics.Busy (never an unbounded wait); the caller falls back to the last value."""
+    def __init__(self, seconds=2.0):
+        self.until = time.time() + float(seconds)
+        self.prev = None
+    def __enter__(self):
+        self.prev = getattr(_fast, "until", None)
+        _fast.until = self.until if self.prev is None else min(self.prev, self.until)
+        return self
+    def __exit__(self, *a):
+        _fast.until = self.prev
+
+def last_cached(keyname, *args):
+    """WS52 fix 3: the last computed value for a cached() key at ANY age, read-only (no compute, no wait, no heavy slot),
+    or None when nothing is cached. The key is (keyname, selected segment) + args, matching cached()."""
+    k = (keyname, S.selected()) + args
+    with _lock:
+        hit = _cache.get(k)
+    return hit[1] if hit else None
+
 def background():
     """Mark this thread as a background renderer (warm loop, stale refresh, doc warm). Its cold computes take at most one
     _heavy slot, so a visitor's compute always has one: on boot and after a close two warm renders used to hold both
@@ -125,6 +149,10 @@ def cached(key, ttl=30, light=False):
                         _cache.move_to_end(k); return hit[1]
                 raise NoCache("analytics cache-only miss: %s" % key)
             fw = getattr(_fast, "wait", None)
+            _u = getattr(_fast, "until", None)   # WS52 fix 3: an absolute whole-build analytics deadline for the WS50 light /tx path; None off it, so fw/deadline are byte-identical
+            if _u is not None:
+                _rem = _u - time.time()
+                fw = _rem if fw is None else min(fw, _rem)
             deadline = (time.time() + fw) if fw is not None else None
             while True:
                 with _lock:
