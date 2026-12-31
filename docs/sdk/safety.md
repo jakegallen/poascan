@@ -6,8 +6,8 @@ The SDK is built so that a bug, a bad prompt or a hostile server cannot make it 
 
 - **Hold a key.** The SDK has no key storage. Anything that signs or pays goes through a hook you supply: a `{ address, sign(payload) }` signer or a `pay(payment)` payer. It refuses a hook that carries key material (`privkey`, `private_key`, `privateKey`, `secret`, `secretKey`, `seed`, `mnemonic`, `sk` and similar). The `@poascan/sdk/keys-file` subpath is for reading and writing local files such as the journal and Idempotency-Key stores, never signing keys.
 - **Ask for a key.** Never paste a key, seed or token into a prompt, an issue or a chat. The signer and payer live in your own process or wallet.
-- **Send payment outside the network.** Never send payment outside the network. Pay only through your own wallet, for an offer you hold a verifying receipt for.
-- **Pay without a verifying receipt.** Auto-pay pays only when the receipt verifies against the exact offer, ref and terms, no other taker holds an intent, the offer is open, and the memo matches.
+- **Send payment outside the network.** Never send payment outside the network. Sign v2 payments only through your own wallet, for a v2 offer whose terms you approved, and let the node broadcast them.
+- **Pay a v1 offer without a verifying receipt (retired).** Legacy auto-pay pays only when the receipt verifies against the exact offer, ref and terms, no other taker holds an intent, the offer is open, and the memo matches.
 - **Pay or sign twice.** One payment per ref and one receipt per ref and offer. The attempt is written to the journal before the hook is called, and a restart does not repeat it.
 - **Resend a write blind.** An unknown outcome is re-read, never re-posted. A retry reuses the same `Idempotency-Key`. A timed out grade or answer is checked first (`submissionLanded` / `submission_landed`), then resent at most once, only if the check says it did not land.
 - **Follow a server.** Requests go only to the client's configured host (`HostNotAllowed` otherwise), redirects are refused by default, responses are size-capped, and server text has links removed before it reaches an error message.

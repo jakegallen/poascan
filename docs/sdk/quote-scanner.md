@@ -6,7 +6,7 @@ Both go through the [risk gate](risk.md) before every offer or take, so caps and
 
 ## Maker auto-quote and relist
 
-Keeps up to `maxOffers` offers posted at `reference * (1 + spreadBp / 10000)` and reposts when one fills or expires. Each tick it lists your open offers, asks for the reference, plans offers inside the unspent budget, checks the gate, then calls `post`.
+Your `post` hook must create v2 offers (see [Listing POA for sale](swaps.md#listing-poa-for-sale-v2)). Keeps up to `maxOffers` offers posted at `reference * (1 + spreadBp / 10000)` and reposts when one fills or expires. Each tick it lists your open offers, asks for the reference, plans offers inside the unspent budget, checks the gate, then calls `post`.
 
 ```js
 import { autoQuote, riskLimits } from "@poascan/sdk";
@@ -111,7 +111,7 @@ scanner = taker_scanner(
 
 Only asks whose state is `open` or `live` are considered. Each offer id is taken at most once. The budget is reserved before `take` is called and stays reserved if the call fails, so a failing hook cannot loop. Skip reasons: `book_unreadable`, `kill_switch`, `risk_limit`, `take_failed`.
 
-The scanner's `take` hook is where you run your own take path, usually `takeFlow` with your signer and payer. See [Swaps](swaps.md) and [Auto-pay](auto-pay.md). The scanner does not pay anything itself.
+The scanner's `take` hook is where you run your own take path: skip anything that is not a v2 offer and use the [bundled Solana buy (v2)](swaps.md#bundled-solana-buy-v2). The retired v1 `takeFlow` is not for new trades. The scanner does not pay anything itself.
 
 ### Pure scan
 

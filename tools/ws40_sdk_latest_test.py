@@ -1,7 +1,7 @@
-"""WS40 (Round 20), behind the already live WS38 flag POASCAN_WS38_R18_FIXES: the server advertises SDK 0.10.6 as
+"""WS40 (Round 20), behind the already live WS38 flag POASCAN_WS38_R18_FIXES: the server advertises SDK 0.10.7 as
 sdk_latest once that flag is on. SDK 0.10.5 shipped without an advertisement bump and SDK 0.10.6 shipped in PR 434; this
 PR moves the advertised latest (status sdk_latest, the embedded quote status, X-POA-SDK-Latest on the swap/status routes
-and on /api/swaps and /api/swaps/<id>, and the 426 body plus its header) to 0.10.6 ONLY with WS38 on. With WS38 off every
+and on /api/swaps and /api/swaps/<id>, and the 426 body plus its header) to 0.10.7 ONLY with WS38 on. With WS38 off every
 older flag combination keeps its current value, byte-identical to the base.
 
 Three parts:
@@ -9,7 +9,7 @@ Three parts:
         and every older combination unchanged. No server, no DB, no network.
   guard (item 4): the advertised sdk_latest under the live flag set equals sdk/js/package.json, poascan.agentapi.SDK
         and sdk/python/pyproject.toml, so a future SDK release that forgets to move the advertisement fails CI.
-  server: a live server subprocess with the full live flag set (WS38 on) advertises 0.10.6 on the status routes, the
+  server: a live server subprocess with the full live flag set (WS38 on) advertises 0.10.7 on the status routes, the
         header and the 426; the same server with WS38 off (other flags on) advertises 0.10.4, matching the base.
 
 Run: python3 tools/ws40_sdk_latest_test.py"""
@@ -25,28 +25,28 @@ def check(name, ok):
 # ============================================================ pure part =============================================
 from poascan import swapv2 as V   # noqa: E402
 
-check("SDK_LATEST_R40 is 0.10.6", V.SDK_LATEST_R40 == "0.10.6")
+check("SDK_LATEST_R40 is 0.10.7", V.SDK_LATEST_R40 == "0.10.7")
 
 # ---- sdk_latest_for: r38 wins ahead of the r16 check, older combinations unchanged ----
-check("r38 on with r16 on -> 0.10.6", V.sdk_latest_for(round12=True, hardening=True, r15=True, r16=True, r38=True) == "0.10.6")
-check("r38 on with every older flag off -> 0.10.6", V.sdk_latest_for(r38=True) == "0.10.6")
+check("r38 on with r16 on -> 0.10.7", V.sdk_latest_for(round12=True, hardening=True, r15=True, r16=True, r38=True) == "0.10.7")
+check("r38 on with every older flag off -> 0.10.7", V.sdk_latest_for(r38=True) == "0.10.7")
 check("r38 off, r16 on -> 0.10.4 (unchanged)", V.sdk_latest_for(r16=True, r38=False) == "0.10.4")
 check("r38 off, r15 on -> 0.10.3 (unchanged)", V.sdk_latest_for(r15=True) == "0.10.3")
 check("r38 off, hardening on -> 0.10.2 (unchanged)", V.sdk_latest_for(hardening=True) == "0.10.2")
 check("r38 off, round12 on -> 0.10.1 (unchanged)", V.sdk_latest_for(round12=True) == "0.10.1")
 check("r38 off, all off -> SDK_LATEST 0.10.0 (unchanged)", V.sdk_latest_for() == V.SDK_LATEST == "0.10.0")
 
-# ---- sdk_version_fields: r38 gives 0.10.6 and keeps the minimum ----
+# ---- sdk_version_fields: r38 gives 0.10.7 and keeps the minimum ----
 on = V.sdk_version_fields(round12=True, hardening=True, r15=True, r16=True, r38=True)
-check("fields r38 on -> sdk_latest 0.10.6", on["sdk_latest"] == "0.10.6")
+check("fields r38 on -> sdk_latest 0.10.7", on["sdk_latest"] == "0.10.7")
 check("fields r38 on -> sdk_min_supported 0.9.4", on["sdk_min_supported"] == V.SDK_MIN_SUPPORTED == "0.9.4")
 
 # ---- passthrough with r38 on: raise only, never lower ----
-for pv in ("0.10.4", "0.10.5", "0.10.6-rc.1", "0.10.6", "bad"):
+for pv in ("0.10.4", "0.10.5", "0.10.7-rc.1", "0.10.7", "bad"):
     f = V.sdk_version_fields({"sdk_latest": pv}, r38=True)
-    check(f"r38 on, stale/equal/invalid passthrough {pv!r} keeps 0.10.6", f["sdk_latest"] == "0.10.6")
-f = V.sdk_version_fields({"sdk_latest": "0.10.7"}, r38=True)
-check("r38 on, a strictly newer passthrough 0.10.7 is allowed", f["sdk_latest"] == "0.10.7")
+    check(f"r38 on, stale/equal/invalid passthrough {pv!r} keeps 0.10.7", f["sdk_latest"] == "0.10.7")
+f = V.sdk_version_fields({"sdk_latest": "0.10.8"}, r38=True)
+check("r38 on, a strictly newer passthrough 0.10.8 is allowed", f["sdk_latest"] == "0.10.8")
 f = V.sdk_version_fields({"sdk_latest": "0.11.0"}, r38=True)
 check("r38 on, a strictly newer passthrough 0.11.0 is allowed", f["sdk_latest"] == "0.11.0")
 f = V.sdk_version_fields({"sdk_min_supported": "0.9.5"}, r38=True)
@@ -133,20 +133,20 @@ def _j(x):
     except Exception: return None
 
 on = _probe(True)
-# ---- item 2: WS38 on advertises 0.10.6 everywhere, minimum stays 0.9.4 ----
+# ---- item 2: WS38 on advertises 0.10.7 everywhere, minimum stays 0.9.4 ----
 for key, label in (("s1", "/api/v1/swaps/status"), ("s2", "/api/swaps/status"),
                    ("s3", "/api/v1/trading/status"), ("s4", "/api/trading/status")):
     body = _j(on[key]); hdrs = on[key][1]
-    check("on: %s status sdk_latest is 0.10.6" % label, body is not None and body.get("sdk_latest") == "0.10.6")
+    check("on: %s status sdk_latest is 0.10.7" % label, body is not None and body.get("sdk_latest") == "0.10.7")
     check("on: %s sdk_min_supported unchanged (0.9.4)" % label, body is not None and body.get("sdk_min_supported") == "0.9.4")
-    check("on: %s X-POA-SDK-Latest is 0.10.6" % label, hdrs.get("X-POA-SDK-Latest") == "0.10.6")
-check("on: /api/swaps header is 0.10.6", on["lst"][1].get("X-POA-SDK-Latest") == "0.10.6")
-check("on: /api/swaps/<id> header is 0.10.6", on["det"][1].get("X-POA-SDK-Latest") == "0.10.6")
+    check("on: %s X-POA-SDK-Latest is 0.10.7" % label, hdrs.get("X-POA-SDK-Latest") == "0.10.7")
+check("on: /api/swaps header is 0.10.7", on["lst"][1].get("X-POA-SDK-Latest") == "0.10.7")
+check("on: /api/swaps/<id> header is 0.10.7", on["det"][1].get("X-POA-SDK-Latest") == "0.10.7")
 check("on: a below-min poascan-sdk UA gets 426", on["old"][0] == 426)
 ob = _j(on["old"])
-check("on: the 426 body latest is 0.10.6 and min_supported 0.9.4",
-      ob and ob.get("latest") == "0.10.6" and ob.get("min_supported") == "0.9.4")
-check("on: the 426 header is 0.10.6", on["old"][1].get("X-POA-SDK-Latest") == "0.10.6")
+check("on: the 426 body latest is 0.10.7 and min_supported 0.9.4",
+      ob and ob.get("latest") == "0.10.7" and ob.get("min_supported") == "0.9.4")
+check("on: the 426 header is 0.10.7", on["old"][1].get("X-POA-SDK-Latest") == "0.10.7")
 # the guard again, end to end: the status route value equals the three version sources
 s1 = _j(on["s1"])
 check("guard (route): status sdk_latest equals the SDK version sources",

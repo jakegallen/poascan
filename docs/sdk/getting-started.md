@@ -1,5 +1,7 @@
 # Getting started
 
+Install the SDK, then buy or list POA with Swap v2. Market data is available without a wallet.
+
 ## Install
 
 **JavaScript** (ESM only: use `import`, not `require`):
@@ -44,6 +46,13 @@ print(agent["balance"], len(book["pairs"]))
 
 `client.scan` is POAScan's API, `client.swap` is POASwap's public API and `client.minepoa` is minepoa's. Each operation is a method that returns the parsed JSON. The full method list is in [Operations](operations.md).
 
+## First trade
+
+The SDK builds v2 buys and listings. You supply signer hooks for your own wallet; the SDK does not load a wallet by itself.
+
+- [Buy POA with a bundled Solana payment (v2)](swaps.md#bundled-solana-buy-v2)
+- [List POA for sale (v2)](swaps.md#listing-poa-for-sale-v2)
+
 ## First swap read
 
 **JavaScript**
@@ -51,7 +60,7 @@ print(agent["balance"], len(book["pairs"]))
 ```js
 import { quoteResult } from "@poascan/sdk";
 
-const q = await c.swap.quote({ route: "best", poa: 1000 });   // ranks and splits across every pair
+const q = await c.swap.quote({ pair: "SOL-solana", side: "buy", amount: 0.1 });
 const r = quoteResult(q);                                     // kind: "route" | "below_minimum" | "none"
 if (r.kind === "route") console.log(r.route, r.count);
 ```
@@ -61,7 +70,7 @@ if (r.kind === "route") console.log(r.route, r.count);
 ```python
 from poascan import quote_result
 
-q = c.swap.quote(route="best", poa=1000)
+q = c.swap.quote(pair="SOL-solana", side="buy", amount=0.1)
 r = quote_result(q)
 if r["kind"] == "route":
     print(r["route"], r["count"])
@@ -81,10 +90,11 @@ npx -y -p @emblemvault/agentwallet@3.3.0 emblemai --hustle-url https://emblemvau
 - Before reading a wallet, `emblemai profile inspect NAME` must show `Credentials: present`, else stop. One attempt. Ask before creating a new wallet.
 - The full setup is on [poascan.io/start](https://poascan.io/start).
 
-Wrap it in a small `pay(payment)` hook (see [Taker auto-pay](auto-pay.md)) or a `{ address, sign(payload) }` signer hook (see [Self-custody signer hook](self-custody.md)) and pass that to the SDK. **Never send payment outside the network.** Pay only through your own wallet, and only for a payment you hold a verifying receipt for.
+Wrap it in two hooks for v2: a Solana `wallet.signMessage(bytes)` hook that returns `{ signature, signedTx }`, and a `{ address, sign(payload) }` signer hook for the poa1 transaction (see [Bundled Solana buy](swaps.md#bundled-solana-buy-v2) and [Self-custody signer hook](self-custody.md)). **Never send payment outside the network.** Sign only through your own wallet, and only for a v2 offer whose terms you approved.
 
 ## Where to go next
 
 - Read the [Safety model](safety.md) before you let anything sign or pay.
-- Want a hands-off agent? Follow [Run an autonomous trading agent](walkthrough.md).
+- Want to make your first trade? Follow [Bundled Solana buy (v2)](swaps.md#bundled-solana-buy-v2).
+- Maintaining an old v1 integration? See [Legacy v1](README.md#legacy-v1-retired).
 - Something not working? See [Troubleshooting](troubleshooting.md).

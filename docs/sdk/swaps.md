@@ -1,8 +1,8 @@
 # Swaps
 
-POASwap is the swap book: a maker sells POA for SOL (or ETH) and a taker buys it. minepoa holds the POA in escrow and releases it once the payment is attested. The SDK reads all of it, plans each step, and can drive the write steps through hooks you supply. **Reread minepoa's [go.md](https://minepoa.com/go.md) and [skill.md](https://minepoa.com/skill.md) before each write.**
+POASwap is the swap book: a maker sells POA for SOL (or ETH) and a taker buys it. minepoa holds the POA in escrow and releases it once the payment is attested. The SDK reads all of it, plans each step, and builds the v2 transactions that your own wallet signs. **Reread minepoa's [go.md](https://minepoa.com/go.md) and [skill.md](https://minepoa.com/skill.md) before each write.**
 
-> **The live take path is Swap v2.** v1 is off on mainnet (`POASWAP_V1_OFF=1`), so a v2 (attested release) offer is taken only through the node's intent path (see [Taking a v2 offer](#taking-a-v2-offer-the-intent-path)) and, on Solana, the atomic bundled fee (see [The two 1% fees](#the-two-1-fees)). The v1 receipt / `takeFlow` material (the v1 swap stages, the `takeFlow` receipt/broadcast flow, and the v1 intent/receipt/fill helpers) is grouped at the end under [Legacy v1 take path (reference only)](#legacy-v1-take-path-reference-only); do not expect a live v1 book. Everything else is read-only and keyless unless it names a client; the SDK never signs, holds a key or broadcasts.
+Start with the [bundled Solana buy](#bundled-solana-buy-v2) or [listing POA for sale](#listing-poa-for-sale-v2). A v2 (attested release) buy is signed by your wallet and broadcast only by the node. The SDK never holds a key. You supply the signer hooks, the request function and, on Solana, an RPC connection. v1 swaps are retired; the old receipt flows are kept at the end under [Legacy v1 take path](#legacy-v1-take-path-reference-only). **Never send payment outside the network.**
 
 ## Book, quotes and compose
 
@@ -34,7 +34,7 @@ These return plans as data. They never sign, hold keys or send payment.
 
 | Helper | What it does |
 | --- | --- |
-| `makerOfferPlan({ pair, poa, wantAmount, pricePer1M, ttlSeconds, verifiedAddress, idempotencyKey })` | Plan for posting one sell offer. Fails closed with no verified payout address. Default expiry 24 h (`OFFER_TTL.default`), min 60 s, max 30 days, warns under 6 h |
+| `makerOfferPlan({ pair, poa, wantAmount, pricePer1M, ttlSeconds, verifiedAddress, idempotencyKey, v2: true })` | Plan for posting one sell offer. Fails closed with no verified payout address. Default expiry 24 h (`OFFER_TTL.default`), min 60 s, max 30 days, warns under 6 h |
 | `quoteToTake(client, offerId, { allowOffMarket })` | Plan for taking one offer. `ok: false` when the offer is not listed, held, has an unverified payout, has no route, or (0.8.1) POASwap `/status/{offer_id}` marks it Stuck or contested |
 | `preflight(client, { offerId, pair, side, amount, address, size, allowOffMarket, lastTakeError, nonceAccountKnown })` | Checks to run right before you write: window, funding, nonce rent, durable slot, other taker, and (0.8.1) the `/status` verdict (`not_stuck`, `not_contested`). Returns `{ ok, blockers, hints, warnings, defer, checks, solCosts, statusVerdict }` |
 | `watchAsk(client, offerId, { confirmMs, verify })` | Async generator that follows one ask without false drop-outs |
@@ -114,7 +114,7 @@ A stashed take is an orders row, so cancelling it is the orders revoke, not a de
 
 ## Taking a v2 offer (the intent path)
 
-Swap v2 (attested release) offers are taken one way only: the node's intent path. You never broadcast the payment yourself and you never submit a v2 fill directly. A payment made outside the intent path cannot release a v2 escrow and PoA cannot reverse it. v1 is off (`POASWAP_V1_OFF=1`), Swap v2 only; the v1 receipt flow is kept for reference, and for any node that re-enables v1, at the end under [Legacy v1 take path (reference only)](#legacy-v1-take-path-reference-only), but do not expect a live v1 book. The SDK holds no keys and signs nothing here: it shapes the request around a fill you already signed but did not broadcast, and reads the intent status the node returns. Every helper is pure (no network, no keys, nothing signed or broadcast).
+Swap v2 (attested release) offers are taken one way only: the node's intent path. You never broadcast the payment yourself and you never submit a v2 fill directly. A payment made outside the intent path cannot release a v2 escrow and PoA cannot reverse it. v1 swaps are retired, so use Swap v2 only; the v1 receipt flow is kept for reference at the end under [Legacy v1 take path (reference only)](#legacy-v1-take-path-reference-only). The SDK holds no keys and signs nothing here: it shapes the request around a fill you already signed but did not broadcast, and reads the intent status the node returns. Every helper is pure (no network, no keys, nothing signed or broadcast).
 
 Two ways to reserve, one taker per offer:
 
@@ -242,7 +242,7 @@ for m in sorted({r["maker"] for r in rows}):
 
 Without the SDK the same reads are `GET /api/v1/swaps` and `GET /api/v1/swaps/maker/<poa1 address>` (`c.request` in either client).
 
-MCP: `list_swaps` (status, offset, limit) and `get_swap_maker` (address). Pages: `/swaps` (History card and a Record column), `/tx/<offer_id>` (Takes and Record rows) and the Record card on a maker's address page. Use the record to choose a maker; a maker with lapsed unsigned takes or unreceipted offers is slow to sign, so a take can lapse before you pay. The payment rule does not change: never pay before you hold the maker's signed receipt for your own payment.
+MCP: `list_swaps` (status, offset, limit) and `get_swap_maker` (address). Pages: `/swaps` (History card and a Record column), `/tx/<offer_id>` (Takes and Record rows) and the Record card on a maker's address page. Use the record to choose a maker. For v2, sign the bundled payment and let the node broadcast it.
 
 ## Settlement
 
@@ -276,7 +276,7 @@ Money stays a Decimal string (px exact, poa six-decimal) and `want_lamports` an 
 
 ## Public Swap v2 trading (Round 11)
 
-Public Swap v2 trading goes through POASwap's wallet routes and minepoa's self-custody intent. Every helper below is pure (no network, no keys, nothing signed or broadcast) unless it names a client; the SDK never signs, never holds a key and never sends a payment. **Never send a payment outside the network**: a v2 escrow is released only by the node, and a payment made any other way cannot be reversed.
+Public Swap v2 trading goes through POASwap's wallet routes and minepoa's self-custody intent. Every helper below is pure (no network, no keys, nothing signed or broadcast) unless it names a client; the SDK never signs, never holds a key and never sends a payment. **Never send payment outside the network**: a v2 escrow is released only by the node, and a payment made any other way cannot be reversed.
 
 ### Status gate: do not stop on `v1_off` alone
 
@@ -285,6 +285,8 @@ The live status reads `status: "paused"`, `code: "v1_off"`, `available: false` w
 - `v2StatusGate(status, { health })` / `v2_status_gate(status, health=None)` returns `{ listOk, takeOk, basis, reasons, v2Basis, v2Gate }`. When the status carries real boolean `v2_write_ok` and `v2_take_ok`, they decide (`basis: "fields"`). When they are absent (or not real booleans, so a string `"true"` is ignored), it falls back to `/api/health`: `swaps.live === true` or `available === true` means v2 is live (`basis: "health_fallback"`). `take_paused.paused === true` refuses taking. A real `v2_paused`, maintenance, or an unreadable status with no usable health is `closed`. It never stops on `v1_off`, `available: false`, `state: "unknown"` or top-level `stale` alone. `v2_basis` / `v2_gate` (POAScan WS29) are passed through.
 - `readV2StatusGate(client)` / `read_v2_status_gate(client)` does at most one status GET and, only when the booleans are absent, one `/api/health` GET.
 - `quoteToTake(client, offer, { v2: true })`, `preflight(client, { offerId, v2: true })` and `window(swap, { v2: true })` use the gate for v2 offers instead of the v1 `available` flag; v1 behaviour is unchanged.
+
+For current trading, also check the status body itself (`GET https://poaswap.io/api/v1/swaps/status`): buy only when `available` and `v2_take_ok` are true, `take_paused.paused` is false and `trade_window.state` is `ready`. List only when `v2_write_ok` is true, and hold listings when `trade_window.next_close_in_s` is 300 or less or the state is `closing`, `warming` or `recovering`. If the status cannot be read, wait.
 
 ### preflight rules (0.10.2)
 
@@ -312,7 +314,7 @@ The live status reads `status: "paused"`, `code: "v1_off"`, `available: false` w
 There are two separate 1% fees; keep them apart.
 
 1. The **POA network settlement fee** is taken once from the escrow in POA at release, so the taker is credited 99% (`taker_credit`). It is set and applied server-side and only surfaced, never overridden.
-2. **POASwap's 1% SOL fee** defaults to its own Solana transaction sent after the fill, with a memo that starts `poaswap-fee:v2:<offer_id>`. The separate fee tx stays the default. On Solana, when `POST /api/wallet/v2/prepare-take` returns `bundled_fee.supported: true` (Round 15, POASwap #56), a caller MAY opt in to one legacy transaction that carries the want transfer, the fee transfer and the memo together; it then verifies that payment with `fee-check` using the bundled signature instead of calling `v2/fee`. Bundling is opt-in (`bundled_fee.default: false`); old clients ignore the key, and ETH and Base keep the separate fee.
+2. **POASwap's 1% SOL fee** is paid once by the buyer, on top of the price, with a memo that starts `poaswap-fee:v2:<offer_id>`. On Solana, use the bundled payment: when `POST /api/wallet/v2/prepare-take` returns `bundled_fee.supported: true`, one Solana legacy transaction carries the want transfer, the fee transfer and the memo together; verify it with `fee-check` using the bundled signature instead of calling `v2/fee`. In code you must still ask for it with `bundledFee: true`, because the planner itself defaults to a separate fee transaction after the fill (`bundled_fee.default: false`). The separate fee flow remains for ETH and Base.
 
 Round 15 bundled-fee helpers (`GET` the descriptor, build and check client side; the SDK still signs and sends nothing):
 - `buildV2PrepareTake({ offer, taker, payer })` / `build_v2_prepare_take(offer=, taker=, payer=)` builds `POST /api/wallet/v2/prepare-take` and NEVER sends a `bundled_fee` request field (opt-in is client side). `readV2PrepareTake` / `read_v2_prepare_take` reads the reply (gated 404, 409 `offer_cancelled` / `offer_filled` / `paused`, 503) and surfaces `bundledFee` plus `bundledFeeSupported`.
@@ -320,6 +322,10 @@ Round 15 bundled-fee helpers (`GET` the descriptor, build and check client side;
 - `planV2TakePayment(reply, { bundledFee })` / `plan_v2_take_payment(reply, bundled_fee=)` keeps `separate_fee` as the default; with `bundledFee: true` on a supported descriptor it returns the bundled plan (the three validated instructions, `submit` with `ref` = the bundled signature and `raw` = base64 of the signed tx, and `fee_check`); an unsupported opt-in falls back to `separate_fee`.
 - `checkV2BundledFeeShape` / `check_v2_bundled_fee_shape` verifies the signed bundled bytes (legacy tx, one signature from the taker, static keys only, no trailing bytes, the exact three instructions). A fee-only tx fails.
 - `v2FeeNextStep` / `v2_fee_next_step` sequences a bundled take: `wait` until the payment lands, then `fee_check`; `paid` is `done` (never call `v2/fee`); `pending` waits; a failed / reused / bad-chain check stops for a status re-read. After a bundled take, a `409 fee_paid` from `v2/fee` is the expected idempotent answer.
+
+### Bundled Solana buy (v2)
+
+The recommended Solana buy is `planV2TakePayment(prepReply, { bundledFee: true, payer })` / `plan_v2_take_payment(prep_reply, bundled_fee=True, payer=payer)`. Always pass this option explicitly: without it, the planner defaults to a separate fee transaction. Before starting, check [trading status](#status-gate-do-not-stop-on-v1_off-alone). Use only open v2 native SOL offers that are not yours, and get approval for the POA amount, the fees and the total SOL before signing.
 
 End to end (both bundle the seller payment and the 1% fee in one signed transaction your own wallet signs; the node broadcasts it once through the intent path). `serializeV2BundledTx` / `serialize_v2_bundled_tx` validates both input shapes before it builds any bytes: a prepare-take reply through `readV2BundledFee`, and a `planV2TakePayment` plan with the same rigor (instruction programs, order, `tx_version`, `signer`, `fee_check.chain`, a positive payment and the exact 1% fee), so an altered or non-Solana plan is rejected, never serialized. `built.message` is base64; decode it to bytes before signing.
 
@@ -415,13 +421,55 @@ def bundled_buy(post, wallet, signer, rpc, taker, payer):   # taker is poa1 (== 
         print("filled and fee paid")
 ```
 
-- `buildV2Fee({ offer, payer })` / `build_v2_fee(offer=, payer=)` builds `POST /api/wallet/v2/fee`; `buildV2FeeCheck({ offer, payer, txid })` builds `POST /api/wallet/v2/fee-check`. These `/api/wallet/v2/*` routes need `?wallet=live` while the wallet switch is off, so the builders add it by default (pass `walletLive: false` / `wallet_live=False` to drop it once the switch is on). A 404 `not_found` on these routes reads as **wallet route gated** (pass `?wallet=live`), not "offer missing".
+- `buildV2Fee({ offer, payer })` / `build_v2_fee(offer=, payer=)` builds `POST /api/wallet/v2/fee`; `buildV2FeeCheck({ offer, payer, txid })` builds `POST /api/wallet/v2/fee-check`. Public callers no longer need `?wallet=live` on these `/api/wallet/v2/*` routes. The SDK 0.10.6 builders still add it by default for compatibility; pass the request path to POASwap as built, or pass `walletLive: false` / `wallet_live=False` to omit that query parameter.
 - `readV2Fee` returns the UNSIGNED `tx`, `send`, `lamports` and `fee`; the SDK signs and sends nothing. The fee vault is read from the reply, never hardcoded. `409 fee_paid` means the fee is already paid: `{ feeDue: false, paid: true, recovered: true }`, and you must never build another fee tx. `409 not_taken` means no fee is due yet; `409 bad_chain` stops; a `503 warming` retries after `retry_after_seconds` / `Retry-After`, bounded. `readV2FeeCheck` reads `paid` (done), `pending` (keep polling gently), `failed` / `short` / `missing` (unpaid) and `409 tx_reused` (stop).
 - `verifyV2FeeMemo(memo, offer)` / `verify_v2_fee_memo(memo, offer)` checks a decoded fee memo starts with `poaswap-fee:v2:` and names this offer (a memo that names another offer is refused).
 - `v2FeeUnlock(evidence)` / `v2_fee_unlock(evidence)` decides whether it is safe to build a fee request at all: only after the main payment was actually sent (the offer is filled or held; `payment_landed` is a real landed marker read by `paymentLandedMark`; an intent is broadcast, landed or filled; a successful take-ref tx paid this offer's `want.to` the wanted amount; or `POST /api/wallet/v2/payment` reported `sent: true`). It refuses an open offer, a reserved-only intent, an unrelated or fee-tx signature, an unsuccessful or unreadable take ref (fail closed), and always refuses an expired, cancelled, refunded or void offer.
 - `checkV2PaymentShape` refuses a fee transfer bundled into the v2 payment by default (`separate_tx: true`); pass `allowBundledFee: true` / `allow_bundled_fee=True` only for the retired same-tx shape. The EVM fee stays a separate transaction too.
 
-### Explorer and recovery readers
+### Listing POA for sale (v2)
+
+The seller must hold POA, and the payout address must be verified for the seller's poa1 address. Check the status gate first and approve the exact terms before signing. Always pass v2; a listing built without it uses the retired v1 shape.
+
+**JavaScript**
+
+```js
+import { buildUnsignedTx, signTx, submitSignedTx } from "@poascan/sdk";
+
+const built = await buildUnsignedTx(c.minepoa, {
+  type: "swap-offer", from: signer.address, v: 2, release: "attested", amount: "10",
+  want: { chain: "solana", asset: "SOL", amount: "0.001", to: verifiedSolanaAddress },
+  expiresTs: Math.floor(Date.now() / 1000) + 3600,
+});
+if (!built.ok) throw new Error("could not build the offer: " + built.reason);
+if ((await approve(built.unsigned)) !== true) throw new Error("listing not approved");
+const s = await signTx(built, signer);
+if (s.status !== "signed") throw new Error("offer signing was declined or failed: " + s.status);
+const sent = await submitSignedTx(c.minepoa, s.signed, { approve: () => true, dryRun: false, autoSign: false });
+```
+
+**Python**
+
+```python
+import time
+from poascan import build_unsigned_tx, sign_tx, submit_signed_tx
+
+built = build_unsigned_tx(c.minepoa, type="swap-offer", from_=signer.address, v=2, release="attested", amount="10",
+                          want={"chain": "solana", "asset": "SOL", "amount": "0.001", "to": verified_solana_address},
+                          expires_ts=int(time.time()) + 3600)
+if not built["ok"]:
+    raise RuntimeError("could not build the offer: " + str(built["reason"]))
+if approve(built["unsigned"]) is not True:
+    raise RuntimeError("listing not approved")
+s = sign_tx(built, signer)
+if s["status"] != "signed":
+    raise RuntimeError("offer signing was declined or failed: " + str(s["status"]))
+sent = submit_signed_tx(c.minepoa, s["signed"], approve=lambda payload: True, dry_run=False, auto_sign=False)
+```
+
+POA stays locked until the offer fills or is cancelled after expiry plus grace. If the submission is unclear, read the offer or `GET /api/receipt/<txid>` on minepoa; do not list again. Hosted listings use `makerOfferPlan` and `createOfferSafe` with `v2: true` (see [Taking a v2 offer](#taking-a-v2-offer-the-intent-path)).
+
+## Explorer and recovery readers
 
 - `v2SwapRowFields(row)` / `v2_swap_row_fields(row)` surfaces `fee_bp_basis` (`"offer"` / `"params"`), `taker_credit`, `state_label` (`Settling` / `Released` / `Refunded` / `Filled` / `Cancelled` / `Expired`), `release_mode`, `node_state` and `chains_as_of` / `chains_age_s`, and reads Cancelled and Expired as distinct. A missing `fee_bp_basis` on a Settling row is unknown (`feeBpBasisKnown: false`), not an error.
 - `resolveSwapTx(minepoa, id, body, { cache })` / `resolve_swap_tx(minepoa, id, body, cache=)` re-reads a placeholder swap-fill / swap-cancel body (for example `{ epoch: null }`) from minepoa `GET /api/explorer/tx/<id>`, bounded and cached; a final swap-cancel reads cancelled, never expired-by-guess.
@@ -432,7 +480,7 @@ Emblem Wallet stays the recommended noncustodial wallet for signing (install per
 
 ## Legacy v1 take path (reference only)
 
-v1 is off on mainnet (`POASWAP_V1_OFF=1`); the live take path is Swap v2 (see [Taking a v2 offer](#taking-a-v2-offer-the-intent-path) and [Public Swap v2 trading](#public-swap-v2-trading-round-11)). The take-path material below (the v1 swap stages, the `takeFlow` receipt/broadcast flow, and the v1 intent/receipt/fill helpers) is kept only as reference for any node that re-enables v1. Do not expect a live v1 book. The v2 buy flow signs once (the self-custody or bundled payment) and the node broadcasts it; there is no `sign_receipt` or taker broadcast step.
+**Retired.** v1 swaps are no longer used; only Swap v2 is used (see [Bundled Solana buy](#bundled-solana-buy-v2) and [Taking a v2 offer](#taking-a-v2-offer-the-intent-path)). The take-path material below (the v1 swap stages, the `takeFlow` receipt/broadcast flow, and the v1 intent/receipt/fill helpers) is kept only as reference for existing integrations and historical records. Do not start new trades with it. The v2 buy flow signs once (the self-custody or bundled payment) and the node broadcasts it; there is no `sign_receipt` or taker broadcast step.
 
 ### The life of a swap (legacy v1 reference)
 
@@ -456,6 +504,8 @@ Release rule: until 12:00 PM PT Sat Dec 5 2026 (20:00 UTC) the maker's POA waits
 Only attest-batch entries release at the batch. A single attestation (a loose `{kind:"att"}`, and the hosted attest-fill route, which sends one single attestation) keeps the old timing and waits for the next re-derive or checkpoint bake. So a fill releases at once only when its 5th attestation came in an attest-batch. Both singles and batch entries count toward the 5. From epoch 167 (minepoa param `att_loose_off_from_epoch`, about 2:16 PM PT Sat Dec 5 2026, `LOOSE_ATTESTATION_OFF_FROM_EPOCH`) the node stores attestations in an append-only log instead of separate files. That is a storage change only: singles and the hosted attest-fill route are accepted as before, still count, and there is no new error code. The SDK never sends attestations; it only reads their counts.
 
 ### Hands-off writes (hooks you own)
+
+Some helpers in this table are shared with v2: pass `v2: true` to `createOfferSafe` and its plan to post a hosted v2 offer; `reclaim` also takes `v2: true`. `settlement`, `refundsByOffer` and `orphanPayment` are reads. Do not use `takeFlow`, `broadcastHeld`, `receiptGuard`, `releaseOne` or `signReceipt` for new trades.
 
 Every write helper takes two callbacks: `signer(unsigned)` receives the unsigned request (`kind`, `request` with method, host, path, body, headers) and returns `{ headers }` with your credential (or `{ body }`, or `false` to decline). `approve(payload)` returns true only when your mandate allows that exact write. **Without `approve` nothing is sent.** Pass `send` to transport it yourself. Tokens travel in headers only.
 

@@ -7,11 +7,11 @@ These helpers wait, check and sequence. **The SDK never signs, holds a key or se
 | Need | Helper |
 | --- | --- |
 | Is it safe to write now? | `swap.window()`, `swap.waitUntilReady()`, `preflight` (now warns or defers) |
-| Buy one offer, resumable | `swap.takeFlow({ offerId, signer, approve, store, alerts })` |
+| Buy one offer | [Bundled Solana buy (v2)](swaps.md#bundled-solana-buy-v2); `swap.takeFlow(...)` is [retired v1](swaps.md#legacy-v1-take-path-reference-only) |
 | Wake on events, not polling | `swap.alerts().subscribe / events / onEvent / replay / pending`, `swap.waitFor(offer, stage, { alerts })` |
 | Is my payment counted? | `swap.settlement(offer)`, `swap.refundsByOffer(offer)` |
-| Reclaim an expired offer | `swap.reclaim(offer, { signer, approve })` |
-| Post an offer without a blind retry | `swap.createOfferSafe({ plan, agent, signer, approve })` |
+| Reclaim an expired offer | `swap.reclaim(offer, { signer, approve, v2: true })` |
+| Post an offer without a blind retry | `swap.createOfferSafe({ plan, agent, signer, approve, v2: true })` |
 | Check one release before it is sent | `swap.releaseOne(offer, expectedRef)` (check only) |
 | Guard a maker receipt check-in | `swap.receiptGuard({ offer, intent })` (check only; returns the hosted call, never sends) |
 | Spendable POA (public address read) | `spendablePoa(address)` or `preflight({ address, size })` |
@@ -67,10 +67,12 @@ These helpers wait, check and sequence. **The SDK never signs, holds a key or se
 
 **`spendablePoa`** reads spendable POA from `GET /api/v1/address/<poa1>`, with `source`, `asOf` and `stale`. It never invents a balance. A stale 0 is flagged `stale` and is not treated as a real 0. `preflight` accepts a `PoascanClient` or `client.swap`, and checks spendable POA >= size when it can (otherwise it warns). `quoteResult` reports no route when the book is unconfirmed or the guard is stale. After complete, `takeFlow` uses the reply's `broadcast_sig` and `fill_txid` immediately and saves `paymentRef`; `settlement({ store })` prefers the flow store's fill txid when `/status` lags. A store at stage `taking` with `takeAttempts` >= 1 and no `takeConflict` or `lastTakeError` (written by 0.6.3 and earlier) is not auto-resumed: `takeFlow` first checks minepoa for an intent or fill by this taker, adopts one if found, and otherwise returns terminal `unresolved_take` (`would: null`) unless `resetConflict` is passed (prefer a fresh key). `migrateTakeStore(record)` or `migrateTakeStore(store, offerId)` marks that store. A taking resume (dry or live) applies the same `book_unconfirmed` gate as a fresh take. `mark_filled` is returned only with minepoa fill evidence; if `/api/swaps/<id>` and the list are both warming, `would` is `wait_fill_evidence`. A POASwap `/status` txid is `fillTxidHint` (source `poaswap_status`), never `fillTxid`. `takeConflictOf` maps a bare `in_flight` code to hint `in_flight`.
 
-**Upcoming, not shipped:** the next node version is expected to broadcast the payment itself, with Agents only verifying before they attest. The signer callback is the one place that would change.
+## Legacy v1: takeFlow (retired)
+
+v1 swaps are retired. For new buys, see [Bundled Solana buy (v2)](swaps.md#bundled-solana-buy-v2). The old call and its dry-run example remain for reference:
 
 ```js
-const r = await c.swap.takeFlow({ offerId, signer, approve, store, alerts });   // rerun with the same store to resume
+const r = await c.swap.takeFlow({ offerId, signer, approve, store, alerts });   // legacy v1; rerun with the same store to resume
 ```
 
-A runnable dry run (stub signer, declining approve) is in [examples/agent.mjs](https://github.com/jakegallen/poascan/blob/main/sdk/js/examples/agent.mjs).
+The old v1 dry run (stub signer, declining approve) is in [examples/agent.mjs](https://github.com/jakegallen/poascan/blob/main/sdk/js/examples/agent.mjs).

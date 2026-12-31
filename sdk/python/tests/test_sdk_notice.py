@@ -52,7 +52,7 @@ class Mem:
 class SdkNoticeTests(unittest.TestCase):
     # ---- test 12: User-Agent ----
     def test_12_default_ua_prepends_sdk_token(self):
-        self.assertEqual(VERSION, "0.10.6")
+        self.assertEqual(VERSION, "0.10.7")
         ua = sdk_user_agent(None, VERSION)
         self.assertTrue(ua.startswith(f"poascan-sdk/{VERSION} poascan-python/{VERSION}"), ua)
 
