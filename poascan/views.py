@@ -440,6 +440,63 @@ def tx_unavailable(tid, paused):
     html = page("Tx not available", card("Transaction", na(body), id="txna"), "/txs")
     return (503, html) if _hardening() else html
 
+def _ws50_label(lr):
+    """WS50: the confirmation label shown once. Never Final/Confirmed for an unconfirmed local copy."""
+    c = lr.get("confirmation")
+    if lr.get("final") and c == "final":
+        return "Final (local copy)"
+    if c == "unconfirmed":
+        return "Unconfirmed"
+    return "Unknown"
+
+def ws50_tx_local_page(tid, lr):
+    """WS50 fix 1: the server-rendered /tx/<id> page built from the LOCAL copy. Shows Stale with the source and as-of time
+    once, never Final/Confirmed for an unconfirmed copy, and renders unknown values as the existing empty marker (never an
+    invented signature, nonce, parents, checkpoint, epoch or attestation count). Plain str (HTTP 200); the dispatcher /
+    caller sends it no-store with X-Stale, so it is never written to the page cache or disk cache."""
+    nm = names()
+    def _cell(v):
+        return E(str(v)) if v not in (None, "") else '<span class="na">···</span>'
+    rows = [("Transaction hash", f'<span class="mono">{E(tid)}</span>'),
+            ("Type", _cell(type_name(lr.get("type")) if lr.get("type") else None)),
+            ("Status", E(_ws50_label(lr))),
+            ("Timestamp", (lt(lr.get("ts"), "dts") + " · " + rel(lr.get("ts"))) if lr.get("ts") else '<span class="na">···</span>'),
+            ("From", addr_link(lr.get("from_addr"), nm, (48, 0)) if lr.get("from_addr") else '<span class="na">···</span>'),
+            ("To", addr_link(lr.get("to_addr"), nm, (48, 0)) if lr.get("to_addr") else '<span class="na">···</span>'),
+            ("Amount", _cell(lr.get("amount"))),
+            ("Epoch", _cell(lr.get("epoch")))]
+    sw = lr.get("swap") or {}
+    if sw:
+        rows += [("Swap offer", _cell(sw.get("offer_id"))), ("Swap state", _cell(sw.get("state_label") or sw.get("status")))]
+        if sw.get("maker"): rows.append(("Maker", addr_link(sw.get("maker"), nm, (48, 0))))
+        if sw.get("taker"): rows.append(("Taker", addr_link(sw.get("taker"), nm, (48, 0))))
+        if sw.get("poa") is not None: rows.append(("POA", _cell(sw.get("poa"))))
+        if sw.get("taker_credit") is not None: rows.append(("Taker credit", _cell(sw.get("taker_credit"))))
+    kv = "".join(f'<div class="kv"><span>{E(k)}</span><div>{v}</div></div>' for k, v in rows)
+    src = E(str(lr.get("local_source") or "local"))
+    aso = f' · as of {lt_from_iso(lr.get("as_of"))}' if lr.get("as_of") else ""
+    arch = ' · archived' if lr.get("archived") else ""
+    banner = (f'<p class="cov dim small"><span class="tag">Stale</span> Served from POAScan local data while the lookup is '
+              f'paused; not yet confirmed by minepoa.com. Source: local index ({src}){aso}{arch}. '
+              f'<a href="/about#tx-source">Method</a></p>')
+    return page("Tx " + short(tid), card("Transaction (local copy)", kv + banner, id="txlocal"), "/txs")
+
+def ws50_not_yet_indexed_page(tid, address):
+    """WS50 fix 2: the 503 page for a tx no local source knows while the lookup is paused. The message is EXACTLY
+    'Still being indexed. Check the address page.' with a short link to the address when one is known (validated poa1,
+    escaped). Plain str; the caller sends 503 with Retry-After 60 and no-store (browser and edge)."""
+    link = f' <a class="more" href="/address/{E(address)}" rel="nofollow">Address page</a>' if (address and ADDR_RX.match(address)) else ""
+    body = f'<p>Still being indexed. Check the address page.</p>{("<p>" + link + "</p>") if link else ""}'
+    return page("Tx being indexed", card("Transaction", na(body), id="txidx"), "/txs")
+
+def lt_from_iso(iso):
+    """WS50: render an ISO UTC string (txlocal as_of) as the page's local time cell; falls back to the raw string."""
+    try:
+        epoch = int(dt.datetime.strptime(iso, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc).timestamp())
+        return lt(epoch, "dt")
+    except Exception:
+        return E(str(iso))
+
 def tx(tid):
     err = None; busy = False; fallback = False
     _q1 = db.q1_fast if _hardening() else db.q1   # WS34 Addendum 1: the skip lookup uses the short-busy-timeout read under the flag
@@ -455,6 +512,23 @@ def tx(tid):
     except I.Missing as e: d = I.get_tx_detail(tid, allow_fetch=False); err = str(e)
     except Exception as e: d = I.get_tx_detail(tid, allow_fetch=False); err = str(e); busy = True
     paused = I.halted(I.TX_TPL) is not None
+    if _ws50() and (busy or paused) and re.fullmatch(r"[0-9a-f]{64}", tid or "") and (not d or not d.get("id") or not d.get("final")):
+        # WS50 (flag off: skipped, byte-identical): a tx that failed or timed out mid-render during a pause/failure, or
+        # whose only local copy is a non-final stored/archive one, serves the merged LOCAL copy (stale, source + as-of,
+        # never Final/Confirmed) instead of the 503 na card; when NOTHING local knows it, the exact not-yet-indexed page.
+        # Returned as a 3-tuple so HC.render never stores it (it stores only str) and the dispatcher sends it no-store.
+        try:
+            from . import txlocal as _TXL50
+            lr = _TXL50.local_tx(tid)
+        except Exception:
+            lr = None
+        if lr is not None:
+            return (200, ws50_tx_local_page(tid, lr), {"Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "Cloudflare-CDN-Cache-Control": "no-store", "X-Stale": "true"})
+        try:
+            addr = _TXL50.related_address(tid)
+        except Exception:
+            addr = None
+        return (503, ws50_not_yet_indexed_page(tid, addr), {"Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "Cloudflare-CDN-Cache-Control": "no-store", "Retry-After": "60"})
     if (not d or not d.get("id")) and re.fullmatch(r"[0-9a-f]{64}", tid or ""):
         # WS34 Addendum 1 C6 (hardening on): the archived-row read uses a short SQLite busy timeout and falls back to no
         # row (then tx_unavailable 503) instead of holding the heavy slot up to 30 s behind a long writer. Flag off: q1().
@@ -544,6 +618,56 @@ ADDR_RX = re.compile(r"^poa1[1-9A-HJ-NP-Za-km-z]{20,60}$")
 ADDR_TTL, ADDR_STALE, ADDR_MAX, ADDR_EMPTY_TTL = 300, 1800, 1000, 600   # 1.26.202: 60 -> 300 s (API polling drove ~156 lookups an hour); 1.26.234: max 2000 -> 1000
 _addr_cache, _addr_inflight, _addr_lock = {}, {}, threading.Lock()
 _addr_swept = [0.0]
+
+def _ws50():
+    """WS50: serve tx lookups from the local index when upstream is paused (POASCAN_WS50_TX_LOCAL_FALLBACK, exact "1").
+    Off by default, so the reverse map stays empty and every page / link is byte-identical to origin/main."""
+    try:
+        from . import swapv2 as _V2
+        return _V2.ws50_tx_local_fallback_on()
+    except Exception:
+        return False
+
+# WS50: a bounded txid -> (address, tx dict, read_at) reverse map over views._addr_cache, maintained ONLY with WS50 on
+# (built while an address copy is stored, never by a fresh address read), so a tx known only from the in-memory address
+# history can be served locally during a pause WITHOUT calling address_read / _addr_load. Entries are dropped when their
+# address leaves _addr_cache or the row is 30 min old. With the flag off the map is never written or read.
+_WS50_TX_IDX = collections.OrderedDict()
+_WS50_TX_IDX_MAX = 20000
+
+def _ws50_index_addr(a, d, now):
+    if not _ws50() or not isinstance(d, dict):
+        return
+    try:
+        for t in (d.get("txs") or [])[:200]:
+            if not isinstance(t, dict):
+                continue
+            tid = (t.get("id") or "").lower()
+            if len(tid) == 64:
+                _WS50_TX_IDX[tid] = (a, t, now); _WS50_TX_IDX.move_to_end(tid)
+        while len(_WS50_TX_IDX) > _WS50_TX_IDX_MAX:
+            _WS50_TX_IDX.popitem(last=False)
+    except Exception:
+        pass
+
+def ws50_addr_tx(tid):
+    """WS50 (read only): (address, tx dict, read_at) for a tx held in the in-memory address history, or None. The entry's
+    address must still be in _addr_cache and read within ADDR_STALE; no address read is ever triggered."""
+    if not _ws50() or not isinstance(tid, str):
+        return None
+    tid = tid.lower()
+    try:
+        hit = _WS50_TX_IDX.get(tid)
+        if not hit:
+            return None
+        a, t, read_at = hit
+        with _addr_lock:
+            ac = _addr_cache.get(a)
+        if not ac or time.time() - read_at >= ADDR_STALE:
+            _WS50_TX_IDX.pop(tid, None); return None
+        return a, t, read_at
+    except Exception:
+        return None
 # WS37 item 1/2: per-address invalidation generation for the in-memory explorer copy. A fill bumps it (invalidate_addr).
 # A read captures the generation when it STARTS; if it advanced by the time the read stores, the copy cannot be proven to
 # reflect the fill and is stored with an EXPIRED freshness stamp (a stale fallback), never fresh, so an in-flight pre-fill
@@ -687,6 +811,7 @@ def _addr_load(a, crawler=None, addr_min_s=None):
                 # read refreshes and the balance selector marks it stale meanwhile.
                 base = -ADDR_TTL
             _addr_cache[a] = (now + base, d, now)   # (freshness stamp, copy, read at)
+            _ws50_index_addr(a, d, now)   # WS50 (flag off: no-op): maintain the bounded txid -> address reverse map
             _addr_sweep(now)
             if len(_addr_cache) > ADDR_MAX:
                 for k, _ in sorted(_addr_cache.items(), key=lambda kv: kv[1][0])[:len(_addr_cache) - ADDR_MAX]: _addr_cache.pop(k, None)
@@ -1091,7 +1216,7 @@ def swaps_card(a, total, qs):
         want = f'<span class="num">{plain(r["want"], 6)}</span> <span class="unit">{E((r.get("asset") or "").upper())}</span>' if r.get("want") is not None else "···"
         tx = r.get("fill_txid") or r.get("cancel_txid")
         when = rel(r.get("fill_ts") or r.get("cancel_ts") or r.get("created_ts") or r.get("last_open_seen"))
-        if tx: when = f'<a href="/tx/{E(tx)}">{when}</a>'
+        if tx: when = f'<a href="/tx/{E(tx)}{("?address=" + E(a)) if _ws50() else ""}">{when}</a>'   # WS50 (flag off: unchanged): carry the address so a not-yet-indexed tx page can link back
         tk = _TVW.chips(_json_takes(r)) if _json_takes(r) else '<span class="na">···</span>'
         out.append([side, poa(r.get("poa")) if r.get("poa") is not None else "···", want, st, tk, when])
     body = table(["Side", "POA", "For", "State", "Takes", "When"], out, cls="wrapt", pri=[0, 1, 3], usd=(1,)) if out else na("No offers yet.")
