@@ -98,6 +98,13 @@ FROM_MAX = 3   # records per ?from= page: the newest closes run about 2 MB each
 IMMUTABLE = "public, max-age=31536000, immutable"
 CANON = "RFC 8785 JCS; sha256 of the UTF-8 body"
 
+def full_list(base, api_prefix, seg_qs):
+    """WS53: the canonical full /api/epoch-records body (the fr-is-None list), built exactly the way server.records()
+    builds it, so a background prebuild and a visitor request produce identical bytes for the same index, including the
+    per-row record url (server.py row url). Reads index() (may raise analytics.Busy/NoCache), makes no upstream call."""
+    rows = [dict(r, url=f"{base}{api_prefix}/epoch/{r['epoch']}/record{seg_qs}") for r in index()]
+    return canonical(rows)
+
 def page(fr, lim=FROM_MAX):
     """Canonical {"from", "next_from", "records": [{bytes, epoch, record, sha256}]} for closes fr..fr+lim-1, built from
     the per-record canonical bytes so the whole body is itself canonical. next_from is null when no later close exists."""

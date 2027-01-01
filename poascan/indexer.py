@@ -999,6 +999,10 @@ def job_epochs(force=False):
                 from . import chartpop as _CP
                 _CP.note_close()   # 1.26.277: republish chart pins after the close; the copy being read stays until each one is stored
             except Exception: pass
+            try:
+                from . import server as _SRV
+                _SRV.ws53_note_close()   # WS53 (flag off: returns at once, no thread touched, byte-identical): signal the epoch-records prebuild worker after a local close commit
+            except Exception: pass
     return wrote
 
 class _Spill:
