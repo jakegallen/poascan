@@ -389,3 +389,4 @@ swap_ws49_fallback_taker_credit_test.py
 tx_ws50_local_fallback_test.py
 ws51_warm_stale_and_meta_busy_test.py
 ws52_reserved_budget_and_start_persist_test.py
+ws53_epoch_records_persist_test.py

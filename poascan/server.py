@@ -499,6 +499,298 @@ _WS51_RESERVED_STOP = None
 # WS51 contract: a stale page / stale metadata / metadata 503 must never be stored by a browser, Cloudflare or a second CDN.
 _WS51_NOSTORE = {"Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "Cloudflare-CDN-Cache-Control": "no-store"}
 
+# ---------------------------------------------------------------- WS53 (POASCAN_WS53_EPOCH_RECORDS_PERSIST)
+# Persist and prebuild the /api/epoch-records fallback across restarts (poascan #323). The Dec 31 2026 incident: the WS52
+# in-memory epoch store (_WS52_EPOCH_LAST) is empty after every restart and is filled only by an admitted, not-busy
+# full-list request, which under sustained load never happened, so /api/epoch-records answered 503 the whole window.
+# WS53 persists the full body + original stamp to the POASCAN_DB directory, loads it before listening, prebuilds both
+# prefixes for the current segment in the background (no visitor slots, no upstream reads), and serves the stored copy on
+# a cold shed, an admitted busy read and the health-reserve path. Off by default, exact "1", fail-closed: off starts no
+# thread, writes no file, and leaves every response / header / status / cache entry / boot order byte-identical.
+# When WS53 is on it applies whether POASCAN_WS52_EPOCH_RECORDS_STALE is on or off; when both are on it REUSES the WS52
+# store (_WS52_EPOCH_LAST) and response format (the (body, stamp-headers) tuple keyed by (segment, api prefix)).
+def _ws53_srv():
+    try:
+        return os.environ.get("POASCAN_WS53_EPOCH_RECORDS_PERSIST", "0") == "1"
+    except Exception:
+        return False
+
+WS53_DISK = os.path.join(os.path.dirname(os.environ.get("POASCAN_DB", "/data/poascan.db")) or "/data", "epoch-records-last.json")
+WS53_SCHEMA = 1
+WS53_SAVE_EVERY = 30          # coalesce non-forced disk writes to at most one per this many seconds (one background writer)
+WS53_BODY_MAX = 2 * 1024 * 1024    # per-entry body cap
+WS53_FILE_MAX = 16 * 1024 * 1024   # whole-file cap
+WS53_ENTRY_MAX = _WS52_EPOCH_LAST_MAX   # at most 16 entries, shared bound with the WS52 store
+WS53_BUILD_WAIT = 5.0         # bounded local analytics deadline per background build
+WS53_SAFETY_S = 60            # low-frequency safety rebuild for a missed signal or a segment change
+WS53_BACKOFF_MIN, WS53_BACKOFF_MAX = 5.0, 60.0   # deferral backoff when visitor locks are busy
+
+# WS53 write ordering: a monotonic generation per stored copy so a late or concurrent write never replaces a newer copy
+# with an older one. _WS53_GEN lives beside the shared _WS52_EPOCH_LAST; the (body, headers) tuple stays WS52-shaped.
+_WS53_GEN = {}
+_WS53_GEN_SEQ = [0]
+_WS53_RESTORED = set()        # keys whose current copy came from the boot disk load (hit source = restored), cleared when rebuilt
+_WS53_STORE_LOCK = threading.Lock()
+_WS53_SAVE_LOCK = threading.Lock()       # serialize disk writes
+_WS53_DISK_STATE = {"saved": 0.0, "gen": -1, "dirty": False}
+_WS53_SIGNAL = threading.Event()         # nonblocking, coalescing close signal for the prebuild worker
+_WS53_STOP = None                        # prebuild worker stop event (None when the flag is off; no thread started then)
+_WS53_HEALTH_SEM = threading.Semaphore(1)   # at most one health-reserve fallback served at a time (fix 5)
+
+# WS53 fix 7: fixed-name diagnostic counters, exposed as the ws53 object on /api/status only when the flag is on. No client
+# IPs, raw query strings or bodies are ever stored here; reasons are passed by each caller, never inferred from latency.
+_WS53_LOCK = threading.Lock()
+_WS53 = {
+    "shed_by_reason": {r: 0 for r in ("ip_heavy", "scrape_slots", "heavy_slots", "preslot", "health_reserve", "meta_busy", "records_busy", "other")},
+    "hit_by_source": {"memory": 0, "restored": 0},
+    "hit_by_entry": {"admission_shed": 0, "admitted_busy": 0, "health_reserve": 0},
+    "miss_by_entry": {"admission_shed": 0, "admitted_busy": 0, "health_reserve": 0},
+    "ineligible": 0,
+    "boot_loads": 0, "boot_skipped": 0,
+    "disk_write_failures": 0,
+    "build_ok": 0, "build_deferred": 0, "build_timeout": 0,
+    "evictions": 0,
+    "last_build_at": None,
+}
+def _ws53_bump(path, n=1):
+    try:
+        with _WS53_LOCK:
+            d = _WS53
+            for k in path[:-1]:
+                d = d[k]
+            d[path[-1]] = d.get(path[-1], 0) + n
+    except Exception:
+        pass
+def _ws53_diag():
+    with _WS53_LOCK:
+        return json.loads(json.dumps(_WS53))   # a deep copy; caller never mutates the live counters
+
+def _ws53_evict():
+    """Keep at most WS53_ENTRY_MAX entries. Evict the least-recently-used ARCHIVED entry, never the current segment's two
+    copies. Caller holds _WS53_STORE_LOCK."""
+    cur = SG.CURRENT
+    protected = {(cur, "/api"), (cur, "/api/v1")}
+    while len(_WS52_EPOCH_LAST) > WS53_ENTRY_MAX:
+        victim = next((k for k in _WS52_EPOCH_LAST if k not in protected), None)
+        if victim is None:
+            break
+        _WS52_EPOCH_LAST.pop(victim, None); _WS53_GEN.pop(victim, None); _WS53_RESTORED.discard(victim)
+        _ws53_bump(("evictions",))
+
+def _ws53_store(key, body, headers, gen=None, save=True, save_force=False, restored=False):
+    """Store (or replace) the full body + original stamp for (segment, api prefix) in the shared WS52 store, newest-gen
+    wins, evict LRU-keeping-current, then schedule the coalesced disk save. Never overwrites a newer copy with an older
+    one. Returns True when it stored."""
+    if key is None:
+        return False
+    if isinstance(body, (bytes, bytearray)) and len(body) > WS53_BODY_MAX:
+        return False   # an oversized body is never stored (the file stays within its cap)
+    if isinstance(body, str) and len(body.encode("utf-8", "surrogatepass")) > WS53_BODY_MAX:
+        return False
+    with _WS53_STORE_LOCK:
+        g = gen
+        if g is None:
+            _WS53_GEN_SEQ[0] += 1; g = _WS53_GEN_SEQ[0]
+        prev = _WS53_GEN.get(key)
+        if prev is not None and g < prev:
+            return False   # a newer copy is already stored; do not go backwards
+        _WS52_EPOCH_LAST[key] = (body, dict(headers))
+        _WS52_EPOCH_LAST.move_to_end(key)
+        _WS53_GEN[key] = g
+        if restored: _WS53_RESTORED.add(key)
+        else: _WS53_RESTORED.discard(key)   # a freshly built or captured copy is no longer "restored from disk"
+        _ws53_evict()
+    if save:
+        _ws53_schedule_save(save_force)
+    return True
+
+def _ws53_snapshot_entries():
+    """The current in-memory entries as on-disk records, current-segment copies first (retained ahead of archived ones
+    on eviction and on the file-size cap). Bodies are UTF-8 text (canonical JSON is valid UTF-8); sha256 is over the
+    UTF-8 bytes."""
+    cur = SG.CURRENT
+    with _WS53_STORE_LOCK:
+        items = list(_WS52_EPOCH_LAST.items())
+        gens = dict(_WS53_GEN)
+    def rank(kv):
+        (seg, _pfx), _v = kv
+        return (0 if seg == cur else 1)
+    items.sort(key=rank)   # stable: current-segment copies kept ahead of archived ones
+    out = []; total = 0; maxg = -1
+    for (seg, pfx), (body, headers) in items:
+        try:
+            raw = body if isinstance(body, (bytes, bytearray)) else str(body).encode("utf-8", "surrogatepass")
+            if len(raw) > WS53_BODY_MAX:
+                continue
+            text = raw.decode("utf-8", "surrogatepass")
+            g = gens.get((seg, pfx), 0)
+            ent = {"seg": seg, "pfx": pfx, "gen": g, "body": text, "sha256": hashlib.sha256(raw).hexdigest(),
+                   "headers": {str(k): str(v) for k, v in (headers or {}).items()}}
+            approx = len(json.dumps(ent)) + 2
+            if total + approx > WS53_FILE_MAX or len(out) >= WS53_ENTRY_MAX:
+                break   # protect the (already-first) current-segment copies; drop the rest
+            out.append(ent); total += approx; maxg = max(maxg, g)
+        except Exception:
+            continue
+    return out, maxg
+
+def _ws53_schedule_save(force=False):
+    """Coalesce writes to at most one per WS53_SAVE_EVERY seconds. A forced save (the first copy and every post-close
+    copy) writes now; others set the dirty flag so the worker loop (and shutdown) flush the final pending write."""
+    now = time.time()
+    if force or (now - _WS53_DISK_STATE["saved"] >= WS53_SAVE_EVERY):
+        _ws53_save()
+    else:
+        _WS53_DISK_STATE["dirty"] = True
+
+def _ws53_save():
+    """Atomic, serialized write following summary_disk_save(): a unique temp file in the same directory, fsync, then
+    os.replace(). Rejects a snapshot older than the file already on disk. A failure keeps the previous file and the
+    in-memory copy, counts once, and leaves the dirty flag for a later retry. Never called on a shed request."""
+    with _WS53_SAVE_LOCK:
+        tmp = None
+        try:
+            entries, maxg = _ws53_snapshot_entries()
+            if maxg < _WS53_DISK_STATE["gen"]:
+                return False   # never overwrite a newer file with an older snapshot
+            doc = {"schema": WS53_SCHEMA, "generation": maxg, "saved_at": int(time.time()), "entries": entries}
+            blob = json.dumps(doc)
+            if len(blob.encode("utf-8", "surrogatepass")) > WS53_FILE_MAX:
+                doc["entries"] = entries[:1]; blob = json.dumps(doc)   # keep the first (current) copy
+            tmp = WS53_DISK + ".%d.tmp" % os.getpid()
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+            try:
+                os.write(fd, blob.encode("utf-8", "surrogatepass")); os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, WS53_DISK)
+            _WS53_DISK_STATE.update(saved=time.time(), gen=maxg, dirty=False)
+            return True
+        except Exception:
+            _ws53_bump(("disk_write_failures",))
+            try:
+                if tmp and os.path.exists(tmp): os.unlink(tmp)
+            except Exception:
+                pass
+            return False
+
+def _ws53_save_flush():
+    """Flush a pending write within the shutdown budget (clean SIGTERM). Never raises."""
+    try:
+        if _WS53_DISK_STATE.get("dirty"):
+            _ws53_save()
+    except Exception:
+        pass
+
+def _ws53_load():
+    """Load the persisted copies at boot, after database init and before the listener starts, with a bounded read. Every
+    restored copy is immediately servable as stale. A missing, corrupt, oversized, wrong-version or checksum-failing file
+    or entry is skipped and counted; it never stops boot and a bad entry never discards other valid entries."""
+    try:
+        if os.path.getsize(WS53_DISK) > WS53_FILE_MAX:
+            _ws53_bump(("boot_skipped",)); return 0
+        with open(WS53_DISK, "r", encoding="utf-8") as f:
+            doc = json.load(f)
+    except (OSError, ValueError):
+        return 0   # no file or an unreadable one: a cold boot, not an error to count
+    if not isinstance(doc, dict) or doc.get("schema") != WS53_SCHEMA or not isinstance(doc.get("entries"), list):
+        _ws53_bump(("boot_skipped",)); return 0
+    loaded = 0; maxg = _WS53_GEN_SEQ[0]
+    for ent in doc["entries"]:
+        try:
+            seg = ent["seg"]; pfx = ent["pfx"]; body = ent["body"]; headers = ent["headers"]; g = int(ent.get("gen") or 0)
+            if pfx not in ("/api", "/api/v1") or not isinstance(body, str) or not isinstance(headers, dict):
+                _ws53_bump(("boot_skipped",)); continue
+            raw = body.encode("utf-8", "surrogatepass")
+            if len(raw) > WS53_BODY_MAX or hashlib.sha256(raw).hexdigest() != ent.get("sha256"):
+                _ws53_bump(("boot_skipped",)); continue
+            if _ws53_store((seg, pfx), body, headers, gen=g, save=False, restored=True):
+                loaded += 1; maxg = max(maxg, g)
+        except Exception:
+            _ws53_bump(("boot_skipped",)); continue
+    with _WS53_STORE_LOCK:
+        _WS53_GEN_SEQ[0] = max(_WS53_GEN_SEQ[0], maxg)   # new gens exceed every loaded one, so a prebuild replaces a restored copy
+    _WS53_DISK_STATE["gen"] = maxg
+    _ws53_bump(("boot_loads",), loaded)
+    return loaded
+
+def ws53_note_close():
+    """Indexer close hook: a nonblocking, coalescing signal that the prebuild worker should rebuild both prefixes after a
+    local close commit. Off: returns at once, so ingestion is byte-identical and no thread is touched."""
+    if not _ws53_srv():
+        return
+    _WS53_SIGNAL.set()
+
+def _ws53_build_prefix(seg, pfx):
+    """Build and store ONE prefix's full-list body from local epochs + metadata only, under a bounded analytics deadline.
+    Counts its own outcome (build_ok / build_deferred / build_timeout), so a caller cannot double-count. Returns "ok",
+    "deferred" (visitor locks busy, retry with backoff) or "skip" (stale metadata, empty-over-data or an error: keep the
+    previous copy). Makes no upstream read and takes no visitor slot."""
+    try:
+        with A.light_deadline(WS53_BUILD_WAIT):
+            m = AG.meta_or_last()
+            if AG.meta_stale_fallback():
+                return "skip"   # never store a body built with stale metadata as a fresh copy
+            mh = AG.meta_headers(m)
+            body = RR.full_list(AG.BASE, AG.API_PREFIX, SG.qs())
+    except (A.Busy, A.NoCache, AG.MetaBusy):
+        _ws53_bump(("build_deferred",)); return "deferred"   # visitor analytics/records locks busy: defer and retry with backoff
+    except Exception:
+        _ws53_bump(("build_timeout",)); return "skip"
+    key = (seg, pfx)
+    if body in (b"[]", "[]"):
+        with _WS53_STORE_LOCK:
+            have = _WS52_EPOCH_LAST.get(key)
+        if have is not None and have[0] not in (b"[]", "[]"):
+            return "skip"   # do not persist an empty list over existing data
+    _ws53_store(key, body, mh, save=True, save_force=True)   # a post-close / first copy saves immediately
+    _ws53_bump(("build_ok",))
+    with _WS53_LOCK:
+        _WS53["last_build_at"] = int(time.time())
+    return "ok"
+
+def _ws53_build_current(stop):
+    """Build both prefixes for the current segment, setting and resetting the worker's segment context. Yields between the
+    two. Returns True when at least one prefix deferred (so the loop retries sooner with backoff)."""
+    seg = SG.CURRENT
+    deferred = False
+    with SG.use(seg):
+        for pfx in ("/api", "/api/v1"):
+            if stop is not None and stop.is_set():
+                break
+            if _ws53_build_prefix(seg, pfx) == "deferred":
+                deferred = True
+            if stop is not None:
+                stop.wait(0.01)   # yield between prefixes; one build at a time, never a visitor slot
+    return deferred
+
+def _ws53_worker(stop):
+    """One daemon thread. Builds both prefixes shortly after boot and after each close signal, with a 60 s safety rebuild
+    for a missed signal or a segment change. Repeated signals for the same close collapse into one rebuild. On a deferral
+    (visitor analytics/records locks busy) it retries with backoff 5 -> 60 s. Stops cleanly on shutdown; the shutdown
+    path flushes any pending save."""
+    try:
+        A.background()   # cold computes take the bounded background slot, never a visitor heavy slot
+    except Exception:
+        pass
+    wait = 0.0   # build immediately on start
+    while not stop.is_set():
+        if wait > 0:
+            _WS53_SIGNAL.wait(wait)
+        if stop.is_set():
+            break
+        _WS53_SIGNAL.clear()
+        try:
+            deferred = _ws53_build_current(stop)
+        except Exception:
+            deferred = False
+        if _WS53_DISK_STATE.get("dirty"):
+            _ws53_save()
+        if deferred:
+            wait = min(WS53_BACKOFF_MAX, max(WS53_BACKOFF_MIN, (wait * 2) if wait else WS53_BACKOFF_MIN))
+        else:
+            wait = WS53_SAFETY_S
+
 def _ws51_diag():
     """WS51 fix 5: the ws51 diagnostics object -- htmlcache serve/reserved/snapshot counters plus agentapi metadata-busy
     counters. Reserved ages use the current segment's canonical visitor key. Live in-memory view, no SQLite, no upstream."""
@@ -1103,6 +1395,9 @@ def api(path, qs):
             except Exception: pass
         if _ws51_srv():   # WS51 fix 5 (flag off: key absent, byte-identical): stale-serve / reserved-cycle / snapshot / metadata-busy counters
             try: diag["ws51"] = _ws51_diag()
+            except Exception: pass
+        if _ws53_srv():   # WS53 fix 7 (flag off: key absent, byte-identical): epoch-records shed-reason / fallback hit-miss / persist / prebuild counters
+            try: diag["ws53"] = _ws53_diag()
             except Exception: pass
         return dict(endpoints=d["eps"], incidents=[dict(start=a, end=b, what=w, fails=f) for a, b, w, f in d["inc"]], anchors=d["anchors"], last_checkpoint_change=d["last_cp_change"],
                     segment=SG.CURRENT, segments=SG.all_info(), genesis_cut=SG.cut(), diagnostics=diag, **V.joins_fields()), False
@@ -2300,6 +2595,8 @@ class H(BaseHTTPRequestHandler):
         # when the connection was accepted on the health reserve. Flag off: unchanged (they 503 here, byte-identical).
         if _hardening_srv() and cmd in ("GET", "HEAD") and self._norm() in self.HEALTH_PATHS:
             return False
+        if _ws53_srv() and self._ws53_health_reserve():   # WS53 fix 5 (flag off: never called): serve the persisted epoch-records copy from memory, after the origin/key/maintenance guards, one at a time
+            return True
         self.send(503, "server busy, retry shortly\n", TXT, {"Retry-After": "15", "Cache-Control": "no-store"}); return True
     def do_HEAD(self): self.do_GET()
     def cond(self, body, sha, cache, extra):
@@ -2311,7 +2608,14 @@ class H(BaseHTTPRequestHandler):
         return self.send(200, body, "application/json", hd)
     def records(self, p, qs, fmt):
         try: m = AG.meta_or_last(); mh = AG.meta_headers(m)   # WS51 fix 4 (flag off: == AG.meta(), A.Busy propagates as today)
-        except AG.MetaBusy: return self._ws51_meta_busy()
+        except AG.MetaBusy:
+            if _ws53_srv():   # WS53 fix 5 (flag off: never called): an eligible full-list meta-busy serves the stored copy; else MetaBusy keeps its existing busy 503
+                self._ws53_count_reason("meta_busy")
+                if self._ws53_serve_fallback("admitted_busy"): return
+            return self._ws51_meta_busy()
+        except (A.Busy, A.NoCache):   # WS53 fix 6 (flag off: re-raised, so propagation is byte-identical): a busy metadata read after admission never 500s
+            if _ws53_srv(): return self._ws53_records_busy("meta_busy")
+            raise
         _st51 = AG.meta_stale_fallback()
         if _st51: mh = dict(mh, **_WS51_NOSTORE)   # the last stamp is served no-store on the browser and both CDNs; X-Stale already set
         _cc = (lambda x: "no-store") if _st51 else (lambda x: x)   # WS51 (MUST-FIX 2): cond()'s cache arg overwrites Cache-Control, so a stale-stamp response forces no-store there too (not just the CDN headers)
@@ -2320,31 +2624,37 @@ class H(BaseHTTPRequestHandler):
             if _hardening_srv() and API_TXADDR_404.match(p):   # WS34 item 1: a valid tx/address shape 404 is never kept by the edge (records() serves epoch only, so this is a no-op here; flag off: unchanged)
                 _h = dict(_h, **{"Cache-Control": "no-store", "CDN-Cache-Control": "no-store"})
             return self.send(404, json.dumps(dict(error=msg, **k)), "application/json", dict(mh, **_h))
-        ix = RR.index(); last = ix[-1]["epoch"] if ix else None
-        mm = re.match(r"^/api/epoch/(\d+)/record$", p)
-        if mm:
-            n = int(mm.group(1)); r = RR.record(n)
-            if not r: return nf(f"no close record for epoch {n}", last_close=last)
-            b, h = r
-            # immutable only under an explicit ?segment=: a bare /epoch/<n>/record names the current segment's close n, which
-            # a genesis cut gives to a different record (segments.py)
-            cc = RR.IMMUTABLE if self._seg_explicit() or not SG.has_cut() else "public, max-age=300"
-            return self.cond(b, h, _cc(cc), dict(mh, **{"X-Record-SHA256": h, "X-Record-Bytes": str(len(b)), "X-Canonical": RR.CANON}))
-        fr = qs.get("from", [None])[0]
-        rows = [dict(r, url=f"{AG.BASE}{AG.API_PREFIX}/epoch/{r['epoch']}/record{SG.qs()}") for r in ix]
-        if fr is None:
-            if fmt == "csv": return self.send(200, to_csv(rows), "text/csv; charset=utf-8", dict(mh, **{"Content-Disposition": 'attachment; filename="api_epoch_records.csv"', "Access-Control-Allow-Origin": "*"}))
-            b = RR.canonical(rows)
-            if _ws52_epoch_srv() and not _st51:   # WS52 fix 5 (flag off: never written, byte-identical): the last fresh full epoch-records body + stamp, keyed by segment + prefix
-                _WS52_EPOCH_LAST[_ws52_epoch_key(self)] = (b, dict(mh)); _WS52_EPOCH_LAST.move_to_end(_ws52_epoch_key(self))
-                while len(_WS52_EPOCH_LAST) > _WS52_EPOCH_LAST_MAX: _WS52_EPOCH_LAST.popitem(last=False)
-            return self.cond(b, RR.sha256(b), _cc("max-age=60"), mh)
-        if not fr.isdigit(): return self.send(400, json.dumps({"error": "from must be a closed epoch number"}), "application/json", mh)
-        try: lim = qint(qs, "limit", RR.FROM_MAX, 1, RR.FROM_MAX)
-        except BadRequest as e: return self.send(400, json.dumps({"error": str(e)}), "application/json", mh)
-        if len(fr) > 9: return self.send(404, json.dumps({"error": f"no close record for epoch {fr}", "last_close": last}), "application/json", mh)
-        b, nxt = RR.page(int(fr), lim)
-        return self.cond(b, RR.sha256(b), _cc("max-age=60"), dict(mh, **({"X-Next-From": str(nxt)} if nxt is not None else {})))
+        try:   # WS53 fix 6 (flag off: the except re-raises, so RR busy propagates exactly as today): RR.index/page/record + CSV reads never 500 after admission
+            ix = RR.index(); last = ix[-1]["epoch"] if ix else None
+            mm = re.match(r"^/api/epoch/(\d+)/record$", p)
+            if mm:
+                n = int(mm.group(1)); r = RR.record(n)
+                if not r: return nf(f"no close record for epoch {n}", last_close=last)
+                b, h = r
+                # immutable only under an explicit ?segment=: a bare /epoch/<n>/record names the current segment's close n, which
+                # a genesis cut gives to a different record (segments.py)
+                cc = RR.IMMUTABLE if self._seg_explicit() or not SG.has_cut() else "public, max-age=300"
+                return self.cond(b, h, _cc(cc), dict(mh, **{"X-Record-SHA256": h, "X-Record-Bytes": str(len(b)), "X-Canonical": RR.CANON}))
+            fr = qs.get("from", [None])[0]
+            rows = [dict(r, url=f"{AG.BASE}{AG.API_PREFIX}/epoch/{r['epoch']}/record{SG.qs()}") for r in ix]
+            if fr is None:
+                if fmt == "csv": return self.send(200, to_csv(rows), "text/csv; charset=utf-8", dict(mh, **{"Content-Disposition": 'attachment; filename="api_epoch_records.csv"', "Access-Control-Allow-Origin": "*"}))
+                b = RR.canonical(rows)
+                if _ws53_srv():
+                    if not _st51: self._ws53_capture(b, mh)   # WS53 fix 1 (reuses the WS52 store + format; flag off: never written): persist the full body + original stamp across restarts, LRU-keep-current, coalesced disk save
+                elif _ws52_epoch_srv() and not _st51:   # WS52 fix 5 (flag off: never written, byte-identical): the last fresh full epoch-records body + stamp, keyed by segment + prefix
+                    _WS52_EPOCH_LAST[_ws52_epoch_key(self)] = (b, dict(mh)); _WS52_EPOCH_LAST.move_to_end(_ws52_epoch_key(self))
+                    while len(_WS52_EPOCH_LAST) > _WS52_EPOCH_LAST_MAX: _WS52_EPOCH_LAST.popitem(last=False)
+                return self.cond(b, RR.sha256(b), _cc("max-age=60"), mh)
+            if not fr.isdigit(): return self.send(400, json.dumps({"error": "from must be a closed epoch number"}), "application/json", mh)
+            try: lim = qint(qs, "limit", RR.FROM_MAX, 1, RR.FROM_MAX)
+            except BadRequest as e: return self.send(400, json.dumps({"error": str(e)}), "application/json", mh)
+            if len(fr) > 9: return self.send(404, json.dumps({"error": f"no close record for epoch {fr}", "last_close": last}), "application/json", mh)
+            b, nxt = RR.page(int(fr), lim)
+            return self.cond(b, RR.sha256(b), _cc("max-age=60"), dict(mh, **({"X-Next-From": str(nxt)} if nxt is not None else {})))
+        except (A.Busy, A.NoCache):
+            if _ws53_srv(): return self._ws53_records_busy("records_busy")
+            raise
     def _seg_explicit(self):
         return "segment" in urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
     def client_ip(self):
@@ -2991,14 +3301,14 @@ class H(BaseHTTPRequestHandler):
         already at its per-IP heavy cap sheds here too, before the scrape and heavy semaphores."""
         ipk = self._ip_key()
         if not GD.ip_heavy_acquire(ipk):
-            return self._shed()
+            return self._shed("ip_heavy")   # WS53 fix 7: name the gate that shed (the reason is passed, never inferred)
         try:
             if not GD.scrape.acquire(timeout=GD.SCRAPE_WAIT):
-                return self._shed()
+                return self._shed("scrape_slots")
             if not GD.slots.acquire(timeout=GD.HEAVY_WAIT):
                 try: GD.scrape.release()
                 except ValueError: pass
-                return self._shed()
+                return self._shed("heavy_slots")
             try: return fn()
             finally:
                 try: GD.slots.release()
@@ -3501,11 +3811,13 @@ class H(BaseHTTPRequestHandler):
         if warming():
             return self.send(503, WARM_HTML, extra={"Retry-After": "10", "Cache-Control": "no-store", "X-POAScan-Warming": "1"}) or True
         return self.send(503, BUSY_HTML, extra={"Retry-After": "15", "Cache-Control": "no-store"}) or True
-    def _shed(self):
+    def _shed(self, reason=None):
         """1.26.288 (P0): no slot. A human page gets its last good copy (any key, up to PIN_MAX_AGE_S old, no slot, never
         cached at the edge) or the small branded busy page; the API, MCP and data files keep the plain text 503.
         1.26.316: a crawler reuses the visitor last-good copy. Search crawlers get Retry-After 60 when there is no copy,
-        so Googlebot is not told to retry in 3 seconds. The Busy card is only sent as 503, never 200 or 403."""
+        so Googlebot is not told to retry in 3 seconds. The Busy card is only sent as 503, never 200 or 403.
+        WS53: reason names the gate that shed (ip_heavy / scrape_slots / heavy_slots, passed by _scrape_gated), used only
+        to count an epoch-records shed by reason; it does not change any response when the flag is off (default None)."""
         if self._swap_stale(): return   # WS27 item 2: a shed swap read serves its last-good copy instead of the plain 503
         bkt = self._shed_bucket()
         if self._html_shed_ok():
@@ -3538,6 +3850,8 @@ class H(BaseHTTPRequestHandler):
             GD.note_shed(bkt, self._kind())
             if warming(): return self.send(503, WARM_HTML, extra={"Retry-After": "10", "Cache-Control": "no-store", "X-POAScan-Warming": "1"})
             return self.send(503, BUSY_HTML, extra={"Retry-After": retry, "Cache-Control": "no-store"})
+        if _ws53_srv() and self._ws53_epoch_records_stale(reason):   # WS53 fix 3 (flag off: never called): count the epoch-records shed by reason and serve the persisted copy stale before the plain 503
+            return
         if _ws52_epoch_srv() and self._ws52_epoch_records_stale():   # WS52 fix 5 (flag off: never called): serve the last epoch-records body stale instead of the plain 503
             return
         GD.note_shed(kind=self._kind())
@@ -3564,6 +3878,112 @@ class H(BaseHTTPRequestHandler):
                              "Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "Cloudflare-CDN-Cache-Control": "no-store"})
             self.send(200, body, "application/json", hd)
             return True
+        except Exception:
+            return False
+    def _ws53_epoch_key(self):
+        """WS53 fix 4: the (segment, api prefix) store key from self.path, NOT the thread-local segment, so the admission
+        gate (which runs before _get applies ?segment=) keys on the REQUESTED segment, never the current one. Same first
+        value and SG.parse() as _get(); absent or empty -> the current segment. Raises ValueError on an invalid segment,
+        so the caller can reproduce _get's 400."""
+        u = urllib.parse.urlparse(self.path)
+        pth = u.path.rstrip("/") or "/"
+        pfx = "/api/v1" if (pth == "/api/v1" or pth.startswith("/api/v1/")) else "/api"
+        qs = urllib.parse.parse_qs(u.query)
+        seg = SG.CURRENT
+        if "segment" in qs:
+            n = SG.parse((qs.get("segment") or [""])[0])   # ValueError on an invalid value; None when empty
+            if n is not None: seg = n
+        return (seg, pfx)
+    def _ws53_capture(self, body, mh):
+        """WS53 fix 1: an admitted, not-stale full-list response persists its body + original stamp (the shared WS52 store
+        + format), keyed by self.path's segment + prefix, with the coalesced disk save. Never raises."""
+        try:
+            _ws53_store(self._ws53_epoch_key(), body, mh, save=True, save_force=False)
+        except Exception:
+            pass
+    def _ws53_invalid_segment(self):
+        """WS53 fix 4: an invalid ?segment= on a pre-admission (shed / health-reserve) path returns the existing 400, but
+        only after the origin and key guards; if a guard would refuse (or cannot run without blocking) keep the existing
+        503 (return False). No DB or analytics work."""
+        try:
+            if self._cf_origin_reject() or self._key_guard_reject():
+                return False
+            raw = (urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("segment") or [""])[0]
+            SG.parse(raw)   # raises ValueError -> the same 400 body _get sends
+            return False
+        except ValueError as e:
+            self.send(400, json.dumps({"error": str(e)}), "application/json", {"X-API-Version": AG.VERSION, "Access-Control-Allow-Origin": "*"})
+            return True
+        except Exception:
+            return False
+    def _ws53_serve_fallback(self, entry_point):
+        """WS53 fix 3/5: serve the persisted full-list copy (200 + original stamp + X-Stale + X-POAScan-Copy:last-good +
+        all three no-store at the origin) for an ELIGIBLE full-list GET/HEAD /api/epoch-records request, reading only from
+        memory. Returns True when it served (or sent the invalid-segment 400); False when it did not (the caller keeps its
+        503 / JSON busy). The caller counts the shed/busy reason; this counts only hit / miss / ineligible. Never raises."""
+        try:
+            if getattr(self, "command", "GET") not in ("GET", "HEAD"):
+                return False
+            if self._norm() != "/api/epoch-records":
+                return False   # single-record, .csv, or another route: no full-list fallback
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            if "from" in qs or "format" in qs:
+                _ws53_bump(("ineligible",)); return False   # paged or explicit format: no full-list fallback (today's rule)
+            try:
+                key = self._ws53_epoch_key()
+            except ValueError:
+                return self._ws53_invalid_segment()
+            got = _WS52_EPOCH_LAST.get(key)   # match the request's segment + prefix exactly; never serve one segment's body for another
+            if not got:
+                _ws53_bump(("miss_by_entry", entry_point)); return False
+            body, mh = got
+            hd = dict(mh, **{"Access-Control-Allow-Origin": "*", "X-Stale": "true", "X-POAScan-Copy": "last-good",
+                             "Cache-Control": "no-store", "CDN-Cache-Control": "no-store", "Cloudflare-CDN-Cache-Control": "no-store"})
+            self.send(200, body, "application/json", hd)
+            _ws53_bump(("hit_by_entry", entry_point)); _ws53_bump(("hit_by_source", "restored" if key in _WS53_RESTORED else "memory"))
+            return True
+        except Exception:
+            return False
+    def _ws53_count_reason(self, reason):
+        _ws53_bump(("shed_by_reason", reason if reason in _WS53["shed_by_reason"] else "other"))
+    def _ws53_epoch_records_stale(self, reason=None):
+        """WS53 fix 3: the cold-shed entry point. Counts the epoch-records shed by its reason (passed by _scrape_gated, not
+        inferred), then serves the persisted copy from memory if eligible. Returns True only when it served (or sent the
+        invalid-segment 400); else False so the existing 503 / Retry-After stands."""
+        if self._norm() != "/api/epoch-records":
+            return False   # not an epoch-records shed: no WS53 count, existing 503 path unchanged
+        self._ws53_count_reason(reason or "other")
+        return self._ws53_serve_fallback("admission_shed")
+    def _ws53_records_busy(self, reason):
+        """WS53 fix 6: an admitted records read (RR.index/page/record/CSV) or metadata that raised A.Busy/A.NoCache never
+        500s. An eligible full-list request with a stored copy returns the stale 200; a paged, CSV, format, single-record
+        request, or a full-list with no copy, returns the shared 503 JSON busy ({"code":"busy","retry_after_s":15}) with
+        Retry-After 15 and all three no-store headers. Counts the busy by reason and the hit/miss."""
+        self._ws53_count_reason(reason)
+        if self._ws53_serve_fallback("admitted_busy"):
+            return
+        return self.send(503, "server busy, retry shortly\n", TXT, dict(_WS51_NOSTORE, **{"Retry-After": "15"}))
+    def _ws53_health_reserve(self):
+        """WS53 fix 5: on the /healthz connection reserve, serve an eligible epoch-records request from memory only, after
+        _cf_origin_reject(), the key guard and the maintenance check (no DB or analytics work), and at most one at a time.
+        Returns True when it served (the connection is closed by the guard as today); False keeps the existing 503."""
+        try:
+            if self._norm() != "/api/epoch-records":
+                return False
+            self._ws53_count_reason("health_reserve")
+            if self._cf_origin_reject() or self._key_guard_reject():
+                return False   # an origin/key refusal keeps the existing reserve response
+            try:
+                if (MT.state() or {}).get("active"):
+                    return False   # a maintenance restriction keeps the 503 (memory read, no DB/analytics)
+            except Exception:
+                return False   # the guard could not run without blocking: keep the 503
+            if not _WS53_HEALTH_SEM.acquire(blocking=False):
+                return False   # at most one health-reserve fallback at a time
+            try:
+                return self._ws53_serve_fallback("health_reserve")
+            finally:
+                _WS53_HEALTH_SEM.release()
         except Exception:
             return False
     def _summary_fallback(self):
@@ -5086,6 +5506,11 @@ def main():
         if _ws51_srv():   # WS51 fix 3: flush the warm-page snapshot within the shutdown budget (off: no new flush, byte-identical)
             try: HC.persist_pins(force=True)
             except Exception: pass
+        if _WS53_STOP is not None:   # WS53 fix 2 (flag off: None, byte-identical shutdown): stop the prebuild worker and flush a pending epoch-records save within the budget
+            try: _WS53_STOP.set()
+            except Exception: pass
+            try: _ws53_save_flush()
+            except Exception: pass
         logging.shutdown(); os._exit(0)
     signal.signal(signal.SIGTERM, _term)
     signal.signal(signal.SIGINT, _term)   # Fly's default stop signal; fly.toml sets SIGTERM, this is the second safeguard
@@ -5094,6 +5519,8 @@ def main():
         timed("load_pins", HC.load_pins)   # 1.26.284 (E5): the previous run's warm pins, served before anything renders
     if HC.ENABLED:
         timed("load_pages", HC.load_disk)   # 1.26.451: every other rendered page from the last checkpoint, served while it refreshes
+    if _ws53_srv():
+        timed("ws53_load", _ws53_load)   # WS53 fix 1 (flag off: no load, no file, byte-identical boot): restore the persisted epoch-records copies before listening, servable stale at once
     host = os.environ.get("HOST", "0.0.0.0"); port = int(os.environ.get("PORT", "8080"))
     HUB.start()
     db.start_index_cleanup()   # Dec 9 2026: drops txs_from and txs_to (prefixes of txs_from_k and txs_to_k) 3 min after boot
@@ -5115,6 +5542,13 @@ def main():
         global _WS51_RESERVED_STOP
         _WS51_RESERVED_STOP = __import__("threading").Event()
         __import__("threading").Thread(target=lambda: HC.reserved_loop(_warm_render, SG.selected, _WS51_RESERVED_STOP, SG.reset), daemon=True, name="ws51reserved").start()
+    if _ws53_srv():
+        # WS53 fix 2 (flag off: no thread, byte-identical boot order): the epoch-records prebuild worker, started after the
+        # listener, builds both prefixes for the current segment shortly after boot and after each local close, taking no
+        # visitor slot and making no upstream read.
+        global _WS53_STOP
+        _WS53_STOP = __import__("threading").Event()
+        __import__("threading").Thread(target=lambda: _ws53_worker(_WS53_STOP), daemon=True, name="ws53prebuild").start()
     _boot_warm_swaps(ph)   # WS41 item 2 (flag off: no-op): warm the swaps list from local store rows BEFORE the HTML warm loop and chart warm
     _harden_boot = _hardening_srv()
     if _harden_boot:
